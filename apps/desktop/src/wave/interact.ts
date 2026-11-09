@@ -130,3 +130,12 @@ export function coverageCaption(state: string): CoverageCaption | null {
   }
   return null
 }
+
+/** The visible span is wide enough for the whole caption, including padding. */
+export function captionFits(
+  visibleFraction: number,
+  plotWidthPx: number,
+  text: string
+): boolean {
+  return visibleFraction * plotWidthPx >= text.length * 11 + 16
+}

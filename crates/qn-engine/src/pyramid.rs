@@ -16,7 +16,11 @@
 //! **Column rule.** Column `k` of a [`ColumnGrid`] covers `[origin + k·dt,
 //! origin + (k+1)·dt)`; sample `i` of a segment belongs to it when its index
 //! lies in [`ColumnGrid::sample_range`] (times compared with a 10⁻⁶-sample
-//! tolerance). Envelopes are exact — identical to a brute-force scan.
+//! tolerance). `first`, `last`, and `count` use only those samples. `lo` and
+//! `hi` also include the immediately previous sample of the same segment when
+//! it is finite and the column is non-empty, so neighbouring columns meet.
+//! A gap is a segment boundary, so that sample is never taken from another
+//! segment. Envelopes are exact — identical to a brute-force scan.
 
 use qn_core::{Epoch, Trace, TraceBuffer};
 use std::collections::VecDeque;
@@ -777,6 +781,16 @@ impl<'a> PyramidView<'a> {
                 if ib > ia {
                     let mut acc = Acc::EMPTY;
                     sp.query(&seg.data, ia, ib, &mut acc);
+                    // The sample just before this column sits in the same segment.
+                    // Fold it into lo/hi only, so a steep slope still touches the
+                    // previous column. first/last/count stay on [ia, ib).
+                    if ia > 0 {
+                        let prev = seg.data[ia - 1];
+                        if prev.is_finite() {
+                            acc.lo = acc.lo.min(prev);
+                            acc.hi = acc.hi.max(prev);
+                        }
+                    }
                     out[(k - k0) as usize].absorb(&acc, seg.data[ia], seg.data[ib - 1], ib - ia);
                 }
                 ia = ib.max(ia);
@@ -869,13 +883,17 @@ fn invalidate_overlapping(
     grid: ColumnGrid,
     ranges: &[(Epoch, Epoch)],
 ) {
+    // Column k reads the last sample of column k-1, so an insert that touches
+    // only k-1 still has to refresh k. Treat each range as one column wider
+    // on the right.
+    let widen = grid.dt;
     for (i, flag) in valid.iter_mut().enumerate() {
         if !*flag {
             continue;
         }
         let k = k0 + i as i64;
         let (c0, c1) = (grid.start(k), grid.start(k + 1));
-        if ranges.iter().any(|&(a, b)| c0 <= b && c1 >= a) {
+        if ranges.iter().any(|&(a, b)| c0 <= b + widen && c1 >= a) {
             *flag = false;
         }
     }
@@ -940,7 +958,8 @@ impl EnvelopeCache {
 
     /// Like [`EnvelopeCache::columns`], but only `ranges` invalidate cached
     /// columns. The pyramid log is ignored, so a rebuilt segment does not
-    /// throw away columns the insert did not touch.
+    /// throw away columns the insert did not touch. Each range also drops the
+    /// following column, which reads the previous column's last sample.
     pub fn columns_overlapping(
         &mut self,
         view: &PyramidView<'_>,
@@ -1059,6 +1078,13 @@ mod tests {
             let k = k0 + i as i64;
             for seg in buf.segments() {
                 let (a, b) = grid.sample_range(seg, k);
+                if b > a && a > 0 {
+                    let prev = seg.data[a - 1];
+                    if prev.is_finite() {
+                        c.lo = if c.lo.is_nan() { prev } else { c.lo.min(prev) };
+                        c.hi = if c.hi.is_nan() { prev } else { c.hi.max(prev) };
+                    }
+                }
                 for j in a..b {
                     let v = seg.data[j];
                     if c.count == 0 {
@@ -1148,10 +1174,13 @@ mod tests {
         let mut got = vec![Column::EMPTY; 100];
         view.columns(ColumnGrid::new(0.1), 0, &mut got);
         for (k, c) in got.iter().enumerate() {
+            let first = (k * 10) as f32;
+            let last = first + 9.0;
             assert_eq!(c.count, 10);
-            assert_eq!(c.lo, (k * 10) as f32);
-            assert_eq!(c.hi, (k * 10 + 9) as f32);
-            assert_eq!((c.first, c.last), (c.lo, c.hi));
+            assert_eq!((c.first, c.last), (first, last));
+            // lo reaches one sample into the previous column; the edges stay put.
+            let lo = if k == 0 { first } else { first - 1.0 };
+            assert_eq!((c.lo, c.hi), (lo, last));
         }
         // Before and after the data: empty.
         let mut out = vec![Column::EMPTY; 3];
@@ -1159,6 +1188,100 @@ mod tests {
         assert!(out.iter().all(Column::is_empty));
         view.columns(ColumnGrid::new(0.1), 100, &mut out);
         assert!(out.iter().all(Column::is_empty));
+    }
+
+    #[test]
+    fn steep_sine_adjacent_columns_touch() {
+        let rate = 100.0;
+        let n = 800;
+        let data: Vec<f32> = (0..n)
+            .map(|i| (i as f64 * 0.01).sin() as f32 * 5_000.0)
+            .collect();
+        let mut buf = TraceBuffer::new(None);
+        buf.insert(trace(0.0, rate, data));
+        let pyr = MinMaxPyramid::build(&buf);
+        let mut cols = vec![Column::EMPTY; n / 10];
+        pyr.view(&buf)
+            .unwrap()
+            .columns(ColumnGrid::new(0.1), 0, &mut cols);
+        // Own samples on the opening slope do not meet; lo/hi must still touch.
+        assert!(cols[0].hi < cols[1].first);
+        let mut pairs = 0usize;
+        for w in cols.windows(2) {
+            if w[0].is_empty() || w[1].is_empty() {
+                continue;
+            }
+            pairs += 1;
+            assert!(
+                w[0].lo <= w[1].hi && w[1].lo <= w[0].hi,
+                "adjacent columns do not meet: {:?} {:?}",
+                (w[0].lo, w[0].hi),
+                (w[1].lo, w[1].hi)
+            );
+        }
+        assert_eq!(pairs, cols.len() - 1);
+    }
+
+    #[test]
+    fn gap_does_not_borrow_the_previous_segment() {
+        let mut buf = TraceBuffer::new(None);
+        let mut left = vec![0.0f32; 30];
+        left[29] = 40.0; // last sample of the first segment, t = 2.9 s
+        buf.insert(trace(0.0, 10.0, left));
+        let mut right = vec![1.0f32; 30];
+        right[9] = -7.0; // last sample of the second segment's first column
+        buf.insert(trace(10.0, 10.0, right));
+        let pyr = MinMaxPyramid::build(&buf);
+        let mut cols = vec![Column::EMPTY; 13];
+        pyr.view(&buf)
+            .unwrap()
+            .columns(ColumnGrid::new(1.0), 0, &mut cols);
+        assert_eq!(cols[2].hi, 40.0);
+        assert!(cols[3].is_empty(), "gap");
+        assert!(cols[9].is_empty(), "gap");
+        // Index 0 of the second segment: nothing is borrowed across the gap.
+        assert_eq!((cols[10].lo, cols[10].hi, cols[10].count), (-7.0, 1.0, 10));
+        assert_eq!(cols[10].first, 1.0);
+        assert_ne!(cols[10].hi, 40.0);
+        // The following column does borrow inside its own segment.
+        assert_eq!(cols[11].lo, -7.0);
+        assert_eq!(cols[11].count, 10);
+    }
+
+    #[test]
+    fn insert_overlapping_one_column_refreshes_the_next() {
+        let grid = ColumnGrid::new(1.0);
+        let mut buf = TraceBuffer::new(None);
+        buf.insert(trace(0.0, 10.0, vec![1.0; 20])); // columns 0 and 1
+        buf.insert(trace(3.0, 10.0, vec![1.0; 20])); // columns 3 and 4; column 2 is a gap
+        let mut pyr = MinMaxPyramid::new();
+        pyr.sync(&buf);
+        let mut cache = EnvelopeCache::new();
+        {
+            let view = pyr.view(&buf).unwrap();
+            let primed = cache.columns(&view, grid, 0, 5).to_vec();
+            assert_eq!(cache.last_computed(), 5);
+            assert!(primed[2].is_empty());
+            assert_eq!((primed[3].lo, primed[3].hi), (1.0, 1.0));
+        }
+        buf.insert(trace(2.9, 10.0, vec![50.0]));
+        pyr.sync(&buf);
+        let range = (2.9, 2.9);
+        let overlaps = |k: i64| grid.start(k) <= range.1 && grid.start(k + 1) >= range.0;
+        assert!(overlaps(2));
+        assert!(!overlaps(1) && !overlaps(3) && !overlaps(4));
+        let view = pyr.view(&buf).unwrap();
+        let got = cache
+            .columns_overlapping(&view, grid, 0, 5, &[range])
+            .to_vec();
+        assert_eq!(cache.last_computed(), 2);
+        let fresh = brute_columns(&buf, grid, 0, 5);
+        assert_columns_eq(&got[2..4], &fresh[2..4], "refreshed");
+        assert_eq!(got[3].hi, 50.0, "column 3 borrows the inserted sample");
+        assert_eq!(got[3].count, 10);
+        assert_eq!(got[3].first, 1.0);
+        assert!(got[4].same(&fresh[4]));
+        assert_eq!(got[4].hi, 1.0);
     }
 
     #[test]
@@ -1348,8 +1471,14 @@ mod tests {
         let env = v.envelope(0.0, 10.0, 10);
         assert_eq!((env[1].lo, env[1].hi, env[1].count), (1.0, 1.0, 10));
         assert_eq!(env[5].hi, 9.0);
-        assert!(env[6].lo.is_nan(), "all-NaN column has no range");
-        assert!(env[6].is_empty());
+        // Column 6 is all NaN, but lo/hi still borrow the previous finite sample.
+        assert_eq!((env[6].lo, env[6].hi, env[6].count), (1.0, 1.0, 10));
+        assert!(env[6].first.is_nan() && env[6].last.is_nan());
+        assert!(
+            env[7].lo.is_nan(),
+            "all-NaN column whose predecessor is NaN has no range"
+        );
+        assert!(env[7].is_empty());
         let fs = v.full_stats().unwrap();
         assert_eq!((fs.min, fs.max, fs.count), (1.0, 9.0, 100));
         assert!(fs.sum.is_finite());

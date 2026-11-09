@@ -9,6 +9,7 @@ import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { cn } from "cn"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import {
+  captionFits,
   clampSpan,
   coverageCaption,
   formatClock,
@@ -109,7 +110,11 @@ export function WaveStage({
   function pauseAt(next: { left: number; span: number }) {
     const span = clampSpan(next.span)
     setOverride({ left: next.left, span })
-    onTimeWindowRef.current({ kind: "fixed", t0: next.left, t1: next.left + span })
+    onTimeWindowRef.current({
+      kind: "fixed",
+      t0: next.left,
+      t1: next.left + span,
+    })
   }
 
   const pauseRef = useRef(pauseAt)
@@ -164,15 +169,13 @@ export function WaveStage({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2">
-        <Button
-          data-ui="control"
-          size="xs"
-          variant="secondary"
-          aria-pressed
-        >
+        <Button data-ui="control" size="xs" variant="secondary" aria-pressed>
           {t("panel.waves")}
         </Button>
-        <DisabledView label={t("panel.helicorder")} tip={t("tip.canvas_helicorder")} />
+        <DisabledView
+          label={t("panel.helicorder")}
+          tip={t("tip.canvas_helicorder")}
+        />
         <DisabledView label={t("panel.map")} tip={t("tip.canvas_map")} />
         <div className="flex-1" />
         <Menu.Root>
@@ -234,7 +237,9 @@ export function WaveStage({
             const latency =
               row.latencyS === null || !Number.isFinite(row.latencyS)
                 ? "—"
-                : fill(t("status.latency"), { t: `${row.latencyS.toFixed(1)} s` })
+                : fill(t("status.latency"), {
+                    t: `${row.latencyS.toFixed(1)} s`,
+                  })
             return (
               <button
                 key={row.label}
@@ -247,9 +252,13 @@ export function WaveStage({
                 )}
                 onClick={() => setSelected(index)}
                 onPointerEnter={() => setHover(index)}
-                onPointerLeave={() => setHover((current) => (current === index ? null : current))}
+                onPointerLeave={() =>
+                  setHover((current) => (current === index ? null : current))
+                }
               >
-                <span className="text-xs whitespace-nowrap">{rowLabel(row.label)}</span>
+                <span className="text-xs whitespace-nowrap">
+                  {rowLabel(row.label)}
+                </span>
                 {show ? (
                   <span className="text-[10px] whitespace-nowrap text-muted-foreground">
                     {row.rate.toFixed(0)} Hz · {latency} · ±{half.toFixed(2)}
@@ -258,115 +267,152 @@ export function WaveStage({
               </button>
             )
           })}
+          <div className="h-5 shrink-0" />
         </div>
-        <div
-          ref={plotRef}
-          className="relative min-w-0 flex-1"
-          onPointerDown={(event) => {
-            if (event.button !== 0) {
-              return
-            }
-            event.currentTarget.setPointerCapture(event.pointerId)
-            drag.current = {
-              x: event.clientX,
-              left: edgesRef.current.left,
-              span: edgesRef.current.span,
-            }
-          }}
-          onPointerMove={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect()
-            const current = drag.current
-            if (current && rect.width > 0) {
-              const delta = ((event.clientX - current.x) / rect.width) * current.span
-              pauseAt(panBy(current.left, current.span, -delta))
-            }
-            if (!frame || rect.width <= 0 || rect.height <= 0 || frame.rows.length === 0) {
-              return
-            }
-            const fraction = (event.clientX - rect.left) / rect.width
-            const time = edgesRef.current.left + fraction * edgesRef.current.span
-            const row = Math.min(
-              frame.rows.length - 1,
-              Math.max(0, Math.floor(((event.clientY - rect.top) / rect.height) * frame.rows.length))
-            )
-            setCrosshair({
-              x: event.clientX - rect.left,
-              y: event.clientY - rect.top,
-              time,
-              row,
-            })
-          }}
-          onPointerUp={() => {
-            drag.current = null
-          }}
-          onPointerLeave={() => {
-            drag.current = null
-            setCrosshair(null)
-          }}
-        >
-          <WaveCanvas
-            frame={frame}
-            edgesRef={edgesRef}
-            onDrawn={(drawn) => {
-              void engine.frameDrawn(drawn)
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div
+            ref={plotRef}
+            data-plot
+            className="relative min-h-0 flex-1"
+            onPointerDown={(event) => {
+              if (event.button !== 0) {
+                return
+              }
+              event.currentTarget.setPointerCapture(event.pointerId)
+              drag.current = {
+                x: event.clientX,
+                left: edgesRef.current.left,
+                span: edgesRef.current.span,
+              }
             }}
-            onWidth={onWidth}
-          />
-          {frame?.rows.map((row, index) =>
-            row.coverage.map((span) => {
-              const caption = coverageCaption(span.state)
-              if (!caption || edges.span <= 0) {
-                return null
+            onPointerMove={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect()
+              const current = drag.current
+              if (current && rect.width > 0) {
+                const delta =
+                  ((event.clientX - current.x) / rect.width) * current.span
+                pauseAt(panBy(current.left, current.span, -delta))
               }
-              const left = ((span.t0 - edges.left) / edges.span) * 100
-              const width = ((span.t1 - span.t0) / edges.span) * 100
-              if (width <= 0) {
-                return null
+              if (
+                !frame ||
+                rect.width <= 0 ||
+                rect.height <= 0 ||
+                frame.rows.length === 0
+              ) {
+                return
               }
-              const text =
-                caption === "loading"
-                  ? t("waves.archive_loading")
-                  : caption === "empty"
-                    ? t("waves.archive_empty")
-                    : t("waves.failed")
-              return (
-                <div
-                  key={`${row.label}-${span.state}-${span.t0}`}
-                  className={cn(
-                    "pointer-events-none absolute flex items-center justify-center text-[11px] whitespace-nowrap",
-                    caption === "failed" ? "text-destructive" : "text-muted-foreground"
-                  )}
-                  style={{
-                    top: `${(index / rowCount) * 100}%`,
-                    height: `${100 / rowCount}%`,
-                    left: `${left}%`,
-                    width: `${width}%`,
-                  }}
-                >
-                  {text}
-                </div>
+              const fraction = (event.clientX - rect.left) / rect.width
+              const time =
+                edgesRef.current.left + fraction * edgesRef.current.span
+              const row = Math.min(
+                frame.rows.length - 1,
+                Math.max(
+                  0,
+                  Math.floor(
+                    ((event.clientY - rect.top) / rect.height) *
+                      frame.rows.length
+                  )
+                )
               )
-            })
-          )}
-          {crosshair && frame ? (
-            <div
-              className="pointer-events-none absolute z-10 rounded-md border bg-popover px-2 py-1 text-[11px] whitespace-nowrap text-popover-foreground"
-              style={{
-                left: Math.max(
-                  4,
-                  Math.min(crosshair.x + 12, (plotRef.current?.clientWidth ?? 160) - 148)
-                ),
-                top: Math.max(
-                  4,
-                  Math.min(crosshair.y + 12, (plotRef.current?.clientHeight ?? 40) - 28)
-                ),
+              setCrosshair({
+                x: event.clientX - rect.left,
+                y: event.clientY - rect.top,
+                time,
+                row,
+              })
+            }}
+            onPointerUp={() => {
+              drag.current = null
+            }}
+            onPointerLeave={() => {
+              drag.current = null
+              setCrosshair(null)
+            }}
+          >
+            <WaveCanvas
+              frame={frame}
+              edgesRef={edgesRef}
+              onDrawn={(drawn) => {
+                void engine.frameDrawn(drawn)
               }}
-            >
-              {formatClock(crosshair.time, OFFSET_S)}{" "}
-              {crossValue === null ? "—" : formatValue(crossValue)}
-            </div>
-          ) : null}
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-5">
+              onWidth={onWidth}
+            />
+            {frame?.rows.map((row, index) =>
+              row.coverage.map((span) => {
+                const caption = coverageCaption(span.state)
+                if (!caption || edges.span <= 0) {
+                  return null
+                }
+                const left = ((span.t0 - edges.left) / edges.span) * 100
+                const width = ((span.t1 - span.t0) / edges.span) * 100
+                if (width <= 0) {
+                  return null
+                }
+                const text =
+                  caption === "loading"
+                    ? t("waves.archive_loading")
+                    : caption === "empty"
+                      ? t("waves.archive_empty")
+                      : t("waves.failed")
+                const fraction =
+                  (Math.min(left + width, 100) - Math.max(left, 0)) / 100
+                if (
+                  !captionFits(
+                    fraction,
+                    plotRef.current?.clientWidth ?? 0,
+                    text
+                  )
+                ) {
+                  return null
+                }
+                return (
+                  <div
+                    key={`${row.label}-${span.state}-${span.t0}`}
+                    data-coverage-label
+                    className={cn(
+                      "pointer-events-none absolute flex items-center justify-center text-[11px] whitespace-nowrap",
+                      caption === "failed"
+                        ? "text-destructive"
+                        : "text-muted-foreground"
+                    )}
+                    style={{
+                      top: `${(index / rowCount) * 100}%`,
+                      height: `${100 / rowCount}%`,
+                      left: `${left}%`,
+                      width: `${width}%`,
+                    }}
+                  >
+                    {text}
+                  </div>
+                )
+              })
+            )}
+            {crosshair && frame ? (
+              <div
+                className="pointer-events-none absolute z-10 rounded-md border bg-popover px-2 py-1 text-[11px] whitespace-nowrap text-popover-foreground"
+                style={{
+                  left: Math.max(
+                    4,
+                    Math.min(
+                      crosshair.x + 12,
+                      (plotRef.current?.clientWidth ?? 160) - 148
+                    )
+                  ),
+                  top: Math.max(
+                    4,
+                    Math.min(
+                      crosshair.y + 12,
+                      (plotRef.current?.clientHeight ?? 40) - 28
+                    )
+                  ),
+                }}
+              >
+                {formatClock(crosshair.time, OFFSET_S)}{" "}
+                {crossValue === null ? "—" : formatValue(crossValue)}
+              </div>
+            ) : null}
+          </div>
+          <div className="pointer-events-none relative h-5 shrink-0">
             {frame?.ticks.map((tick) => {
               const at = ((tick.t - edges.left) / edges.span) * 100
               if (at < 0 || at > 92) {
@@ -385,6 +431,7 @@ export function WaveStage({
                   {tick.label ? (
                     <span
                       data-ui="label"
+                      data-tick
                       className="absolute top-0 left-1 text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
                     >
                       {tick.label}
@@ -406,7 +453,10 @@ function DisabledView({ label, tip }: { label: string; tip: string }) {
       <Tooltip.Trigger
         data-ui="control"
         aria-disabled="true"
-        className={cn(buttonVariants({ variant: "ghost", size: "xs" }), "opacity-50")}
+        className={cn(
+          buttonVariants({ variant: "ghost", size: "xs" }),
+          "opacity-50"
+        )}
         onClick={(event) => event.preventDefault()}
       >
         {label}

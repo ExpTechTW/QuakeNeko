@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import {
+  captionFits,
   coverageCaption,
   formatClock,
   liveEdgesAt,
@@ -49,4 +50,10 @@ it("labels loading, empty and failed, and skips the live tail", () => {
   expect(coverageCaption("failed")).toBe("failed")
   expect(coverageCaption("awaiting")).toBeNull()
   expect(coverageCaption("held")).toBeNull()
+})
+
+it("draws a coverage caption only when the visible span holds it", () => {
+  expect(captionFits(1, 200, "Loading…")).toBe(true)
+  expect(captionFits(0.05, 200, "Loading…")).toBe(false)
+  expect(captionFits(1, 0, "載入中…")).toBe(false)
 })

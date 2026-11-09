@@ -1187,29 +1187,29 @@ mod tests {
     }
 
     fn brute_lo_hi(buf: &qn_core::TraceBuffer, dt: f64, k: i64) -> (f32, f32) {
-        let a = k as f64 * dt;
-        let b = a + dt;
+        let grid = ColumnGrid::new(dt);
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
-        let mut n = 0usize;
+        let mut any = false;
         for seg in buf.segments() {
-            for i in 0..seg.len() {
-                let t = seg.time_at(i);
-                if t >= a && t < b {
-                    let v = seg.data[i];
-                    if v.is_finite() {
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                        n += 1;
-                    }
+            let (ia, ib) = grid.sample_range(seg, k);
+            if ib > ia && ia > 0 {
+                let prev = seg.data[ia - 1];
+                if prev.is_finite() {
+                    lo = lo.min(prev);
+                    hi = hi.max(prev);
+                    any = true;
+                }
+            }
+            for &v in &seg.data[ia..ib] {
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                    any = true;
                 }
             }
         }
-        if n == 0 {
-            (f32::NAN, f32::NAN)
-        } else {
-            (lo, hi)
-        }
+        if any { (lo, hi) } else { (f32::NAN, f32::NAN) }
     }
 
     fn overlaps_insert(k: i64, dt: f64, t0: f64, t1: f64) -> bool {
@@ -1299,10 +1299,20 @@ mod tests {
             .iter()
             .filter(|(k, _, _)| overlaps_insert(*k, dt, 0.0, 100.0))
             .count();
-        assert_eq!(row.recomputed, overlap);
+        // Column k+1 borrows column k's last sample, so the refresh extends
+        // one column past the insert.
+        let refreshed = row
+            .lo_hi
+            .iter()
+            .filter(|(k, _, _)| {
+                overlaps_insert(*k, dt, 0.0, 100.0) || overlaps_insert(*k - 1, dt, 0.0, 100.0)
+            })
+            .count();
+        assert_eq!(row.recomputed, refreshed);
+        assert!(refreshed > overlap);
         assert!(
-            overlap < row.lo_hi.len() / 2,
-            "overlap {overlap} of {}",
+            refreshed < row.lo_hi.len() / 2,
+            "refreshed {refreshed} of {}",
             row.lo_hi.len()
         );
         for (k, lo, hi) in &row.lo_hi {
