@@ -1033,3 +1033,84 @@ test("keys edit the pick under the crosshair", async ({ page }) => {
     { type: "redo" },
   ])
 })
+
+async function movePicks(page: Page) {
+  return page.evaluate(() =>
+    (window.__QN_ENGINE?.events ?? []).flatMap((item) =>
+      item.type === "move_pick" ? [item] : []
+    )
+  )
+}
+
+test("dragging a pick moves it and empty plot still pans", async ({ page }) => {
+  const file = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), "fixtures/live-120s.bin")
+  )
+  const frame = decodeFrame(file)
+  const span = frame.t1 - frame.t0
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await openInspector(page)
+  const payload = withRowMarks(file).toString("base64")
+  await page.evaluate((encoded) => {
+    const binary = atob(encoded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    window.__QN_ENGINE?.pushFrame(bytes.buffer)
+  }, payload)
+  await expect(page.locator("[data-pick='P']")).toHaveCount(1)
+  const plot = await page.locator("[data-plot]").boundingBox()
+  if (!plot) {
+    throw new Error("missing plot")
+  }
+  const rowCount = await page.locator("[data-row]").count()
+  const y = plot.y + (0.5 / rowCount) * plot.height
+  const pickX = plot.x + (20 / span) * plot.width
+  await page.mouse.move(pickX, y)
+  await page.mouse.down()
+  await page.mouse.up()
+  expect(await movePicks(page)).toEqual([])
+
+  const before = await tickXs(page)
+  expect(before.length).toBeGreaterThan(0)
+  await page.mouse.move(pickX, y)
+  await page.mouse.down()
+  await page.mouse.move(pickX + 40, y, { steps: 5 })
+  await page.mouse.up()
+  const after = await tickXs(page)
+  expect(after).toHaveLength(before.length)
+  for (let i = 0; i < before.length; i += 1) {
+    expect(Math.abs((after[i] ?? 0) - (before[i] ?? 0))).toBeLessThanOrEqual(1)
+  }
+  const moved = await movePicks(page)
+  expect(moved).toHaveLength(1)
+  expect(moved[0]?.phase).toBe("P")
+  expect(moved[0]?.nslc).toEqual({
+    net: "TW",
+    sta: "KMNB",
+    loc: "",
+    cha: "BHZ",
+  })
+  const dropped = frame.t0 + ((pickX + 40 - plot.x) / plot.width) * span
+  expect(Math.abs((moved[0]?.time ?? 0) - dropped)).toBeLessThanOrEqual(
+    span / plot.width
+  )
+
+  const emptyX = plot.x + plot.width * 0.8
+  const held = await tickXs(page)
+  await page.mouse.move(emptyX, y)
+  await page.mouse.down()
+  await page.mouse.move(emptyX + 40, y, { steps: 4 })
+  await page.mouse.up()
+  const panned = await tickXs(page)
+  const shifted = held.some(
+    (x, index) => Math.abs((panned[index] ?? x) - x) > 15
+  )
+  expect(shifted).toBe(true)
+  expect(await movePicks(page)).toHaveLength(1)
+})

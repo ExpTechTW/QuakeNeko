@@ -87,7 +87,20 @@ export function WaveStage({
     row: number
   } | null>(null)
   const [tool, setTool] = useState<"cursor" | "P" | "S">("cursor")
+  const [dragPreview, setDragPreview] = useState<{
+    row: number
+    phase: "P" | "S"
+    time: number
+  } | null>(null)
   const plotRef = useRef<HTMLDivElement>(null)
+  const pickDrag = useRef<{
+    row: number
+    phase: "P" | "S"
+    time: number
+    startX: number
+  } | null>(null)
+  const dragPreviewRef = useRef(dragPreview)
+  dragPreviewRef.current = dragPreview
   const crosshairRef = useRef(crosshair)
   crosshairRef.current = crosshair
   const onPlacePickRef = useRef(onPlacePick)
@@ -442,8 +455,8 @@ export function WaveStage({
               if (event.button !== 0) {
                 return
               }
+              const rect = event.currentTarget.getBoundingClientRect()
               if (analyzing && tool !== "cursor") {
-                const rect = event.currentTarget.getBoundingClientRect()
                 if (
                   !frame ||
                   rect.width <= 0 ||
@@ -468,6 +481,49 @@ export function WaveStage({
                 onPlacePick(row, tool, time)
                 return
               }
+              if (
+                analyzing &&
+                tool === "cursor" &&
+                frame &&
+                rect.width > 0 &&
+                rect.height > 0 &&
+                frame.rows.length > 0 &&
+                edgesRef.current.span > 0
+              ) {
+                const fraction = (event.clientX - rect.left) / rect.width
+                const time =
+                  edgesRef.current.left + fraction * edgesRef.current.span
+                const row = Math.min(
+                  frame.rows.length - 1,
+                  Math.max(
+                    0,
+                    Math.floor(
+                      ((event.clientY - rect.top) / rect.height) *
+                        frame.rows.length
+                    )
+                  )
+                )
+                const pick = nearestPick(
+                  frame.rows[row],
+                  time,
+                  rect.width / edgesRef.current.span
+                )
+                const phase: "P" | "S" | null =
+                  pick?.phase === "P" ? "P" : pick?.phase === "S" ? "S" : null
+                if (pick && phase) {
+                  event.currentTarget.setPointerCapture(event.pointerId)
+                  pickDrag.current = {
+                    row,
+                    phase,
+                    time: pick.time,
+                    startX: event.clientX,
+                  }
+                  const preview = { row, phase, time: pick.time }
+                  dragPreviewRef.current = preview
+                  setDragPreview(preview)
+                  return
+                }
+              }
               event.currentTarget.setPointerCapture(event.pointerId)
               drag.current = {
                 x: event.clientX,
@@ -477,11 +533,29 @@ export function WaveStage({
             }}
             onPointerMove={(event) => {
               const rect = event.currentTarget.getBoundingClientRect()
-              const current = drag.current
-              if (current && rect.width > 0) {
-                const delta =
-                  ((event.clientX - current.x) / rect.width) * current.span
-                pauseAt(panBy(current.left, current.span, -delta))
+              const picking = pickDrag.current
+              if (picking && rect.width > 0) {
+                const left = edgesRef.current.left
+                const span = edgesRef.current.span
+                const fraction = (event.clientX - rect.left) / rect.width
+                const time = Math.min(
+                  left + span,
+                  Math.max(left, left + fraction * span)
+                )
+                const preview = {
+                  row: picking.row,
+                  phase: picking.phase,
+                  time,
+                }
+                dragPreviewRef.current = preview
+                setDragPreview(preview)
+              } else {
+                const current = drag.current
+                if (current && rect.width > 0) {
+                  const delta =
+                    ((event.clientX - current.x) / rect.width) * current.span
+                  pauseAt(panBy(current.left, current.span, -delta))
+                }
               }
               if (
                 !frame ||
@@ -513,10 +587,29 @@ export function WaveStage({
               crosshairRef.current = next
               setCrosshair(next)
             }}
-            onPointerUp={() => {
+            onPointerUp={(event) => {
+              const picking = pickDrag.current
+              const preview = dragPreviewRef.current
+              if (
+                picking &&
+                preview &&
+                Math.abs(event.clientX - picking.startX) >= 1
+              ) {
+                onEditPick(picking.row, {
+                  type: "move_pick",
+                  phase: picking.phase,
+                  time: preview.time,
+                })
+              }
+              pickDrag.current = null
+              dragPreviewRef.current = null
+              setDragPreview(null)
               drag.current = null
             }}
             onPointerLeave={() => {
+              pickDrag.current = null
+              dragPreviewRef.current = null
+              setDragPreview(null)
               drag.current = null
               crosshairRef.current = null
               setCrosshair(null)
@@ -580,8 +673,19 @@ export function WaveStage({
                 )
               })
             )}
-            {frame?.rows.map((row, index) =>
-              markerLayout(row, edges).map((mark) => {
+            {frame?.rows.map((row, index) => {
+              const source =
+                dragPreview && dragPreview.row === index
+                  ? {
+                      ...row,
+                      picks: row.picks.map((pick) =>
+                        pick.phase === dragPreview.phase
+                          ? { ...pick, time: dragPreview.time }
+                          : pick
+                      ),
+                    }
+                  : row
+              return markerLayout(source, edges).map((mark) => {
                 const band = {
                   top: `${(index / rowCount) * 100}%`,
                   height: `${100 / rowCount}%`,
@@ -631,7 +735,7 @@ export function WaveStage({
                   </div>
                 )
               })
-            )}
+            })}
             {crosshair && frame ? (
               <div
                 className="pointer-events-none absolute z-10 rounded-md border bg-popover px-2 py-1 text-[11px] whitespace-nowrap text-popover-foreground"
