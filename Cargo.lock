@@ -4669,8 +4669,10 @@ dependencies = [
 name = "quakeneko-desktop"
 version = "0.1.0"
 dependencies = [
+ "qn-core",
  "qn-engine",
  "qn-net",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",

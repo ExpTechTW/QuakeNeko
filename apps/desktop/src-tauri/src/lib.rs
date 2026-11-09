@@ -8,10 +8,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
     DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
-    LinkPhase, RowKind, RowSpec, SourceConfig, TimeWindow, ViewportSpec, decode_frame, taiwan_bhz,
+    LinkPhase, PickMethod, RowKind, RowSpec, SourceConfig, TimeWindow, ViewportSpec, decode_frame,
+    taiwan_bhz,
 };
+use serde::Deserialize;
 use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, NetClock, NetClockHandle};
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -580,6 +583,121 @@ fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+/// Analyze commands the page can send. Pick methods are the two the engine runs.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum EventCommand {
+    AnalyzeWindow {
+        channels: Vec<Nslc>,
+        t0: f64,
+        t1: f64,
+    },
+    CloseEvent,
+    PlacePick {
+        nslc: Nslc,
+        phase: Phase,
+        time: f64,
+    },
+    MovePick {
+        nslc: Nslc,
+        phase: Phase,
+        time: f64,
+    },
+    SetUncertainty {
+        nslc: Nslc,
+        phase: Phase,
+        uncertainty: f64,
+    },
+    SetPolarity {
+        nslc: Nslc,
+        phase: Phase,
+        polarity: Polarity,
+    },
+    SetWeight {
+        nslc: Nslc,
+        phase: Phase,
+        weight: u8,
+    },
+    DeletePick { nslc: Nslc, phase: Phase },
+    Undo,
+    Redo,
+    AutoPick { method: String },
+    Locate {
+        model: String,
+        station_terms: bool,
+    },
+    ComputeMagnitudes,
+    BuildTables3d,
+}
+
+fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
+    let command = match cmd {
+        EventCommand::AnalyzeWindow { channels, t0, t1 } => {
+            EngineCommand::AnalyzeWindow { channels, t0, t1 }
+        }
+        EventCommand::CloseEvent => EngineCommand::CloseEvent,
+        EventCommand::PlacePick { nslc, phase, time } => {
+            EngineCommand::PlacePick { nslc, phase, time }
+        }
+        EventCommand::MovePick { nslc, phase, time } => {
+            EngineCommand::MovePick { nslc, phase, time }
+        }
+        EventCommand::SetUncertainty {
+            nslc,
+            phase,
+            uncertainty,
+        } => EngineCommand::SetUncertainty {
+            nslc,
+            phase,
+            uncertainty,
+        },
+        EventCommand::SetPolarity {
+            nslc,
+            phase,
+            polarity,
+        } => EngineCommand::SetPolarity {
+            nslc,
+            phase,
+            polarity,
+        },
+        EventCommand::SetWeight { nslc, phase, weight } => {
+            EngineCommand::SetWeight { nslc, phase, weight }
+        }
+        EventCommand::DeletePick { nslc, phase } => EngineCommand::DeletePick { nslc, phase },
+        EventCommand::Undo => EngineCommand::Undo,
+        EventCommand::Redo => EngineCommand::Redo,
+        EventCommand::AutoPick { method } => {
+            let method = match method.as_str() {
+                "phasenet" => PickMethod::PhaseNet,
+                "sta_lta" => PickMethod::StaLta,
+                _ => return Err(format!("unknown pick method {method}")),
+            };
+            EngineCommand::AutoPick { method }
+        }
+        EventCommand::Locate {
+            model,
+            station_terms,
+        } => EngineCommand::Locate {
+            model,
+            station_terms,
+        },
+        EventCommand::ComputeMagnitudes => EngineCommand::ComputeMagnitudes,
+        EventCommand::BuildTables3d => EngineCommand::BuildTables3d,
+    };
+    Ok(command)
+}
+
+#[tauri::command]
+fn event_command(
+    shell: tauri::State<'_, Arc<Shell>>,
+    cmd: EventCommand,
+) -> Result<(), String> {
+    shell
+        .engine
+        .send(to_engine(cmd)?)
+        .map_err(|err| err.to_string())
+}
+
 #[tauri::command]
 fn set_viewport(shell: tauri::State<'_, Arc<Shell>>, spec: ViewportSpec) -> Result<(), String> {
     shell
@@ -686,6 +804,7 @@ pub fn run() {
             frontend_log,
             quit,
             set_viewport,
+            event_command,
             remove_viewport,
             connect,
             disconnect,
@@ -728,5 +847,118 @@ mod tests {
             "replaying the last notice deadlocked on its own mutex"
         );
         shell.shutdown();
+    }
+
+    fn command(value: Value) -> EngineCommand {
+        let parsed: EventCommand = serde_json::from_value(value).expect("command json");
+        to_engine(parsed).expect("known command")
+    }
+
+    #[test]
+    fn event_commands_deserialize_and_map() {
+        let nslc = || json!({"net": "TW", "sta": "NACB", "loc": "", "cha": "BHZ"});
+        let channel = Nslc::new("TW", "NACB", "", "BHZ");
+        assert_eq!(
+            command(json!({"type": "analyze_window", "channels": [nslc()], "t0": 10.0, "t1": 20.0})),
+            EngineCommand::AnalyzeWindow {
+                channels: vec![channel.clone()],
+                t0: 10.0,
+                t1: 20.0,
+            }
+        );
+        assert_eq!(
+            command(json!({"type": "close_event"})),
+            EngineCommand::CloseEvent
+        );
+        assert_eq!(
+            command(json!({"type": "place_pick", "nslc": nslc(), "phase": "P", "time": 12.5})),
+            EngineCommand::PlacePick {
+                nslc: channel.clone(),
+                phase: Phase::P,
+                time: 12.5,
+            }
+        );
+        assert_eq!(
+            command(json!({"type": "move_pick", "nslc": nslc(), "phase": "S", "time": 18.0})),
+            EngineCommand::MovePick {
+                nslc: channel.clone(),
+                phase: Phase::S,
+                time: 18.0,
+            }
+        );
+        assert_eq!(
+            command(json!({
+                "type": "set_uncertainty",
+                "nslc": nslc(),
+                "phase": "P",
+                "uncertainty": 0.2
+            })),
+            EngineCommand::SetUncertainty {
+                nslc: channel.clone(),
+                phase: Phase::P,
+                uncertainty: 0.2,
+            }
+        );
+        assert_eq!(
+            command(json!({
+                "type": "set_polarity",
+                "nslc": nslc(),
+                "phase": "P",
+                "polarity": "Up"
+            })),
+            EngineCommand::SetPolarity {
+                nslc: channel.clone(),
+                phase: Phase::P,
+                polarity: Polarity::Up,
+            }
+        );
+        assert_eq!(
+            command(json!({"type": "set_weight", "nslc": nslc(), "phase": "S", "weight": 3})),
+            EngineCommand::SetWeight {
+                nslc: channel.clone(),
+                phase: Phase::S,
+                weight: 3,
+            }
+        );
+        assert_eq!(
+            command(json!({"type": "delete_pick", "nslc": nslc(), "phase": "P"})),
+            EngineCommand::DeletePick {
+                nslc: channel,
+                phase: Phase::P,
+            }
+        );
+        assert_eq!(command(json!({"type": "undo"})), EngineCommand::Undo);
+        assert_eq!(command(json!({"type": "redo"})), EngineCommand::Redo);
+        assert_eq!(
+            command(json!({"type": "auto_pick", "method": "phasenet"})),
+            EngineCommand::AutoPick {
+                method: PickMethod::PhaseNet,
+            }
+        );
+        assert_eq!(
+            command(json!({"type": "auto_pick", "method": "sta_lta"})),
+            EngineCommand::AutoPick {
+                method: PickMethod::StaLta,
+            }
+        );
+        let unknown: EventCommand =
+            serde_json::from_value(json!({"type": "auto_pick", "method": "aic"})).unwrap();
+        let err = to_engine(unknown).unwrap_err();
+        assert!(err.contains("aic"), "{err}");
+        assert_eq!(
+            command(json!({"type": "locate", "model": "tw_h14", "station_terms": true})),
+            EngineCommand::Locate {
+                model: "tw_h14".into(),
+                station_terms: true,
+            }
+        );
+        assert_eq!(
+            command(json!({"type": "compute_magnitudes"})),
+            EngineCommand::ComputeMagnitudes
+        );
+        assert_eq!(
+            command(json!({"type": "build_tables3d"})),
+            EngineCommand::BuildTables3d
+        );
     }
 }

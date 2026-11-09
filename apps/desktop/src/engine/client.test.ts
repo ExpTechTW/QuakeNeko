@@ -44,3 +44,13 @@ it("replays frames and remembers the viewport", async () => {
   await engine.removeViewport("main")
   expect(engine.viewports.has("main")).toBe(false)
 })
+
+it("records an event command", async () => {
+  const engine = new MockEngine()
+  await engine.event({ type: "close_event" })
+  await engine.event({ type: "auto_pick", method: "phasenet" })
+  expect(engine.events).toEqual([
+    { type: "close_event" },
+    { type: "auto_pick", method: "phasenet" },
+  ])
+})

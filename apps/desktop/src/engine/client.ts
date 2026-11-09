@@ -40,6 +40,106 @@ export interface Station {
   channels: StationChannel[]
 }
 
+/** Analyze commands. `type` strings match the Rust `EventCommand` serde names. */
+export type EventCommand =
+  | { type: "analyze_window"; channels: Nslc[]; t0: number; t1: number }
+  | { type: "close_event" }
+  | { type: "place_pick"; nslc: Nslc; phase: "P" | "S"; time: number }
+  | { type: "move_pick"; nslc: Nslc; phase: "P" | "S"; time: number }
+  | {
+      type: "set_uncertainty"
+      nslc: Nslc
+      phase: "P" | "S"
+      uncertainty: number
+    }
+  | {
+      type: "set_polarity"
+      nslc: Nslc
+      phase: "P" | "S"
+      polarity: "Up" | "Down" | "Unknown"
+    }
+  | { type: "set_weight"; nslc: Nslc; phase: "P" | "S"; weight: number }
+  | { type: "delete_pick"; nslc: Nslc; phase: "P" | "S" }
+  | { type: "undo" }
+  | { type: "redo" }
+  | { type: "auto_pick"; method: string }
+  | { type: "locate"; model: string; station_terms: boolean }
+  | { type: "compute_magnitudes" }
+  | { type: "build_tables3d" }
+
+/** Mirrors `EventView` in `qn-engine`. Numbers that were not determined are null. */
+export interface EventView {
+  mode: string
+  window: { t0: number; t1: number } | null
+  channels: string[]
+  picks: {
+    nslc: string
+    phase: string
+    time: number
+    uncertainty: number | null
+    weight: number
+    polarity: string
+    source: string
+  }[]
+  origin: {
+    time: number | null
+    lat: number | null
+    lon: number | null
+    depth_km: number | null
+    rms: number | null
+    erh_km: number | null
+    erz_km: number | null
+    gap_deg: number | null
+    dmin_km: number | null
+    quality: string
+    quality_fit: string
+    quality_geometry: string
+    n_stations: number
+    n_p: number
+    n_s: number
+    velocity_model: string
+    unreliable: boolean
+    arrivals: {
+      nslc: string
+      phase: string | null
+      distance_km: number | null
+      azimuth: number | null
+      residual: number | null
+      weight: number | null
+      used: boolean
+    }[]
+  } | null
+  magnitudes: {
+    mag_type: string
+    value: number | null
+    uncertainty: number | null
+    n_used: number
+  }[]
+  start: {
+    time: number | null
+    lat: number | null
+    lon: number | null
+    depth_km: number | null
+  } | null
+  prerequisites: {
+    locate: string | null
+    autopick: string | null
+    magnitudes: string | null
+  }
+  pending: string | null
+  message: string | null
+  rejected: number | null
+  associated: number | null
+  tables: {
+    requested: number
+    ready: number
+    pending: number
+    building: number
+    failed: number
+  }
+  fallback_1d: boolean
+}
+
 export type EngineNotice =
   | { type: "status"; source: string; phase: string; detail: string }
   | { type: "stations"; stations: Station[] }
@@ -54,6 +154,7 @@ export type EngineNotice =
       latency: { nslc: Nslc; latency_s: number }[]
     }
   | { type: "problem"; message: string }
+  | { type: "event"; event: EventView }
 
 export interface DrawReport {
   rows: number
@@ -71,6 +172,7 @@ export interface EngineClient {
   disconnect(): Promise<void>
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void>
   subscribeEvents(handler: (event: EngineNotice) => void): Promise<void>
+  event(cmd: EventCommand): Promise<void>
   frameDrawn(frame: Frame): Promise<void>
   engineInfo(): Promise<string>
   quit(): Promise<void>
@@ -106,6 +208,10 @@ export class TauriEngine implements EngineClient {
     await invoke("subscribe_events", { channel })
   }
 
+  event(cmd: EventCommand): Promise<void> {
+    return invoke("event_command", { cmd })
+  }
+
   frameDrawn(frame: Frame): Promise<void> {
     const heldRows = frame.rows.filter((row) =>
       row.coverage.some(
@@ -130,12 +236,13 @@ export class TauriEngine implements EngineClient {
 export class MockEngine implements EngineClient {
   readonly viewports = new Map<string, ViewportSpec>()
   readonly drawn: Frame[] = []
+  readonly events: EventCommand[] = []
   connected = false
   quitRequested = false
   private frameHandlers: ((bytes: ArrayBuffer) => void)[] = []
   private eventHandlers: ((event: EngineNotice) => void)[] = []
   private lastFrame: ArrayBuffer | null = null
-  private events: EngineNotice[] = []
+  private notices: EngineNotice[] = []
 
   setViewport(spec: ViewportSpec): Promise<void> {
     this.viewports.set(spec.id, spec)
@@ -179,9 +286,14 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
+  event(cmd: EventCommand): Promise<void> {
+    this.events.push(cmd)
+    return Promise.resolve()
+  }
+
   subscribeEvents(handler: (event: EngineNotice) => void): Promise<void> {
     this.eventHandlers.push(handler)
-    for (const event of this.events) {
+    for (const event of this.notices) {
       handler(event)
     }
     return Promise.resolve()
@@ -195,7 +307,7 @@ export class MockEngine implements EngineClient {
   }
 
   pushEvent(event: EngineNotice): void {
-    this.events.push(event)
+    this.notices.push(event)
     for (const handler of this.eventHandlers) {
       handler(event)
     }
