@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
     DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
-    LinkPhase, PickMethod, RowKind, RowSpec, SourceConfig, TimeWindow, ViewportSpec, decode_frame,
-    taiwan_bhz,
+    HelicorderSpec, LinkPhase, PickMethod, RowKind, RowSpec, SourceConfig, TimeWindow,
+    ViewportSpec, decode_frame, taiwan_bhz,
 };
 use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, NetClock, NetClockHandle};
 use serde::Deserialize;
@@ -721,6 +721,14 @@ fn set_viewport(shell: tauri::State<'_, Arc<Shell>>, spec: ViewportSpec) -> Resu
 }
 
 #[tauri::command]
+fn set_helicorder(shell: tauri::State<'_, Arc<Shell>>, spec: HelicorderSpec) -> Result<(), String> {
+    shell
+        .engine
+        .send(EngineCommand::SetHelicorder(spec))
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 fn remove_viewport(shell: tauri::State<'_, Arc<Shell>>, id: String) -> Result<(), String> {
     shell
         .engine
@@ -819,6 +827,7 @@ pub fn run() {
             frontend_log,
             quit,
             set_viewport,
+            set_helicorder,
             event_command,
             remove_viewport,
             connect,
@@ -977,5 +986,38 @@ mod tests {
             command(json!({"type": "build_tables3d"})),
             EngineCommand::BuildTables3d
         );
+    }
+
+    #[test]
+    fn set_helicorder_parses() {
+        let spec: HelicorderSpec = serde_json::from_value(json!({
+            "id": "heli",
+            "nslc": {"net": "TW", "sta": "NACB", "loc": "", "cha": "BHZ"},
+            "line_s": 600.0,
+            "lines": 24,
+            "end": null,
+            "px_width": 800.0,
+            "display": {"utc_offset_secs": 28800}
+        }))
+        .unwrap();
+        assert_eq!(
+            spec,
+            HelicorderSpec {
+                id: "heli".into(),
+                nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+                line_s: 600.0,
+                lines: 24,
+                end: None,
+                px_width: 800.0,
+                display: DisplayOptions {
+                    utc_offset_secs: 28_800,
+                    ..DisplayOptions::default()
+                },
+            }
+        );
+        assert!(matches!(
+            EngineCommand::SetHelicorder(spec),
+            EngineCommand::SetHelicorder(_)
+        ));
     }
 }

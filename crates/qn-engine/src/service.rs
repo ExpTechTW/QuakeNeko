@@ -36,6 +36,7 @@ use crate::event::{
     WindowData, classify_window, missing_message,
 };
 use crate::frame::ArrivalMark;
+use crate::helicorder::{HelicorderSpec, Helicorders};
 use crate::store::{ChannelStore, CoverageSpan, FetchError, FetchLimits, VisibleWindow};
 use crate::time_axis::TimeView;
 use crate::viewport::{
@@ -159,12 +160,14 @@ pub enum EngineCommand {
     Subscribe(Vec<Nslc>),
     /// Drop channels from the subscription and restart SeedLink.
     Unsubscribe(Vec<Nslc>),
-    /// Replace the fetch windows directly. Ignored while any viewport is set;
-    /// viewports own the windows then.
+    /// Replace the fetch windows directly. Ignored while a viewport or a
+    /// helicorder is set; those own the windows then.
     SetVisible(Vec<VisibleWindow>),
     /// Insert or replace a viewport. The engine derives fetch windows from it.
     SetViewport(ViewportSpec),
-    /// Drop a viewport. The last one clears the windows it had derived.
+    /// Insert or replace a helicorder. It shares the viewport fetch scheduler.
+    SetHelicorder(HelicorderSpec),
+    /// Drop a viewport or a helicorder with this id.
     RemoveViewport(crate::viewport::ViewportId),
     /// Freeze `[t0, t1]` into a new empty event. The window is clamped so it ends at now.
     AnalyzeWindow {
@@ -604,7 +607,8 @@ struct Actor {
     suppressed: u32,
     quit: bool,
     viewports: Viewports,
-    /// Windows last written from [`Viewports`]. Empty when viewports are not in charge.
+    helicorders: Helicorders,
+    /// Windows last given to the scheduler by viewports and helicorders.
     viewport_windows: Vec<VisibleWindow>,
     session: EventSession,
     stations: Vec<Station>,
@@ -651,6 +655,7 @@ impl Actor {
             suppressed: 0,
             quit: false,
             viewports: Viewports::default(),
+            helicorders: Helicorders::default(),
             viewport_windows: Vec::new(),
             session: EventSession::default(),
             stations: Vec::new(),
@@ -758,7 +763,7 @@ impl Actor {
             EngineCommand::Subscribe(nslcs) => self.subscribe(nslcs),
             EngineCommand::Unsubscribe(nslcs) => self.unsubscribe(&nslcs),
             EngineCommand::SetVisible(windows) => {
-                if self.viewports.is_empty() {
+                if self.viewports.is_empty() && self.helicorders.is_empty() {
                     self.store.set_visible(windows);
                     self.coverage_dirty = true;
                 }
@@ -769,8 +774,15 @@ impl Actor {
                     self.emit_frames();
                 }
             }
+            EngineCommand::SetHelicorder(spec) => {
+                if self.helicorders.set(spec) {
+                    self.refresh_viewports(self.clock.now());
+                    self.emit_frames();
+                }
+            }
             EngineCommand::RemoveViewport(id) => {
-                if self.viewports.remove(&id) {
+                let dropped = self.viewports.remove(&id) || self.helicorders.remove(&id);
+                if dropped {
                     self.refresh_viewports(self.clock.now());
                 }
             }
@@ -936,14 +948,20 @@ impl Actor {
         let now = self.clock.now();
         match result {
             Ok(traces) => {
+                if traces.is_empty() {
+                    self.helicorders.note_coverage();
+                }
                 for t in &traces {
                     self.dirty.insert(t.nslc.clone());
                     self.viewports
+                        .note_samples(&t.nslc, t.start, t.end_exclusive());
+                    self.helicorders
                         .note_samples(&t.nslc, t.start, t.end_exclusive());
                 }
                 self.store.apply_fetch_reply(id, traces, now);
             }
             Err(err) => {
+                self.helicorders.note_coverage();
                 self.problem(format!("archive request {id} failed: {err}"));
                 self.store.fetch_finished(id, Err(FetchError), now);
             }
@@ -1009,6 +1027,7 @@ impl Actor {
                 let t1 = trace.end_exclusive();
                 let now = self.clock.now();
                 self.viewports.note_samples(&nslc, t0, t1);
+                self.helicorders.note_samples(&nslc, t0, t1);
                 self.store.insert_live(trace, now);
                 self.dirty.insert(nslc);
                 self.coverage_dirty = true;
@@ -1035,7 +1054,7 @@ impl Actor {
     }
 
     fn refresh_viewports(&mut self, now: Epoch) {
-        if self.viewports.is_empty() {
+        if self.viewports.is_empty() && self.helicorders.is_empty() {
             if !self.viewport_windows.is_empty() {
                 self.viewport_windows.clear();
                 self.store.set_visible(Vec::new());
@@ -1043,7 +1062,8 @@ impl Actor {
             }
             return;
         }
-        let windows = self.viewports.visible_windows(now);
+        let mut windows = self.viewports.visible_windows(now);
+        windows.extend(self.helicorders.visible_windows(now));
         let changed = windows != self.viewport_windows;
         self.viewport_windows = windows.clone();
         self.store.set_visible(windows);
@@ -1110,6 +1130,9 @@ impl Actor {
         let now = self.clock.now();
         let overlay = self.session.overlay();
         for bytes in self.viewports.poll_frames(&self.store, now, &overlay) {
+            self.emit(EngineEvent::Frame(bytes));
+        }
+        for bytes in self.helicorders.poll_frames(&self.store, now) {
             self.emit(EngineEvent::Frame(bytes));
         }
     }
@@ -1558,10 +1581,9 @@ impl Actor {
         if choice.is_3d()
             && let Some(registry) = &self.tables
         {
-            let queued = registry.request_tables(&self.pick_stations());
+            registry.request_tables(&self.pick_stations());
             let progress = table_view(registry.table_progress());
-            self.session
-                .set_tables(progress, queued > 0 || progress.pending > 0);
+            self.session.set_tables(progress);
         }
         let resolved = {
             let registry = if choice.is_3d() {
@@ -1645,7 +1667,7 @@ impl Actor {
 
     fn build_tables(&mut self) {
         if self.tables.is_none() {
-            let dir = std::env::temp_dir().join("quakeneko-tt-cache");
+            let dir = table_cache_dir(self.cfg.data_dir.as_deref());
             match ModelRegistry::with_table_cache(
                 velocity_dir(self.cfg.data_dir.as_deref()),
                 dir,
@@ -1677,7 +1699,7 @@ impl Actor {
         };
         let queued = registry.request_tables(&stations);
         let progress = table_view(registry.table_progress());
-        self.session.set_tables(progress, true);
+        self.session.set_tables(progress);
         self.session
             .set_message(MessageView::new("event.building_tables").arg("queued", queued));
         self.emit_event();
@@ -1732,6 +1754,15 @@ impl Actor {
 
 fn velocity_dir(base: Option<&Path>) -> PathBuf {
     crate::assets::assets_dir(base).join("velocity")
+}
+
+/// Travel-time tables live under the app data directory. The temp directory
+/// is only the fallback when no data directory was configured.
+fn table_cache_dir(data_dir: Option<&Path>) -> PathBuf {
+    match data_dir {
+        Some(dir) => dir.join("tt-cache"),
+        None => std::env::temp_dir().join("quakeneko-tt-cache"),
+    }
 }
 
 fn model_choice(name: &str, station_terms: bool) -> Result<ModelChoice, MessageView> {
@@ -1839,6 +1870,16 @@ mod tests {
         assert!(nacb.selectors.contains(&"--BHE".to_string()));
         let tato = reqs.iter().find(|r| r.sta == "TATO").unwrap();
         assert_eq!(tato.selectors, vec!["00BHZ".to_string()]);
+    }
+
+    #[test]
+    fn table_cache_uses_data_dir_and_temp_only_as_fallback() {
+        let base = Path::new("/var/quakeneko");
+        assert_eq!(table_cache_dir(Some(base)), base.join("tt-cache"));
+        assert_eq!(
+            table_cache_dir(None),
+            std::env::temp_dir().join("quakeneko-tt-cache")
+        );
     }
 
     #[test]

@@ -516,6 +516,7 @@ fn encode_draw(
                 label: tick.label.clone(),
             })
             .collect(),
+        helicorder: None,
     };
     crate::frame::encode_frame(&meta, &samples).expect("frame payload matches the row counts")
 }

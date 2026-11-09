@@ -6,6 +6,7 @@
 pub mod assets;
 mod event;
 mod frame;
+mod helicorder;
 pub mod pyramid;
 pub mod scale;
 mod service;
@@ -18,9 +19,10 @@ pub use event::{
     origin_unreliable,
 };
 pub use frame::{
-    FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, PickMark, RowMeta, SpanMeta, TickMeta,
-    decode_frame, encode_frame,
+    FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, HelicorderMeta, PickMark, RowMeta, SpanMeta,
+    TickMeta, decode_frame, encode_frame,
 };
+pub use helicorder::HelicorderSpec;
 pub use viewport::{
     DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportId, ViewportSpec, WaveFilter,
     clamp_to_now, pan_window, resolve_window, zoom_window,

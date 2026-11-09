@@ -3,16 +3,17 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use qn_core::{Nslc, Trace};
 use qn_engine::{
     Coverage, DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent,
-    FetchLimits, LinkPhase, ManualClock, RowKind, RowSpec, SourceConfig, TimeWindow, ViewportSpec,
-    VisibleWindow, decode_frame, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
+    FetchLimits, HelicorderSpec, LinkPhase, ManualClock, RowKind, RowSpec, SourceConfig,
+    TimeWindow, ViewportSpec, VisibleWindow, decode_frame, is_taiwan_stream, taiwan_bhz,
+    taiwan_fallback_streams,
 };
 
 use common::{
@@ -710,6 +711,111 @@ fn set_viewport_pushes_one_frame() {
     assert!((meta.t1 - 10_000.0).abs() < 1e-6);
     assert!((meta.t0 - 9_940.0).abs() < 1e-6);
     assert!(meta.ticks.iter().all(|tick| tick.t <= meta.now + 1e-3));
+    eng.shutdown();
+}
+
+fn merged(ranges: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut ordered = ranges.to_vec();
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = vec![ordered[0]];
+    for (start, end) in ordered.into_iter().skip(1) {
+        let last = out.last_mut().unwrap();
+        if start <= last.1 + 1.0 {
+            last.1 = last.1.max(end);
+        } else {
+            out.push((start, end));
+        }
+    }
+    out
+}
+
+#[test]
+fn set_helicorder_fetches_the_span_and_fills_frames() {
+    let now = 1_700_000_000.0_f64;
+    let line_s = 300.0_f64;
+    let lines = 4i64;
+    let l_last = (now / line_s).floor() as i64;
+    let t_first = (l_last - lines + 1) as f64 * line_s;
+    let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+    let ranges = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+    let recorded = Arc::clone(&ranges);
+    let sl = MockSeedlink::spawn(None, Vec::new());
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if !req.target.contains("dataselect") {
+            return HttpReply::empty(204);
+        }
+        let rows = parse_dataselect(&req.body_text());
+        if let Ok(mut guard) = recorded.lock() {
+            guard.extend(rows.iter().map(|(_, t0, t1)| (*t0, *t1)));
+        }
+        let traces: Vec<Trace> = rows
+            .iter()
+            .map(|(n, t0, t1)| trace_covering(n, *t0, *t1, 1.0))
+            .filter(|t| !t.data.is_empty())
+            .collect();
+        if traces.is_empty() {
+            HttpReply::empty(204)
+        } else {
+            HttpReply::bytes(
+                200,
+                "application/vnd.fdsn.mseed",
+                common::encode_traces(&traces),
+            )
+        }
+    }));
+    let clock = Arc::new(ManualClock::new(now));
+    let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
+    let events = eng.events();
+    eng.send(EngineCommand::Connect(source(
+        "mock",
+        &sl.addr,
+        &http.url,
+        vec![nslc.clone()],
+    )))
+    .unwrap();
+    eng.send(EngineCommand::SetHelicorder(HelicorderSpec {
+        id: "heli".into(),
+        nslc: nslc.clone(),
+        line_s,
+        lines: lines as u32,
+        end: None,
+        px_width: 64.0,
+        display: DisplayOptions::default(),
+    }))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let got = ranges.lock().unwrap().clone();
+            let cover = merged(&got);
+            cover.len() == 1 && cover[0].0 <= t_first + 1.0 && cover[0].1 >= now - 180.0 - 1.0
+        }),
+        "requests {:?} expected {t_first}..{}",
+        ranges.lock().unwrap(),
+        now - 180.0
+    );
+    clock.set(now + 1.0);
+    let frame = recv_matching(&events, Duration::from_secs(3), |ev| {
+        let EngineEvent::Frame(bytes) = ev else {
+            return false;
+        };
+        decode_frame(bytes)
+            .ok()
+            .is_some_and(|(_, samples)| samples.iter().any(|v| v.is_finite()))
+    });
+    let Some(EngineEvent::Frame(bytes)) = frame else {
+        panic!("no filled helicorder frame");
+    };
+    let (meta, _) = decode_frame(&bytes).unwrap();
+    let heli = meta.helicorder.expect("helicorder meta");
+    assert_eq!(meta.viewport, "heli");
+    assert_eq!(heli.lines.len(), 4);
+    assert!((heli.lines[0] - t_first).abs() < 1e-3);
+    let last = *heli.lines.last().unwrap();
+    assert!(last <= meta.now && meta.now < last + line_s);
+    assert_eq!(heli.now_line, Some(3));
     eng.shutdown();
 }
 

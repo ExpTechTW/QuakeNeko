@@ -1,0 +1,968 @@
+//! Helicorder frames. One absolute column grid covers every line, so a sample
+//! on a line boundary belongs to exactly one column.
+//!
+//! The actor is the only writer. A helicorder fetches one unpadded window and
+//! emits at most twice a second: when its spec, samples, or coverage change,
+//! or when the last line's index rolls. A clock tick by itself does not emit.
+
+use std::mem::take;
+
+use qn_core::{Epoch, Nslc, TraceBuffer};
+use serde::{Deserialize, Serialize};
+
+use crate::frame::{
+    FrameMeta, HelicorderMeta, RowMeta, SpanMeta, TickMeta, coverage_name, encode_frame,
+};
+use crate::pyramid::{Column, ColumnGrid, EnvelopeCache, MinMaxPyramid};
+use crate::store::{ChannelStore, VisibleWindow};
+use crate::time_axis::CivilTime;
+use crate::viewport::{DisplayOptions, ViewportId};
+
+/// At most two helicorder frames per second of engine time.
+const MIN_EMIT_DT: f64 = 0.5;
+
+const LINE_SECONDS: [f64; 5] = [300.0, 600.0, 900.0, 1800.0, 3600.0];
+const MIN_COLUMNS: f32 = 64.0;
+const MAX_COLUMNS_PX: f32 = 4096.0;
+
+/// One helicorder. `end` of `None` follows now; a fixed end is clamped to now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HelicorderSpec {
+    pub id: ViewportId,
+    pub nslc: Nslc,
+    /// One of 300, 600, 900, 1800, 3600.
+    pub line_s: f64,
+    /// Line count, `1..=288`.
+    pub lines: u32,
+    pub end: Option<Epoch>,
+    pub px_width: f32,
+    pub display: DisplayOptions,
+}
+
+#[derive(Default)]
+pub(crate) struct Helicorders {
+    slots: Vec<HelicorderSlot>,
+    pending: Vec<(Nslc, Epoch, Epoch)>,
+}
+
+struct HelicorderSlot {
+    spec: HelicorderSpec,
+    pyramid: MinMaxPyramid,
+    env: EnvelopeCache,
+    half: Option<f64>,
+    spec_dirty: bool,
+    coverage_dirty: bool,
+    pending_emit: bool,
+    last_emit: Option<Epoch>,
+    last_line: Option<i64>,
+}
+
+struct Layout {
+    line_s: f64,
+    cols: i64,
+    dt: f64,
+    shift: i64,
+    l_first: i64,
+    l_last: i64,
+    offset: i32,
+    follows_now: bool,
+}
+
+impl Layout {
+    fn t_of(&self, line: i64) -> f64 {
+        line as f64 * self.line_s - f64::from(self.offset)
+    }
+
+    fn k_of(&self, line: i64) -> i64 {
+        line.saturating_mul(self.cols).saturating_add(self.shift)
+    }
+}
+
+impl Helicorders {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Inserts or replaces `spec`. Returns false when the spec cannot be drawn.
+    pub(crate) fn set(&mut self, spec: HelicorderSpec) -> bool {
+        if !spec_ok(&spec) {
+            return false;
+        }
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.spec.id == spec.id) {
+            let same_channel = slot.spec.nslc == spec.nslc;
+            let grid_changed = (slot.spec.line_s - spec.line_s).abs() > 1e-9
+                || column_count(slot.spec.px_width) != column_count(spec.px_width);
+            if !same_channel {
+                slot.pyramid = MinMaxPyramid::new();
+                slot.env = EnvelopeCache::new();
+                slot.half = None;
+            } else if grid_changed {
+                slot.env.invalidate();
+                slot.half = None;
+            }
+            slot.spec = spec;
+            slot.spec_dirty = true;
+        } else {
+            self.slots.push(HelicorderSlot {
+                spec,
+                pyramid: MinMaxPyramid::new(),
+                env: EnvelopeCache::new(),
+                half: None,
+                spec_dirty: true,
+                coverage_dirty: false,
+                pending_emit: false,
+                last_emit: None,
+                last_line: None,
+            });
+        }
+        true
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) -> bool {
+        let before = self.slots.len();
+        self.slots.retain(|s| s.spec.id != id);
+        self.slots.len() != before
+    }
+
+    /// One unpadded window per helicorder: the first line through `min(now, last line end)`.
+    pub(crate) fn visible_windows(&self, now: Epoch) -> Vec<VisibleWindow> {
+        let mut out = Vec::new();
+        for slot in &self.slots {
+            let Some(layout) = layout(&slot.spec, now) else {
+                continue;
+            };
+            let t0 = layout.t_of(layout.l_first);
+            let t1 = now.min(layout.t_of(layout.l_last) + layout.line_s);
+            if t0.is_finite() && t1.is_finite() && t1 > t0 {
+                out.push(VisibleWindow {
+                    viewer: slot.spec.id.clone(),
+                    nslc: slot.spec.nslc.clone(),
+                    t0,
+                    t1,
+                });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn note_samples(&mut self, nslc: &Nslc, t0: Epoch, t1: Epoch) {
+        if t0.is_finite() && t1.is_finite() && t1 > t0 {
+            self.pending.push((nslc.clone(), t0, t1));
+        }
+    }
+
+    /// Coverage for every helicorder changed (an archive reply with no samples).
+    pub(crate) fn note_coverage(&mut self) {
+        for slot in &mut self.slots {
+            slot.coverage_dirty = true;
+        }
+    }
+
+    pub(crate) fn poll_frames(&mut self, store: &ChannelStore, now: Epoch) -> Vec<Vec<u8>> {
+        if !now.is_finite() {
+            return Vec::new();
+        }
+        let pending = take(&mut self.pending);
+        let mut out = Vec::new();
+        for slot in &mut self.slots {
+            let data = pending.iter().any(|(nslc, _, _)| nslc == &slot.spec.nslc);
+            if data {
+                slot.pending_emit = true;
+            }
+            let Some(layout) = layout(&slot.spec, now) else {
+                continue;
+            };
+            let line_changed = slot.last_line != Some(layout.l_last);
+            let reason =
+                slot.spec_dirty || slot.pending_emit || slot.coverage_dirty || line_changed;
+            if !reason {
+                continue;
+            }
+            if !emit_due(slot.last_emit, now) {
+                slot.pending_emit = true;
+                continue;
+            }
+            // `pending` only decides that a frame is due. The column cache
+            // reads the pyramid's own log, so a range dropped by the throttle
+            // is still redrawn with the next one.
+            out.push(render(slot, store, now, &layout));
+            slot.spec_dirty = false;
+            slot.pending_emit = false;
+            slot.coverage_dirty = false;
+            slot.last_emit = Some(now);
+            slot.last_line = Some(layout.l_last);
+        }
+        out
+    }
+}
+
+fn spec_ok(spec: &HelicorderSpec) -> bool {
+    LINE_SECONDS
+        .iter()
+        .any(|line| (spec.line_s - line).abs() < 1e-9)
+        && (1..=288).contains(&spec.lines)
+        && spec.px_width.is_finite()
+        && spec.px_width > 0.0
+        && spec.end.is_none_or(|t| t.is_finite())
+}
+
+fn column_count(px_width: f32) -> i64 {
+    let n = px_width.ceil().clamp(MIN_COLUMNS, MAX_COLUMNS_PX);
+    n as i64
+}
+
+fn layout(spec: &HelicorderSpec, now: Epoch) -> Option<Layout> {
+    if !now.is_finite() || !spec_ok(spec) {
+        return None;
+    }
+    let cols = column_count(spec.px_width);
+    let dt = spec.line_s / cols as f64;
+    if !(dt.is_finite() && dt > 0.0) {
+        return None;
+    }
+    let anchor = match spec.end {
+        Some(t) => t.min(now),
+        None => now,
+    };
+    let offset = spec.display.utc_offset_secs;
+    let l_last = line_index(anchor, spec.line_s, offset);
+    let l_first = l_last - i64::from(spec.lines) + 1;
+    let shift = ((-f64::from(offset)) / dt).floor() as i64;
+    Some(Layout {
+        line_s: spec.line_s,
+        cols,
+        dt,
+        shift,
+        l_first,
+        l_last,
+        offset,
+        follows_now: spec.end.is_none_or(|t| t >= now),
+    })
+}
+
+fn line_index(t: f64, line_s: f64, offset: i32) -> i64 {
+    ((t + f64::from(offset)) / line_s).floor() as i64
+}
+
+fn emit_due(last: Option<Epoch>, now: Epoch) -> bool {
+    match last {
+        None => true,
+        Some(prev) => now - prev + 1e-6 >= MIN_EMIT_DT,
+    }
+}
+
+fn render(slot: &mut HelicorderSlot, store: &ChannelStore, now: Epoch, layout: &Layout) -> Vec<u8> {
+    let nslc = slot.spec.nslc.clone();
+    let id = slot.spec.id.clone();
+    let axis = axis_px(&slot.spec);
+    let buf = store.buffer(&nslc);
+    let rate = buf.and_then(TraceBuffer::rate).unwrap_or(0.0);
+    let n_lines = (layout.l_last - layout.l_first + 1) as usize;
+    let cols = layout.cols as usize;
+    let k0 = layout.k_of(layout.l_first);
+    let k1 = k0 + (n_lines * cols) as i64;
+    let raw = read_columns(
+        &mut slot.pyramid,
+        &mut slot.env,
+        buf,
+        ColumnGrid::new(layout.dt),
+        k0,
+        k1,
+    );
+
+    let mut prepared = Vec::with_capacity(n_lines);
+    let mut epochs = Vec::with_capacity(n_lines);
+    for i in 0..n_lines {
+        let line = layout.l_first + i as i64;
+        let t_line = layout.t_of(line);
+        epochs.push(t_line);
+        let k_line = layout.k_of(line);
+        let mut pairs = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let column = raw.get(i * cols + c).copied().unwrap_or(Column::EMPTY);
+            let start = (k_line + c as i64) as f64 * layout.dt;
+            if !start.is_finite() || start >= now || column.is_empty() {
+                pairs.push((f32::NAN, f32::NAN));
+            } else {
+                pairs.push((column.lo, column.hi));
+            }
+        }
+        demean(&mut pairs);
+        prepared.push(pairs);
+    }
+
+    let mut peaks = Vec::new();
+    for pairs in &prepared {
+        if let Some(peak) = line_peak(pairs) {
+            peaks.push(peak);
+        }
+    }
+    let half = if peaks.is_empty() {
+        1.0
+    } else {
+        hold_half(slot.half, 2.0 * median(&mut peaks))
+    };
+    slot.half = Some(half);
+    for pairs in &mut prepared {
+        clamp_line(pairs, half);
+    }
+
+    let mut samples = Vec::with_capacity(n_lines * cols * 2);
+    let mut rows = Vec::with_capacity(n_lines);
+    for (i, pairs) in prepared.iter().enumerate() {
+        for (lo, hi) in pairs {
+            samples.push(*lo);
+            samples.push(*hi);
+        }
+        let t_line = epochs[i];
+        rows.push(RowMeta {
+            label: line_label(t_line, layout.offset, i == 0),
+            rate,
+            y_min: -half,
+            y_max: half,
+            latency_s: None,
+            mode: "columns".to_string(),
+            count: cols,
+            coverage: line_coverage(store, &nslc, t_line, layout.line_s, now),
+            picks: Vec::new(),
+            arrivals: Vec::new(),
+        });
+    }
+
+    let t_last = epochs.last().copied().unwrap_or(now);
+    let follows = layout.follows_now;
+    let meta = FrameMeta {
+        viewport: id,
+        now,
+        t0: 0.0,
+        t1: layout.line_s,
+        dt: layout.dt,
+        k0: 0,
+        rows,
+        ticks: minute_ticks(layout.line_s, axis, t_last, now),
+        helicorder: Some(HelicorderMeta {
+            line_s: layout.line_s,
+            lines: epochs,
+            now_line: follows.then_some(n_lines.saturating_sub(1)),
+            now_offset_s: follows.then_some(now - t_last),
+            half,
+        }),
+    };
+    encode_frame(&meta, &samples).expect("helicorder payload matches the row counts")
+}
+
+fn read_columns(
+    pyramid: &mut MinMaxPyramid,
+    env: &mut EnvelopeCache,
+    buf: Option<&TraceBuffer>,
+    grid: ColumnGrid,
+    k0: i64,
+    k1: i64,
+) -> Vec<Column> {
+    let n = (k1.saturating_sub(k0)).max(0) as usize;
+    let Some(buf) = buf else {
+        return vec![Column::EMPTY; n];
+    };
+    pyramid.sync(buf);
+    let Some(view) = pyramid.view(buf) else {
+        return vec![Column::EMPTY; n];
+    };
+    let cols = env.columns(&view, grid, k0, k1);
+    let mut out = cols.to_vec();
+    if out.len() < n {
+        out.resize(n, Column::EMPTY);
+    }
+    out
+}
+
+fn demean(pairs: &mut [(f32, f32)]) {
+    let mut sum = 0.0;
+    let mut n = 0usize;
+    for &(lo, hi) in pairs.iter() {
+        if lo.is_finite() && hi.is_finite() {
+            sum += (f64::from(lo) + f64::from(hi)) * 0.5;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    let mean = sum / n as f64;
+    for (lo, hi) in pairs.iter_mut() {
+        if lo.is_finite() && hi.is_finite() {
+            *lo = (f64::from(*lo) - mean) as f32;
+            *hi = (f64::from(*hi) - mean) as f32;
+        }
+    }
+}
+
+fn line_peak(pairs: &[(f32, f32)]) -> Option<f64> {
+    let mut peak = 0.0f64;
+    let mut any = false;
+    for &(lo, hi) in pairs {
+        if lo.is_finite() && hi.is_finite() {
+            peak = peak.max(f64::from(lo).abs()).max(f64::from(hi).abs());
+            any = true;
+        }
+    }
+    any.then_some(peak)
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        0.5 * (values[mid - 1] + values[mid])
+    } else {
+        values[mid]
+    }
+}
+
+fn hold_half(previous: Option<f64>, new_half: f64) -> f64 {
+    match previous {
+        Some(prev) if prev.is_finite() && prev > 0.0 && (new_half - prev).abs() <= 0.2 * prev => {
+            prev
+        }
+        _ => new_half,
+    }
+}
+
+fn clamp_line(pairs: &mut [(f32, f32)], half: f64) {
+    let limit = (3.0 * half) as f32;
+    if !limit.is_finite() {
+        return;
+    }
+    for (lo, hi) in pairs.iter_mut() {
+        if lo.is_finite() && hi.is_finite() {
+            *lo = lo.clamp(-limit, limit);
+            *hi = hi.clamp(-limit, limit);
+        }
+    }
+}
+
+fn line_label(t_line: f64, offset: i32, first: bool) -> String {
+    let Some(civil) = CivilTime::from_local(t_line + f64::from(offset), 0) else {
+        return String::new();
+    };
+    let clock = format!("{:02}:{:02}", civil.hour, civil.minute);
+    if first || (civil.hour == 0 && civil.minute == 0) {
+        format!("{:02}-{:02} {clock}", civil.month, civil.day)
+    } else {
+        clock
+    }
+}
+
+fn line_coverage(
+    store: &ChannelStore,
+    nslc: &Nslc,
+    t_line: f64,
+    line_s: f64,
+    now: Epoch,
+) -> Vec<SpanMeta> {
+    let end = (t_line + line_s).min(now);
+    if end <= t_line {
+        return Vec::new();
+    }
+    store
+        .coverage(nslc, t_line, end, now)
+        .into_iter()
+        .filter_map(|span| {
+            let t0 = span.t0 - t_line;
+            let t1 = span.t1.min(now) - t_line;
+            (t1 > t0).then(|| SpanMeta {
+                state: coverage_name(span.state).to_string(),
+                t0,
+                t1,
+            })
+        })
+        .collect()
+}
+
+fn axis_px(spec: &HelicorderSpec) -> f32 {
+    if spec.display.axis_px_width > 0.0 {
+        spec.display.axis_px_width
+    } else {
+        spec.px_width
+    }
+}
+
+fn minute_ticks(line_s: f64, axis_px: f32, t_last: f64, now: Epoch) -> Vec<TickMeta> {
+    if !(line_s.is_finite() && line_s > 0.0 && axis_px.is_finite() && axis_px > 0.0) {
+        return Vec::new();
+    }
+    const MINUTES: [i64; 12] = [1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720];
+    let px_per_sec = f64::from(axis_px) / line_s;
+    let mut step = MINUTES[MINUTES.len() - 1] * 60;
+    for &mins in &MINUTES {
+        let candidate = mins * 60;
+        let spacing = candidate as f64 * px_per_sec;
+        let label_w = widest_label(candidate, line_s) as f64 * 7.0 + 18.0;
+        if spacing >= 70.0 && spacing >= label_w {
+            step = candidate;
+            break;
+        }
+    }
+    let mut ticks = Vec::new();
+    for n in 0..10_000 {
+        let t = n as f64 * step as f64;
+        if t >= line_s - 1e-9 {
+            break;
+        }
+        if t_last + t <= now + 1e-6 {
+            let mins = (t / 60.0).round() as i64;
+            ticks.push(TickMeta {
+                t,
+                major: true,
+                label: Some(mins.to_string()),
+            });
+        }
+    }
+    ticks
+}
+
+fn widest_label(step_s: i64, line_s: f64) -> usize {
+    let step = step_s as f64;
+    if step <= 0.0 {
+        return 1;
+    }
+    let mut widest = 1usize;
+    let mut t = 0.0;
+    while t < line_s - 1e-9 {
+        widest = widest.max(((t / 60.0).round() as i64).to_string().len());
+        t += step;
+    }
+    widest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::decode_frame;
+    use qn_core::Trace;
+
+    fn nslc() -> Nslc {
+        Nslc::new("TW", "NACB", "", "BHZ")
+    }
+
+    fn spec(line_s: f64, lines: u32, offset: i32, end: Option<f64>, px: f32) -> HelicorderSpec {
+        HelicorderSpec {
+            id: "heli".into(),
+            nslc: nslc(),
+            line_s,
+            lines,
+            end,
+            px_width: px,
+            display: DisplayOptions {
+                utc_offset_secs: offset,
+                ..DisplayOptions::default()
+            },
+        }
+    }
+
+    fn with_axis(mut spec: HelicorderSpec, axis: f32) -> HelicorderSpec {
+        spec.display.axis_px_width = axis;
+        spec
+    }
+
+    fn poll(h: &mut Helicorders, store: &ChannelStore, now: f64) -> (FrameMeta, Vec<f32>) {
+        let frames = h.poll_frames(store, now);
+        assert_eq!(frames.len(), 1, "expected one frame at {now}");
+        decode_frame(&frames[0]).unwrap()
+    }
+
+    fn line_of(t: f64, line_s: f64, offset: i32) -> i64 {
+        ((t + f64::from(offset)) / line_s).floor() as i64
+    }
+
+    fn t_of(line: i64, line_s: f64, offset: i32) -> f64 {
+        line as f64 * line_s - f64::from(offset)
+    }
+
+    /// Two samples of opposite sign in every column, so each column's midpoint is 0.
+    fn fill_line(
+        store: &mut ChannelStore,
+        line: i64,
+        line_s: f64,
+        cols: i64,
+        offset: i32,
+        amp: f32,
+        now: f64,
+    ) {
+        let dt = line_s / cols as f64;
+        let shift = ((-f64::from(offset)) / dt).floor() as i64;
+        let k = line * cols + shift;
+        let start = k as f64 * dt + dt * 0.25;
+        let rate = 2.0 / dt;
+        let n = (cols as usize) * 2;
+        let mut data = Vec::with_capacity(n);
+        for i in 0..n {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            data.push(amp * sign);
+        }
+        if data.is_empty() {
+            return;
+        }
+        store.insert_live(Trace::new(nslc(), start, rate, data), now.max(start + 1.0));
+    }
+
+    fn fill_constant(store: &mut ChannelStore, line: i64, now: f64, value: f32) {
+        let line_s = 300.0;
+        let cols = 64i64;
+        let dt = line_s / cols as f64;
+        let start = (line * cols) as f64 * dt + dt * 0.25;
+        let rate = 2.0 / dt;
+        let data = vec![value; (cols as usize) * 2];
+        store.insert_live(Trace::new(nslc(), start, rate, data), now);
+    }
+
+    fn row(samples: &[f32], line: usize, cols: usize) -> &[f32] {
+        let at = line * cols * 2;
+        &samples[at..at + cols * 2]
+    }
+
+    fn finite_columns(samples: &[f32], line: usize, cols: usize) -> Vec<usize> {
+        row(samples, line, cols)
+            .chunks(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0].is_finite() && pair[1].is_finite())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn line_starts_are_round_in_local_time() {
+        for offset in [0, 28_800] {
+            let now = 1_700_000_000.0;
+            let mut h = Helicorders::default();
+            assert!(h.set(spec(300.0, 6, offset, None, 64.0)));
+            let (meta, samples) = poll(&mut h, &ChannelStore::new(), now);
+            let heli = meta.helicorder.clone().unwrap();
+            assert_eq!(heli.lines.len(), meta.rows.len());
+            assert_eq!(heli.lines.len(), 6);
+            assert_eq!(heli.half, 1.0);
+            let mut prev = f64::NEG_INFINITY;
+            for t_line in &heli.lines {
+                let local = t_line + f64::from(offset);
+                assert!(
+                    local.rem_euclid(300.0) < 1e-6,
+                    "offset {offset} local {local}"
+                );
+                assert!(*t_line > prev);
+                prev = *t_line;
+            }
+            let last = *heli.lines.last().unwrap();
+            assert!(last <= now && now < last + 300.0);
+            assert_eq!(heli.now_line, Some(5));
+            let off = heli.now_offset_s.unwrap();
+            assert!((0.0..300.0).contains(&off));
+            assert!((off - (now - last)).abs() < 1e-6);
+            assert_eq!(meta.t0, 0.0);
+            assert_eq!(meta.t1, 300.0);
+            assert_eq!(meta.k0, 0);
+            assert!((meta.dt - 300.0 / 64.0).abs() < 1e-12);
+            assert!(meta.rows.iter().all(|row| {
+                row.mode == "columns" && row.count == 64 && row.latency_s.is_none()
+            }));
+            let again = encode_frame(&meta, &samples).unwrap();
+            let (back, values) = decode_frame(&again).unwrap();
+            assert_eq!(back, meta);
+            assert_eq!(values.len(), samples.len());
+            for (a, b) in samples.iter().zip(&values) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_past_now() {
+        for offset in [0, 28_800] {
+            let now = 1_000.0;
+            let mut store = ChannelStore::new();
+            let line = line_of(now, 300.0, offset);
+            fill_line(&mut store, line, 300.0, 64, offset, 3.0, now);
+            let mut h = Helicorders::default();
+            assert!(h.set(spec(300.0, 2, offset, None, 64.0)));
+            let (meta, samples) = poll(&mut h, &store, now);
+            let heli = meta.helicorder.unwrap();
+            let last = *heli.lines.last().unwrap();
+            assert!(last <= now && now < last + 300.0);
+            let off = heli.now_offset_s.unwrap();
+            assert!(off < 300.0);
+            let cols = 64usize;
+            let row = row(&samples, heli.lines.len() - 1, cols);
+            let mut saw_future = false;
+            let mut saw_now = false;
+            for (i, pair) in row.chunks(2).enumerate() {
+                let start = last + i as f64 * meta.dt;
+                if start >= now {
+                    assert!(pair[0].is_nan() && pair[1].is_nan(), "col {i} at {start}");
+                    saw_future = true;
+                } else if pair[0].is_finite() {
+                    saw_now = true;
+                }
+            }
+            assert!(saw_future && saw_now);
+            for (t_line, row_meta) in heli.lines.iter().zip(&meta.rows) {
+                for span in &row_meta.coverage {
+                    assert!(
+                        *t_line + span.t1 <= now + 1e-4,
+                        "coverage ends at {} now {now}",
+                        *t_line + span.t1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn past_end_has_no_now_line_and_future_end_is_clamped() {
+        let now = 1_000.0;
+        let mut past = Helicorders::default();
+        assert!(past.set(spec(300.0, 3, 0, Some(500.0), 64.0)));
+        let (meta, _) = poll(&mut past, &ChannelStore::new(), now);
+        let heli = meta.helicorder.unwrap();
+        assert!(heli.now_line.is_none());
+        assert!(heli.now_offset_s.is_none());
+        let last = *heli.lines.last().unwrap();
+        assert!(last <= 500.0 && 500.0 < last + 300.0);
+        let wins = past.visible_windows(now);
+        assert_eq!(wins.len(), 1);
+        assert!((wins[0].t0 - heli.lines[0]).abs() < 1e-6);
+        assert!((wins[0].t1 - (last + 300.0)).abs() < 1e-6);
+        assert!(wins[0].t1 < now);
+
+        let mut future = Helicorders::default();
+        let end = now + 10_000.0;
+        assert!(future.set(spec(300.0, 3, 0, Some(end), 64.0)));
+        let (meta, _) = poll(&mut future, &ChannelStore::new(), now);
+        let heli = meta.helicorder.unwrap();
+        let last = *heli.lines.last().unwrap();
+        assert!(last <= now && now < last + 300.0);
+        assert_eq!(heli.now_line, Some(heli.lines.len() - 1));
+        let wins = future.visible_windows(now);
+        assert!((wins[0].t1 - now).abs() < 1e-6);
+        assert!(wins[0].t1 < end);
+    }
+
+    #[test]
+    fn spike_lands_in_one_line_and_column() {
+        for offset in [0, 28_800] {
+            let now = 1_000.0;
+            let line = line_of(now, 300.0, offset);
+            let spike_t = t_of(line, 300.0, offset);
+            let mut store = ChannelStore::new();
+            store.insert_live(Trace::new(nslc(), spike_t, 1.0, vec![42.0]), now);
+            let mut h = Helicorders::default();
+            assert!(h.set(spec(300.0, 2, offset, None, 64.0)));
+            let (meta, samples) = poll(&mut h, &store, now);
+            let heli = meta.helicorder.unwrap();
+            assert!((heli.lines[1] - heli.lines[0] - 300.0).abs() < 1e-6);
+            let hit = heli
+                .lines
+                .iter()
+                .position(|t| (*t - spike_t).abs() < 1e-6)
+                .expect("spike line");
+            assert_eq!(finite_columns(&samples, hit, 64), vec![0]);
+            let other = 1 - hit;
+            assert!(finite_columns(&samples, other, 64).is_empty());
+            let pair = &row(&samples, hit, 64)[0..2];
+            assert!(pair[0].abs() < 1e-4 && pair[1].abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn constant_offset_demeans_to_zero() {
+        let now = 299.0;
+        let mut store = ChannelStore::new();
+        fill_constant(&mut store, 0, now, 5.0);
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 1, 0, None, 64.0)));
+        let (meta, samples) = poll(&mut h, &store, now);
+        assert!(samples.iter().any(|v| v.is_finite()));
+        assert!(samples.iter().all(|v| v.is_nan() || *v == 0.0));
+        assert_eq!(meta.helicorder.unwrap().half, 0.0);
+    }
+
+    #[test]
+    fn median_scale_and_clamp() {
+        let now = 10_000.0;
+        let mut store = ChannelStore::new();
+        for (line, amp) in [(0i64, 2.0f32), (1, 4.0), (2, 8.0)] {
+            fill_line(&mut store, line, 300.0, 64, 0, amp, now);
+        }
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 3, 0, Some(899.0), 64.0)));
+        let (meta, samples) = poll(&mut h, &store, now);
+        let heli = meta.helicorder.unwrap();
+        assert_eq!(heli.half, 8.0);
+        let mid = row(&samples, 1, 64);
+        assert!((mid[64] + 4.0).abs() < 1e-3 && (mid[65] - 4.0).abs() < 1e-3);
+
+        let mut loud = ChannelStore::new();
+        for (line, amp) in [(0i64, 1.0f32), (1, 1.0), (2, 100.0)] {
+            fill_line(&mut loud, line, 300.0, 64, 0, amp, now);
+        }
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 3, 0, Some(899.0), 64.0)));
+        let (meta, samples) = poll(&mut h, &loud, now);
+        assert_eq!(meta.helicorder.unwrap().half, 2.0);
+        let quiet = row(&samples, 0, 64);
+        let hot = row(&samples, 2, 64);
+        assert!((quiet[64] + 1.0).abs() < 1e-3 && (quiet[65] - 1.0).abs() < 1e-3);
+        assert!((hot[64] + 6.0).abs() < 1e-3 && (hot[65] - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn half_holds_within_twenty_percent() {
+        assert_eq!(hold_half(None, 20.0), 20.0);
+        assert_eq!(hold_half(Some(20.0), 22.0), 20.0);
+        assert_eq!(hold_half(Some(20.0), 24.0), 20.0);
+        assert_eq!(hold_half(Some(20.0), 16.0), 20.0);
+        assert_eq!(hold_half(Some(20.0), 24.0 + 1e-6), 24.0 + 1e-6);
+        assert_eq!(hold_half(Some(20.0), 15.0), 15.0);
+
+        let mut store = ChannelStore::new();
+        for (line, amp) in [(0i64, 10.0f32), (1, 11.0), (2, 40.0)] {
+            fill_line(&mut store, line, 300.0, 64, 0, amp, 900.0);
+        }
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 1, 0, None, 64.0)));
+        let (meta, _) = poll(&mut h, &store, 299.0);
+        assert_eq!(meta.helicorder.unwrap().half, 20.0);
+        let (meta, _) = poll(&mut h, &store, 599.0);
+        assert_eq!(meta.helicorder.unwrap().half, 20.0);
+        let (meta, _) = poll(&mut h, &store, 899.0);
+        assert_eq!(meta.helicorder.unwrap().half, 80.0);
+    }
+
+    #[test]
+    fn fetch_window_is_the_unpadded_span() {
+        let now = 1_700_000_000.0;
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 6, 0, None, 800.0)));
+        let (meta, _) = poll(&mut h, &ChannelStore::new(), now);
+        let t_first = meta.helicorder.unwrap().lines[0];
+        let wins = h.visible_windows(now);
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].nslc, nslc());
+        assert!((wins[0].t0 - t_first).abs() < 1e-6);
+        assert!((wins[0].t1 - now).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cadence_follows_data_and_line_rolls_not_the_clock() {
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 2, 0, None, 64.0)));
+        let store = ChannelStore::new();
+        assert_eq!(h.poll_frames(&store, 1_000.0).len(), 1);
+        assert!(h.poll_frames(&store, 1_100.0).is_empty());
+        assert_eq!(h.poll_frames(&store, 1_200.0).len(), 1);
+
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 1, 0, None, 64.0)));
+        assert_eq!(h.poll_frames(&store, 0.0).len(), 1);
+        let mut emitted = vec![0.0];
+        for i in 1..40 {
+            let t = i as f64 * 0.1;
+            h.note_samples(&nslc(), 0.0, 1.0);
+            if !h.poll_frames(&store, t).is_empty() {
+                emitted.push(t);
+            }
+        }
+        assert!(emitted.len() > 2, "{emitted:?}");
+        for pair in emitted.windows(2) {
+            assert!(pair[1] - pair[0] >= 0.5 - 1e-6, "{emitted:?}");
+        }
+    }
+
+    #[test]
+    fn throttled_samples_from_both_lines_survive() {
+        // One sample outside the lines makes the first frame fill the column
+        // cache. The two archive chunks then have to refresh those columns.
+        let mut store = ChannelStore::new();
+        store.insert_live(Trace::new(nslc(), -10.0, 1.0, vec![1.0]), 1_000.0);
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 2, 0, Some(599.0), 64.0)));
+        assert_eq!(h.poll_frames(&store, 1_000.0).len(), 1);
+
+        fill_line(&mut store, 0, 300.0, 64, 0, 4.0, 1_000.0);
+        h.note_samples(&nslc(), 0.0, 300.0);
+        assert!(h.poll_frames(&store, 1_000.2).is_empty());
+
+        fill_line(&mut store, 1, 300.0, 64, 0, 6.0, 1_000.0);
+        h.note_samples(&nslc(), 300.0, 600.0);
+        let frames = h.poll_frames(&store, 1_000.7);
+        assert_eq!(frames.len(), 1);
+        let (_, samples) = decode_frame(&frames[0]).unwrap();
+        assert!(!finite_columns(&samples, 0, 64).is_empty());
+        assert!(!finite_columns(&samples, 1, 64).is_empty());
+    }
+
+    #[test]
+    fn bad_specs_are_rejected() {
+        let mut h = Helicorders::default();
+        assert!(!h.set(spec(299.0, 4, 0, None, 100.0)));
+        assert!(!h.set(spec(300.0, 0, 0, None, 100.0)));
+        assert!(!h.set(spec(300.0, 289, 0, None, 100.0)));
+        assert!(!h.set(spec(300.0, 4, 0, None, 0.0)));
+        assert!(!h.set(spec(300.0, 4, 0, None, f32::NAN)));
+        assert!(!h.set(spec(300.0, 4, 0, None, f32::NEG_INFINITY)));
+        assert!(!h.set(spec(300.0, 4, 0, Some(f64::NAN), 100.0)));
+        assert!(h.is_empty());
+        assert!(h.set(spec(600.0, 4, 0, None, 100.0)));
+        assert!(!h.set(spec(299.0, 1, 0, None, 100.0)));
+        let (meta, _) = poll(&mut h, &ChannelStore::new(), 1_000.0);
+        assert_eq!(meta.helicorder.unwrap().line_s, 600.0);
+        assert!(h.set(spec(300.0, 1, 0, None, 64.0)));
+        assert!(h.set(spec(900.0, 288, 0, None, 64.0)));
+        assert!(h.set(spec(1800.0, 2, 0, Some(10.0), 0.4)));
+        assert!(h.set(spec(3600.0, 12, 0, None, 8_000.0)));
+        assert!(h.remove("heli"));
+        assert!(h.visible_windows(1_000.0).is_empty());
+        assert!(!h.remove("heli"));
+    }
+
+    #[test]
+    fn line_labels_use_local_time() {
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(3600.0, 3, 0, None, 64.0)));
+        let (meta, _) = poll(&mut h, &ChannelStore::new(), 86_500.0);
+        let labels: Vec<_> = meta.rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["01-01 22:00", "23:00", "01-02 00:00"]);
+
+        let mut local = Helicorders::default();
+        assert!(local.set(spec(3600.0, 2, 28_800, None, 64.0)));
+        let (meta, _) = poll(&mut local, &ChannelStore::new(), 58_000.0);
+        let labels: Vec<_> = meta.rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["01-01 23:00", "01-02 00:00"]);
+    }
+
+    #[test]
+    fn minute_ticks_follow_the_axis() {
+        let mut wide = Helicorders::default();
+        assert!(wide.set(with_axis(spec(300.0, 1, 0, None, 64.0), 2_000.0)));
+        let (meta, _) = poll(&mut wide, &ChannelStore::new(), 250.0);
+        let times: Vec<_> = meta.ticks.iter().map(|tick| tick.t).collect();
+        assert_eq!(times, vec![0.0, 60.0, 120.0, 180.0, 240.0]);
+        assert!(meta.ticks.iter().all(|tick| {
+            let mins = ((tick.t / 60.0).round() as i64).to_string();
+            tick.major && tick.label.as_deref() == Some(mins.as_str())
+        }));
+
+        let mut coarse = Helicorders::default();
+        assert!(coarse.set(with_axis(spec(3600.0, 1, 0, None, 64.0), 500.0)));
+        let (meta, _) = poll(&mut coarse, &ChannelStore::new(), 89_900.0);
+        let times: Vec<_> = meta.ticks.iter().map(|tick| tick.t).collect();
+        assert_eq!(times, vec![0.0, 600.0, 1_200.0, 1_800.0, 2_400.0, 3_000.0]);
+        assert!(meta.ticks.iter().all(|tick| tick.t < 3600.0));
+        let last = meta.helicorder.unwrap().lines[0];
+        assert!(
+            meta.ticks
+                .iter()
+                .all(|tick| last + tick.t <= 89_900.0 + 1e-6)
+        );
+    }
+}

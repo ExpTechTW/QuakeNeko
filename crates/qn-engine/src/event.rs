@@ -183,7 +183,7 @@ pub struct EventView {
     /// Grid hypocentre from the last association, when one event was found.
     pub start: Option<HypoView>,
     pub prerequisites: PrerequisiteView,
-    /// `loading`, `picking`, `locating`, `magnitudes`, or `tables`.
+    /// `loading`, `picking`, `locating`, or `magnitudes`.
     pub pending: Option<String>,
     pub message: Option<MessageView>,
     pub rejected: Option<usize>,
@@ -534,21 +534,15 @@ impl EventSession {
         self.event.magnitudes = magnitudes;
     }
 
-    pub fn set_tables(&mut self, tables: TableView, pending: bool) {
+    pub fn set_tables(&mut self, tables: TableView) {
         self.tables = tables;
-        if pending {
-            self.pending = Some("tables".into());
-        } else if self.pending.as_deref() == Some("tables") {
-            self.pending = None;
-        }
     }
 
     pub fn tables_changed(&mut self, tables: TableView) -> bool {
         if self.tables == tables {
             return false;
         }
-        let pending = tables.pending > 0 || tables.building > 0;
-        self.set_tables(tables, pending);
+        self.set_tables(tables);
         true
     }
 
@@ -1001,5 +995,34 @@ mod tests {
         let json = serde_json::to_string(&view).unwrap();
         assert!(json.contains("\"rms\":null"));
         assert!(!json.contains("NaN"));
+    }
+
+    #[test]
+    fn table_progress_does_not_mark_the_event_busy() {
+        let mut session = EventSession::default();
+        session.set_tables(TableView {
+            requested: 4,
+            pending: 4,
+            building: 1,
+            ..TableView::default()
+        });
+        let view = session.view();
+        assert_eq!(view.pending, None);
+        assert_eq!(view.tables.pending, 4);
+        assert_eq!(view.tables.building, 1);
+
+        session.mark_pending("picking");
+        let next = TableView {
+            requested: 4,
+            ready: 1,
+            pending: 2,
+            building: 1,
+            ..TableView::default()
+        };
+        assert!(session.tables_changed(next));
+        assert_eq!(session.view().pending.as_deref(), Some("picking"));
+        assert_eq!(session.view().tables, next);
+        assert!(!session.tables_changed(next));
+        assert_eq!(session.view().pending.as_deref(), Some("picking"));
     }
 }

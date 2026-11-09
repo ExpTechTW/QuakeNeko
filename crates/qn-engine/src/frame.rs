@@ -14,11 +14,13 @@
 //! ```
 //!
 //! JSON fields, in order: `viewport`, `now`, `t0`, `t1`, `dt`, `k0`, `rows`,
-//! `ticks`. Each row has `label`, `rate`, `y_min`, `y_max`, `latency_s`,
-//! `mode` (`"columns"` or `"polyline"`), `count`, and `coverage`
-//! (`state`, `t0`, `t1`). A row may also carry `picks` (`phase`, `time`,
-//! `polarity`, `weight`) and `arrivals` (`phase`, `time`) for that station.
-//! Empty lists are omitted so a frame written before those fields still matches.
+//! `ticks`, and, only on a helicorder frame, `helicorder`. Each row has
+//! `label`, `rate`, `y_min`, `y_max`, `latency_s`, `mode` (`"columns"` or
+//! `"polyline"`), `count`, and `coverage` (`state`, `t0`, `t1`). A row may
+//! also carry `picks` (`phase`, `time`, `polarity`, `weight`) and `arrivals`
+//! (`phase`, `time`) for that station. Empty lists are omitted so a frame
+//! written before those fields still matches. `helicorder` is omitted when
+//! absent, so a wave frame stays byte-identical to `tests/fixtures/frame_v1.bin`.
 //!
 //! Column `k` covers `[k·dt, (k+1)·dt)`. `k0` is the first column in every
 //! column-mode row. The payload for that row is `count` pairs of `lo, hi`
@@ -47,6 +49,23 @@ pub struct FrameMeta {
     pub k0: i64,
     pub rows: Vec<RowMeta>,
     pub ticks: Vec<TickMeta>,
+    /// Present on helicorder frames. Omitted on wave frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helicorder: Option<HelicorderMeta>,
+}
+
+/// Layout of a helicorder frame. Times in `lines` are UTC epoch seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HelicorderMeta {
+    pub line_s: f64,
+    /// Line starts, oldest first, one per row.
+    pub lines: Vec<f64>,
+    /// Row that contains `now`, when the helicorder follows now.
+    pub now_line: Option<usize>,
+    /// Seconds from that line's start to `now`.
+    pub now_offset_s: Option<f64>,
+    /// Half-range shared by every line.
+    pub half: f64,
 }
 
 /// One row inside [`FrameMeta`].
@@ -243,6 +262,7 @@ mod tests {
                 major: true,
                 label: Some("00:16:00".into()),
             }],
+            helicorder: None,
         };
         let samples = vec![1.0, 2.5, -3.0, 4.0];
         (meta, samples)
