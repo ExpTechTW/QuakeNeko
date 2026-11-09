@@ -1114,3 +1114,67 @@ test("dragging a pick moves it and empty plot still pans", async ({ page }) => {
   expect(shifted).toBe(true)
   expect(await movePicks(page)).toHaveLength(1)
 })
+
+test("3-D travel-time tables build from the inspector", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await openInspector(page)
+  const build = page.getByRole("button", {
+    name: "Build 3-D travel-time tables",
+  })
+  const hint = page.getByText(
+    "No tables yet, so Locate will use the 1-D model"
+  )
+  await expect(build).toHaveCount(0)
+  await expect(hint).toHaveCount(0)
+
+  await page.getByRole("button", { name: "Taiwan H14 1-D" }).click()
+  await page.getByRole("menuitem", { name: "TW-PS-H14 3-D" }).click()
+  await expect(hint).toBeVisible()
+  await expect(build).toBeEnabled()
+
+  await build.click()
+  await expect(
+    page.getByText("Travel-time tables: 0 of 5 stations ready")
+  ).toBeVisible()
+  await expect(hint).toHaveCount(0)
+  await expect(build).toBeDisabled()
+  await expect(
+    page.getByRole("button", { name: "Locate", exact: true })
+  ).toBeEnabled()
+
+  await page.evaluate(() => {
+    window.__QN_ENGINE?.pushEvent({
+      type: "event",
+      event: {
+        mode: "analyze",
+        window: { t0: 1_700_000_000, t1: 1_700_000_120 },
+        channels: [],
+        picks: [],
+        origin: null,
+        magnitudes: [],
+        start: null,
+        prerequisites: { locate: null, autopick: null, magnitudes: null },
+        pending: null,
+        message: null,
+        rejected: null,
+        associated: null,
+        tables: {
+          requested: 5,
+          ready: 5,
+          pending: 0,
+          building: 0,
+          failed: 0,
+        },
+        fallback_1d: false,
+      },
+    })
+  })
+  await expect(
+    page.getByText("Travel-time tables: 5 of 5 stations ready")
+  ).toBeVisible()
+  await expect(build).toBeEnabled()
+})

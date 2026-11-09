@@ -85,6 +85,39 @@ export function Inspector({
             </Menu.Portal>
           </Menu.Root>
         </div>
+        {model === "tw_ps_h14" ? (
+          <>
+            {event.tables.requested > 0 ? (
+              <p className="text-xs">
+                {fill(t("inspector.tables_progress"), {
+                  ready: String(event.tables.ready),
+                  requested: String(event.tables.requested),
+                })}
+              </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {t("inspector.tables_needed")}
+              </p>
+            )}
+            {event.tables.requested > 0 && event.tables.failed > 0 ? (
+              <p className="text-xs text-destructive">
+                {fill(t("inspector.tables_failed"), {
+                  failed: String(event.tables.failed),
+                })}
+              </p>
+            ) : null}
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={
+                pending || event.tables.pending + event.tables.building > 0
+              }
+              onClick={() => onEvent({ type: "build_tables3d" })}
+            >
+              {t("inspector.build_tables")}
+            </Button>
+          </>
+        ) : null}
         <BlockedButton
           label={t("inspector.run_locate")}
           reason={reasonText(t, event.prerequisites.locate)}

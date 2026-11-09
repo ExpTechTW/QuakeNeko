@@ -293,6 +293,32 @@ export class MockEngine implements EngineClient {
 
   event(cmd: EventCommand): Promise<void> {
     this.events.push(cmd)
+    if (cmd.type === "build_tables3d") {
+      let current: Extract<EngineNotice, { type: "event" }> | null = null
+      for (let i = this.notices.length - 1; i >= 0; i -= 1) {
+        const notice = this.notices[i]
+        if (notice?.type === "event") {
+          current = notice
+          break
+        }
+      }
+      if (current) {
+        this.pushEvent({
+          type: "event",
+          event: {
+            ...current.event,
+            pending: null,
+            tables: {
+              requested: 5,
+              ready: 0,
+              pending: 5,
+              building: 0,
+              failed: 0,
+            },
+          },
+        })
+      }
+    }
     return Promise.resolve()
   }
 
