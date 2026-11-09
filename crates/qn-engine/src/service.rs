@@ -32,8 +32,8 @@ use qn_pipeline::stations::StationIndex;
 use qn_velocity::{BuildParams, BundledModel};
 
 use crate::event::{
-    AutoOutcome, EditResult, EventSession, EventView, PickMethod, TableView, WindowData,
-    classify_window, missing_message,
+    AutoOutcome, EditResult, EventSession, EventView, MessageView, PickMethod, TableView,
+    WindowData, classify_window, missing_message,
 };
 use crate::frame::ArrivalMark;
 use crate::store::{ChannelStore, CoverageSpan, FetchError, FetchLimits, VisibleWindow};
@@ -810,16 +810,17 @@ impl Actor {
             }
             EngineCommand::Undo => {
                 let applied = self.session.undo();
-                self.finish_history(applied, "nothing to undo");
+                self.finish_history(applied, MessageView::new("event.nothing_to_undo"));
             }
             EngineCommand::Redo => {
                 let applied = self.session.redo();
-                self.finish_history(applied, "nothing to redo");
+                self.finish_history(applied, MessageView::new("event.nothing_to_redo"));
             }
             EngineCommand::AutoPick { method } => {
                 self.session.autopick = Some(method);
                 if self.session.window().is_none() {
-                    self.session.fail("open an analyze window first".into());
+                    self.session
+                        .fail(MessageView::new("event.open_analyze_window"));
                     self.emit_event();
                 }
             }
@@ -1304,9 +1305,11 @@ impl Actor {
             EditResult::Applied => self.viewports.note_event(),
             EditResult::NotAnalyzing => {
                 self.session
-                    .set_message("open an analyze window first".into());
+                    .set_message(MessageView::new("event.open_analyze_window"));
             }
-            EditResult::Missing => self.session.set_message("no such pick".into()),
+            EditResult::Missing => self
+                .session
+                .set_message(MessageView::new("event.no_such_pick")),
         }
         self.emit_event();
         if result == EditResult::Applied {
@@ -1314,11 +1317,11 @@ impl Actor {
         }
     }
 
-    fn finish_history(&mut self, applied: bool, empty: &str) {
+    fn finish_history(&mut self, applied: bool, empty: MessageView) {
         if applied {
             self.viewports.note_event();
         } else {
-            self.session.set_message(empty.into());
+            self.session.set_message(empty);
         }
         self.emit_event();
         if applied {
@@ -1378,7 +1381,7 @@ impl Actor {
             }
             WindowData::Missing(channels) => {
                 let message = if channels.is_empty() {
-                    "no channels in the analyze window".into()
+                    MessageView::new("event.no_channels")
                 } else {
                     missing_message(&channels)
                 };
@@ -1387,7 +1390,8 @@ impl Actor {
             }
             WindowData::Ready { missing } => {
                 if self.stations.is_empty() {
-                    self.session.fail("no station coordinates".into());
+                    self.session
+                        .fail(MessageView::new("event.no_station_coordinates"));
                     self.emit_event();
                     return;
                 }
@@ -1432,14 +1436,14 @@ impl Actor {
         traces
     }
 
-    fn run_pick(&mut self, method: PickMethod) -> Result<AutoOutcome, String> {
+    fn run_pick(&mut self, method: PickMethod) -> Result<AutoOutcome, MessageView> {
         self.ensure_picker(method)?;
         let Some((t0, t1)) = self.session.window() else {
-            return Err("open an analyze window first".into());
+            return Err(MessageView::new("event.open_analyze_window"));
         };
         let traces = self.window_traces();
-        let instruments = group_traces(&traces, Some((t0, t1)), &GroupConfig::default())
-            .map_err(|err| err.to_string())?;
+        let instruments =
+            group_traces(&traces, Some((t0, t1)), &GroupConfig::default()).map_err(error_text)?;
         if instruments.is_empty() {
             return Err(missing_message(self.session.channels()));
         }
@@ -1449,7 +1453,7 @@ impl Actor {
                 PickMethod::StaLta => self.stalta.as_ref(),
                 PickMethod::PhaseNet => self.phasenet.as_ref(),
             }
-            .ok_or_else(|| "picker was not built".to_string())?;
+            .ok_or_else(|| MessageView::new("event.picker_not_built"))?;
             auto_pick(
                 picker,
                 &instruments,
@@ -1465,19 +1469,21 @@ impl Actor {
         self.associate_picks(picks, &idx)
     }
 
-    fn ensure_picker(&mut self, method: PickMethod) -> Result<(), String> {
+    fn ensure_picker(&mut self, method: PickMethod) -> Result<(), MessageView> {
         match method {
             PickMethod::StaLta if self.stalta.is_none() => {
-                let picker =
-                    StaLtaPicker::new(StaLtaConfig::default()).map_err(|err| err.to_string())?;
+                let picker = StaLtaPicker::new(StaLtaConfig::default()).map_err(error_text)?;
                 self.stalta = Some(Picker::from(picker));
             }
             PickMethod::PhaseNet if self.phasenet.is_none() => {
                 let path = phasenet_path();
-                let bytes = std::fs::read(&path)
-                    .map_err(|err| format!("PhaseNet model {}: {err}", path.display()))?;
+                let bytes = std::fs::read(&path).map_err(|err| {
+                    MessageView::new("event.phasenet_model")
+                        .arg("path", path.display().to_string())
+                        .arg("text", err.to_string())
+                })?;
                 let net = PhaseNet::from_onnx_bytes(&bytes, PhaseNetConfig::default())
-                    .map_err(|err| err.to_string())?;
+                    .map_err(error_text)?;
                 self.phasenet = Some(Picker::from(net));
             }
             _ => {}
@@ -1489,7 +1495,7 @@ impl Actor {
         &self,
         picks: Vec<qn_core::Pick>,
         stations: &StationIndex,
-    ) -> Result<AutoOutcome, String> {
+    ) -> Result<AutoOutcome, MessageView> {
         let total = picks.len();
         if total == 0 {
             return Ok(AutoOutcome {
@@ -1502,11 +1508,11 @@ impl Actor {
         let model = self
             .registry
             .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
-            .map_err(|err| err.to_string())?;
+            .map_err(error_text)?;
         let (list, _) = assoc_stations(&picks, stations);
         let cfg = AssocConfig::default().around_stations(&list, 1.0);
-        let found = associate(&picks, stations, model.layered.as_ref(), None, &cfg)
-            .map_err(|err| err.to_string())?;
+        let found =
+            associate(&picks, stations, model.layered.as_ref(), None, &cfg).map_err(error_text)?;
         let events = found.len();
         let Some(best) = found.into_iter().max_by(|a, b| {
             a.score
@@ -1565,7 +1571,7 @@ impl Actor {
             match registry.resolve(&choice) {
                 Ok(model) => model,
                 Err(err) => {
-                    self.session.fail(err.to_string());
+                    self.session.fail(error_text(err));
                     self.emit_event();
                     return;
                 }
@@ -1600,7 +1606,7 @@ impl Actor {
                 self.emit_frames();
             }
             Err(err) => {
-                self.session.fail(err.to_string());
+                self.session.fail(error_text(err));
                 self.emit_event();
             }
         }
@@ -1618,7 +1624,7 @@ impl Actor {
         {
             Ok(model) => model,
             Err(err) => {
-                self.session.fail(err.to_string());
+                self.session.fail(error_text(err));
                 self.emit_event();
                 return;
             }
@@ -1642,7 +1648,7 @@ impl Actor {
             match ModelRegistry::with_table_cache(velocity_dir(), dir, BuildParams::default(), 1) {
                 Ok(registry) => self.tables = Some(registry),
                 Err(err) => {
-                    self.session.set_message(err.to_string());
+                    self.session.set_message(error_text(err));
                     self.emit_event();
                     return;
                 }
@@ -1656,7 +1662,7 @@ impl Actor {
         };
         if stations.is_empty() {
             self.session
-                .set_message("no stations to build travel-time tables for".into());
+                .set_message(MessageView::new("event.no_stations_for_tables"));
             self.emit_event();
             return;
         }
@@ -1667,7 +1673,7 @@ impl Actor {
         let progress = table_view(registry.table_progress());
         self.session.set_tables(progress, true);
         self.session
-            .set_message(format!("building 3-D travel-time tables ({queued} queued)"));
+            .set_message(MessageView::new("event.building_tables").arg("queued", queued));
         self.emit_event();
     }
 
@@ -1726,15 +1732,19 @@ fn phasenet_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/phasenet_ethz_100hz.onnx")
 }
 
-fn model_choice(name: &str, station_terms: bool) -> Result<ModelChoice, String> {
+fn model_choice(name: &str, station_terms: bool) -> Result<ModelChoice, MessageView> {
     let name = if name.trim().is_empty() {
         "taiwan_h14_1d"
     } else {
         name.trim()
     };
-    let model =
-        BundledModel::from_name(name).ok_or_else(|| format!("unknown velocity model {name}"))?;
+    let model = BundledModel::from_name(name)
+        .ok_or_else(|| MessageView::new("event.unknown_model").arg("name", name))?;
     Ok(ModelChoice::new(model).with_terms(station_terms))
+}
+
+fn error_text(err: impl ToString) -> MessageView {
+    MessageView::new("event.error").arg("text", err.to_string())
 }
 
 fn table_view(progress: TableProgress) -> TableView {

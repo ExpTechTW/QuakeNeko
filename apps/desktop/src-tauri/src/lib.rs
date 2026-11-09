@@ -14,8 +14,8 @@ use qn_engine::{
     LinkPhase, PickMethod, RowKind, RowSpec, SourceConfig, TimeWindow, ViewportSpec, decode_frame,
     taiwan_bhz,
 };
-use serde::Deserialize;
 use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, NetClock, NetClockHandle};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, RunEvent};
@@ -618,10 +618,15 @@ enum EventCommand {
         phase: Phase,
         weight: u8,
     },
-    DeletePick { nslc: Nslc, phase: Phase },
+    DeletePick {
+        nslc: Nslc,
+        phase: Phase,
+    },
     Undo,
     Redo,
-    AutoPick { method: String },
+    AutoPick {
+        method: String,
+    },
     Locate {
         model: String,
         station_terms: bool,
@@ -660,9 +665,15 @@ fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
             phase,
             polarity,
         },
-        EventCommand::SetWeight { nslc, phase, weight } => {
-            EngineCommand::SetWeight { nslc, phase, weight }
-        }
+        EventCommand::SetWeight {
+            nslc,
+            phase,
+            weight,
+        } => EngineCommand::SetWeight {
+            nslc,
+            phase,
+            weight,
+        },
         EventCommand::DeletePick { nslc, phase } => EngineCommand::DeletePick { nslc, phase },
         EventCommand::Undo => EngineCommand::Undo,
         EventCommand::Redo => EngineCommand::Redo,
@@ -688,10 +699,7 @@ fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
 }
 
 #[tauri::command]
-fn event_command(
-    shell: tauri::State<'_, Arc<Shell>>,
-    cmd: EventCommand,
-) -> Result<(), String> {
+fn event_command(shell: tauri::State<'_, Arc<Shell>>, cmd: EventCommand) -> Result<(), String> {
     shell
         .engine
         .send(to_engine(cmd)?)
@@ -859,7 +867,9 @@ mod tests {
         let nslc = || json!({"net": "TW", "sta": "NACB", "loc": "", "cha": "BHZ"});
         let channel = Nslc::new("TW", "NACB", "", "BHZ");
         assert_eq!(
-            command(json!({"type": "analyze_window", "channels": [nslc()], "t0": 10.0, "t1": 20.0})),
+            command(
+                json!({"type": "analyze_window", "channels": [nslc()], "t0": 10.0, "t1": 20.0})
+            ),
             EngineCommand::AnalyzeWindow {
                 channels: vec![channel.clone()],
                 t0: 10.0,

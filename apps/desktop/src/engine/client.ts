@@ -67,6 +67,11 @@ export type EventCommand =
   | { type: "compute_magnitudes" }
   | { type: "build_tables3d" }
 
+export interface MessageView {
+  key: string
+  args: Record<string, string>
+}
+
 /** Mirrors `EventView` in `qn-engine`. Numbers that were not determined are null. */
 export interface EventView {
   mode: string
@@ -122,12 +127,12 @@ export interface EventView {
     depth_km: number | null
   } | null
   prerequisites: {
-    locate: string | null
-    autopick: string | null
-    magnitudes: string | null
+    locate: MessageView | null
+    autopick: MessageView | null
+    magnitudes: MessageView | null
   }
   pending: string | null
-  message: string | null
+  message: MessageView | null
   rejected: number | null
   associated: number | null
   tables: {

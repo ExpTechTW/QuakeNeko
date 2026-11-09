@@ -95,17 +95,17 @@ fn analyze_clamps_edits_undo_and_picks_land_in_frames() {
     assert!((opened.window.as_ref().unwrap().t0 - 9_500.0).abs() < 1e-6);
     assert!((opened.window.as_ref().unwrap().t1 - 10_000.0).abs() < 1e-6);
     assert!(opened.picks.is_empty());
-    assert!(
+    let locate = opened.prerequisites.locate.unwrap();
+    assert_eq!(locate.key, "event.need_picks");
+    assert_eq!(locate.args.get("picks").map(String::as_str), Some("0"));
+    assert_eq!(locate.args.get("stations").map(String::as_str), Some("0"));
+    assert_eq!(
         opened
             .prerequisites
-            .locate
-            .as_deref()
-            .unwrap()
-            .contains("have 0 picks on 0 stations")
-    );
-    assert_eq!(
-        opened.prerequisites.magnitudes.as_deref(),
-        Some("locate the event first")
+            .magnitudes
+            .as_ref()
+            .map(|message| message.key.as_str()),
+        Some("event.locate_first")
     );
 
     eng.send(EngineCommand::PlacePick {
@@ -189,18 +189,22 @@ fn analyze_clamps_edits_undo_and_picks_land_in_frames() {
         view.mode == "monitor"
     });
     assert_eq!(
-        closed.prerequisites.autopick.as_deref(),
-        Some("open an analyze window first")
+        closed
+            .prerequisites
+            .autopick
+            .as_ref()
+            .map(|message| message.key.as_str()),
+        Some("event.open_analyze_window")
     );
     eng.send(EngineCommand::BuildTables3d).unwrap();
     let tables = wait_view(&events, Duration::from_secs(5), |view| {
-        view.message.as_deref().is_some_and(|text| !text.is_empty())
+        view.message
+            .as_ref()
+            .is_some_and(|message| message.key == "event.no_stations_for_tables")
     });
-    assert!(
-        tables
-            .message
-            .unwrap()
-            .contains("no stations to build travel-time tables"),
+    assert_eq!(
+        tables.message.as_ref().map(|message| message.key.as_str()),
+        Some("event.no_stations_for_tables"),
         "building must not start without stations"
     );
     eng.shutdown();
@@ -247,23 +251,28 @@ fn autopick_waits_for_the_archive_instead_of_failing() {
     })
     .unwrap();
     let loading = wait_view(&events, Duration::from_secs(2), |view| {
-        view.message.as_deref() == Some("loading") && view.pending.as_deref() == Some("loading")
+        view.message
+            .as_ref()
+            .is_some_and(|message| message.key == "event.loading")
+            && view.pending.as_deref() == Some("loading")
     });
-    assert!(
-        !loading
-            .message
-            .unwrap_or_default()
-            .contains("no station has data")
+    assert_eq!(
+        loading.message.as_ref().map(|message| message.key.as_str()),
+        Some("event.loading")
     );
     release.store(true, Ordering::SeqCst);
     let settled = wait_view(&events, Duration::from_secs(5), |view| {
         view.message
-            .as_deref()
-            .is_some_and(|text| text.starts_with("no data:"))
+            .as_ref()
+            .is_some_and(|message| message.key == "event.no_data")
     });
     let message = settled.message.unwrap();
-    assert!(message.contains("TW.NACB..BHZ"), "{message}");
-    assert!(!message.contains("no station has data"), "{message}");
+    let channels = message
+        .args
+        .get("channels")
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(channels.contains("TW.NACB..BHZ"), "{channels}");
     eng.shutdown();
 }
 
@@ -338,7 +347,7 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
     let located = wait_view(&events, Duration::from_secs(10), |view| {
         view.origin.is_some() || view.message.is_some()
     });
-    let why = located.message.clone().unwrap_or_default();
+    let why = format!("{:?}", located.message);
     let origin = located.origin.clone().expect(&why);
     assert!(located.fallback_1d, "{:?}", located.message);
     assert_eq!(located.tables.ready, 0);
@@ -506,7 +515,7 @@ fn event_20261108_1350_through_engine_commands() {
     assert_eq!(noise.associated, Some(0), "{:?}", noise.message);
     assert!(noise.picks.is_empty(), "{:?}", noise.picks);
     let message = noise.message.expect("an explicit result");
-    assert!(message.contains("no earthquake detected"), "{message}");
-    assert!(noise.rejected.is_some(), "{message}");
+    assert_eq!(message.key, "event.no_earthquake", "{message:?}");
+    assert!(noise.rejected.is_some(), "{message:?}");
     eng.shutdown();
 }

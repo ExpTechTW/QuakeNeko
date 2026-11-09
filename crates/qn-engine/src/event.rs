@@ -4,6 +4,8 @@
 //! snapshots of the pick list (200 steps). Automatic picks are kept only when
 //! association finds an event; the grid hypocentre is the next location's start.
 
+use std::collections::BTreeMap;
+
 use qn_core::{
     Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick, PickSource, Polarity, StationId,
 };
@@ -148,6 +150,27 @@ fn source_name(source: &PickSource) -> String {
     }
 }
 
+/// A sentence the frontend translates. `args` holds the variable parts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MessageView {
+    pub key: String,
+    pub args: BTreeMap<String, String>,
+}
+
+impl MessageView {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            args: BTreeMap::new(),
+        }
+    }
+
+    pub fn arg(mut self, name: impl Into<String>, value: impl ToString) -> Self {
+        self.args.insert(name.into(), value.to_string());
+        self
+    }
+}
+
 /// The notice the shell forwards as `type: event`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EventView {
@@ -162,7 +185,7 @@ pub struct EventView {
     pub prerequisites: PrerequisiteView,
     /// `loading`, `picking`, `locating`, `magnitudes`, or `tables`.
     pub pending: Option<String>,
-    pub message: Option<String>,
+    pub message: Option<MessageView>,
     pub rejected: Option<usize>,
     /// How many events association found on the last auto-pick.
     pub associated: Option<usize>,
@@ -239,9 +262,9 @@ pub struct MagnitudeView {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PrerequisiteView {
-    pub locate: Option<String>,
-    pub autopick: Option<String>,
-    pub magnitudes: Option<String>,
+    pub locate: Option<MessageView>,
+    pub autopick: Option<MessageView>,
+    pub magnitudes: Option<MessageView>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -280,7 +303,7 @@ pub struct EventSession {
     /// Association start for the next location.
     start: Option<Hypocenter>,
     pending: Option<String>,
-    message: Option<String>,
+    message: Option<MessageView>,
     rejected: Option<usize>,
     associated: Option<usize>,
     tables: TableView,
@@ -429,7 +452,7 @@ impl EventSession {
     pub fn mark_loading(&mut self) -> bool {
         let changed = self.pending.as_deref() != Some("loading");
         self.pending = Some("loading".into());
-        self.message = Some("loading".into());
+        self.message = Some(MessageView::new("event.loading"));
         changed
     }
 
@@ -444,20 +467,16 @@ impl EventSession {
         self.associated = Some(outcome.events);
         self.start = outcome.start;
         if outcome.events == 0 {
-            self.message = Some(format!(
-                "no earthquake detected ({} picks rejected)",
-                outcome.rejected
-            ));
+            self.message =
+                Some(MessageView::new("event.no_earthquake").arg("rejected", outcome.rejected));
             self.change(|event| {
                 event.picks.retain(|pick| pick.source == PickSource::Manual);
             });
         } else {
             let note = (outcome.rejected > 0).then(|| {
-                format!(
-                    "kept {} picks, rejected {}",
-                    outcome.picks.len(),
-                    outcome.rejected
-                )
+                MessageView::new("event.picks_kept")
+                    .arg("picks", outcome.picks.len())
+                    .arg("rejected", outcome.rejected)
             });
             self.message = note;
             let incoming = outcome.picks;
@@ -477,18 +496,16 @@ impl EventSession {
         }
     }
 
-    pub fn set_message(&mut self, message: String) {
+    pub fn set_message(&mut self, message: MessageView) {
         self.message = Some(message);
     }
 
-    pub fn note(&mut self, text: String) {
-        self.message = Some(match self.message.take() {
-            Some(prev) if !prev.is_empty() => format!("{prev}; {text}"),
-            _ => text,
-        });
+    /// Replaces any current message. The previous one is not kept.
+    pub fn note(&mut self, text: MessageView) {
+        self.message = Some(text);
     }
 
-    pub fn fail(&mut self, message: String) {
+    pub fn fail(&mut self, message: MessageView) {
         self.autopick = None;
         self.pending = None;
         self.message = Some(message);
@@ -504,13 +521,13 @@ impl EventSession {
         self.fallback_1d = fallback_1d;
         self.arrivals = arrivals;
         self.event.origin = Some(origin);
-        self.message = fallback_1d.then(|| "1-D fallback until travel-time tables exist".into());
+        self.message = fallback_1d.then(|| MessageView::new("event.fallback_1d"));
     }
 
     pub fn set_magnitudes(&mut self, magnitudes: Vec<Magnitude>) {
         self.pending = None;
         if magnitudes.is_empty() {
-            self.message = Some("no magnitude: station responses or amplitudes are missing".into());
+            self.message = Some(MessageView::new("event.no_magnitude"));
         } else {
             self.message = None;
         }
@@ -535,11 +552,11 @@ impl EventSession {
         true
     }
 
-    pub fn locate_block(&self) -> Option<String> {
+    pub fn locate_block(&self) -> Option<MessageView> {
         self.prerequisites().locate
     }
 
-    pub fn magnitude_block(&self) -> Option<String> {
+    pub fn magnitude_block(&self) -> Option<MessageView> {
         self.prerequisites().magnitudes
     }
 
@@ -618,7 +635,7 @@ impl EventSession {
 
     fn prerequisites(&self) -> PrerequisiteView {
         if self.mode != Mode::Analyze {
-            let closed = Some("open an analyze window first".into());
+            let closed = Some(MessageView::new("event.open_analyze_window"));
             return PrerequisiteView {
                 locate: closed.clone(),
                 autopick: closed.clone(),
@@ -637,20 +654,21 @@ impl EventSession {
         let locate = if picks >= 4 && stations.len() >= 3 {
             None
         } else {
-            Some(format!(
-                "need at least 4 picks on 3 stations (have {picks} picks on {} stations)",
-                stations.len()
-            ))
+            Some(
+                MessageView::new("event.need_picks")
+                    .arg("picks", picks)
+                    .arg("stations", stations.len()),
+            )
         };
         let autopick = self
             .channels
             .is_empty()
-            .then(|| "no channels in the analyze window".into());
+            .then(|| MessageView::new("event.no_channels"));
         let magnitudes = self
             .event
             .origin
             .is_none()
-            .then(|| "locate the event first".into());
+            .then(|| MessageView::new("event.locate_first"));
         PrerequisiteView {
             locate,
             autopick,
@@ -771,9 +789,9 @@ fn find_mut<'a>(event: &'a mut Event, sta: &StationId, phase: Phase) -> Option<&
 }
 
 /// Channels named in a "no data" message, in order.
-pub fn missing_message(channels: &[Nslc]) -> String {
+pub fn missing_message(channels: &[Nslc]) -> MessageView {
     let names: Vec<String> = channels.iter().map(ToString::to_string).collect();
-    format!("no data: {}", names.join(", "))
+    MessageView::new("event.no_data").arg("channels", names.join(", "))
 }
 
 #[cfg(test)]
@@ -855,21 +873,22 @@ mod tests {
         let mut session = EventSession::default();
         let closed = session.view();
         assert_eq!(
-            closed.prerequisites.locate.as_deref(),
-            Some("open an analyze window first")
+            closed.prerequisites.locate,
+            Some(MessageView::new("event.open_analyze_window"))
         );
         session.open(vec![nslc("NACB")], 0.0, 10.0);
         let empty = session.view();
-        assert!(
-            empty
-                .prerequisites
-                .locate
-                .unwrap()
-                .contains("have 0 picks on 0 stations")
+        assert_eq!(
+            empty.prerequisites.locate,
+            Some(
+                MessageView::new("event.need_picks")
+                    .arg("picks", 0)
+                    .arg("stations", 0)
+            )
         );
         assert_eq!(
-            empty.prerequisites.magnitudes.as_deref(),
-            Some("locate the event first")
+            empty.prerequisites.magnitudes,
+            Some(MessageView::new("event.locate_first"))
         );
         assert!(empty.prerequisites.autopick.is_none());
         for (sta, phase) in [
@@ -946,8 +965,8 @@ mod tests {
         assert_eq!(session.event.picks.len(), 1, "a manual pick stays");
         assert_eq!(session.view().rejected, Some(4));
         assert_eq!(
-            session.view().message.as_deref(),
-            Some("no earthquake detected (4 picks rejected)")
+            session.view().message,
+            Some(MessageView::new("event.no_earthquake").arg("rejected", 4))
         );
         session.delete_pick(&nslc("NACB"), Phase::P);
         session.apply_auto(AutoOutcome {
