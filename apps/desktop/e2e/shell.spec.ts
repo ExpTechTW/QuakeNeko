@@ -972,3 +972,64 @@ test("monitor has no pick tools and p does not place", async ({ page }) => {
   await page.keyboard.press("p")
   expect(await placePicks(page)).toEqual([])
 })
+
+test("keys edit the pick under the crosshair", async ({ page }) => {
+  const file = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), "fixtures/live-120s.bin")
+  )
+  const frame = decodeFrame(file)
+  const span = frame.t1 - frame.t0
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await openInspector(page)
+  const payload = withRowMarks(file).toString("base64")
+  await page.evaluate((encoded) => {
+    const binary = atob(encoded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    window.__QN_ENGINE?.pushFrame(bytes.buffer)
+  }, payload)
+  await expect(page.locator("[data-pick='P']")).toHaveCount(1)
+  const plot = await page.locator("[data-plot]").boundingBox()
+  if (!plot) {
+    throw new Error("missing plot")
+  }
+  const rowCount = await page.locator("[data-row]").count()
+  const y = plot.y + (0.5 / rowCount) * plot.height
+  const pickX = plot.x + (20 / span) * plot.width
+  await page.mouse.move(pickX + 4, y)
+  await page.keyboard.press("u")
+  await page.keyboard.press("2")
+  await page.keyboard.press("Delete")
+  await page.mouse.move(plot.x + plot.width * 0.9, y)
+  await page.keyboard.press("u")
+  await page.keyboard.press("Meta+z")
+  await page.keyboard.press("Meta+Shift+Z")
+  const nslc = { net: "TW", sta: "KMNB", loc: "", cha: "BHZ" }
+  const edits = await page.evaluate(() =>
+    (window.__QN_ENGINE?.events ?? []).flatMap((item) => {
+      if (
+        item.type === "set_polarity" ||
+        item.type === "set_weight" ||
+        item.type === "delete_pick" ||
+        item.type === "undo" ||
+        item.type === "redo"
+      ) {
+        return [item]
+      }
+      return []
+    })
+  )
+  expect(edits).toEqual([
+    { type: "set_polarity", nslc, phase: "P", polarity: "Up" },
+    { type: "set_weight", nslc, phase: "P", weight: 2 },
+    { type: "delete_pick", nslc, phase: "P" },
+    { type: "undo" },
+    { type: "redo" },
+  ])
+})

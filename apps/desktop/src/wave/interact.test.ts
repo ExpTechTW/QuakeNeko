@@ -11,6 +11,7 @@ import {
   formatClock,
   liveEdgesAt,
   markerLayout,
+  nearestPick,
   rowLabel,
   sampleValue,
   zoomAbout,
@@ -145,6 +146,20 @@ it("lays out picks and arrivals that fall inside the view", () => {
     },
   ])
   expect(markerLayout(markedRow([], []), { left: 0, span: 0 })).toEqual([])
+})
+
+it("chooses the nearest pick inside the pixel window", () => {
+  const row = markedRow(
+    [
+      { phase: "P", time: 100, polarity: "up", weight: 1 },
+      { phase: "S", time: 101, polarity: "down", weight: 1 },
+    ],
+    []
+  )
+  expect(nearestPick(row, 100.2, 10)).toMatchObject({ phase: "P", time: 100 })
+  expect(nearestPick(row, 100.8, 10)).toMatchObject({ phase: "S", time: 101 })
+  expect(nearestPick(row, 104, 10)).toBeNull()
+  expect(nearestPick(markedRow([], []), 100, 10)).toBeNull()
 })
 
 it("draws a coverage caption only when the visible span holds it", () => {

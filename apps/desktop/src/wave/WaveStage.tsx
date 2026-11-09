@@ -3,7 +3,13 @@ import { Tooltip } from "@base-ui/react/tooltip"
 import { Menu } from "@base-ui/react/menu"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
-import type { EngineClient, TimeWindow, WaveFilter } from "@/engine/client.ts"
+import type {
+  EngineClient,
+  EventCommand,
+  Nslc,
+  TimeWindow,
+  WaveFilter,
+} from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { cn } from "cn"
@@ -16,6 +22,7 @@ import {
   formatValue,
   liveEdgesAt,
   markerLayout,
+  nearestPick,
   panBy,
   rowLabel,
   sampleValue,
@@ -25,6 +32,12 @@ import {
 const OFFSET_S = 8 * 3600
 
 const FILTERS: WaveFilter[] = ["none", "highpass", "bandpass"]
+
+type PickEdit = Extract<EventCommand, { nslc: Nslc }> extends infer Command
+  ? Command extends { nslc: Nslc }
+    ? Omit<Command, "nslc">
+    : never
+  : never
 
 export function WaveStage({
   engine,
@@ -40,6 +53,8 @@ export function WaveStage({
   visibleEdgesRef,
   onAnalyzeWindow,
   onPlacePick,
+  onEditPick,
+  onEventCommand,
 }: {
   engine: EngineClient
   frame: Frame | null
@@ -54,6 +69,8 @@ export function WaveStage({
   visibleEdgesRef: RefObject<{ left: number; span: number }>
   onAnalyzeWindow: (t0: number, t1: number) => void
   onPlacePick: (row: number, phase: "P" | "S", time: number) => void
+  onEditPick: (row: number, command: PickEdit) => void
+  onEventCommand: (command: EventCommand) => void
 }) {
   const t = (key: string) => translate(locale, key)
   const [hover, setHover] = useState<number | null>(null)
@@ -75,6 +92,12 @@ export function WaveStage({
   crosshairRef.current = crosshair
   const onPlacePickRef = useRef(onPlacePick)
   onPlacePickRef.current = onPlacePick
+  const onEditPickRef = useRef(onEditPick)
+  onEditPickRef.current = onEditPick
+  const onEventCommandRef = useRef(onEventCommand)
+  onEventCommandRef.current = onEventCommand
+  const frameRef = useRef(frame)
+  frameRef.current = frame
   const edgesRef = useRef({ left: 0, span: 120 })
   const drag = useRef<{ x: number; left: number; span: number } | null>(null)
   const onTimeWindowRef = useRef(onTimeWindow)
@@ -166,6 +189,40 @@ export function WaveStage({
     if (!analyzing) {
       return undefined
     }
+    const editAtCrosshair = (key: string): PickEdit | null => {
+      const hit = crosshairRef.current
+      const drawn = frameRef.current
+      const plot = plotRef.current
+      const span = edgesRef.current.span
+      if (!hit || !drawn || !plot || !(span > 0)) {
+        return null
+      }
+      const row = drawn.rows[hit.row]
+      if (!row) {
+        return null
+      }
+      const pick = nearestPick(row, hit.time, plot.clientWidth / span)
+      if (!pick || (pick.phase !== "P" && pick.phase !== "S")) {
+        return null
+      }
+      const phase = pick.phase
+      if (key === "u" || key === "U") {
+        return { type: "set_polarity", phase, polarity: "Up" }
+      }
+      if (key === "d" || key === "D") {
+        return { type: "set_polarity", phase, polarity: "Down" }
+      }
+      if (key === "n" || key === "N") {
+        return { type: "set_polarity", phase, polarity: "Unknown" }
+      }
+      if (key.length === 1 && key >= "0" && key <= "4") {
+        return { type: "set_weight", phase, weight: Number(key) }
+      }
+      if (key === "Delete" || key === "Backspace") {
+        return { type: "delete_pick", phase }
+      }
+      return null
+    }
     const onKey = (event: KeyboardEvent) => {
       const target = event.target
       if (
@@ -180,20 +237,34 @@ export function WaveStage({
         setTool("cursor")
         return
       }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        (event.key === "z" || event.key === "Z")
+      ) {
+        event.preventDefault()
+        onEventCommandRef.current(
+          event.shiftKey ? { type: "redo" } : { type: "undo" }
+        )
+        return
+      }
       const phase =
         event.key === "p" || event.key === "P"
           ? "P"
           : event.key === "s" || event.key === "S"
             ? "S"
             : null
-      if (!phase) {
-        return
-      }
       const hit = crosshairRef.current
-      if (!hit) {
+      if (phase) {
+        if (!hit) {
+          return
+        }
+        onPlacePickRef.current(hit.row, phase, hit.time)
         return
       }
-      onPlacePickRef.current(hit.row, phase, hit.time)
+      const edit = editAtCrosshair(event.key)
+      if (edit && hit) {
+        onEditPickRef.current(hit.row, edit)
+      }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)

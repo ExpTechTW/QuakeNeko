@@ -188,6 +188,32 @@ function percent(time: number, left: number, span: number): number {
   return ((time - left) / span) * 100
 }
 
+/** The pick closest to `time`, when it is within `maxPixels` on screen. */
+export function nearestPick(
+  row: Row,
+  time: number,
+  pixelsPerSecond: number,
+  maxPixels = 12
+): Row["picks"][number] | null {
+  if (!(pixelsPerSecond > 0) || !Number.isFinite(time)) {
+    return null
+  }
+  const limit = maxPixels / pixelsPerSecond
+  let best: Row["picks"][number] | null = null
+  let bestDist = Infinity
+  for (const pick of row.picks) {
+    const dist = Math.abs(pick.time - time)
+    if (dist < bestDist) {
+      best = pick
+      bestDist = dist
+    }
+  }
+  if (!best || bestDist > limit) {
+    return null
+  }
+  return best
+}
+
 /** The visible span is wide enough for the whole caption, including padding. */
 export function captionFits(
   visibleFraction: number,

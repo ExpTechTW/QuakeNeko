@@ -207,6 +207,15 @@ export function App({
               })
             }
           }}
+          onEditPick={(row, command) => {
+            const r = rows[row]
+            if (r) {
+              void engine.event({ ...command, nslc: r.nslc })
+            }
+          }}
+          onEventCommand={(command) => {
+            void engine.event(command)
+          }}
         />
         {analyzing && event ? (
           <Inspector
