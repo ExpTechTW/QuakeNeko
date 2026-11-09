@@ -26,7 +26,7 @@ export interface ViewportSpec {
   rows: RowSpec[]
   window: TimeWindow
   px_width: number
-  display: { utc_offset_secs: number; filter?: WaveFilter }
+  display: { utc_offset_secs: number; filter?: WaveFilter; axis_px_width?: number }
 }
 
 export interface StationChannel {

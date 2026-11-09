@@ -415,6 +415,7 @@ fn arm_record(app: &tauri::App) {
         let display = DisplayOptions {
             utc_offset_secs: 28_800,
             filter: qn_engine::WaveFilter::None,
+            axis_px_width: 0.0,
         };
         // The SeedLink tail does not cover a full 120 s: the last three minutes
         // stay on the live link. This is the newest 120 s the archive has closed.

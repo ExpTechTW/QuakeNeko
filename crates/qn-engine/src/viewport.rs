@@ -59,13 +59,17 @@ pub enum WaveFilter {
 }
 
 /// Options the frame renderer reads. Ticks use the UTC offset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DisplayOptions {
     /// Seconds east of UTC. `0` is UTC. No daylight-saving rules.
     pub utc_offset_secs: i32,
     /// Missing on older clients, which means [`WaveFilter::None`].
     #[serde(default)]
     pub filter: WaveFilter,
+    /// Plot width in CSS pixels. Tick spacing uses this when it is greater
+    /// than 0; otherwise ticks use [`ViewportSpec::px_width`].
+    #[serde(default)]
+    pub axis_px_width: f32,
 }
 
 /// One on-screen waveform stack.
@@ -291,9 +295,14 @@ impl Viewports {
                     .collect();
                 rows.push(draw_row(row, buf, &geom, &ranges, filter));
             }
+            let axis_px = slot.spec.display.axis_px_width;
             let ticks = axis_ticks(
                 view,
-                slot.spec.px_width,
+                if axis_px > 0.0 {
+                    axis_px
+                } else {
+                    slot.spec.px_width
+                },
                 slot.spec.display.utc_offset_secs,
                 now,
             );
@@ -1736,6 +1745,30 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_ne!(labels(0), labels(8 * 3600));
+    }
+
+    #[test]
+    fn axis_px_width_matches_css_ticks_and_keeps_column_width() {
+        let window = TimeWindow::Fixed {
+            t0: 1_000.0,
+            t1: 1_100.0,
+        };
+        let now = 10_000.0;
+        let draw = |px: f32, axis: f32| {
+            let mut spec = one_row(window, px);
+            spec.display.axis_px_width = axis;
+            let mut ports = Viewports::default();
+            assert!(ports.set(spec));
+            ports.draw(&ChannelStore::new(), now).remove(0)
+        };
+        let retina = draw(2_000.0, 1_000.0);
+        let css = draw(1_000.0, 0.0);
+        let device = draw(2_000.0, 0.0);
+        assert!(!retina.ticks.is_empty());
+        assert_eq!(retina.ticks, css.ticks);
+        assert_ne!(device.ticks, css.ticks);
+        assert_eq!(retina.dt, device.dt);
+        assert_ne!(retina.dt, css.dt);
     }
 
     #[test]

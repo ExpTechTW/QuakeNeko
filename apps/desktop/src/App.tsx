@@ -113,7 +113,11 @@ export function App({
         rows,
         window: timeWindow,
         px_width: pxWidth,
-        display: { utc_offset_secs: TAIWAN_OFFSET_S, filter },
+        display: {
+          utc_offset_secs: TAIWAN_OFFSET_S,
+          filter,
+          axis_px_width: pxWidth / (window.devicePixelRatio || 1),
+        },
       })
     }, 40)
     return () => window.clearTimeout(id)
