@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type RefObject } from "react"
 import { Tooltip } from "@base-ui/react/tooltip"
 import { Menu } from "@base-ui/react/menu"
 
@@ -35,6 +35,9 @@ export function WaveStage({
   timeWindow,
   onTimeWindow,
   onWidth,
+  analyzing,
+  visibleEdgesRef,
+  onAnalyzeWindow,
 }: {
   engine: EngineClient
   frame: Frame | null
@@ -45,6 +48,9 @@ export function WaveStage({
   timeWindow: TimeWindow
   onTimeWindow: (window: TimeWindow) => void
   onWidth: (px: number) => void
+  analyzing: boolean
+  visibleEdgesRef: RefObject<{ left: number; span: number }>
+  onAnalyzeWindow: (t0: number, t1: number) => void
 }) {
   const t = (key: string) => translate(locale, key)
   const [hover, setHover] = useState<number | null>(null)
@@ -105,6 +111,7 @@ export function WaveStage({
     edges = { left: frame.t0, span: Math.max(frame.t1 - frame.t0, 0.05) }
   }
   edgesRef.current = edges
+  visibleEdgesRef.current = edges
   void liveTick
 
   function pauseAt(next: { left: number; span: number }) {
@@ -219,15 +226,28 @@ export function WaveStage({
         >
           +
         </Button>
-        <Button
-          data-ui="control"
-          size="xs"
-          variant={timeWindow.kind === "live" ? "secondary" : "outline"}
-          aria-pressed={timeWindow.kind === "live"}
-          onClick={followLive}
-        >
-          {timeWindow.kind === "live" ? t("waves.live") : t("waves.fixed")}
-        </Button>
+        {analyzing ? null : (
+          <Button
+            data-ui="control"
+            data-analyze-window
+            size="xs"
+            variant="outline"
+            onClick={() => onAnalyzeWindow(edges.left, edges.left + edges.span)}
+          >
+            {t("waves.analyze_window")}
+          </Button>
+        )}
+        {analyzing ? null : (
+          <Button
+            data-ui="control"
+            size="xs"
+            variant={timeWindow.kind === "live" ? "secondary" : "outline"}
+            aria-pressed={timeWindow.kind === "live"}
+            onClick={followLive}
+          >
+            {timeWindow.kind === "live" ? t("waves.live") : t("waves.fixed")}
+          </Button>
+        )}
       </div>
       <div className="flex min-h-0 flex-1">
         <div className="flex w-28 shrink-0 flex-col border-r">

@@ -63,6 +63,7 @@
   "tip.canvas_helicorder": "選択チャンネルのヘリコーダ",
   "tip.canvas_map": "地図上の観測点と地震",
   "tip.canvas_waves": "波形ビュー",
+  "waves.analyze_window": "この時間帯を解析",
   "waves.archive_empty": "データなし",
   "waves.archive_loading": "読み込み中…",
   "waves.empty": "観測点をここへドロップするか、データソースでチャンネルをダブルクリック",

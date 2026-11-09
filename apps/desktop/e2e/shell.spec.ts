@@ -383,6 +383,88 @@ test("live 120s light traces are continuous", async ({ page }) => {
   await assertTraceContinuity(page, liveHeld)
 })
 
+test("analyze freezes the visible window", async ({ page }) => {
+  const file = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), "fixtures/live-120s.bin")
+  )
+  const frame = decodeFrame(file)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await page.locator("[data-analyze-window]").click()
+  const sent = await page.evaluate(() => {
+    const engine = window.__QN_ENGINE
+    const command = engine?.events.find((item) => item.type === "analyze_window")
+    if (!command || command.type !== "analyze_window") {
+      return null
+    }
+    return {
+      channels: command.channels.length,
+      t0: command.t0,
+      t1: command.t1,
+    }
+  })
+  expect(sent?.channels).toBe(8)
+  expect(sent?.t0).toBeCloseTo(frame.t0, 3)
+  expect(sent?.t1).toBeCloseTo(frame.t1, 3)
+
+  const frozen = { t0: 1_700_000_000, t1: 1_700_000_090 }
+  await page.evaluate((windowSpan) => {
+    window.__QN_ENGINE?.pushEvent({
+      type: "event",
+      event: {
+        mode: "analyze",
+        window: windowSpan,
+        channels: [],
+        picks: [],
+        origin: null,
+        magnitudes: [],
+        start: null,
+        prerequisites: { locate: null, autopick: null, magnitudes: null },
+        pending: null,
+        message: null,
+        rejected: null,
+        associated: null,
+        tables: {
+          requested: 0,
+          ready: 0,
+          pending: 0,
+          building: 0,
+          failed: 0,
+        },
+        fallback_1d: false,
+      },
+    })
+  }, frozen)
+  await expect(
+    page.getByRole("button", { name: "Analyze", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await expect(page.getByRole("button", { name: "Live" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Paused" })).toHaveCount(0)
+  await expect
+    .poll(
+      async () => {
+        return page.evaluate(() => {
+          const spec = window.__QN_ENGINE?.viewports.get("main")
+          return spec?.window ?? null
+        })
+      },
+      { timeout: 15_000 }
+    )
+    .toEqual({ kind: "fixed", t0: frozen.t0, t1: frozen.t1 })
+
+  await page.getByRole("button", { name: "Monitor", exact: true }).click()
+  await expect
+    .poll(async () => {
+      return page.evaluate(() =>
+        window.__QN_ENGINE?.events.some((item) => item.type === "close_event")
+      )
+    })
+    .toBe(true)
+})
+
 test("only one modal is open", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(

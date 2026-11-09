@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 
 import {
   TauriEngine,
   taiwanBhzRows,
   type EngineClient,
   type EngineNotice,
+  type EventView,
   type RowSpec,
   type TimeWindow,
   type WaveFilter,
@@ -59,7 +60,16 @@ export function App({
     return { kind: "live", span_s: width }
   })
   const [version, setVersion] = useState("")
+  const [event, setEvent] = useState<EventView | null>(null)
+  const visibleEdges = useRef({ left: 0, span: LIVE_SPAN_S })
   const pxWidth = useDebounced(width, 80)
+  const analyzing = event?.mode === "analyze"
+  const shownWindow = useMemo<TimeWindow>(() => {
+    if (analyzing && event?.window) {
+      return { kind: "fixed", t0: event.window.t0, t1: event.window.t1 }
+    }
+    return timeWindow
+  }, [analyzing, event, timeWindow])
 
   useEffect(() => {
     if (forcedLocale && isLocale(forcedLocale)) {
@@ -89,13 +99,16 @@ export function App({
         reportToEngine("error", String(error))
       }
     })
-    void engine.subscribeEvents((event: EngineNotice) => {
+    void engine.subscribeEvents((notice: EngineNotice) => {
       if (cancelled) {
         return
       }
-      setSession((state) => reduceNotice(state, event))
-      if (event.type === "stats") {
+      setSession((state) => reduceNotice(state, notice))
+      if (notice.type === "stats") {
         setClockAt(performance.now())
+      }
+      if (notice.type === "event") {
+        setEvent(notice.event)
       }
     })
     return () => {
@@ -111,7 +124,7 @@ export function App({
       void engine.setViewport({
         id: VIEWPORT,
         rows,
-        window: timeWindow,
+        window: shownWindow,
         px_width: pxWidth,
         display: {
           utc_offset_secs: TAIWAN_OFFSET_S,
@@ -121,7 +134,7 @@ export function App({
       })
     }, 40)
     return () => window.clearTimeout(id)
-  }, [engine, filter, pxWidth, rows, timeWindow])
+  }, [engine, filter, pxWidth, rows, shownWindow])
 
   useEffect(() => {
     return () => {
@@ -147,6 +160,19 @@ export function App({
       }}
       onLive={() => setTimeWindow({ kind: "live", span_s: LIVE_SPAN_S })}
       onAddChannel={(nslc) => setRows((current) => addRow(current, nslc))}
+      mode={analyzing ? "analyze" : "monitor"}
+      onMonitor={() => {
+        void engine.event({ type: "close_event" })
+      }}
+      onAnalyze={() => {
+        const { left, span } = visibleEdges.current
+        void engine.event({
+          type: "analyze_window",
+          channels: rows.map((row) => row.nslc),
+          t0: left,
+          t1: left + span,
+        })
+      }}
     >
       <WaveStage
         engine={engine}
@@ -155,9 +181,19 @@ export function App({
         locale={locale}
         filter={filter}
         onFilter={setFilter}
-        timeWindow={timeWindow}
+        timeWindow={shownWindow}
         onTimeWindow={setTimeWindow}
         onWidth={setWidth}
+        analyzing={analyzing}
+        visibleEdgesRef={visibleEdges}
+        onAnalyzeWindow={(t0, t1) => {
+          void engine.event({
+            type: "analyze_window",
+            channels: rows.map((row) => row.nslc),
+            t0,
+            t1,
+          })
+        }}
       />
     </Shell>
   )

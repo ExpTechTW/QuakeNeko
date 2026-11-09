@@ -43,6 +43,9 @@ export function Shell({
   onQuit,
   onLive,
   onAddChannel,
+  mode,
+  onMonitor,
+  onAnalyze,
   children,
 }: {
   session: SessionState
@@ -55,13 +58,15 @@ export function Shell({
   onQuit: () => void
   onLive: () => void
   onAddChannel: (nslc: Nslc) => void
+  mode: Mode
+  onMonitor: () => void
+  onAnalyze: () => void
   children: ReactNode
 }) {
   const t = (key: string) => translate(locale, key)
   const { theme, setTheme } = useTheme()
   const [drawer, setDrawer] = useState<Drawer | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
-  const [mode, setMode] = useState<Mode>("monitor")
   const [query, setQuery] = useState("")
   const [stationQuery, setStationQuery] = useState("")
   const [openStation, setOpenStation] = useState<string | null>(null)
@@ -164,7 +169,11 @@ export function Shell({
                 size="xs"
                 variant={mode === "monitor" ? "secondary" : "ghost"}
                 aria-pressed={mode === "monitor"}
-                onClick={() => setMode("monitor")}
+                onClick={() => {
+                  if (mode === "analyze") {
+                    onMonitor()
+                  }
+                }}
               >
                 {t("layout.monitor")}
               </Button>
@@ -174,7 +183,11 @@ export function Shell({
                 variant={mode === "analyze" ? "secondary" : "ghost"}
                 aria-pressed={mode === "analyze"}
                 title={t("tip.analyze")}
-                onClick={() => setMode("analyze")}
+                onClick={() => {
+                  if (mode === "monitor") {
+                    onAnalyze()
+                  }
+                }}
               >
                 {t("layout.analyze")}
               </Button>

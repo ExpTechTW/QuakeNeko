@@ -20,7 +20,14 @@ if (params.has("readback")) {
   window.__QN_READBACK = true
 }
 
+declare global {
+  interface Window {
+    __QN_ENGINE?: MockEngine
+  }
+}
+
 const engine = new MockEngine()
+window.__QN_ENGINE = engine
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

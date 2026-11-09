@@ -63,6 +63,7 @@
   "tip.canvas_helicorder": "Helicorder of the selected channel",
   "tip.canvas_map": "Stations and events on the map",
   "tip.canvas_waves": "Wave views",
+  "waves.analyze_window": "Analyze this window",
   "waves.archive_empty": "No data",
   "waves.archive_loading": "Loading…",
   "waves.empty": "Drop stations here, or double-click channels in Sources",

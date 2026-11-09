@@ -63,6 +63,7 @@
   "tip.canvas_helicorder": "所选通道的连续记录图",
   "tip.canvas_map": "地图上的台站与地震",
   "tip.canvas_waves": "波形视图",
+  "waves.analyze_window": "分析此时段",
   "waves.archive_empty": "无数据",
   "waves.archive_loading": "加载中…",
   "waves.empty": "将台站拖放到此处，或在数据源中双击通道",
