@@ -107,7 +107,9 @@ pub(crate) struct SpectroDraw {
     pub db_min: f32,
     pub db_max: f32,
     pub freq_ticks: Vec<FreqTick>,
-    /// Column-major, included in the frame only when `has_payload` is set.
+    /// Cached column count. Present even when `values` is empty.
+    pub cols: u32,
+    /// Column-major samples. Filled only when this frame sends the payload.
     pub values: Vec<f32>,
     pub has_payload: bool,
 }
@@ -473,7 +475,10 @@ fn assign_payloads(slot: &mut Slot, draw: &mut ViewportDraw, now: Epoch) -> bool
             continue;
         };
         match cache.spectro.payload(now, force) {
-            PayloadChoice::Send => spec.has_payload = true,
+            PayloadChoice::Send => {
+                spec.has_payload = true;
+                spec.values = cache.spectro.values().to_vec();
+            }
             PayloadChoice::Defer => {
                 spec.has_payload = false;
                 defer = true;
@@ -926,7 +931,8 @@ fn draw_spectro(
             db_min: grid.db_min,
             db_max: grid.db_max,
             freq_ticks: grid.freq_ticks,
-            values: grid.values,
+            cols: grid.cols,
+            values: Vec::new(),
             has_payload: false,
         }),
     }
@@ -953,6 +959,7 @@ fn empty_spectro(nslc: &Nslc, view: TimeView) -> RowDraw {
             db_min: 0.0,
             db_max: 1.0,
             freq_ticks: Vec::new(),
+            cols: 0,
             values: Vec::new(),
             has_payload: false,
         }),
@@ -971,9 +978,9 @@ fn spectro_payload(
         return ("spectrogram", 0, Vec::new(), None);
     };
     let bins = spec.bins as usize;
-    let cols = spec.values.len().checked_div(bins).unwrap_or(0);
-    let aligned =
-        bins > 0 && spec.values.len() == cols * bins && spec.values.len().is_multiple_of(2);
+    let cols = spec.cols as usize;
+    let expected = cols.checked_mul(bins).unwrap_or(0);
+    let aligned = bins > 0 && spec.values.len() == expected && expected.is_multiple_of(2);
     let send = spec.has_payload && aligned;
     let count = if send { spec.values.len() / 2 } else { 0 };
     let pairs = if send {

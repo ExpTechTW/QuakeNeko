@@ -149,17 +149,19 @@ pub(crate) enum PayloadChoice {
     Skip,
 }
 
-/// One draw of the cached grid. `values` is column-major, bottom bin first.
+/// One draw of the cached grid, without the sample array.
+/// The samples stay on [`SpectroCache`] and are copied only when a frame sends them.
 #[derive(Clone, Debug)]
 pub(crate) struct SpectroGrid {
     pub k0: i64,
     pub dt: f64,
+    /// Cached columns, `(k1 - k0)`.
+    pub cols: u32,
     pub bins: u32,
     pub f_max: f64,
     pub db_min: f32,
     pub db_max: f32,
     pub freq_ticks: Vec<FreqTick>,
-    pub values: Vec<f32>,
     pub recomputed: usize,
 }
 
@@ -240,14 +242,19 @@ impl SpectroCache {
         SpectroGrid {
             k0: self.k0,
             dt: self.dt,
+            cols: self.values.len().checked_div(bins).unwrap_or(0) as u32,
             bins: bins as u32,
             f_max: rate / 2.0,
             db_min,
             db_max,
             freq_ticks: freq_ticks(rate / 2.0),
-            values: self.values.clone(),
             recomputed,
         }
+    }
+
+    /// Column-major samples, bottom bin first. Copied into a frame only on send.
+    pub(crate) fn values(&self) -> &[f32] {
+        &self.values
     }
 
     /// `force` is a viewport spec change: the payload goes out even inside the 0.5 s gap.
@@ -281,12 +288,12 @@ impl SpectroCache {
         SpectroGrid {
             k0: 0,
             dt: self.dt,
+            cols: 0,
             bins: 0,
             f_max: 0.0,
             db_min,
             db_max,
             freq_ticks: Vec::new(),
-            values: Vec::new(),
             recomputed: 0,
         }
     }
@@ -525,10 +532,10 @@ mod tests {
         vec![0.0; (seconds * rate).round() as usize]
     }
 
-    fn column(grid: &SpectroGrid, k: i64) -> &[f32] {
+    fn column<'a>(values: &'a [f32], grid: &SpectroGrid, k: i64) -> &'a [f32] {
         let bins = grid.bins as usize;
         let i = (k - grid.k0) as usize * bins;
-        &grid.values[i..i + bins]
+        &values[i..i + bins]
     }
 
     fn same_bits(a: &[f32], b: &[f32]) -> bool {
@@ -605,10 +612,11 @@ mod tests {
                 assert!((ticks.last().unwrap().f - grid.f_max).abs() < 1e-6);
             }
             let mut full = 0usize;
-            let cols = grid.values.len() / grid.bins as usize;
+            let values = cache.values();
+            let cols = values.len() / grid.bins as usize;
             for i in 0..cols {
                 let k = grid.k0 + i as i64;
-                let col = column(&grid, k);
+                let col = column(values, &grid, k);
                 if col.iter().all(|v| v.is_finite()) {
                     full += 1;
                     let peak = col
@@ -660,7 +668,7 @@ mod tests {
         let first = cache.update(&buf, TimeView { t0: 0.0, t1: 32.0 }, now, &[]);
         assert!(first.recomputed > 0);
         let generation = cache.generation();
-        let before = column(&first, 10).to_vec();
+        let before = column(cache.values(), &first, 10).to_vec();
         assert!(before.iter().all(|v| v.is_finite()));
         let second = cache.update(&buf, TimeView { t0: 0.2, t1: 32.2 }, now, &[]);
         assert_eq!(second.recomputed, 0);
@@ -668,7 +676,7 @@ mod tests {
         assert_eq!(cache.generation(), generation);
         assert_eq!(second.k0, first.k0);
         assert_eq!(second.dt, first.dt);
-        assert!(same_bits(column(&second, 10), &before));
+        assert!(same_bits(column(cache.values(), &second, 10), &before));
     }
 
     #[test]
@@ -678,17 +686,18 @@ mod tests {
         push(&mut buf, 50.0, 20.0, zeros(40.0, 20.0));
         let mut cache = SpectroCache::new();
         let grid = cache.update(&buf, TimeView { t0: 0.0, t1: 90.0 }, 70.0, &[]);
+        let values = cache.values();
         assert!(
-            column(&grid, 40).iter().all(|v| v.is_nan()),
+            column(values, &grid, 40).iter().all(|v| v.is_nan()),
             "a window over the gap has no continuous run"
         );
-        assert!(column(&grid, 10).iter().all(|v| v.is_finite()));
+        assert!(column(values, &grid, 10).iter().all(|v| v.is_finite()));
         assert!(
-            column(&grid, 60).iter().all(|v| v.is_finite()),
+            column(values, &grid, 60).iter().all(|v| v.is_finite()),
             "data continues past now, so this column is finite"
         );
         assert!(
-            column(&grid, 75).iter().all(|v| v.is_nan()),
+            column(values, &grid, 75).iter().all(|v| v.is_nan()),
             "column 75 starts at 75, which is past now"
         );
     }
@@ -702,22 +711,30 @@ mod tests {
         let view = TimeView { t0: 0.0, t1: 100.0 };
         let now = 1_000.0;
         let first = cache.update(&buf, view, now, &[]);
-        let before = column(&first, 10).to_vec();
-        assert!(column(&first, 55).iter().all(|v| v.is_nan()));
+        let before = column(cache.values(), &first, 10).to_vec();
+        assert!(
+            column(cache.values(), &first, 55)
+                .iter()
+                .all(|v| v.is_nan())
+        );
         push(&mut buf, 50.0, 20.0, zeros(20.0, 20.0));
         let w = nfft_for_rate(20.0) as f64 / 20.0;
         let (a, b) = (50.0, 70.0);
         let second = cache.update(&buf, view, now, &[(a, b)]);
         let d0 = ((a - w) / second.dt).floor() as i64;
         let d1 = ((b + w) / second.dt).ceil() as i64;
-        let cols = second.values.len() / second.bins as usize;
+        let cols = cache.values().len() / second.bins as usize;
         let cache_k1 = second.k0 + cols as i64;
         let expected: Vec<i64> = (d0.max(second.k0)..d1.min(cache_k1)).collect();
         assert_eq!(cache.recomputed_ks(), expected.as_slice());
         assert!(expected.contains(&55));
         assert!(!expected.contains(&10));
-        assert!(same_bits(column(&second, 10), &before));
-        assert!(column(&second, 55).iter().all(|v| v.is_finite()));
+        assert!(same_bits(column(cache.values(), &second, 10), &before));
+        assert!(
+            column(cache.values(), &second, 55)
+                .iter()
+                .all(|v| v.is_finite())
+        );
     }
 
     #[test]

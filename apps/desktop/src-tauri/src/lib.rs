@@ -147,6 +147,10 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "type": "event",
             "event": view,
         })),
+        EngineEvent::Catalog(view) => Some(json!({
+            "type": "catalog",
+            "catalog": view,
+        })),
         EngineEvent::Stats(stats) => Some(json!({
             "type": "stats",
             "packets_per_s": stats.packets_per_s,
@@ -252,13 +256,15 @@ impl Shell {
                 (Some(handle), clock)
             }
         };
-        let engine = Engine::spawn(
-            EngineConfig {
-                data_dir,
-                ..EngineConfig::default()
-            },
-            clock,
-        );
+        let mut config = EngineConfig {
+            data_dir,
+            ..EngineConfig::default()
+        };
+        if mode == Mode::Smoke {
+            // The smoke test must stay offline. A refused port fails at once.
+            config.catalog_url = Some("http://127.0.0.1:1".into());
+        }
+        let engine = Engine::spawn(config, clock);
         if mode != Mode::Smoke {
             engine
                 .send(EngineCommand::Connect(SourceConfig::taiwan()))
@@ -639,6 +645,11 @@ enum EventCommand {
     },
     ComputeMagnitudes,
     BuildTables3d,
+    RefreshCatalog,
+    AnalyzeCatalogEvent {
+        id: String,
+        channels: Vec<Nslc>,
+    },
 }
 
 fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
@@ -700,6 +711,10 @@ fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
         },
         EventCommand::ComputeMagnitudes => EngineCommand::ComputeMagnitudes,
         EventCommand::BuildTables3d => EngineCommand::BuildTables3d,
+        EventCommand::RefreshCatalog => EngineCommand::RefreshCatalog,
+        EventCommand::AnalyzeCatalogEvent { id, channels } => {
+            EngineCommand::AnalyzeCatalogEvent { id, channels }
+        }
     };
     Ok(command)
 }
@@ -854,6 +869,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qn_engine::{CatalogItem, CatalogView};
     use std::sync::mpsc;
 
     #[test]
@@ -949,7 +965,7 @@ mod tests {
         assert_eq!(
             command(json!({"type": "delete_pick", "nslc": nslc(), "phase": "P"})),
             EngineCommand::DeletePick {
-                nslc: channel,
+                nslc: channel.clone(),
                 phase: Phase::P,
             }
         );
@@ -986,6 +1002,51 @@ mod tests {
             command(json!({"type": "build_tables3d"})),
             EngineCommand::BuildTables3d
         );
+        assert_eq!(
+            command(json!({"type": "refresh_catalog"})),
+            EngineCommand::RefreshCatalog
+        );
+        assert_eq!(
+            command(json!({
+                "type": "analyze_catalog_event",
+                "id": "us1000",
+                "channels": [nslc()]
+            })),
+            EngineCommand::AnalyzeCatalogEvent {
+                id: "us1000".into(),
+                channels: vec![channel.clone()],
+            }
+        );
+    }
+
+    #[test]
+    fn catalog_notice_is_type_catalog() {
+        let shell = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let notice = notice_json(
+            &shell,
+            &EngineEvent::Catalog(CatalogView {
+                state: "ready".into(),
+                items: vec![CatalogItem {
+                    id: "a".into(),
+                    time: 10.0,
+                    lat: 23.0,
+                    lon: 121.0,
+                    depth_km: None,
+                    magnitude: None,
+                    mag_type: None,
+                    place: String::new(),
+                }],
+                fetched_at: None,
+                message: None,
+            }),
+        )
+        .expect("catalog notice");
+        assert_eq!(notice["type"], "catalog");
+        assert!(notice["catalog"]["items"][0]["depth_km"].is_null());
+        assert!(notice["catalog"]["items"][0]["magnitude"].is_null());
+        assert!(notice["catalog"]["items"][0]["mag_type"].is_null());
+        assert!(!notice.to_string().contains("NaN"));
+        shell.shutdown();
     }
 
     #[test]

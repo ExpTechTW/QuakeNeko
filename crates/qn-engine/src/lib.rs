@@ -30,9 +30,9 @@ pub use viewport::{
 };
 
 pub use service::{
-    ChannelLatency, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
-    EngineStopped, Inspect, LinkPhase, LinkStats, ManualClock, SourceConfig, is_taiwan_stream,
-    taiwan_bhz, taiwan_fallback_streams,
+    CatalogItem, CatalogView, ChannelLatency, Engine, EngineClock, EngineCommand, EngineConfig,
+    EngineEvent, EngineHandle, EngineStopped, Inspect, LinkPhase, LinkStats, ManualClock,
+    SourceConfig, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
 };
 pub use store::{
     ChannelStore, Coverage, CoverageSpan, FetchError, FetchLimits, FetchRequest, ViewerId,

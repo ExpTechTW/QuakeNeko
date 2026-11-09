@@ -352,6 +352,11 @@ impl EventSession {
         self.start
     }
 
+    /// Seeds the next location. A catalogue hypocentre is stored here before Locate.
+    pub fn set_start(&mut self, hypo: Hypocenter) {
+        self.start = Some(hypo);
+    }
+
     /// Opens a new empty event on `[t0, t1]`. The caller has already clamped to now.
     pub fn open(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch) {
         self.id += 1;

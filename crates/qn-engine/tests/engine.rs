@@ -39,6 +39,8 @@ fn test_config() -> EngineConfig {
         discover_timeout: Duration::from_secs(5),
         problem_interval: Duration::from_secs(60),
         data_dir: None,
+        // Refused immediately, so the suite never calls USGS.
+        catalog_url: Some("http://127.0.0.1:1".into()),
     }
 }
 

@@ -2,9 +2,9 @@
 //!
 //! Commands, SeedLink packets, finished FDSN jobs and a short tick all arrive
 //! on channels. The tick is the only place that calls [`ChannelStore::next_requests`].
-//! Archive reads and `INFO STREAMS` run on a small worker pool. Every "now"
-//! comes from the [`EngineClock`] passed to [`Engine::spawn`] — [`qn_net::NetClock`]
-//! in the app, [`ManualClock`] in tests.
+//! Archive reads, `INFO STREAMS` and the earthquake catalogue run on a small
+//! worker pool. Every "now" comes from the [`EngineClock`] passed to
+//! [`Engine::spawn`] — [`qn_net::NetClock`] in the app, [`ManualClock`] in tests.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -18,8 +18,8 @@ use qn_core::{Epoch, Hypocenter, Nslc, Phase, Polarity, Station, StationId, Trac
 use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
 use qn_net::{
-    DataRequest, FdsnClient, SeedLinkConfig, SeedLinkEvent, SeedLinkHandle, StationQuery,
-    StreamInfo, StreamRequest,
+    Area, DataRequest, EventQuery, EventSummary, FdsnClient, OrderBy, SeedLinkConfig,
+    SeedLinkEvent, SeedLinkHandle, StationQuery, StreamInfo, StreamRequest, USGS_FDSN,
 };
 use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
 use qn_pipeline::assoc::{AssocConfig, assoc_stations, associate};
@@ -42,6 +42,19 @@ use crate::time_axis::TimeView;
 use crate::viewport::{
     DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportSpec, Viewports, clamp_to_now,
 };
+use serde::Serialize;
+
+/// How long the catalogue looks back from now.
+const CATALOG_SPAN_S: f64 = 7.0 * 86_400.0;
+/// A successful catalogue is fetched again once it is this old.
+const CATALOG_REFRESH_S: f64 = 300.0;
+/// First retry after a failed catalogue fetch. Doubles up to [`CATALOG_BACKOFF_MAX_S`].
+const CATALOG_BACKOFF_MIN_S: f64 = 30.0;
+const CATALOG_BACKOFF_MAX_S: f64 = 300.0;
+/// Analyze window before a catalogue origin.
+const CATALOG_PRE_S: f64 = 30.0;
+/// Analyze window after a catalogue origin.
+const CATALOG_POST_S: f64 = 150.0;
 
 const DEFAULT_TICK: Duration = Duration::from_millis(200);
 
@@ -129,6 +142,8 @@ pub struct EngineConfig {
     pub problem_interval: Duration,
     /// Directory embedded velocity files are extracted under. `None` uses the temp directory.
     pub data_dir: Option<PathBuf>,
+    /// Earthquake-catalogue base URL. `None` is the USGS FDSN service.
+    pub catalog_url: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -146,6 +161,7 @@ impl Default for EngineConfig {
             discover_timeout: Duration::from_secs(90),
             problem_interval: Duration::from_secs(1),
             data_dir: None,
+            catalog_url: None,
         }
     }
 }
@@ -219,6 +235,14 @@ pub enum EngineCommand {
     ComputeMagnitudes,
     /// Queue 3-D travel-time tables for the event's stations. Locate uses the 1-D fallback until they exist.
     BuildTables3d,
+    /// Fetch the earthquake catalogue now. Ignored while a fetch is already running.
+    RefreshCatalog,
+    /// Open Analyze on a catalogue event. The window is `time − 30 s .. time + 150 s`,
+    /// clamped so it ends at now, and the next Locate starts at that hypocentre.
+    AnalyzeCatalogEvent {
+        id: String,
+        channels: Vec<Nslc>,
+    },
     Shutdown,
 }
 
@@ -265,6 +289,31 @@ pub(crate) fn median_latency(values: &[f64]) -> Option<f64> {
     }
 }
 
+/// One earthquake from the catalogue. Missing depth, magnitude and magnitude
+/// type are `None`, which serializes as JSON `null`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CatalogItem {
+    pub id: String,
+    pub time: Epoch,
+    pub lat: f64,
+    pub lon: f64,
+    pub depth_km: Option<f64>,
+    pub magnitude: Option<f64>,
+    pub mag_type: Option<String>,
+    pub place: String,
+}
+
+/// The catalogue notice. `state` is `idle`, `loading`, `ready` or `failed`.
+/// A failed refresh keeps the previous `items`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CatalogView {
+    pub state: String,
+    pub items: Vec<CatalogItem>,
+    /// Engine time of the last successful fetch.
+    pub fetched_at: Option<Epoch>,
+    pub message: Option<MessageView>,
+}
+
 /// What the engine tells the app. `DataChanged` and `CoverageChanged` are
 /// coalesced to at most one of each per tick.
 #[derive(Clone, Debug)]
@@ -286,6 +335,8 @@ pub enum EngineEvent {
     Frame(Vec<u8>),
     /// The whole event: mode, window, picks, origin, magnitudes, prerequisites.
     EventChanged(Box<EventView>),
+    /// Earthquake catalogue. A failed refresh keeps the previous items.
+    Catalog(CatalogView),
     Stats(LinkStats),
     /// A failure worth logging. Repeated failures inside [`EngineConfig::problem_interval`]
     /// are counted and folded into the next line.
@@ -536,6 +587,11 @@ enum Job {
         server: String,
         timeout: Duration,
     },
+    Catalog {
+        id: u64,
+        client: Box<FdsnClient>,
+        query: EventQuery,
+    },
 }
 
 enum JobOut {
@@ -550,6 +606,10 @@ enum JobOut {
     Discover {
         generation: u64,
         result: Result<Vec<StreamInfo>, String>,
+    },
+    Catalog {
+        id: u64,
+        result: Result<Vec<EventSummary>, String>,
     },
 }
 
@@ -576,9 +636,67 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                 generation,
                 result: qn_net::list_streams(&server, timeout).map_err(|e| e.to_string()),
             },
+            Job::Catalog { id, client, query } => JobOut::Catalog {
+                id,
+                result: client.events(&query).map_err(|err| err.to_string()),
+            },
         };
         if tx.send(out).is_err() {
             break;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogPhase {
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+impl CatalogPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Loading => "loading",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+struct CatalogState {
+    items: Vec<CatalogItem>,
+    fetched_at: Option<Epoch>,
+    phase: CatalogPhase,
+    message: Option<MessageView>,
+    in_flight: bool,
+    request: u64,
+    next_at: Option<Epoch>,
+    backoff_s: f64,
+}
+
+impl CatalogState {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            fetched_at: None,
+            phase: CatalogPhase::Idle,
+            message: None,
+            in_flight: false,
+            request: 0,
+            next_at: None,
+            backoff_s: CATALOG_BACKOFF_MIN_S,
+        }
+    }
+
+    fn view(&self) -> CatalogView {
+        CatalogView {
+            state: self.phase.as_str().to_string(),
+            items: self.items.clone(),
+            fetched_at: self.fetched_at,
+            message: self.message.clone(),
         }
     }
 }
@@ -618,6 +736,7 @@ struct Actor {
     tables: Option<ModelRegistry>,
     phasenet: Option<Picker>,
     stalta: Option<Picker>,
+    catalog: CatalogState,
 }
 
 impl Actor {
@@ -664,10 +783,12 @@ impl Actor {
             tables: None,
             phasenet: None,
             stalta: None,
+            catalog: CatalogState::new(),
         }
     }
 
     fn run(mut self, cmd_rx: Receiver<Msg>, done_rx: Receiver<JobOut>) {
+        self.poll_catalog(false);
         let mut next_tick = Instant::now();
         while !self.quit {
             while let Ok(msg) = cmd_rx.try_recv() {
@@ -786,7 +907,9 @@ impl Actor {
                     self.refresh_viewports(self.clock.now());
                 }
             }
-            EngineCommand::AnalyzeWindow { channels, t0, t1 } => self.analyze(channels, t0, t1),
+            EngineCommand::AnalyzeWindow { channels, t0, t1 } => {
+                self.analyze(channels, t0, t1, None)
+            }
             EngineCommand::CloseEvent => self.close_event(),
             EngineCommand::PlacePick { nslc, phase, time } => {
                 let result = self.session.place(nslc, phase, time);
@@ -846,6 +969,10 @@ impl Actor {
             } => self.locate(model, station_terms),
             EngineCommand::ComputeMagnitudes => self.compute_magnitudes(),
             EngineCommand::BuildTables3d => self.build_tables(),
+            EngineCommand::RefreshCatalog => self.poll_catalog(true),
+            EngineCommand::AnalyzeCatalogEvent { id, channels } => {
+                self.analyze_catalog(id, channels)
+            }
             EngineCommand::Shutdown => self.quit = true,
         }
     }
@@ -941,6 +1068,7 @@ impl Actor {
             JobOut::Fetch { id, result } => self.on_fetch(id, result),
             JobOut::Stations { generation, result } => self.on_stations(generation, result),
             JobOut::Discover { generation, result } => self.on_discover(generation, result),
+            JobOut::Catalog { id, result } => self.on_catalog(id, result),
         }
     }
 
@@ -1119,6 +1247,7 @@ impl Actor {
         self.emit_stats(now);
         self.pump_autopick();
         self.refresh_tables();
+        self.poll_catalog(false);
     }
 
     fn emit_frames(&mut self) {
@@ -1356,10 +1485,13 @@ impl Actor {
         }
     }
 
-    fn analyze(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch) {
+    fn analyze(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch, start: Option<Hypocenter>) {
         let now = self.clock.now();
         let view = clamp_to_now(TimeView { t0, t1 }, now);
         self.session.open(channels.clone(), view.t0, view.t1);
+        if let Some(hypo) = start {
+            self.session.set_start(hypo);
+        }
         let spec = ViewportSpec {
             id: "analyze".into(),
             rows: channels
@@ -1380,6 +1512,99 @@ impl Actor {
         self.refresh_viewports(now);
         self.emit_event();
         self.emit_frames();
+    }
+
+    fn poll_catalog(&mut self, force: bool) {
+        if self.catalog.in_flight {
+            return;
+        }
+        let now = self.clock.now();
+        if !now.is_finite() {
+            return;
+        }
+        if !force && self.catalog.next_at.is_some_and(|next| now + 1e-6 < next) {
+            return;
+        }
+        self.catalog.request = self.catalog.request.wrapping_add(1);
+        let id = self.catalog.request;
+        self.catalog.in_flight = true;
+        self.catalog.phase = CatalogPhase::Loading;
+        self.catalog.message = None;
+        self.emit_catalog();
+        let client = FdsnClient::new(self.cfg.catalog_url.as_deref().unwrap_or(USGS_FDSN))
+            .with_timeout(self.cfg.fdsn_timeout);
+        if self
+            .jobs
+            .send(Job::Catalog {
+                id,
+                client: Box::new(client),
+                query: catalog_query(now),
+            })
+            .is_err()
+        {
+            self.finish_catalog(id, Err("archive workers have stopped".into()));
+        }
+    }
+
+    fn on_catalog(&mut self, id: u64, result: Result<Vec<EventSummary>, String>) {
+        self.finish_catalog(id, result);
+    }
+
+    fn finish_catalog(&mut self, id: u64, result: Result<Vec<EventSummary>, String>) {
+        if !self.catalog.in_flight || id != self.catalog.request {
+            return;
+        }
+        self.catalog.in_flight = false;
+        let now = self.clock.now();
+        match result {
+            Ok(events) => {
+                self.catalog.items = catalog_items(events);
+                self.catalog.fetched_at = Some(now);
+                self.catalog.phase = CatalogPhase::Ready;
+                self.catalog.message = None;
+                self.catalog.backoff_s = CATALOG_BACKOFF_MIN_S;
+                self.catalog.next_at = Some(now + CATALOG_REFRESH_S);
+            }
+            Err(err) => {
+                let wait = self.catalog.backoff_s;
+                self.catalog.phase = CatalogPhase::Failed;
+                self.catalog.message =
+                    Some(MessageView::new("catalog.fetch_failed").arg("text", err));
+                self.catalog.next_at = Some(now + wait);
+                self.catalog.backoff_s = (wait * 2.0).min(CATALOG_BACKOFF_MAX_S);
+            }
+        }
+        self.emit_catalog();
+    }
+
+    fn emit_catalog(&mut self) {
+        self.emit(EngineEvent::Catalog(self.catalog.view()));
+    }
+
+    fn analyze_catalog(&mut self, id: String, channels: Vec<Nslc>) {
+        let Some(item) = self
+            .catalog
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+        else {
+            self.session
+                .set_message(MessageView::new("event.unknown_catalog_id").arg("id", id));
+            self.emit_event();
+            return;
+        };
+        self.analyze(
+            channels,
+            item.time - CATALOG_PRE_S,
+            item.time + CATALOG_POST_S,
+            Some(Hypocenter {
+                time: item.time,
+                lat: item.lat,
+                lon: item.lon,
+                depth_km: item.depth_km.unwrap_or(f64::NAN),
+            }),
+        );
     }
 
     fn close_event(&mut self) {
@@ -1762,6 +1987,46 @@ fn table_cache_dir(data_dir: Option<&Path>) -> PathBuf {
     match data_dir {
         Some(dir) => dir.join("tt-cache"),
         None => std::env::temp_dir().join("quakeneko-tt-cache"),
+    }
+}
+
+fn catalog_query(now: Epoch) -> EventQuery {
+    EventQuery {
+        start: Some(now - CATALOG_SPAN_S),
+        end: Some(now),
+        area: Some(Area::Rect {
+            min_lat: 21.0,
+            max_lat: 26.5,
+            min_lon: 119.0,
+            max_lon: 123.0,
+        }),
+        min_magnitude: Some(3.0),
+        order_by: Some(OrderBy::Time),
+        ..Default::default()
+    }
+}
+
+fn catalog_items(events: Vec<EventSummary>) -> Vec<CatalogItem> {
+    let mut items: Vec<CatalogItem> = events.into_iter().map(catalog_item).collect();
+    items.sort_by(|a, b| b.time.total_cmp(&a.time));
+    items
+}
+
+fn catalog_item(event: EventSummary) -> CatalogItem {
+    let mag_type = event.mag_type.trim();
+    CatalogItem {
+        id: event.id,
+        time: event.time,
+        lat: event.lat,
+        lon: event.lon,
+        depth_km: event.depth_km.is_finite().then_some(event.depth_km),
+        magnitude: event.magnitude.filter(|value| value.is_finite()),
+        mag_type: if mag_type.is_empty() {
+            None
+        } else {
+            Some(mag_type.to_string())
+        },
+        place: event.location_name,
     }
 }
 
