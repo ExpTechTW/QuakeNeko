@@ -1,0 +1,780 @@
+//! Spectrogram columns for one viewport row.
+//!
+//! `nfft` is 128 at rates ≤ 25 Hz, 256 at ≤ 60 Hz, and 512 otherwise.
+//! `w = nfft / rate` and `bins = nfft / 2` (DC dropped), so bin `j` sits at
+//! `(j + 1) · rate / nfft` and the top bin is Nyquist. `f_max = rate / 2`.
+//!
+//! Column `k` covers `[k·dt, (k+1)·dt)` on the absolute grid. `dt` is the
+//! smallest power of two, in seconds, that is at least `max(span / 1024, w / 8)`.
+
+use qn_core::{Epoch, TraceBuffer};
+use qn_dsp::spectrum::rfft;
+use qn_dsp::window::Window;
+
+use crate::frame::FreqTick;
+use crate::pyramid::{LineRun, line_runs};
+use crate::time_axis::TimeView;
+
+/// How many samples go into one Hann window at `rate`.
+pub(crate) fn nfft_for_rate(rate: f64) -> usize {
+    if rate <= 25.0 {
+        128
+    } else if rate <= 60.0 {
+        256
+    } else {
+        512
+    }
+}
+
+/// Column width for a view of `span` seconds and a window of `w` seconds.
+pub(crate) fn spectro_dt(span: f64, w: f64) -> f64 {
+    let from_span = if span.is_finite() && span > 0.0 {
+        span / 1024.0
+    } else {
+        0.0
+    };
+    let from_window = if w.is_finite() && w > 0.0 {
+        w / 8.0
+    } else {
+        0.0
+    };
+    let min = from_span.max(from_window);
+    if min <= 0.0 {
+        1.0
+    } else {
+        next_pow2_seconds(min)
+    }
+}
+
+fn next_pow2_seconds(min: f64) -> f64 {
+    let exp = min.log2().ceil() as i32;
+    let mut dt = 2.0_f64.powi(exp);
+    let half = dt * 0.5;
+    if half > 0.0 && half + 1e-9 >= min {
+        dt = half;
+    }
+    if dt < min {
+        dt *= 2.0;
+    }
+    dt
+}
+
+/// 1-2-5 ticks in `(0, f_max]`, between three and five of them when that many exist.
+pub(crate) fn freq_ticks(f_max: f64) -> Vec<FreqTick> {
+    if !(f_max.is_finite() && f_max > 0.0) {
+        return Vec::new();
+    }
+    let exp0 = f_max.log10().floor() as i32 - 2;
+    let mut ladder = Vec::new();
+    for exp in exp0..=exp0 + 6 {
+        for &step in &[1.0_f64, 2.0, 5.0] {
+            let mut f = step * 10.0_f64.powi(exp);
+            if !f.is_finite() || f <= 0.0 {
+                continue;
+            }
+            if (f - f_max).abs() <= 1e-6 * f_max.max(1.0) {
+                f = f_max;
+            }
+            if f > f_max {
+                continue;
+            }
+            if ladder
+                .last()
+                .is_none_or(|prev: &f64| (f - prev).abs() > 1e-9)
+            {
+                ladder.push(f);
+            }
+        }
+    }
+    if ladder.len() > 5 {
+        ladder.drain(0..ladder.len() - 5);
+    }
+    ladder
+        .into_iter()
+        .map(|f| FreqTick {
+            label: freq_label(f),
+            f,
+        })
+        .collect()
+}
+
+fn freq_label(f: f64) -> String {
+    if (f - f.round()).abs() < 1e-6 && f.abs() < 1.0e12 {
+        (f.round() as i64).to_string()
+    } else {
+        let mut text = format!("{f:.4}");
+        while text.contains('.') && (text.ends_with('0') || text.ends_with('.')) {
+            text.pop();
+        }
+        text
+    }
+}
+
+/// Keep `(prev_min, prev_max)` while both new edges are within ±3 dB of it.
+fn hold_db(prev: Option<(f32, f32)>, new_min: f32, new_max: f32) -> (f32, f32) {
+    if !new_min.is_finite() || !new_max.is_finite() {
+        return prev.unwrap_or((0.0, 1.0));
+    }
+    if let Some((lo, hi)) = prev
+        && (new_min - lo).abs() <= 3.0
+        && (new_max - hi).abs() <= 3.0
+    {
+        return (lo, hi);
+    }
+    (new_min, new_max)
+}
+
+fn percentile(sorted: &[f32], p: f64) -> f32 {
+    if sorted.is_empty() {
+        return f32::NAN;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let x = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let i = x.floor() as usize;
+    let j = (i + 1).min(sorted.len() - 1);
+    let frac = (x - i as f64) as f32;
+    sorted[i] * (1.0 - frac) + sorted[j] * frac
+}
+
+/// Whether this row's spectrogram bytes go out with the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PayloadChoice {
+    /// Content changed, or the viewport spec changed.
+    Send,
+    /// Content changed, but a payload went out less than 0.5 s ago.
+    Defer,
+    /// Nothing new to send.
+    Skip,
+}
+
+/// One draw of the cached grid. `values` is column-major, bottom bin first.
+#[derive(Clone, Debug)]
+pub(crate) struct SpectroGrid {
+    pub k0: i64,
+    pub dt: f64,
+    pub bins: u32,
+    pub f_max: f64,
+    pub db_min: f32,
+    pub db_max: f32,
+    pub freq_ticks: Vec<FreqTick>,
+    pub values: Vec<f32>,
+    pub recomputed: usize,
+}
+
+/// Columns kept for one spectrogram row, wider than the view by a quarter.
+#[derive(Debug)]
+pub(crate) struct SpectroCache {
+    dt: f64,
+    rate: f64,
+    nfft: usize,
+    k0: i64,
+    k1: i64,
+    values: Vec<f32>,
+    generation: u64,
+    sent_generation: u64,
+    payload_at: Option<Epoch>,
+    db: Option<(f32, f32)>,
+    #[cfg(test)]
+    recomputed_ks: Vec<i64>,
+}
+
+impl SpectroCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            dt: 0.0,
+            rate: 0.0,
+            nfft: 0,
+            k0: 0,
+            k1: 0,
+            values: Vec::new(),
+            generation: 0,
+            sent_generation: 0,
+            payload_at: None,
+            db: None,
+            #[cfg(test)]
+            recomputed_ks: Vec::new(),
+        }
+    }
+
+    /// Recomputes columns the view no longer covers, and columns touched by `ranges`.
+    pub(crate) fn update(
+        &mut self,
+        buf: &TraceBuffer,
+        view: TimeView,
+        now: Epoch,
+        ranges: &[(Epoch, Epoch)],
+    ) -> SpectroGrid {
+        let Some(rate) = buf.rate().filter(|rate| rate.is_finite() && *rate > 0.0) else {
+            return self.blank();
+        };
+        let nfft = nfft_for_rate(rate);
+        let bins = nfft / 2;
+        let w = nfft as f64 / rate;
+        let dt = spectro_dt(view.span(), w);
+        let (vk0, vk1) = view_keys(dt, view.t0, view.t1);
+        let width = (vk1 - vk0).max(1);
+        let pad = width / 4;
+        let pk0 = vk0.saturating_sub(pad);
+        let pk1 = vk1.saturating_add(pad);
+
+        let (moved, mut todo) = self.retarget(pk0, pk1, dt, rate, nfft);
+        if !ranges.is_empty() {
+            todo.extend(columns_touching(self.k0, self.k1, dt, w, ranges));
+            todo.sort_unstable();
+            todo.dedup();
+        }
+        if !todo.is_empty() {
+            self.fill(&todo, buf, now, w);
+        }
+        if moved || !todo.is_empty() {
+            self.generation = self.generation.saturating_add(1);
+        }
+        #[cfg(test)]
+        {
+            self.recomputed_ks = todo.clone();
+        }
+        let recomputed = todo.len();
+        let (db_min, db_max) = self.observe_db(vk0, vk1);
+        SpectroGrid {
+            k0: self.k0,
+            dt: self.dt,
+            bins: bins as u32,
+            f_max: rate / 2.0,
+            db_min,
+            db_max,
+            freq_ticks: freq_ticks(rate / 2.0),
+            values: self.values.clone(),
+            recomputed,
+        }
+    }
+
+    /// `force` is a viewport spec change: the payload goes out even inside the 0.5 s gap.
+    pub(crate) fn payload(&mut self, now: Epoch, force: bool) -> PayloadChoice {
+        let changed = self.generation != self.sent_generation;
+        if !force && !changed {
+            return PayloadChoice::Skip;
+        }
+        let due = self.payload_at.is_none_or(|sent| now - sent + 1e-6 >= 0.5);
+        if force || due {
+            self.sent_generation = self.generation;
+            self.payload_at = Some(now);
+            PayloadChoice::Send
+        } else {
+            PayloadChoice::Defer
+        }
+    }
+
+    #[cfg(test)]
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    fn recomputed_ks(&self) -> &[i64] {
+        &self.recomputed_ks
+    }
+
+    fn blank(&self) -> SpectroGrid {
+        let (db_min, db_max) = self.db.unwrap_or((0.0, 1.0));
+        SpectroGrid {
+            k0: 0,
+            dt: self.dt,
+            bins: 0,
+            f_max: 0.0,
+            db_min,
+            db_max,
+            freq_ticks: Vec::new(),
+            values: Vec::new(),
+            recomputed: 0,
+        }
+    }
+
+    /// Install `[pk0, pk1)`, copying columns that are already valid.
+    /// Returns whether the stored range or the FFT size changed, and the holes.
+    fn retarget(
+        &mut self,
+        pk0: i64,
+        pk1: i64,
+        dt: f64,
+        rate: f64,
+        nfft: usize,
+    ) -> (bool, Vec<i64>) {
+        let bins = nfft / 2;
+        let same = self.nfft == nfft && self.dt == dt && (self.rate - rate).abs() <= 1e-9;
+        let held = (self.k1 - self.k0).max(0) as usize;
+        let inside = same && self.k0 <= pk0 && self.k1 >= pk1 && self.values.len() == held * bins;
+        if inside {
+            return (false, Vec::new());
+        }
+        let cols = (pk1 - pk0).max(0) as usize;
+        let mut next = vec![f32::NAN; cols * bins];
+        let mut copied_lo = pk0;
+        let mut copied_hi = pk0;
+        if same && bins > 0 && self.values.len() == held * bins {
+            copied_lo = self.k0.max(pk0);
+            copied_hi = self.k1.min(pk1);
+            for k in copied_lo..copied_hi {
+                let src = (k - self.k0) as usize * bins;
+                let dst = (k - pk0) as usize * bins;
+                next[dst..dst + bins].copy_from_slice(&self.values[src..src + bins]);
+            }
+        }
+        let moved = self.k0 != pk0 || self.k1 != pk1 || !same || self.values.is_empty();
+        self.values = next;
+        self.k0 = pk0;
+        self.k1 = pk1;
+        self.dt = dt;
+        self.rate = rate;
+        self.nfft = nfft;
+        let holes = (pk0..pk1)
+            .filter(|k| *k < copied_lo || *k >= copied_hi)
+            .collect();
+        (moved, holes)
+    }
+
+    fn fill(&mut self, ks: &[i64], buf: &TraceBuffer, now: Epoch, w: f64) {
+        let bins = self.nfft / 2;
+        if bins == 0 || self.dt <= 0.0 {
+            return;
+        }
+        let q0 = self.k0 as f64 * self.dt - w - 2.0 / self.rate;
+        let q1 = self.k1 as f64 * self.dt + w + 2.0 / self.rate;
+        let runs = line_runs(buf, q0, q1);
+        let hann = Window::Hann.coefficients(self.nfft, true);
+        for &k in ks {
+            if k < self.k0 || k >= self.k1 {
+                continue;
+            }
+            let col = column_db(&runs, k, self.dt, now, self.rate, self.nfft, &hann);
+            let dst = (k - self.k0) as usize * bins;
+            self.values[dst..dst + bins].copy_from_slice(&col);
+        }
+    }
+
+    fn observe_db(&mut self, vk0: i64, vk1: i64) -> (f32, f32) {
+        let bins = if self.nfft == 0 { 0 } else { self.nfft / 2 };
+        let mut finite = Vec::new();
+        if bins > 0 {
+            for k in vk0..vk1 {
+                if k < self.k0 || k >= self.k1 {
+                    continue;
+                }
+                let i = (k - self.k0) as usize * bins;
+                finite.extend(
+                    self.values[i..i + bins]
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite()),
+                );
+            }
+        }
+        finite.sort_by(|a, b| a.total_cmp(b));
+        let held = hold_db(
+            self.db,
+            percentile(&finite, 0.05),
+            percentile(&finite, 0.995),
+        );
+        self.db = Some(held);
+        held
+    }
+}
+
+fn view_keys(dt: f64, t0: f64, t1: f64) -> (i64, i64) {
+    if !(dt.is_finite() && dt > 0.0 && t0.is_finite() && t1.is_finite()) {
+        return (0, 0);
+    }
+    let k0 = (t0 / dt).floor() as i64;
+    let k1 = (t1 / dt).floor() as i64;
+    (k0, k1.max(k0) + 1)
+}
+
+fn columns_touching(k0: i64, k1: i64, dt: f64, w: f64, ranges: &[(f64, f64)]) -> Vec<i64> {
+    let mut out = Vec::new();
+    if !(dt.is_finite() && dt > 0.0) {
+        return out;
+    }
+    for &(a, b) in ranges {
+        if !(a.is_finite() && b.is_finite()) || b <= a {
+            continue;
+        }
+        let d0 = ((a - w) / dt).floor() as i64;
+        let d1 = ((b + w) / dt).ceil() as i64;
+        out.extend(d0.max(k0)..d1.min(k1));
+    }
+    out
+}
+
+fn column_db(
+    runs: &[LineRun<'_>],
+    k: i64,
+    dt: f64,
+    now: Epoch,
+    rate: f64,
+    nfft: usize,
+    hann: &[f64],
+) -> Vec<f32> {
+    let bins = nfft / 2;
+    let start = k as f64 * dt;
+    if start >= now || bins == 0 || rate <= 0.0 {
+        return vec![f32::NAN; bins];
+    }
+    let w = nfft as f64 / rate;
+    let n_float = (dt / w).ceil();
+    let n = if n_float.is_finite() {
+        n_float.clamp(1.0, 8.0) as usize
+    } else {
+        1
+    }
+    .max(1);
+    let mut acc = vec![0.0; bins];
+    let mut count = 0usize;
+    for i in 0..n {
+        let centre = start + (i as f64 + 0.5) * dt / n as f64;
+        let Some(samples) = runs
+            .iter()
+            .find_map(|run| window_samples(run, centre, nfft, rate))
+        else {
+            continue;
+        };
+        let power = power_bins(samples, hann, nfft);
+        for (sum, p) in acc.iter_mut().zip(power) {
+            *sum += p;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return vec![f32::NAN; bins];
+    }
+    let scale = count as f64;
+    acc.into_iter()
+        .map(|p| (10.0 * (p / scale + 1e-20).log10()) as f32)
+        .collect()
+}
+
+fn window_samples<'a>(run: &LineRun<'a>, centre: f64, nfft: usize, rate: f64) -> Option<&'a [f32]> {
+    if !run.rate.is_finite() || (run.rate - rate).abs() > 1e-6 * rate.max(1.0) {
+        return None;
+    }
+    let w = nfft as f64 / rate;
+    let t0 = centre - 0.5 * w;
+    let t1 = centre + 0.5 * w;
+    let run_end = run.start + run.data.len() as f64 / run.rate;
+    let half = 0.5 / rate;
+    if t0 < run.start - half || t1 > run_end + half {
+        return None;
+    }
+    let idx = ((t0 - run.start) * rate).round();
+    if !idx.is_finite() || idx < 0.0 {
+        return None;
+    }
+    let i0 = idx as usize;
+    let i1 = i0.checked_add(nfft)?;
+    if i1 > run.data.len() {
+        return None;
+    }
+    let slice = &run.data[i0..i1];
+    slice.iter().all(|v| v.is_finite()).then_some(slice)
+}
+
+fn power_bins(samples: &[f32], hann: &[f64], nfft: usize) -> Vec<f64> {
+    let mut mean = 0.0;
+    for &sample in samples {
+        mean += f64::from(sample);
+    }
+    mean /= nfft as f64;
+    let mut windowed = vec![0.0; nfft];
+    for i in 0..nfft {
+        windowed[i] = (f64::from(samples[i]) - mean) * hann[i];
+    }
+    let spec = rfft(&windowed, nfft);
+    let bins = nfft / 2;
+    let mut power = vec![0.0; bins];
+    for j in 0..bins {
+        let bin = spec[j + 1];
+        power[j] = bin.re * bin.re + bin.im * bin.im;
+    }
+    power
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qn_core::{Nslc, Trace};
+
+    fn nslc() -> Nslc {
+        Nslc::new("TW", "NACB", "", "BHZ")
+    }
+
+    fn sine(start: f64, rate: f64, seconds: f64, f0: f64, amp: f64) -> Vec<f32> {
+        let n = (seconds * rate).round() as usize;
+        (0..n)
+            .map(|i| {
+                let t = start + i as f64 / rate;
+                (amp * (2.0 * std::f64::consts::PI * f0 * t).sin()) as f32
+            })
+            .collect()
+    }
+
+    fn push(buf: &mut TraceBuffer, start: f64, rate: f64, data: Vec<f32>) {
+        buf.insert(Trace::new(nslc(), start, rate, data));
+    }
+
+    fn zeros(seconds: f64, rate: f64) -> Vec<f32> {
+        vec![0.0; (seconds * rate).round() as usize]
+    }
+
+    fn column(grid: &SpectroGrid, k: i64) -> &[f32] {
+        let bins = grid.bins as usize;
+        let i = (k - grid.k0) as usize * bins;
+        &grid.values[i..i + bins]
+    }
+
+    fn same_bits(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    fn power_of_two(dt: f64) -> bool {
+        dt.is_finite() && dt > 0.0 && {
+            let exp = dt.log2().round();
+            (dt - 2.0_f64.powf(exp)).abs() < 1e-9 * dt
+        }
+    }
+
+    fn on_ladder(f: f64) -> bool {
+        if !(f.is_finite() && f > 0.0) {
+            return false;
+        }
+        let exp = f.log10().floor();
+        let norm = f / 10.0_f64.powf(exp);
+        [1.0, 2.0, 5.0, 10.0]
+            .iter()
+            .any(|step| (norm - step).abs() < 1e-6)
+    }
+
+    #[test]
+    fn nfft_follows_the_rate_steps() {
+        assert_eq!(nfft_for_rate(20.0), 128);
+        assert_eq!(nfft_for_rate(25.0), 128);
+        assert_eq!(nfft_for_rate(40.0), 256);
+        assert_eq!(nfft_for_rate(60.0), 256);
+        assert_eq!(nfft_for_rate(100.0), 512);
+    }
+
+    #[test]
+    fn column_dt_is_a_power_of_two_and_stable_under_a_one_percent_zoom() {
+        let w = 512.0 / 100.0;
+        let span = 1536.0;
+        let dt = spectro_dt(span, w);
+        assert!(power_of_two(dt), "{dt}");
+        assert!((dt - 2.0).abs() < 1e-12);
+        assert!((spectro_dt(span * 1.01, w) - dt).abs() < 1e-12);
+        assert!((spectro_dt(span * 0.99, w) - dt).abs() < 1e-12);
+        let fine = spectro_dt(10.0, 512.0 / 200.0);
+        assert!(power_of_two(fine), "{fine}");
+        assert!((fine - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sine_peaks_within_one_bin_and_the_top_bin_is_nyquist() {
+        for rate in [20.0, 40.0, 100.0] {
+            let f0 = 5.0;
+            let nfft = nfft_for_rate(rate);
+            let df = rate / nfft as f64;
+            let expect = ((f0 / df) - 1.0).round() as isize;
+            let mut buf = TraceBuffer::new(Some(10_000.0));
+            push(&mut buf, -40.0, rate, sine(-40.0, rate, 120.0, f0, 1.0));
+            let mut cache = SpectroCache::new();
+            let grid = cache.update(&buf, TimeView { t0: 0.0, t1: 24.0 }, 10_000.0, &[]);
+            assert_eq!(grid.bins as usize, nfft / 2, "rate {rate}");
+            assert!((grid.f_max - rate / 2.0).abs() < 1e-9, "rate {rate}");
+            let top = f64::from(grid.bins) * rate / nfft as f64;
+            assert!((top - rate / 2.0).abs() < 1e-9, "rate {rate} top bin {top}");
+            if rate == 20.0 || rate == 100.0 {
+                let ticks = &grid.freq_ticks;
+                assert!(
+                    (3..=5).contains(&ticks.len()),
+                    "rate {rate} ticks {ticks:?}"
+                );
+                assert!(
+                    ticks
+                        .iter()
+                        .all(|tick| tick.f > 0.0 && tick.f <= grid.f_max + 1e-9)
+                );
+                assert!((ticks.last().unwrap().f - grid.f_max).abs() < 1e-6);
+            }
+            let mut full = 0usize;
+            let cols = grid.values.len() / grid.bins as usize;
+            for i in 0..cols {
+                let k = grid.k0 + i as i64;
+                let col = column(&grid, k);
+                if col.iter().all(|v| v.is_finite()) {
+                    full += 1;
+                    let peak = col
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap()
+                        .0 as isize;
+                    assert!(
+                        (peak - expect).abs() <= 1,
+                        "rate {rate} column {k} peak {peak} expect {expect}"
+                    );
+                }
+            }
+            assert!(full > 0, "rate {rate} produced no full column");
+        }
+    }
+
+    #[test]
+    fn freq_ticks_stay_inside_nyquist_for_20_and_100_hz() {
+        for f_max in [10.0, 50.0] {
+            let ticks = freq_ticks(f_max);
+            assert!(
+                (3..=5).contains(&ticks.len()),
+                "{f_max} {:?}",
+                ticks.iter().map(|tick| tick.f).collect::<Vec<_>>()
+            );
+            assert!(
+                ticks
+                    .windows(2)
+                    .all(|pair| pair[1].f > pair[0].f && on_ladder(pair[0].f))
+            );
+            assert!(
+                ticks
+                    .iter()
+                    .all(|tick| tick.f <= f_max + 1e-9 && on_ladder(tick.f))
+            );
+            assert!(!ticks.iter().any(|tick| tick.label.is_empty()));
+            assert!((ticks.last().unwrap().f - f_max).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn scrolling_inside_the_cache_recomputes_nothing() {
+        let mut buf = TraceBuffer::new(Some(10_000.0));
+        push(&mut buf, -40.0, 20.0, sine(-40.0, 20.0, 120.0, 5.0, 1.0));
+        let mut cache = SpectroCache::new();
+        let now = 10_000.0;
+        let first = cache.update(&buf, TimeView { t0: 0.0, t1: 32.0 }, now, &[]);
+        assert!(first.recomputed > 0);
+        let generation = cache.generation();
+        let before = column(&first, 10).to_vec();
+        assert!(before.iter().all(|v| v.is_finite()));
+        let second = cache.update(&buf, TimeView { t0: 0.2, t1: 32.2 }, now, &[]);
+        assert_eq!(second.recomputed, 0);
+        assert!(cache.recomputed_ks().is_empty());
+        assert_eq!(cache.generation(), generation);
+        assert_eq!(second.k0, first.k0);
+        assert_eq!(second.dt, first.dt);
+        assert!(same_bits(column(&second, 10), &before));
+    }
+
+    #[test]
+    fn a_gap_and_columns_past_now_are_nan() {
+        let mut buf = TraceBuffer::new(Some(10_000.0));
+        push(&mut buf, 0.0, 20.0, zeros(30.0, 20.0));
+        push(&mut buf, 50.0, 20.0, zeros(40.0, 20.0));
+        let mut cache = SpectroCache::new();
+        let grid = cache.update(&buf, TimeView { t0: 0.0, t1: 90.0 }, 70.0, &[]);
+        assert!(
+            column(&grid, 40).iter().all(|v| v.is_nan()),
+            "a window over the gap has no continuous run"
+        );
+        assert!(column(&grid, 10).iter().all(|v| v.is_finite()));
+        assert!(
+            column(&grid, 60).iter().all(|v| v.is_finite()),
+            "data continues past now, so this column is finite"
+        );
+        assert!(
+            column(&grid, 75).iter().all(|v| v.is_nan()),
+            "column 75 starts at 75, which is past now"
+        );
+    }
+
+    #[test]
+    fn a_sample_insert_recomputes_only_the_overlapping_columns() {
+        let mut buf = TraceBuffer::new(Some(10_000.0));
+        push(&mut buf, 0.0, 20.0, zeros(50.0, 20.0));
+        push(&mut buf, 70.0, 20.0, zeros(30.0, 20.0));
+        let mut cache = SpectroCache::new();
+        let view = TimeView { t0: 0.0, t1: 100.0 };
+        let now = 1_000.0;
+        let first = cache.update(&buf, view, now, &[]);
+        let before = column(&first, 10).to_vec();
+        assert!(column(&first, 55).iter().all(|v| v.is_nan()));
+        push(&mut buf, 50.0, 20.0, zeros(20.0, 20.0));
+        let w = nfft_for_rate(20.0) as f64 / 20.0;
+        let (a, b) = (50.0, 70.0);
+        let second = cache.update(&buf, view, now, &[(a, b)]);
+        let d0 = ((a - w) / second.dt).floor() as i64;
+        let d1 = ((b + w) / second.dt).ceil() as i64;
+        let cols = second.values.len() / second.bins as usize;
+        let cache_k1 = second.k0 + cols as i64;
+        let expected: Vec<i64> = (d0.max(second.k0)..d1.min(cache_k1)).collect();
+        assert_eq!(cache.recomputed_ks(), expected.as_slice());
+        assert!(expected.contains(&55));
+        assert!(!expected.contains(&10));
+        assert!(same_bits(column(&second, 10), &before));
+        assert!(column(&second, 55).iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn db_hold_keeps_three_db_and_adopts_a_larger_move() {
+        assert_eq!(hold_db(Some((-10.0, 20.0)), -13.0, 23.0), (-10.0, 20.0));
+        assert_eq!(hold_db(Some((-10.0, 20.0)), -13.5, 20.0), (-13.5, 20.0));
+        assert_eq!(hold_db(Some((-10.0, 20.0)), -10.0, 23.5), (-10.0, 23.5));
+        assert_eq!(hold_db(None, 1.0, 4.0), (1.0, 4.0));
+        assert_eq!(hold_db(Some((1.0, 4.0)), f32::NAN, 9.0), (1.0, 4.0));
+
+        let mut buf = TraceBuffer::new(Some(10_000.0));
+        push(&mut buf, 0.0, 20.0, sine(0.0, 20.0, 40.0, 5.0, 1.0));
+        push(
+            &mut buf,
+            100.0,
+            20.0,
+            sine(100.0, 20.0, 40.0, 5.0, 10.0_f64.powf(0.05)),
+        );
+        push(
+            &mut buf,
+            200.0,
+            20.0,
+            sine(200.0, 20.0, 40.0, 5.0, 10.0_f64.powf(0.5)),
+        );
+        let mut cache = SpectroCache::new();
+        let now = 1_000.0;
+        let quiet = cache.update(&buf, TimeView { t0: 8.0, t1: 28.0 }, now, &[]);
+        let slight = cache.update(
+            &buf,
+            TimeView {
+                t0: 108.0,
+                t1: 128.0,
+            },
+            now,
+            &[],
+        );
+        assert!(
+            (slight.db_min - quiet.db_min).abs() < 1e-3
+                && (slight.db_max - quiet.db_max).abs() < 1e-3,
+            "1 dB move held {:?} -> {:?}",
+            (quiet.db_min, quiet.db_max),
+            (slight.db_min, slight.db_max)
+        );
+        let loud = cache.update(
+            &buf,
+            TimeView {
+                t0: 208.0,
+                t1: 228.0,
+            },
+            now,
+            &[],
+        );
+        assert!(
+            (loud.db_max - quiet.db_max).abs() > 3.0,
+            "10 dB move adopted {:?} -> {:?}",
+            (quiet.db_min, quiet.db_max),
+            (loud.db_min, loud.db_max)
+        );
+    }
+}

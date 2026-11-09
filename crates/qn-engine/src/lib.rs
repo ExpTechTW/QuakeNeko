@@ -10,6 +10,7 @@ mod helicorder;
 pub mod pyramid;
 pub mod scale;
 mod service;
+mod spectro;
 mod store;
 pub mod time_axis;
 mod viewport;
@@ -19,8 +20,8 @@ pub use event::{
     origin_unreliable,
 };
 pub use frame::{
-    FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, HelicorderMeta, PickMark, RowMeta, SpanMeta,
-    TickMeta, decode_frame, encode_frame,
+    FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta, HelicorderMeta,
+    PickMark, RowMeta, SpanMeta, TickMeta, decode_frame, encode_frame,
 };
 pub use helicorder::HelicorderSpec;
 pub use viewport::{

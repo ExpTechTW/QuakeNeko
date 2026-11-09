@@ -819,6 +819,94 @@ fn set_helicorder_fetches_the_span_and_fills_frames() {
     eng.shutdown();
 }
 
+#[test]
+fn spectrogram_viewport_fills_from_mock_fdsn() {
+    let now = 1_700_000_000.0_f64;
+    let t0 = now - 2_000.0;
+    let t1 = now - 500.0;
+    let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+    let ranges = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
+    let recorded = Arc::clone(&ranges);
+    let sl = MockSeedlink::spawn(None, Vec::new());
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if !req.target.contains("dataselect") {
+            return HttpReply::empty(204);
+        }
+        let rows = parse_dataselect(&req.body_text());
+        if let Ok(mut guard) = recorded.lock() {
+            guard.extend(rows.iter().map(|(_, a, b)| (*a, *b)));
+        }
+        let traces: Vec<Trace> = rows
+            .iter()
+            .map(|(n, a, b)| trace_covering(n, *a, *b, 20.0))
+            .filter(|trace| !trace.data.is_empty())
+            .collect();
+        if traces.is_empty() {
+            HttpReply::empty(204)
+        } else {
+            HttpReply::bytes(
+                200,
+                "application/vnd.fdsn.mseed",
+                common::encode_traces(&traces),
+            )
+        }
+    }));
+    let clock = Arc::new(ManualClock::new(now));
+    let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
+    let events = eng.events();
+    eng.send(EngineCommand::Connect(source(
+        "mock",
+        &sl.addr,
+        &http.url,
+        vec![nslc.clone()],
+    )))
+    .unwrap();
+    eng.send(EngineCommand::SetViewport(ViewportSpec {
+        id: "spec".into(),
+        rows: vec![RowSpec {
+            nslc: nslc.clone(),
+            kind: RowKind::Spectrogram,
+        }],
+        window: TimeWindow::Fixed { t0, t1 },
+        px_width: 400.0,
+        display: DisplayOptions::default(),
+    }))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let got = ranges.lock().unwrap().clone();
+            let cover = merged(&got);
+            cover
+                .iter()
+                .any(|(a, b)| *a <= t0 - 8.0 + 1.0 && *b >= t1 + 8.0 - 1.0)
+        }),
+        "requests {:?}",
+        ranges.lock().unwrap()
+    );
+    clock.set(now + 1.0);
+    let frame = recv_matching(&events, Duration::from_secs(5), |ev| {
+        let EngineEvent::Frame(bytes) = ev else {
+            return false;
+        };
+        decode_frame(bytes).ok().is_some_and(|(meta, samples)| {
+            meta.viewport == "spec"
+                && meta.rows.first().is_some_and(|row| {
+                    row.mode == "spectrogram"
+                        && row.grid.as_ref().is_some_and(|grid| grid.has_payload)
+                })
+                && samples.iter().any(|sample| sample.is_finite())
+        })
+    });
+    let Some(EngineEvent::Frame(bytes)) = frame else {
+        panic!("no filled spectrogram frame");
+    };
+    let (meta, _) = decode_frame(&bytes).unwrap();
+    let grid = meta.rows[0].grid.as_ref().unwrap();
+    assert!((grid.f_max - 10.0).abs() < 1e-6);
+    assert_eq!(grid.bins, 64);
+    eng.shutdown();
+}
+
 /// Real EarthScope ring server and FDSN. Needs the network.
 #[test]
 #[ignore = "talks to rtserve.earthscope.org and service.earthscope.org"]

@@ -15,17 +15,37 @@
 //!
 //! JSON fields, in order: `viewport`, `now`, `t0`, `t1`, `dt`, `k0`, `rows`,
 //! `ticks`, and, only on a helicorder frame, `helicorder`. Each row has
-//! `label`, `rate`, `y_min`, `y_max`, `latency_s`, `mode` (`"columns"` or
-//! `"polyline"`), `count`, and `coverage` (`state`, `t0`, `t1`). A row may
-//! also carry `picks` (`phase`, `time`, `polarity`, `weight`) and `arrivals`
-//! (`phase`, `time`) for that station. Empty lists are omitted so a frame
-//! written before those fields still matches. `helicorder` is omitted when
-//! absent, so a wave frame stays byte-identical to `tests/fixtures/frame_v1.bin`.
+//! `label`, `rate`, `y_min`, `y_max`, `latency_s`, `mode` (`"columns"`,
+//! `"polyline"`, or `"spectrogram"`), `count`, and `coverage` (`state`, `t0`,
+//! `t1`). A row may also carry `picks` (`phase`, `time`, `polarity`, `weight`)
+//! and `arrivals` (`phase`, `time`) for that station. Empty lists are omitted
+//! so a frame written before those fields still matches. `helicorder` and a
+//! row's `grid` are omitted when absent, so a wave frame stays byte-identical
+//! to `tests/fixtures/frame_v1.bin`.
 //!
-//! Column `k` covers `[k·dt, (k+1)·dt)`. `k0` is the first column in every
-//! column-mode row. The payload for that row is `count` pairs of `lo, hi`
+//! Frame `dt` and `k0` come from the first wave row (`"columns"` or
+//! `"polyline"`). A viewport with no wave row uses that viewport's wave `dt`
+//! and `k0 = 0`. A spectrogram row carries its own grid and does not set
+//! those frame fields.
+//!
+//! Column `k` of a wave row covers `[k·dt, (k+1)·dt)`. `k0` is the first
+//! column in that row's payload. The payload is `count` pairs of `lo, hi`
 //! (`f32`). A polyline row instead stores `count` pairs of `(t - t0, value)`
 //! as `f32`; `t0` is the viewport start, so the time fits in `f32`.
+//!
+//! A spectrogram row sets `grid` to `{k0, dt, cols, bins, f_max, db_min,
+//! db_max, has_payload, freq_ticks}`. `freq_ticks` is `[{f, label}]`: a 1-2-5
+//! ladder of three to five frequencies, none above `f_max`. Column `k0 + i`
+//! covers `[(k0+i)·dt, (k0+i+1)·dt)`. Bin `j`, counting from the bottom, is at
+//! `(j+1) · f_max / bins`, so the top bin is exactly `f_max` (Nyquist). The
+//! payload columns are the row's cached grid, `[k0, k0+cols)`.
+//!
+//! That payload is present only when `has_payload` is true. It is `cols·bins`
+//! `f32` values, column by column, bottom bin first. `count` is then
+//! `cols·bins / 2`, so every decoder still slices the row as `count` pairs
+//! (`payload_len = count · 2`). When `has_payload` is false, `count` is 0 and
+//! the row adds no samples; the previous payload stays in use. `db_min` and
+//! `db_max` are the colour scale in dB.
 //!
 //! The TypeScript decoder will use the same `tests/fixtures/frame_v1.bin`.
 
@@ -78,9 +98,10 @@ pub struct RowMeta {
     #[serde(rename = "y_max")]
     pub y_max: f64,
     pub latency_s: Option<f64>,
-    /// `"columns"` or `"polyline"`.
+    /// `"columns"`, `"polyline"`, or `"spectrogram"`.
     pub mode: String,
-    /// Pairs in this row's payload.
+    /// Pairs in this row's payload. A spectrogram row uses `cols * bins / 2`
+    /// while `grid.has_payload` is set, and 0 when the payload is withheld.
     pub count: usize,
     pub coverage: Vec<SpanMeta>,
     /// Picks on this row's station. Omitted when empty.
@@ -89,6 +110,33 @@ pub struct RowMeta {
     /// Theoretical arrivals on this row's station. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arrivals: Vec<ArrivalMark>,
+    /// Spectrogram columns. Omitted on wave rows and on older frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<GridMeta>,
+}
+
+/// One frequency tick on a spectrogram row. `f` is hertz and never above `f_max`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FreqTick {
+    pub f: f64,
+    pub label: String,
+}
+
+/// Cached spectrogram geometry for one row.
+///
+/// When `has_payload` is set, the row's samples are `cols * bins` `f32` values,
+/// column by column, lowest frequency first. `count` is half of that length.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GridMeta {
+    pub k0: i64,
+    pub dt: f64,
+    pub cols: u32,
+    pub bins: u32,
+    pub f_max: f64,
+    pub db_min: f32,
+    pub db_max: f32,
+    pub has_payload: bool,
+    pub freq_ticks: Vec<FreqTick>,
 }
 
 /// A pick drawn on a row. `time` is UTC epoch seconds.
@@ -256,6 +304,7 @@ mod tests {
                 }],
                 picks: Vec::new(),
                 arrivals: Vec::new(),
+                grid: None,
             }],
             ticks: vec![TickMeta {
                 t: 960.0,

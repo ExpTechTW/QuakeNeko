@@ -4,14 +4,17 @@
 //! clock's now. A fixed window that would end later is shifted back, keeping
 //! its span, so nothing asks for samples past now.
 //!
-//! Only wave rows exist in this milestone. [`RowKind`] is the place a later
-//! helicorder (or spectra) row can contribute a different fetch span.
+//! Wave rows fetch that window plus about one screen of margin. Spectrogram
+//! rows fetch the same window widened by 8 s on each side, still clamped to
+//! now. The wave filter applies only to wave rows.
 
 use qn_core::{Epoch, Nslc, TraceBuffer};
 use serde::{Deserialize, Serialize};
 
+use crate::frame::FreqTick;
 use crate::pyramid::{ColumnGrid, EnvelopeCache, MinMaxPyramid, RangeStats};
 use crate::scale::{AmplitudeScale, AmplitudeTransform, HeldRange, ScaleInputs};
+use crate::spectro::{PayloadChoice, SpectroCache};
 use crate::store::{ChannelStore, VisibleWindow};
 use crate::time_axis::{DisplayTz, TickConfig, TimeView, ViewLimits, time_ticks};
 
@@ -21,12 +24,13 @@ const DT_LADDER: f64 = std::f64::consts::LN_2 / 48.0;
 /// Viewport identifier. The same string is the [`VisibleWindow::viewer`].
 pub type ViewportId = String;
 
-/// What a row will draw. Wave is the only kind this milestone fetches.
+/// What a row will draw. Wave and spectrogram rows share one viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowKind {
     #[default]
     Wave,
+    Spectrogram,
 }
 
 /// One row. Further view types hang off [`RowKind`] without changing the command.
@@ -82,13 +86,30 @@ pub struct ViewportSpec {
     pub display: DisplayOptions,
 }
 
-/// How a wave row is packed into a frame.
+/// How a row is packed into a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawMode {
     /// Envelope columns on the absolute grid.
     Columns,
     /// One point per sample. Used when a column is narrower than one sample.
     Polyline,
+    /// Spectrogram columns. The payload lives in [`SpectroDraw`].
+    Spectrogram,
+}
+
+/// Spectrogram columns for one row. `values` is the cached grid, bottom bin first.
+#[derive(Clone, Debug)]
+pub(crate) struct SpectroDraw {
+    pub k0: i64,
+    pub dt: f64,
+    pub bins: u32,
+    pub f_max: f64,
+    pub db_min: f32,
+    pub db_max: f32,
+    pub freq_ticks: Vec<FreqTick>,
+    /// Column-major, included in the frame only when `has_payload` is set.
+    pub values: Vec<f32>,
+    pub has_payload: bool,
 }
 
 /// One row after a draw. `lo_hi` is the cached column range, wider than the view.
@@ -108,6 +129,7 @@ pub(crate) struct RowDraw {
     pub y_max: f64,
     /// True while the auto-scale is easing toward a smaller range.
     pub easing: bool,
+    pub spectro: Option<SpectroDraw>,
 }
 
 /// One viewport after a draw.
@@ -136,6 +158,7 @@ struct RowCache {
     env: EnvelopeCache,
     held: HeldRange,
     last_half: Option<f64>,
+    spectro: SpectroCache,
 }
 
 impl RowCache {
@@ -147,6 +170,7 @@ impl RowCache {
             env: EnvelopeCache::new(),
             held: HeldRange::default(),
             last_half: None,
+            spectro: SpectroCache::new(),
         }
     }
 }
@@ -230,8 +254,9 @@ impl Viewports {
         resolve_window(slot.spec.window, now)
     }
 
-    /// Fetch windows for every row. Wave rows use the viewport's clamped window.
-    /// The fetch span includes about one screen of margin so a pan has samples.
+    /// Fetch windows for every row. Wave rows add about one screen of margin.
+    /// Spectrogram rows are already widened by 8 s and are not padded again.
+    /// Every window still ends at or before `now`.
     pub(crate) fn visible_windows(&self, now: Epoch) -> Vec<VisibleWindow> {
         let mut out = Vec::new();
         for slot in &self.slots {
@@ -240,7 +265,10 @@ impl Viewports {
             };
             for row in &slot.spec.rows {
                 let span = row_window(row.kind, view);
-                let padded = pad_time(span);
+                let padded = match row.kind {
+                    RowKind::Wave => pad_time(span),
+                    RowKind::Spectrogram => span,
+                };
                 out.push(VisibleWindow {
                     viewer: slot.spec.id.clone(),
                     nslc: row.nslc.clone(),
@@ -293,7 +321,10 @@ impl Viewports {
                     .filter(|(n, _, _)| n == &row.nslc)
                     .map(|(_, a, b)| (*a, *b))
                     .collect();
-                rows.push(draw_row(row, buf, &geom, &ranges, filter));
+                rows.push(match row.kind {
+                    RowKind::Wave => draw_row(row, buf, &geom, &ranges, filter),
+                    RowKind::Spectrogram => draw_spectro(row, buf, view, now, &ranges),
+                });
             }
             let axis_px = slot.spec.display.axis_px_width;
             let ticks = axis_ticks(
@@ -357,7 +388,7 @@ impl Viewports {
             let Some(pos) = drawn.iter().position(|draw| draw.id == slot.spec.id) else {
                 continue;
             };
-            let draw = drawn.swap_remove(pos);
+            let mut draw = drawn.swap_remove(pos);
             let easing = draw.rows.iter().any(|row| row.easing);
             let _recomputed: usize = draw.rows.iter().map(|row| row.recomputed).sum();
             slot.easing = easing;
@@ -370,9 +401,10 @@ impl Viewports {
                 }
                 continue;
             }
+            let defer_payload = assign_payloads(slot, &mut draw, now);
             let bytes = encode_draw(&draw, store, now, overlay);
             slot.last_emit = Some(now);
-            slot.pending_emit = false;
+            slot.pending_emit = defer_payload;
             slot.spec_dirty = false;
             slot.emitted_view = Some(draw.view);
             out.push(bytes);
@@ -421,7 +453,35 @@ fn columns_missing(slot: &Slot, view: TimeView) -> bool {
     };
     let grid = ColumnGrid::new(dt);
     let (k0, k1) = view_columns(grid, view);
-    slot.rows.iter().any(|row| !row.env.covers(grid, k0, k1))
+    // A spectrogram row keeps its own cache. Its unused wave envelope would
+    // otherwise look missing and the viewport would emit on every poll.
+    slot.rows
+        .iter()
+        .any(|row| row.kind == RowKind::Wave && !row.env.covers(grid, k0, k1))
+}
+
+/// Decides which spectrogram rows attach their grid on this frame.
+/// A deferred row stays unsent and asks for another frame.
+fn assign_payloads(slot: &mut Slot, draw: &mut ViewportDraw, now: Epoch) -> bool {
+    let force = slot.spec_dirty;
+    let mut defer = false;
+    for (cache, drawn) in slot.rows.iter_mut().zip(draw.rows.iter_mut()) {
+        if cache.kind != RowKind::Spectrogram {
+            continue;
+        }
+        let Some(spec) = drawn.spectro.as_mut() else {
+            continue;
+        };
+        match cache.spectro.payload(now, force) {
+            PayloadChoice::Send => spec.has_payload = true,
+            PayloadChoice::Defer => {
+                spec.has_payload = false;
+                defer = true;
+            }
+            PayloadChoice::Skip => spec.has_payload = false,
+        }
+    }
+    defer
 }
 
 fn emit_due(slot: &Slot, now: Epoch, easing_only: bool) -> bool {
@@ -456,14 +516,14 @@ fn encode_draw(
                 t1: span.t1,
             })
             .collect();
-        let (mode, count, pairs) = match row.mode {
+        let (mode, count, pairs, grid) = match row.mode {
             DrawMode::Columns => {
                 let pairs: Vec<f32> = row
                     .lo_hi
                     .iter()
                     .flat_map(|(_, lo, hi)| [*lo, *hi])
                     .collect();
-                ("columns", row.lo_hi.len(), pairs)
+                ("columns", row.lo_hi.len(), pairs, None)
             }
             DrawMode::Polyline => {
                 let pairs: Vec<f32> = row
@@ -471,8 +531,9 @@ fn encode_draw(
                     .iter()
                     .flat_map(|(t, value)| [(*t - draw.view.t0) as f32, *value])
                     .collect();
-                ("polyline", row.points.len(), pairs)
+                ("polyline", row.points.len(), pairs, None)
             }
+            DrawMode::Spectrogram => spectro_payload(row.spectro.as_ref()),
         };
         samples.extend(pairs);
         let station = row.nslc.station_id().to_string();
@@ -497,15 +558,20 @@ fn encode_draw(
                 .filter(|(id, _)| id == &station)
                 .map(|(_, mark)| mark.clone())
                 .collect(),
+            grid,
         });
     }
+    let wave = draw
+        .rows
+        .iter()
+        .find(|row| matches!(row.mode, DrawMode::Columns | DrawMode::Polyline));
     let meta = crate::frame::FrameMeta {
         viewport: draw.id.clone(),
         now,
         t0: draw.view.t0,
         t1: draw.view.t1,
-        dt: draw.rows.first().map(|row| row.dt).unwrap_or(draw.dt),
-        k0: draw.rows.first().map(|row| row.k0).unwrap_or(0),
+        dt: wave.map(|row| row.dt).unwrap_or(draw.dt),
+        k0: wave.map(|row| row.k0).unwrap_or(0),
         rows,
         ticks: draw
             .ticks
@@ -607,6 +673,7 @@ fn draw_row(
         y_min,
         y_max,
         easing,
+        spectro: None,
     }
 }
 
@@ -717,6 +784,7 @@ fn draw_filtered(
         y_min,
         y_max,
         easing,
+        spectro: None,
     }
 }
 
@@ -821,7 +889,110 @@ fn empty_row(nslc: &Nslc, dt: f64, k0: i64) -> RowDraw {
         y_min: -1.0,
         y_max: 1.0,
         easing: false,
+        spectro: None,
     }
+}
+
+fn draw_spectro(
+    row: &mut RowCache,
+    buf: Option<&TraceBuffer>,
+    view: TimeView,
+    now: Epoch,
+    ranges: &[(Epoch, Epoch)],
+) -> RowDraw {
+    let Some(buf) = buf.filter(|buf| {
+        buf.rate()
+            .is_some_and(|rate| rate.is_finite() && rate > 0.0)
+    }) else {
+        return empty_spectro(&row.nslc, view);
+    };
+    let grid = row.spectro.update(buf, view, now, ranges);
+    RowDraw {
+        nslc: row.nslc.clone(),
+        mode: DrawMode::Spectrogram,
+        dt: grid.dt,
+        k0: grid.k0,
+        lo_hi: Vec::new(),
+        points: Vec::new(),
+        recomputed: grid.recomputed,
+        y_min: f64::from(grid.db_min),
+        y_max: f64::from(grid.db_max),
+        easing: false,
+        spectro: Some(SpectroDraw {
+            k0: grid.k0,
+            dt: grid.dt,
+            bins: grid.bins,
+            f_max: grid.f_max,
+            db_min: grid.db_min,
+            db_max: grid.db_max,
+            freq_ticks: grid.freq_ticks,
+            values: grid.values,
+            has_payload: false,
+        }),
+    }
+}
+
+fn empty_spectro(nslc: &Nslc, view: TimeView) -> RowDraw {
+    let dt = crate::spectro::spectro_dt(view.span(), 0.0);
+    RowDraw {
+        nslc: nslc.clone(),
+        mode: DrawMode::Spectrogram,
+        dt,
+        k0: 0,
+        lo_hi: Vec::new(),
+        points: Vec::new(),
+        recomputed: 0,
+        y_min: 0.0,
+        y_max: 1.0,
+        easing: false,
+        spectro: Some(SpectroDraw {
+            k0: 0,
+            dt,
+            bins: 0,
+            f_max: 0.0,
+            db_min: 0.0,
+            db_max: 1.0,
+            freq_ticks: Vec::new(),
+            values: Vec::new(),
+            has_payload: false,
+        }),
+    }
+}
+
+fn spectro_payload(
+    spec: Option<&SpectroDraw>,
+) -> (
+    &'static str,
+    usize,
+    Vec<f32>,
+    Option<crate::frame::GridMeta>,
+) {
+    let Some(spec) = spec else {
+        return ("spectrogram", 0, Vec::new(), None);
+    };
+    let bins = spec.bins as usize;
+    let cols = spec.values.len().checked_div(bins).unwrap_or(0);
+    let aligned =
+        bins > 0 && spec.values.len() == cols * bins && spec.values.len().is_multiple_of(2);
+    let send = spec.has_payload && aligned;
+    let count = if send { spec.values.len() / 2 } else { 0 };
+    let pairs = if send {
+        spec.values.clone()
+    } else {
+        Vec::new()
+    };
+    let grid = crate::frame::GridMeta {
+        k0: spec.k0,
+        dt: spec.dt,
+        cols: cols as u32,
+        bins: spec.bins,
+        f_max: spec.f_max,
+        db_min: spec.db_min,
+        db_max: spec.db_max,
+        has_payload: send,
+        freq_ticks: spec.freq_ticks.clone(),
+    };
+    ("spectrogram", count, pairs, Some(grid))
 }
 
 fn polyline_points(buf: &TraceBuffer, window: TimeView) -> Vec<(f64, f32)> {
@@ -883,11 +1054,16 @@ fn window_ok(window: TimeWindow) -> bool {
     }
 }
 
-/// Wave rows fetch exactly the viewport window. A helicorder row can widen
-/// this later; the match is here so that change does not touch the commands.
+/// Wave rows fetch the viewport window; the caller then adds one screen.
+/// A spectrogram row widens by 8 s on each side and is not padded again.
+/// The caller still clamps the end to now.
 fn row_window(kind: RowKind, view: TimeView) -> TimeView {
     match kind {
         RowKind::Wave => view,
+        RowKind::Spectrogram => TimeView {
+            t0: view.t0 - 8.0,
+            t1: view.t1 + 8.0,
+        },
     }
 }
 
@@ -1009,6 +1185,11 @@ mod tests {
         )
         .expect("filter json");
         assert_eq!(filtered.display.filter, WaveFilter::Bandpass);
+        let spectro: ViewportSpec = serde_json::from_str(
+            r#"{"id":"main","rows":[{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHZ"},"kind":"spectrogram"}],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0}}"#,
+        )
+        .expect("spectrogram json");
+        assert_eq!(spectro.rows[0].kind, RowKind::Spectrogram);
     }
 
     #[test]
@@ -1444,6 +1625,19 @@ mod tests {
             }],
             window,
             px_width: px,
+            display: DisplayOptions::default(),
+        }
+    }
+
+    fn spectro_spec(window: TimeWindow) -> ViewportSpec {
+        ViewportSpec {
+            id: "main".into(),
+            rows: vec![RowSpec {
+                nslc: nslc("BHZ"),
+                kind: RowKind::Spectrogram,
+            }],
+            window,
+            px_width: 200.0,
             display: DisplayOptions::default(),
         }
     }
@@ -1958,5 +2152,172 @@ mod tests {
             "left-half pyramid rebuild of 24 h @ 100 Hz: {outcome:?} in {:.3} s",
             started.elapsed().as_secs_f64()
         );
+    }
+
+    #[test]
+    fn spectrogram_fetch_widens_by_eight_seconds_and_stops_at_now() {
+        let mut ports = Viewports::default();
+        ports.set(spectro_spec(TimeWindow::Fixed {
+            t0: 100.0,
+            t1: 140.0,
+        }));
+        let wins = ports.visible_windows(200.0);
+        assert_eq!(wins.len(), 1);
+        assert!((wins[0].t0 - 92.0).abs() < 1e-9);
+        assert!((wins[0].t1 - 148.0).abs() < 1e-9);
+
+        ports.set(spectro_spec(TimeWindow::Live { span_s: 40.0 }));
+        let live = ports.visible_windows(200.0);
+        assert!((live[0].t0 - 152.0).abs() < 1e-9);
+        assert!((live[0].t1 - 200.0).abs() < 1e-9);
+
+        ports.set(one_row(
+            TimeWindow::Fixed {
+                t0: 100.0,
+                t1: 140.0,
+            },
+            100.0,
+        ));
+        let wave = ports.visible_windows(200.0);
+        assert!((wave[0].t0 - 60.0).abs() < 1e-9);
+        assert!((wave[0].t1 - 180.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wave_filter_does_not_change_a_spectrogram() {
+        let mut store = ChannelStore::new();
+        let rate = 20.0;
+        let data: Vec<f32> = (0..20 * 80)
+            .map(|i| {
+                let t = i as f64 / rate;
+                (2.0 * std::f64::consts::PI * 5.0 * t).sin() as f32
+            })
+            .collect();
+        put(&mut store, 0.0, rate, data);
+        let window = TimeWindow::Fixed { t0: 10.0, t1: 40.0 };
+        let overlay = crate::event::FrameOverlay::default();
+        let mut plain = Viewports::default();
+        plain.set(spectro_spec(window));
+        let mut filtered = Viewports::default();
+        let mut spec = spectro_spec(window);
+        spec.display.filter = WaveFilter::Highpass;
+        filtered.set(spec);
+        let now = 1_000.0;
+        let raw = plain.poll_frames(&store, now, &overlay);
+        let high = filtered.poll_frames(&store, now, &overlay);
+        let (_, raw_samples) = crate::frame::decode_frame(&raw[0]).unwrap();
+        let (_, high_samples) = crate::frame::decode_frame(&high[0]).unwrap();
+        assert!(raw_samples.iter().any(|v| v.is_finite()));
+        assert_eq!(raw_samples.len(), high_samples.len());
+        assert!(
+            raw_samples
+                .iter()
+                .zip(&high_samples)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+
+    #[test]
+    fn mixed_wave_and_spectrogram_frame_round_trips() {
+        let mut store = ChannelStore::new();
+        put(&mut store, 900.0, 20.0, vec![0.0; 20 * 400]);
+        let t0 = 1_000.0;
+        let t1 = 1_040.0;
+        let now = 2_000.0;
+        let mut ports = Viewports::default();
+        ports.set(ViewportSpec {
+            id: "main".into(),
+            rows: vec![
+                RowSpec {
+                    nslc: nslc("BHZ"),
+                    kind: RowKind::Spectrogram,
+                },
+                RowSpec {
+                    nslc: nslc("BHZ"),
+                    kind: RowKind::Wave,
+                },
+            ],
+            window: TimeWindow::Fixed { t0, t1 },
+            px_width: 100.0,
+            display: DisplayOptions::default(),
+        });
+        let frames = ports.poll_frames(&store, now, &crate::event::FrameOverlay::default());
+        assert_eq!(frames.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&frames[0]).unwrap();
+        let wave_dt = stable_dt((t1 - t0) / 100.0, None);
+        assert!((meta.dt - wave_dt).abs() < 1e-9);
+        let (vk0, vk1) = view_columns(ColumnGrid::new(wave_dt), TimeView { t0, t1 });
+        let (pk0, _) = padded_columns(vk0, vk1);
+        assert_eq!(meta.k0, pk0);
+        assert_eq!(meta.rows[0].mode, "spectrogram");
+        assert_eq!(meta.rows[1].mode, "columns");
+        assert!(meta.rows[1].grid.is_none());
+        let grid = meta.rows[0].grid.as_ref().unwrap();
+        assert!(grid.has_payload);
+        assert!((grid.dt - meta.dt).abs() > 1e-6);
+        assert_ne!(grid.k0, meta.k0);
+        assert_eq!(
+            meta.rows[0].count * 2,
+            grid.cols as usize * grid.bins as usize
+        );
+        assert_eq!(
+            samples.len(),
+            meta.rows.iter().map(|row| row.count * 2).sum::<usize>()
+        );
+        let again = crate::frame::encode_frame(&meta, &samples).unwrap();
+        let (back, values) = crate::frame::decode_frame(&again).unwrap();
+        assert_eq!(back, meta);
+        assert!(
+            samples
+                .iter()
+                .zip(&values)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(samples.iter().any(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn spectrogram_payload_cadence() {
+        let mut store = ChannelStore::new();
+        put(&mut store, 0.0, 20.0, vec![0.0; 20 * 90]);
+        let mut ports = Viewports::default();
+        ports.set(spectro_spec(TimeWindow::Live { span_s: 32.0 }));
+        let overlay = crate::event::FrameOverlay::default();
+
+        let first = ports.poll_frames(&store, 100.1, &overlay);
+        assert_eq!(first.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&first[0]).unwrap();
+        assert!(meta.rows[0].grid.as_ref().unwrap().has_payload);
+        assert!(samples.iter().any(|sample| sample.is_finite()));
+
+        assert!(ports.poll_frames(&store, 100.1, &overlay).is_empty());
+
+        let scrolled = ports.poll_frames(&store, 100.15, &overlay);
+        assert_eq!(scrolled.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&scrolled[0]).unwrap();
+        assert!(!meta.rows[0].grid.as_ref().unwrap().has_payload);
+        assert!(samples.is_empty());
+        assert_eq!(meta.rows[0].count, 0);
+
+        ports.set(spectro_spec(TimeWindow::Live { span_s: 32.0 }));
+        let forced = ports.poll_frames(&store, 100.25, &overlay);
+        assert_eq!(forced.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&forced[0]).unwrap();
+        assert!(meta.rows[0].grid.as_ref().unwrap().has_payload);
+        assert!(!samples.is_empty());
+
+        put(&mut store, 90.0, 20.0, vec![0.0; 20 * 70]);
+        ports.note_samples(&nslc("BHZ"), 90.0, 160.0);
+        let early = ports.poll_frames(&store, 100.35, &overlay);
+        assert_eq!(early.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&early[0]).unwrap();
+        assert!(!meta.rows[0].grid.as_ref().unwrap().has_payload);
+        assert!(samples.is_empty());
+
+        let later = ports.poll_frames(&store, 100.9, &overlay);
+        assert_eq!(later.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&later[0]).unwrap();
+        assert!(meta.rows[0].grid.as_ref().unwrap().has_payload);
+        assert!(samples.iter().any(|sample| sample.is_finite()));
     }
 }

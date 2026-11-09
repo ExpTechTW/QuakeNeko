@@ -326,6 +326,7 @@ fn render(slot: &mut HelicorderSlot, store: &ChannelStore, now: Epoch, layout: &
             coverage: line_coverage(store, &nslc, t_line, layout.line_s, now),
             picks: Vec::new(),
             arrivals: Vec::new(),
+            grid: None,
         });
     }
 
