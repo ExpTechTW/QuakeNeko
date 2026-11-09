@@ -2,6 +2,7 @@ import { defineConfig } from "@playwright/test"
 
 export default defineConfig({
   testDir: "./e2e",
+  testIgnore: process.env.MAP_SHOTS === "1" ? [] : ["**/map-shots.spec.ts"],
   fullyParallel: false,
   workers: 1,
   timeout: 30_000,

@@ -12,11 +12,19 @@ import {
 } from "@/engine/client.ts"
 import { decodeFrame, type Frame } from "@/engine/frame.ts"
 import { reportToEngine } from "@/engine/report.ts"
-import { addRow, initialSession, reduceNotice, type SessionState } from "@/engine/session.ts"
+import {
+  addRow,
+  initialSession,
+  reduceNotice,
+  type SessionState,
+} from "@/engine/session.ts"
 import { isLocale, readLocale, type Locale } from "@/i18n/index.ts"
 import { Inspector } from "@/event/Inspector.tsx"
+import { MapStage } from "@/map/MapStage.tsx"
 import { Shell } from "@/shell/Shell.tsx"
+import { ViewBar, type StageView } from "@/shell/ViewBar.tsx"
 import { WaveStage } from "@/wave/WaveStage.tsx"
+import { cn } from "cn"
 
 const VIEWPORT = "main"
 const LIVE_SPAN_S = 120
@@ -62,6 +70,8 @@ export function App({
   })
   const [version, setVersion] = useState("")
   const [event, setEvent] = useState<EventView | null>(null)
+  const [view, setView] = useState<StageView>("waves")
+  const [mapMounted, setMapMounted] = useState(false)
   const visibleEdges = useRef({ left: 0, span: LIVE_SPAN_S })
   const pxWidth = useDebounced(width, 80)
   const analyzing = event?.mode === "analyze"
@@ -83,7 +93,10 @@ export function App({
   }, [locale])
 
   useEffect(() => {
-    void engine.engineInfo().then(setVersion).catch(() => undefined)
+    void engine
+      .engineInfo()
+      .then(setVersion)
+      .catch(() => undefined)
   }, [engine])
 
   useEffect(() => {
@@ -176,47 +189,80 @@ export function App({
       }}
     >
       <div className="flex min-h-0 min-w-0 flex-1">
-        <WaveStage
-          engine={engine}
-          frame={frame}
-          arrivedAt={arrivedAt}
-          locale={locale}
-          filter={filter}
-          onFilter={setFilter}
-          timeWindow={shownWindow}
-          onTimeWindow={setTimeWindow}
-          onWidth={setWidth}
-          analyzing={analyzing}
-          visibleEdgesRef={visibleEdges}
-          onAnalyzeWindow={(t0, t1) => {
-            void engine.event({
-              type: "analyze_window",
-              channels: rows.map((row) => row.nslc),
-              t0,
-              t1,
-            })
-          }}
-          onPlacePick={(row, phase, time) => {
-            const r = rows[row]
-            if (r) {
-              void engine.event({
-                type: "place_pick",
-                nslc: r.nslc,
-                phase,
-                time,
-              })
-            }
-          }}
-          onEditPick={(row, command) => {
-            const r = rows[row]
-            if (r) {
-              void engine.event({ ...command, nslc: r.nslc })
-            }
-          }}
-          onEventCommand={(command) => {
-            void engine.event(command)
-          }}
-        />
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <ViewBar
+            locale={locale}
+            view={view}
+            onView={(next) => {
+              if (next === "map") {
+                setMapMounted(true)
+              }
+              setView(next)
+            }}
+          />
+          <div className="relative min-h-0 flex-1">
+            <div
+              className={cn(
+                "absolute inset-0 flex min-h-0 flex-col",
+                view !== "waves" && "hidden"
+              )}
+            >
+              <WaveStage
+                engine={engine}
+                frame={frame}
+                arrivedAt={arrivedAt}
+                locale={locale}
+                filter={filter}
+                onFilter={setFilter}
+                timeWindow={shownWindow}
+                onTimeWindow={setTimeWindow}
+                onWidth={setWidth}
+                analyzing={analyzing}
+                visibleEdgesRef={visibleEdges}
+                onAnalyzeWindow={(t0, t1) => {
+                  void engine.event({
+                    type: "analyze_window",
+                    channels: rows.map((row) => row.nslc),
+                    t0,
+                    t1,
+                  })
+                }}
+                onPlacePick={(row, phase, time) => {
+                  const r = rows[row]
+                  if (r) {
+                    void engine.event({
+                      type: "place_pick",
+                      nslc: r.nslc,
+                      phase,
+                      time,
+                    })
+                  }
+                }}
+                onEditPick={(row, command) => {
+                  const r = rows[row]
+                  if (r) {
+                    void engine.event({ ...command, nslc: r.nslc })
+                  }
+                }}
+                onEventCommand={(command) => {
+                  void engine.event(command)
+                }}
+              />
+            </div>
+            {mapMounted ? (
+              <div
+                className={cn("absolute inset-0", view !== "map" && "hidden")}
+              >
+                <MapStage
+                  locale={locale}
+                  stations={session.stations}
+                  origin={event?.origin ?? null}
+                  visible={view === "map"}
+                />
+              </div>
+            ) : null}
+          </div>
+        </div>
         {analyzing && event ? (
           <Inspector
             event={event}

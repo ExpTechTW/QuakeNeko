@@ -12,6 +12,9 @@ export default defineConfig({
       "@": resolve(import.meta.dirname, "./src"),
     },
   },
+  optimizeDeps: {
+    exclude: ["maplibre-gl"],
+  },
   clearScreen: false,
   server: {
     port: 1420,

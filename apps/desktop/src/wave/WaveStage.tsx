@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
-import { Tooltip } from "@base-ui/react/tooltip"
 import { Menu } from "@base-ui/react/menu"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
@@ -33,11 +32,12 @@ const OFFSET_S = 8 * 3600
 
 const FILTERS: WaveFilter[] = ["none", "highpass", "bandpass"]
 
-type PickEdit = Extract<EventCommand, { nslc: Nslc }> extends infer Command
-  ? Command extends { nslc: Nslc }
-    ? Omit<Command, "nslc">
+type PickEdit =
+  Extract<EventCommand, { nslc: Nslc }> extends infer Command
+    ? Command extends { nslc: Nslc }
+      ? Omit<Command, "nslc">
+      : never
     : never
-  : never
 
 export function WaveStage({
   engine,
@@ -311,14 +311,6 @@ export function WaveStage({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2">
-        <Button data-ui="control" size="xs" variant="secondary" aria-pressed>
-          {t("panel.waves")}
-        </Button>
-        <DisabledView
-          label={t("panel.helicorder")}
-          tip={t("tip.canvas_helicorder")}
-        />
-        <DisabledView label={t("panel.map")} tip={t("tip.canvas_map")} />
         {analyzing ? (
           <div className="ml-1 flex items-center rounded-lg border p-0.5">
             {(
@@ -793,30 +785,5 @@ export function WaveStage({
         </div>
       </div>
     </div>
-  )
-}
-
-function DisabledView({ label, tip }: { label: string; tip: string }) {
-  return (
-    <Tooltip.Root>
-      <Tooltip.Trigger
-        data-ui="control"
-        aria-disabled="true"
-        className={cn(
-          buttonVariants({ variant: "ghost", size: "xs" }),
-          "opacity-50"
-        )}
-        onClick={(event) => event.preventDefault()}
-      >
-        {label}
-      </Tooltip.Trigger>
-      <Tooltip.Portal>
-        <Tooltip.Positioner side="bottom">
-          <Tooltip.Popup className="z-50 rounded-md border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md">
-            {tip}
-          </Tooltip.Popup>
-        </Tooltip.Positioner>
-      </Tooltip.Portal>
-    </Tooltip.Root>
   )
 }

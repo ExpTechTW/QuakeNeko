@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { expect, test, type Page } from "@playwright/test"
 
 import { decodeFrame } from "../src/engine/frame.ts"
+import { assertLayout } from "./overlap.ts"
 
 /** Per row, held intervals as fractions of the recorded 120 s window. */
 const liveHeld = (() => {
@@ -42,75 +43,6 @@ const cases = [
   { width: 1920, height: 1080, theme: "dark", locale: "en" },
   { width: 1920, height: 1080, theme: "light", locale: "en" },
 ]
-
-async function assertLayout(page: Page) {
-  const problems = await page.evaluate(() => {
-    const nodes = [...document.querySelectorAll<HTMLElement>("[data-ui]")]
-    const found: string[] = []
-    const boxes = nodes.map((node) => {
-      const rect = node.getBoundingClientRect()
-      const text = (node.textContent || node.getAttribute("aria-label") || "")
-        .trim()
-        .slice(0, 40)
-      return { node, rect, name: `${node.getAttribute("data-ui")}:${text}` }
-    })
-    for (const item of boxes) {
-      const { rect } = item
-      if (rect.width < 1 || rect.height < 1) {
-        continue
-      }
-      let parent = item.node.parentElement
-      while (parent) {
-        const style = getComputedStyle(parent)
-        const hidden = (value: string) =>
-          value === "hidden" ||
-          value === "auto" ||
-          value === "scroll" ||
-          value === "clip"
-        if (
-          hidden(style.overflow) ||
-          hidden(style.overflowX) ||
-          hidden(style.overflowY)
-        ) {
-          const parentRect = parent.getBoundingClientRect()
-          if (
-            rect.left < parentRect.left - 1 ||
-            rect.right > parentRect.right + 1 ||
-            rect.top < parentRect.top - 1 ||
-            rect.bottom > parentRect.bottom + 1
-          ) {
-            found.push(`clipped ${item.name}`)
-          }
-          break
-        }
-        parent = parent.parentElement
-      }
-    }
-    for (let i = 0; i < boxes.length; i += 1) {
-      for (let j = i + 1; j < boxes.length; j += 1) {
-        const a = boxes[i]
-        const b = boxes[j]
-        if (a.node.contains(b.node) || b.node.contains(a.node)) {
-          continue
-        }
-        if (a.rect.width < 1 || b.rect.width < 1) {
-          continue
-        }
-        const x =
-          Math.min(a.rect.right, b.rect.right) -
-          Math.max(a.rect.left, b.rect.left)
-        const y =
-          Math.min(a.rect.bottom, b.rect.bottom) -
-          Math.max(a.rect.top, b.rect.top)
-        if (x > 1 && y > 1) {
-          found.push(`overlap ${a.name} | ${b.name}`)
-        }
-      }
-    }
-    return found
-  })
-  expect(problems).toEqual([])
-}
 
 /** Tick labels sit in the strip under the plot, clear of every row band. */
 async function assertAxisClearOfRows(page: Page) {
@@ -477,7 +409,9 @@ test("analyze freezes the visible window", async ({ page }) => {
   await page.locator("[data-analyze-window]").click()
   const sent = await page.evaluate(() => {
     const engine = window.__QN_ENGINE
-    const command = engine?.events.find((item) => item.type === "analyze_window")
+    const command = engine?.events.find(
+      (item) => item.type === "analyze_window"
+    )
     if (!command || command.type !== "analyze_window") {
       return null
     }
@@ -644,7 +578,9 @@ for (const width of [1280, 1920]) {
   })
 }
 
-test("a blocked locate button shows the translated reason", async ({ page }) => {
+test("a blocked locate button shows the translated reason", async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(
     "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
@@ -701,8 +637,19 @@ test("only one modal is open", async ({ page }) => {
 
 const ORIGIN_EPOCH = 1_794_145_828.031
 
-function locatedEvent(options: { unreliable?: boolean; rms?: number | null } = {}) {
-  const stations = ["KMNB", "NACB", "SSLB", "TPUB", "TWGB", "YHNB", "YULB", "MASB"]
+function locatedEvent(
+  options: { unreliable?: boolean; rms?: number | null } = {}
+) {
+  const stations = [
+    "KMNB",
+    "NACB",
+    "SSLB",
+    "TPUB",
+    "TWGB",
+    "YHNB",
+    "YULB",
+    "MASB",
+  ]
   return {
     mode: "analyze",
     window: { t0: ORIGIN_EPOCH - 30, t1: ORIGIN_EPOCH + 90 },
@@ -756,7 +703,10 @@ function locatedEvent(options: { unreliable?: boolean; rms?: number | null } = {
   }
 }
 
-async function showLocated(page: Page, options?: { unreliable?: boolean; rms?: number | null }) {
+async function showLocated(
+  page: Page,
+  options?: { unreliable?: boolean; rms?: number | null }
+) {
   const event = locatedEvent(options)
   await page.evaluate((event) => {
     window.__QN_ENGINE?.pushEvent({ type: "event", event })
@@ -789,14 +739,18 @@ async function assertOriginInside(page: Page) {
         found.push(`outside ${node.textContent?.trim().slice(0, 40)}`)
       }
     }
-    const rows = [...document.querySelectorAll<HTMLElement>("[data-arrivals] tbody tr")]
+    const rows = [
+      ...document.querySelectorAll<HTMLElement>("[data-arrivals] tbody tr"),
+    ]
     if (rows.length !== 8) {
       found.push(`arrival rows ${rows.length}`)
     }
     for (const row of rows) {
       const height = row.getBoundingClientRect().height
       const cell = row.querySelector("td")
-      const line = cell ? Number.parseFloat(getComputedStyle(cell).lineHeight) : 16
+      const line = cell
+        ? Number.parseFloat(getComputedStyle(cell).lineHeight)
+        : 16
       if (!Number.isFinite(line) || height > line + 12) {
         found.push(`row taller than one line (${height})`)
       }
@@ -822,7 +776,11 @@ for (const width of [1280, 1860]) {
       .locator("[data-origin] dt", { hasText: "ERH (horizontal error)" })
       .locator("xpath=following-sibling::dd[1]")
     await expect(erh).toHaveText("\u2014")
-    const missingTime = page.locator("[data-arrivals] tbody tr").nth(7).locator("td").nth(2)
+    const missingTime = page
+      .locator("[data-arrivals] tbody tr")
+      .nth(7)
+      .locator("td")
+      .nth(2)
     await expect(missingTime).toHaveText("\u2014")
     const missingResidual = page
       .locator("[data-arrivals] tbody tr")
@@ -867,9 +825,9 @@ async function placePicks(page: Page) {
 }
 
 async function tickXs(page: Page) {
-  return page.locator("[data-tick]").evaluateAll((nodes) =>
-    nodes.map((node) => node.getBoundingClientRect().x)
-  )
+  return page
+    .locator("[data-tick]")
+    .evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().x))
 }
 
 test("armed P places a pick without panning, and keys follow the crosshair", async ({
@@ -935,7 +893,8 @@ test("armed P places a pick without panning, and keys follow the crosshair", asy
   const yS = plot.y + ((3 + 0.5) / rowCount) * plot.height
   await page.mouse.move(xS, yS)
   await page.evaluate(
-    () => new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)))
+    () =>
+      new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)))
   )
   await page.keyboard.press("s")
   const picks = await placePicks(page)
@@ -1125,9 +1084,7 @@ test("3-D travel-time tables build from the inspector", async ({ page }) => {
   const build = page.getByRole("button", {
     name: "Build 3-D travel-time tables",
   })
-  const hint = page.getByText(
-    "No tables yet, so Locate will use the 1-D model"
-  )
+  const hint = page.getByText("No tables yet, so Locate will use the 1-D model")
   await expect(build).toHaveCount(0)
   await expect(hint).toHaveCount(0)
 

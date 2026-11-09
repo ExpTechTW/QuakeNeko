@@ -23,8 +23,11 @@ if (params.has("readback")) {
 declare global {
   interface Window {
     __QN_ENGINE?: MockEngine
+    __QN_EXPOSE_MAP?: boolean
   }
 }
+
+window.__QN_EXPOSE_MAP = true
 
 const engine = new MockEngine()
 window.__QN_ENGINE = engine

@@ -16,8 +16,7 @@ export interface RowSpec {
 }
 
 export type TimeWindow =
-  | { kind: "live"; span_s: number }
-  | { kind: "fixed"; t0: number; t1: number }
+  { kind: "live"; span_s: number } | { kind: "fixed"; t0: number; t1: number }
 
 export type WaveFilter = "none" | "highpass" | "bandpass"
 
@@ -26,7 +25,11 @@ export interface ViewportSpec {
   rows: RowSpec[]
   window: TimeWindow
   px_width: number
-  display: { utc_offset_secs: number; filter?: WaveFilter; axis_px_width?: number }
+  display: {
+    utc_offset_secs: number
+    filter?: WaveFilter
+    axis_px_width?: number
+  }
 }
 
 export interface StationChannel {
@@ -37,6 +40,8 @@ export interface StationChannel {
 export interface Station {
   id: { net: string; sta: string }
   name: string
+  lat?: number
+  lon?: number
   channels: StationChannel[]
 }
 
@@ -219,9 +224,7 @@ export class TauriEngine implements EngineClient {
 
   frameDrawn(frame: Frame): Promise<void> {
     const heldRows = frame.rows.filter((row) =>
-      row.coverage.some(
-        (span) => span.state === "held" && span.t1 > span.t0
-      )
+      row.coverage.some((span) => span.state === "held" && span.t1 > span.t0)
     ).length
     return invoke("frame_drawn", {
       report: { rows: frame.rows.length, heldRows },
