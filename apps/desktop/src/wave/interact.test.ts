@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 
-import { decodeFrame } from "@/engine/frame.ts"
+import { decodeFrame, type Row } from "@/engine/frame.ts"
 import { readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -10,6 +10,7 @@ import {
   coverageCaption,
   formatClock,
   liveEdgesAt,
+  markerLayout,
   rowLabel,
   sampleValue,
   zoomAbout,
@@ -50,6 +51,100 @@ it("labels loading, empty and failed, and skips the live tail", () => {
   expect(coverageCaption("failed")).toBe("failed")
   expect(coverageCaption("awaiting")).toBeNull()
   expect(coverageCaption("held")).toBeNull()
+})
+
+function markedRow(
+  picks: Row["picks"],
+  arrivals: Row["arrivals"]
+): Row {
+  return {
+    label: "TW.NACB..BHZ",
+    rate: 20,
+    yMin: -1,
+    yMax: 1,
+    latencyS: null,
+    mode: "columns",
+    count: 0,
+    coverage: [],
+    picks,
+    arrivals,
+    samples: new Float32Array(),
+  }
+}
+
+it("lays out picks and arrivals that fall inside the view", () => {
+  const edges = { left: 1000, span: 100 }
+  const laid = markerLayout(
+    markedRow(
+      [
+        { phase: "P", time: 1050, polarity: "up", weight: 1 },
+        { phase: "S", time: 990, polarity: "down", weight: 0 },
+        { phase: "S", time: 999, polarity: "up", weight: 1 },
+        { phase: "P", time: 1100, polarity: "unknown", weight: 1 },
+      ],
+      [
+        { phase: "S", time: 1000 },
+        { phase: "P", time: 1050.5 },
+        { phase: "P", time: 1051 },
+        { phase: "S", time: 1060 },
+        { phase: "P", time: 1080 },
+        { phase: "S", time: 1200 },
+      ]
+    ),
+    edges
+  )
+  expect(laid).toEqual([
+    {
+      kind: "pick",
+      phase: "P",
+      leftPercent: 50,
+      polarity: "up",
+      showLabel: true,
+    },
+    {
+      kind: "pick",
+      phase: "P",
+      leftPercent: 100,
+      polarity: "unknown",
+      showLabel: true,
+    },
+    {
+      kind: "arrival",
+      phase: "S",
+      leftPercent: 0,
+      polarity: "",
+      showLabel: false,
+    },
+    {
+      kind: "arrival",
+      phase: "P",
+      leftPercent: 50.5,
+      polarity: "",
+      showLabel: false,
+    },
+    {
+      kind: "arrival",
+      phase: "P",
+      leftPercent: 51,
+      polarity: "",
+      showLabel: false,
+    },
+    {
+      kind: "arrival",
+      phase: "S",
+      leftPercent: 60,
+      polarity: "",
+      showLabel: true,
+    },
+    {
+      kind: "arrival",
+      phase: "P",
+      leftPercent: 80,
+      polarity: "",
+      showLabel: true,
+    },
+  ])
+  expect(markerLayout(markedRow([], []), { left: 0, span: 0 })).toEqual([])
 })
 
 it("draws a coverage caption only when the visible span holds it", () => {

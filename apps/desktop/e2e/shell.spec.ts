@@ -383,6 +383,87 @@ test("live 120s light traces are continuous", async ({ page }) => {
   await assertTraceContinuity(page, liveHeld)
 })
 
+/** Header JSON plus the original sample payload, with marks on row 0. */
+function withRowMarks(file: Buffer): Buffer {
+  const view = new DataView(file.buffer, file.byteOffset, file.byteLength)
+  const jsonLen = view.getUint32(8, true)
+  const json = JSON.parse(file.subarray(12, 12 + jsonLen).toString("utf8")) as {
+    t0: number
+    rows: Record<string, unknown>[]
+  }
+  json.rows[0].picks = [
+    { phase: "P", time: json.t0 + 20, polarity: "up", weight: 1 },
+    { phase: "S", time: json.t0 + 40, polarity: "down", weight: 1 },
+  ]
+  json.rows[0].arrivals = [
+    { phase: "P", time: json.t0 + 30 },
+    { phase: "S", time: json.t0 + 70 },
+  ]
+  const encoded = Buffer.from(JSON.stringify(json), "utf8")
+  const pad = (4 - (encoded.length % 4)) % 4
+  const oldPad = (4 - (jsonLen % 4)) % 4
+  const payload = file.subarray(12 + jsonLen + oldPad)
+  const header = Buffer.alloc(12)
+  header.write("QNFR", 0, "ascii")
+  header.writeUInt16LE(1, 4)
+  header.writeUInt32LE(encoded.length, 8)
+  return Buffer.concat([header, encoded, Buffer.alloc(pad), payload])
+}
+
+test("picks and arrivals sit in the first row", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=light&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  const file = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), "fixtures/live-120s.bin")
+  )
+  const payload = withRowMarks(file).toString("base64")
+  await page.evaluate((encoded) => {
+    const binary = atob(encoded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    window.__QN_ENGINE?.pushFrame(bytes.buffer)
+  }, payload)
+  await expect(page.locator("[data-pick='P']")).toHaveCount(1)
+  await expect(page.locator("[data-pick='S']")).toHaveCount(1)
+  await expect(page.locator("[data-arrival='P']")).toHaveCount(1)
+  await expect(page.locator("[data-arrival='S']")).toHaveCount(1)
+  const problems = await page.evaluate(() => {
+    const plot = document.querySelector("[data-plot]")
+    if (!(plot instanceof HTMLElement)) {
+      return ["missing plot"]
+    }
+    const rows = Math.max(1, document.querySelectorAll("[data-row]").length)
+    const plotRect = plot.getBoundingClientRect()
+    const bandBottom = plotRect.top + plotRect.height / rows
+    const found: string[] = []
+    for (const mark of document.querySelectorAll<HTMLElement>(
+      "[data-pick], [data-arrival]"
+    )) {
+      const rect = mark.getBoundingClientRect()
+      if (
+        rect.top < plotRect.top - 1 ||
+        rect.bottom > bandBottom + 1 ||
+        rect.left < plotRect.left - 1 ||
+        rect.right > plotRect.right + 1 ||
+        rect.height < 1
+      ) {
+        found.push(
+          `${mark.dataset.pick ? "pick" : "arrival"} ${
+            mark.dataset.pick ?? mark.dataset.arrival ?? ""
+          } outside row 0`
+        )
+      }
+    }
+    return found
+  })
+  expect(problems).toEqual([])
+})
+
 test("analyze freezes the visible window", async ({ page }) => {
   const file = readFileSync(
     resolve(dirname(fileURLToPath(import.meta.url)), "fixtures/live-120s.bin")

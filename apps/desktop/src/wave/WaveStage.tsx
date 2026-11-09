@@ -15,6 +15,7 @@ import {
   formatClock,
   formatValue,
   liveEdgesAt,
+  markerLayout,
   panBy,
   rowLabel,
   sampleValue,
@@ -403,6 +404,58 @@ export function WaveStage({
                     }}
                   >
                     {text}
+                  </div>
+                )
+              })
+            )}
+            {frame?.rows.map((row, index) =>
+              markerLayout(row, edges).map((mark) => {
+                const band = {
+                  top: `${(index / rowCount) * 100}%`,
+                  height: `${100 / rowCount}%`,
+                  left: `${mark.leftPercent}%`,
+                }
+                if (mark.kind === "pick") {
+                  const arrow =
+                    mark.polarity === "up"
+                      ? "▲"
+                      : mark.polarity === "down"
+                        ? "▼"
+                        : ""
+                  return (
+                    <div
+                      key={`${row.label}-pick-${mark.phase}-${mark.leftPercent}`}
+                      data-pick={mark.phase}
+                      className={cn(
+                        "pointer-events-none absolute w-[2px]",
+                        mark.phase === "P" ? "bg-red-500" : "bg-emerald-500"
+                      )}
+                      style={band}
+                    >
+                      <span className="absolute top-0 left-1 text-[10px] leading-none whitespace-nowrap">
+                        {mark.phase}
+                        {arrow}
+                      </span>
+                    </div>
+                  )
+                }
+                return (
+                  <div
+                    key={`${row.label}-arrival-${mark.phase}-${mark.leftPercent}`}
+                    data-arrival={mark.phase}
+                    className={cn(
+                      "pointer-events-none absolute border-l border-dashed",
+                      mark.phase === "P"
+                        ? "border-red-500/60"
+                        : "border-emerald-500/60"
+                    )}
+                    style={band}
+                  >
+                    {mark.showLabel ? (
+                      <span className="absolute top-0 left-1 text-[10px] leading-none whitespace-nowrap">
+                        {mark.phase}*
+                      </span>
+                    ) : null}
                   </div>
                 )
               })

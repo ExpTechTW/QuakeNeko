@@ -131,6 +131,63 @@ export function coverageCaption(state: string): CoverageCaption | null {
   return null
 }
 
+export interface MarkerPlacement {
+  kind: "pick" | "arrival"
+  phase: string
+  leftPercent: number
+  polarity: string
+  showLabel: boolean
+}
+
+/** Marks whose time falls inside `[left, left + span]`. */
+export function markerLayout(
+  row: Row,
+  edges: { left: number; span: number }
+): MarkerPlacement[] {
+  if (!(edges.span > 0)) {
+    return []
+  }
+  const right = edges.left + edges.span
+  const placed: MarkerPlacement[] = []
+  for (const pick of row.picks) {
+    if (!inside(pick.time, edges.left, right)) {
+      continue
+    }
+    placed.push({
+      kind: "pick",
+      phase: pick.phase,
+      leftPercent: percent(pick.time, edges.left, edges.span),
+      polarity: pick.polarity,
+      showLabel: true,
+    })
+  }
+  for (const arrival of row.arrivals) {
+    if (!inside(arrival.time, edges.left, right)) {
+      continue
+    }
+    const nearPick = row.picks.some(
+      (pick) =>
+        pick.phase === arrival.phase && Math.abs(pick.time - arrival.time) <= 1
+    )
+    placed.push({
+      kind: "arrival",
+      phase: arrival.phase,
+      leftPercent: percent(arrival.time, edges.left, edges.span),
+      polarity: "",
+      showLabel: !nearPick,
+    })
+  }
+  return placed
+}
+
+function inside(time: number, left: number, right: number): boolean {
+  return Number.isFinite(time) && time >= left && time <= right
+}
+
+function percent(time: number, left: number, span: number): number {
+  return ((time - left) / span) * 100
+}
+
 /** The visible span is wide enough for the whole caption, including padding. */
 export function captionFits(
   visibleFraction: number,

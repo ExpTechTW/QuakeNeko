@@ -42,8 +42,82 @@ it("decodes the golden frame field for field without copying samples", () => {
   expect(row.mode).toBe("columns")
   expect(row.count).toBe(2)
   expect(row.coverage).toEqual([{ state: "held", t0: 900, t1: 1000 }])
+  expect(row.picks).toEqual([])
+  expect(row.arrivals).toEqual([])
   expect(Array.from(row.samples)).toEqual([1, 2.5, -3, 4])
   expect(row.samples.buffer).toBe(buffer)
   expect(coverageSeconds(row, "held")).toBe(100)
   expect(coverageSeconds(row, "empty")).toBe(0)
+})
+
+function encodeFrame(meta: object, samples: number[]): ArrayBuffer {
+  const json = new TextEncoder().encode(JSON.stringify(meta))
+  const pad = (4 - (json.length % 4)) % 4
+  const buffer = new ArrayBuffer(12 + json.length + pad + samples.length * 4)
+  const bytes = new Uint8Array(buffer)
+  bytes.set([0x51, 0x4e, 0x46, 0x52])
+  const view = new DataView(buffer)
+  view.setUint16(4, 1, true)
+  view.setUint32(8, json.length, true)
+  bytes.set(json, 12)
+  const payload = new Float32Array(buffer, 12 + json.length + pad)
+  payload.set(samples)
+  return buffer
+}
+
+it("decodes picks and arrivals, and defaults when they are omitted", () => {
+  const row = {
+    label: "TW.NACB..BHZ",
+    rate: 20,
+    y_min: -1,
+    y_max: 1,
+    latency_s: null,
+    mode: "columns",
+    count: 1,
+    coverage: [{ state: "held", t0: 100, t1: 200 }],
+  }
+  const meta = {
+    viewport: "main",
+    now: 200,
+    t0: 100,
+    t1: 200,
+    dt: 1,
+    k0: 100,
+    rows: [row],
+    ticks: [],
+  }
+  const plain = decodeFrame(encodeFrame(meta, [1, 2]))
+  expect(plain.rows[0].picks).toEqual([])
+  expect(plain.rows[0].arrivals).toEqual([])
+
+  const marked = decodeFrame(
+    encodeFrame(
+      {
+        ...meta,
+        rows: [
+          {
+            ...row,
+            picks: [
+              { phase: "P", time: 150, polarity: "up", weight: 2 },
+              { phase: "S", time: 160, polarity: "down", weight: 1 },
+            ],
+            arrivals: [
+              { phase: "P", time: 151 },
+              { phase: "S", time: 170 },
+            ],
+          },
+        ],
+      },
+      [1, 2]
+    )
+  )
+  expect(marked.rows[0].picks).toEqual([
+    { phase: "P", time: 150, polarity: "up", weight: 2 },
+    { phase: "S", time: 160, polarity: "down", weight: 1 },
+  ])
+  expect(marked.rows[0].arrivals).toEqual([
+    { phase: "P", time: 151 },
+    { phase: "S", time: 170 },
+  ])
+  expect(Array.from(marked.rows[0].samples)).toEqual([1, 2])
 })

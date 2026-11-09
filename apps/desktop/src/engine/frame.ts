@@ -12,6 +12,18 @@ export interface Tick {
   label: string | null
 }
 
+export interface PickMark {
+  phase: string
+  time: number
+  polarity: string
+  weight: number
+}
+
+export interface ArrivalMark {
+  phase: string
+  time: number
+}
+
 export interface Row {
   label: string
   rate: number
@@ -21,6 +33,8 @@ export interface Row {
   mode: "columns" | "polyline"
   count: number
   coverage: CoverageSpan[]
+  picks: PickMark[]
+  arrivals: ArrivalMark[]
   /** `count` pairs. A view of the frame buffer, not a copy. */
   samples: Float32Array
 }
@@ -45,6 +59,8 @@ interface RowJson {
   mode: string
   count: number
   coverage: CoverageSpan[]
+  picks?: PickMark[]
+  arrivals?: ArrivalMark[]
 }
 
 interface TickJson {
@@ -146,6 +162,8 @@ export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
       mode,
       count,
       coverage: row.coverage,
+      picks: row.picks ?? [],
+      arrivals: row.arrivals ?? [],
       samples: slice,
     } satisfies Row
   })
