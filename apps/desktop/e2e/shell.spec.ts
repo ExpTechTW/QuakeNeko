@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs"
+import { mkdirSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -697,4 +697,163 @@ test("only one modal is open", async ({ page }) => {
   await page.keyboard.press("Control+k")
   await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
   await expect(page.locator("[data-overlay=modal]")).toHaveCount(1)
+})
+
+const ORIGIN_EPOCH = 1_794_145_828.031
+
+function locatedEvent(options: { unreliable?: boolean; rms?: number | null } = {}) {
+  const stations = ["KMNB", "NACB", "SSLB", "TPUB", "TWGB", "YHNB", "YULB", "MASB"]
+  return {
+    mode: "analyze",
+    window: { t0: ORIGIN_EPOCH - 30, t1: ORIGIN_EPOCH + 90 },
+    channels: [],
+    picks: stations.slice(0, 7).map((sta, index) => ({
+      nslc: `TW.${sta}..BHZ`,
+      phase: index % 5 === 0 ? "S" : "P",
+      time: ORIGIN_EPOCH + index,
+      uncertainty: null,
+      weight: 1,
+      polarity: "unknown",
+      source: "manual",
+    })),
+    origin: {
+      time: ORIGIN_EPOCH,
+      lat: 22.8882,
+      lon: 121.3958,
+      depth_km: 13.31,
+      rms: options.rms === undefined ? 0.006 : options.rms,
+      erh_km: null,
+      erz_km: 1.25,
+      gap_deg: 180,
+      dmin_km: 12.4,
+      quality: "C",
+      quality_fit: "B",
+      quality_geometry: "C",
+      n_stations: 5,
+      n_p: 6,
+      n_s: 2,
+      velocity_model: "taiwan_h14_1d",
+      unreliable: options.unreliable ?? false,
+      arrivals: stations.map((sta, index) => ({
+        nslc: `TW.${sta}..BHZ`,
+        phase: index % 5 === 0 ? "S" : "P",
+        distance_km: 20 + index,
+        azimuth: 10 * index,
+        residual: index === 3 ? null : (index - 3) * 0.05,
+        weight: index === 3 ? null : 1,
+        used: true,
+      })),
+    },
+    magnitudes: [{ mag_type: "ML", value: 4.21, uncertainty: 0.12, n_used: 5 }],
+    start: null,
+    prerequisites: { locate: null, autopick: null, magnitudes: null },
+    pending: null,
+    message: null,
+    rejected: null,
+    associated: null,
+    tables: { requested: 0, ready: 0, pending: 0, building: 0, failed: 0 },
+    fallback_1d: false,
+  }
+}
+
+async function showLocated(page: Page, options?: { unreliable?: boolean; rms?: number | null }) {
+  const event = locatedEvent(options)
+  await page.evaluate((event) => {
+    window.__QN_ENGINE?.pushEvent({ type: "event", event })
+  }, event)
+  await expect(page.locator("[data-origin]")).toBeVisible()
+}
+
+async function assertOriginInside(page: Page) {
+  const problems = await page.evaluate(() => {
+    const inspector = document.querySelector("[data-inspector]")
+    if (!(inspector instanceof HTMLElement)) {
+      return ["missing inspector"]
+    }
+    const box = inspector.getBoundingClientRect()
+    const found: string[] = []
+    const nodes = inspector.querySelectorAll<HTMLElement>(
+      "[data-origin] dt, [data-origin] dd, [data-origin-warning], [data-arrivals] th, [data-arrivals] td, h3, p"
+    )
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect()
+      if (rect.width < 1 || rect.height < 1) {
+        continue
+      }
+      if (
+        rect.left < box.left - 1 ||
+        rect.right > box.right + 1 ||
+        rect.top < box.top - 1 ||
+        rect.bottom > box.bottom + 1
+      ) {
+        found.push(`outside ${node.textContent?.trim().slice(0, 40)}`)
+      }
+    }
+    const rows = [...document.querySelectorAll<HTMLElement>("[data-arrivals] tbody tr")]
+    if (rows.length !== 8) {
+      found.push(`arrival rows ${rows.length}`)
+    }
+    for (const row of rows) {
+      const height = row.getBoundingClientRect().height
+      const cell = row.querySelector("td")
+      const line = cell ? Number.parseFloat(getComputedStyle(cell).lineHeight) : 16
+      if (!Number.isFinite(line) || height > line + 12) {
+        found.push(`row taller than one line (${height})`)
+      }
+    }
+    return found
+  })
+  expect(problems).toEqual([])
+}
+
+for (const width of [1280, 1860]) {
+  test(`origin result fits the inspector at ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 1100 })
+    await page.goto(
+      "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+    )
+    await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+    await showLocated(page)
+    await expect(page.locator("[data-origin]")).toContainText(
+      "2026-11-08 13:50:28.031 UTC"
+    )
+    await expect(page.locator("[data-arrivals] tbody tr")).toHaveCount(8)
+    const erh = page
+      .locator("[data-origin] dt", { hasText: "ERH (horizontal error)" })
+      .locator("xpath=following-sibling::dd[1]")
+    await expect(erh).toHaveText("\u2014")
+    const missingTime = page.locator("[data-arrivals] tbody tr").nth(7).locator("td").nth(2)
+    await expect(missingTime).toHaveText("\u2014")
+    const missingResidual = page
+      .locator("[data-arrivals] tbody tr")
+      .nth(3)
+      .locator("td")
+      .nth(3)
+    await expect(missingResidual).toHaveText("\u2014")
+    await assertOriginInside(page)
+    if (width === 1280) {
+      const shotDir =
+        "/private/tmp/claude-501/-Users-yuyu1015-Documents-GitHub-QuakeNeko/e005810c-34fb-477f-9d2b-fc1e6d2350dd/scratchpad/shots-inspector"
+      mkdirSync(shotDir, { recursive: true })
+      await page.locator("[data-inspector]").screenshot({
+        path: `${shotDir}/origin-1280.png`,
+      })
+    }
+  })
+}
+
+test("an unreliable origin shows the warning", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1100 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await showLocated(page, { unreliable: true, rms: 4.2 })
+  await expect(page.locator("[data-origin-warning]")).toHaveText(
+    "Unreliable location: RMS too large"
+  )
+  await showLocated(page, { unreliable: true, rms: null })
+  await expect(page.locator("[data-origin-warning]")).toHaveText(
+    "Unreliable location: errors undetermined"
+  )
 })

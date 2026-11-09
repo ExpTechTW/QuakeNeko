@@ -1,0 +1,42 @@
+import { expect, it } from "vitest"
+
+import { fixed, qualityText, signed, utcStamp } from "./format.ts"
+
+it("formats determined numbers and leaves the rest as an em dash", () => {
+  expect(fixed(1.234, 2)).toBe("1.23")
+  expect(fixed(13.31, 1)).toBe("13.3")
+  expect(fixed(null, 2)).toBe("\u2014")
+  expect(fixed(Number.NaN, 1)).toBe("\u2014")
+  expect(fixed(Number.POSITIVE_INFINITY, 0)).toBe("\u2014")
+})
+
+it("signs a residual with a plus or a real minus", () => {
+  expect(signed(0.25, 2)).toBe("+0.25")
+  expect(signed(-1.5, 2)).toBe("\u22121.50")
+  expect(signed(-0.004, 2)).toBe("\u22120.00")
+  expect(signed(null, 2)).toBe("\u2014")
+  expect(signed(Number.NaN, 1)).toBe("\u2014")
+})
+
+it("stamps known UTC epochs, including a leap day", () => {
+  expect(utcStamp(null)).toBe("\u2014")
+  expect(utcStamp(Number.NaN)).toBe("\u2014")
+  expect(utcStamp(0)).toBe("1970-01-01 00:00:00.000 UTC")
+  expect(utcStamp(1_709_164_800)).toBe("2024-02-29 00:00:00.000 UTC")
+  expect(utcStamp(1_794_145_828.031)).toBe("2026-11-08 13:50:28.031 UTC")
+})
+
+it("appends fit and geometry only when both are A–D", () => {
+  expect(
+    qualityText({ quality: "C", quality_fit: "B", quality_geometry: "C" })
+  ).toBe("C (BC)")
+  expect(
+    qualityText({ quality: "D", quality_fit: "AA", quality_geometry: "B" })
+  ).toBe("D")
+  expect(
+    qualityText({ quality: "C", quality_fit: "A", quality_geometry: "" })
+  ).toBe("C")
+  expect(
+    qualityText({ quality: "B", quality_fit: "a", quality_geometry: "A" })
+  ).toBe("B")
+})

@@ -1,9 +1,11 @@
-import { useState } from "react"
+import { Fragment, useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
+import { formatClock } from "@/wave/interact.ts"
+import { fixed, qualityText, signed, utcStamp } from "./format.ts"
 
 const MODELS: { value: string; label: string }[] = [
   { value: "taiwan_h14_1d", label: "Taiwan H14 1-D" },
@@ -101,8 +103,168 @@ export function Inspector({
           onClick={() => onEvent({ type: "compute_magnitudes" })}
         />
       </div>
+      {event.origin ? <OriginResult event={event} t={t} /> : null}
     </aside>
   )
+}
+
+function OriginResult({
+  event,
+  t,
+}: {
+  event: EventView
+  t: (key: string) => string
+}) {
+  const origin = event.origin
+  if (!origin) {
+    return null
+  }
+  const rows: { label: string; value: string }[] = [
+    { label: t("inspector.origin_time"), value: utcStamp(origin.time) },
+    {
+      label: t("inspector.lat_lon"),
+      value: `${quantity(origin.lat, 4, "°N")}  ${quantity(origin.lon, 4, "°E")}`,
+    },
+    { label: t("inspector.depth"), value: quantity(origin.depth_km, 1, " km") },
+    { label: t("inspector.rms"), value: quantity(origin.rms, 3, " s") },
+    { label: t("inspector.erh"), value: quantity(origin.erh_km, 2, " km") },
+    { label: t("inspector.erz"), value: quantity(origin.erz_km, 2, " km") },
+    { label: t("inspector.gap"), value: quantity(origin.gap_deg, 0, "°") },
+    { label: t("inspector.dmin"), value: quantity(origin.dmin_km, 1, " km") },
+    {
+      label: t("inspector.phases"),
+      value: `${origin.n_p} P / ${origin.n_s} S`,
+    },
+    { label: t("inspector.stations"), value: String(origin.n_stations) },
+    { label: t("inspector.quality"), value: qualityText(origin) },
+    { label: t("inspector.velocity_model"), value: origin.velocity_model },
+  ]
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      {origin.unreliable ? (
+        <p data-origin-warning className="text-sm text-destructive">
+          {origin.rms !== null && origin.rms > 3
+            ? t("inspector.unreliable_rms")
+            : t("inspector.unreliable_errors")}
+        </p>
+      ) : null}
+      <h3 className="text-sm font-medium">{t("inspector.origin")}</h3>
+      <dl
+        data-origin
+        className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,max-content)] items-baseline gap-x-2 gap-y-1 text-xs"
+      >
+        {rows.map((row) => (
+          <Fragment key={row.label}>
+            <dt className="text-muted-foreground">{row.label}</dt>
+            <dd
+              title={row.value}
+              className="min-w-0 truncate text-right font-mono tabular-nums whitespace-nowrap"
+            >
+              {row.value}
+            </dd>
+          </Fragment>
+        ))}
+      </dl>
+      {event.magnitudes.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-1">
+          <h3 className="text-sm font-medium">{t("inspector.magnitudes")}</h3>
+          {event.magnitudes.map((mag) => {
+            const line = `${mag.mag_type} ${fixed(mag.value, 2)} ± ${fixed(mag.uncertainty, 2)} (n = ${mag.n_used})`
+            return (
+              <p
+                key={line}
+                title={line}
+                className="truncate font-mono text-xs tabular-nums whitespace-nowrap"
+              >
+                {line}
+              </p>
+            )
+          })}
+        </div>
+      ) : null}
+      {origin.arrivals.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-1">
+          <h3 className="text-sm font-medium">{t("inspector.arrivals")}</h3>
+          <div className="min-w-0 overflow-x-auto">
+            <table data-arrivals className="w-max min-w-full text-xs">
+              <thead>
+                <tr className="text-muted-foreground">
+                  <th className="px-1 py-0.5 text-left font-medium whitespace-nowrap">
+                    {t("inspector.col_station")}
+                  </th>
+                  <th className="px-1 py-0.5 text-left font-medium whitespace-nowrap">
+                    {t("inspector.col_phase")}
+                  </th>
+                  <th className="px-1 py-0.5 text-right font-medium whitespace-nowrap">
+                    {t("inspector.col_time")}
+                  </th>
+                  <th className="px-1 py-0.5 text-right font-medium whitespace-nowrap">
+                    {t("inspector.col_residual")}
+                  </th>
+                  <th className="px-1 py-0.5 text-right font-medium whitespace-nowrap">
+                    {t("inspector.col_weight")}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {origin.arrivals.map((arrival, index) => (
+                  <tr key={`${arrival.nslc}-${arrival.phase ?? ""}-${index}`}>
+                    <td className="px-1 py-0.5 whitespace-nowrap">
+                      {stationChannel(arrival.nslc)}
+                    </td>
+                    <td className="px-1 py-0.5 whitespace-nowrap">
+                      {arrival.phase ?? "\u2014"}
+                    </td>
+                    <td className="px-1 py-0.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      {arrivalTime(event, arrival.nslc, arrival.phase)}
+                    </td>
+                    <td className="px-1 py-0.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      {signed(arrival.residual, 2)}
+                    </td>
+                    <td className="px-1 py-0.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      {fixed(arrival.weight, 2)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function quantity(value: number | null, digits: number, suffix: string): string {
+  const text = fixed(value, digits)
+  return text === "\u2014" ? text : `${text}${suffix}`
+}
+
+function stationChannel(nslc: string): string {
+  const parts = nslc.split(".")
+  const sta = parts[1]
+  const cha = parts[parts.length - 1]
+  if (!sta || !cha) {
+    return nslc
+  }
+  return `${sta}.${cha}`
+}
+
+function arrivalTime(
+  event: EventView,
+  nslc: string,
+  phase: string | null
+): string {
+  if (!phase) {
+    return "\u2014"
+  }
+  const pick = event.picks.find(
+    (item) => item.nslc === nslc && item.phase === phase
+  )
+  if (!pick) {
+    return "\u2014"
+  }
+  return formatClock(pick.time, 0)
 }
 
 function reasonText(

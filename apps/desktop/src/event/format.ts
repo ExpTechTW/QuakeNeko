@@ -1,0 +1,75 @@
+const DASH = "\u2014"
+const MINUS = "\u2212"
+
+/** Fixed-point, or an em dash when the number was not determined. */
+export function fixed(value: number | null, digits: number): string {
+  if (value === null || !Number.isFinite(value)) {
+    return DASH
+  }
+  return value.toFixed(digits)
+}
+
+/** Like `fixed`, with a leading `+` or a real minus sign. */
+export function signed(value: number | null, digits: number): string {
+  if (value === null || !Number.isFinite(value)) {
+    return DASH
+  }
+  const text = Math.abs(value).toFixed(digits)
+  return value < 0 ? `${MINUS}${text}` : `+${text}`
+}
+
+/** `YYYY-MM-DD HH:MM:SS.sss UTC` from a UTC epoch, or an em dash. */
+export function utcStamp(epoch: number | null): string {
+  if (epoch === null || !Number.isFinite(epoch)) {
+    return DASH
+  }
+  let millis = Math.round(epoch * 1000)
+  const day = 86_400_000
+  let days = Math.floor(millis / day)
+  millis -= days * day
+  if (millis < 0) {
+    days -= 1
+    millis += day
+  }
+  const date = civilFromDays(days)
+  const milli = millis % 1000
+  const secs = Math.floor(millis / 1000)
+  const ss = secs % 60
+  const mm = Math.floor(secs / 60) % 60
+  const hh = Math.floor(secs / 3600)
+  const pad = (n: number, width: number) => String(n).padStart(width, "0")
+  return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}.${pad(milli, 3)} UTC`
+}
+
+/** Quality letter, plus `(fit geometry)` when both are A–D. */
+export function qualityText(origin: {
+  quality: string
+  quality_fit: string
+  quality_geometry: string
+}): string {
+  if (isGrade(origin.quality_fit) && isGrade(origin.quality_geometry)) {
+    return `${origin.quality} (${origin.quality_fit}${origin.quality_geometry})`
+  }
+  return origin.quality
+}
+
+function isGrade(letter: string): boolean {
+  return letter.length === 1 && letter >= "A" && letter <= "D"
+}
+
+/** Howard Hinnant's civil_from_days. `days` is the UTC day count since 1970-01-01. */
+function civilFromDays(days: number): { y: number; m: number; d: number } {
+  const z = days + 719468
+  const era = Math.trunc((z >= 0 ? z : z - 146096) / 146097)
+  const doe = z - era * 146097
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) /
+      365
+  )
+  const y = yoe + era * 400
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100))
+  const mp = Math.floor((5 * doy + 2) / 153)
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1
+  const m = mp + (mp < 10 ? 3 : -9)
+  return { y: y + (m <= 2 ? 1 : 0), m, d }
+}
