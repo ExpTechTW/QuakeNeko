@@ -1,0 +1,30 @@
+{
+ "samples": 3001,
+ "channels": 3,
+ "k": 6,
+ "synthetic": {
+  "file": "windows.f32",
+  "count": 3,
+  "names": [
+   "noise x1e4 (default_rng(0))",
+   "noise x100 + P burst Z@1200 + S burst N/E@1900",
+   "zeros"
+  ]
+ },
+ "real": {
+  "station": "ECB.i32",
+  "offsets": [
+   0,
+   10424,
+   10259
+  ],
+  "names": [
+   "quiet",
+   "around P",
+   "around S"
+  ]
+ },
+ "ort_out": "ort_out.f32",
+ "onnxruntime": "1.26.0",
+ "max_abs_ort_vs_torch": 1.3709068298339844e-06
+}

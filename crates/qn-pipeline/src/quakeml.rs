@@ -1,0 +1,463 @@
+//! A basic QuakeML 1.2 (BED) writer: events with their picks, origin and
+//! arrivals, and magnitudes with station magnitudes.
+//!
+//! Units follow QuakeML: depths and horizontal uncertainties in metres,
+//! arrival distances in degrees, times as ISO 8601 UTC with microseconds.
+//! Values QuakeNeko does not know (NaN) are left out. Resource identifiers
+//! are `smi:local/quakeneko/<event id>/…` (the event's position in the list
+//! when it has no id). Picks made by hand are `manual`, others `automatic`;
+//! an origin is `manual` when any of its picks is.
+
+use std::fmt::Write as _;
+
+use qn_core::{Epoch, Event, MagType, Nslc, Onset, PickSource, Polarity, geo, time};
+
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&apos;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// A resource-identifier-safe form of `s`.
+fn rid(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.~*()+?=#;".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// ISO 8601 UTC rounded to the microsecond.
+fn iso(t: Epoch) -> String {
+    let us = (t * 1e6).round() as i64;
+    let (s, f) = (us.div_euclid(1_000_000), us.rem_euclid(1_000_000));
+    format!("{}.{f:06}Z", time::format(s as f64, "%Y-%m-%dT%H:%M:%S"))
+}
+
+fn quantity(out: &mut String, indent: &str, name: &str, value: f64, unc: Option<f64>) {
+    if !value.is_finite() {
+        return;
+    }
+    let _ = write!(out, "{indent}<{name}><value>{value}</value>");
+    if let Some(u) = unc.filter(|u| u.is_finite() && *u >= 0.0) {
+        let _ = write!(out, "<uncertainty>{u}</uncertainty>");
+    }
+    let _ = writeln!(out, "</{name}>");
+}
+
+fn simple(out: &mut String, indent: &str, name: &str, value: impl std::fmt::Display) {
+    let _ = writeln!(out, "{indent}<{name}>{}</{name}>", esc(&value.to_string()));
+}
+
+fn waveform_id(n: &Nslc) -> String {
+    format!(
+        "<waveformID networkCode=\"{}\" stationCode=\"{}\" locationCode=\"{}\" channelCode=\"{}\"/>",
+        esc(&n.net),
+        esc(&n.sta),
+        esc(&n.loc),
+        esc(&n.cha)
+    )
+}
+
+fn mag_type(t: MagType) -> &'static str {
+    match t {
+        MagType::ML => "ML",
+        MagType::Md => "Md",
+        MagType::Mw => "Mw",
+        MagType::Mpd => "Mpd",
+    }
+}
+
+fn write_event(out: &mut String, e: &Event, n: usize) {
+    let id = if e.id.trim().is_empty() {
+        format!("event-{n}")
+    } else {
+        rid(e.id.trim())
+    };
+    let base = format!("smi:local/quakeneko/{id}");
+    let i1 = "    ";
+    let i2 = "      ";
+    let i3 = "        ";
+    let _ = writeln!(out, "  <event publicID=\"{base}\">");
+    if e.origin.is_some() {
+        simple(out, i1, "preferredOriginID", format!("{base}/origin"));
+    }
+    if let Some(m) = e.preferred_magnitude()
+        && let Some(k) = e.magnitudes.iter().position(|x| std::ptr::eq(x, m))
+    {
+        simple(
+            out,
+            i1,
+            "preferredMagnitudeID",
+            format!("{base}/magnitude/{k}"),
+        );
+    }
+    simple(out, i1, "type", "earthquake");
+    if !e.comment.trim().is_empty() {
+        let _ = writeln!(
+            out,
+            "{i1}<comment><text>{}</text></comment>",
+            esc(e.comment.trim())
+        );
+    }
+    for (k, p) in e.picks.iter().enumerate() {
+        if !p.time.is_finite() {
+            continue;
+        }
+        let _ = writeln!(out, "{i1}<pick publicID=\"{base}/pick/{k}\">");
+        let unc = (p.uncertainty.is_finite() && p.uncertainty > 0.0).then_some(p.uncertainty);
+        let _ = write!(out, "{i2}<time><value>{}</value>", iso(p.time));
+        if let Some(u) = unc {
+            let _ = write!(out, "<uncertainty>{u}</uncertainty>");
+        }
+        let _ = writeln!(out, "</time>");
+        let _ = writeln!(out, "{i2}{}", waveform_id(&p.nslc));
+        let onset = match p.onset {
+            Onset::Impulsive => "impulsive",
+            Onset::Emergent => "emergent",
+            Onset::Questionable => "questionable",
+        };
+        simple(out, i2, "onset", onset);
+        simple(out, i2, "phaseHint", p.phase);
+        match p.polarity {
+            Polarity::Up => simple(out, i2, "polarity", "positive"),
+            Polarity::Down => simple(out, i2, "polarity", "negative"),
+            Polarity::Unknown => {}
+        }
+        let (mode, method) = match &p.source {
+            PickSource::Manual => ("manual", None),
+            PickSource::StaLta => ("automatic", Some("sta_lta_aic".to_owned())),
+            PickSource::Ml(m) => ("automatic", Some(rid(m))),
+        };
+        if let Some(m) = method {
+            simple(
+                out,
+                i2,
+                "methodID",
+                format!("smi:local/quakeneko/method/{m}"),
+            );
+        }
+        simple(out, i2, "evaluationMode", mode);
+        let _ = writeln!(out, "{i1}</pick>");
+    }
+    if let Some(o) = &e.origin {
+        let h = &o.hypo;
+        let _ = writeln!(out, "{i1}<origin publicID=\"{base}/origin\">");
+        if h.time.is_finite() {
+            let _ = writeln!(out, "{i2}<time><value>{}</value></time>", iso(h.time));
+        }
+        let km_deg = geo::KM_PER_DEG;
+        quantity(out, i2, "latitude", h.lat, None);
+        quantity(out, i2, "longitude", h.lon, None);
+        quantity(
+            out,
+            i2,
+            "depth",
+            h.depth_km * 1000.0,
+            Some(o.erz_km * 1000.0),
+        );
+        simple(
+            out,
+            i2,
+            "depthType",
+            if o.depth_fixed {
+                "operator assigned"
+            } else {
+                "from location"
+            },
+        );
+        simple(
+            out,
+            i2,
+            "methodID",
+            "smi:local/quakeneko/method/hypo71_geiger",
+        );
+        if !o.velocity_model.is_empty() {
+            simple(
+                out,
+                i2,
+                "earthModelID",
+                format!("smi:local/quakeneko/model/{}", rid(&o.velocity_model)),
+            );
+        }
+        let _ = writeln!(out, "{i2}<quality>");
+        simple(out, i3, "associatedPhaseCount", o.arrivals.len());
+        simple(out, i3, "usedPhaseCount", o.n_phases());
+        simple(out, i3, "usedStationCount", o.n_stations);
+        if o.rms.is_finite() {
+            simple(out, i3, "standardError", o.rms);
+        }
+        if o.gap_deg.is_finite() {
+            simple(out, i3, "azimuthalGap", o.gap_deg);
+        }
+        if o.dmin_km.is_finite() {
+            simple(out, i3, "minimumDistance", o.dmin_km / km_deg);
+        }
+        let _ = writeln!(out, "{i2}</quality>");
+        if o.erh_km.is_finite() {
+            let _ = writeln!(
+                out,
+                "{i2}<originUncertainty><horizontalUncertainty>{}</horizontalUncertainty><preferredDescription>horizontal uncertainty</preferredDescription></originUncertainty>",
+                o.erh_km * 1000.0
+            );
+        }
+        let manual = e.picks.iter().any(|p| p.source == PickSource::Manual);
+        simple(
+            out,
+            i2,
+            "evaluationMode",
+            if manual { "manual" } else { "automatic" },
+        );
+        for (k, a) in o.arrivals.iter().enumerate() {
+            if a.pick_index >= e.picks.len() || !e.picks[a.pick_index].time.is_finite() {
+                continue;
+            }
+            let _ = writeln!(out, "{i2}<arrival publicID=\"{base}/arrival/{k}\">");
+            simple(out, i3, "pickID", format!("{base}/pick/{}", a.pick_index));
+            let ph = a.phase.unwrap_or(e.picks[a.pick_index].phase);
+            simple(out, i3, "phase", ph);
+            if a.azimuth.is_finite() {
+                simple(out, i3, "azimuth", a.azimuth);
+            }
+            if a.distance_km.is_finite() {
+                simple(out, i3, "distance", a.distance_km / km_deg);
+            }
+            quantity(out, i3, "takeoffAngle", a.takeoff, None);
+            if a.residual.is_finite() {
+                simple(out, i3, "timeResidual", a.residual);
+            }
+            simple(out, i3, "timeWeight", if a.used { a.weight } else { 0.0 });
+            let _ = writeln!(out, "{i2}</arrival>");
+        }
+        let _ = writeln!(out, "{i1}</origin>");
+    }
+    for (k, m) in e.magnitudes.iter().enumerate() {
+        if !m.value.is_finite() {
+            continue;
+        }
+        let _ = writeln!(out, "{i1}<magnitude publicID=\"{base}/magnitude/{k}\">");
+        quantity(out, i2, "mag", m.value, Some(m.uncertainty));
+        simple(out, i2, "type", mag_type(m.mag_type));
+        if e.origin.is_some() {
+            simple(out, i2, "originID", format!("{base}/origin"));
+        }
+        simple(out, i2, "stationCount", m.n_used());
+        let _ = writeln!(out, "{i1}</magnitude>");
+    }
+    for (k, m) in e.magnitudes.iter().enumerate() {
+        for (j, sm) in m.station_magnitudes.iter().enumerate() {
+            if !sm.value.is_finite() {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "{i1}<stationMagnitude publicID=\"{base}/magnitude/{k}/station/{j}\">"
+            );
+            if e.origin.is_some() {
+                simple(out, i2, "originID", format!("{base}/origin"));
+            }
+            quantity(out, i2, "mag", sm.value, None);
+            simple(out, i2, "type", mag_type(sm.mag_type));
+            let _ = writeln!(
+                out,
+                "{i2}<waveformID networkCode=\"{}\" stationCode=\"{}\" channelCode=\"{}\"/>",
+                esc(&sm.station.net),
+                esc(&sm.station.sta),
+                esc(&sm.channel)
+            );
+            let _ = writeln!(out, "{i1}</stationMagnitude>");
+        }
+    }
+    let _ = writeln!(out, "  </event>");
+}
+
+/// The events as a QuakeML 1.2 document.
+pub fn quakeml(events: &[Event]) -> String {
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<q:quakeml xmlns:q=\"http://quakeml.org/xmlns/quakeml/1.2\" xmlns=\"http://quakeml.org/xmlns/bed/1.2\">\n");
+    out.push_str(" <eventParameters publicID=\"smi:local/quakeneko/catalog\">\n");
+    for (n, e) in events.iter().enumerate() {
+        write_event(&mut out, e, n);
+    }
+    out.push_str(" </eventParameters>\n</q:quakeml>\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qn_core::{
+        Arrival, Hypocenter, Magnitude, Origin, Phase, Pick, StationId, StationMagnitude,
+    };
+
+    /// Checks tags balance (a small well-formedness check) and returns the
+    /// element names in document order.
+    fn elements(xml: &str) -> Vec<String> {
+        let mut stack: Vec<String> = Vec::new();
+        let mut names = Vec::new();
+        let mut rest = xml;
+        while let Some(i) = rest.find('<') {
+            rest = &rest[i + 1..];
+            let j = rest.find('>').expect("unclosed tag");
+            let tag = &rest[..j];
+            rest = &rest[j + 1..];
+            if tag.starts_with('?') {
+                continue;
+            }
+            if let Some(name) = tag.strip_prefix('/') {
+                assert_eq!(stack.pop().as_deref(), Some(name), "mismatched </{name}>");
+            } else {
+                let name = tag
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .trim_end_matches('/')
+                    .to_owned();
+                names.push(name.clone());
+                if !tag.ends_with('/') {
+                    stack.push(name);
+                }
+            }
+        }
+        assert!(stack.is_empty(), "unclosed {stack:?}");
+        names
+    }
+
+    fn event() -> Event {
+        let n = Nslc::new("TW", "NACB", "", "HHZ");
+        let mut p = Pick::manual(n.clone(), Phase::P, 1_790_620_850.912);
+        p.polarity = Polarity::Up;
+        let mut s = Pick::manual(
+            Nslc::new("TW", "NACB", "", "HHN"),
+            Phase::S,
+            1_790_620_855.2,
+        );
+        s.source = PickSource::Ml("PhaseNet ETHZ".into());
+        s.onset = Onset::Emergent;
+        let mut bad = p.clone();
+        bad.time = f64::NAN;
+        Event {
+            id: "2026 09/28 <x>".into(),
+            picks: vec![p, s, bad],
+            origin: Some(Origin {
+                hypo: Hypocenter {
+                    time: 1_790_620_845.234,
+                    lat: 23.7438,
+                    lon: 121.8059,
+                    depth_km: 16.85,
+                },
+                rms: 0.19,
+                erh_km: 0.6,
+                erz_km: 0.77,
+                gap_deg: 140.0,
+                dmin_km: 25.4,
+                n_p: 1,
+                n_s: 1,
+                n_stations: 1,
+                arrivals: vec![
+                    Arrival {
+                        pick_index: 0,
+                        nslc: n,
+                        phase: Some(Phase::P),
+                        distance_km: 111.19492664455873,
+                        azimuth: 270.0,
+                        takeoff: f64::NAN,
+                        travel_time: 5.0,
+                        residual: -0.12,
+                        weight: 0.9,
+                        used: true,
+                    },
+                    Arrival {
+                        pick_index: 7,
+                        ..Default::default()
+                    },
+                ],
+                velocity_model: "Taiwan H14 1-D".into(),
+                ..Default::default()
+            }),
+            magnitudes: vec![Magnitude {
+                mag_type: MagType::ML,
+                value: 5.2,
+                uncertainty: 0.2,
+                station_magnitudes: vec![StationMagnitude {
+                    station: StationId::new("TW", "NACB"),
+                    channel: "HH?".into(),
+                    mag_type: MagType::ML,
+                    value: 5.1,
+                    amplitude: 12.0,
+                    period: None,
+                    distance_km: 25.4,
+                    used: true,
+                }],
+            }],
+            comment: "a & b".into(),
+        }
+    }
+
+    #[test]
+    fn document_structure_and_values() {
+        let x = quakeml(&[event(), Event::default()]);
+        if let Ok(p) = std::env::var("QN_QUAKEML_OUT") {
+            std::fs::write(p, &x).unwrap();
+        }
+        let names = elements(&x);
+        assert_eq!(names[0], "q:quakeml");
+        assert_eq!(names.iter().filter(|n| *n == "event").count(), 2);
+        assert_eq!(
+            names.iter().filter(|n| *n == "pick").count(),
+            2,
+            "NaN pick left out"
+        );
+        assert_eq!(
+            names.iter().filter(|n| *n == "arrival").count(),
+            1,
+            "bad index left out"
+        );
+        assert!(x.contains("<event publicID=\"smi:local/quakeneko/2026_09_28__x_\">"));
+        assert!(x.contains("<event publicID=\"smi:local/quakeneko/event-1\">"));
+        assert!(x.contains(
+            "<time><value>2026-09-28T18:40:50.912000Z</value><uncertainty>0.05</uncertainty></time>"
+        ));
+        assert!(x.contains("<waveformID networkCode=\"TW\" stationCode=\"NACB\" locationCode=\"\" channelCode=\"HHZ\"/>"));
+        assert!(x.contains("<polarity>positive</polarity>"));
+        assert!(x.contains("<evaluationMode>manual</evaluationMode>"));
+        assert!(x.contains("<methodID>smi:local/quakeneko/method/PhaseNet_ETHZ</methodID>"));
+        assert!(x.contains("<depth><value>16850</value><uncertainty>770</uncertainty></depth>"));
+        assert!(x.contains("<distance>1</distance>"), "km → degrees");
+        assert!(x.contains("<minimumDistance>"));
+        assert!(x.contains("<horizontalUncertainty>600</horizontalUncertainty>"));
+        assert!(x.contains("<mag><value>5.2</value><uncertainty>0.2</uncertainty></mag>"));
+        assert!(x.contains("<preferredMagnitudeID>smi:local/quakeneko/2026_09_28__x_/magnitude/0</preferredMagnitudeID>"));
+        assert!(x.contains("<comment><text>a &amp; b</text></comment>"));
+        assert!(!x.contains("takeoffAngle"), "NaN left out");
+        assert!(x.contains("<stationMagnitude publicID="));
+    }
+
+    #[test]
+    fn escaping_and_ids() {
+        assert_eq!(iso(1.9999996), "1970-01-01T00:00:02.000000Z");
+        assert_eq!(iso(-0.5), "1969-12-31T23:59:59.500000Z");
+        assert_eq!(
+            esc("<a href='x'>&\"\u{1}"),
+            "&lt;a href=&apos;x&apos;&gt;&amp;&quot;"
+        );
+        assert_eq!(rid("a b/c:d"), "a_b_c_d");
+        let x = quakeml(&[]);
+        assert_eq!(elements(&x), ["q:quakeml", "eventParameters"]);
+    }
+}

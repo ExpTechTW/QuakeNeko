@@ -1,0 +1,5 @@
+#EventID|Time|Latitude|Longitude|Depth/km|Author|Catalog|Contributor|ContributorID|MagType|Magnitude|MagAuthor|EventLocationName
+us7000twdk|2026-11-06T00:37:40.810|22.662|121.1634|10|us|us|us|us7000twdk|mb|4.2|us|76 km ENE of Donggang, Taiwan
+us7000tva4|2026-11-03T15:22:04.984|24.4281|121.8693|12.86|us|us|us|us7000tva4|mb|4.3|us|38 km SSE of Yilan, Taiwan
+us7000tutf|2026-11-02T02:23:08.566|24.322|122.1775|55.087|us|us|us|us7000tutf|mb|4.5|us|64 km SE of Yilan, Taiwan
+us7000tunq|2026-11-01T08:20:07.549|24.8805|122.0621|118.799|us|us|us|us7000tunq|mb|4.8|us|33 km SE of Jiufen, Taiwan

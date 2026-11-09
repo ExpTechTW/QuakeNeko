@@ -1,0 +1,27 @@
+[package]
+name = "qn-pipeline"
+description = "Processing pipeline glue: 3-C grouping, auto-picking, association, location, magnitudes, export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+qn-core.workspace = true
+qn-mseed.workspace = true
+qn-dsp.workspace = true
+qn-magnitude.workspace = true
+qn-velocity.workspace = true
+qn-locate.workspace = true
+qn-picker.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+# float_roundtrip: event files read back bit-exact (times, coordinates).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+rayon.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+num-complex.workspace = true
+
+[dev-dependencies]
+approx.workspace = true

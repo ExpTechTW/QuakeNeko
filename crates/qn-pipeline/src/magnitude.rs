@@ -1,0 +1,169 @@
+//! Magnitudes of a located event: `qn_magnitude::compute_all` /
+//! `compute_report` (gdms-eq's `pipeline.measure`) fed from the pipeline's
+//! types, plus helpers to give station metadata the responses it needs.
+//!
+//! Responses: `qn_magnitude` reads each channel's overall sensitivity and
+//! input units from the stations' [`ChannelInfo`](qn_core::ChannelInfo)s.
+//! StationXML (qn-net) fills them; for SEED RESP files attach them with
+//! [`crate::resp::attach_responses`] (or [`with_responses`] here).
+
+use qn_core::traveltime::TravelTimeModel;
+use qn_core::{Event, Hypocenter, Magnitude, Station, Trace};
+use qn_magnitude::{MagnitudeConfig, MagnitudeInput, MagnitudeReport};
+
+use crate::resp::RespSet;
+
+/// The other events' hypocentres, for the measurement windows: each window
+/// ends 1 s before the next event (within two minutes) reaches the station.
+pub fn other_hypocenters<'a>(
+    event: &Event,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Vec<Hypocenter> {
+    let own = event.origin.as_ref().map(|o| o.hypo);
+    events
+        .into_iter()
+        .filter_map(|e| e.origin.as_ref().map(|o| o.hypo))
+        .filter(|h| Some(*h) != own)
+        .collect()
+}
+
+/// Every magnitude's detailed result for `event` (which must have an
+/// origin; without one the report is empty). `traces` are raw counts;
+/// `stations` carry coordinates and responses; `model` predicts the P and S
+/// windows (`None`: from the picks and a straight-ray 6 km/s model);
+/// `others` are the other located events' hypocentres.
+pub fn magnitude_report(
+    event: &Event,
+    stations: &[Station],
+    traces: &[Trace],
+    model: Option<&dyn TravelTimeModel>,
+    others: &[Hypocenter],
+    cfg: &MagnitudeConfig,
+) -> MagnitudeReport {
+    let input = MagnitudeInput {
+        event,
+        stations,
+        traces,
+        travel_times: model,
+        later_events: others,
+    };
+    qn_magnitude::compute_report(&input, cfg)
+}
+
+/// The network magnitudes that could be determined (ML, Mw, Mpd, Md, in that
+/// order), as [`magnitude_report`] measures them.
+pub fn compute_magnitudes(
+    event: &Event,
+    stations: &[Station],
+    traces: &[Trace],
+    model: Option<&dyn TravelTimeModel>,
+    others: &[Hypocenter],
+    cfg: &MagnitudeConfig,
+) -> Vec<Magnitude> {
+    magnitude_report(event, stations, traces, model, others, cfg).magnitudes()
+}
+
+/// Copies of `stations` with their RESP epochs attached.
+pub fn with_responses(stations: &[Station], resp: &RespSet) -> Vec<Station> {
+    let mut v = stations.to_vec();
+    crate::resp::attach_responses(&mut v, resp);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qn_core::{ChannelInfo, MagType, Nslc, Origin, Phase, Pick, ResponseUnits};
+
+    fn ev(t: f64, lat: f64) -> Event {
+        Event {
+            origin: Some(Origin {
+                hypo: Hypocenter {
+                    time: t,
+                    lat,
+                    lon: 121.0,
+                    depth_km: 10.0,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn others_exclude_self_and_unlocated() {
+        let a = ev(100.0, 23.0);
+        let b = ev(150.0, 24.0);
+        let c = Event::default();
+        let o = other_hypocenters(&a, [&a, &b, &c]);
+        assert_eq!(o.len(), 1);
+        assert_eq!(o[0].lat, 24.0);
+        assert_eq!(other_hypocenters(&c, [&a]).len(), 1);
+    }
+
+    /// A synthetic Wood-Anderson-sized S burst on both horizontals of three
+    /// stations gives an ML; without an origin, nothing.
+    #[test]
+    fn ml_from_synthetic_records() {
+        let t0 = 1_000_000.0;
+        let mut e = ev(t0, 23.5);
+        let mut stations = Vec::new();
+        let mut traces = Vec::new();
+        for (k, lon) in [121.1, 121.2, 121.3].iter().enumerate() {
+            let sta = format!("S{k}");
+            let mut st = Station::new("TW", &sta, 23.5, *lon, 0.0);
+            for cha in ["HHZ", "HHN", "HHE"] {
+                st.channels.push(ChannelInfo {
+                    cha: cha.into(),
+                    rate: 100.0,
+                    sensitivity: Some(1e9),
+                    units: ResponseUnits::Velocity,
+                    ..Default::default()
+                });
+                let d = qn_core::geo::distance_km(23.5, 121.0, 23.5, *lon);
+                let ts = d.hypot(10.0) / 3.5;
+                let data: Vec<f32> = (0..12000)
+                    .map(|i| {
+                        let t = i as f64 / 100.0 - 20.0;
+                        let noise = ((i * 7919 % 101) as f32 - 50.0) * 0.5;
+                        let s = if t > ts && t < ts + 5.0 {
+                            2e5 * (2.0 * std::f64::consts::PI * 3.0 * (t - ts)).sin()
+                        } else {
+                            0.0
+                        };
+                        noise + s as f32
+                    })
+                    .collect();
+                traces.push(Trace::new(
+                    Nslc::new("TW", &sta, "", cha),
+                    t0 - 20.0,
+                    100.0,
+                    data,
+                ));
+            }
+            e.picks.push(Pick::manual(
+                Nslc::new("TW", &sta, "", "HHZ"),
+                Phase::P,
+                t0 + 2.0,
+            ));
+            stations.push(st);
+        }
+        let cfg = MagnitudeConfig {
+            mw: None,
+            mpd: None,
+            ..MagnitudeConfig::default()
+        };
+        let mags = compute_magnitudes(&e, &stations, &traces, None, &[], &cfg);
+        assert_eq!(mags.len(), 1, "{mags:?}");
+        assert_eq!(mags[0].mag_type, MagType::ML);
+        assert!(mags[0].value.is_finite());
+        assert_eq!(mags[0].n_used(), 3);
+        let rep = magnitude_report(&e, &stations, &traces, None, &[], &cfg);
+        assert_eq!(rep.ml.as_ref().unwrap().n, 3);
+        assert!(
+            compute_magnitudes(&Event::default(), &stations, &traces, None, &[], &cfg).is_empty()
+        );
+        let none = with_responses(&stations, &RespSet::new());
+        assert_eq!(none, stations);
+    }
+}

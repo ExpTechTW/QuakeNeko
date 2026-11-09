@@ -1,0 +1,36 @@
+# Taiwan average 1-D crust from the H14 3-D Vp/Vs tomography (Huang et al.
+# 2014, IRIS EMC TW-PS-H14), horizontally averaged over 22.0-25.3N,
+# 120.1-121.9E and made into layers by the harmonic mean of velocity (the
+# travel-time-preserving average) within each. The same tomography underlies
+# rts-server-go's 3-D tables and gmpe-calibration/vel3d.
+#
+# One layer per line: top depth (km below sea level), Vp, Vs (km/s). The last
+# layer is a half-space.
+#
+# top    vp     vs
+0.0      3.60   2.04
+2.0      4.56   2.69
+4.0      5.02   2.95
+6.0      5.39   3.13
+9.0      5.72   3.31
+12.0     5.97   3.46
+15.0     6.19   3.58
+18.0     6.38   3.70
+21.0     6.57   3.80
+24.0     6.75   3.89
+27.0     6.93   3.98
+30.0     7.11   4.08
+33.0     7.28   4.19
+36.0     7.42   4.27
+40.0     7.56   4.36
+45.0     7.73   4.44
+50.0     7.83   4.49
+55.0     7.89   4.52
+60.0     7.97   4.55
+70.0     8.07   4.59
+80.0     8.15   4.64
+90.0     8.20   4.67
+100.0    8.28   4.70
+120.0    8.40   4.76
+150.0    8.44   4.79
+200.0    8.44   4.79

@@ -1,0 +1,587 @@
+//! Evenly sampled waveform segments and a gap-aware per-stream buffer.
+
+use crate::{Epoch, Nslc};
+use serde::{Deserialize, Serialize};
+
+/// One contiguous, evenly sampled segment. `data[i]` is at `start + i / rate`.
+/// Samples may be `NaN` where a caller filled a gap (see [`TraceBuffer::contiguous`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Trace {
+    pub nslc: Nslc,
+    pub start: Epoch,
+    /// Samples per second.
+    pub rate: f64,
+    pub data: Vec<f32>,
+}
+
+/// Two sample rates are the same when they differ by less than this fraction.
+const RATE_TOL: f64 = 1e-6;
+
+fn same_rate(a: f64, b: f64) -> bool {
+    (a - b).abs() <= RATE_TOL * a.abs().max(b.abs())
+}
+
+impl Trace {
+    pub fn new(nslc: Nslc, start: Epoch, rate: f64, data: Vec<f32>) -> Self {
+        Self {
+            nslc,
+            start,
+            rate,
+            data,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Sample interval in seconds.
+    pub fn delta(&self) -> f64 {
+        1.0 / self.rate
+    }
+
+    /// Time of the last sample (equals `start` for a one-sample trace).
+    pub fn end(&self) -> Epoch {
+        self.start + (self.data.len().max(1) - 1) as f64 / self.rate
+    }
+
+    /// Time one sample past the last: where a contiguous next segment starts.
+    pub fn end_exclusive(&self) -> Epoch {
+        self.start + self.data.len() as f64 / self.rate
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.data.len() as f64 / self.rate
+    }
+
+    pub fn time_at(&self, i: usize) -> Epoch {
+        self.start + i as f64 / self.rate
+    }
+
+    /// Fractional sample index of time `t` (may be negative or ≥ len).
+    pub fn index_at(&self, t: Epoch) -> f64 {
+        (t - self.start) * self.rate
+    }
+
+    /// The value at time `t` by linear interpolation; `None` outside the trace.
+    pub fn value_at(&self, t: Epoch) -> Option<f32> {
+        let x = self.index_at(t);
+        if x < 0.0 || self.data.is_empty() || x > (self.data.len() - 1) as f64 {
+            return None;
+        }
+        let i = x.floor() as usize;
+        let f = (x - i as f64) as f32;
+        let a = self.data[i];
+        let b = *self.data.get(i + 1).unwrap_or(&a);
+        Some(a + (b - a) * f)
+    }
+
+    /// The samples whose times fall in `[t0, t1]`, or `None` if there are none.
+    pub fn slice(&self, t0: Epoch, t1: Epoch) -> Option<Trace> {
+        if self.data.is_empty() || t1 < t0 {
+            return None;
+        }
+        let eps = 1e-6;
+        let i0 = self.index_at(t0) - eps;
+        let i1 = self.index_at(t1) + eps;
+        let a = i0.ceil().max(0.0) as usize;
+        let b = (i1.floor() as i64).min(self.data.len() as i64 - 1);
+        if b < a as i64 {
+            return None;
+        }
+        let b = b as usize;
+        Some(Trace {
+            nslc: self.nslc.clone(),
+            start: self.time_at(a),
+            rate: self.rate,
+            data: self.data[a..=b].to_vec(),
+        })
+    }
+
+    /// Whether `next` continues this trace with no gap or overlap, within half a sample.
+    pub fn is_followed_by(&self, next: &Trace) -> bool {
+        same_rate(self.rate, next.rate)
+            && (next.start - self.end_exclusive()).abs() <= 0.5 / self.rate
+    }
+
+    /// Minimum and maximum of the finite samples, or `None` if there are none.
+    pub fn min_max(&self) -> Option<(f32, f32)> {
+        let mut it = self.data.iter().copied().filter(|v| v.is_finite());
+        let first = it.next()?;
+        Some(it.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v))))
+    }
+
+    /// Mean of the finite samples (0 if there are none).
+    pub fn mean(&self) -> f64 {
+        let (s, n) = self
+            .data
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold((0.0f64, 0usize), |(s, n), &v| (s + v as f64, n + 1));
+        if n == 0 { 0.0 } else { s / n as f64 }
+    }
+
+    /// The samples as `f64`.
+    pub fn to_f64(&self) -> Vec<f64> {
+        self.data.iter().map(|&v| v as f64).collect()
+    }
+}
+
+/// A gap between two segments of a [`TraceBuffer`]: data stops at `from`
+/// (exclusive end of the earlier segment) and resumes at `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gap {
+    pub from: Epoch,
+    pub to: Epoch,
+}
+
+/// All data received for one stream: non-overlapping segments sorted by
+/// start time, merged whenever contiguous. Incoming samples that fall where
+/// the buffer already has data are dropped (SeedLink and FDSN may repeat
+/// records), so inserting the same packet twice is harmless.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TraceBuffer {
+    segments: Vec<Trace>,
+    /// Keep this many seconds behind the newest sample (`None` = unlimited).
+    /// Older data is dropped in batches, so the buffer may briefly hold up
+    /// to [`TraceBuffer::trim_slack`] more.
+    pub max_duration: Option<f64>,
+    /// Incremented on every change, so views can cache derived data.
+    version: u64,
+}
+
+impl TraceBuffer {
+    pub fn new(max_duration: Option<f64>) -> Self {
+        Self {
+            segments: Vec::new(),
+            max_duration,
+            version: 0,
+        }
+    }
+
+    pub fn segments(&self) -> &[Trace] {
+        &self.segments
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    /// Time of the first sample held.
+    pub fn start(&self) -> Option<Epoch> {
+        self.segments.first().map(|s| s.start)
+    }
+
+    /// Exclusive end of the newest data held.
+    pub fn end(&self) -> Option<Epoch> {
+        self.segments
+            .iter()
+            .map(|s| s.end_exclusive())
+            .reduce(f64::max)
+    }
+
+    pub fn total_samples(&self) -> usize {
+        self.segments.iter().map(|s| s.len()).sum()
+    }
+
+    /// The sample rate of the newest segment.
+    pub fn rate(&self) -> Option<f64> {
+        self.segments.last().map(|s| s.rate)
+    }
+
+    /// Inserts a segment, dropping any of its samples already covered, then
+    /// merging contiguous segments and enforcing `max_duration`.
+    pub fn insert(&mut self, tr: Trace) {
+        if tr.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 || !tr.start.is_finite() {
+            return;
+        }
+        let pieces = self.uncovered_pieces(&tr);
+        if pieces.is_empty() {
+            return;
+        }
+        for p in pieces {
+            let pos = self.segments.partition_point(|s| s.start < p.start);
+            self.segments.insert(pos, p);
+        }
+        self.coalesce();
+        self.trim();
+        self.version += 1;
+    }
+
+    /// Removes all data.
+    pub fn clear(&mut self) {
+        self.segments.clear();
+        self.version += 1;
+    }
+
+    /// Splits `tr` into the runs of samples not within half a sample of existing data.
+    fn uncovered_pieces(&self, tr: &Trace) -> Vec<Trace> {
+        let half = 0.5 / tr.rate;
+        let t_end = tr.end_exclusive();
+        let overlapping: Vec<&Trace> = self
+            .segments
+            .iter()
+            .filter(|s| s.start - half < t_end && s.end_exclusive() - half > tr.start)
+            .collect();
+        if overlapping.is_empty() {
+            return vec![tr.clone()];
+        }
+        let covered = |t: Epoch| {
+            overlapping
+                .iter()
+                .any(|s| t >= s.start - 0.5 / s.rate && t < s.end_exclusive() - 0.5 / s.rate)
+        };
+        let mut out = Vec::new();
+        let mut run: Option<usize> = None;
+        for i in 0..=tr.len() {
+            let keep = i < tr.len() && !covered(tr.time_at(i));
+            match (keep, run) {
+                (true, None) => run = Some(i),
+                (false, Some(a)) => {
+                    out.push(Trace {
+                        nslc: tr.nslc.clone(),
+                        start: tr.time_at(a),
+                        rate: tr.rate,
+                        data: tr.data[a..i].to_vec(),
+                    });
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn coalesce(&mut self) {
+        let mut merged: Vec<Trace> = Vec::with_capacity(self.segments.len());
+        for s in self.segments.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && last.is_followed_by(&s)
+            {
+                last.data.extend_from_slice(&s.data);
+                continue;
+            }
+            merged.push(s);
+        }
+        self.segments = merged;
+    }
+
+    /// How far past `max_duration` the buffer may grow before it is cut
+    /// back: 5 % of the retention, at most 10 minutes. Cutting in batches
+    /// keeps real-time appends amortised O(1) — trimming on every packet
+    /// would shift the whole sample vector each time.
+    pub fn trim_slack(&self) -> f64 {
+        self.max_duration.map_or(0.0, |m| (0.05 * m).min(600.0))
+    }
+
+    fn trim(&mut self) {
+        let (Some(max), Some(end), Some(start)) = (self.max_duration, self.end(), self.start())
+        else {
+            return;
+        };
+        if end - start <= max + self.trim_slack() {
+            return;
+        }
+        let cutoff = end - max;
+        self.segments.retain(|s| s.end_exclusive() > cutoff);
+        if let Some(first) = self.segments.first_mut()
+            && first.start < cutoff
+        {
+            let drop = ((cutoff - first.start) * first.rate).ceil() as usize;
+            let drop = drop.min(first.data.len());
+            first.data.drain(..drop);
+            first.start += drop as f64 / first.rate;
+        }
+        self.segments.retain(|s| !s.is_empty());
+    }
+
+    /// The gaps between consecutive segments.
+    pub fn gaps(&self) -> Vec<Gap> {
+        self.segments
+            .windows(2)
+            .map(|w| Gap {
+                from: w[0].end_exclusive(),
+                to: w[1].start,
+            })
+            .collect()
+    }
+
+    /// The parts of every segment within `[t0, t1]`.
+    pub fn extract(&self, t0: Epoch, t1: Epoch) -> Vec<Trace> {
+        self.segments
+            .iter()
+            .filter_map(|s| s.slice(t0, t1))
+            .collect()
+    }
+
+    /// One trace over `[t0, t1]` on the sample grid of the first segment
+    /// that overlaps it, with `NaN` wherever there is no data. Segments at
+    /// another sample rate are left out. `None` if nothing overlaps.
+    pub fn contiguous(&self, t0: Epoch, t1: Epoch) -> Option<Trace> {
+        let parts = self.extract(t0, t1);
+        let first = parts.first()?;
+        let rate = first.rate;
+        // Extend the grid back to t0 so leading gaps are NaN too.
+        let back = ((first.start - t0) * rate).floor().max(0.0);
+        let start = first.start - back / rate;
+        let n = ((t1 - start) * rate + 1e-6).floor() as usize + 1;
+        let mut data = vec![f32::NAN; n];
+        for p in parts.iter().filter(|p| same_rate(p.rate, rate)) {
+            let off = ((p.start - start) * rate).round() as i64;
+            for (k, &v) in p.data.iter().enumerate() {
+                let i = off + k as i64;
+                if i >= 0 && (i as usize) < n {
+                    data[i as usize] = v;
+                }
+            }
+        }
+        Some(Trace {
+            nslc: first.nslc.clone(),
+            start,
+            rate,
+            data,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_abs_diff_eq;
+
+    fn tr(start: f64, rate: f64, data: &[f32]) -> Trace {
+        Trace::new(
+            Nslc::new("XX", "TEST", "", "HHZ"),
+            start,
+            rate,
+            data.to_vec(),
+        )
+    }
+
+    fn ramp(start: f64, rate: f64, n: usize, first: f32) -> Trace {
+        tr(
+            start,
+            rate,
+            &(0..n).map(|i| first + i as f32).collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn trace_timing() {
+        let t = ramp(100.0, 10.0, 11, 0.0);
+        assert_abs_diff_eq!(t.delta(), 0.1);
+        assert_abs_diff_eq!(t.end(), 101.0);
+        assert_abs_diff_eq!(t.end_exclusive(), 101.1);
+        assert_abs_diff_eq!(t.duration(), 1.1);
+        assert_abs_diff_eq!(t.time_at(5), 100.5);
+        assert_abs_diff_eq!(t.index_at(100.25), 2.5);
+        assert_abs_diff_eq!(tr(5.0, 1.0, &[1.0]).end(), 5.0);
+    }
+
+    #[test]
+    fn value_at_interpolates_and_bounds() {
+        let t = ramp(0.0, 2.0, 5, 10.0); // 10,11,12,13,14 at 0,0.5,..,2
+        assert_eq!(t.value_at(0.25), Some(10.5));
+        assert_eq!(t.value_at(2.0), Some(14.0));
+        assert_eq!(t.value_at(-0.01), None);
+        assert_eq!(t.value_at(2.01), None);
+    }
+
+    #[test]
+    fn slice_is_inclusive_on_sample_times() {
+        let t = ramp(0.0, 10.0, 100, 0.0);
+        let s = t.slice(1.0, 2.0).unwrap();
+        assert_abs_diff_eq!(s.start, 1.0);
+        assert_eq!(s.len(), 11);
+        assert_eq!(s.data[0], 10.0);
+        let s = t.slice(1.05, 1.15).unwrap();
+        assert_eq!(s.data, vec![11.0]);
+        assert!(t.slice(1.01, 1.09).is_none());
+        assert!(t.slice(20.0, 30.0).is_none());
+        assert!(t.slice(2.0, 1.0).is_none());
+        assert_eq!(t.slice(-5.0, 50.0).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn min_max_and_mean_skip_nan() {
+        let t = tr(0.0, 1.0, &[3.0, f32::NAN, -2.0, 5.0]);
+        assert_eq!(t.min_max(), Some((-2.0, 5.0)));
+        assert_abs_diff_eq!(t.mean(), 2.0);
+        assert_eq!(tr(0.0, 1.0, &[f32::NAN]).min_max(), None);
+        assert_eq!(tr(0.0, 1.0, &[f32::NAN]).mean(), 0.0);
+    }
+
+    #[test]
+    fn contiguous_packets_merge() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 100.0, 100, 0.0));
+        b.insert(ramp(1.0, 100.0, 100, 100.0));
+        b.insert(ramp(2.0 + 0.004, 100.0, 50, 200.0)); // 0.4-sample jitter still merges
+        assert_eq!(b.segments().len(), 1);
+        assert_eq!(b.total_samples(), 250);
+        assert_eq!(b.segments()[0].data[150], 150.0);
+        assert!(b.gaps().is_empty());
+    }
+
+    #[test]
+    fn gap_keeps_segments_apart() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 100.0, 100, 0.0));
+        b.insert(ramp(1.5, 100.0, 100, 0.0));
+        assert_eq!(b.segments().len(), 2);
+        let g = b.gaps();
+        assert_eq!(g.len(), 1);
+        assert_abs_diff_eq!(g[0].from, 1.0);
+        assert_abs_diff_eq!(g[0].to, 1.5);
+    }
+
+    #[test]
+    fn out_of_order_insert_fills_gap() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 10.0, 10, 0.0));
+        b.insert(ramp(2.0, 10.0, 10, 20.0));
+        b.insert(ramp(1.0, 10.0, 10, 10.0));
+        assert_eq!(b.segments().len(), 1);
+        let d = &b.segments()[0].data;
+        assert_eq!(d.len(), 30);
+        assert!(d.iter().enumerate().all(|(i, &v)| v == i as f32));
+    }
+
+    #[test]
+    fn duplicates_and_overlaps_are_dropped() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 10.0, 20, 0.0));
+        let v = b.version();
+        b.insert(ramp(0.0, 10.0, 20, 0.0)); // exact repeat: no change
+        assert_eq!(b.version(), v);
+        b.insert(ramp(1.5, 10.0, 10, 1000.0)); // overlaps 1.5..2.0, extends to 2.5
+        assert_eq!(b.segments().len(), 1);
+        let d = &b.segments()[0].data;
+        assert_eq!(d.len(), 25);
+        assert_eq!(d[19], 19.0, "existing sample kept");
+        assert_eq!(d[20], 1005.0, "new tail appended");
+    }
+
+    #[test]
+    fn insert_inside_gap_with_overlap_on_both_sides() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 1.0, 5, 0.0)); // 0..4
+        b.insert(ramp(8.0, 1.0, 5, 8.0)); // 8..12
+        b.insert(ramp(3.0, 1.0, 7, 100.0)); // 3..9 → only 5,6,7 are new
+        assert_eq!(b.segments().len(), 1);
+        let d = &b.segments()[0].data;
+        assert_eq!(
+            d,
+            &vec![
+                0.0, 1.0, 2.0, 3.0, 4.0, 102.0, 103.0, 104.0, 8.0, 9.0, 10.0, 11.0, 12.0
+            ]
+        );
+    }
+
+    #[test]
+    fn rate_change_starts_new_segment() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 10.0, 10, 0.0));
+        b.insert(ramp(1.0, 20.0, 10, 0.0));
+        assert_eq!(b.segments().len(), 2);
+        assert_eq!(b.rate(), Some(20.0));
+    }
+
+    #[test]
+    fn max_duration_trims_oldest() {
+        let mut b = TraceBuffer::new(Some(10.0));
+        b.insert(ramp(0.0, 1.0, 5, 0.0));
+        b.insert(ramp(6.0, 1.0, 10, 6.0)); // ends (exclusive) at 16 → keep t > 6
+        assert_eq!(b.segments().len(), 1);
+        assert_abs_diff_eq!(b.start().unwrap(), 6.0);
+        b.insert(ramp(16.0, 1.0, 4, 16.0)); // end 20 → cutoff 10
+        assert_abs_diff_eq!(b.start().unwrap(), 10.0);
+        assert_eq!(b.segments()[0].data[0], 10.0);
+        assert_abs_diff_eq!(b.end().unwrap(), 20.0);
+    }
+
+    #[test]
+    fn trimming_is_batched_and_bounded() {
+        // 1 Hz, keep 1000 s → slack 50 s. Stream 1 s packets for 3000 s.
+        let mut b = TraceBuffer::new(Some(1000.0));
+        assert_abs_diff_eq!(b.trim_slack(), 50.0);
+        let mut trims = 0;
+        let mut last_start = 0.0;
+        for k in 0..3000 {
+            b.insert(ramp(k as f64, 1.0, 1, k as f32));
+            let (start, end) = (b.start().unwrap(), b.end().unwrap());
+            assert!(end - start <= 1000.0 + 50.0 + 1e-9, "held {}", end - start);
+            if end > 1050.0 {
+                assert!(end - start >= 1000.0 - 1e-9, "held {}", end - start);
+            }
+            if start != last_start {
+                trims += 1;
+                last_start = start;
+            }
+        }
+        // (3000 - 1000) s of excess, cut 50 s at a time.
+        assert!((35..=41).contains(&trims), "trims {trims}");
+        assert_eq!(b.segments().len(), 1);
+        assert_eq!(b.segments()[0].data[0], b.start().unwrap() as f32);
+    }
+
+    #[test]
+    fn slack_is_capped_at_ten_minutes() {
+        assert_abs_diff_eq!(TraceBuffer::new(Some(86_400.0)).trim_slack(), 600.0);
+        assert_abs_diff_eq!(TraceBuffer::new(None).trim_slack(), 0.0);
+    }
+
+    #[test]
+    fn invalid_input_is_ignored() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(tr(0.0, 0.0, &[1.0]));
+        b.insert(tr(f64::NAN, 1.0, &[1.0]));
+        b.insert(tr(0.0, 1.0, &[]));
+        assert!(b.is_empty());
+        assert_eq!(b.version(), 0);
+    }
+
+    #[test]
+    fn extract_and_contiguous_fill_gaps_with_nan() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 1.0, 3, 0.0)); // 0,1,2
+        b.insert(ramp(5.0, 1.0, 3, 5.0)); // 5,6,7
+        assert_eq!(b.extract(1.0, 6.0).len(), 2);
+        let c = b.contiguous(-2.0, 9.0).unwrap();
+        assert_abs_diff_eq!(c.start, -2.0);
+        assert_eq!(c.len(), 12);
+        let shown: Vec<String> = c
+            .data
+            .iter()
+            .map(|v| {
+                if v.is_nan() {
+                    "-".into()
+                } else {
+                    format!("{v}")
+                }
+            })
+            .collect();
+        assert_eq!(shown.join(","), "-,-,0,1,2,-,-,5,6,7,-,-");
+        assert!(b.contiguous(20.0, 30.0).is_none());
+    }
+
+    #[test]
+    fn clear_bumps_version() {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 1.0, 3, 0.0));
+        let v = b.version();
+        b.clear();
+        assert!(b.is_empty());
+        assert!(b.version() > v);
+        assert_eq!(b.start(), None);
+        assert_eq!(b.end(), None);
+    }
+}

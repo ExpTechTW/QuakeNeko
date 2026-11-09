@@ -1,0 +1,71 @@
+//! 1-D layered and 3-D gridded velocity models and travel times, ported from
+//! gdms-eq (`internal/velmodel`, `internal/tt3d`, `internal/pipeline/terms.go`).
+//!
+//! Every model implements [`qn_core::traveltime::TravelTimeModel`] (re-exported
+//! here), which is all the locator sees:
+//!
+//! - [`LayeredModel`] — flat layers, HYPO71-style direct and head waves with
+//!   analytic derivatives; reads `.vel` files and Swarm's
+//!   `DefaultVelocityModel.txt`. Bit-identical to gdms-eq's `Travel`.
+//! - [`Model3D`] — per-station fast-marching tables through TW-PS-H14
+//!   ([`tt3d`]), with derivatives by central differences and a 1-D fallback.
+//! - [`WithStationTerms`] — adds static and source-specific station terms
+//!   ([`StationTerms`]) to any model.
+//! - [`BundledModel`] — the bundled models by name, loaded from a directory
+//!   the caller gives.
+//!
+//! Units: km, s, km/s; depth positive down below sea level, receiver
+//! elevation in km above sea level. Per-station data are looked up by
+//! [`Receiver::id`] (`NET.STA`) and, failing that, by the bare station code
+//! gdms-eq uses ([`station_key_candidates`]).
+//!
+//! Deviations from gdms-eq, all hardening: malformed files and parameters
+//! are errors instead of panics (axes and grids are validated, NaN
+//! velocities are rejected), table files may carry an extra `MarchH` field
+//! for a non-default spacing (Go ignores it), and the 1-D arrival adds a
+//! take-off angle.
+
+pub mod error;
+mod gomath;
+pub mod layered;
+pub mod model3d;
+pub mod registry;
+pub mod terms;
+pub mod tt3d;
+
+pub use error::VelocityError;
+pub use layered::{Arrival, Layer, LayeredModel, LayeredTable, SWARM_DEFAULT_VPVS};
+pub use model3d::{DEFAULT_FD_STEP_KM, Model3D};
+pub use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTime, TravelTimeModel};
+pub use registry::{BundledModel, load_3d, load_station_terms, table_cache};
+pub use terms::{StationTerms, WithStationTerms};
+pub use tt3d::{BuildParams, Domain, Station3D, StationTables, TableCache, TableSet, VelocityGrid};
+
+/// The keys a receiver id is looked up under in per-station data (3-D
+/// tables, station terms): the full id first, then — gdms-eq keys stations
+/// by bare code — the station part of a `NET.STA[.LOC.CHA]` id.
+pub fn station_key_candidates(id: &str) -> impl Iterator<Item = &str> {
+    let bare = if id.contains('.') {
+        id.split('.').nth(1).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    std::iter::once(id).chain(bare)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_candidates() {
+        fn k(id: &str) -> Vec<&str> {
+            station_key_candidates(id).collect()
+        }
+        assert_eq!(k("ALS"), vec!["ALS"]);
+        assert_eq!(k("TW.ALS"), vec!["TW.ALS", "ALS"]);
+        assert_eq!(k("TW.ALS.10.HHZ"), vec!["TW.ALS.10.HHZ", "ALS"]);
+        assert_eq!(k("TW."), vec!["TW."]);
+        assert_eq!(k(""), vec![""]);
+    }
+}

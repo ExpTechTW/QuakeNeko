@@ -1,0 +1,27 @@
+//! Shared seismological types for QuakeNeko.
+//!
+//! Conventions used across every crate in the workspace:
+//! - **Time** is [`Epoch`]: `f64` seconds since 1970-01-01T00:00:00 UTC. At
+//!   present-day epochs an `f64` resolves ~0.2 µs, far finer than any sample.
+//! - **Positions**: latitude/longitude in degrees (WGS84, treated as a sphere
+//!   of radius [`geo::EARTH_RADIUS_KM`] for distances), depth in km below sea
+//!   level (positive down), station elevation in metres above sea level.
+//! - **Waveform samples** are stored as `f32` (raw counts unless stated);
+//!   signal processing converts to `f64` internally.
+
+pub mod event;
+pub mod geo;
+pub mod nslc;
+pub mod pick;
+pub mod serde_nan;
+pub mod station;
+pub mod time;
+pub mod trace;
+pub mod traveltime;
+
+pub use event::{Arrival, Event, Hypocenter, MagType, Magnitude, Origin, StationMagnitude};
+pub use nslc::{Nslc, StationId};
+pub use pick::{Onset, Phase, Pick, PickSource, Polarity};
+pub use station::{ChannelInfo, Paz, ResponseUnits, Station};
+pub use time::Epoch;
+pub use trace::{Gap, Trace, TraceBuffer};

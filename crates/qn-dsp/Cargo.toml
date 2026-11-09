@@ -1,0 +1,19 @@
+[package]
+name = "qn-dsp"
+description = "Signal processing: filters, spectra, instrument response"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+qn-core.workspace = true
+thiserror.workspace = true
+rustfft.workspace = true
+realfft.workspace = true
+num-complex.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+serde_json.workspace = true

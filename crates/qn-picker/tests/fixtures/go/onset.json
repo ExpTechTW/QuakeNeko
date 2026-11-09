@@ -1,0 +1,50 @@
+[
+ {
+  "case": "up",
+  "file": "onset_up.i32",
+  "pick": 350,
+  "pol": 1,
+  "weight": 1,
+  "why": ""
+ },
+ {
+  "case": "down",
+  "file": "onset_down.i32",
+  "pick": 350,
+  "pol": -1,
+  "weight": 1,
+  "why": ""
+ },
+ {
+  "case": "noise",
+  "file": "onset_noise.i32",
+  "pick": 350,
+  "pol": 0,
+  "weight": 0,
+  "why": "emergent"
+ },
+ {
+  "case": "emergent",
+  "file": "onset_emergent.i32",
+  "pick": 350,
+  "pol": 1,
+  "weight": 0.5,
+  "why": ""
+ },
+ {
+  "case": "disagree",
+  "file": "onset_disagree.i32",
+  "pick": 350,
+  "pol": 0,
+  "weight": 0,
+  "why": "bands disagree"
+ },
+ {
+  "case": "short",
+  "file": "onset_short.i32",
+  "pick": 350,
+  "pol": 0,
+  "weight": 0,
+  "why": "trace too short"
+ }
+]

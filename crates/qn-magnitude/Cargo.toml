@@ -1,0 +1,17 @@
+[package]
+name = "qn-magnitude"
+description = "Earthquake magnitudes: ML (Shin 1993), Mw, Mpd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+qn-core.workspace = true
+qn-dsp.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+serde_json.workspace = true

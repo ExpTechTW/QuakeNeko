@@ -1,0 +1,19 @@
+[package]
+name = "qn-picker"
+description = "Automatic P/S picking: STA/LTA+AIC and PhaseNet (ETHZ)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+qn-core.workspace = true
+thiserror.workspace = true
+tract-onnx.workspace = true
+log.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+qn-mseed.workspace = true
+serde_json.workspace = true

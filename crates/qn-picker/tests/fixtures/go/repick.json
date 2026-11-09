@@ -1,0 +1,26 @@
+[
+ {
+  "case": "strong",
+  "file": "repick_strong.i32",
+  "predicted": 440,
+  "win": 50,
+  "true_onset": 420,
+  "got": 421
+ },
+ {
+  "case": "weak",
+  "file": "repick_weak.i32",
+  "predicted": 400,
+  "win": 50,
+  "true_onset": 420,
+  "got": 421
+ },
+ {
+  "case": "edge",
+  "file": "repick_edge.i32",
+  "predicted": 30,
+  "win": 50,
+  "true_onset": 420,
+  "got": -1
+ }
+]

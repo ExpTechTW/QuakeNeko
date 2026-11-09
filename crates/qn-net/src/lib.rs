@@ -1,0 +1,52 @@
+//! SeedLink, FDSN and SNTP clients.
+//!
+//! - [`seedlink`]: a threaded SeedLink v3 client ([`spawn`]) streaming
+//!   [`qn_core::Trace`]s over a channel with keepalive, reconnect and resume,
+//!   plus [`list_stations`] / [`list_streams`] (`INFO STATIONS|STREAMS`).
+//! - [`fdsn`]: a blocking FDSN client ([`FdsnClient`]) for `fdsnws-station`
+//!   (text and StationXML with poles and zeros), `fdsnws-dataselect` (bulk
+//!   POST, decoded with `qn-mseed`) and `fdsnws-event` (text).
+//! - [`sntp`]: an SNTPv4 client and [`sntp::NetClock`], a shared clock
+//!   disciplined to network time ([`sntp::EXPTECH_NTP`]).
+//!
+//! ```no_run
+//! use qn_net::{EARTHSCOPE_FDSN, FdsnClient, SeedLinkConfig, SeedLinkEvent, StationQuery,
+//!              StreamRequest, spawn, DEFAULT_SEEDLINK};
+//!
+//! let client = FdsnClient::new(EARTHSCOPE_FDSN);
+//! let q = StationQuery { network: Some("TW".into()), channel: Some("BH?".into()), ..Default::default() };
+//! let stations = client.stations(&q).unwrap();
+//! println!("{} stations", stations.len());
+//!
+//! let cfg = SeedLinkConfig::new(DEFAULT_SEEDLINK, vec![StreamRequest::new("IU", "ANMO", &["00BHZ"])]);
+//! let sl = spawn(cfg);
+//! for ev in sl.events.iter().take(5) {
+//!     if let SeedLinkEvent::Data(t) = ev {
+//!         println!("{} {} samples", t.nslc, t.len());
+//!     }
+//! }
+//! sl.join();
+//! ```
+
+pub mod fdsn;
+pub mod seedlink;
+mod slinfo;
+pub mod sntp;
+mod stationxml;
+mod text;
+
+pub use fdsn::{
+    Area, DataRequest, EARTHSCOPE_FDSN, EventQuery, EventSummary, FdsnClient, FdsnError, IRIS_FDSN,
+    Level, OrderBy, StationQuery, USER_AGENT, USGS_FDSN, dataselect_body, encode_query_value,
+};
+pub use seedlink::{
+    DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, IRIS_SEEDLINK, SeedLinkConfig, SeedLinkError,
+    SeedLinkEvent, SeedLinkHandle, StreamRequest, list_stations, list_streams, spawn,
+};
+pub use slinfo::{StationInfo, StreamInfo, parse_info_stations, parse_info_streams};
+pub use sntp::{
+    ClockStatus, DEFAULT_SAMPLES, DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, NetClock, NetClockHandle,
+    SntpError, SntpResult, SntpSample, ntp_to_unix, query, sync, unix_to_ntp,
+};
+pub use stationxml::parse_station_xml;
+pub use text::{parse_event_text, parse_station_text};

@@ -1,0 +1,19 @@
+[package]
+name = "qn-locate"
+description = "HYPO71-style Geiger hypocentre location"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+qn-core.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+nalgebra.workspace = true
+rayon.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+serde_json.workspace = true

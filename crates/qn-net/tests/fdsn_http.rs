@@ -1,0 +1,405 @@
+//! FDSN client: exact URL building, and end-to-end requests against an
+//! in-process HTTP/1.1 mock server.
+
+mod common;
+
+use common::{Reply, fixture, fixture_str, http_server, refused_addr};
+use qn_core::Nslc;
+use qn_core::time::from_ymdhms;
+use qn_net::{
+    Area, DataRequest, EventQuery, FdsnClient, FdsnError, Level, OrderBy, StationQuery,
+    parse_event_text, parse_station_text, parse_station_xml,
+};
+use std::time::{Duration, Instant};
+
+fn day(d: u32) -> f64 {
+    from_ymdhms(2024, 4, d, 0, 0, 0.0)
+}
+
+#[test]
+fn station_urls() {
+    let c = FdsnClient::new("https://service.earthscope.org/");
+    let q = StationQuery {
+        network: Some("IU,TW".into()),
+        station: Some("ANMO,NAC*".into()),
+        location: Some("".into()),
+        channel: Some("BH?".into()),
+        start: Some(day(2)),
+        end: Some(day(3)),
+        area: Some(Area::Rect {
+            min_lat: 21.5,
+            max_lat: 25.5,
+            min_lon: 119.0,
+            max_lon: 122.5,
+        }),
+        include_restricted: Some(false),
+    };
+    assert_eq!(
+        c.station_url(&q, Level::Channel, "text"),
+        "https://service.earthscope.org/fdsnws/station/1/query?network=IU,TW&station=ANMO,NAC*&location=--\
+         &channel=BH%3F&starttime=2024-04-02T00:00:00.000000&endtime=2024-04-03T00:00:00.000000\
+         &minlatitude=21.5&maxlatitude=25.5&minlongitude=119&maxlongitude=122.5\
+         &includerestricted=false&level=channel&format=text"
+    );
+    let q = StationQuery {
+        location: Some("00,--".into()),
+        area: Some(Area::Circle {
+            lat: 23.8356,
+            lon: 121.5976,
+            min_radius: 0.0,
+            max_radius: 1.5,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        c.station_url(&q, Level::Response, "xml"),
+        "https://service.earthscope.org/fdsnws/station/1/query?location=00,--\
+         &latitude=23.8356&longitude=121.5976&minradius=0&maxradius=1.5&level=response&format=xml"
+    );
+    assert_eq!(
+        c.station_url(&StationQuery::default(), Level::Station, "text"),
+        "https://service.earthscope.org/fdsnws/station/1/query?level=station&format=text"
+    );
+    let q = StationQuery {
+        station: Some("A B".into()),
+        location: Some("--".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        c.station_url(&q, Level::Network, "text"),
+        "https://service.earthscope.org/fdsnws/station/1/query?station=A%20B&location=--&level=network&format=text"
+    );
+}
+
+#[test]
+fn event_urls() {
+    let c = FdsnClient::new(qn_net::USGS_FDSN);
+    assert_eq!(
+        c.event_url(&EventQuery::default()),
+        "https://earthquake.usgs.gov/fdsnws/event/1/query?format=text"
+    );
+    let q = EventQuery {
+        start: Some(day(1)),
+        end: Some(from_ymdhms(2024, 4, 30, 12, 0, 0.5)),
+        area: Some(Area::Rect {
+            min_lat: 21.0,
+            max_lat: 26.0,
+            min_lon: 119.0,
+            max_lon: 123.0,
+        }),
+        min_depth: Some(0.0),
+        max_depth: Some(100.0),
+        min_magnitude: Some(4.5),
+        max_magnitude: Some(9.0),
+        magnitude_type: Some("mww".into()),
+        event_id: Some("us7000m9g4".into()),
+        catalog: Some("us".into()),
+        contributor: Some("us".into()),
+        limit: Some(20),
+        order_by: Some(OrderBy::Magnitude),
+    };
+    assert_eq!(
+        c.event_url(&q),
+        "https://earthquake.usgs.gov/fdsnws/event/1/query?starttime=2024-04-01T00:00:00.000000\
+         &endtime=2024-04-30T12:00:00.500000&minlatitude=21&maxlatitude=26&minlongitude=119&maxlongitude=123\
+         &mindepth=0&maxdepth=100&minmagnitude=4.5&maxmagnitude=9&magnitudetype=mww&eventid=us7000m9g4\
+         &catalog=us&contributor=us&limit=20&orderby=magnitude&format=text"
+    );
+    let q = EventQuery {
+        area: Some(Area::Circle {
+            lat: 23.8,
+            lon: 121.6,
+            min_radius: 0.5,
+            max_radius: 3.0,
+        }),
+        order_by: Some(OrderBy::TimeAsc),
+        ..Default::default()
+    };
+    assert_eq!(
+        c.event_url(&q),
+        "https://earthquake.usgs.gov/fdsnws/event/1/query?latitude=23.8&longitude=121.6&minradius=0.5&maxradius=3\
+         &orderby=time-asc&format=text"
+    );
+}
+
+fn client(base: &str) -> FdsnClient {
+    FdsnClient::new(base).with_timeout(Duration::from_secs(5))
+}
+
+#[test]
+fn stations_station_list_and_responses_end_to_end() {
+    let (base, server) = http_server(vec![
+        Reply::ok("text/plain", fixture("fdsn/station_channel.txt")),
+        Reply::ok("text/plain", fixture("fdsn/station_station.txt")),
+        Reply::ok("application/xml", fixture("fdsn/anmo_response.xml")),
+    ]);
+    let c = client(&base);
+    let q = StationQuery {
+        network: Some("IU,TW".into()),
+        station: Some("ANMO,NACB".into()),
+        channel: Some("BH?".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        c.stations(&q).unwrap(),
+        parse_station_text(&fixture_str("fdsn/station_channel.txt")).unwrap()
+    );
+    let q2 = StationQuery {
+        network: Some("TW".into()),
+        ..Default::default()
+    };
+    assert_eq!(c.station_list(&q2).unwrap().len(), 21);
+    let q3 = StationQuery {
+        network: Some("IU".into()),
+        station: Some("ANMO".into()),
+        location: Some("00".into()),
+        channel: Some("BHZ".into()),
+        start: Some(day(2)),
+        end: Some(day(3)),
+        ..Default::default()
+    };
+    let r = c.responses(&q3).unwrap();
+    assert_eq!(
+        r,
+        parse_station_xml(&fixture_str("fdsn/anmo_response.xml")).unwrap()
+    );
+    assert!(r[0].channels[0].paz.is_some());
+
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 3);
+    for req in &seen {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.header("User-Agent"), Some("QuakeNeko/0.1"));
+    }
+    assert_eq!(
+        seen[0].target,
+        "/fdsnws/station/1/query?network=IU,TW&station=ANMO,NACB&channel=BH%3F&level=channel&format=text"
+    );
+    assert_eq!(
+        seen[1].target,
+        "/fdsnws/station/1/query?network=TW&level=station&format=text"
+    );
+    assert_eq!(
+        seen[2].target,
+        "/fdsnws/station/1/query?network=IU&station=ANMO&location=00&channel=BHZ\
+         &starttime=2024-04-02T00:00:00.000000&endtime=2024-04-03T00:00:00.000000&level=response&format=xml"
+    );
+}
+
+#[test]
+fn events_end_to_end() {
+    let (base, server) = http_server(vec![Reply::ok(
+        "text/plain",
+        fixture("fdsn/usgs_events.txt"),
+    )]);
+    let q = EventQuery {
+        min_magnitude: Some(6.8),
+        limit: Some(10),
+        ..Default::default()
+    };
+    let e = client(&base).events(&q).unwrap();
+    assert_eq!(
+        e,
+        parse_event_text(&fixture_str("fdsn/usgs_events.txt")).unwrap()
+    );
+    let seen = server.join().unwrap();
+    assert_eq!(
+        seen[0].target,
+        "/fdsnws/event/1/query?minmagnitude=6.8&limit=10&format=text"
+    );
+}
+
+#[test]
+fn dataselect_end_to_end() {
+    let mseed = fixture("fdsn/anmo_bhz_4rec.mseed");
+    let (base, server) = http_server(vec![
+        Reply::ok("application/vnd.fdsn.mseed", mseed.clone()),
+        Reply::ok("application/vnd.fdsn.mseed", mseed.clone()),
+        Reply::status(204, ""),
+        Reply::ok(
+            "application/vnd.fdsn.mseed",
+            b"<html>definitely not miniSEED</html>".to_vec(),
+        ),
+    ]);
+    let c = client(&base);
+    let t0 = from_ymdhms(2024, 4, 2, 23, 58, 0.0);
+    let reqs = [
+        DataRequest::from_nslc(&Nslc::new("IU", "ANMO", "00", "BHZ"), t0, t0 + 10.0),
+        DataRequest::new("TW", "NACB", "", "BH?", t0, t0 + 10.0),
+    ];
+    let traces = c.dataselect(&reqs).unwrap();
+    assert_eq!(traces, qn_mseed::read_traces(&mseed).unwrap());
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].nslc.to_string(), "IU.ANMO.00.BHZ");
+    assert_eq!(
+        (traces[0].start * 1e6).round() as i64,
+        1_712_102_280_019_538
+    );
+    assert_eq!(
+        traces[0].len(),
+        102 + 552 + 529 + 579,
+        "sample counts of the four records"
+    );
+    assert_eq!(c.dataselect_raw(&reqs).unwrap(), mseed);
+    assert_eq!(c.dataselect(&reqs).unwrap(), vec![], "204 → no data");
+    assert!(matches!(c.dataselect(&reqs), Err(FdsnError::Mseed(_))));
+    // No request at all for an empty list.
+    assert_eq!(c.dataselect(&[]).unwrap(), vec![]);
+
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 4);
+    let r = &seen[0];
+    assert_eq!(r.method, "POST");
+    assert_eq!(r.target, "/fdsnws/dataselect/1/query");
+    assert_eq!(r.header("Content-Type"), Some("text/plain"));
+    assert_eq!(r.header("User-Agent"), Some("QuakeNeko/0.1"));
+    assert_eq!(
+        String::from_utf8(r.body.clone()).unwrap(),
+        "IU ANMO 00 BHZ 2024-04-02T23:58:00.000000 2024-04-02T23:58:10.000000\n\
+         TW NACB -- BH? 2024-04-02T23:58:00.000000 2024-04-02T23:58:10.000000\n"
+    );
+}
+
+#[test]
+fn http_statuses() {
+    let (base, server) = http_server(vec![
+        Reply::status(204, ""),
+        Reply::status(404, "Error 404: No data matched selection"),
+        Reply::status(
+            400,
+            "Error 400: Bad Request\n\nUnrecognized parameter: bogus\n",
+        ),
+        Reply::status(500, &"x".repeat(5000)),
+        Reply::ok("text/html", "<html><body>maintenance</body></html>"),
+        Reply::status(413, "too much"),
+    ]);
+    let c = client(&base);
+    let q = StationQuery::default();
+    assert_eq!(c.stations(&q), Ok(vec![]));
+    assert_eq!(c.events(&EventQuery::default()), Ok(vec![]));
+    assert_eq!(
+        c.responses(&q),
+        Err(FdsnError::Http {
+            status: 400,
+            message: "Error 400: Bad Request\n\nUnrecognized parameter: bogus".into()
+        })
+    );
+    let Err(FdsnError::Http {
+        status: 500,
+        message,
+    }) = c.station_list(&q)
+    else {
+        panic!()
+    };
+    assert_eq!(message.len(), 2000, "long messages are truncated");
+    assert!(matches!(
+        c.stations(&q),
+        Err(FdsnError::Parse { line: 1, .. })
+    ));
+    let reqs = [DataRequest::new("IU", "ANMO", "00", "BHZ", 0.0, 1.0)];
+    assert_eq!(
+        c.dataselect_raw(&reqs),
+        Err(FdsnError::Http {
+            status: 413,
+            message: "too much".into()
+        })
+    );
+    assert_eq!(server.join().unwrap().len(), 6);
+}
+
+#[test]
+fn transport_errors_and_timeouts() {
+    let c = client(&format!("http://{}", refused_addr()));
+    assert!(matches!(
+        c.stations(&StationQuery::default()),
+        Err(FdsnError::Transport(_))
+    ));
+
+    let (base, server) = http_server(vec![Reply::Hang(Duration::from_secs(2))]);
+    let c = FdsnClient::new(&base).with_timeout(Duration::from_millis(300));
+    let t = Instant::now();
+    let r = c.events(&EventQuery::default());
+    assert!(matches!(r, Err(FdsnError::Transport(_))), "{r:?}");
+    assert!(
+        t.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn invalid_queries_are_not_sent() {
+    // Nothing listens here: an attempted request would be a Transport error.
+    let c = client(&format!("http://{}", refused_addr()));
+    let q = StationQuery {
+        start: Some(day(3)),
+        end: Some(day(2)),
+        ..Default::default()
+    };
+    assert!(matches!(c.stations(&q), Err(FdsnError::InvalidQuery(_))));
+    let q = StationQuery {
+        area: Some(Area::Circle {
+            lat: 0.0,
+            lon: 0.0,
+            min_radius: 2.0,
+            max_radius: 1.0,
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(c.responses(&q), Err(FdsnError::InvalidQuery(_))));
+    let q = EventQuery {
+        start: Some(f64::NAN),
+        ..Default::default()
+    };
+    assert!(matches!(c.events(&q), Err(FdsnError::InvalidQuery(_))));
+    for r in [
+        DataRequest::new("IU", "ANMO", "00", "BHZ", 10.0, 5.0),
+        DataRequest::new("IU", "", "00", "BHZ", 0.0, 5.0),
+        DataRequest::new("IU", "AN MO", "00", "BHZ", 0.0, 5.0),
+    ] {
+        assert!(matches!(
+            c.dataselect_raw(&[r]),
+            Err(FdsnError::InvalidQuery(_))
+        ));
+    }
+}
+
+/// Live smoke tests; need the network.
+#[test]
+#[ignore = "needs network access to service.earthscope.org and earthquake.usgs.gov"]
+fn live_fdsn() {
+    let c = FdsnClient::new(qn_net::EARTHSCOPE_FDSN);
+    let q = StationQuery {
+        network: Some("IU".into()),
+        station: Some("ANMO".into()),
+        location: Some("00".into()),
+        channel: Some("BHZ".into()),
+        start: Some(day(2)),
+        end: Some(day(3)),
+        ..Default::default()
+    };
+    assert_eq!(c.stations(&q).unwrap()[0].channels.len(), 1);
+    assert!(c.responses(&q).unwrap()[0].channels[0].paz.is_some());
+    let t0 = from_ymdhms(2024, 4, 2, 23, 58, 0.0);
+    let tr = c
+        .dataselect(&[DataRequest::from_nslc(
+            &Nslc::new("IU", "ANMO", "00", "BHZ"),
+            t0,
+            t0 + 60.0,
+        )])
+        .unwrap();
+    assert!(tr[0].len() >= 2400);
+    let e = FdsnClient::new(qn_net::USGS_FDSN)
+        .events(&EventQuery {
+            start: Some(t0 - 3600.0),
+            end: Some(t0 + 3600.0),
+            min_magnitude: Some(7.0),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        (e[0].id.as_str(), e[0].magnitude),
+        ("us7000m9g4", Some(7.4))
+    );
+}

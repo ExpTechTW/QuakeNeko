@@ -1,0 +1,7 @@
+#EventID|Time|Latitude|Longitude|Depth/km|Author|Catalog|Contributor|ContributorID|MagType|Magnitude|MagAuthor|EventLocationName
+us6000m0xl|2024-01-01T07:10:09.476|37.4874|137.271|10|us|us|us|us6000m0xl|mww|7.5|us|2024 Noto Peninsula, Japan Earthquake
+us7000lsze|2024-01-22T18:09:04.340|41.2555|78.6538|13|us|us|us|us7000lsze|mww|7|us|128 km WNW of Aykol, China
+us6000mghc|2024-03-03T16:16:53.995|-58.8881|159.1441|23.187|us|us|us|us6000mghc|mww|6.8|us|Macquarie Island region
+us6000mksx|2024-03-23T20:22:04.348|-4.1292|143.134|41.464|us|us|us|us6000mksx|mww|6.9|us|36 km ENE of Ambunti, Papua New Guinea
+us7000m9g4|2024-04-02T23:58:12.173|23.8356|121.5976|40|us|us|us|us7000m9g4|mww|7.4|us|15 km S of Hualien City, Taiwan
+us7000ma2w|2024-04-05T11:03:16.357|19.1103|145.3659|222|us|us|us|us7000ma2w|mww|6.8|us|Maug Islands region, Northern Mariana Islands

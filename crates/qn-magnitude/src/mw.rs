@@ -1,0 +1,525 @@
+//! Moment magnitude Mw from S-wave displacement spectra — a port of gdms-eq
+//! `internal/moment/moment.go`.
+//!
+//! At each station the horizontal S window is transformed to a displacement
+//! amplitude spectrum and fitted, over the band where it stands above the
+//! pre-P noise, with the Brune ω² source
+//! `U(f) = Ω₀ · exp(−π f t*) / (1 + (f/fc)²)`, the corner `fc` shared by all
+//! stations (a grid search) and `t*` free at each. The plateau gives
+//! `M₀ = 4π ρ β³ Ω₀ / (G(R) · R_θφ · F)` with `R_θφ = 0.55`, `F = 2` and
+//! `G(R)` 1/R to 50 km, flat to 170 km, then `R^−½`;
+//! `Mw = ⅔ (log10 M₀ − 9.1)`; the event Mw is the stations' median, raised
+//! by 0.278 per unit above 4.9 (gdms-eq's large-event correction).
+
+use crate::config::MwConfig;
+use crate::input::{Instrument3C, cut, finite_runs, index_of};
+use crate::network::median;
+use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
+use qn_dsp::{GroundMotion, amplitude_spectrum};
+use std::f64::consts::{LOG10_E, PI};
+
+/// One station's view of the event (gdms-eq `moment.Site`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MwSite {
+    /// The station.
+    pub station: StationId,
+    /// Instruments in preference order.
+    pub instruments: Vec<Instrument3C>,
+    /// Hypocentral distance, km.
+    pub r_km: f64,
+    /// P arrival.
+    pub tp: Epoch,
+    /// S arrival.
+    pub ts: Epoch,
+    /// The next event's arrival: the S window ends there.
+    pub until: Option<Epoch>,
+}
+
+/// One station's usable displacement spectrum: log-spaced frequencies (Hz)
+/// and amplitudes (m·s) of the horizontal vector sum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplacementSpectrum {
+    /// The station.
+    pub station: StationId,
+    /// The instrument id.
+    pub instrument: String,
+    /// Hypocentral distance, km.
+    pub r_km: f64,
+    /// Frequencies, Hz.
+    pub f: Vec<f64>,
+    /// Displacement amplitudes, m·s.
+    pub a: Vec<f64>,
+}
+
+/// One station's fit (gdms-eq `moment.Station`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MwStation {
+    /// The station.
+    pub station: StationId,
+    /// The instrument id.
+    pub instrument: String,
+    /// Hypocentral distance, km.
+    pub r_km: f64,
+    /// Plateau of the displacement spectrum, m·s.
+    pub omega0: f64,
+    /// Attenuation t*, s.
+    pub t_star: f64,
+    /// The station's Mw.
+    pub mw: f64,
+    /// Lowest frequency fitted, Hz.
+    pub f_lo: f64,
+    /// Highest frequency fitted, Hz.
+    pub f_hi: f64,
+}
+
+impl MwStation {
+    /// As a [`StationMagnitude`]: amplitude = Ω₀ (m·s), distance = hypocentral.
+    pub fn to_station_magnitude(&self) -> StationMagnitude {
+        let band = self.instrument.rsplit('.').next().unwrap_or("");
+        StationMagnitude {
+            station: self.station.clone(),
+            channel: format!("{band}?"),
+            mag_type: MagType::Mw,
+            value: self.mw,
+            amplitude: self.omega0,
+            period: None,
+            distance_km: self.r_km,
+            used: true,
+        }
+    }
+}
+
+/// The event's moment magnitude (gdms-eq `moment.Result`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MwResult {
+    /// `NaN` when fewer than `min_stations` were fitted.
+    pub mw: f64,
+    /// Before the large-event correction.
+    pub mw_spectral: f64,
+    /// Seismic moment, N·m.
+    pub m0: f64,
+    /// The shared corner frequency, Hz.
+    pub fc: f64,
+    /// Stations fitted.
+    pub n: usize,
+    /// Each station's fit.
+    pub stations: Vec<MwStation>,
+    /// Why each instrument tried was not used.
+    pub skipped: Vec<String>,
+}
+
+impl MwResult {
+    fn empty() -> Self {
+        Self {
+            mw: f64::NAN,
+            mw_spectral: f64::NAN,
+            m0: f64::NAN,
+            fc: f64::NAN,
+            n: 0,
+            stations: vec![],
+            skipped: vec![],
+        }
+    }
+
+    /// As a network [`Magnitude`] (uncertainty: SD of the station Mw).
+    pub fn to_magnitude(&self) -> Option<Magnitude> {
+        self.mw.is_finite().then(|| {
+            let v: Vec<f64> = self.stations.iter().map(|s| s.mw).collect();
+            Magnitude {
+                mag_type: MagType::Mw,
+                value: self.mw,
+                uncertainty: crate::network::spread(&v),
+                station_magnitudes: self
+                    .stations
+                    .iter()
+                    .map(MwStation::to_station_magnitude)
+                    .collect(),
+            }
+        })
+    }
+}
+
+/// gdms-eq `spreading`: `G(R)` per metre of source distance — `1/R` to 50
+/// km, flat to 170 km, then `R^−½` (R clamped to ≥ 1 km in the first branch).
+pub fn spreading(r_km: f64) -> f64 {
+    let r = r_km.max(1.0) * 1000.0;
+    if r_km <= 50.0 {
+        1.0 / r
+    } else if r_km <= 170.0 {
+        1.0 / 50e3
+    } else {
+        1.0 / 50e3 * (170.0 / r_km).sqrt()
+    }
+}
+
+/// A station's fit at one corner frequency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StationFit {
+    /// Plateau, m·s.
+    pub omega0: f64,
+    /// t*, s (clamped to `[0, 0.2]`).
+    pub t_star: f64,
+    /// Sum of squared log10 residuals.
+    pub cost: f64,
+}
+
+/// gdms-eq `fitStation`: `log10 A = log10 Ω₀ − log10(1 + (f/fc)²) − π f t*
+/// log10 e` solved for Ω₀ and `0 ≤ t* ≤ 0.2` by linear least squares.
+pub fn fit_station(f: &[f64], a: &[f64], fc: f64) -> StationFit {
+    let n = f.len().min(a.len());
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+    let mut xs = Vec::with_capacity(n);
+    let mut ys = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = f[i] / fc;
+        let y = a[i].log10() + (1.0 + r * r).log10();
+        let x = -PI * f[i] * LOG10_E;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+        xs.push(x);
+        ys.push(y);
+    }
+    let nf = n as f64;
+    let mut b = (nf * sxy - sx * sy) / (nf * sxx - sx * sx);
+    if b.is_nan() || b < 0.0 {
+        b = 0.0;
+    }
+    b = b.min(0.2);
+    let a0 = (sy - b * sx) / nf;
+    let cost = xs
+        .iter()
+        .zip(&ys)
+        .map(|(x, y)| (y - a0 - b * x).powi(2))
+        .sum();
+    StationFit {
+        omega0: 10f64.powf(a0),
+        t_star: b,
+        cost,
+    }
+}
+
+/// The tail of gdms-eq `measure`: a shared corner on the grid
+/// `log10 fc = log10 0.05, +0.02, … ≤ log10 30`, minimising the sum of each
+/// station's cost per frequency; each station's Mw from its Ω₀; the median.
+/// No minimum-station check and no large-event correction (see
+/// [`measure_mw`]); `beta` is the S velocity at the source, km/s.
+pub fn fit_event(specs: &[DisplacementSpectrum], cfg: &MwConfig, beta_km_s: f64) -> MwResult {
+    let mut res = MwResult::empty();
+    let specs: Vec<&DisplacementSpectrum> = specs.iter().filter(|s| !s.f.is_empty()).collect();
+    if specs.is_empty() {
+        return res;
+    }
+    let (mut best_fc, mut best_cost) = (f64::NAN, f64::INFINITY);
+    let mut best: Vec<StationFit> = Vec::new();
+    let end = 30f64.log10() + 1e-9;
+    let mut lf = 0.05f64.log10();
+    while lf <= end {
+        let fc = 10f64.powf(lf);
+        let mut cost = 0.0;
+        let fits: Vec<StationFit> = specs
+            .iter()
+            .map(|sp| {
+                let ft = fit_station(&sp.f, &sp.a, fc);
+                cost += ft.cost / sp.f.len() as f64;
+                ft
+            })
+            .collect();
+        if cost < best_cost {
+            best_cost = cost;
+            best_fc = fc;
+            best = fits;
+        }
+        lf += 0.02;
+    }
+    if best.is_empty() {
+        return res;
+    }
+    res.fc = best_fc;
+    let beta_m = beta_km_s * 1000.0;
+    for (sp, ft) in specs.iter().zip(&best) {
+        let g = spreading(sp.r_km);
+        let m0 = 4.0 * PI * cfg.rho * beta_m.powi(3) * ft.omega0
+            / (g * cfg.radiation * cfg.free_surface);
+        let mw = 2.0 / 3.0 * (m0.log10() - 9.1);
+        res.stations.push(MwStation {
+            station: sp.station.clone(),
+            instrument: sp.instrument.clone(),
+            r_km: sp.r_km,
+            omega0: ft.omega0,
+            t_star: ft.t_star,
+            mw,
+            f_lo: sp.f[0],
+            f_hi: sp.f[sp.f.len() - 1],
+        });
+    }
+    let mws: Vec<f64> = res.stations.iter().map(|s| s.mw).collect();
+    res.n = mws.len();
+    res.mw = median(&mws);
+    res.m0 = 10f64.powf(1.5 * res.mw + 9.1);
+    res
+}
+
+/// gdms-eq `Measure`'s large-event correction: keeps the spectral Mw in
+/// `mw_spectral` and, above `large_knee`, raises Mw by `large_slope` per unit
+/// (a 20 s window and a 0.2 Hz floor cut into large events' plateaus).
+pub fn apply_large_event_correction(res: &mut MwResult, cfg: &MwConfig) {
+    if res.mw.is_nan() {
+        return;
+    }
+    res.mw_spectral = res.mw;
+    if res.mw > cfg.large_knee {
+        res.mw += cfg.large_slope * (res.mw - cfg.large_knee);
+        res.m0 = 10f64.powf(1.5 * res.mw + 9.1);
+    }
+}
+
+/// gdms-eq `station`: one instrument's horizontal S displacement spectrum,
+/// trimmed to the band above noise. The S window starts 1 s before S and
+/// lasts `min(max(5, 1.5·(S−P)), 20)` s (or to the next event's arrival);
+/// the noise window, as long, ends 0.5 s before P. `Err` carries gdms-eq's
+/// reason string.
+pub fn station_spectrum(
+    site: &MwSite,
+    instr: &Instrument3C,
+    cfg: &MwConfig,
+) -> Result<DisplacementSpectrum, String> {
+    let cfg = cfg.with_defaults();
+    let sp = site.ts - site.tp;
+    let mut win = 5f64.max(1.5 * sp).min(20.0);
+    let sig_from = site.ts - 1.0;
+    let mut sig_to = sig_from + win;
+    if let Some(u) = site.until
+        && u < sig_to
+    {
+        if u - sig_from < 4.0 {
+            return Err("next event arrives with S".into());
+        }
+        sig_to = u;
+        win = sig_to - sig_from;
+    }
+    let noise_to = site.tp - 0.5;
+    let mut noise_from = noise_to - win;
+    let mut cuts = Vec::with_capacity(2);
+    for (name, c) in [("N", &instr.n), ("E", &instr.e)] {
+        let c = c
+            .as_ref()
+            .ok_or_else(|| format!("wave: {}{name} missing", instr.band()))?;
+        cuts.push((cut(&c.trace, noise_from, sig_to), c.response.clone()));
+    }
+    if cuts
+        .iter()
+        .any(|(t, _)| finite_runs(&t.data) != 1 || t.end_exclusive() < sig_to - 0.01)
+    {
+        return Err("gaps or short record".into());
+    }
+    let seg_start = cuts
+        .iter()
+        .map(|(t, _)| t.start)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if seg_start > noise_from {
+        noise_from = seg_start;
+    }
+    if noise_to - noise_from < 2.0 {
+        return Err("no noise window before P".into());
+    }
+    let mut sig: Vec<Vec<f64>> = Vec::with_capacity(2);
+    let mut noi: Vec<Vec<f64>> = Vec::with_capacity(2);
+    let mut vel = false;
+    let mut fs = 0.0;
+    for (tr, resp) in &cuts {
+        let resp = resp.as_ref().ok_or("no RESP epoch")?;
+        vel = resp.motion()? == GroundMotion::Velocity;
+        fs = tr.rate;
+        let mut x = Vec::with_capacity(tr.len());
+        for &v in &tr.data {
+            let v = v as f64;
+            if v.abs() >= cfg.clip_counts {
+                return Err("clipped".into());
+            }
+            x.push(v / resp.sensitivity);
+        }
+        let window = |t0: Epoch, t1: Epoch| -> Vec<f64> {
+            let i0 = index_of(t0, tr.start, fs).max(0) as usize;
+            let i1 = (index_of(t1, tr.start, fs).max(0) as usize).min(x.len());
+            if i0 < i1 { x[i0..i1].to_vec() } else { vec![] }
+        };
+        sig.push(window(sig_from, sig_to));
+        noi.push(window(noise_from, noise_to));
+    }
+    let (s_n, df) = amplitude_spectrum(&sig[0], fs);
+    let (s_e, _) = amplitude_spectrum(&sig[1], fs);
+    let (n_n, dfn) = amplitude_spectrum(&noi[0], fs);
+    let (n_e, _) = amplitude_spectrum(&noi[1], fs);
+    // Stationary noise's amplitude spectrum grows as √T.
+    let n_scale = (sig[0].len() as f64 / noi[0].len().max(1) as f64).sqrt();
+    let n_len = n_n.len().min(n_e.len());
+    let noise_at = |f: f64| -> f64 {
+        let k = ((f / dfn).round() as usize).min(n_len - 1);
+        n_scale * n_n[k].hypot(n_e[k])
+    };
+    let s_len = s_n.len().min(s_e.len());
+    let mut out = DisplacementSpectrum {
+        station: site.station.clone(),
+        instrument: instr.id.clone(),
+        r_km: site.r_km,
+        f: vec![],
+        a: vec![],
+    };
+    let end = (0.4 * fs).log10();
+    let mut lf = cfg.f_min.log10();
+    while lf <= end {
+        let (f0, f1) = (10f64.powf(lf - 0.05), 10f64.powf(lf + 0.05));
+        let (k0, k1) = ((f0 / df).ceil(), (f1 / df).floor());
+        if k1 < k0 || k1 >= s_len as f64 {
+            lf += 0.1;
+            continue;
+        }
+        let (k0, k1) = (k0 as usize, k1 as usize);
+        let (mut ss, mut nn) = (0.0, 0.0);
+        for k in k0..=k1 {
+            ss += s_n[k] * s_n[k] + s_e[k] * s_e[k];
+            let v = noise_at(k as f64 * df);
+            nn += v * v;
+        }
+        let f = 10f64.powf(lf);
+        let cnt = (k1 - k0 + 1) as f64;
+        let (mut amp, noise) = ((ss / cnt).sqrt(), (nn / cnt).sqrt());
+        if noise > 0.0 && amp / noise < cfg.min_snr {
+            if !out.f.is_empty() {
+                break; // the band ends at the first frequency lost in noise
+            }
+            lf += 0.1;
+            continue;
+        }
+        let w = 2.0 * PI * f;
+        if vel {
+            amp /= w;
+        } else {
+            amp /= w * w;
+        }
+        out.f.push(f);
+        out.a.push(amp);
+        lf += 0.1;
+    }
+    if out.f.len() < 4 || out.f[out.f.len() - 1] / out.f[0] < cfg.min_band {
+        return Err(format!("band above noise {} bins", out.f.len()));
+    }
+    Ok(out)
+}
+
+/// gdms-eq `moment.Measure`: the first usable spectrum at each site within
+/// `max_r`; fewer than `min_stations` give no Mw; then [`fit_event`] with
+/// `cfg.beta_km_s()` and [`apply_large_event_correction`].
+pub fn measure_mw(sites: &[MwSite], cfg: &MwConfig) -> MwResult {
+    let cfg = cfg.with_defaults();
+    let mut specs = Vec::new();
+    let mut skipped = Vec::new();
+    for s in sites {
+        if s.r_km > cfg.max_r {
+            continue;
+        }
+        let mut why = Vec::new();
+        for inst in &s.instruments {
+            match station_spectrum(s, inst, &cfg) {
+                Err(reason) => why.push(format!("{}: {reason}", inst.id)),
+                Ok(sp) => {
+                    specs.push(sp);
+                    why.clear();
+                    break;
+                }
+            }
+        }
+        skipped.extend(why);
+    }
+    let mut res = if specs.len() < cfg.min_stations {
+        MwResult::empty()
+    } else {
+        fit_event(&specs, &cfg, cfg.beta_km_s())
+    };
+    res.skipped = skipped;
+    apply_large_event_correction(&mut res, &cfg);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brune(om: f64, fc: f64, ts: f64) -> (Vec<f64>, Vec<f64>) {
+        let mut f = vec![];
+        let mut a = vec![];
+        let mut lf = 0.2f64.log10();
+        while lf <= 20f64.log10() {
+            let x = 10f64.powf(lf);
+            f.push(x);
+            a.push(om * (-PI * x * ts).exp() / (1.0 + (x / fc).powi(2)));
+            lf += 0.1;
+        }
+        (f, a)
+    }
+
+    #[test]
+    fn exact_brune_is_recovered() {
+        let (f, a) = brune(1e-5, 3.0, 0.02);
+        let ft = fit_station(&f, &a, 3.0);
+        assert!((ft.omega0 / 1e-5 - 1.0).abs() < 1e-9);
+        assert!((ft.t_star - 0.02).abs() < 1e-9);
+        assert!(ft.cost < 1e-20);
+        // t* is clamped.
+        let (f, a) = brune(1e-5, 3.0, 0.5);
+        assert_eq!(fit_station(&f, &a, 3.0).t_star, 0.2);
+        let up: Vec<f64> = f.iter().map(|x| x * 1e-6).collect();
+        assert_eq!(fit_station(&f, &up, 3.0).t_star, 0.0);
+        assert!(fit_station(&[], &[], 3.0).omega0.is_nan());
+    }
+
+    #[test]
+    fn spreading_branches() {
+        assert_eq!(spreading(0.5), 1.0 / 1000.0);
+        assert_eq!(spreading(10.0), 1.0 / 10e3);
+        assert_eq!(spreading(100.0), 1.0 / 50e3);
+        assert!((spreading(680.0) - 1.0 / 50e3 * 0.5).abs() < 1e-18);
+    }
+
+    #[test]
+    fn event_fit_recovers_moment_and_corner() {
+        let cfg = MwConfig::default();
+        let mut specs = vec![];
+        let target_mw = 3.0f64;
+        let m0 = 10f64.powf(1.5 * target_mw + 9.1);
+        for (k, r) in [20.0, 60.0, 120.0].into_iter().enumerate() {
+            let om = m0 * spreading(r) * 0.55 * 2.0 / (4.0 * PI * 2700.0 * 3500f64.powi(3));
+            let (f, a) = brune(om, 2.0, 0.01 * (k + 1) as f64);
+            specs.push(DisplacementSpectrum {
+                station: StationId::new("TW", "A"),
+                instrument: "A.10.HH".into(),
+                r_km: r,
+                f,
+                a,
+            });
+        }
+        let mut res = fit_event(&specs, &cfg, 3.5);
+        // fc = 2 Hz falls between grid points (0.02 in log10): Ω₀ is biased slightly.
+        assert!((res.mw - target_mw).abs() < 0.01, "{}", res.mw);
+        assert!((res.fc / 2.0 - 1.0).abs() < 0.05, "{}", res.fc);
+        assert_eq!(res.n, 3);
+        apply_large_event_correction(&mut res, &cfg);
+        assert_eq!(res.mw, res.mw_spectral);
+        // Above the knee.
+        let mut big = MwResult {
+            mw: 5.9,
+            ..MwResult::empty()
+        };
+        apply_large_event_correction(&mut big, &cfg);
+        assert!((big.mw - (5.9 + 0.278)).abs() < 1e-12);
+        assert_eq!(big.mw_spectral, 5.9);
+        assert!((big.m0 - 10f64.powf(1.5 * big.mw + 9.1)).abs() / big.m0 < 1e-12);
+        let mut none = MwResult::empty();
+        apply_large_event_correction(&mut none, &cfg);
+        assert!(none.mw_spectral.is_nan());
+        assert!(fit_event(&[], &cfg, 3.5).mw.is_nan());
+        assert!(res.to_magnitude().is_some());
+    }
+}

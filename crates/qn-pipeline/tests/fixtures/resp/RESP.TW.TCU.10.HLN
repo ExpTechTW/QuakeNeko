@@ -1,0 +1,27 @@
+B050F03     Station:     TCU
+B050F16     Network:     TW
+B052F03     Location:    10
+B052F04     Channel:     HLN
+B052F22     Start date:  2018,341,00:00:00.0000
+B052F23     End date:    No Ending Time
+B053F03     Transfer function type:                A [Laplace Transform (Rad/sec)]
+B053F04     Stage sequence number:                 1
+B053F05     Response in units lookup:              M/S**2 - Acceleration in Meters Per Second Per Second
+B053F06     Response out units lookup:             V - Volts
+B053F07     A0 normalization factor:               2.31356E+09
+B053F08     Normalization frequency:               1
+B053F09     Number of zeroes:                      1
+B053F14     Number of poles:                       4
+B053F10-13    0 -3.333000E+03  0.000000E+00  0.000000E+00  0.000000E+00
+B053F15-18    0 -7.420000E+02  1.014000E+03  0.000000E+00  0.000000E+00
+B053F15-18    1 -7.420000E+02 -1.014000E+03  0.000000E+00  0.000000E+00
+B053F15-18    2 -8.663000E+02  0.000000E+00  0.000000E+00  0.000000E+00
+B053F15-18    3 -5.638000E+03  0.000000E+00  0.000000E+00  0.000000E+00
+B058F03     Stage sequence number:                 1
+B058F04     Gain:                                  2.631170E-01
+B058F05     Frequency of gain:                     1.000000E+00 HZ
+B058F06     Number of calibrations:                0
+B058F03     Stage sequence number:                 0
+B058F04     Sensitivity:                           3.111130E+05
+B058F05     Frequency of sensitivity:              1.000000E+00 HZ
+B058F06     Number of calibrations:                0

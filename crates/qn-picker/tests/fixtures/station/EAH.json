@@ -1,0 +1,44 @@
+{
+ "net": "TW",
+ "sta": "EAH",
+ "loc": "00",
+ "cha": [
+  "HHZ",
+  "HH1",
+  "HH2"
+ ],
+ "start": 1790619600.0,
+ "rate": 100.0,
+ "n": 15000,
+ "settings": {
+  "hp1": {
+   "high_pass_hz": 1.0,
+   "curves": {
+    "p": "EAH_hp1_p.f32",
+    "s": "EAH_hp1_s.f32"
+   },
+   "picks": [
+    {
+     "phase": "P",
+     "peak_time": 1790619656.52,
+     "peak_value": 0.909024715423584,
+     "start_time": 1790619656.2099998,
+     "end_time": 1790619656.99
+    },
+    {
+     "phase": "S",
+     "peak_time": 1790619665.4899998,
+     "peak_value": 0.5141152143478394,
+     "start_time": 1790619665.2700002,
+     "end_time": 1790619665.82
+    }
+   ],
+   "selfcheck_ort_stitch_vs_seisbench": {
+    "p": 4.4330954551696777e-07,
+    "s": 2.5331974029541016e-07,
+    "nan_pattern_equal": true
+   }
+  }
+ },
+ "provenance": "gdms-eq archive 20260928_18_borehole.mseed.zst; seisbench 0.12.2, PhaseNet ethz v2; onnxruntime 1.26.0"
+}

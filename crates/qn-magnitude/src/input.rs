@@ -1,0 +1,330 @@
+//! What the waveform measurements read: three-component instruments with
+//! their traces (raw counts) and scalar responses, grouped the way gdms-eq's
+//! archive groups streams, and the record cut its `Read3C` makes.
+
+use qn_core::{
+    ChannelInfo, Epoch, Nslc, Paz, ResponseUnits, Station, StationId, Trace, TraceBuffer,
+};
+use qn_dsp::GroundMotion;
+use std::collections::BTreeMap;
+
+/// A channel's response as the magnitudes use it: the overall sensitivity
+/// (counts per input unit) — the magnitude bands sit inside every sensor's
+/// flat passband, as gdms-eq's `resp` package argues — and the input units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelResponse {
+    /// Counts per input unit.
+    pub sensitivity: f64,
+    /// The input units (velocity or acceleration are measurable).
+    pub units: ResponseUnits,
+    /// The poles and zeros, when known (not used by the gdms-eq ports).
+    pub paz: Option<Paz>,
+}
+
+impl ChannelResponse {
+    /// From station metadata: the channel's overall sensitivity and units,
+    /// else its PAZ's. `None` without a finite, non-zero sensitivity.
+    pub fn from_channel(ch: &ChannelInfo) -> Option<Self> {
+        let (sensitivity, units) = match (ch.sensitivity, &ch.paz) {
+            (Some(s), _) => (s, ch.units.clone()),
+            (None, Some(p)) => (p.sensitivity, p.input_units.clone()),
+            (None, None) => return None,
+        };
+        (sensitivity.is_finite() && sensitivity != 0.0).then(|| Self {
+            sensitivity,
+            units,
+            paz: ch.paz.clone(),
+        })
+    }
+
+    /// Velocity or acceleration (gdms-eq `Epoch.Velocity`/`Acceleration`);
+    /// otherwise the gdms-eq reason `RESP input unit …`.
+    pub fn motion(&self) -> Result<GroundMotion, String> {
+        match &self.units {
+            ResponseUnits::Velocity => Ok(GroundMotion::Velocity),
+            ResponseUnits::Acceleration => Ok(GroundMotion::Acceleration),
+            ResponseUnits::Displacement => Err("RESP input unit M".into()),
+            ResponseUnits::Other(s) => Err(format!("RESP input unit {s}")),
+        }
+    }
+}
+
+/// One component's record (raw counts; `NaN` marks gaps) and response.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Component {
+    /// The record.
+    pub trace: Trace,
+    /// `None`: no response for the event time (gdms-eq "no RESP epoch").
+    pub response: Option<ChannelResponse>,
+}
+
+/// A three-component instrument at a station (gdms-eq `wave.Instrument`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Instrument3C {
+    /// gdms-eq's id `STA.LOC.BAND` (e.g. `HWA.00.HH`), used in skip reasons.
+    pub id: String,
+    /// A borehole sensor (its readings get the borehole correction).
+    pub borehole: bool,
+    /// Vertical.
+    pub z: Option<Component>,
+    /// North (or 1).
+    pub n: Option<Component>,
+    /// East (or 2).
+    pub e: Option<Component>,
+}
+
+impl Instrument3C {
+    /// The band and instrument code, e.g. `HH` (the id's last part).
+    pub fn band(&self) -> &str {
+        self.id.rsplit('.').next().unwrap_or("")
+    }
+}
+
+/// The samples of `tr` with `from <= t < to` — gdms-eq `Read3C`'s cut (with
+/// a 0.001-sample tolerance for the rounding of epoch seconds). An empty
+/// trace starting at `from` when nothing falls inside.
+pub fn cut(tr: &Trace, from: Epoch, to: Epoch) -> Trace {
+    let n = tr.data.len();
+    let idx = |t: Epoch| -> usize {
+        let v = ((t - tr.start) * tr.rate - 1e-3).ceil();
+        if v.is_nan() {
+            0
+        } else {
+            v.clamp(0.0, n as f64) as usize
+        }
+    };
+    let (i0, i1) = (idx(from), idx(to));
+    if i1 <= i0 || !tr.rate.is_finite() || tr.rate <= 0.0 {
+        return Trace::new(tr.nslc.clone(), from, tr.rate, vec![]);
+    }
+    Trace::new(
+        tr.nslc.clone(),
+        tr.start + i0 as f64 / tr.rate,
+        tr.rate,
+        tr.data[i0..i1].to_vec(),
+    )
+}
+
+/// The number of runs of finite samples (gdms-eq's segment count after a read).
+pub(crate) fn finite_runs(x: &[f32]) -> usize {
+    let mut runs = 0;
+    let mut inside = false;
+    for v in x {
+        if v.is_finite() {
+            if !inside {
+                runs += 1;
+            }
+            inside = true;
+        } else {
+            inside = false;
+        }
+    }
+    runs
+}
+
+/// `int(seconds · fs)` of gdms-eq (truncation toward zero).
+pub(crate) fn index_of(t: Epoch, start: Epoch, fs: f64) -> isize {
+    ((t - start) * fs) as isize
+}
+
+/// The peak |x| over `[a, b)` clamped to `x` (0 when empty).
+pub(crate) fn peak_abs(x: &[f64], a: isize, b: isize) -> f64 {
+    let a = a.max(0) as usize;
+    let b = (b.max(0) as usize).min(x.len());
+    if a >= b {
+        return 0.0;
+    }
+    x[a..b].iter().fold(0.0f64, |m, v| m.max(v.abs()))
+}
+
+/// Seismometer (velocity) and accelerometer band codes gdms-eq's archive
+/// groups (`HH BH EH SH`, `HN HL HG`).
+pub const BANDS: [&str; 7] = ["HH", "BH", "EH", "SH", "HN", "HL", "HG"];
+
+/// Groups `traces` into three-component instruments per station, as gdms-eq's
+/// `Archive.Instruments` does: channels of the bands in [`BANDS`], component
+/// `Z`, `N`/`1`, `E`/`2`; several traces of one channel are merged (gaps
+/// become `NaN`). Responses come from `stations` at time `t`; a location
+/// code in `borehole_locations` marks a borehole sensor. Within a station,
+/// surface instruments come first, then by id. Traces of unknown stations
+/// are ignored.
+pub fn group_instruments(
+    stations: &[Station],
+    traces: &[Trace],
+    t: Epoch,
+    borehole_locations: &[String],
+) -> BTreeMap<StationId, Vec<Instrument3C>> {
+    let mut buffers: BTreeMap<Nslc, TraceBuffer> = BTreeMap::new();
+    for tr in traces
+        .iter()
+        .filter(|tr| tr.nslc.cha.len() == 3 && !tr.is_empty())
+    {
+        buffers
+            .entry(tr.nslc.clone())
+            .or_insert_with(|| TraceBuffer::new(None))
+            .insert(tr.clone());
+    }
+    let mut groups: BTreeMap<(StationId, String, String), Instrument3C> = BTreeMap::new();
+    for (nslc, buf) in &buffers {
+        let band = &nslc.cha[..2];
+        if !BANDS.contains(&band) {
+            continue;
+        }
+        let sid = nslc.station_id();
+        let Some(station) = stations.iter().find(|s| s.id == sid) else {
+            continue;
+        };
+        let merged = match buf.segments() {
+            [one] => one.clone(),
+            segs => match (buf.start(), segs.iter().map(Trace::end).reduce(f64::max)) {
+                (Some(a), Some(b)) => match buf.contiguous(a, b) {
+                    Some(tr) => tr,
+                    None => continue,
+                },
+                _ => continue,
+            },
+        };
+        let response = station
+            .channel(nslc, Some(t))
+            .and_then(ChannelResponse::from_channel);
+        let comp = Component {
+            trace: merged,
+            response,
+        };
+        let key = (sid.clone(), nslc.loc.clone(), band.to_string());
+        let inst = groups.entry(key).or_insert_with(|| Instrument3C {
+            id: format!("{}.{}.{}", nslc.sta, nslc.loc, band),
+            borehole: borehole_locations.contains(&nslc.loc),
+            z: None,
+            n: None,
+            e: None,
+        });
+        match nslc.cha.as_bytes()[2] {
+            b'Z' => inst.z = Some(comp),
+            b'N' | b'1' => inst.n = Some(comp),
+            b'E' | b'2' => inst.e = Some(comp),
+            _ => {}
+        }
+    }
+    let mut out: BTreeMap<StationId, Vec<Instrument3C>> = BTreeMap::new();
+    for ((sid, _, _), inst) in groups {
+        out.entry(sid).or_default().push(inst);
+    }
+    for list in out.values_mut() {
+        list.sort_by(|a, b| a.borehole.cmp(&b.borehole).then(a.id.cmp(&b.id)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tr(cha: &str, loc: &str, start: f64, n: usize) -> Trace {
+        Trace::new(Nslc::new("TW", "AAA", loc, cha), start, 100.0, vec![1.0; n])
+    }
+
+    #[test]
+    fn cut_is_half_open() {
+        let t = Trace::new(
+            Nslc::new("TW", "AAA", "", "HHZ"),
+            10.0,
+            10.0,
+            (0..100).map(|i| i as f32).collect(),
+        );
+        let c = cut(&t, 10.15, 10.5);
+        assert_eq!(c.data, vec![2.0, 3.0, 4.0]);
+        assert!((c.start - 10.2).abs() < 1e-12);
+        assert_eq!(cut(&t, 0.0, 10.05).data, vec![0.0]);
+        assert_eq!(cut(&t, 20.0, 30.0).data.len(), 0);
+        assert_eq!(cut(&t, 5.0, 100.0).data.len(), 100);
+        assert_eq!(cut(&t, f64::NAN, 10.3).data.len(), 3);
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(finite_runs(&[1.0, f32::NAN, 2.0, 3.0]), 2);
+        assert_eq!(finite_runs(&[f32::NAN]), 0);
+        assert_eq!(finite_runs(&[1.0, 2.0]), 1);
+        assert_eq!(index_of(10.26, 10.0, 10.0), 2);
+        assert_eq!(index_of(9.95, 10.0, 10.0), 0);
+        assert_eq!(peak_abs(&[1.0, -3.0, 2.0], 0, 10), 3.0);
+        assert_eq!(peak_abs(&[1.0, -3.0, 2.0], 2, 1), 0.0);
+        assert_eq!(peak_abs(&[1.0, -3.0, 2.0], -5, 1), 1.0);
+    }
+
+    #[test]
+    fn responses() {
+        let mut ch = ChannelInfo {
+            sensitivity: Some(1e9),
+            units: ResponseUnits::Velocity,
+            ..Default::default()
+        };
+        let r = ChannelResponse::from_channel(&ch).unwrap();
+        assert_eq!(r.motion().unwrap(), GroundMotion::Velocity);
+        ch.sensitivity = Some(0.0);
+        assert!(ChannelResponse::from_channel(&ch).is_none());
+        ch.sensitivity = None;
+        assert!(ChannelResponse::from_channel(&ch).is_none());
+        let acc = ChannelResponse {
+            sensitivity: 1.0,
+            units: ResponseUnits::Acceleration,
+            paz: None,
+        };
+        assert_eq!(acc.motion().unwrap(), GroundMotion::Acceleration);
+        let d = ChannelResponse {
+            units: ResponseUnits::Displacement,
+            ..acc.clone()
+        };
+        assert_eq!(d.motion().unwrap_err(), "RESP input unit M");
+        let o = ChannelResponse {
+            units: ResponseUnits::Other("PA".into()),
+            ..acc
+        };
+        assert_eq!(o.motion().unwrap_err(), "RESP input unit PA");
+    }
+
+    #[test]
+    fn grouping() {
+        let mut st = Station::new("TW", "AAA", 23.0, 121.0, 100.0);
+        for (loc, cha) in [
+            ("00", "HHZ"),
+            ("00", "HHN"),
+            ("00", "HHE"),
+            ("10", "HNZ"),
+            ("10", "HN1"),
+            ("10", "HN2"),
+        ] {
+            st.channels.push(ChannelInfo {
+                loc: loc.into(),
+                cha: cha.into(),
+                rate: 100.0,
+                sensitivity: Some(1e9),
+                ..Default::default()
+            });
+        }
+        let traces = vec![
+            tr("HHZ", "00", 0.0, 100),
+            tr("HHN", "00", 0.0, 100),
+            tr("HHE", "00", 0.0, 50),
+            tr("HHE", "00", 0.6, 40), // a gap 0.5–0.6 s
+            tr("HNZ", "10", 0.0, 100),
+            tr("HN1", "10", 0.0, 100),
+            tr("HN2", "10", 0.0, 100),
+            tr("LHZ", "00", 0.0, 100), // other band
+            Trace::new(Nslc::new("TW", "ZZZ", "", "HHZ"), 0.0, 100.0, vec![1.0]), // unknown station
+        ];
+        let g = group_instruments(&[st], &traces, 1.0, &["00".to_string()]);
+        assert_eq!(g.len(), 1);
+        let list = &g[&StationId::new("TW", "AAA")];
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "AAA.10.HN"); // surface first
+        assert!(!list[0].borehole && list[1].borehole);
+        assert_eq!(list[1].band(), "HH");
+        let e = &list[1].e.as_ref().unwrap().trace;
+        assert_eq!(e.len(), 100);
+        assert_eq!(finite_runs(&e.data), 2);
+        assert!(list[0].n.is_some() && list[0].e.is_some() && list[0].z.is_some());
+        assert!(list[0].z.as_ref().unwrap().response.is_some());
+    }
+}

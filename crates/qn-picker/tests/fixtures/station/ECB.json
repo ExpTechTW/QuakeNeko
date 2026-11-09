@@ -1,0 +1,86 @@
+{
+ "net": "TW",
+ "sta": "ECB",
+ "loc": "10",
+ "cha": [
+  "HLZ",
+  "HLN",
+  "HLE"
+ ],
+ "start": 1790619540.0,
+ "rate": 100.0,
+ "n": 24000,
+ "settings": {
+  "hp0": {
+   "high_pass_hz": 0.0,
+   "curves": {
+    "p": "ECB_hp0_p.f32",
+    "s": "ECB_hp0_s.f32"
+   },
+   "picks": [
+    {
+     "phase": "P",
+     "peak_time": 1790619656.24,
+     "peak_value": 0.9019758701324463,
+     "start_time": 1790619655.96,
+     "end_time": 1790619656.7
+    },
+    {
+     "phase": "P",
+     "peak_time": 1790619658.61,
+     "peak_value": 0.45746251940727234,
+     "start_time": 1790619658.4,
+     "end_time": 1790619658.8700001
+    },
+    {
+     "phase": "S",
+     "peak_time": 1790619664.5900002,
+     "peak_value": 0.8384003043174744,
+     "start_time": 1790619664.26,
+     "end_time": 1790619664.99
+    }
+   ],
+   "selfcheck_ort_stitch_vs_seisbench": {
+    "p": 4.76837158203125e-07,
+    "s": 1.9371509552001953e-07,
+    "nan_pattern_equal": true
+   }
+  },
+  "hp1": {
+   "high_pass_hz": 1.0,
+   "curves": {
+    "p": "ECB_hp1_p.f32",
+    "s": "ECB_hp1_s.f32"
+   },
+   "picks": [
+    {
+     "phase": "P",
+     "peak_time": 1790619656.29,
+     "peak_value": 0.8780957460403442,
+     "start_time": 1790619655.98,
+     "end_time": 1790619656.71
+    },
+    {
+     "phase": "P",
+     "peak_time": 1790619658.61,
+     "peak_value": 0.4011380672454834,
+     "start_time": 1790619658.43,
+     "end_time": 1790619658.85
+    },
+    {
+     "phase": "S",
+     "peak_time": 1790619664.58,
+     "peak_value": 0.8434711694717407,
+     "start_time": 1790619664.26,
+     "end_time": 1790619664.9699998
+    }
+   ],
+   "selfcheck_ort_stitch_vs_seisbench": {
+    "p": 8.940696716308594e-07,
+    "s": 2.086162567138672e-07,
+    "nan_pattern_equal": true
+   }
+  }
+ },
+ "provenance": "gdms-eq archive 20260928_18_surface.mseed.zst; seisbench 0.12.2, PhaseNet ethz v2; onnxruntime 1.26.0"
+}

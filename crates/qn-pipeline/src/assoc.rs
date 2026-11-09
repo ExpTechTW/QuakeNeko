@@ -1,0 +1,1063 @@
+//! Phase association: a port of gdms-eq's `internal/assoc`, a grid-search
+//! associator in the manner of REAL (Zhang et al. 2019), taken best first.
+//!
+//! A window of automatic picks holds arrivals of several earthquakes and of
+//! noise; the locator wants one event's arrivals. Every unassigned P pick is
+//! tried as an event's first arrival: for each node of a coarse hypocentre
+//! grid within reach of the seed's station the seed fixes an origin time,
+//! and every other pick is tested against that node's predicted P and S
+//! times. The node explaining the most probability-weighted arrivals —
+//! each pick's probability discounted by its misfit, half at the tolerance's
+//! edge, and only the best pick per station and phase — is the candidate.
+//!
+//! Candidates are taken best first, not in time order: every eligible seed
+//! is searched once (in parallel), the best-scoring candidate is offered to
+//! the caller's consumer, its picks leave the pool, and any candidate that
+//! counted one of them is searched again before it can be offered. Under a
+//! large earthquake, a noise pick just before its first P would otherwise
+//! seed a distorted copy that steals half its arrivals.
+//!
+//! Travel times from every node to every station are tabulated once
+//! ([`AssocGrid::new`]): the 1-D model's through a (distance, depth) table at
+//! node depth + station elevation, replaced by a station's 3-D table where it
+//! has one. The arithmetic follows gdms-eq exactly (haversine distances,
+//! `f32` times, the same accumulation order), so the candidates are the
+//! same; `tests/assoc_parity.rs` checks it against the Go code.
+//!
+//! [`associate`] is the convenience form over [`Pick`]s that accepts every
+//! candidate; `crate::workflow` runs it with gdms-eq's locate-and-check
+//! consumer.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+
+use qn_core::{Epoch, Phase, Pick};
+use qn_velocity::{LayeredModel, TableSet};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{PipelineError, Result};
+use crate::stations::{StationIndex, receiver_id};
+
+/// Associator settings. [`Default`] is gdms-eq's `assoc` package defaults
+/// (Taiwan's box); a non-positive (or NaN) value takes its default when the
+/// grid is built, as Go's zero values do.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssocConfig {
+    /// Grid's southern edge, degrees. Default 21.0.
+    pub lat_min: f64,
+    /// Northern edge. Default 26.5.
+    pub lat_max: f64,
+    /// Western edge. Default 118.5.
+    pub lon_min: f64,
+    /// Eastern edge. Default 124.5.
+    pub lon_max: f64,
+    /// Node spacing, degrees. Default 0.1.
+    pub step: f64,
+    /// Node depths, km. Default 3, 8, 13, 18, 25, 35, 50, 70, 100, 140, 190, 250.
+    pub depths: Vec<f64>,
+    /// Only nodes whose P time to the seed's station is under this (s) are
+    /// tried: the seed is the earliest P. Default 40.
+    pub seed_reach: f64,
+    /// P match tolerance at the grid stage, s. Default 2.
+    pub tol_p: f64,
+    /// S match tolerance, s. Default 3.
+    pub tol_s: f64,
+    /// Predictions past this travel time are ignored, s. Default 120.
+    pub max_tt: f64,
+    /// P picks a candidate needs. Default 4.
+    pub min_p: usize,
+    /// P + S picks a candidate needs. Default 6.
+    pub min_picks: usize,
+    /// Stations a candidate needs. Default 4.
+    pub min_sta: usize,
+    /// Picks below this probability neither seed nor vote. Default 0.5.
+    pub min_prob: f64,
+}
+
+impl Default for AssocConfig {
+    fn default() -> Self {
+        Self {
+            lat_min: 21.0,
+            lat_max: 26.5,
+            lon_min: 118.5,
+            lon_max: 124.5,
+            step: 0.1,
+            depths: vec![
+                3.0, 8.0, 13.0, 18.0, 25.0, 35.0, 50.0, 70.0, 100.0, 140.0, 190.0, 250.0,
+            ],
+            seed_reach: 40.0,
+            tol_p: 2.0,
+            tol_s: 3.0,
+            max_tt: 120.0,
+            min_p: 4,
+            min_picks: 6,
+            min_sta: 4,
+            min_prob: 0.5,
+        }
+    }
+}
+
+impl AssocConfig {
+    /// The configuration the grid is built with: non-positive or NaN values
+    /// replaced by the defaults (gdms-eq `withDefaults`; Go replaces exact
+    /// zeros, NaN and negatives are also replaced here).
+    pub fn effective(&self) -> AssocConfig {
+        let d = AssocConfig::default();
+        let pos = |v: f64, def: f64| if v > 0.0 { v } else { def };
+        // Edges may legitimately be negative (southern/western hemispheres):
+        // only exact zero or NaN takes the default, as in Go.
+        let edge = |v: f64, def: f64| if v == 0.0 || v.is_nan() { def } else { v };
+        let cnt = |v: usize, def: usize| if v == 0 { def } else { v };
+        AssocConfig {
+            lat_min: edge(self.lat_min, d.lat_min),
+            lat_max: edge(self.lat_max, d.lat_max),
+            lon_min: edge(self.lon_min, d.lon_min),
+            lon_max: edge(self.lon_max, d.lon_max),
+            step: pos(self.step, d.step),
+            depths: if self.depths.is_empty() {
+                d.depths
+            } else {
+                self.depths.clone()
+            },
+            seed_reach: pos(self.seed_reach, d.seed_reach),
+            tol_p: pos(self.tol_p, d.tol_p),
+            tol_s: pos(self.tol_s, d.tol_s),
+            max_tt: pos(self.max_tt, d.max_tt),
+            min_p: cnt(self.min_p, d.min_p),
+            min_picks: cnt(self.min_picks, d.min_picks),
+            min_sta: cnt(self.min_sta, d.min_sta),
+            min_prob: pos(self.min_prob, d.min_prob),
+        }
+    }
+
+    /// This configuration with the grid box set to the stations' extent plus
+    /// `margin_deg` on every side (for networks outside Taiwan).
+    pub fn around_stations(&self, stations: &[AssocStation], margin_deg: f64) -> AssocConfig {
+        let mut c = self.clone();
+        let fin = stations
+            .iter()
+            .filter(|s| s.lat.is_finite() && s.lon.is_finite());
+        let (mut a, mut b, mut e, mut f) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for s in fin {
+            a = a.min(s.lat);
+            b = b.max(s.lat);
+            e = e.min(s.lon);
+            f = f.max(s.lon);
+        }
+        if a.is_finite() {
+            let m = margin_deg.max(0.0);
+            c.lat_min = (a - m).max(-90.0);
+            c.lat_max = (b + m).min(90.0);
+            c.lon_min = e - m;
+            c.lon_max = f + m;
+        }
+        c
+    }
+}
+
+/// A site picks can come from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssocStation {
+    /// The key its 3-D tables are looked up by (`NET.STA` or a bare code).
+    pub code: String,
+    /// Latitude, degrees.
+    pub lat: f64,
+    /// Longitude, degrees.
+    pub lon: f64,
+    /// km above sea level.
+    pub elev_km: f64,
+}
+
+/// One arrival offered to the associator.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssocPick {
+    /// Index into the station list.
+    pub sta: usize,
+    /// P or S.
+    pub phase: Phase,
+    /// Seconds after the caller's reference instant.
+    pub t: f64,
+    /// Probability (0–1).
+    pub prob: f64,
+}
+
+/// One association: its picks and the grid node that explained them
+/// (gdms-eq `assoc.Event`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    /// Node latitude, degrees.
+    pub lat: f64,
+    /// Node longitude, degrees.
+    pub lon: f64,
+    /// Node depth, km.
+    pub depth: f64,
+    /// Origin time, seconds after the reference instant.
+    pub t0: f64,
+    /// The P pick the search started from (index into the picks).
+    pub seed: usize,
+    /// Indices into the picks, ascending: the closest pick per station and
+    /// phase within tolerance.
+    pub picks: Vec<usize>,
+    /// The probability-weighted support.
+    pub score: f64,
+}
+
+/// gdms-eq `geo.DistAz`'s distance: haversine on a 6371 km sphere.
+fn dist_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const RAD: f64 = std::f64::consts::PI / 180.0;
+    let (p1, p2) = (lat1 * RAD, lat2 * RAD);
+    let dl = (lon2 - lon1) * RAD;
+    let (sp, sl) = (((p2 - p1) / 2.0).sin(), (dl / 2.0).sin());
+    let a = sp * sp + p1.cos() * p2.cos() * sl * sl;
+    2.0 * 6371.0 * a.sqrt().min(1.0).asin()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Node {
+    lat: f64,
+    lon: f64,
+    z: f64,
+}
+
+/// The node set and the station-to-node travel times (gdms-eq `assoc.Grid`).
+#[derive(Clone, Debug)]
+pub struct AssocGrid {
+    cfg: AssocConfig,
+    nodes: Vec<Node>,
+    n_sta: usize,
+    tt_p: Vec<f32>,
+    tt_s: Vec<f32>,
+}
+
+/// The most node × station entries a grid may hold.
+pub const MAX_GRID_ENTRIES: usize = 200_000_000;
+
+impl AssocGrid {
+    /// Tabulates P and S times from every node to every station: `model`
+    /// through a table to 900 km and the last depth + 5 km (1 km × 0.5 km
+    /// spacing, gdms-eq `NewTable(900, 1, maxZ, 0.5)`), replaced by
+    /// `tables` where a station has its own 3-D table covering the node.
+    ///
+    /// Errors on an unusable grid (inverted box, non-finite depths, too many
+    /// nodes × stations) or station coordinates.
+    pub fn new(
+        model: &LayeredModel,
+        stations: &[AssocStation],
+        cfg: &AssocConfig,
+        tables: Option<&TableSet>,
+    ) -> Result<Self> {
+        let cfg = cfg.effective();
+        if !(cfg.lat_min.is_finite()
+            && cfg.lat_max.is_finite()
+            && cfg.lon_min.is_finite()
+            && cfg.lon_max.is_finite()
+            && cfg.lat_max >= cfg.lat_min
+            && cfg.lon_max >= cfg.lon_min
+            && cfg.step.is_finite())
+        {
+            return Err(PipelineError::InvalidInput(format!(
+                "association grid box {}–{} N, {}–{} E by {}°",
+                cfg.lat_min, cfg.lat_max, cfg.lon_min, cfg.lon_max, cfg.step
+            )));
+        }
+        if cfg.depths.iter().any(|z| !z.is_finite()) {
+            return Err(PipelineError::InvalidInput(format!(
+                "association depths {:?}",
+                cfg.depths
+            )));
+        }
+        if let Some(s) = stations
+            .iter()
+            .find(|s| !(s.lat.is_finite() && s.lon.is_finite() && s.elev_km.is_finite()))
+        {
+            return Err(PipelineError::InvalidInput(format!(
+                "station {} has no position",
+                s.code
+            )));
+        }
+        let n_lat = ((cfg.lat_max - cfg.lat_min) / cfg.step).floor() + 2.0;
+        let n_lon = ((cfg.lon_max - cfg.lon_min) / cfg.step).floor() + 2.0;
+        let est = n_lat * n_lon * cfg.depths.len() as f64 * stations.len().max(1) as f64;
+        if est > MAX_GRID_ENTRIES as f64 {
+            return Err(PipelineError::InvalidInput(format!(
+                "association grid too large: ~{est:.0} node × station entries"
+            )));
+        }
+        let mut nodes = Vec::new();
+        let mut lat = cfg.lat_min;
+        while lat <= cfg.lat_max + 1e-9 {
+            let mut lon = cfg.lon_min;
+            while lon <= cfg.lon_max + 1e-9 {
+                for &z in &cfg.depths {
+                    nodes.push(Node { lat, lon, z });
+                }
+                lon += cfg.step;
+            }
+            lat += cfg.step;
+        }
+        let max_z = cfg.depths.last().copied().unwrap_or(0.0) + 5.0;
+        let tab = model.table(900.0, 1.0, max_z.max(1.0), 0.5)?;
+        let n_sta = stations.len();
+        let mut tt_p = vec![0f32; nodes.len() * n_sta];
+        let mut tt_s = vec![0f32; nodes.len() * n_sta];
+        if n_sta > 0 {
+            tt_p.par_chunks_mut(n_sta)
+                .zip(tt_s.par_chunks_mut(n_sta))
+                .zip(nodes.par_iter())
+                .for_each(|((rp, rs), nd)| {
+                    for (si, s) in stations.iter().enumerate() {
+                        let d = dist_km(nd.lat, nd.lon, s.lat, s.lon);
+                        let z = nd.z + s.elev_km;
+                        rp[si] = tab.lookup(Phase::P, d, z) as f32;
+                        rs[si] = tab.lookup(Phase::S, d, z) as f32;
+                        if let Some(t) = tables {
+                            if let Some(v) = t.time(&s.code, Phase::P, nd.lat, nd.lon, nd.z) {
+                                rp[si] = v as f32;
+                            }
+                            if let Some(v) = t.time(&s.code, Phase::S, nd.lat, nd.lon, nd.z) {
+                                rs[si] = v as f32;
+                            }
+                        }
+                    }
+                });
+        }
+        Ok(Self {
+            cfg,
+            nodes,
+            n_sta,
+            tt_p,
+            tt_s,
+        })
+    }
+
+    /// The number of grid nodes.
+    pub fn nodes(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The number of stations.
+    pub fn stations(&self) -> usize {
+        self.n_sta
+    }
+
+    /// The effective configuration.
+    pub fn config(&self) -> &AssocConfig {
+        &self.cfg
+    }
+
+    /// The tabulated (P, S) travel times from node `node` to station `sta`.
+    pub fn travel_times(&self, node: usize, sta: usize) -> Option<(f32, f32)> {
+        if node >= self.nodes.len() || sta >= self.n_sta {
+            return None;
+        }
+        let i = node * self.n_sta + sta;
+        Some((self.tt_p[i], self.tt_s[i]))
+    }
+
+    fn check_picks(&self, picks: &[AssocPick]) -> Result<()> {
+        for (i, p) in picks.iter().enumerate() {
+            if p.sta >= self.n_sta {
+                return Err(PipelineError::InvalidInput(format!(
+                    "pick {i}: station index {} of {}",
+                    p.sta, self.n_sta
+                )));
+            }
+            if !(p.t.is_finite() && p.prob.is_finite()) {
+                return Err(PipelineError::InvalidInput(format!(
+                    "pick {i}: time {} probability {}",
+                    p.t, p.prob
+                )));
+            }
+            if i > 0 && p.t < picks[i - 1].t {
+                return Err(PipelineError::InvalidInput(format!(
+                    "picks not sorted by time at {i}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Associates `picks` (sorted by time), offering each candidate to
+    /// `consume` best first (gdms-eq `Grid.Run`).
+    ///
+    /// `consume` returns `None` to reject a candidate (nothing changes; its
+    /// seed is not tried again), or the picks it used and those it judges to
+    /// belong to the event without using them; all of them and the seed leave
+    /// the pool. Indices out of range are ignored. Returns the candidates
+    /// accepted, in the order offered.
+    ///
+    /// Errors (before anything is offered) when a pick names an unknown
+    /// station, has a non-finite time or probability, or the picks are not
+    /// sorted by time.
+    pub fn run<F>(&self, picks: &[AssocPick], mut consume: F) -> Result<Vec<Candidate>>
+    where
+        F: FnMut(&Candidate) -> Option<(Vec<usize>, Vec<usize>)>,
+    {
+        self.check_picks(picks)?;
+        let cfg = &self.cfg;
+        let mut assigned = vec![false; picks.len()];
+        let seeds: Vec<usize> = picks
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.phase == Phase::P && p.prob >= cfg.min_prob)
+            .map(|(i, _)| i)
+            .collect();
+        let found: Vec<Option<Candidate>> = seeds
+            .par_iter()
+            .map_init(
+                || Scratch::new(self.n_sta),
+                |sc, &si| self.try_seed(picks, &assigned, si, sc),
+            )
+            .collect();
+        let mut heap: BinaryHeap<Ranked> = found.into_iter().flatten().map(Ranked).collect();
+        let mut sc = Scratch::new(self.n_sta);
+        let mut accepted = Vec::new();
+        while let Some(Ranked(ev)) = heap.pop() {
+            if assigned[ev.seed] {
+                continue;
+            }
+            if ev.picks.iter().any(|&k| assigned[k]) {
+                if let Some(ev2) = self.try_seed(picks, &assigned, ev.seed, &mut sc) {
+                    heap.push(Ranked(ev2));
+                }
+                continue;
+            }
+            let Some((used, absorbed)) = consume(&ev) else {
+                continue;
+            };
+            for k in used.into_iter().chain(absorbed) {
+                if let Some(a) = assigned.get_mut(k) {
+                    *a = true;
+                }
+            }
+            assigned[ev.seed] = true;
+            accepted.push(ev);
+        }
+        Ok(accepted)
+    }
+
+    /// The free picks that could share an origin with the seed, searched.
+    fn try_seed(
+        &self,
+        picks: &[AssocPick],
+        assigned: &[bool],
+        si: usize,
+        sc: &mut Scratch,
+    ) -> Option<Candidate> {
+        let cfg = &self.cfg;
+        let seed = picks[si];
+        let lo = picks.partition_point(|p| p.t < seed.t - cfg.seed_reach);
+        sc.cand.clear();
+        sc.mark += 1;
+        let mut stations = 0;
+        for (k, p) in picks.iter().enumerate().skip(lo) {
+            if p.t > seed.t + cfg.max_tt {
+                break;
+            }
+            if assigned[k] || p.prob < cfg.min_prob {
+                continue;
+            }
+            sc.cand.push(k);
+            if p.phase == Phase::P && sc.seen[p.sta] != sc.mark {
+                sc.seen[p.sta] = sc.mark;
+                stations += 1;
+            }
+        }
+        if sc.cand.len() < cfg.min_picks || stations < cfg.min_sta {
+            return None;
+        }
+        self.search(picks, si, sc)
+    }
+
+    /// Scans the grid for the seed and returns the best-supported candidate.
+    fn search(&self, picks: &[AssocPick], si: usize, sc: &mut Scratch) -> Option<Candidate> {
+        let cfg = &self.cfg;
+        let seed = picks[si];
+        let n = self.n_sta;
+        let (mut b_score, mut b_node, mut b_t0) = (-1.0f64, 0usize, 0.0f64);
+        let (mut b_np, mut b_ns, mut b_nsta) = (0usize, 0usize, 0usize);
+        let cand = std::mem::take(&mut sc.cand);
+        for ni in 0..self.nodes.len() {
+            let base = ni * n;
+            let tp = f64::from(self.tt_p[base + seed.sta]);
+            if tp > cfg.seed_reach {
+                continue;
+            }
+            let t0 = seed.t - tp;
+            sc.s_mark += 1;
+            let mark = sc.s_mark;
+            sc.touch.clear();
+            for &ci in &cand {
+                let p = picks[ci];
+                let (tt, tol) = match p.phase {
+                    Phase::P => (f64::from(self.tt_p[base + p.sta]), cfg.tol_p),
+                    Phase::S => (f64::from(self.tt_s[base + p.sta]), cfg.tol_s),
+                };
+                let r = (p.t - t0 - tt).abs();
+                if tt > cfg.max_tt || r > tol {
+                    continue;
+                }
+                if sc.stamp[p.sta] != mark {
+                    sc.stamp[p.sta] = mark;
+                    sc.bp[p.sta] = 0.0;
+                    sc.bs[p.sta] = 0.0;
+                    sc.touch.push(p.sta);
+                }
+                let v = p.prob * (1.0 - 0.5 * r / tol);
+                match p.phase {
+                    Phase::P => sc.bp[p.sta] = go_max(sc.bp[p.sta], v),
+                    Phase::S => sc.bs[p.sta] = go_max(sc.bs[p.sta], v),
+                }
+            }
+            let (mut score, mut np, mut ns) = (0.0, 0, 0);
+            for &s in &sc.touch {
+                score += sc.bp[s] + sc.bs[s];
+                if sc.bp[s] > 0.0 {
+                    np += 1;
+                }
+                if sc.bs[s] > 0.0 {
+                    ns += 1;
+                }
+            }
+            if score > b_score {
+                (b_score, b_node, b_t0) = (score, ni, t0);
+                (b_np, b_ns, b_nsta) = (np, ns, sc.touch.len());
+            }
+        }
+        sc.cand = cand;
+        if b_score < 0.0 || b_np < cfg.min_p || b_np + b_ns < cfg.min_picks || b_nsta < cfg.min_sta
+        {
+            return None;
+        }
+        let nd = self.nodes[b_node];
+        let base = b_node * n;
+        // The picks the node explains: the closest in time per station and phase.
+        let mut chosen: HashMap<(usize, Phase), (usize, f64)> = HashMap::new();
+        for &ci in &sc.cand {
+            let p = picks[ci];
+            let (tt, tol) = match p.phase {
+                Phase::P => (f64::from(self.tt_p[base + p.sta]), cfg.tol_p),
+                Phase::S => (f64::from(self.tt_s[base + p.sta]), cfg.tol_s),
+            };
+            let r = (p.t - b_t0 - tt).abs();
+            if tt > cfg.max_tt || r > tol {
+                continue;
+            }
+            let e = chosen.entry((p.sta, p.phase)).or_insert((ci, r));
+            if r < e.1 {
+                *e = (ci, r);
+            }
+        }
+        let mut idx: Vec<usize> = chosen.into_values().map(|(k, _)| k).collect();
+        idx.sort_unstable();
+        Some(Candidate {
+            lat: nd.lat,
+            lon: nd.lon,
+            depth: nd.z,
+            t0: b_t0,
+            seed: si,
+            picks: idx,
+            score: b_score,
+        })
+    }
+}
+
+/// Go's `math.Max` for the finite values used here.
+fn go_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// One thread's working memory.
+struct Scratch {
+    cand: Vec<usize>,
+    seen: Vec<u64>,
+    mark: u64,
+    bp: Vec<f64>,
+    bs: Vec<f64>,
+    stamp: Vec<u64>,
+    s_mark: u64,
+    touch: Vec<usize>,
+}
+
+impl Scratch {
+    fn new(n: usize) -> Self {
+        Self {
+            cand: Vec::new(),
+            seen: vec![0; n],
+            mark: 0,
+            bp: vec![0.0; n],
+            bs: vec![0.0; n],
+            stamp: vec![0; n],
+            s_mark: 0,
+            touch: Vec::new(),
+        }
+    }
+}
+
+/// Candidates by score, highest first; ties go to the earlier seed.
+struct Ranked(Candidate);
+
+impl PartialEq for Ranked {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for Ranked {}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Ranked {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.0
+            .score
+            .total_cmp(&o.0.score)
+            .then(o.0.seed.cmp(&self.0.seed))
+    }
+}
+
+/// The associator's probability of a pick: its own when it has one (ML
+/// picks), else the middle of the band PhaseNet's weight code would have
+/// given it (weight 0 → 0.95, 1 → 0.825, 2 → 0.625, 3 → 0.4, 4 → 0), so
+/// STA/LTA and manual picks vote by their quality.
+pub fn pick_probability(p: &Pick) -> f64 {
+    match p.probability {
+        Some(v) if v.is_finite() => f64::from(v).clamp(0.0, 1.0),
+        _ => match p.weight {
+            0 => 0.95,
+            1 => 0.825,
+            2 => 0.625,
+            3 => 0.4,
+            _ => 0.0,
+        },
+    }
+}
+
+/// An associated event: the grid node and the picks it explains.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Association {
+    /// The grid node's latitude, degrees.
+    pub lat: f64,
+    /// Longitude, degrees.
+    pub lon: f64,
+    /// Depth, km.
+    pub depth_km: f64,
+    /// Origin time at the node.
+    pub origin_time: Epoch,
+    /// The support score.
+    pub score: f64,
+    /// The picks, by time.
+    pub picks: Vec<Pick>,
+    /// Their indices into the slice given to [`associate`].
+    pub pick_indices: Vec<usize>,
+}
+
+/// The stations of `picks` that `stations` knows, as the associator's list
+/// (sorted by id), and each pick's station index (`None` when unknown).
+pub fn assoc_stations(
+    picks: &[Pick],
+    stations: &StationIndex,
+) -> (Vec<AssocStation>, Vec<Option<usize>>) {
+    let mut ids: Vec<_> = picks
+        .iter()
+        .map(|p| p.nslc.station_id())
+        .filter(|id| stations.get(id).is_some())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    let list: Vec<AssocStation> = ids
+        .iter()
+        .filter_map(|id| {
+            let s = stations.get(id)?;
+            Some(AssocStation {
+                code: receiver_id(id),
+                lat: s.lat,
+                lon: s.lon,
+                elev_km: s.elev_km(),
+            })
+        })
+        .collect();
+    let pos: HashMap<_, usize> = ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+    let map = picks
+        .iter()
+        .map(|p| pos.get(&p.nslc.station_id()).copied())
+        .collect();
+    (list, map)
+}
+
+/// The picks as the associator's input: those on known stations with a
+/// finite time, sorted by time (ties keep their order), with times relative
+/// to `reference`. Returns them and each one's index into `picks`.
+pub fn assoc_picks(
+    picks: &[Pick],
+    station_of: &[Option<usize>],
+    reference: Epoch,
+) -> (Vec<AssocPick>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..picks.len())
+        .filter(|&i| station_of.get(i).copied().flatten().is_some() && picks[i].time.is_finite())
+        .collect();
+    order.sort_by(|&a, &b| picks[a].time.total_cmp(&picks[b].time));
+    let ap = order
+        .iter()
+        .map(|&i| AssocPick {
+            sta: station_of[i].unwrap_or(0),
+            phase: picks[i].phase,
+            t: picks[i].time - reference,
+            prob: pick_probability(&picks[i]),
+        })
+        .collect();
+    (ap, order)
+}
+
+/// Associates `picks` into events, accepting every candidate the grid
+/// offers (best first); picks on stations `stations` does not know are
+/// ignored. `model` (1-D) and optionally `tables` (3-D per station) give
+/// the grid's travel times. The events come back by origin time.
+///
+/// This is association alone: noise can still form a candidate, which
+/// locating and checking its quality rejects (see
+/// [`crate::workflow::associate_and_locate`]).
+pub fn associate(
+    picks: &[Pick],
+    stations: &StationIndex,
+    model: &LayeredModel,
+    tables: Option<&TableSet>,
+    cfg: &AssocConfig,
+) -> Result<Vec<Association>> {
+    let (list, sta_of) = assoc_stations(picks, stations);
+    let reference = picks
+        .iter()
+        .map(|p| p.time)
+        .filter(|t| t.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    if list.is_empty() || !reference.is_finite() {
+        return Ok(Vec::new());
+    }
+    let reference = reference.floor();
+    let (ap, order) = assoc_picks(picks, &sta_of, reference);
+    let grid = AssocGrid::new(model, &list, cfg, tables)?;
+    let cands = grid.run(&ap, |c| Some((c.picks.clone(), Vec::new())))?;
+    let mut out: Vec<Association> = cands
+        .into_iter()
+        .map(|c| {
+            let pick_indices: Vec<usize> = c.picks.iter().map(|&k| order[k]).collect();
+            let mut ps: Vec<(usize, Pick)> = pick_indices
+                .iter()
+                .map(|&i| (i, picks[i].clone()))
+                .collect();
+            ps.sort_by(|a, b| a.1.time.total_cmp(&b.1.time));
+            Association {
+                lat: c.lat,
+                lon: c.lon,
+                depth_km: c.depth,
+                origin_time: reference + c.t0,
+                score: c.score,
+                pick_indices: ps.iter().map(|(i, _)| *i).collect(),
+                picks: ps.into_iter().map(|(_, p)| p).collect(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.origin_time.total_cmp(&b.origin_time));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qn_core::{Nslc, Station};
+    use qn_velocity::Layer;
+
+    fn model() -> LayeredModel {
+        LayeredModel::new(
+            "test",
+            vec![
+                Layer::new(0.0, 5.5, 3.2),
+                Layer::new(15.0, 6.5, 3.75),
+                Layer::new(35.0, 8.0, 4.6),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn net() -> Vec<AssocStation> {
+        let mut v = Vec::new();
+        for (i, (la, lo)) in [
+            (23.5, 121.0),
+            (23.9, 121.2),
+            (24.2, 121.6),
+            (23.2, 121.3),
+            (23.7, 121.5),
+            (24.0, 120.8),
+        ]
+        .iter()
+        .enumerate()
+        {
+            v.push(AssocStation {
+                code: format!("S{i}"),
+                lat: *la,
+                lon: *lo,
+                elev_km: 0.0,
+            });
+        }
+        v
+    }
+
+    fn small_cfg() -> AssocConfig {
+        AssocConfig {
+            lat_min: 23.0,
+            lat_max: 24.5,
+            lon_min: 120.5,
+            lon_max: 122.0,
+            step: 0.1,
+            depths: vec![5.0, 10.0, 20.0],
+            ..AssocConfig::default()
+        }
+    }
+
+    fn event_picks(
+        m: &LayeredModel,
+        sts: &[AssocStation],
+        lat: f64,
+        lon: f64,
+        z: f64,
+        t0: f64,
+    ) -> Vec<AssocPick> {
+        let mut v = Vec::new();
+        for (i, s) in sts.iter().enumerate() {
+            let d = dist_km(lat, lon, s.lat, s.lon);
+            for ph in [Phase::P, Phase::S] {
+                let t = m.travel(ph, d, z, s.elev_km).time;
+                v.push(AssocPick {
+                    sta: i,
+                    phase: ph,
+                    t: t0 + t,
+                    prob: 0.9,
+                });
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn config_defaults_and_effective() {
+        let d = AssocConfig::default();
+        assert_eq!(d.effective(), d);
+        let z = AssocConfig {
+            lat_min: 0.0,
+            step: -1.0,
+            depths: vec![],
+            min_p: 0,
+            min_prob: f64::NAN,
+            ..d.clone()
+        }
+        .effective();
+        assert_eq!(z, d);
+        let south = AssocConfig {
+            lat_min: -30.0,
+            lat_max: -20.0,
+            ..d.clone()
+        };
+        assert_eq!(south.effective().lat_min, -30.0);
+        let a = d.around_stations(&net(), 0.5);
+        assert_eq!((a.lat_min, a.lat_max), (22.7, 24.7));
+        assert!((a.lon_min - 120.3).abs() < 1e-12 && (a.lon_max - 122.1).abs() < 1e-12);
+        assert_eq!(d.around_stations(&[], 1.0), d);
+    }
+
+    #[test]
+    fn grid_sizes_and_errors() {
+        let m = model();
+        let sts = net();
+        let g = AssocGrid::new(&m, &sts, &small_cfg(), None).unwrap();
+        assert_eq!(g.nodes(), 16 * 16 * 3);
+        assert_eq!(g.stations(), 6);
+        assert_eq!(g.config(), &small_cfg().effective());
+        assert!(g.travel_times(0, 0).is_some());
+        assert!(g.travel_times(g.nodes(), 0).is_none());
+        assert!(g.travel_times(0, 6).is_none());
+        let bad = AssocConfig {
+            lat_min: 25.0,
+            lat_max: 24.0,
+            ..small_cfg()
+        };
+        assert!(AssocGrid::new(&m, &sts, &bad, None).is_err());
+        let bad = AssocConfig {
+            depths: vec![f64::NAN],
+            ..small_cfg()
+        };
+        assert!(AssocGrid::new(&m, &sts, &bad, None).is_err());
+        let huge = AssocConfig {
+            lat_min: -80.0,
+            lat_max: 80.0,
+            lon_min: -180.0,
+            lon_max: 180.0,
+            step: 0.01,
+            ..small_cfg()
+        };
+        assert!(AssocGrid::new(&m, &sts, &huge, None).is_err());
+        let mut nan = sts.clone();
+        nan[0].lat = f64::NAN;
+        assert!(AssocGrid::new(&m, &nan, &small_cfg(), None).is_err());
+        // no stations: a grid that associates nothing
+        let g = AssocGrid::new(&m, &[], &small_cfg(), None).unwrap();
+        assert!(g.run(&[], |_| None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_an_event_and_rejects_bad_input() {
+        let m = model();
+        let sts = net();
+        let g = AssocGrid::new(&m, &sts, &small_cfg(), None).unwrap();
+        let mut picks = event_picks(&m, &sts, 23.7, 121.2, 10.0, 100.0);
+        picks.push(AssocPick {
+            sta: 2,
+            phase: Phase::P,
+            t: 300.0,
+            prob: 0.9,
+        });
+        picks.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let mut offered = 0;
+        let got = g
+            .run(&picks, |c| {
+                offered += 1;
+                Some((c.picks.clone(), vec![]))
+            })
+            .unwrap();
+        assert_eq!(offered, 1);
+        assert_eq!(got.len(), 1);
+        let c = &got[0];
+        assert_eq!(c.picks.len(), 12);
+        assert!(
+            (c.lat - 23.7).abs() < 0.11 && (c.lon - 121.2).abs() < 0.11,
+            "{c:?}"
+        );
+        assert!((c.t0 - 100.0).abs() < 1.0, "{}", c.t0);
+        assert!(c.score > 9.0);
+        // a rejecting consumer: nothing accepted, each seed offered once at most
+        let mut n = 0;
+        let got = g
+            .run(&picks, |_| {
+                n += 1;
+                None
+            })
+            .unwrap();
+        assert!(got.is_empty());
+        assert!((1..=6).contains(&n));
+        // bad input
+        let mut unsorted = picks.clone();
+        unsorted.swap(0, 3);
+        assert!(g.run(&unsorted, |_| None).is_err());
+        let mut far = picks.clone();
+        far[0].sta = 99;
+        assert!(g.run(&far, |_| None).is_err());
+        let mut nan = picks.clone();
+        nan[0].prob = f64::NAN;
+        assert!(g.run(&nan, |_| None).is_err());
+    }
+
+    #[test]
+    fn best_first_and_stale_research() {
+        let m = model();
+        let sts = net();
+        let g = AssocGrid::new(&m, &sts, &small_cfg(), None).unwrap();
+        // Two events 5 s apart; the second is stronger (higher probabilities).
+        let mut a = event_picks(&m, &sts, 23.5, 121.0, 10.0, 100.0);
+        for p in &mut a {
+            p.prob = 0.6;
+        }
+        let b = event_picks(&m, &sts, 24.1, 121.5, 5.0, 105.0);
+        let mut picks: Vec<AssocPick> = a.into_iter().chain(b).collect();
+        picks.sort_by(|x, y| x.t.total_cmp(&y.t));
+        let got = g.run(&picks, |c| Some((c.picks.clone(), vec![]))).unwrap();
+        assert!(got.len() >= 2);
+        assert!(got[0].score > got[1].score);
+        assert!((got[0].lat - 24.1).abs() < 0.11, "{:?}", got[0]);
+        assert!((got[1].lat - 23.5).abs() < 0.11, "{:?}", got[1]);
+        // absorbed picks leave the pool too
+        let got = g
+            .run(&picks, |_| Some((vec![], (0..picks.len()).collect())))
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        // out-of-range indices from the consumer are ignored
+        assert!(g.run(&picks, |_| Some((vec![usize::MAX], vec![]))).is_ok());
+    }
+
+    #[test]
+    fn probability_of_picks() {
+        let mut p = Pick::manual(Nslc::new("TW", "A", "", "HHZ"), Phase::P, 0.0);
+        assert_eq!(pick_probability(&p), 0.95);
+        for (w, v) in [(1, 0.825), (2, 0.625), (3, 0.4), (4, 0.0), (9, 0.0)] {
+            p.weight = w;
+            assert_eq!(pick_probability(&p), v);
+        }
+        p.probability = Some(0.7);
+        assert!((pick_probability(&p) - 0.7).abs() < 1e-6);
+        p.probability = Some(f32::NAN);
+        assert_eq!(pick_probability(&p), 0.0);
+        p.probability = Some(3.0);
+        assert_eq!(pick_probability(&p), 1.0);
+    }
+
+    #[test]
+    fn associate_picks_end_to_end() {
+        let m = model();
+        let sts = net();
+        let index = StationIndex::new(
+            sts.iter()
+                .map(|s| Station::new("TW", &s.code, s.lat, s.lon, 0.0)),
+        );
+        let t_ref = 1.79e9;
+        let mut picks: Vec<Pick> = event_picks(&m, &sts, 23.7, 121.2, 10.0, 50.0)
+            .into_iter()
+            .map(|p| {
+                let cha = if p.phase == Phase::P { "HHZ" } else { "HHN" };
+                let mut k = Pick::manual(
+                    Nslc::new("TW", &sts[p.sta].code, "", cha),
+                    p.phase,
+                    t_ref + p.t,
+                );
+                k.probability = Some(0.9);
+                k
+            })
+            .collect();
+        picks.reverse(); // any order
+        picks.push(Pick::manual(
+            Nslc::new("XX", "UNKNOWN", "", "HHZ"),
+            Phase::P,
+            t_ref + 60.0,
+        ));
+        let mut nan = picks[0].clone();
+        nan.time = f64::NAN;
+        picks.push(nan);
+        let got = associate(&picks, &index, &m, None, &small_cfg()).unwrap();
+        assert_eq!(got.len(), 1);
+        let a = &got[0];
+        assert_eq!(a.picks.len(), 12);
+        assert!(a.picks.windows(2).all(|w| w[0].time <= w[1].time));
+        assert!((a.origin_time - (t_ref + 50.0)).abs() < 1.0);
+        for (p, &i) in a.picks.iter().zip(&a.pick_indices) {
+            assert_eq!(*p, picks[i]);
+        }
+        assert!(
+            associate(&[], &index, &m, None, &small_cfg())
+                .unwrap()
+                .is_empty()
+        );
+        let (list, map) = assoc_stations(&picks, &index);
+        assert_eq!(list.len(), 6);
+        assert_eq!(list[0].code, "TW.S0");
+        assert!(map[picks.len() - 2].is_none());
+        let (ap, order) = assoc_picks(&picks, &map, t_ref);
+        assert_eq!(ap.len(), 12);
+        assert_eq!(order.len(), 12);
+        assert!(ap.windows(2).all(|w| w[0].t <= w[1].t));
+    }
+}

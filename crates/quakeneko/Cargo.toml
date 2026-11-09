@@ -1,0 +1,53 @@
+[package]
+name = "quakeneko"
+description = "Modern real-time seismic waveform viewer and earthquake locator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "quakeneko"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quakeneko"
+path = "src/main.rs"
+
+[dependencies]
+qn-core.workspace = true
+qn-waveview.workspace = true
+qn-net.workspace = true
+qn-dsp.workspace = true
+qn-pipeline.workspace = true
+qn-picker.workspace = true
+qn-velocity.workspace = true
+qn-locate.workspace = true
+qn-magnitude.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+directories.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts", "serde"] }
+egui-winit.workspace = true
+egui-wgpu.workspace = true
+egui_extras.workspace = true
+egui_tiles.workspace = true
+qn-map.workspace = true
+fontdb.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+rfd.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+qn-mseed.workspace = true
+egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }

@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/quakeneko"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["YuYu1015"]
+repository = "https://github.com/ExpTechTW/QuakeNeko"
+
+[workspace.dependencies]
+# internal
+qn-core = { path = "crates/qn-core" }
+qn-mseed = { path = "crates/qn-mseed" }
+qn-net = { path = "crates/qn-net" }
+qn-dsp = { path = "crates/qn-dsp" }
+qn-magnitude = { path = "crates/qn-magnitude" }
+qn-velocity = { path = "crates/qn-velocity" }
+qn-locate = { path = "crates/qn-locate" }
+qn-picker = { path = "crates/qn-picker" }
+qn-waveview = { path = "crates/qn-waveview" }
+qn-pipeline = { path = "crates/qn-pipeline" }
+qn-map = { path = "crates/qn-map" }
+
+# general
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+thiserror = "2"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+rayon = "1"
+num-complex = { version = "0.4", features = ["serde"] }
+rustfft = "6"
+realfft = "3"
+nalgebra = "0.34"
+quick-xml = "0.38"
+ureq = "3"
+tract-onnx = "0.23"
+directories = "6"
+approx = "0.5"
+
+# GUI stack (egui 0.37 pins winit 0.30 / wgpu 30)
+winit = "0.30"
+wgpu = "30"
+egui = "0.37"
+egui-winit = "0.37"
+egui-wgpu = { version = "0.37", features = ["winit"] }
+egui_extras = "0.37"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+rfd = "0.17"
+egui_tiles = { version = "0.18", features = ["serde"] }
+fontdb = "0.23"
+egui_kittest = "0.37"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

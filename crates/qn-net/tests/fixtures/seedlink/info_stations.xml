@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?><seedlink software="SeedLink v4.0 (RingServer/4.5.6) :: SLPROTO:4.0 SLPROTO:3.1 CAP WS:13" organization="EarthScope Ring Server" started="2026-10-24T00:02:10Z">
+<station name="ANMO" network="IU" description="Station ID IU_ANMO" begin_seq="107865599537" end_seq="107896175191" stream_check="enabled"/>
+<station name="COLA" network="IU" description="Station ID IU_COLA" begin_seq="107865610397" end_seq="107896175070" stream_check="enabled"/>
+<station name="NACB" network="TW" description="Station ID TW_NACB" begin_seq="107865603172" end_seq="107896162358" stream_check="enabled"/>
+<station name="SSLB" network="TW" description="Station ID TW_SSLB" begin_seq="107865632480" end_seq="107896174820" stream_check="enabled"/>
+<station name="TPUB" network="TW" description="Station ID TW_TPUB" begin_seq="107865612474" end_seq="107896147470" stream_check="enabled"/>
+</seedlink>

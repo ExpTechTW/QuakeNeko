@@ -1,0 +1,299 @@
+//! Located events: hypocentres, origins with HYPO71 quality fields, magnitudes.
+
+use crate::{Epoch, Nslc, Phase, Pick, StationId};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Hypocenter {
+    pub time: Epoch,
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub lat: f64,
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub lon: f64,
+    /// km below sea level.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub depth_km: f64,
+}
+
+/// One pick as used by a location: parallel to the picks passed to the locator.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Arrival {
+    /// Index into [`Event::picks`] (or the slice given to the locator).
+    pub pick_index: usize,
+    pub nslc: Nslc,
+    pub phase: Option<Phase>,
+    /// Epicentral distance, km.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub distance_km: f64,
+    /// Station azimuth from the epicentre, degrees clockwise from north.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub azimuth: f64,
+    /// Take-off angle at the source, degrees from down (NaN if unknown).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub takeoff: f64,
+    /// Computed travel time, s (NaN if the model has none).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub travel_time: f64,
+    /// Observed − computed, s (NaN if not computed).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub residual: f64,
+    /// Final weight used in the inversion (0 = not used).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub weight: f64,
+    pub used: bool,
+}
+
+/// A hypocentre solution with HYPO71's summary of its quality.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    pub hypo: Hypocenter,
+    /// Weighted RMS residual, s.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub rms: f64,
+    /// Horizontal and vertical standard errors, km (NaN if undetermined).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub erh_km: f64,
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub erz_km: f64,
+    /// Largest azimuthal gap between stations with used arrivals, degrees.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub gap_deg: f64,
+    /// Distance to the nearest station with a used arrival, km.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub dmin_km: f64,
+    /// HYPO71 overall quality `A`–`D`, and its fit (QS) and geometry (QD) parts.
+    pub quality: char,
+    pub quality_fit: char,
+    pub quality_geometry: char,
+    pub n_stations: usize,
+    pub n_p: usize,
+    pub n_s: usize,
+    pub iterations: usize,
+    pub converged: bool,
+    pub depth_fixed: bool,
+    pub arrivals: Vec<Arrival>,
+    /// The velocity model's name and the method, for the record.
+    pub velocity_model: String,
+    pub method: String,
+}
+
+impl Origin {
+    pub fn n_phases(&self) -> usize {
+        self.n_p + self.n_s
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MagType {
+    /// Local magnitude (Wood-Anderson), e.g. Shin (1993) for Taiwan.
+    ML,
+    /// Duration magnitude.
+    Md,
+    /// Moment magnitude from displacement spectra.
+    Mw,
+    /// Peak-displacement magnitude from the P wave.
+    Mpd,
+}
+
+impl fmt::Display for MagType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            MagType::ML => "ML",
+            MagType::Md => "Md",
+            MagType::Mw => "Mw",
+            MagType::Mpd => "Mpd",
+        };
+        f.write_str(s)
+    }
+}
+
+/// One station's (or channel's) magnitude reading.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StationMagnitude {
+    pub station: StationId,
+    /// The channel(s) measured, e.g. `HHN` or `HH?`.
+    pub channel: String,
+    pub mag_type: MagType,
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub value: f64,
+    /// The measured amplitude in the magnitude's own units (e.g. mm for ML).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub amplitude: f64,
+    pub period: Option<f64>,
+    /// Hypocentral or epicentral distance as the formula uses, km.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub distance_km: f64,
+    pub used: bool,
+}
+
+/// A network magnitude.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Magnitude {
+    pub mag_type: MagType,
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub value: f64,
+    /// Standard deviation of the station magnitudes used.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub uncertainty: f64,
+    pub station_magnitudes: Vec<StationMagnitude>,
+}
+
+impl Magnitude {
+    pub fn n_used(&self) -> usize {
+        self.station_magnitudes.iter().filter(|m| m.used).count()
+    }
+}
+
+/// An event: picks, an optional origin, and magnitudes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: String,
+    pub picks: Vec<Pick>,
+    pub origin: Option<Origin>,
+    pub magnitudes: Vec<Magnitude>,
+    pub comment: String,
+}
+
+impl Event {
+    /// The preferred magnitude: Mw, then ML, then any.
+    pub fn preferred_magnitude(&self) -> Option<&Magnitude> {
+        [MagType::Mw, MagType::ML, MagType::Md, MagType::Mpd]
+            .iter()
+            .find_map(|t| self.magnitudes.iter().find(|m| m.mag_type == *t))
+    }
+
+    /// Picks on one station, in time order.
+    pub fn picks_for(&self, sta: &StationId) -> Vec<&Pick> {
+        let mut v: Vec<&Pick> = self
+            .picks
+            .iter()
+            .filter(|p| &p.nslc.station_id() == sta)
+            .collect();
+        v.sort_by(|a, b| a.time.total_cmp(&b.time));
+        v
+    }
+
+    /// Replaces any pick of the same phase on the same station, or adds it.
+    pub fn upsert_pick(&mut self, pick: Pick) {
+        let sid = pick.nslc.station_id();
+        if let Some(p) = self
+            .picks
+            .iter_mut()
+            .find(|p| p.phase == pick.phase && p.nslc.station_id() == sid)
+        {
+            *p = pick;
+        } else {
+            self.picks.push(pick);
+        }
+    }
+
+    /// Removes the pick of `phase` on station `sta`; returns whether one was removed.
+    pub fn remove_pick(&mut self, sta: &StationId, phase: Phase) -> bool {
+        let n = self.picks.len();
+        self.picks
+            .retain(|p| !(p.phase == phase && &p.nslc.station_id() == sta));
+        self.picks.len() != n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mag(t: MagType, v: f64) -> Magnitude {
+        Magnitude {
+            mag_type: t,
+            value: v,
+            uncertainty: 0.0,
+            station_magnitudes: vec![],
+        }
+    }
+
+    #[test]
+    fn undetermined_fields_survive_json_round_trip() {
+        let e = Event {
+            origin: Some(Origin {
+                erh_km: f64::NAN,
+                erz_km: f64::NAN,
+                rms: 0.12,
+                arrivals: vec![Arrival {
+                    takeoff: f64::NAN,
+                    travel_time: f64::NAN,
+                    residual: f64::NAN,
+                    distance_km: 12.5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&e).unwrap();
+        let back: Event = serde_json::from_str(&json).unwrap();
+        let (o, b) = (e.origin.unwrap(), back.origin.unwrap());
+        assert!(b.erh_km.is_nan() && b.erz_km.is_nan());
+        assert_eq!(b.rms, o.rms);
+        let a = &b.arrivals[0];
+        assert!(a.takeoff.is_nan() && a.travel_time.is_nan() && a.residual.is_nan());
+        assert_eq!(a.distance_km, 12.5);
+        // A field missing from an older file reads as NaN, not an error.
+        let old: Arrival = serde_json::from_str(r#"{"pick_index":0,"nslc":{"net":"","sta":"","loc":"","cha":""},"phase":null,"used":false}"#).unwrap();
+        assert!(old.residual.is_nan());
+    }
+
+    #[test]
+    fn preferred_magnitude_order() {
+        let mut e = Event::default();
+        assert!(e.preferred_magnitude().is_none());
+        e.magnitudes = vec![mag(MagType::Mpd, 4.0), mag(MagType::ML, 5.0)];
+        assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::ML);
+        e.magnitudes.push(mag(MagType::Mw, 5.2));
+        assert_eq!(e.preferred_magnitude().unwrap().value, 5.2);
+    }
+
+    #[test]
+    fn upsert_replaces_same_station_phase_regardless_of_channel() {
+        let mut e = Event::default();
+        let z = Nslc::new("TW", "NACB", "", "HHZ");
+        let n = Nslc::new("TW", "NACB", "", "HHN");
+        e.upsert_pick(Pick::manual(z.clone(), Phase::P, 10.0));
+        e.upsert_pick(Pick::manual(n.clone(), Phase::S, 15.0));
+        e.upsert_pick(Pick::manual(z.clone(), Phase::P, 10.5));
+        assert_eq!(e.picks.len(), 2);
+        let sid = z.station_id();
+        let ps = e.picks_for(&sid);
+        assert_eq!(ps[0].time, 10.5);
+        assert_eq!(ps[1].phase, Phase::S);
+        assert!(e.remove_pick(&sid, Phase::S));
+        assert!(!e.remove_pick(&sid, Phase::S));
+        assert_eq!(e.picks.len(), 1);
+    }
+
+    #[test]
+    fn counts() {
+        let o = Origin {
+            n_p: 5,
+            n_s: 3,
+            ..Default::default()
+        };
+        assert_eq!(o.n_phases(), 8);
+        let sm = |used| StationMagnitude {
+            station: StationId::new("TW", "A"),
+            channel: "HHN".into(),
+            mag_type: MagType::ML,
+            value: 3.0,
+            amplitude: 1.0,
+            period: None,
+            distance_km: 10.0,
+            used,
+        };
+        let m = Magnitude {
+            mag_type: MagType::ML,
+            value: 3.0,
+            uncertainty: 0.1,
+            station_magnitudes: vec![sm(true), sm(false), sm(true)],
+        };
+        assert_eq!(m.n_used(), 2);
+        assert_eq!(MagType::Mpd.to_string(), "Mpd");
+    }
+}

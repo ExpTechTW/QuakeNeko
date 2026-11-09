@@ -1,0 +1,18 @@
+# Taiwan 1-D layered velocity model (Moho 33 km), the crust gdms-server builds
+# its regional Green's-function store from (scripts/build_gf_store.py,
+# gf_stores/taiwan_reg). Vp/Vs ≈ 1.73 throughout.
+#
+# One layer per line: top depth (km below sea level), Vp, Vs (km/s). The last
+# layer is a half-space. Layers without Vs take Vp / vpvs.
+#
+# top    vp     vs
+0.0     4.40   2.54
+2.0     5.20   3.01
+6.0     5.80   3.35
+10.0    6.10   3.53
+16.0    6.30   3.64
+23.0    6.60   3.82
+33.0    7.90   4.57
+70.0    8.00   4.62
+120.0   8.05   4.65
+250.0   8.30   4.78

@@ -1,0 +1,40 @@
+{
+ "rate": 100.0,
+ "n": 6000,
+ "obspy": "1.4.2",
+ "files": {
+  "classic_50_500.f64": "classic_sta_lta(stalta_in, 50, 500)",
+  "recursive_50_500.f64": "recursive_sta_lta(stalta_in, 50, 500)",
+  "classic_100_1000.f64": "classic_sta_lta(stalta_in, 100, 1000)",
+  "aic_in.f64": "stalta_in[1500:2500] (Ricker onset near index 500)",
+  "aic_out.f64": "aic_simple(aic_in); ends: k=1 drops the left term, k=n-1 the right; aic[-1]=aic[-2]",
+  "real_classic_50_500.f64": "classic_sta_lta(EAH.i32 row Z [:6000] as f64, 50, 500)",
+  "real_recursive_50_500.f64": "recursive_sta_lta(EAH.i32 row Z [:6000] as f64, 50, 500)"
+ },
+ "trigger": {
+  "classic_50_500": [
+   3.0,
+   1.5
+  ],
+  "recursive_50_500": [
+   3.0,
+   1.5
+  ],
+  "classic_100_1000": [
+   2.5,
+   1.0
+  ]
+ },
+ "aic_small": {
+  "in": [
+   1.0,
+   2.0,
+   3.0
+  ],
+  "out": [
+   -1.3862943611198906,
+   -2.772588722239781,
+   -2.772588722239781
+  ]
+ }
+}
