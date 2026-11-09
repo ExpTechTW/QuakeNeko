@@ -14,6 +14,7 @@ import { decodeFrame, type Frame } from "@/engine/frame.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { addRow, initialSession, reduceNotice, type SessionState } from "@/engine/session.ts"
 import { isLocale, readLocale, type Locale } from "@/i18n/index.ts"
+import { Inspector } from "@/event/Inspector.tsx"
 import { Shell } from "@/shell/Shell.tsx"
 import { WaveStage } from "@/wave/WaveStage.tsx"
 
@@ -174,27 +175,38 @@ export function App({
         })
       }}
     >
-      <WaveStage
-        engine={engine}
-        frame={frame}
-        arrivedAt={arrivedAt}
-        locale={locale}
-        filter={filter}
-        onFilter={setFilter}
-        timeWindow={shownWindow}
-        onTimeWindow={setTimeWindow}
-        onWidth={setWidth}
-        analyzing={analyzing}
-        visibleEdgesRef={visibleEdges}
-        onAnalyzeWindow={(t0, t1) => {
-          void engine.event({
-            type: "analyze_window",
-            channels: rows.map((row) => row.nslc),
-            t0,
-            t1,
-          })
-        }}
-      />
+      <div className="flex min-h-0 min-w-0 flex-1">
+        <WaveStage
+          engine={engine}
+          frame={frame}
+          arrivedAt={arrivedAt}
+          locale={locale}
+          filter={filter}
+          onFilter={setFilter}
+          timeWindow={shownWindow}
+          onTimeWindow={setTimeWindow}
+          onWidth={setWidth}
+          analyzing={analyzing}
+          visibleEdgesRef={visibleEdges}
+          onAnalyzeWindow={(t0, t1) => {
+            void engine.event({
+              type: "analyze_window",
+              channels: rows.map((row) => row.nslc),
+              t0,
+              t1,
+            })
+          }}
+        />
+        {analyzing && event ? (
+          <Inspector
+            event={event}
+            locale={locale}
+            onEvent={(cmd) => {
+              void engine.event(cmd)
+            }}
+          />
+        ) : null}
+      </div>
     </Shell>
   )
 }

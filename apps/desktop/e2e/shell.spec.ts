@@ -465,6 +465,138 @@ test("analyze freezes the visible window", async ({ page }) => {
     .toBe(true)
 })
 
+async function openInspector(
+  page: Page,
+  options: {
+    message?: { key: string; args: Record<string, string> } | null
+    locate?: { key: string; args: Record<string, string> } | null
+  } = {}
+) {
+  await page.evaluate((options) => {
+    window.__QN_ENGINE?.pushEvent({
+      type: "event",
+      event: {
+        mode: "analyze",
+        window: { t0: 1_700_000_000, t1: 1_700_000_120 },
+        channels: [],
+        picks: [],
+        origin: null,
+        magnitudes: [],
+        start: null,
+        prerequisites: {
+          locate: options.locate ?? null,
+          autopick: null,
+          magnitudes: null,
+        },
+        pending: null,
+        message: options.message ?? null,
+        rejected: null,
+        associated: null,
+        tables: {
+          requested: 0,
+          ready: 0,
+          pending: 0,
+          building: 0,
+          failed: 0,
+        },
+        fallback_1d: false,
+      },
+    })
+  }, options)
+  await expect(page.locator("[data-inspector]")).toBeVisible()
+}
+
+async function assertInspectorInside(page: Page) {
+  const problems = await page.evaluate(() => {
+    const inspector = document.querySelector("[data-inspector]")
+    if (!(inspector instanceof HTMLElement)) {
+      return ["missing inspector"]
+    }
+    const box = inspector.getBoundingClientRect()
+    const found: string[] = []
+    for (const label of inspector.querySelectorAll<HTMLElement>(
+      "h2, h3, p, button, span, [data-event-message]"
+    )) {
+      const rect = label.getBoundingClientRect()
+      if (rect.width < 1 || rect.height < 1) {
+        continue
+      }
+      if (
+        rect.left < box.left - 1 ||
+        rect.right > box.right + 1 ||
+        rect.top < box.top - 1 ||
+        rect.bottom > box.bottom + 1
+      ) {
+        found.push(`outside ${label.textContent?.trim().slice(0, 40)}`)
+      }
+    }
+    const waves = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Waves"
+    )
+    const toolbar = waves?.parentElement
+    if (!toolbar) {
+      found.push("missing toolbar")
+    } else {
+      const bar = toolbar.getBoundingClientRect()
+      const x = Math.min(bar.right, box.right) - Math.max(bar.left, box.left)
+      const y = Math.min(bar.bottom, box.bottom) - Math.max(bar.top, box.top)
+      if (x > 1 && y > 1) {
+        found.push("toolbar intersects inspector")
+      }
+    }
+    return found
+  })
+  expect(problems).toEqual([])
+}
+
+for (const width of [1280, 1920]) {
+  test(`inspector fits the wave view at ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: width === 1280 ? 800 : 1080 })
+    await page.goto(
+      "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+    )
+    await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+    await openInspector(page, {
+      message: { key: "event.loading", args: {} },
+    })
+    await assertInspectorInside(page)
+  })
+}
+
+test("a blocked locate button shows the translated reason", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await openInspector(page, {
+    locate: { key: "event.need_picks", args: { picks: "1", stations: "2" } },
+  })
+  const locate = page.getByRole("button", { name: "Locate", exact: true })
+  await expect(locate).toBeDisabled()
+  await expect(locate.locator("..")).toHaveAttribute(
+    "title",
+    "Locating needs at least 4 picks on 3 stations (now 1 picks on 2)"
+  )
+})
+
+test("inspector auto-pick and close send engine commands", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await openInspector(page)
+  await page.getByRole("button", { name: "Auto-pick", exact: true }).click()
+  await page.getByRole("button", { name: "Close event" }).click()
+  const sent = await page.evaluate(() =>
+    window.__QN_ENGINE?.events.map((item) =>
+      item.type === "auto_pick" ? `auto_pick:${item.method}` : item.type
+    )
+  )
+  expect(sent).toEqual(["auto_pick:phasenet", "close_event"])
+})
+
 test("only one modal is open", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(
