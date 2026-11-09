@@ -24,8 +24,11 @@ uniform float uYMax;
 uniform float uBottom;
 uniform float uTop;
 uniform float uPixelY;
+uniform float uPixelX;
 void main() {
-  float x = uCol0 + (float(gl_InstanceID) + aCorner.x) * uColW;
+  // At least one device pixel wide: a narrower quad can miss every pixel centre.
+  float width = max(uColW, uPixelX);
+  float x = uCol0 + (float(gl_InstanceID) + 0.5) * uColW + (aCorner.x - 0.5) * width;
   float span = max(uYMax - uYMin, 1e-12);
   float y0 = mix(uBottom, uTop, (aLoHi.x - uYMin) / span);
   float y1 = mix(uBottom, uTop, (aLoHi.y - uYMin) / span);
@@ -420,6 +423,7 @@ export class GlPlot {
     gl.uniform1f(uniform(gl, this.columns, "uBottom"), bottom)
     gl.uniform1f(uniform(gl, this.columns, "uTop"), top)
     gl.uniform1f(uniform(gl, this.columns, "uPixelY"), pixelY)
+    gl.uniform1f(uniform(gl, this.columns, "uPixelX"), 2 / Math.max(this.canvas.width, 1))
     gl.uniform4f(uniform(gl, this.columns, "uColor"), color[0], color[1], color[2], color[3])
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, row.count)
   }
