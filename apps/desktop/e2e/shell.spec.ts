@@ -1,4 +1,33 @@
+import { readFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+
 import { expect, test, type Page } from "@playwright/test"
+
+import { decodeFrame } from "../src/engine/frame.ts"
+
+/** Per row, held intervals as fractions of the recorded 120 s window. */
+const liveHeld = (() => {
+  const file = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), "fixtures/live-120s.bin")
+  )
+  const frame = decodeFrame(file)
+  const span = frame.t1 - frame.t0
+  return frame.rows.map((row) => {
+    const ranges: number[] = []
+    for (const coverage of row.coverage) {
+      if (coverage.state !== "held" || !(coverage.t1 > coverage.t0)) {
+        continue
+      }
+      const start = Math.max(0, (coverage.t0 - frame.t0) / span)
+      const end = Math.min(1, (coverage.t1 - frame.t0) / span)
+      if (end > start) {
+        ranges.push(start, end)
+      }
+    }
+    return ranges
+  })
+})()
 
 const shots =
   "/private/tmp/claude-501/-Users-yuyu1015-Documents-GitHub-QuakeNeko/e005810c-34fb-477f-9d2b-fc1e6d2350dd/scratchpad/shots-m3a"
@@ -214,6 +243,107 @@ async function assertWaveInk(page: Page) {
     .toBe("ok")
 }
 
+/**
+ * Light-theme trace ink from the same WebGL readback as `assertWaveInk`.
+ * Adjacent columns that both have ink must meet vertically, and every column
+ * in a held span must have ink.
+ */
+async function assertTraceContinuity(page: Page, held: number[][]) {
+  await expect
+    .poll(
+      async () => {
+        return page.evaluate((ranges) => {
+          const gl = (window as unknown as { __QN_GL?: WebGL2RenderingContext })
+            .__QN_GL
+          const canvas = gl?.canvas
+          if (!gl || !(canvas instanceof HTMLCanvasElement)) {
+            return "no gl"
+          }
+          const width = canvas.width
+          const height = canvas.height
+          if (width < 2 || height < 2) {
+            return "empty canvas"
+          }
+          const pixels = new Uint8Array(width * height * 4)
+          gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+          const bands = ranges.length
+          const rowHeight = Math.floor(height / bands)
+          if (rowHeight < 4) {
+            return "short rows"
+          }
+          const problems: string[] = []
+          const dark = (x: number, y: number) => {
+            const offset = (y * width + x) * 4
+            return (
+              pixels[offset + 3] > 128 &&
+              pixels[offset] + pixels[offset + 1] + pixels[offset + 2] < 400
+            )
+          }
+          for (let row = 0; row < bands; row += 1) {
+            const y0 = height - (row + 1) * rowHeight
+            const y1 = height - row * rowHeight
+            const extent: ({ lo: number; hi: number } | null)[] = []
+            for (let x = 0; x < width; x += 1) {
+              let lo = y1
+              let hi = y0 - 1
+              for (let y = y0; y < y1; y += 1) {
+                if (!dark(x, y)) {
+                  continue
+                }
+                if (y < lo) {
+                  lo = y
+                }
+                if (y > hi) {
+                  hi = y
+                }
+              }
+              extent.push(lo <= hi ? { lo, hi } : null)
+            }
+            for (let x = 1; x < width - 1; x += 1) {
+              const left = extent[x]
+              const right = extent[x + 1]
+              if (!left || !right) {
+                continue
+              }
+              const gap = Math.max(left.lo - right.hi, right.lo - left.hi)
+              if (gap > 1) {
+                problems.push(`row ${row} x ${x} vertical gap ${gap}px`)
+              }
+            }
+            const span = ranges[row] ?? []
+            for (let i = 0; i < span.length; i += 2) {
+              const x0 = Math.max(1, Math.ceil(span[i] * width))
+              const x1 = Math.min(
+                width - 2,
+                Math.floor(span[i + 1] * width) - 1
+              )
+              for (let x = x0; x <= x1; x += 1) {
+                if (extent[x]) {
+                  continue
+                }
+                const prev = extent[x - 1]
+                const next = extent[x + 1]
+                const seam =
+                  prev &&
+                  next &&
+                  Math.max(prev.lo - next.hi, next.lo - prev.hi) <= 1
+                if (!seam) {
+                  problems.push(`row ${row} x ${x} held column has no ink`)
+                }
+              }
+            }
+          }
+          if (problems.length === 0) {
+            return "ok"
+          }
+          return problems.slice(0, 6).join("; ")
+        }, held)
+      },
+      { timeout: 15_000 }
+    )
+    .toBe("ok")
+}
+
 for (const item of cases) {
   test(`shell ${item.width} ${item.theme} ${item.locale}`, async ({ page }) => {
     await page.setViewportSize({ width: item.width, height: item.height })
@@ -242,6 +372,15 @@ test("3h frame is a waveform, not columns", async ({ page }) => {
   await assertCoverageLabelsInsidePlot(page)
   await assertWaveInk(page)
   await page.screenshot({ path: `${shots}/1920-dark-en-3h.png` })
+})
+
+test("live 120s light traces are continuous", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=light&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await assertTraceContinuity(page, liveHeld)
 })
 
 test("only one modal is open", async ({ page }) => {
