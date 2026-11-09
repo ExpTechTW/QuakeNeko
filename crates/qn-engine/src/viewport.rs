@@ -620,14 +620,32 @@ fn draw_filtered(
     let mut recomputed = 0usize;
     if !polyline {
         lo_hi.reserve((geom.pk1 - geom.pk0).max(0) as usize);
+        // Points are in time order. A non-empty column also takes the sample
+        // just before its first point when that step is at most 1.5 samples.
+        // A wider step is a gap and stays open.
+        let max_step = 1.5 / rate;
+        let mut i = 0usize;
         for k in geom.pk0..geom.pk1 {
             let a = k as f64 * geom.dt;
-            let b = a + geom.dt;
+            let b = (k + 1) as f64 * geom.dt;
+            while i < points.len() && points[i].t < a {
+                i += 1;
+            }
+            let first = i;
             let mut lo = f32::INFINITY;
             let mut hi = f32::NEG_INFINITY;
-            for point in &points {
-                if point.t >= a && point.t < b && point.v.is_finite() {
-                    let v = point.v as f32;
+            while i < points.len() && points[i].t < b {
+                if points[i].v.is_finite() {
+                    let v = points[i].v as f32;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                i += 1;
+            }
+            if lo.is_finite() && first > 0 {
+                let prev = &points[first - 1];
+                if prev.v.is_finite() && points[first].t - prev.t <= max_step {
+                    let v = prev.v as f32;
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }
@@ -1014,6 +1032,247 @@ mod tests {
             "filter change drops the column cache"
         );
         assert!(finite_near(&rebuilt[0].rows[0], 8.0));
+    }
+
+    fn draw_filtered_row(
+        buf: &qn_core::TraceBuffer,
+        dt: f64,
+        t0: f64,
+        t1: f64,
+        k0: i64,
+        k1: i64,
+        filter: WaveFilter,
+    ) -> RowDraw {
+        let view = crate::time_axis::TimeView::new(t0, t1);
+        let mut row = super::RowCache::new(&RowSpec {
+            nslc: nslc("BHZ"),
+            kind: RowKind::Wave,
+        });
+        let geom = super::DrawGeom {
+            grid: crate::pyramid::ColumnGrid::new(dt),
+            dt,
+            view,
+            now: 10_000.0,
+            vk0: k0,
+            vk1: k1,
+            pk0: k0,
+            pk1: k1,
+        };
+        super::draw_filtered(&mut row, buf, &geom, filter)
+    }
+
+    fn filtered_series(
+        buf: &qn_core::TraceBuffer,
+        t0: f64,
+        t1: f64,
+        filter: WaveFilter,
+    ) -> Vec<super::SamplePoint> {
+        let view = crate::time_axis::TimeView::new(t0, t1);
+        let pad = super::pad_time(view);
+        super::filtered_points(buf, pad.t0, pad.t1, filter)
+    }
+
+    /// Nested scan of the same rule the forward pass implements.
+    fn brute_filtered_columns(
+        points: &[super::SamplePoint],
+        dt: f64,
+        k0: i64,
+        k1: i64,
+        rate: f64,
+    ) -> Vec<(i64, f32, f32)> {
+        let max_step = 1.5 / rate;
+        let mut out = Vec::new();
+        for k in k0..k1 {
+            let a = k as f64 * dt;
+            let b = (k + 1) as f64 * dt;
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            let mut first = None;
+            for (i, point) in points.iter().enumerate() {
+                if point.t >= a && point.t < b {
+                    if first.is_none() {
+                        first = Some(i);
+                    }
+                    if point.v.is_finite() {
+                        let v = point.v as f32;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            if lo.is_finite()
+                && let Some(first) = first
+                && first > 0
+            {
+                let prev = &points[first - 1];
+                if prev.v.is_finite() && points[first].t - prev.t <= max_step {
+                    let v = prev.v as f32;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            if lo.is_finite() {
+                out.push((k, lo, hi));
+            } else {
+                out.push((k, f32::NAN, f32::NAN));
+            }
+        }
+        out
+    }
+
+    fn assert_lo_hi_eq(got: &[(i64, f32, f32)], want: &[(i64, f32, f32)]) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.0, w.0);
+            assert!(
+                eq_sample(g.1, w.1) && eq_sample(g.2, w.2),
+                "column {}: got ({}, {}) want ({}, {})",
+                g.0,
+                g.1,
+                g.2,
+                w.1,
+                w.2
+            );
+        }
+    }
+
+    fn ranges_touch(a_lo: f32, a_hi: f32, b_lo: f32, b_hi: f32) -> bool {
+        a_lo <= b_hi && b_lo <= a_hi
+    }
+
+    #[test]
+    fn filtered_columns_match_brute_force_across_a_gap() {
+        let mut rng = Rng(0x5eed_f11e);
+        let rate = 20.0;
+        let left: Vec<f32> = (0..600).map(|_| ((rng.f() - 0.5) * 400.0) as f32).collect();
+        let right: Vec<f32> = (0..600).map(|_| ((rng.f() - 0.5) * 400.0) as f32).collect();
+        let mut buf = qn_core::TraceBuffer::new(None);
+        buf.insert(qn_core::Trace::new(nslc("BHZ"), 0.0, rate, left));
+        buf.insert(qn_core::Trace::new(nslc("BHZ"), 40.0, rate, right));
+        let dt = 0.25;
+        let (t0, t1) = (0.0, 70.0);
+        let (k0, k1) = (-2, 283);
+        let filter = WaveFilter::Highpass;
+        let drawn = draw_filtered_row(&buf, dt, t0, t1, k0, k1, filter);
+        assert_eq!(drawn.mode, DrawMode::Columns);
+        let want = brute_filtered_columns(&filtered_series(&buf, t0, t1, filter), dt, k0, k1, rate);
+        assert_lo_hi_eq(&drawn.lo_hi, &want);
+        let col = |k: i64| {
+            drawn
+                .lo_hi
+                .iter()
+                .find(|(kk, _, _)| *kk == k)
+                .copied()
+                .unwrap()
+        };
+        assert!(col(119).1.is_finite(), "last column of the first segment");
+        assert!(col(140).1.is_nan(), "the gap stays empty");
+        assert!(col(160).1.is_finite(), "first column of the second segment");
+    }
+
+    #[test]
+    fn filtered_steep_sine_columns_touch() {
+        let rate = 100.0;
+        let n = 800;
+        let data: Vec<f32> = (0..n)
+            .map(|i| (i as f64 * 0.25).sin() as f32 * 4_000.0)
+            .collect();
+        let mut buf = qn_core::TraceBuffer::new(None);
+        buf.insert(qn_core::Trace::new(nslc("BHZ"), 0.0, rate, data));
+        let dt = 2.0 / rate;
+        let t1 = n as f64 / rate;
+        let k1 = n as i64 / 2;
+        let filter = WaveFilter::Highpass;
+        let drawn = draw_filtered_row(&buf, dt, 0.0, t1, 0, k1, filter);
+        assert_eq!(drawn.mode, DrawMode::Columns);
+        let mut pairs = 0usize;
+        let mut steep = false;
+        for w in drawn.lo_hi.windows(2) {
+            if !w[0].1.is_finite() || !w[1].1.is_finite() || w[1].0 != w[0].0 + 1 {
+                continue;
+            }
+            pairs += 1;
+            assert!(
+                ranges_touch(w[0].1, w[0].2, w[1].1, w[1].2),
+                "columns {} and {} do not meet: {:?} {:?}",
+                w[0].0,
+                w[1].0,
+                (w[0].1, w[0].2),
+                (w[1].1, w[1].2)
+            );
+        }
+        let points = filtered_series(&buf, 0.0, t1, filter);
+        for w in drawn.lo_hi.windows(2) {
+            if !w[0].1.is_finite() || !w[1].1.is_finite() {
+                continue;
+            }
+            let own = |k: i64| {
+                let a = k as f64 * dt;
+                let b = (k + 1) as f64 * dt;
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for point in &points {
+                    if point.t >= a && point.t < b && point.v.is_finite() {
+                        let v = point.v as f32;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+                (lo, hi)
+            };
+            let (left_lo, left_hi) = own(w[0].0);
+            let (right_lo, right_hi) = own(w[1].0);
+            if left_hi < right_lo || right_hi < left_lo {
+                steep = true;
+                break;
+            }
+        }
+        assert!(pairs > 50, "adjacent columns: {pairs}");
+        assert!(steep, "expected a slope the overlap has to bridge");
+        assert!(drawn.lo_hi.iter().any(|(_, _, hi)| hi.abs() > 500.0));
+    }
+
+    #[test]
+    fn filtered_columns_do_not_touch_across_a_gap() {
+        let rate = 80.0;
+        let dt = 2.0 / rate;
+        // 8 Hz, so a 2-sample column near the peak stays positive and large.
+        let n = 104;
+        let left: Vec<f32> = (0..n)
+            .map(|i| (std::f64::consts::TAU * 8.0 * i as f64 / rate).sin() as f32 * 5_000.0)
+            .collect();
+        let right: Vec<f32> = (0..n)
+            .map(|i| (std::f64::consts::TAU * 8.0 * i as f64 / rate).sin() as f32)
+            .collect();
+        let mut buf = qn_core::TraceBuffer::new(None);
+        buf.insert(qn_core::Trace::new(nslc("BHZ"), 0.0, rate, left));
+        buf.insert(qn_core::Trace::new(nslc("BHZ"), 4.0, rate, right));
+        let filter = WaveFilter::Highpass;
+        let k1 = (6.0 / dt) as i64 + 2;
+        let drawn = draw_filtered_row(&buf, dt, 0.0, 6.0, 0, k1, filter);
+        let col = |k: i64| {
+            drawn
+                .lo_hi
+                .iter()
+                .find(|(kk, _, _)| *kk == k)
+                .copied()
+                .unwrap()
+        };
+        // Samples 102 and 103 (phase 72° and 108°) share column 51. The next
+        // segment starts at t = 4, column 160, after a gap much wider than 1.5 samples.
+        let before = col(50);
+        let edge = col(51);
+        let across = col(160);
+        assert!(before.1.is_finite() && edge.1.is_finite() && across.1.is_finite());
+        assert!(
+            ranges_touch(before.1, before.2, edge.1, edge.2),
+            "continuous neighbours should meet: {before:?} {edge:?}"
+        );
+        assert!(
+            !ranges_touch(edge.1, edge.2, across.1, across.2),
+            "gap columns should stay apart: {edge:?} {across:?}"
+        );
+        assert!(col(100).1.is_nan(), "columns inside the gap stay empty");
     }
 
     fn finite_near(row: &RowDraw, value: f32) -> bool {
