@@ -90,27 +90,6 @@ function gsiLayers(theme: MapTheme): LayerSpecification[] {
       },
     },
     {
-      id: "gsi-park",
-      type: "fill",
-      source: "gsi",
-      "source-layer": "park",
-      paint: {
-        "fill-color": color("#274A2E", "#CFE8D2"),
-        "fill-opacity": 0.55,
-      },
-    },
-    {
-      id: "gsi-park-outline",
-      type: "line",
-      source: "gsi",
-      "source-layer": "park",
-      paint: {
-        "line-color": color("#3F7A4A", "#79A983"),
-        "line-width": 1,
-        "line-dasharray": [2, 2],
-      },
-    },
-    {
       id: "gsi-landuse",
       type: "fill",
       source: "gsi",
@@ -188,35 +167,6 @@ function gsiLayers(theme: MapTheme): LayerSpecification[] {
           1.2,
           1,
         ]),
-      },
-    },
-    {
-      id: "gsi-boundary",
-      type: "line",
-      source: "gsi",
-      "source-layer": "boundary",
-      paint: {
-        "line-color": expression([
-          "step",
-          ["to-number", ["get", "admin_level"], 0],
-          color("#C77BC0", "#8E4E8B"),
-          3,
-          color("#B579AE", "#885C84"),
-          5,
-          color("#8A6A8B", "#776174"),
-          8,
-          color("#5F5063", "#6C626D"),
-        ]),
-        "line-width": expression([
-          "step",
-          ["to-number", ["get", "admin_level"], 0],
-          2.4,
-          5,
-          1.4,
-          8,
-          0.8,
-        ]),
-        "line-dasharray": [3, 2],
       },
     },
     {

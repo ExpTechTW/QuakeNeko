@@ -98,6 +98,25 @@ it("uses the ExpTech tile urls", () => {
   }
 })
 
+it("streets omits the park and boundary groups", () => {
+  for (const theme of THEMES) {
+    const layers = mapStyle("streets", theme).layers.filter(
+      (layer) => "source" in layer && layer.source === "gsi"
+    )
+    const sourceLayers = layers.flatMap((layer) =>
+      "source-layer" in layer && layer["source-layer"]
+        ? [layer["source-layer"]]
+        : []
+    )
+    const ids = layers.map((layer) => layer.id)
+    for (const id of ["gsi-park", "gsi-park-outline", "gsi-boundary"]) {
+      expect(ids).not.toContain(id)
+    }
+    expect(sourceLayers).not.toContain("boundary")
+    expect(sourceLayers).not.toContain("park")
+  }
+})
+
 it("ends every style with the station and origin layers", () => {
   for (const base of BASES) {
     for (const theme of THEMES) {
