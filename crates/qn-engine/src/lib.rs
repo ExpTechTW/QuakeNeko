@@ -3,6 +3,7 @@
 //! Data, time, signal processing, picking, location and magnitude live here.
 //! The desktop frontend only displays what this crate returns.
 
+pub mod assets;
 mod event;
 mod frame;
 pub mod pyramid;

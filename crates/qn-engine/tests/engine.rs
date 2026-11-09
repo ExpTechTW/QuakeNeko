@@ -37,6 +37,7 @@ fn test_config() -> EngineConfig {
         fdsn_timeout: Duration::from_secs(5),
         discover_timeout: Duration::from_secs(5),
         problem_interval: Duration::from_secs(60),
+        data_dir: None,
     }
 }
 

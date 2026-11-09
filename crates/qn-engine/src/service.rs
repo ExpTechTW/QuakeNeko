@@ -7,7 +7,7 @@
 //! in the app, [`ManualClock`] in tests.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -126,6 +126,8 @@ pub struct EngineConfig {
     pub discover_timeout: Duration,
     /// Minimum data-clock gap between [`EngineEvent::Problem`] emissions.
     pub problem_interval: Duration,
+    /// Directory embedded velocity files are extracted under. `None` uses the temp directory.
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -142,6 +144,7 @@ impl Default for EngineConfig {
             fdsn_timeout: Duration::from_secs(60),
             discover_timeout: Duration::from_secs(90),
             problem_interval: Duration::from_secs(1),
+            data_dir: None,
         }
     }
 }
@@ -623,6 +626,7 @@ impl Actor {
     ) -> Self {
         let mut store = ChannelStore::new();
         store.set_policy(config.limits.clone());
+        let velocity = velocity_dir(config.data_dir.as_deref());
         Self {
             cfg: config,
             clock,
@@ -651,7 +655,7 @@ impl Actor {
             session: EventSession::default(),
             stations: Vec::new(),
             stations_pending: false,
-            registry: ModelRegistry::new(velocity_dir()),
+            registry: ModelRegistry::new(velocity),
             tables: None,
             phasenet: None,
             stalta: None,
@@ -1476,14 +1480,11 @@ impl Actor {
                 self.stalta = Some(Picker::from(picker));
             }
             PickMethod::PhaseNet if self.phasenet.is_none() => {
-                let path = phasenet_path();
-                let bytes = std::fs::read(&path).map_err(|err| {
-                    MessageView::new("event.phasenet_model")
-                        .arg("path", path.display().to_string())
-                        .arg("text", err.to_string())
-                })?;
-                let net = PhaseNet::from_onnx_bytes(&bytes, PhaseNetConfig::default())
-                    .map_err(error_text)?;
+                let net = PhaseNet::from_onnx_bytes(
+                    crate::assets::PHASENET_ONNX,
+                    PhaseNetConfig::default(),
+                )
+                .map_err(error_text)?;
                 self.phasenet = Some(Picker::from(net));
             }
             _ => {}
@@ -1645,7 +1646,12 @@ impl Actor {
     fn build_tables(&mut self) {
         if self.tables.is_none() {
             let dir = std::env::temp_dir().join("quakeneko-tt-cache");
-            match ModelRegistry::with_table_cache(velocity_dir(), dir, BuildParams::default(), 1) {
+            match ModelRegistry::with_table_cache(
+                velocity_dir(self.cfg.data_dir.as_deref()),
+                dir,
+                BuildParams::default(),
+                1,
+            ) {
                 Ok(registry) => self.tables = Some(registry),
                 Err(err) => {
                     self.session.set_message(error_text(err));
@@ -1724,12 +1730,8 @@ impl Actor {
     }
 }
 
-fn velocity_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
-}
-
-fn phasenet_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/phasenet_ethz_100hz.onnx")
+fn velocity_dir(base: Option<&Path>) -> PathBuf {
+    crate::assets::assets_dir(base).join("velocity")
 }
 
 fn model_choice(name: &str, station_terms: bool) -> Result<ModelChoice, MessageView> {
@@ -1845,5 +1847,66 @@ mod tests {
         assert_eq!(clock.now(), 10.0);
         clock.set(12.5);
         assert_eq!(EngineClock::now(&clock), 12.5);
+    }
+
+    #[test]
+    fn service_source_has_no_cargo_manifest_dir_outside_tests() {
+        let src = include_str!("service.rs");
+        let production = strip_cfg_test(src);
+        assert!(
+            production.contains("fn velocity_dir"),
+            "the production half of service.rs was not kept"
+        );
+        assert!(
+            !production.contains("fn manual_clock_stays_where_it_is_set"),
+            "#[cfg(test)] code was left in the production half"
+        );
+        assert!(
+            !production.contains("CARGO_MANIFEST_DIR"),
+            "service.rs uses CARGO_MANIFEST_DIR outside #[cfg(test)]"
+        );
+    }
+
+    /// Source with every `#[cfg(test)]` item removed, so a search sees production code only.
+    fn strip_cfg_test(src: &str) -> String {
+        let mut out = String::new();
+        let mut lines = src.lines();
+        while let Some(line) = lines.next() {
+            if line.trim_start().starts_with("#[cfg(test)]") {
+                let Some(item) = next_item_line(&mut lines) else {
+                    break;
+                };
+                skip_item(&mut lines, &item);
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn next_item_line<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Option<String> {
+        for line in lines {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("#[") || trimmed.starts_with("//") || trimmed.is_empty() {
+                continue;
+            }
+            return Some(line.to_string());
+        }
+        None
+    }
+
+    fn skip_item<'a>(lines: &mut impl Iterator<Item = &'a str>, first: &str) {
+        let mut depth = first.matches('{').count() as i32 - first.matches('}').count() as i32;
+        if depth <= 0 && !first.contains('{') {
+            return;
+        }
+        for line in lines {
+            depth += line.matches('{').count() as i32;
+            depth -= line.matches('}').count() as i32;
+            if depth <= 0 {
+                return;
+            }
+        }
     }
 }

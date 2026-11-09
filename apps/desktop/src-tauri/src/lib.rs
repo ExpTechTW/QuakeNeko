@@ -240,7 +240,7 @@ fn print_realcheck(shell: &Shell) -> i32 {
 }
 
 impl Shell {
-    fn start(mode: Mode) -> Result<Self, String> {
+    fn start(mode: Mode, data_dir: Option<PathBuf>) -> Result<Self, String> {
         let (clock_handle, clock) = match mode {
             Mode::Smoke => {
                 let clock: Arc<dyn EngineClock> = NetClock::system();
@@ -252,7 +252,13 @@ impl Shell {
                 (Some(handle), clock)
             }
         };
-        let engine = Engine::spawn(EngineConfig::default(), clock);
+        let engine = Engine::spawn(
+            EngineConfig {
+                data_dir,
+                ..EngineConfig::default()
+            },
+            clock,
+        );
         if mode != Mode::Smoke {
             engine
                 .send(EngineCommand::Connect(SourceConfig::taiwan()))
@@ -796,7 +802,8 @@ pub fn run() {
     let mode = mode_from_env();
     tauri::Builder::default()
         .setup(move |app| {
-            let shell = Arc::new(Shell::start(mode).map_err(std::io::Error::other)?);
+            let data_dir = app.path().app_cache_dir().ok();
+            let shell = Arc::new(Shell::start(mode, data_dir).map_err(std::io::Error::other)?);
             spawn_forwarder(&shell);
             app.manage(shell);
             match mode {
@@ -842,7 +849,7 @@ mod tests {
 
     #[test]
     fn replaying_the_last_notice_does_not_deadlock() {
-        let shell = Arc::new(Shell::start(Mode::Smoke).expect("shell starts"));
+        let shell = Arc::new(Shell::start(Mode::Smoke, None).expect("shell starts"));
         *lock(&shell.last_notice) = Some(serde_json::json!({ "type": "status" }));
         let (done, finished) = mpsc::channel();
         let worker = Arc::clone(&shell);
