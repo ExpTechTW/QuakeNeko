@@ -1,0 +1,1551 @@
+//! One buffer and one coverage ledger per channel, plus the only fetch scheduler.
+//!
+//! Live packets and archive replies land in the same [`TraceBuffer`]. Held time is
+//! derived from that buffer. The ledger records only what the buffer does not hold:
+//! a request in flight, an empty archive answer, or a failure waiting to retry.
+//! `coverage` is the partition the frontend draws, so a sample cannot be stored
+//! and still look missing.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use qn_core::{Epoch, Nslc, Trace, TraceBuffer};
+
+const EPS: f64 = 1e-6;
+const SAMPLE_BYTES: usize = 4;
+
+/// Where a visible window came from (a viewport or the helicorder).
+pub type ViewerId = String;
+
+/// One on-screen interval. `set_visible` replaces the whole set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisibleWindow {
+    pub viewer: ViewerId,
+    pub nslc: Nslc,
+    pub t0: Epoch,
+    pub t1: Epoch,
+}
+
+/// What the frontend should draw for one piece of a coverage query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    /// Samples are in the channel buffer.
+    Held,
+    /// An archive request for this interval is in flight.
+    Loading,
+    /// The archive answered and had nothing here.
+    Empty,
+    /// The last request failed and is waiting out its backoff.
+    Failed,
+    /// Live subscription: the tail touching `now` is still inside the grace period.
+    AwaitingLive,
+    /// Not held and not yet classified by a request or a live tail.
+    Unknown,
+}
+
+/// One piece of [`ChannelStore::coverage`]. Spans partition the query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoverageSpan {
+    pub t0: Epoch,
+    pub t1: Epoch,
+    pub state: Coverage,
+}
+
+/// Scheduler knobs. [`FetchLimits::default`] is the product rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchLimits {
+    /// Archive requests are cut on this grid (10 minutes).
+    pub chunk_secs: f64,
+    /// How many archive requests may be outstanding.
+    pub max_in_flight: usize,
+    /// How many channels share one request.
+    pub max_channels: usize,
+    /// Holes shorter than this are left alone.
+    pub min_hole_secs: f64,
+    /// A live tail this close to `now` is latency, not a gap.
+    pub live_grace_secs: f64,
+    /// Empties whose end is within this of `now` expire.
+    pub empty_near_secs: f64,
+    /// How long a near-now empty answer is trusted.
+    pub empty_ttl_secs: f64,
+    /// First failure waits this long.
+    pub backoff_initial_secs: f64,
+    /// Backoff never grows past this.
+    pub backoff_max_secs: f64,
+}
+
+impl Default for FetchLimits {
+    fn default() -> Self {
+        Self {
+            chunk_secs: 600.0,
+            max_in_flight: 4,
+            max_channels: 8,
+            min_hole_secs: 2.0,
+            live_grace_secs: 180.0,
+            empty_near_secs: 15.0 * 60.0,
+            empty_ttl_secs: 60.0,
+            backoff_initial_secs: 5.0,
+            backoff_max_secs: 5.0 * 60.0,
+        }
+    }
+}
+
+/// One archive read the scheduler wants issued.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchRequest {
+    pub id: u64,
+    pub nslcs: Vec<Nslc>,
+    pub t0: Epoch,
+    pub t1: Epoch,
+}
+
+/// A failed archive read. The range is marked and retried after backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchError;
+
+#[derive(Clone, Copy, Debug)]
+struct Iv {
+    t0: f64,
+    t1: f64,
+}
+
+impl Iv {
+    fn new(t0: f64, t1: f64) -> Option<Self> {
+        if t1 - t0 > EPS {
+            Some(Self { t0, t1 })
+        } else {
+            None
+        }
+    }
+
+    fn len(self) -> f64 {
+        self.t1 - self.t0
+    }
+
+    fn contains(self, t: f64) -> bool {
+        t >= self.t0 && t < self.t1
+    }
+}
+
+fn subtract_one(src: Iv, cut: Iv) -> Vec<Iv> {
+    if src.t1 <= cut.t0 + EPS || cut.t1 <= src.t0 + EPS {
+        return vec![src];
+    }
+    let mut out = Vec::new();
+    if let Some(left) = Iv::new(src.t0, src.t1.min(cut.t0)) {
+        out.push(left);
+    }
+    if let Some(right) = Iv::new(src.t0.max(cut.t1), src.t1) {
+        out.push(right);
+    }
+    out
+}
+
+fn subtract_all(srcs: Vec<Iv>, cuts: &[Iv]) -> Vec<Iv> {
+    let mut cur = srcs;
+    for cut in cuts {
+        cur = cur
+            .into_iter()
+            .flat_map(|src| subtract_one(src, *cut))
+            .collect();
+    }
+    cur
+}
+
+fn merge_touching(mut ivs: Vec<Iv>) -> Vec<Iv> {
+    if ivs.is_empty() {
+        return ivs;
+    }
+    ivs.sort_by(|a, b| a.t0.total_cmp(&b.t0));
+    let mut out = vec![ivs[0]];
+    for iv in ivs.into_iter().skip(1) {
+        let last = out.last_mut().expect("out is non-empty");
+        if iv.t0 <= last.t1 + EPS {
+            last.t1 = last.t1.max(iv.t1);
+        } else {
+            out.push(iv);
+        }
+    }
+    out
+}
+
+fn quantize(t: f64) -> i64 {
+    (t * 1_000_000.0).round() as i64
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Requested { id: u64 },
+    Empty { checked_at: Epoch },
+    Failed { retry_at: Epoch, attempt: u32 },
+}
+
+impl Kind {
+    fn merges_with(&self, other: &Kind) -> bool {
+        match (self, other) {
+            (Kind::Requested { id: a }, Kind::Requested { id: b }) => a == b,
+            (Kind::Empty { checked_at: a }, Kind::Empty { checked_at: b }) => (a - b).abs() <= EPS,
+            (
+                Kind::Failed {
+                    retry_at: a,
+                    attempt: aa,
+                },
+                Kind::Failed {
+                    retry_at: b,
+                    attempt: bb,
+                },
+            ) => (a - b).abs() <= EPS && aa == bb,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LedgerEntry {
+    t0: f64,
+    t1: f64,
+    kind: Kind,
+}
+
+impl LedgerEntry {
+    fn iv(&self) -> Option<Iv> {
+        Iv::new(self.t0, self.t1)
+    }
+
+    fn blocks(&self, now: Epoch, limits: &FetchLimits) -> bool {
+        match self.kind {
+            Kind::Requested { .. } => true,
+            Kind::Empty { checked_at } => !empty_expired(self.t1, checked_at, now, limits),
+            Kind::Failed { retry_at, .. } => now < retry_at,
+        }
+    }
+}
+
+fn empty_expired(t1: Epoch, checked_at: Epoch, now: Epoch, limits: &FetchLimits) -> bool {
+    if now - t1 > limits.empty_near_secs {
+        false
+    } else {
+        now - checked_at >= limits.empty_ttl_secs
+    }
+}
+
+#[derive(Debug)]
+struct Channel {
+    buffer: TraceBuffer,
+    ledger: Vec<LedgerEntry>,
+}
+
+impl Channel {
+    fn new() -> Self {
+        Self {
+            buffer: TraceBuffer::new(None),
+            ledger: Vec::new(),
+        }
+    }
+
+    fn clear_overlap(&mut self, cut: Iv) {
+        let old = std::mem::take(&mut self.ledger);
+        for entry in old {
+            let Some(iv) = entry.iv() else {
+                continue;
+            };
+            for piece in subtract_one(iv, cut) {
+                self.ledger.push(LedgerEntry {
+                    t0: piece.t0,
+                    t1: piece.t1,
+                    kind: entry.kind.clone(),
+                });
+            }
+        }
+    }
+
+    fn paint(&mut self, iv: Iv, kind: Kind) {
+        self.clear_overlap(iv);
+        self.ledger.push(LedgerEntry {
+            t0: iv.t0,
+            t1: iv.t1,
+            kind,
+        });
+        self.coalesce();
+    }
+
+    fn coalesce(&mut self) {
+        if self.ledger.is_empty() {
+            return;
+        }
+        self.ledger.sort_by(|a, b| a.t0.total_cmp(&b.t0));
+        let mut out: Vec<LedgerEntry> = Vec::new();
+        for entry in self.ledger.drain(..) {
+            if let Some(last) = out.last_mut()
+                && (entry.t0 - last.t1).abs() <= EPS
+                && last.kind.merges_with(&entry.kind)
+            {
+                last.t1 = entry.t1.max(last.t1);
+            } else if entry.t1 - entry.t0 > EPS {
+                out.push(entry);
+            }
+        }
+        self.ledger = out;
+    }
+}
+
+#[derive(Debug)]
+struct Inflight {
+    t0: f64,
+    t1: f64,
+    nslcs: Vec<Nslc>,
+}
+
+/// Per-channel waveform store and the archive fetch scheduler.
+///
+/// There is no background thread and no clock. Every method takes `now`.
+#[derive(Debug)]
+pub struct ChannelStore {
+    channels: BTreeMap<Nslc, Channel>,
+    visible: Vec<VisibleWindow>,
+    live: BTreeSet<Nslc>,
+    inflight: BTreeMap<u64, Inflight>,
+    /// Failures so far for a channel and a requested range, so backoff doubles.
+    attempts: HashMap<(Nslc, i64, i64), u32>,
+    next_id: u64,
+    /// Rules for coverage, eviction, and the default scheduler.
+    policy: FetchLimits,
+}
+
+impl Default for ChannelStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChannelStore {
+    pub fn new() -> Self {
+        Self {
+            channels: BTreeMap::new(),
+            visible: Vec::new(),
+            live: BTreeSet::new(),
+            inflight: BTreeMap::new(),
+            attempts: HashMap::new(),
+            next_id: 1,
+            policy: FetchLimits::default(),
+        }
+    }
+
+    /// Scheduling, coverage, and eviction all read this.
+    ///
+    /// [`Self::next_requests`] replaces it with the limits for that call, so a
+    /// later `coverage` or `evict` sees the same grace period and empty expiry.
+    pub fn set_policy(&mut self, policy: FetchLimits) {
+        self.policy = policy;
+    }
+
+    pub fn policy(&self) -> &FetchLimits {
+        &self.policy
+    }
+
+    pub fn buffer(&self, nslc: &Nslc) -> Option<&TraceBuffer> {
+        self.channels.get(nslc).map(|ch| &ch.buffer)
+    }
+
+    /// `f32` samples currently held, across every channel.
+    pub fn stored_bytes(&self) -> usize {
+        self.channels
+            .values()
+            .map(|ch| ch.buffer.total_samples() * SAMPLE_BYTES)
+            .sum()
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.inflight.len()
+    }
+
+    pub fn insert_live(&mut self, trace: Trace, now: Epoch) {
+        let _ = now;
+        self.ingest(trace);
+    }
+
+    pub fn set_visible(&mut self, windows: Vec<VisibleWindow>) {
+        self.visible = windows
+            .into_iter()
+            .filter(|w| w.t1 - w.t0 > EPS && w.t0.is_finite() && w.t1.is_finite())
+            .collect();
+    }
+
+    pub fn set_live<I>(&mut self, nslcs: I)
+    where
+        I: IntoIterator<Item = Nslc>,
+    {
+        self.live = nslcs.into_iter().collect();
+    }
+
+    /// Partition of `[t0, min(t1, now)]`. Empty when that interval is empty.
+    pub fn coverage(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> Vec<CoverageSpan> {
+        let Some(end) = query_end(t0, t1, now) else {
+            return Vec::new();
+        };
+        let mut cuts = vec![t0, end];
+        if let Some(ch) = self.channels.get(nslc) {
+            for seg in ch.buffer.segments() {
+                push_cut(&mut cuts, seg.start, t0, end);
+                push_cut(&mut cuts, seg.end_exclusive(), t0, end);
+            }
+            for entry in &ch.ledger {
+                push_cut(&mut cuts, entry.t0, t0, end);
+                push_cut(&mut cuts, entry.t1, t0, end);
+            }
+        }
+        if self.live.contains(nslc) {
+            push_cut(&mut cuts, now - self.policy.live_grace_secs, t0, end);
+        }
+        dedup_cuts(&mut cuts);
+        let mut spans: Vec<CoverageSpan> = Vec::new();
+        for pair in cuts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b - a <= EPS {
+                continue;
+            }
+            let state = self.state_at(nslc, (a + b) * 0.5, end, now);
+            if let Some(last) = spans.last_mut()
+                && last.state == state
+                && (last.t1 - a).abs() <= EPS
+            {
+                last.t1 = b;
+            } else {
+                spans.push(CoverageSpan {
+                    t0: a,
+                    t1: b,
+                    state,
+                });
+            }
+        }
+        spans
+    }
+
+    pub fn next_requests(&mut self, now: Epoch, limits: &FetchLimits) -> Vec<FetchRequest> {
+        if !now.is_finite() || limits.max_in_flight == 0 {
+            return Vec::new();
+        }
+        self.policy = limits.clone();
+        let slots = limits.max_in_flight.saturating_sub(self.inflight.len());
+        if slots == 0 {
+            return Vec::new();
+        }
+        let max_channels = limits.max_channels.max(1);
+        let windows = self.visible.clone();
+        let mut pieces = Vec::new();
+        for window in &windows {
+            let holes = self.requestable_holes(&window.nslc, window.t0, window.t1, now, limits);
+            for hole in holes {
+                for piece in chunk_hole(hole, limits.chunk_secs) {
+                    if piece.len() + EPS < limits.min_hole_secs {
+                        continue;
+                    }
+                    pieces.push((piece.t0, piece.t1, window.nslc.clone()));
+                }
+            }
+        }
+        pieces.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then(b.0.total_cmp(&a.0))
+                .then(a.2.cmp(&b.2))
+        });
+        let mut chosen: Vec<(f64, f64, Nslc)> = Vec::new();
+        for (t0, t1, nslc) in pieces {
+            let overlaps = chosen
+                .iter()
+                .any(|(a0, a1, n)| n == &nslc && t0 < *a1 - EPS && *a0 < t1 - EPS);
+            if !overlaps {
+                chosen.push((t0, t1, nslc));
+            }
+        }
+        let mut groups: BTreeMap<(i64, i64), (f64, f64, Vec<Nslc>)> = BTreeMap::new();
+        for (t0, t1, nslc) in chosen {
+            let key = (quantize(t0), quantize(t1));
+            let entry = groups.entry(key).or_insert((t0, t1, Vec::new()));
+            if !entry.2.iter().any(|n| n == &nslc) {
+                entry.2.push(nslc);
+            }
+        }
+        let mut ordered: Vec<(f64, f64, Vec<Nslc>)> = groups.into_values().collect();
+        ordered.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.total_cmp(&a.0)));
+
+        let mut issued = Vec::new();
+        for (t0, t1, mut nslcs) in ordered {
+            if issued.len() >= slots {
+                break;
+            }
+            nslcs.sort();
+            for batch in nslcs.chunks(max_channels) {
+                if issued.len() >= slots {
+                    break;
+                }
+                let Some(iv) = Iv::new(t0, t1) else {
+                    continue;
+                };
+                let id = self.next_id;
+                self.next_id += 1;
+                let nslcs = batch.to_vec();
+                for nslc in &nslcs {
+                    self.channel_mut(nslc).paint(iv, Kind::Requested { id });
+                }
+                self.inflight.insert(
+                    id,
+                    Inflight {
+                        t0,
+                        t1,
+                        nslcs: nslcs.clone(),
+                    },
+                );
+                issued.push(FetchRequest { id, nslcs, t0, t1 });
+            }
+        }
+        issued
+    }
+
+    pub fn apply_fetch_reply(&mut self, request_id: u64, traces: Vec<Trace>, now: Epoch) {
+        let Some(req) = self.inflight.remove(&request_id) else {
+            for trace in traces {
+                self.ingest(trace);
+            }
+            return;
+        };
+        let Some(asked) = Iv::new(req.t0, req.t1) else {
+            for trace in traces {
+                self.ingest(trace);
+            }
+            return;
+        };
+        let mut delivered: BTreeMap<Nslc, Vec<Iv>> = BTreeMap::new();
+        for trace in traces {
+            if let Some(clipped) = clip_trace(&trace, asked) {
+                delivered.entry(clipped.nslc.clone()).or_default().push(Iv {
+                    t0: clipped.start,
+                    t1: clipped.end_exclusive(),
+                });
+            }
+            self.ingest(trace);
+        }
+        for nslc in &req.nslcs {
+            let got = delivered.get(nslc).cloned().unwrap_or_default();
+            let mut uncovered = subtract_all(vec![asked], &got);
+            if let Some(ch) = self.channels.get(nslc) {
+                uncovered = subtract_all(uncovered, &held_intervals(&ch.buffer));
+            }
+            let ch = self.channel_mut(nslc);
+            if let Some(iv) = Iv::new(req.t0, req.t1) {
+                // Drop the in-flight mark even where the reply and the buffer
+                // already account for the time.
+                ch.clear_overlap(iv);
+            }
+            for hole in uncovered {
+                ch.paint(hole, Kind::Empty { checked_at: now });
+            }
+            self.attempts
+                .remove(&(nslc.clone(), quantize(req.t0), quantize(req.t1)));
+        }
+    }
+
+    pub fn fetch_finished(&mut self, id: u64, result: Result<(), FetchError>, now: Epoch) {
+        match result {
+            Ok(()) => {
+                if self.inflight.contains_key(&id) {
+                    self.apply_fetch_reply(id, Vec::new(), now);
+                }
+            }
+            Err(FetchError) => {
+                let Some(req) = self.inflight.remove(&id) else {
+                    return;
+                };
+                let limits = self.policy.clone();
+                for nslc in req.nslcs {
+                    let key = (nslc.clone(), quantize(req.t0), quantize(req.t1));
+                    let prev = self.attempts.get(&key).copied().unwrap_or(0);
+                    let delay = backoff_delay(prev, &limits);
+                    self.attempts.insert(key, prev.saturating_add(1));
+                    let held = self
+                        .channels
+                        .get(&nslc)
+                        .map(|ch| held_intervals(&ch.buffer))
+                        .unwrap_or_default();
+                    let uncovered =
+                        subtract_all(Iv::new(req.t0, req.t1).into_iter().collect(), &held);
+                    let ch = self.channel_mut(&nslc);
+                    if let Some(iv) = Iv::new(req.t0, req.t1) {
+                        ch.clear_overlap(iv);
+                    }
+                    for hole in uncovered {
+                        ch.paint(
+                            hole,
+                            Kind::Failed {
+                                retry_at: now + delay,
+                                attempt: prev.saturating_add(1),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops the oldest samples that are outside every visible window and outside
+    /// the live grace tail, until the store is within `byte_budget`. Visible
+    /// samples and that live tail stay even when they already exceed the budget.
+    pub fn evict(&mut self, byte_budget: usize, now: Epoch) {
+        if self.stored_bytes() <= byte_budget {
+            return;
+        }
+        let mut pieces = Vec::new();
+        let nslcs: Vec<Nslc> = self.channels.keys().cloned().collect();
+        for nslc in nslcs {
+            let protected = self.protected_intervals(&nslc, now);
+            let Some(ch) = self.channels.get(&nslc) else {
+                continue;
+            };
+            for seg in ch.buffer.segments() {
+                let Some(seg_iv) = Iv::new(seg.start, seg.end_exclusive()) else {
+                    continue;
+                };
+                for iv in subtract_all(vec![seg_iv], &protected) {
+                    let (samples, first) = sample_run(seg, iv);
+                    if samples > 0 {
+                        pieces.push((first, nslc.clone(), iv, samples, seg.rate));
+                    }
+                }
+            }
+        }
+        pieces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut over = self.stored_bytes().saturating_sub(byte_budget);
+        let mut drops: BTreeMap<Nslc, Vec<Iv>> = BTreeMap::new();
+        for (first, nslc, iv, samples, rate) in pieces {
+            if over == 0 {
+                break;
+            }
+            let bytes = samples * SAMPLE_BYTES;
+            if bytes <= over {
+                drops.entry(nslc).or_default().push(iv);
+                over -= bytes;
+            } else {
+                let drop_samples = over.div_ceil(SAMPLE_BYTES).min(samples);
+                let prefix_end = first + drop_samples as f64 / rate;
+                if let Some(prefix) = Iv::new(iv.t0, prefix_end.min(iv.t1)) {
+                    drops.entry(nslc).or_default().push(prefix);
+                }
+                over = 0;
+            }
+        }
+        for (nslc, ivs) in drops {
+            self.drop_ranges(&nslc, &ivs);
+        }
+    }
+
+    fn ingest(&mut self, trace: Trace) {
+        if trace.data.is_empty()
+            || !trace.rate.is_finite()
+            || trace.rate <= 0.0
+            || !trace.start.is_finite()
+        {
+            return;
+        }
+        let nslc = trace.nslc.clone();
+        let Some(iv) = Iv::new(trace.start, trace.end_exclusive()) else {
+            return;
+        };
+        let ch = self.channel_mut(&nslc);
+        ch.buffer.insert(trace);
+        ch.clear_overlap(iv);
+    }
+
+    fn channel_mut(&mut self, nslc: &Nslc) -> &mut Channel {
+        self.channels
+            .entry(nslc.clone())
+            .or_insert_with(Channel::new)
+    }
+
+    fn state_at(&self, nslc: &Nslc, t: Epoch, end: Epoch, now: Epoch) -> Coverage {
+        let Some(ch) = self.channels.get(nslc) else {
+            return self.tail_or_unknown(nslc, t, end, now, false);
+        };
+        if segment_covers(&ch.buffer, t) {
+            return Coverage::Held;
+        }
+        for entry in &ch.ledger {
+            let Some(iv) = entry.iv() else {
+                continue;
+            };
+            if !iv.contains(t) {
+                continue;
+            }
+            match entry.kind {
+                Kind::Requested { .. } => return Coverage::Loading,
+                Kind::Failed { .. } => return Coverage::Failed,
+                Kind::Empty { .. } => {
+                    // A near-now empty is the archive lag, not a confirmed gap.
+                    // The same window is what `empty_expired` will recheck.
+                    if now - entry.t1 <= self.policy.empty_near_secs {
+                        return Coverage::Loading;
+                    }
+                    return Coverage::Empty;
+                }
+            }
+        }
+        let held_between = ch
+            .buffer
+            .segments()
+            .iter()
+            .any(|seg| seg.start < end - EPS && seg.end_exclusive() > t + EPS);
+        self.tail_or_unknown(nslc, t, end, now, held_between)
+    }
+
+    fn tail_or_unknown(
+        &self,
+        nslc: &Nslc,
+        t: Epoch,
+        end: Epoch,
+        now: Epoch,
+        held_between: bool,
+    ) -> Coverage {
+        // `end` is `min(query end, now)`, so it equals `now` when the query reaches now.
+        let query_reaches_now = (end - now).abs() <= 1e-3;
+        if self.live.contains(nslc)
+            && query_reaches_now
+            && !held_between
+            && t >= now - self.policy.live_grace_secs
+            && t < end
+        {
+            return Coverage::AwaitingLive;
+        }
+        Coverage::Unknown
+    }
+
+    fn requestable_holes(
+        &self,
+        nslc: &Nslc,
+        t0: Epoch,
+        t1: Epoch,
+        now: Epoch,
+        limits: &FetchLimits,
+    ) -> Vec<Iv> {
+        let Some(end) = query_end(t0, t1, now) else {
+            return Vec::new();
+        };
+        let Some(span) = Iv::new(t0, end) else {
+            return Vec::new();
+        };
+        let mut blocked = Vec::new();
+        if let Some(ch) = self.channels.get(nslc) {
+            blocked.extend(held_intervals(&ch.buffer));
+            for entry in &ch.ledger {
+                if entry.blocks(now, limits)
+                    && let Some(iv) = entry.iv()
+                {
+                    blocked.push(iv);
+                }
+            }
+        }
+        for req in self.inflight.values() {
+            if req.nslcs.iter().any(|n| n == nslc)
+                && let Some(iv) = Iv::new(req.t0, req.t1)
+            {
+                blocked.push(iv);
+            }
+        }
+        let mut holes = subtract_all(vec![span], &blocked);
+        if self.live.contains(nslc) && t1 >= now - 1e-3 {
+            let grace = Iv {
+                t0: now - limits.live_grace_secs,
+                t1: now,
+            };
+            holes = holes
+                .into_iter()
+                .flat_map(|hole| {
+                    if (hole.t1 - end).abs() <= 1e-3 {
+                        subtract_one(hole, grace)
+                    } else {
+                        vec![hole]
+                    }
+                })
+                .collect();
+        }
+        holes.retain(|hole| hole.len() + EPS >= limits.min_hole_secs);
+        holes
+    }
+
+    fn protected_intervals(&self, nslc: &Nslc, now: Epoch) -> Vec<Iv> {
+        let mut ivs = Vec::new();
+        for window in &self.visible {
+            if &window.nslc == nslc
+                && let Some(iv) = Iv::new(window.t0, window.t1)
+            {
+                ivs.push(iv);
+            }
+        }
+        if self.live.contains(nslc)
+            && let Some(iv) = Iv::new(now - self.policy.live_grace_secs, now)
+        {
+            ivs.push(iv);
+        }
+        merge_touching(ivs)
+    }
+
+    fn drop_ranges(&mut self, nslc: &Nslc, drops: &[Iv]) {
+        let Some(ch) = self.channels.get_mut(nslc) else {
+            return;
+        };
+        let mut rebuilt = TraceBuffer::new(None);
+        for seg in ch.buffer.segments() {
+            let Some(seg_iv) = Iv::new(seg.start, seg.end_exclusive()) else {
+                continue;
+            };
+            for kept in subtract_all(vec![seg_iv], drops) {
+                if let Some(piece) = slice_half_open(seg, kept) {
+                    rebuilt.insert(piece);
+                }
+            }
+        }
+        ch.buffer = rebuilt;
+    }
+}
+
+fn query_end(t0: Epoch, t1: Epoch, now: Epoch) -> Option<f64> {
+    if !t0.is_finite() || !t1.is_finite() || !now.is_finite() {
+        return None;
+    }
+    let end = t1.min(now);
+    if end - t0 > EPS { Some(end) } else { None }
+}
+
+fn push_cut(cuts: &mut Vec<f64>, t: f64, t0: f64, end: f64) {
+    if t.is_finite() && t > t0 && t < end {
+        cuts.push(t);
+    }
+}
+
+fn dedup_cuts(cuts: &mut Vec<f64>) {
+    cuts.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for t in cuts.drain(..) {
+        if out.last().is_none_or(|prev: &f64| t - *prev > 1e-7) {
+            out.push(t);
+        }
+    }
+    *cuts = out;
+}
+
+fn held_intervals(buffer: &TraceBuffer) -> Vec<Iv> {
+    buffer
+        .segments()
+        .iter()
+        .filter_map(|seg| Iv::new(seg.start, seg.end_exclusive()))
+        .collect()
+}
+
+fn segment_covers(buffer: &TraceBuffer, t: f64) -> bool {
+    buffer
+        .segments()
+        .iter()
+        .any(|seg| t >= seg.start && t < seg.end_exclusive())
+}
+
+fn clip_trace(trace: &Trace, window: Iv) -> Option<Trace> {
+    slice_half_open(trace, window)
+}
+
+fn slice_half_open(trace: &Trace, iv: Iv) -> Option<Trace> {
+    let mut data = Vec::new();
+    let mut start = None;
+    for i in 0..trace.len() {
+        let ts = trace.time_at(i);
+        if ts >= iv.t0 - EPS && ts < iv.t1 - EPS {
+            if start.is_none() {
+                start = Some(ts);
+            }
+            data.push(trace.data[i]);
+        }
+    }
+    let start = start?;
+    if data.is_empty() {
+        None
+    } else {
+        Some(Trace::new(trace.nslc.clone(), start, trace.rate, data))
+    }
+}
+
+fn sample_run(seg: &Trace, iv: Iv) -> (usize, f64) {
+    let mut count = 0usize;
+    let mut first = iv.t0;
+    for i in 0..seg.len() {
+        let ts = seg.time_at(i);
+        if ts >= iv.t0 - EPS && ts < iv.t1 - EPS {
+            if count == 0 {
+                first = ts;
+            }
+            count += 1;
+        }
+    }
+    (count, first)
+}
+
+fn chunk_hole(hole: Iv, chunk: f64) -> Vec<Iv> {
+    if !chunk.is_finite() || chunk <= EPS {
+        return vec![hole];
+    }
+    let first = (hole.t0 / chunk).floor() as i64;
+    let mut out = Vec::new();
+    for k in first..first.saturating_add(100_000) {
+        let a = k as f64 * chunk;
+        if a >= hole.t1 - EPS {
+            break;
+        }
+        let b = a + chunk;
+        if let Some(iv) = Iv::new(a.max(hole.t0), b.min(hole.t1)) {
+            out.push(iv);
+        }
+    }
+    out
+}
+
+fn backoff_delay(previous_failures: u32, limits: &FetchLimits) -> f64 {
+    let shift = previous_failures.min(16);
+    let raw = limits.backoff_initial_secs * 2f64.powi(shift as i32);
+    if raw.is_finite() {
+        raw.min(limits.backoff_max_secs)
+    } else {
+        limits.backoff_max_secs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ch(name: &str) -> Nslc {
+        Nslc::new("TW", "TEST", "", name)
+    }
+
+    fn ones(nslc: Nslc, t0: f64, t1: f64) -> Trace {
+        let n = (t1 - t0).round().max(0.0) as usize;
+        Trace::new(nslc, t0, 1.0, vec![1.0; n])
+    }
+
+    fn window(viewer: &str, nslc: Nslc, t0: f64, t1: f64) -> VisibleWindow {
+        VisibleWindow {
+            viewer: viewer.to_string(),
+            nslc,
+            t0,
+            t1,
+        }
+    }
+
+    fn limits_cap(in_flight: usize, channels: usize) -> FetchLimits {
+        FetchLimits {
+            max_in_flight: in_flight,
+            max_channels: channels,
+            ..FetchLimits::default()
+        }
+    }
+
+    fn assert_partition(spans: &[CoverageSpan], t0: f64, end: f64) {
+        assert!(!spans.is_empty(), "expected a partition of [{t0}, {end}]");
+        assert!((spans[0].t0 - t0).abs() < 1e-4, "start {:?}", spans.first());
+        assert!(
+            (spans.last().unwrap().t1 - end).abs() < 1e-4,
+            "end {:?}",
+            spans.last()
+        );
+        for pair in spans.windows(2) {
+            assert!(
+                (pair[0].t1 - pair[1].t0).abs() < 1e-4,
+                "gap or overlap between {pair:?}"
+            );
+            assert!(pair[0].t1 > pair[0].t0 + 1e-9);
+        }
+        assert!(spans.last().unwrap().t1 > spans.last().unwrap().t0);
+    }
+
+    fn assert_held_matches_buffer(store: &ChannelStore, nslc: &Nslc, t0: f64, t1: f64, now: f64) {
+        let end = t1.min(now);
+        let spans = store.coverage(nslc, t0, t1, now);
+        if end - t0 <= EPS {
+            assert!(spans.is_empty());
+            return;
+        }
+        assert_partition(&spans, t0, end);
+        let Some(buffer) = store.buffer(nslc) else {
+            assert!(spans.iter().all(|s| s.state != Coverage::Held));
+            return;
+        };
+        for seg in buffer.segments() {
+            for i in 0..seg.len() {
+                let ts = seg.time_at(i);
+                if ts < t0 || ts >= end {
+                    continue;
+                }
+                let span = spans
+                    .iter()
+                    .find(|s| ts >= s.t0 - 1e-6 && ts < s.t1 - 1e-6)
+                    .unwrap_or_else(|| panic!("sample {ts} not in {spans:?}"));
+                assert_eq!(
+                    span.state,
+                    Coverage::Held,
+                    "sample at {ts} lies in {:?}",
+                    span.state
+                );
+            }
+        }
+        for span in spans.iter().filter(|s| s.state == Coverage::Held) {
+            let overlaps = buffer.segments().iter().any(|seg| {
+                !seg.is_empty()
+                    && seg.start < span.t1 - 1e-6
+                    && seg.end_exclusive() > span.t0 + 1e-9
+            });
+            assert!(
+                overlaps,
+                "held span [{}, {}] has no samples",
+                span.t0, span.t1
+            );
+        }
+    }
+
+    fn fill_reply(req: &FetchRequest) -> Vec<Trace> {
+        req.nslcs
+            .iter()
+            .map(|nslc| ones(nslc.clone(), req.t0, req.t1))
+            .collect()
+    }
+
+    #[test]
+    fn live_history_across_one_window_is_entirely_held() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 2_000.0;
+        store.set_live([z.clone()]);
+        store.insert_live(ones(z.clone(), 1_000.0, 1_060.0), now);
+        store.set_visible(vec![window("wave", z.clone(), 800.0, 1_060.0)]);
+        let limits = FetchLimits::default();
+        let reqs = store.next_requests(now, &limits);
+        assert!(!reqs.is_empty(), "the older hole must be fetched");
+        for req in reqs.iter().filter(|r| r.t1 <= 1_000.0 + EPS) {
+            store.apply_fetch_reply(req.id, fill_reply(req), now);
+        }
+        // Anything left of the live trace still open gets one more pass.
+        let more = store.next_requests(now, &limits);
+        for req in &more {
+            store.apply_fetch_reply(req.id, fill_reply(req), now);
+        }
+        assert!(store.next_requests(now, &limits).is_empty());
+        let spans = store.coverage(&z, 800.0, 1_060.0, now);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].state, Coverage::Held);
+        assert_eq!(store.buffer(&z).unwrap().segments().len(), 1);
+        assert_held_matches_buffer(&store, &z, 800.0, 1_060.0, now);
+    }
+
+    #[test]
+    fn coverage_matches_buffer_under_random_operations() {
+        let mut rng = Lcg(0x51E1_5EED);
+        let mut store = ChannelStore::new();
+        let channels: Vec<Nslc> = (0..3).map(|i| ch(&format!("C{i}"))).collect();
+        let limits = FetchLimits {
+            max_in_flight: 4,
+            max_channels: 3,
+            ..FetchLimits::default()
+        };
+        let mut now = 5_000.0;
+        let mut open: Vec<FetchRequest> = Vec::new();
+        for step in 0..4_000 {
+            match rng.pick(10) {
+                0 | 1 => {
+                    let nslc = channels[rng.pick(channels.len())].clone();
+                    let t0 = rng.pick(4_000) as f64;
+                    let len = 1 + rng.pick(40);
+                    store.insert_live(ones(nslc, t0, t0 + len as f64), now);
+                }
+                2 => {
+                    let n = 1 + rng.pick(4);
+                    let mut windows = Vec::new();
+                    for i in 0..n {
+                        let nslc = channels[rng.pick(channels.len())].clone();
+                        let t0 = rng.pick(4_500) as f64;
+                        let len = 30 + rng.pick(800);
+                        windows.push(window(&format!("v{i}"), nslc, t0, t0 + len as f64));
+                    }
+                    store.set_visible(windows);
+                }
+                3 => {
+                    let n = rng.pick(channels.len() + 1);
+                    let mut live = Vec::new();
+                    for _ in 0..n {
+                        live.push(channels[rng.pick(channels.len())].clone());
+                    }
+                    store.set_live(live);
+                }
+                4 | 5 => {
+                    open.extend(store.next_requests(now, &limits));
+                }
+                6 if !open.is_empty() => {
+                    let req = open.remove(rng.pick(open.len()));
+                    match rng.pick(4) {
+                        0 => store.apply_fetch_reply(req.id, fill_reply(&req), now),
+                        1 => {
+                            let mut traces = fill_reply(&req);
+                            if let Some(tr) = traces.first_mut() {
+                                let mid = (req.t0 + req.t1) * 0.5;
+                                *tr = ones(tr.nslc.clone(), req.t0, mid);
+                            }
+                            if traces.len() > 1 {
+                                traces.pop();
+                            }
+                            store.apply_fetch_reply(req.id, traces, now);
+                        }
+                        2 => store.apply_fetch_reply(req.id, Vec::new(), now),
+                        _ => store.fetch_finished(req.id, Err(FetchError), now),
+                    }
+                }
+                7 => {
+                    let budget = rng.pick(2_000) * SAMPLE_BYTES;
+                    store.evict(budget, now);
+                }
+                _ => {
+                    now += 1.0 + rng.pick(30) as f64;
+                }
+            }
+            let t0 = rng.pick(3_000) as f64;
+            let t1 = t0 + 100.0 + rng.pick(1_000) as f64;
+            for nslc in &channels {
+                assert_held_matches_buffer(&store, nslc, t0, t1, now);
+            }
+            let _ = step;
+        }
+    }
+
+    #[test]
+    fn long_span_is_chunked_newest_first_and_fills() {
+        let mut store = ChannelStore::new();
+        let channels: Vec<Nslc> = (0..8).map(|i| ch(&format!("C{i}"))).collect();
+        let now = 20_000.0;
+        let start = now - (2.0 * 3600.0 + 52.0 * 60.0);
+        let tail = now - 40.0;
+        store.set_live(channels.clone());
+        for nslc in &channels {
+            store.insert_live(ones(nslc.clone(), tail, now), now);
+        }
+        store.set_visible(
+            channels
+                .iter()
+                .map(|nslc| window("wave", nslc.clone(), start, now))
+                .collect(),
+        );
+        let limits = limits_cap(4, 3);
+        let first = store.next_requests(now, &limits);
+        assert_eq!(first.len(), 4, "{first:?}");
+        assert!(first.iter().all(|r| r.nslcs.len() <= 3));
+        let newest = first.iter().map(|r| r.t1).fold(f64::MIN, f64::max);
+        assert!(
+            (newest - tail).abs() < 1e-6,
+            "newest edge {newest} vs {tail}"
+        );
+        let covered: BTreeSet<_> = first
+            .iter()
+            .filter(|r| (r.t1 - newest).abs() < 1e-6)
+            .flat_map(|r| r.nslcs.clone())
+            .collect();
+        assert_eq!(covered.len(), 8, "newest chunk must include every channel");
+        assert!(store.next_requests(now, &limits).is_empty());
+        for req in &first {
+            assert!(req.t1 <= now + EPS);
+            assert!(req.t1 <= tail + EPS);
+        }
+        let mut batch = first;
+        for _ in 0..40 {
+            for req in &batch {
+                store.apply_fetch_reply(req.id, fill_reply(req), now);
+            }
+            batch = store.next_requests(now, &limits);
+            if batch.is_empty() {
+                break;
+            }
+            assert!(batch.len() <= 4);
+        }
+        assert!(batch.is_empty());
+        for nslc in &channels {
+            let spans = store.coverage(nslc, start, now, now);
+            assert!(
+                spans.iter().all(|s| s.state == Coverage::Held),
+                "{nslc} {spans:?}"
+            );
+            assert_held_matches_buffer(&store, nslc, start, now, now);
+        }
+    }
+
+    #[test]
+    fn zoom_out_requests_only_the_new_span() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 4_000.0;
+        store.set_visible(vec![window("wave", z.clone(), 2_000.0, now)]);
+        let limits = limits_cap(20, 8);
+        let first = store.next_requests(now, &limits);
+        assert!(!first.is_empty());
+        store.set_visible(vec![window("wave", z.clone(), 0.0, now)]);
+        let more = store.next_requests(now, &limits);
+        assert!(!more.is_empty());
+        for req in &more {
+            assert!(
+                req.t1 <= 2_000.0 + EPS,
+                "new request {req:?} re-enters the old window"
+            );
+            for prev in &first {
+                let overlap = req.t0 < prev.t1 - EPS && prev.t0 < req.t1 - EPS;
+                assert!(!overlap, "duplicate {req:?} vs {prev:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pan_away_and_back_does_not_duplicate_inflight() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 3_000.0;
+        let limits = limits_cap(4, 8);
+        store.set_visible(vec![window("wave", z.clone(), 1_800.0, now)]);
+        let first = store.next_requests(now, &limits);
+        assert_eq!(first.len(), 2, "{first:?}");
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 600.0)]);
+        store.set_visible(vec![window("wave", z, 1_800.0, now)]);
+        let again = store.next_requests(now, &limits);
+        for req in &again {
+            for prev in &first {
+                let overlap = req.t0 < prev.t1 - EPS && prev.t0 < req.t1 - EPS;
+                assert!(!overlap, "duplicate {req:?} vs {prev:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_reply_marks_the_other_half_empty() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 10_000.0;
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 600.0)]);
+        let req = single(&mut store, now);
+        assert!((req.t1 - req.t0 - 600.0).abs() < 1e-6);
+        let mid = req.t0 + 300.0;
+        store.apply_fetch_reply(req.id, vec![ones(z.clone(), req.t0, mid)], now);
+        let spans = store.coverage(&z, req.t0, req.t1, now);
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.state == Coverage::Held && s.t0 <= req.t0 + EPS && s.t1 >= mid - EPS)
+        );
+        assert!(spans.iter().any(|s| s.state == Coverage::Empty
+            && s.t0 <= mid + EPS
+            && (s.t1 - req.t1).abs() < 1e-3));
+        assert!(
+            spans
+                .iter()
+                .filter(|s| s.state == Coverage::Held)
+                .all(|s| s.t1 <= mid + EPS)
+        );
+    }
+
+    #[test]
+    fn channel_missing_from_reply_is_empty() {
+        let mut store = ChannelStore::new();
+        let a = ch("BHZ");
+        let b = ch("BHN");
+        let now = 10_000.0;
+        store.set_visible(vec![
+            window("wave", a.clone(), 0.0, 600.0),
+            window("wave", b.clone(), 0.0, 600.0),
+        ]);
+        let reqs = store.next_requests(now, &FetchLimits::default());
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].nslcs.len(), 2);
+        store.apply_fetch_reply(reqs[0].id, vec![ones(a.clone(), 0.0, 600.0)], now);
+        assert!(
+            store
+                .coverage(&a, 0.0, 600.0, now)
+                .iter()
+                .all(|s| s.state == Coverage::Held)
+        );
+        assert!(
+            store
+                .coverage(&b, 0.0, 600.0, now)
+                .iter()
+                .all(|s| s.state == Coverage::Empty)
+        );
+    }
+
+    #[test]
+    fn recent_empty_is_rerequested_after_one_minute() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 10_000.0;
+        // One absolute 10-minute chunk whose end is still inside the 15-minute lag window.
+        store.set_visible(vec![window("wave", z.clone(), 9_000.0, 9_600.0)]);
+        let req = single(&mut store, now);
+        store.apply_fetch_reply(req.id, Vec::new(), now);
+        assert!(
+            store
+                .coverage(&z, req.t0, req.t1, now)
+                .iter()
+                .all(|s| s.state == Coverage::Loading),
+            "a near-now empty is the archive lag, drawn as loading"
+        );
+        let limits = FetchLimits::default();
+        assert!(store.next_requests(now + 59.0, &limits).is_empty());
+        let again = store.next_requests(now + 60.0, &limits);
+        assert!(!again.is_empty(), "near-now empty must be rechecked");
+        assert!((again[0].t0 - req.t0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn near_now_empty_is_loading_and_older_empty_stays() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 20_000.0;
+        let limits = FetchLimits::default();
+        // One absolute chunk whose end is still inside the 15-minute recheck window.
+        store.set_visible(vec![window("wave", z.clone(), 18_600.0, 19_200.0)]);
+        let near = single(&mut store, now);
+        store.apply_fetch_reply(near.id, Vec::new(), now);
+        assert!(now - near.t1 <= limits.empty_near_secs);
+        assert!(
+            store
+                .coverage(&z, near.t0, near.t1, now)
+                .iter()
+                .all(|s| s.state == Coverage::Loading)
+        );
+
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 600.0)]);
+        let old = single(&mut store, now);
+        store.apply_fetch_reply(old.id, Vec::new(), now);
+        assert!(now - old.t1 > limits.empty_near_secs);
+        assert!(
+            store
+                .coverage(&z, old.t0, old.t1, now)
+                .iter()
+                .all(|s| s.state == Coverage::Empty)
+        );
+        assert_held_matches_buffer(&store, &z, 0.0, 19_200.0, now);
+    }
+
+    #[test]
+    fn old_empty_lasts_the_session() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 100_000.0;
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 600.0)]);
+        let req = single(&mut store, now);
+        store.apply_fetch_reply(req.id, Vec::new(), now);
+        let limits = FetchLimits::default();
+        assert!(store.next_requests(now + 86_400.0, &limits).is_empty());
+        assert!(
+            store
+                .coverage(&z, 0.0, 600.0, now + 86_400.0)
+                .iter()
+                .all(|s| s.state == Coverage::Empty)
+        );
+    }
+
+    #[test]
+    fn failure_backs_off_then_retries_and_fills() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 50_000.0;
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 600.0)]);
+        let limits = FetchLimits::default();
+        let req = single(&mut store, now);
+        store.fetch_finished(req.id, Err(FetchError), now);
+        assert!(store.next_requests(now + 4.9, &limits).is_empty());
+        assert!(
+            store
+                .coverage(&z, 0.0, 600.0, now + 4.0)
+                .iter()
+                .all(|s| s.state == Coverage::Failed)
+        );
+        let retry = store.next_requests(now + 5.0, &limits);
+        assert_eq!(retry.len(), 1);
+        store.fetch_finished(retry[0].id, Err(FetchError), now + 5.0);
+        assert!(store.next_requests(now + 5.0 + 9.9, &limits).is_empty());
+        let third = store.next_requests(now + 5.0 + 10.0, &limits);
+        assert_eq!(third.len(), 1);
+        store.apply_fetch_reply(third[0].id, fill_reply(&third[0]), now + 15.0);
+        assert!(
+            store
+                .coverage(&z, 0.0, 600.0, now + 15.0)
+                .iter()
+                .all(|s| s.state == Coverage::Held)
+        );
+    }
+
+    #[test]
+    fn live_tail_within_grace_is_awaiting_live() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 10_000.0;
+        store.set_live([z.clone()]);
+        store.insert_live(ones(z.clone(), now - 60.0, now - 30.0), now);
+        store.set_visible(vec![window("wave", z.clone(), now - 500.0, now + 50.0)]);
+        let spans = store.coverage(&z, now - 500.0, now + 50.0, now);
+        assert!(spans.last().unwrap().t1 <= now + EPS);
+        let tail = spans
+            .iter()
+            .find(|s| s.t0 <= now - 30.0 + EPS && s.t1 >= now - EPS)
+            .unwrap();
+        assert_eq!(tail.state, Coverage::AwaitingLive);
+        let limits = FetchLimits::default();
+        for req in store.next_requests(now, &limits) {
+            assert!(
+                req.t1 <= now - 30.0 + EPS,
+                "requested the latency tail {req:?}"
+            );
+            assert!(req.t1 <= now + EPS);
+        }
+    }
+
+    #[test]
+    fn stalled_live_channel_is_fetched_beyond_grace() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 10_000.0;
+        store.set_live([z.clone()]);
+        store.set_visible(vec![window("wave", z.clone(), now - 400.0, now)]);
+        let limits = FetchLimits::default();
+        let reqs = store.next_requests(now, &limits);
+        assert!(!reqs.is_empty());
+        for req in &reqs {
+            assert!(req.t1 <= now - 180.0 + EPS, "{req:?}");
+            assert!(req.t0 >= now - 400.0 - EPS);
+        }
+        let spans = store.coverage(&z, now - 400.0, now, now);
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.state == Coverage::AwaitingLive && s.t0 >= now - 180.0 - EPS)
+        );
+        assert!(spans.iter().any(|s| s.state == Coverage::Loading));
+    }
+
+    #[test]
+    fn requests_never_pass_now() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 8_000.0;
+        store.set_visible(vec![window("wave", z.clone(), now - 100.0, now + 5_000.0)]);
+        for req in store.next_requests(now, &FetchLimits::default()) {
+            assert!(req.t1 <= now + EPS, "{req:?}");
+            assert!(req.t0 >= now - 100.0 - EPS);
+        }
+        let spans = store.coverage(&z, now - 100.0, now + 5_000.0, now);
+        assert!((spans.last().unwrap().t1 - now).abs() < 1e-6);
+    }
+
+    #[test]
+    fn short_hole_is_not_requested() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 1_000.0;
+        store.insert_live(ones(z.clone(), 0.0, 10.0), now);
+        store.insert_live(ones(z.clone(), 11.0, 20.0), now);
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 20.0)]);
+        assert!(store.next_requests(now, &FetchLimits::default()).is_empty());
+        let spans = store.coverage(&z, 0.0, 20.0, now);
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.state == Coverage::Unknown && s.t1 - s.t0 < 2.0)
+        );
+    }
+
+    #[test]
+    fn eviction_keeps_visible_and_live_tail_and_refetches() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 10_000.0;
+        store.insert_live(ones(z.clone(), 0.0, 100.0), now);
+        store.insert_live(ones(z.clone(), 1_000.0, 1_010.0), now);
+        store.set_live([z.clone()]);
+        store.insert_live(ones(z.clone(), now - 50.0, now), now);
+        store.set_visible(vec![window("wave", z.clone(), 1_000.0, 1_010.0)]);
+        let before = store.stored_bytes();
+        assert!(before > 40);
+        store.evict(40, now);
+        let buf = store.buffer(&z).unwrap();
+        assert!(buf.extract(1_000.0, 1_009.0).iter().any(|t| t.len() == 10));
+        assert!(
+            buf.extract(now - 50.0, now - 1.0)
+                .iter()
+                .any(|t| !t.is_empty())
+        );
+        assert!(buf.extract(0.0, 99.0).is_empty());
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 100.0)]);
+        let reqs = store.next_requests(now, &FetchLimits::default());
+        assert!(reqs.iter().any(|r| r.t0 < 100.0 && r.t1 > 0.0));
+        for req in &reqs {
+            store.apply_fetch_reply(req.id, fill_reply(req), now);
+        }
+        let rest = store.next_requests(now, &FetchLimits::default());
+        for req in &rest {
+            store.apply_fetch_reply(req.id, fill_reply(req), now);
+        }
+        assert!(
+            store
+                .coverage(&z, 0.0, 100.0, now)
+                .iter()
+                .all(|s| s.state == Coverage::Held)
+        );
+    }
+
+    #[test]
+    fn unknown_id_and_out_of_range_samples_do_not_invent_gaps() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 5_000.0;
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 600.0)]);
+        let req = single(&mut store, now);
+        let mut wide = ones(z.clone(), 0.0, 600.0);
+        wide.data.extend(std::iter::repeat_n(1.0, 50));
+        // The trace still starts at 0; extra samples extend it to 650.
+        store.apply_fetch_reply(req.id, vec![wide], now);
+        assert!(store.buffer(&z).unwrap().end().unwrap() > 600.0);
+        let outside = store.coverage(&z, 600.0, 650.0, now);
+        assert!(outside.iter().all(|s| s.state == Coverage::Held));
+        store.apply_fetch_reply(req.id, vec![ones(z.clone(), 700.0, 710.0)], now);
+        assert!(
+            store
+                .buffer(&z)
+                .unwrap()
+                .extract(700.0, 709.0)
+                .iter()
+                .any(|t| !t.is_empty())
+        );
+        assert!(
+            store
+                .coverage(&z, 710.0, 800.0, now)
+                .iter()
+                .all(|s| s.state != Coverage::Empty)
+        );
+        store.fetch_finished(999_999, Err(FetchError), now);
+        assert_eq!(store.in_flight(), 0);
+    }
+
+    fn single(store: &mut ChannelStore, now: f64) -> FetchRequest {
+        let reqs = store.next_requests(now, &FetchLimits::default());
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        reqs.into_iter().next().unwrap()
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            self.0
+        }
+
+        fn pick(&mut self, n: usize) -> usize {
+            debug_assert!(n > 0);
+            (self.next() >> 33) as usize % n
+        }
+    }
+}

@@ -1,0 +1,159 @@
+import type { Frame } from "@/engine/frame.ts"
+
+/** A GPU buffer the plot can keep and refill. */
+export interface BufferHandle {
+  readonly id: number
+}
+
+export interface BufferDevice {
+  createBuffer(): BufferHandle
+  deleteBuffer(buffer: BufferHandle): void
+  upload(buffer: BufferHandle, data: Float32Array): void
+}
+
+interface RowBuffer {
+  buffer: BufferHandle
+  samples: number
+}
+
+/**
+ * GPU buffers for one viewport. A new frame refills buffers of the same
+ * size. The time offset is not stored here: scrolling only changes a uniform.
+ */
+export class WaveResources {
+  private rows: RowBuffer[] = []
+  private coverage: BufferHandle | null = null
+  private coverageFloats = 0
+
+  sync(device: BufferDevice, frame: Frame): { created: number } {
+    let created = 0
+    const next: RowBuffer[] = []
+    for (let index = 0; index < frame.rows.length; index += 1) {
+      const samples = frame.rows[index].samples
+      const existing = this.rows[index]
+      if (existing && existing.samples === samples.length) {
+        device.upload(existing.buffer, samples)
+        next.push(existing)
+        continue
+      }
+      if (existing) {
+        device.deleteBuffer(existing.buffer)
+      }
+      const buffer = device.createBuffer()
+      created += 1
+      device.upload(buffer, samples)
+      next.push({ buffer, samples: samples.length })
+    }
+    for (let index = frame.rows.length; index < this.rows.length; index += 1) {
+      device.deleteBuffer(this.rows[index].buffer)
+    }
+    this.rows = next
+
+    const coverage = coverageFloats(frame)
+    if (this.coverage && this.coverageFloats === coverage.length) {
+      device.upload(this.coverage, coverage)
+    } else {
+      if (this.coverage) {
+        device.deleteBuffer(this.coverage)
+      }
+      this.coverage = device.createBuffer()
+      created += 1
+      device.upload(this.coverage, coverage)
+      this.coverageFloats = coverage.length
+    }
+    return { created }
+  }
+
+  rowBuffer(index: number): BufferHandle | null {
+    return this.rows[index]?.buffer ?? null
+  }
+
+  coverageBuffer(): BufferHandle | null {
+    return this.coverage
+  }
+
+  dispose(device: BufferDevice): void {
+    for (const row of this.rows) {
+      device.deleteBuffer(row.buffer)
+    }
+    if (this.coverage) {
+      device.deleteBuffer(this.coverage)
+    }
+    this.rows = []
+    this.coverage = null
+  }
+}
+
+/**
+ * Coverage quads in seconds relative to `frame.t0`, so the buffer stays put
+ * while the view scrolls. Each quad is `rel0, rel1, kind, row`.
+ * Held and awaiting spans draw nothing.
+ */
+export function coverageFloats(frame: Frame): Float32Array {
+  const values: number[] = []
+  for (let index = 0; index < frame.rows.length; index += 1) {
+    for (const span of frame.rows[index].coverage) {
+      if (span.state === "held" || span.state === "awaiting") {
+        continue
+      }
+      values.push(
+        span.t0 - frame.t0,
+        span.t1 - frame.t0,
+        coverageKind(span.state),
+        index
+      )
+    }
+  }
+  return new Float32Array(values)
+}
+
+/** Clip-space x of column `k0` and the width of one column. */
+export function columnPlacement(
+  k0: number,
+  dt: number,
+  left: number,
+  span: number
+): { col0: number; colW: number } {
+  const width = span === 0 ? 1 : span
+  return {
+    col0: ((k0 * dt - left) / width) * 2 - 1,
+    colW: (dt / width) * 2,
+  }
+}
+
+/** Clip-space map for times stored relative to `frameT0`. */
+export function relativePlacement(
+  frameT0: number,
+  left: number,
+  span: number
+): { origin: number; scale: number } {
+  const width = span === 0 ? 1 : span
+  return {
+    origin: ((frameT0 - left) / width) * 2 - 1,
+    scale: 2 / width,
+  }
+}
+
+function coverageKind(state: string): number {
+  if (state === "failed") {
+    return 1
+  }
+  if (state === "loading") {
+    return 2
+  }
+  return 0
+}
+
+/**
+ * Live scroll. The right edge is the frame's `now` plus the time since the
+ * frame arrived. `nowMs` is `performance.now()`.
+ */
+export function liveEdges(
+  frame: Frame,
+  arrivedAt: number,
+  nowMs: number
+): { left: number; span: number } {
+  const span = frame.t1 - frame.t0
+  const right = frame.now + (nowMs - arrivedAt) / 1000
+  return { left: right - span, span }
+}

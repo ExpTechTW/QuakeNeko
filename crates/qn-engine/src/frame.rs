@@ -1,0 +1,286 @@
+//! Binary viewport frames.
+//!
+//! A frame is little-endian and versioned. Layout of version 1:
+//!
+//! ```text
+//! offset  size  field
+//! 0       4     magic b"QNFR"
+//! 4       2     version (u16, currently 1)
+//! 6       2     reserved (u16, zero)
+//! 8       4     json_len (u32)
+//! 12      json_len   UTF-8 JSON metadata
+//!         0–3   zero padding so the payload starts on a 4-byte boundary
+//!         …     raw f32 payload, row by row
+//! ```
+//!
+//! JSON fields, in order: `viewport`, `now`, `t0`, `t1`, `dt`, `k0`, `rows`,
+//! `ticks`. Each row has `label`, `rate`, `y_min`, `y_max`, `latency_s`,
+//! `mode` (`"columns"` or `"polyline"`), `count`, and `coverage`
+//! (`state`, `t0`, `t1`). A row may also carry `picks` (`phase`, `time`,
+//! `polarity`, `weight`) and `arrivals` (`phase`, `time`) for that station.
+//! Empty lists are omitted so a frame written before those fields still matches.
+//!
+//! Column `k` covers `[k·dt, (k+1)·dt)`. `k0` is the first column in every
+//! column-mode row. The payload for that row is `count` pairs of `lo, hi`
+//! (`f32`). A polyline row instead stores `count` pairs of `(t - t0, value)`
+//! as `f32`; `t0` is the viewport start, so the time fits in `f32`.
+//!
+//! The TypeScript decoder will use the same `tests/fixtures/frame_v1.bin`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::Coverage;
+
+/// Bytes at the start of every frame.
+pub const FRAME_MAGIC: &[u8; 4] = b"QNFR";
+/// Layout version described in this module.
+pub const FRAME_VERSION: u16 = 1;
+
+/// JSON metadata at the front of a frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrameMeta {
+    pub viewport: String,
+    pub now: f64,
+    pub t0: f64,
+    pub t1: f64,
+    pub dt: f64,
+    pub k0: i64,
+    pub rows: Vec<RowMeta>,
+    pub ticks: Vec<TickMeta>,
+}
+
+/// One row inside [`FrameMeta`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RowMeta {
+    pub label: String,
+    pub rate: f64,
+    #[serde(rename = "y_min")]
+    pub y_min: f64,
+    #[serde(rename = "y_max")]
+    pub y_max: f64,
+    pub latency_s: Option<f64>,
+    /// `"columns"` or `"polyline"`.
+    pub mode: String,
+    /// Pairs in this row's payload.
+    pub count: usize,
+    pub coverage: Vec<SpanMeta>,
+    /// Picks on this row's station. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<PickMark>,
+    /// Theoretical arrivals on this row's station. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arrivals: Vec<ArrivalMark>,
+}
+
+/// A pick drawn on a row. `time` is UTC epoch seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PickMark {
+    pub phase: String,
+    pub time: f64,
+    pub polarity: String,
+    pub weight: u8,
+}
+
+/// A predicted arrival drawn on a row. `time` is UTC epoch seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArrivalMark {
+    pub phase: String,
+    pub time: f64,
+}
+
+/// One coverage span inside a row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpanMeta {
+    pub state: String,
+    pub t0: f64,
+    pub t1: f64,
+}
+
+/// One time-axis tick inside [`FrameMeta`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TickMeta {
+    pub t: f64,
+    pub major: bool,
+    pub label: Option<String>,
+}
+
+/// Why a frame could not be encoded or decoded.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// Not enough bytes for the header or the declared payload.
+    Truncated,
+    /// The first four bytes were not [`FRAME_MAGIC`].
+    Magic,
+    /// [`FRAME_VERSION`] does not match.
+    Version(u16),
+    /// The JSON metadata was not valid for this version.
+    Json,
+    /// The `f32` payload does not match the row counts.
+    Payload,
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("frame is truncated"),
+            Self::Magic => f.write_str("frame magic is not QNFR"),
+            Self::Version(v) => write!(f, "unsupported frame version {v}"),
+            Self::Json => f.write_str("frame metadata is not valid json"),
+            Self::Payload => f.write_str("frame payload does not match the row counts"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+/// Coverage state names written into the JSON.
+pub fn coverage_name(state: Coverage) -> &'static str {
+    match state {
+        Coverage::Held => "held",
+        Coverage::Loading => "loading",
+        Coverage::Empty => "empty",
+        Coverage::Failed => "failed",
+        Coverage::AwaitingLive => "awaiting",
+        Coverage::Unknown => "unknown",
+    }
+}
+
+/// Encode `meta` and the row-major `f32` payload.
+pub fn encode_frame(meta: &FrameMeta, samples: &[f32]) -> Result<Vec<u8>, FrameError> {
+    if samples.len() != payload_len(meta) {
+        return Err(FrameError::Payload);
+    }
+    let json = serde_json::to_vec(meta).map_err(|_| FrameError::Json)?;
+    let pad = (4 - (json.len() % 4)) % 4;
+    let mut out = Vec::with_capacity(12 + json.len() + pad + samples.len() * 4);
+    out.extend_from_slice(FRAME_MAGIC);
+    out.extend_from_slice(&FRAME_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json);
+    out.extend(std::iter::repeat_n(0, pad));
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Decode a version-1 frame into metadata and the `f32` payload.
+pub fn decode_frame(bytes: &[u8]) -> Result<(FrameMeta, Vec<f32>), FrameError> {
+    if bytes.len() < 12 {
+        return Err(FrameError::Truncated);
+    }
+    if bytes[0..4] != *FRAME_MAGIC {
+        return Err(FrameError::Magic);
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != FRAME_VERSION {
+        return Err(FrameError::Version(version));
+    }
+    let json_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let json_end = 12usize.checked_add(json_len).ok_or(FrameError::Truncated)?;
+    if bytes.len() < json_end {
+        return Err(FrameError::Truncated);
+    }
+    let meta: FrameMeta =
+        serde_json::from_slice(&bytes[12..json_end]).map_err(|_| FrameError::Json)?;
+    let pad = (4 - (json_len % 4)) % 4;
+    let payload_at = json_end + pad;
+    if bytes.len() < payload_at {
+        return Err(FrameError::Truncated);
+    }
+    let rest = &bytes[payload_at..];
+    if !rest.len().is_multiple_of(4) {
+        return Err(FrameError::Payload);
+    }
+    let mut samples = Vec::with_capacity(rest.len() / 4);
+    for chunk in rest.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    if samples.len() != payload_len(&meta) {
+        return Err(FrameError::Payload);
+    }
+    Ok((meta, samples))
+}
+
+fn payload_len(meta: &FrameMeta) -> usize {
+    meta.rows
+        .iter()
+        .map(|row| row.count.saturating_mul(2))
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canonical() -> (FrameMeta, Vec<f32>) {
+        let meta = FrameMeta {
+            viewport: "main".into(),
+            now: 1_000.0,
+            t0: 900.0,
+            t1: 1_000.0,
+            dt: 1.0,
+            k0: 900,
+            rows: vec![RowMeta {
+                label: "TW.NACB..BHZ".into(),
+                rate: 20.0,
+                y_min: -2.0,
+                y_max: 2.0,
+                latency_s: Some(1.5),
+                mode: "columns".into(),
+                count: 2,
+                coverage: vec![SpanMeta {
+                    state: "held".into(),
+                    t0: 900.0,
+                    t1: 1_000.0,
+                }],
+                picks: Vec::new(),
+                arrivals: Vec::new(),
+            }],
+            ticks: vec![TickMeta {
+                t: 960.0,
+                major: true,
+                label: Some("00:16:00".into()),
+            }],
+        };
+        let samples = vec![1.0, 2.5, -3.0, 4.0];
+        (meta, samples)
+    }
+
+    #[test]
+    fn round_trip_keeps_metadata_and_samples() {
+        let (meta, samples) = canonical();
+        let bytes = encode_frame(&meta, &samples).unwrap();
+        let (back, values) = decode_frame(&bytes).unwrap();
+        assert_eq!(back, meta);
+        assert_eq!(values, samples);
+        assert_eq!(&bytes[0..4], b"QNFR");
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), FRAME_VERSION);
+    }
+
+    #[test]
+    fn golden_frame_matches_the_fixture() {
+        let (meta, samples) = canonical();
+        let bytes = encode_frame(&meta, &samples).unwrap();
+        let stored = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/frame_v1.bin"
+        ));
+        assert_eq!(bytes.as_slice(), stored.as_slice());
+    }
+
+    #[test]
+    fn rejects_a_bad_frame() {
+        assert_eq!(decode_frame(b"nope"), Err(FrameError::Truncated));
+        assert_eq!(decode_frame(&[0; 12]), Err(FrameError::Magic));
+        let (meta, samples) = canonical();
+        let mut bytes = encode_frame(&meta, &samples).unwrap();
+        bytes[4] = 99;
+        assert!(matches!(decode_frame(&bytes), Err(FrameError::Version(99))));
+        let mut short = encode_frame(&meta, &samples).unwrap();
+        short.pop();
+        assert_eq!(decode_frame(&short), Err(FrameError::Payload));
+        assert_eq!(encode_frame(&meta, &[1.0]), Err(FrameError::Payload));
+    }
+}

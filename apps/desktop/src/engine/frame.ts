@@ -1,0 +1,176 @@
+/** Version-1 viewport frame. The layout matches `qn-engine`'s `frame` module. */
+
+export interface CoverageSpan {
+  state: string
+  t0: number
+  t1: number
+}
+
+export interface Tick {
+  t: number
+  major: boolean
+  label: string | null
+}
+
+export interface Row {
+  label: string
+  rate: number
+  yMin: number
+  yMax: number
+  latencyS: number | null
+  mode: "columns" | "polyline"
+  count: number
+  coverage: CoverageSpan[]
+  /** `count` pairs. A view of the frame buffer, not a copy. */
+  samples: Float32Array
+}
+
+export interface Frame {
+  viewport: string
+  now: number
+  t0: number
+  t1: number
+  dt: number
+  k0: number
+  rows: Row[]
+  ticks: Tick[]
+}
+
+interface RowJson {
+  label: string
+  rate: number
+  y_min: number
+  y_max: number
+  latency_s: number | null
+  mode: string
+  count: number
+  coverage: CoverageSpan[]
+}
+
+interface TickJson {
+  t: number
+  major: boolean
+  label: string | null
+}
+
+interface MetaJson {
+  viewport: string
+  now: number
+  t0: number
+  t1: number
+  dt: number
+  k0: number
+  rows: RowJson[]
+  ticks: TickJson[]
+}
+
+const MAGIC = "QNFR"
+const VERSION = 1
+
+function asBytes(input: ArrayBuffer | Uint8Array): {
+  buffer: ArrayBuffer
+  offset: number
+  length: number
+} {
+  if (input instanceof ArrayBuffer) {
+    return { buffer: input, offset: 0, length: input.byteLength }
+  }
+  if (!(input.buffer instanceof ArrayBuffer)) {
+    throw new Error("frame buffer is shared")
+  }
+  return {
+    buffer: input.buffer,
+    offset: input.byteOffset,
+    length: input.byteLength,
+  }
+}
+
+function readMeta(bytes: Uint8Array): { meta: MetaJson; payload: number } {
+  if (bytes.length < 12) {
+    throw new Error("truncated frame")
+  }
+  const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3])
+  if (magic !== MAGIC) {
+    throw new Error("bad frame magic")
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const version = view.getUint16(4, true)
+  if (version !== VERSION) {
+    throw new Error(`unsupported frame version ${version}`)
+  }
+  const jsonLen = view.getUint32(8, true)
+  const jsonEnd = 12 + jsonLen
+  if (jsonEnd > bytes.length) {
+    throw new Error("truncated frame")
+  }
+  const json = new TextDecoder().decode(bytes.subarray(12, jsonEnd))
+  const meta = JSON.parse(json) as MetaJson
+  const pad = (4 - (jsonLen % 4)) % 4
+  const payload = jsonEnd + pad
+  if (payload > bytes.length || (bytes.byteOffset + payload) % 4 !== 0) {
+    throw new Error("frame payload is not 4-byte aligned")
+  }
+  return { meta, payload }
+}
+
+/** Parse a version-1 frame. Sample arrays view the source buffer. */
+export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
+  const source = asBytes(input)
+  if (source.offset % 4 !== 0) {
+    throw new Error("frame is not 4-byte aligned")
+  }
+  const bytes = new Uint8Array(source.buffer, source.offset, source.length)
+  const { meta, payload } = readMeta(bytes)
+  const floatBytes = source.length - payload
+  if (floatBytes % 4 !== 0) {
+    throw new Error("truncated frame payload")
+  }
+  const samples = new Float32Array(
+    source.buffer,
+    source.offset + payload,
+    floatBytes / 4
+  )
+  let cursor = 0
+  const rows = meta.rows.map((row) => {
+    const mode = row.mode === "polyline" ? "polyline" : "columns"
+    const count = row.count
+    const width = count * 2
+    const slice = samples.subarray(cursor, cursor + width)
+    cursor += width
+    return {
+      label: row.label,
+      rate: row.rate,
+      yMin: row.y_min,
+      yMax: row.y_max,
+      latencyS: row.latency_s,
+      mode,
+      count,
+      coverage: row.coverage,
+      samples: slice,
+    } satisfies Row
+  })
+  if (cursor !== samples.length) {
+    throw new Error("frame payload does not match the rows")
+  }
+  return {
+    viewport: meta.viewport,
+    now: meta.now,
+    t0: meta.t0,
+    t1: meta.t1,
+    dt: meta.dt,
+    k0: meta.k0,
+    rows,
+    ticks: meta.ticks,
+  }
+}
+
+/** Seconds of one coverage state inside a row. */
+export function coverageSeconds(row: Row, state: string): number {
+  let total = 0
+  for (const span of row.coverage) {
+    if (span.state === state) {
+      total += span.t1 - span.t0
+    }
+  }
+  return total
+}

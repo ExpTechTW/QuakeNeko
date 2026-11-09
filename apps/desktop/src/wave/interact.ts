@@ -1,0 +1,132 @@
+import type { Frame, Row } from "@/engine/frame.ts"
+
+export const MIN_SPAN_S = 0.05
+export const MAX_SPAN_S = 400 * 86400
+
+export function clampSpan(span: number): number {
+  if (!Number.isFinite(span)) {
+    return 120
+  }
+  return Math.min(MAX_SPAN_S, Math.max(MIN_SPAN_S, span))
+}
+
+/** `factor > 1` zooms in. The sample under `anchor` stays put. */
+export function zoomAbout(
+  left: number,
+  span: number,
+  anchor: number,
+  factor: number
+): { left: number; span: number } {
+  const safe = factor === 0 ? 1 : factor
+  const next = clampSpan(span / safe)
+  const width = span === 0 ? 1 : span
+  const fraction = (anchor - left) / width
+  return { left: anchor - fraction * next, span: next }
+}
+
+/** Moves the window by `delta` seconds. Positive delta looks later. */
+export function panBy(
+  left: number,
+  span: number,
+  delta: number
+): { left: number; span: number } {
+  return { left: left + delta, span }
+}
+
+/** `TW.NACB..BHZ` becomes `NACB BHZ`. */
+export function rowLabel(label: string): string {
+  const parts = label.split(".")
+  if (parts.length < 2) {
+    return label
+  }
+  const sta = parts[1] || label
+  const cha = parts[parts.length - 1] || ""
+  if (!cha) {
+    return sta
+  }
+  return `${sta} ${cha}`
+}
+
+/**
+ * Value at `time` from the frame. Columns use the midpoint of the lo/hi pair.
+ * Polyline points are seconds relative to `frame.t0`.
+ */
+export function sampleValue(frame: Frame, row: Row, time: number): number | null {
+  if (row.mode === "polyline") {
+    let best: number | null = null
+    let bestDist = Infinity
+    const target = time - frame.t0
+    for (let i = 0; i < row.count; i += 1) {
+      const t = row.samples[i * 2]
+      const value = row.samples[i * 2 + 1]
+      if (!Number.isFinite(t) || !Number.isFinite(value)) {
+        continue
+      }
+      const dist = Math.abs(t - target)
+      if (dist < bestDist) {
+        bestDist = dist
+        best = value
+      }
+    }
+    return best
+  }
+  if (!Number.isFinite(frame.dt) || frame.dt === 0) {
+    return null
+  }
+  const index = Math.floor(time / frame.dt) - frame.k0
+  if (index < 0 || index >= row.count) {
+    return null
+  }
+  const lo = row.samples[index * 2]
+  const hi = row.samples[index * 2 + 1]
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+    return null
+  }
+  return (lo + hi) / 2
+}
+
+export function formatValue(value: number): string {
+  if (!Number.isFinite(value)) {
+    return "—"
+  }
+  const abs = Math.abs(value)
+  if (abs >= 1000 || (abs > 0 && abs < 0.01)) {
+    return value.toExponential(2)
+  }
+  return value.toFixed(2)
+}
+
+/** `HH:MM:SS` from an epoch plus a fixed offset. No wall clock. */
+export function formatClock(epoch: number, offsetSeconds: number): string {
+  if (!Number.isFinite(epoch)) {
+    return "—"
+  }
+  const whole = Math.floor(epoch + offsetSeconds)
+  const sod = ((whole % 86400) + 86400) % 86400
+  const h = Math.floor(sod / 3600)
+  const m = Math.floor((sod % 3600) / 60)
+  const s = sod % 60
+  const pad = (n: number) => (n < 10 ? `0${n}` : String(n))
+  return `${pad(h)}:${pad(m)}:${pad(s)}`
+}
+
+/** Live right edge is the frame's now plus seconds since the frame arrived. */
+export function liveEdgesAt(
+  now: number,
+  elapsedS: number,
+  span: number
+): { left: number; span: number } {
+  const width = clampSpan(span)
+  const right = now + elapsedS
+  return { left: right - width, span: width }
+}
+
+export type CoverageCaption = "loading" | "empty" | "failed"
+
+/** Held and awaiting draw nothing. */
+export function coverageCaption(state: string): CoverageCaption | null {
+  if (state === "loading" || state === "empty" || state === "failed") {
+    return state
+  }
+  return null
+}

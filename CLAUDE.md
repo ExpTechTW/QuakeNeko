@@ -18,6 +18,7 @@ models, magnitudes, i18n, deep customisation. GUI: winit + wgpu + egui.
 | `qn-locate` | HYPO71-style Geiger location (HypoGo `geiger` port, `../HypoGo`), quality A–D |
 | `qn-picker` | STA/LTA+AIC picker; PhaseNet ETHZ 100 Hz via `tract-onnx` — ported from `../gdms-eq/internal/picker` |
 | `qn-pipeline` | glue the app's real backend calls: 3-C grouping, parallel auto-picking, association (gdms-eq `assoc` port), locate with model registry (1-D / 3-D with background table builds), magnitudes, RESP parsing, HYPO71/JSON export |
+| `qn-engine` | application core. No GUI or Tauri dependency; the desktop shell calls into it |
 | `qn-map` | GPU vector map for egui (port of TREM-Lite native's map): ExpTech basemap MVT, optional terrain hillshade and OSM streets (DPIP's sources/styles), seismic overlays |
 | `qn-waveview` | GPU (wgpu) waveform widgets for egui: wave stack with picking, helicorder, spectrogram, colormaps, time axis |
 | `quakeneko` | the app (binary): winit + wgpu + egui runtime, panels, i18n, config, backends |
@@ -25,6 +26,18 @@ models, magnitudes, i18n, deep customisation. GUI: winit + wgpu + egui.
 Reference implementations live next to this repo and are **read-only**:
 `../gdms-eq` (Go: picker, locate, tt3d, magnitude), `../HypoGo` (Go: geiger
 and other locators), `../swarm` (Java: the USGS Swarm fork this replaces).
+
+## Desktop app (`apps/desktop`)
+
+Tauri 2 shell and React frontend. The frontend only displays: it sends intents
+and draws what Rust returns. Data, time and signal processing live in
+`qn-engine`.
+
+```bash
+cd apps/desktop
+bun install
+bun run tauri dev
+```
 
 ## Conventions
 

@@ -1,0 +1,423 @@
+import { useEffect, useRef, useState } from "react"
+import { Tooltip } from "@base-ui/react/tooltip"
+import { Menu } from "@base-ui/react/menu"
+
+import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import type { EngineClient, TimeWindow, WaveFilter } from "@/engine/client.ts"
+import type { Frame } from "@/engine/frame.ts"
+import { fill, translate, type Locale } from "@/i18n/index.ts"
+import { cn } from "cn"
+import { WaveCanvas } from "./WaveCanvas.tsx"
+import {
+  clampSpan,
+  coverageCaption,
+  formatClock,
+  formatValue,
+  liveEdgesAt,
+  panBy,
+  rowLabel,
+  sampleValue,
+  zoomAbout,
+} from "./interact.ts"
+
+const OFFSET_S = 8 * 3600
+
+const FILTERS: WaveFilter[] = ["none", "highpass", "bandpass"]
+
+export function WaveStage({
+  engine,
+  frame,
+  arrivedAt,
+  locale,
+  filter,
+  onFilter,
+  timeWindow,
+  onTimeWindow,
+  onWidth,
+}: {
+  engine: EngineClient
+  frame: Frame | null
+  arrivedAt: number
+  locale: Locale
+  filter: WaveFilter
+  onFilter: (filter: WaveFilter) => void
+  timeWindow: TimeWindow
+  onTimeWindow: (window: TimeWindow) => void
+  onWidth: (px: number) => void
+}) {
+  const t = (key: string) => translate(locale, key)
+  const [hover, setHover] = useState<number | null>(null)
+  const [selected, setSelected] = useState<number | null>(null)
+  const [override, setOverride] = useState<{
+    left: number
+    span: number
+  } | null>(null)
+  const [liveTick, setLiveTick] = useState(0)
+  const [crosshair, setCrosshair] = useState<{
+    x: number
+    y: number
+    time: number
+    row: number
+  } | null>(null)
+  const plotRef = useRef<HTMLDivElement>(null)
+  const edgesRef = useRef({ left: 0, span: 120 })
+  const drag = useRef<{ x: number; left: number; span: number } | null>(null)
+  const onTimeWindowRef = useRef(onTimeWindow)
+  onTimeWindowRef.current = onTimeWindow
+
+  useEffect(() => {
+    if (!frame || timeWindow.kind !== "live") {
+      return undefined
+    }
+    let raf = 0
+    const loop = () => {
+      setLiveTick((value) => value + 1)
+      raf = requestAnimationFrame(loop)
+    }
+    raf = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(raf)
+  }, [arrivedAt, frame, timeWindow])
+
+  useEffect(() => {
+    if (!frame || !override || timeWindow.kind === "live") {
+      return
+    }
+    const span = frame.t1 - frame.t0
+    if (
+      Math.abs(frame.t0 - override.left) < 0.05 &&
+      Math.abs(span - override.span) < 0.05
+    ) {
+      setOverride(null)
+    }
+  }, [frame, override, timeWindow.kind])
+
+  let edges = {
+    left: 0,
+    span: timeWindow.kind === "live" ? timeWindow.span_s : 120,
+  }
+  if (timeWindow.kind === "live" && frame) {
+    const elapsed = arrivedAt === 0 ? 0 : (performance.now() - arrivedAt) / 1000
+    edges = liveEdgesAt(frame.now, elapsed, timeWindow.span_s)
+  } else if (override) {
+    edges = override
+  } else if (frame) {
+    edges = { left: frame.t0, span: Math.max(frame.t1 - frame.t0, 0.05) }
+  }
+  edgesRef.current = edges
+  void liveTick
+
+  function pauseAt(next: { left: number; span: number }) {
+    const span = clampSpan(next.span)
+    setOverride({ left: next.left, span })
+    onTimeWindowRef.current({ kind: "fixed", t0: next.left, t1: next.left + span })
+  }
+
+  const pauseRef = useRef(pauseAt)
+  pauseRef.current = pauseAt
+
+  useEffect(() => {
+    const node = plotRef.current
+    if (!node) {
+      return undefined
+    }
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const rect = node.getBoundingClientRect()
+      if (rect.width <= 0) {
+        return
+      }
+      const current = edgesRef.current
+      const fraction = (event.clientX - rect.left) / rect.width
+      const anchor = current.left + fraction * current.span
+      const factor = event.deltaY < 0 ? 1.25 : 1 / 1.25
+      pauseRef.current(zoomAbout(current.left, current.span, anchor, factor))
+    }
+    node.addEventListener("wheel", onWheel, { passive: false })
+    return () => node.removeEventListener("wheel", onWheel)
+  }, [])
+
+  function changeSpan(factor: number) {
+    if (timeWindow.kind === "live") {
+      onTimeWindow({
+        kind: "live",
+        span_s: clampSpan(timeWindow.span_s * factor),
+      })
+      return
+    }
+    const current = edgesRef.current
+    const nextSpan = clampSpan(current.span * factor)
+    const mid = current.left + current.span / 2
+    pauseAt({ left: mid - nextSpan / 2, span: nextSpan })
+  }
+
+  function followLive() {
+    setOverride(null)
+    onTimeWindow({ kind: "live", span_s: edgesRef.current.span })
+  }
+
+  const rowCount = frame?.rows.length ?? 0
+  const crossValue =
+    frame && crosshair
+      ? sampleValue(frame, frame.rows[crosshair.row], crosshair.time)
+      : null
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2">
+        <Button
+          data-ui="control"
+          size="xs"
+          variant="secondary"
+          aria-pressed
+        >
+          {t("panel.waves")}
+        </Button>
+        <DisabledView label={t("panel.helicorder")} tip={t("tip.canvas_helicorder")} />
+        <DisabledView label={t("panel.map")} tip={t("tip.canvas_map")} />
+        <div className="flex-1" />
+        <Menu.Root>
+          <Menu.Trigger
+            data-ui="control"
+            className={buttonVariants({ variant: "outline", size: "xs" })}
+          >
+            {t(`filter.${filter}`)}
+          </Menu.Trigger>
+          <Menu.Portal>
+            <Menu.Positioner>
+              <Menu.Popup className="z-50 min-w-36 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md">
+                {FILTERS.map((item) => (
+                  <Menu.Item
+                    key={item}
+                    className="cursor-default rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-muted"
+                    onClick={() => onFilter(item)}
+                  >
+                    {t(`filter.${item}`)}
+                  </Menu.Item>
+                ))}
+              </Menu.Popup>
+            </Menu.Positioner>
+          </Menu.Portal>
+        </Menu.Root>
+        <Button
+          data-ui="control"
+          size="icon-xs"
+          variant="outline"
+          aria-label={t("action.zoom_in")}
+          onClick={() => changeSpan(0.5)}
+        >
+          −
+        </Button>
+        <Button
+          data-ui="control"
+          size="icon-xs"
+          variant="outline"
+          aria-label={t("action.zoom_out")}
+          onClick={() => changeSpan(2)}
+        >
+          +
+        </Button>
+        <Button
+          data-ui="control"
+          size="xs"
+          variant={timeWindow.kind === "live" ? "secondary" : "outline"}
+          aria-pressed={timeWindow.kind === "live"}
+          onClick={followLive}
+        >
+          {timeWindow.kind === "live" ? t("waves.live") : t("waves.fixed")}
+        </Button>
+      </div>
+      <div className="flex min-h-0 flex-1">
+        <div className="flex w-28 shrink-0 flex-col border-r">
+          {frame?.rows.map((row, index) => {
+            const show = hover === index || selected === index
+            const half = Math.abs(row.yMax - row.yMin) / 2
+            const latency =
+              row.latencyS === null || !Number.isFinite(row.latencyS)
+                ? "—"
+                : fill(t("status.latency"), { t: `${row.latencyS.toFixed(1)} s` })
+            return (
+              <button
+                key={row.label}
+                type="button"
+                data-ui="control"
+                data-row={row.label}
+                className={cn(
+                  "flex min-h-0 w-full flex-1 flex-col justify-center px-2 text-left",
+                  (selected === index || hover === index) && "bg-muted"
+                )}
+                onClick={() => setSelected(index)}
+                onPointerEnter={() => setHover(index)}
+                onPointerLeave={() => setHover((current) => (current === index ? null : current))}
+              >
+                <span className="text-xs whitespace-nowrap">{rowLabel(row.label)}</span>
+                {show ? (
+                  <span className="text-[10px] whitespace-nowrap text-muted-foreground">
+                    {row.rate.toFixed(0)} Hz · {latency} · ±{half.toFixed(2)}
+                  </span>
+                ) : null}
+              </button>
+            )
+          })}
+        </div>
+        <div
+          ref={plotRef}
+          className="relative min-w-0 flex-1"
+          onPointerDown={(event) => {
+            if (event.button !== 0) {
+              return
+            }
+            event.currentTarget.setPointerCapture(event.pointerId)
+            drag.current = {
+              x: event.clientX,
+              left: edgesRef.current.left,
+              span: edgesRef.current.span,
+            }
+          }}
+          onPointerMove={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect()
+            const current = drag.current
+            if (current && rect.width > 0) {
+              const delta = ((event.clientX - current.x) / rect.width) * current.span
+              pauseAt(panBy(current.left, current.span, -delta))
+            }
+            if (!frame || rect.width <= 0 || rect.height <= 0 || frame.rows.length === 0) {
+              return
+            }
+            const fraction = (event.clientX - rect.left) / rect.width
+            const time = edgesRef.current.left + fraction * edgesRef.current.span
+            const row = Math.min(
+              frame.rows.length - 1,
+              Math.max(0, Math.floor(((event.clientY - rect.top) / rect.height) * frame.rows.length))
+            )
+            setCrosshair({
+              x: event.clientX - rect.left,
+              y: event.clientY - rect.top,
+              time,
+              row,
+            })
+          }}
+          onPointerUp={() => {
+            drag.current = null
+          }}
+          onPointerLeave={() => {
+            drag.current = null
+            setCrosshair(null)
+          }}
+        >
+          <WaveCanvas
+            frame={frame}
+            edgesRef={edgesRef}
+            onDrawn={(drawn) => {
+              void engine.frameDrawn(drawn)
+            }}
+            onWidth={onWidth}
+          />
+          {frame?.rows.map((row, index) =>
+            row.coverage.map((span) => {
+              const caption = coverageCaption(span.state)
+              if (!caption || edges.span <= 0) {
+                return null
+              }
+              const left = ((span.t0 - edges.left) / edges.span) * 100
+              const width = ((span.t1 - span.t0) / edges.span) * 100
+              if (width <= 0) {
+                return null
+              }
+              const text =
+                caption === "loading"
+                  ? t("waves.archive_loading")
+                  : caption === "empty"
+                    ? t("waves.archive_empty")
+                    : t("waves.failed")
+              return (
+                <div
+                  key={`${row.label}-${span.state}-${span.t0}`}
+                  className={cn(
+                    "pointer-events-none absolute flex items-center justify-center text-[11px] whitespace-nowrap",
+                    caption === "failed" ? "text-destructive" : "text-muted-foreground"
+                  )}
+                  style={{
+                    top: `${(index / rowCount) * 100}%`,
+                    height: `${100 / rowCount}%`,
+                    left: `${left}%`,
+                    width: `${width}%`,
+                  }}
+                >
+                  {text}
+                </div>
+              )
+            })
+          )}
+          {crosshair && frame ? (
+            <div
+              className="pointer-events-none absolute z-10 rounded-md border bg-popover px-2 py-1 text-[11px] whitespace-nowrap text-popover-foreground"
+              style={{
+                left: Math.max(
+                  4,
+                  Math.min(crosshair.x + 12, (plotRef.current?.clientWidth ?? 160) - 148)
+                ),
+                top: Math.max(
+                  4,
+                  Math.min(crosshair.y + 12, (plotRef.current?.clientHeight ?? 40) - 28)
+                ),
+              }}
+            >
+              {formatClock(crosshair.time, OFFSET_S)}{" "}
+              {crossValue === null ? "—" : formatValue(crossValue)}
+            </div>
+          ) : null}
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-5">
+            {frame?.ticks.map((tick) => {
+              const at = ((tick.t - edges.left) / edges.span) * 100
+              if (at < 0 || at > 92) {
+                return null
+              }
+              return (
+                <div
+                  key={`${tick.t}-${tick.major ? "m" : "n"}`}
+                  className={
+                    tick.major
+                      ? "absolute top-0 h-full border-l border-foreground/30"
+                      : "absolute top-0 h-full border-l border-foreground/10"
+                  }
+                  style={{ left: `${at}%` }}
+                >
+                  {tick.label ? (
+                    <span
+                      data-ui="label"
+                      className="absolute top-0 left-1 text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
+                    >
+                      {tick.label}
+                    </span>
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function DisabledView({ label, tip }: { label: string; tip: string }) {
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        data-ui="control"
+        aria-disabled="true"
+        className={cn(buttonVariants({ variant: "ghost", size: "xs" }), "opacity-50")}
+        onClick={(event) => event.preventDefault()}
+      >
+        {label}
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Positioner side="bottom">
+          <Tooltip.Popup className="z-50 rounded-md border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md">
+            {tip}
+          </Tooltip.Popup>
+        </Tooltip.Positioner>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  )
+}

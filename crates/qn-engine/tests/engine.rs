@@ -1,0 +1,859 @@
+//! The engine against in-process SeedLink and FDSN servers.
+//! The live EarthScope test is `#[ignore]`.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError};
+use qn_core::{Nslc, Trace};
+use qn_engine::{
+    Coverage, DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent,
+    FetchLimits, LinkPhase, ManualClock, RowKind, RowSpec, SourceConfig, TimeWindow, ViewportSpec,
+    VisibleWindow, decode_frame, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
+};
+
+use common::{
+    HttpReply, MockHttp, MockSeedlink, fixture, parse_dataselect, sl_packets, trace_covering,
+};
+
+fn test_config() -> EngineConfig {
+    let limits = FetchLimits {
+        backoff_initial_secs: 0.2,
+        backoff_max_secs: 1.0,
+        ..FetchLimits::default()
+    };
+    EngineConfig {
+        tick: Duration::from_millis(50),
+        workers: 4,
+        limits,
+        connect_timeout: Duration::from_secs(5),
+        seedlink_timeout: Duration::from_secs(60),
+        seedlink_keepalive: Duration::ZERO,
+        reconnect_min: Duration::from_secs(30),
+        reconnect_max: Duration::from_secs(30),
+        fdsn_timeout: Duration::from_secs(5),
+        discover_timeout: Duration::from_secs(5),
+        problem_interval: Duration::from_secs(60),
+    }
+}
+
+fn clock(now: f64) -> Arc<dyn EngineClock> {
+    Arc::new(ManualClock::new(now))
+}
+
+fn source(name: &str, seedlink: &str, fdsn: &str, streams: Vec<Nslc>) -> SourceConfig {
+    SourceConfig {
+        name: name.into(),
+        seedlink: seedlink.into(),
+        fdsn: fdsn.into(),
+        discover_taiwan: false,
+        streams,
+    }
+}
+
+fn window(nslc: &Nslc, t0: f64, t1: f64) -> VisibleWindow {
+    VisibleWindow {
+        viewer: "wave".into(),
+        nslc: nslc.clone(),
+        t0,
+        t1,
+    }
+}
+
+fn seconds(spans: &[qn_engine::CoverageSpan], state: Coverage) -> f64 {
+    spans
+        .iter()
+        .filter(|span| span.state == state)
+        .map(|span| span.t1 - span.t0)
+        .sum()
+}
+
+fn count_samples_in(traces: &[Trace], t0: f64, t1: f64) -> usize {
+    traces
+        .iter()
+        .map(|trace| {
+            (0..trace.len())
+                .filter(|&i| {
+                    let ts = trace.time_at(i);
+                    ts >= t0 && ts < t1
+                })
+                .count()
+        })
+        .sum()
+}
+
+fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ready()
+}
+
+fn problems(rx: &Receiver<EngineEvent>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let EngineEvent::Problem { message } = ev {
+            out.push(message);
+        }
+    }
+    out
+}
+
+fn recv_matching(
+    rx: &Receiver<EngineEvent>,
+    timeout: Duration,
+    mut pred: impl FnMut(&EngineEvent) -> bool,
+) -> Option<EngineEvent> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(ev) if pred(&ev) => return Some(ev),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
+fn recorded_packet() -> (Trace, Vec<u8>) {
+    let raw = fixture("taiwan.mseed");
+    for rec in raw.chunks(512) {
+        if rec.len() < 512 {
+            break;
+        }
+        let Ok(traces) = qn_mseed::read_traces(rec) else {
+            continue;
+        };
+        if let Some(trace) = traces.into_iter().find(|t| !t.data.is_empty()) {
+            let mut packet = b"SL000001".to_vec();
+            packet.extend_from_slice(rec);
+            return (trace, packet);
+        }
+    }
+    panic!("taiwan.mseed has no decodable record");
+}
+
+fn quiet_http() -> MockHttp {
+    MockHttp::spawn(Arc::new(|req| {
+        if req.target.contains("dataselect") {
+            let rows = parse_dataselect(&req.body_text());
+            let traces: Vec<Trace> = rows
+                .iter()
+                .map(|(n, t0, t1)| trace_covering(n, *t0, *t1, 1.0))
+                .filter(|t| !t.data.is_empty())
+                .collect();
+            if traces.is_empty() {
+                return HttpReply::empty(204);
+            }
+            HttpReply::bytes(
+                200,
+                "application/vnd.fdsn.mseed",
+                common::encode_traces(&traces),
+            )
+        } else {
+            HttpReply::empty(204)
+        }
+    }))
+}
+
+#[test]
+fn connect_live_packets_stats_and_source_switch() {
+    let (trace, packet) = recorded_packet();
+    let end = trace.end_exclusive();
+    let now = end + 12.0;
+    let sl_a = MockSeedlink::spawn(None, vec![packet]);
+    let http_a = quiet_http();
+    let sl_b = MockSeedlink::spawn(None, {
+        let other = trace_covering(
+            &Nslc::new("IU", "ANMO", "00", "BHZ"),
+            now - 5.0,
+            now - 4.0,
+            1.0,
+        );
+        sl_packets(&common::encode_traces(&[other]), 1)
+    });
+    let http_b = quiet_http();
+    let eng = Engine::spawn(test_config(), clock(now));
+    let events = eng.events();
+    eng.send(EngineCommand::Connect(source(
+        "a",
+        &sl_a.addr,
+        &http_a.url,
+        vec![trace.nslc.clone()],
+    )))
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_data = false;
+    let mut latency_s = None;
+    let mut packets_per_s = 0.0;
+    while Instant::now() < deadline && !(saw_data && latency_s.is_some() && packets_per_s > 0.0) {
+        match events.recv_timeout(Duration::from_millis(30)) {
+            Ok(EngineEvent::DataChanged { nslcs, version })
+                if version >= 1 && nslcs.contains(&trace.nslc) =>
+            {
+                saw_data = true;
+            }
+            Ok(EngineEvent::Stats(stats)) => {
+                if let Some(ch) = stats.latency.iter().find(|c| c.nslc == trace.nslc) {
+                    latency_s = Some(ch.latency_s);
+                    if stats.packets_per_s > 0.0 {
+                        packets_per_s = stats.packets_per_s;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_data, "DataChanged for {}", trace.nslc);
+    let latency_s = latency_s.expect("latency stats");
+    assert!(
+        (latency_s - 12.0).abs() < 1e-3,
+        "latency {latency_s} against clock {now}, sample end {end}"
+    );
+    assert!(packets_per_s > 0.0, "packets/s {packets_per_s}");
+    let before = eng.samples(&trace.nslc).unwrap();
+    assert!(before > 0);
+
+    eng.send(EngineCommand::Connect(source(
+        "b",
+        &sl_b.addr,
+        &http_b.url,
+        vec![Nslc::new("IU", "ANMO", "00", "BHZ")],
+    )))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sl_a.sessions().iter().any(|s| s.iter().any(|c| c == "BYE"))
+                && eng.samples(&Nslc::new("IU", "ANMO", "00", "BHZ")).unwrap() > 0
+        }),
+        "sessions {:?}, anmo {}",
+        sl_a.sessions(),
+        eng.samples(&Nslc::new("IU", "ANMO", "00", "BHZ")).unwrap()
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(eng.samples(&trace.nslc).unwrap(), before);
+    let snap = eng.inspect().unwrap();
+    assert_eq!(snap.source, "b");
+    assert_eq!(snap.phase, LinkPhase::Connected);
+    eng.shutdown();
+}
+
+#[test]
+fn reconnect_resumes_from_the_sequence_number() {
+    let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+    let trace = Trace::new(nslc.clone(), 1_000_000.0, 20.0, vec![1.0; 10]);
+    let bytes = common::encode_traces(std::slice::from_ref(&trace));
+    let packets = sl_packets(&bytes, 0x2A);
+    let last = 0x2A + packets.len() as u32 - 1;
+    let resumed = format!("DATA {:06X}", last.wrapping_add(1) & 0x00FF_FFFF);
+    let sl = MockSeedlink::spawn(None, packets);
+    let http = quiet_http();
+    let eng = Engine::spawn(test_config(), clock(1_000_100.0));
+    eng.send(EngineCommand::Connect(source(
+        "a",
+        &sl.addr,
+        &http.url,
+        vec![nslc.clone()],
+    )))
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        eng.samples(&nslc).unwrap() > 0
+    }));
+    eng.send(EngineCommand::Subscribe(vec![Nslc::new(
+        "TW", "YULB", "", "BHZ",
+    )]))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sl.sessions()
+                .get(1)
+                .is_some_and(|cmds| cmds.iter().any(|c| c == &resumed))
+        }),
+        "wanted {resumed} in {:?}",
+        sl.sessions()
+    );
+    let first = &sl.sessions()[0];
+    assert!(first.iter().any(|c| c == "DATA"));
+    assert!(!first.iter().any(|c| c.starts_with("DATA ")));
+    eng.shutdown();
+}
+
+#[test]
+fn archive_and_live_window_fills_except_the_latency_tail() {
+    // 2 h 52 min, aligned so the live samples start on a 10-minute boundary.
+    const NOW: f64 = 999_640.0;
+    const LIVE_START: f64 = 999_600.0;
+    const WINDOW: f64 = 2.0 * 3600.0 + 52.0 * 60.0;
+    let t0 = NOW - WINDOW;
+    let channels = taiwan_bhz();
+    assert_eq!(channels.len(), 8);
+
+    let live: Vec<Trace> = channels
+        .iter()
+        .map(|n| trace_covering(n, LIVE_START, NOW - 10.0, 1.0))
+        .collect();
+    let sl = MockSeedlink::spawn(None, sl_packets(&common::encode_traces(&live), 1));
+    let http = quiet_http();
+    let eng = Engine::spawn(test_config(), clock(NOW));
+    eng.send(EngineCommand::Connect(source(
+        "mock",
+        &sl.addr,
+        &http.url,
+        channels.clone(),
+    )))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            channels.iter().all(|n| eng.samples(n).unwrap() > 0)
+        }),
+        "live tail did not arrive"
+    );
+    eng.send(EngineCommand::SetVisible(
+        channels.iter().map(|n| window(n, t0, NOW)).collect(),
+    ))
+    .unwrap();
+
+    let idle = wait_until(Duration::from_secs(30), || {
+        let snap = eng.inspect().unwrap();
+        if snap.in_flight > 0 || snap.requests_issued == 0 {
+            return false;
+        }
+        channels.iter().all(|n| {
+            eng.coverage(n, t0, NOW)
+                .unwrap()
+                .iter()
+                .all(|span| matches!(span.state, Coverage::Held | Coverage::AwaitingLive))
+        })
+    });
+    let snap = eng.inspect().unwrap();
+    assert!(idle, "not idle: {snap:?}");
+    assert!(
+        snap.max_request_end.is_none_or(|end| end <= NOW + 1e-3),
+        "request end {:?} past now {NOW}",
+        snap.max_request_end
+    );
+    for req in http.requests() {
+        if !req.target.contains("dataselect") {
+            continue;
+        }
+        for (_, _, end) in parse_dataselect(&req.body_text()) {
+            assert!(end <= NOW + 1e-3, "dataselect end {end} past now {NOW}");
+            assert!(
+                end <= LIVE_START + 1e-3,
+                "dataselect end {end} entered the live tail"
+            );
+        }
+    }
+    for n in &channels {
+        let spans = eng.coverage(n, t0, NOW).unwrap();
+        let held = seconds(&spans, Coverage::Held);
+        let awaiting = seconds(&spans, Coverage::AwaitingLive);
+        assert!(
+            spans
+                .iter()
+                .all(|span| matches!(span.state, Coverage::Held | Coverage::AwaitingLive)),
+            "{n}: {spans:?}"
+        );
+        assert!(
+            (awaiting - 10.0).abs() < 1.5,
+            "{n} awaiting {awaiting}, spans {spans:?}"
+        );
+        assert!(
+            (held + awaiting - WINDOW).abs() < 1.5,
+            "{n} held {held} awaiting {awaiting}"
+        );
+    }
+    eng.shutdown();
+}
+
+#[test]
+fn partial_and_empty_archive_replies() {
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let sslb = Nslc::new("TW", "SSLB", "", "BHZ");
+    let sl = MockSeedlink::spawn(None, Vec::new());
+    let http = MockHttp::spawn(Arc::new(|req| {
+        if !req.target.contains("dataselect") {
+            return HttpReply::empty(204);
+        }
+        let rows = parse_dataselect(&req.body_text());
+        let traces: Vec<Trace> = rows
+            .iter()
+            .filter(|(n, _, _)| n.sta == "NACB")
+            .map(|(n, t0, t1)| trace_covering(n, *t0, t0 + (t1 - t0) / 2.0, 1.0))
+            .filter(|t| !t.data.is_empty())
+            .collect();
+        if traces.is_empty() {
+            HttpReply::empty(204)
+        } else {
+            HttpReply::bytes(
+                200,
+                "application/vnd.fdsn.mseed",
+                common::encode_traces(&traces),
+            )
+        }
+    }));
+    let eng = Engine::spawn(test_config(), clock(100_000.0));
+    eng.send(EngineCommand::Connect(source(
+        "mock",
+        &sl.addr,
+        &http.url,
+        vec![nacb.clone(), sslb.clone()],
+    )))
+    .unwrap();
+    eng.send(EngineCommand::SetVisible(vec![
+        window(&nacb, 6_000.0, 6_600.0),
+        window(&sslb, 6_000.0, 6_600.0),
+    ]))
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        let a = eng.coverage(&nacb, 6_000.0, 6_600.0).unwrap();
+        let b = eng.coverage(&sslb, 6_000.0, 6_600.0).unwrap();
+        seconds(&a, Coverage::Held) > 100.0 && seconds(&b, Coverage::Empty) > 500.0
+    }));
+    let a = eng.coverage(&nacb, 6_000.0, 6_600.0).unwrap();
+    let b = eng.coverage(&sslb, 6_000.0, 6_600.0).unwrap();
+    assert!((seconds(&a, Coverage::Held) - 300.0).abs() < 1.0, "{a:?}");
+    assert!((seconds(&a, Coverage::Empty) - 300.0).abs() < 1.0, "{a:?}");
+    assert!((seconds(&b, Coverage::Empty) - 600.0).abs() < 1.0, "{b:?}");
+    assert!(seconds(&b, Coverage::Held) < 1.0, "{b:?}");
+    eng.shutdown();
+}
+
+#[test]
+fn failure_retries_and_problems_are_rate_limited() {
+    let channels = taiwan_bhz();
+    let fails = Arc::new(AtomicUsize::new(0));
+    let fails_h = Arc::clone(&fails);
+    let sl = MockSeedlink::spawn(None, Vec::new());
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if !req.target.contains("dataselect") {
+            return HttpReply::empty(204);
+        }
+        let n = fails_h.fetch_add(1, Ordering::SeqCst);
+        if n < 8 {
+            return HttpReply::text(500, "unavailable");
+        }
+        let rows = parse_dataselect(&req.body_text());
+        let traces: Vec<Trace> = rows
+            .iter()
+            .map(|(nslc, t0, t1)| trace_covering(nslc, *t0, *t1, 1.0))
+            .filter(|t| !t.data.is_empty())
+            .collect();
+        HttpReply::bytes(
+            200,
+            "application/vnd.fdsn.mseed",
+            common::encode_traces(&traces),
+        )
+    }));
+    let manual = Arc::new(ManualClock::new(100_000.0));
+    let eng = Engine::spawn(test_config(), manual.clone());
+    let events = eng.events();
+    eng.send(EngineCommand::Connect(source(
+        "mock",
+        &sl.addr,
+        &http.url,
+        channels.clone(),
+    )))
+    .unwrap();
+    eng.send(EngineCommand::SetVisible(
+        channels.iter().map(|n| window(n, 0.0, 2_400.0)).collect(),
+    ))
+    .unwrap();
+
+    let mut now = 100_000.0;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let filled = loop {
+        if Instant::now() > deadline {
+            break false;
+        }
+        let ready = channels.iter().all(|n| {
+            eng.coverage(n, 0.0, 2_400.0)
+                .unwrap()
+                .iter()
+                .all(|span| span.state == Coverage::Held)
+        });
+        if ready {
+            break true;
+        }
+        now += 0.5;
+        manual.set(now);
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    let snap = eng.inspect().unwrap();
+    assert!(
+        filled,
+        "fails {} inspect {snap:?}",
+        fails.load(Ordering::SeqCst)
+    );
+    assert!(
+        fails.load(Ordering::SeqCst) >= 8,
+        "expected a burst of failures, got {}",
+        fails.load(Ordering::SeqCst)
+    );
+    let mut msgs = Vec::new();
+    let rest = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < rest {
+        msgs.extend(problems(&events));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(msgs.len(), 1, "problems should be folded: {msgs:?}");
+    assert!(msgs[0].contains("archive"), "{}", msgs[0]);
+    eng.shutdown();
+}
+
+const STREAMS_XML: &str = r#"<seedlink>
+  <station name="NACB" network="TW">
+    <stream location="" seedname="BHZ" type="D"/>
+    <stream location="" seedname="HHZ" type="D"/>
+  </station>
+  <station name="ANMO" network="IU">
+    <stream location="00" seedname="BHZ" type="D"/>
+  </station>
+  <station name="TATO" network="IU">
+    <stream location="00" seedname="BHZ" type="D"/>
+    <stream location="10" seedname="BHZ" type="D"/>
+    <stream location="" seedname="BHZ" type="D"/>
+  </station>
+  <station name="WLF" network="GE">
+    <stream location="" seedname="BHZ" type="D"/>
+  </station>
+</seedlink>"#;
+
+#[test]
+fn discovery_subscribes_only_the_taiwan_set() {
+    let sl = MockSeedlink::spawn(Some(Ok(STREAMS_XML.into())), Vec::new());
+    let stations = fixture("station.txt");
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("station") {
+            HttpReply::bytes(200, "text/plain", stations.clone())
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+    let eng = Engine::spawn(test_config(), clock(1_000_000.0));
+    let events = eng.events();
+    let mut src = SourceConfig::taiwan();
+    src.seedlink = sl.addr.clone();
+    src.fdsn = http.url.clone();
+    eng.send(EngineCommand::Connect(src)).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        let snap = eng.inspect().unwrap();
+        snap.subscribed.len() == 2 && snap.phase == LinkPhase::Connected
+    }));
+    let snap = eng.inspect().unwrap();
+    assert!(snap.subscribed.iter().all(is_taiwan_stream));
+    assert_eq!(
+        snap.subscribed,
+        vec![
+            Nslc::new("IU", "TATO", "00", "BHZ"),
+            Nslc::new("TW", "NACB", "", "BHZ"),
+        ]
+    );
+    let cmds = sl.sessions().into_iter().flatten().collect::<Vec<_>>();
+    let joined = cmds.join("\n");
+    assert!(joined.contains("STATION NACB TW"), "{joined}");
+    assert!(joined.contains("STATION TATO IU"), "{joined}");
+    assert!(!joined.contains("ANMO"), "{joined}");
+    assert!(!joined.contains("WLF"), "{joined}");
+    assert!(!joined.contains("HHZ"), "{joined}");
+    assert!(!joined.contains("10BHZ"), "{joined}");
+    let updated = recv_matching(
+        &events,
+        Duration::from_secs(5),
+        |ev| matches!(ev, EngineEvent::StationsUpdated { stations } if stations.iter().any(|s| s.id.sta == "TATO")),
+    );
+    assert!(updated.is_some(), "station.txt did not arrive");
+    eng.shutdown();
+}
+
+#[test]
+fn discovery_failure_uses_fallback_stations() {
+    let sl = MockSeedlink::spawn(Some(Err(())), Vec::new());
+    let http = MockHttp::spawn(Arc::new(|_| HttpReply::empty(204)));
+    let eng = Engine::spawn(test_config(), clock(1_000_000.0));
+    let events = eng.events();
+    let mut src = SourceConfig::taiwan();
+    src.seedlink = sl.addr.clone();
+    src.fdsn = http.url.clone();
+    eng.send(EngineCommand::Connect(src)).unwrap();
+    let mut expect = taiwan_fallback_streams();
+    expect.sort();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            eng.inspect().unwrap().subscribed == expect
+        }),
+        "subscribed {:?}",
+        eng.inspect().unwrap().subscribed
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        let cmds = sl.sessions().into_iter().flatten().collect::<Vec<_>>();
+        let joined = cmds.join("\n");
+        joined.contains("STATION KMNB TW") && joined.contains("STATION TATO IU")
+    }));
+    let updated = recv_matching(
+        &events,
+        Duration::from_secs(5),
+        |ev| matches!(ev, EngineEvent::StationsUpdated { stations } if stations.is_empty()),
+    );
+    assert!(
+        updated.is_some(),
+        "HTTP 204 should be an empty station list"
+    );
+    eng.shutdown();
+}
+
+#[test]
+fn shutdown_is_clean() {
+    let sl = MockSeedlink::spawn(None, Vec::new());
+    let http = quiet_http();
+    let eng = Engine::spawn(test_config(), clock(0.0));
+    eng.send(EngineCommand::Connect(source(
+        "mock",
+        &sl.addr,
+        &http.url,
+        vec![Nslc::new("TW", "NACB", "", "BHZ")],
+    )))
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        eng.inspect().unwrap().phase == LinkPhase::Connected
+    }));
+    eng.shutdown();
+    assert!(eng.is_finished());
+    assert!(wait_until(Duration::from_secs(2), || {
+        sl.sessions().iter().any(|s| s.iter().any(|c| c == "BYE"))
+    }));
+
+    let started = Instant::now();
+    {
+        let idle = Engine::spawn(test_config(), clock(0.0));
+        drop(idle);
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn viewport_window_tracks_the_clock_and_clamps() {
+    let clock = Arc::new(ManualClock::new(10_000.0));
+    let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
+    let n = Nslc::new("TW", "NACB", "", "BHZ");
+    let mut spec = ViewportSpec {
+        id: "main".into(),
+        rows: vec![RowSpec {
+            nslc: n,
+            kind: RowKind::Wave,
+        }],
+        window: TimeWindow::Live { span_s: 100.0 },
+        px_width: 800.0,
+        display: DisplayOptions::default(),
+    };
+    eng.send(EngineCommand::SetViewport(spec.clone())).unwrap();
+    let w = eng.viewport_window("main").unwrap().unwrap();
+    assert!((w.t0 - 9_900.0).abs() < 1e-9 && (w.t1 - 10_000.0).abs() < 1e-9);
+
+    clock.set(10_040.0);
+    let w = eng.viewport_window("main").unwrap().unwrap();
+    assert!((w.t1 - 10_040.0).abs() < 1e-9);
+    assert!((w.span() - 100.0).abs() < 1e-9);
+
+    spec.window = TimeWindow::Fixed {
+        t0: 20_000.0,
+        t1: 20_500.0,
+    };
+    eng.send(EngineCommand::SetViewport(spec)).unwrap();
+    let w = eng.viewport_window("main").unwrap().unwrap();
+    assert!((w.t1 - 10_040.0).abs() < 1e-6);
+    assert!((w.span() - 500.0).abs() < 1e-6);
+
+    eng.send(EngineCommand::RemoveViewport("main".into()))
+        .unwrap();
+    assert!(eng.viewport_window("main").unwrap().is_none());
+    eng.shutdown();
+}
+
+#[test]
+fn set_viewport_pushes_one_frame() {
+    let clock = Arc::new(ManualClock::new(10_000.0));
+    let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
+    let events = eng.events();
+    eng.send(EngineCommand::SetViewport(ViewportSpec {
+        id: "main".into(),
+        rows: vec![RowSpec {
+            nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+            kind: RowKind::Wave,
+        }],
+        window: TimeWindow::Live { span_s: 60.0 },
+        px_width: 400.0,
+        display: DisplayOptions::default(),
+    }))
+    .unwrap();
+    let frame = recv_matching(&events, Duration::from_secs(2), |ev| {
+        matches!(ev, EngineEvent::Frame(_))
+    })
+    .expect("frame");
+    let EngineEvent::Frame(bytes) = frame else {
+        panic!("not a frame");
+    };
+    let (meta, _) = decode_frame(&bytes).unwrap();
+    assert_eq!(meta.viewport, "main");
+    assert!((meta.t1 - 10_000.0).abs() < 1e-6);
+    assert!((meta.t0 - 9_940.0).abs() < 1e-6);
+    assert!(meta.ticks.iter().all(|tick| tick.t <= meta.now + 1e-3));
+    eng.shutdown();
+}
+
+/// Real EarthScope ring server and FDSN. Needs the network.
+#[test]
+#[ignore = "talks to rtserve.earthscope.org and service.earthscope.org"]
+fn live_earthscope_last_three_hours() {
+    let clock: Arc<dyn EngineClock> = qn_net::NetClock::system();
+    let eng = Engine::spawn(EngineConfig::default(), Arc::clone(&clock));
+    let events = eng.events();
+    eng.send(EngineCommand::Connect(SourceConfig::taiwan()))
+        .unwrap();
+    let channels = taiwan_bhz();
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(180);
+    let mut armed = false;
+    let mut window_t0 = 0.0;
+    let mut stable = 0u32;
+    let mut last_requests = u64::MAX;
+    while Instant::now() < deadline {
+        let snap = eng.inspect().expect("inspect");
+        if !armed && !snap.subscribed.is_empty() {
+            window_t0 = snap.now - 3.0 * 3600.0;
+            let t1 = snap.now + 600.0;
+            eng.send(EngineCommand::SetVisible(
+                channels.iter().map(|n| window(n, window_t0, t1)).collect(),
+            ))
+            .expect("visible");
+            armed = true;
+        }
+        let snap = eng.inspect().expect("inspect");
+        let blocked = armed
+            && channels.iter().any(|n| {
+                eng.coverage(n, window_t0, snap.now)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|span| matches!(span.state, Coverage::Loading | Coverage::Failed))
+            });
+        let idle = armed
+            && snap.phase == LinkPhase::Connected
+            && snap.in_flight == 0
+            && snap.requests_issued > 0
+            && snap.requests_issued == last_requests
+            && !blocked;
+        stable = if idle { stable + 1 } else { 0 };
+        last_requests = snap.requests_issued;
+        if stable >= 4 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let snap = eng.inspect().expect("inspect");
+    let now = snap.now;
+    let grace = FetchLimits::default().live_grace_secs;
+    println!(
+        "live earthscope: elapsed {:.1}s, requests {}, phase {:?}, subscribed {}",
+        started.elapsed().as_secs_f64(),
+        snap.requests_issued,
+        snap.phase,
+        snap.subscribed.len()
+    );
+    let mut msgs = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let EngineEvent::Problem { message } = ev {
+            msgs.push(message);
+        }
+    }
+    if !msgs.is_empty() {
+        println!("problems ({}):", msgs.len());
+        for msg in msgs.iter().take(8) {
+            println!("  {msg}");
+        }
+    }
+    let mut with_archive = 0usize;
+    let client =
+        qn_net::FdsnClient::new(qn_net::EARTHSCOPE_FDSN).with_timeout(Duration::from_secs(90));
+    for n in &channels {
+        let spans = eng.coverage(n, window_t0, now).unwrap_or_default();
+        let held = seconds(&spans, Coverage::Held);
+        let empty = seconds(&spans, Coverage::Empty);
+        let failed = seconds(&spans, Coverage::Failed);
+        let awaiting = seconds(&spans, Coverage::AwaitingLive);
+        println!(
+            "{n}  held={held:.1}s empty={empty:.1}s failed={failed:.1}s awaiting={awaiting:.1}s requests={}",
+            snap.requests_issued
+        );
+        for span in spans
+            .iter()
+            .filter(|span| span.state != Coverage::Held && span.t1 - span.t0 >= 1.0)
+        {
+            println!(
+                "  {n} {:?} {:.1}s ending {:.1}s before now",
+                span.state,
+                span.t1 - span.t0,
+                now - span.t1
+            );
+        }
+        assert!(failed == 0.0, "{n} failed {failed:.1}s");
+        let older_end = now - grace;
+        // A server gap is Empty. Confirm each such span with dataselect, and
+        // require Held to cover every sample the server actually returned.
+        for span in spans.iter().filter(|span| {
+            span.state == Coverage::Empty && span.t1 - span.t0 >= 1.0 && span.t0 < older_end
+        }) {
+            let a = span.t0.max(window_t0);
+            let b = span.t1.min(older_end);
+            if b - a < 1.0 {
+                continue;
+            }
+            let got = client
+                .dataselect(&[qn_net::DataRequest::from_nslc(n, a, b)])
+                .unwrap_or_else(|e| panic!("{n} dataselect {a}..{b}: {e}"));
+            let samples = count_samples_in(&got, a, b);
+            assert!(
+                samples == 0,
+                "{n} Empty {:.1}s but dataselect returned {samples} samples",
+                b - a
+            );
+        }
+        let archive = client
+            .dataselect(&[qn_net::DataRequest::from_nslc(n, window_t0, older_end)])
+            .unwrap_or_else(|e| panic!("{n} dataselect archive: {e}"));
+        let mut server_samples = 0usize;
+        for trace in &archive {
+            for i in 0..trace.len() {
+                let ts = trace.time_at(i);
+                if ts < window_t0 || ts >= older_end {
+                    continue;
+                }
+                server_samples += 1;
+                let half = 0.5 / trace.rate.max(1.0);
+                let covered = spans.iter().any(|span| {
+                    span.state == Coverage::Held && ts + half >= span.t0 && ts - half < span.t1
+                });
+                assert!(
+                    covered,
+                    "{n} server sample at {ts} is not Held (held={held:.1}s empty={empty:.1}s)"
+                );
+            }
+        }
+        if server_samples > 0 {
+            with_archive += 1;
+        }
+    }
+    assert!(with_archive > 0, "no channel had archived data");
+    eng.shutdown();
+}

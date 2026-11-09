@@ -1,0 +1,1839 @@
+//! The running engine: one thread owns the [`ChannelStore`].
+//!
+//! Commands, SeedLink packets, finished FDSN jobs and a short tick all arrive
+//! on channels. The tick is the only place that calls [`ChannelStore::next_requests`].
+//! Archive reads and `INFO STREAMS` run on a small worker pool. Every "now"
+//! comes from the [`EngineClock`] passed to [`Engine::spawn`] — [`qn_net::NetClock`]
+//! in the app, [`ManualClock`] in tests.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
+
+use qn_core::{Epoch, Hypocenter, Nslc, Phase, Polarity, Station, StationId, Trace};
+use qn_locate::LocateConfig;
+use qn_magnitude::MagnitudeConfig;
+use qn_net::{
+    DataRequest, FdsnClient, SeedLinkConfig, SeedLinkEvent, SeedLinkHandle, StationQuery,
+    StreamInfo, StreamRequest,
+};
+use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
+use qn_pipeline::assoc::{AssocConfig, assoc_stations, associate};
+use qn_pipeline::autopick::{AutoPickConfig, auto_pick};
+use qn_pipeline::grouping::{GroupConfig, group_traces};
+use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
+use qn_pipeline::magnitude::compute_magnitudes;
+use qn_pipeline::models::{ModelChoice, ModelRegistry, TableProgress};
+use qn_pipeline::stations::StationIndex;
+use qn_velocity::{BuildParams, BundledModel};
+
+use crate::event::{
+    AutoOutcome, EditResult, EventSession, EventView, PickMethod, TableView, WindowData,
+    classify_window, missing_message,
+};
+use crate::frame::ArrivalMark;
+use crate::store::{ChannelStore, CoverageSpan, FetchError, FetchLimits, VisibleWindow};
+use crate::time_axis::TimeView;
+use crate::viewport::{
+    DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportSpec, Viewports, clamp_to_now,
+};
+
+const DEFAULT_TICK: Duration = Duration::from_millis(200);
+
+/// Something the engine can ask for the current time. No sockets.
+pub trait EngineClock: Send + Sync {
+    fn now(&self) -> Epoch;
+}
+
+impl EngineClock for qn_net::NetClock {
+    fn now(&self) -> Epoch {
+        qn_net::NetClock::now(self)
+    }
+}
+
+/// A clock tests set by hand. It never reads the wall clock.
+#[derive(Debug)]
+pub struct ManualClock {
+    now: Mutex<Epoch>,
+}
+
+impl ManualClock {
+    pub fn new(now: Epoch) -> Self {
+        Self {
+            now: Mutex::new(now),
+        }
+    }
+
+    pub fn set(&self, now: Epoch) {
+        *lock(&self.now) = now;
+    }
+
+    pub fn get(&self) -> Epoch {
+        *lock(&self.now)
+    }
+}
+
+impl EngineClock for ManualClock {
+    fn now(&self) -> Epoch {
+        self.get()
+    }
+}
+
+/// Where the engine connects. One source is active at a time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceConfig {
+    pub name: String,
+    /// SeedLink `host:port`.
+    pub seedlink: String,
+    /// FDSN base URL, without a trailing service path.
+    pub fdsn: String,
+    /// `INFO STREAMS`, then keep `TW.*.*.BH?` and `IU.TATO.00.BH?`.
+    /// On failure, subscribe [`taiwan_fallback_streams`].
+    pub discover_taiwan: bool,
+    /// Initial subscription when `discover_taiwan` is false.
+    pub streams: Vec<Nslc>,
+}
+
+impl SourceConfig {
+    /// EarthScope ring server and FDSN, with Taiwan discovery.
+    pub fn taiwan() -> Self {
+        Self {
+            name: "EarthScope".into(),
+            seedlink: qn_net::DEFAULT_SEEDLINK.into(),
+            fdsn: qn_net::EARTHSCOPE_FDSN.into(),
+            discover_taiwan: true,
+            streams: Vec::new(),
+        }
+    }
+}
+
+/// Knobs for the actor. [`EngineConfig::default`] is the product timing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineConfig {
+    pub tick: Duration,
+    pub workers: usize,
+    pub limits: FetchLimits,
+    pub connect_timeout: Duration,
+    pub seedlink_timeout: Duration,
+    pub seedlink_keepalive: Duration,
+    pub reconnect_min: Duration,
+    pub reconnect_max: Duration,
+    pub fdsn_timeout: Duration,
+    pub discover_timeout: Duration,
+    /// Minimum data-clock gap between [`EngineEvent::Problem`] emissions.
+    pub problem_interval: Duration,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            tick: DEFAULT_TICK,
+            workers: 4,
+            limits: FetchLimits::default(),
+            connect_timeout: Duration::from_secs(10),
+            seedlink_timeout: Duration::from_secs(120),
+            seedlink_keepalive: Duration::from_secs(30),
+            reconnect_min: Duration::from_secs(1),
+            reconnect_max: Duration::from_secs(60),
+            fdsn_timeout: Duration::from_secs(60),
+            discover_timeout: Duration::from_secs(90),
+            problem_interval: Duration::from_secs(1),
+        }
+    }
+}
+
+/// What the app asks the engine to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineCommand {
+    /// Connect this source. An existing source is disconnected first.
+    Connect(SourceConfig),
+    Disconnect,
+    /// Add channels to the subscription and restart SeedLink, resuming sequences.
+    Subscribe(Vec<Nslc>),
+    /// Drop channels from the subscription and restart SeedLink.
+    Unsubscribe(Vec<Nslc>),
+    /// Replace the fetch windows directly. Ignored while any viewport is set;
+    /// viewports own the windows then.
+    SetVisible(Vec<VisibleWindow>),
+    /// Insert or replace a viewport. The engine derives fetch windows from it.
+    SetViewport(ViewportSpec),
+    /// Drop a viewport. The last one clears the windows it had derived.
+    RemoveViewport(crate::viewport::ViewportId),
+    /// Freeze `[t0, t1]` into a new empty event. The window is clamped so it ends at now.
+    AnalyzeWindow {
+        channels: Vec<Nslc>,
+        t0: Epoch,
+        t1: Epoch,
+    },
+    /// Leave Analyze and drop the event. Monitor follows live viewports again.
+    CloseEvent,
+    PlacePick {
+        nslc: Nslc,
+        phase: Phase,
+        time: Epoch,
+    },
+    MovePick {
+        nslc: Nslc,
+        phase: Phase,
+        time: Epoch,
+    },
+    SetUncertainty {
+        nslc: Nslc,
+        phase: Phase,
+        uncertainty: f64,
+    },
+    SetPolarity {
+        nslc: Nslc,
+        phase: Phase,
+        polarity: Polarity,
+    },
+    SetWeight {
+        nslc: Nslc,
+        phase: Phase,
+        weight: u8,
+    },
+    DeletePick {
+        nslc: Nslc,
+        phase: Phase,
+    },
+    Undo,
+    Redo,
+    /// Pick the analyze window. PhaseNet is the default method.
+    AutoPick {
+        method: PickMethod,
+    },
+    Locate {
+        model: String,
+        station_terms: bool,
+    },
+    ComputeMagnitudes,
+    /// Queue 3-D travel-time tables for the event's stations. Locate uses the 1-D fallback until they exist.
+    BuildTables3d,
+    Shutdown,
+}
+
+/// SeedLink session phase for the active source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkPhase {
+    Connecting,
+    Connected,
+    Reconnecting,
+    Error,
+    Disconnected,
+}
+
+/// One channel's delay behind the clock: `now − newest sample end`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelLatency {
+    pub nslc: Nslc,
+    pub latency_s: f64,
+}
+
+/// Link counters for the last tick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkStats {
+    pub packets_per_s: f64,
+    pub latency: Vec<ChannelLatency>,
+    /// Middle of the finite delays. Even counts average the two middle values.
+    pub median_latency_s: Option<f64>,
+    /// Data-clock now, so the page can tick without its own wall clock.
+    pub now: Epoch,
+}
+
+/// Middle of the finite values. An even count averages the two middle ones.
+pub(crate) fn median_latency(values: &[f64]) -> Option<f64> {
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    finite.sort_by(f64::total_cmp);
+    let mid = finite.len() / 2;
+    if finite.len().is_multiple_of(2) {
+        Some((finite[mid - 1] + finite[mid]) / 2.0)
+    } else {
+        Some(finite[mid])
+    }
+}
+
+/// What the engine tells the app. `DataChanged` and `CoverageChanged` are
+/// coalesced to at most one of each per tick.
+#[derive(Clone, Debug)]
+pub enum EngineEvent {
+    Status {
+        source: String,
+        phase: LinkPhase,
+        detail: String,
+    },
+    StationsUpdated {
+        stations: Vec<Station>,
+    },
+    DataChanged {
+        nslcs: Vec<Nslc>,
+        version: u64,
+    },
+    CoverageChanged,
+    /// One viewport frame, in the versioned layout documented in `frame`.
+    Frame(Vec<u8>),
+    /// The whole event: mode, window, picks, origin, magnitudes, prerequisites.
+    EventChanged(Box<EventView>),
+    Stats(LinkStats),
+    /// A failure worth logging. Repeated failures inside [`EngineConfig::problem_interval`]
+    /// are counted and folded into the next line.
+    Problem {
+        message: String,
+    },
+}
+
+/// A point-in-time view. Queries are request/reply so they do not borrow the store.
+#[derive(Clone, Debug)]
+pub struct Inspect {
+    pub now: Epoch,
+    pub source: String,
+    pub phase: LinkPhase,
+    pub subscribed: Vec<Nslc>,
+    pub requests_issued: u64,
+    pub in_flight: usize,
+    /// Latest archive-request end the scheduler handed to a worker.
+    pub max_request_end: Option<Epoch>,
+}
+
+/// The engine thread has exited, or did not answer in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineStopped;
+
+impl std::fmt::Display for EngineStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("engine stopped")
+    }
+}
+
+impl std::error::Error for EngineStopped {}
+
+/// Handle to a running engine. Dropping it shuts the engine down and joins
+/// its threads.
+#[must_use = "dropping the handle stops the engine"]
+pub struct EngineHandle {
+    tx: Sender<Msg>,
+    events: Receiver<EngineEvent>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Spawns the engine thread and its fetch workers.
+pub struct Engine;
+
+impl Engine {
+    pub fn spawn(config: EngineConfig, clock: Arc<dyn EngineClock>) -> EngineHandle {
+        let (cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let (job_tx, job_rx) = unbounded();
+        let (done_tx, done_rx) = unbounded();
+        let workers_n = config.workers.max(1);
+        let mut workers = Vec::with_capacity(workers_n);
+        for i in 0..workers_n {
+            let rx = job_rx.clone();
+            let tx = done_tx.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("qn-fetch-{i}"))
+                .spawn(move || fetch_worker(rx, tx))
+                .expect("spawn fetch worker");
+            workers.push(handle);
+        }
+        drop(job_rx);
+        drop(done_tx);
+        let actor = Actor::new(config, clock, event_tx, job_tx, workers);
+        let thread = std::thread::Builder::new()
+            .name("qn-engine".into())
+            .spawn(move || actor.run(cmd_rx, done_rx))
+            .expect("spawn engine thread");
+        EngineHandle {
+            tx: cmd_tx,
+            events: event_rx,
+            thread: Mutex::new(Some(thread)),
+        }
+    }
+}
+
+impl EngineHandle {
+    /// Runs `cmd` on the engine thread and waits until it has been applied.
+    /// `Shutdown` also joins the thread.
+    pub fn send(&self, cmd: EngineCommand) -> Result<(), EngineStopped> {
+        if matches!(cmd, EngineCommand::Shutdown) {
+            self.shutdown();
+            return Ok(());
+        }
+        self.roundtrip(cmd)
+    }
+
+    pub fn events(&self) -> Receiver<EngineEvent> {
+        self.events.clone()
+    }
+
+    pub fn coverage(
+        &self,
+        nslc: &Nslc,
+        t0: Epoch,
+        t1: Epoch,
+    ) -> Result<Vec<CoverageSpan>, EngineStopped> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(Msg::Coverage {
+                nslc: nslc.clone(),
+                t0,
+                t1,
+                reply,
+            })
+            .map_err(|_| EngineStopped)?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| EngineStopped)
+    }
+
+    pub fn inspect(&self) -> Result<Inspect, EngineStopped> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(Msg::Inspect(reply))
+            .map_err(|_| EngineStopped)?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| EngineStopped)
+    }
+
+    pub fn samples(&self, nslc: &Nslc) -> Result<usize, EngineStopped> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(Msg::Samples {
+                nslc: nslc.clone(),
+                reply,
+            })
+            .map_err(|_| EngineStopped)?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| EngineStopped)
+    }
+
+    /// The viewport's window at the engine clock, after clamping.
+    pub fn viewport_window(&self, id: &str) -> Result<Option<TimeView>, EngineStopped> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(Msg::Viewport {
+                id: id.to_string(),
+                reply,
+            })
+            .map_err(|_| EngineStopped)?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| EngineStopped)
+    }
+
+    pub fn shutdown(&self) {
+        let (ack, _rx) = bounded(1);
+        let _ = self.tx.send(Msg::Cmd(EngineCommand::Shutdown, ack));
+        if let Some(thread) = lock(&self.thread).take() {
+            let _ = thread.join();
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        lock(&self.thread)
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+    }
+
+    fn roundtrip(&self, cmd: EngineCommand) -> Result<(), EngineStopped> {
+        let (ack, rx) = bounded(1);
+        self.tx
+            .send(Msg::Cmd(cmd, ack))
+            .map_err(|_| EngineStopped)?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| EngineStopped)
+    }
+}
+
+impl Drop for EngineHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// `TW.*.*.BH?` or `IU.TATO.00.BH?`. Other networks, location `10`, and
+/// non-broadband channels are left out.
+pub fn is_taiwan_stream(n: &Nslc) -> bool {
+    let bytes = n.cha.as_bytes();
+    let broadband = bytes.len() == 3
+        && bytes[0].eq_ignore_ascii_case(&b'B')
+        && bytes[1].eq_ignore_ascii_case(&b'H');
+    if !broadband {
+        return false;
+    }
+    if n.net.eq_ignore_ascii_case("TW") {
+        return true;
+    }
+    n.net.eq_ignore_ascii_case("IU") && n.sta.eq_ignore_ascii_case("TATO") && n.loc == "00"
+}
+
+/// Stations used when `INFO STREAMS` fails: the BATS broadband sites and
+/// `IU.TATO.00.BH?`.
+pub fn taiwan_fallback_streams() -> Vec<Nslc> {
+    const STATIONS: &[&str] = &["KMNB", "NACB", "SSLB", "TPUB", "TWGB", "YHNB", "YULB"];
+    let mut out = Vec::with_capacity(STATIONS.len() * 3 + 3);
+    for sta in STATIONS {
+        for cha in ["BHE", "BHN", "BHZ"] {
+            out.push(Nslc::new("TW", sta, "", cha));
+        }
+    }
+    for cha in ["BH1", "BH2", "BHZ"] {
+        out.push(Nslc::new("IU", "TATO", "00", cha));
+    }
+    out
+}
+
+/// The eight vertical channels of [`taiwan_fallback_streams`].
+pub fn taiwan_bhz() -> Vec<Nslc> {
+    taiwan_fallback_streams()
+        .into_iter()
+        .filter(|n| n.cha == "BHZ")
+        .collect()
+}
+
+enum Msg {
+    Cmd(EngineCommand, Sender<()>),
+    Coverage {
+        nslc: Nslc,
+        t0: Epoch,
+        t1: Epoch,
+        reply: Sender<Vec<CoverageSpan>>,
+    },
+    Inspect(Sender<Inspect>),
+    Samples {
+        nslc: Nslc,
+        reply: Sender<usize>,
+    },
+    Viewport {
+        id: String,
+        reply: Sender<Option<TimeView>>,
+    },
+}
+
+enum Job {
+    Fetch {
+        id: u64,
+        client: Box<FdsnClient>,
+        reqs: Vec<DataRequest>,
+    },
+    Stations {
+        generation: u64,
+        client: Box<FdsnClient>,
+        query: StationQuery,
+    },
+    Discover {
+        generation: u64,
+        server: String,
+        timeout: Duration,
+    },
+}
+
+enum JobOut {
+    Fetch {
+        id: u64,
+        result: Result<Vec<Trace>, String>,
+    },
+    Stations {
+        generation: u64,
+        result: Result<Vec<Station>, String>,
+    },
+    Discover {
+        generation: u64,
+        result: Result<Vec<StreamInfo>, String>,
+    },
+}
+
+fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
+    while let Ok(job) = rx.recv() {
+        let out = match job {
+            Job::Fetch { id, client, reqs } => JobOut::Fetch {
+                id,
+                result: client.dataselect(&reqs).map_err(|e| e.to_string()),
+            },
+            Job::Stations {
+                generation,
+                client,
+                query,
+            } => JobOut::Stations {
+                generation,
+                result: client.stations(&query).map_err(|e| e.to_string()),
+            },
+            Job::Discover {
+                generation,
+                server,
+                timeout,
+            } => JobOut::Discover {
+                generation,
+                result: qn_net::list_streams(&server, timeout).map_err(|e| e.to_string()),
+            },
+        };
+        if tx.send(out).is_err() {
+            break;
+        }
+    }
+}
+
+struct Actor {
+    cfg: EngineConfig,
+    clock: Arc<dyn EngineClock>,
+    events: Sender<EngineEvent>,
+    store: ChannelStore,
+    jobs: Sender<Job>,
+    workers: Vec<JoinHandle<()>>,
+    source: Option<SourceConfig>,
+    generation: u64,
+    subscribed: Vec<Nslc>,
+    resume: HashMap<StationId, u32>,
+    link: Option<SeedLinkHandle>,
+    link_finished: bool,
+    phase: LinkPhase,
+    client: Option<FdsnClient>,
+    dirty: BTreeSet<Nslc>,
+    coverage_dirty: bool,
+    packets_tick: u64,
+    requests_issued: u64,
+    max_request_end: Option<Epoch>,
+    last_problem_at: Option<Epoch>,
+    suppressed: u32,
+    quit: bool,
+    viewports: Viewports,
+    /// Windows last written from [`Viewports`]. Empty when viewports are not in charge.
+    viewport_windows: Vec<VisibleWindow>,
+    session: EventSession,
+    stations: Vec<Station>,
+    stations_pending: bool,
+    registry: ModelRegistry,
+    /// Present once [`EngineCommand::BuildTables3d`] has opened a table cache.
+    tables: Option<ModelRegistry>,
+    phasenet: Option<Picker>,
+    stalta: Option<Picker>,
+}
+
+impl Actor {
+    fn new(
+        config: EngineConfig,
+        clock: Arc<dyn EngineClock>,
+        events: Sender<EngineEvent>,
+        jobs: Sender<Job>,
+        workers: Vec<JoinHandle<()>>,
+    ) -> Self {
+        let mut store = ChannelStore::new();
+        store.set_policy(config.limits.clone());
+        Self {
+            cfg: config,
+            clock,
+            events,
+            store,
+            jobs,
+            workers,
+            source: None,
+            generation: 0,
+            subscribed: Vec::new(),
+            resume: HashMap::new(),
+            link: None,
+            link_finished: false,
+            phase: LinkPhase::Disconnected,
+            client: None,
+            dirty: BTreeSet::new(),
+            coverage_dirty: false,
+            packets_tick: 0,
+            requests_issued: 0,
+            max_request_end: None,
+            last_problem_at: None,
+            suppressed: 0,
+            quit: false,
+            viewports: Viewports::default(),
+            viewport_windows: Vec::new(),
+            session: EventSession::default(),
+            stations: Vec::new(),
+            stations_pending: false,
+            registry: ModelRegistry::new(velocity_dir()),
+            tables: None,
+            phasenet: None,
+            stalta: None,
+        }
+    }
+
+    fn run(mut self, cmd_rx: Receiver<Msg>, done_rx: Receiver<JobOut>) {
+        let mut next_tick = Instant::now();
+        while !self.quit {
+            while let Ok(msg) = cmd_rx.try_recv() {
+                self.on_msg(msg);
+                if self.quit {
+                    break;
+                }
+            }
+            if self.quit {
+                break;
+            }
+            while let Ok(job) = done_rx.try_recv() {
+                self.on_job(job);
+            }
+            if let Some(rx) = self.link.as_ref().map(|h| h.events.clone()) {
+                while let Ok(ev) = rx.try_recv() {
+                    self.on_seedlink(ev);
+                }
+            }
+            if self.link.as_ref().is_some_and(|h| h.is_finished()) {
+                self.link_finished = true;
+            }
+            if self.link_finished {
+                self.reap_link();
+            }
+            if Instant::now() >= next_tick {
+                self.on_tick();
+                next_tick = Instant::now() + self.tick_period();
+            }
+            let wait = next_tick.saturating_duration_since(Instant::now());
+            let link_rx = self.link.as_ref().map(|h| h.events.clone());
+            let mut sel = crossbeam_channel::Select::new();
+            let _cmd = sel.recv(&cmd_rx);
+            let _job = sel.recv(&done_rx);
+            let _link = link_rx.as_ref().map(|rx| sel.recv(rx));
+            let _ = sel.ready_timeout(wait);
+        }
+        self.shutdown_threads(done_rx);
+    }
+
+    fn tick_period(&self) -> Duration {
+        if self.cfg.tick.is_zero() {
+            DEFAULT_TICK
+        } else {
+            self.cfg.tick
+        }
+    }
+
+    fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Cmd(cmd, ack) => {
+                // PhaseNet runs after the ack. The caller must not sit inside the
+                // 30 s round-trip while a whole window is picked.
+                let pick = matches!(cmd, EngineCommand::AutoPick { .. });
+                self.on_command(cmd);
+                let _ = ack.send(());
+                if pick {
+                    self.pump_autopick();
+                }
+            }
+            Msg::Coverage {
+                nslc,
+                t0,
+                t1,
+                reply,
+            } => {
+                let now = self.clock.now();
+                let _ = reply.send(self.store.coverage(&nslc, t0, t1, now));
+            }
+            Msg::Inspect(reply) => {
+                let _ = reply.send(self.inspect());
+            }
+            Msg::Samples { nslc, reply } => {
+                let n = self
+                    .store
+                    .buffer(&nslc)
+                    .map(qn_core::TraceBuffer::total_samples)
+                    .unwrap_or(0);
+                let _ = reply.send(n);
+            }
+            Msg::Viewport { id, reply } => {
+                let now = self.clock.now();
+                self.refresh_viewports(now);
+                let _ = reply.send(self.viewports.resolved(&id, now));
+            }
+        }
+    }
+
+    fn on_command(&mut self, cmd: EngineCommand) {
+        match cmd {
+            EngineCommand::Connect(src) => self.connect(src),
+            EngineCommand::Disconnect => self.disconnect(),
+            EngineCommand::Subscribe(nslcs) => self.subscribe(nslcs),
+            EngineCommand::Unsubscribe(nslcs) => self.unsubscribe(&nslcs),
+            EngineCommand::SetVisible(windows) => {
+                if self.viewports.is_empty() {
+                    self.store.set_visible(windows);
+                    self.coverage_dirty = true;
+                }
+            }
+            EngineCommand::SetViewport(spec) => {
+                if self.viewports.set(spec) {
+                    self.refresh_viewports(self.clock.now());
+                    self.emit_frames();
+                }
+            }
+            EngineCommand::RemoveViewport(id) => {
+                if self.viewports.remove(&id) {
+                    self.refresh_viewports(self.clock.now());
+                }
+            }
+            EngineCommand::AnalyzeWindow { channels, t0, t1 } => self.analyze(channels, t0, t1),
+            EngineCommand::CloseEvent => self.close_event(),
+            EngineCommand::PlacePick { nslc, phase, time } => {
+                let result = self.session.place(nslc, phase, time);
+                self.finish_edit(result);
+            }
+            EngineCommand::MovePick { nslc, phase, time } => {
+                let result = self.session.move_pick(&nslc, phase, time);
+                self.finish_edit(result);
+            }
+            EngineCommand::SetUncertainty {
+                nslc,
+                phase,
+                uncertainty,
+            } => {
+                let result = self.session.set_uncertainty(&nslc, phase, uncertainty);
+                self.finish_edit(result);
+            }
+            EngineCommand::SetPolarity {
+                nslc,
+                phase,
+                polarity,
+            } => {
+                let result = self.session.set_polarity(&nslc, phase, polarity);
+                self.finish_edit(result);
+            }
+            EngineCommand::SetWeight {
+                nslc,
+                phase,
+                weight,
+            } => {
+                let result = self.session.set_weight(&nslc, phase, weight);
+                self.finish_edit(result);
+            }
+            EngineCommand::DeletePick { nslc, phase } => {
+                let result = self.session.delete_pick(&nslc, phase);
+                self.finish_edit(result);
+            }
+            EngineCommand::Undo => {
+                let applied = self.session.undo();
+                self.finish_history(applied, "nothing to undo");
+            }
+            EngineCommand::Redo => {
+                let applied = self.session.redo();
+                self.finish_history(applied, "nothing to redo");
+            }
+            EngineCommand::AutoPick { method } => {
+                self.session.autopick = Some(method);
+                if self.session.window().is_none() {
+                    self.session.fail("open an analyze window first".into());
+                    self.emit_event();
+                }
+            }
+            EngineCommand::Locate {
+                model,
+                station_terms,
+            } => self.locate(model, station_terms),
+            EngineCommand::ComputeMagnitudes => self.compute_magnitudes(),
+            EngineCommand::BuildTables3d => self.build_tables(),
+            EngineCommand::Shutdown => self.quit = true,
+        }
+    }
+
+    fn connect(&mut self, src: SourceConfig) {
+        let old = self.source.as_ref().map(|s| s.name.clone());
+        self.stop_link();
+        self.resume.clear();
+        if let Some(name) = old {
+            self.phase = LinkPhase::Disconnected;
+            self.emit_status(&name, String::new());
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.subscribed.clear();
+        self.stations.clear();
+        self.stations_pending = false;
+        self.store.set_live(Vec::<Nslc>::new());
+        self.client = Some(FdsnClient::new(&src.fdsn).with_timeout(self.cfg.fdsn_timeout));
+        let discover = src.discover_taiwan;
+        let seedlink = src.seedlink.clone();
+        let streams = src.streams.clone();
+        self.source = Some(src);
+        if discover {
+            self.phase = LinkPhase::Connecting;
+            self.emit_status_current("discovering streams");
+            let _ = self.jobs.send(Job::Discover {
+                generation: self.generation,
+                server: seedlink,
+                timeout: self.cfg.discover_timeout,
+            });
+        } else {
+            self.subscribed = streams;
+            sort_unique(&mut self.subscribed);
+            self.start_link();
+            self.fetch_stations();
+        }
+    }
+
+    fn disconnect(&mut self) {
+        let name = self.source.as_ref().map(|s| s.name.clone());
+        self.stop_link();
+        self.generation = self.generation.wrapping_add(1);
+        self.subscribed.clear();
+        self.store.set_live(Vec::<Nslc>::new());
+        self.resume.clear();
+        self.client = None;
+        self.source = None;
+        if let Some(name) = name {
+            self.phase = LinkPhase::Disconnected;
+            self.emit_status(&name, String::new());
+        }
+    }
+
+    fn subscribe(&mut self, nslcs: Vec<Nslc>) {
+        let mut changed = false;
+        for n in nslcs {
+            if !self.subscribed.contains(&n) {
+                self.subscribed.push(n);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        sort_unique(&mut self.subscribed);
+        self.store.set_live(self.subscribed.clone());
+        if self.source.is_some() && self.link.is_some() {
+            self.start_link();
+        }
+    }
+
+    fn unsubscribe(&mut self, nslcs: &[Nslc]) {
+        let before = self.subscribed.len();
+        self.subscribed.retain(|n| !nslcs.contains(n));
+        if self.subscribed.len() == before {
+            return;
+        }
+        self.store.set_live(self.subscribed.clone());
+        if self.source.is_none() {
+            return;
+        }
+        if self.subscribed.is_empty() {
+            self.stop_link();
+            self.phase = LinkPhase::Disconnected;
+            self.emit_status_current("unsubscribed");
+        } else if self.link.is_some() {
+            self.start_link();
+        }
+    }
+
+    fn on_job(&mut self, job: JobOut) {
+        match job {
+            JobOut::Fetch { id, result } => self.on_fetch(id, result),
+            JobOut::Stations { generation, result } => self.on_stations(generation, result),
+            JobOut::Discover { generation, result } => self.on_discover(generation, result),
+        }
+    }
+
+    fn on_fetch(&mut self, id: u64, result: Result<Vec<Trace>, String>) {
+        let now = self.clock.now();
+        match result {
+            Ok(traces) => {
+                for t in &traces {
+                    self.dirty.insert(t.nslc.clone());
+                    self.viewports
+                        .note_samples(&t.nslc, t.start, t.end_exclusive());
+                }
+                self.store.apply_fetch_reply(id, traces, now);
+            }
+            Err(err) => {
+                self.problem(format!("archive request {id} failed: {err}"));
+                self.store.fetch_finished(id, Err(FetchError), now);
+            }
+        }
+        self.coverage_dirty = true;
+        self.pump_autopick();
+    }
+
+    fn on_stations(&mut self, generation: u64, result: Result<Vec<Station>, String>) {
+        if generation != self.generation {
+            return;
+        }
+        self.stations_pending = false;
+        match result {
+            Ok(stations) => {
+                self.stations = stations.clone();
+                self.emit(EngineEvent::StationsUpdated { stations });
+            }
+            Err(err) => self.problem(format!("station metadata: {err}")),
+        }
+        self.pump_autopick();
+    }
+
+    fn on_discover(&mut self, generation: u64, result: Result<Vec<StreamInfo>, String>) {
+        if generation != self.generation || self.source.is_none() {
+            return;
+        }
+        let streams = match result {
+            Ok(list) => list
+                .iter()
+                .filter(|s| s.kind == 'D' || s.kind == '\0')
+                .map(StreamInfo::nslc)
+                .filter(is_taiwan_stream)
+                .collect(),
+            Err(err) => {
+                self.problem(format!(
+                    "INFO STREAMS failed ({err}); using the fallback station list"
+                ));
+                taiwan_fallback_streams()
+            }
+        };
+        self.subscribed = streams;
+        sort_unique(&mut self.subscribed);
+        if self.subscribed.is_empty() {
+            self.phase = LinkPhase::Error;
+            self.emit_status_current("discovery returned no Taiwan streams");
+            self.problem("discovery returned no Taiwan streams".into());
+            return;
+        }
+        self.start_link();
+        self.fetch_stations();
+    }
+
+    fn on_seedlink(&mut self, ev: SeedLinkEvent) {
+        match ev {
+            SeedLinkEvent::Connected { .. } => {
+                self.phase = LinkPhase::Connected;
+                self.emit_status_current(String::new());
+            }
+            SeedLinkEvent::Data(trace) => {
+                let nslc = trace.nslc.clone();
+                let t0 = trace.start;
+                let t1 = trace.end_exclusive();
+                let now = self.clock.now();
+                self.viewports.note_samples(&nslc, t0, t1);
+                self.store.insert_live(trace, now);
+                self.dirty.insert(nslc);
+                self.coverage_dirty = true;
+                self.packets_tick += 1;
+            }
+            SeedLinkEvent::Disconnected { reason } => {
+                self.phase = LinkPhase::Reconnecting;
+                self.emit_status_current(reason);
+            }
+            SeedLinkEvent::Error(message) => {
+                let connection_failure = self
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| message.starts_with(s.seedlink.as_str()))
+                    && self.phase != LinkPhase::Connected;
+                if connection_failure {
+                    self.phase = LinkPhase::Error;
+                    self.emit_status_current(message.clone());
+                }
+                self.problem(message);
+            }
+            SeedLinkEvent::Stopped => self.link_finished = true,
+        }
+    }
+
+    fn refresh_viewports(&mut self, now: Epoch) {
+        if self.viewports.is_empty() {
+            if !self.viewport_windows.is_empty() {
+                self.viewport_windows.clear();
+                self.store.set_visible(Vec::new());
+                self.coverage_dirty = true;
+            }
+            return;
+        }
+        let windows = self.viewports.visible_windows(now);
+        let changed = windows != self.viewport_windows;
+        self.viewport_windows = windows.clone();
+        self.store.set_visible(windows);
+        if changed {
+            self.coverage_dirty = true;
+        }
+    }
+
+    fn on_tick(&mut self) {
+        let now = self.clock.now();
+        self.refresh_viewports(now);
+        if let Some(client) = self.client.clone() {
+            let reqs = self.store.next_requests(now, &self.cfg.limits);
+            if !reqs.is_empty() {
+                self.coverage_dirty = true;
+            }
+            for req in reqs {
+                self.requests_issued += 1;
+                self.max_request_end = Some(match self.max_request_end {
+                    Some(end) => end.max(req.t1),
+                    None => req.t1,
+                });
+                let data_reqs = req
+                    .nslcs
+                    .iter()
+                    .map(|n| DataRequest::from_nslc(n, req.t0, req.t1))
+                    .collect();
+                if self
+                    .jobs
+                    .send(Job::Fetch {
+                        id: req.id,
+                        client: Box::new(client.clone()),
+                        reqs: data_reqs,
+                    })
+                    .is_err()
+                {
+                    self.store.fetch_finished(req.id, Err(FetchError), now);
+                    self.problem("archive workers have stopped".into());
+                }
+            }
+        }
+        if !self.dirty.is_empty() {
+            let nslcs: Vec<Nslc> = self.dirty.iter().cloned().collect();
+            let version = nslcs
+                .iter()
+                .filter_map(|n| self.store.buffer(n).map(qn_core::TraceBuffer::version))
+                .max()
+                .unwrap_or(0);
+            self.dirty.clear();
+            self.emit(EngineEvent::DataChanged { nslcs, version });
+        }
+        self.emit_frames();
+        self.emit_stats(now);
+        self.pump_autopick();
+        self.refresh_tables();
+    }
+
+    fn emit_frames(&mut self) {
+        if self.coverage_dirty {
+            self.viewports.note_coverage();
+            self.coverage_dirty = false;
+            self.emit(EngineEvent::CoverageChanged);
+        }
+        let now = self.clock.now();
+        let overlay = self.session.overlay();
+        for bytes in self.viewports.poll_frames(&self.store, now, &overlay) {
+            self.emit(EngineEvent::Frame(bytes));
+        }
+    }
+
+    fn emit_stats(&mut self, now: Epoch) {
+        let dt = self.tick_period().as_secs_f64().max(1e-3);
+        let packets_per_s = self.packets_tick as f64 / dt;
+        self.packets_tick = 0;
+        let mut latency = Vec::new();
+        for n in &self.subscribed {
+            if let Some(end) = self.store.buffer(n).and_then(qn_core::TraceBuffer::end) {
+                latency.push(ChannelLatency {
+                    nslc: n.clone(),
+                    latency_s: now - end,
+                });
+            }
+        }
+        let median_latency_s = median_latency(
+            &latency
+                .iter()
+                .map(|item| item.latency_s)
+                .collect::<Vec<_>>(),
+        );
+        self.emit(EngineEvent::Stats(LinkStats {
+            packets_per_s,
+            latency,
+            median_latency_s,
+            now,
+        }));
+    }
+
+    fn start_link(&mut self) {
+        self.stop_link();
+        let Some(src) = self.source.clone() else {
+            return;
+        };
+        if self.subscribed.is_empty() {
+            self.phase = LinkPhase::Error;
+            self.emit_status(&src.name, "no streams".into());
+            return;
+        }
+        self.store.set_live(self.subscribed.clone());
+        let mut cfg = SeedLinkConfig::new(&src.seedlink, group_streams(&self.subscribed));
+        cfg.resume = self.resume.clone();
+        cfg.keepalive = self.cfg.seedlink_keepalive;
+        cfg.timeout = self.cfg.seedlink_timeout;
+        cfg.connect_timeout = self.cfg.connect_timeout;
+        cfg.reconnect_min = self.cfg.reconnect_min;
+        cfg.reconnect_max = self.cfg.reconnect_max;
+        self.phase = LinkPhase::Connecting;
+        self.emit_status(&src.name, String::new());
+        self.link = Some(qn_net::seedlink::spawn(cfg));
+    }
+
+    fn stop_link(&mut self) {
+        self.link_finished = false;
+        let Some(handle) = self.link.take() else {
+            return;
+        };
+        handle.stop();
+        let events = handle.events.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(20)) {
+                Ok(ev) => {
+                    let stopped = matches!(ev, SeedLinkEvent::Stopped);
+                    self.on_seedlink(ev);
+                    if stopped || handle.is_finished() {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) if handle.is_finished() => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        while let Ok(ev) = events.try_recv() {
+            self.on_seedlink(ev);
+        }
+        let seqs = handle.sequences();
+        handle.join();
+        if !seqs.is_empty() {
+            self.resume = seqs;
+        }
+        self.link_finished = false;
+    }
+
+    fn reap_link(&mut self) {
+        self.link_finished = false;
+        let Some(handle) = self.link.take() else {
+            return;
+        };
+        let events = handle.events.clone();
+        while let Ok(ev) = events.try_recv() {
+            self.on_seedlink(ev);
+        }
+        let seqs = handle.sequences();
+        handle.join();
+        if !seqs.is_empty() {
+            self.resume = seqs;
+        }
+        self.link_finished = false;
+    }
+
+    fn fetch_stations(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.subscribed.is_empty() {
+            return;
+        }
+        let mut nets: Vec<String> = self.subscribed.iter().map(|n| n.net.clone()).collect();
+        let mut stas: Vec<String> = self.subscribed.iter().map(|n| n.sta.clone()).collect();
+        nets.sort();
+        nets.dedup();
+        stas.sort();
+        stas.dedup();
+        let query = StationQuery {
+            network: Some(nets.join(",")),
+            station: Some(stas.join(",")),
+            channel: Some("BH?".into()),
+            ..StationQuery::default()
+        };
+        self.stations_pending = true;
+        if self
+            .jobs
+            .send(Job::Stations {
+                generation: self.generation,
+                client: Box::new(client),
+                query,
+            })
+            .is_err()
+        {
+            self.stations_pending = false;
+            self.problem("archive workers have stopped".into());
+        }
+    }
+
+    fn inspect(&self) -> Inspect {
+        Inspect {
+            now: self.clock.now(),
+            source: self
+                .source
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_default(),
+            phase: self.phase,
+            subscribed: self.subscribed.clone(),
+            requests_issued: self.requests_issued,
+            in_flight: self.store.in_flight(),
+            max_request_end: self.max_request_end,
+        }
+    }
+
+    fn problem(&mut self, message: String) {
+        let now = self.clock.now();
+        let gap = self.cfg.problem_interval.as_secs_f64();
+        if let Some(prev) = self.last_problem_at
+            && now - prev < gap
+        {
+            self.suppressed += 1;
+            return;
+        }
+        let text = if self.suppressed > 0 {
+            let n = self.suppressed;
+            self.suppressed = 0;
+            format!("{message} (+{n} similar)")
+        } else {
+            message
+        };
+        self.last_problem_at = Some(now);
+        self.emit(EngineEvent::Problem { message: text });
+    }
+
+    fn emit_status_current(&mut self, detail: impl Into<String>) {
+        let Some(name) = self.source.as_ref().map(|s| s.name.clone()) else {
+            return;
+        };
+        self.emit_status(&name, detail.into());
+    }
+
+    fn emit_status(&mut self, source: &str, detail: String) {
+        self.emit(EngineEvent::Status {
+            source: source.to_string(),
+            phase: self.phase,
+            detail,
+        });
+    }
+
+    fn emit_event(&mut self) {
+        let view = self.session.view();
+        self.emit(EngineEvent::EventChanged(Box::new(view)));
+    }
+
+    fn finish_edit(&mut self, result: EditResult) {
+        match result {
+            EditResult::Applied => self.viewports.note_event(),
+            EditResult::NotAnalyzing => {
+                self.session
+                    .set_message("open an analyze window first".into());
+            }
+            EditResult::Missing => self.session.set_message("no such pick".into()),
+        }
+        self.emit_event();
+        if result == EditResult::Applied {
+            self.emit_frames();
+        }
+    }
+
+    fn finish_history(&mut self, applied: bool, empty: &str) {
+        if applied {
+            self.viewports.note_event();
+        } else {
+            self.session.set_message(empty.into());
+        }
+        self.emit_event();
+        if applied {
+            self.emit_frames();
+        }
+    }
+
+    fn analyze(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch) {
+        let now = self.clock.now();
+        let view = clamp_to_now(TimeView { t0, t1 }, now);
+        self.session.open(channels.clone(), view.t0, view.t1);
+        let spec = ViewportSpec {
+            id: "analyze".into(),
+            rows: channels
+                .into_iter()
+                .map(|nslc| RowSpec {
+                    nslc,
+                    kind: RowKind::Wave,
+                })
+                .collect(),
+            window: TimeWindow::Fixed {
+                t0: view.t0,
+                t1: view.t1,
+            },
+            px_width: 800.0,
+            display: DisplayOptions::default(),
+        };
+        let _ = self.viewports.set(spec);
+        self.refresh_viewports(now);
+        self.emit_event();
+        self.emit_frames();
+    }
+
+    fn close_event(&mut self) {
+        self.session.close();
+        if self.viewports.remove("analyze") {
+            self.refresh_viewports(self.clock.now());
+        }
+        self.emit_event();
+    }
+
+    fn pump_autopick(&mut self) {
+        if self.session.autopick.is_none() {
+            return;
+        }
+        if self.stations.is_empty() && self.stations_pending {
+            if self.session.mark_loading() {
+                self.emit_event();
+            }
+            return;
+        }
+        match self.window_data() {
+            WindowData::Loading => {
+                if self.session.mark_loading() {
+                    self.emit_event();
+                }
+            }
+            WindowData::Missing(channels) => {
+                let message = if channels.is_empty() {
+                    "no channels in the analyze window".into()
+                } else {
+                    missing_message(&channels)
+                };
+                self.session.fail(message);
+                self.emit_event();
+            }
+            WindowData::Ready { missing } => {
+                if self.stations.is_empty() {
+                    self.session.fail("no station coordinates".into());
+                    self.emit_event();
+                    return;
+                }
+                let method = self.session.autopick.take().unwrap_or_default();
+                self.session.mark_pending("picking");
+                match self.run_pick(method) {
+                    Ok(outcome) => {
+                        self.session.apply_auto(outcome);
+                        if !missing.is_empty() {
+                            self.session.note(missing_message(&missing));
+                        }
+                    }
+                    Err(err) => self.session.fail(err),
+                }
+                self.viewports.note_event();
+                self.emit_event();
+                self.emit_frames();
+            }
+        }
+    }
+
+    fn window_data(&self) -> WindowData {
+        let Some((t0, t1)) = self.session.window() else {
+            return WindowData::Missing(Vec::new());
+        };
+        let now = self.clock.now();
+        classify_window(self.session.channels(), |nslc| {
+            self.store.coverage(nslc, t0, t1, now)
+        })
+    }
+
+    fn window_traces(&self) -> Vec<Trace> {
+        let Some((t0, t1)) = self.session.window() else {
+            return Vec::new();
+        };
+        let mut traces = Vec::new();
+        for nslc in self.session.channels() {
+            if let Some(buffer) = self.store.buffer(nslc) {
+                traces.extend(buffer.extract(t0, t1));
+            }
+        }
+        traces
+    }
+
+    fn run_pick(&mut self, method: PickMethod) -> Result<AutoOutcome, String> {
+        self.ensure_picker(method)?;
+        let Some((t0, t1)) = self.session.window() else {
+            return Err("open an analyze window first".into());
+        };
+        let traces = self.window_traces();
+        let instruments = group_traces(&traces, Some((t0, t1)), &GroupConfig::default())
+            .map_err(|err| err.to_string())?;
+        if instruments.is_empty() {
+            return Err(missing_message(self.session.channels()));
+        }
+        let idx = StationIndex::new(self.stations.clone());
+        let picks = {
+            let picker = match method {
+                PickMethod::StaLta => self.stalta.as_ref(),
+                PickMethod::PhaseNet => self.phasenet.as_ref(),
+            }
+            .ok_or_else(|| "picker was not built".to_string())?;
+            auto_pick(
+                picker,
+                &instruments,
+                Some(&idx),
+                None,
+                &AutoPickConfig {
+                    keep_curves: false,
+                    ..AutoPickConfig::default()
+                },
+            )
+            .picks
+        };
+        self.associate_picks(picks, &idx)
+    }
+
+    fn ensure_picker(&mut self, method: PickMethod) -> Result<(), String> {
+        match method {
+            PickMethod::StaLta if self.stalta.is_none() => {
+                let picker =
+                    StaLtaPicker::new(StaLtaConfig::default()).map_err(|err| err.to_string())?;
+                self.stalta = Some(Picker::from(picker));
+            }
+            PickMethod::PhaseNet if self.phasenet.is_none() => {
+                let path = phasenet_path();
+                let bytes = std::fs::read(&path)
+                    .map_err(|err| format!("PhaseNet model {}: {err}", path.display()))?;
+                let net = PhaseNet::from_onnx_bytes(&bytes, PhaseNetConfig::default())
+                    .map_err(|err| err.to_string())?;
+                self.phasenet = Some(Picker::from(net));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn associate_picks(
+        &self,
+        picks: Vec<qn_core::Pick>,
+        stations: &StationIndex,
+    ) -> Result<AutoOutcome, String> {
+        let total = picks.len();
+        if total == 0 {
+            return Ok(AutoOutcome {
+                picks,
+                rejected: 0,
+                events: 0,
+                start: None,
+            });
+        }
+        let model = self
+            .registry
+            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+            .map_err(|err| err.to_string())?;
+        let (list, _) = assoc_stations(&picks, stations);
+        let cfg = AssocConfig::default().around_stations(&list, 1.0);
+        let found = associate(&picks, stations, model.layered.as_ref(), None, &cfg)
+            .map_err(|err| err.to_string())?;
+        let events = found.len();
+        let Some(best) = found.into_iter().max_by(|a, b| {
+            a.score
+                .total_cmp(&b.score)
+                .then(a.picks.len().cmp(&b.picks.len()))
+        }) else {
+            return Ok(AutoOutcome {
+                picks: Vec::new(),
+                rejected: total,
+                events: 0,
+                start: None,
+            });
+        };
+        let rejected = total.saturating_sub(best.picks.len());
+        Ok(AutoOutcome {
+            picks: best.picks,
+            rejected,
+            events,
+            start: Some(Hypocenter {
+                time: best.origin_time,
+                lat: best.lat,
+                lon: best.lon,
+                depth_km: best.depth_km,
+            }),
+        })
+    }
+
+    fn locate(&mut self, model: String, station_terms: bool) {
+        if let Some(why) = self.session.locate_block() {
+            self.session.set_message(why);
+            self.emit_event();
+            return;
+        }
+        let choice = match model_choice(&model, station_terms) {
+            Ok(choice) => choice,
+            Err(err) => {
+                self.session.set_message(err);
+                self.emit_event();
+                return;
+            }
+        };
+        if choice.is_3d()
+            && let Some(registry) = &self.tables
+        {
+            let queued = registry.request_tables(&self.pick_stations());
+            let progress = table_view(registry.table_progress());
+            self.session
+                .set_tables(progress, queued > 0 || progress.pending > 0);
+        }
+        let resolved = {
+            let registry = if choice.is_3d() {
+                self.tables.as_ref().unwrap_or(&self.registry)
+            } else {
+                &self.registry
+            };
+            match registry.resolve(&choice) {
+                Ok(model) => model,
+                Err(err) => {
+                    self.session.fail(err.to_string());
+                    self.emit_event();
+                    return;
+                }
+            }
+        };
+        let stations = StationIndex::new(self.stations.clone());
+        let start = self.session.start();
+        match locate_with_model(
+            self.session.event(),
+            &stations,
+            &resolved,
+            &LocateConfig::default(),
+            start,
+        ) {
+            Ok(origin) => {
+                let arrivals = theoretical_arrivals(&resolved, &origin.hypo, &stations)
+                    .into_iter()
+                    .map(|arrival| {
+                        (
+                            arrival.receiver_id,
+                            ArrivalMark {
+                                phase: arrival.phase.to_string(),
+                                time: arrival.time,
+                            },
+                        )
+                    })
+                    .collect();
+                let fallback = choice.is_3d() && resolved.tables_ready() == 0;
+                self.session.set_origin(origin, arrivals, fallback);
+                self.viewports.note_event();
+                self.emit_event();
+                self.emit_frames();
+            }
+            Err(err) => {
+                self.session.fail(err.to_string());
+                self.emit_event();
+            }
+        }
+    }
+
+    fn compute_magnitudes(&mut self) {
+        if let Some(why) = self.session.magnitude_block() {
+            self.session.set_message(why);
+            self.emit_event();
+            return;
+        }
+        let resolved = match self
+            .registry
+            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+        {
+            Ok(model) => model,
+            Err(err) => {
+                self.session.fail(err.to_string());
+                self.emit_event();
+                return;
+            }
+        };
+        let traces = self.window_traces();
+        let magnitudes = compute_magnitudes(
+            self.session.event(),
+            &self.stations,
+            &traces,
+            Some(&resolved),
+            &[],
+            &MagnitudeConfig::default(),
+        );
+        self.session.set_magnitudes(magnitudes);
+        self.emit_event();
+    }
+
+    fn build_tables(&mut self) {
+        if self.tables.is_none() {
+            let dir = std::env::temp_dir().join("quakeneko-tt-cache");
+            match ModelRegistry::with_table_cache(velocity_dir(), dir, BuildParams::default(), 1) {
+                Ok(registry) => self.tables = Some(registry),
+                Err(err) => {
+                    self.session.set_message(err.to_string());
+                    self.emit_event();
+                    return;
+                }
+            }
+        }
+        let picked = self.pick_stations();
+        let stations = if picked.is_empty() {
+            self.stations.clone()
+        } else {
+            picked
+        };
+        if stations.is_empty() {
+            self.session
+                .set_message("no stations to build travel-time tables for".into());
+            self.emit_event();
+            return;
+        }
+        let Some(registry) = self.tables.as_ref() else {
+            return;
+        };
+        let queued = registry.request_tables(&stations);
+        let progress = table_view(registry.table_progress());
+        self.session.set_tables(progress, true);
+        self.session
+            .set_message(format!("building 3-D travel-time tables ({queued} queued)"));
+        self.emit_event();
+    }
+
+    fn refresh_tables(&mut self) {
+        let Some(progress) = self
+            .tables
+            .as_ref()
+            .map(|registry| registry.table_progress())
+        else {
+            return;
+        };
+        if self.session.tables_changed(table_view(progress)) {
+            self.emit_event();
+        }
+    }
+
+    fn pick_stations(&self) -> Vec<Station> {
+        let mut ids: Vec<StationId> = self
+            .session
+            .event()
+            .picks
+            .iter()
+            .map(|pick| pick.nslc.station_id())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        self.stations
+            .iter()
+            .filter(|station| ids.contains(&station.id))
+            .cloned()
+            .collect()
+    }
+
+    fn emit(&mut self, event: EngineEvent) {
+        if self.events.send(event).is_err() {
+            self.quit = true;
+        }
+    }
+
+    fn shutdown_threads(mut self, done_rx: Receiver<JobOut>) {
+        self.stop_link();
+        let (dummy, _) = unbounded();
+        drop(std::mem::replace(&mut self.jobs, dummy));
+        drop(done_rx);
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn velocity_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
+}
+
+fn phasenet_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/phasenet_ethz_100hz.onnx")
+}
+
+fn model_choice(name: &str, station_terms: bool) -> Result<ModelChoice, String> {
+    let name = if name.trim().is_empty() {
+        "taiwan_h14_1d"
+    } else {
+        name.trim()
+    };
+    let model =
+        BundledModel::from_name(name).ok_or_else(|| format!("unknown velocity model {name}"))?;
+    Ok(ModelChoice::new(model).with_terms(station_terms))
+}
+
+fn table_view(progress: TableProgress) -> TableView {
+    TableView {
+        requested: progress.requested,
+        ready: progress.ready,
+        pending: progress.pending,
+        building: progress.building,
+        failed: progress.failed,
+    }
+}
+
+fn group_streams(nslcs: &[Nslc]) -> Vec<StreamRequest> {
+    let mut ordered = nslcs.to_vec();
+    ordered.sort();
+    let mut out: Vec<StreamRequest> = Vec::new();
+    for n in ordered {
+        let sel = n.seedlink_selector();
+        if let Some(req) = out.iter_mut().find(|r| r.net == n.net && r.sta == n.sta) {
+            if !req.selectors.contains(&sel) {
+                req.selectors.push(sel);
+            }
+        } else {
+            out.push(StreamRequest::from_nslc(&n));
+        }
+    }
+    out
+}
+
+fn sort_unique(nslcs: &mut Vec<Nslc>) {
+    nslcs.sort();
+    nslcs.dedup();
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_latency_uses_the_middle_of_the_sorted_delays() {
+        assert_eq!(median_latency(&[]), None);
+        assert_eq!(median_latency(&[f64::NAN, f64::INFINITY]), None);
+        let odd = median_latency(&[3.0, 1.0, 2.0]).unwrap();
+        assert!((odd - 2.0).abs() < 1e-9);
+        let even = median_latency(&[4.0, 1.0, 3.0, 2.0]).unwrap();
+        assert!((even - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn taiwan_filter_keeps_only_the_broadband_set() {
+        assert!(is_taiwan_stream(&Nslc::new("TW", "NACB", "", "BHZ")));
+        assert!(is_taiwan_stream(&Nslc::new("TW", "TATO", "", "BHE")));
+        assert!(is_taiwan_stream(&Nslc::new("IU", "TATO", "00", "BH1")));
+        assert!(!is_taiwan_stream(&Nslc::new("IU", "TATO", "10", "BHZ")));
+        assert!(!is_taiwan_stream(&Nslc::new("IU", "TATO", "", "BHZ")));
+        assert!(!is_taiwan_stream(&Nslc::new("IU", "ANMO", "00", "BHZ")));
+        assert!(!is_taiwan_stream(&Nslc::new("TW", "NACB", "", "HHZ")));
+        assert!(!is_taiwan_stream(&Nslc::new("GE", "WLF", "", "BHZ")));
+    }
+
+    #[test]
+    fn fallback_lists_the_known_stations_and_tato() {
+        let streams = taiwan_fallback_streams();
+        for sta in ["KMNB", "NACB", "SSLB", "TPUB", "TWGB", "YHNB", "YULB"] {
+            assert!(streams.contains(&Nslc::new("TW", sta, "", "BHZ")), "{sta}");
+        }
+        assert!(streams.contains(&Nslc::new("IU", "TATO", "00", "BHZ")));
+        assert!(streams.iter().all(is_taiwan_stream));
+        assert!(streams.iter().all(|n| n.loc != "10"));
+        let bhz = taiwan_bhz();
+        assert_eq!(bhz.len(), 8);
+        assert!(bhz.iter().all(|n| n.cha == "BHZ"));
+    }
+
+    #[test]
+    fn selectors_for_one_station_are_grouped() {
+        let reqs = group_streams(&[
+            Nslc::new("TW", "NACB", "", "BHZ"),
+            Nslc::new("TW", "NACB", "", "BHE"),
+            Nslc::new("IU", "TATO", "00", "BHZ"),
+        ]);
+        assert_eq!(reqs.len(), 2);
+        let nacb = reqs.iter().find(|r| r.sta == "NACB").unwrap();
+        assert_eq!(nacb.net, "TW");
+        assert!(nacb.selectors.contains(&"--BHZ".to_string()));
+        assert!(nacb.selectors.contains(&"--BHE".to_string()));
+        let tato = reqs.iter().find(|r| r.sta == "TATO").unwrap();
+        assert_eq!(tato.selectors, vec!["00BHZ".to_string()]);
+    }
+
+    #[test]
+    fn manual_clock_stays_where_it_is_set() {
+        let clock = ManualClock::new(10.0);
+        assert_eq!(clock.now(), 10.0);
+        clock.set(12.5);
+        assert_eq!(EngineClock::now(&clock), 12.5);
+    }
+}

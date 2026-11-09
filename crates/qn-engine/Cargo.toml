@@ -1,0 +1,25 @@
+[package]
+name = "qn-engine"
+description = "QuakeNeko application core. The desktop shell displays; this crate owns the data."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+qn-core.workspace = true
+qn-mseed.workspace = true
+qn-net.workspace = true
+qn-dsp.workspace = true
+qn-magnitude.workspace = true
+qn-velocity.workspace = true
+qn-locate.workspace = true
+qn-picker.workspace = true
+qn-pipeline.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+toml.workspace = true

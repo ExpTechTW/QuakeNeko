@@ -1,0 +1,599 @@
+import { useEffect, useState, type ReactNode } from "react"
+import { Dialog } from "@base-ui/react/dialog"
+import { Menu } from "@base-ui/react/menu"
+import { Tooltip } from "@base-ui/react/tooltip"
+import {
+  DatabaseIcon,
+  LibraryIcon,
+  MenuIcon,
+  RadioIcon,
+  ScrollTextIcon,
+  SettingsIcon,
+} from "lucide-react"
+
+import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { Input } from "@/components/ui/input.tsx"
+import { useTheme } from "@/components/theme-provider.tsx"
+import type { Nslc, Station } from "@/engine/client.ts"
+import type { SessionState } from "@/engine/session.ts"
+import {
+  LOCALES,
+  fill,
+  translate,
+  writeLocale,
+  type Locale,
+} from "@/i18n/index.ts"
+import { formatClock } from "@/wave/interact.ts"
+import { cn } from "cn"
+
+type Drawer = "sources" | "catalog" | "log"
+type Modal = "about" | "palette" | "settings"
+type Mode = "monitor" | "analyze"
+
+const OFFSET_S = 8 * 3600
+
+export function Shell({
+  session,
+  clockAt,
+  locale,
+  onLocale,
+  version,
+  onConnect,
+  onDisconnect,
+  onQuit,
+  onLive,
+  onAddChannel,
+  children,
+}: {
+  session: SessionState
+  clockAt: number
+  locale: Locale
+  onLocale: (locale: Locale) => void
+  version: string
+  onConnect: () => void
+  onDisconnect: () => void
+  onQuit: () => void
+  onLive: () => void
+  onAddChannel: (nslc: Nslc) => void
+  children: ReactNode
+}) {
+  const t = (key: string) => translate(locale, key)
+  const { theme, setTheme } = useTheme()
+  const [drawer, setDrawer] = useState<Drawer | null>(null)
+  const [modal, setModal] = useState<Modal | null>(null)
+  const [mode, setMode] = useState<Mode>("monitor")
+  const [query, setQuery] = useState("")
+  const [stationQuery, setStationQuery] = useState("")
+  const [openStation, setOpenStation] = useState<string | null>(null)
+
+  function openDrawer(next: Drawer) {
+    setModal(null)
+    setDrawer((current) => (current === next ? null : next))
+  }
+
+  function openModal(next: Modal) {
+    setDrawer(null)
+    setModal(next)
+    setQuery("")
+  }
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDrawer(null)
+        setModal(null)
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault()
+        setDrawer(null)
+        setModal("palette")
+        setQuery("")
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [])
+
+  const commands = [
+    { id: "sources", label: t("action.show_sources"), run: () => openDrawer("sources") },
+    { id: "catalog", label: t("action.show_catalog"), run: () => openDrawer("catalog") },
+    { id: "log", label: t("action.show_log"), run: () => openDrawer("log") },
+    { id: "settings", label: t("action.settings"), run: () => openModal("settings") },
+    { id: "about", label: t("action.about"), run: () => openModal("about") },
+    { id: "connect", label: t("action.connect"), run: onConnect },
+    { id: "disconnect", label: t("action.disconnect"), run: onDisconnect },
+    { id: "live", label: t("action.follow_live"), run: onLive },
+    { id: "quit", label: t("action.quit"), run: onQuit },
+  ]
+
+  const shown = commands.filter((command) =>
+    command.label.toLowerCase().includes(query.trim().toLowerCase())
+  )
+  const phaseKey = `status.${session.phase}`
+  const phaseText = translate(locale, phaseKey)
+  const phase = phaseText === phaseKey ? session.phase : phaseText
+  const packets = fill(t("status.packets"), {
+    n: session.packetsPerS.toFixed(1),
+  })
+  const latency = fill(t("status.latency"), {
+    t:
+      session.medianLatencyS === null
+        ? "—"
+        : `${session.medianLatencyS.toFixed(1)} s`,
+  })
+  const stations = filterStations(session.stations, stationQuery)
+
+  return (
+    <Tooltip.Provider>
+      <div className="flex h-svh flex-col overflow-hidden bg-background text-foreground">
+        <header className="grid h-10 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b px-2">
+          <div className="flex min-w-0 items-center gap-1">
+            <Menu.Root key={modal ?? "menu"}>
+              <Menu.Trigger
+                data-ui="control"
+                aria-label="QuakeNeko"
+                className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
+              >
+                <MenuIcon />
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Positioner>
+                  <Menu.Popup className="z-50 min-w-36 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md">
+                    <Menu.Item
+                      className="cursor-default rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-muted"
+                      onClick={() => openModal("about")}
+                    >
+                      {t("action.about")}
+                    </Menu.Item>
+                    <Menu.Item
+                      className="cursor-default rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-muted"
+                      onClick={onQuit}
+                    >
+                      {t("action.quit")}
+                    </Menu.Item>
+                  </Menu.Popup>
+                </Menu.Positioner>
+              </Menu.Portal>
+            </Menu.Root>
+            <span data-ui="label" className="px-1 text-sm font-medium whitespace-nowrap">
+              QuakeNeko
+            </span>
+            <div className="flex items-center rounded-lg border p-0.5">
+              <Button
+                data-ui="control"
+                size="xs"
+                variant={mode === "monitor" ? "secondary" : "ghost"}
+                aria-pressed={mode === "monitor"}
+                onClick={() => setMode("monitor")}
+              >
+                {t("layout.monitor")}
+              </Button>
+              <Button
+                data-ui="control"
+                size="xs"
+                variant={mode === "analyze" ? "secondary" : "ghost"}
+                aria-pressed={mode === "analyze"}
+                title={t("tip.analyze")}
+                onClick={() => setMode("analyze")}
+              >
+                {t("layout.analyze")}
+              </Button>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-ui="control"
+            className={cn(
+              buttonVariants({ variant: "outline", size: "sm" }),
+              "max-w-72 justify-start text-muted-foreground"
+            )}
+            onClick={() => openModal("palette")}
+          >
+            ⌘K {t("palette.placeholder")}
+          </button>
+          <div className="flex items-center justify-end gap-1">
+            <Button
+              data-ui="control"
+              size="sm"
+              variant="outline"
+              onClick={() => openDrawer("sources")}
+            >
+              <RadioIcon />
+              <span className="whitespace-nowrap">{phase}</span>
+            </Button>
+            <Button
+              data-ui="control"
+              size="icon-sm"
+              variant="ghost"
+              aria-label={t("action.settings")}
+              onClick={() => openModal("settings")}
+            >
+              <SettingsIcon />
+            </Button>
+          </div>
+        </header>
+        <div className="flex min-h-0 flex-1">
+          <nav className="flex w-12 shrink-0 flex-col items-center gap-1 border-r py-2">
+            <RailButton
+              label={t("action.show_sources")}
+              pressed={drawer === "sources"}
+              onClick={() => openDrawer("sources")}
+              rail="sources"
+            >
+              <DatabaseIcon />
+            </RailButton>
+            <RailButton
+              label={t("action.show_catalog")}
+              pressed={drawer === "catalog"}
+              onClick={() => openDrawer("catalog")}
+              rail="catalog"
+            >
+              <LibraryIcon />
+            </RailButton>
+            <RailButton
+              label={t("action.show_log")}
+              pressed={drawer === "log"}
+              onClick={() => openDrawer("log")}
+              rail="log"
+            >
+              <ScrollTextIcon />
+            </RailButton>
+          </nav>
+          <div className="relative flex min-w-0 flex-1 flex-col">
+            {children}
+            {drawer ? (
+              <aside
+                data-overlay="drawer"
+                data-drawer={drawer}
+                className="absolute top-0 bottom-0 left-0 z-20 flex w-80 flex-col border-r bg-background"
+              >
+                <div className="flex h-8 shrink-0 items-center border-b px-3 text-sm font-medium">
+                  {t(`panel.${drawer}`)}
+                </div>
+                {drawer === "sources" ? (
+                  <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
+                    <div className="flex gap-1">
+                      <Button data-ui="control" size="sm" onClick={onConnect}>
+                        {t("action.connect")}
+                      </Button>
+                      <Button
+                        data-ui="control"
+                        size="sm"
+                        variant="outline"
+                        onClick={onDisconnect}
+                      >
+                        {t("action.disconnect")}
+                      </Button>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {session.source || "—"}
+                      {session.detail ? ` · ${session.detail}` : ""}
+                    </p>
+                    <Input
+                      data-ui="control"
+                      value={stationQuery}
+                      placeholder={t("sources.search_hint")}
+                      onChange={(event) => setStationQuery(event.target.value)}
+                    />
+                    <div className="min-h-0 flex-1 overflow-y-auto">
+                      {stations.length === 0 ? (
+                        <p className="px-1 text-sm text-muted-foreground">
+                          {stationQuery
+                            ? t("sources.no_match")
+                            : t("sources.no_stations")}
+                        </p>
+                      ) : (
+                        stations.map((station) => {
+                          const id = `${station.id.net}.${station.id.sta}`
+                          const open = openStation === id
+                          return (
+                            <div key={id} className="border-b">
+                              <button
+                                type="button"
+                                data-ui="control"
+                                className="flex h-8 w-full items-center px-1 text-left text-sm"
+                                onClick={() => setOpenStation(open ? null : id)}
+                              >
+                                <span className="whitespace-nowrap">
+                                  {station.id.net}.{station.id.sta}
+                                </span>
+                                {station.name ? (
+                                  <span className="ml-2 truncate text-muted-foreground">
+                                    {station.name}
+                                  </span>
+                                ) : null}
+                              </button>
+                              {open
+                                ? station.channels.map((channel) => (
+                                    <button
+                                      key={`${id}.${channel.loc}.${channel.cha}`}
+                                      type="button"
+                                      data-ui="control"
+                                      className="flex h-7 w-full items-center px-4 text-left text-xs text-muted-foreground"
+                                      onDoubleClick={() =>
+                                        onAddChannel({
+                                          net: station.id.net,
+                                          sta: station.id.sta,
+                                          loc: channel.loc,
+                                          cha: channel.cha,
+                                        })
+                                      }
+                                    >
+                                      {channel.loc} {channel.cha}
+                                    </button>
+                                  ))
+                                : null}
+                            </div>
+                          )
+                        })
+                      )}
+                    </div>
+                  </div>
+                ) : null}
+                {drawer === "catalog" ? (
+                  <p className="p-3 text-sm text-muted-foreground">{t("catalog.empty")}</p>
+                ) : null}
+                {drawer === "log" ? (
+                  <div className="min-h-0 flex-1 overflow-y-auto p-2 text-xs">
+                    {session.problems.length === 0 ? (
+                      <p className="text-muted-foreground">{t("log.empty")}</p>
+                    ) : (
+                      session.problems.map((message, index) => (
+                        <p key={`${index}-${message}`} className="py-0.5">
+                          {message}
+                        </p>
+                      ))
+                    )}
+                  </div>
+                ) : null}
+              </aside>
+            ) : null}
+          </div>
+        </div>
+        <footer className="flex h-7 shrink-0 items-center gap-4 border-t px-3 text-xs text-muted-foreground">
+          <span data-ui="label" className="whitespace-nowrap">
+            {packets}
+          </span>
+          <span data-ui="label" className="whitespace-nowrap">
+            {latency}
+          </span>
+          <span className="flex-1" />
+          <Clocks now={session.now} at={clockAt} offset={OFFSET_S} locale={locale} synced={session.ntpSynced} />
+        </footer>
+        {modal === "about" ? (
+          <ModalShell
+            name="about"
+            title={t("about.title")}
+            closeLabel={t("action.close")}
+            onClose={() => setModal(null)}
+          >
+            <p className="text-sm text-muted-foreground">
+              {t("about.version")} {version || "—"}
+            </p>
+          </ModalShell>
+        ) : null}
+        {modal === "settings" ? (
+          <ModalShell
+            name="settings"
+            title={t("action.settings")}
+            closeLabel={t("action.close")}
+            onClose={() => setModal(null)}
+          >
+            <p className="text-xs text-muted-foreground">{t("settings.theme")}</p>
+            <div className="flex gap-1">
+              {(["dark", "light", "system"] as const).map((item) => (
+                <Button
+                  key={item}
+                  data-ui="control"
+                  size="xs"
+                  variant={theme === item ? "secondary" : "outline"}
+                  aria-pressed={theme === item}
+                  onClick={() => setTheme(item)}
+                >
+                  {t(`settings.theme_${item}`)}
+                </Button>
+              ))}
+            </div>
+            <p className="mt-3 text-xs text-muted-foreground">{t("settings.language")}</p>
+            <div className="flex flex-wrap gap-1">
+              {LOCALES.map((item) => (
+                <Button
+                  key={item}
+                  data-ui="control"
+                  size="xs"
+                  variant={locale === item ? "secondary" : "outline"}
+                  aria-pressed={locale === item}
+                  onClick={() => {
+                    writeLocale(item)
+                    onLocale(item)
+                  }}
+                >
+                  {t(`lang.${item}`)}
+                </Button>
+              ))}
+            </div>
+          </ModalShell>
+        ) : null}
+        {modal === "palette" ? (
+          <ModalShell
+            name="palette"
+            title={t("action.palette")}
+            closeLabel={t("action.close")}
+            onClose={() => setModal(null)}
+          >
+            <Input
+              data-ui="control"
+              autoFocus
+              value={query}
+              placeholder={t("palette.placeholder")}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <div className="mt-2 max-h-64 overflow-y-auto">
+              {shown.length === 0 ? (
+                <p className="px-1 text-sm text-muted-foreground">{t("palette.no_results")}</p>
+              ) : (
+                shown.map((command) => (
+                  <button
+                    key={command.id}
+                    type="button"
+                    data-ui="control"
+                    data-command={command.id}
+                    className="flex h-8 w-full items-center rounded-md px-2 text-left text-sm hover:bg-muted"
+                    onClick={() => {
+                      setModal(null)
+                      command.run()
+                    }}
+                  >
+                    {command.label}
+                  </button>
+                ))
+              )}
+            </div>
+          </ModalShell>
+        ) : null}
+      </div>
+    </Tooltip.Provider>
+  )
+}
+
+function RailButton({
+  label,
+  pressed,
+  onClick,
+  rail,
+  children,
+}: {
+  label: string
+  pressed: boolean
+  onClick: () => void
+  rail: string
+  children: ReactNode
+}) {
+  return (
+    <Button
+      data-ui="control"
+      data-rail={rail}
+      size="icon-sm"
+      variant={pressed ? "secondary" : "ghost"}
+      aria-label={label}
+      aria-pressed={pressed}
+      onClick={onClick}
+    >
+      {children}
+    </Button>
+  )
+}
+
+function Clocks({
+  now,
+  at,
+  offset,
+  locale,
+  synced,
+}: {
+  now: number | null
+  at: number
+  offset: number
+  locale: Locale
+  synced: boolean
+}) {
+  const t = (key: string) => translate(locale, key)
+  const [tick, setTick] = useState(0)
+  useEffect(() => {
+    if (now === null) {
+      return undefined
+    }
+    let raf = 0
+    const loop = () => {
+      setTick((value) => value + 1)
+      raf = requestAnimationFrame(loop)
+    }
+    raf = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(raf)
+  }, [now])
+  const epoch =
+    now === null ? null : now + (at === 0 ? 0 : (performance.now() - at) / 1000)
+  void tick
+  const local = epoch === null ? "—" : formatClock(epoch, offset)
+  const utc = epoch === null ? "—" : formatClock(epoch, 0)
+  return (
+    <>
+      <span data-ui="label" className="whitespace-nowrap">
+        {t("clock.local")} {local}
+      </span>
+      <span data-ui="label" className="whitespace-nowrap">
+        {t("clock.utc")} {utc}
+      </span>
+      <span
+        data-ui="label"
+        aria-label={t("clock.ntp")}
+        className={cn(
+          "size-2 rounded-full",
+          synced ? "bg-primary" : "bg-muted-foreground"
+        )}
+      />
+    </>
+  )
+}
+
+function ModalShell({
+  name,
+  title,
+  closeLabel,
+  onClose,
+  children,
+}: {
+  name: string
+  title: string
+  closeLabel: string
+  onClose: () => void
+  children: ReactNode
+}) {
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) {
+          onClose()
+        }
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop className="fixed inset-0 z-40 bg-black/40" />
+        <Dialog.Popup
+          data-overlay="modal"
+          data-modal={name}
+          className="fixed top-1/2 left-1/2 z-50 w-96 max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 rounded-lg border bg-popover p-4 text-popover-foreground shadow-lg"
+        >
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <Dialog.Title className="text-sm font-medium">{title}</Dialog.Title>
+            <Dialog.Close
+              data-ui="control"
+              aria-label={closeLabel}
+              className={buttonVariants({ variant: "ghost", size: "xs" })}
+            >
+              {closeLabel}
+            </Dialog.Close>
+          </div>
+          {children}
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  )
+}
+
+function filterStations(stations: Station[], query: string): Station[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) {
+    return stations
+  }
+  return stations.filter((station) => {
+    const id = `${station.id.net}.${station.id.sta}`.toLowerCase()
+    if (id.includes(needle) || station.name.toLowerCase().includes(needle)) {
+      return true
+    }
+    return station.channels.some((channel) =>
+      `${channel.loc} ${channel.cha}`.toLowerCase().includes(needle)
+    )
+  })
+}
