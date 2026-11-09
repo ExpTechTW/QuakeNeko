@@ -857,3 +857,118 @@ test("an unreliable origin shows the warning", async ({ page }) => {
     "Unreliable location: errors undetermined"
   )
 })
+
+async function placePicks(page: Page) {
+  return page.evaluate(() =>
+    (window.__QN_ENGINE?.events ?? []).flatMap((item) =>
+      item.type === "place_pick" ? [item] : []
+    )
+  )
+}
+
+async function tickXs(page: Page) {
+  return page.locator("[data-tick]").evaluateAll((nodes) =>
+    nodes.map((node) => node.getBoundingClientRect().x)
+  )
+}
+
+test("armed P places a pick without panning, and keys follow the crosshair", async ({
+  page,
+}) => {
+  const file = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), "fixtures/live-120s.bin")
+  )
+  const frame = decodeFrame(file)
+  const span = frame.t1 - frame.t0
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await openInspector(page)
+  await page.locator("[data-pick-tool=P]").click()
+  await expect(page.locator("[data-pick-tool=P]")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  const plot = await page.locator("[data-plot]").boundingBox()
+  if (!plot) {
+    throw new Error("missing plot")
+  }
+  const rowCount = await page.locator("[data-row]").count()
+  const x = plot.x + plot.width * 0.4
+  const y = plot.y + ((2 + 0.5) / rowCount) * plot.height
+  const before = await tickXs(page)
+  expect(before.length).toBeGreaterThan(0)
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 70, y, { steps: 4 })
+  await page.mouse.up()
+  const after = await tickXs(page)
+  expect(after).toHaveLength(before.length)
+  for (let i = 0; i < before.length; i += 1) {
+    expect(Math.abs((after[i] ?? 0) - (before[i] ?? 0))).toBeLessThanOrEqual(1)
+  }
+  const placed = await placePicks(page)
+  expect(placed).toHaveLength(1)
+  expect(placed[0]?.phase).toBe("P")
+  expect(placed[0]?.nslc).toEqual({
+    net: "TW",
+    sta: "SSLB",
+    loc: "",
+    cha: "BHZ",
+  })
+  const expected = frame.t0 + ((x - plot.x) / plot.width) * span
+  expect(Math.abs((placed[0]?.time ?? 0) - expected)).toBeLessThanOrEqual(
+    span / plot.width
+  )
+
+  await page.keyboard.press("Escape")
+  await expect(page.locator("[data-pick-tool=cursor]")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await page.mouse.click(x, y)
+  expect(await placePicks(page)).toHaveLength(1)
+
+  const xS = plot.x + plot.width * 0.62
+  const yS = plot.y + ((3 + 0.5) / rowCount) * plot.height
+  await page.mouse.move(xS, yS)
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)))
+  )
+  await page.keyboard.press("s")
+  const picks = await placePicks(page)
+  expect(picks).toHaveLength(2)
+  expect(picks[1]?.phase).toBe("S")
+  expect(picks[1]?.nslc).toEqual({
+    net: "TW",
+    sta: "TPUB",
+    loc: "",
+    cha: "BHZ",
+  })
+  const expectedS = frame.t0 + ((xS - plot.x) / plot.width) * span
+  expect(Math.abs((picks[1]?.time ?? 0) - expectedS)).toBeLessThanOrEqual(
+    span / plot.width
+  )
+})
+
+test("monitor has no pick tools and p does not place", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await expect(page.locator("[data-pick-tool]")).toHaveCount(0)
+  const plot = await page.locator("[data-plot]").boundingBox()
+  if (!plot) {
+    throw new Error("missing plot")
+  }
+  const rowCount = await page.locator("[data-row]").count()
+  await page.mouse.move(
+    plot.x + plot.width * 0.4,
+    plot.y + ((2 + 0.5) / rowCount) * plot.height
+  )
+  await page.keyboard.press("p")
+  expect(await placePicks(page)).toEqual([])
+})

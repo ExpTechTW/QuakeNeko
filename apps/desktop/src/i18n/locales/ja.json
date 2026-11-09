@@ -123,5 +123,6 @@
   "inspector.col_weight": "重み",
   "inspector.unreliable_rms": "信頼できない決定：RMS が大きすぎます",
   "inspector.unreliable_errors": "信頼できない決定：誤差を求められません",
-  "inspector.undetermined": "決定できません"
+  "inspector.undetermined": "決定できません",
+  "waves.tool_cursor": "カーソル"
 }

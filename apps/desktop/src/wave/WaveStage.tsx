@@ -39,6 +39,7 @@ export function WaveStage({
   analyzing,
   visibleEdgesRef,
   onAnalyzeWindow,
+  onPlacePick,
 }: {
   engine: EngineClient
   frame: Frame | null
@@ -52,6 +53,7 @@ export function WaveStage({
   analyzing: boolean
   visibleEdgesRef: RefObject<{ left: number; span: number }>
   onAnalyzeWindow: (t0: number, t1: number) => void
+  onPlacePick: (row: number, phase: "P" | "S", time: number) => void
 }) {
   const t = (key: string) => translate(locale, key)
   const [hover, setHover] = useState<number | null>(null)
@@ -67,7 +69,12 @@ export function WaveStage({
     time: number
     row: number
   } | null>(null)
+  const [tool, setTool] = useState<"cursor" | "P" | "S">("cursor")
   const plotRef = useRef<HTMLDivElement>(null)
+  const crosshairRef = useRef(crosshair)
+  crosshairRef.current = crosshair
+  const onPlacePickRef = useRef(onPlacePick)
+  onPlacePickRef.current = onPlacePick
   const edgesRef = useRef({ left: 0, span: 120 })
   const drag = useRef<{ x: number; left: number; span: number } | null>(null)
   const onTimeWindowRef = useRef(onTimeWindow)
@@ -149,6 +156,49 @@ export function WaveStage({
     return () => node.removeEventListener("wheel", onWheel)
   }, [])
 
+  useEffect(() => {
+    if (!analyzing) {
+      setTool("cursor")
+    }
+  }, [analyzing])
+
+  useEffect(() => {
+    if (!analyzing) {
+      return undefined
+    }
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      if (event.key === "Escape") {
+        setTool("cursor")
+        return
+      }
+      const phase =
+        event.key === "p" || event.key === "P"
+          ? "P"
+          : event.key === "s" || event.key === "S"
+            ? "S"
+            : null
+      if (!phase) {
+        return
+      }
+      const hit = crosshairRef.current
+      if (!hit) {
+        return
+      }
+      onPlacePickRef.current(hit.row, phase, hit.time)
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [analyzing])
+
   function changeSpan(factor: number) {
     if (timeWindow.kind === "live") {
       onTimeWindow({
@@ -185,6 +235,28 @@ export function WaveStage({
           tip={t("tip.canvas_helicorder")}
         />
         <DisabledView label={t("panel.map")} tip={t("tip.canvas_map")} />
+        {analyzing ? (
+          <div className="ml-1 flex items-center rounded-lg border p-0.5">
+            {(
+              [
+                ["cursor", t("waves.tool_cursor")],
+                ["P", "P"],
+                ["S", "S"],
+              ] as const
+            ).map(([value, label]) => (
+              <Button
+                key={value}
+                size="xs"
+                variant={tool === value ? "secondary" : "ghost"}
+                data-pick-tool={value}
+                aria-pressed={tool === value}
+                onClick={() => setTool(value)}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+        ) : null}
         <div className="flex-1" />
         <Menu.Root>
           <Menu.Trigger
@@ -299,6 +371,32 @@ export function WaveStage({
               if (event.button !== 0) {
                 return
               }
+              if (analyzing && tool !== "cursor") {
+                const rect = event.currentTarget.getBoundingClientRect()
+                if (
+                  !frame ||
+                  rect.width <= 0 ||
+                  rect.height <= 0 ||
+                  frame.rows.length === 0
+                ) {
+                  return
+                }
+                const fraction = (event.clientX - rect.left) / rect.width
+                const time =
+                  edgesRef.current.left + fraction * edgesRef.current.span
+                const row = Math.min(
+                  frame.rows.length - 1,
+                  Math.max(
+                    0,
+                    Math.floor(
+                      ((event.clientY - rect.top) / rect.height) *
+                        frame.rows.length
+                    )
+                  )
+                )
+                onPlacePick(row, tool, time)
+                return
+              }
               event.currentTarget.setPointerCapture(event.pointerId)
               drag.current = {
                 x: event.clientX,
@@ -335,18 +433,21 @@ export function WaveStage({
                   )
                 )
               )
-              setCrosshair({
+              const next = {
                 x: event.clientX - rect.left,
                 y: event.clientY - rect.top,
                 time,
                 row,
-              })
+              }
+              crosshairRef.current = next
+              setCrosshair(next)
             }}
             onPointerUp={() => {
               drag.current = null
             }}
             onPointerLeave={() => {
               drag.current = null
+              crosshairRef.current = null
               setCrosshair(null)
             }}
           >

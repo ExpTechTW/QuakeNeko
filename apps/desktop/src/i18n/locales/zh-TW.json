@@ -123,5 +123,6 @@
   "inspector.col_weight": "權重",
   "inspector.unreliable_rms": "定位不可靠：RMS 過大",
   "inspector.unreliable_errors": "定位不可靠：誤差無法求出",
-  "inspector.undetermined": "無法求出"
+  "inspector.undetermined": "無法求出",
+  "waves.tool_cursor": "游標"
 }

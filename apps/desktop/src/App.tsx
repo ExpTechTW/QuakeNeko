@@ -196,6 +196,17 @@ export function App({
               t1,
             })
           }}
+          onPlacePick={(row, phase, time) => {
+            const r = rows[row]
+            if (r) {
+              void engine.event({
+                type: "place_pick",
+                nslc: r.nslc,
+                phase,
+                time,
+              })
+            }
+          }}
         />
         {analyzing && event ? (
           <Inspector

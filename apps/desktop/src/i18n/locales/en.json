@@ -123,5 +123,6 @@
   "inspector.col_weight": "Weight",
   "inspector.unreliable_rms": "Unreliable location: RMS too large",
   "inspector.unreliable_errors": "Unreliable location: errors undetermined",
-  "inspector.undetermined": "Undetermined"
+  "inspector.undetermined": "Undetermined",
+  "waves.tool_cursor": "Cursor"
 }
