@@ -132,5 +132,11 @@
   "inspector.unreliable_rms": "Unreliable location: RMS too large",
   "inspector.unreliable_errors": "Unreliable location: errors undetermined",
   "inspector.undetermined": "Undetermined",
+  "heli.channel": "Channel",
+  "heli.hours": "{n} h",
+  "heli.line_length": "Line length",
+  "heli.minutes": "{n} min",
+  "heli.span": "Total span",
+  "heli.waiting": "Waiting for the station list…",
   "waves.tool_cursor": "Cursor"
 }

@@ -39,6 +39,15 @@ export interface Row {
   samples: Float32Array
 }
 
+/** Present only on helicorder frames. Times in `lines` are UTC epoch seconds. */
+export interface HelicorderLayout {
+  lineS: number
+  lines: number[]
+  nowLine: number | null
+  nowOffsetS: number | null
+  half: number
+}
+
 export interface Frame {
   viewport: string
   now: number
@@ -48,6 +57,7 @@ export interface Frame {
   k0: number
   rows: Row[]
   ticks: Tick[]
+  helicorder?: HelicorderLayout
 }
 
 interface RowJson {
@@ -69,6 +79,14 @@ interface TickJson {
   label: string | null
 }
 
+interface HelicorderJson {
+  line_s: number
+  lines: number[]
+  now_line: number | null
+  now_offset_s: number | null
+  half: number
+}
+
 interface MetaJson {
   viewport: string
   now: number
@@ -78,6 +96,7 @@ interface MetaJson {
   k0: number
   rows: RowJson[]
   ticks: TickJson[]
+  helicorder?: HelicorderJson | null
 }
 
 const MAGIC = "QNFR"
@@ -170,7 +189,7 @@ export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
   if (cursor !== samples.length) {
     throw new Error("frame payload does not match the rows")
   }
-  return {
+  const frame: Frame = {
     viewport: meta.viewport,
     now: meta.now,
     t0: meta.t0,
@@ -180,6 +199,16 @@ export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
     rows,
     ticks: meta.ticks,
   }
+  if (meta.helicorder) {
+    frame.helicorder = {
+      lineS: meta.helicorder.line_s,
+      lines: meta.helicorder.lines,
+      nowLine: meta.helicorder.now_line,
+      nowOffsetS: meta.helicorder.now_offset_s,
+      half: meta.helicorder.half,
+    }
+  }
+  return frame
 }
 
 /** Seconds of one coverage state inside a row. */

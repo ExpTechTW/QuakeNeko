@@ -23,6 +23,7 @@ import { Inspector } from "@/event/Inspector.tsx"
 import { MapStage } from "@/map/MapStage.tsx"
 import { Shell } from "@/shell/Shell.tsx"
 import { ViewBar, type StageView } from "@/shell/ViewBar.tsx"
+import { HelicorderStage } from "@/wave/HelicorderStage.tsx"
 import { WaveStage } from "@/wave/WaveStage.tsx"
 import { cn } from "cn"
 
@@ -55,6 +56,8 @@ export function App({
   const [clockAt, setClockAt] = useState(0)
   const [frame, setFrame] = useState<Frame | null>(null)
   const [arrivedAt, setArrivedAt] = useState(0)
+  const [heliFrame, setHeliFrame] = useState<Frame | null>(null)
+  const [heliArrivedAt, setHeliArrivedAt] = useState(0)
   const [width, setWidth] = useState(0)
   const [rows, setRows] = useState<RowSpec[]>(() => taiwanBhzRows())
   const [filter, setFilter] = useState<WaveFilter>("none")
@@ -107,8 +110,13 @@ export function App({
       }
       try {
         const next = decodeFrame(bytes)
-        setFrame(next)
-        setArrivedAt(performance.now())
+        if (next.helicorder) {
+          setHeliFrame(next)
+          setHeliArrivedAt(performance.now())
+        } else {
+          setFrame(next)
+          setArrivedAt(performance.now())
+        }
       } catch (error) {
         reportToEngine("error", String(error))
       }
@@ -258,6 +266,21 @@ export function App({
                   stations={session.stations}
                   origin={event?.origin ?? null}
                   visible={view === "map"}
+                />
+              </div>
+            ) : null}
+            {view === "helicorder" ? (
+              <div className="absolute inset-0">
+                <HelicorderStage
+                  engine={engine}
+                  frame={heliFrame}
+                  arrivedAt={heliArrivedAt}
+                  locale={locale}
+                  stations={session.stations}
+                  onOpenWaves={(t) => {
+                    setTimeWindow({ kind: "fixed", t0: t - 60, t1: t + 60 })
+                    setView("waves")
+                  }}
                 />
               </div>
             ) : null}

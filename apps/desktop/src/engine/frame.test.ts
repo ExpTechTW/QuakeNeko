@@ -44,6 +44,7 @@ it("decodes the golden frame field for field without copying samples", () => {
   expect(row.coverage).toEqual([{ state: "held", t0: 900, t1: 1000 }])
   expect(row.picks).toEqual([])
   expect(row.arrivals).toEqual([])
+  expect(frame.helicorder).toBeUndefined()
   expect(Array.from(row.samples)).toEqual([1, 2.5, -3, 4])
   expect(row.samples.buffer).toBe(buffer)
   expect(coverageSeconds(row, "held")).toBe(100)
@@ -120,4 +121,73 @@ it("decodes picks and arrivals, and defaults when they are omitted", () => {
     { phase: "S", time: 170 },
   ])
   expect(Array.from(marked.rows[0].samples)).toEqual([1, 2])
+})
+
+it("decodes a helicorder block and leaves it off wave frames", () => {
+  const row = {
+    label: "08:00",
+    rate: 20,
+    y_min: -1,
+    y_max: 1,
+    latency_s: null,
+    mode: "columns",
+    count: 1,
+    coverage: [{ state: "held", t0: 0, t1: 1 }],
+  }
+  const meta = {
+    viewport: "main",
+    now: 200,
+    t0: 0,
+    t1: 900,
+    dt: 1,
+    k0: 0,
+    rows: [row],
+    ticks: [{ t: 0, major: true, label: "0" }],
+  }
+  const wave = decodeFrame(encodeFrame(meta, [1, 2]))
+  expect(wave.helicorder).toBeUndefined()
+
+  const heli = decodeFrame(
+    encodeFrame(
+      {
+        ...meta,
+        viewport: "helicorder",
+        rows: [row, { ...row, label: "08:15" }],
+        helicorder: {
+          line_s: 900,
+          lines: [100, 1000],
+          now_line: 1,
+          now_offset_s: 30,
+          half: 2.5,
+        },
+      },
+      [1, 2, 3, 4]
+    )
+  )
+  expect(heli.helicorder).toEqual({
+    lineS: 900,
+    lines: [100, 1000],
+    nowLine: 1,
+    nowOffsetS: 30,
+    half: 2.5,
+  })
+  expect(Array.from(heli.rows[1]?.samples ?? [])).toEqual([3, 4])
+
+  const idle = decodeFrame(
+    encodeFrame(
+      {
+        ...meta,
+        helicorder: {
+          line_s: 600,
+          lines: [50],
+          now_line: null,
+          now_offset_s: null,
+          half: 1,
+        },
+      },
+      [1, 2]
+    )
+  )
+  expect(idle.helicorder?.nowLine).toBeNull()
+  expect(idle.helicorder?.nowOffsetS).toBeNull()
 })

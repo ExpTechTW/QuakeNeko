@@ -25,7 +25,12 @@ uniform float uBottom;
 uniform float uTop;
 uniform float uPixelY;
 uniform float uPixelX;
+uniform float uSkipNaN;
 void main() {
+  if (uSkipNaN > 0.5 && (isnan(aLoHi.x) || isnan(aLoHi.y))) {
+    gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+    return;
+  }
   // At least one device pixel wide: a narrower quad can miss every pixel centre.
   float width = max(uColW, uPixelX);
   float x = uCol0 + (float(gl_InstanceID) + 0.5) * uColW + (aCorner.x - 0.5) * width;
@@ -230,6 +235,8 @@ export class GlPlot {
     if (window.__QN_READBACK) {
       window.__QN_GL = gl
     }
+    ;(canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }).__qnGl =
+      gl
     this.device = new WebGlDevice(gl)
     this.columns = program(gl, COLUMN_VS, TRACE_FS)
     this.lines = program(gl, LINE_VS, TRACE_FS)
@@ -309,6 +316,54 @@ export class GlPlot {
     return true
   }
 
+  /**
+   * One line per row, sharing `helicorder.half`. Traces may cross into
+   * neighbouring lines, so this path does not scissor.
+   */
+  drawHelicorder(frame: Frame, phaseMs: number): boolean {
+    const heli = frame.helicorder
+    const gl = this.gl
+    const width = this.canvas.width
+    const height = this.canvas.height
+    if (!heli || width < 1 || height < 1 || frame.rows.length === 0) {
+      return false
+    }
+    const span = frame.t1 - frame.t0
+    const left = frame.t0
+    const pixelY = 2 / height
+    const even = tokenColor("--foreground")
+    const odd = tokenColor("--muted-foreground")
+    const half = heli.half > 0 ? heli.half : 1
+
+    gl.viewport(0, 0, width, height)
+    gl.disable(gl.DEPTH_TEST)
+    gl.disable(gl.SCISSOR_TEST)
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+
+    const place = relativePlacement(frame.t0, left, span > 0 ? span : 1)
+    this.drawCoverage(frame, place.origin, place.scale, phaseMs / 1000)
+    for (let index = 0; index < frame.rows.length; index += 1) {
+      const row = frame.rows[index]
+      if (!row) {
+        continue
+      }
+      this.drawRow(
+        frame,
+        row,
+        index,
+        left,
+        span > 0 ? span : heli.lineS,
+        pixelY,
+        index % 2 === 0 ? even : odd,
+        { yMin: -half, yMax: half, skipNaN: true }
+      )
+    }
+    return true
+  }
+
   dispose(): void {
     this.resources.dispose(this.device)
     const gl = this.gl
@@ -376,7 +431,8 @@ export class GlPlot {
     left: number,
     span: number,
     pixelY: number,
-    color: number[]
+    color: number[],
+    range?: { yMin: number; yMax: number; skipNaN: boolean }
   ): void {
     const handle = this.resources.rowBuffer(index)
     if (!handle || row.count === 0) {
@@ -391,6 +447,8 @@ export class GlPlot {
     const band = 2 / rows
     const top = 1 - index * band
     const bottom = top - band
+    const yMin = range?.yMin ?? row.yMin
+    const yMax = range?.yMax ?? row.yMax
     if (row.mode === "polyline") {
       const place = relativePlacement(frame.t0, left, span)
       gl.bindVertexArray(this.lineVao)
@@ -401,8 +459,8 @@ export class GlPlot {
       gl.useProgram(this.lines)
       gl.uniform1f(uniform(gl, this.lines, "uOrigin"), place.origin)
       gl.uniform1f(uniform(gl, this.lines, "uScale"), place.scale)
-      gl.uniform1f(uniform(gl, this.lines, "uYMin"), row.yMin)
-      gl.uniform1f(uniform(gl, this.lines, "uYMax"), row.yMax)
+      gl.uniform1f(uniform(gl, this.lines, "uYMin"), yMin)
+      gl.uniform1f(uniform(gl, this.lines, "uYMax"), yMax)
       gl.uniform1f(uniform(gl, this.lines, "uBottom"), bottom)
       gl.uniform1f(uniform(gl, this.lines, "uTop"), top)
       gl.uniform4f(uniform(gl, this.lines, "uColor"), color[0], color[1], color[2], color[3])
@@ -418,12 +476,13 @@ export class GlPlot {
     gl.useProgram(this.columns)
     gl.uniform1f(uniform(gl, this.columns, "uCol0"), place.col0)
     gl.uniform1f(uniform(gl, this.columns, "uColW"), place.colW)
-    gl.uniform1f(uniform(gl, this.columns, "uYMin"), row.yMin)
-    gl.uniform1f(uniform(gl, this.columns, "uYMax"), row.yMax)
+    gl.uniform1f(uniform(gl, this.columns, "uYMin"), yMin)
+    gl.uniform1f(uniform(gl, this.columns, "uYMax"), yMax)
     gl.uniform1f(uniform(gl, this.columns, "uBottom"), bottom)
     gl.uniform1f(uniform(gl, this.columns, "uTop"), top)
     gl.uniform1f(uniform(gl, this.columns, "uPixelY"), pixelY)
     gl.uniform1f(uniform(gl, this.columns, "uPixelX"), 2 / Math.max(this.canvas.width, 1))
+    gl.uniform1f(uniform(gl, this.columns, "uSkipNaN"), range?.skipNaN ? 1 : 0)
     gl.uniform4f(uniform(gl, this.columns, "uColor"), color[0], color[1], color[2], color[3])
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, row.count)
   }
@@ -444,6 +503,27 @@ export class GlPlot {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     }
   }
+}
+
+function tokenColor(name: string): [number, number, number, number] {
+  const probe = document.createElement("canvas")
+  probe.width = 1
+  probe.height = 1
+  const ctx = probe.getContext("2d", { willReadFrequently: true })
+  const raw = getComputedStyle(document.documentElement)
+    .getPropertyValue(name)
+    .trim()
+  if (!ctx || raw.length === 0) {
+    return [0.2, 0.2, 0.2, 1]
+  }
+  ctx.clearRect(0, 0, 1, 1)
+  ctx.fillStyle = raw
+  ctx.fillRect(0, 0, 1, 1)
+  const px = ctx.getImageData(0, 0, 1, 1).data
+  if (px[3] === 0) {
+    return [0.2, 0.2, 0.2, 1]
+  }
+  return [px[0] / 255, px[1] / 255, px[2] / 255, 1]
 }
 
 function coverageInstances(frame: Frame): number {

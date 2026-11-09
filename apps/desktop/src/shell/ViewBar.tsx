@@ -1,10 +1,7 @@
-import { Tooltip } from "@base-ui/react/tooltip"
-
-import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { Button } from "@/components/ui/button.tsx"
 import { translate, type Locale } from "@/i18n/index.ts"
-import { cn } from "cn"
 
-export type StageView = "waves" | "map"
+export type StageView = "waves" | "helicorder" | "map"
 
 export function ViewBar({
   locale,
@@ -27,10 +24,15 @@ export function ViewBar({
       >
         {t("panel.waves")}
       </Button>
-      <DisabledView
-        label={t("panel.helicorder")}
-        tip={t("tip.canvas_helicorder")}
-      />
+      <Button
+        data-ui="control"
+        size="xs"
+        variant={view === "helicorder" ? "secondary" : "ghost"}
+        aria-pressed={view === "helicorder"}
+        onClick={() => onView("helicorder")}
+      >
+        {t("panel.helicorder")}
+      </Button>
       <Button
         data-ui="control"
         size="xs"
@@ -41,30 +43,5 @@ export function ViewBar({
         {t("panel.map")}
       </Button>
     </div>
-  )
-}
-
-function DisabledView({ label, tip }: { label: string; tip: string }) {
-  return (
-    <Tooltip.Root>
-      <Tooltip.Trigger
-        data-ui="control"
-        aria-disabled="true"
-        className={cn(
-          buttonVariants({ variant: "ghost", size: "xs" }),
-          "opacity-50"
-        )}
-        onClick={(event) => event.preventDefault()}
-      >
-        {label}
-      </Tooltip.Trigger>
-      <Tooltip.Portal>
-        <Tooltip.Positioner side="bottom">
-          <Tooltip.Popup className="z-50 rounded-md border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md">
-            {tip}
-          </Tooltip.Popup>
-        </Tooltip.Positioner>
-      </Tooltip.Portal>
-    </Tooltip.Root>
   )
 }

@@ -132,5 +132,11 @@
   "inspector.unreliable_rms": "定位不可靠：RMS 過大",
   "inspector.unreliable_errors": "定位不可靠：誤差無法求出",
   "inspector.undetermined": "無法求出",
+  "heli.channel": "頻道",
+  "heli.hours": "{n} 小時",
+  "heli.line_length": "每行",
+  "heli.minutes": "{n} 分鐘",
+  "heli.span": "總長",
+  "heli.waiting": "等待測站清單…",
   "waves.tool_cursor": "游標"
 }

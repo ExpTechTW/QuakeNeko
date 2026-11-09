@@ -132,5 +132,11 @@
   "inspector.unreliable_rms": "信頼できない決定：RMS が大きすぎます",
   "inspector.unreliable_errors": "信頼できない決定：誤差を求められません",
   "inspector.undetermined": "決定できません",
+  "heli.channel": "チャンネル",
+  "heli.hours": "{n} 時間",
+  "heli.line_length": "1行の長さ",
+  "heli.minutes": "{n} 分",
+  "heli.span": "全体の長さ",
+  "heli.waiting": "観測点リストを待っています…",
   "waves.tool_cursor": "カーソル"
 }

@@ -32,6 +32,23 @@ export interface ViewportSpec {
   }
 }
 
+/** `end` of null follows now. `lines` is the line count, capped at 288. */
+export interface HelicorderSpec {
+  id: string
+  nslc: Nslc
+  line_s: number
+  lines: number
+  end: number | null
+  px_width: number
+  display: {
+    utc_offset_secs: number
+    filter?: WaveFilter
+    axis_px_width?: number
+  }
+}
+
+export const HELICORDER_ID = "helicorder"
+
 export interface StationChannel {
   loc: string
   cha: string
@@ -177,6 +194,7 @@ export interface DrawReport {
  */
 export interface EngineClient {
   setViewport(spec: ViewportSpec): Promise<void>
+  setHelicorder(spec: HelicorderSpec): Promise<void>
   removeViewport(id: string): Promise<void>
   connect(): Promise<void>
   disconnect(): Promise<void>
@@ -192,6 +210,10 @@ export interface EngineClient {
 export class TauriEngine implements EngineClient {
   setViewport(spec: ViewportSpec): Promise<void> {
     return invoke("set_viewport", { spec })
+  }
+
+  setHelicorder(spec: HelicorderSpec): Promise<void> {
+    return invoke("set_helicorder", { spec })
   }
 
   removeViewport(id: string): Promise<void> {
@@ -243,6 +265,8 @@ export class TauriEngine implements EngineClient {
 /** Replays frames from memory. Tests and, later, Playwright use this. */
 export class MockEngine implements EngineClient {
   readonly viewports = new Map<string, ViewportSpec>()
+  readonly helicorders = new Map<string, HelicorderSpec>()
+  readonly removed: string[] = []
   readonly drawn: Frame[] = []
   readonly events: EventCommand[] = []
   connected = false
@@ -257,8 +281,15 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
+  setHelicorder(spec: HelicorderSpec): Promise<void> {
+    this.helicorders.set(spec.id, spec)
+    return Promise.resolve()
+  }
+
   removeViewport(id: string): Promise<void> {
     this.viewports.delete(id)
+    this.helicorders.delete(id)
+    this.removed.push(id)
     return Promise.resolve()
   }
 
