@@ -1,6 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react"
 
 import type { Frame } from "@/engine/frame.ts"
+import { cn } from "cn"
 import { GlPlot } from "./draw.ts"
 
 export function WaveCanvas({
@@ -8,11 +9,13 @@ export function WaveCanvas({
   edgesRef,
   onDrawn,
   onWidth,
+  dimmed = false,
 }: {
   frame: Frame | null
   edgesRef: RefObject<{ left: number; span: number }>
   onDrawn: (frame: Frame) => void
   onWidth: (px: number) => void
+  dimmed?: boolean
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const plotRef = useRef<GlPlot | null>(null)
@@ -106,6 +109,12 @@ export function WaveCanvas({
   }, [frame])
 
   return (
-    <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />
+    <canvas
+      ref={canvasRef}
+      className={cn(
+        "absolute inset-0 block h-full w-full",
+        dimmed && "opacity-70"
+      )}
+    />
   )
 }

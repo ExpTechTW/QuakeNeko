@@ -7,10 +7,12 @@ import { localClock, parseNslc } from "./format.ts"
 export function PickList({
   picks,
   t,
+  locked = false,
   onDelete,
 }: {
   picks: EventView["picks"]
   t: (key: string) => string
+  locked?: boolean
   onDelete: (nslc: Nslc, phase: "P" | "S") => void
 }) {
   const { offsetSeconds } = useTimeZone()
@@ -38,6 +40,7 @@ export function PickList({
             pick={pick}
             offsetSeconds={offsetSeconds}
             t={t}
+            locked={locked}
             onDelete={onDelete}
           />
         ))}
@@ -50,11 +53,13 @@ function PickRow({
   pick,
   offsetSeconds,
   t,
+  locked,
   onDelete,
 }: {
   pick: EventView["picks"][number]
   offsetSeconds: number
   t: (key: string) => string
+  locked: boolean
   onDelete: (nslc: Nslc, phase: "P" | "S") => void
 }) {
   const nslc = parseNslc(pick.nslc)
@@ -109,8 +114,8 @@ function PickRow({
         data-pick-delete
         className="shrink-0"
         aria-label={t("inspector.pick_delete")}
-        title={t("inspector.pick_delete")}
-        disabled={nslc === null || phase === null}
+        title={locked ? t("event.busy") : t("inspector.pick_delete")}
+        disabled={locked || nslc === null || phase === null}
         onClick={() => {
           if (nslc && phase) {
             onDelete(nslc, phase)

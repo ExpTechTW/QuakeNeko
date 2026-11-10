@@ -17,6 +17,7 @@ import {
   nearestPick,
   rowAt,
   rowLabel,
+  rowParts,
   sampleValue,
 } from "./interact.ts"
 
@@ -73,6 +74,11 @@ it("finds the row under a pointer height", () => {
 })
 
 it("labels a channel on one line", () => {
+  expect(rowParts("TW.NACB..BHZ")).toEqual({ station: "NACB", channel: "BHZ" })
+  expect(rowParts("IU.TATO.00.BHZ")).toEqual({
+    station: "TATO",
+    channel: "BHZ",
+  })
   expect(rowLabel("TW.NACB..BHZ")).toBe("NACB BHZ")
   expect(rowLabel("IU.TATO.00.BHZ")).toBe("TATO BHZ")
 })

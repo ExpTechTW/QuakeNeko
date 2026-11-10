@@ -27,6 +27,7 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Inspector } from "@/event/Inspector.tsx"
 import { applySavedNtpHost, writeNtpHost } from "@/engine/ntp.ts"
 import { MapStage } from "@/map/MapStage.tsx"
+import { JobBar } from "@/shell/JobBar.tsx"
 import { Shell, type StageView } from "@/shell/Shell.tsx"
 import { HelicorderStage } from "@/wave/HelicorderStage.tsx"
 import { WaveStage } from "@/wave/WaveStage.tsx"
@@ -107,6 +108,7 @@ export function App({
   const eventMode = useRef<string | null>(null)
   const pxWidth = useDebounced(width, 80)
   const analyzing = event?.mode === "analyze"
+  const locked = event?.pending != null
   const shownWindow = useMemo<TimeWindow>(() => {
     if (analyzing && event?.window) {
       return { kind: "fixed", t0: event.window.t0, t1: event.window.t1 }
@@ -224,6 +226,15 @@ export function App({
     rows[0]?.nslc ??
     null
   const heliChannel = heliPick ?? followed
+  const jobBar = (
+    <JobBar
+      event={event}
+      locale={locale}
+      onCancel={() => {
+        void engine.event({ type: "cancel_job" })
+      }}
+    />
+  )
 
   return (
     <Shell
@@ -350,6 +361,8 @@ export function App({
                     )
                   )
                 }}
+                locked={locked}
+                jobBar={view === "waves" ? jobBar : null}
               />
             </div>
             {mapMounted ? (
@@ -363,6 +376,7 @@ export function App({
                   catalog={session.catalog?.items ?? []}
                   channels={rows.map((row) => row.nslc)}
                   visible={view === "map"}
+                  jobBar={view === "map" ? jobBar : null}
                   onAnalyzeCatalog={(id) => {
                     const next = rows.map((row) => row.nslc)
                     if (next.length === 0) {
@@ -392,6 +406,7 @@ export function App({
                     setTimeWindow({ kind: "fixed", t0: t - 60, t1: t + 60 })
                     setView("waves")
                   }}
+                  jobBar={view === "helicorder" ? jobBar : null}
                 />
               </div>
             ) : null}
@@ -401,6 +416,7 @@ export function App({
           <Inspector
             event={event}
             locale={locale}
+            locked={locked}
             onEvent={(cmd) => {
               void engine.event(cmd)
             }}

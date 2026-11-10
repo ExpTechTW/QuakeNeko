@@ -1,0 +1,140 @@
+import { useEffect, useState, type ReactNode } from "react"
+
+import { Button } from "@/components/ui/button.tsx"
+import { Spinner } from "@/components/ui/spinner.tsx"
+import type { EventView, MessageView } from "@/engine/client.ts"
+import { fill, translate, type Locale } from "@/i18n/index.ts"
+import { jobText } from "./job.ts"
+
+const BAR_PX = 24
+const HOLD_MS = 3000
+const SLIDE_MS = 120
+
+/**
+ * Centre-column job bar. Stage, count and fraction come from `event.progress`.
+ * After the job ends, the event message stays for 3 s, then the bar collapses.
+ */
+export function JobBar({
+  event,
+  locale,
+  onCancel,
+}: {
+  event: EventView | null
+  locale: Locale
+  onCancel: () => void
+}) {
+  const t = (key: string) => translate(locale, key)
+  const progress = event?.progress ?? null
+  const [phase, setPhase] = useState<"idle" | "run" | "hold">("idle")
+  const [hold, setHold] = useState<MessageView | null>(null)
+  const [height, setHeight] = useState(0)
+  const [present, setPresent] = useState(false)
+
+  if (progress) {
+    if (phase !== "run") {
+      setPhase("run")
+    }
+    if (hold !== null) {
+      setHold(null)
+    }
+  } else if (phase === "run") {
+    const message = event?.message ?? null
+    if (message) {
+      setPhase("hold")
+      setHold(message)
+    } else {
+      setPhase("idle")
+    }
+  } else if (phase === "hold" && hold === null) {
+    setPhase("idle")
+  }
+
+  const open = progress !== null || hold !== null
+
+  useEffect(() => {
+    if (hold === null) {
+      return undefined
+    }
+    const id = window.setTimeout(() => setHold(null), HOLD_MS)
+    return () => window.clearTimeout(id)
+  }, [hold])
+
+  useEffect(() => {
+    if (open) {
+      setPresent(true)
+      const id = window.requestAnimationFrame(() => setHeight(BAR_PX))
+      return () => window.cancelAnimationFrame(id)
+    }
+    setHeight(0)
+    const id = window.setTimeout(() => setPresent(false), SLIDE_MS)
+    return () => window.clearTimeout(id)
+  }, [open])
+
+  if (!present && !open) {
+    return null
+  }
+
+  let body: ReactNode = null
+  if (progress) {
+    const text = jobText(progress, t)
+    body = (
+      <>
+        <Spinner className="text-accent" />
+        <span data-ui="label" data-job-stage className="shrink-0 whitespace-nowrap">
+          {text.stage}
+        </span>
+        {text.count ? (
+          <span
+            data-ui="label"
+            data-job-count
+            className="shrink-0 font-mono whitespace-nowrap text-muted-foreground tabular-nums"
+          >
+            {text.count}
+          </span>
+        ) : null}
+        <span className="min-w-0 flex-1" />
+        <Button
+          data-ui="control"
+          data-job-cancel
+          size="xs"
+          variant="ghost"
+          onClick={onCancel}
+        >
+          {t("job.cancel")}
+        </Button>
+        <div
+          data-job-track
+          className="absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border"
+        >
+          {text.fraction === null ? (
+            <div data-job-indeterminate className="qn-indet h-full bg-accent" />
+          ) : (
+            <div
+              data-job-fraction
+              className="h-full bg-accent"
+              style={{ width: `${text.fraction * 100}%` }}
+            />
+          )}
+        </div>
+      </>
+    )
+  } else if (hold) {
+    body = (
+      <span data-ui="label" data-job-message className="min-w-0 flex-1 truncate">
+        {fill(t(hold.key), hold.args)}
+      </span>
+    )
+  }
+
+  return (
+    <div
+      data-job-bar
+      className="min-h-0 shrink-0 overflow-hidden bg-panel transition-[height] duration-[120ms] ease-linear"
+      style={{ height }}
+    >
+      <div className="relative flex h-6 items-center gap-2 px-2 text-[12px]">
+        {body}
+      </div>
+    </div>
+  )
+}

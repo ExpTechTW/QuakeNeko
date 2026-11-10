@@ -181,3 +181,37 @@
     scroll-behavior: auto !important;
     }
 }
+
+@keyframes qn-scan {
+  from {
+    left: 0;
+    }
+  to {
+    left: calc(100% - 1px);
+    }
+}
+
+.qn-scan {
+  left: 0;
+  animation: qn-scan 2.4s linear infinite;
+}
+
+@keyframes qn-indet {
+  from {
+    transform: translateX(-100%);
+    }
+  to {
+    transform: translateX(400%);
+    }
+}
+
+.qn-indet {
+  width: 28%;
+  animation: qn-indet 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qn-scan {
+    display: none;
+    }
+}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Menu } from "@base-ui/react/menu"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
@@ -150,6 +150,7 @@ export function HelicorderStage({
   channel,
   onPick,
   onOpenWaves,
+  jobBar = null,
 }: {
   engine: EngineClient
   frame: Frame | null
@@ -159,6 +160,7 @@ export function HelicorderStage({
   channel: Nslc | null
   onPick: (nslc: Nslc) => void
   onOpenWaves: (t: number) => void
+  jobBar?: ReactNode
 }) {
   const t = (key: string) => translate(locale, key)
   const { offsetSeconds } = useTimeZone()
@@ -244,11 +246,11 @@ export function HelicorderStage({
 
   if (!channel) {
     return (
-      <div
-        data-heli
-        className="flex h-full min-h-0 items-center justify-center"
-      >
-        <p className="text-sm text-muted-foreground">{t("heli.waiting")}</p>
+      <div data-heli className="flex h-full min-h-0 flex-col">
+        {jobBar}
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <p className="text-sm text-muted-foreground">{t("heli.waiting")}</p>
+        </div>
       </div>
     )
   }
@@ -393,6 +395,7 @@ export function HelicorderStage({
           </Menu.Portal>
         </Menu.Root>
       </div>
+      {jobBar}
       <div className="flex min-h-0 flex-1">
         <div className="relative w-[72px] shrink-0 border-r">
           {frame && plotHeight > 0

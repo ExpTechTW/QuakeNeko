@@ -3,6 +3,7 @@ import { Menu } from "@base-ui/react/menu"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { formatClock } from "@/wave/interact.ts"
@@ -26,10 +27,12 @@ const TERM_MODELS = new Set(["taiwan_h14_1d", "tw_ps_h14"])
 export function Inspector({
   event,
   locale,
+  locked,
   onEvent,
 }: {
   event: EventView
   locale: Locale
+  locked: boolean
   onEvent: (cmd: EventCommand) => void
 }) {
   const t = (key: string) => translate(locale, key)
@@ -40,6 +43,8 @@ export function Inspector({
   const methodLabel = METHODS.find((item) => item.value === method)?.label ?? method
   const termsModel = TERM_MODELS.has(model)
   const pending = event.pending !== null
+  const running = runningStep(event, locked)
+  const busyTitle = locked ? t("event.busy") : undefined
 
   return (
     <aside
@@ -52,6 +57,8 @@ export function Inspector({
           size="xs"
           variant="outline"
           data-ui="control"
+          disabled={locked}
+          title={busyTitle}
           onClick={() => onEvent({ type: "close_event" })}
         >
           {t("inspector.close")}
@@ -76,6 +83,7 @@ export function Inspector({
         <PickList
           picks={event.picks}
           t={t}
+          locked={locked}
           onDelete={(nslc, phase) =>
             onEvent({ type: "delete_pick", nslc, phase })
           }
@@ -93,6 +101,8 @@ export function Inspector({
             <Menu.Trigger
               data-ui="control"
               data-pick-method={method}
+              disabled={locked}
+              title={busyTitle}
               className={buttonVariants({ variant: "outline", size: "xs" })}
             >
               {methodLabel}
@@ -115,9 +125,11 @@ export function Inspector({
           </Menu.Root>
         </div>
         <BlockedButton
+          step="auto"
           label={t("inspector.run_auto")}
-          reason={reasonText(t, event.prerequisites.autopick)}
-          disabled={pending || event.prerequisites.autopick !== null}
+          reason={shownReason(t, event.prerequisites.autopick, locked)}
+          disabled={locked || pending || event.prerequisites.autopick !== null}
+          busy={running === "auto"}
           onClick={() => onEvent({ type: "auto_pick", method })}
         />
       </div>
@@ -132,6 +144,8 @@ export function Inspector({
           <Menu.Root>
             <Menu.Trigger
               data-ui="control"
+              disabled={locked}
+              title={busyTitle}
               className={buttonVariants({ variant: "outline", size: "xs" })}
             >
               {modelLabel}
@@ -163,6 +177,7 @@ export function Inspector({
               data-station-terms
               className="size-3.5 shrink-0 accent-primary"
               checked={stationTerms}
+              disabled={locked}
               onChange={(change) => setStationTerms(change.target.checked)}
             />
             {t("inspector.station_terms")}
@@ -194,8 +209,11 @@ export function Inspector({
               variant="outline"
               data-ui="control"
               disabled={
-                pending || event.tables.pending + event.tables.building > 0
+                locked ||
+                pending ||
+                event.tables.pending + event.tables.building > 0
               }
+              title={busyTitle}
               onClick={() => onEvent({ type: "build_tables3d" })}
             >
               {t("inspector.build_tables")}
@@ -203,9 +221,11 @@ export function Inspector({
           </>
         ) : null}
         <BlockedButton
+          step="locate"
           label={t("inspector.run_locate")}
-          reason={reasonText(t, event.prerequisites.locate)}
-          disabled={pending || event.prerequisites.locate !== null}
+          reason={shownReason(t, event.prerequisites.locate, locked)}
+          disabled={locked || pending || event.prerequisites.locate !== null}
+          busy={running === "locate"}
           onClick={() =>
             onEvent({
               type: "locate",
@@ -220,9 +240,13 @@ export function Inspector({
           4. {t("inspector.step_magnitude")}
         </h3>
         <BlockedButton
+          step="magnitude"
           label={t("inspector.run_magnitude")}
-          reason={reasonText(t, event.prerequisites.magnitudes)}
-          disabled={pending || event.prerequisites.magnitudes !== null}
+          reason={shownReason(t, event.prerequisites.magnitudes, locked)}
+          disabled={
+            locked || pending || event.prerequisites.magnitudes !== null
+          }
+          busy={running === "magnitude"}
           onClick={() => onEvent({ type: "compute_magnitudes" })}
         />
       </div>
@@ -404,15 +428,57 @@ function reasonText(
   return fill(t(message.key), message.args)
 }
 
+function shownReason(
+  t: (key: string) => string,
+  message: MessageView | null,
+  locked: boolean
+): string | null {
+  const text = reasonText(t, message)
+  if (locked) {
+    return text ?? t("event.busy")
+  }
+  return text
+}
+
+/** Which step button shows the spinner. The stage string comes from the engine. */
+function runningStep(
+  event: EventView,
+  locked: boolean
+): "auto" | "locate" | "magnitude" | null {
+  if (!locked) {
+    return null
+  }
+  const stage = event.progress?.stage ?? event.pending
+  if (stage === "locating") {
+    return "locate"
+  }
+  if (stage === "magnitudes") {
+    return "magnitude"
+  }
+  if (
+    stage === "loading" ||
+    stage === "model" ||
+    stage === "picking" ||
+    stage === "associating"
+  ) {
+    return "auto"
+  }
+  return null
+}
+
 function BlockedButton({
+  step,
   label,
   reason,
   disabled,
+  busy = false,
   onClick,
 }: {
+  step: string
   label: string
   reason: string | null
   disabled: boolean
+  busy?: boolean
   onClick: () => void
 }) {
   const showReason = disabled && reason !== null && reason !== ""
@@ -421,10 +487,13 @@ function BlockedButton({
       size="xs"
       variant="outline"
       data-ui="control"
+      data-step={step}
       disabled={disabled}
       title={showReason ? reason : undefined}
+      className={busy ? "disabled:opacity-100" : undefined}
       onClick={onClick}
     >
+      {busy ? <Spinner /> : null}
       {label}
     </Button>
   )

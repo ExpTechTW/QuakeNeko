@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   GeoJSONSource,
   Map as MaplibreMap,
@@ -157,6 +157,7 @@ export function MapStage({
   catalog,
   channels,
   visible,
+  jobBar = null,
   onAnalyzeCatalog,
 }: {
   locale: Locale
@@ -165,6 +166,7 @@ export function MapStage({
   catalog: CatalogItem[]
   channels: Nslc[]
   visible: boolean
+  jobBar?: ReactNode
   onAnalyzeCatalog: (id: string) => void
 }) {
   const t = (key: string) => translate(locale, key)
@@ -372,7 +374,9 @@ export function MapStage({
   }
 
   return (
-    <div className="relative h-full w-full" data-map>
+    <div className="flex h-full min-h-0 w-full flex-col" data-map>
+      {jobBar}
+      <div className="relative min-h-0 w-full flex-1">
       <div className="absolute inset-0">
         <div ref={containerRef} className="h-full w-full" />
       </div>
@@ -406,6 +410,7 @@ export function MapStage({
             : catalogTip(hover.magnitude, hover.time, hover.place, offsetSeconds)}
         </div>
       ) : null}
+      </div>
     </div>
   )
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react"
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
 import { Menu } from "@base-ui/react/menu"
 
@@ -38,9 +38,11 @@ import {
   panBy,
   rowAt,
   rowLabel,
+  rowParts,
   sampleValue,
   clampEdgesToNow,
 } from "./interact.ts"
+import { formatSpan } from "./span.ts"
 
 const FILTERS: WaveFilter[] = ["none", "highpass", "bandpass"]
 
@@ -74,6 +76,8 @@ export function WaveStage({
   onRemoveRow,
   onRowKind,
   active,
+  locked,
+  jobBar,
 }: {
   engine: EngineClient
   frame: Frame | null
@@ -97,6 +101,8 @@ export function WaveStage({
   onRemoveRow: (index: number) => void
   onRowKind: (index: number | null, kind: RowKind) => void
   active: boolean
+  locked: boolean
+  jobBar: ReactNode
 }) {
   const t = (key: string) => translate(locale, key)
   const { offsetSeconds } = useTimeZone()
@@ -158,6 +164,8 @@ export function WaveStage({
   } | null>(null)
   const onTimeWindowRef = useRef(onTimeWindow)
   onTimeWindowRef.current = onTimeWindow
+  const lockedRef = useRef(locked)
+  lockedRef.current = locked
 
   useEffect(() => {
     if (!frame || timeWindow.kind !== "live") {
@@ -349,9 +357,14 @@ export function WaveStage({
         (event.key === "z" || event.key === "Z")
       ) {
         event.preventDefault()
-        onEventCommandRef.current(
-          event.shiftKey ? { type: "redo" } : { type: "undo" }
-        )
+        if (!lockedRef.current) {
+          onEventCommandRef.current(
+            event.shiftKey ? { type: "redo" } : { type: "undo" }
+          )
+        }
+        return
+      }
+      if (lockedRef.current) {
         return
       }
       const phase =
@@ -475,22 +488,29 @@ export function WaveStage({
           </Button>
         </div>
       )}
-      <div className="flex h-[30px] shrink-0 items-center gap-1 border-b bg-panel px-2">
+      <div
+        data-tool-strip
+        className="flex h-[30px] shrink-0 items-center gap-1 border-b bg-panel px-2"
+      >
         {analyzing ? (
-          <div className="flex items-center rounded-lg border p-0.5">
+          <div className="flex shrink-0 items-center">
             {(
               [
-                ["cursor", t("waves.tool_cursor")],
-                ["P", "P"],
-                ["S", "S"],
+                ["cursor", t("waves.tool_cursor"), false],
+                ["P", "P", true],
+                ["S", "S", true],
               ] as const
-            ).map(([value, label]) => (
+            ).map(([value, label, key]) => (
               <Button
                 key={value}
                 size="xs"
                 variant={tool === value ? "secondary" : "ghost"}
+                data-ui="control"
                 data-pick-tool={value}
                 aria-pressed={tool === value}
+                disabled={locked && key}
+                title={locked && key ? t("event.busy") : undefined}
+                className={key && tool !== value ? "text-dim" : undefined}
                 onClick={() => setTool(value)}
               >
                 {label}
@@ -498,11 +518,35 @@ export function WaveStage({
             ))}
           </div>
         ) : null}
-        <div className="flex-1" />
+        <Button
+          data-ui="control"
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("action.zoom_out")}
+          onClick={() => changeSpan(2)}
+        >
+          −
+        </Button>
+        <span
+          data-ui="label"
+          data-span
+          className="shrink-0 px-1 font-mono whitespace-nowrap tabular-nums"
+        >
+          {formatSpan(edges.span, t)}
+        </span>
+        <Button
+          data-ui="control"
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("action.zoom_in")}
+          onClick={() => changeSpan(0.5)}
+        >
+          +
+        </Button>
         <Menu.Root>
           <Menu.Trigger
             data-ui="control"
-            className={buttonVariants({ variant: "outline", size: "xs" })}
+            className={buttonVariants({ variant: "ghost", size: "xs" })}
           >
             {t(`filter.${filter}`)}
           </Menu.Trigger>
@@ -522,24 +566,7 @@ export function WaveStage({
             </Menu.Positioner>
           </Menu.Portal>
         </Menu.Root>
-        <Button
-          data-ui="control"
-          size="icon-xs"
-          variant="outline"
-          aria-label={t("action.zoom_out")}
-          onClick={() => changeSpan(2)}
-        >
-          −
-        </Button>
-        <Button
-          data-ui="control"
-          size="icon-xs"
-          variant="outline"
-          aria-label={t("action.zoom_in")}
-          onClick={() => changeSpan(0.5)}
-        >
-          +
-        </Button>
+        <div className="min-w-0 flex-1" />
         {analyzing ? null : timeWindow.kind === "live" ? (
           <span
             data-ui="label"
@@ -551,13 +578,14 @@ export function WaveStage({
           <Button
             data-ui="control"
             size="xs"
-            variant="outline"
+            variant="ghost"
             onClick={followLive}
           >
             {t("waves.back_to_live")}
           </Button>
         )}
       </div>
+      {jobBar}
       <ContextMenu.Root>
       <ContextMenu.Trigger
         className="flex min-h-0 flex-1"
@@ -574,9 +602,13 @@ export function WaveStage({
         }}
       >
         {kinds.length === 0 ? null : (
-        <div className="flex w-28 shrink-0 flex-col border-r">
+        <div
+          data-row-column
+          className="flex w-[112px] shrink-0 flex-col border-r"
+        >
           {frame?.rows.map((row, index) => {
             const show = hover === index || selected === index
+            const parts = rowParts(row.label)
             const half = Math.abs(row.yMax - row.yMin) / 2
             const latency =
               row.latencyS === null || !Number.isFinite(row.latencyS)
@@ -590,22 +622,37 @@ export function WaveStage({
                 type="button"
                 data-ui="control"
                 data-row={row.label}
+                data-selected={selected === index ? "true" : "false"}
                 title={t("wave.row_menu_hint")}
-                className={cn(
-                  "flex min-h-0 w-full flex-1 flex-col justify-center px-2 text-left",
-                  (selected === index || hover === index) && "bg-muted"
-                )}
+                className="relative flex min-h-0 w-full flex-1 flex-col justify-center overflow-hidden px-2 text-left"
                 onClick={() => onSelect(index)}
                 onPointerEnter={() => setHover(index)}
                 onPointerLeave={() =>
                   setHover((current) => (current === index ? null : current))
                 }
               >
-                <span className="text-xs whitespace-nowrap">
-                  {rowLabel(row.label)}
+                {selected === index ? (
+                  <span
+                    data-row-accent
+                    className="absolute inset-y-0 left-0 w-[2px] bg-accent"
+                  />
+                ) : null}
+                <span className="flex min-w-0 items-baseline whitespace-nowrap text-[12px]">
+                  <span data-row-station className="shrink-0 font-mono">
+                    {parts.station}
+                  </span>
+                  {parts.channel ? (
+                    <span data-row-channel className="truncate text-dim">
+                      {" "}
+                      {parts.channel}
+                    </span>
+                  ) : null}
                 </span>
                 {show ? (
-                  <span className="text-[10px] whitespace-nowrap text-muted-foreground">
+                  <span
+                    data-row-meta
+                    className="truncate text-[10px] whitespace-nowrap text-muted-foreground"
+                  >
                     {row.rate.toFixed(0)} Hz · {latency} · ±{half.toFixed(2)}
                   </span>
                 ) : null}
@@ -619,14 +666,21 @@ export function WaveStage({
           <div
             ref={plotRef}
             data-plot
-            className="relative min-h-0 flex-1"
+            data-locked={locked ? "true" : "false"}
+            className={cn(
+              "relative min-h-0 flex-1",
+              locked && "cursor-progress"
+            )}
             onPointerDown={(event) => {
               // Control-click opens the row menu on macOS.
               if (event.button !== 0 || event.ctrlKey) {
                 return
               }
+              if (locked && event.shiftKey) {
+                return
+              }
               const rect = event.currentTarget.getBoundingClientRect()
-              if (analyzing && tool !== "cursor") {
+              if (analyzing && tool !== "cursor" && !locked) {
                 if (
                   !frame ||
                   rect.width <= 0 ||
@@ -681,6 +735,9 @@ export function WaveStage({
                 const phase: "P" | "S" | null =
                   pick?.phase === "P" ? "P" : pick?.phase === "S" ? "S" : null
                 if (pick && phase) {
+                  if (locked) {
+                    return
+                  }
                   event.currentTarget.setPointerCapture(event.pointerId)
                   pickDrag.current = {
                     row,
@@ -733,7 +790,11 @@ export function WaveStage({
               }
               if (!selecting) {
                 const picking = pickDrag.current
-                if (picking && rect.width > 0) {
+                if (picking && locked) {
+                  pickDrag.current = null
+                  dragPreviewRef.current = null
+                  setDragPreview(null)
+                } else if (picking && rect.width > 0) {
                   const left = edgesRef.current.left
                   const span = edgesRef.current.span
                   const fraction = (event.clientX - rect.left) / rect.width
@@ -809,6 +870,7 @@ export function WaveStage({
               if (
                 picking &&
                 preview &&
+                !locked &&
                 Math.abs(event.clientX - picking.startX) >= 1
               ) {
                 onEditPick(picking.row, {
@@ -837,11 +899,18 @@ export function WaveStage({
             <WaveCanvas
               frame={frame}
               edgesRef={edgesRef}
+              dimmed={locked}
               onDrawn={(drawn) => {
                 void engine.frameDrawn(drawn)
               }}
               onWidth={onWidth}
             />
+            {locked ? (
+              <div
+                data-scan
+                className="qn-scan pointer-events-none absolute top-0 bottom-0 z-[2] w-px bg-accent"
+              />
+            ) : null}
             {selection ? (
               <div
                 data-select

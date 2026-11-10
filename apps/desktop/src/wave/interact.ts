@@ -67,18 +67,25 @@ export function panBy(
   return { left: left + delta, span }
 }
 
-/** `TW.NACB..BHZ` becomes `NACB BHZ`. */
-export function rowLabel(label: string): string {
+/** Station code and channel from `NET.STA.LOC.CHA`. */
+export function rowParts(label: string): { station: string; channel: string } {
   const parts = label.split(".")
   if (parts.length < 2) {
-    return label
+    return { station: label, channel: "" }
   }
-  const sta = parts[1] || label
-  const cha = parts[parts.length - 1] || ""
-  if (!cha) {
-    return sta
+  return {
+    station: parts[1] || label,
+    channel: parts[parts.length - 1] || "",
   }
-  return `${sta} ${cha}`
+}
+
+/** `TW.NACB..BHZ` becomes `NACB BHZ`. */
+export function rowLabel(label: string): string {
+  const { station, channel } = rowParts(label)
+  if (!channel) {
+    return station
+  }
+  return `${station} ${channel}`
 }
 
 /**

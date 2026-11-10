@@ -89,6 +89,7 @@ export type EventCommand =
   | { type: "auto_pick"; method: string }
   | { type: "locate"; model: string; station_terms: boolean }
   | { type: "compute_magnitudes" }
+  | { type: "cancel_job" }
   | { type: "build_tables3d" }
   | { type: "refresh_catalog" }
   | { type: "analyze_catalog_event"; id: string; channels: Nslc[] }
@@ -96,6 +97,13 @@ export type EventCommand =
 export interface MessageView {
   key: string
   args: Record<string, string>
+}
+
+/** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
+export interface ProgressView {
+  stage: string
+  done: number
+  total: number
 }
 
 /** Mirrors `EventView` in `qn-engine`. Numbers that were not determined are null. */
@@ -158,6 +166,8 @@ export interface EventView {
     magnitudes: MessageView | null
   }
   pending: string | null
+  /** Set only while `pending` is set. Null when nothing is running. */
+  progress: ProgressView | null
   message: MessageView | null
   rejected: number | null
   associated: number | null
@@ -382,6 +392,7 @@ export class MockEngine implements EngineClient {
           event: {
             ...current.event,
             pending: null,
+            progress: null,
             tables: {
               requested: 5,
               ready: 0,
