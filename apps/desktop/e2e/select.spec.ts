@@ -64,9 +64,11 @@ function timeAt(x: number, plot: { x: number; width: number }) {
 
 test("Shift-drag sends the dragged window, either direction", async ({ page }) => {
   await openWaves(page)
-  await expect(page.locator("[data-analyze-window]")).toHaveAttribute(
+  await expect(
+    page.getByRole("button", { name: "Analyze", exact: true })
+  ).toHaveAttribute(
     "title",
-    /Shift/
+    "Analyze the time on screen, or hold Shift and drag on the waves to choose a range"
   )
   const plot = await plotBox(page)
   const y = plot.y + plot.height * 0.45
@@ -200,6 +202,9 @@ test("Shift-drag in Analyze does not open another window", async ({ page }) => {
     },
     { t0: frame.t0, t1: frame.t1 }
   )
+  await expect(
+    page.getByRole("button", { name: "Analyze", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
   await expect(page.locator("[data-analyze-window]")).toHaveCount(0)
   const plot = await plotBox(page)
   const y = plot.y + plot.height * 0.45

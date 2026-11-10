@@ -36,7 +36,7 @@ import { formatClock } from "@/wave/interact.ts"
 import { cn } from "cn"
 
 type Drawer = "sources" | "catalog" | "log"
-type Modal = "about" | "palette" | "settings"
+type Modal = "about" | "settings"
 type Mode = "monitor" | "analyze"
 
 const ZONES: TimeZone[] = ["utc", "taipei"]
@@ -50,7 +50,6 @@ export function Shell({
   onConnect,
   onDisconnect,
   onQuit,
-  onLive,
   onAddChannel,
   channels,
   onEvent,
@@ -69,7 +68,6 @@ export function Shell({
   onConnect: () => void
   onDisconnect: () => void
   onQuit: () => void
-  onLive: () => void
   onAddChannel: (nslc: Nslc) => void
   channels: Nslc[]
   onEvent: (command: EventCommand) => void
@@ -85,9 +83,9 @@ export function Shell({
   const { zone, setZone, offsetSeconds } = useTimeZone()
   const [drawer, setDrawer] = useState<Drawer | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
-  const [query, setQuery] = useState("")
   const [stationQuery, setStationQuery] = useState("")
   const [openStation, setOpenStation] = useState<string | null>(null)
+  const seenMode = useRef(mode)
 
   function openDrawer(next: Drawer) {
     setModal(null)
@@ -97,7 +95,6 @@ export function Shell({
   function openModal(next: Modal) {
     setDrawer(null)
     setModal(next)
-    setQuery("")
   }
 
   useEffect(() => {
@@ -106,32 +103,18 @@ export function Shell({
         setDrawer(null)
         setModal(null)
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault()
-        setDrawer(null)
-        setModal("palette")
-        setQuery("")
-      }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
   }, [])
 
-  const commands = [
-    { id: "sources", label: t("action.show_sources"), run: () => openDrawer("sources") },
-    { id: "catalog", label: t("action.show_catalog"), run: () => openDrawer("catalog") },
-    { id: "log", label: t("action.show_log"), run: () => openDrawer("log") },
-    { id: "settings", label: t("action.settings"), run: () => openModal("settings") },
-    { id: "about", label: t("action.about"), run: () => openModal("about") },
-    { id: "connect", label: t("action.connect"), run: onConnect },
-    { id: "disconnect", label: t("action.disconnect"), run: onDisconnect },
-    { id: "live", label: t("action.follow_live"), run: onLive },
-    { id: "quit", label: t("action.quit"), run: onQuit },
-  ]
+  useEffect(() => {
+    if (mode === "analyze" && seenMode.current !== "analyze") {
+      setDrawer(null)
+    }
+    seenMode.current = mode
+  }, [mode])
 
-  const shown = commands.filter((command) =>
-    command.label.toLowerCase().includes(query.trim().toLowerCase())
-  )
   const phaseKey = `status.${session.phase}`
   const phaseText = translate(locale, phaseKey)
   const phase = phaseText === phaseKey ? session.phase : phaseText
@@ -200,7 +183,7 @@ export function Shell({
                 size="xs"
                 variant={mode === "analyze" ? "secondary" : "ghost"}
                 aria-pressed={mode === "analyze"}
-                title={t("tip.analyze")}
+                title={t("waves.analyze_tip")}
                 onClick={() => {
                   if (mode === "monitor") {
                     onAnalyze()
@@ -211,17 +194,7 @@ export function Shell({
               </Button>
             </div>
           </div>
-          <button
-            type="button"
-            data-ui="control"
-            className={cn(
-              buttonVariants({ variant: "outline", size: "sm" }),
-              "max-w-72 justify-start text-muted-foreground"
-            )}
-            onClick={() => openModal("palette")}
-          >
-            ⌘K {t("palette.placeholder")}
-          </button>
+          <div />
           <div className="flex items-center justify-end gap-1">
             <Button
               data-ui="control"
@@ -278,22 +251,31 @@ export function Shell({
                 data-drawer={drawer}
                 className="absolute top-0 bottom-0 left-0 z-20 flex w-80 flex-col border-r bg-background"
               >
-                <div className="flex h-8 shrink-0 items-center border-b px-3 text-sm font-medium">
-                  {t(`panel.${drawer}`)}
+                <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b pr-1 pl-3 text-sm font-medium">
+                  <span className="truncate">{t(`panel.${drawer}`)}</span>
+                  <Button
+                    data-ui="control"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={t("action.close")}
+                    onClick={() => setDrawer(null)}
+                  >
+                    ✕
+                  </Button>
                 </div>
                 {drawer === "sources" ? (
                   <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
                     <div className="flex gap-1">
-                      <Button data-ui="control" size="sm" onClick={onConnect}>
-                        {t("action.connect")}
-                      </Button>
                       <Button
                         data-ui="control"
                         size="sm"
-                        variant="outline"
-                        onClick={onDisconnect}
+                        onClick={
+                          sourceUp(session.phase) ? onDisconnect : onConnect
+                        }
                       >
-                        {t("action.disconnect")}
+                        {sourceUp(session.phase)
+                          ? t("action.disconnect")
+                          : t("action.connect")}
                       </Button>
                     </div>
                     <p className="text-xs text-muted-foreground">
@@ -367,7 +349,6 @@ export function Shell({
                     catalog={session.catalog}
                     channels={channels}
                     onEvent={onEvent}
-                    onClose={() => setDrawer(null)}
                   />
                 ) : null}
                 {drawer === "log" ? (
@@ -500,45 +481,14 @@ export function Shell({
             />
           </ModalShell>
         ) : null}
-        {modal === "palette" ? (
-          <ModalShell
-            name="palette"
-            title={t("action.palette")}
-            closeLabel={t("action.close")}
-            onClose={() => setModal(null)}
-          >
-            <Input
-              data-ui="control"
-              autoFocus
-              value={query}
-              placeholder={t("palette.placeholder")}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-            <div className="mt-2 max-h-64 overflow-y-auto">
-              {shown.length === 0 ? (
-                <p className="px-1 text-sm text-muted-foreground">{t("palette.no_results")}</p>
-              ) : (
-                shown.map((command) => (
-                  <button
-                    key={command.id}
-                    type="button"
-                    data-ui="control"
-                    data-command={command.id}
-                    className="flex h-8 w-full items-center rounded-md px-2 text-left text-sm hover:bg-muted"
-                    onClick={() => {
-                      setModal(null)
-                      command.run()
-                    }}
-                  >
-                    {command.label}
-                  </button>
-                ))
-              )}
-            </div>
-          </ModalShell>
-        ) : null}
       </div>
     </Tooltip.Provider>
+  )
+}
+
+function sourceUp(phase: string): boolean {
+  return (
+    phase === "connected" || phase === "connecting" || phase === "reconnecting"
   )
 }
 
@@ -547,13 +497,11 @@ function CatalogDrawer({
   catalog,
   channels,
   onEvent,
-  onClose,
 }: {
   locale: Locale
   catalog: CatalogView | null
   channels: Nslc[]
   onEvent: (command: EventCommand) => void
-  onClose: () => void
 }) {
   const t = (key: string) => translate(locale, key)
   const { offsetSeconds } = useTimeZone()
@@ -615,7 +563,6 @@ function CatalogDrawer({
                   id: item.id,
                   channels,
                 })
-                onClose()
               }}
             />
           ))

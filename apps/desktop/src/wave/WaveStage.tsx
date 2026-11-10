@@ -528,27 +528,21 @@ export function WaveStage({
         >
           +
         </Button>
-        {analyzing ? null : (
+        {analyzing ? null : timeWindow.kind === "live" ? (
+          <span
+            data-ui="label"
+            className="shrink-0 px-1 text-xs whitespace-nowrap text-muted-foreground"
+          >
+            {t("waves.live")}
+          </span>
+        ) : (
           <Button
             data-ui="control"
-            data-analyze-window
             size="xs"
             variant="outline"
-            title={t("waves.analyze_tip")}
-            onClick={() => onAnalyzeWindow(edges.left, edges.left + edges.span)}
-          >
-            {t("waves.analyze_window")}
-          </Button>
-        )}
-        {analyzing ? null : (
-          <Button
-            data-ui="control"
-            size="xs"
-            variant={timeWindow.kind === "live" ? "secondary" : "outline"}
-            aria-pressed={timeWindow.kind === "live"}
             onClick={followLive}
           >
-            {timeWindow.kind === "live" ? t("waves.live") : t("waves.fixed")}
+            {t("waves.back_to_live")}
           </Button>
         )}
       </div>

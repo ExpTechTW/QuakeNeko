@@ -106,7 +106,7 @@ test("catalogue rows, refresh, failure, and the empty list", async ({ page }) =>
   expect(late).not.toContain("Depth")
 
   await page.locator("[data-catalog=early]").click()
-  await expect(page.locator("[data-drawer=catalog]")).toHaveCount(0)
+  await expect(page.locator("[data-drawer=catalog]")).toBeVisible()
   await expect
     .poll(
       () =>
@@ -127,6 +127,32 @@ test("catalogue rows, refresh, failure, and the empty list", async ({ page }) =>
       { timeout: 15_000 }
     )
     .toBe(`early ${channels}`)
+
+  await page.evaluate((event) => {
+    window.__QN_ENGINE?.pushEvent({ type: "event", event })
+  }, {
+    mode: "analyze",
+    window: { t0: EARLY, t1: EARLY + 120 },
+    channels: [],
+    picks: [],
+    origin: null,
+    magnitudes: [],
+    start: null,
+    prerequisites: { locate: null, autopick: null, magnitudes: null },
+    pending: null,
+    message: null,
+    rejected: null,
+    associated: null,
+    tables: {
+      requested: 0,
+      ready: 0,
+      pending: 0,
+      building: 0,
+      failed: 0,
+    },
+    fallback_1d: false,
+  })
+  await expect(page.locator("[data-drawer=catalog]")).toHaveCount(0)
 
   await openCatalog(page)
   await page.getByRole("button", { name: "Refresh", exact: true }).click()

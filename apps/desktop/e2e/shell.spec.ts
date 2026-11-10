@@ -406,7 +406,7 @@ test("analyze freezes the visible window", async ({ page }) => {
     "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
   )
   await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-  await page.locator("[data-analyze-window]").click()
+  await page.getByRole("button", { name: "Analyze", exact: true }).click()
   const sent = await page.evaluate(() => {
     const engine = window.__QN_ENGINE
     const command = engine?.events.find(
@@ -456,8 +456,8 @@ test("analyze freezes the visible window", async ({ page }) => {
   await expect(
     page.getByRole("button", { name: "Analyze", exact: true })
   ).toHaveAttribute("aria-pressed", "true")
-  await expect(page.getByRole("button", { name: "Live" })).toHaveCount(0)
-  await expect(page.getByRole("button", { name: "Paused" })).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Back to live" })).toHaveCount(0)
+  await expect(page.getByText("Live", { exact: true })).toHaveCount(0)
   await expect
     .poll(
       async () => {
@@ -614,26 +614,213 @@ test("inspector auto-pick and close send engine commands", async ({ page }) => {
   expect(sent).toEqual(["auto_pick:phasenet", "close_event"])
 })
 
-test("only one modal is open", async ({ page }) => {
+test("the top bar has no command palette", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(
     "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
   )
   await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-  await page.keyboard.press("Control+k")
-  await expect(page.locator("[data-overlay=modal]")).toHaveCount(1)
-  await page.locator("[data-command=about]").click()
-  await expect(page.locator("[data-modal=about]")).toBeVisible()
-  await expect(page.locator("[data-overlay=modal]")).toHaveCount(1)
-  await page.keyboard.press("Escape")
-  await expect(page.locator("[data-overlay=modal]")).toHaveCount(0)
+  await expect(page.getByText("Type a command…")).toHaveCount(0)
+  await expect(page.locator("[data-modal=palette]")).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "Settings", exact: true })
+  ).toHaveCount(1)
+  await expect(
+    page.getByRole("button", { name: "Analyze", exact: true })
+  ).toHaveAttribute(
+    "title",
+    "Analyze the time on screen, or hold Shift and drag on the waves to choose a range"
+  )
   await page.locator("[data-rail=sources]").click()
-  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(1)
-  await expect(page.locator("[data-overlay=modal]")).toHaveCount(0)
+  await expect(page.locator("[data-drawer=sources]")).toBeVisible()
   await page.keyboard.press("Control+k")
-  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
-  await expect(page.locator("[data-overlay=modal]")).toHaveCount(1)
+  await page.keyboard.press("Meta+k")
+  await expect(page.locator("[data-drawer=sources]")).toBeVisible()
+  await expect(page.locator("[data-overlay=modal]")).toHaveCount(0)
 })
+
+test("entering Analyze from the map closes the drawer and shows waves", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await page.getByRole("button", { name: "Map", exact: true }).click()
+  await expect(
+    page.getByRole("button", { name: "Map", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await page.locator("[data-rail=catalog]").click()
+  await expect(page.locator("[data-drawer=catalog]")).toBeVisible()
+  await page.getByRole("button", { name: "Analyze", exact: true }).click()
+  await expect(
+    page.getByRole("button", { name: "Map", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator("[data-drawer=catalog]")).toBeVisible()
+  await page.evaluate((event) => {
+    window.__QN_ENGINE?.pushEvent({ type: "event", event })
+  }, blankAnalyze({ t0: 1_700_000_000, t1: 1_700_000_120 }))
+  await expect(
+    page.getByRole("button", { name: "Waves", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
+})
+
+test("a drawer closes from its button, the rail, and Escape", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  const rail = page.locator("[data-rail=log]")
+  await rail.click()
+  const drawer = page.locator("[data-drawer=log]")
+  await expect(drawer).toBeVisible()
+  await drawer.getByRole("button", { name: "Close", exact: true }).click()
+  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
+  await rail.click()
+  await expect(drawer).toBeVisible()
+  await rail.click()
+  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
+  await rail.click()
+  await expect(drawer).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
+})
+
+test("sources has one connect button for both link states", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(
+    page.locator("header").getByText("Connected", { exact: true })
+  ).toBeVisible({ timeout: 15_000 })
+  await page.locator("[data-rail=sources]").click()
+  const drawer = page.locator("[data-drawer=sources]")
+  const disconnect = drawer.getByRole("button", {
+    name: "Disconnect",
+    exact: true,
+  })
+  const connect = drawer.getByRole("button", { name: "Connect", exact: true })
+  await expect(disconnect).toHaveCount(1)
+  await expect(connect).toHaveCount(0)
+  for (const phase of ["connecting", "reconnecting"]) {
+    await setPhase(page, phase)
+    await expect(disconnect).toHaveCount(1)
+    await expect(connect).toHaveCount(0)
+  }
+  for (const phase of ["disconnected", "error", "starting"]) {
+    await setPhase(page, phase)
+    await expect(connect).toHaveCount(1)
+    await expect(disconnect).toHaveCount(0)
+  }
+  await connect.click()
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const engine = window.__QN_ENGINE
+        return engine && "connected" in engine ? engine.connected : null
+      })
+    )
+    .toBe(true)
+  await setPhase(page, "connected")
+  await expect(disconnect).toHaveCount(1)
+  await disconnect.click()
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const engine = window.__QN_ENGINE
+        return engine && "connected" in engine ? engine.connected : null
+      })
+    )
+    .toBe(false)
+})
+
+test("live is a label and paused offers back to live", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto("/harness.html?theme=dark&locale=en&frame=live&readback=1")
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText("Live", { exact: true })).toBeVisible()
+  await expect(
+    page.getByRole("button", { name: "Live", exact: true })
+  ).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "Back to live", exact: true })
+  ).toHaveCount(0)
+
+  await page.goto(
+    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
+  )
+  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText("Live", { exact: true })).toHaveCount(0)
+  const back = page.getByRole("button", { name: "Back to live", exact: true })
+  await expect(back).toBeVisible()
+  await back.click()
+  await expect(page.getByText("Live", { exact: true })).toBeVisible()
+  await expect(back).toHaveCount(0)
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => window.__QN_ENGINE?.viewports.get("main")?.window?.kind ?? ""
+      )
+    )
+    .toBe("live")
+})
+
+test("the first live viewport spans five minutes", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto("/harness.html?theme=dark&locale=en&frame=live&readback=1")
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const shown = window.__QN_ENGINE?.viewports.get("main")?.window
+        return shown?.kind === "live" ? shown.span_s : 0
+      })
+    )
+    .toBe(300)
+})
+
+function blankAnalyze(windowSpan: { t0: number; t1: number }) {
+  return {
+    mode: "analyze",
+    window: windowSpan,
+    channels: [],
+    picks: [],
+    origin: null,
+    magnitudes: [],
+    start: null,
+    prerequisites: { locate: null, autopick: null, magnitudes: null },
+    pending: null,
+    message: null,
+    rejected: null,
+    associated: null,
+    tables: {
+      requested: 0,
+      ready: 0,
+      pending: 0,
+      building: 0,
+      failed: 0,
+    },
+    fallback_1d: false,
+  }
+}
+
+function setPhase(page: Page, phase: string) {
+  return page.evaluate((phase) => {
+    window.__QN_ENGINE?.pushEvent({
+      type: "status",
+      source: "EarthScope",
+      phase,
+      detail: "",
+    })
+  }, phase)
+}
 
 const ORIGIN_EPOCH = 1_794_145_828.031
 

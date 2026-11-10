@@ -31,7 +31,8 @@ import { WaveStage } from "@/wave/WaveStage.tsx"
 import { cn } from "cn"
 
 const VIEWPORT = "main"
-const LIVE_SPAN_S = 120
+// Real traces lag by about a minute, so two minutes leaves the right half blank.
+const LIVE_SPAN_S = 300
 const MIN_QUERY_SPAN_S = 5
 
 function useDebounced(value: number, delay: number): number {
@@ -82,6 +83,7 @@ export function App({
   const [view, setView] = useState<StageView>("waves")
   const [mapMounted, setMapMounted] = useState(false)
   const visibleEdges = useRef({ left: 0, span: LIVE_SPAN_S })
+  const eventMode = useRef<string | null>(null)
   const pxWidth = useDebounced(width, 80)
   const analyzing = event?.mode === "analyze"
   const shownWindow = useMemo<TimeWindow>(() => {
@@ -145,6 +147,13 @@ export function App({
         setClockAt(performance.now())
       }
       if (notice.type === "event") {
+        if (
+          notice.event.mode === "analyze" &&
+          eventMode.current !== "analyze"
+        ) {
+          setView("waves")
+        }
+        eventMode.current = notice.event.mode
         setEvent(notice.event)
       }
     })
@@ -195,7 +204,6 @@ export function App({
       onQuit={() => {
         void engine.quit()
       }}
-      onLive={() => setTimeWindow({ kind: "live", span_s: LIVE_SPAN_S })}
       onAddChannel={(nslc) => setRows((current) => addRow(current, nslc))}
       channels={rows.map((row) => row.nslc)}
       onEvent={(command: EventCommand) => {
