@@ -341,7 +341,7 @@ fn render(slot: &mut HelicorderSlot, store: &ChannelStore, now: Epoch, layout: &
         dt: layout.dt,
         k0: 0,
         rows,
-        ticks: minute_ticks(layout.line_s, axis, t_last, now),
+        ticks: minute_ticks(layout.line_s, axis),
         helicorder: Some(HelicorderMeta {
             line_s: layout.line_s,
             lines: epochs,
@@ -491,7 +491,9 @@ fn axis_px(spec: &HelicorderSpec) -> f32 {
     }
 }
 
-fn minute_ticks(line_s: f64, axis_px: f32, t_last: f64, now: Epoch) -> Vec<TickMeta> {
+/// Minutes from a line's start. Every line spans the same axis, so these are
+/// not limited by now.
+fn minute_ticks(line_s: f64, axis_px: f32) -> Vec<TickMeta> {
     if !(line_s.is_finite() && line_s > 0.0 && axis_px.is_finite() && axis_px > 0.0) {
         return Vec::new();
     }
@@ -513,14 +515,12 @@ fn minute_ticks(line_s: f64, axis_px: f32, t_last: f64, now: Epoch) -> Vec<TickM
         if t >= line_s - 1e-9 {
             break;
         }
-        if t_last + t <= now + 1e-6 {
-            let mins = (t / 60.0).round() as i64;
-            ticks.push(TickMeta {
-                t,
-                major: true,
-                label: Some(mins.to_string()),
-            });
-        }
+        let mins = (t / 60.0).round() as i64;
+        ticks.push(TickMeta {
+            t,
+            major: true,
+            label: Some(mins.to_string()),
+        });
     }
     ticks
 }
@@ -960,11 +960,12 @@ mod tests {
         let times: Vec<_> = meta.ticks.iter().map(|tick| tick.t).collect();
         assert_eq!(times, vec![0.0, 600.0, 1_200.0, 1_800.0, 2_400.0, 3_000.0]);
         assert!(meta.ticks.iter().all(|tick| tick.t < 3600.0));
-        let last = meta.helicorder.unwrap().lines[0];
-        assert!(
-            meta.ticks
-                .iter()
-                .all(|tick| last + tick.t <= 89_900.0 + 1e-6)
-        );
+
+        // The axis spans the whole line even when the newest line has just begun.
+        let mut fresh = Helicorders::default();
+        assert!(fresh.set(with_axis(spec(300.0, 1, 0, None, 64.0), 2_000.0)));
+        let (meta, _) = poll(&mut fresh, &ChannelStore::new(), 310.0);
+        let times: Vec<_> = meta.ticks.iter().map(|tick| tick.t).collect();
+        assert_eq!(times, vec![0.0, 60.0, 120.0, 180.0, 240.0]);
     }
 }

@@ -21,7 +21,7 @@ use tungstenite::protocol::WebSocket;
 use tungstenite::{Error, Message, accept};
 
 use super::{
-    Mode, OutputItem, OutputSink, Shell, replay_last_notice, replay_status, spawn_forwarder,
+    Mode, OutputItem, OutputSink, Shell, replay_last_notice, replay_retained, replay_status, spawn_forwarder,
 };
 
 /// How often a blocked read returns so queued frames can be written.
@@ -104,6 +104,7 @@ fn handle_client(shell: &Shell, stream: TcpStream) -> Result<(), String> {
     shell.set_output(Some(OutputSink::new(tx)));
     let _clear = ClearOutput(shell);
     shell.replay_frames();
+    replay_retained(shell);
     replay_last_notice(shell);
     replay_status(shell);
     session(shell, &mut socket, &rx)

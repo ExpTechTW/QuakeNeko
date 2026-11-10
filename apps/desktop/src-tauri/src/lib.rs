@@ -64,6 +64,8 @@ struct Shell {
     /// Latest status notice. Stats replace [`Self::last_notice`].
     #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
     status_notice: Mutex<Option<Value>>,
+    /// Latest catalogue. The first one usually arrives before the page subscribes.
+    catalog_notice: Mutex<Option<Value>>,
     received: AtomicU64,
     drawn: AtomicU64,
     forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -264,6 +266,7 @@ fn publish_notice(shell: &Shell, notice: Value) {
         Some("stations") => *lock(&shell.stations_notice) = Some(notice.clone()),
         Some("problem") => *lock(&shell.problem_notice) = Some(notice.clone()),
         Some("status") => *lock(&shell.status_notice) = Some(notice.clone()),
+        Some("catalog") => *lock(&shell.catalog_notice) = Some(notice.clone()),
         _ => {}
     }
     *lock(&shell.last_notice) = Some(notice.clone());
@@ -377,6 +380,7 @@ impl Shell {
             stations_notice: Mutex::new(None),
             problem_notice: Mutex::new(None),
             status_notice: Mutex::new(None),
+            catalog_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -465,6 +469,7 @@ impl Shell {
 
     fn subscribe_events(&self, channel: Channel<Value>) -> Result<(), String> {
         *lock(&self.notices) = Some(channel);
+        replay_retained(self);
         replay_last_notice(self);
         Ok(())
     }
@@ -1774,6 +1779,21 @@ fn replay_last_notice(shell: &Shell) {
     }
 }
 
+/// The engine starts before the page subscribes, so what it has already
+/// announced is repeated to a client that has just attached.
+fn replay_retained(shell: &Shell) {
+    let retained = [
+        lock(&shell.status_notice).clone(),
+        lock(&shell.stations_notice).clone(),
+        lock(&shell.catalog_notice).clone(),
+        lock(&shell.problem_notice).clone(),
+        lock(&shell.event_notice).clone(),
+    ];
+    for notice in retained.into_iter().flatten() {
+        publish_notice(shell, notice);
+    }
+}
+
 /// A bridge client attaches after stats notices have replaced the status.
 /// The windowed page subscribes first, so this is not part of that replay.
 #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
@@ -1951,6 +1971,7 @@ mod tests {
             stations_notice: Mutex::new(None),
             problem_notice: Mutex::new(None),
             status_notice: Mutex::new(None),
+            catalog_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -2293,6 +2314,24 @@ mod tests {
         assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
         replay_status(&shell);
         assert!(rx.try_recv().is_err(), "status was already the last notice");
+        shell.shutdown();
+    }
+
+    #[test]
+    fn a_late_subscriber_gets_what_was_announced_before_it_attached() {
+        let shell = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let stations = json!({"type": "stations", "stations": []});
+        let catalog = json!({"type": "catalog", "catalog": {"state": "ready"}});
+        let stats = json!({"type": "stats", "packets_per_s": 1.0});
+        publish_notice(&shell, stations.clone());
+        publish_notice(&shell, catalog.clone());
+        publish_notice(&shell, stats);
+
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        replay_retained(&shell);
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stations));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == catalog));
         shell.shutdown();
     }
 }

@@ -6,7 +6,7 @@
 //! worker pool. Every "now" comes from the [`EngineClock`] passed to
 //! [`Engine::spawn`] — [`qn_net::NetClock`] in the app, [`ManualClock`] in tests.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -718,7 +718,8 @@ struct Actor {
     client: Option<FdsnClient>,
     dirty: BTreeSet<Nslc>,
     coverage_dirty: bool,
-    packets_tick: u64,
+    /// Arrival times of recent SeedLink packets.
+    packets: VecDeque<Epoch>,
     requests_issued: u64,
     max_request_end: Option<Epoch>,
     last_problem_at: Option<Epoch>,
@@ -767,7 +768,7 @@ impl Actor {
             client: None,
             dirty: BTreeSet::new(),
             coverage_dirty: false,
-            packets_tick: 0,
+            packets: VecDeque::new(),
             requests_issued: 0,
             max_request_end: None,
             last_problem_at: None,
@@ -1167,7 +1168,7 @@ impl Actor {
                 self.store.insert_live(trace, now);
                 self.dirty.insert(nslc);
                 self.coverage_dirty = true;
-                self.packets_tick += 1;
+                self.packets.push_back(now);
             }
             SeedLinkEvent::Disconnected { reason } => {
                 self.phase = LinkPhase::Reconnecting;
@@ -1275,9 +1276,7 @@ impl Actor {
     }
 
     fn emit_stats(&mut self, now: Epoch) {
-        let dt = self.tick_period().as_secs_f64().max(1e-3);
-        let packets_per_s = self.packets_tick as f64 / dt;
-        self.packets_tick = 0;
+        let packets_per_s = packet_rate(&mut self.packets, now);
         let mut latency = Vec::new();
         for n in &self.subscribed {
             if let Some(end) = self.store.buffer(n).and_then(qn_core::TraceBuffer::end) {
@@ -2090,6 +2089,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Seconds of arrivals behind the reported packet rate. A 20 Hz channel's
+/// record holds about 45 s, so a single tick is almost always empty.
+const PACKET_WINDOW_S: f64 = 30.0;
+
+fn packet_rate(arrivals: &mut VecDeque<Epoch>, now: Epoch) -> f64 {
+    while arrivals
+        .front()
+        .is_some_and(|time| now - time > PACKET_WINDOW_S)
+    {
+        arrivals.pop_front();
+    }
+    arrivals.len() as f64 / PACKET_WINDOW_S
+}
+
 /// Keeps the channels a person can watch: being streamed, in their current epoch.
 /// A station query returns every epoch since installation, including retired
 /// location codes that have no data.
@@ -2118,6 +2131,17 @@ mod tests {
             end,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn packet_rate_averages_recent_arrivals() {
+        let mut arrivals: VecDeque<Epoch> = (0..15).map(|i| 100.0 + f64::from(i)).collect();
+        assert!((packet_rate(&mut arrivals, 114.0) - 0.5).abs() < 1e-9);
+        assert_eq!(arrivals.len(), 15);
+        assert!((packet_rate(&mut arrivals, 135.0) - 10.0 / 30.0).abs() < 1e-9);
+        assert_eq!(arrivals.len(), 10);
+        assert_eq!(packet_rate(&mut arrivals, 1_000.0), 0.0);
+        assert!(arrivals.is_empty());
     }
 
     #[test]

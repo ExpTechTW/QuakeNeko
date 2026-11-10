@@ -120,6 +120,11 @@ export function App({
       }
       try {
         const next = decodeFrame(bytes)
+        // The engine keeps its own viewport to fetch an event's window. Only
+        // the main viewport is on screen.
+        if (next.viewport === "analyze") {
+          return
+        }
         if (next.helicorder) {
           setHeliFrame(next)
           setHeliArrivedAt(performance.now())
