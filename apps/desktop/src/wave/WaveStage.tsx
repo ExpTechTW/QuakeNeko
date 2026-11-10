@@ -68,6 +68,10 @@ export function WaveStage({
   onEditPick,
   onEventCommand,
   kinds,
+  selected,
+  onSelect,
+  onOpenHelicorder,
+  onRemoveRow,
   onRowKind,
   active,
 }: {
@@ -87,13 +91,16 @@ export function WaveStage({
   onEditPick: (row: number, command: PickEdit) => void
   onEventCommand: (command: EventCommand) => void
   kinds: RowKind[]
+  selected: number | null
+  onSelect: (index: number) => void
+  onOpenHelicorder: (index: number) => void
+  onRemoveRow: (index: number) => void
   onRowKind: (index: number | null, kind: RowKind) => void
   active: boolean
 }) {
   const t = (key: string) => translate(locale, key)
   const { offsetSeconds } = useTimeZone()
   const [hover, setHover] = useState<number | null>(null)
-  const [selected, setSelected] = useState<number | null>(null)
   const [plotHeight, setPlotHeight] = useState(0)
   const [plotWidth, setPlotWidth] = useState(0)
   const [override, setOverride] = useState<{
@@ -429,6 +436,11 @@ export function WaveStage({
       : null
   const menuKind: RowKind = (menuRow === null ? undefined : kinds[menuRow]) ?? "wave"
   const menuLabel = menuRow === null ? undefined : frame?.rows[menuRow]?.label
+  const canRemove =
+    !analyzing &&
+    kinds.length > 1 &&
+    menuRow !== null &&
+    menuRow < kinds.length
 
   const hintTitle = t("hint.title")
   const hintBody = t("hint.body")
@@ -582,7 +594,7 @@ export function WaveStage({
                   "flex min-h-0 w-full flex-1 flex-col justify-center px-2 text-left",
                   (selected === index || hover === index) && "bg-muted"
                 )}
-                onClick={() => setSelected(index)}
+                onClick={() => onSelect(index)}
                 onPointerEnter={() => setHover(index)}
                 onPointerLeave={() =>
                   setHover((current) => (current === index ? null : current))
@@ -1105,6 +1117,31 @@ export function WaveStage({
                   {t("wave.kind_apply_all")}
                 </ContextMenu.Item>
               </>
+            ) : null}
+            <ContextMenu.Separator className="my-1 h-px bg-border" />
+            <ContextMenu.Item
+              data-menu="helicorder"
+              className="cursor-default rounded-md py-1.5 pr-2 pl-7 text-sm whitespace-nowrap outline-none data-highlighted:bg-muted"
+              onClick={() => {
+                if (menuRow !== null) {
+                  onOpenHelicorder(menuRow)
+                }
+              }}
+            >
+              {t("wave.open_helicorder")}
+            </ContextMenu.Item>
+            {canRemove ? (
+              <ContextMenu.Item
+                data-menu="remove"
+                className="cursor-default rounded-md py-1.5 pr-2 pl-7 text-sm whitespace-nowrap outline-none data-highlighted:bg-muted"
+                onClick={() => {
+                  if (menuRow !== null) {
+                    onRemoveRow(menuRow)
+                  }
+                }}
+              >
+                {t("wave.remove_row")}
+              </ContextMenu.Item>
             ) : null}
           </ContextMenu.Popup>
         </ContextMenu.Positioner>

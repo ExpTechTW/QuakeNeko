@@ -226,7 +226,7 @@ test("helicorder builds, draws, and opens the clicked line in waves", async ({
           }
           if (
             spec.nslc.net !== "TW" ||
-            spec.nslc.sta !== "NACB" ||
+            spec.nslc.sta !== "KMNB" ||
             spec.nslc.loc !== "" ||
             spec.nslc.cha !== "BHZ"
           ) {

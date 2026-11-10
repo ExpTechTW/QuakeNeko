@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 
-import { addRow, initialSession, reduceNotice } from "./session.ts"
+import { addRow, initialSession, reduceNotice, removeRow } from "./session.ts"
 
 it("keeps status, stats and stations from engine notices", () => {
   let state = reduceNotice(initialSession, {
@@ -101,4 +101,19 @@ it("adds a channel once", () => {
   const twice = addRow(once, nslc)
   expect(once).toHaveLength(1)
   expect(twice).toBe(once)
+})
+
+it("removes the matching row and ignores an unknown channel", () => {
+  const nacb = { net: "TW", sta: "NACB", loc: "", cha: "BHZ" }
+  const kmnb = { net: "TW", sta: "KMNB", loc: "", cha: "BHZ" }
+  const rows = [
+    { nslc: nacb, kind: "wave" as const },
+    { nslc: kmnb, kind: "spectrogram" as const },
+  ]
+  const removed = removeRow(rows, nacb)
+  expect(removed).toEqual([{ nslc: kmnb, kind: "spectrogram" }])
+  expect(removeRow(removed, nacb)).toBe(removed)
+  expect(removeRow(rows, { net: "IU", sta: "TATO", loc: "00", cha: "BHZ" })).toBe(
+    rows
+  )
 })

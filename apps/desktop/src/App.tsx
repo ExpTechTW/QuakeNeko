@@ -7,6 +7,7 @@ import {
   type EngineNotice,
   type EventCommand,
   type EventView,
+  type Nslc,
   type RowSpec,
   type TimeWindow,
   type WaveFilter,
@@ -17,6 +18,8 @@ import {
   addRow,
   initialSession,
   reduceNotice,
+  removeRow,
+  sameNslc,
   type SessionState,
 } from "@/engine/session.ts"
 import { isLocale, readLocale, type Locale } from "@/i18n/index.ts"
@@ -34,6 +37,23 @@ const VIEWPORT = "main"
 // Real traces lag by about a minute, so two minutes leaves the right half blank.
 const LIVE_SPAN_S = 300
 const MIN_QUERY_SPAN_S = 5
+
+function selectionAfterRemoval(
+  selected: number | null,
+  removed: number,
+  nextLength: number
+): number | null {
+  if (nextLength <= 0 || selected === null) {
+    return null
+  }
+  if (selected > removed) {
+    return selected - 1
+  }
+  if (selected === removed) {
+    return Math.min(removed, nextLength - 1)
+  }
+  return selected
+}
 
 function useDebounced(value: number, delay: number): number {
   const [debounced, setDebounced] = useState(value)
@@ -67,6 +87,8 @@ export function App({
     const params = new URLSearchParams(location.search)
     return params.get("rows") === "0" ? [] : taiwanBhzRows()
   })
+  const [selected, setSelected] = useState<number | null>(null)
+  const [heliPick, setHeliPick] = useState<Nslc | null>(null)
   const [filter, setFilter] = useState<WaveFilter>("none")
   const [timeWindow, setTimeWindow] = useState<TimeWindow>(() => {
     const params = new URLSearchParams(location.search)
@@ -188,6 +210,22 @@ export function App({
     }
   }, [engine])
 
+  function dropChannel(nslc: Nslc) {
+    const index = rows.findIndex((row) => sameNslc(row.nslc, nslc))
+    setRows((current) => removeRow(current, nslc))
+    if (index >= 0) {
+      setSelected((current) =>
+        selectionAfterRemoval(current, index, rows.length - 1)
+      )
+    }
+  }
+
+  const followed =
+    (selected !== null ? rows[selected]?.nslc : undefined) ??
+    rows[0]?.nslc ??
+    null
+  const heliChannel = heliPick ?? followed
+
   return (
     <Shell
       session={session}
@@ -205,6 +243,7 @@ export function App({
         void engine.quit()
       }}
       onAddChannel={(nslc) => setRows((current) => addRow(current, nslc))}
+      onRemoveChannel={dropChannel}
       channels={rows.map((row) => row.nslc)}
       onEvent={(command: EventCommand) => {
         void engine.event(command)
@@ -289,6 +328,22 @@ export function App({
                   void engine.event(command)
                 }}
                 kinds={rows.map((row) => row.kind)}
+                selected={selected}
+                onSelect={setSelected}
+                onOpenHelicorder={(index) => {
+                  const row = rows[index]
+                  if (!row) {
+                    return
+                  }
+                  setHeliPick(row.nslc)
+                  setView("helicorder")
+                }}
+                onRemoveRow={(index) => {
+                  const row = rows[index]
+                  if (row) {
+                    dropChannel(row.nslc)
+                  }
+                }}
                 active={view === "waves"}
                 onRowKind={(index, kind) => {
                   setRows((current) =>
@@ -321,6 +376,8 @@ export function App({
                   arrivedAt={heliArrivedAt}
                   locale={locale}
                   stations={session.stations}
+                  channel={heliChannel}
+                  onPick={setHeliPick}
                   onOpenWaves={(t) => {
                     setTimeWindow({ kind: "fixed", t0: t - 60, t1: t + 60 })
                     setView("waves")

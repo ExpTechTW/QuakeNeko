@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
@@ -14,31 +14,33 @@ import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { cn } from "cn"
 import { GlPlot } from "./draw.ts"
 import {
-  defaultChannel,
   labelStep,
   lineCount,
   lineTime,
   nowOffset,
 } from "./helicorder.ts"
-import { formatClock } from "./interact.ts"
+import { formatClock, rowLabel } from "./interact.ts"
 
 const LINE_MINUTES = [5, 10, 15, 30, 60]
 const SPAN_HOURS = [6, 12, 24]
 const LABEL_PX = 10
 
-function hasChannel(stations: Station[], nslc: Nslc): boolean {
-  return stations.some(
-    (station) =>
-      station.id.net === nslc.net &&
-      station.id.sta === nslc.sta &&
-      station.channels.some(
-        (channel) => channel.loc === nslc.loc && channel.cha === nslc.cha
-      )
-  )
+function channelName(nslc: Nslc): string {
+  return rowLabel(`${nslc.net}.${nslc.sta}.${nslc.loc}.${nslc.cha}`)
 }
 
-function channelText(nslc: Nslc): string {
-  return `${nslc.net}.${nslc.sta}.${nslc.loc}.${nslc.cha}`
+/** True once every line is a confirmed gap, with no held or loading span. */
+function confirmedGap(frame: Frame): boolean {
+  return (
+    frame.rows.length > 0 &&
+    frame.rows.every(
+      (row) =>
+        row.coverage.length > 0 &&
+        row.coverage.every(
+          (span) => span.state === "empty" || span.state === "failed"
+        )
+    )
+  )
 }
 
 function HelicorderCanvas({
@@ -145,6 +147,8 @@ export function HelicorderStage({
   arrivedAt,
   locale,
   stations,
+  channel,
+  onPick,
   onOpenWaves,
 }: {
   engine: EngineClient
@@ -152,11 +156,12 @@ export function HelicorderStage({
   arrivedAt: number
   locale: Locale
   stations: Station[]
+  channel: Nslc | null
+  onPick: (nslc: Nslc) => void
   onOpenWaves: (t: number) => void
 }) {
   const t = (key: string) => translate(locale, key)
   const { offsetSeconds } = useTimeZone()
-  const [picked, setPicked] = useState<Nslc | null>(null)
   const [lineMinutes, setLineMinutes] = useState(15)
   const [spanHours, setSpanHours] = useState(12)
   const [width, setWidth] = useState({ device: 0, css: 0 })
@@ -168,12 +173,6 @@ export function HelicorderStage({
   } | null>(null)
   const plotRef = useRef<HTMLDivElement>(null)
   const nowRef = useRef<HTMLDivElement>(null)
-  const channel = useMemo(() => {
-    if (picked && hasChannel(stations, picked)) {
-      return picked
-    }
-    return defaultChannel(stations)
-  }, [picked, stations])
 
   useEffect(() => {
     if (!channel || width.device <= 0 || width.css <= 0) {
@@ -301,9 +300,10 @@ export function HelicorderStage({
         <Menu.Root>
           <Menu.Trigger
             data-ui="control"
+            data-heli-channel
             className={buttonVariants({ variant: "outline", size: "xs" })}
           >
-            {channelText(channel)}
+            {channelName(channel)}
           </Menu.Trigger>
           <Menu.Portal>
             <Menu.Positioner>
@@ -312,7 +312,7 @@ export function HelicorderStage({
                   const id = `${station.id.net}.${station.id.sta}`
                   return (
                     <Menu.Group key={id}>
-                      <Menu.GroupLabel className="px-2 pt-1 text-[10px] text-muted-foreground">
+                      <Menu.GroupLabel className="max-w-64 truncate px-2 pt-1 text-[10px] text-muted-foreground">
                         {id}
                         {station.name ? ` ${station.name}` : ""}
                       </Menu.GroupLabel>
@@ -327,10 +327,9 @@ export function HelicorderStage({
                           <Menu.Item
                             key={`${id}.${item.loc}.${item.cha}`}
                             className="cursor-default rounded-md px-2 py-1 text-xs outline-none data-highlighted:bg-muted"
-                            onClick={() => setPicked(nslc)}
+                            onClick={() => onPick(nslc)}
                           >
-                            {item.loc ? `${item.loc} ` : ""}
-                            {item.cha}
+                            {channelName(nslc)}
                           </Menu.Item>
                         )
                       })}
@@ -451,6 +450,17 @@ export function HelicorderStage({
                 )
               }}
             />
+            {frame && confirmedGap(frame) ? (
+              <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-6">
+                <p
+                  data-ui="label"
+                  data-heli-empty
+                  className="max-w-sm rounded-md bg-background/85 px-3 py-2 text-center text-sm text-muted-foreground"
+                >
+                  {fill(t("heli.no_data"), { channel: channelName(channel) })}
+                </p>
+              </div>
+            ) : null}
             {offset !== null && heli && showNow && heli.nowLine !== null ? (
               <div
                 ref={nowRef}

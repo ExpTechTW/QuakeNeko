@@ -24,7 +24,7 @@ import type {
   Nslc,
   Station,
 } from "@/engine/client.ts"
-import type { SessionState } from "@/engine/session.ts"
+import { sameNslc, type SessionState } from "@/engine/session.ts"
 import {
   LOCALES,
   fill,
@@ -51,6 +51,7 @@ export function Shell({
   onDisconnect,
   onQuit,
   onAddChannel,
+  onRemoveChannel,
   channels,
   onEvent,
   mode,
@@ -69,6 +70,7 @@ export function Shell({
   onDisconnect: () => void
   onQuit: () => void
   onAddChannel: (nslc: Nslc) => void
+  onRemoveChannel: (nslc: Nslc) => void
   channels: Nslc[]
   onEvent: (command: EventCommand) => void
   mode: Mode
@@ -84,7 +86,7 @@ export function Shell({
   const [drawer, setDrawer] = useState<Drawer | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
   const [stationQuery, setStationQuery] = useState("")
-  const [openStation, setOpenStation] = useState<string | null>(null)
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const seenMode = useRef(mode)
 
   function openDrawer(next: Drawer) {
@@ -298,43 +300,85 @@ export function Shell({
                       ) : (
                         stations.map((station) => {
                           const id = `${station.id.net}.${station.id.sta}`
-                          const open = openStation === id
+                          const open = !collapsed.has(id)
                           return (
                             <div key={id} className="border-b">
                               <button
                                 type="button"
                                 data-ui="control"
-                                className="flex h-8 w-full items-center px-1 text-left text-sm"
-                                onClick={() => setOpenStation(open ? null : id)}
+                                data-station={id}
+                                aria-expanded={open}
+                                className="flex h-8 w-full min-w-0 items-center gap-2 px-1 text-left text-sm"
+                                onClick={() =>
+                                  setCollapsed((current) => {
+                                    const next = new Set(current)
+                                    if (next.has(id)) {
+                                      next.delete(id)
+                                    } else {
+                                      next.add(id)
+                                    }
+                                    return next
+                                  })
+                                }
                               >
-                                <span className="whitespace-nowrap">
+                                <span className="shrink-0 whitespace-nowrap">
                                   {station.id.net}.{station.id.sta}
                                 </span>
                                 {station.name ? (
-                                  <span className="ml-2 truncate text-muted-foreground">
+                                  <span
+                                    data-ui="label"
+                                    className="min-w-0 flex-1 truncate text-muted-foreground"
+                                  >
                                     {station.name}
                                   </span>
                                 ) : null}
                               </button>
                               {open
-                                ? station.channels.map((channel) => (
-                                    <button
-                                      key={`${id}.${channel.loc}.${channel.cha}`}
-                                      type="button"
-                                      data-ui="control"
-                                      className="flex h-7 w-full items-center px-4 text-left text-xs text-muted-foreground"
-                                      onDoubleClick={() =>
-                                        onAddChannel({
-                                          net: station.id.net,
-                                          sta: station.id.sta,
-                                          loc: channel.loc,
-                                          cha: channel.cha,
-                                        })
-                                      }
-                                    >
-                                      {channel.loc} {channel.cha}
-                                    </button>
-                                  ))
+                                ? station.channels.map((channel) => {
+                                    const nslc = {
+                                      net: station.id.net,
+                                      sta: station.id.sta,
+                                      loc: channel.loc,
+                                      cha: channel.cha,
+                                    }
+                                    const shown = channels.some((row) =>
+                                      sameNslc(row, nslc)
+                                    )
+                                    const key = `${id}.${channel.loc}.${channel.cha}`
+                                    return (
+                                      <div
+                                        key={key}
+                                        data-channel={key}
+                                        className="flex h-7 min-w-0 items-center gap-2 pr-1 pl-4"
+                                      >
+                                        <span
+                                          data-ui="label"
+                                          className="min-w-0 flex-1 truncate text-xs"
+                                        >
+                                          {channel.loc
+                                            ? `${channel.loc} ${channel.cha}`
+                                            : channel.cha}
+                                        </span>
+                                        <Button
+                                          data-ui="control"
+                                          size="icon-xs"
+                                          variant="outline"
+                                          aria-label={
+                                            shown
+                                              ? t("sources.remove_channel")
+                                              : t("sources.add_channel")
+                                          }
+                                          onClick={() =>
+                                            shown
+                                              ? onRemoveChannel(nslc)
+                                              : onAddChannel(nslc)
+                                          }
+                                        >
+                                          {shown ? "✓" : "+"}
+                                        </Button>
+                                      </div>
+                                    )
+                                  })
                                 : null}
                             </div>
                           )

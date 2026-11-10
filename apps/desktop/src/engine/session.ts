@@ -83,3 +83,9 @@ export function addRow(rows: RowSpec[], nslc: Nslc): RowSpec[] {
   }
   return [...rows, { nslc, kind: "wave" }]
 }
+
+/** Drops the matching row. An unknown channel leaves the list as it was. */
+export function removeRow(rows: RowSpec[], nslc: Nslc): RowSpec[] {
+  const next = rows.filter((row) => !sameNslc(row.nslc, nslc))
+  return next.length === rows.length ? rows : next
+}
