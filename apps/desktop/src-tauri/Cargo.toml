@@ -15,6 +15,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
 
+[features]
+bridge = ["dep:tungstenite"]
+
 [dependencies]
 qn-core.workspace = true
 qn-engine.workspace = true
@@ -22,3 +25,4 @@ qn-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.12.5", features = [] }
+tungstenite = { version = "0.30", optional = true }

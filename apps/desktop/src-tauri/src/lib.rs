@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +20,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, RunEvent};
+
+#[cfg(feature = "bridge")]
+mod bridge;
 
 /// Smoke mode gives the page this long to draw a frame.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -46,6 +50,8 @@ struct Shell {
     clock: Mutex<Option<NetClockHandle>>,
     frames: Mutex<Option<Channel<InvokeResponseBody>>>,
     notices: Mutex<Option<Channel<Value>>>,
+    /// Frames and notices for one bridge client. `None` in the windowed app.
+    output: Mutex<Option<OutputSink>>,
     last_frame: Mutex<Vec<u8>>,
     frames_by_id: Mutex<HashMap<String, Vec<u8>>>,
     last_notice: Mutex<Option<Value>>,
@@ -55,6 +61,9 @@ struct Shell {
     stations_notice: Mutex<Option<Value>>,
     /// Latest problem notice, including a failed station-metadata fetch.
     problem_notice: Mutex<Option<Value>>,
+    /// Latest status notice. Stats replace [`Self::last_notice`].
+    #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
+    status_notice: Mutex<Option<Value>>,
     received: AtomicU64,
     drawn: AtomicU64,
     forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -66,6 +75,28 @@ struct Shell {
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
 /// The exit code the watchdog uses.
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// One frame or notice for a bridge client.
+#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum OutputItem {
+    Frame(Vec<u8>),
+    Notice(Value),
+}
+
+/// Extra destination beside the two Tauri channels. Absent in the windowed app.
+#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) struct OutputSink {
+    tx: mpsc::Sender<OutputItem>,
+}
+
+#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
+impl OutputSink {
+    pub(crate) fn new(tx: mpsc::Sender<OutputItem>) -> Self {
+        Self { tx }
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -151,22 +182,6 @@ fn ntp_json(shell: &Shell) -> Value {
     }
 }
 
-/// Trims `host` and rejects an empty result or one that still contains
-/// whitespace. Smoke mode has no clock handle and leaves the shell alone.
-fn set_ntp_server_host(shell: &Shell, host: &str) -> Result<(), String> {
-    let host = host.trim();
-    if host.is_empty() || host.chars().any(char::is_whitespace) {
-        return Err("NTP host must be non-empty and contain no whitespace".into());
-    }
-    if shell.mode == Mode::Smoke {
-        return Ok(());
-    }
-    if let Some(handle) = lock(&shell.clock).as_ref() {
-        handle.set_server(host);
-    }
-    Ok(())
-}
-
 fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
     match event {
         EngineEvent::Frame(_) => None,
@@ -225,8 +240,21 @@ fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
         shell.received.fetch_add(1, Ordering::Relaxed);
     }
     let channel = lock(&shell.frames).clone();
-    if let Some(channel) = channel {
-        let _sent = channel.send(InvokeResponseBody::Raw(bytes));
+    let output = lock(&shell.output).clone();
+    // Move the bytes when only one destination is set, so the windowed app
+    // does not copy a frame it is about to hand to the webview.
+    match (channel, output) {
+        (Some(channel), Some(output)) => {
+            let _sent = channel.send(InvokeResponseBody::Raw(bytes.clone()));
+            let _sent = output.tx.send(OutputItem::Frame(bytes));
+        }
+        (Some(channel), None) => {
+            let _sent = channel.send(InvokeResponseBody::Raw(bytes));
+        }
+        (None, Some(output)) => {
+            let _sent = output.tx.send(OutputItem::Frame(bytes));
+        }
+        (None, None) => {}
     }
 }
 
@@ -235,12 +263,24 @@ fn publish_notice(shell: &Shell, notice: Value) {
         Some("event") => *lock(&shell.event_notice) = Some(notice.clone()),
         Some("stations") => *lock(&shell.stations_notice) = Some(notice.clone()),
         Some("problem") => *lock(&shell.problem_notice) = Some(notice.clone()),
+        Some("status") => *lock(&shell.status_notice) = Some(notice.clone()),
         _ => {}
     }
     *lock(&shell.last_notice) = Some(notice.clone());
     let channel = lock(&shell.notices).clone();
-    if let Some(channel) = channel {
-        let _sent = channel.send(notice);
+    let output = lock(&shell.output).clone();
+    match (channel, output) {
+        (Some(channel), Some(output)) => {
+            let _sent = channel.send(notice.clone());
+            let _sent = output.tx.send(OutputItem::Notice(notice));
+        }
+        (Some(channel), None) => {
+            let _sent = channel.send(notice);
+        }
+        (None, Some(output)) => {
+            let _sent = output.tx.send(OutputItem::Notice(notice));
+        }
+        (None, None) => {}
     }
 }
 
@@ -329,12 +369,14 @@ impl Shell {
             clock: Mutex::new(clock_handle),
             frames: Mutex::new(None),
             notices: Mutex::new(None),
+            output: Mutex::new(None),
             last_frame: Mutex::new(Vec::new()),
             frames_by_id: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
             event_notice: Mutex::new(None),
             stations_notice: Mutex::new(None),
             problem_notice: Mutex::new(None),
+            status_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -342,6 +384,94 @@ impl Shell {
             stop: Arc::new(AtomicBool::new(false)),
         };
         Ok(shell)
+    }
+
+    fn engine_info(&self) -> &'static str {
+        qn_engine::version()
+    }
+
+    fn send(&self, command: EngineCommand) -> Result<(), String> {
+        self.engine.send(command).map_err(|err| err.to_string())
+    }
+
+    fn set_viewport(&self, spec: ViewportSpec) -> Result<(), String> {
+        self.send(EngineCommand::SetViewport(spec))
+    }
+
+    fn set_helicorder(&self, spec: HelicorderSpec) -> Result<(), String> {
+        self.send(EngineCommand::SetHelicorder(spec))
+    }
+
+    fn remove_viewport(&self, id: String) -> Result<(), String> {
+        self.send(EngineCommand::RemoveViewport(id))
+    }
+
+    fn connect(&self) -> Result<(), String> {
+        self.send(EngineCommand::Connect(SourceConfig::taiwan()))
+    }
+
+    fn disconnect(&self) -> Result<(), String> {
+        self.send(EngineCommand::Disconnect)
+    }
+
+    fn event_command(&self, cmd: EventCommand) -> Result<(), String> {
+        self.send(to_engine(cmd)?)
+    }
+
+    /// Trims `host` and rejects an empty result or one that still contains
+    /// whitespace. Smoke mode has no clock handle and leaves the shell alone.
+    fn set_ntp_server(&self, host: &str) -> Result<(), String> {
+        let host = host.trim();
+        if host.is_empty() || host.chars().any(char::is_whitespace) {
+            return Err("NTP host must be non-empty and contain no whitespace".into());
+        }
+        if self.mode == Mode::Smoke {
+            return Ok(());
+        }
+        if let Some(handle) = lock(&self.clock).as_ref() {
+            handle.set_server(host);
+        }
+        Ok(())
+    }
+
+    fn frame_drawn(&self, app: Option<&tauri::AppHandle>) {
+        self.drawn.fetch_add(1, Ordering::Relaxed);
+        if self.mode == Mode::Smoke && !SMOKE_DONE.swap(true, Ordering::SeqCst) {
+            let code = if smoke_ok(qn_engine::version()) { 0 } else { 1 };
+            if let Some(app) = app {
+                app.exit(code);
+            }
+        }
+    }
+
+    fn subscribe_frames(&self, channel: Channel<InvokeResponseBody>) -> Result<(), String> {
+        *lock(&self.frames) = Some(channel);
+        self.replay_frames();
+        Ok(())
+    }
+
+    /// Same replay `subscribe_frames` runs after the channel is stored.
+    pub(crate) fn replay_frames(&self) {
+        if self.mode == Mode::Smoke {
+            decode_frame(SMOKE_FRAME).expect("smoke fixture decodes");
+            publish_frame(self, SMOKE_FRAME.to_vec(), true);
+            return;
+        }
+        let pending = lock(&self.last_frame).clone();
+        if !pending.is_empty() {
+            publish_frame(self, pending, false);
+        }
+    }
+
+    fn subscribe_events(&self, channel: Channel<Value>) -> Result<(), String> {
+        *lock(&self.notices) = Some(channel);
+        replay_last_notice(self);
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
+    pub(crate) fn set_output(&self, sink: Option<OutputSink>) {
+        *lock(&self.output) = sink;
     }
 
     fn shutdown(&self) {
@@ -1450,8 +1580,8 @@ fn frontend_log(level: String, message: String) {
 }
 
 #[tauri::command]
-fn engine_info() -> &'static str {
-    qn_engine::version()
+fn engine_info(shell: tauri::State<'_, Arc<Shell>>) -> &'static str {
+    shell.engine_info()
 }
 
 #[tauri::command]
@@ -1585,55 +1715,37 @@ fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
 
 #[tauri::command]
 fn event_command(shell: tauri::State<'_, Arc<Shell>>, cmd: EventCommand) -> Result<(), String> {
-    shell
-        .engine
-        .send(to_engine(cmd)?)
-        .map_err(|err| err.to_string())
+    shell.event_command(cmd)
 }
 
 #[tauri::command]
 fn set_viewport(shell: tauri::State<'_, Arc<Shell>>, spec: ViewportSpec) -> Result<(), String> {
-    shell
-        .engine
-        .send(EngineCommand::SetViewport(spec))
-        .map_err(|err| err.to_string())
+    shell.set_viewport(spec)
 }
 
 #[tauri::command]
 fn set_helicorder(shell: tauri::State<'_, Arc<Shell>>, spec: HelicorderSpec) -> Result<(), String> {
-    shell
-        .engine
-        .send(EngineCommand::SetHelicorder(spec))
-        .map_err(|err| err.to_string())
+    shell.set_helicorder(spec)
 }
 
 #[tauri::command]
 fn remove_viewport(shell: tauri::State<'_, Arc<Shell>>, id: String) -> Result<(), String> {
-    shell
-        .engine
-        .send(EngineCommand::RemoveViewport(id))
-        .map_err(|err| err.to_string())
+    shell.remove_viewport(id)
 }
 
 #[tauri::command]
 fn connect(shell: tauri::State<'_, Arc<Shell>>) -> Result<(), String> {
-    shell
-        .engine
-        .send(EngineCommand::Connect(SourceConfig::taiwan()))
-        .map_err(|err| err.to_string())
+    shell.connect()
 }
 
 #[tauri::command]
 fn set_ntp_server(shell: tauri::State<'_, Arc<Shell>>, host: String) -> Result<(), String> {
-    set_ntp_server_host(&shell, &host)
+    shell.set_ntp_server(&host)
 }
 
 #[tauri::command]
 fn disconnect(shell: tauri::State<'_, Arc<Shell>>) -> Result<(), String> {
-    shell
-        .engine
-        .send(EngineCommand::Disconnect)
-        .map_err(|err| err.to_string())
+    shell.disconnect()
 }
 
 #[tauri::command]
@@ -1641,17 +1753,7 @@ fn subscribe_frames(
     shell: tauri::State<'_, Arc<Shell>>,
     channel: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
-    *lock(&shell.frames) = Some(channel);
-    if shell.mode == Mode::Smoke {
-        decode_frame(SMOKE_FRAME).expect("smoke fixture decodes");
-        publish_frame(&shell, SMOKE_FRAME.to_vec(), true);
-        return Ok(());
-    }
-    let pending = lock(&shell.last_frame).clone();
-    if !pending.is_empty() {
-        publish_frame(&shell, pending, false);
-    }
-    Ok(())
+    shell.subscribe_frames(channel)
 }
 
 #[tauri::command]
@@ -1659,9 +1761,7 @@ fn subscribe_events(
     shell: tauri::State<'_, Arc<Shell>>,
     channel: Channel<Value>,
 ) -> Result<(), String> {
-    *lock(&shell.notices) = Some(channel);
-    replay_last_notice(&shell);
-    Ok(())
+    shell.subscribe_events(channel)
 }
 
 /// Sends the latest notice again for a page that just subscribed. The lock must be
@@ -1674,13 +1774,24 @@ fn replay_last_notice(shell: &Shell) {
     }
 }
 
+/// A bridge client attaches after stats notices have replaced the status.
+/// The windowed page subscribes first, so this is not part of that replay.
+#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
+fn replay_status(shell: &Shell) {
+    let status = lock(&shell.status_notice).clone();
+    let Some(status) = status else {
+        return;
+    };
+    let last = lock(&shell.last_notice).clone();
+    if last.as_ref() == Some(&status) {
+        return;
+    }
+    publish_notice(shell, status);
+}
+
 #[tauri::command]
 fn frame_drawn(app: tauri::AppHandle, shell: tauri::State<'_, Arc<Shell>>) {
-    shell.drawn.fetch_add(1, Ordering::Relaxed);
-    if shell.mode == Mode::Smoke && !SMOKE_DONE.swap(true, Ordering::SeqCst) {
-        let code = if smoke_ok(qn_engine::version()) { 0 } else { 1 };
-        app.exit(code);
-    }
+    shell.frame_drawn(Some(&app));
 }
 
 fn shutdown_shell(app: &tauri::AppHandle) {
@@ -1691,6 +1802,15 @@ fn shutdown_shell(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(feature = "bridge")]
+    if std::env::var_os("QN_BRIDGE").is_some() {
+        if let Err(err) = bridge::run() {
+            eprintln!("bridge: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let mode = mode_from_env();
     tauri::Builder::default()
         .setup(move |app| {
@@ -1823,12 +1943,14 @@ mod tests {
             clock: Mutex::new(handle),
             frames: Mutex::new(None),
             notices: Mutex::new(None),
+            output: Mutex::new(None),
             last_frame: Mutex::new(Vec::new()),
             frames_by_id: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
             event_notice: Mutex::new(None),
             stations_notice: Mutex::new(None),
             problem_notice: Mutex::new(None),
+            status_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -2050,11 +2172,11 @@ mod tests {
     #[test]
     fn set_ntp_server_trims_and_rejects_empty_or_spaced_hosts() {
         let smoke = Shell::start(Mode::Smoke, None).expect("shell starts");
-        assert!(set_ntp_server_host(&smoke, "").is_err());
-        assert!(set_ntp_server_host(&smoke, "   ").is_err());
-        assert!(set_ntp_server_host(&smoke, "time host").is_err());
-        assert!(set_ntp_server_host(&smoke, "  time host  ").is_err());
-        assert!(set_ntp_server_host(&smoke, "  ntp.example  ").is_ok());
+        assert!(smoke.set_ntp_server("").is_err());
+        assert!(smoke.set_ntp_server("   ").is_err());
+        assert!(smoke.set_ntp_server("time host").is_err());
+        assert!(smoke.set_ntp_server("  time host  ").is_err());
+        assert!(smoke.set_ntp_server("  ntp.example  ").is_ok());
         assert_eq!(ntp_json(&smoke)["server"].as_str(), Some(""));
         smoke.shutdown();
 
@@ -2064,12 +2186,12 @@ mod tests {
         let clock = Arc::clone(&handle.clock);
         let shell = shell_with(Mode::Normal, Some(handle));
         assert_eq!(clock.status().server, first.addr);
-        assert!(set_ntp_server_host(&shell, "").is_err());
-        assert!(set_ntp_server_host(&shell, "\t").is_err());
-        assert!(set_ntp_server_host(&shell, "time host").is_err());
+        assert!(shell.set_ntp_server("").is_err());
+        assert!(shell.set_ntp_server("\t").is_err());
+        assert!(shell.set_ntp_server("time host").is_err());
         assert_eq!(clock.status().server, first.addr);
         let spaced = format!("  {}  ", second.addr);
-        assert!(set_ntp_server_host(&shell, &spaced).is_ok());
+        assert!(shell.set_ntp_server(&spaced).is_ok());
         assert_eq!(clock.status().server, second.addr);
         shell.shutdown();
     }
@@ -2136,5 +2258,41 @@ mod tests {
             mode_from_values(None, None, Some("1"), Some("10")),
             Mode::Eventcheck
         );
+    }
+
+    fn next_item(rx: &mpsc::Receiver<OutputItem>) -> OutputItem {
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("output sink item")
+    }
+
+    #[test]
+    fn output_sink_receives_frames_notices_and_the_subscribe_replay() {
+        let shell = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        let status = json!({
+            "type": "status",
+            "source": "EarthScope",
+            "phase": "connected",
+            "detail": ""
+        });
+        let stats = json!({"type": "stats", "packets_per_s": 1.0});
+        publish_notice(&shell, status.clone());
+        publish_notice(&shell, stats.clone());
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stats));
+
+        shell.replay_frames();
+        replay_last_notice(&shell);
+        replay_status(&shell);
+        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == SMOKE_FRAME));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stats));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
+
+        replay_last_notice(&shell);
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
+        replay_status(&shell);
+        assert!(rx.try_recv().is_err(), "status was already the last notice");
+        shell.shutdown();
     }
 }

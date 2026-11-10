@@ -1,0 +1,407 @@
+//! Blocking WebSocket door onto [`Shell`], compiled with `--features bridge`.
+//!
+//! One client at a time, on `127.0.0.1`. A text command is
+//! `{ "id", "cmd", "args" }` with the argument names `TauriEngine` uses.
+//! The reply is `{ "reply", "ok" }` or `{ "reply", "err" }`. Each notice is
+//! `{ "notice" }` around the value [`super::notice_json`] produced, and each
+//! frame is a binary message of those exact bytes.
+
+use std::io::{self, ErrorKind, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tungstenite::protocol::WebSocket;
+use tungstenite::{Error, Message, accept};
+
+use super::{
+    Mode, OutputItem, OutputSink, Shell, replay_last_notice, replay_status, spawn_forwarder,
+};
+
+/// How often a blocked read returns so queued frames can be written.
+const POLL: Duration = Duration::from_millis(20);
+
+/// `identifier` in `tauri.conf.json`. Tauri's cache directory is the platform
+/// cache directory plus this name.
+const CACHE_ID: &str = "tw.exptech.quakeneko.desktop";
+
+pub(crate) fn run() -> Result<(), String> {
+    let raw = std::env::var("QN_BRIDGE").map_err(|_| "QN_BRIDGE is not set".to_string())?;
+    let raw = raw.trim();
+    let port: u16 = raw
+        .parse()
+        .map_err(|_| format!("QN_BRIDGE must be a TCP port, got {raw}"))?;
+    let cache = cache_dir()?;
+    let shell = Arc::new(Shell::start(Mode::Normal, Some(cache))?);
+    spawn_forwarder(&shell);
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| err.to_string())?;
+    let addr = listener.local_addr().map_err(|err| err.to_string())?;
+    eprintln!("bridge: listening on {addr}");
+    let _ = io::stderr().flush();
+    serve(shell, listener, Arc::new(AtomicBool::new(false)))
+}
+
+fn cache_dir() -> Result<PathBuf, String> {
+    let path = cache_base()
+        .ok_or_else(|| "could not resolve the app cache directory".to_string())?
+        .join(CACHE_ID);
+    std::fs::create_dir_all(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(path)
+}
+
+fn cache_base() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(xdg));
+        }
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
+    }
+}
+
+fn serve(shell: Arc<Shell>, listener: TcpListener, stop: Arc<AtomicBool>) -> Result<(), String> {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if let Err(err) = handle_client(&shell, stream) {
+                    eprintln!("bridge: {err}");
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+fn handle_client(shell: &Shell, stream: TcpStream) -> Result<(), String> {
+    stream.set_nodelay(true).map_err(|err| err.to_string())?;
+    let mut socket = accept(stream).map_err(|err| err.to_string())?;
+    socket
+        .get_mut()
+        .set_read_timeout(Some(POLL))
+        .map_err(|err| err.to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    shell.set_output(Some(OutputSink::new(tx)));
+    let _clear = ClearOutput(shell);
+    shell.replay_frames();
+    replay_last_notice(shell);
+    replay_status(shell);
+    session(shell, &mut socket, &rx)
+}
+
+struct ClearOutput<'a>(&'a Shell);
+
+impl Drop for ClearOutput<'_> {
+    fn drop(&mut self) {
+        self.0.set_output(None);
+    }
+}
+
+fn session(
+    shell: &Shell,
+    socket: &mut WebSocket<TcpStream>,
+    rx: &Receiver<OutputItem>,
+) -> Result<(), String> {
+    loop {
+        while let Ok(item) = rx.try_recv() {
+            send_item(socket, item)?;
+        }
+        match socket.read() {
+            Ok(Message::Text(text)) => command(shell, socket, text.as_str())?,
+            Ok(Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
+            Ok(Message::Close(_)) => {
+                let _ = socket.close(None);
+                return Ok(());
+            }
+            Err(err) if timed_out(&err) => {}
+            Err(err) if peer_gone(&err) => return Ok(()),
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+fn timed_out(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Io(io)
+            if matches!(
+                io.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            )
+    )
+}
+
+fn peer_gone(err: &Error) -> bool {
+    match err {
+        Error::ConnectionClosed | Error::AlreadyClosed => true,
+        Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        ),
+        Error::Protocol(protocol) => matches!(
+            protocol,
+            tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+        ),
+        _ => false,
+    }
+}
+
+#[derive(Deserialize)]
+struct Request {
+    id: u64,
+    cmd: String,
+    #[serde(default)]
+    args: Value,
+}
+
+fn command(shell: &Shell, socket: &mut WebSocket<TcpStream>, text: &str) -> Result<(), String> {
+    let request: Request = match serde_json::from_str(text) {
+        Ok(request) => request,
+        Err(err) => {
+            if let Ok(value) = serde_json::from_str::<Value>(text)
+                && let Some(id) = value.get("id").and_then(Value::as_u64)
+            {
+                return send_text(socket, &reply_err(id, err.to_string()));
+            }
+            return Err(format!("bad request: {err}"));
+        }
+    };
+    let payload = match dispatch(shell, &request.cmd, &request.args) {
+        Ok(value) => reply_ok(request.id, value),
+        Err(err) => reply_err(request.id, err),
+    };
+    send_text(socket, &payload)
+}
+
+fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
+    match cmd {
+        "set_viewport" => {
+            shell.set_viewport(argument(args, "spec")?)?;
+            Ok(Value::Null)
+        }
+        "set_helicorder" => {
+            shell.set_helicorder(argument(args, "spec")?)?;
+            Ok(Value::Null)
+        }
+        "remove_viewport" => {
+            shell.remove_viewport(argument(args, "id")?)?;
+            Ok(Value::Null)
+        }
+        "connect" => {
+            shell.connect()?;
+            Ok(Value::Null)
+        }
+        "disconnect" => {
+            shell.disconnect()?;
+            Ok(Value::Null)
+        }
+        "event_command" => {
+            shell.event_command(argument(args, "cmd")?)?;
+            Ok(Value::Null)
+        }
+        "frame_drawn" => {
+            shell.frame_drawn(None);
+            Ok(Value::Null)
+        }
+        "set_ntp_server" => {
+            let host: String = argument(args, "host")?;
+            shell.set_ntp_server(&host)?;
+            Ok(Value::Null)
+        }
+        "engine_info" => Ok(Value::String(shell.engine_info().to_owned())),
+        // The windowed app exits. This process keeps serving until it is killed.
+        "quit" => Ok(Value::Null),
+        other => Err(format!("unknown command {other}")),
+    }
+}
+
+fn argument<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
+    let Some(value) = args.get(name) else {
+        return Err(format!("missing {name}"));
+    };
+    serde_json::from_value(value.clone()).map_err(|err| err.to_string())
+}
+
+fn reply_ok(id: u64, value: Value) -> String {
+    serde_json::to_string(&json!({ "reply": id, "ok": value })).expect("reply json")
+}
+
+fn reply_err(id: u64, err: String) -> String {
+    serde_json::to_string(&json!({ "reply": id, "err": err })).expect("reply json")
+}
+
+fn send_item(socket: &mut WebSocket<TcpStream>, item: OutputItem) -> Result<(), String> {
+    match item {
+        OutputItem::Frame(bytes) => socket
+            .send(Message::binary(bytes))
+            .map_err(|err| err.to_string()),
+        OutputItem::Notice(notice) => {
+            let text = serde_json::to_string(&json!({ "notice": notice }))
+                .map_err(|err| err.to_string())?;
+            send_text(socket, &text)
+        }
+    }
+}
+
+fn send_text(socket: &mut WebSocket<TcpStream>, text: &str) -> Result<(), String> {
+    socket
+        .send(Message::text(text))
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::thread::{self, JoinHandle};
+    use std::time::Instant;
+
+    struct Server {
+        stop: Arc<AtomicBool>,
+        addr: SocketAddr,
+        join: Option<JoinHandle<Result<(), String>>>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn dial(addr: SocketAddr) -> WebSocket<TcpStream> {
+        let started = Instant::now();
+        loop {
+            let url = format!("ws://{addr}/");
+            match TcpStream::connect(addr) {
+                Ok(stream) => match tungstenite::client(url, stream) {
+                    Ok((socket, _)) => return socket,
+                    Err(_) if started.elapsed() < Duration::from_secs(2) => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("handshake: {err}"),
+                },
+                Err(_) if started.elapsed() < Duration::from_secs(2) => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!("connect: {err}"),
+            }
+        }
+    }
+
+    fn read_message(socket: &mut WebSocket<TcpStream>) -> Message {
+        let started = Instant::now();
+        loop {
+            match socket.read() {
+                Ok(Message::Ping(_) | Message::Pong(_)) => {}
+                Ok(message) => return message,
+                Err(Error::Io(err))
+                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                        && started.elapsed() < Duration::from_secs(2) => {}
+                Err(err) => panic!("read: {err}"),
+            }
+        }
+    }
+
+    fn text_of(message: Message) -> String {
+        match message {
+            Message::Text(text) => text.to_string(),
+            other => panic!("expected text, got {other}"),
+        }
+    }
+
+    #[test]
+    fn cache_dir_is_the_tauri_cache_directory() {
+        let dir = cache_dir().expect("cache dir");
+        assert!(dir.ends_with(CACHE_ID), "{}", dir.display());
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn websocket_speaks_the_tauri_command_protocol() {
+        let shell = Arc::new(Shell::start(Mode::Smoke, None).expect("shell starts"));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(&shell);
+        let flag = Arc::clone(&stop);
+        let join = thread::spawn(move || serve(shared, listener, flag));
+        let server = Server {
+            stop,
+            addr,
+            join: Some(join),
+        };
+
+        let mut socket = dial(addr);
+        socket
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        match read_message(&mut socket) {
+            Message::Binary(bytes) => assert_eq!(&bytes[..], super::super::SMOKE_FRAME),
+            other => panic!("expected the smoke frame, got {other}"),
+        }
+
+        socket
+            .send(Message::text(r#"{"id":1,"cmd":"engine_info","args":{}}"#))
+            .unwrap();
+        let value: Value = serde_json::from_str(&text_of(read_message(&mut socket))).unwrap();
+        assert_eq!(value["reply"], 1);
+        assert_eq!(value["ok"].as_str(), Some(qn_engine::version()));
+        assert!(value.get("err").is_none());
+
+        socket
+            .send(Message::text(
+                r#"{"id":3,"cmd":"set_viewport","args":{"spec":{"id":"main","rows":[{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHZ"},"kind":"wave"}],"window":{"kind":"live","span_s":120.0},"px_width":800.0,"display":{"utc_offset_secs":28800}}}}"#,
+            ))
+            .unwrap();
+        let value: Value = serde_json::from_str(&text_of(read_message(&mut socket))).unwrap();
+        assert_eq!(value, json!({"reply": 3, "ok": null}));
+
+        socket
+            .send(Message::text(r#"{"id":2,"cmd":"set_viewport","args":{}}"#))
+            .unwrap();
+        let value: Value = serde_json::from_str(&text_of(read_message(&mut socket))).unwrap();
+        assert_eq!(value["reply"], 2);
+        let err = value["err"].as_str().expect("err string");
+        assert!(err.contains("missing"), "{err}");
+        assert!(value.get("ok").is_none());
+
+        let notice = json!({"type": "problem", "message": "station metadata failed"});
+        super::super::publish_notice(&shell, notice.clone());
+        let value: Value = serde_json::from_str(&text_of(read_message(&mut socket))).unwrap();
+        assert_eq!(value, json!({"notice": notice}));
+
+        let _ = socket.close(None);
+        drop(socket);
+        drop(server);
+        shell.shutdown();
+    }
+}

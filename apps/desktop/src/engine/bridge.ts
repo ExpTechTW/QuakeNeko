@@ -1,0 +1,218 @@
+import type {
+  EngineClient,
+  EngineNotice,
+  EventCommand,
+  HelicorderSpec,
+  ViewportSpec,
+} from "./client.ts"
+import type { Frame } from "./frame.ts"
+
+interface Pending {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+}
+
+interface Reply {
+  reply?: number
+  ok?: unknown
+  err?: string
+  notice?: EngineNotice
+}
+
+/**
+ * `EngineClient` over the desktop bridge WebSocket. Commands use the same
+ * names and argument names as `TauriEngine`. Frames arrive as binary
+ * messages and notices as `{ notice }`.
+ */
+export class BridgeEngine implements EngineClient {
+  readonly viewports = new Map<string, ViewportSpec>()
+  readonly events: EventCommand[] = []
+  private readonly socket: WebSocket
+  private readonly ready: Promise<void>
+  private readonly pending = new Map<number, Pending>()
+  private readonly frameHandlers: ((bytes: ArrayBuffer) => void)[] = []
+  private readonly eventHandlers: ((event: EngineNotice) => void)[] = []
+  private readonly notices: EngineNotice[] = []
+  private nextId = 1
+  private failed: Error | null = null
+  private lastFrame: ArrayBuffer | null = null
+
+  constructor(url: string) {
+    const socket = new WebSocket(url)
+    socket.binaryType = "arraybuffer"
+    this.socket = socket
+    this.ready = new Promise((resolve, reject) => {
+      socket.addEventListener(
+        "open",
+        () => {
+          resolve()
+        },
+        { once: true }
+      )
+      socket.addEventListener(
+        "error",
+        () => {
+          if (socket.readyState === WebSocket.OPEN) {
+            return
+          }
+          const error = new Error("bridge websocket failed")
+          this.failed = error
+          reject(error)
+        },
+        { once: true }
+      )
+    })
+    socket.addEventListener("message", (event) => {
+      this.onMessage(event)
+    })
+    socket.addEventListener("close", () => {
+      const error = this.failed ?? new Error("bridge websocket closed")
+      this.failed = error
+      for (const [id, waiter] of this.pending) {
+        this.pending.delete(id)
+        waiter.reject(error)
+      }
+    })
+  }
+
+  setViewport(spec: ViewportSpec): Promise<void> {
+    this.viewports.set(spec.id, spec)
+    return this.call("set_viewport", { spec })
+  }
+
+  setHelicorder(spec: HelicorderSpec): Promise<void> {
+    return this.call("set_helicorder", { spec })
+  }
+
+  removeViewport(id: string): Promise<void> {
+    this.viewports.delete(id)
+    return this.call("remove_viewport", { id })
+  }
+
+  connect(): Promise<void> {
+    return this.call("connect", {})
+  }
+
+  disconnect(): Promise<void> {
+    return this.call("disconnect", {})
+  }
+
+  subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void> {
+    this.frameHandlers.push(handler)
+    if (this.lastFrame) {
+      handler(this.lastFrame)
+    }
+    return Promise.resolve()
+  }
+
+  subscribeEvents(handler: (event: EngineNotice) => void): Promise<void> {
+    this.eventHandlers.push(handler)
+    for (const event of this.notices) {
+      handler(event)
+    }
+    return Promise.resolve()
+  }
+
+  event(cmd: EventCommand): Promise<void> {
+    this.events.push(cmd)
+    return this.call("event_command", { cmd })
+  }
+
+  frameDrawn(frame: Frame): Promise<void> {
+    const heldRows = frame.rows.filter((row) =>
+      row.coverage.some((span) => span.state === "held" && span.t1 > span.t0)
+    ).length
+    return this.call("frame_drawn", {
+      report: { rows: frame.rows.length, heldRows },
+    })
+  }
+
+  async engineInfo(): Promise<string> {
+    const value = await this.request("engine_info", {})
+    if (typeof value !== "string") {
+      throw new Error("engine_info did not return a string")
+    }
+    return value
+  }
+
+  quit(): Promise<void> {
+    return this.call("quit", {})
+  }
+
+  setNtpServer(host: string): Promise<void> {
+    return this.call("set_ntp_server", { host })
+  }
+
+  private call(cmd: string, args: Record<string, unknown>): Promise<void> {
+    return this.request(cmd, args).then(() => undefined)
+  }
+
+  private request(cmd: string, args: Record<string, unknown>): Promise<unknown> {
+    if (this.failed) {
+      return Promise.reject(this.failed)
+    }
+    const id = this.nextId
+    this.nextId += 1
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      this.ready
+        .then(() => {
+          if (this.socket.readyState !== WebSocket.OPEN) {
+            throw new Error("bridge websocket closed")
+          }
+          this.socket.send(JSON.stringify({ id, cmd, args }))
+        })
+        .catch((error: unknown) => {
+          if (!this.pending.delete(id)) {
+            return
+          }
+          reject(error instanceof Error ? error : new Error(String(error)))
+        })
+    })
+  }
+
+  private onMessage(event: MessageEvent): void {
+    if (event.data instanceof ArrayBuffer) {
+      this.onFrame(event.data)
+      return
+    }
+    if (typeof event.data === "string") {
+      this.onText(event.data)
+    }
+  }
+
+  private onFrame(bytes: ArrayBuffer): void {
+    this.lastFrame = bytes
+    for (const handler of this.frameHandlers) {
+      handler(bytes)
+    }
+  }
+
+  private onText(text: string): void {
+    let message: Reply
+    try {
+      message = JSON.parse(text) as Reply
+    } catch {
+      return
+    }
+    if (typeof message.reply === "number") {
+      const waiter = this.pending.get(message.reply)
+      if (!waiter) {
+        return
+      }
+      this.pending.delete(message.reply)
+      if (typeof message.err === "string") {
+        waiter.reject(new Error(message.err))
+      } else {
+        waiter.resolve(message.ok)
+      }
+      return
+    }
+    if (message.notice) {
+      this.notices.push(message.notice)
+      for (const handler of this.eventHandlers) {
+        handler(message.notice)
+      }
+    }
+  }
+}
