@@ -69,7 +69,7 @@ function PickRow({
     >
       <span
         data-ui="label"
-        className="flex min-w-0 items-baseline gap-x-1.5 overflow-hidden text-xs"
+        className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-xs"
       >
         <span className="shrink-0 font-medium">{nslc?.sta ?? pick.nslc}</span>
         <span className="shrink-0">{pick.phase}</span>

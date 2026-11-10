@@ -8,6 +8,7 @@ export default defineConfig({
   // Software WebGL makes click-heavy tests slow in headless Chromium.
   timeout: 60_000,
   use: {
+    browserName: process.env.QN_BROWSER === "webkit" ? "webkit" : "chromium",
     baseURL: "http://127.0.0.1:4173",
   },
   webServer: {
