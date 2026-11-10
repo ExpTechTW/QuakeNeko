@@ -120,6 +120,22 @@ fn ntp_json(shell: &Shell) -> Value {
     }
 }
 
+/// Trims `host` and rejects an empty result or one that still contains
+/// whitespace. Smoke mode has no clock handle and leaves the shell alone.
+fn set_ntp_server_host(shell: &Shell, host: &str) -> Result<(), String> {
+    let host = host.trim();
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err("NTP host must be non-empty and contain no whitespace".into());
+    }
+    if shell.mode == Mode::Smoke {
+        return Ok(());
+    }
+    if let Some(handle) = lock(&shell.clock).as_ref() {
+        handle.set_server(host);
+    }
+    Ok(())
+}
+
 fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
     match event {
         EngineEvent::Frame(_) => None,
@@ -1006,6 +1022,11 @@ fn connect(shell: tauri::State<'_, Arc<Shell>>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_ntp_server(shell: tauri::State<'_, Arc<Shell>>, host: String) -> Result<(), String> {
+    set_ntp_server_host(&shell, &host)
+}
+
+#[tauri::command]
 fn disconnect(shell: tauri::State<'_, Arc<Shell>>) -> Result<(), String> {
     shell
         .engine
@@ -1093,6 +1114,7 @@ pub fn run() {
             remove_viewport,
             connect,
             disconnect,
+            set_ntp_server,
             subscribe_frames,
             subscribe_events,
             frame_drawn
@@ -1116,7 +1138,98 @@ pub fn run() {
 mod tests {
     use super::*;
     use qn_engine::{CatalogItem, CatalogView};
+    use std::io::ErrorKind;
+    use std::net::UdpSocket;
     use std::sync::mpsc;
+
+    /// Local SNTP responder. Replies echo the client's transmit timestamp, so
+    /// the offset stays near zero and the test never leaves the machine.
+    struct NtpProbe {
+        addr: String,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl NtpProbe {
+        fn spawn() -> Self {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let addr = sock.local_addr().unwrap().to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop2 = Arc::clone(&stop);
+            let join = thread::spawn(move || {
+                let mut buf = [0u8; 128];
+                while !stop2.load(Ordering::SeqCst) {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            if n >= 48 {
+                                let mut packet = [0u8; 48];
+                                packet[0] = 0x24;
+                                packet[1] = 1;
+                                packet[12..16].copy_from_slice(b"LOCL");
+                                packet[24..32].copy_from_slice(&buf[40..48]);
+                                packet[32..40].copy_from_slice(&buf[40..48]);
+                                packet[40..48].copy_from_slice(&buf[40..48]);
+                                let _ = sock.send_to(&packet, src);
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || e.kind() == ErrorKind::TimedOut =>
+                        {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                join: Some(join),
+            }
+        }
+    }
+
+    impl Drop for NtpProbe {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.join.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// A shell that does not open SeedLink. The catalogue points at a closed
+    /// port so the actor's first fetch stays on the machine.
+    fn shell_with(mode: Mode, handle: Option<NetClockHandle>) -> Shell {
+        let clock: Arc<dyn EngineClock> = match &handle {
+            Some(handle) => handle.clock.clone(),
+            None => NetClock::system(),
+        };
+        let engine = Engine::spawn(
+            EngineConfig {
+                catalog_url: Some("http://127.0.0.1:1".into()),
+                ..EngineConfig::default()
+            },
+            clock,
+        );
+        Shell {
+            engine,
+            clock: Mutex::new(handle),
+            frames: Mutex::new(None),
+            notices: Mutex::new(None),
+            last_frame: Mutex::new(Vec::new()),
+            frames_by_id: Mutex::new(HashMap::new()),
+            last_notice: Mutex::new(None),
+            received: AtomicU64::new(0),
+            drawn: AtomicU64::new(0),
+            forwarder: Mutex::new(None),
+            mode,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
 
     #[test]
     fn replaying_the_last_notice_does_not_deadlock() {
@@ -1326,5 +1439,65 @@ mod tests {
             EngineCommand::SetHelicorder(spec),
             EngineCommand::SetHelicorder(_)
         ));
+    }
+
+    #[test]
+    fn set_ntp_server_trims_and_rejects_empty_or_spaced_hosts() {
+        let smoke = Shell::start(Mode::Smoke, None).expect("shell starts");
+        assert!(set_ntp_server_host(&smoke, "").is_err());
+        assert!(set_ntp_server_host(&smoke, "   ").is_err());
+        assert!(set_ntp_server_host(&smoke, "time host").is_err());
+        assert!(set_ntp_server_host(&smoke, "  time host  ").is_err());
+        assert!(set_ntp_server_host(&smoke, "  ntp.example  ").is_ok());
+        assert_eq!(ntp_json(&smoke)["server"].as_str(), Some(""));
+        smoke.shutdown();
+
+        let first = NtpProbe::spawn();
+        let second = NtpProbe::spawn();
+        let handle = NetClock::spawn(first.addr.clone(), Duration::from_secs(3_600));
+        let clock = Arc::clone(&handle.clock);
+        let shell = shell_with(Mode::Normal, Some(handle));
+        assert_eq!(clock.status().server, first.addr);
+        assert!(set_ntp_server_host(&shell, "").is_err());
+        assert!(set_ntp_server_host(&shell, "\t").is_err());
+        assert!(set_ntp_server_host(&shell, "time host").is_err());
+        assert_eq!(clock.status().server, first.addr);
+        let spaced = format!("  {}  ", second.addr);
+        assert!(set_ntp_server_host(&shell, &spaced).is_ok());
+        assert_eq!(clock.status().server, second.addr);
+        shell.shutdown();
+    }
+
+    #[test]
+    fn ntp_json_includes_the_server_in_use() {
+        let smoke = Shell::start(Mode::Smoke, None).expect("shell starts");
+        assert_eq!(
+            ntp_json(&smoke),
+            json!({"synced": false, "offset_s": 0.0, "server": ""})
+        );
+        smoke.shutdown();
+
+        let probe = NtpProbe::spawn();
+        let handle = NetClock::spawn(probe.addr.clone(), Duration::from_secs(3_600));
+        let clock = Arc::clone(&handle.clock);
+        let shell = shell_with(Mode::Normal, Some(handle));
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) && !clock.status().synced {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(clock.status().synced, "{:?}", clock.status());
+        let ntp = ntp_json(&shell);
+        assert_eq!(ntp["synced"].as_bool(), Some(true));
+        assert!(ntp["offset_s"].as_f64().is_some());
+        assert_eq!(ntp["server"].as_str(), Some(probe.addr.as_str()));
+        let mut keys: Vec<_> = ntp
+            .as_object()
+            .expect("ntp object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["offset_s", "server", "synced"]);
+        shell.shutdown();
     }
 }

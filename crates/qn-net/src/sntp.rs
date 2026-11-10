@@ -16,6 +16,8 @@
 //!
 //! [`NetClock`] holds the offset and is what the app should read instead of the
 //! local clock. [`NetClock::spawn`] keeps it aligned in the background.
+//! [`NetClockHandle::set_server`] retargets that thread without dropping the
+//! last good offset.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -33,7 +35,7 @@ use qn_core::Epoch;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -210,6 +212,8 @@ pub struct ClockStatus {
     /// Local time (T4) of the last applied sample.
     pub last_sync: Option<Epoch>,
     /// Configured server, or the answering address if none was configured.
+    /// [`NetClockHandle::set_server`] replaces this immediately, before the
+    /// next sync finishes.
     pub server: String,
     /// Last failure, or the reason an update was ignored. Cleared on a good apply.
     pub error: Option<String>,
@@ -648,6 +652,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct State {
     server: String,
+    /// Bumped by [`NetClockHandle::set_server`]. The worker syncs again when
+    /// this no longer matches the generation it last started with.
+    generation: u64,
     synced: bool,
     last: Option<SntpResult>,
     error: Option<String>,
@@ -663,6 +670,8 @@ struct State {
 pub struct NetClock {
     offset_us: AtomicI64,
     state: Mutex<State>,
+    /// Wakes the background thread out of its interval or backoff sleep.
+    wake: Condvar,
 }
 
 /// Handle for a [`NetClock::spawn`] thread. Dropping it stops the thread and waits
@@ -681,11 +690,13 @@ impl NetClock {
             offset_us: AtomicI64::new(0),
             state: Mutex::new(State {
                 server: server.to_string(),
+                generation: 0,
                 synced: false,
                 last: None,
                 error: None,
                 last_now: None,
             }),
+            wake: Condvar::new(),
         }
     }
 
@@ -696,7 +707,9 @@ impl NetClock {
 
     /// Syncs immediately, then every `interval` (`Duration::ZERO` uses
     /// [`DEFAULT_SYNC_INTERVAL`]). After a failure the next try waits 5 s and
-    /// the wait doubles up to 5 min. The thread stops when the handle is
+    /// the wait doubles up to 5 min. [`NetClockHandle::set_server`] changes
+    /// the server and wakes the thread to sync at once; the offset already in
+    /// use stays until that sync succeeds. The thread stops when the handle is
     /// dropped or [`NetClockHandle::stop`] is called.
     pub fn spawn(server: impl Into<String>, interval: Duration) -> NetClockHandle {
         let server = server.into();
@@ -711,7 +724,7 @@ impl NetClock {
         let worker_stop = Arc::clone(&stop);
         let join = std::thread::Builder::new()
             .name("qn-sntp".to_string())
-            .spawn(move || worker(worker_clock, server, interval, worker_stop))
+            .spawn(move || worker(worker_clock, interval, worker_stop))
             .expect("spawn sntp thread");
         NetClockHandle {
             clock,
@@ -835,10 +848,27 @@ impl NetClock {
 }
 
 impl NetClockHandle {
+    /// Syncs against `server` from now on, and wakes the worker so the next
+    /// attempt starts now instead of at the end of the current interval.
+    ///
+    /// [`NetClock::status`] names `server` at once. The offset already in use
+    /// stays until a sync against `server` succeeds, so a bad host does not
+    /// pull [`NetClock::now`] back to the system clock. A failed attempt is
+    /// recorded the same way as any other failed sync.
+    pub fn set_server(&self, server: impl Into<String>) {
+        {
+            let mut st = lock(&self.clock.state);
+            st.server = server.into();
+            st.generation = st.generation.wrapping_add(1);
+        }
+        self.clock.wake.notify_one();
+    }
+
     /// Asks the sync thread to stop. It notices within a few dozen milliseconds,
     /// or within the current reply timeout if it is blocked in a socket read.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.clock.wake.notify_one();
     }
 
     /// Stops the thread and waits for it to exit.
@@ -866,25 +896,61 @@ impl Drop for NetClockHandle {
     }
 }
 
-fn worker(clock: Arc<NetClock>, server: String, interval: Duration, stop: Arc<AtomicBool>) {
+/// Waits out `total`, or returns early when `seen` is no longer the clock's
+/// generation. Returns false when `stop` is set.
+fn pause_for(clock: &NetClock, total: Duration, stop: &AtomicBool, seen: u64) -> bool {
+    let deadline = Instant::now() + total;
+    let mut guard = lock(&clock.state);
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        if guard.generation != seen {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let slice = SLEEP_SLICE.min(deadline.saturating_duration_since(now));
+        let (next, _) = clock
+            .wake
+            .wait_timeout(guard, slice)
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard = next;
+    }
+}
+
+fn worker(clock: Arc<NetClock>, interval: Duration, stop: Arc<AtomicBool>) {
     let mut backoff = BACKOFF_MIN;
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
+        let (server, generation) = {
+            let st = lock(&clock.state);
+            (st.server.clone(), st.generation)
+        };
         match clock.sync_stopping(&server, DEFAULT_SAMPLES, BACKGROUND_TIMEOUT, Some(&stop)) {
             Ok(_) => {
                 backoff = BACKOFF_MIN;
-                if !sleep_stop(interval, Some(&stop)) {
+                if !pause_for(&clock, interval, &stop, generation) {
                     break;
                 }
             }
             Err(SntpError::Stopped) => break,
             Err(_) => {
-                if !sleep_stop(backoff, Some(&stop)) {
+                // A server change during this attempt should retry at once,
+                // not after the failure backoff that belonged to the old host.
+                let changed = lock(&clock.state).generation != generation;
+                if !changed && !pause_for(&clock, backoff, &stop, generation) {
                     break;
                 }
-                backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
+                if lock(&clock.state).generation != generation {
+                    backoff = BACKOFF_MIN;
+                } else {
+                    backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
+                }
             }
         }
     }
@@ -1083,6 +1149,29 @@ mod tests {
         p
     }
 
+    /// Same as [`valid_reply`], with the transmit timestamp `ahead_s` later so
+    /// the measured offset is about `ahead_s / 2`.
+    fn reply_ahead(req: &[u8], ahead_s: u32) -> Vec<u8> {
+        let mut packet = valid_reply(req);
+        if req.len() >= 48 {
+            let secs =
+                u32::from_be_bytes([req[40], req[41], req[42], req[43]]).wrapping_add(ahead_s);
+            packet[40..44].copy_from_slice(&secs.to_be_bytes());
+        }
+        packet
+    }
+
+    fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    }
+
     #[test]
     fn failover_skips_a_silent_address() {
         let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1105,5 +1194,95 @@ mod tests {
             query_addrs(&[bad.addr, good.addr], Duration::from_secs(1), &mut now).unwrap_err();
         assert_eq!(err, SntpError::BadMode { mode: 0 });
         assert_eq!(good.hits(), 0);
+    }
+
+    #[test]
+    fn set_server_syncs_against_the_new_server_promptly() {
+        // Far longer than the wait below. A worker that ignored the wake
+        // would still be inside this interval when the test gives up.
+        const INTERVAL: Duration = Duration::from_secs(60);
+        let first = Mini::spawn(|req| Some(valid_reply(req)));
+        let second = Mini::spawn(|req| Some(valid_reply(req)));
+        let handle = NetClock::spawn(first.addr.to_string(), INTERVAL);
+        assert_eq!(handle.clock.status().server, first.addr.to_string());
+        assert!(
+            until(Duration::from_secs(5), || {
+                handle.clock.status().synced && first.hits() >= DEFAULT_SAMPLES
+            }),
+            "first sync did not finish: {:?}",
+            handle.clock.status()
+        );
+        let settled = first.hits();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            first.hits(),
+            settled,
+            "worker started another sync before the interval"
+        );
+
+        let started = Instant::now();
+        handle.set_server(second.addr.to_string());
+        assert_eq!(handle.clock.status().server, second.addr.to_string());
+        assert!(
+            until(Duration::from_secs(3), || second.hits() >= 1),
+            "new server was not queried within 3 s of set_server (interval is {INTERVAL:?}); hits {}",
+            second.hits()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "sync took {:?}, which is not an immediate wake from a {INTERVAL:?} interval",
+            started.elapsed()
+        );
+        assert_eq!(handle.clock.status().server, second.addr.to_string());
+    }
+
+    #[test]
+    fn failed_server_keeps_the_last_offset_and_reports_the_error() {
+        const INTERVAL: Duration = Duration::from_secs(60);
+        let good = Mini::spawn(|req| Some(reply_ahead(req, 20)));
+        let bad = Mini::spawn(|_| Some(vec![0u8; 48]));
+        let handle = NetClock::spawn(good.addr.to_string(), INTERVAL);
+        assert_eq!(handle.clock.status().server, good.addr.to_string());
+        assert!(
+            until(Duration::from_secs(5), || {
+                let st = handle.clock.status();
+                st.synced && good.hits() >= DEFAULT_SAMPLES && (st.offset_s - 10.0).abs() < 0.5
+            }),
+            "good sync did not settle: {:?}",
+            handle.clock.status()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let kept = handle.clock.offset_s();
+        assert!(
+            (kept - 10.0).abs() < 0.5,
+            "offset {kept} was not the mock's"
+        );
+
+        handle.set_server(bad.addr.to_string());
+        assert_eq!(
+            handle.clock.status().server,
+            bad.addr.to_string(),
+            "status kept the previous server name"
+        );
+        assert!(
+            until(Duration::from_secs(5), || {
+                handle.clock.status().error.is_some()
+            }),
+            "failure was not reported: {:?}",
+            handle.clock.status()
+        );
+        let st = handle.clock.status();
+        assert_eq!(st.server, bad.addr.to_string());
+        assert!(st.synced);
+        assert_eq!(st.offset_s, kept);
+        assert_eq!(st.error.as_deref(), Some("unexpected mode 0"));
+
+        let before = handle.clock.now();
+        std::thread::sleep(Duration::from_millis(40));
+        let after = handle.clock.now();
+        assert!(
+            after > before,
+            "now froze at {before} instead of keeping the last offset"
+        );
     }
 }
