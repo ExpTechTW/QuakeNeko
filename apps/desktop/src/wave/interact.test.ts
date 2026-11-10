@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url"
 import {
   analyzeSelection,
   captionFits,
+  clampEdgesToNow,
   coverageCaption,
   formatClock,
   keptTickLabels,
@@ -16,7 +17,6 @@ import {
   nearestPick,
   rowLabel,
   sampleValue,
-  zoomAbout,
 } from "./interact.ts"
 
 it("accepts a Shift-drag that covers a second and 4 pixels, earlier time first", () => {
@@ -42,10 +42,26 @@ it("drops tick labels that would land on the previous one", () => {
   expect(keptTickLabels([{ x: 0, text: "" }])).toEqual([false])
 })
 
-it("zooms about the cursor and labels a channel on one line", () => {
-  const next = zoomAbout(900, 100, 960, 2)
-  expect(next.span).toBe(50)
-  expect(next.left).toBeCloseTo(930)
+it("never lets a view end past now, keeping its span", () => {
+  expect(clampEdgesToNow({ left: 950, span: 100 }, 1000)).toEqual({
+    left: 900,
+    span: 100,
+  })
+  expect(clampEdgesToNow({ left: 800, span: 100 }, 1000)).toEqual({
+    left: 800,
+    span: 100,
+  })
+  expect(clampEdgesToNow({ left: 900, span: 100 }, 1000)).toEqual({
+    left: 900,
+    span: 100,
+  })
+  expect(clampEdgesToNow({ left: 950, span: 100 }, Number.NaN)).toEqual({
+    left: 950,
+    span: 100,
+  })
+})
+
+it("labels a channel on one line", () => {
   expect(rowLabel("TW.NACB..BHZ")).toBe("NACB BHZ")
   expect(rowLabel("IU.TATO.00.BHZ")).toBe("TATO BHZ")
 })

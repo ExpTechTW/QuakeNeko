@@ -10,18 +10,15 @@ export function clampSpan(span: number): number {
   return Math.min(MAX_SPAN_S, Math.max(MIN_SPAN_S, span))
 }
 
-/** `factor > 1` zooms in. The sample under `anchor` stays put. */
-export function zoomAbout(
-  left: number,
-  span: number,
-  anchor: number,
-  factor: number
+/** Shifts a view back so it ends at or before `now`, keeping its span. */
+export function clampEdgesToNow(
+  edges: { left: number; span: number },
+  now: number
 ): { left: number; span: number } {
-  const safe = factor === 0 ? 1 : factor
-  const next = clampSpan(span / safe)
-  const width = span === 0 ? 1 : span
-  const fraction = (anchor - left) / width
-  return { left: anchor - fraction * next, span: next }
+  if (!Number.isFinite(now) || edges.left + edges.span <= now) {
+    return edges
+  }
+  return { left: now - edges.span, span: edges.span }
 }
 
 /**

@@ -37,7 +37,7 @@ import {
   panBy,
   rowLabel,
   sampleValue,
-  zoomAbout,
+  clampEdgesToNow,
 } from "./interact.ts"
 
 const FILTERS: WaveFilter[] = ["none", "highpass", "bandpass"]
@@ -193,37 +193,20 @@ export function WaveStage({
 
   function pauseAt(next: { left: number; span: number }) {
     const span = clampSpan(next.span)
-    setOverride({ left: next.left, span })
+    // The engine shifts a window that ends past now, and a local view left
+    // past now would never match the frame it gets back.
+    const now = frame ? frame.now + (performance.now() - arrivedAt) / 1000 : NaN
+    if (timeWindow.kind === "live" && next.left + span >= now) {
+      return
+    }
+    const view = clampEdgesToNow({ left: next.left, span }, now)
+    setOverride(view)
     onTimeWindowRef.current({
       kind: "fixed",
-      t0: next.left,
-      t1: next.left + span,
+      t0: view.left,
+      t1: view.left + span,
     })
   }
-
-  const pauseRef = useRef(pauseAt)
-  pauseRef.current = pauseAt
-
-  useEffect(() => {
-    const node = plotRef.current
-    if (!node) {
-      return undefined
-    }
-    const onWheel = (event: WheelEvent) => {
-      event.preventDefault()
-      const rect = node.getBoundingClientRect()
-      if (rect.width <= 0) {
-        return
-      }
-      const current = edgesRef.current
-      const fraction = (event.clientX - rect.left) / rect.width
-      const anchor = current.left + fraction * current.span
-      const factor = event.deltaY < 0 ? 1.25 : 1 / 1.25
-      pauseRef.current(zoomAbout(current.left, current.span, anchor, factor))
-    }
-    node.addEventListener("wheel", onWheel, { passive: false })
-    return () => node.removeEventListener("wheel", onWheel)
-  }, [])
 
   useEffect(() => {
     if (!analyzing) {
@@ -554,8 +537,8 @@ export function WaveStage({
           data-ui="control"
           size="icon-xs"
           variant="outline"
-          aria-label={t("action.zoom_in")}
-          onClick={() => changeSpan(0.5)}
+          aria-label={t("action.zoom_out")}
+          onClick={() => changeSpan(2)}
         >
           −
         </Button>
@@ -563,8 +546,8 @@ export function WaveStage({
           data-ui="control"
           size="icon-xs"
           variant="outline"
-          aria-label={t("action.zoom_out")}
-          onClick={() => changeSpan(2)}
+          aria-label={t("action.zoom_in")}
+          onClick={() => changeSpan(0.5)}
         >
           +
         </Button>
