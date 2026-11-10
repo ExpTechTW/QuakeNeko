@@ -16,17 +16,17 @@
 //! JSON fields, in order: `viewport`, `now`, `t0`, `t1`, `dt`, `k0`, `rows`,
 //! `ticks`, and, only on a helicorder frame, `helicorder`. Each row has
 //! `label`, `rate`, `y_min`, `y_max`, `latency_s`, `mode` (`"columns"`,
-//! `"polyline"`, or `"spectrogram"`), `count`, and `coverage` (`state`, `t0`,
-//! `t1`). A row may also carry `picks` (`phase`, `time`, `polarity`, `weight`)
-//! and `arrivals` (`phase`, `time`) for that station. Empty lists are omitted
-//! so a frame written before those fields still matches. `helicorder` and a
-//! row's `grid` are omitted when absent, so a wave frame stays byte-identical
-//! to `tests/fixtures/frame_v1.bin`.
+//! `"polyline"`, `"spectrogram"`, or `"xy"`), `count`, and `coverage`
+//! (`state`, `t0`, `t1`). A row may also carry `picks` (`phase`, `time`,
+//! `polarity`, `weight`) and `arrivals` (`phase`, `time`) for that station.
+//! Empty lists are omitted so a frame written before those fields still
+//! matches. `helicorder`, a row's `grid`, and a row's `xy` are omitted when
+//! absent, so a wave frame stays byte-identical to `tests/fixtures/frame_v1.bin`.
 //!
 //! Frame `dt` and `k0` come from the first wave row (`"columns"` or
 //! `"polyline"`). A viewport with no wave row uses that viewport's wave `dt`
-//! and `k0 = 0`. A spectrogram row carries its own grid and does not set
-//! those frame fields.
+//! and `k0 = 0`. A spectrogram, spectra, or particle-motion row carries its
+//! own axes and does not set those frame fields.
 //!
 //! Column `k` of a wave row covers `[k·dt, (k+1)·dt)`. `k0` is the first
 //! column in that row's payload. The payload is `count` pairs of `lo, hi`
@@ -46,6 +46,14 @@
 //! (`payload_len = count · 2`). When `has_payload` is false, `count` is 0 and
 //! the row adds no samples; the previous payload stays in use. `db_min` and
 //! `db_max` are the colour scale in dB.
+//!
+//! An `xy` row is a spectra or particle-motion polyline. It sets `xy` to
+//! `{kind, x_min, x_max, y_min, y_max, x_log, x_ticks, y_ticks, x_label,
+//! y_label, missing}`. `kind` is `"spectra"` or `"particle"`. `x_ticks` and
+//! `y_ticks` are `[{v, label}]`. `x_label` and `y_label` are message keys.
+//! `missing` lists particle-motion components that have no samples. The
+//! payload is `count` pairs of `(x, y)` as `f32`, the same layout as a
+//! polyline. `count` is 0 when the row has nothing to draw.
 //!
 //! The TypeScript decoder will use the same `tests/fixtures/frame_v1.bin`.
 
@@ -98,10 +106,11 @@ pub struct RowMeta {
     #[serde(rename = "y_max")]
     pub y_max: f64,
     pub latency_s: Option<f64>,
-    /// `"columns"`, `"polyline"`, or `"spectrogram"`.
+    /// `"columns"`, `"polyline"`, `"spectrogram"`, or `"xy"`.
     pub mode: String,
     /// Pairs in this row's payload. A spectrogram row uses `cols * bins / 2`
     /// while `grid.has_payload` is set, and 0 when the payload is withheld.
+    /// An `xy` row uses one pair per point, and 0 when it has nothing to draw.
     pub count: usize,
     pub coverage: Vec<SpanMeta>,
     /// Picks on this row's station. Omitted when empty.
@@ -113,6 +122,38 @@ pub struct RowMeta {
     /// Spectrogram columns. Omitted on wave rows and on older frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<GridMeta>,
+    /// Spectra or particle-motion axes. Omitted on wave and spectrogram rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy: Option<XyMeta>,
+}
+
+/// Axes for one spectra or particle-motion row.
+///
+/// `kind` is `"spectra"` or `"particle"`. `x_label` and `y_label` are message
+/// keys. `missing` lists NSLCs a particle-motion row needs but has no samples for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct XyMeta {
+    pub kind: String,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub x_log: bool,
+    #[serde(default)]
+    pub x_ticks: Vec<AxisTick>,
+    #[serde(default)]
+    pub y_ticks: Vec<AxisTick>,
+    pub x_label: String,
+    pub y_label: String,
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+/// One tick on a spectra or particle-motion axis. `v` is in that axis's units.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AxisTick {
+    pub v: f64,
+    pub label: String,
 }
 
 /// One frequency tick on a spectrogram row. `f` is hertz and never above `f_max`.
@@ -305,6 +346,7 @@ mod tests {
                 picks: Vec::new(),
                 arrivals: Vec::new(),
                 grid: None,
+                xy: None,
             }],
             ticks: vec![TickMeta {
                 t: 960.0,

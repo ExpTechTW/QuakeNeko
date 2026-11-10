@@ -909,6 +909,106 @@ fn spectrogram_viewport_fills_from_mock_fdsn() {
     eng.shutdown();
 }
 
+#[test]
+fn spectra_and_particle_rows_fill_from_mock_fdsn() {
+    let now = 1_700_000_000.0_f64;
+    let t0 = now - 400.0;
+    let t1 = now - 220.0;
+    let vertical = Nslc::new("TW", "NACB", "", "BHZ");
+    let north = Nslc::new("TW", "NACB", "", "BHN");
+    let east = Nslc::new("TW", "NACB", "", "BHE");
+    let ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&ranges);
+    let sl = MockSeedlink::spawn(None, Vec::new());
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if !req.target.contains("dataselect") {
+            return HttpReply::empty(204);
+        }
+        let rows = parse_dataselect(&req.body_text());
+        if let Ok(mut guard) = recorded.lock() {
+            guard.extend(rows.iter().map(|(n, a, b)| format!("{} {a} {b}", n.cha)));
+        }
+        let traces: Vec<Trace> = rows
+            .iter()
+            .map(|(n, a, b)| trace_covering(n, *a, *b, 20.0))
+            .filter(|trace| !trace.data.is_empty())
+            .collect();
+        if traces.is_empty() {
+            HttpReply::empty(204)
+        } else {
+            HttpReply::bytes(
+                200,
+                "application/vnd.fdsn.mseed",
+                common::encode_traces(&traces),
+            )
+        }
+    }));
+    let clock = Arc::new(ManualClock::new(now));
+    let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
+    let events = eng.events();
+    eng.send(EngineCommand::Connect(source(
+        "mock",
+        &sl.addr,
+        &http.url,
+        vec![vertical.clone(), north, east],
+    )))
+    .unwrap();
+    eng.send(EngineCommand::SetViewport(ViewportSpec {
+        id: "plots".into(),
+        rows: vec![
+            RowSpec {
+                nslc: vertical.clone(),
+                kind: RowKind::Spectra,
+            },
+            RowSpec {
+                nslc: vertical,
+                kind: RowKind::ParticleMotion,
+            },
+        ],
+        window: TimeWindow::Fixed { t0, t1 },
+        px_width: 400.0,
+        display: DisplayOptions::default(),
+    }))
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let got = ranges.lock().unwrap();
+            ["BHZ", "BHN", "BHE"]
+                .iter()
+                .all(|cha| got.iter().any(|line| line.starts_with(cha)))
+        }),
+        "requests {:?}",
+        ranges.lock().unwrap()
+    );
+    clock.set(now + 1.0);
+    let frame = recv_matching(&events, Duration::from_secs(5), |ev| {
+        let EngineEvent::Frame(bytes) = ev else {
+            return false;
+        };
+        decode_frame(bytes).ok().is_some_and(|(meta, samples)| {
+            meta.viewport == "plots"
+                && meta.rows.len() == 2
+                && meta.rows[0].mode == "xy"
+                && meta.rows[0]
+                    .xy
+                    .as_ref()
+                    .is_some_and(|xy| xy.kind == "spectra")
+                && meta.rows[0].count > 0
+                && meta.rows[1].mode == "xy"
+                && meta.rows[1]
+                    .xy
+                    .as_ref()
+                    .is_some_and(|xy| xy.kind == "particle" && xy.missing.is_empty())
+                && meta.rows[1].count > 0
+                && samples.iter().any(|sample| sample.is_finite())
+        })
+    });
+    let Some(EngineEvent::Frame(_)) = frame else {
+        panic!("no filled spectra and particle frame");
+    };
+    eng.shutdown();
+}
+
 /// Real EarthScope ring server and FDSN. Needs the network.
 #[test]
 #[ignore = "talks to rtserve.earthscope.org and service.earthscope.org"]

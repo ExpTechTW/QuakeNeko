@@ -6,7 +6,9 @@
 //!
 //! Wave rows fetch that window plus about one screen of margin. Spectrogram
 //! rows fetch the same window widened by 8 s on each side, still clamped to
-//! now. The wave filter applies only to wave rows.
+//! now. Spectra rows fetch the view itself. A particle-motion row fetches its
+//! Z, N and E components over the view, shortened to the newest 300 s. The
+//! wave filter applies only to wave rows.
 
 use qn_core::{Epoch, Nslc, TraceBuffer};
 use serde::{Deserialize, Serialize};
@@ -24,13 +26,15 @@ const DT_LADDER: f64 = std::f64::consts::LN_2 / 48.0;
 /// Viewport identifier. The same string is the [`VisibleWindow::viewer`].
 pub type ViewportId = String;
 
-/// What a row will draw. Wave and spectrogram rows share one viewport.
+/// What a row will draw. Spectra and particle motion carry their own axes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowKind {
     #[default]
     Wave,
     Spectrogram,
+    Spectra,
+    ParticleMotion,
 }
 
 /// One row. Further view types hang off [`RowKind`] without changing the command.
@@ -95,6 +99,8 @@ pub(crate) enum DrawMode {
     Polyline,
     /// Spectrogram columns. The payload lives in [`SpectroDraw`].
     Spectrogram,
+    /// Spectra or particle-motion polyline. The payload lives in [`XyDraw`].
+    Xy,
 }
 
 /// Spectrogram columns for one row. `values` is the cached grid, bottom bin first.
@@ -132,6 +138,14 @@ pub(crate) struct RowDraw {
     /// True while the auto-scale is easing toward a smaller range.
     pub easing: bool,
     pub spectro: Option<SpectroDraw>,
+    pub xy: Option<XyDraw>,
+}
+
+/// Spectra or particle-motion polyline for one row.
+#[derive(Clone, Debug)]
+pub(crate) struct XyDraw {
+    pub meta: crate::frame::XyMeta,
+    pub points: Vec<f32>,
 }
 
 /// One viewport after a draw.
@@ -161,6 +175,7 @@ struct RowCache {
     held: HeldRange,
     last_half: Option<f64>,
     spectro: SpectroCache,
+    xy: crate::xy::XyCache,
 }
 
 impl RowCache {
@@ -173,6 +188,7 @@ impl RowCache {
             held: HeldRange::default(),
             last_half: None,
             spectro: SpectroCache::new(),
+            xy: crate::xy::XyCache::new(),
         }
     }
 }
@@ -258,6 +274,7 @@ impl Viewports {
 
     /// Fetch windows for every row. Wave rows add about one screen of margin.
     /// Spectrogram rows are already widened by 8 s and are not padded again.
+    /// A particle-motion row emits one window for each of Z, N and E.
     /// Every window still ends at or before `now`.
     pub(crate) fn visible_windows(&self, now: Epoch) -> Vec<VisibleWindow> {
         let mut out = Vec::new();
@@ -267,16 +284,28 @@ impl Viewports {
             };
             for row in &slot.spec.rows {
                 let span = row_window(row.kind, view);
-                let padded = match row.kind {
-                    RowKind::Wave => pad_time(span),
-                    RowKind::Spectrogram => span,
+                let push = |out: &mut Vec<VisibleWindow>, nslc: &Nslc, t0: Epoch, t1: Epoch| {
+                    out.push(VisibleWindow {
+                        viewer: slot.spec.id.clone(),
+                        nslc: nslc.clone(),
+                        t0,
+                        t1: t1.min(now),
+                    });
                 };
-                out.push(VisibleWindow {
-                    viewer: slot.spec.id.clone(),
-                    nslc: row.nslc.clone(),
-                    t0: padded.t0,
-                    t1: padded.t1.min(now),
-                });
+                match row.kind {
+                    RowKind::Wave => {
+                        let padded = pad_time(span);
+                        push(&mut out, &row.nslc, padded.t0, padded.t1);
+                    }
+                    RowKind::Spectrogram | RowKind::Spectra => {
+                        push(&mut out, &row.nslc, span.t0, span.t1);
+                    }
+                    RowKind::ParticleMotion => {
+                        for nslc in crate::xy::components(&row.nslc) {
+                            push(&mut out, &nslc, span.t0, span.t1);
+                        }
+                    }
+                }
             }
         }
         out
@@ -317,15 +346,26 @@ impl Viewports {
             let filter = slot.spec.display.filter;
             let mut rows = Vec::with_capacity(slot.rows.len());
             for row in &mut slot.rows {
-                let buf = store.buffer(&row.nslc);
                 let ranges: Vec<(Epoch, Epoch)> = pending
                     .iter()
-                    .filter(|(n, _, _)| n == &row.nslc)
+                    .filter(|(n, _, _)| row_watches(row.kind, &row.nslc, n))
                     .map(|(_, a, b)| (*a, *b))
                     .collect();
+                let samples_changed = !ranges.is_empty();
+                let buf = store.buffer(&row.nslc);
                 rows.push(match row.kind {
                     RowKind::Wave => draw_row(row, buf, &geom, &ranges, filter),
                     RowKind::Spectrogram => draw_spectro(row, buf, view, now, &ranges),
+                    RowKind::Spectra => draw_spectra(row, buf, view, samples_changed),
+                    RowKind::ParticleMotion => {
+                        let names = crate::xy::components(&row.nslc);
+                        let bufs = [
+                            store.buffer(&names[0]),
+                            store.buffer(&names[1]),
+                            store.buffer(&names[2]),
+                        ];
+                        draw_particle(row, &names, &bufs, view, samples_changed)
+                    }
                 });
             }
             let axis_px = slot.spec.display.axis_px_width;
@@ -426,9 +466,12 @@ fn slot_reason(
     now: Epoch,
 ) -> Option<bool> {
     let view = resolve_window(slot.spec.window, now)?;
-    let data = pending
-        .iter()
-        .any(|(nslc, _, _)| slot.spec.rows.iter().any(|row| &row.nslc == nslc));
+    let data = pending.iter().any(|(nslc, _, _)| {
+        slot.spec
+            .rows
+            .iter()
+            .any(|row| row_watches(row.kind, &row.nslc, nslc))
+    });
     let moved = match slot.emitted_view {
         None => true,
         Some(prev) => (prev.t0 - view.t0).abs() > 1e-6 || (prev.t1 - view.t1).abs() > 1e-6,
@@ -521,14 +564,14 @@ fn encode_draw(
                 t1: span.t1,
             })
             .collect();
-        let (mode, count, pairs, grid) = match row.mode {
+        let (mode, count, pairs, grid, xy) = match row.mode {
             DrawMode::Columns => {
                 let pairs: Vec<f32> = row
                     .lo_hi
                     .iter()
                     .flat_map(|(_, lo, hi)| [*lo, *hi])
                     .collect();
-                ("columns", row.lo_hi.len(), pairs, None)
+                ("columns", row.lo_hi.len(), pairs, None, None)
             }
             DrawMode::Polyline => {
                 let pairs: Vec<f32> = row
@@ -536,9 +579,19 @@ fn encode_draw(
                     .iter()
                     .flat_map(|(t, value)| [(*t - draw.view.t0) as f32, *value])
                     .collect();
-                ("polyline", row.points.len(), pairs, None)
+                ("polyline", row.points.len(), pairs, None, None)
             }
-            DrawMode::Spectrogram => spectro_payload(row.spectro.as_ref()),
+            DrawMode::Spectrogram => {
+                let (mode, count, pairs, grid) = spectro_payload(row.spectro.as_ref());
+                (mode, count, pairs, grid, None)
+            }
+            DrawMode::Xy => {
+                let drawn = row.xy.as_ref();
+                let pairs = drawn.map(|item| item.points.clone()).unwrap_or_default();
+                let count = pairs.len() / 2;
+                let meta = drawn.map(|item| item.meta.clone());
+                ("xy", count, pairs, None, meta)
+            }
         };
         samples.extend(pairs);
         let station = row.nslc.station_id().to_string();
@@ -564,6 +617,7 @@ fn encode_draw(
                 .map(|(_, mark)| mark.clone())
                 .collect(),
             grid,
+            xy,
         });
     }
     let wave = draw
@@ -679,6 +733,7 @@ fn draw_row(
         y_max,
         easing,
         spectro: None,
+        xy: None,
     }
 }
 
@@ -790,6 +845,7 @@ fn draw_filtered(
         y_max,
         easing,
         spectro: None,
+        xy: None,
     }
 }
 
@@ -895,6 +951,7 @@ fn empty_row(nslc: &Nslc, dt: f64, k0: i64) -> RowDraw {
         y_max: 1.0,
         easing: false,
         spectro: None,
+        xy: None,
     }
 }
 
@@ -935,6 +992,7 @@ fn draw_spectro(
             values: Vec::new(),
             has_payload: false,
         }),
+        xy: None,
     }
 }
 
@@ -963,6 +1021,7 @@ fn empty_spectro(nslc: &Nslc, view: TimeView) -> RowDraw {
             values: Vec::new(),
             has_payload: false,
         }),
+        xy: None,
     }
 }
 
@@ -1061,16 +1120,66 @@ fn window_ok(window: TimeWindow) -> bool {
     }
 }
 
-/// Wave rows fetch the viewport window; the caller then adds one screen.
+/// Wave and spectra rows fetch the viewport window; the caller then pads waves.
 /// A spectrogram row widens by 8 s on each side and is not padded again.
-/// The caller still clamps the end to now.
+/// Particle motion uses the newest 300 s of the view. The caller still clamps
+/// the end to now.
 fn row_window(kind: RowKind, view: TimeView) -> TimeView {
     match kind {
-        RowKind::Wave => view,
+        RowKind::Wave | RowKind::Spectra => view,
         RowKind::Spectrogram => TimeView {
             t0: view.t0 - 8.0,
             t1: view.t1 + 8.0,
         },
+        RowKind::ParticleMotion => crate::xy::particle_window(view),
+    }
+}
+
+fn row_watches(kind: RowKind, row: &Nslc, sample: &Nslc) -> bool {
+    match kind {
+        RowKind::ParticleMotion => crate::xy::components(row).iter().any(|nslc| nslc == sample),
+        _ => row == sample,
+    }
+}
+
+fn draw_spectra(
+    row: &mut RowCache,
+    buf: Option<&TraceBuffer>,
+    view: TimeView,
+    samples_changed: bool,
+) -> RowDraw {
+    let prepared = row.xy.spectra(buf, view, samples_changed);
+    xy_row(&row.nslc, prepared)
+}
+
+fn draw_particle(
+    row: &mut RowCache,
+    names: &[Nslc; 3],
+    bufs: &[Option<&TraceBuffer>; 3],
+    view: TimeView,
+    samples_changed: bool,
+) -> RowDraw {
+    let prepared = row.xy.particle(names, bufs, view, samples_changed);
+    xy_row(&row.nslc, prepared)
+}
+
+fn xy_row(nslc: &Nslc, prepared: crate::xy::XyPrepared) -> RowDraw {
+    RowDraw {
+        nslc: nslc.clone(),
+        mode: DrawMode::Xy,
+        dt: 0.0,
+        k0: 0,
+        lo_hi: Vec::new(),
+        points: Vec::new(),
+        recomputed: usize::from(prepared.recomputed),
+        y_min: prepared.meta.y_min,
+        y_max: prepared.meta.y_max,
+        easing: false,
+        spectro: None,
+        xy: Some(XyDraw {
+            meta: prepared.meta,
+            points: prepared.points,
+        }),
     }
 }
 
@@ -1197,6 +1306,12 @@ mod tests {
         )
         .expect("spectrogram json");
         assert_eq!(spectro.rows[0].kind, RowKind::Spectrogram);
+        let kinds: ViewportSpec = serde_json::from_str(
+            r#"{"id":"main","rows":[{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHZ"},"kind":"spectra"},{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHN"},"kind":"particle_motion"}],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0}}"#,
+        )
+        .expect("spectra json");
+        assert_eq!(kinds.rows[0].kind, RowKind::Spectra);
+        assert_eq!(kinds.rows[1].kind, RowKind::ParticleMotion);
     }
 
     #[test]
@@ -2326,5 +2441,255 @@ mod tests {
         let (meta, samples) = crate::frame::decode_frame(&later[0]).unwrap();
         assert!(meta.rows[0].grid.as_ref().unwrap().has_payload);
         assert!(samples.iter().any(|sample| sample.is_finite()));
+    }
+
+    fn put_cha(store: &mut ChannelStore, cha: &str, start: f64, rate: f64, data: Vec<f32>) {
+        store.insert_live(qn_core::Trace::new(nslc(cha), start, rate, data), 10_000.0);
+    }
+
+    fn sine_cha(amp: f32) -> Vec<f32> {
+        let rate = 20.0;
+        (0..20 * 80)
+            .map(|i| {
+                let t = i as f64 / rate;
+                (f64::from(amp) * (2.0 * std::f64::consts::PI * t).sin()) as f32
+            })
+            .collect()
+    }
+
+    fn xy_spec(rows: Vec<RowSpec>, window: TimeWindow) -> ViewportSpec {
+        ViewportSpec {
+            id: "main".into(),
+            rows,
+            window,
+            px_width: 100.0,
+            display: DisplayOptions::default(),
+        }
+    }
+
+    #[test]
+    fn particle_fetch_emits_three_windows_ending_at_now() {
+        let mut ports = Viewports::default();
+        ports.set(xy_spec(
+            vec![RowSpec {
+                nslc: Nslc::new("IU", "TATO", "00", "BHN"),
+                kind: RowKind::ParticleMotion,
+            }],
+            TimeWindow::Fixed {
+                t0: 0.0,
+                t1: 5_000.0,
+            },
+        ));
+        let now = 1_000.0;
+        let wins = ports.visible_windows(now);
+        assert_eq!(wins.len(), 3);
+        for (win, cha) in wins.iter().zip(["BHZ", "BHN", "BHE"]) {
+            assert_eq!(win.nslc, Nslc::new("IU", "TATO", "00", cha));
+            assert!(win.t1 <= now + 1e-9);
+            assert!((win.t0 - (now - 300.0)).abs() < 1e-6);
+            assert!((win.t1 - now).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn spectra_fetch_is_the_view_clamped_to_now() {
+        let mut ports = Viewports::default();
+        ports.set(xy_spec(
+            vec![RowSpec {
+                nslc: nslc("BHZ"),
+                kind: RowKind::Spectra,
+            }],
+            TimeWindow::Fixed {
+                t0: 100.0,
+                t1: 180.0,
+            },
+        ));
+        let held = ports.visible_windows(1_000.0);
+        assert_eq!(held.len(), 1);
+        assert!((held[0].t0 - 100.0).abs() < 1e-9);
+        assert!((held[0].t1 - 180.0).abs() < 1e-9);
+
+        ports.set(xy_spec(
+            vec![RowSpec {
+                nslc: nslc("BHZ"),
+                kind: RowKind::Spectra,
+            }],
+            TimeWindow::Fixed {
+                t0: 100.0,
+                t1: 2_000.0,
+            },
+        ));
+        let clamped = ports.visible_windows(1_000.0);
+        assert_eq!(clamped.len(), 1);
+        assert!((clamped[0].t0 - (-900.0)).abs() < 1e-6);
+        assert!((clamped[0].t1 - 1_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mixed_frame_round_trips_spectra_and_particle_rows() {
+        let mut store = ChannelStore::new();
+        put_cha(&mut store, "BHZ", 980.0, 20.0, sine_cha(1.0));
+        put_cha(&mut store, "BHN", 980.0, 20.0, sine_cha(0.5));
+        put_cha(&mut store, "BHE", 980.0, 20.0, sine_cha(2.0));
+        let t0 = 1_000.0;
+        let t1 = 1_040.0;
+        let now = 2_000.0;
+        let mut ports = Viewports::default();
+        ports.set(xy_spec(
+            vec![
+                RowSpec {
+                    nslc: nslc("BHZ"),
+                    kind: RowKind::Wave,
+                },
+                RowSpec {
+                    nslc: nslc("BHZ"),
+                    kind: RowKind::Spectrogram,
+                },
+                RowSpec {
+                    nslc: nslc("BHZ"),
+                    kind: RowKind::Spectra,
+                },
+                RowSpec {
+                    nslc: nslc("BHZ"),
+                    kind: RowKind::ParticleMotion,
+                },
+            ],
+            TimeWindow::Fixed { t0, t1 },
+        ));
+        let frames = ports.poll_frames(&store, now, &crate::event::FrameOverlay::default());
+        assert_eq!(frames.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&frames[0]).unwrap();
+        let wave_dt = stable_dt((t1 - t0) / 100.0, None);
+        assert!((meta.dt - wave_dt).abs() < 1e-9);
+        let (vk0, vk1) = view_columns(ColumnGrid::new(wave_dt), TimeView { t0, t1 });
+        let (pk0, _) = padded_columns(vk0, vk1);
+        assert_eq!(meta.k0, pk0);
+        assert_eq!(meta.rows[0].mode, "columns");
+        assert!(meta.rows[0].grid.is_none());
+        assert!(meta.rows[0].xy.is_none());
+        assert_eq!(meta.rows[1].mode, "spectrogram");
+        assert!(meta.rows[1].xy.is_none());
+        assert!(meta.rows[1].grid.as_ref().unwrap().has_payload);
+        let spectra = meta.rows[2].xy.as_ref().unwrap();
+        assert_eq!(meta.rows[2].mode, "xy");
+        assert!(meta.rows[2].grid.is_none());
+        assert_eq!(spectra.kind, "spectra");
+        assert!(spectra.x_log);
+        assert!(meta.rows[2].count > 0);
+        let particle = meta.rows[3].xy.as_ref().unwrap();
+        assert_eq!(particle.kind, "particle");
+        assert!(!particle.x_log);
+        assert!(particle.missing.is_empty());
+        assert!(meta.rows[3].count > 0);
+        assert_eq!(
+            samples.len(),
+            meta.rows.iter().map(|row| row.count * 2).sum::<usize>()
+        );
+        let again = crate::frame::encode_frame(&meta, &samples).unwrap();
+        let (back, values) = crate::frame::decode_frame(&again).unwrap();
+        assert_eq!(back, meta);
+        assert!(
+            samples
+                .iter()
+                .zip(&values)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+
+    #[test]
+    fn xy_rows_reuse_until_the_window_moves_a_second() {
+        let mut store = ChannelStore::new();
+        let seconds = 40.0;
+        let n = (20.0 * seconds) as usize;
+        for (cha, amp) in [("BHZ", 1.0f32), ("BHN", 0.5), ("BHE", -0.5)] {
+            let data: Vec<f32> = (0..n)
+                .map(|i| {
+                    (f64::from(amp) * (2.0 * std::f64::consts::PI * i as f64 / 20.0).sin()) as f32
+                })
+                .collect();
+            put_cha(&mut store, cha, 0.0, 20.0, data);
+        }
+        let rows = vec![
+            RowSpec {
+                nslc: nslc("BHZ"),
+                kind: RowKind::Spectra,
+            },
+            RowSpec {
+                nslc: nslc("BHZ"),
+                kind: RowKind::ParticleMotion,
+            },
+        ];
+        let mut ports = Viewports::default();
+        let mut spec = xy_spec(rows, TimeWindow::Fixed { t0: 0.0, t1: 20.0 });
+        ports.set(spec.clone());
+        let first = ports.draw(&store, 10_000.0);
+        assert!(first[0].rows.iter().all(|row| row.recomputed > 0));
+        let saved: Vec<Vec<f32>> = first[0]
+            .rows
+            .iter()
+            .map(|row| row.xy.as_ref().unwrap().points.clone())
+            .collect();
+        assert!(saved.iter().all(|points| !points.is_empty()));
+
+        spec.window = TimeWindow::Fixed { t0: 0.4, t1: 20.4 };
+        ports.set(spec.clone());
+        let slid = ports.draw(&store, 10_000.0);
+        assert!(slid[0].rows.iter().all(|row| row.recomputed == 0));
+        for (row, prev) in slid[0].rows.iter().zip(&saved) {
+            assert_eq!(&row.xy.as_ref().unwrap().points, prev);
+        }
+
+        ports.note_samples(&nslc("BHN"), 0.0, 1.0);
+        spec.window = TimeWindow::Fixed { t0: 0.5, t1: 20.5 };
+        ports.set(spec.clone());
+        let touched = ports.draw(&store, 10_000.0);
+        assert_eq!(touched[0].rows[0].recomputed, 0);
+        assert_eq!(touched[0].rows[1].recomputed, 1);
+        assert_eq!(&touched[0].rows[0].xy.as_ref().unwrap().points, &saved[0]);
+
+        spec.window = TimeWindow::Fixed { t0: 1.0, t1: 21.0 };
+        ports.set(spec.clone());
+        let boundary = ports.draw(&store, 10_000.0);
+        assert_eq!(boundary[0].rows[0].recomputed, 1);
+        assert_eq!(boundary[0].rows[1].recomputed, 0);
+    }
+
+    #[test]
+    fn wave_filter_does_not_change_spectra_or_particle_motion() {
+        let mut store = ChannelStore::new();
+        put_cha(&mut store, "BHZ", 0.0, 20.0, sine_cha(1.0));
+        put_cha(&mut store, "BHN", 0.0, 20.0, sine_cha(0.4));
+        put_cha(&mut store, "BHE", 0.0, 20.0, sine_cha(0.8));
+        let rows = vec![
+            RowSpec {
+                nslc: nslc("BHZ"),
+                kind: RowKind::Spectra,
+            },
+            RowSpec {
+                nslc: nslc("BHZ"),
+                kind: RowKind::ParticleMotion,
+            },
+        ];
+        let window = TimeWindow::Fixed { t0: 5.0, t1: 25.0 };
+        let overlay = crate::event::FrameOverlay::default();
+        let mut plain = Viewports::default();
+        plain.set(xy_spec(rows.clone(), window));
+        let mut filtered = Viewports::default();
+        let mut spec = xy_spec(rows, window);
+        spec.display.filter = WaveFilter::Highpass;
+        filtered.set(spec);
+        let now = 1_000.0;
+        let raw = plain.poll_frames(&store, now, &overlay);
+        let high = filtered.poll_frames(&store, now, &overlay);
+        let (_, raw_samples) = crate::frame::decode_frame(&raw[0]).unwrap();
+        let (_, high_samples) = crate::frame::decode_frame(&high[0]).unwrap();
+        assert!(raw_samples.iter().any(|sample| sample.is_finite()));
+        assert_eq!(raw_samples.len(), high_samples.len());
+        assert!(
+            raw_samples
+                .iter()
+                .zip(&high_samples)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 }

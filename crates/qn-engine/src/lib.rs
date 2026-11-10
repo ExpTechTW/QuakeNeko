@@ -14,14 +14,15 @@ mod spectro;
 mod store;
 pub mod time_axis;
 mod viewport;
+mod xy;
 
 pub use event::{
     AutoOutcome, EditResult, EventSession, EventView, PickMethod, WindowData, classify_window,
     origin_unreliable,
 };
 pub use frame::{
-    FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta, HelicorderMeta,
-    PickMark, RowMeta, SpanMeta, TickMeta, decode_frame, encode_frame,
+    AxisTick, FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta,
+    HelicorderMeta, PickMark, RowMeta, SpanMeta, TickMeta, XyMeta, decode_frame, encode_frame,
 };
 pub use helicorder::HelicorderSpec;
 pub use viewport::{
