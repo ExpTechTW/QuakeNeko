@@ -5,10 +5,33 @@ import {
   localClock,
   localStamp,
   parseNslc,
+  preferredMagnitude,
   qualityText,
   signed,
   utcStamp,
 } from "./format.ts"
+
+it("prefers Mw, then ML, then the first finite magnitude", () => {
+  expect(preferredMagnitude([])).toBeNull()
+  expect(
+    preferredMagnitude([
+      { mag_type: "Mpd", value: 4 },
+      { mag_type: "ML", value: 5 },
+    ])?.mag_type
+  ).toBe("ML")
+  expect(
+    preferredMagnitude([
+      { mag_type: "ML", value: 5 },
+      { mag_type: "Mw", value: 5.2 },
+    ])?.value
+  ).toBe(5.2)
+  expect(
+    preferredMagnitude([
+      { mag_type: "mb", value: null },
+      { mag_type: "mb", value: 3.4 },
+    ])?.value
+  ).toBe(3.4)
+})
 
 it("formats determined numbers and leaves the rest as an em dash", () => {
   expect(fixed(1.234, 2)).toBe("1.23")

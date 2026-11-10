@@ -13,8 +13,14 @@ import type {
 } from "@/engine/client.ts"
 import type { Frame, Row, XyAxes } from "@/engine/frame.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
+import { readHintDismissed, writeHintDismissed } from "@/shell/hint.ts"
 import { cn } from "cn"
-import { freqTickPlaces } from "./spectro.ts"
+import {
+  freqTickPlaces,
+  rememberSpectro,
+  spectroCell,
+  type SpectroCopy,
+} from "./spectro.ts"
 import { axisTickMarks, xyFromPointer, xyPlotRect } from "./xy.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import {
@@ -99,6 +105,8 @@ export function WaveStage({
     row: number
   } | null>(null)
   const [tool, setTool] = useState<"cursor" | "P" | "S">("cursor")
+  const [hintDismissed, setHintDismissed] = useState(() => readHintDismissed())
+  const spectroCopies = useRef<(SpectroCopy | null)[]>([])
   const [dragPreview, setDragPreview] = useState<{
     row: number
     phase: "P" | "S"
@@ -372,6 +380,9 @@ export function WaveStage({
   }
 
   const rowCount = frame?.rows.length ?? 0
+  spectroCopies.current = frame
+    ? rememberSpectro(spectroCopies.current, frame.rows)
+    : []
   const crossRow = frame && crosshair ? frame.rows[crosshair.row] : undefined
   const spectroCross = crossRow?.mode === "spectrogram"
   const xyCross = crossRow?.mode === "xy" ? crossRow.xy : undefined
@@ -388,6 +399,20 @@ export function WaveStage({
           xyCross
         )
       : null
+  const rowBand = rowCount > 0 ? plotHeight / rowCount : 0
+  const spectroFraction =
+    crosshair && rowBand > 0
+      ? 1 - (crosshair.y - crosshair.row * rowBand) / rowBand
+      : 0
+  const spectroRead =
+    spectroCross && crossRow?.grid && crosshair && rowBand > 0
+      ? spectroReadout(
+          crossRow.grid.fMax,
+          spectroCopies.current[crosshair.row] ?? null,
+          crosshair.time,
+          Math.min(1, Math.max(0, spectroFraction))
+        )
+      : null
   const crossValue =
     frame && crossRow && !spectroCross && !xyCross
       ? sampleValue(frame, crossRow, crosshair?.time ?? 0)
@@ -399,8 +424,39 @@ export function WaveStage({
       : undefined
   const shownKind: RowKind = selectedKind ?? sharedKind ?? "wave"
 
+  const hintTitle = t("hint.title")
+  const hintBody = t("hint.body")
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {hintDismissed ? null : (
+        <div
+          data-hint
+          title={`${hintTitle} ${hintBody}`}
+          className="flex h-8 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b px-2 text-xs"
+        >
+          <span data-ui="label" className="shrink-0 font-medium whitespace-nowrap">
+            {hintTitle}
+          </span>
+          <span
+            data-ui="label"
+            className="min-w-0 flex-1 truncate whitespace-nowrap text-muted-foreground"
+          >
+            {hintBody}
+          </span>
+          <Button
+            data-ui="control"
+            size="xs"
+            variant="outline"
+            className="shrink-0"
+            onClick={() => {
+              writeHintDismissed()
+              setHintDismissed(true)
+            }}
+          >
+            {t("hint.dismiss")}
+          </Button>
+        </div>
+      )}
       <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2">
         <div className="flex items-center rounded-lg border p-0.5" data-row-kind>
           {(
@@ -897,7 +953,7 @@ export function WaveStage({
                     Math.min(
                       crosshair.x + 12,
                       (plotRef.current?.clientWidth ?? 160) -
-                        (xyCross ? 300 : 148)
+                        (xyCross ? 300 : spectroCross ? 260 : 148)
                     )
                   ),
                   top: Math.max(
@@ -911,7 +967,7 @@ export function WaveStage({
               >
                 {xyCross
                   ? xyReadout(locale, xyCross, xyHit)
-                  : formatClock(crosshair.time, offsetSeconds)}
+                  : `${formatClock(crosshair.time, offsetSeconds)}${spectroRead ?? ""}`}
                 {spectroCross || xyCross
                   ? null
                   : ` ${crossValue === null ? "—" : formatValue(crossValue)}`}
@@ -981,6 +1037,19 @@ function axisTicks(
     label: item.tick.label ?? "",
     showLabel: keep[index] === true,
   }))
+}
+
+function spectroReadout(
+  fMax: number,
+  copy: SpectroCopy | null,
+  time: number,
+  fraction: number
+): string {
+  const hz = fraction * fMax
+  const db = copy ? spectroCell(copy, time, fraction).db : null
+  const freq = Number.isFinite(hz) ? `${hz.toFixed(2)} Hz` : "\u2014"
+  const power = db === null ? "\u2014" : `${db.toFixed(1)} dB`
+  return ` ${freq} ${power}`
 }
 
 function xyReadout(

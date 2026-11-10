@@ -1,6 +1,75 @@
 import { expect, it } from "vitest"
 
-import { freqTickPlaces } from "./spectro.ts"
+import type { Row } from "@/engine/frame.ts"
+import {
+  freqTickPlaces,
+  rememberSpectro,
+  spectroCell,
+  type SpectroCopy,
+} from "./spectro.ts"
+
+function grid(values: number[]): SpectroCopy {
+  return {
+    k0: 100,
+    dt: 1,
+    cols: 3,
+    bins: 4,
+    fMax: 40,
+    values: Float32Array.from(values),
+  }
+}
+
+it("reads the nearest spectrogram cell, including the end bins", () => {
+  const values = [
+    1, 2, 3, 4,
+    10, 20, 30, 40,
+    0, 0, 0, 0,
+  ]
+  const copy = grid(values)
+  expect(spectroCell(copy, 100.2, 0)).toEqual({ hz: 0, db: 1 })
+  expect(spectroCell(copy, 100.2, 1)).toEqual({ hz: 40, db: 4 })
+  expect(spectroCell(copy, 101.9, 0.5)).toEqual({ hz: 20, db: 20 })
+  expect(spectroCell(copy, 99.9, 0.5)).toEqual({ hz: 20, db: null })
+  expect(spectroCell(copy, 103, 1)).toEqual({ hz: 40, db: null })
+  const nan = grid(values)
+  nan.values[1] = Number.NaN
+  expect(spectroCell(nan, 100.2, 0.5)).toEqual({ hz: 20, db: null })
+})
+
+it("keeps a spectrogram payload until the row stops being one", () => {
+  const row = {
+    label: "TW.NACB..BHZ",
+    rate: 80,
+    yMin: 0,
+    yMax: 80,
+    latencyS: null,
+    mode: "spectrogram",
+    count: 2,
+    coverage: [],
+    picks: [],
+    arrivals: [],
+    grid: {
+      k0: 10,
+      dt: 1,
+      cols: 1,
+      bins: 2,
+      fMax: 20,
+      dbMin: 0,
+      dbMax: 80,
+      hasPayload: true,
+      freqTicks: [],
+    },
+    samples: Float32Array.from([12, 34]),
+  } satisfies Row
+  const kept = rememberSpectro([], [row])
+  expect(kept[0]?.values[1]).toBe(34)
+  const withheld = rememberSpectro(kept, [
+    { ...row, grid: { ...row.grid, hasPayload: false }, samples: new Float32Array() },
+  ])
+  expect(withheld[0]?.values[0]).toBe(12)
+  const dropped = rememberSpectro(withheld, [{ ...row, mode: "columns", grid: undefined }])
+  expect(dropped).toEqual([null])
+})
 
 it("places frequency ticks inside the row and marks only the top one", () => {
   const placed = freqTickPlaces(

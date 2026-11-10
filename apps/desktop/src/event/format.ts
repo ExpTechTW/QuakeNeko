@@ -3,6 +3,25 @@ import type { Nslc } from "@/engine/client.ts"
 const DASH = "\u2014"
 const MINUS = "\u2212"
 
+const MAGNITUDE_ORDER = ["Mw", "ML", "Md", "Mpd"]
+
+/** Mw, then ML, then Md, then Mpd, otherwise the first finite magnitude. */
+export function preferredMagnitude(
+  magnitudes: { mag_type: string; value: number | null }[]
+): { mag_type: string; value: number } | null {
+  const finite = magnitudes.filter(
+    (mag): mag is { mag_type: string; value: number } =>
+      mag.value !== null && Number.isFinite(mag.value)
+  )
+  for (const type of MAGNITUDE_ORDER) {
+    const found = finite.find((mag) => mag.mag_type === type)
+    if (found) {
+      return found
+    }
+  }
+  return finite[0] ?? null
+}
+
 /** Fixed-point, or an em dash when the number was not determined. */
 export function fixed(value: number | null, digits: number): string {
   if (value === null || !Number.isFinite(value)) {

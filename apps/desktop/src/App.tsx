@@ -202,6 +202,7 @@ export function App({
         writeNtpHost(trimmed)
       }}
       mode={analyzing ? "analyze" : "monitor"}
+      event={event}
       onMonitor={() => {
         void engine.event({ type: "close_event" })
       }}

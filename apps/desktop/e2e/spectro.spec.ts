@@ -352,12 +352,17 @@ test("spectrogram control, keys, and pixels", async ({ page }) => {
   await expect(page.locator("[data-freq]").filter({ hasText: "40 Hz" })).toBeVisible()
   await expect.poll(() => spectroPixels(page, 0), { timeout: 15_000 }).toBe("ok")
   const readout = page.locator("[data-readout]")
-  await page.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.5)
+  const midY = box.y + box.height * 0.5
+  await page.mouse.move(box.x + box.width * 0.2, midY)
   await expect(readout).toBeVisible()
-  await expect(readout).toHaveText(/^\d{2}:\d{2}:\d{2}$/)
+  await expect(readout).toHaveText(/^\d{2}:\d{2}:\d{2} 20\.00 Hz 37\.3 dB$/)
+  await page.mouse.move(box.x + box.width * (14.5 / COLS), midY)
+  await expect(readout).toHaveText(/^\d{2}:\d{2}:\d{2} 20\.00 Hz \u2014$/)
 
   await pushFrame(page, shiftedFrame)
   await expect.poll(() => spectroPixels(page, SHIFT), { timeout: 15_000 }).toBe("ok")
+  await page.mouse.move(box.x + box.width * 0.05, midY)
+  await expect(readout).toHaveText(/^\d{2}:\d{2}:\d{2} 20\.00 Hz 37\.3 dB$/)
   expect(errors).toEqual([])
 })
 

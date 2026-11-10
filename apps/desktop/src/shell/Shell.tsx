@@ -15,10 +15,12 @@ import { useTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone, type TimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
+import { fixed, localStamp, preferredMagnitude, signed } from "@/event/format.ts"
 import type {
   CatalogItem,
   CatalogView,
   EventCommand,
+  EventView,
   Nslc,
   Station,
 } from "@/engine/client.ts"
@@ -30,7 +32,6 @@ import {
   writeLocale,
   type Locale,
 } from "@/i18n/index.ts"
-import { fixed, localStamp, signed } from "@/event/format.ts"
 import { formatClock } from "@/wave/interact.ts"
 import { cn } from "cn"
 
@@ -54,6 +55,7 @@ export function Shell({
   channels,
   onEvent,
   mode,
+  event,
   onMonitor,
   onAnalyze,
   onSetNtp,
@@ -72,6 +74,7 @@ export function Shell({
   channels: Nslc[]
   onEvent: (command: EventCommand) => void
   mode: Mode
+  event: EventView | null
   onMonitor: () => void
   onAnalyze: () => void
   onSetNtp: (host: string) => Promise<void>
@@ -384,22 +387,35 @@ export function Shell({
             ) : null}
           </div>
         </div>
-        <footer className="flex h-7 shrink-0 items-center gap-4 border-t px-3 text-xs text-muted-foreground">
-          <span data-ui="label" className="whitespace-nowrap">
+        <footer className="flex h-7 shrink-0 items-center gap-4 overflow-hidden border-t px-3 text-xs text-muted-foreground">
+          <span data-ui="label" className="shrink-0 whitespace-nowrap">
             {packets}
           </span>
-          <span data-ui="label" className="whitespace-nowrap">
+          <span data-ui="label" className="shrink-0 whitespace-nowrap">
             {latency}
           </span>
-          <span className="flex-1" />
-          <Clocks
-            now={session.now}
-            at={clockAt}
-            offset={offsetSeconds}
-            locale={locale}
-            synced={session.ntp.synced}
-            showLocal={zone !== "utc"}
-          />
+          {mode === "analyze" ? (
+            <span
+              data-ui="label"
+              data-event-summary
+              title={eventSummary(event, t)}
+              className="min-w-0 flex-1 truncate whitespace-nowrap"
+            >
+              {eventSummary(event, t)}
+            </span>
+          ) : (
+            <span className="flex-1" />
+          )}
+          <span className="flex shrink-0 items-center gap-4">
+            <Clocks
+              now={session.now}
+              at={clockAt}
+              offset={offsetSeconds}
+              locale={locale}
+              synced={session.ntp.synced}
+              showLocal={zone !== "utc"}
+            />
+          </span>
         </footer>
         {modal === "about" ? (
           <ModalShell
@@ -758,6 +774,30 @@ function NtpServer({
       </p>
     </div>
   )
+}
+
+function eventSummary(
+  event: EventView | null,
+  t: (key: string) => string
+): string {
+  const parts = [
+    fill(t("status.event_picks"), { picks: String(event?.picks.length ?? 0) }),
+  ]
+  const magnitude = preferredMagnitude(event?.magnitudes ?? [])
+  if (magnitude) {
+    parts.push(`M${magnitude.value.toFixed(1)}`)
+  }
+  const origin = event?.origin
+  if (origin) {
+    parts.push(
+      fill(t("status.event_origin"), {
+        lat: fixed(origin.lat, 2),
+        lon: fixed(origin.lon, 2),
+        depth: fixed(origin.depth_km, 1),
+      })
+    )
+  }
+  return parts.join(" · ")
 }
 
 function Clocks({

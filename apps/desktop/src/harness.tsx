@@ -8,6 +8,7 @@ import { TimeZoneProvider } from "@/components/timezone-provider.tsx"
 import { MockEngine } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { isLocale, type Locale } from "@/i18n/index.ts"
+import { HINT_DISMISSED_KEY } from "@/shell/hint.ts"
 import archiveUrl from "../e2e/fixtures/archive-3h.bin?url"
 import liveUrl from "../e2e/fixtures/live-120s.bin?url"
 
@@ -19,6 +20,15 @@ const fixtureUrl = params.get("frame") === "3h" ? archiveUrl : liveUrl
 
 if (params.has("readback")) {
   window.__QN_READBACK = true
+}
+
+// Existing specs measure the plot. The hint test opts in with ?hint=1.
+if (!params.has("hint")) {
+  try {
+    localStorage.setItem(HINT_DISMISSED_KEY, "1")
+  } catch {
+    // A blocked store just leaves the banner up.
+  }
 }
 
 declare global {
