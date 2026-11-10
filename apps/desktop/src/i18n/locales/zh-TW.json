@@ -169,10 +169,12 @@
   "axis.frequency_hz": "頻率（Hz）",
   "axis.north": "北",
   "axis.power_db": "功率（dB）",
+  "wave.kind_apply_all": "全部列都套用",
   "wave.kind_particle": "質點運動",
   "wave.kind_spectra": "頻譜",
   "wave.kind_spectrogram": "頻譜圖",
   "wave.kind_wave": "波形",
+  "wave.row_menu_hint": "右鍵切換波形、頻譜圖、頻譜、質點運動",
   "xy.missing": "缺少分量：{channels}",
   "xy.no_samples": "樣本不足",
   "waves.tool_cursor": "游標"

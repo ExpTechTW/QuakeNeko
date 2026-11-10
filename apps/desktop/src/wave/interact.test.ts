@@ -15,6 +15,7 @@ import {
   liveEdgesAt,
   markerLayout,
   nearestPick,
+  rowAt,
   rowLabel,
   sampleValue,
 } from "./interact.ts"
@@ -59,6 +60,16 @@ it("never lets a view end past now, keeping its span", () => {
     left: 950,
     span: 100,
   })
+})
+
+it("finds the row under a pointer height", () => {
+  expect(rowAt(100, 100, 400, 4)).toBe(0)
+  expect(rowAt(299.9, 100, 400, 4)).toBe(1)
+  expect(rowAt(499.9, 100, 400, 4)).toBe(3)
+  expect(rowAt(500, 100, 400, 4)).toBeNull()
+  expect(rowAt(99, 100, 400, 4)).toBeNull()
+  expect(rowAt(200, 100, 0, 4)).toBeNull()
+  expect(rowAt(200, 100, 400, 0)).toBeNull()
 })
 
 it("labels a channel on one line", () => {

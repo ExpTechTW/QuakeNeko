@@ -154,6 +154,11 @@ async function pushFrame(page: Page, encoded: string) {
   }, encoded)
 }
 
+async function chooseKind(page: Page, row: number, kind: string) {
+  await page.locator("[data-row]").nth(row).click({ button: "right" })
+  await page.locator(`[data-row-menu] [data-kind=${kind}]`).click()
+}
+
 async function kinds(page: Page): Promise<string> {
   return page.evaluate(() => {
     const rows = window.__QN_ENGINE?.viewports.get("main")?.rows ?? []
@@ -256,23 +261,31 @@ test("spectrogram control, keys, and pixels", async ({ page }) => {
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(String(error)))
   await openWaves(page, { width: 1280, height: 800 }, "dark")
-  const wave = page.locator("[data-kind=wave]")
-  const spectro = page.locator("[data-kind=spectrogram]")
-  await expect(wave).toHaveAttribute("aria-pressed", "true")
-  await expect(spectro).toHaveAttribute("aria-pressed", "false")
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(expectKinds("wave"))
 
-  await spectro.click()
+  await chooseKind(page, 0, "spectrogram")
+  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
+
+  await page.locator("[data-row]").first().click({ button: "right" })
+  await expect(page.locator("[data-row-menu] [data-kind=spectrogram]")).toHaveAttribute(
+    "aria-checked",
+    "true"
+  )
+  await expect(page.locator("[data-row-menu] [data-kind=wave]")).toHaveAttribute(
+    "aria-checked",
+    "false"
+  )
+  await page.locator("[data-kind-all]").click()
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
     expectKinds("spectrogram")
   )
-  await expect(spectro).toHaveAttribute("aria-pressed", "true")
-  await expect(wave).toHaveAttribute("aria-pressed", "false")
 
-  await wave.click()
+  await chooseKind(page, 0, "wave")
+  await page.locator("[data-row]").first().click({ button: "right" })
+  await page.locator("[data-kind-all]").click()
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(expectKinds("wave"))
   await page.locator("[data-row]").first().click()
-  await spectro.click()
+  await chooseKind(page, 0, "spectrogram")
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
 
   await page.keyboard.press(",")

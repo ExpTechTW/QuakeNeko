@@ -45,6 +45,19 @@ export function analyzeSelection(
   }
 }
 
+/** The row under a pointer height, or null outside the rows. */
+export function rowAt(
+  y: number,
+  top: number,
+  height: number,
+  rows: number
+): number | null {
+  if (!(height > 0) || rows <= 0 || y < top || y >= top + height) {
+    return null
+  }
+  return Math.min(rows - 1, Math.floor(((y - top) / height) * rows))
+}
+
 /** Moves the window by `delta` seconds. Positive delta looks later. */
 export function panBy(
   left: number,

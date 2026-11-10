@@ -169,10 +169,12 @@
   "axis.frequency_hz": "Frequency (Hz)",
   "axis.north": "North",
   "axis.power_db": "Power (dB)",
+  "wave.kind_apply_all": "Apply to all rows",
   "wave.kind_particle": "Particle motion",
   "wave.kind_spectra": "Spectra",
   "wave.kind_spectrogram": "Spectrogram",
   "wave.kind_wave": "Wave",
+  "wave.row_menu_hint": "Right-click to switch between wave, spectrogram, spectra and particle motion",
   "xy.missing": "Missing components: {channels}",
   "xy.no_samples": "Not enough samples",
   "waves.tool_cursor": "Cursor"

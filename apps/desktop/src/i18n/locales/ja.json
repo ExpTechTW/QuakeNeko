@@ -169,10 +169,12 @@
   "axis.frequency_hz": "周波数 (Hz)",
   "axis.north": "北",
   "axis.power_db": "パワー (dB)",
+  "wave.kind_apply_all": "すべての行に適用",
   "wave.kind_particle": "粒子軌跡",
   "wave.kind_spectra": "スペクトル",
   "wave.kind_spectrogram": "スペクトログラム",
   "wave.kind_wave": "波形",
+  "wave.row_menu_hint": "右クリックで波形・スペクトログラム・スペクトル・粒子軌跡を切り替えます",
   "xy.missing": "成分がありません: {channels}",
   "xy.no_samples": "サンプル不足",
   "waves.tool_cursor": "カーソル"

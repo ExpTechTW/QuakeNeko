@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
+import { ContextMenu } from "@base-ui/react/context-menu"
 import { Menu } from "@base-ui/react/menu"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
@@ -35,6 +36,7 @@ import {
   markerLayout,
   nearestPick,
   panBy,
+  rowAt,
   rowLabel,
   sampleValue,
   clampEdgesToNow,
@@ -134,6 +136,7 @@ export function WaveStage({
   frameRef.current = frame
   const edgesRef = useRef({ left: 0, span: 120 })
   const drag = useRef<{ x: number; left: number; span: number } | null>(null)
+  const [menuRow, setMenuRow] = useState<number | null>(null)
   const [selection, setSelection] = useState<{ x0: number; x1: number } | null>(
     null
   )
@@ -424,12 +427,8 @@ export function WaveStage({
     frame && crossRow && !spectroCross && !xyCross
       ? sampleValue(frame, crossRow, crosshair?.time ?? 0)
       : null
-  const selectedKind = selected === null ? undefined : kinds[selected]
-  const sharedKind =
-    selected === null && kinds.length > 0 && kinds.every((kind) => kind === kinds[0])
-      ? kinds[0]
-      : undefined
-  const shownKind: RowKind = selectedKind ?? sharedKind ?? "wave"
+  const menuKind: RowKind = (menuRow === null ? undefined : kinds[menuRow]) ?? "wave"
+  const menuLabel = menuRow === null ? undefined : frame?.rows[menuRow]?.label
 
   const hintTitle = t("hint.title")
   const hintBody = t("hint.body")
@@ -465,30 +464,8 @@ export function WaveStage({
         </div>
       )}
       <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2">
-        <div className="flex items-center rounded-lg border p-0.5" data-row-kind>
-          {(
-            [
-              ["wave", t("wave.kind_wave")],
-              ["spectrogram", t("wave.kind_spectrogram")],
-              ["spectra", t("wave.kind_spectra")],
-              ["particle_motion", t("wave.kind_particle")],
-            ] as const
-          ).map(([value, label]) => (
-            <Button
-              key={value}
-              size="xs"
-              variant={shownKind === value ? "secondary" : "ghost"}
-              data-ui="control"
-              data-kind={value}
-              aria-pressed={shownKind === value}
-              onClick={() => onRowKind(selected, value)}
-            >
-              {label}
-            </Button>
-          ))}
-        </div>
         {analyzing ? (
-          <div className="ml-1 flex items-center rounded-lg border p-0.5">
+          <div className="flex items-center rounded-lg border p-0.5">
             {(
               [
                 ["cursor", t("waves.tool_cursor")],
@@ -575,7 +552,21 @@ export function WaveStage({
           </Button>
         )}
       </div>
-      <div className="flex min-h-0 flex-1">
+      <ContextMenu.Root>
+      <ContextMenu.Trigger
+        className="flex min-h-0 flex-1"
+        onContextMenu={(event) => {
+          const rect = plotRef.current?.getBoundingClientRect()
+          const row = rect
+            ? rowAt(event.clientY, rect.top, rect.height, rowCount)
+            : null
+          setMenuRow(row)
+          if (row === null) {
+            event.preventDefault()
+            event.preventBaseUIHandler()
+          }
+        }}
+      >
         <div className="flex w-28 shrink-0 flex-col border-r">
           {frame?.rows.map((row, index) => {
             const show = hover === index || selected === index
@@ -592,6 +583,7 @@ export function WaveStage({
                 type="button"
                 data-ui="control"
                 data-row={row.label}
+                title={t("wave.row_menu_hint")}
                 className={cn(
                   "flex min-h-0 w-full flex-1 flex-col justify-center px-2 text-left",
                   (selected === index || hover === index) && "bg-muted"
@@ -621,7 +613,8 @@ export function WaveStage({
             data-plot
             className="relative min-h-0 flex-1"
             onPointerDown={(event) => {
-              if (event.button !== 0) {
+              // Control-click opens the row menu on macOS.
+              if (event.button !== 0 || event.ctrlKey) {
                 return
               }
               const rect = event.currentTarget.getBoundingClientRect()
@@ -1065,7 +1058,64 @@ export function WaveStage({
             ))}
           </div>
         </div>
-      </div>
+      </ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Positioner>
+          <ContextMenu.Popup
+            data-row-menu
+            className="z-50 min-w-40 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md"
+          >
+            {menuLabel ? (
+              <div className="px-2 py-1 text-xs text-muted-foreground">
+                {rowLabel(menuLabel)}
+              </div>
+            ) : null}
+            <ContextMenu.RadioGroup
+              value={menuKind}
+              onValueChange={(value: RowKind) => {
+                if (menuRow !== null) {
+                  onRowKind(menuRow, value)
+                }
+              }}
+            >
+              {(
+                [
+                  ["wave", t("wave.kind_wave")],
+                  ["spectrogram", t("wave.kind_spectrogram")],
+                  ["spectra", t("wave.kind_spectra")],
+                  ["particle_motion", t("wave.kind_particle")],
+                ] as const
+              ).map(([value, label]) => (
+                <ContextMenu.RadioItem
+                  key={value}
+                  value={value}
+                  closeOnClick
+                  data-kind={value}
+                  className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-muted"
+                >
+                  <span className="w-3 text-center">
+                    <ContextMenu.RadioItemIndicator>✓</ContextMenu.RadioItemIndicator>
+                  </span>
+                  {label}
+                </ContextMenu.RadioItem>
+              ))}
+            </ContextMenu.RadioGroup>
+            {rowCount > 1 ? (
+              <>
+                <ContextMenu.Separator className="my-1 h-px bg-border" />
+                <ContextMenu.Item
+                  data-kind-all
+                  className="cursor-default rounded-md py-1.5 pr-2 pl-7 text-sm outline-none data-highlighted:bg-muted"
+                  onClick={() => onRowKind(null, menuKind)}
+                >
+                  {t("wave.kind_apply_all")}
+                </ContextMenu.Item>
+              </>
+            ) : null}
+          </ContextMenu.Popup>
+        </ContextMenu.Positioner>
+      </ContextMenu.Portal>
+      </ContextMenu.Root>
     </div>
   )
 }

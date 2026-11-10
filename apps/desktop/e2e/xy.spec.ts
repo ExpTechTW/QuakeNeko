@@ -361,44 +361,38 @@ async function ink(page: Page, probe: { x: number; y: number; expect: boolean }[
   )
 }
 
-test("the row control is exclusive and the keys stay on their jobs", async ({
-  page,
-}) => {
+test("the row menu is exclusive and the keys stay on their jobs", async ({ page }) => {
   await openWaves(page, { width: 1280, height: 800 }, "dark")
-  const buttons = page.locator("[data-row-kind] [data-kind]")
-  await expect(buttons).toHaveCount(4)
+  await expect(page.locator("[data-kind]")).toHaveCount(0)
+  await page.locator("[data-row]").first().click({ button: "right" })
+  const items = page.locator("[data-row-menu] [data-kind]")
+  await expect(items).toHaveCount(4)
   expect(
-    await buttons.evaluateAll((nodes) =>
+    await items.evaluateAll((nodes) =>
       nodes.map((node) => node.getAttribute("data-kind"))
     )
   ).toEqual(["wave", "spectrogram", "spectra", "particle_motion"])
-  await expect(page.locator("[data-kind=wave]")).toHaveAttribute(
-    "aria-pressed",
+  await expect(page.locator("[data-row-menu] [data-kind=wave]")).toHaveAttribute(
+    "aria-checked",
     "true"
   )
-  await expect(page.locator("[data-kind=spectra]")).toHaveAttribute(
-    "aria-pressed",
+  await expect(page.locator("[data-row-menu] [data-kind=spectra]")).toHaveAttribute(
+    "aria-checked",
     "false"
   )
+  await page.keyboard.press("Escape")
+  await expect(items).toHaveCount(0)
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(expectKinds("wave"))
 
   await page.keyboard.press(".")
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
     expectKinds("spectra")
   )
-  await expect(page.locator("[data-kind=spectra]")).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
-  await expect(page.locator("[data-kind=wave]")).toHaveAttribute(
-    "aria-pressed",
-    "false"
-  )
   await page.keyboard.press(";")
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
     expectKinds("particle_motion")
   )
-  await page.locator("[data-kind=wave]").click()
+  await page.keyboard.press(",")
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(expectKinds("wave"))
 
   await page.locator("[data-row]").first().click()
@@ -408,8 +402,18 @@ test("the row control is exclusive and the keys stay on their jobs", async ({
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
     onlyFirst("particle_motion")
   )
-  await page.locator("[data-row]").nth(1).click()
-  await page.locator("[data-kind=spectra]").click()
+
+  // A right-click on the plot picks the row under the pointer, not the selected one.
+  const plotArea = await page.locator("[data-plot]").boundingBox()
+  if (!plotArea) {
+    throw new Error("missing plot")
+  }
+  await page.mouse.click(
+    plotArea.x + plotArea.width / 2,
+    plotArea.y + (plotArea.height / 8) * 1.5,
+    { button: "right" }
+  )
+  await page.locator("[data-row-menu] [data-kind=spectra]").click()
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
     ["particle_motion", "spectra", ...Array.from({ length: 6 }, () => "wave")].join(
       ","
