@@ -66,13 +66,13 @@ test("walk through every view on real data", async ({ page }) => {
   await page.getByRole("button", { name: "波形", exact: true }).click()
   await wait(1_000)
 
-  await page.locator("[data-rail=sources]").click()
+  await page.locator("[data-tab=stations]").click()
   await wait(1_000)
   await shot("sources")
-  await page.locator("[data-rail=log]").click()
+  await page.locator("[data-tab=log]").click()
   await wait(500)
   await shot("log")
-  await page.locator("[data-rail=catalog]").click()
+  await page.locator("[data-tab=catalog]").click()
   await wait(4_000)
   await shot("catalog")
 

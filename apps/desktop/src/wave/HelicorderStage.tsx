@@ -293,7 +293,7 @@ export function HelicorderStage({
       data-arrived={arrivedAt}
       className="flex h-full min-h-0 flex-col"
     >
-      <div className="flex h-8 shrink-0 items-center gap-2 border-b px-2">
+      <div className="flex h-[30px] shrink-0 items-center gap-2 border-b bg-panel px-2">
         <span data-ui="label" className="text-xs text-muted-foreground">
           {t("heli.channel")}
         </span>

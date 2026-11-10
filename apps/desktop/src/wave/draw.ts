@@ -404,10 +404,7 @@ export class GlPlot {
     }
     const pixelY = 2 / height
     const place = relativePlacement(frame.t0, left, span)
-    const dark = document.documentElement.classList.contains("dark")
-    const color = dark
-      ? [0.86, 0.93, 0.98, 1]
-      : [0.1, 0.16, 0.24, 1]
+    const color = plotInk().trace
 
     gl.viewport(0, 0, width, height)
     gl.disable(gl.DEPTH_TEST)
@@ -433,7 +430,7 @@ export class GlPlot {
       )
     }
     gl.disable(gl.SCISSOR_TEST)
-    this.drawSeparators(frame.rows.length, pixelY, dark)
+    this.drawSeparators(frame.rows.length, pixelY)
     return true
   }
 
@@ -452,8 +449,7 @@ export class GlPlot {
     const span = frame.t1 - frame.t0
     const left = frame.t0
     const pixelY = 2 / height
-    const even = tokenColor("--foreground")
-    const odd = tokenColor("--muted-foreground")
+    const color = plotInk().trace
     const half = heli.half > 0 ? heli.half : 1
 
     gl.viewport(0, 0, width, height)
@@ -478,7 +474,7 @@ export class GlPlot {
         left,
         span > 0 ? span : heli.lineS,
         pixelY,
-        index % 2 === 0 ? even : odd,
+        color,
         { yMin: -half, yMax: half, skipNaN: true }
       )
     }
@@ -724,8 +720,7 @@ export class GlPlot {
     const x1 = ((rect.left + rect.width) / cssW) * 2 - 1
     const yTop = 1 - ((rowTop + rect.top) / cssH) * 2
     const yBottom = 1 - ((rowTop + rect.top + rect.height) / cssH) * 2
-    const dark = document.documentElement.classList.contains("dark")
-    const grid = dark ? [1, 1, 1, 0.2] : [0, 0, 0, 0.16]
+    const grid = plotInk().border
     const pixelX = 2 / Math.max(this.canvas.width, 1)
     const pixelY = 2 / Math.max(this.canvas.height, 1)
     gl.bindVertexArray(this.quad)
@@ -852,8 +847,11 @@ export class GlPlot {
     }
     const rows = frame.rows.length
     const band = 2 / rows
-    const top = 1 - index * band
-    const bottom = top - band
+    // A small margin keeps a peak at the row's limit from being cut by the
+    // scissor and from touching the separator. Helicorder lines may overlap.
+    const inset = range ? 0 : Math.min(3 * pixelY, band * 0.1)
+    const top = 1 - index * band - inset
+    const bottom = 1 - (index + 1) * band + inset
     const yMin = range?.yMin ?? row.yMin
     const yMax = range?.yMax ?? row.yMax
     if (row.mode === "polyline") {
@@ -894,12 +892,12 @@ export class GlPlot {
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, row.count)
   }
 
-  private drawSeparators(rows: number, pixelY: number, dark: boolean): void {
+  private drawSeparators(rows: number, pixelY: number): void {
     if (rows < 2) {
       return
     }
     const gl = this.gl
-    const color = dark ? [1, 1, 1, 0.12] : [0, 0, 0, 0.12]
+    const color = plotInk().border
     gl.bindVertexArray(this.quad)
     gl.useProgram(this.solid)
     gl.uniform4f(uniform(gl, this.solid, "uColor"), color[0], color[1], color[2], color[3])
@@ -912,7 +910,30 @@ export class GlPlot {
   }
 }
 
-function tokenColor(name: string): [number, number, number, number] {
+type Rgba = [number, number, number, number]
+
+let inkCache: { theme: string; trace: Rgba; border: Rgba } | null = null
+
+function themeKey(): string {
+  return document.documentElement.classList.contains("light") ? "light" : "dark"
+}
+
+/** Re-reads `--trace` and `--border` when the theme class changes. */
+function plotInk(): { trace: Rgba; border: Rgba } {
+  const theme = themeKey()
+  if (inkCache && inkCache.theme === theme) {
+    return inkCache
+  }
+  const next = {
+    theme,
+    trace: tokenColor("--trace"),
+    border: tokenColor("--border"),
+  }
+  inkCache = next
+  return next
+}
+
+function tokenColor(name: string): Rgba {
   const probe = document.createElement("canvas")
   probe.width = 1
   probe.height = 1

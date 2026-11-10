@@ -450,7 +450,7 @@ export function WaveStage({
         <div
           data-hint
           title={`${hintTitle} ${hintBody}`}
-          className="flex h-8 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b px-2 text-xs"
+          className="flex h-[30px] min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b bg-panel px-2 text-[12px]"
         >
           <span data-ui="label" className="shrink-0 font-medium whitespace-nowrap">
             {hintTitle}
@@ -475,7 +475,7 @@ export function WaveStage({
           </Button>
         </div>
       )}
-      <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2">
+      <div className="flex h-[30px] shrink-0 items-center gap-1 border-b bg-panel px-2">
         {analyzing ? (
           <div className="flex items-center rounded-lg border p-0.5">
             {(
@@ -937,11 +937,14 @@ export function WaveStage({
                     <div
                       key={`${row.label}-pick-${mark.phase}-${mark.leftPercent}`}
                       data-pick={mark.phase}
-                      className={cn(
-                        "pointer-events-none absolute w-[2px]",
-                        mark.phase === "P" ? "bg-red-500" : "bg-emerald-500"
-                      )}
-                      style={band}
+                      className="pointer-events-none absolute w-[2px]"
+                      style={{
+                        ...band,
+                        backgroundColor:
+                          mark.phase === "P" ? "var(--phase-p)" : "var(--phase-s)",
+                        color:
+                          mark.phase === "P" ? "var(--phase-p)" : "var(--phase-s)",
+                      }}
                     >
                       <span className="absolute top-0 left-1 text-[10px] leading-none whitespace-nowrap">
                         {mark.phase}
@@ -954,13 +957,12 @@ export function WaveStage({
                   <div
                     key={`${row.label}-arrival-${mark.phase}-${mark.leftPercent}`}
                     data-arrival={mark.phase}
-                    className={cn(
-                      "pointer-events-none absolute border-l border-dashed",
-                      mark.phase === "P"
-                        ? "border-red-500/60"
-                        : "border-emerald-500/60"
-                    )}
-                    style={band}
+                    className="pointer-events-none absolute border-l border-dashed"
+                    style={{
+                      ...band,
+                      borderColor:
+                        mark.phase === "P" ? "var(--phase-p)" : "var(--phase-s)",
+                    }}
                   >
                     {mark.showLabel ? (
                       <span className="absolute top-0 left-1 text-[10px] leading-none whitespace-nowrap">

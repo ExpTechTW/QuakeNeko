@@ -1,6 +1,9 @@
 import { expect, type Page } from "@playwright/test"
 
-/** Nothing with `data-ui` overlaps another, or spills out of a clipping parent. */
+/**
+ * Nothing with `data-ui` overlaps another, or spills out of a clipping parent.
+ * The settings modal is the only `data-overlay`; it may cover the workbench.
+ */
 export async function assertLayout(page: Page) {
   const problems = await page.evaluate(() => {
     const nodes = [...document.querySelectorAll<HTMLElement>("[data-ui]")]

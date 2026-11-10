@@ -77,8 +77,8 @@ async function publish(
 }
 
 async function openCatalog(page: Page) {
-  await page.locator("[data-rail=catalog]").click()
-  await expect(page.locator("[data-drawer=catalog]")).toBeVisible()
+  await page.locator("[data-tab=catalog]").click()
+  await expect(page.locator("[data-panel=catalog]")).toBeVisible()
 }
 
 test("catalogue rows, refresh, failure, and the empty list", async ({ page }) => {
@@ -112,7 +112,7 @@ test("catalogue rows, refresh, failure, and the empty list", async ({ page }) =>
   expect(late).not.toContain("Depth")
 
   await page.locator("[data-catalog=early]").click()
-  await expect(page.locator("[data-drawer=catalog]")).toBeVisible()
+  await expect(page.locator("[data-panel=catalog]")).toBeVisible()
   await expect
     .poll(
       () =>
@@ -158,7 +158,11 @@ test("catalogue rows, refresh, failure, and the empty list", async ({ page }) =>
     },
     fallback_1d: false,
   })
-  await expect(page.locator("[data-drawer=catalog]")).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "Waves", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator("[data-panel=catalog]")).toBeVisible()
+  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
 
   await openCatalog(page)
   await page.getByRole("button", { name: "Refresh", exact: true }).click()

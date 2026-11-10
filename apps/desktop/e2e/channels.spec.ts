@@ -187,58 +187,49 @@ function blankAnalyze() {
   }
 }
 
-test("sources lists every channel, and + and ✓ add and remove it", async ({
+test("station chips toggle channels and show their on state", async ({
   page,
 }) => {
   await openApp(page)
   await expect.poll(() => configured(page)).toHaveLength(8)
   await pushStations(page)
-  await page.locator("[data-rail=sources]").click()
+  await expect(page.locator("[data-panel=stations]")).toBeVisible()
   const bhn = channelRow(page, "TW.NACB..BHN")
   const bhz = channelRow(page, "TW.NACB..BHZ")
   await expect(bhn).toBeVisible()
   await expect(bhz).toBeVisible()
-  await expect(channelRow(page, "TW.NACB.00.HHZ")).toContainText("00 HHZ")
-  await expect(page.locator("[data-station='TW.NACB']")).toHaveAttribute(
-    "aria-expanded",
-    "true"
+  await expect(bhn).toHaveText("N")
+  await expect(bhz).toHaveText("Z")
+  await expect(channelRow(page, "TW.NACB.00.HHZ")).toHaveText("Z")
+  await expect(channelRow(page, "TW.NACB.00.HHZ")).toHaveAttribute(
+    "title",
+    "00 HHZ"
   )
+  await expect(bhn).toHaveAttribute("title", "BHN")
   const name = page.locator("[data-station='TW.NACB'] [data-ui=label]")
   await expect(name).toHaveText("Nanao")
   await expect(name).toHaveClass(/text-muted-foreground/)
-
-  const bhnButton = bhn.locator("button")
-  await expect(bhnButton).toHaveAttribute("aria-label", "Add to waves")
-  await expect(bhz.locator("button")).toHaveAttribute(
-    "aria-label",
-    "Remove from waves"
-  )
-  await expect(bhnButton).toHaveText("+")
-  await expect(bhz.locator("button")).toHaveText("✓")
-
-  await page.locator("[data-station='TW.NACB']").click()
-  await expect(page.locator("[data-station='TW.NACB']")).toHaveAttribute(
-    "aria-expanded",
-    "false"
-  )
-  await expect(bhn).toHaveCount(0)
-  await page.locator("[data-station='TW.NACB']").click()
-  await expect(bhn).toBeVisible()
+  await expect(bhn).toHaveAttribute("aria-pressed", "false")
+  await expect(bhz).toHaveAttribute("aria-pressed", "true")
+  await expect(bhz).toHaveClass(/bg-accent/)
+  await expect(bhn).toHaveAttribute("aria-label", "Add to waves")
+  await expect(bhz).toHaveAttribute("aria-label", "Remove from waves")
 
   const before = await configured(page)
-  await bhn.locator("[data-ui=label]").dblclick()
+  await name.dblclick()
   await page.waitForTimeout(250)
   expect(await configured(page)).toEqual(before)
 
-  await bhnButton.click()
+  await bhn.click()
   await expect.poll(() => configured(page)).toContain("TW.NACB..BHN")
-  await expect(bhnButton).toHaveAttribute("aria-label", "Remove from waves")
-  await expect(bhnButton).toHaveText("✓")
-  await bhnButton.click()
+  await expect(bhn).toHaveAttribute("aria-pressed", "true")
+  await expect(bhn).toHaveAttribute("aria-label", "Remove from waves")
+  await bhn.click()
   await expect
     .poll(async () => (await configured(page)).includes("TW.NACB..BHN"))
     .toBe(false)
-  await expect(bhnButton).toHaveAttribute("aria-label", "Add to waves")
+  await expect(bhn).toHaveAttribute("aria-pressed", "false")
+  await expect(bhn).toHaveAttribute("aria-label", "Add to waves")
 })
 
 test("the row menu opens a channel in the helicorder and can remove it", async ({
@@ -276,11 +267,12 @@ test("remove is hidden for a single row and while analyzing", async ({
   await openApp(page, { rows: "0" })
   await pushStations(page)
   await expect.poll(() => configured(page)).toEqual([])
-  await page.locator("[data-rail=sources]").click()
-  await channelRow(page, "TW.NACB..BHN").locator("button").click()
+  await channelRow(page, "TW.NACB..BHN").click()
   await expect.poll(() => configured(page)).toEqual(["TW.NACB..BHN"])
-  await page.getByRole("button", { name: "Close", exact: true }).click()
-  await expect(page.locator("[data-drawer=sources]")).toHaveCount(0)
+  await expect(channelRow(page, "TW.NACB..BHN")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
   await page.locator("[data-row='TW.KMNB..BHZ']").click({ button: "right" })
   const menu = page.locator("[data-row-menu]")
   await expect(menu.getByRole("menuitem", { name: "Open in helicorder" })).toBeVisible()
@@ -387,14 +379,13 @@ for (const item of [
       height: item.height,
     })
     await pushStations(page)
-    await page.locator("[data-rail=sources]").click()
+    await expect(page.locator("[data-panel=stations]")).toBeVisible()
     await expect(page.locator("[data-station='TW.LONG']")).toBeVisible()
     await expect(channelRow(page, "TW.LONG..BHZ")).toBeVisible()
-    await expect(
-      channelRow(page, "TW.NACB..BHZ").getByRole("button", {
-        name: "Remove from waves",
-      })
-    ).toBeVisible()
+    await expect(channelRow(page, "TW.NACB..BHZ")).toHaveAttribute(
+      "aria-label",
+      "Remove from waves"
+    )
     await assertLayout(page)
     await page.screenshot({
       path: `${shots}/${item.width}x${item.height}-${item.theme}.png`,

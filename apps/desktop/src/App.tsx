@@ -27,8 +27,7 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Inspector } from "@/event/Inspector.tsx"
 import { applySavedNtpHost, writeNtpHost } from "@/engine/ntp.ts"
 import { MapStage } from "@/map/MapStage.tsx"
-import { Shell } from "@/shell/Shell.tsx"
-import { ViewBar, type StageView } from "@/shell/ViewBar.tsx"
+import { Shell, type StageView } from "@/shell/Shell.tsx"
 import { HelicorderStage } from "@/wave/HelicorderStage.tsx"
 import { WaveStage } from "@/wave/WaveStage.tsx"
 import { cn } from "cn"
@@ -267,19 +266,16 @@ export function App({
           t1: left + span,
         })
       }}
+      view={view}
+      onView={(next) => {
+        if (next === "map") {
+          setMapMounted(true)
+        }
+        setView(next)
+      }}
     >
       <div className="flex min-h-0 min-w-0 flex-1">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <ViewBar
-            locale={locale}
-            view={view}
-            onView={(next) => {
-              if (next === "map") {
-                setMapMounted(true)
-              }
-              setView(next)
-            }}
-          />
           <div className="relative min-h-0 flex-1">
             <div
               className={cn(

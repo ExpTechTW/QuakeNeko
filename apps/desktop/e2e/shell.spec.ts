@@ -631,17 +631,27 @@ test("the top bar has no command palette", async ({ page }) => {
     "title",
     "Analyze the time on screen, or hold Shift and drag on the waves to choose a range"
   )
-  await page.locator("[data-rail=sources]").click()
-  await expect(page.locator("[data-drawer=sources]")).toBeVisible()
+  await expect(page.locator("[data-panel=stations]")).toBeVisible()
+  await expect(page.getByRole("button", { name: "About", exact: true })).toHaveCount(
+    0
+  )
   await page.keyboard.press("Control+k")
   await page.keyboard.press("Meta+k")
-  await expect(page.locator("[data-drawer=sources]")).toBeVisible()
+  await expect(page.locator("[data-panel=stations]")).toBeVisible()
   await expect(page.locator("[data-overlay=modal]")).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "Settings", exact: true })
+  ).toHaveCount(1)
+  await page.getByRole("button", { name: "Settings", exact: true }).click()
+  await expect(page.locator("[data-overlay=modal]")).toHaveCount(1)
+  await expect(page.locator("[data-modal=settings]")).toBeVisible()
+  await expect(page.locator("[data-modal=about]")).toHaveCount(0)
+  await expect(page.locator("[data-modal=settings]")).toContainText(
+    "About QuakeNeko"
+  )
 })
 
-test("entering Analyze from the map closes the drawer and shows waves", async ({
-  page,
-}) => {
+test("entering Analyze from the map shows the waves", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(
     "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
@@ -651,13 +661,13 @@ test("entering Analyze from the map closes the drawer and shows waves", async ({
   await expect(
     page.getByRole("button", { name: "Map", exact: true })
   ).toHaveAttribute("aria-pressed", "true")
-  await page.locator("[data-rail=catalog]").click()
-  await expect(page.locator("[data-drawer=catalog]")).toBeVisible()
+  await page.locator("[data-tab=catalog]").click()
+  await expect(page.locator("[data-panel=catalog]")).toBeVisible()
   await page.getByRole("button", { name: "Analyze", exact: true }).click()
   await expect(
     page.getByRole("button", { name: "Map", exact: true })
   ).toHaveAttribute("aria-pressed", "true")
-  await expect(page.locator("[data-drawer=catalog]")).toBeVisible()
+  await expect(page.locator("[data-panel=catalog]")).toBeVisible()
   await page.evaluate((event) => {
     window.__QN_ENGINE?.pushEvent({ type: "event", event })
   }, blankAnalyze({ t0: 1_700_000_000, t1: 1_700_000_120 }))
@@ -665,30 +675,34 @@ test("entering Analyze from the map closes the drawer and shows waves", async ({
     page.getByRole("button", { name: "Waves", exact: true })
   ).toHaveAttribute("aria-pressed", "true")
   await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
+  await expect(page.locator("[data-plot]")).toBeVisible()
 })
 
-test("a drawer closes from its button, the rail, and Escape", async ({
-  page,
-}) => {
+test("the left panel collapses and the plot grows", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(
     "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
   )
   await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-  const rail = page.locator("[data-rail=log]")
-  await rail.click()
-  const drawer = page.locator("[data-drawer=log]")
-  await expect(drawer).toBeVisible()
-  await drawer.getByRole("button", { name: "Close", exact: true }).click()
-  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
-  await rail.click()
-  await expect(drawer).toBeVisible()
-  await rail.click()
-  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
-  await rail.click()
-  await expect(drawer).toBeVisible()
-  await page.keyboard.press("Escape")
-  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
+  const plot = page.locator("[data-plot]")
+  const before = await plot.boundingBox()
+  expect(before).toBeTruthy()
+  await page.locator("[data-panel-toggle]").click()
+  await expect(page.locator("[data-panel-collapsed]")).toHaveAttribute(
+    "data-panel-collapsed",
+    "true"
+  )
+  await expect
+    .poll(async () => (await plot.boundingBox())?.width ?? 0)
+    .toBeGreaterThan((before?.width ?? 0) + 180)
+  await page.locator("[data-panel-toggle]").click()
+  await expect(page.locator("[data-panel-collapsed]")).toHaveAttribute(
+    "data-panel-collapsed",
+    "false"
+  )
+  await expect
+    .poll(async () => Math.abs(((await plot.boundingBox())?.width ?? 0) - (before?.width ?? 0)))
+    .toBeLessThan(4)
 })
 
 test("sources has one connect button for both link states", async ({
@@ -698,16 +712,17 @@ test("sources has one connect button for both link states", async ({
   await page.goto(
     "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
   )
-  await expect(
-    page.locator("header").getByText("Connected", { exact: true })
-  ).toBeVisible({ timeout: 15_000 })
-  await page.locator("[data-rail=sources]").click()
-  const drawer = page.locator("[data-drawer=sources]")
-  const disconnect = drawer.getByRole("button", {
+  await expect(page.locator("[data-led=source]")).toHaveAttribute(
+    "data-state",
+    "live",
+    { timeout: 15_000 }
+  )
+  const panel = page.locator("[data-panel=stations]")
+  const disconnect = panel.getByRole("button", {
     name: "Disconnect",
     exact: true,
   })
-  const connect = drawer.getByRole("button", { name: "Connect", exact: true })
+  const connect = panel.getByRole("button", { name: "Connect", exact: true })
   await expect(disconnect).toHaveCount(1)
   await expect(connect).toHaveCount(0)
   for (const phase of ["connecting", "reconnecting"]) {
@@ -1326,3 +1341,37 @@ test("3-D travel-time tables build from the inspector", async ({ page }) => {
   ).toBeVisible()
   await expect(build).toBeEnabled()
 })
+
+const redesign = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-redesign1`
+
+for (const item of [
+  { width: 1280, height: 800, theme: "dark" },
+  { width: 1280, height: 800, theme: "light" },
+  { width: 1920, height: 1080, theme: "dark" },
+  { width: 1920, height: 1080, theme: "light" },
+]) {
+  test(`workbench ${item.theme} ${item.width}`, async ({ page }) => {
+    mkdirSync(redesign, { recursive: true })
+    await page.setViewportSize({ width: item.width, height: item.height })
+    await page.goto(
+      `/harness.html?theme=${item.theme}&locale=en&frame=live&fixed=1&readback=1`
+    )
+    await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+    await assertLayout(page)
+    await page.screenshot({
+      path: `${redesign}/waves-${item.width}-${item.theme}.png`,
+    })
+    await page.getByRole("button", { name: "Helicorder", exact: true }).click()
+    await expect(page.locator("[data-heli]")).toBeVisible()
+    await assertLayout(page)
+    await page.screenshot({
+      path: `${redesign}/helicorder-${item.width}-${item.theme}.png`,
+    })
+    await page.getByRole("button", { name: "Map", exact: true }).click()
+    await expect(page.locator("[data-map]")).toBeVisible()
+    await assertLayout(page)
+    await page.screenshot({
+      path: `${redesign}/map-${item.width}-${item.theme}.png`,
+    })
+  })
+}

@@ -222,7 +222,8 @@ export function MapStage({
       pitchWithRotate: false,
       maxPitch: 0,
       fadeDuration: 0,
-      localIdeographFontFamily: "Geist Variable, sans-serif",
+      localIdeographFontFamily:
+        '-apple-system, "PingFang TC", "Noto Sans TC", sans-serif',
       canvasContextAttributes: { powerPreference: "default" },
     })
     mapRef.current = map
@@ -378,7 +379,7 @@ export function MapStage({
       <div
         role="group"
         aria-label={t("map.base")}
-        className="absolute top-2 left-2 z-10 flex items-center rounded-lg border bg-background p-0.5 shadow-sm"
+        className="absolute top-2 left-2 z-10 flex items-center rounded-[3px] border bg-panel p-0.5"
       >
         {BASES.map((item) => (
           <Button

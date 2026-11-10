@@ -17,9 +17,11 @@ test("live EarthScope rows draw trace ink", async ({ page }) => {
   await page.goto(
     `/harness.html?bridge=${encodeURIComponent(bridge)}&locale=en&theme=dark&readback=1`
   )
-  await expect(
-    page.locator("header").getByText("Connected", { exact: true })
-  ).toBeVisible({ timeout: 60_000 })
+  await expect(page.locator("[data-led=source]")).toHaveAttribute(
+    "data-state",
+    "live",
+    { timeout: 60_000 }
+  )
   const rows = page.locator("[data-row]")
   await expect(rows).toHaveCount(8, { timeout: 120_000 })
   await expect(rows.first()).toBeVisible()

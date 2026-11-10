@@ -438,7 +438,7 @@ test("waves with no rows show how to add a channel", async ({ page }) => {
     "/harness.html?theme=dark&locale=en&frame=live&fixed=1&rows=0"
   )
   const message = page.locator("[data-waves-empty]")
-  await expect(message).toHaveText("Add a channel with + in Sources")
+  await expect(message).toHaveText("Turn on a channel in Stations")
   const plot = await page.locator("[data-plot]").boundingBox()
   const box = await message.boundingBox()
   if (!plot || !box) {
@@ -583,7 +583,7 @@ for (const item of [
       `/harness.html?theme=${item.theme}&locale=en&frame=live&fixed=1&rows=0`
     )
     await expect(page.locator("[data-waves-empty]")).toHaveText(
-      "Add a channel with + in Sources"
+      "Turn on a channel in Stations"
     )
     await page.screenshot({
       path: `${emptyShots}/${item.width}-${item.theme}.png`,

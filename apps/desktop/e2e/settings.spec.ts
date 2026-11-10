@@ -110,12 +110,11 @@ test("time zone defaults to UTC+8 and UTC follows through the views", async ({
     })
   }, EPOCH)
   await expect(page.locator("[data-pick-row]")).toContainText("08:00:00.00")
-  // The catalog drawer covers the view switch, so open the helicorder first.
   await page.getByRole("button", { name: "Helicorder", exact: true }).click()
   await expect
     .poll(() => offset(page, "helicorder"), { timeout: 15_000 })
     .toBe(28_800)
-  await page.locator("[data-rail=catalog]").click()
+  await page.locator("[data-tab=catalog]").click()
   await expect(page.locator("[data-catalog=early]")).toContainText(
     "2024-02-29 08:00:00"
   )
@@ -147,9 +146,8 @@ test("time zone defaults to UTC+8 and UTC follows through the views", async ({
     .toBe(0)
   await expect(page.locator("[data-pick-row]")).toContainText("00:00:00.00")
   await expect(page.locator("[data-pick-row]")).not.toContainText("08:00:00.00")
-  // Opening settings closes the drawer, so the row is checked after reopening.
   await page.getByRole("button", { name: "Close", exact: true }).click()
-  await page.locator("[data-rail=catalog]").click()
+  await page.locator("[data-tab=catalog]").click()
   await expect(page.locator("[data-catalog=early]")).toContainText(
     "2024-02-29 00:00:00"
   )

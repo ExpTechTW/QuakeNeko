@@ -44,7 +44,7 @@ export function Inspector({
   return (
     <aside
       data-inspector
-      className="flex w-80 min-w-0 shrink-0 flex-col gap-3 overflow-y-auto border-l p-3"
+      className="flex w-80 min-w-0 shrink-0 flex-col gap-3 overflow-y-auto border-l bg-panel p-3"
     >
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-sm font-medium">{t("inspector.title")}</h2>

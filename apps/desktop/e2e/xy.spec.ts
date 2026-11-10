@@ -403,7 +403,8 @@ async function ink(page: Page, probe: { x: number; y: number; expect: boolean }[
         const right = Math.ceil((band.left + band.width) * dprX) + 2
         const bottom = Math.floor(height - (rowIndex * rowH + band.top + band.height) * dprY) - 2
         const top = Math.ceil(height - (rowIndex * rowH + band.top) * dprY) + 2
-        for (let y = y0; y < y1; y += 2) {
+        // Row separators are opaque, so the edges of the band are left out.
+        for (let y = y0 + 3; y < y1 - 3; y += 2) {
           for (let x = 0; x < width; x += 2) {
             const alpha = pixels[(y * width + x) * 4 + 3] ?? 0
             if (alpha < 180) {
