@@ -996,6 +996,8 @@ impl Actor {
         let streams = src.streams.clone();
         self.source = Some(src);
         if discover {
+            // The station request follows discovery, so an auto-pick waits for it.
+            self.stations_pending = true;
             self.phase = LinkPhase::Connecting;
             self.emit_status_current("discovering streams");
             let _ = self.jobs.send(Job::Discover {
@@ -1020,10 +1022,12 @@ impl Actor {
         self.resume.clear();
         self.client = None;
         self.source = None;
+        self.stations_pending = false;
         if let Some(name) = name {
             self.phase = LinkPhase::Disconnected;
             self.emit_status(&name, String::new());
         }
+        self.pump_autopick();
     }
 
     fn subscribe(&mut self, nslcs: Vec<Nslc>) {
@@ -1137,10 +1141,13 @@ impl Actor {
             self.phase = LinkPhase::Error;
             self.emit_status_current("discovery returned no Taiwan streams");
             self.problem("discovery returned no Taiwan streams".into());
+            self.stations_pending = false;
+            self.pump_autopick();
             return;
         }
         self.start_link();
         self.fetch_stations();
+        self.pump_autopick();
     }
 
     fn on_seedlink(&mut self, ev: SeedLinkEvent) {
@@ -1367,6 +1374,7 @@ impl Actor {
     }
 
     fn fetch_stations(&mut self) {
+        self.stations_pending = false;
         let Some(client) = self.client.clone() else {
             return;
         };

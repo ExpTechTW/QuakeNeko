@@ -280,6 +280,65 @@ fn autopick_waits_for_the_archive_instead_of_failing() {
 }
 
 #[test]
+fn autopick_waits_for_stations_while_discovery_runs() {
+    let bytes = fixture("event_20261108_1350/waveforms.mseed");
+    let traces = qn_mseed::read_traces(&bytes).unwrap();
+    let mut channels: Vec<Nslc> = traces.iter().map(|trace| trace.nslc.clone()).collect();
+    channels.sort();
+    channels.dedup();
+    let payload = Arc::new(bytes);
+    let stations = station_text();
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("dataselect") {
+            HttpReply::bytes(200, "application/vnd.fdsn.mseed", payload.as_ref().clone())
+        } else if req.target.contains("station") {
+            HttpReply::text(200, stations.as_str())
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+    // Accepts the connection and never answers, so discovery runs to its timeout
+    // while the archive has already delivered the window.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let seedlink = silent.local_addr().unwrap().to_string();
+    let config = EngineConfig {
+        discover_timeout: Duration::from_millis(1500),
+        ..test_config()
+    };
+    let clock = Arc::new(ManualClock::new(nov8(54, 30.0)));
+    let eng = Engine::spawn(config, clock as Arc<dyn EngineClock>);
+    let events = eng.events();
+    eng.send(EngineCommand::Connect(SourceConfig {
+        name: "fixture".into(),
+        seedlink,
+        fdsn: http.url.clone(),
+        discover_taiwan: true,
+        streams: Vec::new(),
+    }))
+    .unwrap();
+    eng.send(EngineCommand::AnalyzeWindow {
+        channels: channels.clone(),
+        t0: nov8(47, 0.0),
+        t1: nov8(54, 0.0),
+    })
+    .unwrap();
+    eng.send(EngineCommand::AutoPick {
+        method: PickMethod::StaLta,
+    })
+    .unwrap();
+    let settled = wait_view(&events, Duration::from_secs(60), |view| {
+        view.associated.is_some()
+            || view
+                .message
+                .as_ref()
+                .is_some_and(|message| message.key == "event.no_station_coordinates")
+    });
+    assert!(settled.associated.is_some(), "{:?}", settled.message);
+    drop(silent);
+    eng.shutdown();
+}
+
+#[test]
 fn locate_on_the_3d_model_falls_back_until_tables_exist() {
     let text = "\
 TW|NACB|24.1738|121.5947|130|NACB|2000-01-01T00:00:00|

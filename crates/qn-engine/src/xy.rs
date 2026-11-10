@@ -544,7 +544,9 @@ fn tick_label(v: f64) -> String {
     if (v - v.round()).abs() < 1e-6 && v.abs() < 1.0e12 {
         return format!("{}", v.round() as i64);
     }
-    let mut text = format!("{v:.4}");
+    // Three significant digits keep the labels short at any amplitude.
+    let decimals = (2 - v.abs().log10().floor() as i32).max(0) as usize;
+    let mut text = format!("{v:.decimals$}");
     while text.contains('.') && (text.ends_with('0') || text.ends_with('.')) {
         text.pop();
     }
