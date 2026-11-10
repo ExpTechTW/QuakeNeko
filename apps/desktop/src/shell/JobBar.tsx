@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
@@ -9,6 +9,8 @@ import { jobText } from "./job.ts"
 const BAR_PX = 24
 const HOLD_MS = 3000
 const SLIDE_MS = 120
+/** A real pick can finish in a few hundred ms. Keep it readable. */
+const MIN_RUN_MS = 700
 
 /**
  * Centre-column job bar. Stage, count and fraction come from `event.progress`.
@@ -24,7 +26,29 @@ export function JobBar({
   onCancel: () => void
 }) {
   const t = (key: string) => translate(locale, key)
-  const progress = event?.progress ?? null
+  const live = event?.progress ?? null
+  const startedAt = useRef<number | null>(null)
+  const lastProgress = useRef(live)
+  const [, wake] = useState(0)
+  let progress = live
+  if (live) {
+    startedAt.current ??= performance.now()
+    lastProgress.current = live
+  } else if (startedAt.current !== null) {
+    if (performance.now() - startedAt.current < MIN_RUN_MS) {
+      progress = lastProgress.current
+    } else {
+      startedAt.current = null
+    }
+  }
+  useEffect(() => {
+    if (live || startedAt.current === null) {
+      return undefined
+    }
+    const left = MIN_RUN_MS - (performance.now() - startedAt.current)
+    const id = window.setTimeout(() => wake((n) => n + 1), Math.max(left, 0) + 16)
+    return () => window.clearTimeout(id)
+  }, [live])
   const [phase, setPhase] = useState<"idle" | "run" | "hold">("idle")
   const [hold, setHold] = useState<MessageView | null>(null)
   const [height, setHeight] = useState(0)

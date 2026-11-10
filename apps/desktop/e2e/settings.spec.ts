@@ -117,7 +117,7 @@ test("time zone defaults to UTC+8 and UTC follows through the views", async ({
     .toBe(28_800)
   await page.locator("[data-tab=catalog]").click()
   await expect(page.locator("[data-catalog=early]")).toContainText(
-    "2024-02-29 08:00:00"
+    "02-29 08:00:00"
   )
 
   await expect(page.getByRole("button", { name: "Settings", exact: true })).toHaveCount(
@@ -150,10 +150,10 @@ test("time zone defaults to UTC+8 and UTC follows through the views", async ({
   await page.getByRole("button", { name: "Close", exact: true }).click()
   await page.locator("[data-tab=catalog]").click()
   await expect(page.locator("[data-catalog=early]")).toContainText(
-    "2024-02-29 00:00:00"
+    "02-29 00:00:00"
   )
   await expect(page.locator("[data-catalog=early]")).not.toContainText(
-    "2024-02-29 08:00:00"
+    "02-29 08:00:00"
   )
   await expect(page.locator("[data-clock=local]")).toHaveCount(0)
   await expect(page.locator("[data-clock=utc]")).toBeVisible()

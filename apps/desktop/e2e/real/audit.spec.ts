@@ -94,6 +94,10 @@ test("walk through every view on real data", async ({ page }) => {
     const auto = page.getByRole("button", { name: "自動挑選", exact: true })
     if (await auto.isEnabled()) {
       await auto.click()
+      await wait(300)
+      await shot("during-autopick-early")
+      await wait(900)
+      await shot("during-autopick-mid")
       await expect
         .poll(() => page.locator("[data-pick-row]").count(), { timeout: 180_000 })
         .toBeGreaterThanOrEqual(0)

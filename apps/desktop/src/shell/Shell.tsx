@@ -644,19 +644,23 @@ function CatalogRow({
         data-ui="control"
         data-catalog={item.id}
         disabled={disabled}
-        className="flex h-6 w-full min-w-0 items-center gap-1.5 overflow-hidden border-b px-2 text-left disabled:opacity-50"
+        className="flex w-full min-w-0 flex-col gap-0.5 border-b px-2 py-1 text-left hover:bg-raised disabled:opacity-50"
         onClick={onOpen}
       >
-        <span className="inline-flex h-4 w-10 shrink-0 items-center justify-center rounded-[2px] bg-raised font-mono">
-          {magnitude}
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="inline-flex h-4 w-10 shrink-0 items-center justify-center rounded-[2px] bg-raised font-mono">
+            {magnitude}
+          </span>
+          <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
+            {localStamp(item.time, offsetSeconds).slice(5)}
+          </span>
+          {depth ? (
+            <span className="min-w-0 flex-1 truncate text-right font-mono text-muted-foreground">
+              {depth}
+            </span>
+          ) : null}
         </span>
-        <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
-          {localStamp(item.time, offsetSeconds)}
-        </span>
-        <span className="min-w-0 flex-1 truncate">
-          {item.place}
-          {depth ? ` · ${depth}` : ""}
-        </span>
+        <span className="block truncate">{item.place}</span>
       </button>
     </span>
   )

@@ -87,7 +87,7 @@ it("formats the collapsed result lines and uses a dash when a value is missing",
       },
       t
     )
-  ).toBe("22.32 N 121.39 E · 2.7 km deep · C (BC)")
+  ).toBe("22.32 N 121.39 E · 2.7 km deep · C")
   expect(
     originResultLine(
       {

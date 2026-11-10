@@ -1,6 +1,6 @@
 import type { EventView, MessageView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
-import { fixed, parseNslc, preferredMagnitude, qualityText } from "./format.ts"
+import { fixed, parseNslc, preferredMagnitude } from "./format.ts"
 
 export type StepId = "pick" | "locate" | "magnitude"
 
@@ -92,7 +92,7 @@ export function originResultParts(
       lon: fixed(origin?.lon ?? null, 2),
       depth: fixed(origin?.depth_km ?? null, 1),
     }),
-    quality: origin ? qualityText(origin) : "",
+    quality: origin?.quality ?? "",
   }
 }
 

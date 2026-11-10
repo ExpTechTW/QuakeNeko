@@ -1667,6 +1667,7 @@ impl Actor {
     }
 
     fn analyze(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch, start: Option<Hypocenter>) {
+        let channels = with_all_components(channels, &self.subscribed);
         let now = self.clock.now();
         let view = clamp_to_now(TimeView { t0, t1 }, now);
         self.session.open(channels.clone(), view.t0, view.t1);
@@ -2645,6 +2646,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Adds the other streamed components of each channel's instrument. The rows on
+/// screen are usually verticals only, but picking S and computing ML need the
+/// horizontals as well.
+fn with_all_components(channels: Vec<Nslc>, streams: &[Nslc]) -> Vec<Nslc> {
+    let mut out = channels.clone();
+    for channel in &channels {
+        for stream in streams {
+            let same_instrument = stream.net == channel.net
+                && stream.sta == channel.sta
+                && stream.loc == channel.loc
+                && stream.cha.get(..2) == channel.cha.get(..2);
+            if same_instrument && !out.contains(stream) {
+                out.push(stream.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Seconds of arrivals behind the reported packet rate. A 20 Hz channel's
 /// record holds about 45 s, so a single tick is almost always empty.
 const PACKET_WINDOW_S: f64 = 30.0;
@@ -2690,6 +2710,38 @@ mod tests {
             end,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn analysing_a_vertical_also_brings_its_horizontals() {
+        let streams = vec![
+            Nslc::new("TW", "NACB", "", "BHE"),
+            Nslc::new("TW", "NACB", "", "BHN"),
+            Nslc::new("TW", "NACB", "", "BHZ"),
+            Nslc::new("TW", "SSLB", "", "BHE"),
+            Nslc::new("IU", "TATO", "00", "BH1"),
+            Nslc::new("IU", "TATO", "00", "BH2"),
+            Nslc::new("IU", "TATO", "00", "BHZ"),
+            Nslc::new("IU", "TATO", "10", "BH1"),
+        ];
+        let got = with_all_components(
+            vec![
+                Nslc::new("TW", "NACB", "", "BHZ"),
+                Nslc::new("IU", "TATO", "00", "BHZ"),
+            ],
+            &streams,
+        );
+        assert_eq!(
+            got,
+            vec![
+                Nslc::new("TW", "NACB", "", "BHZ"),
+                Nslc::new("IU", "TATO", "00", "BHZ"),
+                Nslc::new("TW", "NACB", "", "BHE"),
+                Nslc::new("TW", "NACB", "", "BHN"),
+                Nslc::new("IU", "TATO", "00", "BH1"),
+                Nslc::new("IU", "TATO", "00", "BH2"),
+            ]
+        );
     }
 
     #[test]

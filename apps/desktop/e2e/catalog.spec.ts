@@ -100,12 +100,12 @@ test("catalogue rows, refresh, failure, and the empty list", async ({ page }) =>
   expect(ids).toEqual(["early", "late"])
   await expect(page.locator("[data-catalog=early]")).toContainText("M4.2")
   await expect(page.locator("[data-catalog=early]")).toContainText(
-    "2024-02-29 08:00:00"
+    "02-29 08:00:00"
   )
   await expect(page.locator("[data-catalog=early]")).toContainText("Hualien, Taiwan")
   await expect(page.locator("[data-catalog=early]")).toContainText("Depth 12.5 km")
   const late = await page.locator("[data-catalog=late]").innerText()
-  expect(late).toContain("2024-03-01 08:00:00")
+  expect(late).toContain("03-01 08:00:00")
   expect(late).toContain("Taitung, Taiwan")
   expect(late).toContain("\u2014")
   expect(late).not.toContain("M")
