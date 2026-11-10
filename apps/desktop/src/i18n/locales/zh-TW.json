@@ -88,6 +88,7 @@
   "tip.canvas_map": "地圖上的測站與地震",
   "tip.canvas_waves": "波形檢視",
   "waves.analyze_window": "分析此時段",
+  "waves.analyze_tip": "分析目前畫面的時段；也可按住 Shift 拖曳框選",
   "waves.archive_empty": "無資料",
   "waves.archive_loading": "載入中…",
   "waves.empty": "將測站拖曳至此，或在資料來源中雙擊頻道",

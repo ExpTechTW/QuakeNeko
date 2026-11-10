@@ -88,6 +88,7 @@
   "tip.canvas_map": "地图上的台站与地震",
   "tip.canvas_waves": "波形视图",
   "waves.analyze_window": "分析此时段",
+  "waves.analyze_tip": "分析当前画面的时段；也可按住 Shift 拖动框选",
   "waves.archive_empty": "无数据",
   "waves.archive_loading": "加载中…",
   "waves.empty": "将台站拖放到此处，或在数据源中双击通道",

@@ -24,6 +24,30 @@ export function zoomAbout(
   return { left: anchor - fraction * next, span: next }
 }
 
+/**
+ * A Shift-drag in Monitor. Times may arrive in either order. The drag has to
+ * cover a second and 4 CSS pixels, otherwise it is not a selection.
+ */
+export function analyzeSelection(
+  startTime: number,
+  endTime: number,
+  startX: number,
+  endX: number
+): { t0: number; t1: number } | null {
+  if (
+    !Number.isFinite(startTime) ||
+    !Number.isFinite(endTime) ||
+    !(Math.abs(endX - startX) >= 4) ||
+    !(Math.abs(endTime - startTime) >= 1)
+  ) {
+    return null
+  }
+  return {
+    t0: Math.min(startTime, endTime),
+    t1: Math.max(startTime, endTime),
+  }
+}
+
 /** Moves the window by `delta` seconds. Positive delta looks later. */
 export function panBy(
   left: number,

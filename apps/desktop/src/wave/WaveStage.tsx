@@ -24,6 +24,7 @@ import {
 import { axisTickMarks, xyFromPointer, xyPlotRect } from "./xy.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import {
+  analyzeSelection,
   captionFits,
   clampSpan,
   coverageCaption,
@@ -133,6 +134,18 @@ export function WaveStage({
   frameRef.current = frame
   const edgesRef = useRef({ left: 0, span: 120 })
   const drag = useRef<{ x: number; left: number; span: number } | null>(null)
+  const [selection, setSelection] = useState<{ x0: number; x1: number } | null>(
+    null
+  )
+  const selectDrag = useRef<{
+    pointerId: number
+    x0: number
+    time0: number
+    clientX0: number
+    x1: number
+    time1: number
+    clientX1: number
+  } | null>(null)
   const onTimeWindowRef = useRef(onTimeWindow)
   onTimeWindowRef.current = onTimeWindow
 
@@ -243,6 +256,17 @@ export function WaveStage({
       return undefined
     }
     const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && selectDrag.current) {
+        const plot = plotRef.current
+        const pointerId = selectDrag.current.pointerId
+        selectDrag.current = null
+        setSelection(null)
+        if (plot?.hasPointerCapture(pointerId)) {
+          plot.releasePointerCapture(pointerId)
+        }
+        event.preventDefault()
+        return
+      }
       if (event.metaKey || event.ctrlKey || event.altKey) {
         return
       }
@@ -550,6 +574,7 @@ export function WaveStage({
             data-analyze-window
             size="xs"
             variant="outline"
+            title={t("waves.analyze_tip")}
             onClick={() => onAnalyzeWindow(edges.left, edges.left + edges.span)}
           >
             {t("waves.analyze_window")}
@@ -685,6 +710,25 @@ export function WaveStage({
                   return
                 }
               }
+              if (!analyzing && event.shiftKey && rect.width > 0) {
+                event.preventDefault()
+                event.currentTarget.setPointerCapture(event.pointerId)
+                const fraction = (event.clientX - rect.left) / rect.width
+                const time =
+                  edgesRef.current.left + fraction * edgesRef.current.span
+                const x = event.clientX - rect.left
+                selectDrag.current = {
+                  pointerId: event.pointerId,
+                  x0: x,
+                  time0: time,
+                  clientX0: event.clientX,
+                  x1: x,
+                  time1: time,
+                  clientX1: event.clientX,
+                }
+                setSelection({ x0: x, x1: x })
+                return
+              }
               event.currentTarget.setPointerCapture(event.pointerId)
               drag.current = {
                 x: event.clientX,
@@ -694,28 +738,39 @@ export function WaveStage({
             }}
             onPointerMove={(event) => {
               const rect = event.currentTarget.getBoundingClientRect()
-              const picking = pickDrag.current
-              if (picking && rect.width > 0) {
-                const left = edgesRef.current.left
-                const span = edgesRef.current.span
+              const selecting = selectDrag.current
+              if (selecting && rect.width > 0) {
                 const fraction = (event.clientX - rect.left) / rect.width
-                const time = Math.min(
-                  left + span,
-                  Math.max(left, left + fraction * span)
-                )
-                const preview = {
-                  row: picking.row,
-                  phase: picking.phase,
-                  time,
-                }
-                dragPreviewRef.current = preview
-                setDragPreview(preview)
-              } else {
-                const current = drag.current
-                if (current && rect.width > 0) {
-                  const delta =
-                    ((event.clientX - current.x) / rect.width) * current.span
-                  pauseAt(panBy(current.left, current.span, -delta))
+                selecting.time1 =
+                  edgesRef.current.left + fraction * edgesRef.current.span
+                selecting.clientX1 = event.clientX
+                selecting.x1 = event.clientX - rect.left
+                setSelection({ x0: selecting.x0, x1: selecting.x1 })
+              }
+              if (!selecting) {
+                const picking = pickDrag.current
+                if (picking && rect.width > 0) {
+                  const left = edgesRef.current.left
+                  const span = edgesRef.current.span
+                  const fraction = (event.clientX - rect.left) / rect.width
+                  const time = Math.min(
+                    left + span,
+                    Math.max(left, left + fraction * span)
+                  )
+                  const preview = {
+                    row: picking.row,
+                    phase: picking.phase,
+                    time,
+                  }
+                  dragPreviewRef.current = preview
+                  setDragPreview(preview)
+                } else {
+                  const current = drag.current
+                  if (current && rect.width > 0) {
+                    const delta =
+                      ((event.clientX - current.x) / rect.width) * current.span
+                    pauseAt(panBy(current.left, current.span, -delta))
+                  }
                 }
               }
               if (
@@ -749,6 +804,22 @@ export function WaveStage({
               setCrosshair(next)
             }}
             onPointerUp={(event) => {
+              const selecting = selectDrag.current
+              if (selecting) {
+                selectDrag.current = null
+                setSelection(null)
+                drag.current = null
+                const chosen = analyzeSelection(
+                  selecting.time0,
+                  selecting.time1,
+                  selecting.clientX0,
+                  selecting.clientX1
+                )
+                if (chosen) {
+                  onAnalyzeWindow(chosen.t0, chosen.t1)
+                }
+                return
+              }
               const picking = pickDrag.current
               const preview = dragPreviewRef.current
               if (
@@ -768,6 +839,9 @@ export function WaveStage({
               drag.current = null
             }}
             onPointerLeave={() => {
+              if (selectDrag.current) {
+                return
+              }
               pickDrag.current = null
               dragPreviewRef.current = null
               setDragPreview(null)
@@ -784,6 +858,16 @@ export function WaveStage({
               }}
               onWidth={onWidth}
             />
+            {selection ? (
+              <div
+                data-select
+                className="pointer-events-none absolute inset-y-0 z-[1] bg-primary/25"
+                style={{
+                  left: `${Math.min(selection.x0, selection.x1)}px`,
+                  width: `${Math.abs(selection.x1 - selection.x0)}px`,
+                }}
+              />
+            ) : null}
             {frame?.rows.map((row, index) => {
               if (row.mode === "xy") {
                 return null

@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import {
+  analyzeSelection,
   captionFits,
   coverageCaption,
   formatClock,
@@ -17,6 +18,13 @@ import {
   sampleValue,
   zoomAbout,
 } from "./interact.ts"
+
+it("accepts a Shift-drag that covers a second and 4 pixels, earlier time first", () => {
+  expect(analyzeSelection(20, 10, 80, 20)).toEqual({ t0: 10, t1: 20 })
+  expect(analyzeSelection(10, 11, 0, 4)).toEqual({ t0: 10, t1: 11 })
+  expect(analyzeSelection(10, 10.9, 0, 40)).toBeNull()
+  expect(analyzeSelection(0, 30, 0, 3.9)).toBeNull()
+})
 
 it("drops tick labels that would land on the previous one", () => {
   const wide = [
