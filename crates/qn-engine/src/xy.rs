@@ -25,13 +25,25 @@ const PARTICLE_CAP: usize = 4_000;
 const PSD_FLOOR: f64 = 1e-20;
 const DB_PAD: f64 = 3.0;
 
-/// `Z`, `N` and `E` for the station and band of `nslc`.
-pub(crate) fn components(nslc: &Nslc) -> [Nslc; 3] {
-    [
-        nslc.with_component('Z'),
-        nslc.with_component('N'),
-        nslc.with_component('E'),
-    ]
+/// Every channel a particle-motion row may read. Some stations, such as
+/// `IU.TATO`, name their horizontals `1` and `2` instead of `N` and `E`.
+pub(crate) fn candidates(nslc: &Nslc) -> [Nslc; 5] {
+    ['Z', 'N', 'E', '1', '2'].map(|component| nslc.with_component(component))
+}
+
+/// `Z`, north and east for the station and band of `nslc`. `1` and `2` stand
+/// in for `N` and `E` when `has` finds no `N` or `E` channel.
+pub(crate) fn components(nslc: &Nslc, has: impl Fn(&Nslc) -> bool) -> [Nslc; 3] {
+    let pick = |main: char, alternate: char| {
+        let first = nslc.with_component(main);
+        let other = nslc.with_component(alternate);
+        if !has(&first) && has(&other) {
+            other
+        } else {
+            first
+        }
+    };
+    [nslc.with_component('Z'), pick('N', '1'), pick('E', '2')]
 }
 
 /// The view, or its newest [`PARTICLE_LIMIT_S`] when the view is longer.
@@ -680,7 +692,7 @@ mod tests {
         let z = sine(rate, 1.0, seconds, 1.0, "BHZ");
         let east = sine(rate, 1.0, seconds, a, "BHE");
         let north = sine(rate, 1.0, seconds, b, "BHN");
-        let names = components(&Nslc::new("TW", "NACB", "", "BHZ"));
+        let names = components(&Nslc::new("TW", "NACB", "", "BHZ"), |_| true);
         let mut cache = XyCache::new();
         let got = cache.particle(
             &names,
@@ -714,7 +726,7 @@ mod tests {
 
     #[test]
     fn component_channels_follow_the_band_and_location() {
-        let vertical = components(&Nslc::new("TW", "NACB", "", "BHZ"));
+        let vertical = components(&Nslc::new("TW", "NACB", "", "BHZ"), |_| true);
         assert_eq!(
             vertical,
             [
@@ -723,7 +735,7 @@ mod tests {
                 Nslc::new("TW", "NACB", "", "BHE"),
             ]
         );
-        let north = components(&Nslc::new("IU", "TATO", "00", "BHN"));
+        let north = components(&Nslc::new("IU", "TATO", "00", "BHN"), |_| true);
         assert_eq!(
             north,
             [
@@ -735,8 +747,22 @@ mod tests {
     }
 
     #[test]
+    fn stations_without_n_and_e_use_one_and_two() {
+        let z = Nslc::new("IU", "TATO", "00", "BHZ");
+        let one = Nslc::new("IU", "TATO", "00", "BH1");
+        let two = Nslc::new("IU", "TATO", "00", "BH2");
+        let names = components(&z, |nslc| nslc == &z || nslc == &one || nslc == &two);
+        assert_eq!(names, [z.clone(), one.clone(), two.clone()]);
+        let with_both = components(&z, |_| true);
+        assert_eq!(with_both[1], z.with_component('N'));
+        assert_eq!(with_both[2], z.with_component('E'));
+        let names = candidates(&z);
+        assert!(names.contains(&one) && names.contains(&two));
+    }
+
+    #[test]
     fn a_missing_component_is_listed_and_draws_nothing() {
-        let names = components(&Nslc::new("TW", "NACB", "", "BHZ"));
+        let names = components(&Nslc::new("TW", "NACB", "", "BHZ"), |_| true);
         let z = sine(20.0, 1.0, 2.0, 1.0, "BHZ");
         let north = sine(20.0, 1.0, 2.0, 1.0, "BHN");
         let mut cache = XyCache::new();
@@ -790,7 +816,7 @@ mod tests {
             rate,
             east,
         ));
-        let names = components(&Nslc::new("TW", "NACB", "", "BHZ"));
+        let names = components(&Nslc::new("TW", "NACB", "", "BHZ"), |_| true);
         let mut cache = XyCache::new();
         let got = cache.particle(
             &names,
@@ -813,7 +839,7 @@ mod tests {
         let nslc = Nslc::new("TW", "NACB", "", "BHE");
         east.insert(Trace::new(nslc.clone(), 0.0, rate, vec![1.0; 10]));
         east.insert(Trace::new(nslc, 12.0 / rate, rate, vec![1.0; 28]));
-        let names = components(&Nslc::new("TW", "NACB", "", "BHZ"));
+        let names = components(&Nslc::new("TW", "NACB", "", "BHZ"), |_| true);
         let mut cache = XyCache::new();
         let got = cache.particle(
             &names,

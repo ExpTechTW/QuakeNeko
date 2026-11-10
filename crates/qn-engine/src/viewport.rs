@@ -301,7 +301,7 @@ impl Viewports {
                         push(&mut out, &row.nslc, span.t0, span.t1);
                     }
                     RowKind::ParticleMotion => {
-                        for nslc in crate::xy::components(&row.nslc) {
+                        for nslc in crate::xy::candidates(&row.nslc) {
                             push(&mut out, &nslc, span.t0, span.t1);
                         }
                     }
@@ -358,7 +358,8 @@ impl Viewports {
                     RowKind::Spectrogram => draw_spectro(row, buf, view, now, &ranges),
                     RowKind::Spectra => draw_spectra(row, buf, view, samples_changed),
                     RowKind::ParticleMotion => {
-                        let names = crate::xy::components(&row.nslc);
+                        let names =
+                            crate::xy::components(&row.nslc, |nslc| store.buffer(nslc).is_some());
                         let bufs = [
                             store.buffer(&names[0]),
                             store.buffer(&names[1]),
@@ -1137,7 +1138,7 @@ fn row_window(kind: RowKind, view: TimeView) -> TimeView {
 
 fn row_watches(kind: RowKind, row: &Nslc, sample: &Nslc) -> bool {
     match kind {
-        RowKind::ParticleMotion => crate::xy::components(row).iter().any(|nslc| nslc == sample),
+        RowKind::ParticleMotion => crate::xy::candidates(row).iter().any(|nslc| nslc == sample),
         _ => row == sample,
     }
 }
@@ -2468,7 +2469,7 @@ mod tests {
     }
 
     #[test]
-    fn particle_fetch_emits_three_windows_ending_at_now() {
+    fn particle_fetch_covers_every_component_name_ending_at_now() {
         let mut ports = Viewports::default();
         ports.set(xy_spec(
             vec![RowSpec {
@@ -2482,8 +2483,8 @@ mod tests {
         ));
         let now = 1_000.0;
         let wins = ports.visible_windows(now);
-        assert_eq!(wins.len(), 3);
-        for (win, cha) in wins.iter().zip(["BHZ", "BHN", "BHE"]) {
+        assert_eq!(wins.len(), 5);
+        for (win, cha) in wins.iter().zip(["BHZ", "BHN", "BHE", "BH1", "BH2"]) {
             assert_eq!(win.nslc, Nslc::new("IU", "TATO", "00", cha));
             assert!(win.t1 <= now + 1e-9);
             assert!((win.t0 - (now - 300.0)).abs() < 1e-6);

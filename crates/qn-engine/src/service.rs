@@ -1110,6 +1110,7 @@ impl Actor {
         match result {
             Ok(stations) => {
                 self.stations = stations.clone();
+                let stations = watchable_stations(stations, &self.subscribed, self.clock.now());
                 self.emit(EngineEvent::StationsUpdated { stations });
             }
             Err(err) => self.problem(format!("station metadata: {err}")),
@@ -2089,9 +2090,52 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Keeps the channels a person can watch: being streamed, in their current epoch.
+/// A station query returns every epoch since installation, including retired
+/// location codes that have no data.
+fn watchable_stations(mut stations: Vec<Station>, streams: &[Nslc], now: Epoch) -> Vec<Station> {
+    for station in &mut stations {
+        let id = station.id.clone();
+        station.channels.retain(|ch| {
+            ch.active_at(now)
+                && streams.iter().any(|n| {
+                    n.net == id.net && n.sta == id.sta && n.loc == ch.loc && n.cha == ch.cha
+                })
+        });
+    }
+    stations
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn channel(loc: &str, cha: &str, start: f64, end: Option<f64>) -> qn_core::ChannelInfo {
+        qn_core::ChannelInfo {
+            loc: loc.into(),
+            cha: cha.into(),
+            start: Some(start),
+            end,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_current_streamed_channels_can_be_watched() {
+        let mut tato = Station::new("IU", "TATO", 24.97, 121.5, 160.0);
+        tato.channels = vec![
+            channel("", "BHZ", 100.0, Some(200.0)),
+            channel("00", "BHZ", 200.0, Some(900.0)),
+            channel("00", "BHZ", 900.0, None),
+            channel("10", "BHZ", 900.0, None),
+        ];
+        let streams = vec![Nslc::new("IU", "TATO", "00", "BHZ")];
+        let kept = watchable_stations(vec![tato], &streams, 1_000.0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].channels.len(), 1);
+        assert_eq!(kept[0].channels[0].loc, "00");
+        assert_eq!(kept[0].channels[0].end, None);
+    }
 
     #[test]
     fn median_latency_uses_the_middle_of_the_sorted_delays() {
