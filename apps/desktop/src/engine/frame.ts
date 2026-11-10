@@ -24,17 +24,37 @@ export interface ArrivalMark {
   time: number
 }
 
+export interface FreqTick {
+  f: number
+  label: string
+}
+
+/** Spectrogram geometry. `cols` and `bins` describe the cached grid, not a new one. */
+export interface SpectroGrid {
+  k0: number
+  dt: number
+  cols: number
+  bins: number
+  fMax: number
+  dbMin: number
+  dbMax: number
+  hasPayload: boolean
+  freqTicks: FreqTick[]
+}
+
 export interface Row {
   label: string
   rate: number
   yMin: number
   yMax: number
   latencyS: number | null
-  mode: "columns" | "polyline"
+  mode: "columns" | "polyline" | "spectrogram"
   count: number
   coverage: CoverageSpan[]
   picks: PickMark[]
   arrivals: ArrivalMark[]
+  /** Present on spectrogram rows. The colour scale and ticks come from here. */
+  grid?: SpectroGrid
   /** `count` pairs. A view of the frame buffer, not a copy. */
   samples: Float32Array
 }
@@ -71,6 +91,19 @@ interface RowJson {
   coverage: CoverageSpan[]
   picks?: PickMark[]
   arrivals?: ArrivalMark[]
+  grid?: GridJson | null
+}
+
+interface GridJson {
+  k0: number
+  dt: number
+  cols: number
+  bins: number
+  f_max: number
+  db_min: number
+  db_max: number
+  has_payload: boolean
+  freq_ticks?: { f: number; label: string }[]
 }
 
 interface TickJson {
@@ -167,11 +200,17 @@ export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
   )
   let cursor = 0
   const rows = meta.rows.map((row) => {
-    const mode = row.mode === "polyline" ? "polyline" : "columns"
+    const mode =
+      row.mode === "polyline"
+        ? "polyline"
+        : row.mode === "spectrogram"
+          ? "spectrogram"
+          : "columns"
     const count = row.count
     const width = count * 2
     const slice = samples.subarray(cursor, cursor + width)
     cursor += width
+    const grid = row.grid
     return {
       label: row.label,
       rate: row.rate,
@@ -183,6 +222,22 @@ export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
       coverage: row.coverage,
       picks: row.picks ?? [],
       arrivals: row.arrivals ?? [],
+      grid: grid
+        ? {
+            k0: grid.k0,
+            dt: grid.dt,
+            cols: grid.cols,
+            bins: grid.bins,
+            fMax: grid.f_max,
+            dbMin: grid.db_min,
+            dbMax: grid.db_max,
+            hasPayload: grid.has_payload,
+            freqTicks: (grid.freq_ticks ?? []).map((tick) => ({
+              f: tick.f,
+              label: tick.label,
+            })),
+          }
+        : undefined,
       samples: slice,
     } satisfies Row
   })

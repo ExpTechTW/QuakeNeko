@@ -52,6 +52,9 @@ export function rowLabel(label: string): string {
  * Polyline points are seconds relative to `frame.t0`.
  */
 export function sampleValue(frame: Frame, row: Row, time: number): number | null {
+  if (row.mode === "spectrogram") {
+    return null
+  }
   if (row.mode === "polyline") {
     let best: number | null = null
     let bestDist = Infinity

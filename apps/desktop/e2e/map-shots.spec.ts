@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs"
 import { expect, test, type Page } from "@playwright/test"
 
 const shots =
-  "/private/tmp/claude-501/-Users-yuyu1015-Documents-GitHub-QuakeNeko/e005810c-34fb-477f-9d2b-fc1e6d2350dd/scratchpad/shots-map"
+  `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-map`
 
 async function waitUntilIdle(page: Page) {
   await expect

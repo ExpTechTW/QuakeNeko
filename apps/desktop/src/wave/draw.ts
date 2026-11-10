@@ -48,6 +48,75 @@ uniform vec4 uColor;
 out vec4 fragColor;
 void main() { fragColor = uColor; }`
 
+const SPECTRO_VS = `#version 300 es
+layout(location = 0) in vec2 aCorner;
+uniform float uBottom;
+uniform float uTop;
+out float vY;
+void main() {
+  vY = aCorner.y;
+  gl_Position = vec4(aCorner.x * 2.0 - 1.0, mix(uBottom, uTop, aCorner.y), 0.0, 1.0);
+}`
+
+// Matt Zucker's 6th-degree fit of matplotlib's inferno. No lookup texture.
+const SPECTRO_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uGrid;
+uniform float uColAtLeft;
+uniform float uColPerPx;
+uniform float uCols;
+uniform float uBins;
+uniform float uDbMin;
+uniform float uDbMax;
+in float vY;
+out vec4 fragColor;
+
+vec3 inferno(float t) {
+  t = clamp(t, 0.0, 1.0);
+  const vec3 c0 = vec3(0.0002189403691192265, 0.001651004631001012, -0.01948089843709184);
+  const vec3 c1 = vec3(0.1065134194856116, 0.5639564367884091, 3.932712388889277);
+  const vec3 c2 = vec3(11.60249308247187, -3.972853965665698, -15.9423941062914);
+  const vec3 c3 = vec3(-41.70399613139459, 17.43639888205313, 44.35414519872813);
+  const vec3 c4 = vec3(77.162935699427, -33.40235894210092, -81.80730925738993);
+  const vec3 c5 = vec3(-71.31942824499214, 32.62606426397723, 73.20951985803202);
+  const vec3 c6 = vec3(25.13112622477341, -12.24266895238567, -23.07032500287172);
+  return clamp(c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * (c5 + t * c6))))), 0.0, 1.0);
+}
+
+void take(int col, int bin, float weight, inout float acc, inout float weightSum) {
+  if (weight <= 0.0 || col < 0 || bin < 0 || col >= int(uCols) || bin >= int(uBins)) {
+    return;
+  }
+  float value = texelFetch(uGrid, ivec2(bin, col), 0).r;
+  if (isnan(value)) {
+    return;
+  }
+  acc += value * weight;
+  weightSum += weight;
+}
+
+void main() {
+  float colF = uColAtLeft + gl_FragCoord.x * uColPerPx;
+  float binF = vY * uBins - 0.5;
+  int x0 = int(floor(colF));
+  int y0 = int(floor(binF));
+  float tx = colF - float(x0);
+  float ty = binF - float(y0);
+  float acc = 0.0;
+  float weightSum = 0.0;
+  take(x0, y0, (1.0 - tx) * (1.0 - ty), acc, weightSum);
+  take(x0 + 1, y0, tx * (1.0 - ty), acc, weightSum);
+  take(x0, y0 + 1, (1.0 - tx) * ty, acc, weightSum);
+  take(x0 + 1, y0 + 1, tx * ty, acc, weightSum);
+  if (weightSum <= 0.0) {
+    fragColor = vec4(0.0);
+    return;
+  }
+  float span = max(uDbMax - uDbMin, 1e-6);
+  float t = clamp((acc / weightSum - uDbMin) / span, 0.0, 1.0);
+  fragColor = vec4(inferno(t), 1.0);
+}`
+
 const LINE_VS = `#version 300 es
 layout(location = 0) in vec2 aSample;
 uniform float uOrigin;
@@ -202,6 +271,17 @@ function uniform(
   return location
 }
 
+interface SpectroSlot {
+  texture: WebGLTexture
+  /** Column index and width the texture was uploaded with. */
+  k0: number
+  dt: number
+  cols: number
+  bins: number
+  dbMin: number
+  dbMax: number
+}
+
 /** One WebGL2 context for every row of a viewport. */
 export class GlPlot {
   private readonly canvas: HTMLCanvasElement
@@ -212,6 +292,8 @@ export class GlPlot {
   private readonly lines: WebGLProgram
   private readonly coverage: WebGLProgram
   private readonly solid: WebGLProgram
+  private readonly spectro: WebGLProgram
+  private readonly spectros: (SpectroSlot | null)[] = []
   private readonly quad: WebGLVertexArrayObject
   private readonly columnVao: WebGLVertexArrayObject
   private readonly lineVao: WebGLVertexArrayObject
@@ -242,6 +324,7 @@ export class GlPlot {
     this.lines = program(gl, LINE_VS, TRACE_FS)
     this.coverage = program(gl, COVER_VS, COVER_FS)
     this.solid = program(gl, SOLID_VS, TRACE_FS)
+    this.spectro = program(gl, SPECTRO_VS, SPECTRO_FS)
     const quad = gl.createVertexArray()
     const columnVao = gl.createVertexArray()
     const lineVao = gl.createVertexArray()
@@ -271,6 +354,7 @@ export class GlPlot {
 
   sync(frame: Frame): void {
     this.resources.sync(this.device, frame)
+    this.syncSpectros(frame)
   }
 
   /** Draw `frame` with the view's left edge at `left`. Returns false when the canvas has no pixels yet. */
@@ -367,6 +451,10 @@ export class GlPlot {
   dispose(): void {
     this.resources.dispose(this.device)
     const gl = this.gl
+    for (let index = 0; index < this.spectros.length; index += 1) {
+      this.dropSpectro(index)
+    }
+    gl.deleteProgram(this.spectro)
     gl.deleteProgram(this.columns)
     gl.deleteProgram(this.lines)
     gl.deleteProgram(this.coverage)
@@ -390,6 +478,161 @@ export class GlPlot {
       gl.vertexAttribDivisor(0, 0)
     }
     gl.bindVertexArray(null)
+  }
+
+  private dropSpectro(index: number): void {
+    const slot = this.spectros[index]
+    if (!slot) {
+      return
+    }
+    this.gl.deleteTexture(slot.texture)
+    this.spectros[index] = null
+  }
+
+  /** Uploads a payload, or keeps the previous texture when the frame withholds it. */
+  private syncSpectros(frame: Frame): void {
+    while (this.spectros.length > frame.rows.length) {
+      const index = this.spectros.length - 1
+      this.dropSpectro(index)
+      this.spectros.pop()
+    }
+    for (let index = 0; index < frame.rows.length; index += 1) {
+      const row = frame.rows[index]
+      if (!row || row.mode !== "spectrogram") {
+        this.dropSpectro(index)
+        continue
+      }
+      const grid = row.grid
+      if (!grid) {
+        continue
+      }
+      const slot = this.spectros[index]
+      if (slot) {
+        slot.dbMin = grid.dbMin
+        slot.dbMax = grid.dbMax
+      }
+      if (!grid.hasPayload || grid.cols < 1 || grid.bins < 1 || !(grid.dt > 0)) {
+        continue
+      }
+      const count = grid.cols * grid.bins
+      if (row.samples.length < count) {
+        continue
+      }
+      this.uploadSpectro(index, row.samples.subarray(0, count), grid)
+    }
+  }
+
+  private uploadSpectro(
+    index: number,
+    samples: Float32Array,
+    grid: NonNullable<Row["grid"]>
+  ): void {
+    const gl = this.gl
+    const existing = this.spectros[index] ?? null
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+    if (
+      existing &&
+      existing.cols === grid.cols &&
+      existing.bins === grid.bins
+    ) {
+      gl.bindTexture(gl.TEXTURE_2D, existing.texture)
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        0,
+        0,
+        grid.bins,
+        grid.cols,
+        gl.RED,
+        gl.FLOAT,
+        samples
+      )
+      gl.bindTexture(gl.TEXTURE_2D, null)
+      existing.k0 = grid.k0
+      existing.dt = grid.dt
+      existing.dbMin = grid.dbMin
+      existing.dbMax = grid.dbMax
+      return
+    }
+    if (existing) {
+      gl.deleteTexture(existing.texture)
+    }
+    const texture = gl.createTexture()
+    if (!texture) {
+      this.spectros[index] = null
+      return
+    }
+    gl.bindTexture(gl.TEXTURE_2D, texture)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0)
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.R32F,
+      grid.bins,
+      grid.cols,
+      0,
+      gl.RED,
+      gl.FLOAT,
+      samples
+    )
+    gl.bindTexture(gl.TEXTURE_2D, null)
+    this.spectros[index] = {
+      texture,
+      k0: grid.k0,
+      dt: grid.dt,
+      cols: grid.cols,
+      bins: grid.bins,
+      dbMin: grid.dbMin,
+      dbMax: grid.dbMax,
+    }
+  }
+
+  private drawSpectro(
+    frame: Frame,
+    index: number,
+    left: number,
+    span: number
+  ): void {
+    const slot = this.spectros[index]
+    const width = this.canvas.width
+    if (!slot || !(slot.dt > 0) || !(span > 0) || width < 1) {
+      return
+    }
+    const gl = this.gl
+    const rows = Math.max(frame.rows.length, 1)
+    const band = 2 / rows
+    const top = 1 - index * band
+    const bottom = top - band
+    const origin = slot.k0 * slot.dt
+    gl.disable(gl.SCISSOR_TEST)
+    gl.bindVertexArray(this.quad)
+    gl.useProgram(this.spectro)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, slot.texture)
+    gl.uniform1i(uniform(gl, this.spectro, "uGrid"), 0)
+    gl.uniform1f(
+      uniform(gl, this.spectro, "uColAtLeft"),
+      (left - origin) / slot.dt - 0.5
+    )
+    gl.uniform1f(
+      uniform(gl, this.spectro, "uColPerPx"),
+      span / slot.dt / width
+    )
+    gl.uniform1f(uniform(gl, this.spectro, "uCols"), slot.cols)
+    gl.uniform1f(uniform(gl, this.spectro, "uBins"), slot.bins)
+    gl.uniform1f(uniform(gl, this.spectro, "uDbMin"), slot.dbMin)
+    gl.uniform1f(uniform(gl, this.spectro, "uDbMax"), slot.dbMax)
+    gl.uniform1f(uniform(gl, this.spectro, "uBottom"), bottom)
+    gl.uniform1f(uniform(gl, this.spectro, "uTop"), top)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    gl.bindTexture(gl.TEXTURE_2D, null)
+    gl.enable(gl.SCISSOR_TEST)
   }
 
   private drawCoverage(
@@ -434,6 +677,10 @@ export class GlPlot {
     color: number[],
     range?: { yMin: number; yMax: number; skipNaN: boolean }
   ): void {
+    if (row.mode === "spectrogram") {
+      this.drawSpectro(frame, index, left, span)
+      return
+    }
     const handle = this.resources.rowBuffer(index)
     if (!handle || row.count === 0) {
       return

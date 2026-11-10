@@ -138,5 +138,7 @@
   "heli.minutes": "{n} 分钟",
   "heli.span": "总长",
   "heli.waiting": "等待测站列表…",
+  "wave.kind_spectrogram": "频谱图",
+  "wave.kind_wave": "波形",
   "waves.tool_cursor": "光标"
 }

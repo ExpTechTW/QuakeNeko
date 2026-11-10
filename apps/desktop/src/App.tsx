@@ -255,6 +255,17 @@ export function App({
                 onEventCommand={(command) => {
                   void engine.event(command)
                 }}
+                kinds={rows.map((row) => row.kind)}
+                active={view === "waves"}
+                onRowKind={(index, kind) => {
+                  setRows((current) =>
+                    current.map((row, rowIndex) =>
+                      index === null || rowIndex === index
+                        ? { ...row, kind }
+                        : row
+                    )
+                  )
+                }}
               />
             </div>
             {mapMounted ? (

@@ -31,7 +31,7 @@ const liveHeld = (() => {
 })()
 
 const shots =
-  "/private/tmp/claude-501/-Users-yuyu1015-Documents-GitHub-QuakeNeko/e005810c-34fb-477f-9d2b-fc1e6d2350dd/scratchpad/shots-m3a"
+  `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-m3a`
 
 const cases = [
   { width: 1280, height: 800, theme: "dark", locale: "zh-TW" },
@@ -791,7 +791,7 @@ for (const width of [1280, 1860]) {
     await assertOriginInside(page)
     if (width === 1280) {
       const shotDir =
-        "/private/tmp/claude-501/-Users-yuyu1015-Documents-GitHub-QuakeNeko/e005810c-34fb-477f-9d2b-fc1e6d2350dd/scratchpad/shots-inspector"
+        `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-inspector`
       mkdirSync(shotDir, { recursive: true })
       await page.locator("[data-inspector]").screenshot({
         path: `${shotDir}/origin-1280.png`,

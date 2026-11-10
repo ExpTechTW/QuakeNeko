@@ -191,3 +191,91 @@ it("decodes a helicorder block and leaves it off wave frames", () => {
   expect(idle.helicorder?.nowLine).toBeNull()
   expect(idle.helicorder?.nowOffsetS).toBeNull()
 })
+
+it("decodes a spectrogram row beside a wave row, with and without a payload", () => {
+  const wave = {
+    label: "TW.NACB..BHZ",
+    rate: 20,
+    y_min: -1,
+    y_max: 1,
+    latency_s: null,
+    mode: "columns",
+    count: 1,
+    coverage: [],
+  }
+  const grid = {
+    k0: 10,
+    dt: 0.5,
+    cols: 2,
+    bins: 2,
+    f_max: 40,
+    db_min: -20,
+    db_max: 0,
+    has_payload: true,
+    freq_ticks: [
+      { f: 10, label: "10" },
+      { f: 40, label: "40" },
+    ],
+  }
+  const spectro = {
+    label: "TW.SSLB..BHZ",
+    rate: 40,
+    y_min: -20,
+    y_max: 0,
+    latency_s: 1.5,
+    mode: "spectrogram",
+    count: 2,
+    coverage: [],
+    grid,
+  }
+  const meta = {
+    viewport: "main",
+    now: 20,
+    t0: 10,
+    t1: 20,
+    dt: 1,
+    k0: 100,
+    rows: [wave, spectro],
+    ticks: [],
+  }
+  const loaded = decodeFrame(encodeFrame(meta, [1, 2, 10, 20, 30, 40]))
+  expect(loaded.rows[0]?.mode).toBe("columns")
+  expect(loaded.rows[0]?.grid).toBeUndefined()
+  expect(Array.from(loaded.rows[0]?.samples ?? [])).toEqual([1, 2])
+  expect(loaded.rows[1]?.mode).toBe("spectrogram")
+  expect(loaded.rows[1]?.grid).toEqual({
+    k0: 10,
+    dt: 0.5,
+    cols: 2,
+    bins: 2,
+    fMax: 40,
+    dbMin: -20,
+    dbMax: 0,
+    hasPayload: true,
+    freqTicks: [
+      { f: 10, label: "10" },
+      { f: 40, label: "40" },
+    ],
+  })
+  expect(Array.from(loaded.rows[1]?.samples ?? [])).toEqual([10, 20, 30, 40])
+
+  const withheld = decodeFrame(
+    encodeFrame(
+      {
+        ...meta,
+        rows: [wave, { ...spectro, count: 0, grid: { ...grid, has_payload: false } }],
+      },
+      [1, 2]
+    )
+  )
+  expect(withheld.rows[0]?.mode).toBe("columns")
+  expect(Array.from(withheld.rows[0]?.samples ?? [])).toEqual([1, 2])
+  expect(withheld.rows[1]?.count).toBe(0)
+  expect(withheld.rows[1]?.samples).toHaveLength(0)
+  expect(withheld.rows[1]?.grid?.hasPayload).toBe(false)
+  expect(withheld.rows[1]?.grid?.k0).toBe(10)
+  expect(withheld.rows[1]?.grid?.freqTicks).toEqual([
+    { f: 10, label: "10" },
+    { f: 40, label: "40" },
+  ])
+})

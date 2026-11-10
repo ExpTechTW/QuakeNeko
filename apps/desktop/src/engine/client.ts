@@ -10,9 +10,11 @@ export interface Nslc {
   cha: string
 }
 
+export type RowKind = "wave" | "spectrogram"
+
 export interface RowSpec {
   nslc: Nslc
-  kind: "wave"
+  kind: RowKind
 }
 
 export type TimeWindow =

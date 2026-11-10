@@ -138,5 +138,7 @@
   "heli.minutes": "{n} min",
   "heli.span": "Total span",
   "heli.waiting": "Waiting for the station list…",
+  "wave.kind_spectrogram": "Spectrogram",
+  "wave.kind_wave": "Wave",
   "waves.tool_cursor": "Cursor"
 }

@@ -138,5 +138,7 @@
   "heli.minutes": "{n} 分鐘",
   "heli.span": "總長",
   "heli.waiting": "等待測站清單…",
+  "wave.kind_spectrogram": "頻譜圖",
+  "wave.kind_wave": "波形",
   "waves.tool_cursor": "游標"
 }

@@ -6,12 +6,14 @@ import type {
   EngineClient,
   EventCommand,
   Nslc,
+  RowKind,
   TimeWindow,
   WaveFilter,
 } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { cn } from "cn"
+import { freqTickPlaces } from "./spectro.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import {
   captionFits,
@@ -55,6 +57,9 @@ export function WaveStage({
   onPlacePick,
   onEditPick,
   onEventCommand,
+  kinds,
+  onRowKind,
+  active,
 }: {
   engine: EngineClient
   frame: Frame | null
@@ -71,10 +76,14 @@ export function WaveStage({
   onPlacePick: (row: number, phase: "P" | "S", time: number) => void
   onEditPick: (row: number, command: PickEdit) => void
   onEventCommand: (command: EventCommand) => void
+  kinds: RowKind[]
+  onRowKind: (index: number | null, kind: RowKind) => void
+  active: boolean
 }) {
   const t = (key: string) => translate(locale, key)
   const [hover, setHover] = useState<number | null>(null)
   const [selected, setSelected] = useState<number | null>(null)
+  const [plotHeight, setPlotHeight] = useState(0)
   const [override, setOverride] = useState<{
     left: number
     span: number
@@ -198,6 +207,61 @@ export function WaveStage({
     }
   }, [analyzing])
 
+  const onRowKindRef = useRef(onRowKind)
+  onRowKindRef.current = onRowKind
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
+
+  useEffect(() => {
+    const plot = plotRef.current
+    if (!plot) {
+      return undefined
+    }
+    const measure = () => setPlotHeight(plot.clientHeight)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(plot)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (!active) {
+      return undefined
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) {
+        return
+      }
+      const target = event.target
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      if (event.key === "," || event.key === "w" || event.key === "W") {
+        onRowKindRef.current(selectedRef.current, "wave")
+        return
+      }
+      if (event.key === "/" || event.key === "g" || event.key === "G") {
+        onRowKindRef.current(selectedRef.current, "spectrogram")
+        return
+      }
+      if (
+        event.key === "." ||
+        event.key === ";" ||
+        event.key === "o" ||
+        event.key === "O"
+      ) {
+        return
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [active])
+
   useEffect(() => {
     if (!analyzing) {
       return undefined
@@ -303,14 +367,42 @@ export function WaveStage({
   }
 
   const rowCount = frame?.rows.length ?? 0
+  const crossRow = frame && crosshair ? frame.rows[crosshair.row] : undefined
+  const spectroCross = crossRow?.mode === "spectrogram"
   const crossValue =
-    frame && crosshair
-      ? sampleValue(frame, frame.rows[crosshair.row], crosshair.time)
+    frame && crossRow && !spectroCross
+      ? sampleValue(frame, crossRow, crosshair?.time ?? 0)
       : null
+  const selectedKind = selected === null ? undefined : kinds[selected]
+  const sharedKind =
+    selected === null && kinds.length > 0 && kinds.every((kind) => kind === kinds[0])
+      ? kinds[0]
+      : undefined
+  const shownKind: RowKind = selectedKind ?? sharedKind ?? "wave"
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2">
+        <div className="flex items-center rounded-lg border p-0.5" data-row-kind>
+          {(
+            [
+              ["wave", t("wave.kind_wave")],
+              ["spectrogram", t("wave.kind_spectrogram")],
+            ] as const
+          ).map(([value, label]) => (
+            <Button
+              key={value}
+              size="xs"
+              variant={shownKind === value ? "secondary" : "ghost"}
+              data-ui="control"
+              data-kind={value}
+              aria-pressed={shownKind === value}
+              onClick={() => onRowKind(selected, value)}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
         {analyzing ? (
           <div className="ml-1 flex items-center rounded-lg border p-0.5">
             {(
@@ -411,7 +503,7 @@ export function WaveStage({
                   })
             return (
               <button
-                key={row.label}
+                key={`${index}-${row.label}`}
                 type="button"
                 data-ui="control"
                 data-row={row.label}
@@ -728,8 +820,36 @@ export function WaveStage({
                 )
               })
             })}
+            {frame && plotHeight > 0
+              ? frame.rows.map((row, index) => {
+                  const grid = row.grid
+                  if (row.mode !== "spectrogram" || !grid || rowCount === 0) {
+                    return null
+                  }
+                  const places = freqTickPlaces(
+                    grid.freqTicks,
+                    grid.fMax,
+                    plotHeight / rowCount
+                  )
+                  return places.map((place) => (
+                    <span
+                      key={`${index}-${place.text}`}
+                      data-ui="label"
+                      data-freq
+                      className="pointer-events-none absolute left-1 z-10 rounded-sm bg-black/55 px-0.5 text-[10px] leading-[12px] whitespace-nowrap text-white"
+                      style={{
+                        top: `${((index + place.top) / rowCount) * 100}%`,
+                        transform: "translateY(-50%)",
+                      }}
+                    >
+                      {place.text}
+                    </span>
+                  ))
+                })
+              : null}
             {crosshair && frame ? (
               <div
+                data-readout
                 className="pointer-events-none absolute z-10 rounded-md border bg-popover px-2 py-1 text-[11px] whitespace-nowrap text-popover-foreground"
                 style={{
                   left: Math.max(
@@ -748,8 +868,10 @@ export function WaveStage({
                   ),
                 }}
               >
-                {formatClock(crosshair.time, OFFSET_S)}{" "}
-                {crossValue === null ? "—" : formatValue(crossValue)}
+                {formatClock(crosshair.time, OFFSET_S)}
+                {spectroCross
+                  ? null
+                  : ` ${crossValue === null ? "—" : formatValue(crossValue)}`}
               </div>
             ) : null}
           </div>

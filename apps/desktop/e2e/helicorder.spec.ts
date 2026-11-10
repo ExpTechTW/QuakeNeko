@@ -13,7 +13,7 @@ const NOW_LINE = 47
 const NOW_OFFSET = 300
 
 const shots =
-  "/private/tmp/claude-501/-Users-yuyu1015-Documents-GitHub-QuakeNeko/e005810c-34fb-477f-9d2b-fc1e6d2350dd/scratchpad/shots-heli"
+  `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-heli`
 
 const stations = [
   {
