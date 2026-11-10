@@ -30,6 +30,21 @@ test("walk through every view on real data", async ({ page }) => {
   }
   const wait = (ms: number) => page.waitForTimeout(ms)
 
+  // Every job-bar text the page shows, however briefly.
+  await page.addInitScript(() => {
+    const seen: string[] = []
+    Object.assign(window, { __jobLog: seen })
+    const sample = () => {
+      const stage = document.querySelector("[data-job-stage]")?.textContent ?? ""
+      const count = document.querySelector("[data-job-count]")?.textContent ?? ""
+      const text = `${stage} ${count}`.trim()
+      if (text !== "" && seen.at(-1) !== text) {
+        seen.push(text)
+      }
+      requestAnimationFrame(sample)
+    }
+    requestAnimationFrame(sample)
+  })
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(
     `/harness.html?bridge=${encodeURIComponent(bridge)}&locale=zh-TW&theme=dark&readback=1&hint=1`
@@ -135,4 +150,8 @@ test("walk through every view on real data", async ({ page }) => {
   await page.locator("header button").last().click()
   await wait(800)
   await shot("settings")
+  const jobs = await page.evaluate(
+    () => (window as unknown as { __jobLog: string[] }).__jobLog
+  )
+  writeFileSync(`${shots}/jobs.txt`, jobs.join("\n"))
 })

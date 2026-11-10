@@ -107,7 +107,7 @@ test("status summary grows only while analyzing", async ({ page }) => {
       origin,
     })
   )
-  await expect(summary).toHaveText("2 picks · M5.2 · 23.50, 121.50, depth 10.0 km")
+  await expect(summary).toHaveText("2 picks · M4.0 · 23.50, 121.50, depth 10.0 km")
   const clocks = page.locator("[data-clock=utc]")
   const summaryBox = await summary.boundingBox()
   const clockBox = await clocks.boundingBox()
@@ -155,7 +155,7 @@ for (const item of [
       })
     )
     const summary = page.locator("[data-event-summary]")
-    await expect(summary).toContainText("M5.2")
+    await expect(summary).toContainText("M4.0")
     await expect(summary).toContainText("depth 10.0 km")
     await expect(page.locator("[data-hint]")).toBeVisible()
     const hint = page.locator("[data-hint]")

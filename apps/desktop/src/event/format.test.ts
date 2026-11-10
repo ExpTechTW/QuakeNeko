@@ -12,7 +12,7 @@ import {
   utcStamp,
 } from "./format.ts"
 
-it("prefers Mw, then ML, then the first finite magnitude", () => {
+it("prefers ML, then Mw, then the first finite magnitude", () => {
   expect(preferredMagnitude([])).toBeNull()
   expect(
     preferredMagnitude([
@@ -22,10 +22,10 @@ it("prefers Mw, then ML, then the first finite magnitude", () => {
   ).toBe("ML")
   expect(
     preferredMagnitude([
-      { mag_type: "ML", value: 5 },
       { mag_type: "Mw", value: 5.2 },
+      { mag_type: "ML", value: 5 },
     ])?.value
-  ).toBe(5.2)
+  ).toBe(5)
   expect(
     preferredMagnitude([
       { mag_type: "mb", value: null },
