@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -372,8 +372,50 @@ fn arm_realcheck(app: &tauri::App, seconds: u64) {
     });
 }
 
-/// How long the recorder waits for both views to fill.
-const RECORD_TIMEOUT: Duration = Duration::from_secs(240);
+/// How long the recorder waits for the views to fill.
+const RECORD_TIMEOUT: Duration = Duration::from_secs(360);
+/// Frames above this are not saved. The column width tracks `px_width`.
+const RECORD_BYTES: usize = 500_000;
+/// The current line, and the one that may still overlap the live tail, may be empty.
+const HELI_OPEN_LINES: usize = 2;
+/// Held coverage required of the spectrogram row before its frame is saved.
+const SPECTRO_HELD: f64 = 0.8;
+
+const RECORD_README: &str = "\
+# Recorded viewport frames
+
+`live-120s.bin` and `archive-3h.bin` are version-1 `QNFR` frames of the eight
+Taiwan BHZ rows (`TW` KMNB, NACB, SSLB, TPUB, TWGB, YHNB, YULB and `IU.TATO.00`).
+
+`heli-6h.bin` is one helicorder of `TW.NACB..BHZ`: `line_s` 900, `lines` 24,
+`end` null (it follows now), `px_width` 1200, `utc_offset_secs` 28800.
+`spectro-30m.bin` is a viewport of that same channel, a spectrogram row and a
+wave row, on a fixed 30-minute window ending four minutes before the clock,
+with `px_width` 2000.
+
+They were written by the desktop shell with `QN_RECORD=1`. That mode connects
+to EarthScope (SeedLink `rtserve.earthscope.org:18000` and FDSN
+`service.earthscope.org`). `live-120s.bin` is a fixed 120 s window ending four
+minutes before the clock: the SeedLink tail does not cover two minutes, and
+this is the newest window the archive has already closed. `archive-3h.bin` is
+a live 3 h viewport. Both use `px_width` 2000 and are saved once every row is
+column-mode and held data covers most of the span. Those two files are written
+only when they are absent, so a later run does not replace them.
+
+The helicorder is saved once every line except the newest two has a finite
+column. The current line follows now, and the line before it can still overlap
+the live tail. The spectrogram is saved once its row has `has_payload` and
+held data covers at least 80% of the 30 minutes. Either view is kept at the
+latest after six minutes, and that wait is logged. The files stay under 500 KB
+because the column width tracks `px_width`.
+
+Rebuild first, from `apps/desktop`:
+
+```
+CARGO_TARGET_DIR=../../target/cursor-tauri bun run tauri build --debug --no-bundle
+QN_RECORD=1 ../../target/cursor-tauri/debug/quakeneko-desktop
+```
+";
 
 fn record_dir() -> PathBuf {
     std::env::var_os("QN_RECORD_DIR").map_or_else(
@@ -413,8 +455,90 @@ fn frame_held(bytes: &[u8]) -> Option<(f64, f64, usize)> {
     Some((held, span, bytes.len()))
 }
 
-/// Records a live 120 s frame and a 3 h frame of the eight Taiwan rows.
-/// The window stays ordered in, off-screen: the engine sets `px_width` itself.
+fn fixture_present(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
+}
+
+struct HeliStatus {
+    with_data: usize,
+    /// Every line except the newest [`HELI_OPEN_LINES`] has a finite column.
+    older_filled: bool,
+    half: f64,
+    now_line: Option<usize>,
+    bytes: usize,
+}
+
+fn heli_status(bytes: &[u8]) -> Option<HeliStatus> {
+    let (meta, samples) = decode_frame(bytes).ok()?;
+    let heli = meta.helicorder.as_ref()?;
+    let lines = heli.lines.len();
+    if lines != 24 || meta.rows.len() != lines {
+        return None;
+    }
+    let cols = meta.rows[0].count;
+    if cols == 0 || samples.len() != lines * cols * 2 {
+        return None;
+    }
+    let filled: Vec<bool> = samples
+        .chunks(cols * 2)
+        .map(|line| line.iter().any(|sample| sample.is_finite()))
+        .collect();
+    let open = HELI_OPEN_LINES.min(lines);
+    Some(HeliStatus {
+        with_data: filled.iter().filter(|line| **line).count(),
+        older_filled: filled[..lines - open].iter().all(|line| *line),
+        half: heli.half,
+        now_line: heli.now_line,
+        bytes: bytes.len(),
+    })
+}
+
+fn heli_met(status: &HeliStatus) -> bool {
+    status.bytes <= RECORD_BYTES && status.older_filled
+}
+
+struct SpectroStatus {
+    held: f64,
+    span: f64,
+    has_payload: bool,
+    bytes: usize,
+}
+
+fn spectro_status(bytes: &[u8]) -> Option<SpectroStatus> {
+    let (meta, _) = decode_frame(bytes).ok()?;
+    let row = meta.rows.iter().find(|row| row.mode == "spectrogram")?;
+    let grid = row.grid.as_ref()?;
+    let span = meta.t1 - meta.t0;
+    if !(span.is_finite() && span > 0.0) {
+        return None;
+    }
+    Some(SpectroStatus {
+        held: coverage_seconds(&row.coverage, "held"),
+        span,
+        has_payload: grid.has_payload,
+        bytes: bytes.len(),
+    })
+}
+
+fn spectro_met(status: &SpectroStatus) -> bool {
+    status.bytes <= RECORD_BYTES && status.has_payload && status.held >= status.span * SPECTRO_HELD
+}
+
+fn write_record(path: &Path, bytes: &[u8]) -> bool {
+    if std::fs::write(path, bytes).is_err() {
+        eprintln!("record: cannot write {}", path.display());
+        false
+    } else {
+        eprintln!("record: wrote {} ({} bytes)", path.display(), bytes.len());
+        true
+    }
+}
+
+/// Records viewport frames into the fixture directory.
+/// The window stays ordered in, off-screen.
+///
+/// `live-120s.bin` and `archive-3h.bin` are written only when they are absent,
+/// so a later run can add the helicorder and spectrogram without replacing them.
 fn arm_record(app: &tauri::App) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_size(tauri::LogicalSize::new(1280.0, 800.0));
@@ -426,40 +550,86 @@ fn arm_record(app: &tauri::App) {
             handle.exit(1);
             return;
         };
-        let rows = taiwan_rows();
+        let dir = record_dir();
+        let live_path = dir.join("live-120s.bin");
+        let span_path = dir.join("archive-3h.bin");
+        let keep_waves = fixture_present(&live_path) && fixture_present(&span_path);
         let display = DisplayOptions {
             utc_offset_secs: 28_800,
             filter: qn_engine::WaveFilter::None,
             axis_px_width: 0.0,
         };
         // The SeedLink tail does not cover a full 120 s: the last three minutes
-        // stay on the live link. This is the newest 120 s the archive has closed.
+        // stay on the live link. This is the newest window the archive has closed.
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |dur| dur.as_secs_f64());
         let t1 = now - 240.0;
-        let live = ViewportSpec {
-            id: "live".into(),
-            rows: rows.clone(),
-            window: TimeWindow::Fixed { t0: t1 - 120.0, t1 },
-            px_width: 2_000.0,
+        let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+        let heli = HelicorderSpec {
+            id: "heli".into(),
+            nslc: nslc.clone(),
+            line_s: 900.0,
+            lines: 24,
+            end: None,
+            px_width: 1_200.0,
             display,
         };
-        let span3h = ViewportSpec {
-            id: "span3h".into(),
-            rows,
-            window: TimeWindow::Live {
-                span_s: 3.0 * 3_600.0,
+        let spectro = ViewportSpec {
+            id: "spectro".into(),
+            rows: vec![
+                RowSpec {
+                    nslc: nslc.clone(),
+                    kind: RowKind::Spectrogram,
+                },
+                RowSpec {
+                    nslc,
+                    kind: RowKind::Wave,
+                },
+            ],
+            window: TimeWindow::Fixed {
+                t0: t1 - 30.0 * 60.0,
+                t1,
             },
             px_width: 2_000.0,
-            display,
+            display: DisplayOptions::default(),
         };
-        if shell.engine.send(EngineCommand::SetViewport(live)).is_err()
+        let mut failed = shell
+            .engine
+            .send(EngineCommand::SetHelicorder(heli))
+            .is_err()
             || shell
                 .engine
-                .send(EngineCommand::SetViewport(span3h))
-                .is_err()
-        {
+                .send(EngineCommand::SetViewport(spectro))
+                .is_err();
+        if !keep_waves {
+            let rows = taiwan_rows();
+            let live = ViewportSpec {
+                id: "live".into(),
+                rows: rows.clone(),
+                window: TimeWindow::Fixed { t0: t1 - 120.0, t1 },
+                px_width: 2_000.0,
+                display,
+            };
+            let span3h = ViewportSpec {
+                id: "span3h".into(),
+                rows,
+                window: TimeWindow::Live {
+                    span_s: 3.0 * 3_600.0,
+                },
+                px_width: 2_000.0,
+                display,
+            };
+            failed = failed
+                || shell.engine.send(EngineCommand::SetViewport(live)).is_err()
+                || shell
+                    .engine
+                    .send(EngineCommand::SetViewport(span3h))
+                    .is_err();
+        } else {
+            eprintln!("record: keeping live-120s.bin and archive-3h.bin");
+        }
+        if failed {
             eprintln!("record: failed to set viewports");
             handle.exit(1);
             return;
@@ -467,12 +637,22 @@ fn arm_record(app: &tauri::App) {
         let deadline = Instant::now() + RECORD_TIMEOUT;
         let mut live_bytes = None;
         let mut span_bytes = None;
+        let mut heli_bytes: Option<Vec<u8>> = None;
+        let mut heli_met_flag = false;
+        let mut heli_rank = 0usize;
+        let mut spectro_bytes: Option<Vec<u8>> = None;
+        let mut spectro_met_flag = false;
+        let mut spectro_rank = 0.0;
         let mut last_log = Instant::now();
-        while Instant::now() < deadline && (live_bytes.is_none() || span_bytes.is_none()) {
+        loop {
+            let waves_pending = !keep_waves && (live_bytes.is_none() || span_bytes.is_none());
+            if Instant::now() >= deadline || (!waves_pending && heli_met_flag && spectro_met_flag) {
+                break;
+            }
             thread::sleep(Duration::from_millis(500));
             if last_log.elapsed() >= Duration::from_secs(15) {
                 let frames = lock(&shell.frames_by_id);
-                let describe = |id: &str| -> String {
+                let wave = |id: &str| -> String {
                     frames.get(id).map_or_else(
                         || "missing".into(),
                         |bytes| {
@@ -485,15 +665,48 @@ fn arm_record(app: &tauri::App) {
                         },
                     )
                 };
-                eprintln!(
-                    "record: waiting live={} 3h={}",
-                    describe("live"),
-                    describe("span3h")
+                let heli_log = frames.get("heli").map_or_else(
+                    || "missing".into(),
+                    |bytes| {
+                        heli_status(bytes).map_or_else(
+                            || format!("{} bytes, not a helicorder", bytes.len()),
+                            |status| {
+                                format!(
+                                    "lines={}/24 half={} now_line={:?} bytes={}",
+                                    status.with_data, status.half, status.now_line, status.bytes
+                                )
+                            },
+                        )
+                    },
                 );
+                let spectro_log = frames.get("spectro").map_or_else(
+                    || "missing".into(),
+                    |bytes| {
+                        spectro_status(bytes).map_or_else(
+                            || format!("{} bytes, not a spectrogram", bytes.len()),
+                            |status| {
+                                format!(
+                                    "held={:.0}/{:.0}s payload={} bytes={}",
+                                    status.held, status.span, status.has_payload, status.bytes
+                                )
+                            },
+                        )
+                    },
+                );
+                if keep_waves {
+                    eprintln!("record: waiting heli={heli_log} spectro={spectro_log}");
+                } else {
+                    eprintln!(
+                        "record: waiting live={} 3h={} heli={heli_log} spectro={spectro_log}",
+                        wave("live"),
+                        wave("span3h")
+                    );
+                }
                 last_log = Instant::now();
             }
             let frames = lock(&shell.frames_by_id).clone();
-            if live_bytes.is_none()
+            if !keep_waves
+                && live_bytes.is_none()
                 && let Some(bytes) = frames.get("live")
                 && let Some((held, span, size)) = frame_held(bytes)
                 && held >= span * 0.6
@@ -501,7 +714,8 @@ fn arm_record(app: &tauri::App) {
                 eprintln!("record: live held={held:.1}s span={span:.1}s bytes={size}");
                 live_bytes = Some(bytes.clone());
             }
-            if span_bytes.is_none()
+            if !keep_waves
+                && span_bytes.is_none()
                 && let Some(bytes) = frames.get("span3h")
                 && let Some((held, span, size)) = frame_held(bytes)
                 && held >= span * 0.95
@@ -509,70 +723,102 @@ fn arm_record(app: &tauri::App) {
                 eprintln!("record: 3h held={held:.1}s span={span:.1}s bytes={size}");
                 span_bytes = Some(bytes.clone());
             }
+            if !heli_met_flag
+                && let Some(bytes) = frames.get("heli")
+                && let Some(status) = heli_status(bytes)
+                && status.bytes <= RECORD_BYTES
+                && (heli_met(&status) || status.with_data > heli_rank)
+            {
+                heli_rank = status.with_data;
+                heli_met_flag = heli_met(&status);
+                if heli_met_flag {
+                    eprintln!(
+                        "record: heli lines={}/24 half={} now_line={:?} bytes={}",
+                        status.with_data, status.half, status.now_line, status.bytes
+                    );
+                }
+                heli_bytes = Some(bytes.clone());
+            }
+            if !spectro_met_flag
+                && let Some(bytes) = frames.get("spectro")
+                && let Some(status) = spectro_status(bytes)
+                && status.bytes <= RECORD_BYTES
+                && (spectro_met(&status) || status.held > spectro_rank)
+            {
+                spectro_rank = status.held;
+                spectro_met_flag = spectro_met(&status);
+                if spectro_met_flag {
+                    eprintln!(
+                        "record: spectro held={:.1}/{:.1}s payload={} bytes={}",
+                        status.held, status.span, status.has_payload, status.bytes
+                    );
+                }
+                spectro_bytes = Some(bytes.clone());
+            }
         }
-        let dir = record_dir();
+        if !heli_met_flag {
+            eprintln!("record: heli timed out with {heli_rank}/24 lines of data");
+        }
+        if !spectro_met_flag {
+            eprintln!("record: spectro timed out, best held {spectro_rank:.1}s");
+        }
         if std::fs::create_dir_all(&dir).is_err() {
             eprintln!("record: cannot create {}", dir.display());
             handle.exit(1);
             return;
         }
-        let live_path = dir.join("live-120s.bin");
-        let span_path = dir.join("archive-3h.bin");
         let mut code = 0;
-        match live_bytes {
+        if !keep_waves {
+            match live_bytes {
+                Some(bytes) => {
+                    if !write_record(&live_path, &bytes) {
+                        code = 1;
+                    }
+                }
+                None => {
+                    eprintln!("record: live 120s frame was not ready");
+                    code = 1;
+                }
+            }
+            match span_bytes {
+                Some(bytes) => {
+                    if !write_record(&span_path, &bytes) {
+                        code = 1;
+                    }
+                }
+                None => {
+                    eprintln!("record: 3h frame was not ready");
+                    code = 1;
+                }
+            }
+        }
+        match heli_bytes {
             Some(bytes) => {
-                if std::fs::write(&live_path, &bytes).is_err() {
+                if !write_record(&dir.join("heli-6h.bin"), &bytes) {
                     code = 1;
                 }
             }
             None => {
-                eprintln!("record: live 120s frame was not ready");
+                eprintln!("record: helicorder frame was not ready");
                 code = 1;
             }
         }
-        match span_bytes {
+        match spectro_bytes {
             Some(bytes) => {
-                if std::fs::write(&span_path, &bytes).is_err() {
+                if !write_record(&dir.join("spectro-30m.bin"), &bytes) {
                     code = 1;
                 }
             }
             None => {
-                eprintln!("record: 3h frame was not ready");
+                eprintln!("record: spectrogram frame was not ready");
                 code = 1;
             }
         }
-        if code == 0 {
-            let readme = dir.join("README.md");
-            let text = "\
-# Recorded viewport frames
-
-`live-120s.bin` and `archive-3h.bin` are version-1 `QNFR` frames of the eight
-Taiwan BHZ rows (`TW` KMNB, NACB, SSLB, TPUB, TWGB, YHNB, YULB and `IU.TATO.00`).
-
-They were written by the desktop shell with `QN_RECORD=1`. That mode connects
-to EarthScope (SeedLink `rtserve.earthscope.org:18000` and FDSN
-`service.earthscope.org`). `live-120s.bin` is a fixed 120 s window ending four
-minutes before the clock: the SeedLink tail does not cover two minutes, and
-this is the newest window the archive has already closed. `archive-3h.bin` is
-a live 3 h viewport. Both use `px_width` 2000 and are saved once every row is
-column-mode and held data covers most of the span. The files stay under 500 KB
-because the column width tracks that pixel width.
-
-Rebuild first, from `apps/desktop`:
-
-```
-CARGO_TARGET_DIR=../../target/cursor-tauri bun run tauri build --debug --no-bundle
-QN_RECORD=1 ../../target/cursor-tauri/debug/quakeneko-desktop
-```
-";
-            if std::fs::write(&readme, text).is_err() {
-                code = 1;
-            }
-            eprintln!(
-                "record: wrote {} and {}",
-                live_path.display(),
-                span_path.display()
-            );
+        if !heli_met_flag || !spectro_met_flag {
+            code = 1;
+        }
+        if code == 0 && std::fs::write(dir.join("README.md"), RECORD_README).is_err() {
+            code = 1;
         }
         EXIT_CODE.store(code, Ordering::SeqCst);
         handle.exit(code);
