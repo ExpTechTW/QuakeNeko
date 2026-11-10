@@ -1,20 +1,26 @@
 //! The running engine: one thread owns the [`ChannelStore`].
 //!
-//! Commands, SeedLink packets, finished FDSN jobs and a short tick all arrive
-//! on channels. The tick is the only place that calls [`ChannelStore::next_requests`].
-//! Archive reads, `INFO STREAMS` and the earthquake catalogue run on a small
-//! worker pool. Every "now" comes from the [`EngineClock`] passed to
+//! Commands, SeedLink packets, finished FDSN jobs, analysis progress and a
+//! short tick all arrive on channels. The tick is the only place that calls
+//! [`ChannelStore::next_requests`]. Archive reads, `INFO STREAMS` and the
+//! earthquake catalogue run on a small worker pool. Auto-pick, locate and
+//! magnitudes share one other thread, so a long job cannot stall downloads
+//! or the frames. Every "now" comes from the [`EngineClock`] passed to
 //! [`Engine::spawn`] — [`qn_net::NetClock`] in the app, [`ManualClock`] in tests.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 
-use qn_core::{Epoch, Hypocenter, Nslc, Phase, Polarity, Station, StationId, Trace};
+use qn_core::{
+    Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick, Polarity, Station, StationId,
+    Trace,
+};
 use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
 use qn_net::{
@@ -23,17 +29,17 @@ use qn_net::{
 };
 use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
 use qn_pipeline::assoc::{AssocConfig, assoc_stations, associate};
-use qn_pipeline::autopick::{AutoPickConfig, auto_pick};
+use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
 use qn_pipeline::magnitude::compute_magnitudes;
-use qn_pipeline::models::{ModelChoice, ModelRegistry, TableProgress};
+use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel, TableProgress};
 use qn_pipeline::stations::StationIndex;
 use qn_velocity::{BuildParams, BundledModel};
 
 use crate::event::{
     AutoOutcome, EditResult, EventSession, EventView, MessageView, PickMethod, TableView,
-    WindowData, classify_window, missing_message,
+    WindowData, channel_settled, classify_window, missing_message,
 };
 use crate::frame::ArrivalMark;
 use crate::helicorder::{HelicorderSpec, Helicorders};
@@ -57,6 +63,8 @@ const CATALOG_PRE_S: f64 = 30.0;
 const CATALOG_POST_S: f64 = 150.0;
 
 const DEFAULT_TICK: Duration = Duration::from_millis(200);
+/// Progress notices are kept to this pace, except a stage change or a finished count.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Something the engine can ask for the current time. No sockets.
 pub trait EngineClock: Send + Sync {
@@ -144,6 +152,10 @@ pub struct EngineConfig {
     pub data_dir: Option<PathBuf>,
     /// Earthquake-catalogue base URL. `None` is the USGS FDSN service.
     pub catalog_url: Option<String>,
+    /// How long an analysis job waits before its work. Zero in the product.
+    /// Tests set it so they can see progress, refuse edits, and cancel.
+    #[doc(hidden)]
+    pub job_delay: Duration,
 }
 
 impl Default for EngineConfig {
@@ -162,6 +174,7 @@ impl Default for EngineConfig {
             problem_interval: Duration::from_secs(1),
             data_dir: None,
             catalog_url: None,
+            job_delay: Duration::ZERO,
         }
     }
 }
@@ -233,6 +246,9 @@ pub enum EngineCommand {
         station_terms: bool,
     },
     ComputeMagnitudes,
+    /// Stop the running auto-pick, locate, or magnitude job, or a pick that is
+    /// still waiting for waveforms. Picks and the origin are left as they are.
+    CancelJob,
     /// Queue 3-D travel-time tables for the event's stations. Locate uses the 1-D fallback until they exist.
     BuildTables3d,
     /// Fetch the earthquake catalogue now. Ignored while a fetch is already running.
@@ -388,6 +404,7 @@ impl Engine {
         let (event_tx, event_rx) = unbounded();
         let (job_tx, job_rx) = unbounded();
         let (done_tx, done_rx) = unbounded();
+        let (analysis_tx, analysis_rx) = unbounded();
         let workers_n = config.workers.max(1);
         let mut workers = Vec::with_capacity(workers_n);
         for i in 0..workers_n {
@@ -401,7 +418,20 @@ impl Engine {
         }
         drop(job_rx);
         drop(done_tx);
-        let actor = Actor::new(config, clock, event_tx, job_tx, workers);
+        let to_actor = cmd_tx.clone();
+        let analysis = std::thread::Builder::new()
+            .name("qn-analysis".into())
+            .spawn(move || analysis_worker(analysis_rx, to_actor))
+            .expect("spawn analysis worker");
+        let actor = Actor::new(
+            config,
+            clock,
+            event_tx,
+            job_tx,
+            workers,
+            analysis_tx,
+            analysis,
+        );
         let thread = std::thread::Builder::new()
             .name("qn-engine".into())
             .spawn(move || actor.run(cmd_rx, done_rx))
@@ -569,6 +599,23 @@ enum Msg {
         id: String,
         reply: Sender<Option<TimeView>>,
     },
+    /// One analysis job reporting how far it has got. A stale `id` is ignored.
+    AnalysisProgress {
+        id: u64,
+        stage: String,
+        done: u32,
+        total: u32,
+    },
+    /// An analysis job finished. A stale `id` is ignored.
+    AnalysisDone {
+        id: u64,
+        result: AnalysisResult,
+    },
+    /// The job thread loaded a picker. Cached for the next auto-pick.
+    PickerReady {
+        method: PickMethod,
+        picker: Arc<Picker>,
+    },
 }
 
 enum Job {
@@ -592,6 +639,66 @@ enum Job {
         client: Box<FdsnClient>,
         query: EventQuery,
     },
+}
+
+struct ActiveJob {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    /// Channels that settled empty when auto-pick started. Noted if the pick is kept.
+    missing: Vec<Nslc>,
+}
+
+enum AnalysisJob {
+    Pick(PickJob),
+    Locate(LocateJob),
+    Magnitudes(MagnitudeJob),
+}
+
+struct PickJob {
+    id: u64,
+    method: PickMethod,
+    picker: Option<Arc<Picker>>,
+    traces: Vec<Trace>,
+    window: (Epoch, Epoch),
+    channels: Vec<Nslc>,
+    stations: Vec<Station>,
+    velocity_dir: PathBuf,
+    cancel: Arc<AtomicBool>,
+    delay: Duration,
+}
+
+struct LocateJob {
+    id: u64,
+    event: Event,
+    stations: Vec<Station>,
+    model: ResolvedModel,
+    start: Option<Hypocenter>,
+    fallback_1d: bool,
+    cancel: Arc<AtomicBool>,
+    delay: Duration,
+}
+
+struct MagnitudeJob {
+    id: u64,
+    event: Event,
+    stations: Vec<Station>,
+    traces: Vec<Trace>,
+    model: ResolvedModel,
+    cancel: Arc<AtomicBool>,
+    delay: Duration,
+}
+
+enum AnalysisResult {
+    Cancelled,
+    Pick(Result<AutoOutcome, MessageView>),
+    Locate(Result<Located, MessageView>),
+    Magnitudes(Vec<Magnitude>),
+}
+
+struct Located {
+    origin: Origin,
+    arrivals: Vec<(String, ArrivalMark)>,
+    fallback_1d: bool,
 }
 
 enum JobOut {
@@ -708,6 +815,14 @@ struct Actor {
     store: ChannelStore,
     jobs: Sender<Job>,
     workers: Vec<JoinHandle<()>>,
+    analysis_tx: Sender<AnalysisJob>,
+    analysis: Option<JoinHandle<()>>,
+    active: Option<ActiveJob>,
+    job_seq: u64,
+    /// Stage last sent to the UI. Used so a stage change is never throttled.
+    emitted_stage: Option<String>,
+    last_progress_emit: Option<Instant>,
+    progress_dirty: bool,
     source: Option<SourceConfig>,
     generation: u64,
     subscribed: Vec<Nslc>,
@@ -735,8 +850,8 @@ struct Actor {
     registry: ModelRegistry,
     /// Present once [`EngineCommand::BuildTables3d`] has opened a table cache.
     tables: Option<ModelRegistry>,
-    phasenet: Option<Picker>,
-    stalta: Option<Picker>,
+    phasenet: Option<Arc<Picker>>,
+    stalta: Option<Arc<Picker>>,
     catalog: CatalogState,
 }
 
@@ -747,6 +862,8 @@ impl Actor {
         events: Sender<EngineEvent>,
         jobs: Sender<Job>,
         workers: Vec<JoinHandle<()>>,
+        analysis_tx: Sender<AnalysisJob>,
+        analysis: JoinHandle<()>,
     ) -> Self {
         let mut store = ChannelStore::new();
         store.set_policy(config.limits.clone());
@@ -758,6 +875,13 @@ impl Actor {
             store,
             jobs,
             workers,
+            analysis_tx,
+            analysis: Some(analysis),
+            active: None,
+            job_seq: 0,
+            emitted_stage: None,
+            last_progress_emit: None,
+            progress_dirty: false,
             source: None,
             generation: 0,
             subscribed: Vec::new(),
@@ -798,6 +922,7 @@ impl Actor {
                     break;
                 }
             }
+            self.flush_progress();
             if self.quit {
                 break;
             }
@@ -841,15 +966,17 @@ impl Actor {
     fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Cmd(cmd, ack) => {
-                // PhaseNet runs after the ack. The caller must not sit inside the
-                // 30 s round-trip while a whole window is picked.
-                let pick = matches!(cmd, EngineCommand::AutoPick { .. });
                 self.on_command(cmd);
                 let _ = ack.send(());
-                if pick {
-                    self.pump_autopick();
-                }
             }
+            Msg::AnalysisProgress {
+                id,
+                stage,
+                done,
+                total,
+            } => self.on_analysis_progress(id, stage, done, total),
+            Msg::AnalysisDone { id, result } => self.on_analysis_done(id, result),
+            Msg::PickerReady { method, picker } => self.store_picker(method, picker),
             Msg::Coverage {
                 nslc,
                 t0,
@@ -909,14 +1036,24 @@ impl Actor {
                 }
             }
             EngineCommand::AnalyzeWindow { channels, t0, t1 } => {
+                self.abandon_job();
                 self.analyze(channels, t0, t1, None)
             }
-            EngineCommand::CloseEvent => self.close_event(),
+            EngineCommand::CloseEvent => {
+                self.abandon_job();
+                self.close_event();
+            }
             EngineCommand::PlacePick { nslc, phase, time } => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 let result = self.session.place(nslc, phase, time);
                 self.finish_edit(result);
             }
             EngineCommand::MovePick { nslc, phase, time } => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 let result = self.session.move_pick(&nslc, phase, time);
                 self.finish_edit(result);
             }
@@ -925,6 +1062,9 @@ impl Actor {
                 phase,
                 uncertainty,
             } => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 let result = self.session.set_uncertainty(&nslc, phase, uncertainty);
                 self.finish_edit(result);
             }
@@ -933,6 +1073,9 @@ impl Actor {
                 phase,
                 polarity,
             } => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 let result = self.session.set_polarity(&nslc, phase, polarity);
                 self.finish_edit(result);
             }
@@ -941,37 +1084,66 @@ impl Actor {
                 phase,
                 weight,
             } => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 let result = self.session.set_weight(&nslc, phase, weight);
                 self.finish_edit(result);
             }
             EngineCommand::DeletePick { nslc, phase } => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 let result = self.session.delete_pick(&nslc, phase);
                 self.finish_edit(result);
             }
             EngineCommand::Undo => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 let applied = self.session.undo();
                 self.finish_history(applied, MessageView::new("event.nothing_to_undo"));
             }
             EngineCommand::Redo => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 let applied = self.session.redo();
                 self.finish_history(applied, MessageView::new("event.nothing_to_redo"));
             }
             EngineCommand::AutoPick { method } => {
+                if self.refuse_if_busy() {
+                    return;
+                }
                 self.session.autopick = Some(method);
                 if self.session.window().is_none() {
                     self.session
                         .fail(MessageView::new("event.open_analyze_window"));
                     self.emit_event();
+                    return;
                 }
+                self.pump_autopick();
             }
             EngineCommand::Locate {
                 model,
                 station_terms,
-            } => self.locate(model, station_terms),
-            EngineCommand::ComputeMagnitudes => self.compute_magnitudes(),
+            } => {
+                if self.refuse_if_busy() {
+                    return;
+                }
+                self.start_locate(model, station_terms);
+            }
+            EngineCommand::ComputeMagnitudes => {
+                if self.refuse_if_busy() {
+                    return;
+                }
+                self.start_magnitudes();
+            }
+            EngineCommand::CancelJob => self.cancel_requested(),
             EngineCommand::BuildTables3d => self.build_tables(),
             EngineCommand::RefreshCatalog => self.poll_catalog(true),
             EngineCommand::AnalyzeCatalogEvent { id, channels } => {
+                self.abandon_job();
                 self.analyze_catalog(id, channels)
             }
             EngineCommand::Shutdown => self.quit = true,
@@ -1254,6 +1426,7 @@ impl Actor {
         }
         self.emit_frames();
         self.emit_stats(now);
+        self.flush_progress();
         self.pump_autopick();
         self.refresh_tables();
         self.poll_catalog(false);
@@ -1624,52 +1797,232 @@ impl Actor {
     }
 
     fn pump_autopick(&mut self) {
-        if self.session.autopick.is_none() {
+        if self.session.autopick.is_none() || self.active.is_some() {
             return;
         }
         if self.stations.is_empty() && self.stations_pending {
-            if self.session.mark_loading() {
-                self.emit_event();
-            }
+            self.announce_loading();
             return;
         }
         match self.window_data() {
-            WindowData::Loading => {
-                if self.session.mark_loading() {
-                    self.emit_event();
-                }
-            }
+            WindowData::Loading => self.announce_loading(),
             WindowData::Missing(channels) => {
                 let message = if channels.is_empty() {
                     MessageView::new("event.no_channels")
                 } else {
                     missing_message(&channels)
                 };
+                self.reset_progress_gate();
                 self.session.fail(message);
                 self.emit_event();
             }
             WindowData::Ready { missing } => {
                 if self.stations.is_empty() {
+                    self.reset_progress_gate();
                     self.session
                         .fail(MessageView::new("event.no_station_coordinates"));
                     self.emit_event();
                     return;
                 }
                 let method = self.session.autopick.take().unwrap_or_default();
-                self.session.mark_pending("picking");
-                match self.run_pick(method) {
-                    Ok(outcome) => {
-                        self.session.apply_auto(outcome);
-                        if !missing.is_empty() {
-                            self.session.note(missing_message(&missing));
-                        }
-                    }
-                    Err(err) => self.session.fail(err),
+                self.start_pick(method, missing);
+            }
+        }
+    }
+
+    fn announce_loading(&mut self) {
+        self.session.mark_loading();
+        let (done, total) = self.loading_counts();
+        self.update_progress("loading", done, total);
+    }
+
+    fn loading_counts(&self) -> (u32, u32) {
+        let channels = self.session.channels();
+        let total = as_u32(channels.len());
+        let Some((t0, t1)) = self.session.window() else {
+            return (0, total);
+        };
+        let now = self.clock.now();
+        let done = channels
+            .iter()
+            .filter(|nslc| channel_settled(&self.store.coverage(nslc, t0, t1, now)))
+            .count();
+        (as_u32(done), total)
+    }
+
+    /// At most ten progress notices a second. A new stage, and a count that
+    /// has reached its total, are sent at once.
+    fn update_progress(&mut self, stage: &str, done: u32, total: u32) {
+        let same = self.session.progress().is_some_and(|progress| {
+            progress.stage == stage && progress.done == done && progress.total == total
+        });
+        if same && self.emitted_stage.as_deref() == Some(stage) && !self.progress_dirty {
+            return;
+        }
+        self.session.set_progress(stage, done, total);
+        let stage_changed = self.emitted_stage.as_deref() != Some(stage);
+        let complete = total > 0 && done == total;
+        let due = self
+            .last_progress_emit
+            .is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL);
+        if stage_changed || complete || due {
+            self.push_progress();
+        } else {
+            self.progress_dirty = true;
+        }
+    }
+
+    fn push_progress(&mut self) {
+        self.emitted_stage = self
+            .session
+            .progress()
+            .map(|progress| progress.stage.clone());
+        self.last_progress_emit = Some(Instant::now());
+        self.progress_dirty = false;
+        self.emit_event();
+    }
+
+    fn flush_progress(&mut self) {
+        if !self.progress_dirty {
+            return;
+        }
+        let due = self
+            .last_progress_emit
+            .is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL);
+        if due {
+            self.push_progress();
+        }
+    }
+
+    fn reset_progress_gate(&mut self) {
+        self.progress_dirty = false;
+        self.emitted_stage = None;
+        self.last_progress_emit = None;
+    }
+
+    fn refuse_if_busy(&mut self) -> bool {
+        if !self.session.is_busy() {
+            return false;
+        }
+        self.session.set_message(MessageView::new("event.busy"));
+        self.emit_event();
+        true
+    }
+
+    fn abandon_job(&mut self) {
+        if let Some(job) = self.active.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        self.session.stop_running();
+        self.reset_progress_gate();
+    }
+
+    fn cancel_requested(&mut self) {
+        if let Some(job) = self.active.as_ref() {
+            job.cancel.store(true, Ordering::SeqCst);
+            return;
+        }
+        if self.session.autopick.is_some() || self.session.is_busy() {
+            self.reset_progress_gate();
+            self.session.finish_cancelled();
+            self.emit_event();
+        }
+    }
+
+    fn on_analysis_progress(&mut self, id: u64, stage: String, done: u32, total: u32) {
+        if self.active.as_ref().map(|job| job.id) != Some(id) {
+            return;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|job| job.cancel.load(Ordering::SeqCst))
+        {
+            return;
+        }
+        self.update_progress(&stage, done, total);
+    }
+
+    fn on_analysis_done(&mut self, id: u64, result: AnalysisResult) {
+        if self.active.as_ref().map(|job| job.id) != Some(id) {
+            return;
+        }
+        let cancelled = self
+            .active
+            .as_ref()
+            .is_some_and(|job| job.cancel.load(Ordering::SeqCst));
+        let missing = self
+            .active
+            .take()
+            .map(|job| job.missing)
+            .unwrap_or_default();
+        self.reset_progress_gate();
+        if cancelled {
+            self.session.finish_cancelled();
+            self.emit_event();
+            return;
+        }
+        match result {
+            AnalysisResult::Cancelled => {
+                self.session.finish_cancelled();
+                self.emit_event();
+            }
+            AnalysisResult::Pick(Ok(outcome)) => {
+                self.session.apply_auto(outcome);
+                if !missing.is_empty() {
+                    self.session.note(missing_message(&missing));
                 }
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
             }
+            AnalysisResult::Pick(Err(message)) => {
+                self.session.fail(message);
+                self.emit_event();
+            }
+            AnalysisResult::Locate(Ok(located)) => {
+                self.session
+                    .set_origin(located.origin, located.arrivals, located.fallback_1d);
+                self.viewports.note_event();
+                self.emit_event();
+                self.emit_frames();
+            }
+            AnalysisResult::Locate(Err(message)) => {
+                self.session.fail(message);
+                self.emit_event();
+            }
+            AnalysisResult::Magnitudes(magnitudes) => {
+                self.session.set_magnitudes(magnitudes);
+                self.emit_event();
+            }
+        }
+    }
+
+    fn store_picker(&mut self, method: PickMethod, picker: Arc<Picker>) {
+        match method {
+            PickMethod::PhaseNet if self.phasenet.is_none() => self.phasenet = Some(picker),
+            PickMethod::StaLta if self.stalta.is_none() => self.stalta = Some(picker),
+            _ => {}
+        }
+    }
+
+    fn next_job(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.job_seq = self.job_seq.wrapping_add(1);
+        (self.job_seq, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn launch(&mut self, id: u64, cancel: Arc<AtomicBool>, missing: Vec<Nslc>, job: AnalysisJob) {
+        self.active = Some(ActiveJob {
+            id,
+            cancel,
+            missing,
+        });
+        if self.analysis_tx.send(job).is_err() {
+            self.active = None;
+            self.reset_progress_gate();
+            self.session
+                .fail(MessageView::new("event.error").arg("text", "analysis worker has stopped"));
+            self.emit_event();
         }
     }
 
@@ -1696,108 +2049,45 @@ impl Actor {
         traces
     }
 
-    fn run_pick(&mut self, method: PickMethod) -> Result<AutoOutcome, MessageView> {
-        self.ensure_picker(method)?;
-        let Some((t0, t1)) = self.session.window() else {
-            return Err(MessageView::new("event.open_analyze_window"));
+    fn start_pick(&mut self, method: PickMethod, missing: Vec<Nslc>) {
+        let Some(window) = self.session.window() else {
+            self.session
+                .fail(MessageView::new("event.open_analyze_window"));
+            self.emit_event();
+            return;
+        };
+        let picker = match method {
+            PickMethod::PhaseNet => self.phasenet.clone(),
+            PickMethod::StaLta => self.stalta.clone(),
         };
         let traces = self.window_traces();
-        let instruments =
-            group_traces(&traces, Some((t0, t1)), &GroupConfig::default()).map_err(error_text)?;
-        if instruments.is_empty() {
-            return Err(missing_message(self.session.channels()));
+        let channels = self.session.channels().to_vec();
+        let stations = self.stations.clone();
+        let velocity = velocity_dir(self.cfg.data_dir.as_deref());
+        let delay = self.cfg.job_delay;
+        self.session.mark_pending("picking");
+        if method == PickMethod::PhaseNet && picker.is_none() {
+            self.update_progress("model", 0, 0);
+        } else {
+            self.update_progress("picking", 0, 0);
         }
-        let idx = StationIndex::new(self.stations.clone());
-        let picks = {
-            let picker = match method {
-                PickMethod::StaLta => self.stalta.as_ref(),
-                PickMethod::PhaseNet => self.phasenet.as_ref(),
-            }
-            .ok_or_else(|| MessageView::new("event.picker_not_built"))?;
-            auto_pick(
-                picker,
-                &instruments,
-                Some(&idx),
-                None,
-                &AutoPickConfig {
-                    keep_curves: false,
-                    ..AutoPickConfig::default()
-                },
-            )
-            .picks
-        };
-        self.associate_picks(picks, &idx)
+        let (id, cancel) = self.next_job();
+        let job = AnalysisJob::Pick(PickJob {
+            id,
+            method,
+            picker,
+            traces,
+            window,
+            channels,
+            stations,
+            velocity_dir: velocity,
+            cancel: Arc::clone(&cancel),
+            delay,
+        });
+        self.launch(id, cancel, missing, job);
     }
 
-    fn ensure_picker(&mut self, method: PickMethod) -> Result<(), MessageView> {
-        match method {
-            PickMethod::StaLta if self.stalta.is_none() => {
-                let picker = StaLtaPicker::new(StaLtaConfig::default()).map_err(error_text)?;
-                self.stalta = Some(Picker::from(picker));
-            }
-            PickMethod::PhaseNet if self.phasenet.is_none() => {
-                let net = PhaseNet::from_onnx_bytes(
-                    crate::assets::PHASENET_ONNX,
-                    PhaseNetConfig::default(),
-                )
-                .map_err(error_text)?;
-                self.phasenet = Some(Picker::from(net));
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn associate_picks(
-        &self,
-        picks: Vec<qn_core::Pick>,
-        stations: &StationIndex,
-    ) -> Result<AutoOutcome, MessageView> {
-        let total = picks.len();
-        if total == 0 {
-            return Ok(AutoOutcome {
-                picks,
-                rejected: 0,
-                events: 0,
-                start: None,
-            });
-        }
-        let model = self
-            .registry
-            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
-            .map_err(error_text)?;
-        let (list, _) = assoc_stations(&picks, stations);
-        let cfg = AssocConfig::default().around_stations(&list, 1.0);
-        let found =
-            associate(&picks, stations, model.layered.as_ref(), None, &cfg).map_err(error_text)?;
-        let events = found.len();
-        let Some(best) = found.into_iter().max_by(|a, b| {
-            a.score
-                .total_cmp(&b.score)
-                .then(a.picks.len().cmp(&b.picks.len()))
-        }) else {
-            return Ok(AutoOutcome {
-                picks: Vec::new(),
-                rejected: total,
-                events: 0,
-                start: None,
-            });
-        };
-        let rejected = total.saturating_sub(best.picks.len());
-        Ok(AutoOutcome {
-            picks: best.picks,
-            rejected,
-            events,
-            start: Some(Hypocenter {
-                time: best.origin_time,
-                lat: best.lat,
-                lon: best.lon,
-                depth_km: best.depth_km,
-            }),
-        })
-    }
-
-    fn locate(&mut self, model: String, station_terms: bool) {
+    fn start_locate(&mut self, model: String, station_terms: bool) {
         if let Some(why) = self.session.locate_block() {
             self.session.set_message(why);
             self.emit_event();
@@ -1833,42 +2123,28 @@ impl Actor {
                 }
             }
         };
-        let stations = StationIndex::new(self.stations.clone());
+        let fallback_1d = choice.is_3d() && resolved.tables_ready() == 0;
+        let event = self.session.event().clone();
+        let stations = self.stations.clone();
         let start = self.session.start();
-        match locate_with_model(
-            self.session.event(),
-            &stations,
-            &resolved,
-            &LocateConfig::default(),
+        let delay = self.cfg.job_delay;
+        self.session.mark_pending("locating");
+        self.update_progress("locating", 0, 0);
+        let (id, cancel) = self.next_job();
+        let job = AnalysisJob::Locate(LocateJob {
+            id,
+            event,
+            stations,
+            model: resolved,
             start,
-        ) {
-            Ok(origin) => {
-                let arrivals = theoretical_arrivals(&resolved, &origin.hypo, &stations)
-                    .into_iter()
-                    .map(|arrival| {
-                        (
-                            arrival.receiver_id,
-                            ArrivalMark {
-                                phase: arrival.phase.to_string(),
-                                time: arrival.time,
-                            },
-                        )
-                    })
-                    .collect();
-                let fallback = choice.is_3d() && resolved.tables_ready() == 0;
-                self.session.set_origin(origin, arrivals, fallback);
-                self.viewports.note_event();
-                self.emit_event();
-                self.emit_frames();
-            }
-            Err(err) => {
-                self.session.fail(error_text(err));
-                self.emit_event();
-            }
-        }
+            fallback_1d,
+            cancel: Arc::clone(&cancel),
+            delay,
+        });
+        self.launch(id, cancel, Vec::new(), job);
     }
 
-    fn compute_magnitudes(&mut self) {
+    fn start_magnitudes(&mut self) {
         if let Some(why) = self.session.magnitude_block() {
             self.session.set_message(why);
             self.emit_event();
@@ -1885,17 +2161,23 @@ impl Actor {
                 return;
             }
         };
+        let event = self.session.event().clone();
+        let stations = self.stations.clone();
         let traces = self.window_traces();
-        let magnitudes = compute_magnitudes(
-            self.session.event(),
-            &self.stations,
-            &traces,
-            Some(&resolved),
-            &[],
-            &MagnitudeConfig::default(),
-        );
-        self.session.set_magnitudes(magnitudes);
-        self.emit_event();
+        let delay = self.cfg.job_delay;
+        self.session.mark_pending("magnitudes");
+        self.update_progress("magnitudes", 0, 0);
+        let (id, cancel) = self.next_job();
+        let job = AnalysisJob::Magnitudes(MagnitudeJob {
+            id,
+            event,
+            stations,
+            traces,
+            model: resolved,
+            cancel: Arc::clone(&cancel),
+            delay,
+        });
+        self.launch(id, cancel, Vec::new(), job);
     }
 
     fn build_tables(&mut self) {
@@ -1976,6 +2258,14 @@ impl Actor {
 
     fn shutdown_threads(mut self, done_rx: Receiver<JobOut>) {
         self.stop_link();
+        if let Some(job) = self.active.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        let (dummy_analysis, _) = unbounded();
+        drop(std::mem::replace(&mut self.analysis_tx, dummy_analysis));
+        if let Some(thread) = self.analysis.take() {
+            let _ = thread.join();
+        }
         let (dummy, _) = unbounded();
         drop(std::mem::replace(&mut self.jobs, dummy));
         drop(done_rx);
@@ -1983,6 +2273,272 @@ impl Actor {
             let _ = worker.join();
         }
     }
+}
+
+fn analysis_worker(rx: Receiver<AnalysisJob>, tx: Sender<Msg>) {
+    while let Ok(job) = rx.recv() {
+        match job {
+            AnalysisJob::Pick(job) => run_pick_job(job, &tx),
+            AnalysisJob::Locate(job) => run_locate_job(job, &tx),
+            AnalysisJob::Magnitudes(job) => run_magnitude_job(job, &tx),
+        }
+    }
+}
+
+fn report(tx: &Sender<Msg>, id: u64, stage: &str, done: u32, total: u32) {
+    let _ = tx.send(Msg::AnalysisProgress {
+        id,
+        stage: stage.to_string(),
+        done,
+        total,
+    });
+}
+
+fn finish(tx: &Sender<Msg>, id: u64, result: AnalysisResult) {
+    let _ = tx.send(Msg::AnalysisDone { id, result });
+}
+
+/// `true` when the job should stop. The wait is the test delay, checked often
+/// so cancel and shutdown do not sit out the whole pause.
+fn cancelled_during(delay: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return cancel.load(Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(now)));
+    }
+}
+
+fn load_picker(method: PickMethod) -> Result<Arc<Picker>, MessageView> {
+    match method {
+        PickMethod::StaLta => {
+            let picker = StaLtaPicker::new(StaLtaConfig::default()).map_err(error_text)?;
+            Ok(Arc::new(Picker::from(picker)))
+        }
+        PickMethod::PhaseNet => {
+            let net =
+                PhaseNet::from_onnx_bytes(crate::assets::PHASENET_ONNX, PhaseNetConfig::default())
+                    .map_err(error_text)?;
+            Ok(Arc::new(Picker::from(net)))
+        }
+    }
+}
+
+fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
+    if cancelled_during(job.delay, &job.cancel) {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+        return;
+    }
+    let picker = if let Some(picker) = job.picker {
+        picker
+    } else {
+        if job.method == PickMethod::PhaseNet {
+            report(tx, job.id, "model", 0, 0);
+        }
+        if job.cancel.load(Ordering::SeqCst) {
+            finish(tx, job.id, AnalysisResult::Cancelled);
+            return;
+        }
+        match load_picker(job.method) {
+            Ok(picker) => {
+                let _ = tx.send(Msg::PickerReady {
+                    method: job.method,
+                    picker: Arc::clone(&picker),
+                });
+                if job.cancel.load(Ordering::SeqCst) {
+                    finish(tx, job.id, AnalysisResult::Cancelled);
+                    return;
+                }
+                picker
+            }
+            Err(message) => {
+                finish(tx, job.id, AnalysisResult::Pick(Err(message)));
+                return;
+            }
+        }
+    };
+    let instruments = match group_traces(&job.traces, Some(job.window), &GroupConfig::default()) {
+        Ok(instruments) => instruments,
+        Err(err) => {
+            finish(tx, job.id, AnalysisResult::Pick(Err(error_text(err))));
+            return;
+        }
+    };
+    if instruments.is_empty() {
+        finish(
+            tx,
+            job.id,
+            AnalysisResult::Pick(Err(missing_message(&job.channels))),
+        );
+        return;
+    }
+    if job.cancel.load(Ordering::SeqCst) {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+        return;
+    }
+    let total = as_u32(instruments.len());
+    report(tx, job.id, "picking", 0, total);
+    let index = StationIndex::new(job.stations);
+    let progress_tx = tx.clone();
+    let id = job.id;
+    let on_station = move |done: usize, total: usize| {
+        report(&progress_tx, id, "picking", as_u32(done), as_u32(total));
+    };
+    let picked = auto_pick_with(
+        &picker,
+        &instruments,
+        Some(&index),
+        None,
+        &AutoPickConfig {
+            keep_curves: false,
+            ..AutoPickConfig::default()
+        },
+        &PickControl {
+            on_station: Some(&on_station),
+            cancel: Some(&job.cancel),
+        },
+    );
+    if picked.cancelled || job.cancel.load(Ordering::SeqCst) {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+        return;
+    }
+    report(tx, job.id, "associating", 0, 0);
+    if job.cancel.load(Ordering::SeqCst) {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+        return;
+    }
+    match associate_picks(picked.picks, &index, &job.velocity_dir) {
+        Ok(_) if job.cancel.load(Ordering::SeqCst) => {
+            finish(tx, job.id, AnalysisResult::Cancelled);
+        }
+        Ok(outcome) => finish(tx, job.id, AnalysisResult::Pick(Ok(outcome))),
+        Err(_) if job.cancel.load(Ordering::SeqCst) => {
+            finish(tx, job.id, AnalysisResult::Cancelled);
+        }
+        Err(message) => finish(tx, job.id, AnalysisResult::Pick(Err(message))),
+    }
+}
+
+fn associate_picks(
+    picks: Vec<Pick>,
+    stations: &StationIndex,
+    velocity_dir: &Path,
+) -> Result<AutoOutcome, MessageView> {
+    let total = picks.len();
+    if total == 0 {
+        return Ok(AutoOutcome {
+            picks,
+            rejected: 0,
+            events: 0,
+            start: None,
+        });
+    }
+    let model = ModelRegistry::new(velocity_dir)
+        .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+        .map_err(error_text)?;
+    let (list, _) = assoc_stations(&picks, stations);
+    let cfg = AssocConfig::default().around_stations(&list, 1.0);
+    let found =
+        associate(&picks, stations, model.layered.as_ref(), None, &cfg).map_err(error_text)?;
+    let events = found.len();
+    let Some(best) = found.into_iter().max_by(|a, b| {
+        a.score
+            .total_cmp(&b.score)
+            .then(a.picks.len().cmp(&b.picks.len()))
+    }) else {
+        return Ok(AutoOutcome {
+            picks: Vec::new(),
+            rejected: total,
+            events: 0,
+            start: None,
+        });
+    };
+    let rejected = total.saturating_sub(best.picks.len());
+    Ok(AutoOutcome {
+        picks: best.picks,
+        rejected,
+        events,
+        start: Some(Hypocenter {
+            time: best.origin_time,
+            lat: best.lat,
+            lon: best.lon,
+            depth_km: best.depth_km,
+        }),
+    })
+}
+
+fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
+    if cancelled_during(job.delay, &job.cancel) {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+        return;
+    }
+    let stations = StationIndex::new(job.stations);
+    let located = locate_with_model(
+        &job.event,
+        &stations,
+        &job.model,
+        &LocateConfig::default(),
+        job.start,
+    );
+    if job.cancel.load(Ordering::SeqCst) {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+        return;
+    }
+    match located {
+        Ok(origin) => {
+            let arrivals = theoretical_arrivals(&job.model, &origin.hypo, &stations)
+                .into_iter()
+                .map(|arrival| {
+                    (
+                        arrival.receiver_id,
+                        ArrivalMark {
+                            phase: arrival.phase.to_string(),
+                            time: arrival.time,
+                        },
+                    )
+                })
+                .collect();
+            finish(
+                tx,
+                job.id,
+                AnalysisResult::Locate(Ok(Located {
+                    origin,
+                    arrivals,
+                    fallback_1d: job.fallback_1d,
+                })),
+            );
+        }
+        Err(err) => finish(tx, job.id, AnalysisResult::Locate(Err(error_text(err)))),
+    }
+}
+
+fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
+    if cancelled_during(job.delay, &job.cancel) {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+        return;
+    }
+    let magnitudes = compute_magnitudes(
+        &job.event,
+        &job.stations,
+        &job.traces,
+        Some(&job.model),
+        &[],
+        &MagnitudeConfig::default(),
+    );
+    if job.cancel.load(Ordering::SeqCst) {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+        return;
+    }
+    finish(tx, job.id, AnalysisResult::Magnitudes(magnitudes));
+}
+
+fn as_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 fn velocity_dir(base: Option<&Path>) -> PathBuf {

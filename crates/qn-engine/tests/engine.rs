@@ -41,6 +41,7 @@ fn test_config() -> EngineConfig {
         data_dir: None,
         // Refused immediately, so the suite never calls USGS.
         catalog_url: Some("http://127.0.0.1:1".into()),
+        job_delay: Duration::ZERO,
     }
 }
 

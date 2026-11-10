@@ -123,6 +123,16 @@ pub fn classify_window(
     }
 }
 
+/// Whether this channel's window counts as loaded.
+///
+/// Fully held, or known empty from the archive. A mix, a failure, or a gap
+/// still in flight does not count.
+pub fn channel_settled(spans: &[CoverageSpan]) -> bool {
+    !spans.is_empty()
+        && (spans.iter().all(|span| span.state == Coverage::Held)
+            || spans.iter().all(|span| span.state == Coverage::Empty))
+}
+
 /// RMS above 3 s, or quality D whose horizontal or vertical error was not determined.
 pub fn origin_unreliable(origin: &Origin) -> bool {
     !origin.rms.is_finite()
@@ -148,6 +158,19 @@ fn source_name(source: &PickSource) -> String {
         PickSource::StaLta => "sta_lta".into(),
         PickSource::Ml(name) => name.clone(),
     }
+}
+
+/// How far a running auto-pick, location, or magnitude has got.
+///
+/// `total == 0` means the stage has no count yet (the bar is indeterminate).
+/// Auto-pick reports `loading`, then `model` while PhaseNet is loaded the
+/// first time, then `picking`, then `associating`. Locate reports `locating`.
+/// Magnitudes report `magnitudes`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProgressView {
+    pub stage: String,
+    pub done: u32,
+    pub total: u32,
 }
 
 /// A sentence the frontend translates. `args` holds the variable parts.
@@ -183,8 +206,11 @@ pub struct EventView {
     /// Grid hypocentre from the last association, when one event was found.
     pub start: Option<HypoView>,
     pub prerequisites: PrerequisiteView,
-    /// `loading`, `picking`, `locating`, or `magnitudes`.
+    /// `loading` while waveforms or stations are still arriving, otherwise the
+    /// running job: `picking`, `locating`, or `magnitudes`.
     pub pending: Option<String>,
+    /// Set only while [`Self::pending`] is set. `None` when nothing is running.
+    pub progress: Option<ProgressView>,
     pub message: Option<MessageView>,
     pub rejected: Option<usize>,
     /// How many events association found on the last auto-pick.
@@ -303,6 +329,7 @@ pub struct EventSession {
     /// Association start for the next location.
     start: Option<Hypocenter>,
     pending: Option<String>,
+    progress: Option<ProgressView>,
     message: Option<MessageView>,
     rejected: Option<usize>,
     associated: Option<usize>,
@@ -324,6 +351,7 @@ impl Default for EventSession {
             undo: Undo::default(),
             start: None,
             pending: None,
+            progress: None,
             message: None,
             rejected: None,
             associated: None,
@@ -370,6 +398,7 @@ impl EventSession {
         self.undo.clear();
         self.start = None;
         self.pending = None;
+        self.progress = None;
         self.message = None;
         self.rejected = None;
         self.associated = None;
@@ -465,9 +494,40 @@ impl EventSession {
         self.pending = Some(job.into());
     }
 
+    pub fn set_progress(&mut self, stage: impl Into<String>, done: u32, total: u32) {
+        self.progress = Some(ProgressView {
+            stage: stage.into(),
+            done,
+            total,
+        });
+    }
+
+    pub fn progress(&self) -> Option<&ProgressView> {
+        self.progress.as_ref()
+    }
+
+    /// A job is waiting on data or running. Edits and further jobs are refused.
+    pub fn is_busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Drops the running-job flags without touching picks or the origin.
+    pub fn stop_running(&mut self) {
+        self.autopick = None;
+        self.pending = None;
+        self.progress = None;
+    }
+
+    /// The job was cancelled. Picks and the origin stay as they were.
+    pub fn finish_cancelled(&mut self) {
+        self.stop_running();
+        self.message = Some(MessageView::new("event.cancelled"));
+    }
+
     pub fn apply_auto(&mut self, outcome: AutoOutcome) {
         self.autopick = None;
         self.pending = None;
+        self.progress = None;
         self.rejected = Some(outcome.rejected);
         self.associated = Some(outcome.events);
         self.start = outcome.start;
@@ -513,6 +573,7 @@ impl EventSession {
     pub fn fail(&mut self, message: MessageView) {
         self.autopick = None;
         self.pending = None;
+        self.progress = None;
         self.message = Some(message);
     }
 
@@ -523,6 +584,7 @@ impl EventSession {
         fallback_1d: bool,
     ) {
         self.pending = None;
+        self.progress = None;
         self.fallback_1d = fallback_1d;
         self.arrivals = arrivals;
         self.event.origin = Some(origin);
@@ -531,6 +593,7 @@ impl EventSession {
 
     pub fn set_magnitudes(&mut self, magnitudes: Vec<Magnitude>) {
         self.pending = None;
+        self.progress = None;
         if magnitudes.is_empty() {
             self.message = Some(MessageView::new("event.no_magnitude"));
         } else {
@@ -602,6 +665,7 @@ impl EventSession {
             }),
             prerequisites: self.prerequisites(),
             pending: self.pending.clone(),
+            progress: self.progress.clone(),
             message: self.message.clone(),
             rejected: self.rejected,
             associated: self.associated,
@@ -633,6 +697,14 @@ impl EventSession {
     }
 
     fn prerequisites(&self) -> PrerequisiteView {
+        if self.pending.is_some() {
+            let busy = Some(MessageView::new("event.busy"));
+            return PrerequisiteView {
+                locate: busy.clone(),
+                autopick: busy.clone(),
+                magnitudes: busy,
+            };
+        }
         if self.mode != Mode::Analyze {
             let closed = Some(MessageView::new("event.open_analyze_window"));
             return PrerequisiteView {
@@ -1029,5 +1101,47 @@ mod tests {
         assert_eq!(session.view().tables, next);
         assert!(!session.tables_changed(next));
         assert_eq!(session.view().pending.as_deref(), Some("picking"));
+        assert!(session.view().progress.is_none());
+    }
+
+    #[test]
+    fn a_settled_channel_is_fully_held_or_known_empty() {
+        assert!(!channel_settled(&[]));
+        assert!(channel_settled(&[span(Coverage::Held)]));
+        assert!(channel_settled(&[span(Coverage::Empty)]));
+        assert!(!channel_settled(&[span(Coverage::Failed)]));
+        assert!(!channel_settled(&[
+            span(Coverage::Held),
+            span(Coverage::Empty)
+        ]));
+        assert!(!channel_settled(&[
+            span(Coverage::Held),
+            span(Coverage::Loading)
+        ]));
+        assert!(!channel_settled(&[span(Coverage::Unknown)]));
+    }
+
+    #[test]
+    fn a_running_job_is_busy_until_it_is_cancelled() {
+        let mut session = EventSession::default();
+        session.open(vec![nslc("NACB")], 0.0, 10.0);
+        session.mark_pending("locating");
+        session.set_progress("locating", 0, 0);
+        let view = session.view();
+        assert_eq!(view.pending.as_deref(), Some("locating"));
+        let progress = view.progress.unwrap();
+        assert_eq!(progress.stage, "locating");
+        assert_eq!(progress.total, 0);
+        assert_eq!(view.prerequisites.locate.unwrap().key, "event.busy");
+        assert_eq!(view.prerequisites.autopick.unwrap().key, "event.busy");
+        assert_eq!(view.prerequisites.magnitudes.unwrap().key, "event.busy");
+        session.place(nslc("NACB"), Phase::P, 1.0);
+        session.finish_cancelled();
+        let done = session.view();
+        assert!(done.pending.is_none());
+        assert!(done.progress.is_none());
+        assert_eq!(done.message.unwrap().key, "event.cancelled");
+        assert_eq!(done.picks.len(), 1, "cancelling does not drop picks");
+        assert!(done.prerequisites.locate.unwrap().key != "event.busy");
     }
 }

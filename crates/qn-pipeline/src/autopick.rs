@@ -7,6 +7,7 @@
 //! distance. PhaseNet can also return its probability curves, which the
 //! rescan step ([`crate::locate::RescanSource::Curves`]) reads.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use qn_core::{Hypocenter, Nslc, Phase, Pick, StationId, geo};
@@ -81,6 +82,22 @@ pub struct AutoPickResult {
     pub picks: Vec<Pick>,
     /// One entry per instrument given, in the same order.
     pub stations: Vec<StationPicks>,
+    /// Set when [`PickControl::cancel`] was raised. Instruments that had not
+    /// started were left unpicked.
+    pub cancelled: bool,
+}
+
+/// Progress and cancellation for [`auto_pick_with`].
+///
+/// `on_station` may run on several threads at once: picking is parallel, and
+/// the done count is an atomic counter. A set `cancel` flag skips instruments
+/// that have not started; an instrument already inside the picker finishes.
+#[derive(Default)]
+pub struct PickControl<'a> {
+    /// Called once per finished instrument with `(done, total)`.
+    pub on_station: Option<&'a (dyn Fn(usize, usize) + Sync)>,
+    /// When this flag is set, instruments that have not started are skipped.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 impl AutoPickResult {
@@ -151,11 +168,7 @@ fn pick_one(
 
 /// Picks every instrument in parallel (rayon's global pool).
 ///
-/// With `hint` (a known or preliminary hypocentre) and the station's
-/// coordinates in `stations`, the STA/LTA picker's S window is centred on
-/// the expected S − P at the station's epicentral distance; PhaseNet ignores
-/// the hint. Never fails as a whole: per-station errors are in
-/// [`StationPicks::error`].
+/// Same as [`auto_pick_with`] with no progress callback and no cancel flag.
 pub fn auto_pick(
     picker: &Picker,
     instruments: &[Instrument],
@@ -163,28 +176,94 @@ pub fn auto_pick(
     hint: Option<&Hypocenter>,
     cfg: &AutoPickConfig,
 ) -> AutoPickResult {
+    auto_pick_with(
+        picker,
+        instruments,
+        stations,
+        hint,
+        cfg,
+        &PickControl::default(),
+    )
+}
+
+/// Picks every instrument in parallel, reporting each one as it finishes.
+///
+/// With `hint` (a known or preliminary hypocentre) and the station's
+/// coordinates in `stations`, the STA/LTA picker's S window is centred on
+/// the expected S − P at the station's epicentral distance; PhaseNet ignores
+/// the hint. Never fails as a whole: per-station errors are in
+/// [`StationPicks::error`]. A set cancel flag skips instruments that have not
+/// started and sets [`AutoPickResult::cancelled`].
+pub fn auto_pick_with(
+    picker: &Picker,
+    instruments: &[Instrument],
+    stations: Option<&StationIndex>,
+    hint: Option<&Hypocenter>,
+    cfg: &AutoPickConfig,
+    control: &PickControl<'_>,
+) -> AutoPickResult {
+    let total = instruments.len();
+    let finished = AtomicUsize::new(0);
+    let skipped = AtomicBool::new(false);
     let distance = |inst: &Instrument| -> Option<f64> {
         let h = hint?;
         let s = stations?.get(&inst.station)?;
         let d = geo::distance_km(h.lat, h.lon, s.lat, s.lon);
         d.is_finite().then_some(d)
     };
-    let stations: Vec<StationPicks> = instruments
+    let picked: Vec<StationPicks> = instruments
         .par_iter()
-        .map(|inst| pick_one(picker, inst, distance(inst), cfg))
+        .map(|inst| {
+            if control
+                .cancel
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                skipped.store(true, Ordering::Release);
+                return skipped_station(inst);
+            }
+            let one = pick_one(picker, inst, distance(inst), cfg);
+            let done = finished.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(callback) = control.on_station {
+                callback(done, total);
+            }
+            one
+        })
         .collect();
-    let mut picks: Vec<Pick> = stations.iter().flat_map(|s| s.picks.clone()).collect();
+    let mut picks: Vec<Pick> = picked.iter().flat_map(|s| s.picks.clone()).collect();
     picks.sort_by(|a, b| {
         a.time
             .total_cmp(&b.time)
             .then_with(|| a.nslc.cmp(&b.nslc))
             .then(a.phase.cmp(&b.phase))
     });
-    AutoPickResult { picks, stations }
+    let cancelled = skipped.load(Ordering::Acquire)
+        || control
+            .cancel
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+    AutoPickResult {
+        picks,
+        stations: picked,
+        cancelled,
+    }
+}
+
+fn skipped_station(inst: &Instrument) -> StationPicks {
+    StationPicks {
+        station: inst.station.clone(),
+        instrument: inst.id(),
+        picks: Vec::new(),
+        error: None,
+        distance_km: None,
+        seconds: 0.0,
+        curves: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
     use qn_core::{Station, Trace};
     use qn_picker::{StaLtaConfig, StaLtaPicker, ThreeComponent};
@@ -297,10 +376,76 @@ mod tests {
         let d = r.stations[0].distance_km.unwrap();
         assert!((d - geo::distance_km(24.0, 121.0, 24.0, 121.2)).abs() < 1e-9);
         assert!(r.stations[1].distance_km.is_none());
+        let empty = auto_pick(&picker, &[], None, None, &AutoPickConfig::default());
+        assert!(empty.picks.is_empty());
+        assert!(!empty.cancelled);
+    }
+
+    #[test]
+    fn progress_reaches_every_station_and_cancel_skips_the_rest() {
+        let picker = Picker::from(StaLtaPicker::new(StaLtaConfig::default()).unwrap());
+        let insts = vec![inst("AAA", 1), inst("BBB", 2), inst("CCC", 5)];
+        let seen = Mutex::new(Vec::new());
+        let ran = auto_pick_with(
+            &picker,
+            &insts,
+            None,
+            None,
+            &AutoPickConfig::default(),
+            &PickControl {
+                on_station: Some(&|done, total| {
+                    seen.lock().expect("progress lock").push((done, total));
+                }),
+                cancel: None,
+            },
+        );
+        let calls = seen.lock().expect("progress lock").clone();
+        assert_eq!(calls.len(), insts.len());
+        assert!(calls.contains(&(insts.len(), insts.len())), "{calls:?}");
+        assert!(!ran.cancelled);
+        assert_eq!(ran.stations.len(), insts.len());
+        let plain = auto_pick(&picker, &insts, None, None, &AutoPickConfig::default());
+        assert!(!plain.cancelled);
+        assert_eq!(plain.picks, ran.picks);
+        assert_eq!(
+            plain
+                .stations
+                .iter()
+                .map(|station| &station.picks)
+                .collect::<Vec<_>>(),
+            ran.stations
+                .iter()
+                .map(|station| &station.picks)
+                .collect::<Vec<_>>()
+        );
+
+        let cancel = AtomicBool::new(true);
+        let stopped = auto_pick_with(
+            &picker,
+            &insts,
+            None,
+            None,
+            &AutoPickConfig::default(),
+            &PickControl {
+                on_station: Some(&|_done, _total| {
+                    seen.lock().expect("progress lock").push((0, 0));
+                }),
+                cancel: Some(&cancel),
+            },
+        );
+        assert!(stopped.cancelled);
+        assert!(stopped.picks.is_empty(), "a set cancel skips the picker");
+        assert_eq!(stopped.stations.len(), insts.len());
         assert!(
-            auto_pick(&picker, &[], None, None, &AutoPickConfig::default())
-                .picks
-                .is_empty()
+            stopped
+                .stations
+                .iter()
+                .all(|station| station.picks.is_empty() && station.error.is_none())
+        );
+        assert_eq!(
+            seen.lock().expect("progress lock").len(),
+            insts.len(),
+            "skipped instruments are not reported as finished"
         );
     }
 }

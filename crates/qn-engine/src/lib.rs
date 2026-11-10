@@ -17,8 +17,8 @@ mod viewport;
 mod xy;
 
 pub use event::{
-    AutoOutcome, EditResult, EventSession, EventView, PickMethod, WindowData, classify_window,
-    origin_unreliable,
+    AutoOutcome, EditResult, EventSession, EventView, PickMethod, ProgressView, WindowData,
+    classify_window, origin_unreliable,
 };
 pub use frame::{
     AxisTick, FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta,

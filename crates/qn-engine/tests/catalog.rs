@@ -66,6 +66,7 @@ fn catalog_config(url: &str) -> EngineConfig {
         problem_interval: Duration::from_secs(60),
         data_dir: None,
         catalog_url: Some(url.to_string()),
+        job_delay: Duration::ZERO,
     }
 }
 

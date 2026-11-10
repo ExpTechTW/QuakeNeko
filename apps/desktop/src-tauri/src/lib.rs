@@ -1221,6 +1221,8 @@ fn is_step_error(key: &str) -> bool {
     matches!(
         key,
         "event.error"
+            | "event.cancelled"
+            | "event.busy"
             | "event.no_earthquake"
             | "event.no_station_coordinates"
             | "event.no_channels"
@@ -1379,8 +1381,13 @@ fn wait_event(
                 .and_then(|view| view.get("pending"))
                 .and_then(Value::as_str)
                 .unwrap_or("none");
+            let stage = event
+                .as_ref()
+                .and_then(|view| view.pointer("/progress/stage"))
+                .and_then(Value::as_str)
+                .unwrap_or("none");
             eprintln!(
-                "eventcheck: waiting {step} pending={pending} loaded={} stations={}",
+                "eventcheck: waiting {step} pending={pending} stage={stage} loaded={} stations={}",
                 analyze_data_loaded(shell),
                 stations_ready(shell)
             );
@@ -1643,6 +1650,7 @@ enum EventCommand {
         station_terms: bool,
     },
     ComputeMagnitudes,
+    CancelJob,
     BuildTables3d,
     RefreshCatalog,
     AnalyzeCatalogEvent {
@@ -1709,6 +1717,7 @@ fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
             station_terms,
         },
         EventCommand::ComputeMagnitudes => EngineCommand::ComputeMagnitudes,
+        EventCommand::CancelJob => EngineCommand::CancelJob,
         EventCommand::BuildTables3d => EngineCommand::BuildTables3d,
         EventCommand::RefreshCatalog => EngineCommand::RefreshCatalog,
         EventCommand::AnalyzeCatalogEvent { id, channels } => {
@@ -2105,6 +2114,10 @@ mod tests {
         assert_eq!(
             command(json!({"type": "compute_magnitudes"})),
             EngineCommand::ComputeMagnitudes
+        );
+        assert_eq!(
+            command(json!({"type": "cancel_job"})),
+            EngineCommand::CancelJob
         );
         assert_eq!(
             command(json!({"type": "build_tables3d"})),

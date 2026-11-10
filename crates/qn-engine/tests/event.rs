@@ -36,6 +36,7 @@ fn test_config() -> EngineConfig {
         data_dir: None,
         // Refused immediately, so the suite never calls USGS.
         catalog_url: Some("http://127.0.0.1:1".into()),
+        job_delay: Duration::ZERO,
     }
 }
 
@@ -60,6 +61,55 @@ fn wait_view(
         }
     }
     panic!("timed out waiting for an event view, last {last:?}");
+}
+
+#[derive(Default)]
+struct StageWatch {
+    stages: Vec<String>,
+    picking_complete: bool,
+}
+
+fn watch_autopick(
+    rx: &Receiver<EngineEvent>,
+    timeout: Duration,
+    watch: &mut StageWatch,
+    release: Option<&AtomicBool>,
+) -> EventView {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(EngineEvent::EventChanged(view)) => {
+                if let Some(progress) = &view.progress {
+                    if watch.stages.last().map(String::as_str) != Some(progress.stage.as_str()) {
+                        watch.stages.push(progress.stage.clone());
+                    }
+                    if progress.stage == "picking"
+                        && progress.total > 0
+                        && progress.done == progress.total
+                    {
+                        watch.picking_complete = true;
+                    }
+                    if progress.stage == "loading"
+                        && let Some(flag) = release
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                last = Some(view.message.clone());
+                if view.pending.is_none() && view.associated.is_some() {
+                    return *view;
+                }
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    panic!(
+        "timed out waiting for auto-pick, last {last:?}, stages {:?}",
+        watch.stages
+    );
 }
 
 fn station_text() -> String {
@@ -461,8 +511,16 @@ fn event_20261108_1350_through_engine_commands() {
     channels.dedup();
     let payload = Arc::new(bytes);
     let stations = station_text();
+    // Hold the waveforms until auto-pick has reported `loading`, so the stage
+    // order does not depend on the archive answering first.
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&release);
     let http = MockHttp::spawn(Arc::new(move |req| {
         if req.target.contains("dataselect") {
+            let start = Instant::now();
+            while !gate.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             HttpReply::bytes(200, "application/vnd.fdsn.mseed", payload.as_ref().clone())
         } else if req.target.contains("station") {
             HttpReply::text(200, stations.as_str())
@@ -492,11 +550,22 @@ fn event_20261108_1350_through_engine_commands() {
         method: PickMethod::PhaseNet,
     })
     .unwrap();
-    let picked = wait_view(&events, Duration::from_secs(180), |view| {
-        view.pending.as_deref() != Some("loading")
-            && view.pending.as_deref() != Some("picking")
-            && view.associated.is_some()
-    });
+    let mut first = StageWatch::default();
+    let picked = watch_autopick(
+        &events,
+        Duration::from_secs(180),
+        &mut first,
+        Some(&release),
+    );
+    assert_eq!(
+        first.stages,
+        ["loading", "model", "picking", "associating"],
+        "auto-pick stages"
+    );
+    assert!(
+        first.picking_complete,
+        "picking should reach its instrument total"
+    );
     assert_eq!(picked.associated, Some(1), "{:?}", picked.message);
     assert!(picked.start.is_some(), "the association hypocentre is kept");
     let mut stations_hit: Vec<_> = picked.picks.iter().map(|pick| pick.nslc.clone()).collect();
@@ -571,13 +640,442 @@ fn event_20261108_1350_through_engine_commands() {
         method: PickMethod::PhaseNet,
     })
     .unwrap();
-    let noise = wait_view(&events, Duration::from_secs(180), |view| {
-        view.associated.is_some() && view.pending.is_none()
-    });
+    let mut second = StageWatch::default();
+    let noise = watch_autopick(&events, Duration::from_secs(180), &mut second, None);
+    assert!(
+        !second.stages.iter().any(|stage| stage == "model"),
+        "PhaseNet should stay loaded: {:?}",
+        second.stages
+    );
     assert_eq!(noise.associated, Some(0), "{:?}", noise.message);
     assert!(noise.picks.is_empty(), "{:?}", noise.picks);
     let message = noise.message.expect("an explicit result");
     assert_eq!(message.key, "event.no_earthquake", "{message:?}");
     assert!(noise.rejected.is_some(), "{message:?}");
+    eng.shutdown();
+}
+
+struct LocateBench {
+    eng: qn_engine::EngineHandle,
+    events: Receiver<EngineEvent>,
+    clock: Arc<ManualClock>,
+    _http: MockHttp,
+    _seedlink: MockSeedlink,
+}
+
+/// Three stations, four picks, and a locate that is allowed to run.
+fn locate_bench(delay: Duration) -> LocateBench {
+    let stations = "\
+TW|NACB|24.1738|121.5947|130|NACB|2000-01-01T00:00:00|
+TW|SSLB|23.7876|120.9540|450|SSLB|2000-01-01T00:00:00|
+TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
+"
+    .to_string();
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("station") {
+            HttpReply::text(200, stations.as_str())
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+    let seedlink = MockSeedlink::spawn(None, Vec::new());
+    let channels = ["NACB", "SSLB", "TPUB"]
+        .into_iter()
+        .map(|sta| Nslc::new("TW", sta, "", "BHZ"))
+        .collect::<Vec<_>>();
+    let clock = Arc::new(ManualClock::new(2_000.0));
+    let eng = Engine::spawn(
+        EngineConfig {
+            job_delay: delay,
+            ..test_config()
+        },
+        Arc::clone(&clock) as Arc<dyn EngineClock>,
+    );
+    let events = eng.events();
+    eng.send(EngineCommand::Connect(SourceConfig {
+        name: "mock".into(),
+        seedlink: seedlink.addr.clone(),
+        fdsn: http.url.clone(),
+        discover_taiwan: false,
+        streams: channels.clone(),
+    }))
+    .unwrap();
+    eng.send(EngineCommand::AnalyzeWindow {
+        channels: channels.clone(),
+        t0: 1_000.0,
+        t1: 1_100.0,
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got = 0usize;
+    while Instant::now() < deadline && got < 3 {
+        match events.recv_timeout(Duration::from_millis(30)) {
+            Ok(EngineEvent::StationsUpdated { stations }) => got = stations.len(),
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert_eq!(got, 3, "mock station list");
+    let picks = [
+        (channels[0].clone(), Phase::P, 1_010.0),
+        (channels[0].clone(), Phase::S, 1_016.0),
+        (channels[1].clone(), Phase::P, 1_012.0),
+        (channels[2].clone(), Phase::P, 1_014.0),
+    ];
+    for (nslc, phase, time) in picks {
+        eng.send(EngineCommand::PlacePick { nslc, phase, time })
+            .unwrap();
+    }
+    let _ = wait_view(&events, Duration::from_secs(2), |view| {
+        view.prerequisites.locate.is_none() && view.picks.len() == 4
+    });
+    LocateBench {
+        eng,
+        events,
+        clock,
+        _http: http,
+        _seedlink: seedlink,
+    }
+}
+
+fn live_row() -> ViewportSpec {
+    ViewportSpec {
+        id: "live".into(),
+        rows: vec![RowSpec {
+            nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+            kind: RowKind::Wave,
+        }],
+        window: TimeWindow::Live { span_s: 60.0 },
+        px_width: 400.0,
+        display: DisplayOptions::default(),
+    }
+}
+
+fn locked_commands() -> Vec<(&'static str, EngineCommand)> {
+    let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+    vec![
+        (
+            "place",
+            EngineCommand::PlacePick {
+                nslc: nslc.clone(),
+                phase: Phase::P,
+                time: 1_050.0,
+            },
+        ),
+        (
+            "move",
+            EngineCommand::MovePick {
+                nslc: nslc.clone(),
+                phase: Phase::P,
+                time: 1_011.0,
+            },
+        ),
+        (
+            "uncertainty",
+            EngineCommand::SetUncertainty {
+                nslc: nslc.clone(),
+                phase: Phase::P,
+                uncertainty: 0.4,
+            },
+        ),
+        (
+            "polarity",
+            EngineCommand::SetPolarity {
+                nslc: nslc.clone(),
+                phase: Phase::P,
+                polarity: Polarity::Down,
+            },
+        ),
+        (
+            "weight",
+            EngineCommand::SetWeight {
+                nslc: nslc.clone(),
+                phase: Phase::P,
+                weight: 2,
+            },
+        ),
+        (
+            "delete",
+            EngineCommand::DeletePick {
+                nslc: nslc.clone(),
+                phase: Phase::P,
+            },
+        ),
+        ("undo", EngineCommand::Undo),
+        ("redo", EngineCommand::Redo),
+        (
+            "autopick",
+            EngineCommand::AutoPick {
+                method: PickMethod::StaLta,
+            },
+        ),
+        (
+            "locate",
+            EngineCommand::Locate {
+                model: "taiwan_h14_1d".into(),
+                station_terms: false,
+            },
+        ),
+        ("magnitudes", EngineCommand::ComputeMagnitudes),
+    ]
+}
+
+#[test]
+fn a_locate_job_reports_progress_and_keeps_the_engine_responsive() {
+    let bench = locate_bench(Duration::from_millis(2_500));
+    bench
+        .eng
+        .send(EngineCommand::SetViewport(live_row()))
+        .unwrap();
+    let drained = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < drained {
+        let _ = bench.events.recv_timeout(Duration::from_millis(20));
+    }
+    bench
+        .eng
+        .send(EngineCommand::Locate {
+            model: "taiwan_h14_1d".into(),
+            station_terms: false,
+        })
+        .unwrap();
+    let started = wait_view(&bench.events, Duration::from_secs(2), |view| {
+        view.pending.as_deref() == Some("locating")
+            && view
+                .progress
+                .as_ref()
+                .is_some_and(|progress| progress.stage == "locating" && progress.total == 0)
+            && view.origin.is_none()
+    });
+    let picks = started.picks.clone();
+    assert_eq!(
+        started
+            .prerequisites
+            .locate
+            .as_ref()
+            .map(|m| m.key.as_str()),
+        Some("event.busy")
+    );
+    assert_eq!(
+        started
+            .prerequisites
+            .autopick
+            .as_ref()
+            .map(|m| m.key.as_str()),
+        Some("event.busy")
+    );
+    assert_eq!(
+        started
+            .prerequisites
+            .magnitudes
+            .as_ref()
+            .map(|m| m.key.as_str()),
+        Some("event.busy")
+    );
+    for (name, command) in locked_commands() {
+        bench.eng.send(command).unwrap();
+        let refused = wait_view(&bench.events, Duration::from_secs(2), |view| {
+            view.message
+                .as_ref()
+                .is_some_and(|message| message.key == "event.busy")
+                && view.picks == picks
+                && view.origin.is_none()
+                && view.pending.as_deref() == Some("locating")
+        });
+        assert_eq!(
+            refused
+                .prerequisites
+                .locate
+                .as_ref()
+                .map(|m| m.key.as_str()),
+            Some("event.busy"),
+            "{name}"
+        );
+        assert_eq!(
+            refused
+                .prerequisites
+                .autopick
+                .as_ref()
+                .map(|m| m.key.as_str()),
+            Some("event.busy"),
+            "{name}"
+        );
+        assert_eq!(
+            refused
+                .prerequisites
+                .magnitudes
+                .as_ref()
+                .map(|m| m.key.as_str()),
+            Some("event.busy"),
+            "{name}"
+        );
+    }
+    // Move the live window after the edits were refused, so a frame has to be
+    // drawn while the locate job is still inside its delay.
+    bench.clock.set(bench.clock.get() + 5.0);
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut frames = 0usize;
+    let mut stats = 0usize;
+    while Instant::now() < deadline {
+        match bench.events.recv_timeout(Duration::from_millis(30)) {
+            Ok(EngineEvent::Frame(_)) => frames += 1,
+            Ok(EngineEvent::Stats(_)) => stats += 1,
+            Ok(EngineEvent::EventChanged(view)) => {
+                assert!(
+                    view.origin.is_none(),
+                    "locate finished before the delay elapsed"
+                );
+                assert_eq!(view.picks, picks);
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(frames >= 1, "frames kept arriving during the job");
+    assert!(stats >= 1, "stats kept arriving during the job");
+    let located = wait_view(&bench.events, Duration::from_secs(8), |view| {
+        view.origin.is_some()
+    });
+    assert_eq!(located.picks, picks);
+    assert!(located.pending.is_none());
+    assert!(located.progress.is_none());
+    bench.eng.shutdown();
+}
+
+#[test]
+fn cancel_job_leaves_the_picks_and_reports_cancelled() {
+    let bench = locate_bench(Duration::from_millis(1_500));
+    bench
+        .eng
+        .send(EngineCommand::Locate {
+            model: "taiwan_h14_1d".into(),
+            station_terms: false,
+        })
+        .unwrap();
+    let started = wait_view(&bench.events, Duration::from_secs(2), |view| {
+        view.pending.as_deref() == Some("locating") && view.origin.is_none()
+    });
+    let picks = started.picks.clone();
+    bench.eng.send(EngineCommand::CancelJob).unwrap();
+    let cancelled = wait_view(&bench.events, Duration::from_secs(3), |view| {
+        view.message
+            .as_ref()
+            .is_some_and(|message| message.key == "event.cancelled")
+    });
+    assert!(cancelled.pending.is_none());
+    assert!(cancelled.progress.is_none());
+    assert!(cancelled.origin.is_none());
+    assert_eq!(cancelled.picks, picks);
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::EventChanged(view)) =
+            bench.events.recv_timeout(Duration::from_millis(30))
+        {
+            assert!(view.origin.is_none(), "a cancelled locate was applied");
+            assert_eq!(view.picks, picks);
+        }
+    }
+    bench.eng.shutdown();
+}
+
+#[test]
+fn close_event_drops_a_locate_that_is_still_running() {
+    let bench = locate_bench(Duration::from_millis(1_500));
+    bench
+        .eng
+        .send(EngineCommand::Locate {
+            model: "taiwan_h14_1d".into(),
+            station_terms: false,
+        })
+        .unwrap();
+    let _ = wait_view(&bench.events, Duration::from_secs(2), |view| {
+        view.pending.as_deref() == Some("locating")
+    });
+    bench.eng.send(EngineCommand::CloseEvent).unwrap();
+    let closed = wait_view(&bench.events, Duration::from_secs(2), |view| {
+        view.mode == "monitor"
+    });
+    assert!(closed.origin.is_none());
+    assert!(closed.picks.is_empty());
+    assert!(closed.pending.is_none());
+    assert!(closed.progress.is_none());
+    let deadline = Instant::now() + Duration::from_millis(1_800);
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::EventChanged(view)) =
+            bench.events.recv_timeout(Duration::from_millis(30))
+        {
+            assert_eq!(view.mode, "monitor");
+            assert!(view.origin.is_none(), "a stale locate was applied");
+            assert!(view.picks.is_empty());
+            assert_ne!(
+                view.message.as_ref().map(|message| message.key.as_str()),
+                Some("event.cancelled")
+            );
+        }
+    }
+    bench.eng.shutdown();
+}
+
+#[test]
+fn build_tables_still_runs_while_a_job_is_pending() {
+    let clock = Arc::new(ManualClock::new(2_000.0));
+    let eng = Engine::spawn(
+        EngineConfig {
+            job_delay: Duration::from_millis(1_500),
+            ..test_config()
+        },
+        Arc::clone(&clock) as Arc<dyn EngineClock>,
+    );
+    let events = eng.events();
+    let channels = ["NACB", "SSLB", "TPUB"]
+        .into_iter()
+        .map(|sta| Nslc::new("TW", sta, "", "BHZ"))
+        .collect::<Vec<_>>();
+    eng.send(EngineCommand::AnalyzeWindow {
+        channels: channels.clone(),
+        t0: 1_000.0,
+        t1: 1_100.0,
+    })
+    .unwrap();
+    let picks = [
+        (channels[0].clone(), Phase::P, 1_010.0),
+        (channels[0].clone(), Phase::S, 1_016.0),
+        (channels[1].clone(), Phase::P, 1_012.0),
+        (channels[2].clone(), Phase::P, 1_014.0),
+    ];
+    for (nslc, phase, time) in picks {
+        eng.send(EngineCommand::PlacePick { nslc, phase, time })
+            .unwrap();
+    }
+    let ready = wait_view(&events, Duration::from_secs(2), |view| {
+        view.picks.len() == 4 && view.prerequisites.locate.is_none()
+    });
+    let picks = ready.picks.clone();
+    eng.send(EngineCommand::Locate {
+        model: "taiwan_h14_1d".into(),
+        station_terms: false,
+    })
+    .unwrap();
+    let _ = wait_view(&events, Duration::from_secs(2), |view| {
+        view.pending.as_deref() == Some("locating")
+    });
+    // No station metadata, so this does not queue a 3-D build. It must still
+    // run, rather than come back as event.busy.
+    eng.send(EngineCommand::BuildTables3d).unwrap();
+    let tables = wait_view(&events, Duration::from_secs(2), |view| {
+        view.message
+            .as_ref()
+            .is_some_and(|message| message.key == "event.no_stations_for_tables")
+    });
+    assert_eq!(tables.pending.as_deref(), Some("locating"));
+    assert_eq!(tables.picks, picks);
+    assert!(tables.origin.is_none());
+    eng.send(EngineCommand::CancelJob).unwrap();
+    let cancelled = wait_view(&events, Duration::from_secs(3), |view| {
+        view.message
+            .as_ref()
+            .is_some_and(|message| message.key == "event.cancelled")
+    });
+    assert_eq!(cancelled.picks, picks);
+    assert!(cancelled.origin.is_none());
     eng.shutdown();
 }

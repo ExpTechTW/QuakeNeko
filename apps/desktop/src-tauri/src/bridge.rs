@@ -21,7 +21,8 @@ use tungstenite::protocol::WebSocket;
 use tungstenite::{Error, Message, accept};
 
 use super::{
-    Mode, OutputItem, OutputSink, Shell, replay_last_notice, replay_retained, replay_status, spawn_forwarder,
+    Mode, OutputItem, OutputSink, Shell, replay_last_notice, replay_retained, replay_status,
+    spawn_forwarder,
 };
 
 /// How often a blocked read returns so queued frames can be written.
