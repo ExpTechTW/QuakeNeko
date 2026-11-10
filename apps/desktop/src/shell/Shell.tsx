@@ -14,7 +14,13 @@ import {
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { useTheme } from "@/components/theme-provider.tsx"
-import type { Nslc, Station } from "@/engine/client.ts"
+import type {
+  CatalogItem,
+  CatalogView,
+  EventCommand,
+  Nslc,
+  Station,
+} from "@/engine/client.ts"
 import type { SessionState } from "@/engine/session.ts"
 import {
   LOCALES,
@@ -23,6 +29,7 @@ import {
   writeLocale,
   type Locale,
 } from "@/i18n/index.ts"
+import { fixed, localStamp } from "@/event/format.ts"
 import { formatClock } from "@/wave/interact.ts"
 import { cn } from "cn"
 
@@ -43,6 +50,8 @@ export function Shell({
   onQuit,
   onLive,
   onAddChannel,
+  channels,
+  onEvent,
   mode,
   onMonitor,
   onAnalyze,
@@ -58,6 +67,8 @@ export function Shell({
   onQuit: () => void
   onLive: () => void
   onAddChannel: (nslc: Nslc) => void
+  channels: Nslc[]
+  onEvent: (command: EventCommand) => void
   mode: Mode
   onMonitor: () => void
   onAnalyze: () => void
@@ -344,7 +355,13 @@ export function Shell({
                   </div>
                 ) : null}
                 {drawer === "catalog" ? (
-                  <p className="p-3 text-sm text-muted-foreground">{t("catalog.empty")}</p>
+                  <CatalogDrawer
+                    locale={locale}
+                    catalog={session.catalog}
+                    channels={channels}
+                    onEvent={onEvent}
+                    onClose={() => setDrawer(null)}
+                  />
                 ) : null}
                 {drawer === "log" ? (
                   <div className="min-h-0 flex-1 overflow-y-auto p-2 text-xs">
@@ -466,6 +483,134 @@ export function Shell({
         ) : null}
       </div>
     </Tooltip.Provider>
+  )
+}
+
+function CatalogDrawer({
+  locale,
+  catalog,
+  channels,
+  onEvent,
+  onClose,
+}: {
+  locale: Locale
+  catalog: CatalogView | null
+  channels: Nslc[]
+  onEvent: (command: EventCommand) => void
+  onClose: () => void
+}) {
+  const t = (key: string) => translate(locale, key)
+  const loadingEmpty = catalog?.state === "loading" && catalog.items.length === 0
+  const status = loadingEmpty
+    ? t("catalog.loading")
+    : catalog?.message
+      ? fill(t(catalog.message.key), catalog.message.args)
+      : fill(t("catalog.updated_at"), {
+          time: localStamp(catalog?.fetched_at ?? null, OFFSET_S),
+        })
+  const noChannels = channels.length === 0
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-start gap-2 border-b px-3 py-2">
+        <p
+          data-ui="label"
+          className="min-w-0 flex-1 text-xs break-words text-muted-foreground"
+        >
+          {t("catalog.source")}
+        </p>
+        <Button
+          data-ui="control"
+          size="xs"
+          variant="outline"
+          className="shrink-0"
+          disabled={catalog?.state === "loading"}
+          onClick={() => onEvent({ type: "refresh_catalog" })}
+        >
+          {t("catalog.refresh")}
+        </Button>
+      </div>
+      <p
+        data-ui="label"
+        data-catalog-status
+        className={
+          catalog?.message
+            ? "px-3 py-1.5 text-xs break-words text-destructive"
+            : "px-3 py-1.5 text-xs break-words text-muted-foreground"
+        }
+      >
+        {status}
+      </p>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {catalog?.state === "ready" && catalog.items.length === 0 ? (
+          <p data-ui="label" className="px-3 py-2 text-sm text-muted-foreground">
+            {t("catalog.none")}
+          </p>
+        ) : (
+          catalog?.items.map((item) => (
+            <CatalogRow
+              key={item.id}
+              item={item}
+              locale={locale}
+              disabled={noChannels}
+              onOpen={() => {
+                onEvent({
+                  type: "analyze_catalog_event",
+                  id: item.id,
+                  channels,
+                })
+                onClose()
+              }}
+            />
+          ))
+        )}
+      </div>
+    </div>
+  )
+}
+
+function CatalogRow({
+  item,
+  locale,
+  disabled,
+  onOpen,
+}: {
+  item: CatalogItem
+  locale: Locale
+  disabled: boolean
+  onOpen: () => void
+}) {
+  const t = (key: string) => translate(locale, key)
+  const magnitude =
+    item.magnitude === null || !Number.isFinite(item.magnitude)
+      ? "\u2014"
+      : `M${item.magnitude.toFixed(1)}`
+  const depth =
+    item.depth_km === null || !Number.isFinite(item.depth_km)
+      ? "\u2014"
+      : fill(t("catalog.depth"), { km: fixed(item.depth_km, 1) })
+  return (
+    <span
+      title={disabled ? t("catalog.need_channels") : undefined}
+      className="block min-w-0"
+    >
+      <button
+        type="button"
+        data-ui="control"
+        data-catalog={item.id}
+        disabled={disabled}
+        className="flex w-full min-w-0 flex-col gap-0.5 border-b px-3 py-2 text-left disabled:opacity-50"
+        onClick={onOpen}
+      >
+        <span className="flex min-w-0 items-baseline gap-2 text-sm">
+          <span className="tabular-nums">{magnitude}</span>
+          <span className="whitespace-nowrap text-muted-foreground">
+            {localStamp(item.time, OFFSET_S)}
+          </span>
+        </span>
+        <span className="min-w-0 text-sm break-words">{item.place}</span>
+        <span className="text-xs text-muted-foreground">{depth}</span>
+      </button>
+    </span>
   )
 }
 

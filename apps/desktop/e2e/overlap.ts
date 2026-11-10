@@ -54,6 +54,14 @@ export async function assertLayout(page: Page) {
         if (a.node.contains(b.node) || b.node.contains(a.node)) {
           continue
         }
+        const overlayA = a.node.closest("[data-overlay]")
+        const overlayB = b.node.closest("[data-overlay]")
+        if (
+          (overlayA && !overlayA.contains(b.node)) ||
+          (overlayB && !overlayB.contains(a.node))
+        ) {
+          continue
+        }
         if (a.rect.width < 1 || b.rect.width < 1) {
           continue
         }

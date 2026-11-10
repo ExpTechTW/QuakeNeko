@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 
-import { fixed, qualityText, signed, utcStamp } from "./format.ts"
+import { fixed, localStamp, qualityText, signed, utcStamp } from "./format.ts"
 
 it("formats determined numbers and leaves the rest as an em dash", () => {
   expect(fixed(1.234, 2)).toBe("1.23")
@@ -24,6 +24,14 @@ it("stamps known UTC epochs, including a leap day", () => {
   expect(utcStamp(0)).toBe("1970-01-01 00:00:00.000 UTC")
   expect(utcStamp(1_709_164_800)).toBe("2024-02-29 00:00:00.000 UTC")
   expect(utcStamp(1_794_145_828.031)).toBe("2026-11-08 13:50:28.031 UTC")
+})
+
+it("stamps local time with a fixed offset", () => {
+  expect(localStamp(null, 0)).toBe("\u2014")
+  expect(localStamp(Number.NaN, 0)).toBe("\u2014")
+  expect(localStamp(0, 0)).toBe("1970-01-01 00:00:00")
+  expect(localStamp(1_709_164_800, 8 * 3600)).toBe("2024-02-29 08:00:00")
+  expect(localStamp(1_794_145_828.031, 8 * 3600)).toBe("2026-11-08 21:50:28")
 })
 
 it("appends fit and geometry only when both are A–D", () => {

@@ -35,6 +35,49 @@ it("keeps status, stats and stations from engine notices", () => {
   expect(state.stations).toHaveLength(1)
 })
 
+it("stores the catalogue and a later notice replaces it", () => {
+  const first = {
+    id: "us1",
+    time: 1_700_000_000,
+    lat: 23,
+    lon: 121,
+    depth_km: 10,
+    magnitude: 4.2,
+    mag_type: "mb",
+    place: "Hualien",
+  }
+  const second = {
+    ...first,
+    id: "us2",
+    magnitude: null,
+    depth_km: null,
+    mag_type: null,
+    place: "Taitung",
+  }
+  let state = reduceNotice(initialSession, {
+    type: "catalog",
+    catalog: {
+      state: "ready",
+      items: [first],
+      fetched_at: 1_700_000_100,
+      message: null,
+    },
+  })
+  expect(state.catalog?.items.map((item) => item.id)).toEqual(["us1"])
+  state = reduceNotice(state, {
+    type: "catalog",
+    catalog: {
+      state: "failed",
+      items: [second, first],
+      fetched_at: 1_700_000_100,
+      message: { key: "catalog.fetch_failed", args: { text: "down" } },
+    },
+  })
+  expect(state.catalog?.state).toBe("failed")
+  expect(state.catalog?.items.map((item) => item.id)).toEqual(["us2", "us1"])
+  expect(state.catalog?.message?.key).toBe("catalog.fetch_failed")
+})
+
 it("adds a channel once", () => {
   const nslc = { net: "TW", sta: "NACB", loc: "", cha: "BHZ" }
   const once = addRow([], nslc)

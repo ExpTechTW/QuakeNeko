@@ -90,6 +90,8 @@ export type EventCommand =
   | { type: "locate"; model: string; station_terms: boolean }
   | { type: "compute_magnitudes" }
   | { type: "build_tables3d" }
+  | { type: "refresh_catalog" }
+  | { type: "analyze_catalog_event"; id: string; channels: Nslc[] }
 
 export interface MessageView {
   key: string
@@ -169,6 +171,26 @@ export interface EventView {
   fallback_1d: boolean
 }
 
+/** One catalogue earthquake. Missing numbers arrive as JSON null. */
+export interface CatalogItem {
+  id: string
+  time: number
+  lat: number
+  lon: number
+  depth_km: number | null
+  magnitude: number | null
+  mag_type: string | null
+  place: string
+}
+
+/** The latest catalogue notice. `items` stay in the order the engine sent. */
+export interface CatalogView {
+  state: string
+  items: CatalogItem[]
+  fetched_at: number | null
+  message: MessageView | null
+}
+
 export type EngineNotice =
   | { type: "status"; source: string; phase: string; detail: string }
   | { type: "stations"; stations: Station[] }
@@ -184,6 +206,7 @@ export type EngineNotice =
     }
   | { type: "problem"; message: string }
   | { type: "event"; event: EventView }
+  | { type: "catalog"; catalog: CatalogView }
 
 export interface DrawReport {
   rows: number

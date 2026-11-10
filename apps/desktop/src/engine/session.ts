@@ -1,4 +1,5 @@
 import type {
+  CatalogView,
   EngineNotice,
   Nslc,
   RowSpec,
@@ -15,6 +16,7 @@ export interface SessionState {
   ntpSynced: boolean
   stations: Station[]
   problems: string[]
+  catalog: CatalogView | null
 }
 
 export const initialSession: SessionState = {
@@ -27,6 +29,7 @@ export const initialSession: SessionState = {
   ntpSynced: false,
   stations: [],
   problems: [],
+  catalog: null,
 }
 
 export function reduceNotice(
@@ -56,6 +59,8 @@ export function reduceNotice(
         ...state,
         problems: [...state.problems, event.message].slice(-200),
       }
+    case "catalog":
+      return { ...state, catalog: event.catalog }
     default:
       return state
   }

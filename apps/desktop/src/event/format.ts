@@ -18,6 +18,31 @@ export function signed(value: number | null, digits: number): string {
   return value < 0 ? `${MINUS}${text}` : `+${text}`
 }
 
+/** `YYYY-MM-DD HH:MM:SS` at a fixed offset from UTC, or an em dash. */
+export function localStamp(epoch: number | null, offsetSeconds: number): string {
+  if (
+    epoch === null ||
+    !Number.isFinite(epoch) ||
+    !Number.isFinite(offsetSeconds)
+  ) {
+    return DASH
+  }
+  let seconds = Math.round(epoch + offsetSeconds)
+  const day = 86_400
+  let days = Math.floor(seconds / day)
+  let sod = seconds - days * day
+  if (sod < 0) {
+    days -= 1
+    sod += day
+  }
+  const date = civilFromDays(days)
+  const ss = sod % 60
+  const mm = Math.floor(sod / 60) % 60
+  const hh = Math.floor(sod / 3600)
+  const pad = (n: number, width: number) => String(n).padStart(width, "0")
+  return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}`
+}
+
 /** `YYYY-MM-DD HH:MM:SS.sss UTC` from a UTC epoch, or an em dash. */
 export function utcStamp(epoch: number | null): string {
   if (epoch === null || !Number.isFinite(epoch)) {

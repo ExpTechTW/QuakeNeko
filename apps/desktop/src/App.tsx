@@ -5,6 +5,7 @@ import {
   taiwanBhzRows,
   type EngineClient,
   type EngineNotice,
+  type EventCommand,
   type EventView,
   type RowSpec,
   type TimeWindow,
@@ -59,7 +60,10 @@ export function App({
   const [heliFrame, setHeliFrame] = useState<Frame | null>(null)
   const [heliArrivedAt, setHeliArrivedAt] = useState(0)
   const [width, setWidth] = useState(0)
-  const [rows, setRows] = useState<RowSpec[]>(() => taiwanBhzRows())
+  const [rows, setRows] = useState<RowSpec[]>(() => {
+    const params = new URLSearchParams(location.search)
+    return params.get("rows") === "0" ? [] : taiwanBhzRows()
+  })
   const [filter, setFilter] = useState<WaveFilter>("none")
   const [timeWindow, setTimeWindow] = useState<TimeWindow>(() => {
     const params = new URLSearchParams(location.search)
@@ -182,6 +186,10 @@ export function App({
       }}
       onLive={() => setTimeWindow({ kind: "live", span_s: LIVE_SPAN_S })}
       onAddChannel={(nslc) => setRows((current) => addRow(current, nslc))}
+      channels={rows.map((row) => row.nslc)}
+      onEvent={(command: EventCommand) => {
+        void engine.event(command)
+      }}
       mode={analyzing ? "analyze" : "monitor"}
       onMonitor={() => {
         void engine.event({ type: "close_event" })
