@@ -20,7 +20,9 @@ import {
   type SessionState,
 } from "@/engine/session.ts"
 import { isLocale, readLocale, type Locale } from "@/i18n/index.ts"
+import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Inspector } from "@/event/Inspector.tsx"
+import { applySavedNtpHost, writeNtpHost } from "@/engine/ntp.ts"
 import { MapStage } from "@/map/MapStage.tsx"
 import { Shell } from "@/shell/Shell.tsx"
 import { ViewBar, type StageView } from "@/shell/ViewBar.tsx"
@@ -31,7 +33,6 @@ import { cn } from "cn"
 const VIEWPORT = "main"
 const LIVE_SPAN_S = 120
 const MIN_QUERY_SPAN_S = 5
-const TAIWAN_OFFSET_S = 8 * 3600
 
 function useDebounced(value: number, delay: number): number {
   const [debounced, setDebounced] = useState(value)
@@ -50,6 +51,7 @@ export function App({
   locale?: Locale
 }) {
   const engine = useMemo(() => client ?? new TauriEngine(), [client])
+  const { offsetSeconds } = useTimeZone()
   const [locale, setLocale] = useState<Locale>(
     () => forcedLocale ?? readLocale()
   )
@@ -107,6 +109,10 @@ export function App({
   }, [engine])
 
   useEffect(() => {
+    applySavedNtpHost(engine)
+  }, [engine])
+
+  useEffect(() => {
     let cancelled = false
     void engine.subscribeFrames((bytes) => {
       if (cancelled) {
@@ -153,14 +159,14 @@ export function App({
         window: shownWindow,
         px_width: pxWidth,
         display: {
-          utc_offset_secs: TAIWAN_OFFSET_S,
+          utc_offset_secs: offsetSeconds,
           filter,
           axis_px_width: pxWidth / (window.devicePixelRatio || 1),
         },
       })
     }, 40)
     return () => window.clearTimeout(id)
-  }, [engine, filter, pxWidth, rows, shownWindow])
+  }, [engine, filter, offsetSeconds, pxWidth, rows, shownWindow])
 
   useEffect(() => {
     return () => {
@@ -189,6 +195,11 @@ export function App({
       channels={rows.map((row) => row.nslc)}
       onEvent={(command: EventCommand) => {
         void engine.event(command)
+      }}
+      onSetNtp={async (host) => {
+        const trimmed = host.trim()
+        await engine.setNtpServer(trimmed)
+        writeNtpHost(trimmed)
       }}
       mode={analyzing ? "analyze" : "monitor"}
       onMonitor={() => {

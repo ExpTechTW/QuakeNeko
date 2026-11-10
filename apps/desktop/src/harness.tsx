@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client"
 import "./index.css"
 import App from "./App.tsx"
 import { ThemeProvider } from "@/components/theme-provider.tsx"
+import { TimeZoneProvider } from "@/components/timezone-provider.tsx"
 import { MockEngine } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { isLocale, type Locale } from "@/i18n/index.ts"
@@ -35,7 +36,9 @@ window.__QN_ENGINE = engine
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ThemeProvider defaultTheme={theme}>
-      <App client={engine} locale={locale} />
+      <TimeZoneProvider>
+        <App client={engine} locale={locale} />
+      </TimeZoneProvider>
     </ThemeProvider>
   </StrictMode>
 )

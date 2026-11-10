@@ -1,10 +1,8 @@
+import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import type { EventView, Nslc } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { localClock, parseNslc } from "./format.ts"
-
-/** Same Taiwan offset the wave clock uses. */
-const OFFSET_S = 8 * 3600
 
 export function PickList({
   picks,
@@ -15,6 +13,7 @@ export function PickList({
   t: (key: string) => string
   onDelete: (nslc: Nslc, phase: "P" | "S") => void
 }) {
+  const { offsetSeconds } = useTimeZone()
   if (picks.length === 0) {
     return null
   }
@@ -34,7 +33,13 @@ export function PickList({
       </p>
       <ul data-pick-list className="max-h-52 min-w-0 overflow-y-auto">
         {picks.map((pick, index) => (
-          <PickRow key={index} pick={pick} t={t} onDelete={onDelete} />
+          <PickRow
+            key={index}
+            pick={pick}
+            offsetSeconds={offsetSeconds}
+            t={t}
+            onDelete={onDelete}
+          />
         ))}
       </ul>
     </div>
@@ -43,10 +48,12 @@ export function PickList({
 
 function PickRow({
   pick,
+  offsetSeconds,
   t,
   onDelete,
 }: {
   pick: EventView["picks"][number]
+  offsetSeconds: number
   t: (key: string) => string
   onDelete: (nslc: Nslc, phase: "P" | "S") => void
 }) {
@@ -54,7 +61,7 @@ function PickRow({
   const phase = pick.phase === "P" || pick.phase === "S" ? pick.phase : null
   const polarity = pick.polarity === "unknown" ? null : pick.polarity
   const automatic = pick.source !== "manual"
-  const clock = localClock(pick.time, OFFSET_S)
+  const clock = localClock(pick.time, offsetSeconds)
   return (
     <li
       data-pick-row

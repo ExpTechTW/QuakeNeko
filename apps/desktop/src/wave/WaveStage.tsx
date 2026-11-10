@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
 import { Menu } from "@base-ui/react/menu"
 
+import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import type {
   EngineClient,
@@ -30,8 +31,6 @@ import {
   sampleValue,
   zoomAbout,
 } from "./interact.ts"
-
-const OFFSET_S = 8 * 3600
 
 const FILTERS: WaveFilter[] = ["none", "highpass", "bandpass"]
 
@@ -82,6 +81,7 @@ export function WaveStage({
   active: boolean
 }) {
   const t = (key: string) => translate(locale, key)
+  const { offsetSeconds } = useTimeZone()
   const [hover, setHover] = useState<number | null>(null)
   const [selected, setSelected] = useState<number | null>(null)
   const [plotHeight, setPlotHeight] = useState(0)
@@ -873,7 +873,7 @@ export function WaveStage({
                   ),
                 }}
               >
-                {formatClock(crosshair.time, OFFSET_S)}
+                {formatClock(crosshair.time, offsetSeconds)}
                 {spectroCross
                   ? null
                   : ` ${crossValue === null ? "—" : formatValue(crossValue)}`}

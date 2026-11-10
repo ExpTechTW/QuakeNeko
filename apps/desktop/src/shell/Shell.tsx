@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Dialog } from "@base-ui/react/dialog"
 import { Menu } from "@base-ui/react/menu"
 import { Tooltip } from "@base-ui/react/tooltip"
@@ -11,9 +11,10 @@ import {
   SettingsIcon,
 } from "lucide-react"
 
+import { useTheme } from "@/components/theme-provider.tsx"
+import { useTimeZone, type TimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
-import { useTheme } from "@/components/theme-provider.tsx"
 import type {
   CatalogItem,
   CatalogView,
@@ -29,7 +30,7 @@ import {
   writeLocale,
   type Locale,
 } from "@/i18n/index.ts"
-import { fixed, localStamp } from "@/event/format.ts"
+import { fixed, localStamp, signed } from "@/event/format.ts"
 import { formatClock } from "@/wave/interact.ts"
 import { cn } from "cn"
 
@@ -37,7 +38,7 @@ type Drawer = "sources" | "catalog" | "log"
 type Modal = "about" | "palette" | "settings"
 type Mode = "monitor" | "analyze"
 
-const OFFSET_S = 8 * 3600
+const ZONES: TimeZone[] = ["utc", "taipei"]
 
 export function Shell({
   session,
@@ -55,6 +56,7 @@ export function Shell({
   mode,
   onMonitor,
   onAnalyze,
+  onSetNtp,
   children,
 }: {
   session: SessionState
@@ -72,10 +74,12 @@ export function Shell({
   mode: Mode
   onMonitor: () => void
   onAnalyze: () => void
+  onSetNtp: (host: string) => Promise<void>
   children: ReactNode
 }) {
   const t = (key: string) => translate(locale, key)
   const { theme, setTheme } = useTheme()
+  const { zone, setZone, offsetSeconds } = useTimeZone()
   const [drawer, setDrawer] = useState<Drawer | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
   const [query, setQuery] = useState("")
@@ -388,7 +392,14 @@ export function Shell({
             {latency}
           </span>
           <span className="flex-1" />
-          <Clocks now={session.now} at={clockAt} offset={OFFSET_S} locale={locale} synced={session.ntpSynced} />
+          <Clocks
+            now={session.now}
+            at={clockAt}
+            offset={offsetSeconds}
+            locale={locale}
+            synced={session.ntp.synced}
+            showLocal={zone !== "utc"}
+          />
         </footer>
         {modal === "about" ? (
           <ModalShell
@@ -416,7 +427,7 @@ export function Shell({
                   key={item}
                   data-ui="control"
                   size="xs"
-                  variant={theme === item ? "secondary" : "outline"}
+                  variant={theme === item ? "secondary" : "ghost"}
                   aria-pressed={theme === item}
                   onClick={() => setTheme(item)}
                 >
@@ -431,7 +442,7 @@ export function Shell({
                   key={item}
                   data-ui="control"
                   size="xs"
-                  variant={locale === item ? "secondary" : "outline"}
+                  variant={locale === item ? "secondary" : "ghost"}
                   aria-pressed={locale === item}
                   onClick={() => {
                     writeLocale(item)
@@ -442,6 +453,35 @@ export function Shell({
                 </Button>
               ))}
             </div>
+            <p data-ui="label" className="mt-3 text-xs text-muted-foreground">
+              {t("settings.timezone")}
+            </p>
+            <div
+              role="group"
+              aria-label={t("settings.timezone")}
+              data-timezone={zone}
+              className="mt-1 flex flex-wrap gap-1"
+            >
+              {ZONES.map((item) => (
+                <Button
+                  key={item}
+                  data-ui="control"
+                  size="xs"
+                  variant={zone === item ? "secondary" : "ghost"}
+                  aria-pressed={zone === item}
+                  onClick={() => setZone(item)}
+                >
+                  {t(item === "utc" ? "settings.timezone_utc" : "settings.timezone_taipei")}
+                </Button>
+              ))}
+            </div>
+            <NtpServer
+              server={session.ntp.server}
+              synced={session.ntp.synced}
+              offsetS={session.ntp.offset_s}
+              locale={locale}
+              onSet={onSetNtp}
+            />
           </ModalShell>
         ) : null}
         {modal === "palette" ? (
@@ -500,13 +540,14 @@ function CatalogDrawer({
   onClose: () => void
 }) {
   const t = (key: string) => translate(locale, key)
+  const { offsetSeconds } = useTimeZone()
   const loadingEmpty = catalog?.state === "loading" && catalog.items.length === 0
   const status = loadingEmpty
     ? t("catalog.loading")
     : catalog?.message
       ? fill(t(catalog.message.key), catalog.message.args)
       : fill(t("catalog.updated_at"), {
-          time: localStamp(catalog?.fetched_at ?? null, OFFSET_S),
+          time: localStamp(catalog?.fetched_at ?? null, offsetSeconds),
         })
   const noChannels = channels.length === 0
   return (
@@ -580,6 +621,7 @@ function CatalogRow({
   onOpen: () => void
 }) {
   const t = (key: string) => translate(locale, key)
+  const { offsetSeconds } = useTimeZone()
   const magnitude =
     item.magnitude === null || !Number.isFinite(item.magnitude)
       ? "\u2014"
@@ -604,7 +646,7 @@ function CatalogRow({
         <span className="flex min-w-0 items-baseline gap-2 text-sm">
           <span className="tabular-nums">{magnitude}</span>
           <span className="whitespace-nowrap text-muted-foreground">
-            {localStamp(item.time, OFFSET_S)}
+            {localStamp(item.time, offsetSeconds)}
           </span>
         </span>
         <span className="min-w-0 text-sm break-words">{item.place}</span>
@@ -642,18 +684,96 @@ function RailButton({
   )
 }
 
+function NtpServer({
+  server,
+  synced,
+  offsetS,
+  locale,
+  onSet,
+}: {
+  server: string
+  synced: boolean
+  offsetS: number
+  locale: Locale
+  onSet: (host: string) => Promise<void>
+}) {
+  const t = (key: string) => translate(locale, key)
+  const [host, setHost] = useState(server)
+  const [invalid, setInvalid] = useState(false)
+  const followed = useRef(server)
+  useEffect(() => {
+    setHost((current) => (current === followed.current ? server : current))
+    followed.current = server
+  }, [server])
+  const trimmed = host.trim()
+  const unchanged = trimmed === "" || trimmed === server
+  const status = synced
+    ? fill(t("settings.ntp_synced"), {
+        ms: signed(Math.round(offsetS * 1000), 0),
+      })
+    : t("settings.ntp_unsynced")
+  return (
+    <div className="mt-3 flex min-w-0 flex-col gap-1">
+      <p data-ui="label" className="text-xs text-muted-foreground">
+        {t("settings.ntp")}
+      </p>
+      <div className="flex min-w-0 items-center gap-2">
+        <Input
+          data-ui="control"
+          data-ntp-host
+          aria-label={t("settings.ntp")}
+          className="h-7 min-w-0 flex-1"
+          value={host}
+          onChange={(event) => {
+            setInvalid(false)
+            setHost(event.target.value)
+          }}
+        />
+        <Button
+          data-ui="control"
+          size="xs"
+          className="shrink-0"
+          disabled={unchanged}
+          onClick={() => {
+            setInvalid(false)
+            void onSet(host)
+              .then(() => {
+                const next = host.trim()
+                followed.current = next
+                setHost(next)
+              })
+              .catch(() => setInvalid(true))
+          }}
+        >
+          {t("settings.ntp_set")}
+        </Button>
+      </div>
+      {invalid ? (
+        <p data-ui="label" data-ntp-error className="text-xs text-destructive">
+          {t("settings.ntp_invalid")}
+        </p>
+      ) : null}
+      <p data-ui="label" data-ntp-status className="text-xs text-muted-foreground">
+        {status}
+      </p>
+    </div>
+  )
+}
+
 function Clocks({
   now,
   at,
   offset,
   locale,
   synced,
+  showLocal,
 }: {
   now: number | null
   at: number
   offset: number
   locale: Locale
   synced: boolean
+  showLocal: boolean
 }) {
   const t = (key: string) => translate(locale, key)
   const [tick, setTick] = useState(0)
@@ -676,10 +796,12 @@ function Clocks({
   const utc = epoch === null ? "—" : formatClock(epoch, 0)
   return (
     <>
-      <span data-ui="label" className="whitespace-nowrap">
-        {t("clock.local")} {local}
-      </span>
-      <span data-ui="label" className="whitespace-nowrap">
+      {showLocal ? (
+        <span data-ui="label" data-clock="local" className="whitespace-nowrap">
+          {t("clock.local")} {local}
+        </span>
+      ) : null}
+      <span data-ui="label" data-clock="utc" className="whitespace-nowrap">
         {t("clock.utc")} {utc}
       </span>
       <span

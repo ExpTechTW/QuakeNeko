@@ -6,6 +6,12 @@ import type {
   Station,
 } from "./client.ts"
 
+export interface NtpStatus {
+  server: string
+  synced: boolean
+  offset_s: number
+}
+
 export interface SessionState {
   phase: string
   detail: string
@@ -13,7 +19,7 @@ export interface SessionState {
   packetsPerS: number
   medianLatencyS: number | null
   now: number | null
-  ntpSynced: boolean
+  ntp: NtpStatus
   stations: Station[]
   problems: string[]
   catalog: CatalogView | null
@@ -26,7 +32,7 @@ export const initialSession: SessionState = {
   packetsPerS: 0,
   medianLatencyS: null,
   now: null,
-  ntpSynced: false,
+  ntp: { server: "", synced: false, offset_s: 0 },
   stations: [],
   problems: [],
   catalog: null,
@@ -50,7 +56,7 @@ export function reduceNotice(
         packetsPerS: event.packets_per_s,
         medianLatencyS: event.median_latency_s,
         now: event.now,
-        ntpSynced: event.ntp.synced,
+        ntp: event.ntp,
       }
     case "stations":
       return { ...state, stations: event.stations }

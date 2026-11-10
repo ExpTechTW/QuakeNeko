@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 
+import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { buttonVariants } from "@/components/ui/button.tsx"
 import {
   HELICORDER_ID,
@@ -21,7 +22,6 @@ import {
 } from "./helicorder.ts"
 import { formatClock } from "./interact.ts"
 
-const OFFSET_S = 8 * 3600
 const LINE_MINUTES = [5, 10, 15, 30, 60]
 const SPAN_HOURS = [6, 12, 24]
 const LABEL_PX = 10
@@ -155,6 +155,7 @@ export function HelicorderStage({
   onOpenWaves: (t: number) => void
 }) {
   const t = (key: string) => translate(locale, key)
+  const { offsetSeconds } = useTimeZone()
   const [picked, setPicked] = useState<Nslc | null>(null)
   const [lineMinutes, setLineMinutes] = useState(15)
   const [spanHours, setSpanHours] = useState(12)
@@ -188,13 +189,13 @@ export function HelicorderStage({
         end: null,
         px_width: width.device,
         display: {
-          utc_offset_secs: OFFSET_S,
+          utc_offset_secs: offsetSeconds,
           axis_px_width: width.css,
         },
       })
     }, 80)
     return () => window.clearTimeout(id)
-  }, [channel, engine, lineMinutes, spanHours, width.css, width.device])
+  }, [channel, engine, lineMinutes, offsetSeconds, spanHours, width.css, width.device])
 
   useEffect(() => {
     return () => {
@@ -482,7 +483,7 @@ export function HelicorderStage({
                   ),
                 }}
               >
-                {formatClock(hover.time, OFFSET_S)}
+                {formatClock(hover.time, offsetSeconds)}
               </div>
             ) : null}
           </div>

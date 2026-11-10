@@ -229,6 +229,7 @@ export interface EngineClient {
   frameDrawn(frame: Frame): Promise<void>
   engineInfo(): Promise<string>
   quit(): Promise<void>
+  setNtpServer(host: string): Promise<void>
 }
 
 /** Tauri commands. Each one forwards to `qn-engine`. */
@@ -285,6 +286,10 @@ export class TauriEngine implements EngineClient {
   quit(): Promise<void> {
     return invoke("quit")
   }
+
+  setNtpServer(host: string): Promise<void> {
+    return invoke("set_ntp_server", { host })
+  }
 }
 
 /** Replays frames from memory. Tests and, later, Playwright use this. */
@@ -294,6 +299,8 @@ export class MockEngine implements EngineClient {
   readonly removed: string[] = []
   readonly drawn: Frame[] = []
   readonly events: EventCommand[] = []
+  readonly ntpServers: string[] = []
+  rejectNtp = false
   connected = false
   quitRequested = false
   private frameHandlers: ((bytes: ArrayBuffer) => void)[] = []
@@ -339,6 +346,14 @@ export class MockEngine implements EngineClient {
 
   quit(): Promise<void> {
     this.quitRequested = true
+    return Promise.resolve()
+  }
+
+  setNtpServer(host: string): Promise<void> {
+    this.ntpServers.push(host)
+    if (this.rejectNtp) {
+      return Promise.reject(new Error("invalid ntp host"))
+    }
     return Promise.resolve()
   }
 

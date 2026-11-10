@@ -31,7 +31,24 @@ it("keeps status, stats and stations from engine notices", () => {
   expect(state.packetsPerS).toBe(12.5)
   expect(state.medianLatencyS).toBe(1.5)
   expect(state.now).toBe(1_700_000_000)
-  expect(state.ntpSynced).toBe(true)
+  expect(state.ntp).toEqual({
+    synced: true,
+    offset_s: 0.01,
+    server: "time.exptech.com.tw",
+  })
+  state = reduceNotice(state, {
+    type: "stats",
+    packets_per_s: 12.5,
+    median_latency_s: 1.5,
+    now: 1_700_000_000,
+    ntp: { synced: false, offset_s: -0.015, server: "pool.ntp.org" },
+    latency: [],
+  })
+  expect(state.ntp).toEqual({
+    synced: false,
+    offset_s: -0.015,
+    server: "pool.ntp.org",
+  })
   expect(state.stations).toHaveLength(1)
 })
 
