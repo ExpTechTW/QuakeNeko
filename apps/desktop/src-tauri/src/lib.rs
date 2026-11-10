@@ -233,10 +233,18 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
     }
 }
 
+/// The engine's own viewport for fetching an event's window. Nothing draws it,
+/// so its frames stay out of the page and of the frame counts.
+const ANALYZE_VIEWPORT: &str = "analyze";
+
 fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
     if count {
         if let Ok((meta, _)) = decode_frame(&bytes) {
+            let internal = meta.viewport == ANALYZE_VIEWPORT;
             lock(&shell.frames_by_id).insert(meta.viewport, bytes.clone());
+            if internal {
+                return;
+            }
         }
         *lock(&shell.last_frame) = bytes.clone();
         shell.received.fetch_add(1, Ordering::Relaxed);
@@ -2327,6 +2335,33 @@ mod tests {
         assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
         replay_status(&shell);
         assert!(rx.try_recv().is_err(), "status was already the last notice");
+        shell.shutdown();
+    }
+
+    #[test]
+    fn the_engines_analyze_viewport_never_reaches_the_page() {
+        let shell = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        let meta = |viewport: &str| qn_engine::FrameMeta {
+            viewport: viewport.into(),
+            now: 0.0,
+            t0: 0.0,
+            t1: 1.0,
+            dt: 1.0,
+            k0: 0,
+            rows: Vec::new(),
+            ticks: Vec::new(),
+            helicorder: None,
+        };
+        let hidden = qn_engine::encode_frame(&meta(ANALYZE_VIEWPORT), &[]).expect("frame");
+        let shown = qn_engine::encode_frame(&meta("main"), &[]).expect("frame");
+        publish_frame(&shell, hidden.clone(), true);
+        publish_frame(&shell, shown.clone(), true);
+        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == shown));
+        assert!(rx.try_recv().is_err(), "the analyze frame was not forwarded");
+        assert_eq!(*lock(&shell.last_frame), shown);
+        assert_eq!(lock(&shell.frames_by_id).get(ANALYZE_VIEWPORT), Some(&hidden));
         shell.shutdown();
     }
 
