@@ -53,7 +53,13 @@ async function openApp(page: Page, theme: string, rows: string) {
   await page.goto(
     `/harness.html?theme=${theme}&locale=en&frame=live&fixed=1&readback=1${rows}`
   )
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  if (rows.includes("rows=0")) {
+    await expect(page.locator("[data-waves-empty]")).toBeVisible({
+      timeout: 15_000,
+    })
+  } else {
+    await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  }
 }
 
 async function publish(

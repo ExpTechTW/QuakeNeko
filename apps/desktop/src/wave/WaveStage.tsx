@@ -573,6 +573,7 @@ export function WaveStage({
           }
         }}
       >
+        {kinds.length === 0 ? null : (
         <div className="flex w-28 shrink-0 flex-col border-r">
           {frame?.rows.map((row, index) => {
             const show = hover === index || selected === index
@@ -613,6 +614,7 @@ export function WaveStage({
           })}
           <div className="h-5 shrink-0" />
         </div>
+        )}
         <div className="flex min-w-0 flex-1 flex-col">
           <div
             ref={plotRef}
@@ -1039,7 +1041,17 @@ export function WaveStage({
                   : ` ${crossValue === null ? "—" : formatValue(crossValue)}`}
               </div>
             ) : null}
+            {kinds.length === 0 ? (
+              <p
+                data-ui="label"
+                data-waves-empty
+                className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-background px-6 text-center text-sm text-muted-foreground"
+              >
+                {t("waves.empty")}
+              </p>
+            ) : null}
           </div>
+          {kinds.length === 0 ? null : (
           <div className="pointer-events-none relative h-5 shrink-0">
             {axisTicks(frame, edges, plotWidth).map((tick) => (
               <div
@@ -1063,6 +1075,7 @@ export function WaveStage({
               </div>
             ))}
           </div>
+          )}
         </div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>

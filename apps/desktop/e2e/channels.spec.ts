@@ -107,9 +107,15 @@ async function openApp(
   await page.goto(
     `/harness.html?theme=${theme}&locale=en&frame=live&readback=1${rows}`
   )
-  await expect(page.getByText("NACB BHZ").first()).toBeVisible({
-    timeout: 15_000,
-  })
+  if (options.rows === "0") {
+    await expect(page.locator("[data-waves-empty]")).toBeVisible({
+      timeout: 15_000,
+    })
+  } else {
+    await expect(page.getByText("NACB BHZ").first()).toBeVisible({
+      timeout: 15_000,
+    })
+  }
 }
 
 async function pushStations(page: Page) {

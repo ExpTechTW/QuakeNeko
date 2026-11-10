@@ -364,7 +364,21 @@ export function App({
                   locale={locale}
                   stations={session.stations}
                   origin={event?.origin ?? null}
+                  catalog={session.catalog?.items ?? []}
+                  channels={rows.map((row) => row.nslc)}
                   visible={view === "map"}
+                  onAnalyzeCatalog={(id) => {
+                    const next = rows.map((row) => row.nslc)
+                    if (next.length === 0) {
+                      return
+                    }
+                    void engine.event({
+                      type: "analyze_catalog_event",
+                      id,
+                      channels: next,
+                    })
+                    setView("waves")
+                  }}
                 />
               </div>
             ) : null}

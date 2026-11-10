@@ -493,6 +493,17 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
   const dark = theme === "dark"
   return [
     {
+      id: "catalog",
+      type: "circle",
+      source: "catalog",
+      paint: {
+        "circle-radius": expression(["get", "radius"]),
+        "circle-color": "#e4572e",
+        "circle-stroke-width": 1,
+        "circle-stroke-color": dark ? "#ffd9cc" : "#5c1a0c",
+      },
+    },
+    {
       id: "stations",
       type: "circle",
       source: "stations",
@@ -527,6 +538,7 @@ export function mapStyle(base: MapBase, theme: MapTheme): StyleSpecification {
       maxzoom: BASEMAP_MAX_ZOOM,
       promoteId: { town: "CODE" },
     },
+    catalog: { type: "geojson", data: EMPTY },
     stations: { type: "geojson", data: EMPTY },
     origin: { type: "geojson", data: EMPTY },
   }

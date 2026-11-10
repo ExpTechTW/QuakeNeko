@@ -117,11 +117,15 @@ it("streets omits the park and boundary groups", () => {
   }
 })
 
-it("ends every style with the station and origin layers", () => {
+it("ends every style with the catalogue, stations, and origin", () => {
   for (const base of BASES) {
     for (const theme of THEMES) {
-      const ids = mapStyle(base, theme).layers.map((layer) => layer.id)
-      expect(ids.slice(-2)).toEqual(["stations", "origin"])
+      const style = mapStyle(base, theme)
+      const ids = style.layers.map((layer) => layer.id)
+      expect(ids.slice(-3)).toEqual(["catalog", "stations", "origin"])
+      expect(style.sources.catalog?.type).toBe("geojson")
+      expect(style.sources.stations?.type).toBe("geojson")
+      expect(style.sources.origin?.type).toBe("geojson")
     }
   }
 })

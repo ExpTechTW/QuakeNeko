@@ -16,23 +16,31 @@ async function waitUntilIdle(page: Page) {
           }
           const stations = map.querySourceFeatures("stations").length
           const origin = map.querySourceFeatures("origin").length
+          const catalog = map.querySourceFeatures("catalog").length
           const drawnStations = map.queryRenderedFeatures({
             layers: ["stations"],
           }).length
           const drawnOrigin = map.queryRenderedFeatures({
             layers: ["origin"],
           }).length
+          const drawnCatalog = map.queryRenderedFeatures({
+            layers: ["catalog"],
+          }).length
+          const codes = document.querySelectorAll("[data-station-code]").length
           const tiles = map.areTilesLoaded()
           if (
             tiles &&
             stations >= 3 &&
             origin >= 1 &&
+            catalog >= 1 &&
             drawnStations >= 3 &&
-            drawnOrigin >= 1
+            drawnOrigin >= 1 &&
+            drawnCatalog >= 1 &&
+            codes >= 3
           ) {
             return "ready"
           }
-          return `tiles=${tiles} source=${stations}/${origin} drawn=${drawnStations}/${drawnOrigin}`
+          return `tiles=${tiles} source=${stations}/${origin}/${catalog} drawn=${drawnStations}/${drawnOrigin}/${drawnCatalog} codes=${codes}`
         }),
       { timeout: 20_000 }
     )
@@ -79,6 +87,26 @@ test("real tiles for each base", async ({ page }) => {
         event: {
           mode: "monitor",
           origin: { lat: 23.78, lon: 121.4 },
+        },
+      })
+      window.__QN_ENGINE?.pushEvent({
+        type: "catalog",
+        catalog: {
+          state: "ready",
+          items: [
+            {
+              id: "hualien",
+              time: 1_700_000_000,
+              lat: 23.9,
+              lon: 121.6,
+              depth_km: 10,
+              magnitude: 5.4,
+              mag_type: "mb",
+              place: "Hualien, Taiwan",
+            },
+          ],
+          fetched_at: 1_700_000_000,
+          message: null,
         },
       })
     })

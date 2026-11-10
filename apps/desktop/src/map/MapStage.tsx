@@ -1,16 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { GeoJSONSource, Map as MaplibreMap, setWorkerUrl } from "maplibre-gl"
+import {
+  GeoJSONSource,
+  Map as MaplibreMap,
+  Marker,
+  setWorkerUrl,
+} from "maplibre-gl"
 import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url"
 import "maplibre-gl/dist/maplibre-gl.css"
 
 setWorkerUrl(maplibreWorkerUrl)
 
+import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { useTheme } from "@/components/theme-provider.tsx"
-import type { Station } from "@/engine/client.ts"
+import type { CatalogItem, Nslc, Station } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
+import { localStamp } from "@/event/format.ts"
 import { translate, type Locale } from "@/i18n/index.ts"
-import { originCollection, stationCollection } from "./overlay.ts"
+import {
+  catalogCollection,
+  originCollection,
+  stationCollection,
+  type PointCollection,
+} from "./overlay.ts"
 import { mapStyle, type MapBase, type MapTheme } from "./style.ts"
 
 const STORAGE_KEY = "map-base"
@@ -69,11 +81,16 @@ function useMapTheme(): MapTheme {
 
 function writeOverlays(
   map: MaplibreMap,
+  catalog: ReturnType<typeof catalogCollection>,
   stations: ReturnType<typeof stationCollection>,
   origin: ReturnType<typeof originCollection>
 ) {
+  const catalogSource = map.getSource("catalog")
   const stationsSource = map.getSource("stations")
   const originSource = map.getSource("origin")
+  if (catalogSource instanceof GeoJSONSource) {
+    void catalogSource.setData(catalog)
+  }
   if (stationsSource instanceof GeoJSONSource) {
     void stationsSource.setData(stations)
   }
@@ -82,36 +99,111 @@ function writeOverlays(
   }
 }
 
+function magnitudeText(magnitude: number | null): string {
+  if (magnitude === null || !Number.isFinite(magnitude)) {
+    return "\u2014"
+  }
+  return `M${magnitude.toFixed(1)}`
+}
+
+function catalogTip(
+  magnitude: number | null,
+  time: number,
+  place: string,
+  offsetSeconds: number
+): string {
+  return `${magnitudeText(magnitude)} \u00b7 ${localStamp(time, offsetSeconds)} \u00b7 ${place}`
+}
+
+function readMagnitude(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null
+}
+
+function placeStationCodes(
+  map: MaplibreMap,
+  stations: PointCollection,
+  theme: MapTheme,
+  current: Marker[]
+): Marker[] {
+  for (const marker of current) {
+    marker.remove()
+  }
+  return stations.features.map((feature) => {
+    const code = feature.properties.code
+    const el = document.createElement("span")
+    el.dataset.stationCode = code
+    el.dataset.ui = "label"
+    el.textContent = code
+    el.style.pointerEvents = "none"
+    el.style.fontSize = "10px"
+    el.style.fontWeight = "600"
+    el.style.lineHeight = "1"
+    el.style.whiteSpace = "nowrap"
+    el.style.color = theme === "dark" ? "#f4f7fb" : "#142033"
+    el.style.textShadow =
+      theme === "dark"
+        ? "0 0 2px #0b0d12, 0 0 2px #0b0d12, 0 1px 1px #0b0d12"
+        : "0 0 2px #ffffff, 0 0 2px #ffffff, 0 1px 1px #ffffff"
+    return new Marker({ element: el, anchor: "left", offset: [9, 0] })
+      .setLngLat(feature.geometry.coordinates)
+      .addTo(map)
+  })
+}
+
 export function MapStage({
   locale,
   stations,
   origin,
+  catalog,
+  channels,
   visible,
+  onAnalyzeCatalog,
 }: {
   locale: Locale
   stations: Station[]
   origin: { lat: number | null; lon: number | null } | null
+  catalog: CatalogItem[]
+  channels: Nslc[]
   visible: boolean
+  onAnalyzeCatalog: (id: string) => void
 }) {
   const t = (key: string) => translate(locale, key)
   const theme = useMapTheme()
+  const { offsetSeconds } = useTimeZone()
   const [base, setBase] = useState<MapBase>(readBase)
-  const [hover, setHover] = useState<{
-    x: number
-    y: number
-    code: string
-  } | null>(null)
+  const [hover, setHover] = useState<
+    | { kind: "station"; x: number; y: number; code: string }
+    | {
+        kind: "catalog"
+        x: number
+        y: number
+        magnitude: number | null
+        time: number
+        place: string
+      }
+    | null
+  >(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MaplibreMap | null>(null)
+  const markersRef = useRef<Marker[]>([])
   const [mapInstance, setMapInstance] = useState<MaplibreMap | null>(null)
   const stationsData = useMemo(() => stationCollection(stations), [stations])
   const originData = useMemo(() => originCollection(origin), [origin])
+  const catalogData = useMemo(() => catalogCollection(catalog), [catalog])
   const stationsRef = useRef(stationsData)
   const originRef = useRef(originData)
+  const catalogRef = useRef(catalogData)
+  const channelsRef = useRef(channels)
+  const onAnalyzeRef = useRef(onAnalyzeCatalog)
+  const themeRef = useRef(theme)
   const styleKey = useRef(`${base}:${theme}`)
   const styleRef = useRef(mapStyle(base, theme))
   stationsRef.current = stationsData
   originRef.current = originData
+  catalogRef.current = catalogData
+  channelsRef.current = channels
+  onAnalyzeRef.current = onAnalyzeCatalog
+  themeRef.current = theme
   styleRef.current = mapStyle(base, theme)
 
   useEffect(() => {
@@ -138,7 +230,18 @@ export function MapStage({
       window.__QN_MAP = map
     }
     const restore = () => {
-      writeOverlays(map, stationsRef.current, originRef.current)
+      writeOverlays(
+        map,
+        catalogRef.current,
+        stationsRef.current,
+        originRef.current
+      )
+      markersRef.current = placeStationCodes(
+        map,
+        stationsRef.current,
+        themeRef.current,
+        markersRef.current
+      )
     }
     map.on("style.load", restore)
     map.on("mousemove", "stations", (event) => {
@@ -147,7 +250,7 @@ export function MapStage({
         setHover(null)
         return
       }
-      setHover({ x: event.point.x, y: event.point.y, code })
+      setHover({ kind: "station", x: event.point.x, y: event.point.y, code })
     })
     map.on("mouseenter", "stations", () => {
       map.getCanvas().style.cursor = "pointer"
@@ -155,6 +258,43 @@ export function MapStage({
     map.on("mouseleave", "stations", () => {
       map.getCanvas().style.cursor = ""
       setHover(null)
+    })
+    map.on("mousemove", "catalog", (event) => {
+      const props = event.features?.[0]?.properties
+      const id = props?.id
+      if (!props || typeof id !== "string" || id.length === 0) {
+        setHover(null)
+        return
+      }
+      const time = typeof props.time === "number" ? props.time : Number(props.time)
+      setHover({
+        kind: "catalog",
+        x: event.point.x,
+        y: event.point.y,
+        magnitude: readMagnitude(props.magnitude),
+        time: Number.isFinite(time) ? time : 0,
+        place: typeof props.place === "string" ? props.place : "",
+      })
+      map.getCanvas().style.cursor =
+        channelsRef.current.length > 0 ? "pointer" : ""
+    })
+    map.on("mouseenter", "catalog", () => {
+      map.getCanvas().style.cursor =
+        channelsRef.current.length > 0 ? "pointer" : ""
+    })
+    map.on("mouseleave", "catalog", () => {
+      map.getCanvas().style.cursor = ""
+      setHover(null)
+    })
+    map.on("click", "catalog", (event) => {
+      if (channelsRef.current.length === 0) {
+        return
+      }
+      const id = event.features?.[0]?.properties?.id
+      if (typeof id !== "string" || id.length === 0) {
+        return
+      }
+      onAnalyzeRef.current(id)
     })
     map.on("error", (event) => {
       const error = event.error
@@ -170,6 +310,10 @@ export function MapStage({
       if (window.__QN_MAP === map) {
         delete window.__QN_MAP
       }
+      for (const marker of markersRef.current) {
+        marker.remove()
+      }
+      markersRef.current = []
       map.remove()
       setMapInstance(null)
     }
@@ -194,8 +338,14 @@ export function MapStage({
     if (!map) {
       return
     }
-    writeOverlays(map, stationsData, originData)
-  }, [stationsData, originData, mapInstance])
+    writeOverlays(map, catalogData, stationsData, originData)
+    markersRef.current = placeStationCodes(
+      map,
+      stationsData,
+      theme,
+      markersRef.current
+    )
+  }, [catalogData, stationsData, originData, theme, mapInstance])
 
   useEffect(() => {
     if (!visible) {
@@ -247,10 +397,12 @@ export function MapStage({
       {hover ? (
         <div
           role="tooltip"
-          className="pointer-events-none absolute z-10 rounded-md border bg-popover px-2 py-1 text-xs text-popover-foreground shadow-md"
+          className="pointer-events-none absolute z-10 max-w-64 rounded-md border bg-popover px-2 py-1 text-xs break-words text-popover-foreground shadow-md"
           style={{ left: hover.x + 12, top: hover.y + 12 }}
         >
-          {hover.code}
+          {hover.kind === "station"
+            ? hover.code
+            : catalogTip(hover.magnitude, hover.time, hover.place, offsetSeconds)}
         </div>
       ) : null}
     </div>
