@@ -515,7 +515,7 @@ export function HelicorderStage({
                       )}
                       style={{ left: `${at}%` }}
                     >
-                      {tick.label && at <= 92 ? (
+                      {tick.label && at <= 97 ? (
                         <span
                           data-ui="label"
                           data-tick

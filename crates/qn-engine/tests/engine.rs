@@ -545,7 +545,7 @@ fn discovery_subscribes_only_the_taiwan_set() {
             HttpReply::empty(204)
         }
     }));
-    let eng = Engine::spawn(test_config(), clock(1_000_000.0));
+    let eng = Engine::spawn(test_config(), clock(1_800_000_000.0));
     let events = eng.events();
     let mut src = SourceConfig::taiwan();
     src.seedlink = sl.addr.clone();

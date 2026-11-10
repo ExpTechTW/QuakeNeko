@@ -2107,7 +2107,8 @@ fn packet_rate(arrivals: &mut VecDeque<Epoch>, now: Epoch) -> f64 {
 /// A station query returns every epoch since installation, including retired
 /// location codes that have no data.
 fn watchable_stations(mut stations: Vec<Station>, streams: &[Nslc], now: Epoch) -> Vec<Station> {
-    for station in &mut stations {
+    stations.retain_mut(|station| {
+        let listed = !station.channels.is_empty();
         let id = station.id.clone();
         station.channels.retain(|ch| {
             ch.active_at(now)
@@ -2115,7 +2116,9 @@ fn watchable_stations(mut stations: Vec<Station>, streams: &[Nslc], now: Epoch) 
                     n.net == id.net && n.sta == id.sta && n.loc == ch.loc && n.cha == ch.cha
                 })
         });
-    }
+        // A station query made with coordinates only lists no channels at all.
+        !listed || !station.channels.is_empty()
+    });
     stations
 }
 
@@ -2159,6 +2162,17 @@ mod tests {
         assert_eq!(kept[0].channels.len(), 1);
         assert_eq!(kept[0].channels[0].loc, "00");
         assert_eq!(kept[0].channels[0].end, None);
+
+        let mut retired = Station::new("TW", "TATO", 24.97, 121.5, 160.0);
+        retired.channels = vec![channel("", "BHZ", 100.0, Some(200.0))];
+        let bare = Station::new("TW", "NACB", 24.17, 121.59, 130.0);
+        let kept = watchable_stations(vec![retired, bare], &streams, 1_000.0);
+        assert_eq!(
+            kept.len(),
+            1,
+            "a station with only retired channels is dropped"
+        );
+        assert_eq!(kept[0].id.sta, "NACB", "coordinates-only stations stay");
     }
 
     #[test]

@@ -413,7 +413,7 @@ test("station codes are shown beside the dots and follow the station list", asyn
   })
   const nacb = page.locator("[data-station-code='TW.NACB']")
   await expect(nacb).toBeVisible()
-  await expect(nacb).toHaveText("TW.NACB")
+  await expect(nacb).toHaveText("NACB")
   await page.evaluate(() => {
     window.__QN_ENGINE?.pushEvent({
       type: "stations",
@@ -429,7 +429,7 @@ test("station codes are shown beside the dots and follow the station list", asyn
     })
   })
   await expect(page.locator("[data-station-code='TW.NACB']")).toHaveCount(0)
-  await expect(page.locator("[data-station-code='TW.YHNB']")).toHaveText("TW.YHNB")
+  await expect(page.locator("[data-station-code='TW.YHNB']")).toHaveText("YHNB")
 })
 
 test("waves with no rows show how to add a channel", async ({ page }) => {

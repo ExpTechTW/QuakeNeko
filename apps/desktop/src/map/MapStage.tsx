@@ -133,7 +133,7 @@ function placeStationCodes(
     const el = document.createElement("span")
     el.dataset.stationCode = code
     el.dataset.ui = "label"
-    el.textContent = code
+    el.textContent = code.split(".").at(-1) ?? code
     el.style.pointerEvents = "none"
     el.style.fontSize = "10px"
     el.style.fontWeight = "600"
