@@ -33,7 +33,7 @@ export function PickList({
           stations: String(stations.size),
         })}
       </p>
-      <ul data-pick-list className="max-h-52 min-w-0 overflow-y-auto">
+      <ul data-pick-list data-scroll className="max-h-52 min-w-0 overflow-y-auto">
         {picks.map((pick, index) => (
           <PickRow
             key={index}
@@ -114,7 +114,7 @@ function PickRow({
         data-pick-delete
         className="shrink-0"
         aria-label={t("inspector.pick_delete")}
-        title={locked ? t("event.busy") : t("inspector.pick_delete")}
+        title={t("inspector.pick_delete")}
         disabled={locked || nslc === null || phase === null}
         onClick={() => {
           if (nslc && phase) {

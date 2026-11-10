@@ -642,7 +642,7 @@ export function WaveStage({
                     {parts.station}
                   </span>
                   {parts.channel ? (
-                    <span data-row-channel className="truncate text-dim">
+                    <span data-row-channel className="ml-1 truncate text-dim">
                       {" "}
                       {parts.channel}
                     </span>

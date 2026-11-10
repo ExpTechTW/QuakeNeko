@@ -109,6 +109,7 @@ test("time zone defaults to UTC+8 and UTC follows through the views", async ({
       ],
     })
   }, EPOCH)
+  await page.locator("[data-step-header=pick]").click()
   await expect(page.locator("[data-pick-row]")).toContainText("08:00:00.00")
   await page.getByRole("button", { name: "Helicorder", exact: true }).click()
   await expect

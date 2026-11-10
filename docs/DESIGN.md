@@ -96,7 +96,7 @@ Rate, latency and scale appear on hover or selection. A selected row has a 2 px 
 bar on its left edge.
 
 **Inspector.** A vertical stepper, not a list of buttons. Each step shows a state dot
-(empty, spinning, filled accent, or failed) and a title. A finished step collapses to one
+(empty, spinning, or filled accent) and a title. A finished step collapses to one
 result line (`7 筆 · 7 站`, `22.32 N 121.39 E · 深 2.7 km`, `ML 4.9`) and can be reopened. The
 next step to do is open, and its button is the screen's one primary action.
 1. **挑選**: pick list, auto-pick method and button.

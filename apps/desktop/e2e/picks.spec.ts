@@ -83,6 +83,7 @@ test("pick rows follow the event, and delete sends the channel", async ({
   await page.setViewportSize({ width: 1280, height: 800 })
   await openApp(page)
   await showPicks(page, sample)
+  await page.locator("[data-step-header=pick]").click()
   await expect(page.locator("[data-pick-count]")).toHaveText(
     "3 picks on 2 stations"
   )
@@ -162,6 +163,7 @@ test("station terms are on for H14 and off for every other model", async ({
   await page.setViewportSize({ width: 1280, height: 800 })
   await openApp(page)
   await showPicks(page, [])
+  await page.locator("[data-step-header=locate]").click()
   const terms = page.locator("[data-station-terms]")
   const locate = page.getByRole("button", { name: "Locate", exact: true })
   await expect(terms).toBeChecked()
@@ -209,6 +211,7 @@ test("thirty picks scroll inside the list and later steps stay on screen", async
     source: index % 3 === 0 ? "sta_lta" : "manual",
   }))
   await showPicks(page, picks)
+  await page.locator("[data-step-header=pick]").click()
   const list = page.locator("[data-pick-list]")
   const rows = page.locator("[data-pick-row]")
   await expect(rows).toHaveCount(30)
@@ -228,14 +231,22 @@ test("thirty picks scroll inside the list and later steps stay on screen", async
   if (!size) {
     throw new Error("missing viewport")
   }
-  for (const name of ["Auto-pick", "Locate", "Compute magnitude"]) {
-    const box = await page.getByRole("button", { name, exact: true }).boundingBox()
+  for (const name of ["pick", "locate", "magnitude"]) {
+    const box = await page.locator(`[data-step-header=${name}]`).boundingBox()
     expect(box, name).not.toBeNull()
     if (!box) {
       continue
     }
     expect(box.y).toBeGreaterThanOrEqual(0)
     expect(box.y + box.height).toBeLessThanOrEqual(size.height)
+  }
+  const auto = await page
+    .getByRole("button", { name: "Auto-pick", exact: true })
+    .boundingBox()
+  expect(auto).not.toBeNull()
+  if (auto) {
+    expect(auto.y).toBeGreaterThanOrEqual(0)
+    expect(auto.y + auto.height).toBeLessThanOrEqual(size.height)
   }
   await list.evaluate((el) => {
     el.scrollTop = el.scrollHeight
@@ -254,6 +265,7 @@ for (const item of [
     await page.setViewportSize({ width: item.width, height: item.height })
     await openApp(page, item.theme)
     await showPicks(page, sample)
+    await page.locator("[data-step-header=pick]").click()
     await expect(page.locator("[data-pick-row]")).toHaveCount(3)
     const cut = await page
       .locator("[data-pick-row] [data-ui=label]")

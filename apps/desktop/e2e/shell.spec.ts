@@ -589,6 +589,7 @@ test("a blocked locate button shows the translated reason", async ({
   await openInspector(page, {
     locate: { key: "event.need_picks", args: { picks: "1", stations: "2" } },
   })
+  await page.locator("[data-step-header=locate]").click()
   const locate = page.getByRole("button", { name: "Locate", exact: true })
   await expect(locate).toBeDisabled()
   await expect(locate.locator("..")).toHaveAttribute(
@@ -1287,6 +1288,7 @@ test("3-D travel-time tables build from the inspector", async ({ page }) => {
   )
   await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
   await openInspector(page)
+  await page.locator("[data-step-header=locate]").click()
   const build = page.getByRole("button", {
     name: "Build 3-D travel-time tables",
   })

@@ -156,7 +156,7 @@ test("each stage shows its text, count and fraction", async ({ page }) => {
         ? "locate"
         : stage === "magnitudes"
           ? "magnitude"
-          : "auto"
+          : "pick"
     await expect(page.locator(`[data-step=${step}] [data-spinner]`)).toBeVisible()
     await expect(page.locator("[data-inspector] [data-spinner]")).toHaveCount(1)
   }
@@ -304,18 +304,18 @@ test("a running job locks picks and the inspector, and leaves pan and zoom", asy
   await expect(page.locator("[data-span]")).not.toHaveText(spanBefore)
   await expect(page.getByRole("button", { name: "Zoom out", exact: true })).toBeEnabled()
 
-  const buttons = page.locator("[data-inspector] button")
+  const buttons = page.locator("[data-inspector] button:not([data-step-header])")
   const count = await buttons.count()
-  expect(count).toBeGreaterThan(3)
+  expect(count).toBeGreaterThan(2)
   for (let i = 0; i < count; i += 1) {
     await expect(buttons.nth(i)).toBeDisabled()
   }
-  await expect(page.locator("[data-step=auto] [data-spinner]")).toBeVisible()
-  await expect(page.locator("[data-blocked-reason]")).toHaveText([
-    "Wait until the current step finishes",
-    "Wait until the current step finishes",
-    "Wait until the current step finishes",
-  ])
+  await expect(page.locator("[data-step=pick] [data-spinner]")).toBeVisible()
+  await expect(page.locator("[data-inspector] [data-spinner]")).toHaveCount(1)
+  await expect(page.locator("[data-blocked-reason]")).toHaveCount(0)
+  await expect(page.locator("[data-inspector]")).not.toContainText(
+    "Wait until the current step finishes"
+  )
 
   const edits = await page.evaluate(() =>
     (window.__QN_ENGINE?.events ?? []).flatMap((item) => {
@@ -405,6 +405,9 @@ test("row labels keep station and channel on one line, with an accent when selec
   expect(font.toLowerCase()).toMatch(/mono|menlo/)
   const channel = page.locator("[data-row-channel]").first()
   await expect(channel).toHaveCSS("color", "rgb(82, 92, 102)")
+  const stationRight = await station.evaluate((el) => el.getBoundingClientRect().right)
+  const channelLeft = await channel.evaluate((el) => el.getBoundingClientRect().left)
+  expect(channelLeft - stationRight).toBeGreaterThan(2)
   const row = page.locator("[data-row='TW.NACB..BHZ']")
   await expect(row).toHaveAttribute(
     "title",

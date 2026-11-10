@@ -81,6 +81,16 @@ test("walk through every view on real data", async ({ page }) => {
     await rows.first().click()
     await wait(15_000)
     await shot("analyze-catalog-event")
+    const openStep = async (id: string) => {
+      const step = page.locator(`[data-step=${id}]`)
+      if ((await step.count()) === 0) {
+        return
+      }
+      if ((await step.getAttribute("data-step-open")) !== "true") {
+        await page.locator(`[data-step-header=${id}]`).click()
+      }
+    }
+    await openStep("pick")
     const auto = page.getByRole("button", { name: "自動挑選", exact: true })
     if (await auto.isEnabled()) {
       await auto.click()
@@ -88,14 +98,17 @@ test("walk through every view on real data", async ({ page }) => {
         .poll(() => page.locator("[data-pick-row]").count(), { timeout: 180_000 })
         .toBeGreaterThanOrEqual(0)
       await wait(40_000)
+      await openStep("pick")
       await shot("after-autopick")
     }
+    await openStep("locate")
     const locate = page.getByRole("button", { name: "定位", exact: true })
     if (await locate.isEnabled()) {
       await locate.click()
       await wait(10_000)
       await shot("after-locate")
     }
+    await openStep("magnitude")
     const magnitude = page.getByRole("button", { name: "計算規模", exact: true })
     if (await magnitude.isEnabled()) {
       await magnitude.click()
