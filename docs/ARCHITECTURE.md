@@ -108,6 +108,11 @@ These come from the user's review of the egui app. Each one needs a test.
   FDSN servers and the recorded Taiwan fixtures. It must include the
   live-plus-older-history scenario that broke the egui app, and the real event of
   2026-11-08 13:50 UTC.
-- **Frontend:** unit tests for frame decoding and stores. Playwright renders the UI in
-  headless Chromium against a recorded frame stream, in both themes and at 1280 px and
-  1920 px, and asserts that nothing overlaps or clips.
+- **Frontend:** unit tests for frame decoding and stores. Playwright renders the UI
+  against recorded frames, in both themes and at 1280 px and 1920 px, and asserts that
+  nothing overlaps or clips. `QN_BROWSER=webkit` runs it in WebKit, the engine the
+  desktop app uses, with hardware WebGL. Chromium is the default and is much slower.
+- **Real data:** the desktop binary has three check modes. `QN_REALCHECK=<s>` reports
+  the frames drawn from the live feed. `QN_EVENTCHECK=1` runs auto-pick, location and
+  magnitudes on the 2026-11-08 event with the embedded model. `QN_RECORD=1` writes any
+  missing frame fixture in `apps/desktop/e2e/fixtures/`.

@@ -37,6 +37,8 @@ and draws what Rust returns. Data, time and signal processing live in
 cd apps/desktop
 bun install
 bun run tauri dev
+bun run lint && bun run typecheck && bun run test
+QN_BROWSER=webkit bunx playwright test   # about a minute, the desktop app's engine
 ```
 
 ## Conventions
