@@ -1,11 +1,12 @@
 import { Fragment, useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 
+import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { formatClock } from "@/wave/interact.ts"
-import { fixed, qualityText, signed, utcStamp } from "./format.ts"
+import { fixed, originTime, qualityText, signed } from "./format.ts"
 import { PickList } from "./PickList.tsx"
 
 const MODELS: { value: string; label: string }[] = [
@@ -62,9 +63,16 @@ export function Inspector({
         </p>
       ) : null}
       <div className="flex min-w-0 flex-col gap-1">
-        <h3 data-ui="label" className="text-sm font-medium break-words">
+        <h3 data-ui="label" className="text-sm font-medium">
           1. {t("inspector.step_pick")}
         </h3>
+        <p
+          data-ui="label"
+          data-pick-help
+          className="text-xs break-words text-muted-foreground"
+        >
+          {t("inspector.pick_help")}
+        </p>
         <PickList
           picks={event.picks}
           t={t}
@@ -230,12 +238,16 @@ function OriginResult({
   event: EventView
   t: (key: string) => string
 }) {
+  const { offsetSeconds } = useTimeZone()
   const origin = event.origin
   if (!origin) {
     return null
   }
   const rows: { label: string; value: string }[] = [
-    { label: t("inspector.origin_time"), value: utcStamp(origin.time) },
+    {
+      label: t("inspector.origin_time"),
+      value: originTime(origin.time, offsetSeconds),
+    },
     {
       label: t("inspector.lat_lon"),
       value: `${quantity(origin.lat, 4, "°N")}  ${quantity(origin.lon, 4, "°E")}`,
@@ -403,23 +415,35 @@ function BlockedButton({
   disabled: boolean
   onClick: () => void
 }) {
+  const showReason = disabled && reason !== null && reason !== ""
   const button = (
     <Button
       size="xs"
       variant="outline"
       data-ui="control"
       disabled={disabled}
+      title={showReason ? reason : undefined}
       onClick={onClick}
     >
       {label}
     </Button>
   )
-  if (!reason) {
+  if (!showReason) {
     return button
   }
   return (
-    <span title={reason} className="inline-flex w-fit max-w-full">
+    <span
+      title={reason}
+      className="inline-flex w-full max-w-full flex-col items-start gap-1"
+    >
       {button}
+      <p
+        data-ui="label"
+        data-blocked-reason
+        className="max-w-full text-xs break-words text-muted-foreground"
+      >
+        {reason}
+      </p>
     </span>
   )
 }

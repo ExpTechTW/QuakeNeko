@@ -1257,8 +1257,24 @@ function XyChrome({
     yMax: xy.yMax,
     xLog: xy.xLog,
   }
-  const xTicks = axisTickMarks(xy.xTicks, "x", rect, scale, plotWidth, rowH)
-  const yTicks = axisTickMarks(xy.yTicks, "y", rect, scale, plotWidth, rowH)
+  const xTicks = axisTickMarks(
+    xy.xTicks,
+    "x",
+    rect,
+    scale,
+    plotWidth,
+    rowH,
+    kind
+  )
+  const yTicks = axisTickMarks(
+    xy.yTicks,
+    "y",
+    rect,
+    scale,
+    plotWidth,
+    rowH,
+    kind
+  )
   return (
     <>
       <span
@@ -1283,33 +1299,29 @@ function XyChrome({
       >
         {t(xy.xLabel)}
       </span>
-      {xTicks.map((tick) => {
-        const width = tick.text.length * 5.8
-        let left = tick.x - width / 2
-        left = Math.min(
-          Math.max(left, rect.left),
-          rect.left + Math.max(0, rect.width - width)
-        )
-        return (
-          <span
-            key={`x-${tick.text}-${tick.x}`}
-            data-ui="label"
-            data-xy-tick="x"
-            data-xy-row={index}
-            className="pointer-events-none absolute text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
-            style={{ top: rowTop + tick.y, left }}
-          >
-            {tick.text}
-          </span>
-        )
-      })}
+      {xTicks.map((tick) => (
+        <span
+          key={`x-${tick.text}-${tick.x}`}
+          data-ui="label"
+          data-xy-tick="x"
+          data-xy-row={index}
+          className="pointer-events-none absolute h-3 text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+          style={{
+            top: rowTop + tick.y,
+            left: tick.x,
+            transform: "translate(-50%, 0)",
+          }}
+        >
+          {tick.text}
+        </span>
+      ))}
       {yTicks.map((tick) => (
         <span
           key={`y-${tick.text}-${tick.y}`}
           data-ui="label"
           data-xy-tick="y"
           data-xy-row={index}
-          className="pointer-events-none absolute text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+          className="pointer-events-none absolute h-3 text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
           style={{
             top: rowTop + tick.y,
             left: tick.x,

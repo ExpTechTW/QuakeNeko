@@ -960,7 +960,7 @@ for (const width of [1280, 1860]) {
     await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
     await showLocated(page)
     await expect(page.locator("[data-origin]")).toContainText(
-      "2026-11-08 13:50:28.031 UTC"
+      "2026-11-08 21:50:28.031 UTC+8"
     )
     await expect(page.locator("[data-arrivals] tbody tr")).toHaveCount(8)
     const erh = page

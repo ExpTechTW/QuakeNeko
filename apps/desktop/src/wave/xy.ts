@@ -11,6 +11,12 @@ export const XY_INSET = {
 const LABEL_PX = 12
 const CHAR_PX = 5.8
 
+/** Particle squares smaller than this keep the axis titles and drop tick labels. */
+export const PARTICLE_TICK_MIN_PX = 100
+
+/** Spectra rows shorter than this keep only the lowest and highest y labels. */
+export const SPECTRA_Y_ENDS_PX = 70
+
 export interface XyScale {
   xMin: number
   xMax: number
@@ -27,10 +33,14 @@ export interface PlotRect {
   height: number
 }
 
+/** Room for the axis titles when a particle square is too small for tick labels. */
+const PARTICLE_TITLE = { top: 14, bottom: 14 } as const
+
 /**
  * Spectra use the row width inside the label insets. Particle motion uses a
- * centred square so East and North share one scale. The side is the row
- * height minus the insets, limited by the width.
+ * centred square so East and North share one scale. A square that would be
+ * under {@link PARTICLE_TICK_MIN_PX} drops the tick-label insets and fills
+ * the space between the axis titles.
  */
 export function xyPlotRect(
   kind: "spectra" | "particle",
@@ -42,22 +52,40 @@ export function xyPlotRect(
     return { left: 0, top: 0, width: 0, height: 0 }
   }
   if (kind === "particle") {
-    const side = Math.min(
-      Math.max(0, rowHeight - top - bottom),
-      Math.max(0, rowWidth - 4)
-    )
-    return {
-      left: (rowWidth - side) / 2,
-      top: top + (rowHeight - top - bottom - side) / 2,
-      width: side,
-      height: side,
+    const labelled = particleSquare(rowWidth, rowHeight, top, bottom)
+    if (labelled.width >= PARTICLE_TICK_MIN_PX) {
+      return labelled
     }
+    return particleSquare(
+      rowWidth,
+      rowHeight,
+      PARTICLE_TITLE.top,
+      PARTICLE_TITLE.bottom
+    )
   }
   return {
     left,
     top,
     width: Math.max(0, rowWidth - left - right),
     height: Math.max(0, rowHeight - top - bottom),
+  }
+}
+
+function particleSquare(
+  rowWidth: number,
+  rowHeight: number,
+  top: number,
+  bottom: number
+): PlotRect {
+  const side = Math.min(
+    Math.max(0, rowHeight - top - bottom),
+    Math.max(0, rowWidth - 4)
+  )
+  return {
+    left: (rowWidth - side) / 2,
+    top: top + Math.max(0, rowHeight - top - bottom - side) / 2,
+    width: side,
+    height: side,
   }
 }
 
@@ -132,13 +160,22 @@ export function axisTickMarks(
   rect: PlotRect,
   scale: XyScale,
   rowWidth: number,
-  rowHeight: number
+  rowHeight: number,
+  kind: "spectra" | "particle" = "spectra"
 ): AxisTickMark[] {
   if (!(rect.width > 0) || !(rect.height > 0)) {
     return []
   }
+  // The square's side is `rect.width`. A small particle plot keeps its titles only.
+  if (kind === "particle" && rect.width < PARTICLE_TICK_MIN_PX) {
+    return []
+  }
+  const source =
+    kind === "spectra" && axis === "y" && rowHeight < SPECTRA_Y_ENDS_PX
+      ? endTicks(ticks)
+      : ticks
   const placed: { text: string; x: number; y: number; edge: number }[] = []
-  for (const tick of ticks) {
+  for (const tick of source) {
     const fraction =
       axis === "x" ? xFraction(tick.v, scale) : yFraction(tick.v, scale)
     if (fraction === null || fraction < -1e-6 || fraction > 1 + 1e-6) {
@@ -185,11 +222,43 @@ export function axisTickMarks(
   const keep = keptTickLabels(
     placed.map((tick) => ({
       x: tick.edge,
-      text: axis === "y" ? "x" : tick.text,
-    })),
-    axis === "y" ? LABEL_PX : CHAR_PX
+      text: collisionText(tick.text, axis),
+    }))
   )
   return placed
     .filter((_, index) => keep[index] === true)
     .map(({ text, x, y }) => ({ text, x, y }))
+}
+
+/** Lowest and highest values, so a short spectra row does not stack the middle. */
+function endTicks(
+  ticks: { v: number; label: string }[]
+): { v: number; label: string }[] {
+  const first = ticks[0]
+  if (!first || ticks.length <= 2) {
+    return ticks
+  }
+  let lo = first
+  let hi = first
+  for (const tick of ticks) {
+    if (tick.v < lo.v) {
+      lo = tick
+    }
+    if (tick.v > hi.v) {
+      hi = tick
+    }
+  }
+  return lo.v === hi.v ? [lo] : [lo, hi]
+}
+
+/**
+ * Horizontal labels use their own text width. Vertical labels reserve at least
+ * one line, and a longer string reserves its text width so `-7423` cannot sit
+ * on `7423`.
+ */
+function collisionText(text: string, axis: "x" | "y"): string {
+  if (axis === "x" || text.length * CHAR_PX >= LABEL_PX) {
+    return text
+  }
+  return text.padEnd(Math.ceil(LABEL_PX / CHAR_PX), "0")
 }

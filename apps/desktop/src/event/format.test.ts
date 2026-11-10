@@ -4,6 +4,7 @@ import {
   fixed,
   localClock,
   localStamp,
+  originTime,
   parseNslc,
   preferredMagnitude,
   qualityText,
@@ -47,6 +48,17 @@ it("signs a residual with a plus or a real minus", () => {
   expect(signed(-0.004, 2)).toBe("\u22120.00")
   expect(signed(null, 2)).toBe("\u2014")
   expect(signed(Number.NaN, 1)).toBe("\u2014")
+})
+
+it("stamps an origin in UTC and in UTC+8, and leaves a missing time blank", () => {
+  const epoch = 1_794_145_828.031
+  expect(originTime(epoch, 0)).toBe("2026-11-08 13:50:28.031 UTC")
+  expect(originTime(epoch, 8 * 3600)).toBe("2026-11-08 21:50:28.031 UTC+8")
+  expect(originTime(0, 8 * 3600)).toBe("1970-01-01 08:00:00.000 UTC+8")
+  expect(originTime(null, 0)).toBe("\u2014")
+  expect(originTime(null, 8 * 3600)).toBe("\u2014")
+  expect(originTime(Number.NaN, 8 * 3600)).toBe("\u2014")
+  expect(originTime(epoch, Number.NaN)).toBe("\u2014")
 })
 
 it("stamps known UTC epochs, including a leap day", () => {

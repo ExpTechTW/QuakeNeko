@@ -200,9 +200,78 @@ function emptyFrame(): Buffer {
   )
 }
 
+function crowdedFrame(): Buffer {
+  const spectra = diagonal(1, 100, -40, 0, true)
+  const particle = diagonal(-7423, 7423, -7423, 7423, false)
+  const stations = ["KMNB", "NACB", "SSLB", "TPUB", "TWGB", "YHNB", "YULB", "TATO"]
+  const yTicks = [-40, -30, -20, -10, 0].map((v) => ({ v, label: String(v) }))
+  const particleTicks = [-7423, -3711, 0, 3711, 7423].map((v) => ({
+    v,
+    label: String(v),
+  }))
+  const rows = []
+  const samples: number[] = []
+  for (let index = 0; index < stations.length; index += 1) {
+    const sta = stations[index] ?? "STA"
+    const particleRow = index % 2 === 1
+    if (particleRow) {
+      rows.push(
+        row(`TW.${sta}..BHZ`, "xy", particle.length / 2, {
+          xy: xyMeta(
+            "particle",
+            -7423,
+            7423,
+            -7423,
+            7423,
+            false,
+            particleTicks,
+            particleTicks
+          ),
+        })
+      )
+      samples.push(...particle)
+      continue
+    }
+    rows.push(
+      row(`TW.${sta}..BHZ`, "xy", spectra.length / 2, {
+        xy: xyMeta(
+          "spectra",
+          1,
+          100,
+          -40,
+          0,
+          true,
+          [
+            { v: 1, label: "1" },
+            { v: 10, label: "10" },
+            { v: 100, label: "100" },
+          ],
+          yTicks
+        ),
+      })
+    )
+    samples.push(...spectra)
+  }
+  return encodeFrame(
+    {
+      viewport: "main",
+      now: T0 + 16,
+      t0: T0,
+      t1: T0 + 16,
+      dt: 1,
+      k0: T0,
+      rows,
+      ticks: [{ t: T0, major: true, label: "start" }],
+    },
+    samples
+  )
+}
+
 const drawn = drawFrame(100).toString("base64")
 const widened = drawFrame(10_000).toString("base64")
 const empty = emptyFrame().toString("base64")
+const crowded = crowdedFrame().toString("base64")
+const xy8 = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-xy8`
 
 async function openWaves(
   page: Page,
@@ -578,6 +647,81 @@ for (const item of [
     await expect(page.locator("[data-xy-tick='x']").filter({ hasText: "100" })).toBeVisible()
     await page.screenshot({
       path: `${shots}/${item.width}-${item.theme}.png`,
+    })
+    await assertLayout(page)
+  })
+}
+
+test("eight short xy rows keep tick labels from covering each other", async ({
+  page,
+}) => {
+  await openWaves(page, { width: 1280, height: 800 }, "dark")
+  await pushFrame(page, crowded)
+  const plot = page.locator("[data-plot]")
+  const box = await plot.boundingBox()
+  if (!box) {
+    throw new Error("missing plot")
+  }
+  const rowH = box.height / 8
+  const labelledSide = Math.min(
+    Math.max(0, rowH - XY_INSET.top - XY_INSET.bottom),
+    Math.max(0, box.width - 4)
+  )
+  expect(labelledSide).toBeLessThan(100)
+  for (const index of [1, 3, 5, 7]) {
+    await expect(
+      page.locator(`[data-xy-tick][data-xy-row="${index}"]`)
+    ).toHaveCount(0)
+    await expect(
+      page.locator(`[data-xy-title="y"][data-xy-row="${index}"]`)
+    ).toHaveText("North")
+    await expect(
+      page.locator(`[data-xy-title="x"][data-xy-row="${index}"]`)
+    ).toHaveText("East")
+  }
+  await expect(page.locator("[data-xy-tick='y']").first()).toBeVisible()
+  const ticks = await page.locator("[data-xy-tick]").all()
+  const tickBoxes = []
+  for (const tick of ticks) {
+    const tickBox = await tick.boundingBox()
+    if (!tickBox) {
+      throw new Error("tick has no box")
+    }
+    tickBoxes.push(tickBox)
+  }
+  const piled: string[] = []
+  for (let i = 0; i < tickBoxes.length; i += 1) {
+    for (let j = i + 1; j < tickBoxes.length; j += 1) {
+      const a = tickBoxes[i]
+      const b = tickBoxes[j]
+      if (!a || !b) {
+        continue
+      }
+      const x =
+        Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)
+      const y =
+        Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y)
+      if (x > 1 && y > 1) {
+        piled.push(`${i} over ${j}`)
+      }
+    }
+  }
+  expect(piled).toEqual([])
+})
+
+for (const item of [
+  { width: 1280, height: 800, theme: "dark" },
+  { width: 1280, height: 800, theme: "light" },
+  { width: 1920, height: 1080, theme: "dark" },
+  { width: 1920, height: 1080, theme: "light" },
+]) {
+  test(`eight xy rows fit ${item.width} ${item.theme}`, async ({ page }) => {
+    mkdirSync(xy8, { recursive: true })
+    await openWaves(page, { width: item.width, height: item.height }, item.theme)
+    await pushFrame(page, crowded)
+    await expect(page.locator("[data-xy-title='x']").filter({ hasText: "East" }).first()).toBeVisible()
+    await page.screenshot({
+      path: `${xy8}/${item.width}-${item.theme}.png`,
     })
     await assertLayout(page)
   })

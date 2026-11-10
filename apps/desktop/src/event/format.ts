@@ -102,12 +102,19 @@ export function localStamp(epoch: number | null, offsetSeconds: number): string 
   return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}`
 }
 
-/** `YYYY-MM-DD HH:MM:SS.sss UTC` from a UTC epoch, or an em dash. */
-export function utcStamp(epoch: number | null): string {
-  if (epoch === null || !Number.isFinite(epoch)) {
+/**
+ * `YYYY-MM-DD HH:MM:SS.sss UTC+8` at a fixed offset from UTC, or an em dash.
+ * A zero offset is labelled `UTC`.
+ */
+export function originTime(epoch: number | null, offsetSeconds: number): string {
+  if (
+    epoch === null ||
+    !Number.isFinite(epoch) ||
+    !Number.isFinite(offsetSeconds)
+  ) {
     return DASH
   }
-  let millis = Math.round(epoch * 1000)
+  let millis = Math.round((epoch + offsetSeconds) * 1000)
   const day = 86_400_000
   let days = Math.floor(millis / day)
   millis -= days * day
@@ -122,7 +129,27 @@ export function utcStamp(epoch: number | null): string {
   const mm = Math.floor(secs / 60) % 60
   const hh = Math.floor(secs / 3600)
   const pad = (n: number, width: number) => String(n).padStart(width, "0")
-  return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}.${pad(milli, 3)} UTC`
+  return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}.${pad(milli, 3)} ${zoneLabel(offsetSeconds)}`
+}
+
+/** `YYYY-MM-DD HH:MM:SS.sss UTC` from a UTC epoch, or an em dash. */
+export function utcStamp(epoch: number | null): string {
+  return originTime(epoch, 0)
+}
+
+function zoneLabel(offsetSeconds: number): string {
+  const whole = Math.round(offsetSeconds)
+  if (whole === 0) {
+    return "UTC"
+  }
+  const sign = whole > 0 ? "+" : "-"
+  const abs = Math.abs(whole)
+  const hours = Math.floor(abs / 3600)
+  const minutes = Math.floor((abs % 3600) / 60)
+  if (minutes === 0) {
+    return `UTC${sign}${hours}`
+  }
+  return `UTC${sign}${hours}:${String(minutes).padStart(2, "0")}`
 }
 
 /** Quality letter, plus `(fit geometry)` when both are A–D. */

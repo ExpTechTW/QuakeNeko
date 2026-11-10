@@ -70,9 +70,15 @@ it("gives spectra the row width and particle motion a centred square", () => {
 
   const particle = xyPlotRect("particle", 400, 120)
   expect(particle.width).toBeCloseTo(particle.height)
-  expect(particle.width).toBeCloseTo(120 - XY_INSET.top - XY_INSET.bottom)
+  expect(particle.width).toBeLessThan(100)
+  expect(particle.width).toBeCloseTo(120 - 14 - 14)
   expect(particle.left).toBeCloseTo((400 - particle.width) / 2)
-  expect(particle.top).toBeCloseTo(XY_INSET.top)
+  expect(particle.top).toBeCloseTo(14)
+
+  const tall = xyPlotRect("particle", 800, 200)
+  expect(tall.width).toBeGreaterThanOrEqual(100)
+  expect(tall.width).toBeCloseTo(200 - XY_INSET.top - XY_INSET.bottom)
+  expect(tall.top).toBeCloseTo(XY_INSET.top)
 })
 
 it("drops tick labels that would cover a neighbour", () => {
@@ -125,4 +131,57 @@ it("keeps both end y ticks clear of the titles and the x labels", () => {
   expect(top && top.y - 6).toBeGreaterThanOrEqual(14)
   expect(bottom && bottom.y + 6).toBeLessThanOrEqual(rect.top + rect.height)
   expect(bottom && bottom.y).toBeLessThan(rect.top + rect.height)
+})
+
+it("hides particle tick labels when the square is under 100 px", () => {
+  const rect = xyPlotRect("particle", 400, 90)
+  expect(rect.width).toBeLessThan(100)
+  const scale = { xMin: -10, xMax: 10, yMin: -10, yMax: 10, xLog: false }
+  expect(
+    axisTickMarks([{ v: 0, label: "0" }], "x", rect, scale, 400, 90, "particle")
+  ).toEqual([])
+  expect(
+    axisTickMarks(
+      [{ v: -7423, label: "-7423" }],
+      "y",
+      rect,
+      scale,
+      400,
+      90,
+      "particle"
+    )
+  ).toEqual([])
+})
+
+it("keeps only the end spectra labels on a short row, and never stacks long ones", () => {
+  const short = xyPlotRect("spectra", 400, 64)
+  const ends = axisTickMarks(
+    [
+      { v: -40, label: "-40" },
+      { v: -20, label: "-20" },
+      { v: 0, label: "0" },
+    ],
+    "y",
+    short,
+    logScale,
+    400,
+    64,
+    "spectra"
+  )
+  expect(ends.every((tick) => tick.text !== "-20")).toBe(true)
+
+  const rect = xyPlotRect("spectra", 400, 160)
+  const piled = axisTickMarks(
+    [
+      { v: 50, label: "-7423" },
+      { v: 52, label: "7423" },
+    ],
+    "y",
+    rect,
+    linear,
+    400,
+    160,
+    "spectra"
+  )
+  expect(piled).toHaveLength(1)
 })

@@ -59,7 +59,15 @@ function PickRow({
 }) {
   const nslc = parseNslc(pick.nslc)
   const phase = pick.phase === "P" || pick.phase === "S" ? pick.phase : null
-  const polarity = pick.polarity === "unknown" ? null : pick.polarity
+  const polarityWord =
+    pick.polarity.toLowerCase() === "up" || pick.polarity.toLowerCase() === "down"
+      ? pick.polarity
+      : null
+  const polarityArrow = polarityWord
+    ? polarityWord.toLowerCase() === "down"
+      ? "↓"
+      : "↑"
+    : null
   const automatic = pick.source !== "manual"
   const clock = localClock(pick.time, offsetSeconds)
   return (
@@ -69,7 +77,7 @@ function PickRow({
     >
       <span
         data-ui="label"
-        className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-xs"
+        className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs"
       >
         <span className="shrink-0 font-medium">{nslc?.sta ?? pick.nslc}</span>
         <span className="shrink-0">{pick.phase}</span>
@@ -79,7 +87,11 @@ function PickRow({
         <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
           {pick.weight}
         </span>
-        {polarity ? <span className="shrink-0">{polarity}</span> : null}
+        {polarityArrow && polarityWord ? (
+          <span data-polarity title={polarityWord} className="shrink-0">
+            {polarityArrow}
+          </span>
+        ) : null}
         {automatic ? (
           <span
             data-pick-auto
@@ -91,11 +103,12 @@ function PickRow({
       </span>
       <Button
         type="button"
-        size="xs"
+        size="icon-xs"
         variant="ghost"
         data-ui="control"
         data-pick-delete
-        className="shrink-0 px-1"
+        className="shrink-0"
+        aria-label={t("inspector.pick_delete")}
         title={t("inspector.pick_delete")}
         disabled={nslc === null || phase === null}
         onClick={() => {
@@ -104,7 +117,7 @@ function PickRow({
           }
         }}
       >
-        {t("inspector.pick_delete")}
+        ✕
       </Button>
     </li>
   )

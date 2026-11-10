@@ -91,17 +91,28 @@ test("pick rows follow the event, and delete sends the channel", async ({
   await expect(rows.nth(0)).toContainText("TATO")
   await expect(rows.nth(0)).toContainText("S")
   await expect(rows.nth(0)).toContainText("09:01:01.13")
-  await expect(rows.nth(0)).toContainText("up")
+  await expect(rows.nth(0).locator("[data-polarity]")).toHaveText("↑")
+  await expect(rows.nth(0).locator("[data-polarity]")).toHaveAttribute(
+    "title",
+    "up"
+  )
   await expect(rows.nth(0)).toContainText("Auto")
   await expect(rows.nth(1)).toContainText("NACB")
   await expect(rows.nth(1)).toContainText("08:00:00.00")
   await expect(rows.nth(1)).not.toContainText("Auto")
-  await expect(rows.nth(1)).not.toContainText("unknown")
+  await expect(rows.nth(1).locator("[data-polarity]")).toHaveCount(0)
   await expect(rows.nth(2)).toContainText("08:00:10.50")
-  await expect(rows.nth(2)).toContainText("down")
+  await expect(rows.nth(2).locator("[data-polarity]")).toHaveText("↓")
+  await expect(rows.nth(2).locator("[data-polarity]")).toHaveAttribute(
+    "title",
+    "down"
+  )
   await expect(rows.nth(2)).toContainText("Auto")
 
-  await rows.nth(1).getByRole("button", { name: "Delete pick" }).click()
+  const remove = rows.nth(1).getByRole("button", { name: "Delete pick" })
+  await expect(remove).toHaveText("✕")
+  await expect(remove).toHaveAttribute("title", "Delete pick")
+  await remove.click()
   const deleted = await page.evaluate(() =>
     (window.__QN_ENGINE?.events ?? []).flatMap((item) =>
       item.type === "delete_pick" ? [item] : []
