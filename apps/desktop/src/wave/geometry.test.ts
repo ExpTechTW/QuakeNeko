@@ -8,6 +8,8 @@ import { decodeFrame } from "@/engine/frame.ts"
 import {
   WaveResources,
   columnPlacement,
+  coverageFloats,
+  coverageInstances,
   liveEdges,
   type BufferDevice,
   type BufferHandle,
@@ -67,4 +69,19 @@ it("keeps the same buffers when the next frame has the same shape", () => {
   expect(placed.col0).toBeCloseTo(-1)
   expect(placed.colW).toBeCloseTo(0.02)
   expect(device.created).toBe(created)
+})
+
+it("counts the same coverage instances it uploads, with xy rows present", () => {
+  const span = { state: "loading", t0: 0, t1: 1 }
+  const row = (mode: string, coverage: (typeof span)[]) => ({ mode, coverage })
+  const frame = {
+    t0: 0,
+    rows: [
+      row("columns", [span, { ...span, state: "held" }]),
+      row("xy", [span, span]),
+      row("spectrogram", [span]),
+    ],
+  } as unknown as Parameters<typeof coverageFloats>[0]
+  expect(coverageInstances(frame)).toBe(2)
+  expect(coverageFloats(frame).length / 4).toBe(coverageInstances(frame))
 })

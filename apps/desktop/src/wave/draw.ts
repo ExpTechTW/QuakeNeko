@@ -10,6 +10,7 @@ declare global {
 import {
   WaveResources,
   columnPlacement,
+  coverageInstances,
   relativePlacement,
   type BufferDevice,
   type BufferHandle,
@@ -932,14 +933,3 @@ function tokenColor(name: string): [number, number, number, number] {
   return [px[0] / 255, px[1] / 255, px[2] / 255, 1]
 }
 
-function coverageInstances(frame: Frame): number {
-  let count = 0
-  for (const row of frame.rows) {
-    for (const span of row.coverage) {
-      if (span.state !== "held" && span.state !== "awaiting") {
-        count += 1
-      }
-    }
-  }
-  return count
-}

@@ -227,6 +227,7 @@ impl Viewports {
         }
         if let Some(slot) = self.slots.iter_mut().find(|s| s.spec.id == spec.id) {
             let filter_changed = slot.spec.display.filter != spec.display.filter;
+            let jumped = window_jumped(slot, spec.window);
             let mut old = std::mem::take(&mut slot.rows);
             slot.rows = spec
                 .rows
@@ -239,6 +240,12 @@ impl Viewports {
                 })
                 .collect();
             slot.spec = spec;
+            if jumped {
+                for row in &mut slot.rows {
+                    row.held = HeldRange::default();
+                    row.last_half = None;
+                }
+            }
             if filter_changed {
                 for row in &mut slot.rows {
                     row.env = EnvelopeCache::new();
@@ -454,6 +461,18 @@ impl Viewports {
         }
         out
     }
+}
+
+/// Moving between following live and a fixed window far from it, such as
+/// entering or leaving Analyze. The old amplitude says nothing about the new view.
+fn window_jumped(slot: &Slot, next: TimeWindow) -> bool {
+    if std::mem::discriminant(&slot.spec.window) == std::mem::discriminant(&next) {
+        return false;
+    }
+    let (Some(previous), Some(at)) = (slot.emitted_view, slot.last_emit) else {
+        return false;
+    };
+    resolve_window(next, at).is_some_and(|view| view.t1 < previous.t0 || view.t0 > previous.t1)
 }
 
 const FRAME_MIN_DT: f64 = 1.0 / 30.0;
@@ -1975,6 +1994,37 @@ mod tests {
 
     fn half_range(row: &RowDraw) -> f64 {
         (row.y_max - row.y_min) * 0.5
+    }
+
+    #[test]
+    fn leaving_a_loud_event_for_live_resets_the_scale_at_once() {
+        let mut store = ChannelStore::new();
+        put(
+            &mut store,
+            0.0,
+            20.0,
+            (0..200)
+                .map(|i| if i % 2 == 0 { -80.0 } else { 80.0 })
+                .collect(),
+        );
+        put(
+            &mut store,
+            900.0,
+            20.0,
+            (0..2_000)
+                .map(|i| if i % 2 == 0 { -1.0 } else { 1.0 })
+                .collect(),
+        );
+        let overlay = crate::event::FrameOverlay::default();
+        let mut ports = Viewports::default();
+        let mut spec = one_row(TimeWindow::Fixed { t0: 0.0, t1: 10.0 }, 100.0);
+        ports.set(spec.clone());
+        assert_eq!(ports.poll_frames(&store, 1_000.0, &overlay).len(), 1);
+
+        spec.window = TimeWindow::Live { span_s: 60.0 };
+        ports.set(spec);
+        let quiet = &ports.draw(&store, 1_000.1)[0].rows[0];
+        assert!(half_range(quiet) < 5.0, "{}", half_range(quiet));
     }
 
     #[test]

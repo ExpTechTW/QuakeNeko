@@ -89,6 +89,22 @@ export class WaveResources {
  * while the view scrolls. Each quad is `rel0, rel1, kind, row`.
  * Held and awaiting spans draw nothing.
  */
+/** Instances in {@link coverageFloats}. The two must count the same rows. */
+export function coverageInstances(frame: Frame): number {
+  let count = 0
+  for (const row of frame.rows) {
+    if (row.mode === "xy") {
+      continue
+    }
+    for (const span of row.coverage) {
+      if (span.state !== "held" && span.state !== "awaiting") {
+        count += 1
+      }
+    }
+  }
+  return count
+}
+
 export function coverageFloats(frame: Frame): Float32Array {
   const values: number[] = []
   for (let index = 0; index < frame.rows.length; index += 1) {
