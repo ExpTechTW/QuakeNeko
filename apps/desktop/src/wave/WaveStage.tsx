@@ -21,6 +21,7 @@ import {
   coverageCaption,
   formatClock,
   formatValue,
+  keptTickLabels,
   liveEdgesAt,
   markerLayout,
   nearestPick,
@@ -84,6 +85,7 @@ export function WaveStage({
   const [hover, setHover] = useState<number | null>(null)
   const [selected, setSelected] = useState<number | null>(null)
   const [plotHeight, setPlotHeight] = useState(0)
+  const [plotWidth, setPlotWidth] = useState(0)
   const [override, setOverride] = useState<{
     left: number
     span: number
@@ -217,7 +219,10 @@ export function WaveStage({
     if (!plot) {
       return undefined
     }
-    const measure = () => setPlotHeight(plot.clientHeight)
+    const measure = () => {
+      setPlotHeight(plot.clientHeight)
+      setPlotWidth(plot.clientWidth)
+    }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(plot)
@@ -876,36 +881,66 @@ export function WaveStage({
             ) : null}
           </div>
           <div className="pointer-events-none relative h-5 shrink-0">
-            {frame?.ticks.map((tick) => {
-              const at = ((tick.t - edges.left) / edges.span) * 100
-              if (at < 0 || at > 92) {
-                return null
-              }
-              return (
-                <div
-                  key={`${tick.t}-${tick.major ? "m" : "n"}`}
-                  className={
-                    tick.major
-                      ? "absolute top-0 h-full border-l border-foreground/30"
-                      : "absolute top-0 h-full border-l border-foreground/10"
-                  }
-                  style={{ left: `${at}%` }}
-                >
-                  {tick.label ? (
-                    <span
-                      data-ui="label"
-                      data-tick
-                      className="absolute top-0 left-1 text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
-                    >
-                      {tick.label}
-                    </span>
-                  ) : null}
-                </div>
-              )
-            })}
+            {axisTicks(frame, edges, plotWidth).map((tick) => (
+              <div
+                key={`${tick.t}-${tick.major ? "m" : "n"}`}
+                className={
+                  tick.major
+                    ? "absolute top-0 h-full border-l border-foreground/30"
+                    : "absolute top-0 h-full border-l border-foreground/10"
+                }
+                style={{ left: `${tick.at}%` }}
+              >
+                {tick.showLabel ? (
+                  <span
+                    data-ui="label"
+                    data-tick
+                    className="absolute top-0 left-1 text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
+                  >
+                    {tick.label}
+                  </span>
+                ) : null}
+              </div>
+            ))}
           </div>
         </div>
       </div>
     </div>
   )
+}
+
+function axisTicks(
+  frame: Frame | null,
+  edges: { left: number; span: number },
+  plotWidth: number
+): {
+  t: number
+  major: boolean
+  at: number
+  label: string
+  showLabel: boolean
+}[] {
+  if (!frame || !(edges.span > 0)) {
+    return []
+  }
+  const placed = frame.ticks.flatMap((tick) => {
+    const at = ((tick.t - edges.left) / edges.span) * 100
+    if (at < 0 || at > 92) {
+      return []
+    }
+    return [{ tick, at, x: (at / 100) * plotWidth + 4 }]
+  })
+  const keep =
+    plotWidth > 0
+      ? keptTickLabels(
+          placed.map((item) => ({ x: item.x, text: item.tick.label ?? "" }))
+        )
+      : placed.map((item) => (item.tick.label ?? "") !== "")
+  return placed.map((item, index) => ({
+    t: item.tick.t,
+    major: item.tick.major,
+    at: item.at,
+    label: item.tick.label ?? "",
+    showLabel: keep[index] === true,
+  }))
 }

@@ -99,6 +99,33 @@ export function formatValue(value: number): string {
   return value.toFixed(2)
 }
 
+/**
+ * Which tick labels fit on one line. `x` is the label's left edge in pixels.
+ * A label that would land on the previous kept label is dropped.
+ */
+export function keptTickLabels(
+  ticks: { x: number; text: string }[],
+  charPx = 5.8,
+  gapPx = 2
+): boolean[] {
+  const keep: boolean[] = []
+  let right = Number.NEGATIVE_INFINITY
+  for (const tick of ticks) {
+    if (tick.text === "") {
+      keep.push(false)
+      continue
+    }
+    const width = tick.text.length * charPx
+    if (tick.x >= right + gapPx) {
+      keep.push(true)
+      right = tick.x + width
+    } else {
+      keep.push(false)
+    }
+  }
+  return keep
+}
+
 /** `HH:MM:SS` from an epoch plus a fixed offset. No wall clock. */
 export function formatClock(epoch: number, offsetSeconds: number): string {
   if (!Number.isFinite(epoch)) {

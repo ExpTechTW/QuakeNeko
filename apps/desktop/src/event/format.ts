@@ -1,3 +1,5 @@
+import type { Nslc } from "@/engine/client.ts"
+
 const DASH = "\u2014"
 const MINUS = "\u2212"
 
@@ -16,6 +18,44 @@ export function signed(value: number | null, digits: number): string {
   }
   const text = Math.abs(value).toFixed(digits)
   return value < 0 ? `${MINUS}${text}` : `+${text}`
+}
+
+/** `NET.STA.LOC.CHA`. An empty or `--` location becomes `""`. */
+export function parseNslc(text: string): Nslc | null {
+  const parts = text.trim().split(".")
+  if (parts.length !== 4) {
+    return null
+  }
+  const net = parts[0]?.trim() ?? ""
+  const sta = parts[1]?.trim() ?? ""
+  const loc = parts[2]?.trim() ?? ""
+  const cha = parts[3]?.trim() ?? ""
+  if (sta === "" || cha === "") {
+    return null
+  }
+  return { net, sta, loc: loc === "--" ? "" : loc, cha }
+}
+
+/** `HH:MM:SS.ss` at a fixed offset from UTC, or an em dash. */
+export function localClock(epoch: number, offsetSeconds: number): string {
+  if (!Number.isFinite(epoch) || !Number.isFinite(offsetSeconds)) {
+    return DASH
+  }
+  let centis = Math.round((epoch + offsetSeconds) * 100)
+  const day = 8_640_000
+  let days = Math.floor(centis / day)
+  let sod = centis - days * day
+  if (sod < 0) {
+    days -= 1
+    sod += day
+  }
+  const cs = sod % 100
+  const secs = Math.floor(sod / 100)
+  const ss = secs % 60
+  const mm = Math.floor(secs / 60) % 60
+  const hh = Math.floor(secs / 3600)
+  const pad = (n: number, width: number) => String(n).padStart(width, "0")
+  return `${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}.${pad(cs, 2)}`
 }
 
 /** `YYYY-MM-DD HH:MM:SS` at a fixed offset from UTC, or an em dash. */

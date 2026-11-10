@@ -730,15 +730,19 @@ async function assertOriginInside(page: Page) {
       if (rect.width < 1 || rect.height < 1) {
         continue
       }
-      if (
-        rect.left < box.left - 1 ||
-        rect.right > box.right + 1 ||
-        rect.top < box.top - 1 ||
-        rect.bottom > box.bottom + 1
-      ) {
+      // The inspector scrolls vertically, so only its width can clip content.
+      if (rect.left < box.left - 1 || rect.right > box.right + 1) {
         found.push(`outside ${node.textContent?.trim().slice(0, 40)}`)
       }
     }
+    inspector.scrollTop = inspector.scrollHeight
+    const lastRow = [
+      ...inspector.querySelectorAll<HTMLElement>("[data-arrivals] tbody tr"),
+    ].at(-1)
+    if (lastRow && lastRow.getBoundingClientRect().bottom > box.bottom + 1) {
+      found.push("last arrival cannot be scrolled into view")
+    }
+    inspector.scrollTop = 0
     const rows = [
       ...document.querySelectorAll<HTMLElement>("[data-arrivals] tbody tr"),
     ]

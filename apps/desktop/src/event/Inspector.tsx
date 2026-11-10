@@ -6,6 +6,7 @@ import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { formatClock } from "@/wave/interact.ts"
 import { fixed, qualityText, signed, utcStamp } from "./format.ts"
+import { PickList } from "./PickList.tsx"
 
 const MODELS: { value: string; label: string }[] = [
   { value: "taiwan_h14_1d", label: "Taiwan H14 1-D" },
@@ -13,6 +14,13 @@ const MODELS: { value: string; label: string }[] = [
   { value: "swarm_default", label: "Swarm default" },
   { value: "tw_ps_h14", label: "TW-PS-H14 3-D" },
 ]
+
+const METHODS: { value: string; label: string }[] = [
+  { value: "phasenet", label: "PhaseNet" },
+  { value: "sta_lta", label: "STA/LTA" },
+]
+
+const TERM_MODELS = new Set(["taiwan_h14_1d", "tw_ps_h14"])
 
 export function Inspector({
   event,
@@ -25,19 +33,24 @@ export function Inspector({
 }) {
   const t = (key: string) => translate(locale, key)
   const [model, setModel] = useState("taiwan_h14_1d")
+  const [method, setMethod] = useState("phasenet")
+  const [stationTerms, setStationTerms] = useState(true)
   const modelLabel = MODELS.find((item) => item.value === model)?.label ?? model
+  const methodLabel = METHODS.find((item) => item.value === method)?.label ?? method
+  const termsModel = TERM_MODELS.has(model)
   const pending = event.pending !== null
 
   return (
     <aside
       data-inspector
-      className="flex w-80 shrink-0 flex-col gap-3 overflow-y-auto border-l p-3"
+      className="flex w-80 min-w-0 shrink-0 flex-col gap-3 overflow-y-auto border-l p-3"
     >
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-sm font-medium">{t("inspector.title")}</h2>
         <Button
           size="xs"
           variant="outline"
+          data-ui="control"
           onClick={() => onEvent({ type: "close_event" })}
         >
           {t("inspector.close")}
@@ -48,22 +61,69 @@ export function Inspector({
           {fill(t(event.message.key), event.message.args)}
         </p>
       ) : null}
-      <h3 className="text-sm font-medium">1. {t("inspector.step_pick")}</h3>
-      <div className="flex flex-col items-start gap-2">
-        <h3 className="text-sm font-medium">2. {t("inspector.step_auto")}</h3>
+      <div className="flex min-w-0 flex-col gap-1">
+        <h3 data-ui="label" className="text-sm font-medium break-words">
+          1. {t("inspector.step_pick")}
+        </h3>
+        <PickList
+          picks={event.picks}
+          t={t}
+          onDelete={(nslc, phase) =>
+            onEvent({ type: "delete_pick", nslc, phase })
+          }
+        />
+      </div>
+      <div className="flex min-w-0 flex-col items-start gap-2">
+        <h3 data-ui="label" className="text-sm font-medium">
+          2. {t("inspector.step_auto")}
+        </h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <span data-ui="label" className="text-xs text-muted-foreground">
+            {t("inspector.auto_method")}
+          </span>
+          <Menu.Root>
+            <Menu.Trigger
+              data-ui="control"
+              data-pick-method={method}
+              className={buttonVariants({ variant: "outline", size: "xs" })}
+            >
+              {methodLabel}
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner>
+                <Menu.Popup className="z-50 min-w-36 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md">
+                  {METHODS.map((item) => (
+                    <Menu.Item
+                      key={item.value}
+                      className="cursor-default rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-muted"
+                      onClick={() => setMethod(item.value)}
+                    >
+                      {item.label}
+                    </Menu.Item>
+                  ))}
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        </div>
         <BlockedButton
           label={t("inspector.run_auto")}
           reason={reasonText(t, event.prerequisites.autopick)}
           disabled={pending || event.prerequisites.autopick !== null}
-          onClick={() => onEvent({ type: "auto_pick", method: "phasenet" })}
+          onClick={() => onEvent({ type: "auto_pick", method })}
         />
       </div>
-      <div className="flex flex-col items-start gap-2">
-        <h3 className="text-sm font-medium">3. {t("inspector.step_locate")}</h3>
+      <div className="flex min-w-0 flex-col items-start gap-2">
+        <h3 data-ui="label" className="text-sm font-medium">
+          3. {t("inspector.step_locate")}
+        </h3>
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-muted-foreground">{t("inspector.model")}</span>
+          <span data-ui="label" className="text-xs text-muted-foreground">
+            {t("inspector.model")}
+          </span>
           <Menu.Root>
             <Menu.Trigger
+              data-ui="control"
               className={buttonVariants({ variant: "outline", size: "xs" })}
             >
               {modelLabel}
@@ -85,6 +145,21 @@ export function Inspector({
             </Menu.Portal>
           </Menu.Root>
         </div>
+        {termsModel ? (
+          <label
+            data-ui="control"
+            className="flex items-center gap-2 text-xs"
+          >
+            <input
+              type="checkbox"
+              data-station-terms
+              className="size-3.5 shrink-0 accent-primary"
+              checked={stationTerms}
+              onChange={(change) => setStationTerms(change.target.checked)}
+            />
+            {t("inspector.station_terms")}
+          </label>
+        ) : null}
         {model === "tw_ps_h14" ? (
           <>
             {event.tables.requested > 0 ? (
@@ -109,6 +184,7 @@ export function Inspector({
             <Button
               size="xs"
               variant="outline"
+              data-ui="control"
               disabled={
                 pending || event.tables.pending + event.tables.building > 0
               }
@@ -123,12 +199,18 @@ export function Inspector({
           reason={reasonText(t, event.prerequisites.locate)}
           disabled={pending || event.prerequisites.locate !== null}
           onClick={() =>
-            onEvent({ type: "locate", model, station_terms: false })
+            onEvent({
+              type: "locate",
+              model,
+              station_terms: termsModel && stationTerms,
+            })
           }
         />
       </div>
-      <div className="flex flex-col items-start gap-2">
-        <h3 className="text-sm font-medium">4. {t("inspector.step_magnitude")}</h3>
+      <div className="flex min-w-0 flex-col items-start gap-2">
+        <h3 data-ui="label" className="text-sm font-medium">
+          4. {t("inspector.step_magnitude")}
+        </h3>
         <BlockedButton
           label={t("inspector.run_magnitude")}
           reason={reasonText(t, event.prerequisites.magnitudes)}
@@ -322,7 +404,13 @@ function BlockedButton({
   onClick: () => void
 }) {
   const button = (
-    <Button size="xs" variant="outline" disabled={disabled} onClick={onClick}>
+    <Button
+      size="xs"
+      variant="outline"
+      data-ui="control"
+      disabled={disabled}
+      onClick={onClick}
+    >
       {label}
     </Button>
   )

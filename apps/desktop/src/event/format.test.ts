@@ -1,6 +1,14 @@
 import { expect, it } from "vitest"
 
-import { fixed, localStamp, qualityText, signed, utcStamp } from "./format.ts"
+import {
+  fixed,
+  localClock,
+  localStamp,
+  parseNslc,
+  qualityText,
+  signed,
+  utcStamp,
+} from "./format.ts"
 
 it("formats determined numbers and leaves the rest as an em dash", () => {
   expect(fixed(1.234, 2)).toBe("1.23")
@@ -24,6 +32,45 @@ it("stamps known UTC epochs, including a leap day", () => {
   expect(utcStamp(0)).toBe("1970-01-01 00:00:00.000 UTC")
   expect(utcStamp(1_709_164_800)).toBe("2024-02-29 00:00:00.000 UTC")
   expect(utcStamp(1_794_145_828.031)).toBe("2026-11-08 13:50:28.031 UTC")
+})
+
+it("parses a dotted NSLC, including an empty location", () => {
+  expect(parseNslc("TW.NACB..BHZ")).toEqual({
+    net: "TW",
+    sta: "NACB",
+    loc: "",
+    cha: "BHZ",
+  })
+  expect(parseNslc("IU.TATO.00.BHZ")).toEqual({
+    net: "IU",
+    sta: "TATO",
+    loc: "00",
+    cha: "BHZ",
+  })
+  expect(parseNslc("TW.NACB.--.BHZ")).toEqual({
+    net: "TW",
+    sta: "NACB",
+    loc: "",
+    cha: "BHZ",
+  })
+  expect(parseNslc("  TW.NACB..BHN  ")).toEqual({
+    net: "TW",
+    sta: "NACB",
+    loc: "",
+    cha: "BHN",
+  })
+  expect(parseNslc("TW.NACB.BHZ")).toBeNull()
+  expect(parseNslc("TW..00.BHZ")).toBeNull()
+  expect(parseNslc("")).toBeNull()
+})
+
+it("formats a local clock to the hundredth of a second", () => {
+  expect(localClock(Number.NaN, 0)).toBe("\u2014")
+  expect(localClock(1_709_164_800, 8 * 3600)).toBe("08:00:00.00")
+  expect(localClock(1_709_164_800 + 10.5, 8 * 3600)).toBe("08:00:10.50")
+  expect(localClock(1_709_164_800 + 3661.125, 8 * 3600)).toBe("09:01:01.13")
+  expect(localClock(1_794_145_828.031, 8 * 3600)).toBe("21:50:28.03")
+  expect(localClock(0.995, 0)).toBe("00:00:01.00")
 })
 
 it("stamps local time with a fixed offset", () => {

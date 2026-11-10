@@ -9,6 +9,7 @@ import {
   captionFits,
   coverageCaption,
   formatClock,
+  keptTickLabels,
   liveEdgesAt,
   markerLayout,
   nearestPick,
@@ -16,6 +17,22 @@ import {
   sampleValue,
   zoomAbout,
 } from "./interact.ts"
+
+it("drops tick labels that would land on the previous one", () => {
+  const wide = [
+    { x: 0, text: "03:43:00" },
+    { x: 60, text: "03:43:05" },
+    { x: 120, text: "03:43:10" },
+  ]
+  expect(keptTickLabels(wide)).toEqual([true, true, true])
+  const tight = [
+    { x: 0, text: "03:43:00" },
+    { x: 30, text: "03:43:05" },
+    { x: 60, text: "03:43:10" },
+  ]
+  expect(keptTickLabels(tight)).toEqual([true, false, true])
+  expect(keptTickLabels([{ x: 0, text: "" }])).toEqual([false])
+})
 
 it("zooms about the cursor and labels a channel on one line", () => {
   const next = zoomAbout(900, 100, 960, 2)
