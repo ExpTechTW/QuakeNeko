@@ -1,6 +1,6 @@
 //! Thin Tauri shell. Commands forward to [`qn_engine`]; the frontend only displays.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -30,13 +30,15 @@ const SMOKE_FRAME: &[u8] =
 /// Set once smoke mode has printed a result, so the timeout cannot exit over it.
 static SMOKE_DONE: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Normal,
     Smoke,
     Realcheck(u64),
-    /// Save one 120 s frame and one 3 h frame, then exit.
+    /// Save fixture frames that are not already on disk, then exit.
     Record,
+    /// Run the 2026-11-08 event through the real shell, then exit.
+    Eventcheck,
 }
 
 struct Shell {
@@ -47,6 +49,12 @@ struct Shell {
     last_frame: Mutex<Vec<u8>>,
     frames_by_id: Mutex<HashMap<String, Vec<u8>>>,
     last_notice: Mutex<Option<Value>>,
+    /// Latest `type: event` notice. Other notices overwrite [`Self::last_notice`].
+    event_notice: Mutex<Option<Value>>,
+    /// Latest station list. Auto-pick fails while this is still empty.
+    stations_notice: Mutex<Option<Value>>,
+    /// Latest problem notice, including a failed station-metadata fetch.
+    problem_notice: Mutex<Option<Value>>,
     received: AtomicU64,
     drawn: AtomicU64,
     forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -64,13 +72,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn mode_from_env() -> Mode {
-    if matches!(std::env::var("QN_SMOKE").as_deref(), Ok("1")) {
+    let smoke = std::env::var("QN_SMOKE").ok();
+    let record = std::env::var("QN_RECORD").ok();
+    let eventcheck = std::env::var("QN_EVENTCHECK").ok();
+    let realcheck = std::env::var("QN_REALCHECK").ok();
+    mode_from_values(
+        smoke.as_deref(),
+        record.as_deref(),
+        eventcheck.as_deref(),
+        realcheck.as_deref(),
+    )
+}
+
+/// `QN_SMOKE`, `QN_RECORD` and `QN_EVENTCHECK` are on when the value is `1`.
+/// `QN_REALCHECK` is a positive number of seconds. The first match wins.
+fn mode_from_values(
+    smoke: Option<&str>,
+    record: Option<&str>,
+    eventcheck: Option<&str>,
+    realcheck: Option<&str>,
+) -> Mode {
+    if smoke == Some("1") {
         return Mode::Smoke;
     }
-    if matches!(std::env::var("QN_RECORD").as_deref(), Ok("1")) {
+    if record == Some("1") {
         return Mode::Record;
     }
-    if let Ok(raw) = std::env::var("QN_REALCHECK")
+    if eventcheck == Some("1") {
+        return Mode::Eventcheck;
+    }
+    if let Some(raw) = realcheck
         && let Ok(seconds) = raw.parse::<u64>()
         && seconds > 0
     {
@@ -200,6 +231,12 @@ fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
 }
 
 fn publish_notice(shell: &Shell, notice: Value) {
+    match notice.get("type").and_then(Value::as_str) {
+        Some("event") => *lock(&shell.event_notice) = Some(notice.clone()),
+        Some("stations") => *lock(&shell.stations_notice) = Some(notice.clone()),
+        Some("problem") => *lock(&shell.problem_notice) = Some(notice.clone()),
+        _ => {}
+    }
     *lock(&shell.last_notice) = Some(notice.clone());
     let channel = lock(&shell.notices).clone();
     if let Some(channel) = channel {
@@ -266,7 +303,7 @@ impl Shell {
                 let clock: Arc<dyn EngineClock> = NetClock::system();
                 (None, clock)
             }
-            Mode::Normal | Mode::Realcheck(_) | Mode::Record => {
+            Mode::Normal | Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck => {
                 let handle = NetClock::spawn(EXPTECH_NTP, DEFAULT_SYNC_INTERVAL);
                 let clock: Arc<dyn EngineClock> = handle.clock.clone();
                 (Some(handle), clock)
@@ -276,8 +313,9 @@ impl Shell {
             data_dir,
             ..EngineConfig::default()
         };
-        if mode == Mode::Smoke {
-            // The smoke test must stay offline. A refused port fails at once.
+        if matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck) {
+            // Smoke stays offline. Record and eventcheck read waveforms from
+            // EarthScope and do not call the USGS catalogue.
             config.catalog_url = Some("http://127.0.0.1:1".into());
         }
         let engine = Engine::spawn(config, clock);
@@ -294,6 +332,9 @@ impl Shell {
             last_frame: Mutex::new(Vec::new()),
             frames_by_id: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
+            event_notice: Mutex::new(None),
+            stations_notice: Mutex::new(None),
+            problem_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -408,6 +449,8 @@ Taiwan BHZ rows (`TW` KMNB, NACB, SSLB, TPUB, TWGB, YHNB, YULB and `IU.TATO.00`)
 `spectro-30m.bin` is a viewport of that same channel, a spectrogram row and a
 wave row, on a fixed 30-minute window ending four minutes before the clock,
 with `px_width` 2000.
+`xy-30m.bin` is a viewport of `TW.NACB..BHZ` with a spectra row and a
+particle-motion row, on that same 30-minute window, with `px_width` 2000.
 
 They were written by the desktop shell with `QN_RECORD=1`. That mode connects
 to EarthScope (SeedLink `rtserve.earthscope.org:18000` and FDSN
@@ -415,15 +458,18 @@ to EarthScope (SeedLink `rtserve.earthscope.org:18000` and FDSN
 minutes before the clock: the SeedLink tail does not cover two minutes, and
 this is the newest window the archive has already closed. `archive-3h.bin` is
 a live 3 h viewport. Both use `px_width` 2000 and are saved once every row is
-column-mode and held data covers most of the span. Those two files are written
-only when they are absent, so a later run does not replace them.
+column-mode and held data covers most of the span.
 
 The helicorder is saved once every line except the newest two has a finite
 column. The current line follows now, and the line before it can still overlap
 the live tail. The spectrogram is saved once its row has `has_payload` and
-held data covers at least 80% of the 30 minutes. Either view is kept at the
-latest after six minutes, and that wait is logged. The files stay under 500 KB
-because the column width tracks `px_width`.
+held data covers at least 80% of the 30 minutes. Either of those is kept at
+the latest after six minutes, and that wait is logged. `xy-30m.bin` is saved
+only when both rows have `count > 0`; otherwise the wait is logged and the run
+fails without writing it. The files stay under 500 KB.
+
+Each file is written only when it is absent, so a later run does not replace
+fixtures that are already there.
 
 Rebuild first, from `apps/desktop`:
 
@@ -540,6 +586,44 @@ fn spectro_met(status: &SpectroStatus) -> bool {
     status.bytes <= RECORD_BYTES && status.has_payload && status.held >= status.span * SPECTRO_HELD
 }
 
+struct XyStatus {
+    spectra: usize,
+    particle: usize,
+    x_min: f64,
+    x_max: f64,
+    bytes: usize,
+}
+
+fn xy_status(bytes: &[u8]) -> Option<XyStatus> {
+    let (meta, _) = decode_frame(bytes).ok()?;
+    if meta.rows.len() != 2 {
+        return None;
+    }
+    let spectra = meta
+        .rows
+        .iter()
+        .find(|row| row.xy.as_ref().is_some_and(|xy| xy.kind == "spectra"))?;
+    let particle = meta
+        .rows
+        .iter()
+        .find(|row| row.xy.as_ref().is_some_and(|xy| xy.kind == "particle"))?;
+    if spectra.mode != "xy" || particle.mode != "xy" {
+        return None;
+    }
+    let axes = spectra.xy.as_ref()?;
+    Some(XyStatus {
+        spectra: spectra.count,
+        particle: particle.count,
+        x_min: axes.x_min,
+        x_max: axes.x_max,
+        bytes: bytes.len(),
+    })
+}
+
+fn xy_met(status: &XyStatus) -> bool {
+    status.bytes <= RECORD_BYTES && status.spectra > 0 && status.particle > 0
+}
+
 fn write_record(path: &Path, bytes: &[u8]) -> bool {
     if std::fs::write(path, bytes).is_err() {
         eprintln!("record: cannot write {}", path.display());
@@ -553,8 +637,8 @@ fn write_record(path: &Path, bytes: &[u8]) -> bool {
 /// Records viewport frames into the fixture directory.
 /// The window stays ordered in, off-screen.
 ///
-/// `live-120s.bin` and `archive-3h.bin` are written only when they are absent,
-/// so a later run can add the helicorder and spectrogram without replacing them.
+/// A fixture is written only when that file is absent, so a later run can add
+/// `xy-30m.bin` without replacing the frames already saved.
 fn arm_record(app: &tauri::App) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_size(tauri::LogicalSize::new(1280.0, 800.0));
@@ -569,7 +653,31 @@ fn arm_record(app: &tauri::App) {
         let dir = record_dir();
         let live_path = dir.join("live-120s.bin");
         let span_path = dir.join("archive-3h.bin");
-        let keep_waves = fixture_present(&live_path) && fixture_present(&span_path);
+        let heli_path = dir.join("heli-6h.bin");
+        let spectro_path = dir.join("spectro-30m.bin");
+        let xy_path = dir.join("xy-30m.bin");
+        let want_live = !fixture_present(&live_path);
+        let want_span = !fixture_present(&span_path);
+        let want_heli = !fixture_present(&heli_path);
+        let want_spectro = !fixture_present(&spectro_path);
+        let want_xy = !fixture_present(&xy_path);
+        for (wanted, name) in [
+            (want_live, "live-120s.bin"),
+            (want_span, "archive-3h.bin"),
+            (want_heli, "heli-6h.bin"),
+            (want_spectro, "spectro-30m.bin"),
+            (want_xy, "xy-30m.bin"),
+        ] {
+            if !wanted {
+                eprintln!("record: keeping {name}");
+            }
+        }
+        if !(want_live || want_span || want_heli || want_spectro || want_xy) {
+            let code = i32::from(std::fs::write(dir.join("README.md"), RECORD_README).is_err());
+            EXIT_CODE.store(code, Ordering::SeqCst);
+            handle.exit(code);
+            return;
+        }
         let display = DisplayOptions {
             utc_offset_secs: 28_800,
             filter: qn_engine::WaveFilter::None,
@@ -582,68 +690,98 @@ fn arm_record(app: &tauri::App) {
             .map_or(0.0, |dur| dur.as_secs_f64());
         let t1 = now - 240.0;
         let nslc = Nslc::new("TW", "NACB", "", "BHZ");
-        let heli = HelicorderSpec {
-            id: "heli".into(),
-            nslc: nslc.clone(),
-            line_s: 900.0,
-            lines: 24,
-            end: None,
-            px_width: 1_200.0,
-            display,
-        };
-        let spectro = ViewportSpec {
-            id: "spectro".into(),
-            rows: vec![
-                RowSpec {
-                    nslc: nslc.clone(),
-                    kind: RowKind::Spectrogram,
-                },
-                RowSpec {
-                    nslc,
-                    kind: RowKind::Wave,
-                },
-            ],
-            window: TimeWindow::Fixed {
-                t0: t1 - 30.0 * 60.0,
-                t1,
-            },
-            px_width: 2_000.0,
-            display: DisplayOptions::default(),
-        };
-        let mut failed = shell
-            .engine
-            .send(EngineCommand::SetHelicorder(heli))
-            .is_err()
-            || shell
-                .engine
-                .send(EngineCommand::SetViewport(spectro))
-                .is_err();
-        if !keep_waves {
-            let rows = taiwan_rows();
-            let live = ViewportSpec {
-                id: "live".into(),
-                rows: rows.clone(),
-                window: TimeWindow::Fixed { t0: t1 - 120.0, t1 },
-                px_width: 2_000.0,
+        let mut failed = false;
+        if want_heli {
+            let heli = HelicorderSpec {
+                id: "heli".into(),
+                nslc: nslc.clone(),
+                line_s: 900.0,
+                lines: 24,
+                end: None,
+                px_width: 1_200.0,
                 display,
             };
-            let span3h = ViewportSpec {
-                id: "span3h".into(),
-                rows,
-                window: TimeWindow::Live {
-                    span_s: 3.0 * 3_600.0,
+            failed = shell
+                .engine
+                .send(EngineCommand::SetHelicorder(heli))
+                .is_err();
+        }
+        if want_spectro {
+            let spectro = ViewportSpec {
+                id: "spectro".into(),
+                rows: vec![
+                    RowSpec {
+                        nslc: nslc.clone(),
+                        kind: RowKind::Spectrogram,
+                    },
+                    RowSpec {
+                        nslc: nslc.clone(),
+                        kind: RowKind::Wave,
+                    },
+                ],
+                window: TimeWindow::Fixed {
+                    t0: t1 - 30.0 * 60.0,
+                    t1,
                 },
                 px_width: 2_000.0,
-                display,
+                display: DisplayOptions::default(),
             };
             failed = failed
-                || shell.engine.send(EngineCommand::SetViewport(live)).is_err()
                 || shell
                     .engine
-                    .send(EngineCommand::SetViewport(span3h))
+                    .send(EngineCommand::SetViewport(spectro))
                     .is_err();
-        } else {
-            eprintln!("record: keeping live-120s.bin and archive-3h.bin");
+        }
+        if want_xy {
+            let xy = ViewportSpec {
+                id: "xy".into(),
+                rows: vec![
+                    RowSpec {
+                        nslc: nslc.clone(),
+                        kind: RowKind::Spectra,
+                    },
+                    RowSpec {
+                        nslc: nslc.clone(),
+                        kind: RowKind::ParticleMotion,
+                    },
+                ],
+                window: TimeWindow::Fixed {
+                    t0: t1 - 30.0 * 60.0,
+                    t1,
+                },
+                px_width: 2_000.0,
+                display: DisplayOptions::default(),
+            };
+            failed = failed || shell.engine.send(EngineCommand::SetViewport(xy)).is_err();
+        }
+        if want_live || want_span {
+            let rows = taiwan_rows();
+            if want_live {
+                let live = ViewportSpec {
+                    id: "live".into(),
+                    rows: rows.clone(),
+                    window: TimeWindow::Fixed { t0: t1 - 120.0, t1 },
+                    px_width: 2_000.0,
+                    display,
+                };
+                failed = failed || shell.engine.send(EngineCommand::SetViewport(live)).is_err();
+            }
+            if want_span {
+                let span3h = ViewportSpec {
+                    id: "span3h".into(),
+                    rows,
+                    window: TimeWindow::Live {
+                        span_s: 3.0 * 3_600.0,
+                    },
+                    px_width: 2_000.0,
+                    display,
+                };
+                failed = failed
+                    || shell
+                        .engine
+                        .send(EngineCommand::SetViewport(span3h))
+                        .is_err();
+            }
         }
         if failed {
             eprintln!("record: failed to set viewports");
@@ -659,10 +797,18 @@ fn arm_record(app: &tauri::App) {
         let mut spectro_bytes: Option<Vec<u8>> = None;
         let mut spectro_met_flag = false;
         let mut spectro_rank = 0.0;
+        let mut xy_bytes: Option<Vec<u8>> = None;
+        let mut xy_met_flag = false;
+        let mut xy_spectra = 0usize;
+        let mut xy_particle = 0usize;
         let mut last_log = Instant::now();
         loop {
-            let waves_pending = !keep_waves && (live_bytes.is_none() || span_bytes.is_none());
-            if Instant::now() >= deadline || (!waves_pending && heli_met_flag && spectro_met_flag) {
+            let waiting = (want_live && live_bytes.is_none())
+                || (want_span && span_bytes.is_none())
+                || (want_heli && !heli_met_flag)
+                || (want_spectro && !spectro_met_flag)
+                || (want_xy && !xy_met_flag);
+            if Instant::now() >= deadline || !waiting {
                 break;
             }
             thread::sleep(Duration::from_millis(500));
@@ -709,19 +855,33 @@ fn arm_record(app: &tauri::App) {
                         )
                     },
                 );
-                if keep_waves {
-                    eprintln!("record: waiting heli={heli_log} spectro={spectro_log}");
-                } else {
-                    eprintln!(
-                        "record: waiting live={} 3h={} heli={heli_log} spectro={spectro_log}",
-                        wave("live"),
-                        wave("span3h")
-                    );
-                }
+                let xy_log = frames.get("xy").map_or_else(
+                    || "missing".into(),
+                    |bytes| {
+                        xy_status(bytes).map_or_else(
+                            || format!("{} bytes, not spectra and particle", bytes.len()),
+                            |status| {
+                                format!(
+                                    "spectra={} particle={} x={:.4}..{:.4} bytes={}",
+                                    status.spectra,
+                                    status.particle,
+                                    status.x_min,
+                                    status.x_max,
+                                    status.bytes
+                                )
+                            },
+                        )
+                    },
+                );
+                eprintln!(
+                    "record: waiting live={} 3h={} heli={heli_log} spectro={spectro_log} xy={xy_log}",
+                    wave("live"),
+                    wave("span3h")
+                );
                 last_log = Instant::now();
             }
             let frames = lock(&shell.frames_by_id).clone();
-            if !keep_waves
+            if want_live
                 && live_bytes.is_none()
                 && let Some(bytes) = frames.get("live")
                 && let Some((held, span, size)) = frame_held(bytes)
@@ -730,7 +890,7 @@ fn arm_record(app: &tauri::App) {
                 eprintln!("record: live held={held:.1}s span={span:.1}s bytes={size}");
                 live_bytes = Some(bytes.clone());
             }
-            if !keep_waves
+            if want_span
                 && span_bytes.is_none()
                 && let Some(bytes) = frames.get("span3h")
                 && let Some((held, span, size)) = frame_held(bytes)
@@ -739,7 +899,8 @@ fn arm_record(app: &tauri::App) {
                 eprintln!("record: 3h held={held:.1}s span={span:.1}s bytes={size}");
                 span_bytes = Some(bytes.clone());
             }
-            if !heli_met_flag
+            if want_heli
+                && !heli_met_flag
                 && let Some(bytes) = frames.get("heli")
                 && let Some(status) = heli_status(bytes)
                 && status.bytes <= RECORD_BYTES
@@ -755,7 +916,8 @@ fn arm_record(app: &tauri::App) {
                 }
                 heli_bytes = Some(bytes.clone());
             }
-            if !spectro_met_flag
+            if want_spectro
+                && !spectro_met_flag
                 && let Some(bytes) = frames.get("spectro")
                 && let Some(status) = spectro_status(bytes)
                 && status.bytes <= RECORD_BYTES
@@ -771,12 +933,31 @@ fn arm_record(app: &tauri::App) {
                 }
                 spectro_bytes = Some(bytes.clone());
             }
+            if want_xy
+                && !xy_met_flag
+                && let Some(bytes) = frames.get("xy")
+                && let Some(status) = xy_status(bytes)
+            {
+                xy_spectra = status.spectra;
+                xy_particle = status.particle;
+                if xy_met(&status) {
+                    xy_met_flag = true;
+                    xy_bytes = Some(bytes.clone());
+                    eprintln!(
+                        "record: xy spectra={} particle={} x={:.4}..{:.4} bytes={}",
+                        status.spectra, status.particle, status.x_min, status.x_max, status.bytes
+                    );
+                }
+            }
         }
-        if !heli_met_flag {
+        if want_heli && !heli_met_flag {
             eprintln!("record: heli timed out with {heli_rank}/24 lines of data");
         }
-        if !spectro_met_flag {
+        if want_spectro && !spectro_met_flag {
             eprintln!("record: spectro timed out, best held {spectro_rank:.1}s");
+        }
+        if want_xy && !xy_met_flag {
+            eprintln!("record: xy timed out, spectra={xy_spectra} particle={xy_particle}");
         }
         if std::fs::create_dir_all(&dir).is_err() {
             eprintln!("record: cannot create {}", dir.display());
@@ -784,7 +965,7 @@ fn arm_record(app: &tauri::App) {
             return;
         }
         let mut code = 0;
-        if !keep_waves {
+        if want_live {
             match live_bytes {
                 Some(bytes) => {
                     if !write_record(&live_path, &bytes) {
@@ -796,6 +977,8 @@ fn arm_record(app: &tauri::App) {
                     code = 1;
                 }
             }
+        }
+        if want_span {
             match span_bytes {
                 Some(bytes) => {
                     if !write_record(&span_path, &bytes) {
@@ -808,29 +991,49 @@ fn arm_record(app: &tauri::App) {
                 }
             }
         }
-        match heli_bytes {
-            Some(bytes) => {
-                if !write_record(&dir.join("heli-6h.bin"), &bytes) {
+        if want_heli {
+            match heli_bytes {
+                Some(bytes) => {
+                    if !write_record(&heli_path, &bytes) {
+                        code = 1;
+                    }
+                }
+                None => {
+                    eprintln!("record: helicorder frame was not ready");
                     code = 1;
                 }
             }
-            None => {
-                eprintln!("record: helicorder frame was not ready");
-                code = 1;
-            }
         }
-        match spectro_bytes {
-            Some(bytes) => {
-                if !write_record(&dir.join("spectro-30m.bin"), &bytes) {
+        if want_spectro {
+            match spectro_bytes {
+                Some(bytes) => {
+                    if !write_record(&spectro_path, &bytes) {
+                        code = 1;
+                    }
+                }
+                None => {
+                    eprintln!("record: spectrogram frame was not ready");
                     code = 1;
                 }
             }
-            None => {
-                eprintln!("record: spectrogram frame was not ready");
-                code = 1;
+        }
+        if want_xy {
+            match xy_bytes {
+                Some(bytes) => {
+                    if !write_record(&xy_path, &bytes) {
+                        code = 1;
+                    }
+                }
+                None => {
+                    eprintln!("record: spectra and particle frame was not ready");
+                    code = 1;
+                }
             }
         }
-        if !heli_met_flag || !spectro_met_flag {
+        if (want_heli && !heli_met_flag)
+            || (want_spectro && !spectro_met_flag)
+            || (want_xy && !xy_met_flag)
+        {
             code = 1;
         }
         if code == 0 && std::fs::write(dir.join("README.md"), RECORD_README).is_err() {
@@ -839,6 +1042,405 @@ fn arm_record(app: &tauri::App) {
         EXIT_CODE.store(code, Ordering::SeqCst);
         handle.exit(code);
     });
+}
+
+/// Overall limit for the real event check.
+const EVENTCHECK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// `BHZ`, `BHN` and `BHE` for the seven `TW` stations and `IU.TATO.00`.
+fn event_channels() -> Vec<Nslc> {
+    let mut channels = Vec::with_capacity(24);
+    for vertical in taiwan_bhz() {
+        channels.push(vertical.with_component('Z'));
+        channels.push(vertical.with_component('N'));
+        channels.push(vertical.with_component('E'));
+    }
+    channels
+}
+
+fn event_window() -> Option<(f64, f64)> {
+    let t0 = qn_core::time::parse("2026-11-08T13:49:30Z")?;
+    let t1 = qn_core::time::parse("2026-11-08T13:52:00Z")?;
+    Some((t0, t1))
+}
+
+fn eventcheck_out(line: &str) -> bool {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{line}").is_ok() && out.flush().is_ok()
+}
+
+fn eventcheck_fail(step: &str, detail: &str) -> i32 {
+    let _ = eventcheck_out(&format!("eventcheck: {step} failed: {detail}"));
+    1
+}
+
+fn pending_clear(event: &Value) -> bool {
+    event.get("pending").is_none_or(Value::is_null)
+}
+
+fn message_key(event: &Value) -> Option<&str> {
+    event.get("message")?.get("key")?.as_str()
+}
+
+fn is_step_error(key: &str) -> bool {
+    matches!(
+        key,
+        "event.error"
+            | "event.no_earthquake"
+            | "event.no_station_coordinates"
+            | "event.no_channels"
+            | "event.picker_not_built"
+            | "event.open_analyze_window"
+            | "event.unknown_model"
+            | "event.no_magnitude"
+            | "event.need_picks"
+            | "event.locate_first"
+    )
+}
+
+fn engine_message(event: &Value) -> String {
+    let Some(message) = event.get("message") else {
+        return "no message".into();
+    };
+    let key = message
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let Some(args) = message.get("args").and_then(Value::as_object) else {
+        return key.to_string();
+    };
+    if args.is_empty() {
+        return key.to_string();
+    }
+    let parts: Vec<String> = args
+        .iter()
+        .map(|(name, value)| {
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string);
+            format!("{name}={text}")
+        })
+        .collect();
+    format!("{key} {}", parts.join(" "))
+}
+
+fn current_event(shell: &Shell) -> Option<Value> {
+    lock(&shell.event_notice)
+        .as_ref()
+        .and_then(|notice| notice.get("event").cloned())
+}
+
+/// The event notice does not carry coverage. The analyze frame's spans are
+/// what shows the archive window has settled.
+fn analyze_data_loaded(shell: &Shell) -> bool {
+    let frames = lock(&shell.frames_by_id);
+    let Some(bytes) = frames.get("analyze") else {
+        return false;
+    };
+    let Ok((meta, _)) = decode_frame(bytes) else {
+        return false;
+    };
+    if meta.rows.is_empty() {
+        return false;
+    }
+    let mut held = false;
+    let mut waiting = false;
+    for row in &meta.rows {
+        let have = coverage_seconds(&row.coverage, "held");
+        let pending = coverage_seconds(&row.coverage, "loading")
+            + coverage_seconds(&row.coverage, "unknown")
+            + coverage_seconds(&row.coverage, "awaiting");
+        if have > 0.0 {
+            held = true;
+        } else if pending > 0.0 {
+            waiting = true;
+        }
+    }
+    held && !waiting
+}
+
+/// Coordinates for the eight Taiwan stations. Discovery fills this list after
+/// the archive window can already be `Ready`, and auto-pick then reports
+/// `event.no_station_coordinates` instead of waiting.
+fn stations_ready(shell: &Shell) -> bool {
+    let notice = lock(&shell.stations_notice);
+    let Some(list) = notice
+        .as_ref()
+        .and_then(|notice| notice.get("stations"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut have = BTreeSet::new();
+    for station in list {
+        let Some(lat) = station.get("lat").and_then(Value::as_f64) else {
+            continue;
+        };
+        let Some(lon) = station.get("lon").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !lat.is_finite() || !lon.is_finite() {
+            continue;
+        }
+        let Some(net) = station.pointer("/id/net").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(sta) = station.pointer("/id/sta").and_then(Value::as_str) else {
+            continue;
+        };
+        have.insert(format!("{net}.{sta}"));
+    }
+    taiwan_bhz()
+        .iter()
+        .all(|nslc| have.contains(&format!("{}.{}", nslc.net, nslc.sta)))
+}
+
+fn station_metadata_error(shell: &Shell) -> Option<String> {
+    let notice = lock(&shell.problem_notice);
+    let message = notice.as_ref()?.get("message")?.as_str()?;
+    message
+        .starts_with("station metadata")
+        .then(|| message.to_string())
+}
+
+fn wait_event(
+    shell: &Shell,
+    deadline: Instant,
+    step: &str,
+    mut ready: impl FnMut(&Shell, &Value) -> bool,
+) -> Result<Value, i32> {
+    let mut last_log = Instant::now() - Duration::from_secs(15);
+    loop {
+        if Instant::now() >= deadline {
+            let _ = eventcheck_out(&format!("eventcheck: {step} timed out"));
+            return Err(1);
+        }
+        if step == "analyze"
+            && !stations_ready(shell)
+            && let Some(message) = station_metadata_error(shell)
+        {
+            return Err(eventcheck_fail(step, &message));
+        }
+        let event = current_event(shell);
+        if let Some(event) = event.as_ref() {
+            let picks_empty = event
+                .get("picks")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            // `event.no_data` is a hard failure when the window settled empty,
+            // and only a note when an auto-pick still kept picks.
+            let failed = message_key(event).is_some_and(is_step_error)
+                || (message_key(event) == Some("event.no_data") && picks_empty);
+            if failed {
+                return Err(eventcheck_fail(step, &engine_message(event)));
+            }
+            if ready(shell, event) {
+                return Ok(event.clone());
+            }
+        }
+        if last_log.elapsed() >= Duration::from_secs(15) {
+            let pending = event
+                .as_ref()
+                .and_then(|view| view.get("pending"))
+                .and_then(Value::as_str)
+                .unwrap_or("none");
+            eprintln!(
+                "eventcheck: waiting {step} pending={pending} loaded={} stations={}",
+                analyze_data_loaded(shell),
+                stations_ready(shell)
+            );
+            last_log = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn origin_line(origin: &Value) -> Option<String> {
+    let time = origin.get("time")?.as_f64()?;
+    let lat = origin.get("lat")?.as_f64()?;
+    let lon = origin.get("lon")?.as_f64()?;
+    let depth = origin.get("depth_km")?.as_f64()?;
+    let rms = origin.get("rms")?.as_f64()?;
+    let quality = origin.get("quality")?.as_str()?;
+    if ![time, lat, lon, depth, rms]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return None;
+    }
+    Some(format!(
+        "eventcheck: origin {} lat {lat:.4} lon {lon:.4} depth {depth:.2} km rms {rms:.3} s quality {quality}",
+        qn_core::time::format_iso(time)
+    ))
+}
+
+fn magnitude_line(event: &Value) -> Option<String> {
+    let magnitudes = event.get("magnitudes")?.as_array()?;
+    let mut parts = Vec::new();
+    for magnitude in magnitudes {
+        let Some(kind) = magnitude.get("mag_type").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(value) = magnitude.get("value").and_then(Value::as_f64) else {
+            continue;
+        };
+        if value.is_finite() {
+            parts.push(format!("{kind}={value:.2}"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("eventcheck: magnitudes {}", parts.join(" ")))
+    }
+}
+
+fn finish_eventcheck(event: &Value, started: Instant) -> i32 {
+    let Some(picks) = event.get("picks").and_then(Value::as_array) else {
+        return eventcheck_fail("autopick", "event notice has no picks");
+    };
+    if picks.is_empty() {
+        return eventcheck_fail("autopick", &engine_message(event));
+    }
+    let mut stations = BTreeSet::new();
+    for pick in picks {
+        if let Some(nslc) = pick.get("nslc").and_then(Value::as_str) {
+            let mut parts = nslc.split('.');
+            let net = parts.next().unwrap_or("");
+            let sta = parts.next().unwrap_or("");
+            stations.insert(format!("{net}.{sta}"));
+        }
+    }
+    let rejected = event.get("rejected").and_then(Value::as_u64).unwrap_or(0);
+    let Some(origin) = event.get("origin").filter(|value| value.is_object()) else {
+        return eventcheck_fail("locate", &engine_message(event));
+    };
+    let Some(origin_line) = origin_line(origin) else {
+        return eventcheck_fail("locate", &engine_message(event));
+    };
+    if message_key(event).is_some_and(is_step_error) {
+        return eventcheck_fail("magnitudes", &engine_message(event));
+    }
+    let Some(magnitudes) = magnitude_line(event) else {
+        return eventcheck_fail("magnitudes", &engine_message(event));
+    };
+    let elapsed = started.elapsed().as_secs_f64();
+    let block = format!(
+        "eventcheck: picks {} stations {} rejected {rejected}\n{origin_line}\n{magnitudes}\neventcheck: elapsed {elapsed:.1}",
+        picks.len(),
+        stations.len()
+    );
+    if eventcheck_out(&block) { 0 } else { 1 }
+}
+
+fn send_event(shell: &Shell, step: &str, command: EngineCommand) -> Result<(), i32> {
+    if shell.engine.send(command).is_err() {
+        return Err(eventcheck_fail(step, "engine stopped"));
+    }
+    Ok(())
+}
+
+/// Drives Analyze, PhaseNet, locate and magnitudes on the 2026-11-08 window.
+/// The window stays ordered in, off-screen. The shell was started like the
+/// real app, including the cache directory that holds the extracted models.
+fn arm_eventcheck(app: &tauri::App) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_size(tauri::LogicalSize::new(1280.0, 800.0));
+        let _ = window.set_position(tauri::LogicalPosition::new(-16_000.0, -16_000.0));
+    }
+    let handle = app.handle().clone();
+    thread::spawn(move || {
+        let Some(shell) = handle.try_state::<Arc<Shell>>() else {
+            let _ = eventcheck_out("eventcheck: analyze failed: shell was not ready");
+            handle.exit(1);
+            return;
+        };
+        let code = run_eventcheck(&shell);
+        EXIT_CODE.store(code, Ordering::SeqCst);
+        handle.exit(code);
+    });
+}
+
+fn run_eventcheck(shell: &Shell) -> i32 {
+    let started = Instant::now();
+    let deadline = started + EVENTCHECK_TIMEOUT;
+    let Some((t0, t1)) = event_window() else {
+        return eventcheck_fail("analyze", "could not parse the window");
+    };
+    if send_event(
+        shell,
+        "analyze",
+        EngineCommand::AnalyzeWindow {
+            channels: event_channels(),
+            t0,
+            t1,
+        },
+    )
+    .is_err()
+    {
+        return 1;
+    }
+    if wait_event(shell, deadline, "analyze", |shell, event| {
+        event.get("mode").and_then(Value::as_str) == Some("analyze")
+            && pending_clear(event)
+            && analyze_data_loaded(shell)
+            && stations_ready(shell)
+    })
+    .is_err()
+    {
+        return 1;
+    }
+    if send_event(
+        shell,
+        "autopick",
+        EngineCommand::AutoPick {
+            method: PickMethod::PhaseNet,
+        },
+    )
+    .is_err()
+    {
+        return 1;
+    }
+    if wait_event(shell, deadline, "autopick", |_shell, event| {
+        pending_clear(event)
+            && event
+                .get("picks")
+                .and_then(Value::as_array)
+                .is_some_and(|picks| !picks.is_empty())
+    })
+    .is_err()
+    {
+        return 1;
+    }
+    if send_event(
+        shell,
+        "locate",
+        EngineCommand::Locate {
+            model: "taiwan_h14_1d".into(),
+            station_terms: true,
+        },
+    )
+    .is_err()
+    {
+        return 1;
+    }
+    if wait_event(shell, deadline, "locate", |_shell, event| {
+        pending_clear(event) && event.get("origin").is_some_and(Value::is_object)
+    })
+    .is_err()
+    {
+        return 1;
+    }
+    if send_event(shell, "magnitudes", EngineCommand::ComputeMagnitudes).is_err() {
+        return 1;
+    }
+    let event = match wait_event(shell, deadline, "magnitudes", |_shell, event| {
+        pending_clear(event) && magnitude_line(event).is_some()
+    }) {
+        Ok(event) => event,
+        Err(_) => return 1,
+    };
+    finish_eventcheck(&event, started)
 }
 
 /// Reports a frontend failure in the process log; the page has no console of its own.
@@ -1100,6 +1702,7 @@ pub fn run() {
                 Mode::Smoke => arm_smoke_timeout(app),
                 Mode::Realcheck(seconds) => arm_realcheck(app, seconds),
                 Mode::Record => arm_record(app),
+                Mode::Eventcheck => arm_eventcheck(app),
                 Mode::Normal => {}
             }
             Ok(())
@@ -1223,6 +1826,9 @@ mod tests {
             last_frame: Mutex::new(Vec::new()),
             frames_by_id: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
+            event_notice: Mutex::new(None),
+            stations_notice: Mutex::new(None),
+            problem_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -1499,5 +2105,36 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["offset_s", "server", "synced"]);
         shell.shutdown();
+    }
+
+    #[test]
+    fn eventcheck_mode_parses_beside_the_other_shell_modes() {
+        assert_eq!(mode_from_values(None, None, None, None), Mode::Normal);
+        assert_eq!(mode_from_values(Some("1"), None, None, None), Mode::Smoke);
+        assert_eq!(mode_from_values(None, Some("1"), None, None), Mode::Record);
+        assert_eq!(
+            mode_from_values(None, None, Some("1"), None),
+            Mode::Eventcheck
+        );
+        assert_eq!(
+            mode_from_values(None, None, None, Some("30")),
+            Mode::Realcheck(30)
+        );
+        assert_eq!(
+            mode_from_values(None, None, Some("0"), Some("0")),
+            Mode::Normal
+        );
+        assert_eq!(
+            mode_from_values(Some("1"), Some("1"), Some("1"), Some("10")),
+            Mode::Smoke
+        );
+        assert_eq!(
+            mode_from_values(None, Some("1"), Some("1"), Some("10")),
+            Mode::Record
+        );
+        assert_eq!(
+            mode_from_values(None, None, Some("1"), Some("10")),
+            Mode::Eventcheck
+        );
     }
 }

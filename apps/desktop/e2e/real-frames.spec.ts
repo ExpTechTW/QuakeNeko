@@ -147,4 +147,22 @@ for (const theme of ["dark", "light"]) {
     mkdirSync(shots, { recursive: true })
     await page.screenshot({ path: `${shots}/spectro-${theme}.png` })
   })
+
+  test(`real spectra and particle motion draw (${theme})`, async ({ page }) => {
+    await openHarness(page, theme)
+    await push(page, fixture("xy-30m.bin"))
+
+    await expect
+      .poll(async () => {
+        const ink = await bandInk(page, "[data-plot] canvas", 2)
+        return Math.min(ink[0] ?? 0, ink[1] ?? 0)
+      })
+      .toBeGreaterThan(0.002)
+    await expect(page.getByText("Frequency (Hz)", { exact: true })).toBeVisible()
+    await expect(page.getByText("East", { exact: true })).toBeVisible()
+    await expect(page.getByText("North", { exact: true })).toBeVisible()
+
+    mkdirSync(shots, { recursive: true })
+    await page.screenshot({ path: `${shots}/xy-${theme}.png` })
+  })
 }
