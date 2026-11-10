@@ -2359,9 +2359,15 @@ mod tests {
         publish_frame(&shell, hidden.clone(), true);
         publish_frame(&shell, shown.clone(), true);
         assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == shown));
-        assert!(rx.try_recv().is_err(), "the analyze frame was not forwarded");
+        assert!(
+            rx.try_recv().is_err(),
+            "the analyze frame was not forwarded"
+        );
         assert_eq!(*lock(&shell.last_frame), shown);
-        assert_eq!(lock(&shell.frames_by_id).get(ANALYZE_VIEWPORT), Some(&hidden));
+        assert_eq!(
+            lock(&shell.frames_by_id).get(ANALYZE_VIEWPORT),
+            Some(&hidden)
+        );
         shell.shutdown();
     }
 
