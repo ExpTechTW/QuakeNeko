@@ -29,6 +29,27 @@ export interface FreqTick {
   label: string
 }
 
+export interface AxisTick {
+  v: number
+  label: string
+}
+
+/** Spectra or particle-motion axes. `xLabel` and `yLabel` are message keys. */
+export interface XyAxes {
+  /** `"spectra"` or `"particle"`. */
+  kind: string
+  xMin: number
+  xMax: number
+  yMin: number
+  yMax: number
+  xLog: boolean
+  xTicks: AxisTick[]
+  yTicks: AxisTick[]
+  xLabel: string
+  yLabel: string
+  missing: string[]
+}
+
 /** Spectrogram geometry. `cols` and `bins` describe the cached grid, not a new one. */
 export interface SpectroGrid {
   k0: number
@@ -48,13 +69,15 @@ export interface Row {
   yMin: number
   yMax: number
   latencyS: number | null
-  mode: "columns" | "polyline" | "spectrogram"
+  mode: "columns" | "polyline" | "spectrogram" | "xy"
   count: number
   coverage: CoverageSpan[]
   picks: PickMark[]
   arrivals: ArrivalMark[]
   /** Present on spectrogram rows. The colour scale and ticks come from here. */
   grid?: SpectroGrid
+  /** Present on spectra and particle-motion rows. */
+  xy?: XyAxes
   /** `count` pairs. A view of the frame buffer, not a copy. */
   samples: Float32Array
 }
@@ -92,6 +115,21 @@ interface RowJson {
   picks?: PickMark[]
   arrivals?: ArrivalMark[]
   grid?: GridJson | null
+  xy?: XyJson | null
+}
+
+interface XyJson {
+  kind: string
+  x_min: number
+  x_max: number
+  y_min: number
+  y_max: number
+  x_log: boolean
+  x_ticks?: { v: number; label: string }[]
+  y_ticks?: { v: number; label: string }[]
+  x_label: string
+  y_label: string
+  missing?: string[]
 }
 
 interface GridJson {
@@ -205,12 +243,15 @@ export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
         ? "polyline"
         : row.mode === "spectrogram"
           ? "spectrogram"
-          : "columns"
+          : row.mode === "xy"
+            ? "xy"
+            : "columns"
     const count = row.count
     const width = count * 2
     const slice = samples.subarray(cursor, cursor + width)
     cursor += width
     const grid = row.grid
+    const xy = row.xy
     return {
       label: row.label,
       rate: row.rate,
@@ -236,6 +277,27 @@ export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
               f: tick.f,
               label: tick.label,
             })),
+          }
+        : undefined,
+      xy: xy
+        ? {
+            kind: xy.kind,
+            xMin: xy.x_min,
+            xMax: xy.x_max,
+            yMin: xy.y_min,
+            yMax: xy.y_max,
+            xLog: xy.x_log,
+            xTicks: (xy.x_ticks ?? []).map((tick) => ({
+              v: tick.v,
+              label: tick.label,
+            })),
+            yTicks: (xy.y_ticks ?? []).map((tick) => ({
+              v: tick.v,
+              label: tick.label,
+            })),
+            xLabel: xy.x_label,
+            yLabel: xy.y_label,
+            missing: xy.missing ?? [],
           }
         : undefined,
       samples: slice,

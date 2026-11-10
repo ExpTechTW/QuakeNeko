@@ -159,7 +159,15 @@
   "heli.minutes": "{n} 分钟",
   "heli.span": "总长",
   "heli.waiting": "等待测站列表…",
+  "axis.east": "东",
+  "axis.frequency_hz": "频率（Hz）",
+  "axis.north": "北",
+  "axis.power_db": "功率（dB）",
+  "wave.kind_particle": "质点运动",
+  "wave.kind_spectra": "频谱",
   "wave.kind_spectrogram": "频谱图",
   "wave.kind_wave": "波形",
+  "xy.missing": "缺少分量：{channels}",
+  "xy.no_samples": "样本不足",
   "waves.tool_cursor": "光标"
 }

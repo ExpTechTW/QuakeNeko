@@ -52,7 +52,7 @@ export function rowLabel(label: string): string {
  * Polyline points are seconds relative to `frame.t0`.
  */
 export function sampleValue(frame: Frame, row: Row, time: number): number | null {
-  if (row.mode === "spectrogram") {
+  if (row.mode === "spectrogram" || row.mode === "xy") {
     return null
   }
   if (row.mode === "polyline") {
@@ -174,7 +174,7 @@ export function markerLayout(
   row: Row,
   edges: { left: number; span: number }
 ): MarkerPlacement[] {
-  if (!(edges.span > 0)) {
+  if (row.mode === "xy" || !(edges.span > 0)) {
     return []
   }
   const right = edges.left + edges.span

@@ -159,7 +159,15 @@
   "heli.minutes": "{n} min",
   "heli.span": "Total span",
   "heli.waiting": "Waiting for the station list…",
+  "axis.east": "East",
+  "axis.frequency_hz": "Frequency (Hz)",
+  "axis.north": "North",
+  "axis.power_db": "Power (dB)",
+  "wave.kind_particle": "Particle motion",
+  "wave.kind_spectra": "Spectra",
   "wave.kind_spectrogram": "Spectrogram",
   "wave.kind_wave": "Wave",
+  "xy.missing": "Missing components: {channels}",
+  "xy.no_samples": "Not enough samples",
   "waves.tool_cursor": "Cursor"
 }

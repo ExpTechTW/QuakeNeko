@@ -288,11 +288,12 @@ test("spectrogram control, keys, and pixels", async ({ page }) => {
     () => window.__QN_ENGINE?.events.length ?? 0
   )
   await page.keyboard.press(".")
-  await page.waitForTimeout(200)
+  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectra"))
   const afterDot = await page.evaluate(
     () => window.__QN_ENGINE?.events.length ?? 0
   )
   expect(afterDot).toBe(beforeDot)
+  await page.keyboard.press("/")
   await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
 
   await page.evaluate((span) => {

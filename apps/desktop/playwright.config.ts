@@ -5,7 +5,8 @@ export default defineConfig({
   testIgnore: process.env.MAP_SHOTS === "1" ? [] : ["**/map-shots.spec.ts"],
   fullyParallel: false,
   workers: 1,
-  timeout: 30_000,
+  // Software WebGL makes click-heavy tests slow in headless Chromium.
+  timeout: 60_000,
   use: {
     baseURL: "http://127.0.0.1:4173",
   },

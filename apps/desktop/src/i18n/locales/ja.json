@@ -159,7 +159,15 @@
   "heli.minutes": "{n} 分",
   "heli.span": "全体の長さ",
   "heli.waiting": "観測点リストを待っています…",
+  "axis.east": "東",
+  "axis.frequency_hz": "周波数 (Hz)",
+  "axis.north": "北",
+  "axis.power_db": "パワー (dB)",
+  "wave.kind_particle": "粒子軌跡",
+  "wave.kind_spectra": "スペクトル",
   "wave.kind_spectrogram": "スペクトログラム",
   "wave.kind_wave": "波形",
+  "xy.missing": "成分がありません: {channels}",
+  "xy.no_samples": "サンプル不足",
   "waves.tool_cursor": "カーソル"
 }

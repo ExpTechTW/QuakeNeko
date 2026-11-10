@@ -10,7 +10,7 @@ export interface Nslc {
   cha: string
 }
 
-export type RowKind = "wave" | "spectrogram"
+export type RowKind = "wave" | "spectrogram" | "spectra" | "particle_motion"
 
 export interface RowSpec {
   nslc: Nslc

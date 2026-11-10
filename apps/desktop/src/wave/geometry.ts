@@ -92,6 +92,9 @@ export class WaveResources {
 export function coverageFloats(frame: Frame): Float32Array {
   const values: number[] = []
   for (let index = 0; index < frame.rows.length; index += 1) {
+    if (frame.rows[index].mode === "xy") {
+      continue
+    }
     for (const span of frame.rows[index].coverage) {
       if (span.state === "held" || span.state === "awaiting") {
         continue

@@ -1,4 +1,5 @@
 import type { Frame, Row } from "@/engine/frame.ts"
+import { xFraction, xyPlotRect, yFraction } from "./xy.ts"
 
 declare global {
   interface Window {
@@ -130,6 +131,39 @@ void main() {
   float span = max(uYMax - uYMin, 1e-12);
   float y = mix(uBottom, uTop, (aSample.y - uYMin) / span);
   gl_Position = vec4(x, y, 0.0, 1.0);
+}`
+
+// Spectra and particle motion. x is log10 when uXLog is set. No time offset.
+const XY_VS = `#version 300 es
+layout(location = 0) in vec2 aSample;
+uniform float uXMin;
+uniform float uXMax;
+uniform float uYMin;
+uniform float uYMax;
+uniform float uXLog;
+uniform vec4 uPlot;
+void main() {
+  float xv = aSample.x;
+  float x0 = uXMin;
+  float x1 = uXMax;
+  if (uXLog > 0.5) {
+    if (xv <= 0.0 || x0 <= 0.0 || x1 <= x0) {
+      gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+      return;
+    }
+    xv = log(xv) / log(10.0);
+    x0 = log(x0) / log(10.0);
+    x1 = log(x1) / log(10.0);
+  }
+  float xSpan = x1 - x0;
+  float ySpan = uYMax - uYMin;
+  if (!(abs(xSpan) > 1e-20) || !(abs(ySpan) > 1e-20) || isnan(xv) || isnan(aSample.y)) {
+    gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+    return;
+  }
+  float fx = (xv - x0) / xSpan;
+  float fy = (aSample.y - uYMin) / ySpan;
+  gl_Position = vec4(mix(uPlot.x, uPlot.y, fx), mix(uPlot.z, uPlot.w, fy), 0.0, 1.0);
 }`
 
 const COVER_VS = `#version 300 es
@@ -290,6 +324,7 @@ export class GlPlot {
   private readonly resources = new WaveResources()
   private readonly columns: WebGLProgram
   private readonly lines: WebGLProgram
+  private readonly xyLines: WebGLProgram
   private readonly coverage: WebGLProgram
   private readonly solid: WebGLProgram
   private readonly spectro: WebGLProgram
@@ -322,6 +357,7 @@ export class GlPlot {
     this.device = new WebGlDevice(gl)
     this.columns = program(gl, COLUMN_VS, TRACE_FS)
     this.lines = program(gl, LINE_VS, TRACE_FS)
+    this.xyLines = program(gl, XY_VS, TRACE_FS)
     this.coverage = program(gl, COVER_VS, COVER_FS)
     this.solid = program(gl, SOLID_VS, TRACE_FS)
     this.spectro = program(gl, SPECTRO_VS, SPECTRO_FS)
@@ -457,6 +493,7 @@ export class GlPlot {
     gl.deleteProgram(this.spectro)
     gl.deleteProgram(this.columns)
     gl.deleteProgram(this.lines)
+    gl.deleteProgram(this.xyLines)
     gl.deleteProgram(this.coverage)
     gl.deleteProgram(this.solid)
     gl.deleteVertexArray(this.quad)
@@ -635,6 +672,124 @@ export class GlPlot {
     gl.enable(gl.SCISSOR_TEST)
   }
 
+  /** Line strip in the row's own axes. The plot does not scroll with the view. */
+  private drawXy(
+    frame: Frame,
+    row: Row,
+    index: number,
+    color: number[]
+  ): void {
+    const xy = row.xy
+    if (!xy || row.count < 1) {
+      return
+    }
+    const handle = this.resources.rowBuffer(index)
+    const gl = this.gl
+    const buffer = handle ? this.device.glBuffer(handle.id) : null
+    if (!buffer) {
+      return
+    }
+    const cssW = this.canvas.clientWidth
+    const cssH = this.canvas.clientHeight
+    const rows = Math.max(frame.rows.length, 1)
+    if (cssW < 1 || cssH < 1) {
+      return
+    }
+    const rowH = cssH / rows
+    const kind = xy.kind === "particle" ? "particle" : "spectra"
+    const rect = xyPlotRect(kind, cssW, rowH)
+    if (rect.width < 1 || rect.height < 1) {
+      return
+    }
+    const scale = {
+      xMin: xy.xMin,
+      xMax: xy.xMax,
+      yMin: xy.yMin,
+      yMax: xy.yMax,
+      xLog: xy.xLog,
+    }
+    const dprX = this.canvas.width / cssW
+    const dprY = this.canvas.height / cssH
+    const rowTop = index * rowH
+    const sx = Math.round(rect.left * dprX)
+    const sy = Math.round(
+      this.canvas.height - (rowTop + rect.top + rect.height) * dprY
+    )
+    const sw = Math.max(0, Math.round(rect.width * dprX))
+    const sh = Math.max(0, Math.round(rect.height * dprY))
+    gl.scissor(sx, Math.max(0, sy), sw, sh)
+
+    const x0 = (rect.left / cssW) * 2 - 1
+    const x1 = ((rect.left + rect.width) / cssW) * 2 - 1
+    const yTop = 1 - ((rowTop + rect.top) / cssH) * 2
+    const yBottom = 1 - ((rowTop + rect.top + rect.height) / cssH) * 2
+    const dark = document.documentElement.classList.contains("dark")
+    const grid = dark ? [1, 1, 1, 0.2] : [0, 0, 0, 0.16]
+    const pixelX = 2 / Math.max(this.canvas.width, 1)
+    const pixelY = 2 / Math.max(this.canvas.height, 1)
+    gl.bindVertexArray(this.quad)
+    gl.useProgram(this.solid)
+    gl.uniform4f(
+      uniform(gl, this.solid, "uColor"),
+      grid[0],
+      grid[1],
+      grid[2],
+      grid[3]
+    )
+    for (const tick of xy.xTicks) {
+      const fraction = xFraction(tick.v, scale)
+      if (fraction === null || fraction < 0 || fraction > 1) {
+        continue
+      }
+      const x = x0 + fraction * (x1 - x0)
+      gl.uniform4f(
+        uniform(gl, this.solid, "uRect"),
+        x - pixelX / 2,
+        x + pixelX / 2,
+        yBottom,
+        yTop
+      )
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    }
+    for (const tick of xy.yTicks) {
+      const fraction = yFraction(tick.v, scale)
+      if (fraction === null || fraction < 0 || fraction > 1) {
+        continue
+      }
+      const y = yBottom + fraction * (yTop - yBottom)
+      gl.uniform4f(
+        uniform(gl, this.solid, "uRect"),
+        x0,
+        x1,
+        y - pixelY / 2,
+        y + pixelY / 2
+      )
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    }
+
+    gl.bindVertexArray(this.lineVao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+    gl.enableVertexAttribArray(0)
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+    gl.vertexAttribDivisor(0, 0)
+    gl.useProgram(this.xyLines)
+    gl.uniform1f(uniform(gl, this.xyLines, "uXMin"), xy.xMin)
+    gl.uniform1f(uniform(gl, this.xyLines, "uXMax"), xy.xMax)
+    gl.uniform1f(uniform(gl, this.xyLines, "uYMin"), xy.yMin)
+    gl.uniform1f(uniform(gl, this.xyLines, "uYMax"), xy.yMax)
+    gl.uniform1f(uniform(gl, this.xyLines, "uXLog"), xy.xLog ? 1 : 0)
+    gl.uniform4f(uniform(gl, this.xyLines, "uPlot"), x0, x1, yBottom, yTop)
+    gl.uniform4f(
+      uniform(gl, this.xyLines, "uColor"),
+      color[0],
+      color[1],
+      color[2],
+      color[3]
+    )
+    gl.lineWidth(1)
+    gl.drawArrays(gl.LINE_STRIP, 0, row.count)
+  }
+
   private drawCoverage(
     frame: Frame,
     origin: number,
@@ -679,6 +834,10 @@ export class GlPlot {
   ): void {
     if (row.mode === "spectrogram") {
       this.drawSpectro(frame, index, left, span)
+      return
+    }
+    if (row.mode === "xy") {
+      this.drawXy(frame, row, index, color)
       return
     }
     const handle = this.resources.rowBuffer(index)

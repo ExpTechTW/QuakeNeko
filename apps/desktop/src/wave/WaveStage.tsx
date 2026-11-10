@@ -11,10 +11,11 @@ import type {
   TimeWindow,
   WaveFilter,
 } from "@/engine/client.ts"
-import type { Frame } from "@/engine/frame.ts"
+import type { Frame, Row, XyAxes } from "@/engine/frame.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { cn } from "cn"
 import { freqTickPlaces } from "./spectro.ts"
+import { axisTickMarks, xyFromPointer, xyPlotRect } from "./xy.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import {
   captionFits,
@@ -254,13 +255,12 @@ export function WaveStage({
         onRowKindRef.current(selectedRef.current, "spectrogram")
         return
       }
-      if (
-        event.key === "." ||
-        event.key === ";" ||
-        event.key === "o" ||
-        event.key === "O"
-      ) {
+      if (event.key === ".") {
+        onRowKindRef.current(selectedRef.current, "spectra")
         return
+      }
+      if (event.key === ";" || event.key === "o" || event.key === "O") {
+        onRowKindRef.current(selectedRef.current, "particle_motion")
       }
     }
     window.addEventListener("keydown", onKey)
@@ -374,8 +374,22 @@ export function WaveStage({
   const rowCount = frame?.rows.length ?? 0
   const crossRow = frame && crosshair ? frame.rows[crosshair.row] : undefined
   const spectroCross = crossRow?.mode === "spectrogram"
+  const xyCross = crossRow?.mode === "xy" ? crossRow.xy : undefined
+  const xyHit =
+    xyCross && crosshair && frame && plotWidth > 0 && plotHeight > 0
+      ? xyFromPointer(
+          crosshair.x,
+          crosshair.y - (crosshair.row * plotHeight) / frame.rows.length,
+          xyPlotRect(
+            xyCross.kind === "particle" ? "particle" : "spectra",
+            plotWidth,
+            plotHeight / frame.rows.length
+          ),
+          xyCross
+        )
+      : null
   const crossValue =
-    frame && crossRow && !spectroCross
+    frame && crossRow && !spectroCross && !xyCross
       ? sampleValue(frame, crossRow, crosshair?.time ?? 0)
       : null
   const selectedKind = selected === null ? undefined : kinds[selected]
@@ -393,6 +407,8 @@ export function WaveStage({
             [
               ["wave", t("wave.kind_wave")],
               ["spectrogram", t("wave.kind_spectrogram")],
+              ["spectra", t("wave.kind_spectra")],
+              ["particle_motion", t("wave.kind_particle")],
             ] as const
           ).map(([value, label]) => (
             <Button
@@ -712,8 +728,11 @@ export function WaveStage({
               }}
               onWidth={onWidth}
             />
-            {frame?.rows.map((row, index) =>
-              row.coverage.map((span) => {
+            {frame?.rows.map((row, index) => {
+              if (row.mode === "xy") {
+                return null
+              }
+              return row.coverage.map((span) => {
                 const caption = coverageCaption(span.state)
                 if (!caption || edges.span <= 0) {
                   return null
@@ -761,8 +780,11 @@ export function WaveStage({
                   </div>
                 )
               })
-            )}
+            })}
             {frame?.rows.map((row, index) => {
+              if (row.mode === "xy") {
+                return null
+              }
               const source =
                 dragPreview && dragPreview.row === index
                   ? {
@@ -852,6 +874,19 @@ export function WaveStage({
                   ))
                 })
               : null}
+            {frame && plotWidth > 0 && plotHeight > 0
+              ? frame.rows.map((row, index) => (
+                  <XyChrome
+                    key={`${index}-${row.label}-xy`}
+                    row={row}
+                    index={index}
+                    rowCount={rowCount}
+                    plotWidth={plotWidth}
+                    plotHeight={plotHeight}
+                    locale={locale}
+                  />
+                ))
+              : null}
             {crosshair && frame ? (
               <div
                 data-readout
@@ -861,7 +896,8 @@ export function WaveStage({
                     4,
                     Math.min(
                       crosshair.x + 12,
-                      (plotRef.current?.clientWidth ?? 160) - 148
+                      (plotRef.current?.clientWidth ?? 160) -
+                        (xyCross ? 300 : 148)
                     )
                   ),
                   top: Math.max(
@@ -873,8 +909,10 @@ export function WaveStage({
                   ),
                 }}
               >
-                {formatClock(crosshair.time, offsetSeconds)}
-                {spectroCross
+                {xyCross
+                  ? xyReadout(locale, xyCross, xyHit)
+                  : formatClock(crosshair.time, offsetSeconds)}
+                {spectroCross || xyCross
                   ? null
                   : ` ${crossValue === null ? "—" : formatValue(crossValue)}`}
               </div>
@@ -943,4 +981,127 @@ function axisTicks(
     label: item.tick.label ?? "",
     showLabel: keep[index] === true,
   }))
+}
+
+function xyReadout(
+  locale: Locale,
+  xy: XyAxes,
+  hit: { x: number; y: number } | null
+): string {
+  const xText = hit ? formatValue(hit.x) : "—"
+  const yText = hit ? formatValue(hit.y) : "—"
+  return `${translate(locale, xy.xLabel)} ${xText}  ${translate(locale, xy.yLabel)} ${yText}`
+}
+
+function XyChrome({
+  row,
+  index,
+  rowCount,
+  plotWidth,
+  plotHeight,
+  locale,
+}: {
+  row: Row
+  index: number
+  rowCount: number
+  plotWidth: number
+  plotHeight: number
+  locale: Locale
+}) {
+  const xy = row.xy
+  if (row.mode !== "xy" || !xy || rowCount <= 0) {
+    return null
+  }
+  const rowH = plotHeight / rowCount
+  const rowTop = index * rowH
+  const t = (key: string) => translate(locale, key)
+  if (row.count === 0) {
+    const text =
+      xy.kind === "particle" && xy.missing.length > 0
+        ? fill(t("xy.missing"), { channels: xy.missing.join(", ") })
+        : t("xy.no_samples")
+    return (
+      <div
+        data-ui="label"
+        data-xy-message={xy.kind}
+        className="pointer-events-none absolute flex items-center justify-center px-3 text-center text-[11px] text-muted-foreground"
+        style={{ top: rowTop, height: rowH, left: 0, width: plotWidth }}
+      >
+        {text}
+      </div>
+    )
+  }
+  const kind = xy.kind === "particle" ? "particle" : "spectra"
+  const rect = xyPlotRect(kind, plotWidth, rowH)
+  const scale = {
+    xMin: xy.xMin,
+    xMax: xy.xMax,
+    yMin: xy.yMin,
+    yMax: xy.yMax,
+    xLog: xy.xLog,
+  }
+  const xTicks = axisTickMarks(xy.xTicks, "x", rect, scale, plotWidth, rowH)
+  const yTicks = axisTickMarks(xy.yTicks, "y", rect, scale, plotWidth, rowH)
+  return (
+    <>
+      <span
+        data-ui="label"
+        data-xy-title="y"
+        data-xy-row={index}
+        className="pointer-events-none absolute text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+        style={{ top: rowTop + 1, left: 4 }}
+      >
+        {t(xy.yLabel)}
+      </span>
+      <span
+        data-ui="label"
+        data-xy-title="x"
+        data-xy-row={index}
+        className="pointer-events-none absolute text-center text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+        style={{
+          top: rowTop + rowH - 13,
+          left: rect.left,
+          width: rect.width,
+        }}
+      >
+        {t(xy.xLabel)}
+      </span>
+      {xTicks.map((tick) => {
+        const width = tick.text.length * 5.8
+        let left = tick.x - width / 2
+        left = Math.min(
+          Math.max(left, rect.left),
+          rect.left + Math.max(0, rect.width - width)
+        )
+        return (
+          <span
+            key={`x-${tick.text}-${tick.x}`}
+            data-ui="label"
+            data-xy-tick="x"
+            data-xy-row={index}
+            className="pointer-events-none absolute text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+            style={{ top: rowTop + tick.y, left }}
+          >
+            {tick.text}
+          </span>
+        )
+      })}
+      {yTicks.map((tick) => (
+        <span
+          key={`y-${tick.text}-${tick.y}`}
+          data-ui="label"
+          data-xy-tick="y"
+          data-xy-row={index}
+          className="pointer-events-none absolute text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+          style={{
+            top: rowTop + tick.y,
+            left: tick.x,
+            transform: "translate(-100%, -50%)",
+          }}
+        >
+          {tick.text}
+        </span>
+      ))}
+    </>
+  )
 }

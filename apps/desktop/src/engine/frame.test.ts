@@ -279,3 +279,105 @@ it("decodes a spectrogram row beside a wave row, with and without a payload", ()
     { f: 40, label: "40" },
   ])
 })
+
+it("decodes an xy row beside a wave row", () => {
+  const wave = {
+    label: "TW.NACB..BHZ",
+    rate: 20,
+    y_min: -1,
+    y_max: 1,
+    latency_s: null,
+    mode: "columns",
+    count: 1,
+    coverage: [],
+  }
+  const xy = {
+    label: "TW.NACB..BHZ",
+    rate: 40,
+    y_min: -40,
+    y_max: 0,
+    latency_s: null,
+    mode: "xy",
+    count: 2,
+    coverage: [{ state: "held", t0: 0, t1: 10 }],
+    picks: [{ phase: "P", time: 4, polarity: "up", weight: 1 }],
+    xy: {
+      kind: "spectra",
+      x_min: 1,
+      x_max: 100,
+      y_min: -40,
+      y_max: 0,
+      x_log: true,
+      x_ticks: [{ v: 10, label: "10" }],
+      y_ticks: [{ v: 0, label: "0" }],
+      x_label: "axis.frequency_hz",
+      y_label: "axis.power_db",
+      missing: ["TW.NACB..BHE"],
+    },
+  }
+  const meta = {
+    viewport: "main",
+    now: 20,
+    t0: 10,
+    t1: 20,
+    dt: 1,
+    k0: 100,
+    rows: [wave, xy],
+    ticks: [],
+  }
+  const loaded = decodeFrame(encodeFrame(meta, [1, 2, 3, 4, 5, 6]))
+  expect(loaded.rows[0]?.mode).toBe("columns")
+  expect(loaded.rows[0]?.xy).toBeUndefined()
+  expect(Array.from(loaded.rows[0]?.samples ?? [])).toEqual([1, 2])
+  expect(loaded.rows[1]?.mode).toBe("xy")
+  expect(loaded.rows[1]?.count).toBe(2)
+  expect(Array.from(loaded.rows[1]?.samples ?? [])).toEqual([3, 4, 5, 6])
+  expect(loaded.rows[1]?.xy).toEqual({
+    kind: "spectra",
+    xMin: 1,
+    xMax: 100,
+    yMin: -40,
+    yMax: 0,
+    xLog: true,
+    xTicks: [{ v: 10, label: "10" }],
+    yTicks: [{ v: 0, label: "0" }],
+    xLabel: "axis.frequency_hz",
+    yLabel: "axis.power_db",
+    missing: ["TW.NACB..BHE"],
+  })
+  expect(loaded.rows[1]?.picks).toEqual([
+    { phase: "P", time: 4, polarity: "up", weight: 1 },
+  ])
+
+  const bare = decodeFrame(
+    encodeFrame(
+      {
+        ...meta,
+        rows: [
+          wave,
+          {
+            ...xy,
+            count: 0,
+            xy: {
+              kind: "particle",
+              x_min: -1,
+              x_max: 1,
+              y_min: -1,
+              y_max: 1,
+              x_log: false,
+              x_label: "axis.east",
+              y_label: "axis.north",
+            },
+          },
+        ],
+      },
+      [1, 2]
+    )
+  )
+  expect(Array.from(bare.rows[0]?.samples ?? [])).toEqual([1, 2])
+  expect(bare.rows[1]?.count).toBe(0)
+  expect(bare.rows[1]?.samples).toHaveLength(0)
+  expect(bare.rows[1]?.xy?.kind).toBe("particle")
+  expect(bare.rows[1]?.xy?.xTicks).toEqual([])
+  expect(bare.rows[1]?.xy?.missing).toEqual([])
+})
