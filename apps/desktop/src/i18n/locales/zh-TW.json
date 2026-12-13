@@ -353,6 +353,7 @@
   "settings.monitor_exclude": "排除測站",
   "settings.monitor_exclude_hint": "以逗號分隔的 NET.STA，例如 TW.NACB, IU.TATO",
   "settings.monitor_sound": "提示音",
+  "settings.monitor_sound_test": "測試音效",
   "settings.monitor_step": "週期 (s)",
   "settings.monitor_threshold": "通知門檻",
   "settings.monitor_threshold_tip": "規模達到這個值時通知（優先用 ML）",

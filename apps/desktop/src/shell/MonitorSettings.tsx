@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronRightIcon, Volume2Icon } from "lucide-react"
 
+import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import type { MessageView, MonitorSettings } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
+import { playTone } from "@/monitor/alert.ts"
 import {
   checkExclude,
   checkStep,
@@ -164,12 +166,26 @@ export function MonitorSettingsSection({
         />
       </div>
       <FieldError field="threshold" error={draft.errors.threshold} />
-      <Check
-        id="sound"
-        checked={settings.sound}
-        label={t("settings.monitor_sound")}
-        onChange={(sound) => setSettings({ ...settings, sound })}
-      />
+      <div className="flex items-center gap-2">
+        <Check
+          id="sound"
+          checked={settings.sound}
+          label={t("settings.monitor_sound")}
+          onChange={(sound) => setSettings({ ...settings, sound })}
+        />
+        <Button
+          type="button"
+          data-ui="control"
+          data-monitor-test-sound
+          size="xs"
+          variant="ghost"
+          className="h-5 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+          onClick={() => playTone("alert")}
+        >
+          <Volume2Icon className="size-3" />
+          {t("settings.monitor_sound_test")}
+        </Button>
+      </div>
       <button
         type="button"
         data-ui="control"

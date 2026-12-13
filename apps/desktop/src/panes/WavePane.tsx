@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventView, RowSpec } from "@/engine/client.ts"
 import { localStamp } from "@/event/format.ts"
-import { eventFocusWindow, eventListRows } from "@/event/list.ts"
+import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
 import {
@@ -228,7 +228,7 @@ export function WavePane() {
           void engine.event({ type: "cancel_job" }).catch(() => undefined)
         }}
       />
-      {event && event.events.length > 1 ? (
+      {event && locatedEventRows(event).length > 1 ? (
         <MultiEventStrip event={event} />
       ) : null}
       {mode === "file" && mseed === null ? (
@@ -339,7 +339,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
   const now = useEngineNow()
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
-  const rows = eventListRows(event)
+  const rows = locatedEventRows(event)
   const locked = event.pending !== null
 
   const bounds =
@@ -382,7 +382,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
                 }
                 const win = eventFocusWindow(row.time, bounds)
                 if (win) {
-                  actions.setWindow(
+                  actions.enterEventWindow(
                     { kind: "fixed", t0: win.t0, t1: win.t1 },
                     { push: true, now: now() }
                   )

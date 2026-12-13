@@ -35,7 +35,7 @@ use qn_pipeline::models::ResolvedModel;
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::{AutoLocateConfig, associate_and_locate_ext, rescan_matches};
 
-use crate::event::{AutoSummary, file_safe_id};
+use crate::event::{AutoSummary, file_safe_id, origin_unreliable};
 use crate::frame::ArrivalMark;
 use crate::workspace::{Workspace, WsEvent};
 
@@ -259,6 +259,9 @@ pub fn integrate(
         let Some(origin) = solution.origin else {
             continue;
         };
+        if origin_unreliable(&origin) {
+            continue;
+        }
         let mut members: Vec<String> = Vec::with_capacity(solution.picks.len());
         let mut extra: Vec<Pick> = Vec::new();
         for pick in solution.picks {
@@ -329,7 +332,7 @@ pub fn integrate(
             .map(|origin| arrival_marks(ctx.model, &origin.hypo, ctx.stations));
         if let Some(entry) = ws.event_mut(id) {
             match (located, arrivals) {
-                (Some(origin), Some(arrivals)) => {
+                (Some(origin), Some(arrivals)) if !origin_unreliable(&origin) => {
                     entry.start = Some(origin.hypo);
                     entry.origin = Some(origin);
                     entry.arrivals = arrivals;

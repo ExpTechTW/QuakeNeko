@@ -353,6 +353,7 @@
   "settings.monitor_exclude": "Excluded stations",
   "settings.monitor_exclude_hint": "NET.STA codes separated by commas, e.g. TW.NACB, IU.TATO",
   "settings.monitor_sound": "Alert sound",
+  "settings.monitor_sound_test": "Test",
   "settings.monitor_step": "Cycle (s)",
   "settings.monitor_threshold": "Alert threshold",
   "settings.monitor_threshold_tip": "Alert when the magnitude reaches this (ML first)",

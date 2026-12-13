@@ -10,7 +10,7 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import type { AutoEventItem, CatalogItem, SavedEvent } from "@/engine/client.ts"
 import { fixed, localStamp, magnitudeText } from "@/event/format.ts"
-import { eventFocusWindow, eventListRows } from "@/event/list.ts"
+import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   depthText,
@@ -64,9 +64,7 @@ function DetectedSection() {
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
   const locked = event?.pending != null
-  const rows = event
-    ? eventListRows(event).filter((row) => row.picks > 0 || row.time !== null)
-    : []
+  const rows = event ? locatedEventRows(event) : []
 
   const bounds =
     history?.state === "ready" && history.t0 !== null && history.t1 !== null
@@ -114,7 +112,7 @@ function DetectedSection() {
                   }
                   const win = eventFocusWindow(row.time, bounds)
                   if (win) {
-                    actions.setWindow(
+                    actions.enterEventWindow(
                       { kind: "fixed", t0: win.t0, t1: win.t1 },
                       { push: true, now: now() }
                     )

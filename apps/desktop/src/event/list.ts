@@ -28,6 +28,8 @@ export interface EventListRow {
   quality: string
   picks: number
   stations: number
+  located: boolean
+  unreliable: boolean
   chips: EventChip[]
   current: boolean
   dirty: boolean
@@ -124,11 +126,24 @@ export function eventListRows(
         quality: item.quality && item.quality !== "" ? item.quality : DASH,
         picks: item.n_picks,
         stations: item.n_stations,
+        located: item.located,
+        unreliable: item.unreliable ?? false,
         chips: eventChips(item),
         current: item.id === view.current_id,
         dirty: item.dirty,
       }
     })
+}
+
+/**
+ * Only events with a valid origin that passed quality checks — excludes blank
+ * placeholders, unassociated pick groups, and unreliable solutions from
+ * multi-event summary strips and detection lists.
+ */
+export function locatedEventRows(
+  view: Pick<EventView, "events" | "current_id">
+): EventListRow[] {
+  return eventListRows(view).filter((row) => row.located && !row.unreliable)
 }
 
 export interface UnassociatedRow {

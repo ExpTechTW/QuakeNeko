@@ -488,6 +488,7 @@ export function WorkspaceProvider({
       open: (action) => {
         intent.current = action
         if (action.kind === "new_event") {
+          setLoad(null)
           store.actions.restoreSavedRows()
         }
         command(commandFor(action))
@@ -514,10 +515,30 @@ export function WorkspaceProvider({
               cur.reference !== null ||
               cur.path !== null ||
               cur.origin !== null ||
-              cur.picks.length > 0))
-        if (inEvent) {
-          intent.current = { kind: "new_event" }
-          command({ type: "new_event" })
+              cur.picks.length > 0 ||
+              cur.events.length > 1))
+        setLoad(null)
+        if (inEvent && cur !== null) {
+          const anyDirty = cur.events.some((ev) => ev.dirty)
+          if (!anyDirty) {
+            intent.current = null
+            command({ type: "clear_workspace" })
+          } else if (
+            !cur.dirty &&
+            (cur.auto_id !== null ||
+              cur.reference !== null ||
+              cur.path !== null)
+          ) {
+            intent.current = null
+            command({
+              type: "remove_event",
+              id: cur.current_id,
+              keep_picks: false,
+            })
+          } else {
+            intent.current = { kind: "new_event" }
+            command({ type: "new_event" })
+          }
         }
         store.actions.goLive()
       },

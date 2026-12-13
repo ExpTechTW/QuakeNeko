@@ -27,6 +27,7 @@ qn-core.workspace = true
 qn-engine.workspace = true
 qn-net.workspace = true
 rfd.workspace = true
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.12.5", features = [] }

@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { XIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
@@ -11,6 +11,7 @@ import {
   useLocale,
   useMonitor,
   useMonitorAlerts,
+  useSessionSelector,
 } from "@/state/provider.tsx"
 
 /** Toasts kept on screen at once; the oldest goes first. */
@@ -34,11 +35,56 @@ export function MonitorAlerts() {
   const { settings } = useMonitor()
   const events = useEventActions()
   const { offsetSeconds } = useTimeZone()
+  const autoEvents = useSessionSelector((state) => state.autoEvents)
+  const monitor = useSessionSelector((state) => state.monitor)
   const [toasts, setToasts] = useState<Toast[]>([])
+  const seenIds = useRef<Set<string> | null>(null)
+  const alertedIds = useRef<Set<string>>(new Set())
+
+  // Play a softer chime when a brand-new live auto-location arrives below the
+  // full notification threshold (startup-restored events never chime).
+  useEffect(() => {
+    if (monitor === null) {
+      return
+    }
+    if (seenIds.current === null) {
+      seenIds.current = new Set(autoEvents.map((item) => item.id))
+      return
+    }
+    if (monitor.replay) {
+      for (const item of autoEvents) {
+        seenIds.current.add(item.id)
+      }
+      return
+    }
+    let hasNewBelowThreshold = false
+    for (const item of autoEvents) {
+      if (seenIds.current.has(item.id)) {
+        continue
+      }
+      seenIds.current.add(item.id)
+      if (item.status === "withdrawn" || alertedIds.current.has(item.id)) {
+        continue
+      }
+      const mag = item.magnitude?.value
+      const willAlert =
+        mag !== undefined &&
+        Number.isFinite(mag) &&
+        mag >= settings.notify_magnitude
+      if (!willAlert) {
+        hasNewBelowThreshold = true
+      }
+    }
+    if (hasNewBelowThreshold && settings.sound) {
+      playTone("detected")
+    }
+  }, [autoEvents, monitor, settings.notify_magnitude, settings.sound])
 
   useMonitorAlerts((item: AutoEventItem) => {
+    alertedIds.current.add(item.id)
+    seenIds.current?.add(item.id)
     if (settings.sound) {
-      playTone()
+      playTone("alert")
     }
     const text = (key: string, args: Record<string, string>) =>
       fill(t(key), args)

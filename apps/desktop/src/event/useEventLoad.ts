@@ -37,7 +37,11 @@ export function useEventLoad(): void {
   const pending = useRef<PendingLoad | null>(null)
 
   useEffect(() => {
-    if (signal && signal.seq !== seen.current) {
+    if (signal === null) {
+      pending.current = null
+      return
+    }
+    if (signal.seq !== seen.current) {
       seen.current = signal.seq
       pending.current = { id: signal.id, windowSet: false, rowsSet: false }
     }

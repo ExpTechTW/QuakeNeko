@@ -97,7 +97,7 @@ impl Default for MonitorSettings {
             step_s: 30.0,
             window_s: 300.0,
             notify_magnitude: 3.0,
-            sound: false,
+            sound: true,
             autostart: false,
             exclude: Vec::new(),
         }
@@ -1968,7 +1968,7 @@ mod tests {
             (s.step_s, s.window_s, s.notify_magnitude),
             (30.0, 300.0, 3.0)
         );
-        assert!(!s.sound && !s.autostart && s.exclude.is_empty());
+        assert!(s.sound && !s.autostart && s.exclude.is_empty());
         assert!(s.validate().is_ok());
         for bad in [
             MonitorSettings {

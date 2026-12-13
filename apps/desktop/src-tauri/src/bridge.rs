@@ -252,6 +252,7 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             shell.monitor_command(argument(args, "cmd")?, true)?;
             Ok(Value::Null)
         }
+        "play_alert_sound" => Ok(Value::Null),
         "open_auto_events_dir" => {
             shell.open_auto_events_dir()?;
             Ok(Value::Null)

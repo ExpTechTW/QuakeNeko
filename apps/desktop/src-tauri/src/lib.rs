@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+mod audio;
 #[cfg(feature = "bridge")]
 mod bridge;
 mod logging;
@@ -2131,6 +2132,11 @@ fn monitor_command(
 }
 
 #[tauri::command]
+fn play_alert_sound(audio: tauri::State<'_, audio::AudioEngine>, kind: Option<String>) {
+    audio.play(audio::SoundKind::parse(kind.as_deref()));
+}
+
+#[tauri::command]
 fn open_auto_events_dir(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
@@ -2591,6 +2597,7 @@ pub fn run() {
             );
             spawn_forwarder(&live);
             app.manage(Arc::new(ShellHub::new(live, data_dir, events_dir)));
+            app.manage(audio::AudioEngine::new());
             if let Some(main_win) = app.get_webview_window("main") {
                 let title = format!("QuakeNeko • {}", version::label(env!("CARGO_PKG_VERSION")));
                 let _ = main_win.set_title(&title);
@@ -2622,6 +2629,7 @@ pub fn run() {
             subscribe_events,
             frame_drawn,
             monitor_command,
+            play_alert_sound,
             open_auto_events_dir,
             render_report_png,
             save_report_png,

@@ -204,6 +204,7 @@ export interface WorkspaceEvent {
   n_picks: number
   n_stations: number
   located: boolean
+  unreliable?: boolean
   origin_stale: boolean
   dirty: boolean
   /** Changed by the user, saved, or opened from a file, the catalogue or the monitor. */
@@ -458,7 +459,7 @@ export const DEFAULT_MONITOR_SETTINGS: MonitorSettings = {
   step_s: 30,
   window_s: 300,
   notify_magnitude: 3,
-  sound: false,
+  sound: true,
   autostart: false,
   exclude: [],
 }

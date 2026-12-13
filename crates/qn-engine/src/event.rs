@@ -452,6 +452,7 @@ pub struct WorkspaceEvent {
     pub n_picks: usize,
     pub n_stations: usize,
     pub located: bool,
+    pub unreliable: bool,
     pub origin_stale: bool,
     pub dirty: bool,
     pub edited: bool,
@@ -711,12 +712,14 @@ impl EventSession {
         }
     }
 
-    /// Adds an empty event and makes it current. Nothing is discarded.
-    /// Returns its id.
+    /// Adds an empty event and makes it current, dropping the left-behind
+    /// event when it was already completely blank and had no picks.
     pub fn new_event(&mut self) -> String {
         self.change(false, |ws| {
+            let left = ws.current_id().to_string();
             let id = ws.add_event(WsEvent::default());
             ws.select(&id);
+            ws.drop_if_blank(&left);
             id
         })
     }
@@ -1554,6 +1557,7 @@ fn workspace_event(ws: &Workspace, event: &WsEvent, number: usize) -> WorkspaceE
         n_picks: picks.len(),
         n_stations: stations.len(),
         located: origin.is_some(),
+        unreliable: origin.is_some_and(origin_unreliable),
         origin_stale: event.origin_stale,
         dirty: event.dirty,
         edited: event.edited,
@@ -2857,6 +2861,7 @@ mod tests {
                 "quality",
                 "reference",
                 "time",
+                "unreliable",
             ]
         );
         let auto = value["events"]
@@ -3064,5 +3069,19 @@ mod tests {
         let mut idle = EventSession::default();
         idle.start_rows();
         assert!(idle.view().progress.is_none(), "no stage, no rows");
+    }
+
+    #[test]
+    fn new_event_drops_blank_left_behind_instead_of_piling_up_empty_events() {
+        let mut session = EventSession::default();
+        assert_eq!(session.view().events.len(), 1);
+        for _ in 0..5 {
+            session.new_event();
+        }
+        assert_eq!(
+            session.view().events.len(),
+            1,
+            "repeated new_event on blank events must never pile up #2 #3 #4 #5"
+        );
     }
 }

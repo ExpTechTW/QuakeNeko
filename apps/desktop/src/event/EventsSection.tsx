@@ -94,7 +94,7 @@ export function EventsSection({
   const focusWave = (row: EventListRow) => {
     const win = eventFocusWindow(row.time, bounds)
     if (win) {
-      actions.setWindow(
+      actions.enterEventWindow(
         { kind: "fixed", t0: win.t0, t1: win.t1 },
         { push: true, now: now() }
       )

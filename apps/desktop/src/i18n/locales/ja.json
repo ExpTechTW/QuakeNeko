@@ -353,6 +353,7 @@
   "settings.monitor_exclude": "除外する観測点",
   "settings.monitor_exclude_hint": "カンマ区切りの NET.STA（例：TW.NACB, IU.TATO）",
   "settings.monitor_sound": "通知音",
+  "settings.monitor_sound_test": "テスト",
   "settings.monitor_step": "周期 (s)",
   "settings.monitor_threshold": "通知しきい値",
   "settings.monitor_threshold_tip": "マグニチュードがこの値に達したら通知（ML 優先）",

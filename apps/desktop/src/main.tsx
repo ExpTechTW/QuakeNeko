@@ -11,6 +11,12 @@ import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
 
 installErrorReporting()
 
+if (import.meta.hot) {
+  import.meta.hot.on("vite:error", (payload) => {
+    reportToEngine("error", `[vite:hmr] ${payload.err.message}`)
+  })
+}
+
 class ErrorBoundary extends Component<
   { children: ReactNode },
   { error: Error | null }

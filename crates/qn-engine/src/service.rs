@@ -6216,11 +6216,16 @@ fn classify_report_source(
     let has_auto = picks.iter().any(|p| p.source == "Automatic");
     let has_manual = picks.iter().any(|p| p.source == "Manual");
     let is_auto_event = cur_ws.is_some_and(|e| e.auto_id.is_some());
-    let edited = cur_ws.is_some_and(|e| e.edited);
+    // Note: `EventSession::add_auto` sets `edited = true` so auto-pick won't
+    // overwrite an opened automatic event, while `dirty` stays `false` until
+    // the user actually edits it.
+    let modified = cur_ws.is_some_and(|e| e.dirty);
 
-    if is_auto_event && !edited && !has_manual {
+    // 1. 自動定位：全自動（背景即時監測自動偵測與定位，未經手動修改）
+    if is_auto_event && !modified && !has_manual {
         return ("自動定位".into(), None);
     }
+    // 2. 自動撿拾：手動選取時段 + 模型（PhaseNet / STA-LTA）自動撿拾
     if has_auto && !has_manual {
         let mut methods = picks
             .iter()
@@ -6230,6 +6235,7 @@ fn classify_report_source(
         let uniform = first.filter(|f| !f.is_empty() && methods.all(|m| m == *f));
         return ("自動撿拾".into(), uniform.map(str::to_string));
     }
+    // 3. 手動撿拾：手動選取時段 + 手動撿拾（若由自動結果再微調則標註人工修正）
     let extra = if is_auto_event || has_auto {
         Some("人工修正".to_string())
     } else {
@@ -6412,6 +6418,7 @@ mod tests {
             n_picks: 4,
             n_stations: 4,
             located: true,
+            unreliable: false,
             origin_stale: false,
             dirty: false,
             edited,
@@ -6420,14 +6427,15 @@ mod tests {
             path: None,
         };
 
-        // 1. Unedited background auto event -> 自動定位
-        let auto_ev = ws(Some("auto-1"), false);
+        // 1. Opened automatic monitor event (add_auto sets edited=true, dirty=false) -> 自動定位
+        let mut auto_ev = ws(Some("auto-1"), true);
+        auto_ev.dirty = false;
         assert_eq!(
             classify_report_source(Some(&auto_ev), &[pick("Automatic", "PhaseNet")]),
             ("自動定位".into(), None)
         );
 
-        // 2. Non-auto event with automatic picks -> 自動撿拾 (+ picker method)
+        // 2. Manual time window + model picks (PhaseNet / STA-LTA) -> 自動撿拾
         let manual_ev = ws(None, false);
         assert_eq!(
             classify_report_source(
@@ -6437,14 +6445,15 @@ mod tests {
             ("自動撿拾".into(), Some("PhaseNet".into()))
         );
 
-        // 3. Pure manual picks -> 手動撿拾
+        // 3. Manual time window + manual picks -> 手動撿拾
         assert_eq!(
             classify_report_source(Some(&manual_ev), &[pick("Manual", "manual")]),
             ("手動撿拾".into(), None)
         );
 
-        // 4. Edited auto event or mixed auto+manual picks -> 手動撿拾 (人工修正)
-        let edited_auto = ws(Some("auto-1"), true);
+        // 4. Auto event with manual pick edits -> 手動撿拾 (人工修正)
+        let mut edited_auto = ws(Some("auto-1"), true);
+        edited_auto.dirty = true;
         assert_eq!(
             classify_report_source(
                 Some(&edited_auto),

@@ -6,6 +6,7 @@ import {
   eventChips,
   eventFocusWindow,
   eventListRows,
+  locatedEventRows,
   unassociatedRows,
 } from "./list.ts"
 
@@ -211,5 +212,21 @@ describe("eventFocusWindow", () => {
       t0: 1000,
       t1: 1100,
     })
+  })
+})
+
+describe("locatedEventRows", () => {
+  it("excludes blank, unlocated, and unreliable events from multi-event lists", () => {
+    const view = {
+      current_id: "e1",
+      events: [
+        item({ id: "e1", number: 1, located: true, unreliable: false, n_picks: 6, n_stations: 4 }),
+        item({ id: "e2", number: 2, located: false, n_picks: 0, n_stations: 0, time: null }),
+        item({ id: "e3", number: 3, located: false, n_picks: 3, n_stations: 3 }),
+        item({ id: "e4", number: 4, located: true, unreliable: true, n_picks: 4, n_stations: 3 }),
+        item({ id: "e5", number: 5, located: true, unreliable: false, n_picks: 8, n_stations: 5 }),
+      ],
+    }
+    expect(locatedEventRows(view).map((r) => r.id)).toEqual(["e1", "e5"])
   })
 })
