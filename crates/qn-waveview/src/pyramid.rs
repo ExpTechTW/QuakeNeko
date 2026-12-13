@@ -1009,8 +1009,7 @@ mod tests {
             let k = k0 + i as i64;
             for seg in buf.segments() {
                 let (a, b) = grid.sample_range(seg, k);
-                for j in a..b {
-                    let v = seg.data[j];
+                for &v in &seg.data[a..b] {
                     if c.count == 0 {
                         c.first = v;
                     }

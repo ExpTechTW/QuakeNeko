@@ -271,9 +271,7 @@ fn nan_gap_splits_the_record() {
         seed: 7,
     });
     // 5 s gap from 60 s: after the S, well clear of P and S.
-    for i in 6000..6500 {
-        tc.n.as_mut().expect("n").data[i] = f32::NAN;
-    }
+    tc.n.as_mut().expect("n").data[6000..6500].fill(f32::NAN);
     let out = phasenet().run(&tc).expect("run");
     assert_eq!((out.stats.segments, out.stats.short), (2, 0));
     assert!((out.stats.seconds - 125.0).abs() < 1e-9);
@@ -293,9 +291,7 @@ fn nan_gap_splits_the_record() {
     );
     // a gap leaving a 25 s tail: that tail is too short to run
     let mut tc = event(100.0, 2000.0, 7);
-    for i in 6000..6500 {
-        tc.z.data[i] = f32::NAN;
-    }
+    tc.z.data[6000..6500].fill(f32::NAN);
     let out = phasenet().run(&tc).expect("run");
     assert_eq!((out.stats.segments, out.stats.short), (1, 1));
     assert!(out.curves.p[6500..].iter().all(|v| v.is_nan()));
