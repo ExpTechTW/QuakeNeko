@@ -6,7 +6,9 @@ export interface SpectroCopy {
   dt: number
   cols: number
   bins: number
+  fMin?: number
   fMax: number
+  fNyq?: number
   /** Column-major, bottom bin first. */
   values: Float32Array
 }
@@ -41,12 +43,19 @@ export function rememberSpectro(
         dt: grid.dt,
         cols: grid.cols,
         bins: grid.bins,
+        fMin: grid.fMin,
         fMax: grid.fMax,
+        fNyq: grid.fNyq,
         values: row.samples.slice(0, count),
       })
       continue
     }
-    next.push(previous[index] ?? null)
+    const kept = previous[index] ?? null
+    next.push(
+      kept
+        ? { ...kept, fMin: grid.fMin, fMax: grid.fMax, fNyq: grid.fNyq }
+        : null
+    )
   }
   return next
 }
@@ -61,15 +70,23 @@ export function spectroCell(
   time: number,
   fraction: number
 ): { hz: number; db: number | null } {
-  const hz = fraction * grid.fMax
-  if (!(grid.dt > 0) || grid.cols < 1 || grid.bins < 1 || !(grid.fMax > 0)) {
+  const fMin = grid.fMin ?? 0
+  const fNyq = grid.fNyq ?? grid.fMax
+  const hz = fMin + fraction * (grid.fMax - fMin)
+  if (
+    !(grid.dt > 0) ||
+    grid.cols < 1 ||
+    grid.bins < 1 ||
+    !(grid.fMax > fMin) ||
+    !(fNyq > 0)
+  ) {
     return { hz, db: null }
   }
   const col = Math.floor((time - grid.k0 * grid.dt) / grid.dt)
   if (col < 0 || col >= grid.cols) {
     return { hz, db: null }
   }
-  let bin = Math.round((hz * grid.bins) / grid.fMax) - 1
+  let bin = Math.round((hz * grid.bins) / fNyq) - 1
   if (bin < 0) {
     bin = 0
   } else if (bin >= grid.bins) {
@@ -102,24 +119,35 @@ export function freqTickPlaces(
   ticks: FreqTickInput[],
   fMax: number,
   rowHeightPx: number,
-  labelPx = 12
+  labelPx = 12,
+  fMin = 0
 ): PlacedFreqTick[] {
-  if (!(fMax > 0) || !(rowHeightPx >= labelPx) || !(labelPx > 0)) {
+  const low = Number.isFinite(fMin) && fMin > 0 ? fMin : 0
+  const span = fMax - low
+  if (!(span > 0) || !(rowHeightPx >= labelPx) || !(labelPx > 0)) {
     return []
   }
   const half = labelPx / 2
+  const eps = 1e-6 * Math.max(fMax, 1)
   const ranked: { f: number; label: string; center: number }[] = []
   for (const tick of ticks) {
-    if (!Number.isFinite(tick.f) || tick.f < 0 || tick.f > fMax) {
+    if (!Number.isFinite(tick.f) || tick.f < low - eps || tick.f > fMax + eps) {
       continue
     }
-    const natural = (1 - tick.f / fMax) * rowHeightPx
+    const natural = (1 - (tick.f - low) / span) * rowHeightPx
     const center = Math.min(rowHeightPx - half, Math.max(half, natural))
     ranked.push({ f: tick.f, label: tick.label, center })
   }
   ranked.sort((a, b) => b.f - a.f || a.center - b.center)
+  // When filtered (`low > 0`), keep both passband edges (`fMax` and `low`)
+  // before interior ticks so the bottom edge label is never dropped for a
+  // nearby interior tick.
+  const order =
+    low > 0 && ranked.length >= 2
+      ? [ranked[0]!, ranked[ranked.length - 1]!, ...ranked.slice(1, -1)]
+      : ranked
   const kept: { f: number; label: string; center: number }[] = []
-  for (const tick of ranked) {
+  for (const tick of order) {
     const crowded = kept.some(
       (other) => Math.abs(other.center - tick.center) < labelPx
     )

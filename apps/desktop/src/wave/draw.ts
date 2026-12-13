@@ -49,13 +49,17 @@ void main() {
     gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
     return;
   }
-  // At least one device pixel wide: a narrower quad can miss every pixel centre.
-  float width = max(uColW, uPixelX);
-  float x = uCol0 + (float(gl_InstanceID) + 0.5) * uColW + (aCorner.x - 0.5) * width;
+  // Share exact clip-space edges between neighbours with a tiny subpixel seal
+  // and >1 device-px floor so columns never split into moving 1-px cracks or
+  // drop thin flat traces during live scroll.
+  float x0 = uCol0 + float(gl_InstanceID) * uColW;
+  float x1 = uCol0 + float(gl_InstanceID + 1) * uColW;
+  float width = max(x1 - x0, 1.05 * uPixelX) + 0.05 * uPixelX;
+  float x = 0.5 * (x0 + x1) + (aCorner.x - 0.5) * width;
   float span = max(uYMax - uYMin, 1e-12);
   float y0 = mix(uBottom, uTop, (aLoHi.x - uYMin) / span);
   float y1 = mix(uBottom, uTop, (aLoHi.y - uYMin) / span);
-  float full = max(abs(y1 - y0), uPixelY);
+  float full = max(abs(y1 - y0), 1.15 * uPixelY);
   float y = (y0 + y1) * 0.5 + (aCorner.y - 0.5) * full;
   gl_Position = vec4(x, y, 0.0, 1.0);
 }`
@@ -84,6 +88,8 @@ uniform float uColAtLeft;
 uniform float uColPerPx;
 uniform float uCols;
 uniform float uBins;
+uniform float uYMin;
+uniform float uYMax;
 uniform float uDbMin;
 uniform float uDbMax;
 in float vY;
@@ -115,7 +121,7 @@ void take(int col, int bin, float weight, inout float acc, inout float weightSum
 
 void main() {
   float colF = uColAtLeft + gl_FragCoord.x * uColPerPx;
-  float binF = vY * uBins - 0.5;
+  float binF = mix(uYMin, uYMax, vY) * uBins - 0.5;
   int x0 = int(floor(colF));
   int y0 = int(floor(binF));
   float tx = colF - float(x0);
@@ -338,6 +344,8 @@ interface SpectroSlot {
   dt: number
   cols: number
   bins: number
+  yMin: number
+  yMax: number
   dbMin: number
   dbMax: number
 }
@@ -408,6 +416,8 @@ export class GlPlot {
     uColPerPx: WebGLUniformLocation
     uCols: WebGLUniformLocation
     uBins: WebGLUniformLocation
+    uYMin: WebGLUniformLocation
+    uYMax: WebGLUniformLocation
     uDbMin: WebGLUniformLocation
     uDbMax: WebGLUniformLocation
     uBottom: WebGLUniformLocation
@@ -489,6 +499,8 @@ export class GlPlot {
       uColPerPx: uniform(gl, this.spectro, "uColPerPx"),
       uCols: uniform(gl, this.spectro, "uCols"),
       uBins: uniform(gl, this.spectro, "uBins"),
+      uYMin: uniform(gl, this.spectro, "uYMin"),
+      uYMax: uniform(gl, this.spectro, "uYMax"),
       uDbMin: uniform(gl, this.spectro, "uDbMin"),
       uDbMax: uniform(gl, this.spectro, "uDbMax"),
       uBottom: uniform(gl, this.spectro, "uBottom"),
@@ -718,6 +730,9 @@ export class GlPlot {
       }
       const slot = this.spectros[index]
       if (slot) {
+        const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
+        slot.yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
+        slot.yMax = nyq > 0 ? Math.min(1, Math.max(slot.yMin, grid.fMax / nyq)) : 1
         slot.dbMin = grid.dbMin
         slot.dbMax = grid.dbMax
       }
@@ -766,6 +781,10 @@ export class GlPlot {
       gl.bindTexture(gl.TEXTURE_2D, null)
       existing.k0 = grid.k0
       existing.dt = grid.dt
+      const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
+      existing.yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
+      existing.yMax =
+        nyq > 0 ? Math.min(1, Math.max(existing.yMin, grid.fMax / nyq)) : 1
       existing.dbMin = grid.dbMin
       existing.dbMax = grid.dbMax
       return
@@ -797,12 +816,17 @@ export class GlPlot {
       samples
     )
     gl.bindTexture(gl.TEXTURE_2D, null)
+    const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
+    const yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
+    const yMax = nyq > 0 ? Math.min(1, Math.max(yMin, grid.fMax / nyq)) : 1
     this.spectros[index] = {
       texture,
       k0: grid.k0,
       dt: grid.dt,
       cols: grid.cols,
       bins: grid.bins,
+      yMin,
+      yMax,
       dbMin: grid.dbMin,
       dbMax: grid.dbMax,
     }
@@ -833,6 +857,8 @@ export class GlPlot {
     gl.uniform1f(this.uSpectro.uColPerPx, span / slot.dt / width)
     gl.uniform1f(this.uSpectro.uCols, slot.cols)
     gl.uniform1f(this.uSpectro.uBins, slot.bins)
+    gl.uniform1f(this.uSpectro.uYMin, slot.yMin)
+    gl.uniform1f(this.uSpectro.uYMax, slot.yMax)
     gl.uniform1f(this.uSpectro.uDbMin, slot.dbMin)
     gl.uniform1f(this.uSpectro.uDbMax, slot.dbMax)
     gl.uniform1f(this.uSpectro.uBottom, bottom)
@@ -1041,7 +1067,14 @@ export class GlPlot {
       gl.drawArrays(gl.LINE_STRIP, 0, row.count)
       return
     }
-    const place = columnPlacement(frame.k0, frame.dt, left, span)
+    // Snap column scrolling to integer device pixels so every column keeps a
+    // constant subpixel phase and translates rigidly without moiré shimmering.
+    const colLeft =
+      !range && span > 0 && this.canvas.width > 0
+        ? Math.round((left * this.canvas.width) / span) *
+          (span / this.canvas.width)
+        : left
+    const place = columnPlacement(frame.k0, frame.dt, colLeft, span)
     gl.bindVertexArray(this.columnVao)
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
     gl.enableVertexAttribArray(1)

@@ -56,7 +56,9 @@ export interface SpectroGrid {
   dt: number
   cols: number
   bins: number
+  fMin: number
   fMax: number
+  fNyq: number
   dbMin: number
   dbMax: number
   hasPayload: boolean
@@ -137,7 +139,9 @@ interface GridJson {
   dt: number
   cols: number
   bins: number
+  f_min?: number
   f_max: number
+  f_nyq?: number
   db_min: number
   db_max: number
   has_payload: boolean
@@ -270,7 +274,9 @@ export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
             dt: grid.dt,
             cols: grid.cols,
             bins: grid.bins,
+            fMin: grid.f_min ?? 0,
             fMax: grid.f_max,
+            fNyq: grid.f_nyq ?? grid.f_max,
             dbMin: grid.db_min,
             dbMax: grid.db_max,
             hasPayload: grid.has_payload,

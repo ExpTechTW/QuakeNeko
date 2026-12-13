@@ -163,6 +163,10 @@ pub struct FreqTick {
     pub label: String,
 }
 
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
 /// Cached spectrogram geometry for one row.
 ///
 /// When `has_payload` is set, the row's samples are `cols * bins` `f32` values,
@@ -173,7 +177,15 @@ pub struct GridMeta {
     pub dt: f64,
     pub cols: u32,
     pub bins: u32,
+    /// Lowest displayed frequency in Hz (`0` when unfiltered).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub f_min: f64,
+    /// Highest displayed frequency in Hz (Nyquist when unfiltered).
     pub f_max: f64,
+    /// Full Nyquist frequency of the underlying `bins` texture when `f_max` is
+    /// clipped below Nyquist by a low-pass / band-pass filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_nyq: Option<f64>,
     pub db_min: f32,
     pub db_max: f32,
     pub has_payload: bool,

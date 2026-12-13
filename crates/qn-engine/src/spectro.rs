@@ -98,6 +98,91 @@ pub(crate) fn freq_ticks(f_max: f64) -> Vec<FreqTick> {
         .collect()
 }
 
+/// Frequency ticks spanning `[f_min, f_max]`. When `f_min == 0` this matches
+/// [`freq_ticks`]; when `f_min > 0` (high-pass / band-pass display filter),
+/// ticks stay strictly within `[f_min, f_max]` and always include both edges.
+pub(crate) fn freq_ticks_range(f_min: f64, f_max: f64) -> Vec<FreqTick> {
+    if !(f_max.is_finite() && f_max > 0.0) {
+        return Vec::new();
+    }
+    if !f_min.is_finite() || f_min <= 0.0 {
+        return freq_ticks(f_max);
+    }
+    if f_min >= f_max {
+        return vec![FreqTick {
+            label: freq_label(f_max),
+            f: f_max,
+        }];
+    }
+    let eps = 1e-6 * f_max.max(1.0);
+    let exp0 = f_min.log10().floor() as i32 - 1;
+    let exp1 = f_max.log10().ceil() as i32 + 1;
+    let mut ladder = Vec::new();
+    for exp in exp0..=exp1 {
+        for &step in &[1.0_f64, 2.0, 5.0] {
+            let mut f = step * 10.0_f64.powi(exp);
+            if !f.is_finite() || f <= 0.0 {
+                continue;
+            }
+            if (f - f_min).abs() <= eps {
+                f = f_min;
+            }
+            if (f - f_max).abs() <= eps {
+                f = f_max;
+            }
+            if f < f_min - eps || f > f_max + eps {
+                continue;
+            }
+            if ladder
+                .last()
+                .is_none_or(|prev: &f64| (f - prev).abs() > 1e-9)
+            {
+                ladder.push(f);
+            }
+        }
+    }
+    if ladder
+        .first()
+        .is_none_or(|&first| (first - f_min).abs() > eps)
+    {
+        ladder.insert(0, f_min);
+    }
+    if ladder.last().is_none_or(|&last| (last - f_max).abs() > eps) {
+        ladder.push(f_max);
+    }
+    if ladder.len() > 5 {
+        let low = ladder[0];
+        let keep_from = ladder.len() - 4;
+        let mut trimmed = Vec::with_capacity(5);
+        trimmed.push(low);
+        trimmed.extend_from_slice(&ladder[keep_from..]);
+        ladder = trimmed;
+    }
+    ladder
+        .into_iter()
+        .map(|f| FreqTick {
+            label: freq_label(f),
+            f,
+        })
+        .collect()
+}
+
+/// Displayed frequency band `[f_min, f_max]` for a spectrogram at `rate` Hz.
+pub(crate) fn display_freq_range(rate: f64, band: Option<qn_dsp::butter::Band>) -> (f64, f64) {
+    let nyq = rate / 2.0;
+    if !(nyq.is_finite() && nyq > 0.0) {
+        return (0.0, 0.0);
+    }
+    use qn_dsp::butter::Band;
+    let (lo, hi) = match band {
+        None | Some(Band::Bandstop(_, _)) => (0.0, nyq),
+        Some(Band::Highpass(lo)) => (lo.clamp(0.0, nyq), nyq),
+        Some(Band::Lowpass(hi)) => (0.0, hi.clamp(0.0, nyq)),
+        Some(Band::Bandpass(lo, hi)) => (lo.clamp(0.0, nyq), hi.clamp(0.0, nyq)),
+    };
+    if hi > lo + 1e-9 { (lo, hi) } else { (0.0, nyq) }
+}
+
 fn freq_label(f: f64) -> String {
     if (f - f.round()).abs() < 1e-6 && f.abs() < 1.0e12 {
         (f.round() as i64).to_string()
@@ -166,7 +251,9 @@ pub(crate) struct SpectroGrid {
     /// Cached columns, `(k1 - k0)`.
     pub cols: u32,
     pub bins: u32,
+    pub f_min: f64,
     pub f_max: f64,
+    pub f_nyq: f64,
     pub db_min: f32,
     pub db_max: f32,
     pub freq_ticks: Vec<FreqTick>,
@@ -266,16 +353,20 @@ impl SpectroCache {
             self.recomputed_ks = todo.clone();
         }
         let recomputed = todo.len();
-        let (db_min, db_max) = self.observe_db(vk0, vk1);
+        let nyq = rate / 2.0;
+        let (f_min, f_max) = display_freq_range(rate, band);
+        let (db_min, db_max) = self.observe_db(vk0, vk1, f_min, f_max);
         SpectroGrid {
             k0: self.k0,
             dt: self.dt,
             cols: self.values.len().checked_div(bins).unwrap_or(0) as u32,
             bins: bins as u32,
-            f_max: rate / 2.0,
+            f_min,
+            f_max,
+            f_nyq: nyq,
             db_min,
             db_max,
-            freq_ticks: freq_ticks(rate / 2.0),
+            freq_ticks: freq_ticks_range(f_min, f_max),
             recomputed,
         }
     }
@@ -318,7 +409,9 @@ impl SpectroCache {
             dt: self.dt,
             cols: 0,
             bins: 0,
+            f_min: 0.0,
             f_max: 0.0,
+            f_nyq: 0.0,
             db_min,
             db_max,
             freq_ticks: Vec::new(),
@@ -447,7 +540,7 @@ impl SpectroCache {
         }
     }
 
-    fn observe_db(&mut self, vk0: i64, vk1: i64) -> (f32, f32) {
+    fn observe_db(&mut self, vk0: i64, vk1: i64, f_min: f64, f_max: f64) -> (f32, f32) {
         let key = (vk0, vk1, self.generation);
         if self.db_key == Some(key)
             && let Some(held) = self.db
@@ -455,15 +548,27 @@ impl SpectroCache {
             return held;
         }
         let bins = if self.nfft == 0 { 0 } else { self.nfft / 2 };
+        let (b0, b1) = if bins > 0 && self.rate > 0.0 && f_max > f_min {
+            let df = self.rate / self.nfft as f64;
+            let lo = if f_min > 0.0 {
+                ((f_min / df).ceil() as usize).saturating_sub(1).min(bins)
+            } else {
+                0
+            };
+            let hi = ((f_max / df + 1e-9).floor() as usize).min(bins);
+            if hi > lo { (lo, hi) } else { (0, bins) }
+        } else {
+            (0, bins)
+        };
         let k_lo = vk0.max(self.k0);
         let k_hi = vk1.min(self.k1);
-        let est = (k_hi - k_lo).max(0) as usize * bins;
+        let est = (k_hi - k_lo).max(0) as usize * (b1 - b0);
         let mut finite = Vec::with_capacity(est);
-        if bins > 0 {
+        if b1 > b0 {
             for k in k_lo..k_hi {
                 let i = (k - self.k0) as usize * bins;
                 finite.extend(
-                    self.values[i..i + bins]
+                    self.values[i + b0..i + b1]
                         .iter()
                         .copied()
                         .filter(|v| v.is_finite()),
@@ -884,5 +989,34 @@ mod tests {
             (quiet.db_min, quiet.db_max),
             (loud.db_min, loud.db_max)
         );
+    }
+
+    #[test]
+    fn freq_ticks_range_follows_display_filter_passband() {
+        use qn_dsp::butter::Band;
+        assert_eq!(display_freq_range(20.0, None), (0.0, 10.0));
+        assert_eq!(
+            display_freq_range(20.0, Some(Band::Highpass(1.0))),
+            (1.0, 10.0)
+        );
+        assert_eq!(
+            display_freq_range(100.0, Some(Band::Bandpass(1.0, 10.0))),
+            (1.0, 10.0)
+        );
+        assert_eq!(
+            display_freq_range(100.0, Some(Band::Lowpass(5.0))),
+            (0.0, 5.0)
+        );
+        let bp_ticks: Vec<String> = freq_ticks_range(1.0, 10.0)
+            .into_iter()
+            .map(|t| t.label)
+            .collect();
+        assert_eq!(bp_ticks, ["1", "2", "5", "10"]);
+        let custom_ticks: Vec<String> = freq_ticks_range(2.0, 8.0)
+            .into_iter()
+            .map(|t| t.label)
+            .collect();
+        assert_eq!(custom_ticks, ["2", "5", "8"]);
+        assert_eq!(freq_ticks_range(0.0, 10.0), freq_ticks(10.0));
     }
 }

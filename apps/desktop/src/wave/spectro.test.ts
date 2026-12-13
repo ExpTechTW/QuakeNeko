@@ -53,7 +53,9 @@ it("keeps a spectrogram payload until the row stops being one", () => {
       dt: 1,
       cols: 1,
       bins: 2,
+      fMin: 0,
       fMax: 20,
+      fNyq: 20,
       dbMin: 0,
       dbMax: 80,
       hasPayload: true,
@@ -105,4 +107,37 @@ it("skips ticks that would not fit the row", () => {
       (tick) => tick.text
     )
   ).toEqual([])
+})
+
+it("maps filtered spectrogram frequency bounds and keeps passband edge ticks", () => {
+  const filteredCopy: SpectroCopy = {
+    k0: 100,
+    dt: 1,
+    cols: 1,
+    bins: 10,
+    fMin: 1,
+    fMax: 10,
+    fNyq: 10,
+    values: Float32Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+  }
+  expect(spectroCell(filteredCopy, 100.2, 0)).toEqual({ hz: 1, db: 1 })
+  expect(spectroCell(filteredCopy, 100.2, 1)).toEqual({ hz: 10, db: 10 })
+  expect(spectroCell(filteredCopy, 100.2, 0.5)).toEqual({ hz: 5.5, db: 6 })
+
+  // Even on a tight 90 px row, filtered 1–10 Hz keeps both 10 Hz (top) and 1 (bottom)
+  // and drops anything below fMin (such as 0.5 Hz).
+  const placed = freqTickPlaces(
+    [
+      { f: 0.5, label: "0.5" },
+      { f: 1, label: "1" },
+      { f: 2, label: "2" },
+      { f: 5, label: "5" },
+      { f: 10, label: "10" },
+    ],
+    10,
+    90,
+    12,
+    1
+  )
+  expect(placed.map((tick) => tick.text)).toEqual(["10 Hz", "5", "1"])
 })

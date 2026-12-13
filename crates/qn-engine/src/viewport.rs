@@ -273,7 +273,9 @@ pub(crate) struct SpectroDraw {
     pub k0: i64,
     pub dt: f64,
     pub bins: u32,
+    pub f_min: f64,
     pub f_max: f64,
+    pub f_nyq: f64,
     pub db_min: f32,
     pub db_max: f32,
     pub freq_ticks: Vec<FreqTick>,
@@ -828,6 +830,21 @@ fn encode_draw(
     now: Epoch,
     overlay: &crate::event::FrameOverlay,
 ) -> Vec<u8> {
+    let wave = draw
+        .rows
+        .iter()
+        .find(|row| matches!(row.mode, DrawMode::Columns | DrawMode::Polyline));
+    // Every `Columns` row in a frame shares the single `FrameMeta::k0`, so
+    // align all column rows onto one canonical `frame_k0` even when rows
+    // refreshed their caches on different ticks (e.g. per-row filtered caches).
+    let frame_k0 = draw
+        .rows
+        .iter()
+        .find(|row| row.mode == DrawMode::Columns && !row.lo_hi.is_empty())
+        .or_else(|| draw.rows.iter().find(|row| row.mode == DrawMode::Columns))
+        .or(wave)
+        .map(|row| row.k0)
+        .unwrap_or(0);
     let mut samples = Vec::new();
     let mut rows = Vec::with_capacity(draw.rows.len());
     for row in &draw.rows {
@@ -843,12 +860,28 @@ fn encode_draw(
             .collect();
         let (mode, count, pairs, grid, xy) = match row.mode {
             DrawMode::Columns => {
-                let pairs: Vec<f32> = row
-                    .lo_hi
-                    .iter()
-                    .flat_map(|(_, lo, hi)| [*lo, *hi])
-                    .collect();
-                ("columns", row.lo_hi.len(), pairs, None, None)
+                if row.lo_hi.is_empty() {
+                    ("columns", 0, Vec::new(), None, None)
+                } else if row.k0 == frame_k0 {
+                    let pairs: Vec<f32> = row
+                        .lo_hi
+                        .iter()
+                        .flat_map(|(_, lo, hi)| [*lo, *hi])
+                        .collect();
+                    ("columns", row.lo_hi.len(), pairs, None, None)
+                } else if row.k0 > frame_k0 {
+                    let pad = (row.k0 - frame_k0) as usize;
+                    let total = pad + row.lo_hi.len();
+                    let mut pairs = Vec::with_capacity(total * 2);
+                    pairs.resize(pad * 2, f32::NAN);
+                    pairs.extend(row.lo_hi.iter().flat_map(|(_, lo, hi)| [*lo, *hi]));
+                    ("columns", total, pairs, None, None)
+                } else {
+                    let skip = (frame_k0 - row.k0) as usize;
+                    let slice = row.lo_hi.get(skip..).unwrap_or(&[]);
+                    let pairs: Vec<f32> = slice.iter().flat_map(|(_, lo, hi)| [*lo, *hi]).collect();
+                    ("columns", slice.len(), pairs, None, None)
+                }
             }
             DrawMode::Polyline => {
                 let pairs: Vec<f32> = row
@@ -897,17 +930,13 @@ fn encode_draw(
             xy,
         });
     }
-    let wave = draw
-        .rows
-        .iter()
-        .find(|row| matches!(row.mode, DrawMode::Columns | DrawMode::Polyline));
     let meta = crate::frame::FrameMeta {
         viewport: draw.id.clone(),
         now,
         t0: draw.view.t0,
         t1: draw.view.t1,
         dt: wave.map(|row| row.dt).unwrap_or(draw.dt),
-        k0: wave.map(|row| row.k0).unwrap_or(0),
+        k0: frame_k0,
         rows,
         ticks: draw
             .ticks
@@ -1173,9 +1202,10 @@ fn filtered_points(
     t1: Epoch,
     band: qn_dsp::butter::Band,
 ) -> Vec<SamplePoint> {
+    let settle = filter_settle_s(band);
     let mut out = Vec::new();
     let mut cached_sos: Option<(f64, Vec<qn_dsp::Sos>)> = None;
-    for run in crate::pyramid::line_runs(buf, t0, t1) {
+    for run in crate::pyramid::line_runs(buf, t0 - settle, t1) {
         if run.data.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
             continue;
         }
@@ -1200,12 +1230,13 @@ fn filtered_points(
         if let Some(sos) = sos {
             qn_dsp::filter::sosfilt_steady(sos, &mut data);
         }
+        let keep_from = t0 - 1.5 / run.rate;
         out.reserve(data.len());
         for (i, v) in data.iter().enumerate() {
-            out.push(SamplePoint {
-                t: run.time_at(i),
-                v: *v,
-            });
+            let t = run.time_at(i);
+            if t >= keep_from {
+                out.push(SamplePoint { t, v: *v });
+            }
         }
     }
     out
@@ -1313,7 +1344,9 @@ fn draw_spectro(
             k0: grid.k0,
             dt: grid.dt,
             bins: grid.bins,
+            f_min: grid.f_min,
             f_max: grid.f_max,
+            f_nyq: grid.f_nyq,
             db_min: grid.db_min,
             db_max: grid.db_max,
             freq_ticks: grid.freq_ticks,
@@ -1342,7 +1375,9 @@ fn empty_spectro(nslc: &Nslc, view: TimeView) -> RowDraw {
             k0: 0,
             dt,
             bins: 0,
+            f_min: 0.0,
             f_max: 0.0,
+            f_nyq: 0.0,
             db_min: 0.0,
             db_max: 1.0,
             freq_ticks: Vec::new(),
@@ -1381,7 +1416,9 @@ fn spectro_payload(
         dt: spec.dt,
         cols: cols as u32,
         bins: spec.bins,
+        f_min: spec.f_min,
         f_max: spec.f_max,
+        f_nyq: (spec.f_nyq > spec.f_max + 1e-9).then_some(spec.f_nyq),
         db_min: spec.db_min,
         db_max: spec.db_max,
         has_payload: send,
@@ -2920,8 +2957,16 @@ mod tests {
         let (high_meta, high_samples) = crate::frame::decode_frame(&high[0]).unwrap();
         assert!(filtered.take_problems().is_empty());
         assert_eq!(raw_samples.len(), high_samples.len());
-        let bins = raw_meta.rows[0].grid.as_ref().unwrap().bins as usize;
-        assert_eq!(bins, high_meta.rows[0].grid.as_ref().unwrap().bins as usize);
+        let raw_grid = raw_meta.rows[0].grid.as_ref().unwrap();
+        let high_grid = high_meta.rows[0].grid.as_ref().unwrap();
+        let bins = raw_grid.bins as usize;
+        assert_eq!(bins, high_grid.bins as usize);
+        assert_eq!(raw_grid.f_min, 0.0);
+        assert_eq!(raw_grid.f_max, 10.0);
+        assert_eq!(high_grid.f_min, 1.0);
+        assert_eq!(high_grid.f_max, 10.0);
+        assert_eq!(high_grid.freq_ticks.first().unwrap().f, 1.0);
+        assert!(high_grid.freq_ticks.iter().all(|t| t.f >= 1.0));
         // Bin 1 (~0.31 Hz) must be strongly attenuated by 1–10 Hz filter.
         let mid_col = (raw_samples.len() / bins) / 2;
         let low_raw = raw_samples[mid_col * bins + 1];
@@ -3295,6 +3340,80 @@ mod tests {
                 .zip(&high_samples)
                 .any(|(a, b)| (a - b).abs() > 1.0),
             "display filter must update spectra and particle motion"
+        );
+    }
+
+    #[test]
+    fn filtered_multi_row_frame_aligns_columns_to_shared_k0() {
+        let mut store = ChannelStore::new();
+        let rate = 20.0;
+        // Put an identical pulse at t = 250 s on both BHZ and BHN.
+        let pulse = |len_s: usize| -> Vec<f32> {
+            (0..len_s * 20)
+                .map(|i| {
+                    let t = i as f64 / rate;
+                    if (t - 250.0).abs() < 1.0 {
+                        (100.0 * (2.0 * std::f64::consts::PI * 3.0 * t).sin()) as f32
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        };
+        put_cha(&mut store, "BHZ", 0.0, rate, pulse(300));
+        put_cha(&mut store, "BHN", 0.0, rate, pulse(300));
+        let mut ports = Viewports::default();
+        ports.set(ViewportSpec {
+            id: "main".into(),
+            rows: vec![
+                RowSpec {
+                    nslc: nslc("BHZ"),
+                    kind: RowKind::Wave,
+                },
+                RowSpec {
+                    nslc: nslc("BHN"),
+                    kind: RowKind::Wave,
+                },
+            ],
+            window: TimeWindow::Live { span_s: 120.0 },
+            px_width: 240.0,
+            display: DisplayOptions {
+                utc_offset_secs: 0,
+                filter: BP1_10,
+                axis_px_width: 240.0,
+            },
+        });
+        let overlay = crate::event::FrameOverlay::default();
+        // First draw caches both rows around t = [180, 300].
+        let _ = ports.poll_frames(&store, 300.0, &overlay);
+        // Advance time by 20 s and append data ONLY to BHN, forcing BHN's
+        // FilteredCache to rebuild with a newer pk0 while BHZ hits its old cache.
+        put_cha(&mut store, "BHN", 300.0, rate, vec![0.0; 20 * 20]);
+        ports.note_samples(&nslc("BHN"), 300.0, 320.0);
+        let frames = ports.poll_frames(&store, 320.0, &overlay);
+        assert_eq!(frames.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&frames[0]).unwrap();
+        let c0 = meta.rows[0].count;
+        let c1 = meta.rows[1].count;
+        let row0 = &samples[0..c0 * 2];
+        let row1 = &samples[c0 * 2..(c0 + c1) * 2];
+        let peak_idx = |slice: &[f32]| -> usize {
+            slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, [lo, hi])| lo.is_finite() && hi.is_finite())
+                .max_by(|(_, a), (_, b)| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        let i0 = peak_idx(row0);
+        let i1 = peak_idx(row1);
+        assert_eq!(
+            i0, i1,
+            "both rows must place the t=250 s pulse at the exact same column index relative to meta.k0={}",
+            meta.k0
         );
     }
 }

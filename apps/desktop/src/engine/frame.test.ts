@@ -248,7 +248,9 @@ it("decodes a spectrogram row beside a wave row, with and without a payload", ()
     dt: 0.5,
     cols: 2,
     bins: 2,
+    fMin: 0,
     fMax: 40,
+    fNyq: 40,
     dbMin: -20,
     dbMax: 0,
     hasPayload: true,
@@ -258,6 +260,25 @@ it("decodes a spectrogram row beside a wave row, with and without a payload", ()
     ],
   })
   expect(Array.from(loaded.rows[1]?.samples ?? [])).toEqual([10, 20, 30, 40])
+
+  const filtered = decodeFrame(
+    encodeFrame(
+      {
+        ...meta,
+        rows: [
+          wave,
+          {
+            ...spectro,
+            grid: { ...grid, f_min: 1, f_max: 10, f_nyq: 50 },
+          },
+        ],
+      },
+      [1, 2, 10, 20, 30, 40]
+    )
+  )
+  expect(filtered.rows[1]?.grid?.fMin).toBe(1)
+  expect(filtered.rows[1]?.grid?.fMax).toBe(10)
+  expect(filtered.rows[1]?.grid?.fNyq).toBe(50)
 
   const withheld = decodeFrame(
     encodeFrame(
