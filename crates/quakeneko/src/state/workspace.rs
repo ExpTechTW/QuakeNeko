@@ -241,9 +241,7 @@ impl WaveView {
     pub fn set_channel_views(&mut self, selected: &[Nslc], kind: ChannelView) {
         self.align_views();
         if selected.is_empty() {
-            for v in &mut self.channel_views {
-                *v = kind;
-            }
+            self.channel_views.fill(kind);
             return;
         }
         for (c, v) in self.channels.iter().zip(self.channel_views.iter_mut()) {
