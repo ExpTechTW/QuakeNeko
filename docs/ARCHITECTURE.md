@@ -79,30 +79,36 @@ These come from the user's review of the egui app. Each one needs a test.
   First launch auto-connects `rtserve.earthscope.org:18000`, discovers `TW.*..BH?` and
   `IU.TATO.00.BH?` via `INFO STREAMS`, with the known station list as fallback. Stations
   come from `service.earthscope.org`, the catalogue from USGS (Taiwan region, 7 days, M ≥ 3).
-- **Monitor / Analyze** is one exclusive mode and owns time behaviour. Monitor follows
-  live and can pause. Analyze is a fixed window. 「分析此時段」 freezes the view into
-  Analyze with a new event.
-- **Zoom** is the + and − buttons only. The wheel does nothing, because it was too hard
-  to control. A pan or zoom never ends past now.
+- **No modes (v2).** One current event, always; the wave pane is live or a fixed window
+  and every event action works in both. Navigating never discards work; new event, open
+  and catalogue load confirm when there are unsaved edits. Events save to and open from
+  the event folder. See `docs/DESIGN.md`.
+- **Zoom** is box zoom (left-drag, as in Swarm), the `−`/`+` buttons and keys, and the span
+  presets, with a back history. The wheel never zooms, because it was too hard to
+  control. A pan or zoom never ends past now.
 - **Channel view types**, as in Swarm: wave / spectra / spectrogram / particle motion,
-  per row. A right-click on a row is the only visible control, and it can apply the kind
-  to all rows. Keys `,` `.` `/` `;` (plus `W`, `G`, `O`) act on the selection or on all
-  rows; `S` stays pick-S. The spectrogram replaces the trace in its row, capped at each
-  channel's Nyquist, auto dB range, frequency ticks, edge to edge.
-- **Picking:** Cursor | P | S tool in the toolbar plus hover keys, drag to move, undo/redo.
-  Polarity and weight keys.
-- **Event inspector** is the event's only home and is always visible in Analyze, with
-  the numbered steps: pick, auto-pick, locate (model picker), magnitude. Disabled buttons
-  say what is missing.
+  per row, from the wave toolbar's `W S G O` control for the selected rows, the row menu,
+  or the keys `W` `.` `G` `O` (also `,` `/` `;`). `S` stays pick-S. The spectrogram
+  replaces the trace in its row, capped at each channel's Nyquist, auto dB range,
+  frequency ticks, edge to edge.
+- **Picking:** `P` and `S` keys at the pointer, one-shot `P`/`S` toolbar buttons, drag to
+  move, polarity / weight / delete keys on the highlighted pick, undo/redo that also
+  restores the origin. A pick edit keeps the location and marks it stale.
+- **Event panel** is always available on the right, with numbered sections (pick and
+  auto-pick, locate with model picker, magnitude) that only the user folds. Disabled
+  buttons say what is missing.
 - **Auto-pick** defaults to PhaseNet (ETHZ), then associates. Nothing associated means no
   picks and 「此時段未偵測到地震」. Unreliable locations are flagged.
 - **Location:** 1-D and TW-PS-H14 3-D with background table builds and 1-D fallback.
-- **Helicorder** with channel picker and whole-span archive fetch.
-- **Map:** one ExpTech map (MapLibre) with Standard / Terrain / Streets as a single
-  exclusive choice, following TREM-Lite and DPIP.
+- **Helicorder** in the top pane with channel picker, time scroll, filter and whole-span
+  archive fetch. A click moves the wave pane there and the wave window is drawn on it.
+- **Map:** one ExpTech map (MapLibre) in the top pane with Standard / Terrain / Streets
+  as a single exclusive choice, following TREM-Lite and DPIP. Clicking a station toggles
+  its rows; clicking a catalogue earthquake loads it.
 - **UI rules:** a control lives in exactly one visible place, Settings has one entry
   point, exclusive states are one control backed by one enum, and only one modal is open
-  at a time. Nothing clips or overlaps at 1280 px or wider. Undetermined values show 「—」.
+  at a time. A context menu may repeat a toolbar action for the thing under the pointer.
+  Nothing clips or overlaps at 1280 px or wider. Undetermined values show 「—」.
 - **Languages:** zh-TW, zh-CN, en, ja with identical key sets.
 
 ## Testing
