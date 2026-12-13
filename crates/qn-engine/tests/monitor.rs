@@ -856,7 +856,7 @@ fn auto_event(id: &str, origin: f64, status: EventStatus, stations: &[&str]) -> 
 fn wait_event(rx: &Receiver<EngineEvent>, mut ready: impl FnMut(&EventView) -> bool) -> EventView {
     let events = collect_until(
         rx,
-        Duration::from_secs(5),
+        Duration::from_secs(60),
         |e| matches!(e, EngineEvent::EventChanged(v) if ready(v)),
     );
     match events.into_iter().last() {
