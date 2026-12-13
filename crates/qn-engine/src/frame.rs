@@ -325,8 +325,8 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(FrameMeta, Vec<f32>), FrameError> {
         return Err(FrameError::Payload);
     }
     let mut samples = Vec::with_capacity(rest.len() / 4);
-    for chunk in rest.chunks_exact(4) {
-        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in rest.as_chunks::<4>().0 {
+        samples.push(f32::from_le_bytes(*chunk));
     }
     if samples.len() != payload_len(&meta) {
         return Err(FrameError::Payload);

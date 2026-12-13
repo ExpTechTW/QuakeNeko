@@ -76,7 +76,12 @@ pub fn bake(rgb: &[u8], size: u32, z: u32, y: u32) -> Option<Baked> {
         return None;
     }
     // Each elevation once, not nine times: every pixel reads its 3×3 neighbourhood.
-    let heights: Vec<f32> = rgb.chunks_exact(3).map(elevation).collect();
+    let heights: Vec<f32> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|px| elevation(px))
+        .collect();
     let at = |px: isize, py: isize| -> f32 {
         let x = px.clamp(0, n as isize - 1) as usize;
         let y = py.clamp(0, n as isize - 1) as usize;
@@ -210,7 +215,13 @@ mod tests {
         let baked = bake_png(&png, 7, 55).unwrap();
         assert_eq!(baked.size, 512);
         assert_eq!(baked.pixels.len(), 512 * 512 * 2);
-        let shaded = baked.pixels.chunks_exact(2).filter(|p| p[1] > 20).count();
+        let shaded = baked
+            .pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|p| p[1] > 20)
+            .count();
         // The Central Range shades a good part of the tile; the sea none of it.
         assert!(shaded > 10_000, "{shaded}");
     }

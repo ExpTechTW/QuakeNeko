@@ -92,15 +92,19 @@ pub(crate) mod tests {
 
     pub(crate) fn read_f64(rel: &str) -> Vec<f64> {
         let b = std::fs::read(fixture(rel)).expect("fixture");
-        b.chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().expect("8 bytes")))
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
             .collect()
     }
 
     pub(crate) fn read_i32(rel: &str) -> Vec<i32> {
         let b = std::fs::read(fixture(rel)).expect("fixture");
-        b.chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().expect("4 bytes")))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
             .collect()
     }
 

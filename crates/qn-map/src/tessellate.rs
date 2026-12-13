@@ -501,7 +501,7 @@ mod tests {
         let max_along = v.iter().map(|v| v.along).fold(0.0, f32::max);
         assert!((max_along - 400.0).abs() < 1e-3, "{max_along}");
         // Pairs mirror each other.
-        for pair in v.chunks_exact(2) {
+        for pair in v.as_chunks::<2>().0 {
             assert_eq!((pair[0].nx, pair[0].ny), (-pair[1].nx, -pair[1].ny));
             assert_eq!((pair[0].side, pair[1].side), (1, -1));
         }

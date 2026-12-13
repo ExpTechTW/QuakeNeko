@@ -195,7 +195,9 @@ impl<'a> Layer<'a> {
         let key = key?;
         feature
             .tags
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .find(|kv| kv[0] == key)
             .and_then(|kv| self.values.get(kv[1] as usize).copied())
     }

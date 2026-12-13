@@ -242,8 +242,10 @@ pub fn differing_share(a: &[u8], b: &[u8], tolerance: u8) -> f64 {
         return 1.0;
     }
     let differ = a
-        .chunks_exact(4)
-        .zip(b.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
         .filter(|(p, q)| {
             p.iter()
                 .zip(q.iter())

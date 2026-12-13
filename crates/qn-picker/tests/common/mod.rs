@@ -20,15 +20,19 @@ pub fn fixture(rel: &str) -> PathBuf {
 
 pub fn read_f32(rel: &str) -> Vec<f32> {
     let b = std::fs::read(fixture(rel)).expect("fixture");
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().expect("4")))
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
 pub fn read_i32(rel: &str) -> Vec<i32> {
     let b = std::fs::read(fixture(rel)).expect("fixture");
-    b.chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().expect("4")))
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
         .collect()
 }
 

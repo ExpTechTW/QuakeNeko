@@ -234,8 +234,10 @@ pub fn station_tables_from_bytes(
     }
     let vals = |from: usize, count: usize| -> Vec<i16> {
         body[2 * from..2 * (from + count)]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect()
     };
     let p = h.p.table(vals(0, np));
