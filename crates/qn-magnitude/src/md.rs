@@ -71,7 +71,7 @@ pub fn coda_duration(z: &Trace, tp: Epoch, cfg: &MdConfig) -> Option<f64> {
     if !positive(fs) || !positive(cfg.noise_window_s) || !positive(cfg.smoothing_s) {
         return None;
     }
-    let x = z.to_f64();
+    let x = &z.data;
     let n0 = index_of(tp - 1.0 - cfg.noise_window_s, z.start, fs);
     let n1 = index_of(tp - 1.0, z.start, fs);
     if n0 < 0 || n1 as usize > x.len() || n1 <= n0 {
@@ -81,8 +81,12 @@ pub fn coda_duration(z: &Trace, tp: Epoch, cfg: &MdConfig) -> Option<f64> {
     if noise.iter().any(|v| !v.is_finite()) {
         return None;
     }
-    let base = noise.iter().sum::<f64>() / noise.len() as f64;
-    let level = noise.iter().map(|v| (v - base).abs()).sum::<f64>() / noise.len() as f64;
+    let base = noise.iter().map(|&v| f64::from(v)).sum::<f64>() / noise.len() as f64;
+    let level = noise
+        .iter()
+        .map(|&v| (f64::from(v) - base).abs())
+        .sum::<f64>()
+        / noise.len() as f64;
     if level.is_nan() || level <= 0.0 {
         return None;
     }
@@ -100,7 +104,12 @@ pub fn coda_duration(z: &Trace, tp: Epoch, cfg: &MdConfig) -> Option<f64> {
         if win.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        env.push(win.iter().map(|v| (v - base).abs()).sum::<f64>() / w as f64);
+        env.push(
+            win.iter()
+                .map(|&v| (f64::from(v) - base).abs())
+                .sum::<f64>()
+                / w as f64,
+        );
     }
     let kp = (0..env.len()).max_by(|&a, &b| env[a].total_cmp(&env[b]))?;
     if env[kp] < stop {

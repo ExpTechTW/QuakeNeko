@@ -174,7 +174,9 @@ impl StationTerms {
         {
             return f64::from(*v);
         }
-        self.static_term(id, phase).unwrap_or(0.0)
+        self.static_terms
+            .get(key)
+            .map_or(0.0, |t| t[phase_index(phase)])
     }
 
     /// The static term of a station and phase, if it has one.

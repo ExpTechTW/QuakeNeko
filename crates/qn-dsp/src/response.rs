@@ -93,18 +93,18 @@ fn check_pre_filt(p: [f64; 4]) -> Result<()> {
 /// `max|spec| · 10^(−wlev/20)` are raised to that magnitude (keeping their
 /// phase) before `1/spec`; zeros stay zero.
 pub fn invert_spectrum_water_level(spec: &mut [Complex64], water_level_db: f64) {
-    let max = spec.iter().map(|c| c.norm()).fold(0.0, f64::max);
+    let max = spec.iter().map(|c| c.norm_sqr()).fold(0.0, f64::max).sqrt();
     let swamp = max * 10f64.powf(-water_level_db / 20.0);
     for c in spec.iter_mut() {
         let a = c.norm();
-        if a < swamp && a > 0.0 {
+        if a == 0.0 {
+            *c = Complex64::new(0.0, 0.0);
+            continue;
+        }
+        if a < swamp {
             *c *= swamp / a;
         }
-        *c = if c.norm() > 0.0 {
-            1.0 / *c
-        } else {
-            Complex64::new(0.0, 0.0)
-        };
+        *c = 1.0 / *c;
     }
 }
 

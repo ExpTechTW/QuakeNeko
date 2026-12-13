@@ -312,6 +312,18 @@ impl StationTables {
         self.table(phase).time(lat, lon, depth_km)
     }
 
+    /// Projects `(lat, lon)` into the station's local horizontal frame once,
+    /// for repeated depth lookups via [`Self::at_depth`].
+    pub fn project(&self, lat: f64, lon: f64) -> (f64, f64) {
+        self.p.fr.forward(lat, lon)
+    }
+
+    /// Evaluates `phase` at a pre-projected `(x, y)` and depth `depth_km`
+    /// (km below sea level), or `None` outside the table.
+    pub fn at_depth(&self, phase: Phase, x: f64, y: f64, depth_km: f64) -> Option<f64> {
+        self.table(phase).at(x, y, flatten(depth_km))
+    }
+
     /// Memory held by both tables, bytes.
     pub fn memory_bytes(&self) -> usize {
         self.p.memory_bytes() + self.s.memory_bytes()
@@ -439,20 +451,29 @@ pub fn build_station(
         zs,
         lookup_k,
     } = layout(st, params)?;
-    // Slowness at every node, flattened.
+    // Slowness at every node, flattened. Precompute the ~89 depth levels once
+    // and write sequentially per level (`k` outer) to avoid ~14M redundant
+    // `exp()` calls and strided cache misses.
+    let nxy = g.nx * g.ny;
     let mut sp = vec![0f32; g.size()];
     let mut ss = vec![0f32; g.size()];
+    let depths: Vec<f64> = g.z.iter().map(|&zf| unflatten(zf)).collect();
+    let mut cols = Vec::with_capacity(nxy);
     for j in 0..g.ny {
+        let y = g.y0 + j as f64 * g.h;
         for i in 0..g.nx {
-            let (lat, lon) = fr.inverse(g.x0 + i as f64 * g.h, g.y0 + j as f64 * g.h);
-            let c = model.column(lat, lon);
-            for (k, &zf) in g.z.iter().enumerate() {
-                let d = unflatten(zf);
-                let (vp, vs) = c.at(d);
-                let idx = g.index(i, j, k);
-                sp[idx] = flat_slow(1.0 / vp, d) as f32;
-                ss[idx] = flat_slow(1.0 / vs, d) as f32;
-            }
+            let (lat, lon) = fr.inverse(g.x0 + i as f64 * g.h, y);
+            cols.push(model.column(lat, lon));
+        }
+    }
+    for (k, &d) in depths.iter().enumerate() {
+        let base = k * nxy;
+        let sp_slice = &mut sp[base..base + nxy];
+        let ss_slice = &mut ss[base..base + nxy];
+        for (ij, c) in cols.iter().enumerate() {
+            let (vp, vs) = c.at(d);
+            sp_slice[ij] = flat_slow(1.0 / vp, d) as f32;
+            ss_slice[ij] = flat_slow(1.0 / vs, d) as f32;
         }
     }
     let mk = |slow: &[f32], s_far: f64| -> Result<Table, VelocityError> {

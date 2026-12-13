@@ -10,42 +10,76 @@ pub fn distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     distance_deg(lat1, lon1, lat2, lon2) * KM_PER_DEG
 }
 
+/// Great-circle distance in km and unit azimuth vector `(sin_az, cos_az)`
+/// from point 1 to point 2, computed in a single trig pass.
+pub fn distance_and_azimuth_unit(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64, f64) {
+    let (sp1, cp1) = lat1.to_radians().sin_cos();
+    let (sp2, cp2) = lat2.to_radians().sin_cos();
+    let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
+    let a = cp2 * sdl;
+    let b = cp1 * sp2 - sp1 * cp2 * cdl;
+    let c = sp1 * sp2 + cp1 * cp2 * cdl;
+    let r = a.hypot(b);
+    let dist_km = r.atan2(c).to_degrees() * KM_PER_DEG;
+    if r == 0.0 {
+        (dist_km, 0.0, 1.0)
+    } else {
+        (dist_km, a / r, b / r)
+    }
+}
+
 /// Great-circle distance in degrees of arc (the atan2 form of Vincenty's
 /// spherical formula: accurate from coincident points to antipodes).
 pub fn distance_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
-    let dl = (lon2 - lon1).to_radians();
-    let a = p2.cos() * dl.sin();
-    let b = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos();
-    let c = p1.sin() * p2.sin() + p1.cos() * p2.cos() * dl.cos();
+    let (sp1, cp1) = lat1.to_radians().sin_cos();
+    let (sp2, cp2) = lat2.to_radians().sin_cos();
+    let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
+    let a = cp2 * sdl;
+    let b = cp1 * sp2 - sp1 * cp2 * cdl;
+    let c = sp1 * sp2 + cp1 * cp2 * cdl;
     a.hypot(b).atan2(c).to_degrees()
 }
 
 /// Azimuth (degrees clockwise from north, in [0, 360)) from point 1 to point 2.
 pub fn azimuth_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
-    let dl = (lon2 - lon1).to_radians();
-    let y = dl.sin() * p2.cos();
-    let x = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos();
+    let (sp1, cp1) = lat1.to_radians().sin_cos();
+    let (sp2, cp2) = lat2.to_radians().sin_cos();
+    let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
+    let y = sdl * cp2;
+    let x = cp1 * sp2 - sp1 * cp2 * cdl;
     let az = y.atan2(x).to_degrees();
     (az + 360.0) % 360.0
 }
 
 /// Distance (km), azimuth and back-azimuth (degrees) from 1 to 2.
 pub fn distance_azimuth(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64, f64) {
-    (
-        distance_km(lat1, lon1, lat2, lon2),
-        azimuth_deg(lat1, lon1, lat2, lon2),
-        azimuth_deg(lat2, lon2, lat1, lon1),
-    )
+    let (sp1, cp1) = lat1.to_radians().sin_cos();
+    let (sp2, cp2) = lat2.to_radians().sin_cos();
+    let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
+    let a = cp2 * sdl;
+    let b = cp1 * sp2 - sp1 * cp2 * cdl;
+    let c = sp1 * sp2 + cp1 * cp2 * cdl;
+    let d = a.hypot(b).atan2(c).to_degrees() * KM_PER_DEG;
+    let az = (a.atan2(b).to_degrees() + 360.0) % 360.0;
+    let by = -sdl * cp1;
+    let bx = cp2 * sp1 - sp2 * cp1 * cdl;
+    let back_az = (by.atan2(bx).to_degrees() + 360.0) % 360.0;
+    (d, az, back_az)
 }
 
 /// The point at `dist_km` along azimuth `az_deg` from (lat, lon).
 pub fn destination(lat: f64, lon: f64, az_deg: f64, dist_km: f64) -> (f64, f64) {
-    let d = dist_km / EARTH_RADIUS_KM;
-    let (p1, l1, th) = (lat.to_radians(), lon.to_radians(), az_deg.to_radians());
-    let p2 = (p1.sin() * d.cos() + p1.cos() * d.sin() * th.cos()).asin();
-    let l2 = l1 + (th.sin() * d.sin() * p1.cos()).atan2(d.cos() - p1.sin() * p2.sin());
+    let (sth, cth) = az_deg.to_radians().sin_cos();
+    destination_unit(lat, lon, sth, cth, dist_km)
+}
+
+fn destination_unit(lat: f64, lon: f64, sth: f64, cth: f64, dist_km: f64) -> (f64, f64) {
+    let (sd, cd) = (dist_km / EARTH_RADIUS_KM).sin_cos();
+    let (sp1, cp1) = lat.to_radians().sin_cos();
+    let l1 = lon.to_radians();
+    let sp2 = sp1 * cd + cp1 * sd * cth;
+    let p2 = sp2.asin();
+    let l2 = l1 + (sth * sd * cp1).atan2(cd - sp1 * sp2);
     (p2.to_degrees(), normalize_lon(l2.to_degrees()))
 }
 
@@ -83,12 +117,11 @@ impl LocalProjection {
     }
 
     pub fn to_xy(&self, lat: f64, lon: f64) -> (f64, f64) {
-        let d = distance_km(self.lat0, self.lon0, lat, lon);
+        let (d, saz, caz) = distance_and_azimuth_unit(self.lat0, self.lon0, lat, lon);
         if d == 0.0 {
             return (0.0, 0.0);
         }
-        let az = azimuth_deg(self.lat0, self.lon0, lat, lon).to_radians();
-        (d * az.sin(), d * az.cos())
+        (d * saz, d * caz)
     }
 
     pub fn to_latlon(&self, x: f64, y: f64) -> (f64, f64) {
@@ -96,8 +129,7 @@ impl LocalProjection {
         if d == 0.0 {
             return (self.lat0, self.lon0);
         }
-        let az = x.atan2(y).to_degrees();
-        destination(self.lat0, self.lon0, az, d)
+        destination_unit(self.lat0, self.lon0, x / d, y / d, d)
     }
 }
 

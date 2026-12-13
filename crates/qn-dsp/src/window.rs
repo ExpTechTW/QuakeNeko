@@ -220,13 +220,11 @@ pub fn taper_seconds(x: &mut [f64], fs: f64, seconds: f64) {
     if nt == 0 {
         return;
     }
-    let w = |i: usize| 0.5 * (1.0 - (PI * i as f64 / nt as f64).cos());
-    for (i, v) in x.iter_mut().enumerate() {
-        if i < nt {
-            *v *= w(i);
-        } else if n - 1 - i < nt {
-            *v *= w(n - 1 - i);
-        }
+    let scale = PI / nt as f64;
+    for i in 0..nt {
+        let w = 0.5 * (1.0 - (scale * i as f64).cos());
+        x[i] *= w;
+        x[n - 1 - i] *= w;
     }
 }
 

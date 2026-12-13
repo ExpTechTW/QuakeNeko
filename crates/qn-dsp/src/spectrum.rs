@@ -6,8 +6,22 @@ use crate::detrend::{Detrend, detrend};
 use crate::error::{Result, check_rate, invalid};
 use crate::window::Window;
 use num_complex::Complex64;
-use realfft::RealFftPlanner;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+thread_local! {
+    static FFT_PLANNER: RefCell<RealFftPlanner<f64>> = RefCell::new(RealFftPlanner::new());
+}
+
+fn plan_forward(nfft: usize) -> Arc<dyn RealToComplex<f64>> {
+    FFT_PLANNER.with(|p| p.borrow_mut().plan_fft_forward(nfft))
+}
+
+fn plan_inverse(nfft: usize) -> Arc<dyn ComplexToReal<f64>> {
+    FFT_PLANNER.with(|p| p.borrow_mut().plan_fft_inverse(nfft))
+}
 
 /// The smallest power of two `>= n` (1 for `n == 0`).
 pub fn next_pow2(n: usize) -> usize {
@@ -21,13 +35,14 @@ pub fn rfft(x: &[f64], nfft: usize) -> Vec<Complex64> {
     if nfft == 0 {
         return Vec::new();
     }
-    let plan = RealFftPlanner::<f64>::new().plan_fft_forward(nfft);
+    let plan = plan_forward(nfft);
     let mut input = vec![0.0; nfft];
     let k = x.len().min(nfft);
     input[..k].copy_from_slice(&x[..k]);
     let mut out = plan.make_output_vec();
+    let mut scratch = plan.make_scratch_vec();
     // Lengths come from the plan itself, so this cannot fail.
-    let _ = plan.process(&mut input, &mut out);
+    let _ = plan.process_with_scratch(&mut input, &mut out, &mut scratch);
     out
 }
 
@@ -39,7 +54,7 @@ pub fn irfft(spec: &[Complex64], nfft: usize) -> Vec<f64> {
     if nfft == 0 {
         return Vec::new();
     }
-    let plan = RealFftPlanner::<f64>::new().plan_fft_inverse(nfft);
+    let plan = plan_inverse(nfft);
     let mut input = plan.make_input_vec();
     let k = spec.len().min(input.len());
     input[..k].copy_from_slice(&spec[..k]);
@@ -50,7 +65,8 @@ pub fn irfft(spec: &[Complex64], nfft: usize) -> Vec<f64> {
         last.im = 0.0;
     }
     let mut out = plan.make_output_vec();
-    let _ = plan.process(&mut input, &mut out);
+    let mut scratch = plan.make_scratch_vec();
+    let _ = plan.process_with_scratch(&mut input, &mut out, &mut scratch);
     let s = 1.0 / nfft as f64;
     out.iter_mut().for_each(|v| *v *= s);
     out
@@ -202,44 +218,49 @@ fn segments(
     })
 }
 
-/// The one-sided periodogram of each segment, scaled as `scaling`.
-fn periodograms(
+/// Streams each segment's scaled one-sided periodogram into `sink`, reusing
+/// FFT input/output/scratch buffers across all segments.
+fn for_each_periodogram(
     x: &[f64],
     fs: f64,
     seg: &Segments,
     det: Detrend,
     scaling: PsdScaling,
-) -> Vec<Vec<f64>> {
+    mut sink: impl FnMut(&[f64]),
+) {
     let scale = match scaling {
         PsdScaling::Density => 1.0 / (fs * seg.win.iter().map(|w| w * w).sum::<f64>()),
         PsdScaling::Spectrum => 1.0 / seg.win.iter().sum::<f64>().powi(2),
     };
-    let plan = RealFftPlanner::<f64>::new().plan_fft_forward(seg.nfft);
+    let plan = plan_forward(seg.nfft);
     let mut buf = vec![0.0; seg.nfft];
     let mut out = plan.make_output_vec();
+    let mut scratch = plan.make_scratch_vec();
     let nbins = out.len();
-    (0..seg.count)
-        .map(|s| {
-            let start = s * seg.step;
-            let mut d = x[start..start + seg.nperseg].to_vec();
-            detrend(&mut d, det);
-            buf.iter_mut().for_each(|v| *v = 0.0);
-            for (b, (v, w)) in buf.iter_mut().zip(d.iter().zip(&seg.win)) {
-                *b = v * w;
-            }
-            let _ = plan.process(&mut buf, &mut out);
-            let mut p: Vec<f64> = out.iter().map(|c| (c.conj() * c).re * scale).collect();
-            let last = if seg.nfft.is_multiple_of(2) {
-                nbins - 1
-            } else {
-                nbins
-            };
-            for v in p.iter_mut().take(last).skip(1) {
-                *v *= 2.0;
-            }
-            p
-        })
-        .collect()
+    let mut p = vec![0.0; nbins];
+    let last = if seg.nfft.is_multiple_of(2) {
+        nbins - 1
+    } else {
+        nbins
+    };
+    for s in 0..seg.count {
+        let start = s * seg.step;
+        let head = &mut buf[..seg.nperseg];
+        head.copy_from_slice(&x[start..start + seg.nperseg]);
+        detrend(head, det);
+        for (v, &w) in head.iter_mut().zip(&seg.win) {
+            *v *= w;
+        }
+        buf[seg.nperseg..].fill(0.0);
+        let _ = plan.process_with_scratch(&mut buf, &mut out, &mut scratch);
+        for (dst, c) in p.iter_mut().zip(&out) {
+            *dst = c.norm_sqr() * scale;
+        }
+        for v in p.iter_mut().take(last).skip(1) {
+            *v *= 2.0;
+        }
+        sink(&p);
+    }
 }
 
 /// scipy's `_median_bias(n)`.
@@ -269,23 +290,41 @@ pub fn welch(x: &[f64], fs: f64, cfg: &WelchConfig) -> Result<Psd> {
     let noverlap = cfg.noverlap.unwrap_or(nperseg / 2);
     let nfft = cfg.nfft.map(|n| n.max(nperseg));
     let seg = segments(x.len(), nperseg, noverlap, nfft, cfg.window)?;
-    let pg = periodograms(x, fs, &seg, cfg.detrend, cfg.scaling);
     let nbins = seg.nfft / 2 + 1;
     let values = match cfg.average {
-        PsdAverage::Mean => (0..nbins)
-            .map(|k| pg.iter().map(|p| p[k]).sum::<f64>() / pg.len() as f64)
-            .collect(),
+        PsdAverage::Mean => {
+            let mut acc = vec![0.0; nbins];
+            for_each_periodogram(x, fs, &seg, cfg.detrend, cfg.scaling, |p| {
+                for (a, &v) in acc.iter_mut().zip(p) {
+                    *a += v;
+                }
+            });
+            let inv = 1.0 / seg.count as f64;
+            for a in &mut acc {
+                *a *= inv;
+            }
+            acc
+        }
         PsdAverage::Median => {
-            let bias = median_bias(pg.len());
+            let mut all = Vec::with_capacity(seg.count * nbins);
+            for_each_periodogram(x, fs, &seg, cfg.detrend, cfg.scaling, |p| {
+                all.extend_from_slice(p);
+            });
+            let bias = median_bias(seg.count);
+            let m = seg.count;
+            let mut col = vec![0.0; m];
             (0..nbins)
                 .map(|k| {
-                    let mut v: Vec<f64> = pg.iter().map(|p| p[k]).collect();
-                    v.sort_by(f64::total_cmp);
-                    let m = v.len();
+                    for (s, dst) in col.iter_mut().enumerate() {
+                        *dst = all[s * nbins + k];
+                    }
+                    let mid = m / 2;
                     let med = if m % 2 == 1 {
-                        v[m / 2]
+                        *col.select_nth_unstable_by(mid, f64::total_cmp).1
                     } else {
-                        (v[m / 2 - 1] + v[m / 2]) / 2.0
+                        let (_, &mut hi, _) = col.select_nth_unstable_by(mid, f64::total_cmp);
+                        let lo = col[..mid].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        (lo + hi) / 2.0
                     };
                     med / bias
                 })
@@ -396,10 +435,9 @@ pub fn spectrogram(x: &[f64], t0: f64, fs: f64, cfg: &SpectrogramConfig) -> Resu
     if x.iter().any(|v| !v.is_finite()) {
         return Err(invalid("x", "contains non-finite samples"));
     }
-    let pg = periodograms(x, fs, &seg, cfg.detrend, PsdScaling::Density);
     let n_freqs = seg.nfft / 2 + 1;
     let mut power_db = Vec::with_capacity(seg.count * n_freqs);
-    for p in &pg {
+    for_each_periodogram(x, fs, &seg, cfg.detrend, PsdScaling::Density, |p| {
         power_db.extend(p.iter().map(|&v| {
             let db = (10.0 * v.log10()) as f32;
             if db.is_nan() || db < cfg.floor_db {
@@ -408,7 +446,7 @@ pub fn spectrogram(x: &[f64], t0: f64, fs: f64, cfg: &SpectrogramConfig) -> Resu
                 db
             }
         }));
-    }
+    });
     Ok(Spectrogram {
         t0: t0 + seg.nperseg as f64 / 2.0 / fs,
         dt: seg.step as f64 / fs,

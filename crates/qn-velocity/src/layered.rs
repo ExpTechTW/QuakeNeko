@@ -301,17 +301,18 @@ impl LayeredModel {
             let p = 1.0 / vm;
             let (mut t, mut x) = (dist * p, 0.0);
             for (i, &vi) in v[..mm].iter().enumerate() {
-                // up-going leg: every layer above the refractor, in full
+                // Up-going leg (full layer) plus down-going leg from source.
+                // Since η = sqrt(1/vi² - p²) = sqrt(1 - p²·vi²)/vi,
+                // p·vi / sqrt(1 - p²·vi²) == p / η (1 sqrt instead of 3).
                 let thick = top(i + 1) - top(i);
                 let eta = (1.0 / (vi * vi) - p * p).sqrt();
-                t += thick * eta;
-                x += thick * p * vi / (1.0 - p * p * vi * vi).sqrt();
-                // down-going leg from the source: the rest of layer k, then full layers
-                if i >= k {
-                    let dn = if i == k { top(k + 1) - zs } else { thick };
-                    t += dn * eta;
-                    x += dn * p * vi / (1.0 - p * p * vi * vi).sqrt();
-                }
+                let leg = if i >= k {
+                    thick + if i == k { top(k + 1) - zs } else { thick }
+                } else {
+                    thick
+                };
+                t += leg * eta;
+                x += leg * p / eta;
             }
             if dist >= x && t < best.time {
                 best = Arrival {
@@ -387,6 +388,24 @@ impl LayeredModel {
 /// away (gdms-eq `direct`).
 fn direct(v: &[f64], h: &[f64], dist: f64) -> Arrival {
     let k = v.len() - 1;
+    // Closed-form straight ray when the source sits strictly inside the top layer.
+    if k == 0 && h[0] > 0.0 {
+        let v0 = v[0];
+        let h0 = h[0];
+        let r = gomath::hypot(dist, h0);
+        let (p, t) = if r > 0.0 {
+            (dist / (r * v0), r / v0)
+        } else {
+            (0.0, 0.0)
+        };
+        return Arrival {
+            time: t,
+            dtdd: p,
+            dtdz: if r > 0.0 { h0 / (r * v0) } else { 1.0 / v0 },
+            head: false,
+            takeoff_deg: 180.0 - gomath::min(p * v0, 1.0).asin().to_degrees(),
+        };
+    }
     let mut vmax = 0.0;
     for &vi in v {
         vmax = gomath::max(vmax, vi);
@@ -539,14 +558,13 @@ impl TravelTimeModel for LayeredModel {
         if !inputs.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let dist = geo::distance_km(src.lat, src.lon, rcv.lat, rcv.lon);
+        let (dist, saz, caz) = geo::distance_and_azimuth_unit(src.lat, src.lon, rcv.lat, rcv.lon);
         let a = self.travel(phase, dist, src.depth_km, rcv.elev_km);
         if !a.time.is_finite() {
             return None;
         }
         let (dtdx, dtdy) = if dist > 0.0 {
-            let az = geo::azimuth_deg(src.lat, src.lon, rcv.lat, rcv.lon).to_radians();
-            (-a.dtdd * az.sin(), -a.dtdd * az.cos())
+            (-a.dtdd * saz, -a.dtdd * caz)
         } else {
             (0.0, 0.0)
         };

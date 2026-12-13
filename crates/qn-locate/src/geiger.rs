@@ -292,8 +292,9 @@ impl Evaluator {
     ) {
         if partials {
             for (k, r) in p.stations.iter().enumerate() {
-                self.dist[k] = geo::distance_km(lat, lon, r.lat, r.lon);
-                self.az[k] = geo::azimuth_deg(lat, lon, r.lat, r.lon);
+                let (dist, az, _) = geo::distance_azimuth(lat, lon, r.lat, r.lon);
+                self.dist[k] = dist;
+                self.az[k] = az;
             }
         }
         let src = Source {

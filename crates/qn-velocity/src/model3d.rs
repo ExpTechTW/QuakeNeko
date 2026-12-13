@@ -78,16 +78,18 @@ impl<F: TravelTimeModel> Model3D<F> {
             return None;
         }
         let tab = self.tables.lookup(&rcv.id)?.table(phase);
-        let t = tab.time(src.lat, src.lon, src.depth_km)?;
+        let (x0, y0) = tab.fr.forward(src.lat, src.lon);
+        let t = tab.at(x0, y0, crate::tt3d::flatten(src.depth_km))?;
         let h = self.fd_step_km;
         let p = LocalProjection::new(src.lat, src.lon);
-        let at = |east: f64, north: f64, dz: f64| {
+        let at_xy = |east: f64, north: f64| {
             let (la, lo) = p.to_latlon(east, north);
-            tab.time(la, lo, src.depth_km + dz)
+            tab.time(la, lo, src.depth_km)
         };
-        let (e1, e0) = (at(h, 0.0, 0.0)?, at(-h, 0.0, 0.0)?);
-        let (n1, n0) = (at(0.0, h, 0.0)?, at(0.0, -h, 0.0)?);
-        let (z1, z0) = (at(0.0, 0.0, h)?, at(0.0, 0.0, -h)?);
+        let (e1, e0) = (at_xy(h, 0.0)?, at_xy(-h, 0.0)?);
+        let (n1, n0) = (at_xy(0.0, h)?, at_xy(0.0, -h)?);
+        let z1 = tab.at(x0, y0, crate::tt3d::flatten(src.depth_km + h))?;
+        let z0 = tab.at(x0, y0, crate::tt3d::flatten(src.depth_km - h))?;
         let (gx, gy, gz) = (
             (e1 - e0) / (2.0 * h),
             (n1 - n0) / (2.0 * h),

@@ -56,7 +56,7 @@ pub struct Paz {
 }
 
 impl Paz {
-    pub fn eval(&self, f: f64) -> Complex64 {
+    fn eval_raw(&self, f: f64) -> Complex64 {
         let s = if self.hertz {
             Complex64::new(0.0, f)
         } else {
@@ -64,7 +64,11 @@ impl Paz {
         };
         let num: Complex64 = self.zeros.iter().map(|z| s - z).product();
         let den: Complex64 = self.poles.iter().map(|p| s - p).product();
-        num / den * self.normalization
+        num / den
+    }
+
+    pub fn eval(&self, f: f64) -> Complex64 {
+        self.eval_raw(f) * self.normalization
     }
 
     /// Counts per input unit at frequency `f`.
@@ -74,9 +78,7 @@ impl Paz {
 
     /// The A0 that makes `|eval(normalization_freq)| = 1`.
     pub fn computed_normalization(&self) -> f64 {
-        let mut p = self.clone();
-        p.normalization = 1.0;
-        1.0 / p.eval(self.normalization_freq).norm()
+        1.0 / self.eval_raw(self.normalization_freq).norm()
     }
 }
 
@@ -143,8 +145,14 @@ impl Station {
             .filter(|c| c.loc == nslc.loc && c.cha == nslc.cha);
         match t {
             Some(t) => {
-                let all: Vec<&ChannelInfo> = it.collect();
-                all.iter().find(|c| c.active_at(t)).or(all.last()).copied()
+                let mut last = None;
+                for c in it {
+                    if c.active_at(t) {
+                        return Some(c);
+                    }
+                    last = Some(c);
+                }
+                last
             }
             None => it.next_back(),
         }

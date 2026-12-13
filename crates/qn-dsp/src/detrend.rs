@@ -40,23 +40,24 @@ pub fn demean(x: &mut [f64]) -> f64 {
 /// place — the port of gdms-eq `dsp.Detrend`, whose sums it reproduces. Fewer
 /// than two finite samples fall back to [`demean`].
 pub fn detrend_linear(x: &mut [f64]) {
-    let finite = x.iter().filter(|v| v.is_finite()).count();
-    if finite < 2 {
-        demean(x);
-        return;
-    }
-    let n = finite as f64;
+    let mut finite = 0usize;
     let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
     for (i, &v) in x.iter().enumerate() {
         if !v.is_finite() {
             continue;
         }
         let t = i as f64;
+        finite += 1;
         sx += t;
         sy += v;
         sxx += t * t;
         sxy += t * v;
     }
+    if finite < 2 {
+        demean(x);
+        return;
+    }
+    let n = finite as f64;
     let den = n * sxx - sx * sx;
     let b = if den != 0.0 {
         (n * sxy - sx * sy) / den

@@ -203,6 +203,17 @@ impl TraceBuffer {
         if tr.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 || !tr.start.is_finite() {
             return;
         }
+        // Fast path for the common streaming case: appending a contiguous
+        // packet directly to the end of the newest segment without cloning or
+        // rebuilding `self.segments`.
+        if let Some(last) = self.segments.last_mut()
+            && last.is_followed_by(&tr)
+        {
+            last.data.extend_from_slice(&tr.data);
+            self.trim();
+            self.version += 1;
+            return;
+        }
         let pieces = self.uncovered_pieces(&tr);
         if pieces.is_empty() {
             return;

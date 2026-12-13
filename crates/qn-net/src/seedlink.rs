@@ -30,7 +30,7 @@ pub const IRIS_SEEDLINK: &str = "rtserve.iris.washington.edu:18000";
 pub const DEFAULT_SEEDLINK: &str = EARTHSCOPE_SEEDLINK;
 
 /// Socket read timeout: how often the worker checks for stop/keepalive.
-const POLL: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(250);
 const HEADER_LEN: usize = 8;
 const RECORD_LEN: usize = 512;
 const PACKET_LEN: usize = HEADER_LEN + RECORD_LEN;

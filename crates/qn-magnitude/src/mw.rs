@@ -211,25 +211,86 @@ pub fn fit_event(specs: &[DisplacementSpectrum], cfg: &MwConfig, beta_km_s: f64)
     if specs.is_empty() {
         return res;
     }
+    // Precompute frequency-invariant terms once per station (instead of 140×).
+    struct Prep<'a> {
+        f: &'a [f64],
+        log_a: Vec<f64>,
+        xs: Vec<f64>,
+        sx: f64,
+        denom: f64,
+    }
+    let preps: Vec<Prep<'_>> = specs
+        .iter()
+        .map(|sp| {
+            let n = sp.f.len().min(sp.a.len());
+            let mut log_a = Vec::with_capacity(n);
+            let mut xs = Vec::with_capacity(n);
+            let (mut sx, mut sxx) = (0.0, 0.0);
+            for i in 0..n {
+                log_a.push(sp.a[i].log10());
+                let x = -PI * sp.f[i] * LOG10_E;
+                xs.push(x);
+                sx += x;
+                sxx += x * x;
+            }
+            let nf = n as f64;
+            Prep {
+                f: &sp.f[..n],
+                log_a,
+                xs,
+                sx,
+                denom: nf * sxx - sx * sx,
+            }
+        })
+        .collect();
+    let max_n = preps.iter().map(|p| p.f.len()).max().unwrap_or(0);
+    let mut ys = Vec::with_capacity(max_n);
     let (mut best_fc, mut best_cost) = (f64::NAN, f64::INFINITY);
     let mut best: Vec<StationFit> = Vec::new();
+    let mut fits: Vec<StationFit> = Vec::with_capacity(preps.len());
     let end = 30f64.log10() + 1e-9;
     let mut lf = 0.05f64.log10();
     while lf <= end {
         let fc = 10f64.powf(lf);
+        let inv_fc = 1.0 / fc;
         let mut cost = 0.0;
-        let fits: Vec<StationFit> = specs
-            .iter()
-            .map(|sp| {
-                let ft = fit_station(&sp.f, &sp.a, fc);
-                cost += ft.cost / sp.f.len() as f64;
-                ft
-            })
-            .collect();
+        fits.clear();
+        for pr in &preps {
+            let n = pr.f.len();
+            let nf = n as f64;
+            ys.clear();
+            let (mut sy, mut sxy) = (0.0, 0.0);
+            for i in 0..n {
+                let r = pr.f[i] * inv_fc;
+                let y = pr.log_a[i] + (1.0 + r * r).log10();
+                sy += y;
+                sxy += pr.xs[i] * y;
+                ys.push(y);
+            }
+            let mut b = (nf * sxy - pr.sx * sy) / pr.denom;
+            if b.is_nan() || b < 0.0 {
+                b = 0.0;
+            }
+            b = b.min(0.2);
+            let a0 = (sy - b * pr.sx) / nf;
+            let st_cost: f64 = pr
+                .xs
+                .iter()
+                .zip(&ys)
+                .map(|(x, y)| (y - a0 - b * x).powi(2))
+                .sum();
+            cost += st_cost / nf;
+            fits.push(StationFit {
+                omega0: 10f64.powf(a0),
+                t_star: b,
+                cost: st_cost,
+            });
+        }
         if cost < best_cost {
             best_cost = cost;
             best_fc = fc;
-            best = fits;
+            best.clear();
+            best.extend_from_slice(&fits);
         }
         lf += 0.02;
     }

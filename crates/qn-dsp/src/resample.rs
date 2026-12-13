@@ -6,6 +6,7 @@ use crate::butter::{Band, butter};
 use crate::error::{Result, check_rate, invalid};
 use crate::filter::sosfiltfilt_padlen;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 const KAISER_BETA: f64 = 8.0;
 const HALF_TAPS: f64 = 16.0;
@@ -58,75 +59,117 @@ pub fn resample(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
     let mut out = vec![0.0; m];
     // For a rational ratio the fractional offsets repeat; gdms-eq caches the
     // weights by the offset rounded to 1e-9 (up to 4096 entries), and so do we.
-    let mut cache: HashMap<i64, (isize, Vec<f64>)> = HashMap::new();
+    struct Kernel {
+        lo: isize,
+        weights: Vec<f64>,
+        weight_sum: f64,
+    }
     let i0 = bessel_i0(KAISER_BETA);
+    let build_kernel = |frac: f64, lo: isize, hi: isize, weights: &mut Vec<f64>| -> f64 {
+        weights.clear();
+        let mut ws = 0.0;
+        for j in 0..=(hi - lo) {
+            let d = frac - (lo + j) as f64;
+            let w = if d.abs() >= a {
+                0.0
+            } else {
+                let r = d / a;
+                cut * sinc(cut * d) * bessel_i0(KAISER_BETA * (1.0 - r * r).sqrt()) / i0
+            };
+            weights.push(w);
+            ws += w;
+        }
+        ws
+    };
+    let lo = (-a).floor() as isize + 1;
+    let hi = a.ceil() as isize;
+    let mut cache: HashMap<i64, Kernel> = HashMap::new();
+    let mut scratch = Kernel {
+        lo,
+        weights: Vec::with_capacity((hi - lo + 1) as usize),
+        weight_sum: 0.0,
+    };
     for (i, o) in out.iter_mut().enumerate() {
         let u = i as f64 * ratio;
         let fl = u.floor();
         let frac = u - fl;
         let key = (frac * 1e9).round() as i64;
-        let kernel = match cache.get(&key) {
-            Some(k) => k.clone(),
-            None => {
-                let lo = (-a).floor() as isize + 1;
-                let hi = a.ceil() as isize;
-                let w: Vec<f64> = (0..=(hi - lo))
-                    .map(|j| {
-                        let d = frac - (lo + j) as f64;
-                        if d.abs() >= a {
-                            return 0.0;
-                        }
-                        let r = d / a;
-                        cut * sinc(cut * d) * bessel_i0(KAISER_BETA * (1.0 - r * r).sqrt()) / i0
-                    })
-                    .collect();
-                let k = (lo, w);
-                if cache.len() < 4096 {
-                    cache.insert(key, k.clone());
-                }
-                k
-            }
+        let kernel: &Kernel = if cache.contains_key(&key) {
+            &cache[&key]
+        } else if cache.len() < 4096 {
+            let mut weights = Vec::with_capacity((hi - lo + 1) as usize);
+            let weight_sum = build_kernel(frac, lo, hi, &mut weights);
+            cache.entry(key).or_insert(Kernel {
+                lo,
+                weights,
+                weight_sum,
+            })
+        } else {
+            scratch.weight_sum = build_kernel(frac, lo, hi, &mut scratch.weights);
+            &scratch
         };
-        let base = fl as isize + kernel.0;
-        let (mut s, mut ws) = (0.0, 0.0);
-        for (j, &w) in kernel.1.iter().enumerate() {
-            let k = base + j as isize;
-            if k < 0 || k >= n as isize || w == 0.0 {
-                continue;
+        let base = fl as isize + kernel.lo;
+        let len = kernel.weights.len();
+        if base >= 0 && (base as usize) + len <= n {
+            // Fast interior path: every tap is in-bounds and the full weight
+            // sum is already known.
+            let slice = &x[base as usize..base as usize + len];
+            let s: f64 = slice
+                .iter()
+                .zip(&kernel.weights)
+                .map(|(&v, &w)| if w != 0.0 { w * v } else { 0.0 })
+                .sum();
+            if kernel.weight_sum != 0.0 {
+                *o = s / kernel.weight_sum;
             }
-            s += w * x[k as usize];
-            ws += w;
-        }
-        if ws != 0.0 {
-            *o = s / ws;
+        } else {
+            let (mut s, mut ws) = (0.0, 0.0);
+            for (j, &w) in kernel.weights.iter().enumerate() {
+                let k = base + j as isize;
+                if k < 0 || k >= n as isize || w == 0.0 {
+                    continue;
+                }
+                s += w * x[k as usize];
+                ws += w;
+            }
+            if ws != 0.0 {
+                *o = s / ws;
+            }
         }
     }
     out
 }
 
-/// gdms-eq's 2:1 anti-alias FIR: 81-tap Blackman-windowed sinc, cut-off 0.2
-/// cycles/sample (20 Hz at 100 Hz), normalised to unit DC gain.
-pub fn halfband_taps() -> Vec<f64> {
+static HALFBAND: LazyLock<[f64; 81]> = LazyLock::new(|| {
     const N: usize = 81;
     const FC: f64 = 0.2;
     let pi = std::f64::consts::PI;
     let m = (N - 1) as f64 / 2.0;
-    let mut h: Vec<f64> = (0..N)
-        .map(|i| {
-            let t = i as f64 - m;
-            let s = if t != 0.0 {
-                (2.0 * pi * FC * t).sin() / (pi * t)
-            } else {
-                2.0 * FC
-            };
-            let w = 0.42 - 0.5 * (2.0 * pi * i as f64 / (N - 1) as f64).cos()
-                + 0.08 * (4.0 * pi * i as f64 / (N - 1) as f64).cos();
-            s * w
-        })
-        .collect();
-    let sum: f64 = h.iter().sum();
-    h.iter_mut().for_each(|v| *v /= sum);
+    let mut h = [0.0; N];
+    let mut sum = 0.0;
+    for (i, slot) in h.iter_mut().enumerate() {
+        let t = i as f64 - m;
+        let s = if t != 0.0 {
+            (2.0 * pi * FC * t).sin() / (pi * t)
+        } else {
+            2.0 * FC
+        };
+        let w = 0.42 - 0.5 * (2.0 * pi * i as f64 / (N - 1) as f64).cos()
+            + 0.08 * (4.0 * pi * i as f64 / (N - 1) as f64).cos();
+        let v = s * w;
+        *slot = v;
+        sum += v;
+    }
+    for v in &mut h {
+        *v /= sum;
+    }
     h
+});
+
+/// gdms-eq's 2:1 anti-alias FIR: 81-tap Blackman-windowed sinc, cut-off 0.2
+/// cycles/sample (20 Hz at 100 Hz), normalised to unit DC gain.
+pub fn halfband_taps() -> Vec<f64> {
+    HALFBAND.to_vec()
 }
 
 /// Low-passes and keeps every other sample, zero-phase — exact port of
@@ -135,7 +178,7 @@ pub fn halfband_taps() -> Vec<f64> {
 /// see around, are dropped. Returns `(y, offset)`, empty with offset 0 when
 /// the input has 80 samples or fewer.
 pub fn decimate2(x: &[f64]) -> (Vec<f64>, usize) {
-    let h = halfband_taps();
+    let h = &*HALFBAND;
     let half = (h.len() - 1) / 2;
     if x.len() <= 2 * half {
         return (Vec::new(), 0);
@@ -147,7 +190,7 @@ pub fn decimate2(x: &[f64]) -> (Vec<f64>, usize) {
             let c = off + 2 * j;
             x[c - half..=c + half]
                 .iter()
-                .zip(&h)
+                .zip(h)
                 .map(|(v, k)| k * v)
                 .sum()
         })

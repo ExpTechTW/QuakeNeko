@@ -172,11 +172,23 @@ pub fn march(
         m.st[idx] = ACCEPTED;
         m.relax(idx);
     }
-    // τ → T in place.
+    // τ → T in place without integer division per node.
     let mut tau = std::mem::take(&mut m.tau);
-    for (idx, v) in tau.iter_mut().enumerate() {
-        let (i, j, k) = m.coords(idx);
-        *v = (m.t0(i, j, k) * f64::from(*v)) as f32;
+    let (nx, ny, nz) = (g.nx, g.ny, g.z.len());
+    let mut idx = 0usize;
+    for k in 0..nz {
+        let dz = g.z[k] - m.sz;
+        let dz2 = dz * dz;
+        for j in 0..ny {
+            let dy = g.y0 + j as f64 * g.h - m.sy;
+            let dyz2 = dy * dy + dz2;
+            for i in 0..nx {
+                let dx = g.x0 + i as f64 * g.h - m.sx;
+                let t0 = m.s0 * (dx * dx + dyz2).sqrt();
+                tau[idx] = (t0 * f64::from(tau[idx])) as f32;
+                idx += 1;
+            }
+        }
     }
     Ok(tau)
 }
@@ -188,17 +200,6 @@ impl Marcher<'_> {
         let r = idx - k * self.nxy;
         let j = r / self.g.nx;
         (r - j * self.g.nx, j, k)
-    }
-
-    #[inline]
-    fn t0(&self, i: usize, j: usize, k: usize) -> f64 {
-        let g = self.g;
-        let (dx, dy, dz) = (
-            g.x0 + i as f64 * g.h - self.sx,
-            g.y0 + j as f64 * g.h - self.sy,
-            g.z[k] - self.sz,
-        );
-        self.s0 * (dx * dx + dy * dy + dz * dz).sqrt()
     }
 
     /// Offers every neighbour of a newly accepted node a new time.
@@ -231,11 +232,10 @@ impl Marcher<'_> {
         if self.st[nb] == ACCEPTED {
             return;
         }
-        let tau = self.solve(ni, nj, nk);
+        let (tau, t) = self.solve(ni, nj, nk);
         if tau == f64::INFINITY {
             return;
         }
-        let t = self.t0(ni, nj, nk) * tau;
         match self.st[nb] {
             FAR => {
                 self.tau[nb] = tau as f32;
@@ -300,15 +300,15 @@ impl Marcher<'_> {
         Some(a)
     }
 
-    /// The factored upwind update at node (i, j, k) from its accepted
-    /// neighbours; +∞ when no consistent one exists.
-    fn solve(&self, i: usize, j: usize, k: usize) -> f64 {
+    /// The factored upwind update `(tau, t0 * tau)` at node (i, j, k) from its
+    /// accepted neighbours; `(+∞, +∞)` when no consistent one exists.
+    fn solve(&self, i: usize, j: usize, k: usize) -> (f64, f64) {
         let g = self.g;
         let (x, y, z) = (g.x0 + i as f64 * g.h, g.y0 + j as f64 * g.h, g.z[k]);
         let (dx, dy, dz) = (x - self.sx, y - self.sy, z - self.sz);
         let r = (dx * dx + dy * dy + dz * dz).sqrt();
         if r < 1e-12 {
-            return 1.0;
+            return (1.0, self.s0 * r);
         }
         let t0 = self.s0 * r;
         let p = [self.s0 * dx / r, self.s0 * dy / r, self.s0 * dz / r];
@@ -411,7 +411,7 @@ impl Marcher<'_> {
             ),
         );
         if na == 0 {
-            return f64::INFINITY;
+            return (f64::INFINITY, f64::INFINITY);
         }
         // Earliest neighbour first.
         for a in 1..na {
@@ -422,13 +422,15 @@ impl Marcher<'_> {
             }
         }
         let s = f64::from(self.s[idx]);
+        let mut aa = [0.0; 3];
+        let mut bb = [0.0; 3];
+        for q in 0..na {
+            aa[q] = ax[q].sig * t0 * ax[q].c0 + ax[q].p;
+            bb[q] = ax[q].sig * t0 * ax[q].cn;
+        }
         for used in (1..=na).rev() {
             let (mut aa_sum, mut b_sum, mut c_sum) = (0.0, 0.0, -s * s);
-            let mut aa = [0.0; 3];
-            let mut bb = [0.0; 3];
             for q in 0..used {
-                aa[q] = ax[q].sig * t0 * ax[q].c0 + ax[q].p;
-                bb[q] = ax[q].sig * t0 * ax[q].cn;
                 aa_sum += aa[q] * aa[q];
                 b_sum += aa[q] * bb[q];
                 c_sum += bb[q] * bb[q];
@@ -440,11 +442,11 @@ impl Marcher<'_> {
                 let ok = (0..used)
                     .all(|q| !(ax[q].sig * (aa[q] * tau - bb[q]) < -1e-12 || t < ax[q].tn - 1e-9));
                 if ok {
-                    return tau;
+                    return (tau, t);
                 }
             }
         }
-        f64::INFINITY
+        (f64::INFINITY, f64::INFINITY)
     }
 
     // Binary min-heap on t, with positions for decrease-key.
