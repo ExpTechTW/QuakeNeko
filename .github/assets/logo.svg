@@ -1,0 +1,44 @@
+<svg viewBox="0 0 32 32" width="88" height="88" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="QuakeNeko Logo">
+  <style>
+    .ink { stroke: #1e293b; fill: #1e293b; }
+    .fill-soft { fill: #1e293b; fill-opacity: 0.10; stroke: #1e293b; }
+    .accent-stroke { stroke: #d97706; }
+    .accent-fill { fill: #d97706; }
+    @media (prefers-color-scheme: dark) {
+      .ink { stroke: #e2e8f0; fill: #e2e8f0; }
+      .fill-soft { fill: #e2e8f0; fill-opacity: 0.12; stroke: #e2e8f0; }
+      .accent-stroke { stroke: #f59e0b; }
+      .accent-fill { fill: #f59e0b; }
+    }
+  </style>
+  <path
+    d="M5.5 14.2V6.2C5.5 5.3 6.5 4.8 7.2 5.4L12.1 9.4C13.3 9.0 14.6 8.8 16 8.8C17.4 8.8 18.7 9.0 19.9 9.4L24.8 5.4C25.5 4.8 26.5 5.3 26.5 6.2V14.2C27.5 15.8 28 17.5 28 19.3C28 24.4 22.8 27.8 16 27.8C9.2 27.8 4 24.4 4 19.3C4 17.5 4.5 15.8 5.5 14.2Z"
+    class="fill-soft"
+    stroke-width="1.75"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M7.8 11.4V8.5L10.4 10.6"
+    class="accent-stroke"
+    stroke-width="1.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M24.2 11.4V8.5L21.6 10.6"
+    class="accent-stroke"
+    stroke-width="1.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="11.8" cy="15.8" r="1.45" class="ink" stroke="none" />
+  <circle cx="20.2" cy="15.8" r="1.45" class="ink" stroke="none" />
+  <path d="M14.9 18.2H17.1L16 19.5Z" class="accent-fill" />
+  <path
+    d="M5.6 22.2H10.8L12.5 20.1L14.4 24.6L16.3 19.4L18.1 24.1L19.6 21.4L21.0 22.2H26.4"
+    class="accent-stroke"
+    stroke-width="1.65"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>
