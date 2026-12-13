@@ -388,8 +388,10 @@ export type EngineNotice =
   | { type: "monitor_picks"; picks: MonitorPickItem[] }
   /** gdms-eq arrival location circles for the newest active automatic event. */
   | { type: "monitor_circles"; circles: MonitorCirclesView | null }
-  /** Local MiniSEED files were loaded in offline file mode. */
+  /** Local waveform files were loaded in offline file mode. */
   | { type: "mseed_loaded"; mseed: MseedLoadedView }
+  /** Historical FDSN fetch state changed in History mode. */
+  | { type: "history"; history: HistoryView }
 
 /**
  * The auto monitor's settings (docs/DESIGN.md, "Auto monitor"). The page
@@ -412,7 +414,7 @@ export interface MonitorSettings {
 
 export const DEFAULT_MONITOR_SETTINGS: MonitorSettings = {
   step_s: 30,
-  window_s: 3600,
+  window_s: 300,
   notify_magnitude: 3,
   sound: false,
   autostart: false,
@@ -494,13 +496,23 @@ export interface MonitorCirclesView {
   circles: ArrivalCircleItem[]
 }
 
-/** Summary of MiniSEED files currently loaded in offline file mode. */
+/** Summary of waveform files currently loaded in offline file mode. */
 export interface MseedLoadedView {
   files: string[]
   channels: Nslc[]
   t0: number
   t1: number
   traces: number
+}
+
+/** State of an on-demand historical FDSN fetch in History mode. */
+export interface HistoryView {
+  state: "idle" | "loading" | "ready" | "error"
+  t0: number | null
+  t1: number | null
+  channels: Nslc[]
+  traces: number
+  error: string | null
 }
 
 /** One automatic event. Missing numbers arrive as JSON null. */
@@ -566,6 +578,8 @@ export interface EngineClient {
   monitor(cmd: MonitorCommand): Promise<void>
   openAutoEventsDir(): Promise<void>
   openFileWindow(): Promise<void>
+  openHistoryWindow(): Promise<void>
+  fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void>
   pickMseedFiles(append?: boolean): Promise<number>
   importMseedPaths(paths: string[], append?: boolean): Promise<number>
 }
@@ -641,6 +655,14 @@ export class TauriEngine implements EngineClient {
     await invoke("open_file_window")
   }
 
+  async openHistoryWindow(): Promise<void> {
+    await invoke("open_history_window")
+  }
+
+  fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void> {
+    return invoke("fetch_history", { t0, t1, fdsnUrl: fdsnUrl ?? null })
+  }
+
   pickMseedFiles(append = false): Promise<number> {
     return invoke("pick_mseed_files", { append })
   }
@@ -661,6 +683,8 @@ export class MockEngine implements EngineClient {
   readonly monitorCommands: MonitorCommand[] = []
   autoEventsDirOpened = 0
   fileWindowsOpened = 0
+  historyWindowsOpened = 0
+  readonly historyFetches: { t0: number; t1: number; fdsnUrl?: string }[] = []
   readonly mseedImports: { paths: string[]; append: boolean }[] = []
   rejectNtp = false
   connected = false
@@ -744,6 +768,16 @@ export class MockEngine implements EngineClient {
 
   openFileWindow(): Promise<void> {
     this.fileWindowsOpened += 1
+    return Promise.resolve()
+  }
+
+  openHistoryWindow(): Promise<void> {
+    this.historyWindowsOpened += 1
+    return Promise.resolve()
+  }
+
+  fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void> {
+    this.historyFetches.push({ t0, t1, fdsnUrl })
     return Promise.resolve()
   }
 

@@ -86,9 +86,14 @@ describe("rows", () => {
     expect(a.addRows(next, ["A.C..Z"])).toBe(next)
   })
 
-  it("add uses the given kind", () => {
+  it("add uses the given kind or inherits the active unified kind", () => {
     const next = a.addRows(withRows(), ["A.B..Z"], "spectrogram")
     expect(next.rows).toEqual([{ nslc: "A.B..Z", kind: "spectrogram" }])
+    const inherited = a.addRows(next, ["A.C..Z"])
+    expect(inherited.rows).toEqual([
+      { nslc: "A.B..Z", kind: "spectrogram" },
+      { nslc: "A.C..Z", kind: "spectrogram" },
+    ])
   })
 
   it("remove drops rows, their selection and anchor, and keeps the selected pick", () => {
@@ -132,6 +137,16 @@ describe("rows", () => {
     const next = a.setKind(state, ["A.C..Z"], "spectra")
     expect(next.rows.map((row) => row.kind)).toEqual(["wave", "spectra"])
     expect(a.setKind(next, ["A.C..Z"], "spectra")).toBe(next)
+  })
+
+  it("setAllKind unifies every row to the same view kind", () => {
+    const state = a.setKind(withRows("A.B..Z", "A.C..Z"), ["A.C..Z"], "spectra")
+    const next = a.setAllKind(state, "spectrogram")
+    expect(next.rows.map((row) => row.kind)).toEqual([
+      "spectrogram",
+      "spectrogram",
+    ])
+    expect(a.setAllKind(next, "spectrogram")).toBe(next)
   })
 })
 
@@ -505,7 +520,8 @@ describe("persistence", () => {
   it("the store writes persisted fields and reads them back", () => {
     const storage = memoryStorage()
     const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.addRows(["X.Y..BHZ"], "spectrogram")
+    store.actions.setAllKind("spectrogram")
+    store.actions.addRows(["X.Y..BHZ"])
     store.actions.setFilter({ kind: "highpass", low_hz: 2 })
     store.actions.setTop({ tab: "map", fraction: 0.3 })
     store.actions.setWindow({ kind: "live", span_s: 600 })
@@ -513,12 +529,31 @@ describe("persistence", () => {
     store.actions.setHeli({ end: 123 })
     const back = loadWorkspace(storage)
     expect(back.rows.at(-1)).toEqual({ nslc: "X.Y..BHZ", kind: "spectrogram" })
+    expect(back.rows.every((row) => row.kind === "spectrogram")).toBe(true)
     expect(back.filter).toEqual({ kind: "highpass", low_hz: 2 })
     expect(back.lastFilter).toEqual({ kind: "highpass", low_hz: 2 })
     expect(back.top).toEqual({ tab: "map", collapsed: false, fraction: 0.3 })
     expect(back.window).toEqual({ kind: "live", span_s: 600 })
     expect(back.heli.end).toBeNull()
     expect(back.selection).toEqual([])
+
+    // Legacy mixed persisted rows unify automatically on load.
+    const mixed = loadWorkspace(
+      memoryStorage({
+        [STORAGE_KEY]: JSON.stringify({
+          rows: [
+            { nslc: "A.B..Z", kind: "wave" },
+            { nslc: "A.C..Z", kind: "spectrogram" },
+            { nslc: "A.D..Z", kind: "spectrogram" },
+          ],
+        }),
+      })
+    )
+    expect(mixed.rows.map((row) => row.kind)).toEqual([
+      "spectrogram",
+      "spectrogram",
+      "spectrogram",
+    ])
   })
 
   it("persists the pick display and the event list's fold, never the selected pick", () => {

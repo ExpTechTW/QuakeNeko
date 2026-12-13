@@ -73,6 +73,7 @@ export function EventPane() {
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
   const view = event ?? WAITING
 
   // The section of the last action or job: where a message that does not
@@ -170,7 +171,9 @@ export function EventPane() {
           t={t}
           open={open.picks}
           primary={
-            mode === "file" && mseed !== null && suggestion === "autopick"
+            ((mode === "file" && mseed !== null) ||
+              (mode === "history" && history?.state === "ready")) &&
+            suggestion === "autopick"
           }
           message={messageAt("picks")}
           send={send}

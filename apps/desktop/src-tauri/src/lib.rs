@@ -46,8 +46,10 @@ enum Mode {
     Record,
     /// Run the 2026-11-08 event through the real shell, then exit.
     Eventcheck,
-    /// Offline MiniSEED file-analysis window (independent of the live stream).
+    /// Offline MiniSEED / multi-format file-analysis window (independent of the live stream).
     File,
+    /// On-demand historical FDSN query & analysis window (independent of the live stream).
+    History,
 }
 
 struct Shell {
@@ -80,6 +82,7 @@ struct Shell {
     monitor_picks_notice: Mutex<Option<Value>>,
     monitor_circles_notice: Mutex<Option<Value>>,
     mseed_notice: Mutex<Option<Value>>,
+    history_notice: Mutex<Option<Value>>,
     received: AtomicU64,
     drawn: AtomicU64,
     forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -278,6 +281,10 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "type": "mseed_loaded",
             "mseed": mseed,
         })),
+        EngineEvent::HistoryState(history) => Some(json!({
+            "type": "history",
+            "history": history,
+        })),
     }
 }
 
@@ -331,6 +338,7 @@ fn publish_notice(shell: &Shell, notice: Value) {
         Some("monitor_picks") => *lock(&shell.monitor_picks_notice) = Some(notice.clone()),
         Some("monitor_circles") => *lock(&shell.monitor_circles_notice) = Some(notice.clone()),
         Some("mseed_loaded") => *lock(&shell.mseed_notice) = Some(notice.clone()),
+        Some("history") => *lock(&shell.history_notice) = Some(notice.clone()),
         _ => {}
     }
     // An alert is said once: a page that subscribes later must not raise it again.
@@ -413,7 +421,7 @@ impl Shell {
         events_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
         let (clock_handle, clock) = match mode {
-            Mode::Smoke | Mode::File => {
+            Mode::Smoke | Mode::File | Mode::History => {
                 let clock: Arc<dyn EngineClock> = NetClock::system();
                 (None, clock)
             }
@@ -428,7 +436,7 @@ impl Shell {
         let mut config = EngineConfig {
             data_dir,
             events_dir: events_dir.clone(),
-            offline: mode == Mode::File,
+            offline: matches!(mode, Mode::File | Mode::History),
             ..EngineConfig::default()
         };
         if matches!(
@@ -436,14 +444,14 @@ impl Shell {
             Mode::Smoke | Mode::Record | Mode::Eventcheck | Mode::File
         ) {
             // Smoke/File stay offline. Record and eventcheck read waveforms from
-            // EarthScope and do not call the USGS catalogue.
+            // EarthScope and do not call the USGS catalogue. History keeps USGS catalogue enabled.
             config.catalog_url = Some("http://127.0.0.1:1".into());
         }
         if let Some(url) = bridge_override("QN_CATALOG_URL") {
             config.catalog_url = Some(url);
         }
         let engine = Engine::spawn(config, clock);
-        if !matches!(mode, Mode::Smoke | Mode::File) {
+        if !matches!(mode, Mode::Smoke | Mode::File | Mode::History) {
             engine
                 .send(EngineCommand::Connect(SourceConfig::taiwan()))
                 .map_err(|err| err.to_string())?;
@@ -468,6 +476,7 @@ impl Shell {
             monitor_picks_notice: Mutex::new(None),
             monitor_circles_notice: Mutex::new(None),
             mseed_notice: Mutex::new(None),
+            history_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -542,6 +551,22 @@ impl Shell {
             fallback_stations,
         })?;
         Ok(count)
+    }
+
+    pub(crate) fn fetch_history(
+        &self,
+        fdsn_url: Option<String>,
+        t0: f64,
+        t1: f64,
+        fallback_stations: Vec<qn_core::Station>,
+    ) -> Result<(), String> {
+        self.send(EngineCommand::FetchHistory {
+            fdsn_url,
+            t0,
+            t1,
+            channels: Vec::new(),
+            fallback_stations,
+        })
     }
 
     /// Snapshot of stations currently known to this shell (for offline MiniSEED
@@ -1780,6 +1805,19 @@ impl ShellHub {
         Ok((label, shell))
     }
 
+    fn create_history_shell(&self) -> Result<(String, Arc<Shell>), String> {
+        let seq = self.next_file.fetch_add(1, Ordering::SeqCst);
+        let label = format!("history-{seq}");
+        let shell = Arc::new(Shell::start(
+            Mode::History,
+            self.data_dir.clone(),
+            self.events_dir.clone(),
+        )?);
+        spawn_forwarder(&shell);
+        lock(&self.files).insert(label.clone(), Arc::clone(&shell));
+        Ok((label, shell))
+    }
+
     fn remove_file_shell(&self, label: &str) {
         if let Some(shell) = lock(&self.files).remove(label) {
             shell.shutdown();
@@ -1795,6 +1833,18 @@ impl ShellHub {
         let shell = self.shell_for(label)?;
         let fallback = self.live.stations_snapshot();
         shell.load_mseed(paths, append, fallback)
+    }
+
+    fn fetch_history(
+        &self,
+        label: &str,
+        fdsn_url: Option<String>,
+        t0: f64,
+        t1: f64,
+    ) -> Result<(), String> {
+        let shell = self.shell_for(label)?;
+        let fallback = self.live.stations_snapshot();
+        shell.fetch_history(fdsn_url, t0, t1, fallback)
     }
 
     fn shutdown_all(&self) {
@@ -2070,6 +2120,43 @@ fn open_file_window(
 }
 
 #[tauri::command]
+fn open_history_window(
+    app: tauri::AppHandle,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<String, String> {
+    let (label, _) = hub.create_history_shell()?;
+    let url = WebviewUrl::App("index.html?mode=history".into());
+    let win = WebviewWindowBuilder::new(&app, &label, url)
+        .title("QuakeNeko — History")
+        .inner_size(1200.0, 780.0)
+        .resizable(true)
+        .build()
+        .map_err(|err| {
+            hub.remove_file_shell(&label);
+            err.to_string()
+        })?;
+    let hub_ref = Arc::clone(hub.inner());
+    let close_label = label.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            hub_ref.remove_file_shell(&close_label);
+        }
+    });
+    Ok(label)
+}
+
+#[tauri::command]
+fn fetch_history(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    t0: f64,
+    t1: f64,
+    fdsn_url: Option<String>,
+) -> Result<(), String> {
+    hub.fetch_history(window.label(), fdsn_url, t0, t1)
+}
+
+#[tauri::command]
 async fn pick_mseed_files(
     app: tauri::AppHandle,
     window: tauri::Window,
@@ -2079,8 +2166,21 @@ async fn pick_mseed_files(
     let (tx, rx) = mpsc::channel::<Option<Vec<PathBuf>>>();
     app.run_on_main_thread(move || {
         let picked = rfd::FileDialog::new()
-            .set_title("Open MiniSEED")
+            .set_title("Open Seismic Waveform")
+            .add_filter(
+                "Seismic Waveforms",
+                &[
+                    "mseed", "miniseed", "seed", "ms", "mseed2", "mseed3", "sac", "saca", "sgy",
+                    "segy", "su", "txt", "csv", "tsv", "asc", "ascii", "dat",
+                ],
+            )
             .add_filter("MiniSEED", &["mseed", "miniseed", "seed", "ms"])
+            .add_filter("SAC", &["sac", "saca"])
+            .add_filter("SEG-Y / SU", &["sgy", "segy", "su"])
+            .add_filter(
+                "ASCII / TXT / CSV",
+                &["txt", "csv", "tsv", "asc", "ascii", "dat"],
+            )
             .pick_files();
         let _ = tx.send(picked);
     })
@@ -2212,6 +2312,7 @@ fn replay_retained(shell: &Shell) {
         lock(&shell.monitor_picks_notice).clone(),
         lock(&shell.monitor_circles_notice).clone(),
         lock(&shell.mseed_notice).clone(),
+        lock(&shell.history_notice).clone(),
         lock(&shell.problem_notice).clone(),
         lock(&shell.event_notice).clone(),
     ];
@@ -2255,12 +2356,7 @@ fn events_dir(app: &tauri::App, mode: Mode) -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     match mode {
-        Mode::Normal => app
-            .path()
-            .document_dir()
-            .ok()
-            .map(|dir| dir.join("QuakeNeko").join("events")),
-        Mode::File => app
+        Mode::Normal | Mode::File | Mode::History => app
             .path()
             .document_dir()
             .ok()
@@ -2321,7 +2417,7 @@ pub fn run() {
                 Mode::Realcheck(seconds) => arm_realcheck(app, seconds),
                 Mode::Record => arm_record(app),
                 Mode::Eventcheck => arm_eventcheck(app),
-                Mode::Normal | Mode::File => {}
+                Mode::Normal | Mode::File | Mode::History => {}
             }
             Ok(())
         })
@@ -2342,6 +2438,8 @@ pub fn run() {
             monitor_command,
             open_auto_events_dir,
             open_file_window,
+            open_history_window,
+            fetch_history,
             pick_mseed_files,
             import_mseed_paths,
             updater::update_pending,
@@ -2467,6 +2565,7 @@ mod tests {
             monitor_picks_notice: Mutex::new(None),
             monitor_circles_notice: Mutex::new(None),
             mseed_notice: Mutex::new(None),
+            history_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),

@@ -11,10 +11,13 @@ import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
 
 installErrorReporting()
 
+const modeParam = new URLSearchParams(window.location.search).get("mode")
 const mode: AppMode =
-  new URLSearchParams(window.location.search).get("mode") === "file"
+  modeParam === "file"
     ? "file"
-    : "live"
+    : modeParam === "history"
+      ? "history"
+      : "live"
 
 const engine = new TauriEngine()
 

@@ -347,7 +347,28 @@ export function WaveStage({
     return () => window.clearInterval(id)
   }, [frame, live])
 
-  const getEdges = () => edgesOf(timeWindow, frame, arrivedAt, now())
+  // Keep live scroll monotonic across small IPC delivery-latency jitter (< 0.5 s)
+  // so newly arriving frames never step the traces backwards.
+  const liveClockRef = useRef<{ span: number; right: number } | null>(null)
+  const getEdges = () => {
+    const raw = edgesOf(timeWindow, frame, arrivedAt, now())
+    if (timeWindow.kind !== "live") {
+      liveClockRef.current = null
+      return raw
+    }
+    const right = raw.left + raw.span
+    const prev = liveClockRef.current
+    if (
+      prev &&
+      prev.span === raw.span &&
+      right < prev.right &&
+      prev.right - right < 0.5
+    ) {
+      return { left: prev.right - raw.span, span: raw.span }
+    }
+    liveClockRef.current = { span: raw.span, right }
+    return raw
+  }
   const edges = getEdges()
   const edgesRef = useRef(edges)
   edgesRef.current = edges
@@ -630,7 +651,8 @@ export function WaveStage({
     const localY = loc.y - loc.index * rowPx
     if (row.mode === "spectrogram" && row.grid && rowPx > 0) {
       const fraction = Math.min(1, Math.max(0, 1 - localY / rowPx))
-      const hz = fraction * row.grid.fMax
+      const fMin = row.grid.fMin ?? 0
+      const hz = fMin + fraction * (row.grid.fMax - fMin)
       const copy = spectro.current.copies[loc.index] ?? null
       const db = copy ? spectroCell(copy, loc.time, fraction).db : null
       const freq = Number.isFinite(hz) ? `${hz.toFixed(2)} Hz` : "—"
@@ -1400,7 +1422,7 @@ export function WaveStage({
                           <ContextMenu.RadioGroup
                             value={menuKind}
                             onValueChange={(value: RowKind) =>
-                              actions.setKind([menu.nslc], value)
+                              actions.setAllKind(value)
                             }
                           >
                             {VIEW_KINDS.map((item) => (
@@ -1724,7 +1746,13 @@ function RowOverlay({
       ))}
       {row.mode === "spectrogram" && row.grid ? (
         <>
-          {freqTickPlaces(row.grid.freqTicks, row.grid.fMax, rowPx).map(
+          {freqTickPlaces(
+            row.grid.freqTicks,
+            row.grid.fMax,
+            rowPx,
+            12,
+            row.grid.fMin
+          ).map(
             (place) => (
               <span
                 key={`f-${place.text}`}

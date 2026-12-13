@@ -174,12 +174,12 @@ describe("load window", () => {
 })
 
 describe("replace rows", () => {
-  it("replaces rows, keeps kinds of kept channels, and drops gone selection", () => {
+  it("replaces rows with a unified view kind and drops gone selection", () => {
     const base = {
       ...defaultWorkspace(),
       rows: [
         { nslc: "TW.NACB..BHZ", kind: "spectrogram" as const },
-        { nslc: "TW.KMNB..BHZ", kind: "wave" as const },
+        { nslc: "TW.KMNB..BHZ", kind: "spectrogram" as const },
       ],
       selection: ["TW.NACB..BHZ", "TW.KMNB..BHZ"],
       anchor: "TW.KMNB..BHZ",
@@ -191,7 +191,7 @@ describe("replace rows", () => {
       "TW.YULB..BHZ",
     ])
     expect(next.rows).toEqual([
-      { nslc: "TW.YULB..BHZ", kind: "wave" },
+      { nslc: "TW.YULB..BHZ", kind: "spectrogram" },
       { nslc: "TW.NACB..BHZ", kind: "spectrogram" },
     ])
     expect(next.selection).toEqual(["TW.NACB..BHZ"])

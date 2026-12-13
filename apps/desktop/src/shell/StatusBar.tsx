@@ -31,6 +31,7 @@ export function StatusBar() {
   const mode = useAppMode()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
   const problems = useSessionSelector((state) => state.problems.length)
   const packetsPerS = useSessionSelector((state) => state.packetsPerS)
   const medianLatencyS = useSessionSelector((state) => state.medianLatencyS)
@@ -78,6 +79,16 @@ export function StatusBar() {
             {latency}
           </span>
         </>
+      ) : mode === "history" ? (
+        <span data-ui="label" className="shrink-0">
+          {history?.state === "loading"
+            ? t("history.loading")
+            : history?.state === "ready"
+              ? fill(t("history.loaded_summary"), {
+                  channels: String(history.channels.length),
+                })
+              : t("history.none_loaded")}
+        </span>
       ) : (
         <span data-ui="label" className="shrink-0">
           {mseed

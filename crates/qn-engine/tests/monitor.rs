@@ -1618,3 +1618,78 @@ fn offline_mseed_import_populates_stations_and_runs_autopick() {
     assert!(picked.origin.is_some(), "associated M5 origin should exist");
     eng.shutdown();
 }
+
+#[test]
+fn history_fetch_pulls_fdsn_waveforms_and_runs_autopick() {
+    let bytes = std::fs::read(pipeline_fixtures().join("gdms_m5.mseed")).expect("fixture");
+    let traces = qn_mseed::read_traces(&bytes).expect("fixture decodes");
+    let t0 = traces.iter().map(|t| t.start).fold(f64::INFINITY, f64::min);
+    let t1 = traces
+        .iter()
+        .map(qn_core::Trace::end_exclusive)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut channels: Vec<Nslc> = traces.iter().map(|t| t.nslc.clone()).collect();
+    channels.sort();
+    channels.dedup();
+
+    let payload = Arc::new(bytes);
+    let stations_txt = gdms_station_text();
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("dataselect") {
+            HttpReply::bytes(200, "application/vnd.fdsn.mseed", payload.as_ref().clone())
+        } else if req.target.contains("station") {
+            HttpReply::text(200, &stations_txt)
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+
+    let clock = Arc::new(ManualClock::new(t1 + 600.0));
+    let mut cfg = test_config(None);
+    cfg.offline = true;
+    let eng = Engine::spawn(cfg, clock as Arc<dyn EngineClock>);
+    let rx = eng.events();
+
+    eng.send(EngineCommand::FetchHistory {
+        fdsn_url: Some(http.url.clone()),
+        t0,
+        t1,
+        channels: channels.clone(),
+        fallback_stations: Vec::new(),
+    })
+    .unwrap();
+
+    let fetched = collect_until(
+        &rx,
+        Duration::from_secs(15),
+        |e| matches!(e, EngineEvent::HistoryState(v) if v.state == "ready"),
+    );
+    let hist = fetched
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EngineEvent::HistoryState(v) if v.state == "ready" => Some(v.clone()),
+            _ => None,
+        })
+        .expect("HistoryState ready emitted");
+    assert_eq!(hist.channels.len(), channels.len());
+    assert!(hist.traces > 0);
+
+    let verticals: Vec<Nslc> = hist
+        .channels
+        .iter()
+        .filter(|n| n.is_vertical())
+        .cloned()
+        .collect();
+    eng.send(EngineCommand::AutoPick {
+        method: qn_engine::PickMethod::PhaseNet,
+        channels: verticals,
+        t0,
+        t1,
+    })
+    .unwrap();
+    let picked = wait_event(&rx, |v| v.pending.is_none() && !v.picks.is_empty());
+    assert!(picked.picks.len() >= 15, "picks: {}", picked.picks.len());
+    assert!(picked.origin.is_some(), "history M5 origin should locate");
+    eng.shutdown();
+}

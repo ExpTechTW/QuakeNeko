@@ -36,12 +36,8 @@ export function EventsTab() {
   const mode = useAppMode()
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {mode === "live" ? (
-        <>
-          <AutoSection />
-          <CatalogSection />
-        </>
-      ) : null}
+      {mode === "live" ? <AutoSection /> : null}
+      {mode === "live" || mode === "history" ? <CatalogSection /> : null}
       <SavedSection />
     </div>
   )
@@ -288,6 +284,8 @@ function AutoRow({
 
 function CatalogSection() {
   const { t } = useLocale()
+  const mode = useAppMode()
+  const engine = useEngine()
   const catalog = useSessionSelector((state) => state.catalog)
   const loadedCatalogId = useSessionSelector(
     (state) => state.event?.reference?.catalog_id ?? null
@@ -366,9 +364,15 @@ function CatalogSection() {
               key={item.id}
               item={item}
               loaded={loadedCatalogId === item.id}
-              onOpen={() =>
-                events.open({ kind: "load_catalog_event", id: item.id })
-              }
+              onOpen={() => {
+                if (mode === "history") {
+                  void engine
+                    .fetchHistory(item.time - 60, item.time + 240)
+                    .catch(() => undefined)
+                } else {
+                  events.open({ kind: "load_catalog_event", id: item.id })
+                }
+              }}
             />
           ))
         )}

@@ -4,7 +4,8 @@
   "description": "enables the default permissions",
   "windows": [
     "main",
-    "file-*"
+    "file-*",
+    "history-*"
   ],
   "permissions": [
     "core:default",

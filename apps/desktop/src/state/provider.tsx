@@ -37,6 +37,7 @@ import {
 import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
 import {
+  activeRowKind,
   commandFor,
   defaultWorkspace,
   loadWorkspace,
@@ -50,7 +51,7 @@ import {
   type WorkspaceState,
 } from "./workspace.ts"
 
-export type AppMode = "live" | "file"
+export type AppMode = "live" | "file" | "history"
 
 export {
   savedEventsOf,
@@ -234,7 +235,7 @@ export function WorkspaceProvider({
   children: ReactNode
 }) {
   const [store] = useState(() => {
-    if (mode === "file") {
+    if (mode === "file" || mode === "history") {
       const base = defaultWorkspace()
       return new WorkspaceStore(
         {
@@ -296,7 +297,7 @@ export function WorkspaceProvider({
       .catch(() => undefined)
   }, [engine, mode, sessions])
 
-  // File mode: accept drag-and-drop of MiniSEED files directly onto the window.
+  // File mode: accept drag-and-drop of seismic waveform files directly onto the window.
   useEffect(() => {
     if (mode !== "file") {
       return undefined
@@ -309,9 +310,7 @@ export function WorkspaceProvider({
           if (!active || ev.payload.type !== "drop") {
             return
           }
-          const paths = ev.payload.paths.filter((p) =>
-            /\.(mseed|miniseed|seed|ms)$/i.test(p)
-          )
+          const paths = ev.payload.paths.filter((p) => p.trim().length > 0)
           if (paths.length > 0) {
             const append = sessions.getState().mseed !== null
             void engine.importMseedPaths(paths, append).catch(() => undefined)
@@ -369,17 +368,48 @@ export function WorkspaceProvider({
           )
           const chosen = verticals.length > 0 ? verticals : channels
           const keys = chosen.map((c) => nslcKey(c))
-          store.update((state) => ({
-            ...state,
-            rows: keys.map((nslc) => ({ nslc, kind: "wave" })),
-            selection: keys.length > 0 ? [keys[0]] : [],
-            anchor: keys[0] ?? null,
-            window:
-              Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0
-                ? { kind: "fixed", t0, t1 }
-                : state.window,
-            history: [],
-          }))
+          store.update((state) => {
+            const kind = activeRowKind(state.rows)
+            return {
+              ...state,
+              rows: keys.map((nslc) => ({ nslc, kind })),
+              selection: keys.length > 0 ? [keys[0]] : [],
+              anchor: keys[0] ?? null,
+              window:
+                Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0
+                  ? { kind: "fixed", t0, t1 }
+                  : state.window,
+              history: [],
+            }
+          })
+        } else if (
+          notice.type === "history" &&
+          notice.history.state === "ready"
+        ) {
+          const { channels, t0, t1 } = notice.history
+          const verticals = channels.filter((c) =>
+            c.cha.toUpperCase().endsWith("Z")
+          )
+          const chosen = verticals.length > 0 ? verticals : channels
+          const keys = chosen.map((c) => nslcKey(c))
+          store.update((state) => {
+            const kind = activeRowKind(state.rows)
+            return {
+              ...state,
+              rows: keys.map((nslc) => ({ nslc, kind })),
+              selection: keys.length > 0 ? [keys[0]] : [],
+              anchor: keys[0] ?? null,
+              window:
+                t0 !== null &&
+                t1 !== null &&
+                Number.isFinite(t0) &&
+                Number.isFinite(t1) &&
+                t1 > t0
+                  ? { kind: "fixed", t0, t1 }
+                  : state.window,
+              history: [],
+            }
+          })
         }
         // An open the engine has answered becomes a load signal: the event
         // panel then moves the wave pane to the event's scope, once.

@@ -2,6 +2,7 @@ import {
   currentEventItem,
   type EngineNotice,
   type EventView,
+  type HistoryView,
   type MseedLoadedView,
   type PickItem,
   type SavedEvent,
@@ -24,6 +25,7 @@ export type PageSession = SessionState & {
   clockAt: number
   savedEvents: SavedEventsView | null
   mseed: MseedLoadedView | null
+  history: HistoryView | null
   version: string
 }
 
@@ -33,6 +35,7 @@ export const initialPage: PageSession = {
   clockAt: 0,
   savedEvents: null,
   mseed: null,
+  history: null,
   version: "",
 }
 
@@ -53,6 +56,9 @@ export function reducePage(
   }
   if (notice.type === "mseed_loaded") {
     return { ...base, mseed: notice.mseed }
+  }
+  if (notice.type === "history") {
+    return { ...base, history: notice.history }
   }
   return base
 }

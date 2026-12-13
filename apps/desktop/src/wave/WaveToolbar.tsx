@@ -10,7 +10,13 @@ import {
 } from "lucide-react"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { replaceRows } from "@/event/load.ts"
 import { fill } from "@/i18n/index.ts"
+import {
+  allChannelsOf,
+  allChannelsShown,
+  allVerticalsOf,
+} from "@/shell/channels.ts"
 import {
   useActions,
   useAppMode,
@@ -68,15 +74,25 @@ export function WaveToolbar() {
   const canBack = useWorkspace((state) => state.history.length > 0)
   const armed = useWorkspace((state) => state.armed)
   const rows = useWorkspace((state) => state.rows)
-  const selection = useWorkspace((state) => state.selection)
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
   const sessions = useSessionStore()
+  const stations = useSessionSelector((state) => state.stations)
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
   const locked = event?.pending != null
   const live = timeWindow.kind === "live"
   const span = windowSpan(timeWindow)
-  const kind = commonKind(rows, selection)
+  const kind = commonKind(
+    rows,
+    rows.map((row) => row.nslc)
+  )
+  const allChannels = allChannelsOf(stations)
+  const allVerticals = allVerticalsOf(stations)
+  const allShown = allChannelsShown(rows, stations)
+  const canToggleAllChannels =
+    allChannels.length > 0 &&
+    (!allShown || allVerticals.length < allChannels.length)
   const epicentre = epicentreOf(event)
   const withKey = (label: string, key: string) =>
     fill(t("wave.with_key"), { label, key })
@@ -116,7 +132,20 @@ export function WaveToolbar() {
     })
   }
 
-  const viewReason = selection.length === 0 ? t("wave.view_need_rows") : null
+  function toggleAllChannels() {
+    if (allChannels.length === 0) {
+      return
+    }
+    const target =
+      allShown && allVerticals.length > 0 && allVerticals.length < allChannels.length
+        ? allVerticals
+        : allChannels
+    store.update((state) => replaceRows(state, target))
+  }
+
+  const viewReason = rows.length === 0 ? t("wave.view_need_rows") : null
+  const allChannelsReason =
+    allChannels.length === 0 ? t("wave.all_channels_empty") : null
   const preset = presetIndex(span)
 
   return (
@@ -252,6 +281,25 @@ export function WaveToolbar() {
             {t("waves.back_to_live")}
           </Button>
         )
+      ) : mode === "history" &&
+        history?.state === "ready" &&
+        history.t0 !== null &&
+        history.t1 !== null ? (
+        <Button
+          data-ui="control"
+          data-fit-history
+          size="xs"
+          variant="outline"
+          title={t("history.fit_range_tip")}
+          onClick={() =>
+            actions.setWindow(
+              { kind: "fixed", t0: history.t0!, t1: history.t1! },
+              { push: true }
+            )
+          }
+        >
+          {t("file.fit_range")}
+        </Button>
       ) : mseed ? (
         <Button
           data-ui="control"
@@ -292,9 +340,7 @@ export function WaveToolbar() {
               aria-pressed={kind === item.kind}
               title={viewReason ? undefined : withKey(t(item.label), item.key)}
               disabled={viewReason !== null}
-              onClick={() =>
-                actions.setKind(store.getState().selection, item.kind)
-              }
+              onClick={() => actions.setAllKind(item.kind)}
             >
               {item.letter}
             </Button>
@@ -424,6 +470,26 @@ export function WaveToolbar() {
           </Menu.Positioner>
         </Menu.Portal>
       </Menu.Root>
+      <Separator />
+      <Why reason={allChannelsReason}>
+        <Button
+          data-ui="control"
+          data-all-channels
+          size="xs"
+          variant={allShown ? "secondary" : "ghost"}
+          aria-pressed={allShown}
+          disabled={!canToggleAllChannels}
+          title={
+            allChannelsReason ??
+            (allShown
+              ? t("wave.all_channels_off_tip")
+              : t("wave.all_channels_on_tip"))
+          }
+          onClick={toggleAllChannels}
+        >
+          {allShown ? t("wave.all_channels_only_z") : t("wave.all_channels")}
+        </Button>
+      </Why>
     </div>
   )
 }

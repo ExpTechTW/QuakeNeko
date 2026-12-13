@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { FileUpIcon } from "lucide-react"
+import { FileUpIcon, HistoryIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Spinner } from "@/components/ui/spinner.tsx"
 import type { RowSpec } from "@/engine/client.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
 import {
@@ -56,6 +57,7 @@ export function WavePane() {
   const frames = useFrameStore()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
   const eventRef = useRef(event)
   eventRef.current = event
   // Measured together, so the axis width never mixes two devicePixelRatios
@@ -125,10 +127,10 @@ export function WavePane() {
         }
         return true
       case "view":
-        if (state.selection.length === 0) {
+        if (state.rows.length === 0) {
           return false
         }
-        actions.setKind(state.selection, action.rowKind)
+        actions.setAllKind(action.rowKind)
         return true
       case "filter":
         actions.toggleFilter()
@@ -224,7 +226,7 @@ export function WavePane() {
           <p className="text-[13px] font-medium text-foreground">
             {t("file.empty_title")}
           </p>
-          <p className="max-w-sm text-[11px] text-muted-foreground">
+          <p className="max-w-md text-[11px] text-muted-foreground">
             {t("file.empty_hint")}
           </p>
           <Button
@@ -240,6 +242,58 @@ export function WavePane() {
             <FileUpIcon className="size-3.5" />
             {t("file.import")}
           </Button>
+        </div>
+      ) : mode === "history" && history?.state !== "ready" ? (
+        <div
+          data-history-empty
+          className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center"
+        >
+          {history?.state === "loading" ? (
+            <>
+              <Spinner className="size-5 text-accent" />
+              <p className="text-[13px] font-medium text-foreground">
+                {t("history.loading")}
+              </p>
+            </>
+          ) : (
+            <>
+              <HistoryIcon className="size-6 text-muted-foreground" />
+              <p className="text-[13px] font-medium text-foreground">
+                {t("history.empty_title")}
+              </p>
+              <p className="max-w-md text-[11px] text-muted-foreground">
+                {t("history.empty_hint")}
+              </p>
+              {history?.state === "error" && history.error ? (
+                <p className="max-w-md text-[11px] text-danger">
+                  {history.error}
+                </p>
+              ) : null}
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
+                {[
+                  { secs: 300, key: "history.quick_5m" },
+                  { secs: 600, key: "history.quick_10m" },
+                  { secs: 1800, key: "history.quick_30m" },
+                  { secs: 3600, key: "history.quick_1h" },
+                ].map((preset) => (
+                  <Button
+                    key={preset.secs}
+                    data-ui="control"
+                    data-history-quick={preset.secs}
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      const t1 = Math.floor(now()) - 90
+                      const t0 = t1 - preset.secs
+                      void engine.fetchHistory(t0, t1).catch(() => undefined)
+                    }}
+                  >
+                    {t(preset.key)}
+                  </Button>
+                ))}
+              </div>
+            </>
+          )}
         </div>
       ) : (
         <WaveStage

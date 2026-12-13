@@ -1,0 +1,1425 @@
+//! Multi-format seismic waveform file reader for File mode.
+//!
+//! Supports standard seismological binary and text formats with content-based
+//! auto-detection:
+//! - MiniSEED 2 & 3 (`.mseed`, `.miniseed`, `.seed`, `.ms`)
+//! - SAC Binary, both little- and big-endian (`.sac`)
+//! - SAC Alpha ASCII (`.sac`, `.saca`, `.asc`)
+//! - SEG-Y (IBM & IEEE float, int16/int32/int8) & Seismic Unix (`.sgy`, `.segy`, `.su`)
+//! - ObsPy / IRIS ASCII `SLIST` & `TSPAIR` (`TIMESERIES ...` headers)
+//! - CWA / GDMS / TSMIP ASCII text (key-value headers + 1-C or 3-C tables)
+//! - Generic CSV / TSV / whitespace-delimited numeric ASCII (`.csv`, `.tsv`, `.txt`)
+
+use std::path::Path;
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use qn_core::{Epoch, Nslc, Station, Trace};
+
+/// Result of decoding one local waveform file.
+#[derive(Clone, Debug)]
+pub struct LoadedWaveforms {
+    pub format: &'static str,
+    pub traces: Vec<Trace>,
+    /// Optional station coordinates decoded from file headers (e.g. SAC `STLA`/`STLO`, TXT metadata).
+    pub stations: Vec<Station>,
+}
+
+/// Auto-detects and decodes any supported seismic waveform file.
+pub fn read_waveform_file(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, String> {
+    if bytes.is_empty() {
+        return Err("file is empty".into());
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    // 1. MiniSEED (try first when extension suggests it or magic looks like MiniSEED 2/3).
+    if matches!(
+        ext.as_str(),
+        "mseed" | "miniseed" | "seed" | "ms" | "mseed2" | "mseed3"
+    ) || looks_like_mseed(bytes)
+    {
+        if let Ok(traces) = qn_mseed::read_traces(bytes)
+            && !traces.is_empty()
+        {
+            return Ok(LoadedWaveforms {
+                format: "MiniSEED",
+                traces,
+                stations: Vec::new(),
+            });
+        }
+        if matches!(ext.as_str(), "mseed" | "miniseed" | "seed" | "ms") {
+            return Err("MiniSEED decode failed or no waveform records".into());
+        }
+    }
+
+    // 2. SAC Binary (LE or BE) — exact 632-byte header + NVHDR == 6 + NPTS * 4 check.
+    if let Some(loaded) = try_read_sac_binary(path, bytes) {
+        return Ok(loaded);
+    }
+
+    // 3. SEG-Y (3600-byte file header + traces) & Seismic Unix (headerless 240-byte trace headers).
+    if matches!(ext.as_str(), "sgy" | "segy") {
+        return read_segy(path, bytes);
+    }
+    if ext == "su" {
+        return read_su(path, bytes);
+    }
+    if let Ok(loaded) = read_segy(path, bytes) {
+        return Ok(loaded);
+    }
+
+    // 4. Text-based seismic formats (ObsPy SLIST/TSPAIR, SAC Alpha, CWA/GDMS TXT, CSV/TSV/ASCII).
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if let Some(loaded) = try_read_obspy_ascii(path, text) {
+            return Ok(loaded);
+        }
+        if let Some(loaded) = try_read_sac_alpha(path, text) {
+            return Ok(loaded);
+        }
+        if let Some(loaded) = try_read_structured_text(path, text) {
+            return Ok(loaded);
+        }
+    }
+
+    // 5. Fallback: try MiniSEED even with non-standard extension, then SU.
+    if let Ok(traces) = qn_mseed::read_traces(bytes)
+        && !traces.is_empty()
+    {
+        return Ok(LoadedWaveforms {
+            format: "MiniSEED",
+            traces,
+            stations: Vec::new(),
+        });
+    }
+    if let Ok(loaded) = read_su(path, bytes) {
+        return Ok(loaded);
+    }
+
+    Err(format!(
+        "unsupported or unrecognized waveform format (.{})",
+        if ext.is_empty() { "unknown" } else { &ext }
+    ))
+}
+
+fn looks_like_mseed(bytes: &[u8]) -> bool {
+    if bytes.len() >= 4 && &bytes[0..2] == b"MS" && bytes[2] == 3 {
+        return true;
+    }
+    // MiniSEED 2 fixed header: 6 ASCII digits followed by D/R/Q/M and space.
+    bytes.len() >= 48
+        && bytes[0..6].iter().all(u8::is_ascii_digit)
+        && matches!(bytes[6], b'D' | b'R' | b'Q' | b'M')
+        && bytes[7] == b' '
+}
+
+// ---------------------------------------------------------------------------
+// Filename NSLC inference
+// ---------------------------------------------------------------------------
+
+/// Infers `(net, sta, loc, cha)` from filenames like:
+/// - `TW.NACB..BHZ.sac` / `TW.NACB.00.HHZ.txt`
+/// - `TW_NACB_00_BHZ.asc`
+/// - `TW.NACB.BHZ.sac`
+/// - `NACB.BHZ.txt`
+/// - `demo.txt` -> `XX.DEMO..BHZ`
+fn infer_nslc_from_path(path: &Path) -> Nslc {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("FILE")
+        .trim();
+    // Strip trailing format suffixes when double-dotted (e.g. `TW.NACB..BHZ.sac.txt`).
+    let clean = stem.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+
+    for sep in ['.', '_'] {
+        let parts: Vec<&str> = clean.split(sep).collect();
+        if parts.len() == 4
+            && is_code(parts[0], 1, 2)
+            && is_code(parts[1], 1, 5)
+            && parts[2].len() <= 2
+            && parts[2].bytes().all(|b| b.is_ascii_alphanumeric())
+            && is_code(parts[3], 1, 3)
+        {
+            return Nslc::new(
+                &parts[0].to_ascii_uppercase(),
+                &parts[1].to_ascii_uppercase(),
+                &parts[2].to_ascii_uppercase(),
+                &parts[3].to_ascii_uppercase(),
+            );
+        }
+        if parts.len() == 3
+            && is_code(parts[0], 1, 2)
+            && is_code(parts[1], 1, 5)
+            && is_code(parts[2], 3, 3)
+        {
+            return Nslc::new(
+                &parts[0].to_ascii_uppercase(),
+                &parts[1].to_ascii_uppercase(),
+                "",
+                &parts[2].to_ascii_uppercase(),
+            );
+        }
+        if parts.len() == 2 && is_code(parts[0], 2, 5) && is_code(parts[1], 3, 3) {
+            return Nslc::new(
+                "XX",
+                &parts[0].to_ascii_uppercase(),
+                "",
+                &parts[1].to_ascii_uppercase(),
+            );
+        }
+    }
+
+    let sta: String = clean
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(5)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let sta = if sta.is_empty() { "FILE".into() } else { sta };
+    Nslc::new("XX", &sta, "", "BHZ")
+}
+
+fn is_code(s: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+// ---------------------------------------------------------------------------
+// SAC Binary (LE & BE) and SAC Alpha
+// ---------------------------------------------------------------------------
+
+const SAC_HEADER_BYTES: usize = 632;
+const SAC_UNDEF_F: f32 = -12345.0;
+#[cfg(test)]
+const SAC_UNDEF_I: i32 = -12345;
+
+fn is_sac_f_defined(v: f32) -> bool {
+    v.is_finite() && (v - SAC_UNDEF_F).abs() > 0.5
+}
+
+fn sac_clean_str(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches('\0').trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("-12345") || s == "-12345  " {
+        None
+    } else {
+        Some(s.to_ascii_uppercase())
+    }
+}
+
+fn sac_epoch(
+    nzyear: i32,
+    nzjday: i32,
+    nzhour: i32,
+    nzmin: i32,
+    nzsec: i32,
+    nzmsec: i32,
+    b: f32,
+) -> Epoch {
+    let base = if nzyear >= 1900 && (1..=366).contains(&nzjday) {
+        NaiveDate::from_yo_opt(nzyear, nzjday as u32)
+            .and_then(|d| {
+                let h = nzhour.clamp(0, 23) as u32;
+                let m = nzmin.clamp(0, 59) as u32;
+                let s = nzsec.clamp(0, 59) as u32;
+                let ms = nzmsec.clamp(0, 999) as u32;
+                d.and_hms_milli_opt(h, m, s, ms)
+            })
+            .map(|dt| Utc.from_utc_datetime(&dt).timestamp_millis() as f64 / 1000.0)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let offset = if is_sac_f_defined(b) {
+        f64::from(b)
+    } else {
+        0.0
+    };
+    base + offset
+}
+
+fn try_read_sac_binary(path: &Path, bytes: &[u8]) -> Option<LoadedWaveforms> {
+    if bytes.len() <= SAC_HEADER_BYTES {
+        return None;
+    }
+    let payload_bytes = bytes.len() - SAC_HEADER_BYTES;
+    if !payload_bytes.is_multiple_of(4) {
+        return None;
+    }
+
+    // NVHDR is int word 6 (overall word 76, byte offset 304).
+    let nvhdr_le = i32::from_le_bytes(bytes[304..308].try_into().ok()?);
+    let nvhdr_be = i32::from_be_bytes(bytes[304..308].try_into().ok()?);
+    let little_endian = if nvhdr_le == 6 {
+        true
+    } else if nvhdr_be == 6 {
+        false
+    } else {
+        return None;
+    };
+
+    let read_f32 = |word: usize| -> f32 {
+        let off = word * 4;
+        let b: [u8; 4] = bytes[off..off + 4].try_into().unwrap();
+        if little_endian {
+            f32::from_le_bytes(b)
+        } else {
+            f32::from_be_bytes(b)
+        }
+    };
+    let read_i32 = |word: usize| -> i32 {
+        let off = (70 + word) * 4;
+        let b: [u8; 4] = bytes[off..off + 4].try_into().unwrap();
+        if little_endian {
+            i32::from_le_bytes(b)
+        } else {
+            i32::from_be_bytes(b)
+        }
+    };
+    let read_str = |byte_off: usize, len: usize| -> Option<String> {
+        let raw = std::str::from_utf8(&bytes[byte_off..byte_off + len]).ok()?;
+        sac_clean_str(raw)
+    };
+
+    let npts = read_i32(9); // word 79
+    if npts <= 0 || (npts as usize) * 4 != payload_bytes {
+        return None;
+    }
+    let delta = read_f32(0);
+    if !(is_sac_f_defined(delta) && delta > 0.0) {
+        return None;
+    }
+    let rate = 1.0 / f64::from(delta);
+    let b = read_f32(5);
+    let stla = read_f32(31);
+    let stlo = read_f32(32);
+    let stel = read_f32(33);
+
+    let start = sac_epoch(
+        read_i32(0),
+        read_i32(1),
+        read_i32(2),
+        read_i32(3),
+        read_i32(4),
+        read_i32(5),
+        b,
+    );
+
+    let fallback = infer_nslc_from_path(path);
+    // String header starts at byte 440:
+    // 440..448 KSTNM (8), 448..464 KEVNM (16), 464..472 KHOLE (8), ...,
+    // 600..608 KCMPNM (8), 608..616 KNETWK (8)
+    let sta = read_str(440, 8).unwrap_or(fallback.sta);
+    let loc = read_str(464, 8).unwrap_or(fallback.loc);
+    let cha = read_str(600, 8).unwrap_or(fallback.cha);
+    let net = read_str(608, 8).unwrap_or(fallback.net);
+    let nslc = Nslc::new(&net, &sta, &loc, &cha);
+
+    let data: Vec<f32> = bytes[SAC_HEADER_BYTES..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| {
+            if little_endian {
+                f32::from_le_bytes(*c)
+            } else {
+                f32::from_be_bytes(*c)
+            }
+        })
+        .collect();
+
+    let mut stations = Vec::new();
+    if is_sac_f_defined(stla)
+        && is_sac_f_defined(stlo)
+        && (-90.0..=90.0).contains(&stla)
+        && (-180.0..=180.0).contains(&stlo)
+    {
+        let elev_m = if is_sac_f_defined(stel) {
+            f64::from(stel)
+        } else {
+            0.0
+        };
+        stations.push(Station::new(
+            &nslc.net,
+            &nslc.sta,
+            f64::from(stla),
+            f64::from(stlo),
+            elev_m,
+        ));
+    }
+
+    Some(LoadedWaveforms {
+        format: "SAC",
+        traces: vec![Trace::new(nslc, start, rate, data)],
+        stations,
+    })
+}
+
+fn try_read_sac_alpha(path: &Path, text: &str) -> Option<LoadedWaveforms> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 31 {
+        return None;
+    }
+    // 14 float lines (5 floats each = 70), 8 int lines (5 ints each = 40), 8 string lines.
+    let mut floats = Vec::with_capacity(70);
+    for line in &lines[0..14] {
+        let vals: Option<Vec<f32>> = line.split_whitespace().map(|t| t.parse().ok()).collect();
+        let vals = vals?;
+        if vals.len() != 5 {
+            return None;
+        }
+        floats.extend(vals);
+    }
+    let mut ints = Vec::with_capacity(40);
+    for line in &lines[14..22] {
+        let vals: Option<Vec<i32>> = line.split_whitespace().map(|t| t.parse().ok()).collect();
+        let vals = vals?;
+        if vals.len() != 5 {
+            return None;
+        }
+        ints.extend(vals);
+    }
+    if ints[6] != 6 {
+        return None;
+    }
+    let npts = ints[9];
+    let delta = floats[0];
+    if npts <= 0 || !(is_sac_f_defined(delta) && delta > 0.0) {
+        return None;
+    }
+
+    let mut data = Vec::with_capacity(npts as usize);
+    for line in &lines[30..] {
+        for tok in line.split_whitespace() {
+            if let Ok(v) = tok.parse::<f32>() {
+                data.push(v);
+            }
+        }
+    }
+    if data.is_empty() {
+        return None;
+    }
+
+    let fallback = infer_nslc_from_path(path);
+    let field = |line_idx: usize, start: usize, len: usize| -> Option<String> {
+        let line = lines.get(line_idx)?;
+        let bytes = line.as_bytes();
+        if start >= bytes.len() {
+            return None;
+        }
+        let end = (start + len).min(bytes.len());
+        sac_clean_str(std::str::from_utf8(&bytes[start..end]).ok()?)
+    };
+    let sta = field(22, 0, 8).unwrap_or(fallback.sta);
+    let loc = field(23, 0, 8).unwrap_or(fallback.loc);
+    let cha = field(29, 0, 8).unwrap_or(fallback.cha);
+    let net = field(29, 8, 8).unwrap_or(fallback.net);
+    let nslc = Nslc::new(&net, &sta, &loc, &cha);
+    let start = sac_epoch(
+        ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], floats[5],
+    );
+    let rate = 1.0 / f64::from(delta);
+
+    let mut stations = Vec::new();
+    let (stla, stlo, stel) = (floats[31], floats[32], floats[33]);
+    if is_sac_f_defined(stla)
+        && is_sac_f_defined(stlo)
+        && (-90.0..=90.0).contains(&stla)
+        && (-180.0..=180.0).contains(&stlo)
+    {
+        stations.push(Station::new(
+            &nslc.net,
+            &nslc.sta,
+            f64::from(stla),
+            f64::from(stlo),
+            if is_sac_f_defined(stel) {
+                f64::from(stel)
+            } else {
+                0.0
+            },
+        ));
+    }
+
+    Some(LoadedWaveforms {
+        format: "SAC Alpha",
+        traces: vec![Trace::new(nslc, start, rate, data)],
+        stations,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SEG-Y and Seismic Unix (SU)
+// ---------------------------------------------------------------------------
+
+fn ibm_to_f32(bits: u32) -> f32 {
+    if bits == 0 {
+        return 0.0;
+    }
+    let sign = if (bits >> 31) != 0 { -1.0_f64 } else { 1.0_f64 };
+    let exp = ((bits >> 24) & 0x7F) as i32 - 64;
+    let frac = (bits & 0x00FF_FFFF) as f64 / 16_777_216.0;
+    (sign * frac * 16.0_f64.powi(exp)) as f32
+}
+
+fn segy_u16(b: &[u8], off: usize, be: bool) -> u16 {
+    let arr: [u8; 2] = b[off..off + 2].try_into().unwrap();
+    if be {
+        u16::from_be_bytes(arr)
+    } else {
+        u16::from_le_bytes(arr)
+    }
+}
+
+fn segy_i16(b: &[u8], off: usize, be: bool) -> i16 {
+    let arr: [u8; 2] = b[off..off + 2].try_into().unwrap();
+    if be {
+        i16::from_be_bytes(arr)
+    } else {
+        i16::from_le_bytes(arr)
+    }
+}
+
+fn segy_trace_epoch(hdr: &[u8], be: bool) -> Epoch {
+    let mut year = i32::from(segy_i16(hdr, 156, be));
+    let jday = i32::from(segy_i16(hdr, 158, be));
+    let hour = i32::from(segy_i16(hdr, 160, be));
+    let min = i32::from(segy_i16(hdr, 162, be));
+    let sec = i32::from(segy_i16(hdr, 164, be));
+    if (1..=99).contains(&year) {
+        year += if year >= 70 { 1900 } else { 2000 };
+    }
+    if year >= 1900 && (1..=366).contains(&jday) {
+        sac_epoch(year, jday, hour, min, sec, 0, 0.0)
+    } else {
+        0.0
+    }
+}
+
+fn decode_segy_samples(raw: &[u8], fmt: u16, be: bool) -> Result<Vec<f32>, String> {
+    match fmt {
+        1 => Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let u = if be {
+                    u32::from_be_bytes(*c)
+                } else {
+                    u32::from_le_bytes(*c)
+                };
+                ibm_to_f32(u)
+            })
+            .collect()),
+        2 => Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if be {
+                    i32::from_be_bytes(*c)
+                } else {
+                    i32::from_le_bytes(*c)
+                };
+                v as f32
+            })
+            .collect()),
+        3 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if be {
+                    i16::from_be_bytes(*c)
+                } else {
+                    i16::from_le_bytes(*c)
+                };
+                f32::from(v)
+            })
+            .collect()),
+        5 => Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                if be {
+                    f32::from_be_bytes(*c)
+                } else {
+                    f32::from_le_bytes(*c)
+                }
+            })
+            .collect()),
+        8 => Ok(raw.iter().map(|&b| f32::from(b as i8)).collect()),
+        other => Err(format!("unsupported SEG-Y data sample format {other}")),
+    }
+}
+
+fn segy_bytes_per_sample(fmt: u16) -> Option<usize> {
+    match fmt {
+        1 | 2 | 5 => Some(4),
+        3 => Some(2),
+        8 => Some(1),
+        _ => None,
+    }
+}
+
+fn read_segy(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, String> {
+    if bytes.len() < 3600 + 240 {
+        return Err("SEG-Y file too short".into());
+    }
+    let bin = &bytes[3200..3600];
+    let fmt_be = segy_u16(bin, 24, true);
+    let fmt_le = segy_u16(bin, 24, false);
+    let (be, fmt) = if segy_bytes_per_sample(fmt_be).is_some() {
+        (true, fmt_be)
+    } else if segy_bytes_per_sample(fmt_le).is_some() {
+        (false, fmt_le)
+    } else {
+        return Err("invalid SEG-Y binary header".into());
+    };
+    let bps = segy_bytes_per_sample(fmt).unwrap();
+    let bin_dt_us = segy_u16(bin, 16, be);
+    let bin_ns = segy_u16(bin, 20, be) as usize;
+
+    let base_nslc = infer_nslc_from_path(path);
+    let mut traces = Vec::new();
+    let mut off = 3600usize;
+    let mut idx = 0usize;
+    while off + 240 <= bytes.len() {
+        let hdr = &bytes[off..off + 240];
+        let mut ns = segy_u16(hdr, 114, be) as usize;
+        if ns == 0 {
+            ns = bin_ns;
+        }
+        let mut dt_us = segy_u16(hdr, 116, be);
+        if dt_us == 0 {
+            dt_us = bin_dt_us;
+        }
+        if ns == 0 || dt_us == 0 {
+            break;
+        }
+        let data_bytes = ns * bps;
+        let data_start = off + 240;
+        if data_start + data_bytes > bytes.len() {
+            break;
+        }
+        let samples = decode_segy_samples(&bytes[data_start..data_start + data_bytes], fmt, be)?;
+        let rate = 1_000_000.0 / f64::from(dt_us);
+        let start = segy_trace_epoch(hdr, be);
+        let nslc = trace_nslc_for_index(&base_nslc, idx);
+        traces.push(Trace::new(nslc, start, rate, samples));
+        off = data_start + data_bytes;
+        idx += 1;
+    }
+    if traces.is_empty() {
+        return Err("SEG-Y contains no valid traces".into());
+    }
+    Ok(LoadedWaveforms {
+        format: "SEG-Y",
+        traces,
+        stations: Vec::new(),
+    })
+}
+
+fn read_su(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, String> {
+    if bytes.len() <= 240 {
+        return Err("SU file too short".into());
+    }
+    let try_endian = |be: bool| -> Option<Vec<Trace>> {
+        let base_nslc = infer_nslc_from_path(path);
+        let mut traces = Vec::new();
+        let mut off = 0usize;
+        let mut idx = 0usize;
+        while off + 240 <= bytes.len() {
+            let hdr = &bytes[off..off + 240];
+            let ns = segy_u16(hdr, 114, be) as usize;
+            let dt_us = segy_u16(hdr, 116, be);
+            if ns == 0 || dt_us == 0 {
+                return None;
+            }
+            let data_bytes = ns * 4;
+            let data_start = off + 240;
+            if data_start + data_bytes > bytes.len() {
+                return None;
+            }
+            let samples =
+                decode_segy_samples(&bytes[data_start..data_start + data_bytes], 5, be).ok()?;
+            let rate = 1_000_000.0 / f64::from(dt_us);
+            let start = segy_trace_epoch(hdr, be);
+            traces.push(Trace::new(
+                trace_nslc_for_index(&base_nslc, idx),
+                start,
+                rate,
+                samples,
+            ));
+            off = data_start + data_bytes;
+            idx += 1;
+        }
+        (off == bytes.len() && !traces.is_empty()).then_some(traces)
+    };
+    let traces = try_endian(false)
+        .or_else(|| try_endian(true))
+        .ok_or_else(|| "invalid Seismic Unix (SU) trace headers".to_string())?;
+    Ok(LoadedWaveforms {
+        format: "SU",
+        traces,
+        stations: Vec::new(),
+    })
+}
+
+fn trace_nslc_for_index(base: &Nslc, idx: usize) -> Nslc {
+    if idx == 0 {
+        return base.clone();
+    }
+    let cha = match idx {
+        1 => replace_component(&base.cha, 'N'),
+        2 => replace_component(&base.cha, 'E'),
+        _ => base.cha.clone(),
+    };
+    let sta = if idx >= 3 {
+        format!("{}{}", &base.sta[..base.sta.len().min(3)], idx + 1)
+    } else {
+        base.sta.clone()
+    };
+    Nslc::new(&base.net, &sta, &base.loc, &cha)
+}
+
+fn replace_component(cha: &str, comp: char) -> String {
+    if cha.len() >= 2 {
+        format!("{}{}", &cha[..cha.len() - 1], comp)
+    } else {
+        format!("BH{comp}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ObsPy / IRIS ASCII (SLIST & TSPAIR)
+// ---------------------------------------------------------------------------
+
+fn try_read_obspy_ascii(path: &Path, text: &str) -> Option<LoadedWaveforms> {
+    if !text
+        .lines()
+        .any(|l| l.trim_start().starts_with("TIMESERIES "))
+    {
+        return None;
+    }
+    let fallback = infer_nslc_from_path(path);
+    let mut traces = Vec::new();
+    let mut current_nslc: Option<Nslc> = None;
+    let mut current_rate = 100.0;
+    let mut current_start = 0.0;
+    let mut is_tspair = false;
+    let mut current_data: Vec<f32> = Vec::new();
+
+    let flush = |traces: &mut Vec<Trace>,
+                 nslc: &mut Option<Nslc>,
+                 start: f64,
+                 rate: f64,
+                 data: &mut Vec<f32>| {
+        if let Some(id) = nslc.take()
+            && !data.is_empty()
+            && rate.is_finite()
+            && rate > 0.0
+        {
+            traces.push(Trace::new(id, start, rate, std::mem::take(data)));
+        } else {
+            data.clear();
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("TIMESERIES ") {
+            flush(
+                &mut traces,
+                &mut current_nslc,
+                current_start,
+                current_rate,
+                &mut current_data,
+            );
+            let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+            let id_tok = parts.first().copied().unwrap_or("");
+            let id_parts: Vec<&str> = id_tok.split('_').collect();
+            current_nslc = Some(if id_parts.len() >= 4 {
+                Nslc::new(
+                    &id_parts[0].to_ascii_uppercase(),
+                    &id_parts[1].to_ascii_uppercase(),
+                    &id_parts[2].to_ascii_uppercase(),
+                    &id_parts[3].to_ascii_uppercase(),
+                )
+            } else {
+                fallback.clone()
+            });
+            current_rate = 100.0;
+            current_start = 0.0;
+            is_tspair = false;
+            for p in parts.iter().skip(1) {
+                let lower = p.to_ascii_lowercase();
+                if let Some(num) = lower.strip_suffix(" sps")
+                    && let Ok(r) = num.trim().parse::<f64>()
+                    && r > 0.0
+                {
+                    current_rate = r;
+                } else if lower == "tspair" {
+                    is_tspair = true;
+                } else if lower == "slist" {
+                    is_tspair = false;
+                } else if let Some(ep) = parse_timestamp(p) {
+                    current_start = ep;
+                }
+            }
+            continue;
+        }
+        if current_nslc.is_none() {
+            continue;
+        }
+        if is_tspair {
+            let mut toks = line.split_whitespace();
+            let ts = toks.next();
+            let val = toks.next().and_then(|v| v.parse::<f32>().ok());
+            if let Some(v) = val {
+                if current_data.is_empty()
+                    && current_start == 0.0
+                    && let Some(t) = ts.and_then(parse_timestamp)
+                {
+                    current_start = t;
+                }
+                current_data.push(v);
+            }
+        } else {
+            for tok in line.split_whitespace() {
+                if let Ok(v) = tok.parse::<f32>() {
+                    current_data.push(v);
+                }
+            }
+        }
+    }
+    flush(
+        &mut traces,
+        &mut current_nslc,
+        current_start,
+        current_rate,
+        &mut current_data,
+    );
+    (!traces.is_empty()).then_some(LoadedWaveforms {
+        format: "ASCII",
+        traces,
+        stations: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CWA / GDMS / TSMIP TXT & Generic CSV / TSV / Numeric ASCII
+// ---------------------------------------------------------------------------
+
+fn try_read_structured_text(path: &Path, text: &str) -> Option<LoadedWaveforms> {
+    let fallback = infer_nslc_from_path(path);
+    let mut net = fallback.net.clone();
+    let mut sta = fallback.sta.clone();
+    let mut loc = fallback.loc.clone();
+    let mut cha = fallback.cha.clone();
+    let mut header_start: Option<Epoch> = None;
+    let mut header_rate: Option<f64> = None;
+    let mut header_lat: Option<f64> = None;
+    let mut header_lon: Option<f64> = None;
+    let mut header_elev: Option<f64> = None;
+    let mut col_names: Vec<String> = Vec::new();
+
+    let mut timestamps: Vec<f64> = Vec::new();
+    let mut columns: Vec<Vec<f32>> = Vec::new();
+    let mut first_col_is_time: Option<bool> = None;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Comment / key-value metadata lines (`#`, `%`, or `Key: Value` / `Key = Value`).
+        let is_comment = trimmed.starts_with('#') || trimmed.starts_with('%');
+        let meta_line = if is_comment {
+            trimmed.trim_start_matches(['#', '%']).trim()
+        } else {
+            trimmed
+        };
+        if is_comment || looks_like_kv_header(meta_line) {
+            if let Some((k, v)) = split_kv(meta_line) {
+                let key = k
+                    .to_ascii_lowercase()
+                    .replace([' ', '_', '-', '(', ')'], "");
+                let val = v.trim();
+                match key.as_str() {
+                    "network" | "net" => {
+                        if is_code(val, 1, 2) {
+                            net = val.to_ascii_uppercase();
+                        }
+                    }
+                    "station" | "stationcode" | "sta" | "stacode" => {
+                        if let Some(tok) = val.split_whitespace().next()
+                            && is_code(tok, 1, 5)
+                        {
+                            sta = tok.to_ascii_uppercase();
+                        }
+                    }
+                    "location" | "loc" => {
+                        if val.len() <= 2 {
+                            loc = val.to_ascii_uppercase();
+                        }
+                    }
+                    "channel" | "cha" | "component" | "comp" => {
+                        if let Some(tok) = val.split_whitespace().next()
+                            && is_code(tok, 1, 3)
+                        {
+                            cha = tok.to_ascii_uppercase();
+                        }
+                    }
+                    "starttime" | "origintime" | "start" | "begin" => {
+                        if let Some(ep) = parse_timestamp(val) {
+                            header_start = Some(ep);
+                        }
+                    }
+                    "samplerate" | "sampleratehz" | "samplingrate" | "samplingratehz" | "rate"
+                    | "sps" | "fs" => {
+                        if let Some(num) = first_number(val)
+                            && num > 0.0
+                        {
+                            header_rate = Some(num);
+                        }
+                    }
+                    "delta" | "dt" | "sampleinterval" => {
+                        if let Some(num) = first_number(val)
+                            && num > 0.0
+                        {
+                            header_rate = Some(1.0 / num);
+                        }
+                    }
+                    "latitude" | "lat" | "stationlat" => {
+                        if let Some(num) = first_number(val)
+                            && (-90.0..=90.0).contains(&num)
+                        {
+                            header_lat = Some(num);
+                        }
+                    }
+                    "longitude" | "lon" | "lng" | "stationlon" => {
+                        if let Some(num) = first_number(val)
+                            && (-180.0..=180.0).contains(&num)
+                        {
+                            header_lon = Some(num);
+                        }
+                    }
+                    "elevation" | "elev" | "elevationm" | "altitude" => {
+                        if let Some(num) = first_number(val) {
+                            header_elev = Some(num);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        // Split row by comma/tab/whitespace.
+        let tokens = split_row(trimmed);
+        if tokens.is_empty() {
+            continue;
+        }
+
+        // Try parsing as data row: either (ISO-timestamp, f32...) or (f64, f32...) or (f32...).
+        if let Some(t_iso) = parse_iso_timestamp(tokens[0]) {
+            let vals: Option<Vec<f32>> =
+                tokens[1..].iter().map(|s| s.parse::<f32>().ok()).collect();
+            if let Some(vals) = vals
+                && !vals.is_empty()
+            {
+                first_col_is_time = Some(true);
+                if columns.is_empty() {
+                    columns.resize_with(vals.len(), Vec::new);
+                }
+                if vals.len() == columns.len() {
+                    timestamps.push(t_iso);
+                    for (col, v) in columns.iter_mut().zip(vals) {
+                        col.push(v);
+                    }
+                }
+                continue;
+            }
+        }
+
+        if let Some(nums) = tokens
+            .iter()
+            .map(|s| s.parse::<f64>().ok())
+            .collect::<Option<Vec<f64>>>()
+        {
+            if columns.is_empty() {
+                // Decide whether col 0 is time:
+                // - Header says col 0 is Time/Sec/Timestamp, OR
+                // - 2 columns or 4 columns (Time + Z + N + E) where col 0 is monotonic/epoch.
+                let header_says_time = col_names.first().is_some_and(|h| {
+                    let l = h.to_ascii_lowercase();
+                    l.contains("time") || l == "t" || l == "sec" || l == "s" || l == "epoch"
+                });
+                let looks_time_table = header_says_time || nums.len() == 2 || nums.len() == 4;
+                first_col_is_time = Some(looks_time_table && nums.len() >= 2);
+                let data_cols = if first_col_is_time == Some(true) {
+                    nums.len() - 1
+                } else {
+                    nums.len()
+                };
+                columns.resize_with(data_cols, Vec::new);
+            }
+            if first_col_is_time == Some(true) {
+                if nums.len() == columns.len() + 1 {
+                    timestamps.push(nums[0]);
+                    for (col, &v) in columns.iter_mut().zip(&nums[1..]) {
+                        col.push(v as f32);
+                    }
+                }
+            } else if nums.len() == columns.len() {
+                for (col, &v) in columns.iter_mut().zip(&nums) {
+                    col.push(v as f32);
+                }
+            }
+            continue;
+        }
+
+        // Non-numeric row before data begins: treat as column header (`Time, U, N, E`, etc.).
+        if columns.is_empty() && tokens.len() <= 16 {
+            col_names = tokens.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+
+    if columns.is_empty() || columns[0].is_empty() {
+        return None;
+    }
+
+    // Verify if monotonic timestamps actually look like a time axis; if not, treat col 0 as data.
+    if first_col_is_time == Some(true) && timestamps.len() >= 2 {
+        let mut dts: Vec<f64> = timestamps
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .collect();
+        if dts.len() * 2 < timestamps.len().saturating_sub(1) {
+            // Column 0 is NOT monotonically increasing -> put it back as data column 0.
+            let c0: Vec<f32> = timestamps.iter().map(|&v| v as f32).collect();
+            columns.insert(0, c0);
+            timestamps.clear();
+            first_col_is_time = Some(false);
+        } else if header_rate.is_none() {
+            dts.sort_by(f64::total_cmp);
+            let med_dt = dts[dts.len() / 2];
+            if med_dt > 0.0 {
+                header_rate = Some(1.0 / med_dt);
+            }
+        }
+    }
+
+    let rate = header_rate.unwrap_or(100.0);
+    let start = if let Some(t0) = timestamps.first().copied() {
+        if t0 > 1e8 {
+            // Absolute Unix epoch seconds.
+            t0
+        } else {
+            // Relative seconds offset from header start time.
+            header_start.unwrap_or(0.0) + t0
+        }
+    } else {
+        header_start.unwrap_or(0.0)
+    };
+
+    let data_headers: Vec<&str> = if first_col_is_time == Some(true) && col_names.len() > 1 {
+        col_names[1..].iter().map(String::as_str).collect()
+    } else {
+        col_names.iter().map(String::as_str).collect()
+    };
+
+    let mut traces = Vec::with_capacity(columns.len());
+    for (idx, data) in columns.into_iter().enumerate() {
+        let col_nslc =
+            resolve_column_nslc(&net, &sta, &loc, &cha, idx, data_headers.get(idx).copied());
+        traces.push(Trace::new(col_nslc, start, rate, data));
+    }
+
+    let mut stations = Vec::new();
+    if let (Some(lat), Some(lon)) = (header_lat, header_lon) {
+        stations.push(Station::new(
+            &net,
+            &sta,
+            lat,
+            lon,
+            header_elev.unwrap_or(0.0),
+        ));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let format = match ext.as_str() {
+        "csv" => "CSV",
+        "tsv" => "TSV",
+        _ => "TXT",
+    };
+
+    Some(LoadedWaveforms {
+        format,
+        traces,
+        stations,
+    })
+}
+
+fn resolve_column_nslc(
+    net: &str,
+    sta: &str,
+    loc: &str,
+    default_cha: &str,
+    idx: usize,
+    col_header: Option<&str>,
+) -> Nslc {
+    if let Some(h) = col_header {
+        let h = h.trim();
+        // Full NSLC column name like `TW.NACB..BHZ`
+        if let Some(parsed) = Nslc::parse(h) {
+            return parsed;
+        }
+        let upper = h.to_ascii_uppercase();
+        if is_code(&upper, 3, 3) && upper != "VAL" && upper != "AMP" {
+            return Nslc::new(net, sta, loc, &upper);
+        }
+        // Component short names common in CWA / TSMIP / CSV files: Z/U/V/UD, N/NS, E/EW
+        let comp = match upper.as_str() {
+            "Z" | "U" | "V" | "UD" | "UP" | "VERT" | "VERTICAL" | "HNZ" | "HLZ" | "BHZ" | "HHZ" => {
+                Some('Z')
+            }
+            "N" | "NS" | "NORTH" | "HNN" | "HLN" | "BHN" | "HHN" => Some('N'),
+            "E" | "EW" | "EAST" | "HNE" | "HLE" | "BHE" | "HHE" => Some('E'),
+            _ => None,
+        };
+        if let Some(c) = comp {
+            return Nslc::new(net, sta, loc, &replace_component(default_cha, c));
+        }
+    }
+    let cha = match idx {
+        0 => default_cha.to_string(),
+        1 => replace_component(default_cha, 'N'),
+        2 => replace_component(default_cha, 'E'),
+        _ => format!("CH{}", idx + 1),
+    };
+    Nslc::new(net, sta, loc, &cha)
+}
+
+fn looks_like_kv_header(line: &str) -> bool {
+    let Some((k, _)) = split_kv(line) else {
+        return false;
+    };
+    let k = k.trim();
+    !k.is_empty()
+        && k.len() <= 32
+        && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && !k.contains(',')
+        && k.parse::<f64>().is_err()
+        && parse_iso_timestamp(line.split_whitespace().next().unwrap_or("")).is_none()
+}
+
+fn split_kv(line: &str) -> Option<(&str, &str)> {
+    let colon = line.find(':');
+    let eq = line.find('=');
+    let pos = match (colon, eq) {
+        (Some(c), Some(e)) => c.min(e),
+        (Some(c), None) => c,
+        (None, Some(e)) => e,
+        (None, None) => return None,
+    };
+    Some((&line[..pos], &line[pos + 1..]))
+}
+
+fn split_row(line: &str) -> Vec<&str> {
+    if line.contains(',') {
+        line.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if line.contains('\t') {
+        line.split('\t')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        line.split_whitespace().collect()
+    }
+}
+
+fn first_number(s: &str) -> Option<f64> {
+    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .find(|tok| !tok.is_empty())
+        .and_then(|tok| tok.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn parse_timestamp(s: &str) -> Option<Epoch> {
+    if let Some(ep) = parse_iso_timestamp(s) {
+        return Some(ep);
+    }
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 1e8)
+}
+
+fn parse_iso_timestamp(s: &str) -> Option<Epoch> {
+    let s = s.trim();
+    if s.len() < 10 || !s.as_bytes()[0..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_nanos_opt()? as f64 / 1e9);
+    }
+    let normalized = s.replace('/', "-").replace(' ', "T");
+    let trimmed = normalized.trim_end_matches('Z');
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%jT%H:%M:%S%.f",
+        "%Y-%jT%H:%M:%S",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            let dt = Utc.from_utc_datetime(&ndt);
+            return Some(dt.timestamp_nanos_opt()? as f64 / 1e9);
+        }
+    }
+    // Date only -> midnight UTC
+    if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let ndt = d.and_time(NaiveTime::MIN);
+        return Some(Utc.from_utc_datetime(&ndt).timestamp() as f64);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_sac_binary(le: bool, nslc: &Nslc, rate: f64, samples: &[f32]) -> Vec<u8> {
+        let mut buf = vec![0u8; SAC_HEADER_BYTES + samples.len() * 4];
+        let write_f = |buf: &mut [u8], word: usize, v: f32| {
+            let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            buf[word * 4..word * 4 + 4].copy_from_slice(&b);
+        };
+        let write_i = |buf: &mut [u8], word: usize, v: i32| {
+            let off = (70 + word) * 4;
+            let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            buf[off..off + 4].copy_from_slice(&b);
+        };
+        for w in 0..70 {
+            write_f(&mut buf, w, SAC_UNDEF_F);
+        }
+        for w in 0..40 {
+            write_i(&mut buf, w, SAC_UNDEF_I);
+        }
+        buf[440..632].fill(b' ');
+        write_f(&mut buf, 0, (1.0 / rate) as f32); // DELTA
+        write_f(&mut buf, 5, 0.5); // B
+        write_f(&mut buf, 31, 24.17); // STLA
+        write_f(&mut buf, 32, 121.59); // STLO
+        write_f(&mut buf, 33, 150.0); // STEL
+        write_i(&mut buf, 0, 2026); // NZYEAR
+        write_i(&mut buf, 1, 1); // NZJDAY
+        write_i(&mut buf, 2, 12); // NZHOUR
+        write_i(&mut buf, 3, 0); // NZMIN
+        write_i(&mut buf, 4, 0); // NZSEC
+        write_i(&mut buf, 5, 0); // NZMSEC
+        write_i(&mut buf, 6, 6); // NVHDR = 6
+        write_i(&mut buf, 9, samples.len() as i32); // NPTS
+        let write_s = |buf: &mut [u8], off: usize, s: &str| {
+            let b = s.as_bytes();
+            buf[off..off + b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
+        };
+        write_s(&mut buf, 440, &nslc.sta);
+        write_s(&mut buf, 464, &nslc.loc);
+        write_s(&mut buf, 600, &nslc.cha);
+        write_s(&mut buf, 608, &nslc.net);
+        for (i, &v) in samples.iter().enumerate() {
+            let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            let off = SAC_HEADER_BYTES + i * 4;
+            buf[off..off + 4].copy_from_slice(&b);
+        }
+        buf
+    }
+
+    #[test]
+    fn reads_miniseed_via_dispatcher() {
+        let trace = Trace::new(
+            Nslc::new("TW", "NACB", "", "BHZ"),
+            1_700_000_000.0,
+            20.0,
+            vec![1.0, 2.0, -3.0, 4.0],
+        );
+        let bytes = qn_mseed::write_traces(
+            std::slice::from_ref(&trace),
+            qn_mseed::Encoding::Steim2,
+            512,
+        )
+        .expect("encode mseed");
+        let loaded = read_waveform_file(Path::new("sample.mseed"), &bytes).expect("decode mseed");
+        assert_eq!(loaded.format, "MiniSEED");
+        assert_eq!(loaded.traces, vec![trace]);
+    }
+
+    #[test]
+    fn reads_sac_binary_little_and_big_endian_with_station_coords() {
+        let nslc = Nslc::new("TW", "NACB", "00", "BHZ");
+        let samples = vec![0.25, -0.5, 1.0, 2.5];
+        for le in [true, false] {
+            let bytes = build_sac_binary(le, &nslc, 100.0, &samples);
+            let loaded = read_waveform_file(Path::new("test.sac"), &bytes).expect("decode sac");
+            assert_eq!(loaded.format, "SAC");
+            assert_eq!(loaded.traces.len(), 1);
+            assert_eq!(loaded.traces[0].nslc, nslc);
+            assert!((loaded.traces[0].rate - 100.0).abs() < 1e-3);
+            assert_eq!(loaded.traces[0].data, samples);
+            assert_eq!(loaded.stations.len(), 1);
+            assert!((loaded.stations[0].lat - 24.17).abs() < 1e-2);
+            assert!((loaded.stations[0].lon - 121.59).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn reads_sac_alpha() {
+        let mut s = String::new();
+        // 14 float lines (DELTA = 0.05 -> 20 Hz, B = 0.0)
+        for line in 0..14 {
+            for col in 0..5 {
+                let w = line * 5 + col;
+                let v = match w {
+                    0 => 0.05,
+                    5 => 0.0,
+                    _ => -12345.0,
+                };
+                s.push_str(&format!("{v:15.7}"));
+            }
+            s.push('\n');
+        }
+        // 8 int lines (year 2026, jday 1, nvhdr 6, npts 4)
+        for line in 0..8 {
+            for col in 0..5 {
+                let w = line * 5 + col;
+                let v = match w {
+                    0 => 2026,
+                    1 => 1,
+                    2..=5 => 0,
+                    6 => 6,
+                    9 => 4,
+                    _ => -12345,
+                };
+                s.push_str(&format!("{v:10}"));
+            }
+            s.push('\n');
+        }
+        // 8 string lines
+        s.push_str("YULB    -12345          \n");
+        for _ in 0..6 {
+            s.push_str("-12345  -12345  -12345  \n");
+        }
+        s.push_str("BHZ     TW      -12345  \n");
+        s.push_str("1.0 2.0 3.0 4.0\n");
+
+        let loaded = read_waveform_file(Path::new("yulb.saca"), s.as_bytes()).expect("sac alpha");
+        assert_eq!(loaded.format, "SAC Alpha");
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("TW", "YULB", "", "BHZ"));
+        assert!((loaded.traces[0].rate - 20.0).abs() < 1e-3);
+        assert_eq!(loaded.traces[0].data, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn reads_segy_and_su() {
+        // SEG-Y with 1 IEEE float trace (format 5)
+        let mut segy = vec![0u8; 3600 + 240 + 4 * 4];
+        segy[3200 + 16..3200 + 18].copy_from_slice(&10_000u16.to_be_bytes()); // dt = 10ms -> 100 Hz
+        segy[3200 + 20..3200 + 22].copy_from_slice(&4u16.to_be_bytes()); // ns = 4
+        segy[3200 + 24..3200 + 26].copy_from_slice(&5u16.to_be_bytes()); // format = IEEE f32
+        segy[3600 + 114..3600 + 116].copy_from_slice(&4u16.to_be_bytes());
+        segy[3600 + 116..3600 + 118].copy_from_slice(&10_000u16.to_be_bytes());
+        for (i, v) in [1.5f32, -2.5, 3.5, -4.5].into_iter().enumerate() {
+            let off = 3600 + 240 + i * 4;
+            segy[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        let loaded = read_waveform_file(Path::new("TW.SSLB..HHZ.sgy"), &segy).expect("segy");
+        assert_eq!(loaded.format, "SEG-Y");
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("TW", "SSLB", "", "HHZ"));
+        assert!((loaded.traces[0].rate - 100.0).abs() < 1e-6);
+        assert_eq!(loaded.traces[0].data, vec![1.5, -2.5, 3.5, -4.5]);
+
+        // SU (little-endian 240-byte trace header + IEEE f32)
+        let mut su = vec![0u8; 240 + 3 * 4];
+        su[114..116].copy_from_slice(&3u16.to_le_bytes());
+        su[116..118].copy_from_slice(&20_000u16.to_le_bytes()); // 50 Hz
+        for (i, v) in [10.0f32, 20.0, 30.0].into_iter().enumerate() {
+            let off = 240 + i * 4;
+            su[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let loaded = read_waveform_file(Path::new("line1.su"), &su).expect("su");
+        assert_eq!(loaded.format, "SU");
+        assert!((loaded.traces[0].rate - 50.0).abs() < 1e-6);
+        assert_eq!(loaded.traces[0].data, vec![10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn reads_obspy_slist_and_tspair() {
+        let ascii = "\
+TIMESERIES TW_NACB_00_BHZ_M, 4 samples, 20 sps, 2026-12-13T08:00:00.000000, SLIST, FLOAT, COUNTS
+1.0 2.0
+3.0 4.0
+TIMESERIES TW_NACB_00_BHN_M, 2 samples, 20 sps, 2026-12-13T08:00:00.000000, TSPAIR, FLOAT, COUNTS
+2026-12-13T08:00:00.000000  -5.0
+2026-12-13T08:00:00.050000  6.0
+";
+        let loaded = read_waveform_file(Path::new("iris.ascii"), ascii.as_bytes()).expect("ascii");
+        assert_eq!(loaded.format, "ASCII");
+        assert_eq!(loaded.traces.len(), 2);
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("TW", "NACB", "00", "BHZ"));
+        assert_eq!(loaded.traces[0].data, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(loaded.traces[1].nslc, Nslc::new("TW", "NACB", "00", "BHN"));
+        assert_eq!(loaded.traces[1].data, vec![-5.0, 6.0]);
+    }
+
+    #[test]
+    fn reads_cwa_3c_txt_and_csv() {
+        let txt = "\
+# Network: TW
+# StationCode: TPUB
+# StartTime: 2026-12-13T01:02:03Z
+# SampleRate(Hz): 100
+# Latitude: 23.30
+# Longitude: 120.63
+Time  U  N  E
+0.00  1.0  2.0  3.0
+0.01  4.0  5.0  6.0
+0.02  7.0  8.0  9.0
+";
+        let loaded = read_waveform_file(Path::new("tpub.txt"), txt.as_bytes()).expect("cwa txt");
+        assert_eq!(loaded.format, "TXT");
+        assert_eq!(loaded.traces.len(), 3);
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("TW", "TPUB", "", "BHZ"));
+        assert_eq!(loaded.traces[1].nslc, Nslc::new("TW", "TPUB", "", "BHN"));
+        assert_eq!(loaded.traces[2].nslc, Nslc::new("TW", "TPUB", "", "BHE"));
+        assert_eq!(loaded.traces[0].data, vec![1.0, 4.0, 7.0]);
+        assert_eq!(loaded.stations.len(), 1);
+        assert!((loaded.stations[0].lat - 23.30).abs() < 1e-6);
+
+        let csv = "\
+timestamp,TW.KMNB..BHZ
+2026-12-13T00:00:00.000Z,10.5
+2026-12-13T00:00:00.050Z,-20.5
+2026-12-13T00:00:00.100Z,30.5
+";
+        let loaded = read_waveform_file(Path::new("kmnb.csv"), csv.as_bytes()).expect("csv");
+        assert_eq!(loaded.format, "CSV");
+        assert_eq!(loaded.traces.len(), 1);
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("TW", "KMNB", "", "BHZ"));
+        assert!((loaded.traces[0].rate - 20.0).abs() < 1e-3);
+        assert_eq!(loaded.traces[0].data, vec![10.5, -20.5, 30.5]);
+    }
+}

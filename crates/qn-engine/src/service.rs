@@ -364,12 +364,22 @@ pub enum EngineCommand {
         t1: Epoch,
         speed: f64,
     },
-    /// Load one or more local MiniSEED files into offline file mode.
+    /// Load one or more local seismic waveform files (MiniSEED, SAC, SEG-Y,
+    /// SU, ObsPy ASCII, CWA/GDMS TXT, CSV) into offline file mode.
     /// When `append` is false, replaces any previously loaded files and clears
     /// the workspace; when true, merges the new traces into the current set.
     LoadMseed {
         paths: Vec<PathBuf>,
         append: bool,
+        fallback_stations: Vec<Station>,
+    },
+    /// Fetch historical 3-C waveforms from an FDSN server for `[t0, t1]`
+    /// (up to 6 hours) in History mode, without opening a live SeedLink stream.
+    FetchHistory {
+        fdsn_url: Option<String>,
+        t0: Epoch,
+        t1: Epoch,
+        channels: Vec<Nslc>,
         fallback_stations: Vec<Station>,
     },
     Shutdown,
@@ -443,7 +453,7 @@ pub struct CatalogView {
     pub message: Option<MessageView>,
 }
 
-/// Summary of MiniSEED files currently loaded in an offline file-mode engine.
+/// Summary of waveform files currently loaded in an offline file-mode engine.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MseedLoadedView {
     pub files: Vec<String>,
@@ -451,6 +461,18 @@ pub struct MseedLoadedView {
     pub t0: Epoch,
     pub t1: Epoch,
     pub traces: usize,
+}
+
+/// Historical FDSN fetch state in History mode.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HistoryView {
+    /// `idle`, `loading`, `ready`, or `error`.
+    pub state: String,
+    pub t0: Option<Epoch>,
+    pub t1: Option<Epoch>,
+    pub channels: Vec<Nslc>,
+    pub traces: usize,
+    pub error: Option<String>,
 }
 
 /// What the engine tells the app. `DataChanged` and `CoverageChanged` are
@@ -494,8 +516,10 @@ pub enum EngineEvent {
     MonitorPicks(Vec<MonitorPickItem>),
     /// gdms-eq arrival location circles for the newest active automatic event.
     MonitorCircles(Option<MonitorCirclesView>),
-    /// Local MiniSEED files were loaded in offline file mode.
+    /// Local waveform files were loaded in offline file mode.
     MseedLoaded(MseedLoadedView),
+    /// Historical FDSN fetch state changed in History mode.
+    HistoryState(HistoryView),
     Stats(LinkStats),
     /// A failure worth logging. Repeated failures inside [`EngineConfig::problem_interval`]
     /// are counted and folded into the next line.
@@ -694,6 +718,24 @@ impl Drop for EngineHandle {
     }
 }
 
+fn station_query_for(channels: &[Nslc]) -> Option<StationQuery> {
+    if channels.is_empty() {
+        return None;
+    }
+    let mut nets: Vec<String> = channels.iter().map(|n| n.net.clone()).collect();
+    let mut stas: Vec<String> = channels.iter().map(|n| n.sta.clone()).collect();
+    nets.sort();
+    nets.dedup();
+    stas.sort();
+    stas.dedup();
+    Some(StationQuery {
+        network: Some(nets.join(",")),
+        station: Some(stas.join(",")),
+        channel: Some("BH?".into()),
+        ..StationQuery::default()
+    })
+}
+
 /// `TW.*.*.BH?` or `IU.TATO.00.BH?`. Other networks, location `10`, and
 /// non-broadband channels are left out.
 pub fn is_taiwan_stream(n: &Nslc) -> bool {
@@ -798,6 +840,15 @@ enum Job {
         client: Box<FdsnClient>,
         query: EventQuery,
     },
+    HistoryFetch {
+        seq: u64,
+        client: Box<FdsnClient>,
+        t0: Epoch,
+        t1: Epoch,
+        reqs: Vec<DataRequest>,
+        station_query: Option<StationQuery>,
+        fallback_stations: Vec<Station>,
+    },
 }
 
 struct ActiveJob {
@@ -883,6 +934,14 @@ enum JobOut {
         id: u64,
         result: Result<Vec<EventSummary>, String>,
     },
+    HistoryFetch {
+        seq: u64,
+        t0: Epoch,
+        t1: Epoch,
+        traces: Result<Vec<Trace>, String>,
+        stations: Vec<Station>,
+        fallback_stations: Vec<Station>,
+    },
 }
 
 fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
@@ -912,6 +971,28 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                 id,
                 result: client.events(&query).map_err(|err| err.to_string()),
             },
+            Job::HistoryFetch {
+                seq,
+                client,
+                t0,
+                t1,
+                reqs,
+                station_query,
+                fallback_stations,
+            } => {
+                let traces = client.dataselect(&reqs).map_err(|err| err.to_string());
+                let stations = station_query
+                    .and_then(|q| client.stations(&q).ok())
+                    .unwrap_or_default();
+                JobOut::HistoryFetch {
+                    seq,
+                    t0,
+                    t1,
+                    traces,
+                    stations,
+                    fallback_stations,
+                }
+            }
         };
         if tx.send(out).is_err() {
             break;
@@ -1033,6 +1114,7 @@ struct Actor {
     offline_files: Vec<String>,
     offline_span: Option<(Epoch, Epoch)>,
     offline_traces: usize,
+    history_seq: u64,
 }
 
 impl Actor {
@@ -1104,6 +1186,7 @@ impl Actor {
             offline_files: Vec::new(),
             offline_span: None,
             offline_traces: 0,
+            history_seq: 0,
         }
     }
 
@@ -1361,6 +1444,13 @@ impl Actor {
                 append,
                 fallback_stations,
             } => self.load_mseed(paths, append, fallback_stations),
+            EngineCommand::FetchHistory {
+                fdsn_url,
+                t0,
+                t1,
+                channels,
+                fallback_stations,
+            } => self.fetch_history(fdsn_url, t0, t1, channels, fallback_stations),
             EngineCommand::Shutdown => self.quit = true,
         }
     }
@@ -1416,6 +1506,7 @@ impl Actor {
         self.store.set_live(Vec::<Nslc>::new());
 
         let mut decoded: Vec<Trace> = Vec::new();
+        let mut decoded_stations: Vec<Station> = Vec::new();
         let mut loaded_names: Vec<String> = Vec::new();
         for path in &paths {
             let label = path
@@ -1423,15 +1514,16 @@ impl Actor {
                 .and_then(|s| s.to_str())
                 .map_or_else(|| path.display().to_string(), str::to_string);
             match std::fs::read(path) {
-                Ok(bytes) => match qn_mseed::read_traces(&bytes) {
-                    Ok(traces) if !traces.is_empty() => {
-                        decoded.extend(traces);
+                Ok(bytes) => match crate::waveform_io::read_waveform_file(path, &bytes) {
+                    Ok(loaded) if !loaded.traces.is_empty() => {
+                        decoded.extend(loaded.traces);
+                        decoded_stations.extend(loaded.stations);
                         loaded_names.push(label);
                     }
-                    Ok(_) => self.problem(format!("MiniSEED {label}: no waveform records")),
-                    Err(err) => self.problem(format!("MiniSEED {label}: {err}")),
+                    Ok(_) => self.problem(format!("{label}: no waveform records")),
+                    Err(err) => self.problem(format!("{label}: {err}")),
                 },
-                Err(err) => self.problem(format!("MiniSEED {label}: {err}")),
+                Err(err) => self.problem(format!("{label}: {err}")),
             }
         }
         if decoded.is_empty() {
@@ -1487,8 +1579,9 @@ impl Actor {
         }
         self.offline_span = Some((min_t, max_t));
 
-        // Merge station metadata: existing stations + live fallback + bundled GDMS stations.
-        let mut hints = self.stations.clone();
+        // Merge station metadata: file header coords + existing stations + live fallback + bundled GDMS stations.
+        let mut hints = decoded_stations;
+        hints.extend(self.stations.clone());
         hints.extend(fallback_stations);
         self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
         self.stations_pending = false;
@@ -1520,6 +1613,195 @@ impl Actor {
             self.emit_event();
             self.emit_frames();
         }
+    }
+
+    fn fetch_history(
+        &mut self,
+        fdsn_url: Option<String>,
+        t0: Epoch,
+        t1: Epoch,
+        channels: Vec<Nslc>,
+        fallback_stations: Vec<Station>,
+    ) {
+        const HISTORY_MAX_S: f64 = 6.0 * 3600.0;
+        const HISTORY_MARGIN_S: f64 = 30.0;
+
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            self.emit(EngineEvent::HistoryState(HistoryView {
+                state: "error".into(),
+                t0: None,
+                t1: None,
+                channels: Vec::new(),
+                traces: 0,
+                error: Some("invalid time range".into()),
+            }));
+            return;
+        }
+        if t1 - t0 > HISTORY_MAX_S {
+            self.emit(EngineEvent::HistoryState(HistoryView {
+                state: "error".into(),
+                t0: Some(t0),
+                t1: Some(t1),
+                channels: Vec::new(),
+                traces: 0,
+                error: Some("time span exceeds 6 hours".into()),
+            }));
+            return;
+        }
+
+        self.stop_link();
+        self.offline_mode = true;
+        self.store.set_offline(true);
+        self.store.set_live(Vec::<Nslc>::new());
+        self.abandon_job();
+
+        let base = fdsn_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| SourceConfig::taiwan().fdsn);
+        let client =
+            FdsnClient::new(&base).with_timeout(self.cfg.fdsn_timeout.max(Duration::from_secs(60)));
+        let list = if channels.is_empty() {
+            taiwan_fallback_streams()
+        } else {
+            channels
+        };
+        let reqs: Vec<DataRequest> = list
+            .iter()
+            .map(|n| DataRequest::from_nslc(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S))
+            .collect();
+        let station_query = station_query_for(&list);
+
+        self.history_seq = self.history_seq.wrapping_add(1);
+        let seq = self.history_seq;
+        self.emit(EngineEvent::HistoryState(HistoryView {
+            state: "loading".into(),
+            t0: Some(t0),
+            t1: Some(t1),
+            channels: Vec::new(),
+            traces: 0,
+            error: None,
+        }));
+        if self
+            .jobs
+            .send(Job::HistoryFetch {
+                seq,
+                client: Box::new(client),
+                t0,
+                t1,
+                reqs,
+                station_query,
+                fallback_stations,
+            })
+            .is_err()
+        {
+            self.emit(EngineEvent::HistoryState(HistoryView {
+                state: "error".into(),
+                t0: Some(t0),
+                t1: Some(t1),
+                channels: Vec::new(),
+                traces: 0,
+                error: Some("archive workers have stopped".into()),
+            }));
+        }
+    }
+
+    fn on_history_fetch(
+        &mut self,
+        seq: u64,
+        t0: Epoch,
+        t1: Epoch,
+        traces: Result<Vec<Trace>, String>,
+        fetched_stations: Vec<Station>,
+        fallback_stations: Vec<Station>,
+    ) {
+        if seq != self.history_seq {
+            return;
+        }
+        let decoded = match traces {
+            Ok(list) if !list.is_empty() => list,
+            Ok(_) => {
+                self.emit(EngineEvent::HistoryState(HistoryView {
+                    state: "error".into(),
+                    t0: Some(t0),
+                    t1: Some(t1),
+                    channels: Vec::new(),
+                    traces: 0,
+                    error: Some("no waveform data available in this time range".into()),
+                }));
+                return;
+            }
+            Err(err) => {
+                self.problem(format!("history fetch failed: {err}"));
+                self.emit(EngineEvent::HistoryState(HistoryView {
+                    state: "error".into(),
+                    t0: Some(t0),
+                    t1: Some(t1),
+                    channels: Vec::new(),
+                    traces: 0,
+                    error: Some(err),
+                }));
+                return;
+            }
+        };
+
+        self.abandon_job();
+        self.store.clear();
+        self.subscribed.clear();
+        self.stations.clear();
+        self.offline_files.clear();
+        self.offline_span = Some((t0, t1));
+        self.offline_traces = 0;
+        self.session.clear_workspace();
+
+        let now = self.clock.now();
+        let mut rates: HashMap<Nslc, f64> = HashMap::new();
+        for trace in decoded {
+            if trace.data.is_empty() || !trace.start.is_finite() || !trace.rate.is_finite() {
+                continue;
+            }
+            let nslc = trace.nslc.clone();
+            let s0 = trace.start;
+            let s1 = trace.end_exclusive();
+            rates.entry(nslc.clone()).or_insert(trace.rate);
+            self.viewports.note_samples(&nslc, s0, s1);
+            self.helicorders.note_samples(&nslc, s0, s1);
+            self.store.insert_live(trace, now);
+            self.dirty.insert(nslc.clone());
+            if !self.subscribed.contains(&nslc) {
+                self.subscribed.push(nslc);
+            }
+            self.offline_traces += 1;
+        }
+        sort_unique(&mut self.subscribed);
+
+        let mut hints = fetched_stations;
+        hints.extend(fallback_stations);
+        self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
+        self.stations_pending = false;
+        self.coverage_dirty = true;
+
+        self.emit(EngineEvent::StationsUpdated {
+            stations: self.stations.clone(),
+        });
+        let nslcs: Vec<Nslc> = self.dirty.iter().cloned().collect();
+        let version = nslcs
+            .iter()
+            .filter_map(|n| self.store.buffer(n).map(qn_core::TraceBuffer::version))
+            .max()
+            .unwrap_or(0);
+        self.dirty.clear();
+        if !nslcs.is_empty() {
+            self.emit(EngineEvent::DataChanged { nslcs, version });
+        }
+        self.emit(EngineEvent::HistoryState(HistoryView {
+            state: "ready".into(),
+            t0: Some(t0),
+            t1: Some(t1),
+            channels: self.subscribed.clone(),
+            traces: self.offline_traces,
+            error: None,
+        }));
+        self.event_replaced();
     }
 
     fn disconnect(&mut self) {
@@ -1587,6 +1869,14 @@ impl Actor {
             JobOut::Stations { generation, result } => self.on_stations(generation, result),
             JobOut::Discover { generation, result } => self.on_discover(generation, result),
             JobOut::Catalog { id, result } => self.on_catalog(id, result),
+            JobOut::HistoryFetch {
+                seq,
+                t0,
+                t1,
+                traces,
+                stations,
+                fallback_stations,
+            } => self.on_history_fetch(seq, t0, t1, traces, stations, fallback_stations),
         }
     }
 
@@ -1942,20 +2232,8 @@ impl Actor {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if self.subscribed.is_empty() {
+        let Some(query) = station_query_for(&self.subscribed) else {
             return;
-        }
-        let mut nets: Vec<String> = self.subscribed.iter().map(|n| n.net.clone()).collect();
-        let mut stas: Vec<String> = self.subscribed.iter().map(|n| n.sta.clone()).collect();
-        nets.sort();
-        nets.dedup();
-        stas.sort();
-        stas.dedup();
-        let query = StationQuery {
-            network: Some(nets.join(",")),
-            station: Some(stas.join(",")),
-            channel: Some("BH?".into()),
-            ..StationQuery::default()
         };
         self.stations_pending = true;
         if self

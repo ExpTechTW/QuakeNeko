@@ -156,6 +156,14 @@ export class BridgeEngine implements EngineClient {
     return this.call("open_file_window", {})
   }
 
+  openHistoryWindow(): Promise<void> {
+    return this.call("open_history_window", {})
+  }
+
+  fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void> {
+    return this.call("fetch_history", { t0, t1, fdsnUrl: fdsnUrl ?? null })
+  }
+
   async pickMseedFiles(append = false): Promise<number> {
     const value = await this.request("pick_mseed_files", { append })
     return typeof value === "number" ? value : 0

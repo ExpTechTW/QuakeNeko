@@ -3,9 +3,11 @@ import { Menu } from "@base-ui/react/menu"
 import {
   ArrowUpCircleIcon,
   ChevronDownIcon,
+  DownloadIcon,
   FilePlus2Icon,
   FileUpIcon,
   FolderOpenIcon,
+  HistoryIcon,
   KeyboardIcon,
   SearchIcon,
   SettingsIcon,
@@ -13,6 +15,9 @@ import {
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Input } from "@/components/ui/input.tsx"
+import { Spinner } from "@/components/ui/spinner.tsx"
+import { localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
@@ -51,10 +56,18 @@ export function TopBar() {
             "inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 text-[10px] font-medium whitespace-nowrap",
             mode === "live"
               ? "border-live/40 bg-live/10 text-live"
-              : "border-accent/40 bg-accent/10 text-accent"
+              : mode === "history"
+                ? "border-phase-p/40 bg-phase-p/10 text-phase-p"
+                : "border-accent/40 bg-accent/10 text-accent"
           )}
         >
-          {t(mode === "live" ? "mode.live" : "mode.file")}
+          {t(
+            mode === "live"
+              ? "mode.live"
+              : mode === "history"
+                ? "mode.history"
+                : "mode.file"
+          )}
         </span>
       </div>
       {mode === "live" ? (
@@ -75,7 +88,23 @@ export function TopBar() {
             <FolderOpenIcon className="size-3" />
             {t("mode.open_file")}
           </Button>
+          <Button
+            data-ui="control"
+            data-open-history-window
+            size="xs"
+            variant="outline"
+            className="shrink-0 gap-1"
+            title={t("mode.open_history_tip")}
+            onClick={() => {
+              void engine.openHistoryWindow().catch(() => undefined)
+            }}
+          >
+            <HistoryIcon className="size-3" />
+            {t("mode.open_history")}
+          </Button>
         </>
+      ) : mode === "history" ? (
+        <HistoryQueryBar />
       ) : (
         <>
           <Button
@@ -329,6 +358,140 @@ function TimeField() {
         >
           {t("top.goto_invalid")}
         </p>
+      ) : null}
+    </div>
+  )
+}
+
+const HISTORY_SPANS = [
+  { secs: 300, key: "history.span_5m" },
+  { secs: 600, key: "history.span_10m" },
+  { secs: 1800, key: "history.span_30m" },
+  { secs: 3600, key: "history.span_1h" },
+  { secs: 7200, key: "history.span_2h" },
+] as const
+
+function formatLocalInput(epoch: number, offsetSeconds: number): string {
+  const stamp = localStamp(epoch, offsetSeconds)
+  return stamp === "\u2014" ? "" : stamp
+}
+
+/** History-mode query bar: start time + duration -> fetch 3-C waveforms from FDSN. */
+function HistoryQueryBar() {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  const engine = useEngine()
+  const now = useEngineNow()
+  const history = useSessionSelector((state) => state.history)
+  const [spanS, setSpanS] = useState<number>(600)
+  const [startText, setStartText] = useState<string>(() =>
+    formatLocalInput(Math.floor(now()) - 690, offsetSeconds)
+  )
+  const [invalid, setInvalid] = useState(false)
+  const loading = history?.state === "loading"
+
+  useEffect(() => {
+    if (history?.t0 !== null && history?.t0 !== undefined) {
+      setStartText(formatLocalInput(history.t0, offsetSeconds))
+      if (history.t1 !== null && history.t1 > history.t0) {
+        const diff = Math.round(history.t1 - history.t0)
+        if (HISTORY_SPANS.some((s) => s.secs === diff)) {
+          setSpanS(diff)
+        }
+      }
+    }
+  }, [history?.t0, history?.t1, offsetSeconds])
+
+  function submit() {
+    const clock = Math.floor(now())
+    const parsed = parseTimeInput(startText, clock, offsetSeconds)
+    if (parsed === null || !Number.isFinite(parsed)) {
+      setInvalid(true)
+      return
+    }
+    setInvalid(false)
+    const t0 = parsed
+    const t1 = Math.min(clock, t0 + spanS)
+    if (t1 <= t0) {
+      setInvalid(true)
+      return
+    }
+    void engine.fetchHistory(t0, t1).catch(() => undefined)
+  }
+
+  return (
+    <div className="flex min-w-0 items-center gap-1.5">
+      <Input
+        data-ui="control"
+        data-history-start
+        aria-label={t("history.start_time")}
+        aria-invalid={invalid}
+        value={startText}
+        placeholder="YYYY-MM-DD HH:MM:SS"
+        className={cn(
+          "h-[22px] w-44 font-mono text-[11px]",
+          invalid && "border-danger"
+        )}
+        onChange={(ev) => {
+          setStartText(ev.target.value)
+          setInvalid(false)
+        }}
+        onKeyDown={(ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault()
+            submit()
+          }
+        }}
+      />
+      <select
+        data-ui="control"
+        data-history-span
+        aria-label={t("history.duration")}
+        value={spanS}
+        onChange={(ev) => setSpanS(Number(ev.target.value))}
+        className="h-[22px] rounded-[3px] border border-input bg-panel px-1.5 text-[11px] text-foreground outline-none focus-visible:border-accent"
+      >
+        {HISTORY_SPANS.map((opt) => (
+          <option key={opt.secs} value={opt.secs}>
+            {t(opt.key)}
+          </option>
+        ))}
+      </select>
+      <Button
+        data-ui="control"
+        data-history-fetch
+        size="xs"
+        variant="default"
+        disabled={loading}
+        className="shrink-0 gap-1"
+        onClick={submit}
+      >
+        {loading ? (
+          <Spinner className="size-3" />
+        ) : (
+          <DownloadIcon className="size-3" />
+        )}
+        {loading ? t("history.loading_short") : t("history.fetch")}
+      </Button>
+      {history?.state === "ready" ? (
+        <span
+          data-ui="label"
+          data-history-summary
+          className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
+        >
+          {fill(t("history.loaded_summary"), {
+            channels: String(history.channels.length),
+          })}
+        </span>
+      ) : history?.state === "error" && history.error ? (
+        <span
+          data-ui="label"
+          data-history-error
+          className="min-w-0 truncate text-[11px] text-danger"
+          title={history.error}
+        >
+          {history.error}
+        </span>
       ) : null}
     </div>
   )

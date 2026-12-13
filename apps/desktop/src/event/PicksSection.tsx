@@ -60,9 +60,12 @@ export function PicksSection({
   const actions = useActions()
   const mode = useAppMode()
   const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
   const store = useWorkspaceStore()
   const now = useEngineNow()
-  const showAutoPick = mode === "file" && mseed !== null
+  const showAutoPick =
+    (mode === "file" && mseed !== null) ||
+    (mode === "history" && history?.state === "ready")
   const waveRows = useWorkspace((state) => state.rows)
   const waveWindow = useWorkspace((state) => state.window)
   const method = useWorkspace((state) => state.prefs.method)

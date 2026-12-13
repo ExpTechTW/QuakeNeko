@@ -31,7 +31,7 @@ export function TopPane({
 }) {
   const mode = useAppMode()
   const top = useWorkspace((state) => state.top)
-  const effectiveTab: TopTab = mode === "file" ? "map" : top.tab
+  const effectiveTab: TopTab = mode !== "live" ? "map" : top.tab
   // The map is costly to build: once shown it stays mounted, hidden when unused.
   const [mapMounted, setMapMounted] = useState(
     effectiveTab === "map" && !top.collapsed
@@ -77,8 +77,8 @@ function TabSwitch() {
   const mode = useAppMode()
   const actions = useActions()
   const top = useWorkspace((state) => state.top)
-  const tabs = mode === "file" ? TABS.filter((item) => item.id === "map") : TABS
-  const activeTab: TopTab = mode === "file" ? "map" : top.tab
+  const tabs = mode !== "live" ? TABS.filter((item) => item.id === "map") : TABS
+  const activeTab: TopTab = mode !== "live" ? "map" : top.tab
   return (
     <div
       role="group"

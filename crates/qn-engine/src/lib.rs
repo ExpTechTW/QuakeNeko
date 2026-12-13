@@ -17,6 +17,7 @@ mod spectro;
 mod store;
 pub mod time_axis;
 mod viewport;
+pub mod waveform_io;
 mod workspace;
 mod xy;
 
@@ -55,8 +56,8 @@ pub use workspace::{SAME_PICK_S, Workspace, WsEvent, WsPick};
 
 pub use service::{
     CatalogItem, CatalogView, ChannelLatency, Engine, EngineClock, EngineCommand, EngineConfig,
-    EngineEvent, EngineHandle, EngineStopped, Inspect, LinkPhase, LinkStats, ManualClock,
-    MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, is_taiwan_stream, taiwan_bhz,
+    EngineEvent, EngineHandle, EngineStopped, HistoryView, Inspect, LinkPhase, LinkStats,
+    ManualClock, MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, is_taiwan_stream, taiwan_bhz,
     taiwan_fallback_streams,
 };
 pub use store::{

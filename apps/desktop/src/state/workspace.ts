@@ -349,18 +349,38 @@ function withSlice<K extends keyof WorkspaceState>(
 
 // ---------------------------------------------------------------- actions
 
+/** The unified view kind shared by the wave pane rows (majority, else first, else `"wave"`). */
+export function activeRowKind(rows: readonly WaveRow[]): RowKind {
+  if (rows.length === 0) {
+    return "wave"
+  }
+  const counts = new Map<RowKind, number>()
+  let best: RowKind = rows[0]!.kind
+  let bestCount = 0
+  for (const row of rows) {
+    const next = (counts.get(row.kind) ?? 0) + 1
+    counts.set(row.kind, next)
+    if (next > bestCount) {
+      best = row.kind
+      bestCount = next
+    }
+  }
+  return best
+}
+
 /** Appends the channels not shown yet, in the given order. */
 function addRows(
   state: WorkspaceState,
   nslcs: string[],
-  kind: RowKind = "wave"
+  kind?: RowKind
 ): WorkspaceState {
+  const rowKind = kind ?? activeRowKind(state.rows)
   const present = new Set(state.rows.map((row) => row.nslc))
   const added: WaveRow[] = []
   for (const nslc of nslcs) {
     if (!present.has(nslc)) {
       present.add(nslc)
-      added.push({ nslc, kind })
+      added.push({ nslc, kind: rowKind })
     }
   }
   if (added.length === 0) {
@@ -435,6 +455,19 @@ function setKind(
     ...state,
     rows: state.rows.map((row) =>
       targets.has(row.nslc) ? { ...row, kind } : row
+    ),
+  }
+}
+
+/** Switches every wave row uniformly to `kind`. */
+function setAllKind(state: WorkspaceState, kind: RowKind): WorkspaceState {
+  if (!state.rows.some((row) => row.kind !== kind)) {
+    return state
+  }
+  return {
+    ...state,
+    rows: state.rows.map((row) =>
+      row.kind === kind ? row : { ...row, kind }
     ),
   }
 }
@@ -801,6 +834,7 @@ export const actions = {
   toggleRows,
   moveRow,
   setKind,
+  setAllKind,
   select,
   selectAll,
   clearSelection,
@@ -921,6 +955,12 @@ function readRows(value: unknown): WaveRow[] | null {
     if (!seen.has(nslc)) {
       seen.add(nslc)
       rows.push({ nslc, kind: kind as RowKind })
+    }
+  }
+  if (rows.length > 1) {
+    const unified = activeRowKind(rows)
+    if (rows.some((row) => row.kind !== unified)) {
+      return rows.map((row) => ({ ...row, kind: unified }))
     }
   }
   return rows

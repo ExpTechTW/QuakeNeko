@@ -2,17 +2,23 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 
+import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import type { Station } from "@/engine/client.ts"
+import { replaceRows } from "@/event/load.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   useActions,
   useLocale,
   useSessionSelector,
   useWorkspace,
+  useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { cn } from "cn"
 import {
+  allChannelsOf,
+  allChannelsShown,
+  allVerticalsOf,
   channelsOf,
   filterStations,
   instrumentsOf,
@@ -30,9 +36,19 @@ import { StationMenuItems } from "./StationMenu.tsx"
 export function ChannelsTab() {
   const { t } = useLocale()
   const actions = useActions()
+  const store = useWorkspaceStore()
   const stations = useSessionSelector((state) => state.stations)
   const rows = useWorkspace((state) => state.rows)
   const [query, setQuery] = useState("")
+  const allChannels = useMemo(() => allChannelsOf(stations), [stations])
+  const allVerticals = useMemo(() => allVerticalsOf(stations), [stations])
+  const allShown = useMemo(
+    () => allChannelsShown(rows, stations),
+    [rows, stations]
+  )
+  const canToggleAll =
+    allChannels.length > 0 &&
+    (!allShown || allVerticals.length < allChannels.length)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [closedNets, setClosedNets] = useState<Set<string>>(() => new Set())
   const [menuStation, setMenuStation] = useState<Station | null>(null)
@@ -95,7 +111,7 @@ export function ChannelsTab() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="shrink-0 p-1.5">
+      <div className="flex shrink-0 items-center gap-1 p-1.5">
         <Input
           data-ui="control"
           data-channel-search
@@ -103,6 +119,35 @@ export function ChannelsTab() {
           placeholder={t("sources.search_hint")}
           onChange={(change) => setQuery(change.target.value)}
         />
+        <Button
+          data-ui="control"
+          data-channels-toggle-all
+          size="xs"
+          variant={allShown ? "secondary" : "outline"}
+          aria-pressed={allShown}
+          disabled={!canToggleAll}
+          title={
+            allChannels.length === 0
+              ? t("wave.all_channels_empty")
+              : allShown
+                ? t("wave.all_channels_off_tip")
+                : t("wave.all_channels_on_tip")
+          }
+          onClick={() => {
+            if (allChannels.length === 0) {
+              return
+            }
+            const target =
+              allShown &&
+              allVerticals.length > 0 &&
+              allVerticals.length < allChannels.length
+                ? allVerticals
+                : allChannels
+            store.update((state) => replaceRows(state, target))
+          }}
+        >
+          {allShown ? t("wave.all_channels_only_z") : t("wave.all_channels")}
+        </Button>
       </div>
       <ContextMenu.Root>
         <ContextMenu.Trigger

@@ -1,5 +1,9 @@
 import type { EventView, Station } from "@/engine/client.ts"
-import type { WaveRow, WorkspaceState } from "@/state/workspace.ts"
+import {
+  activeRowKind,
+  type WaveRow,
+  type WorkspaceState,
+} from "@/state/workspace.ts"
 import { stationKey } from "./format.ts"
 
 /**
@@ -157,21 +161,22 @@ export function loadWindow(
 }
 
 /**
- * Replaces the wave rows with `nslcs` (deduplicated, in order). A channel
- * that was already a row keeps its view kind; selection and anchor drop
- * what is gone. Returns `state` when nothing changes.
+ * Replaces the wave rows with `nslcs` (deduplicated, in order). Every row
+ * shares the workspace's active view kind so the wave pane never mixes
+ * waveforms and spectrograms; selection and anchor drop what is gone.
+ * Returns `state` when nothing changes.
  */
 export function replaceRows(
   state: WorkspaceState,
   nslcs: string[]
 ): WorkspaceState {
-  const kinds = new Map(state.rows.map((row) => [row.nslc, row.kind]))
+  const kind = activeRowKind(state.rows)
   const seen = new Set<string>()
   const rows: WaveRow[] = []
   for (const nslc of nslcs) {
     if (!seen.has(nslc)) {
       seen.add(nslc)
-      rows.push({ nslc, kind: kinds.get(nslc) ?? "wave" })
+      rows.push({ nslc, kind })
     }
   }
   const same =

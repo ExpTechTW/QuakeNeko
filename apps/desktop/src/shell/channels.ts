@@ -1,5 +1,5 @@
 import type { Station } from "@/engine/client.ts"
-import { nslcKey } from "@/state/workspace.ts"
+import { nslcKey, type WaveRow } from "@/state/workspace.ts"
 
 export interface Component {
   /** The last letter of the channel code: Z, N, E, 1, 2… */
@@ -83,6 +83,51 @@ export function channelsOf(station: Station): string[] {
   return instrumentsOf(station).flatMap((instrument) =>
     instrument.components.map((item) => item.nslc)
   )
+}
+
+/** Every unique channel across all stations, ordered per station (Z, N, E). */
+export function allChannelsOf(stations: readonly Station[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const station of stations) {
+    for (const nslc of channelsOf(station)) {
+      if (!seen.has(nslc)) {
+        seen.add(nslc)
+        out.push(nslc)
+      }
+    }
+  }
+  return out
+}
+
+/** One vertical (`Z`) channel per station (falling back to first channel). */
+export function allVerticalsOf(stations: readonly Station[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const station of stations) {
+    const verts = verticalsOf(station)
+    const chosen = verts.length > 0 ? verts : channelsOf(station).slice(0, 1)
+    for (const nslc of chosen) {
+      if (!seen.has(nslc)) {
+        seen.add(nslc)
+        out.push(nslc)
+      }
+    }
+  }
+  return out
+}
+
+/** True when every available station channel is currently displayed in `rows`. */
+export function allChannelsShown(
+  rows: readonly WaveRow[],
+  stations: readonly Station[]
+): boolean {
+  const all = allChannelsOf(stations)
+  if (all.length === 0) {
+    return false
+  }
+  const shown = new Set(rows.map((row) => row.nslc))
+  return all.every((nslc) => shown.has(nslc))
 }
 
 /** Stations grouped by network, networks in first-seen order. */

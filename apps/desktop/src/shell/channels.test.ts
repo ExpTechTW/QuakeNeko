@@ -2,6 +2,9 @@ import { expect, it } from "vitest"
 
 import type { Station } from "@/engine/client.ts"
 import {
+  allChannelsOf,
+  allChannelsShown,
+  allVerticalsOf,
   channelsOf,
   filterStations,
   instrumentsOf,
@@ -94,4 +97,32 @@ it("searches code, name and channel", () => {
   expect(filterStations(all, "kinmen")).toEqual([kmnb])
   expect(filterStations(all, "lh2")).toEqual([tato])
   expect(filterStations(all, "00 bhz")).toEqual([tato])
+})
+
+it("collects all channels, all verticals, and detects full channel display", () => {
+  const stations = [nacb, tato, kmnb]
+  const all = allChannelsOf(stations)
+  expect(all).toEqual([
+    "TW.NACB..BHZ",
+    "TW.NACB..BHN",
+    "TW.NACB..BHE",
+    "TW.NACB..HHZ",
+    "TW.NACB..HH1",
+    "IU.TATO.10.LH2",
+    "IU.TATO.00.BHZ",
+  ])
+  expect(allVerticalsOf(stations)).toEqual(["TW.NACB..BHZ", "IU.TATO.00.BHZ"])
+  expect(
+    allChannelsShown(
+      allVerticalsOf(stations).map((nslc) => ({ nslc, kind: "wave" })),
+      stations
+    )
+  ).toBe(false)
+  expect(
+    allChannelsShown(
+      all.map((nslc) => ({ nslc, kind: "spectrogram" })),
+      stations
+    )
+  ).toBe(true)
+  expect(allChannelsShown([], [])).toBe(false)
 })
