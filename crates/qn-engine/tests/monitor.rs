@@ -1111,9 +1111,9 @@ fn sta_trigger_wakes_after_5s_and_defers_next_30s_periodic_cycle() {
     let burst = |sta: &str| {
         let nslc = Nslc::new("TW", sta, "", "BHZ");
         let mut tr = noise(&nslc, NOW, NOW + 6.0, 99);
-        for k in 40..80 {
-            let dt = (k - 40) as f64 / 20.0;
-            tr.data[k] += (5000.0 * (2.0 * std::f64::consts::PI * 5.0 * dt).sin()) as f32;
+        for (i, sample) in tr.data[40..80].iter_mut().enumerate() {
+            let dt = i as f64 / 20.0;
+            *sample += (5000.0 * (2.0 * std::f64::consts::PI * 5.0 * dt).sin()) as f32;
         }
         tr
     };
