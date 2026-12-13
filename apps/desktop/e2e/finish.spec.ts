@@ -2,171 +2,228 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import { assertLayout } from "./overlap.ts"
+import {
+  assertShellLayout,
+  FIXTURE_NOW,
+  leftTab,
+  LOCALES,
+  openShell,
+  origin,
+  pick,
+  pushEvent,
+  pushNotice,
+  pushProblem,
+  rowPoint,
+  SHOTS,
+} from "./helpers-shell.ts"
 
-const shots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-finish`
+// The status bar (docs/DESIGN.md "Status bar") and the Log tab it opens:
+// cursor readout, S−P, event summary, problems badge, link stats, clocks, NTP.
 
-const STATIONS = ["KMNB", "NACB", "SSLB", "TPUB", "TWGB", "YHNB", "YULB", "TATO"]
+const shots = `${SHOTS}/shots-status-v2`
 
-function event(extra: Record<string, unknown>) {
-  return {
-    mode: "analyze",
-    window: { t0: 1_700_000_000, t1: 1_700_000_120 },
-    channels: [],
-    picks: [],
-    origin: null,
-    magnitudes: [],
-    start: null,
-    prerequisites: { locate: null, autopick: null, magnitudes: null },
-    pending: null,
-    message: null,
-    rejected: null,
-    associated: null,
-    tables: { requested: 0, ready: 0, pending: 0, building: 0, failed: 0 },
-    fallback_1d: false,
-    ...extra,
-  }
-}
+const readout = (page: Page) => page.locator("[data-readout=status]")
 
-function pick(index: number) {
-  return {
-    nslc: "TW.NACB..BHZ",
-    phase: "P",
-    time: 1_700_000_000 + index,
-    uncertainty: null,
-    weight: 1,
-    polarity: "",
-    source: "manual",
-  }
-}
-
-const origin = {
-  time: 1_700_000_010,
-  lat: 23.5,
-  lon: 121.5,
-  depth_km: 10,
-  rms: 0.2,
-  erh_km: 1,
-  erz_km: 2,
-  gap_deg: 80,
-  dmin_km: 12,
-  quality: "A",
-  quality_fit: "A",
-  quality_geometry: "A",
-  n_stations: 4,
-  n_p: 4,
-  n_s: 2,
-  velocity_model: "CWB",
-  unreliable: false,
-  arrivals: [],
-}
-
-async function openWaves(
-  page: Page,
-  size: { width: number; height: number },
-  theme: string,
-  hint: boolean
-) {
-  await page.setViewportSize(size)
-  const flag = hint ? "&hint=1" : ""
-  await page.goto(
-    `/harness.html?theme=${theme}&locale=en&frame=live&fixed=1&readback=1${flag}`
-  )
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-}
-
-async function pushEvent(page: Page, body: Record<string, unknown>) {
-  await page.evaluate((value) => {
-    window.__QN_ENGINE?.pushEvent({ type: "event", event: value })
-  }, body)
-}
-
-test("status summary grows only while analyzing", async ({ page }) => {
-  await openWaves(page, { width: 1280, height: 800 }, "dark", false)
-  await expect(page.locator("[data-event-summary]")).toHaveCount(0)
-  const picks = [pick(0), pick(1)]
-  await pushEvent(page, event({ picks }))
-  const summary = page.locator("[data-event-summary]")
-  await expect(summary).toHaveText("2 picks")
-  await pushEvent(
-    page,
-    event({
-      picks,
-      magnitudes: [{ mag_type: "ML", value: 4, uncertainty: 0.1, n_used: 2 }],
-    })
-  )
-  await expect(summary).toHaveText("2 picks · M4.0")
-  await pushEvent(
-    page,
-    event({
-      picks,
-      magnitudes: [
-        { mag_type: "ML", value: 4, uncertainty: 0.1, n_used: 2 },
-        { mag_type: "Mw", value: 5.2, uncertainty: 0.2, n_used: 2 },
-      ],
-      origin,
-    })
-  )
-  await expect(summary).toHaveText("2 picks · M4.0 · 23.50, 121.50, depth 10.0 km")
-  const clocks = page.locator("[data-clock=utc]")
-  const summaryBox = await summary.boundingBox()
-  const clockBox = await clocks.boundingBox()
-  if (!summaryBox || !clockBox) {
-    throw new Error("missing status bar")
-  }
-  expect(summaryBox.x + summaryBox.width).toBeLessThanOrEqual(clockBox.x + 1)
-})
-
-test("the first-run hint dismisses without covering rows", async ({ page }) => {
-  await openWaves(page, { width: 1280, height: 800 }, "dark", true)
-  const hint = page.locator("[data-hint]")
-  await expect(hint).toBeVisible()
-  await expect(hint).toHaveAttribute("title", /How to locate an earthquake/)
-  await expect(page.locator("[data-row]")).toHaveCount(STATIONS.length)
-  for (const station of STATIONS) {
-    await expect(page.getByText(`${station} BHZ`).first()).toBeVisible()
-  }
-  await page.getByRole("button", { name: "Got it" }).click()
-  await expect(hint).toHaveCount(0)
-  await page.reload()
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-  await expect(hint).toHaveCount(0)
-  await expect(page.locator("[data-row]")).toHaveCount(STATIONS.length)
-})
-
-for (const item of [
-  { width: 1280, height: 800, theme: "dark" },
-  { width: 1280, height: 800, theme: "light" },
-  { width: 1920, height: 1080, theme: "dark" },
-  { width: 1920, height: 1080, theme: "light" },
-]) {
-  test(`finishing layout ${item.width} ${item.theme}`, async ({ page }) => {
-    mkdirSync(shots, { recursive: true })
-    await openWaves(page, { width: item.width, height: item.height }, item.theme, true)
-    await pushEvent(
-      page,
-      event({
-        picks: [pick(0), pick(1)],
-        magnitudes: [
-          { mag_type: "ML", value: 4, uncertainty: 0.1, n_used: 8 },
-          { mag_type: "Mw", value: 5.2, uncertainty: 0.2, n_used: 8 },
-        ],
-        origin,
-      })
-    )
-    const summary = page.locator("[data-event-summary]")
-    await expect(summary).toContainText("M4.0")
-    await expect(summary).toContainText("depth 10.0 km")
-    await expect(page.locator("[data-hint]")).toBeVisible()
-    const hint = page.locator("[data-hint]")
-    const box = await hint.boundingBox()
-    if (!box) {
-      throw new Error("missing hint")
+/** Hovers the row where the recorded frame has samples; returns the readout text. */
+async function hoverTrace(page: Page, nslc: string): Promise<string> {
+  for (const fraction of [0.1, 0.2, 0.3, 0.45, 0.6, 0.75]) {
+    const point = await rowPoint(page, nslc, fraction)
+    await page.mouse.move(point.x, point.y)
+    const text = (await readout(page).textContent()) ?? ""
+    if (text.includes("counts")) {
+      return text
     }
-    expect(box.height).toBeLessThan(40)
-    await page.screenshot({
-      path: `${shots}/${item.width}-${item.theme}.png`,
+  }
+  return (await readout(page).textContent()) ?? ""
+}
+
+function stats(extra: { synced?: boolean; latency?: number | null } = {}) {
+  return {
+    type: "stats" as const,
+    packets_per_s: 42,
+    median_latency_s: extra.latency === undefined ? 1.2 : extra.latency,
+    now: FIXTURE_NOW,
+    ntp: {
+      synced: extra.synced ?? true,
+      offset_s: 0.002,
+      server: "time.exptech.com.tw",
+    },
+    latency: [],
+  }
+}
+
+test("the cursor readout follows the pointer over a row", async ({ page }) => {
+  await openShell(page)
+  await expect(readout(page)).toHaveCount(0)
+  const text = await hoverTrace(page, "TW.NACB..BHZ")
+  expect(text).toMatch(
+    /^\d{2}:\d{2}:\d{2}\.\d{3}NACB BHZ-?[\d,.]+(e[+-]\d+)? counts$/
+  )
+  await expect(readout(page).locator("span").first()).toHaveText(
+    /^\d{2}:\d{2}:\d{2}\.\d{3}$/
+  )
+  await hoverTrace(page, "TW.KMNB..BHZ")
+  await expect(readout(page)).toContainText("KMNB BHZ")
+  await page.locator("[data-wave-toolbar]").hover()
+  await expect(readout(page)).toHaveCount(0)
+})
+
+test("S−P shows when the hovered row's station has both picks", async ({
+  page,
+}) => {
+  await openShell(page)
+  const t = FIXTURE_NOW - 330
+  await pushEvent(page, {
+    revision: 2,
+    dirty: true,
+    picks: [
+      pick("TW.NACB..BHZ", "P", t),
+      pick("TW.NACB..BHN", "S", t + 4),
+      pick("TW.KMNB..BHZ", "P", t + 2),
+    ],
+  })
+  await hoverTrace(page, "TW.NACB..BHZ")
+  await expect(page.locator("[data-sp]")).toHaveText("S−P 4.0 s ≈ 33 km")
+  await hoverTrace(page, "TW.KMNB..BHZ")
+  await expect(readout(page)).toContainText("KMNB BHZ")
+  await expect(page.locator("[data-sp]")).toHaveCount(0)
+})
+
+test("the event summary shows magnitude, origin and quality, or —", async ({
+  page,
+}) => {
+  await openShell(page)
+  const summary = page.locator("[data-event-summary]")
+  await expect(summary).toHaveText("—")
+  await pushEvent(page, {
+    revision: 1,
+    picks: [pick("TW.NACB..BHZ", "P", FIXTURE_NOW - 330)],
+  })
+  await expect(summary).toHaveText("—")
+  await pushEvent(page, { revision: 2, origin: origin() })
+  await expect(summary).toHaveText("23.95N 121.60E 14.6 km · B")
+  await pushEvent(page, {
+    revision: 3,
+    origin: origin(),
+    magnitudes: [
+      { mag_type: "Mw", value: 4.8, uncertainty: 0.2, n_used: 4 },
+      { mag_type: "ML", value: 4.6, uncertainty: 0.1, n_used: 6 },
+    ],
+  })
+  await expect(summary).toHaveText("ML 4.6 · 23.95N 121.60E 14.6 km · B")
+  await pushEvent(page, { revision: 4 })
+  await expect(summary).toHaveText("—")
+})
+
+test("the problems badge counts engine problems and opens the Log", async ({
+  page,
+}) => {
+  await openShell(page)
+  const badge = page.locator("[data-problems]")
+  const unread = leftTab(page, "log").locator("[data-unread]")
+  await expect(badge).toHaveCount(0)
+  await expect(unread).toHaveCount(0)
+
+  await pushProblem(page, "fdsn: station service timed out")
+  await pushProblem(page, "seedlink: connection reset")
+  await expect(badge).toHaveText("2")
+  await expect(badge).toHaveClass(/text-danger/)
+  await expect(unread).toHaveText("2")
+  await expect(unread).toHaveClass(/bg-danger/)
+
+  // The collapsed strip keeps a dot on the Log icon.
+  const left = page.locator("[data-left-panel]")
+  await left.locator("[data-panel-toggle]").click()
+  await expect(left.locator("[data-tab=log] .bg-danger")).toHaveCount(1)
+
+  await badge.click()
+  await expect(left).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(leftTab(page, "log")).toHaveAttribute("aria-pressed", "true")
+  const lines = page.locator("[data-log-line]")
+  await expect(lines).toHaveText([
+    "seedlink: connection reset",
+    "fdsn: station service timed out",
+  ])
+  await expect(unread).toHaveCount(0)
+  await expect(badge).toHaveText("2")
+
+  // Read while the Log is open; unread again once it is not.
+  await pushProblem(page, "catalog: USGS answered 503")
+  await expect(lines).toHaveCount(3)
+  await expect(lines.first()).toHaveText("catalog: USGS answered 503")
+  await expect(unread).toHaveCount(0)
+  await leftTab(page, "channels").click()
+  await pushProblem(page, "fdsn: dataselect failed")
+  await expect(unread).toHaveText("1")
+  await expect(badge).toHaveText("4")
+  await leftTab(page, "log").click()
+  await expect(unread).toHaveCount(0)
+})
+
+test("link stats, both clocks and the NTP LED come from the engine", async ({
+  page,
+}) => {
+  await openShell(page)
+  const bar = page.locator("[data-status-bar]")
+  await expect(bar).toContainText("42.0 packets/s")
+  await expect(bar).toContainText("latency 1.2 s")
+  const local = page.locator("[data-clock=local]")
+  const utc = page.locator("[data-clock=utc]")
+  // The fixture's clock reads 2026-11-10 03:48:54 in Taipei.
+  await expect(local).toHaveText(/^Local 03:4[89]:\d{2}$/)
+  await expect(utc).toHaveText(/^UTC 19:4[89]:\d{2}$/)
+  const first = await utc.textContent()
+  await expect.poll(() => utc.textContent(), { timeout: 4_000 }).not.toBe(first)
+
+  const led = page.locator("[data-led=ntp]")
+  await expect(led).toHaveAttribute("data-state", "live")
+  await expect(led).toHaveAttribute("title", "Synced, offset 2 ms")
+  await pushNotice(page, stats({ synced: false, latency: null }))
+  await expect(led).toHaveAttribute("data-state", "off")
+  await expect(led).toHaveAttribute("title", "Not synced")
+  await expect(bar).toContainText("latency —")
+})
+
+const LAYOUTS = [
+  ...LOCALES.map((locale) => ({
+    width: 1280,
+    height: 800,
+    theme: "dark" as const,
+    locale,
+  })),
+  { width: 1920, height: 1080, theme: "light" as const, locale: "en" as const },
+]
+
+for (const item of LAYOUTS) {
+  test(`a full status bar fits ${item.width} ${item.theme} ${item.locale}`, async ({
+    page,
+  }) => {
+    mkdirSync(shots, { recursive: true })
+    await openShell(page, item)
+    const t = FIXTURE_NOW - 330
+    await pushEvent(page, {
+      revision: 3,
+      dirty: true,
+      picks: [pick("TW.NACB..BHZ", "P", t), pick("TW.NACB..BHZ", "S", t + 4.1)],
+      origin: origin(),
+      magnitudes: [{ mag_type: "ML", value: 4.6, uncertainty: 0.1, n_used: 6 }],
     })
-    await assertLayout(page)
+    for (let i = 0; i < 12; i += 1) {
+      await pushProblem(page, `problem ${i}`)
+    }
+    await hoverTrace(page, "TW.NACB..BHZ")
+    await expect(page.locator("[data-sp]")).toBeVisible()
+    await expect(page.locator("[data-problems]")).toHaveText("12")
+    await expect(page.locator("[data-event-summary]")).toContainText("ML 4.6")
+    await assertShellLayout(page)
+    const summary = await page.locator("[data-event-summary]").boundingBox()
+    const problems = await page.locator("[data-problems]").boundingBox()
+    if (!summary || !problems) {
+      throw new Error("missing status bar items")
+    }
+    expect(summary.x + summary.width).toBeLessThanOrEqual(problems.x)
+    await page.screenshot({
+      path: `${shots}/${item.width}-${item.theme}-${item.locale}.png`,
+    })
   })
 }

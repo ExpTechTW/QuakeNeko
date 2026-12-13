@@ -2,8 +2,24 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-const shots =
-  `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-map`
+import type { MockEngine } from "../src/engine/client.ts"
+import {
+  event,
+  origin,
+  pushCatalog,
+  pushEvent,
+  pushStations,
+  reference,
+  shotsDir,
+} from "./helpers-event.ts"
+
+/**
+ * Screenshots of the map with the real ExpTech, terrain and street tiles.
+ * It needs the network and reaches production tile servers, so the config
+ * runs it only with MAP_SHOTS=1; every other map spec blocks those requests.
+ */
+
+const shots = shotsDir("shots-map")
 
 async function waitUntilIdle(page: Page) {
   await expect
@@ -14,35 +30,28 @@ async function waitUntilIdle(page: Page) {
           if (!map?.isStyleLoaded()) {
             return "loading"
           }
-          const stations = map.querySourceFeatures("stations").length
-          const origin = map.querySourceFeatures("origin").length
-          const catalog = map.querySourceFeatures("catalog").length
-          const drawnStations = map.queryRenderedFeatures({
-            layers: ["stations"],
-          }).length
-          const drawnOrigin = map.queryRenderedFeatures({
-            layers: ["origin"],
-          }).length
-          const drawnCatalog = map.queryRenderedFeatures({
-            layers: ["catalog"],
-          }).length
+          const count = (layer: string) =>
+            map.getLayer(layer)
+              ? map.queryRenderedFeatures({ layers: [layer] }).length
+              : 0
+          const stations = count("stations")
+          const origin = count("origin")
+          const catalog = count("catalog")
           const codes = document.querySelectorAll("[data-station-code]").length
           const tiles = map.areTilesLoaded()
           if (
             tiles &&
+            !map.isMoving() &&
             stations >= 3 &&
             origin >= 1 &&
             catalog >= 1 &&
-            drawnStations >= 3 &&
-            drawnOrigin >= 1 &&
-            drawnCatalog >= 1 &&
             codes >= 3
           ) {
             return "ready"
           }
-          return `tiles=${tiles} source=${stations}/${origin}/${catalog} drawn=${drawnStations}/${drawnOrigin}/${drawnCatalog} codes=${codes}`
+          return `tiles=${tiles} drawn=${stations}/${origin}/${catalog} codes=${codes}`
         }),
-      { timeout: 20_000 }
+      { timeout: 30_000 }
     )
     .toBe("ready")
 }
@@ -50,76 +59,48 @@ async function waitUntilIdle(page: Page) {
 test("real tiles for each base", async ({ page }) => {
   test.setTimeout(180_000)
   mkdirSync(shots, { recursive: true })
+  await page.addInitScript(() => {
+    localStorage.removeItem("qn.workspace.v2")
+  })
   await page.setViewportSize({ width: 1280, height: 800 })
   for (const theme of ["dark", "light"] as const) {
-    await page.goto(`/harness.html?theme=${theme}&locale=en&frame=live&fixed=1`)
-    await page.evaluate(() => localStorage.removeItem("map-base"))
-    await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-    await page.evaluate(() => {
-      window.__QN_ENGINE?.pushEvent({
-        type: "stations",
-        stations: [
-          {
-            id: { net: "TW", sta: "TATO" },
-            name: "Taipei",
-            lat: 25.02,
-            lon: 121.52,
-            channels: [],
-          },
-          {
-            id: { net: "TW", sta: "TCU" },
-            name: "Taichung",
-            lat: 24.15,
-            lon: 120.68,
-            channels: [],
-          },
-          {
-            id: { net: "TW", sta: "KAU" },
-            name: "Kaohsiung",
-            lat: 22.63,
-            lon: 120.3,
-            channels: [],
-          },
-        ],
+    await page.goto(`/harness.html?theme=${theme}&locale=zh-TW&frame=live`)
+    await page.waitForFunction(
+      () => {
+        const engine = window.__QN_ENGINE as MockEngine | undefined
+        return engine !== undefined && engine["lastFrame"] !== null
+      },
+      null,
+      { timeout: 20_000 }
+    )
+    await pushStations(page)
+    await pushCatalog(page, [
+      {
+        id: "hualien",
+        time: 1_794_253_390,
+        lat: 23.9,
+        lon: 121.6,
+        depth_km: 10,
+        magnitude: 5.4,
+        mag_type: "mb",
+        place: "Hualien, Taiwan",
+      },
+    ])
+    await pushEvent(
+      page,
+      event({
+        reference: reference({ catalog_id: "hualien", lat: 23.9, lon: 121.6 }),
+        origin: origin({ lat: 23.78, lon: 121.4, erh_km: 6 }),
       })
-      window.__QN_ENGINE?.pushEvent({
-        type: "event",
-        event: {
-          mode: "monitor",
-          origin: { lat: 23.78, lon: 121.4 },
-        },
-      })
-      window.__QN_ENGINE?.pushEvent({
-        type: "catalog",
-        catalog: {
-          state: "ready",
-          items: [
-            {
-              id: "hualien",
-              time: 1_700_000_000,
-              lat: 23.9,
-              lon: 121.6,
-              depth_km: 10,
-              magnitude: 5.4,
-              mag_type: "mb",
-              place: "Hualien, Taiwan",
-            },
-          ],
-          fetched_at: 1_700_000_000,
-          message: null,
-        },
-      })
-    })
-    await page.getByRole("button", { name: "Map", exact: true }).click()
-    const group = page.getByRole("group", { name: "Base map" })
+    )
+    await page.locator("[data-top-tab=map]:visible").click()
     for (const base of ["standard", "terrain", "streets"] as const) {
-      const label =
-        base === "standard"
-          ? "Standard"
-          : base === "terrain"
-            ? "Terrain"
-            : "Streets"
-      await group.getByRole("button", { name: label, exact: true }).click()
+      await page.locator(`[data-base=${base}]`).click()
+      await expect(page.locator(`[data-base=${base}]`)).toHaveAttribute(
+        "aria-pressed",
+        "true"
+      )
+      await page.locator("[data-map-fit=stations]").click()
       await waitUntilIdle(page)
       await page.locator("[data-map]").screenshot({
         path: `${shots}/${base}-${theme}.png`,

@@ -2,38 +2,37 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import { assertLayout } from "./overlap.ts"
+import {
+  assertWaveLayout,
+  BHZ,
+  encodeFrame,
+  kinds,
+  openWave,
+  PLOT,
+  plotBox,
+  pushFrame,
+  rowMidY,
+  sent,
+  shownWindow,
+  timeAt,
+} from "./helpers-wave.ts"
 
-const T0 = 1_700_000_000
-const COLS = 32
+// docs/DESIGN.md, "Wave pane" and ARCHITECTURE.md "Channel view types": the
+// spectrogram replaces the trace in its row, capped at Nyquist, auto dB
+// range, frequency ticks, edge to edge, and reads out Hz and dB.
+
+// One column per second over a 40 s fixed window starting at 0, which is the
+// window the harness opens with `&fixed&span=40`.
+const COLS = 40
 const BINS = 16
-const NAN0 = 10
-const NAN1 = 18
+const NAN0 = 12
+const NAN1 = 22
+// ▶ pans by 20% of the span.
 const SHIFT = 8
 const DB_MIN = 0
 const DB_MAX = 80
 
-const shots =
-  `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-spectro`
-
-function encodeFrame(meta: object, samples: number[]): Buffer {
-  const json = Buffer.from(JSON.stringify(meta))
-  const pad = (4 - (json.length % 4)) % 4
-  const header = Buffer.alloc(12)
-  header.write("QNFR", 0, "ascii")
-  header.writeUInt16LE(1, 4)
-  header.writeUInt32LE(json.length, 8)
-  const payload = Buffer.alloc(samples.length * 4)
-  const view = new DataView(
-    payload.buffer,
-    payload.byteOffset,
-    payload.byteLength
-  )
-  for (let i = 0; i < samples.length; i += 1) {
-    view.setFloat32(i * 4, samples[i] ?? Number.NaN, true)
-  }
-  return Buffer.concat([header, json, Buffer.alloc(pad), payload])
-}
+const shots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-spectro`
 
 function waveSamples(): number[] {
   const out: number[] = []
@@ -97,27 +96,33 @@ function row(
   }
 }
 
-/** `shift` moves the view later. The withheld grid advertises that newer origin. */
+/**
+ * The view starting at `shift`. A later frame withholds the spectrogram
+ * payload and advertises the newer origin; the page keeps the grid it has.
+ */
 function spectroFrame(shift: number): Buffer {
-  const view = T0 + shift
+  const view = shift
   const wave = waveSamples()
   const samples = shift === 0 ? [...wave, ...spectroSamples()] : wave
   return encodeFrame(
     {
       viewport: "main",
-      now: view + COLS,
+      now: 1_800_000_000,
       t0: view,
       t1: view + COLS,
       dt: 1,
-      k0: T0,
+      k0: view,
       rows: [
         row("TW.KMNB..BHZ", "columns", COLS, {}),
-        row("TW.NACB..BHZ", "spectrogram", shift === 0 ? (COLS * BINS) / 2 : 0, {
-          grid: grid(shift === 0, shift === 0 ? T0 : view),
-        }),
-        row("TW.SSLB..BHZ", "spectrogram", 0, {
-          grid: grid(false, T0),
-        }),
+        row(
+          "TW.NACB..BHZ",
+          "spectrogram",
+          shift === 0 ? (COLS * BINS) / 2 : 0,
+          {
+            grid: grid(shift === 0, view),
+          }
+        ),
+        row("TW.SSLB..BHZ", "spectrogram", 0, { grid: grid(false, 0) }),
       ],
       ticks: [
         { t: view, major: true, label: "start" },
@@ -128,56 +133,35 @@ function spectroFrame(shift: number): Buffer {
   )
 }
 
-const firstFrame = spectroFrame(0).toString("base64")
-const shiftedFrame = spectroFrame(SHIFT).toString("base64")
+const firstFrame = spectroFrame(0)
+const shiftedFrame = spectroFrame(SHIFT)
 
-async function openWaves(
+async function openSpectro(
   page: Page,
-  size: { width: number; height: number },
-  theme: string
+  options: { width?: number; height?: number; theme?: "dark" | "light" } = {}
 ) {
-  await page.setViewportSize(size)
-  await page.goto(
-    `/harness.html?theme=${theme}&locale=en&frame=live&fixed=1&readback=1`
-  )
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-}
-
-async function pushFrame(page: Page, encoded: string) {
-  await page.evaluate((payload) => {
-    const binary = atob(payload)
-    const bytes = new Uint8Array(binary.length)
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i)
-    }
-    window.__QN_ENGINE?.pushFrame(bytes.buffer)
-  }, encoded)
-}
-
-async function chooseKind(page: Page, row: number, kind: string) {
-  await page.locator("[data-row]").nth(row).click({ button: "right" })
-  await page.locator(`[data-row-menu] [data-kind=${kind}]`).click()
-}
-
-async function kinds(page: Page): Promise<string> {
-  return page.evaluate(() => {
-    const rows = window.__QN_ENGINE?.viewports.get("main")?.rows ?? []
-    return rows.map((row) => row.kind).join(",")
-  })
-}
-
-function expectKinds(all: string): string {
-  return Array.from({ length: 8 }, () => all).join(",")
-}
-
-function onlyFirst(kind: string): string {
-  return [kind, ...Array.from({ length: 7 }, () => "wave")].join(",")
+  await openWave(page, { ...options, query: `&fixed&span=${COLS}` })
+  await pushFrame(page, firstFrame)
+  await expect(page.locator("[data-row]")).toHaveCount(3)
+  await expect(
+    page.locator("[data-freq]").filter({ hasText: "40 Hz" })
+  ).toBeVisible()
 }
 
 async function spectroPixels(page: Page, shift: number): Promise<string> {
   return page.evaluate(
-    ({ cols, nan0, nan1, moved, rows, spectroRow, waveRow, emptyRow }) => {
-      const canvas = document.querySelector("[data-plot] canvas")
+    ({
+      selector,
+      cols,
+      nan0,
+      nan1,
+      moved,
+      rows,
+      spectroRow,
+      waveRow,
+      emptyRow,
+    }) => {
+      const canvas = document.querySelector(selector)
       if (!(canvas instanceof HTMLCanvasElement)) {
         return "no canvas"
       }
@@ -215,12 +199,16 @@ async function spectroPixels(page: Page, shift: number): Promise<string> {
           a: pixels[index + 3] ?? 0,
         }
       }
-      const low = at(xOf(4), yIn(spectroRow, 0.12))
-      const high = at(xOf(4), yIn(spectroRow, 0.88))
+      const low = at(xOf(moved + 2), yIn(spectroRow, 0.12))
+      const high = at(xOf(moved + 2), yIn(spectroRow, 0.88))
       const gap = at(xOf((nan0 + nan1) / 2 - 0.5), yIn(spectroRow, 0.5))
-      const stayed = at(xOf((nan0 + nan1) / 2 - 0.5 + moved), yIn(spectroRow, 0.5))
+      const stayed = at(
+        xOf((nan0 + nan1) / 2 - 0.5 + moved),
+        yIn(spectroRow, 0.5)
+      )
       const wave = at(Math.floor(width / 2), yIn(waveRow, 0.5))
       const empty = at(Math.floor(width / 2), yIn(emptyRow, 0.5))
+      const edge = at(1, yIn(spectroRow, 0.5))
       const problems: string[] = []
       if (low.a < 200 || high.a < 200) {
         problems.push(`gradient alpha ${low.a} ${high.a}`)
@@ -236,6 +224,9 @@ async function spectroPixels(page: Page, shift: number): Promise<string> {
       if (moved > 0 && stayed.a < 200) {
         problems.push(`picture did not move alpha ${stayed.a}`)
       }
+      if (edge.a < 200) {
+        problems.push(`not edge to edge alpha ${edge.a}`)
+      }
       if (wave.a < 128) {
         problems.push(`wave alpha ${wave.a}`)
       }
@@ -245,6 +236,7 @@ async function spectroPixels(page: Page, shift: number): Promise<string> {
       return problems.length === 0 ? "ok" : problems.join("; ")
     },
     {
+      selector: `${PLOT} canvas`,
       cols: COLS,
       nan0: NAN0,
       nan1: NAN1,
@@ -257,126 +249,90 @@ async function spectroPixels(page: Page, shift: number): Promise<string> {
   )
 }
 
-test("spectrogram control, keys, and pixels", async ({ page }) => {
+test("a spectrogram row: ticks, gradient, gaps, Hz dB readout, and it pans with the pane", async ({
+  page,
+}) => {
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(String(error)))
-  await openWaves(page, { width: 1280, height: 800 }, "dark")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(expectKinds("wave"))
+  await openSpectro(page)
+  await expect(page.locator("[data-freq]")).toHaveText(["40 Hz", "20", "10"])
+  await expect.poll(() => spectroPixels(page, 0)).toBe("ok")
 
-  await chooseKind(page, 0, "spectrogram")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
-
-  await page.locator("[data-row]").first().click({ button: "right" })
-  await expect(page.locator("[data-row-menu] [data-kind=spectrogram]")).toHaveAttribute(
-    "aria-checked",
-    "true"
-  )
-  await expect(page.locator("[data-row-menu] [data-kind=wave]")).toHaveAttribute(
-    "aria-checked",
-    "false"
-  )
-  await page.locator("[data-kind-all]").click()
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
-    expectKinds("spectrogram")
-  )
-
-  await chooseKind(page, 0, "wave")
-  await page.locator("[data-row]").first().click({ button: "right" })
-  await page.locator("[data-kind-all]").click()
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(expectKinds("wave"))
-  await page.locator("[data-row]").first().click()
-  await chooseKind(page, 0, "spectrogram")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
-
-  await page.keyboard.press(",")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("wave"))
-  await page.keyboard.press("/")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
-  await page.keyboard.press("w")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("wave"))
-  await page.keyboard.press("g")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
-
-  const beforeDot = await page.evaluate(
-    () => window.__QN_ENGINE?.events.length ?? 0
-  )
-  await page.keyboard.press(".")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectra"))
-  const afterDot = await page.evaluate(
-    () => window.__QN_ENGINE?.events.length ?? 0
-  )
-  expect(afterDot).toBe(beforeDot)
-  await page.keyboard.press("/")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
-
-  await page.evaluate((span) => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "event",
-      event: {
-        mode: "analyze",
-        window: span,
-        channels: [],
-        picks: [],
-        origin: null,
-        magnitudes: [],
-        start: null,
-        prerequisites: { locate: null, autopick: null, magnitudes: null },
-        pending: null,
-        message: null,
-        rejected: null,
-        associated: null,
-        tables: {
-          requested: 0,
-          ready: 0,
-          pending: 0,
-          building: 0,
-          failed: 0,
-        },
-        fallback_1d: false,
-      },
-    })
-  }, { kind: "fixed" as const, t0: T0, t1: T0 + 120 })
-  await expect(page.locator("[data-pick-tool=S]")).toBeVisible()
-  const plot = page.locator("[data-plot]")
-  const box = await plot.boundingBox()
-  if (!box) {
-    throw new Error("missing plot")
-  }
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-  await page.evaluate(
-    () => new Promise((resolve) => requestAnimationFrame(() => resolve(null)))
-  )
-  await page.keyboard.press("s")
-  await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const hit = window.__QN_ENGINE?.events.find(
-            (item) => item.type === "place_pick"
-          )
-          return hit && "phase" in hit ? hit.phase : ""
-        }),
-      { timeout: 15_000 }
-    )
-    .toBe("S")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectrogram"))
-
-  await pushFrame(page, firstFrame)
-  await expect(page.locator("[data-freq]").filter({ hasText: "40 Hz" })).toBeVisible()
-  await expect.poll(() => spectroPixels(page, 0), { timeout: 15_000 }).toBe("ok")
-  const readout = page.locator("[data-readout]")
+  const box = await plotBox(page)
   const midY = box.y + box.height * 0.5
+  const readout = page.locator("[data-readout=status]")
+  const detail = page.locator("[data-readout-detail]")
   await page.mouse.move(box.x + box.width * 0.2, midY)
   await expect(readout).toBeVisible()
-  await expect(readout).toHaveText(/^\d{2}:\d{2}:\d{2} 20\.00 Hz 37\.3 dB$/)
-  await page.mouse.move(box.x + box.width * (14.5 / COLS), midY)
-  await expect(readout).toHaveText(/^\d{2}:\d{2}:\d{2} 20\.00 Hz \u2014$/)
+  await expect(readout).toContainText("NACB BHZ")
+  await expect(readout).toHaveText(/^08:00:0[78]\.\d{3}/)
+  // Mid-row is 20 Hz; the pointer lands on a whole pixel, a fraction of a Hz off.
+  await expect(detail).toHaveText(/^(19|20)\.\d{2} Hz 37\.3 dB$/)
+  // The spectrogram has a time axis: the crosshair crosses it like any row.
+  await expect(page.locator("[data-crosshair]")).toHaveCount(3)
+  await page.mouse.move(box.x + box.width * ((NAN0 + NAN1) / 2 / COLS), midY)
+  await expect(detail).toHaveText(/^(19|20)\.\d{2} Hz —$/)
+  await page.mouse.move(box.x + box.width * 0.2, await rowMidY(page, 0))
+  await expect(detail).toHaveCount(0)
+  await expect(readout).toContainText("KMNB BHZ")
 
+  await page.locator("[data-pan=forward]").click()
+  await expect
+    .poll(async () => shownWindow(page))
+    .toEqual({
+      kind: "fixed",
+      t0: SHIFT,
+      t1: SHIFT + COLS,
+    })
   await pushFrame(page, shiftedFrame)
-  await expect.poll(() => spectroPixels(page, SHIFT), { timeout: 15_000 }).toBe("ok")
+  await expect.poll(() => spectroPixels(page, SHIFT)).toBe("ok")
   await page.mouse.move(box.x + box.width * 0.05, midY)
-  await expect(readout).toHaveText(/^\d{2}:\d{2}:\d{2} 20\.00 Hz 37\.3 dB$/)
+  await expect(detail).toHaveText(/^(19|20)\.\d{2} Hz 37\.3 dB$/)
   expect(errors).toEqual([])
+})
+
+test("S over a spectrogram row places S; the view keys need a selected row", async ({
+  page,
+}) => {
+  await openSpectro(page)
+  const box = await plotBox(page)
+  const x = Math.round(box.x + box.width * 0.3)
+  await page.mouse.move(x, await rowMidY(page, 1))
+  await page.keyboard.press("s")
+  await expect.poll(() => sent(page, "place_pick")).toHaveLength(1)
+  const placed = (await sent(page, "place_pick"))[0]
+  if (placed?.type !== "place_pick") {
+    throw new Error("no place_pick")
+  }
+  expect(placed.phase).toBe("S")
+  expect(placed.nslc).toEqual({ net: "TW", sta: "NACB", loc: "", cha: "BHZ" })
+  expect(
+    Math.abs(placed.time - timeAt(box, { t0: 0, t1: COLS }, x))
+  ).toBeLessThanOrEqual(COLS / box.width)
+  expect(await kinds(page)).toEqual(Array(8).fill("wave"))
+
+  await page.keyboard.press("g")
+  await page.waitForTimeout(200)
+  expect(await kinds(page)).toEqual(Array(8).fill("wave"))
+  await page.locator("[data-row]").nth(1).click()
+  await page.keyboard.press("g")
+  await expect
+    .poll(() => kinds(page))
+    .toEqual(["wave", "spectrogram", ...Array(6).fill("wave")])
+  await expect(page.locator("[data-view-kind=spectrogram]")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await page.locator("[data-row]").nth(1).click({ button: "right" })
+  await page.locator("[data-row-menu] [data-menu=view]").hover()
+  await expect(
+    page.locator("[role=menuitemradio][data-kind=spectrogram]")
+  ).toHaveAttribute("aria-checked", "true")
+  await expect(
+    page.locator("[role=menuitemradio][data-kind=wave]")
+  ).toHaveAttribute("aria-checked", "false")
+  await page.locator("[role=menuitemradio][data-kind=wave]").click()
+  await expect.poll(() => kinds(page)).toEqual(BHZ.map(() => "wave"))
 })
 
 for (const item of [
@@ -384,16 +340,12 @@ for (const item of [
   { width: 1280, height: 800, theme: "light" },
   { width: 1920, height: 1080, theme: "dark" },
   { width: 1920, height: 1080, theme: "light" },
-]) {
+] as const) {
   test(`spectrogram fits ${item.width} ${item.theme}`, async ({ page }) => {
     mkdirSync(shots, { recursive: true })
-    await openWaves(page, { width: item.width, height: item.height }, item.theme)
-    await pushFrame(page, firstFrame)
-    await expect(page.locator("[data-freq]").filter({ hasText: "40 Hz" })).toBeVisible()
-    await expect.poll(() => spectroPixels(page, 0), { timeout: 15_000 }).toBe("ok")
-    await assertLayout(page)
-    await page.screenshot({
-      path: `${shots}/${item.width}-${item.theme}.png`,
-    })
+    await openSpectro(page, item)
+    await expect.poll(() => spectroPixels(page, 0)).toBe("ok")
+    await assertWaveLayout(page)
+    await page.screenshot({ path: `${shots}/${item.width}-${item.theme}.png` })
   })
 }

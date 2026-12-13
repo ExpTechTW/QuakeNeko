@@ -2,11 +2,16 @@ import { mkdirSync, writeFileSync } from "node:fs"
 
 import { expect, test } from "@playwright/test"
 
-// Walks the whole app against the real engine and saves a screenshot per step.
-// It asserts little on purpose: the screenshots are what a person reads.
+import { blockExternal, leftTab, topTab } from "../helpers-shell.ts"
+
+// Walks the v2 workbench against the real engine (QN_REAL: the URL of a
+// desktop bridge streaming live EarthScope data) and saves a screenshot per
+// step. It asserts little on purpose: the screenshots are what a person
+// reads. ExpTech map tiles stay blocked, so the map shows its overlays on an
+// empty basemap.
 const shots = process.env.QN_SHOTS_DIR ?? "test-results/shots/audit"
 
-test("walk through every view on real data", async ({ page }) => {
+test("walk through every pane on real data", async ({ page }) => {
   test.setTimeout(1_200_000)
   const bridge = process.env.QN_REAL
   if (!bridge) {
@@ -35,8 +40,10 @@ test("walk through every view on real data", async ({ page }) => {
     const seen: string[] = []
     Object.assign(window, { __jobLog: seen })
     const sample = () => {
-      const stage = document.querySelector("[data-job-stage]")?.textContent ?? ""
-      const count = document.querySelector("[data-job-count]")?.textContent ?? ""
+      const stage =
+        document.querySelector("[data-job-stage]")?.textContent ?? ""
+      const count =
+        document.querySelector("[data-job-count]")?.textContent ?? ""
       const text = `${stage} ${count}`.trim()
       if (text !== "" && seen.at(-1) !== text) {
         seen.push(text)
@@ -45,111 +52,115 @@ test("walk through every view on real data", async ({ page }) => {
     }
     requestAnimationFrame(sample)
   })
+  await blockExternal(page)
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(
-    `/harness.html?bridge=${encodeURIComponent(bridge)}&locale=zh-TW&theme=dark&readback=1&hint=1`
+    `/harness.html?bridge=${encodeURIComponent(bridge)}&locale=zh-TW&theme=dark&readback=1`
   )
   await wait(3_000)
   await shot("first-seconds")
-  await expect(page.locator("[data-row]")).toHaveCount(8, { timeout: 120_000 })
+  const rows = page.locator("[data-row]")
+  await expect(rows).toHaveCount(8, { timeout: 120_000 })
   await wait(45_000)
   await shot("waves-live")
 
-  await page.locator("[data-row]").nth(1).click({ button: "right" })
-  await wait(400)
-  await shot("row-menu")
-  await page.locator("[data-row-menu] [data-kind=spectrogram]").click()
-  await wait(8_000)
-  await shot("row-spectrogram")
-  await page.locator("[data-row]").nth(2).click({ button: "right" })
-  await page.locator("[data-row-menu] [data-kind=spectra]").click()
-  await wait(4_000)
-  await page.locator("[data-row]").nth(3).click({ button: "right" })
-  await page.locator("[data-row-menu] [data-kind=particle_motion]").click()
-  await wait(8_000)
+  // Row view kinds from the row menu (檢視 ▸), then back to waves with keys.
+  const kinds = ["spectrogram", "spectra", "particle_motion"] as const
+  for (const [index, kind] of kinds.entries()) {
+    await rows.nth(index + 1).click({ button: "right" })
+    const menu = page.locator("[data-row-menu]")
+    await expect(menu).toBeVisible()
+    if (index === 0) {
+      await shot("row-menu")
+    }
+    await menu.locator("[data-menu=view]").hover()
+    await page.locator(`[data-kind=${kind}]`).click()
+    await wait(index === 1 ? 4_000 : 8_000)
+  }
   await shot("rows-mixed")
-  await page.keyboard.press(",")
+  await rows.first().click()
+  await page.keyboard.press("ControlOrMeta+a")
+  await page.keyboard.press("w")
+  await page.keyboard.press("Escape")
   await wait(2_000)
 
-  await page.getByRole("button", { name: "連續記錄圖", exact: true }).click()
+  await expect(page.locator("[data-heli]")).toBeVisible()
   await wait(90_000)
   await shot("helicorder")
 
-  await page.getByRole("button", { name: "地圖", exact: true }).click()
+  await topTab(page, "map").click()
   await wait(6_000)
   await shot("map")
-  await page.getByRole("button", { name: "波形", exact: true }).click()
+  await topTab(page, "helicorder").click()
   await wait(1_000)
 
-  await page.locator("[data-tab=stations]").click()
+  await leftTab(page, "channels").click()
   await wait(1_000)
-  await shot("sources")
-  await page.locator("[data-tab=log]").click()
+  await shot("channels")
+  await leftTab(page, "log").click()
   await wait(500)
   await shot("log")
-  await page.locator("[data-tab=catalog]").click()
+  await leftTab(page, "events").click()
   await wait(4_000)
-  await shot("catalog")
+  await shot("events")
 
-  const rows = page.locator("[data-catalog]")
-  if ((await rows.count()) > 0) {
-    await rows.first().click()
-    await wait(15_000)
-    await shot("analyze-catalog-event")
-    const openStep = async (id: string) => {
-      const step = page.locator(`[data-step=${id}]`)
-      if ((await step.count()) === 0) {
-        return
-      }
-      if ((await step.getAttribute("data-step-open")) !== "true") {
-        await page.locator(`[data-step-header=${id}]`).click()
-      }
+  const quakes = page.locator("[data-catalog]")
+  if ((await quakes.count()) > 0) {
+    await quakes.first().click()
+    const discard = page.locator("[data-confirm=discard]")
+    if ((await discard.count()) > 0) {
+      await discard.click()
     }
-    await openStep("pick")
-    const auto = page.getByRole("button", { name: "自動挑選", exact: true })
+    await wait(15_000)
+    await shot("catalog-event")
+    const auto = page.locator("[data-action=autopick]")
     if (await auto.isEnabled()) {
       await auto.click()
       await wait(300)
       await shot("during-autopick-early")
       await wait(900)
       await shot("during-autopick-mid")
-      await expect
-        .poll(() => page.locator("[data-pick-row]").count(), { timeout: 180_000 })
-        .toBeGreaterThanOrEqual(0)
-      await wait(40_000)
-      await openStep("pick")
+      await expect(page.locator("[data-job-bar]")).toHaveCount(0, {
+        timeout: 180_000,
+      })
+      await wait(5_000)
       await shot("after-autopick")
     }
-    await openStep("locate")
-    const locate = page.getByRole("button", { name: "定位", exact: true })
+    const locate = page.locator("[data-action=locate]")
     if (await locate.isEnabled()) {
       await locate.click()
       await wait(10_000)
       await shot("after-locate")
     }
-    await openStep("magnitude")
-    const magnitude = page.getByRole("button", { name: "計算規模", exact: true })
+    const magnitude = page.locator("[data-action=magnitude]")
     if (await magnitude.isEnabled()) {
       await magnitude.click()
       await wait(15_000)
       await shot("after-magnitude")
     }
-    await page.getByRole("button", { name: "關閉事件", exact: true }).click()
+    // The bridge saves into a temporary event folder, never ~/Documents.
+    await page.keyboard.press("ControlOrMeta+s")
     await wait(2_000)
-    await shot("back-to-monitor")
+    await shot("saved")
+    await page.keyboard.press("ControlOrMeta+n")
+    const confirm = page.locator("[data-confirm=discard]")
+    if ((await confirm.count()) > 0) {
+      await confirm.click()
+    }
+    await wait(2_000)
+    await shot("new-event")
   } else {
     await shot("catalog-empty")
   }
 
-  await page.getByRole("button", { name: "分析", exact: true }).click()
-  await wait(5_000)
-  await shot("analyze-from-top-bar")
-  await page.getByRole("button", { name: "監看", exact: true }).click()
-  await wait(1_000)
-
-  await page.locator("header button").last().click()
+  await page.locator("[data-open=settings]").click()
   await wait(800)
   await shot("settings")
+  await page.keyboard.press("Escape")
+  await page.keyboard.press("?")
+  await wait(500)
+  await shot("shortcuts")
+  await page.keyboard.press("Escape")
   const jobs = await page.evaluate(
     () => (window as unknown as { __jobLog: string[] }).__jobLog
   )

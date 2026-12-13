@@ -2,38 +2,41 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import { XY_INSET } from "../src/wave/xy.ts"
-import { assertLayout } from "./overlap.ts"
+import { XY_INSET, xyPlotRect, type PlotRect } from "../src/wave/xy.ts"
+import {
+  assertWaveLayout,
+  BHZ,
+  buildFrame,
+  drag,
+  eventView,
+  kinds,
+  openWave,
+  pick,
+  PLOT,
+  plotBox,
+  pushEvent,
+  pushFrame,
+  rowMidY,
+  sent,
+  shownWindow,
+  type FrameRow,
+} from "./helpers-wave.ts"
 
+// docs/DESIGN.md, "Wave pane": spectra and particle-motion rows replace the
+// trace in their row, read out x and y in the status bar, and refuse time
+// actions (box zoom, pan, picks) because they have no time axis.
+
+// The harness opens `&fixed&span=16` on the window 0..16 s; the frames below
+// cover exactly that window, one column per second.
+const SPAN = 16
+const WINDOW = { kind: "fixed", t0: 0, t1: SPAN }
 const shots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-xy`
+const xy8 = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-xy8`
 
-const T0 = 1_700_000_000
+type Tick = { v: number; label: string }
 
-function encodeFrame(meta: object, samples: number[]): Buffer {
-  const json = Buffer.from(JSON.stringify(meta))
-  const pad = (4 - (json.length % 4)) % 4
-  const header = Buffer.alloc(12)
-  header.write("QNFR", 0, "ascii")
-  header.writeUInt16LE(1, 4)
-  header.writeUInt32LE(json.length, 8)
-  const payload = Buffer.alloc(samples.length * 4)
-  const view = new DataView(
-    payload.buffer,
-    payload.byteOffset,
-    payload.byteLength
-  )
-  for (let i = 0; i < samples.length; i += 1) {
-    view.setFloat32(i * 4, samples[i] ?? 0, true)
-  }
-  return Buffer.concat([header, json, Buffer.alloc(pad), payload])
-}
-
-function waveSamples(): number[] {
-  const out: number[] = []
-  for (let col = 0; col < 16; col += 1) {
-    out.push(-0.6, 0.6)
-  }
-  return out
+function ticks(values: number[]): Tick[] {
+  return values.map((v) => ({ v, label: String(v) }))
 }
 
 function diagonal(
@@ -48,46 +51,25 @@ function diagonal(
   for (let i = 0; i < steps; i += 1) {
     const fraction = i / (steps - 1)
     const x = log ? x0 * (x1 / x0) ** fraction : x0 + fraction * (x1 - x0)
-    const y = y0 + fraction * (y1 - y0)
-    out.push(x, y)
+    out.push(x, y0 + fraction * (y1 - y0))
   }
   return out
 }
 
-function row(label: string, mode: string, count: number, extra: object) {
-  return {
-    label,
-    rate: 40,
-    y_min: -1,
-    y_max: 1,
-    latency_s: null,
-    mode,
-    count,
-    coverage: [],
-    picks: [{ phase: "P", time: T0 + 4, polarity: "up", weight: 1 }],
-    arrivals: [{ phase: "S", time: T0 + 8 }],
-    ...extra,
-  }
-}
-
 function xyMeta(
-  kind: string,
-  xMin: number,
-  xMax: number,
-  yMin: number,
-  yMax: number,
-  xLog: boolean,
-  xTicks: { v: number; label: string }[],
-  yTicks: { v: number; label: string }[],
+  kind: "spectra" | "particle",
+  range: [number, number, number, number],
+  xTicks: Tick[],
+  yTicks: Tick[],
   missing: string[] = []
 ) {
   return {
     kind,
-    x_min: xMin,
-    x_max: xMax,
-    y_min: yMin,
-    y_max: yMax,
-    x_log: xLog,
+    x_min: range[0],
+    x_max: range[1],
+    y_min: range[2],
+    y_max: range[3],
+    x_log: kind === "spectra",
     x_ticks: xTicks,
     y_ticks: yTicks,
     x_label: kind === "particle" ? "axis.east" : "axis.frequency_hz",
@@ -96,225 +78,163 @@ function xyMeta(
   }
 }
 
-function drawFrame(xMax = 100): Buffer {
-  const log = true
-  const spectra = diagonal(1, 100, -40, 0, log)
-  const particle = diagonal(-1, 1, -1, 1, false)
-  const xTicks =
-    xMax === 100
-      ? [
-          { v: 1, label: "1" },
-          { v: 10, label: "10" },
-          { v: 100, label: "100" },
-        ]
-      : [
-          { v: 1, label: "1" },
-          { v: xMax, label: String(xMax) },
-        ]
-  return encodeFrame(
-    {
-      viewport: "main",
-      now: T0 + 16,
-      t0: T0,
-      t1: T0 + 16,
-      dt: 1,
-      k0: T0,
-      rows: [
-        row("TW.KMNB..BHZ", "columns", 16, {}),
-        row("TW.NACB..BHZ", "xy", spectra.length / 2, {
-          coverage: [{ state: "empty", t0: T0, t1: T0 + 16 }],
-          xy: xyMeta(
-            "spectra",
-            1,
-            xMax,
-            -40,
-            0,
-            true,
-            xTicks,
-            [
-              { v: -40, label: "-40" },
-              { v: 0, label: "0" },
-            ]
-          ),
-        }),
-        row("TW.SSLB..BHZ", "xy", particle.length / 2, {
-          xy: xyMeta(
-            "particle",
-            -1,
-            1,
-            -1,
-            1,
-            false,
-            [
-              { v: -1, label: "-1" },
-              { v: 0, label: "0" },
-              { v: 1, label: "1" },
-            ],
-            [
-              { v: -1, label: "-1" },
-              { v: 0, label: "0" },
-              { v: 1, label: "1" },
-            ]
-          ),
-        }),
-      ],
-      ticks: [{ t: T0, major: true, label: "start" }],
-    },
-    [...waveSamples(), ...spectra, ...particle]
-  )
-}
-
-function emptyFrame(): Buffer {
-  return encodeFrame(
-    {
-      viewport: "main",
-      now: T0 + 16,
-      t0: T0,
-      t1: T0 + 16,
-      dt: 1,
-      k0: T0,
-      rows: [
-        row("TW.NACB..BHZ", "xy", 0, {
-          xy: xyMeta("spectra", 1, 100, -40, 0, true, [], []),
-        }),
-        row("TW.SSLB..BHZ", "xy", 0, {
-          xy: xyMeta(
-            "particle",
-            -1,
-            1,
-            -1,
-            1,
-            false,
-            [],
-            [],
-            ["TW.NACB..BHN", "TW.NACB..BHE"]
-          ),
-        }),
-        row("TW.TPUB..BHZ", "xy", 0, {
-          xy: xyMeta("particle", -1, 1, -1, 1, false, [], []),
-        }),
-      ],
-      ticks: [],
-    },
-    []
-  )
-}
-
-function crowdedFrame(): Buffer {
-  const spectra = diagonal(1, 100, -40, 0, true)
-  const particle = diagonal(-7423, 7423, -7423, 7423, false)
-  const stations = ["KMNB", "NACB", "SSLB", "TPUB", "TWGB", "YHNB", "YULB", "TATO"]
-  const yTicks = [-40, -30, -20, -10, 0].map((v) => ({ v, label: String(v) }))
-  const particleTicks = [-7423, -3711, 0, 3711, 7423].map((v) => ({
-    v,
-    label: String(v),
-  }))
-  const rows = []
-  const samples: number[] = []
-  for (let index = 0; index < stations.length; index += 1) {
-    const sta = stations[index] ?? "STA"
-    const particleRow = index % 2 === 1
-    if (particleRow) {
-      rows.push(
-        row(`TW.${sta}..BHZ`, "xy", particle.length / 2, {
-          xy: xyMeta(
-            "particle",
-            -7423,
-            7423,
-            -7423,
-            7423,
-            false,
-            particleTicks,
-            particleTicks
-          ),
-        })
-      )
-      samples.push(...particle)
-      continue
-    }
-    rows.push(
-      row(`TW.${sta}..BHZ`, "xy", spectra.length / 2, {
-        xy: xyMeta(
-          "spectra",
-          1,
-          100,
-          -40,
-          0,
-          true,
-          [
-            { v: 1, label: "1" },
-            { v: 10, label: "10" },
-            { v: 100, label: "100" },
-          ],
-          yTicks
-        ),
-      })
-    )
-    samples.push(...spectra)
+/**
+ * A row with an S arrival at 8 s, like every row here. Pick markers come
+ * from the event view (`PICKS_AT_4`), not from the frame.
+ */
+function xyRow(label: string, extra: Partial<FrameRow>): FrameRow {
+  return {
+    label,
+    rate: 40,
+    yMin: -1,
+    yMax: 1,
+    arrivals: [{ phase: "S", time: 8 }],
+    ...extra,
   }
-  return encodeFrame(
-    {
-      viewport: "main",
-      now: T0 + 16,
-      t0: T0,
-      t1: T0 + 16,
-      dt: 1,
-      k0: T0,
-      rows,
-      ticks: [{ t: T0, major: true, label: "start" }],
-    },
-    samples
-  )
 }
 
-const drawn = drawFrame(100).toString("base64")
-const widened = drawFrame(10_000).toString("base64")
-const empty = emptyFrame().toString("base64")
-const crowded = crowdedFrame().toString("base64")
-const xy8 = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-xy8`
+/** A P pick at 4 s on each of the three rows' stations. */
+const PICKS_AT_4 = ["TW.KMNB..BHZ", "TW.NACB..BHZ", "TW.SSLB..BHZ"].map(
+  (nslc) => pick(nslc, "P", 4, { polarity: "up", weight: 1 })
+)
 
-async function openWaves(
-  page: Page,
-  size: { width: number; height: number },
-  theme: string
-) {
-  await page.setViewportSize(size)
-  await page.goto(
-    `/harness.html?theme=${theme}&locale=en&frame=live&fixed=1&readback=1`
-  )
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+function waveRow(label: string): FrameRow {
+  const samples: number[] = []
+  for (let col = 0; col < SPAN; col += 1) {
+    samples.push(-0.6, 0.6)
+  }
+  return xyRow(label, { mode: "columns", samples })
 }
 
-async function pushFrame(page: Page, encoded: string) {
-  await page.evaluate((payload) => {
-    const binary = atob(payload)
-    const bytes = new Uint8Array(binary.length)
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i)
-    }
-    window.__QN_ENGINE?.pushFrame(bytes.buffer)
-  }, encoded)
-}
-
-async function kinds(page: Page): Promise<string> {
-  return page.evaluate(() => {
-    const rows = window.__QN_ENGINE?.viewports.get("main")?.rows ?? []
-    return rows.map((row) => row.kind).join(",")
+function spectraRow(
+  label: string,
+  xMax: number,
+  yTicks = ticks([-40, 0])
+): FrameRow {
+  return xyRow(label, {
+    mode: "xy",
+    samples: diagonal(1, 100, -40, 0, true),
+    coverage: [{ state: "empty", t0: 0, t1: SPAN }],
+    xy: xyMeta(
+      "spectra",
+      [1, xMax, -40, 0],
+      xMax === 100 ? ticks([1, 10, 100]) : ticks([1, xMax]),
+      yTicks
+    ),
   })
 }
 
-function expectKinds(all: string): string {
-  return Array.from({ length: 8 }, () => all).join(",")
+function particleRow(label: string, amp = 1): FrameRow {
+  const axis =
+    amp === 1 ? ticks([-1, 0, 1]) : ticks([-amp, -amp / 2, 0, amp / 2, amp])
+  return xyRow(label, {
+    mode: "xy",
+    samples: diagonal(-amp, amp, -amp, amp, false),
+    xy: xyMeta("particle", [-amp, amp, -amp, amp], axis, axis),
+  })
 }
 
-function onlyFirst(kind: string): string {
-  return [kind, ...Array.from({ length: 7 }, () => "wave")].join(",")
+function frame(rows: FrameRow[]): Buffer {
+  return buildFrame({
+    t0: 0,
+    t1: SPAN,
+    dt: 1,
+    k0: 0,
+    rows,
+    ticks: [{ t: 0, major: true, label: "start" }],
+  })
 }
 
-async function ink(page: Page, probe: { x: number; y: number; expect: boolean }[]) {
+/** Wave, spectra and particle motion, top to bottom. */
+function drawFrame(xMax = 100): Buffer {
+  return frame([
+    waveRow("TW.KMNB..BHZ"),
+    spectraRow("TW.NACB..BHZ", xMax),
+    particleRow("TW.SSLB..BHZ"),
+  ])
+}
+
+function emptyFrame(): Buffer {
+  const empty = (
+    label: string,
+    kind: "spectra" | "particle",
+    missing: string[] = []
+  ) =>
+    xyRow(label, {
+      mode: "xy",
+      samples: [],
+      xy: xyMeta(
+        kind,
+        kind === "spectra" ? [1, 100, -40, 0] : [-1, 1, -1, 1],
+        [],
+        [],
+        missing
+      ),
+    })
+  return frame([
+    empty("TW.NACB..BHZ", "spectra"),
+    empty("TW.SSLB..BHZ", "particle", ["TW.NACB..BHN", "TW.NACB..BHE"]),
+    empty("TW.TPUB..BHZ", "particle"),
+  ])
+}
+
+/** Eight short rows, spectra and particle motion in turn. */
+function crowdedFrame(): Buffer {
+  return frame(
+    BHZ.map((label, index) =>
+      index % 2 === 1
+        ? particleRow(label, 7423)
+        : spectraRow(label, 100, ticks([-40, -30, -20, -10, 0]))
+    )
+  )
+}
+
+async function openXy(
+  page: Page,
+  options: { theme?: "dark" | "light"; width?: number; height?: number } = {}
+) {
+  await openWave(page, { ...options, query: `&fixed&span=${SPAN}` })
+  await expect.poll(() => shownWindow(page)).toEqual(WINDOW)
+}
+
+async function openDrawn(page: Page, height = 800) {
+  await openXy(page, { height })
+  await pushFrame(page, drawFrame())
+  await expect(
+    page.locator("[data-xy-tick='x']").filter({ hasText: "100" })
+  ).toBeVisible()
+}
+
+interface Probe {
+  row: "spectra" | "particle"
+  x: number
+  y: number
+  expect: boolean
+}
+
+/**
+ * Checks ink in the three-row draw frame: each probe is a point inside the
+ * spectra (row 1) or particle (row 2) plot rectangle, and nothing opaque may
+ * fall outside those rectangles in their rows.
+ */
+async function ink(page: Page, probes: Probe[]): Promise<string> {
+  const size = await page.evaluate((selector) => {
+    const canvas = document.querySelector(selector)
+    return canvas instanceof HTMLCanvasElement
+      ? { width: canvas.clientWidth, height: canvas.clientHeight }
+      : null
+  }, `${PLOT} canvas`)
+  if (!size || size.width < 2 || size.height < 2) {
+    return "no canvas"
+  }
+  const rowH = size.height / 3
+  const rects = {
+    spectra: xyPlotRect("spectra", size.width, rowH),
+    particle: xyPlotRect("particle", size.width, rowH),
+  }
   return page.evaluate(
-    ({ inset, probes }) => {
-      const canvas = document.querySelector("[data-plot] canvas")
+    ({ selector, rects, rowH, probes }) => {
+      const canvas = document.querySelector(selector)
       if (!(canvas instanceof HTMLCanvasElement)) {
         return "no canvas"
       }
@@ -324,41 +244,11 @@ async function ink(page: Page, probe: { x: number; y: number; expect: boolean }[
       if (!gl) {
         return "no gl"
       }
-      const width = canvas.width
-      const height = canvas.height
-      const cssW = canvas.clientWidth
-      const cssH = canvas.clientHeight
-      if (width < 2 || height < 2 || cssW < 2 || cssH < 2) {
-        return "empty canvas"
-      }
+      const { width, height } = canvas
       const pixels = new Uint8Array(width * height * 4)
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
-      const rows = 3
-      const rowH = cssH / rows
-      const plot = (kind: "spectra" | "particle") => {
-        if (kind === "particle") {
-          const side = Math.min(
-            Math.max(0, rowH - inset.top - inset.bottom),
-            Math.max(0, cssW - 4)
-          )
-          return {
-            left: (cssW - side) / 2,
-            top: inset.top + (rowH - inset.top - inset.bottom - side) / 2,
-            width: side,
-            height: side,
-          }
-        }
-        return {
-          left: inset.left,
-          top: inset.top,
-          width: Math.max(0, cssW - inset.left - inset.right),
-          height: Math.max(0, rowH - inset.top - inset.bottom),
-        }
-      }
-      const spectra = plot("spectra")
-      const particle = plot("particle")
-      const dprX = width / cssW
-      const dprY = height / cssH
+      const dprX = width / canvas.clientWidth
+      const dprY = height / canvas.clientHeight
       const alphaAt = (cssX: number, cssY: number) => {
         let best = 0
         const cx = Math.round(cssX * dprX)
@@ -367,28 +257,31 @@ async function ink(page: Page, probe: { x: number; y: number; expect: boolean }[
           for (let dx = -3; dx <= 3; dx += 1) {
             const x = cx + dx
             const y = cy + dy
-            if (x < 0 || y < 0 || x >= width || y >= height) {
-              continue
+            if (x >= 0 && y >= 0 && x < width && y < height) {
+              best = Math.max(best, pixels[(y * width + x) * 4 + 3] ?? 0)
             }
-            best = Math.max(best, pixels[(y * width + x) * 4 + 3] ?? 0)
           }
         }
         return best
       }
       const problems: string[] = []
       for (const item of probes) {
-        const band = item.row === "spectra" ? spectra : particle
+        const band = rects[item.row]
         const rowTop = (item.row === "spectra" ? 1 : 2) * rowH
-        const cssX = band.left + item.x * band.width
-        const cssY = rowTop + band.top + (1 - item.y) * band.height
-        const alpha = alphaAt(cssX, cssY)
+        const alpha = alphaAt(
+          band.left + item.x * band.width,
+          rowTop + band.top + (1 - item.y) * band.height
+        )
         if (item.expect && alpha < 180) {
-          problems.push(`missing ${item.row} ${item.x},${item.y} alpha ${alpha}`)
+          problems.push(
+            `missing ${item.row} ${item.x},${item.y} alpha ${alpha}`
+          )
         }
         if (!item.expect && alpha > 40) {
           problems.push(`stray ${item.row} ${item.x},${item.y} alpha ${alpha}`)
         }
       }
+      const particle = rects.particle
       const outside = alphaAt(
         particle.left - 24,
         2 * rowH + particle.top + particle.height / 2
@@ -396,18 +289,20 @@ async function ink(page: Page, probe: { x: number; y: number; expect: boolean }[
       if (outside > 40) {
         problems.push(`outside square alpha ${outside}`)
       }
-      const brightOutside = (rowIndex: number, band: typeof spectra) => {
-        const y0 = Math.floor(height - ((rowIndex + 1) * rowH) * dprY)
+      const brightOutside = (rowIndex: number, band: PlotRect) => {
+        const y0 = Math.floor(height - (rowIndex + 1) * rowH * dprY)
         const y1 = Math.floor(height - rowIndex * rowH * dprY)
         const left = Math.floor(band.left * dprX) - 2
         const right = Math.ceil((band.left + band.width) * dprX) + 2
-        const bottom = Math.floor(height - (rowIndex * rowH + band.top + band.height) * dprY) - 2
+        const bottom =
+          Math.floor(
+            height - (rowIndex * rowH + band.top + band.height) * dprY
+          ) - 2
         const top = Math.ceil(height - (rowIndex * rowH + band.top) * dprY) + 2
         // Row separators are opaque, so the edges of the band are left out.
         for (let y = y0 + 3; y < y1 - 3; y += 2) {
           for (let x = 0; x < width; x += 2) {
-            const alpha = pixels[(y * width + x) * 4 + 3] ?? 0
-            if (alpha < 180) {
+            if ((pixels[(y * width + x) * 4 + 3] ?? 0) < 180) {
               continue
             }
             if (x < left || x > right || y < bottom || y > top) {
@@ -417,8 +312,8 @@ async function ink(page: Page, probe: { x: number; y: number; expect: boolean }[
         }
         return ""
       }
-      const spectraOut = brightOutside(1, spectra)
-      const particleOut = brightOutside(2, particle)
+      const spectraOut = brightOutside(1, rects.spectra)
+      const particleOut = brightOutside(2, rects.particle)
       if (spectraOut) {
         problems.push(`spectra ink ${spectraOut}`)
       }
@@ -427,138 +322,107 @@ async function ink(page: Page, probe: { x: number; y: number; expect: boolean }[
       }
       return problems.length === 0 ? "ok" : problems.join("; ")
     },
-    { inset: XY_INSET, probes: probe }
+    { selector: `${PLOT} canvas`, rects, rowH, probes }
   )
 }
 
-test("the row menu is exclusive and the keys stay on their jobs", async ({ page }) => {
-  await openWaves(page, { width: 1280, height: 800 }, "dark")
-  await expect(page.locator("[data-kind]")).toHaveCount(0)
+const allWave = BHZ.map(() => "wave")
+
+/** Escape closes the innermost menu first; close them all. */
+async function closeMenus(page: Page) {
+  for (let i = 0; i < 3; i += 1) {
+    if ((await page.locator("[role=menu]").count()) === 0) {
+      return
+    }
+    await page.keyboard.press("Escape")
+    await page.waitForTimeout(100)
+  }
+  await expect(page.locator("[role=menu]")).toHaveCount(0)
+}
+
+test("the view radio, the view keys on the selection, and a right-click on the row under the pointer", async ({
+  page,
+}) => {
+  await openXy(page)
+  const menu = page.locator("[data-row-menu]")
   await page.locator("[data-row]").first().click({ button: "right" })
-  const items = page.locator("[data-row-menu] [data-kind]")
-  await expect(items).toHaveCount(4)
+  await expect(menu).toBeVisible()
+  await menu.locator("[data-menu=view]").hover()
+  const radios = page.locator("[role=menuitemradio][data-kind]")
+  await expect(radios).toHaveCount(4)
   expect(
-    await items.evaluateAll((nodes) =>
+    await radios.evaluateAll((nodes) =>
       nodes.map((node) => node.getAttribute("data-kind"))
     )
-  ).toEqual(["wave", "spectrogram", "spectra", "particle_motion"])
-  await expect(page.locator("[data-row-menu] [data-kind=wave]")).toHaveAttribute(
+  ).toEqual(["wave", "spectra", "spectrogram", "particle_motion"])
+  await expect(page.locator("[data-kind=wave]")).toHaveAttribute(
     "aria-checked",
     "true"
   )
-  await expect(page.locator("[data-row-menu] [data-kind=spectra]")).toHaveAttribute(
+  await expect(page.locator("[data-kind=spectra]")).toHaveAttribute(
     "aria-checked",
     "false"
   )
-  await page.keyboard.press("Escape")
-  await expect(items).toHaveCount(0)
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(expectKinds("wave"))
+  await closeMenus(page)
+  await expect(radios).toHaveCount(0)
 
-  await page.keyboard.press(".")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
-    expectKinds("spectra")
-  )
-  await page.keyboard.press(";")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
-    expectKinds("particle_motion")
-  )
-  await page.keyboard.press(",")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(expectKinds("wave"))
+  // The view keys act on the selection only: nothing happens without one.
+  await page.mouse.move((await plotBox(page)).x + 200, await rowMidY(page, 4))
+  for (const key of [".", ";", "g", "o"]) {
+    await page.keyboard.press(key)
+  }
+  await page.waitForTimeout(150)
+  expect(await kinds(page)).toEqual(allWave)
 
   await page.locator("[data-row]").first().click()
   await page.keyboard.press(".")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(onlyFirst("spectra"))
+  await expect.poll(() => kinds(page)).toEqual(["spectra", ...allWave.slice(1)])
   await page.keyboard.press("O")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
-    onlyFirst("particle_motion")
-  )
-
-  // A right-click on the plot picks the row under the pointer, not the selected one.
-  const plotArea = await page.locator("[data-plot]").boundingBox()
-  if (!plotArea) {
-    throw new Error("missing plot")
-  }
-  await page.mouse.click(
-    plotArea.x + plotArea.width / 2,
-    plotArea.y + (plotArea.height / 8) * 1.5,
-    { button: "right" }
-  )
-  await page.locator("[data-row-menu] [data-kind=spectra]").click()
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
-    ["particle_motion", "spectra", ...Array.from({ length: 6 }, () => "wave")].join(
-      ","
-    )
-  )
-
-  await page.evaluate((span) => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "event",
-      event: {
-        mode: "analyze",
-        window: span,
-        channels: [],
-        picks: [],
-        origin: null,
-        magnitudes: [],
-        start: null,
-        prerequisites: { locate: null, autopick: null, magnitudes: null },
-        pending: null,
-        message: null,
-        rejected: null,
-        associated: null,
-        tables: {
-          requested: 0,
-          ready: 0,
-          pending: 0,
-          building: 0,
-          failed: 0,
-        },
-        fallback_1d: false,
-      },
-    })
-  }, { kind: "fixed" as const, t0: T0, t1: T0 + 120 })
-  await expect(page.locator("[data-pick-tool=S]")).toBeVisible()
-  const plot = page.locator("[data-plot]")
-  const box = await plot.boundingBox()
-  if (!box) {
-    throw new Error("missing plot")
-  }
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-  await page.keyboard.press("s")
   await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const hit = window.__QN_ENGINE?.events.find(
-            (item) => item.type === "place_pick"
-          )
-          return hit && "phase" in hit ? hit.phase : ""
-        }),
-      { timeout: 15_000 }
-    )
-    .toBe("S")
-  await expect.poll(() => kinds(page), { timeout: 15_000 }).toBe(
-    ["particle_motion", "spectra", ...Array.from({ length: 6 }, () => "wave")].join(
-      ","
-    )
-  )
+    .poll(() => kinds(page))
+    .toEqual(["particle_motion", ...allWave.slice(1)])
+  await page.keyboard.press(",")
+  await expect.poll(() => kinds(page)).toEqual(allWave)
+  await page.keyboard.press(";")
+  await expect
+    .poll(() => kinds(page))
+    .toEqual(["particle_motion", ...allWave.slice(1)])
+
+  // A right-click on the plot acts on the row under the pointer, not on the
+  // selected one.
+  const plot = await plotBox(page)
+  await page.mouse.click(plot.x + plot.width / 2, await rowMidY(page, 1), {
+    button: "right",
+  })
+  await expect(menu.locator(":scope > div").first()).toHaveText("NACB BHZ")
+  await menu.locator("[data-menu=view]").hover()
+  await page.locator("[data-kind=spectra]").click()
+  await expect
+    .poll(() => kinds(page))
+    .toEqual(["particle_motion", "spectra", ...allWave.slice(2)])
+  expect(await page.locator("[data-row][data-selected='true']").count()).toBe(1)
 })
 
-test("spectra and particle rows draw, redraw, and read out x and y", async ({
+test("spectra and particle rows draw, redraw and read out x and y", async ({
   page,
 }) => {
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(String(error)))
-  await openWaves(page, { width: 1280, height: 800 }, "dark")
-  await pushFrame(page, drawn)
-  await expect(page.locator("[data-xy-tick='x']").filter({ hasText: "100" })).toBeVisible()
-  await expect(page.locator("[data-xy-title='y']").filter({ hasText: "Power (dB)" })).toBeVisible()
-  await expect(page.locator("[data-xy-title='x']").filter({ hasText: "East" })).toBeVisible()
-  const plot = page.locator("[data-plot]")
-  const box = await plot.boundingBox()
-  if (!box) {
-    throw new Error("missing plot")
-  }
+  // Rows of 130 px (1280 x 800) hit the particle tick bug pinned below.
+  await openDrawn(page, 1000)
+  await expect(
+    page.locator("[data-xy-title='y']").filter({ hasText: "Power (dB)" })
+  ).toBeVisible()
+  await expect(
+    page.locator("[data-xy-title='x']").filter({ hasText: "Frequency (Hz)" })
+  ).toBeVisible()
+  await expect(
+    page.locator("[data-xy-title='x']").filter({ hasText: "East" })
+  ).toBeVisible()
+  await expect(
+    page.locator("[data-xy-title='y']").filter({ hasText: "North" })
+  ).toBeVisible()
+  const box = await plotBox(page)
   const rowH = box.height / 3
   for (const tick of await page.locator("[data-xy-tick]").all()) {
     const tickBox = await tick.boundingBox()
@@ -573,56 +437,57 @@ test("spectra and particle rows draw, redraw, and read out x and y", async ({
     expect(tickBox.x).toBeGreaterThanOrEqual(box.x - 1)
     expect(tickBox.x + tickBox.width).toBeLessThanOrEqual(box.x + box.width + 1)
   }
+  // Picks, arrivals and coverage captions belong to the time row only.
+  await pushEvent(page, eventView({ picks: PICKS_AT_4 }))
   await expect(page.locator("[data-pick]")).toHaveCount(1)
   await expect(page.locator("[data-arrival]")).toHaveCount(1)
   await expect(page.locator("[data-coverage-label]")).toHaveCount(0)
 
   await expect
-    .poll(
-      () =>
-        ink(page, [
-          { row: "spectra", x: 0.75, y: 0.75, expect: true },
-          { row: "spectra", x: 0.75, y: 0.15, expect: false },
-          { row: "particle", x: 0.3, y: 0.3, expect: true },
-          { row: "particle", x: 0.3, y: 0.85, expect: false },
-        ]),
-      { timeout: 15_000 }
+    .poll(() =>
+      ink(page, [
+        { row: "spectra", x: 0.75, y: 0.75, expect: true },
+        { row: "spectra", x: 0.75, y: 0.15, expect: false },
+        { row: "particle", x: 0.3, y: 0.3, expect: true },
+        { row: "particle", x: 0.3, y: 0.85, expect: false },
+      ])
     )
     .toBe("ok")
 
-  await pushFrame(page, widened)
+  // A wider frequency range redraws the same spectrum further left.
+  await pushFrame(page, drawFrame(10_000))
   await expect
-    .poll(
-      () =>
-        ink(page, [
-          { row: "spectra", x: 0.3, y: 0.6, expect: true },
-          { row: "spectra", x: 0.75, y: 0.75, expect: false },
-        ]),
-      { timeout: 15_000 }
+    .poll(() =>
+      ink(page, [
+        { row: "spectra", x: 0.3, y: 0.6, expect: true },
+        { row: "spectra", x: 0.75, y: 0.75, expect: false },
+      ])
     )
     .toBe("ok")
 
-  await pushFrame(page, drawn)
-  const readout = page.locator("[data-readout]")
+  await pushFrame(page, drawFrame())
+  const readout = page.locator("[data-readout=status]")
+  const detail = readout.locator("[data-readout-detail]")
   await page.mouse.move(box.x + box.width * 0.5, box.y + rowH * 0.5)
-  await expect(readout).toBeVisible()
-  await expect(readout).toHaveText(/^\d{2}:\d{2}:\d{2}/)
-  await expect(readout).not.toContainText("Frequency")
+  await expect(readout).toContainText(/^\d{2}:\d{2}:\d{2}\.\d{3}KMNB BHZ/)
+  await expect(detail).toHaveCount(0)
 
-  await page.mouse.move(
-    box.x + box.width * 0.55,
-    box.y + rowH + rowH * 0.45
-  )
-  await expect(readout).toContainText("Frequency (Hz)")
-  await expect(readout).toContainText("Power (dB)")
-  await expect(readout).not.toHaveText(/\d{2}:\d{2}:\d{2}/)
+  await page.mouse.move(box.x + box.width * 0.55, box.y + rowH * 1.45)
+  await expect(readout).toContainText("NACB BHZ")
+  await expect(detail).toContainText("Frequency (Hz)")
+  await expect(detail).toContainText("Power (dB)")
+  await expect(readout).not.toContainText(/\d{2}:\d{2}:\d{2}/)
+  // The crosshair is a time line, so an xy row has none.
+  await expect(page.locator("[data-crosshair]")).toHaveCount(0)
 
-  await page.mouse.move(box.x + box.width * 0.5, box.y + rowH * 2 + rowH * 0.5)
-  await expect(readout).toContainText("East")
-  await expect(readout).toContainText("North")
-  await expect(readout).not.toHaveText(/\d{2}:\d{2}:\d{2}/)
+  await page.mouse.move(box.x + box.width * 0.5, box.y + rowH * 2.5)
+  await expect(readout).toContainText("SSLB BHZ")
+  await expect(detail).toContainText("East")
+  await expect(detail).toContainText("North")
+  await expect(readout).not.toContainText(/\d{2}:\d{2}:\d{2}/)
+  await expect(page.locator("[role=tooltip]")).toHaveCount(0)
 
-  await pushFrame(page, empty)
+  await pushFrame(page, emptyFrame())
   await expect(page.locator("[data-xy-message=spectra]")).toHaveText(
     "Not enough samples"
   )
@@ -635,34 +500,139 @@ test("spectra and particle rows draw, redraw, and read out x and y", async ({
   expect(errors).toEqual([])
 })
 
-for (const item of [
+test("spectra and particle rows refuse time actions", async ({ page }) => {
+  await openDrawn(page)
+  const box = await plotBox(page)
+  const plot = page.locator(PLOT)
+  const spectraY = await rowMidY(page, 1)
+  const particleY = await rowMidY(page, 2)
+  const waveY = await rowMidY(page, 0)
+  const at = (fraction: number) => Math.round(box.x + box.width * fraction)
+
+  // A left-drag over a spectra row draws no zoom box and leaves the window.
+  await page.mouse.move(at(0.3), spectraY)
+  await page.mouse.down()
+  await page.mouse.move(at(0.6), spectraY, { steps: 6 })
+  await expect(page.locator("[data-box]")).toHaveCount(0)
+  await page.mouse.up()
+  // ⌥-drag and middle-drag do not pan from an xy row either.
+  await drag(
+    page,
+    { x: at(0.6), y: particleY },
+    { x: at(0.3), y: particleY },
+    { hold: "Alt" }
+  )
+  await drag(
+    page,
+    { x: at(0.6), y: spectraY },
+    { x: at(0.3), y: spectraY },
+    { button: "middle" }
+  )
+  await page.waitForTimeout(150)
+  expect(await shownWindow(page)).toEqual(WINDOW)
+  await page.keyboard.press("Backspace")
+  await page.waitForTimeout(150)
+  expect(await shownWindow(page)).toEqual(WINDOW)
+
+  // The same drag on the time row still zooms, so the refusal is per row.
+  await drag(page, { x: at(0.3), y: waveY }, { x: at(0.6), y: waveY })
+  await expect
+    .poll(async () => {
+      const shown = await shownWindow(page)
+      return shown?.kind === "fixed" ? shown.t1 - shown.t0 : SPAN
+    })
+    .toBeLessThan(SPAN)
+  await page.keyboard.press("Backspace")
+  await expect.poll(() => shownWindow(page)).toEqual(WINDOW)
+
+  // An armed pick tool says why it cannot place, and stays armed.
+  const p = page.locator("[data-pick-tool=P]")
+  await p.click()
+  await expect(p).toHaveAttribute("aria-pressed", "true")
+  await page.mouse.move(at(0.5), spectraY)
+  await expect(plot).toHaveAttribute("data-pointer", "blocked")
+  await expect(plot).toHaveCSS("cursor", "not-allowed")
+  await expect(page.getByText("This row has no time axis")).toBeVisible()
+  await expect(page.locator("[data-armed-cursor]")).toHaveCount(0)
+  await page.mouse.click(at(0.5), spectraY)
+  await page.mouse.move(at(0.5), particleY)
+  await expect(plot).toHaveAttribute("data-pointer", "blocked")
+  await page.mouse.click(at(0.5), particleY)
+  await page.waitForTimeout(150)
+  expect(await sent(page, "place_pick")).toEqual([])
+  await expect(p).toHaveAttribute("aria-pressed", "true")
+  await page.mouse.move(at(0.5), waveY)
+  await expect(plot).toHaveAttribute("data-pointer", "armed")
+  await expect(page.getByText("This row has no time axis")).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await expect(p).toHaveAttribute("aria-pressed", "false")
+
+  // The pick keys place at the pointer only over a time row.
+  await page.mouse.move(at(0.5), spectraY)
+  await page.keyboard.press("p")
+  await page.mouse.move(at(0.5), particleY)
+  await page.keyboard.press("s")
+  await page.waitForTimeout(150)
+  expect(await sent(page, "place_pick")).toEqual([])
+  await page.mouse.move(at(0.5), waveY)
+  await page.keyboard.press("p")
+  await expect.poll(async () => (await sent(page, "place_pick")).length).toBe(1)
+  expect(await sent(page, "place_pick")).toMatchObject([
+    { nslc: { net: "TW", sta: "KMNB", loc: "", cha: "BHZ" }, phase: "P" },
+  ])
+
+  // The row menu of an xy row has no place items. (The engine placed that
+  // P at the middle of the time row: its right-click goes elsewhere.)
+  const menu = page.locator("[data-row-menu]")
+  await page.mouse.click(at(0.5), spectraY, { button: "right" })
+  await expect(menu).toBeVisible()
+  await expect(menu.locator("[data-menu=place-P]")).toHaveAttribute(
+    "data-disabled",
+    ""
+  )
+  await expect(menu.locator("[data-menu=place-S]")).toHaveAttribute(
+    "data-disabled",
+    ""
+  )
+  await closeMenus(page)
+  await page.mouse.click(at(0.8), waveY, { button: "right" })
+  await expect(menu.locator("[data-menu=place-P]")).not.toHaveAttribute(
+    "data-disabled",
+    ""
+  )
+  await closeMenus(page)
+})
+
+const SIZES = [
   { width: 1280, height: 800, theme: "dark" },
   { width: 1280, height: 800, theme: "light" },
   { width: 1920, height: 1080, theme: "dark" },
   { width: 1920, height: 1080, theme: "light" },
-]) {
+] as const
+
+for (const item of SIZES) {
   test(`xy rows fit ${item.width} ${item.theme}`, async ({ page }) => {
+    // At 1280 x 800 the rows are 130 px: too short for a labelled particle
+    // square (side 76 < 100), so it falls back to the titles-only square
+    // (side 102), which keeps no tick labels to land on "East".
     mkdirSync(shots, { recursive: true })
-    await openWaves(page, { width: item.width, height: item.height }, item.theme)
-    await pushFrame(page, drawn)
-    await expect(page.locator("[data-xy-tick='x']").filter({ hasText: "100" })).toBeVisible()
-    await page.screenshot({
-      path: `${shots}/${item.width}-${item.theme}.png`,
-    })
-    await assertLayout(page)
+    await openXy(page, item)
+    await pushFrame(page, drawFrame())
+    await expect(
+      page.locator("[data-xy-tick='x']").filter({ hasText: "100" })
+    ).toBeVisible()
+    await page.screenshot({ path: `${shots}/${item.width}-${item.theme}.png` })
+    await assertWaveLayout(page)
   })
 }
 
 test("eight short xy rows keep tick labels from covering each other", async ({
   page,
 }) => {
-  await openWaves(page, { width: 1280, height: 800 }, "dark")
-  await pushFrame(page, crowded)
-  const plot = page.locator("[data-plot]")
-  const box = await plot.boundingBox()
-  if (!box) {
-    throw new Error("missing plot")
-  }
+  // Tall enough that the spectra rows keep a plot (see the 48 px test below).
+  await openXy(page, { height: 1080 })
+  await pushFrame(page, crowdedFrame())
+  const box = await plotBox(page)
   const rowH = box.height / 8
   const labelledSide = Math.min(
     Math.max(0, rowH - XY_INSET.top - XY_INSET.bottom),
@@ -681,9 +651,8 @@ test("eight short xy rows keep tick labels from covering each other", async ({
     ).toHaveText("East")
   }
   await expect(page.locator("[data-xy-tick='y']").first()).toBeVisible()
-  const ticks = await page.locator("[data-xy-tick]").all()
   const tickBoxes = []
-  for (const tick of ticks) {
+  for (const tick of await page.locator("[data-xy-tick]").all()) {
     const tickBox = await tick.boundingBox()
     if (!tickBox) {
       throw new Error("tick has no box")
@@ -698,10 +667,8 @@ test("eight short xy rows keep tick labels from covering each other", async ({
       if (!a || !b) {
         continue
       }
-      const x =
-        Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)
-      const y =
-        Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y)
+      const x = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)
+      const y = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y)
       if (x > 1 && y > 1) {
         piled.push(`${i} over ${j}`)
       }
@@ -710,20 +677,68 @@ test("eight short xy rows keep tick labels from covering each other", async ({
   expect(piled).toEqual([])
 })
 
-for (const item of [
-  { width: 1280, height: 800, theme: "dark" },
-  { width: 1280, height: 800, theme: "light" },
-  { width: 1920, height: 1080, theme: "dark" },
-  { width: 1920, height: 1080, theme: "light" },
-]) {
+test("a spectra row at the 48 px minimum still draws its spectrum", async ({
+  page,
+}) => {
+  // XY_INSET keeps 22 + 32 px for titles and ticks, more than a 48 px row, so
+  // a short spectra row uses the compact layout: the plot fills the space
+  // between the axis titles and drops its x tick labels.
+  await openXy(page)
+  await pushFrame(page, crowdedFrame())
+  await expect(
+    page.locator("[data-xy-title='x']").filter({ hasText: "East" }).first()
+  ).toBeVisible()
+  const rows = await page
+    .locator("[data-row]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getBoundingClientRect().height)
+    )
+  expect(Math.min(...rows)).toBeLessThan(54)
+  // Opaque pixels inside each spectra row, away from its separators.
+  const opaque = await page.evaluate((selector) => {
+    const canvas = document.querySelector(selector)
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      return []
+    }
+    const gl = (
+      canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }
+    ).__qnGl
+    if (!gl) {
+      return []
+    }
+    const { width, height } = canvas
+    const pixels = new Uint8Array(width * height * 4)
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+    const band = height / 8
+    return [0, 2, 4, 6].map((row) => {
+      let count = 0
+      const top = Math.ceil(height - (row + 1) * band) + 3
+      const bottom = Math.floor(height - row * band) - 3
+      for (let y = top; y < bottom; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          if ((pixels[(y * width + x) * 4 + 3] ?? 0) >= 180) {
+            count += 1
+          }
+        }
+      }
+      return count
+    })
+  }, `${PLOT} canvas`)
+  expect(opaque).toHaveLength(4)
+  for (const count of opaque) {
+    expect(count).toBeGreaterThan(100)
+  }
+})
+
+for (const item of SIZES) {
   test(`eight xy rows fit ${item.width} ${item.theme}`, async ({ page }) => {
     mkdirSync(xy8, { recursive: true })
-    await openWaves(page, { width: item.width, height: item.height }, item.theme)
-    await pushFrame(page, crowded)
-    await expect(page.locator("[data-xy-title='x']").filter({ hasText: "East" }).first()).toBeVisible()
-    await page.screenshot({
-      path: `${xy8}/${item.width}-${item.theme}.png`,
-    })
-    await assertLayout(page)
+    await openXy(page, item)
+    await pushFrame(page, crowdedFrame())
+    await expect(
+      page.locator("[data-xy-title='x']").filter({ hasText: "East" }).first()
+    ).toBeVisible()
+    await page.screenshot({ path: `${xy8}/${item.width}-${item.theme}.png` })
+    await assertWaveLayout(page)
   })
 }

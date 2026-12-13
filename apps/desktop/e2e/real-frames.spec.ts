@@ -4,165 +4,136 @@ import { fileURLToPath } from "node:url"
 
 import { expect, test, type Page } from "@playwright/test"
 
-// Frames recorded from EarthScope with QN_RECORD=1. See fixtures/README.md.
+import {
+  bandColours,
+  bandInk,
+  goToTime,
+  openWave,
+  PLOT,
+  pushClock,
+  pushFrame,
+  shownWindow,
+} from "./helpers-wave.ts"
+
+// Frames recorded from EarthScope with QN_RECORD=1 (fixtures/README.md),
+// drawn through the real decoder and WebGL renderer in both themes.
 const here = dirname(fileURLToPath(import.meta.url))
-const shots = process.env.QN_SHOTS_DIR ?? resolve(here, "../test-results/shots/real")
+const shots = `${process.env.QN_SHOTS_DIR ?? resolve(here, "../test-results/shots")}/real`
 
 const HELI_LINES = 24
+const WAVE = `${PLOT} canvas`
 
-const stations = [
-  {
-    id: { net: "TW", sta: "NACB" },
-    name: "Nanao",
-    channels: [{ loc: "", cha: "BHZ" }],
-  },
-]
-
-function fixture(name: string): string {
-  return readFileSync(resolve(here, "fixtures", name)).toString("base64")
+function fixture(name: string): Buffer {
+  return readFileSync(resolve(here, "fixtures", name))
 }
 
-async function openHarness(page: Page, theme: string) {
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(`/harness.html?theme=${theme}&locale=en&frame=live&fixed=1&readback=1`)
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+/** `now`, `t0` and `t1` from a recorded frame's header. */
+function header(frame: Buffer): { now: number; t0: number; t1: number } {
+  const length = frame.readUInt32LE(8)
+  return JSON.parse(frame.subarray(12, 12 + length).toString("utf8"))
 }
 
-async function push(page: Page, encoded: string) {
-  await page.evaluate((payload) => {
-    const binary = atob(payload)
-    const bytes = new Uint8Array(binary.length)
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i)
-    }
-    window.__QN_ENGINE?.pushFrame(bytes.buffer)
-  }, encoded)
+async function shoot(page: Page, name: string) {
+  mkdirSync(shots, { recursive: true })
+  await page.screenshot({ path: `${shots}/${name}.png` })
 }
 
-/** Fraction of each horizontal band that has any ink, top band first. */
-async function bandInk(page: Page, selector: string, bands: number): Promise<number[]> {
-  return page.evaluate(
-    ({ selector, bands }) => {
-      const canvas = document.querySelector(selector)
-      if (!(canvas instanceof HTMLCanvasElement)) {
-        return []
-      }
-      const gl = (canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }).__qnGl
-      if (!gl || canvas.width < 2 || canvas.height < bands) {
-        return []
-      }
-      const { width, height } = canvas
-      const pixels = new Uint8Array(width * height * 4)
-      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
-      const counts = Array.from({ length: bands }, () => 0)
-      for (let y = 0; y < height; y += 1) {
-        const band = bands - 1 - Math.floor((y / height) * bands)
-        for (let x = 0; x < width; x += 1) {
-          if ((pixels[(y * width + x) * 4 + 3] ?? 0) > 0) {
-            counts[band] = (counts[band] ?? 0) + 1
-          }
-        }
-      }
-      return counts.map((count) => count / ((width * height) / bands))
-    },
-    { selector, bands }
-  )
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[Math.floor(sorted.length / 2)] ?? 0
 }
 
-/** Distinct colours in one horizontal band, quantised to 5 bits per channel. */
-async function bandColours(page: Page, selector: string, bands: number, band: number): Promise<number> {
-  return page.evaluate(
-    ({ selector, bands, band }) => {
-      const canvas = document.querySelector(selector)
-      if (!(canvas instanceof HTMLCanvasElement)) {
-        return 0
-      }
-      const gl = (canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }).__qnGl
-      if (!gl) {
-        return 0
-      }
-      const { width, height } = canvas
-      const pixels = new Uint8Array(width * height * 4)
-      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
-      const y0 = Math.floor(height * (1 - (band + 1) / bands))
-      const y1 = Math.floor(height * (1 - band / bands))
-      const seen = new Set<number>()
-      for (let y = y0; y < y1; y += 1) {
-        for (let x = 0; x < width; x += 1) {
-          const i = (y * width + x) * 4
-          if ((pixels[i + 3] ?? 0) > 0) {
-            seen.add(
-              (((pixels[i] ?? 0) >> 3) << 10) |
-                (((pixels[i + 1] ?? 0) >> 3) << 5) |
-                ((pixels[i + 2] ?? 0) >> 3)
-            )
-          }
-        }
-      }
-      return seen.size
-    },
-    { selector, bands, band }
-  )
-}
-
-for (const theme of ["dark", "light"]) {
-  test(`a real helicorder frame draws every line (${theme})`, async ({ page }) => {
-    await openHarness(page, theme)
-    await page.evaluate((list) => {
-      window.__QN_ENGINE?.pushEvent({ type: "stations", stations: list })
-    }, stations)
-    await page.getByRole("button", { name: "Helicorder", exact: true }).click()
-    await expect(page.getByRole("button", { name: "15 min", exact: true })).toBeVisible()
-    await push(page, fixture("heli-6h.bin"))
-
+for (const theme of ["dark", "light"] as const) {
+  test(`a real helicorder frame draws every line (${theme})`, async ({
+    page,
+  }) => {
+    await openWave(page, { theme })
+    await expect(
+      page.locator("[data-top-tab=helicorder]:visible")
+    ).toHaveAttribute("aria-pressed", "true")
+    await pushFrame(page, fixture("heli-6h.bin"))
     await expect
-      .poll(async () => (await bandInk(page, "[data-heli] canvas", HELI_LINES)).length)
+      .poll(
+        async () =>
+          (await bandInk(page, "[data-heli] canvas", HELI_LINES)).length
+      )
       .toBe(HELI_LINES)
+    // Every finished line has ink; the last one is still being recorded.
     await expect
       .poll(async () => {
         const ink = await bandInk(page, "[data-heli] canvas", HELI_LINES)
         return Math.min(...ink.slice(0, HELI_LINES - 1))
       })
       .toBeGreaterThan(0.03)
-
-    const ink = await bandInk(page, "[data-heli] canvas", HELI_LINES)
-    const sorted = [...ink].sort((a, b) => a - b)
-    const median = sorted[Math.floor(sorted.length / 2)] ?? 0
-    expect(median).toBeLessThan(0.75)
-
-    mkdirSync(shots, { recursive: true })
-    await page.screenshot({ path: `${shots}/heli-${theme}.png` })
+    // Lines are clipped to their band instead of filling the canvas.
+    expect(
+      median(await bandInk(page, "[data-heli] canvas", HELI_LINES))
+    ).toBeLessThan(0.75)
+    await shoot(page, `heli-${theme}`)
   })
 
-  test(`a real spectrogram frame fills its row (${theme})`, async ({ page }) => {
-    await openHarness(page, theme)
-    await push(page, fixture("spectro-30m.bin"))
+  test(`a real spectrogram frame fills its row (${theme})`, async ({
+    page,
+  }) => {
+    const frame = fixture("spectro-30m.bin")
+    const { now, t0, t1 } = header(frame)
+    await openWave(page, { theme, query: `&fixed&span=${t1 - t0}` })
+    await pushClock(page, now)
+    await goToTime(page, (t0 + t1) / 2)
+    await expect
+      .poll(async () => {
+        const shown = await shownWindow(page)
+        return shown?.kind === "fixed"
+          ? Math.abs(shown.t0 - t0) + Math.abs(shown.t1 - t1)
+          : 1e9
+      })
+      .toBeLessThan(0.01)
+    await pushFrame(page, frame)
+    await expect(page.locator("[data-row]")).toHaveCount(2)
 
     await expect
-      .poll(async () => (await bandInk(page, "[data-plot] canvas", 2))[0] ?? 0)
+      .poll(async () => (await bandInk(page, WAVE, 2))[0] ?? 0)
       .toBeGreaterThan(0.5)
-    expect(await bandColours(page, "[data-plot] canvas", 2, 0)).toBeGreaterThan(40)
-    expect((await bandInk(page, "[data-plot] canvas", 2))[1] ?? 0).toBeGreaterThan(0.02)
-
-    mkdirSync(shots, { recursive: true })
-    await page.screenshot({ path: `${shots}/spectro-${theme}.png` })
+    expect(await bandColours(page, WAVE, 2, 0)).toBeGreaterThan(40)
+    expect((await bandInk(page, WAVE, 2))[1] ?? 0).toBeGreaterThan(0.02)
+    await shoot(page, `spectro-${theme}`)
   })
 
   test(`real spectra and particle motion draw (${theme})`, async ({ page }) => {
-    await openHarness(page, theme)
-    await push(page, fixture("xy-30m.bin"))
-
+    await openWave(page, { theme })
+    await pushFrame(page, fixture("xy-30m.bin"))
+    await expect(page.locator("[data-row]")).toHaveCount(2)
     await expect
       .poll(async () => {
-        const ink = await bandInk(page, "[data-plot] canvas", 2)
+        const ink = await bandInk(page, WAVE, 2)
         return Math.min(ink[0] ?? 0, ink[1] ?? 0)
       })
       .toBeGreaterThan(0.002)
-    await expect(page.getByText("Frequency (Hz)", { exact: true })).toBeVisible()
+    await expect(
+      page.getByText("Frequency (Hz)", { exact: true })
+    ).toBeVisible()
     await expect(page.getByText("East", { exact: true })).toBeVisible()
     await expect(page.getByText("North", { exact: true })).toBeVisible()
+    await shoot(page, `xy-${theme}`)
+  })
 
-    mkdirSync(shots, { recursive: true })
-    await page.screenshot({ path: `${shots}/xy-${theme}.png` })
+  test(`real live and archive frames draw every row (${theme})`, async ({
+    page,
+  }) => {
+    // The live recording ends 242 s before its `now`, so a 10-minute live
+    // window shows it in its middle.
+    await openWave(page, { theme, query: "&span=600" })
+    await expect(page.locator("[data-row]")).toHaveCount(8)
+    await expect
+      .poll(async () => Math.min(...(await bandInk(page, WAVE, 8))))
+      .toBeGreaterThan(0.01)
+    await shoot(page, `live-${theme}`)
+
+    await openWave(page, { theme, query: "&frame=3h&span=10800" })
+    await expect(page.locator("[data-row]")).toHaveCount(8)
+    await expect
+      .poll(async () => Math.min(...(await bandInk(page, WAVE, 8))))
+      .toBeGreaterThan(0.05)
+    await shoot(page, `archive-${theme}`)
   })
 }

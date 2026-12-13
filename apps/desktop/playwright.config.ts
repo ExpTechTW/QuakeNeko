@@ -5,6 +5,9 @@ const testIgnore = [
   ...(process.env.QN_REAL ? [] : ["**/real/**"]),
 ]
 
+// Agents and CI shards run suites side by side, each on its own port.
+const port = Number(process.env.QN_E2E_PORT ?? 4173)
+
 export default defineConfig({
   testDir: "./e2e",
   testIgnore,
@@ -15,11 +18,11 @@ export default defineConfig({
   timeout: process.env.QN_REAL ? 180_000 : 60_000,
   use: {
     browserName: process.env.QN_BROWSER === "webkit" ? "webkit" : "chromium",
-    baseURL: "http://127.0.0.1:4173",
+    baseURL: `http://127.0.0.1:${port}`,
   },
   webServer: {
-    command: "bun run dev --host 127.0.0.1 --port 4173",
-    url: "http://127.0.0.1:4173/harness.html",
+    command: `bun run dev --host 127.0.0.1 --port ${port} --strictPort`,
+    url: `http://127.0.0.1:${port}/harness.html`,
     reuseExistingServer: false,
     timeout: 30_000,
   },

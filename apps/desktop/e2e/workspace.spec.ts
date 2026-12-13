@@ -1,0 +1,1921 @@
+import { mkdirSync } from "node:fs"
+
+import { expect, test, type Locator, type Page } from "@playwright/test"
+
+import type {
+  AutoEventItem,
+  CatalogItem,
+  EventCommand,
+  EventView,
+  MockEngine,
+  SavedEvent,
+} from "../src/engine/client.ts"
+import {
+  buildFrame,
+  eventItem,
+  eventView,
+  openWave,
+  origin,
+  pick,
+  PLOT,
+  plotBox,
+  pushEvent,
+  pushFrame,
+  pushNotice,
+  pushStations,
+  rowMidY,
+  running,
+  sent,
+  shownWindow,
+  xAt,
+  type FrameRow,
+} from "./helpers-wave.ts"
+import { stationList } from "./helpers-event.ts"
+
+// docs/DESIGN.md, "Workspace": many picks per channel, many events, and
+// automatic association, end to end against `MockEngine`. The wave markers
+// come from the event view (current event, other events, unassociated); the
+// event panel's 0 事件清單 lists the events and the unassociated picks;
+// opening never discards; a running job refuses edits and says why.
+//
+// Screenshots: set QN_WORKSPACE_SHOTS to a directory to write wave-rows.png,
+// event-panel.png and pick-menu.png (1280×800, dark, zh-TW). Without it the
+// tests run and only the screenshot calls are skipped.
+
+const SHOTS = process.env.QN_WORKSPACE_SHOTS ?? ""
+
+const SPAN = 120
+const WINDOW = { t0: 0, t1: SPAN }
+const Z = "TW.NACB..BHZ"
+const N = "TW.NACB..BHN"
+const E = "TW.NACB..BHE"
+const KMNB = "TW.KMNB..BHZ"
+const SSLB = "TW.SSLB..BHZ"
+const BUSY = "工作進行中"
+const RED = "rgb(255, 91, 80)"
+
+/**
+ * KMNB, the three NACB components, SSLB. The NACB arrivals: a P 0.5 s after
+ * the current event's P (its label goes), and one 0.5 s after event #2's P on
+ * BHN (another event's pick does not take its label).
+ */
+const ROWS: FrameRow[] = [
+  { label: KMNB },
+  { label: Z, arrivals: [{ phase: "P", time: 30.5 }] },
+  { label: N, arrivals: [{ phase: "P", time: 50.5 }] },
+  { label: E },
+  { label: SSLB },
+]
+
+/** Every command a running job refuses. */
+const LOCKED: EventCommand["type"][] = [
+  "select_event",
+  "remove_event",
+  "place_pick",
+  "move_pick",
+  "set_phase",
+  "set_uncertainty",
+  "set_polarity",
+  "set_weight",
+  "delete_pick",
+  "associate_pick",
+  "unassociate_pick",
+]
+
+/** The pick edits the keys and the pick menu send. */
+const EDITS: EventCommand["type"][] = LOCKED.filter(
+  (type) => type !== "select_event" && type !== "remove_event"
+)
+
+// ------------------------------------------------------------------ setup
+
+/** The harness in zh-TW on a fixed 0–120 s window with `rows` drawn. */
+async function openWorkspace(page: Page, rows: FrameRow[] = ROWS) {
+  await openWave(page, { locale: "zh-TW", query: `&fixed&span=${SPAN}` })
+  await pushFrame(page, buildFrame({ t0: 0, t1: SPAN, rows }))
+  await expect
+    .poll(() => shownWindow(page))
+    .toEqual({ kind: "fixed", ...WINDOW })
+  await expect(page.locator("[data-row]")).toHaveCount(rows.length)
+}
+
+/** Writes a screenshot only when QN_WORKSPACE_SHOTS names a directory. */
+async function shot(page: Page, name: string) {
+  if (SHOTS === "") {
+    return
+  }
+  mkdirSync(SHOTS, { recursive: true })
+  await page.screenshot({ path: `${SHOTS}/${name}` })
+}
+
+/** The marker of pick `id` on its `nth` row of the station (top to bottom). */
+function marker(page: Page, id: string, nth = 0): Locator {
+  return page.locator(`[data-pick-id="${id}"]`).nth(nth)
+}
+
+/** Each marker with the wave row it sits in, top to bottom, left to right. */
+async function marks(page: Page) {
+  const rows = await page
+    .locator("[data-row]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getBoundingClientRect().top)
+    )
+  const picks = await page.locator("[data-pick]").evaluateAll((nodes) =>
+    nodes.map((node) => ({
+      id: node.getAttribute("data-pick-id") ?? "",
+      phase: node.getAttribute("data-pick") ?? "",
+      owner: node.getAttribute("data-owner") ?? "",
+      ink: node.getAttribute("data-ink") ?? "",
+      line:
+        node
+          .querySelector("[data-pick-line]")
+          ?.getAttribute("data-pick-line") ?? "",
+      label: node.querySelector("[data-pick-label]")?.textContent ?? "",
+      top: node.getBoundingClientRect().top,
+      left: node.getBoundingClientRect().left,
+    }))
+  )
+  return picks
+    .map((item) => ({
+      ...item,
+      row: rows.findIndex((top) => Math.abs(top - item.top) < 2),
+    }))
+    .sort((a, b) => a.row - b.row || a.left - b.left)
+}
+
+async function cssColor(page: Page, token: string): Promise<string> {
+  return page.evaluate((name) => {
+    const probe = document.createElement("span")
+    probe.style.color = `var(${name})`
+    document.body.append(probe)
+    const color = getComputedStyle(probe).color
+    probe.remove()
+    return color
+  }, token)
+}
+
+/** The colour of one screen pixel, read back from a screenshot. */
+async function screenPixel(page: Page, x: number, y: number) {
+  const png = await page.screenshot({
+    clip: { x: Math.floor(x), y: Math.floor(y), width: 1, height: 1 },
+  })
+  return page.evaluate(async (encoded) => {
+    const image = new Image()
+    image.src = `data:image/png;base64,${encoded}`
+    await image.decode()
+    const canvas = document.createElement("canvas")
+    canvas.width = image.width
+    canvas.height = image.height
+    const context = canvas.getContext("2d")
+    context?.drawImage(image, 0, 0)
+    return Array.from(context?.getImageData(0, 0, 1, 1).data ?? []).slice(0, 3)
+  }, png.toString("base64"))
+}
+
+/** Page x of `time` on the fixed 0–120 s window. */
+async function xOf(page: Page, time: number): Promise<number> {
+  return xAt(await plotBox(page), WINDOW, time)
+}
+
+/** Seconds per CSS pixel of the plot on the fixed window. */
+async function secondsPerPx(page: Page): Promise<number> {
+  return SPAN / (await plotBox(page)).width
+}
+
+/** Lets a stray command arrive before checking that none did. */
+async function settle(page: Page) {
+  await page.waitForTimeout(200)
+}
+
+function eventRow(page: Page, id: string): Locator {
+  return page.locator(`[data-event-panel] [data-event-row=${id}]`)
+}
+
+function eventRows(page: Page): Locator {
+  return page.locator("[data-event-panel] [data-event-list] [data-event-row]")
+}
+
+async function eventRowIds(page: Page): Promise<string[]> {
+  return eventRows(page).evaluateAll((nodes) =>
+    nodes.map((node) => node.getAttribute("data-event-row") ?? "")
+  )
+}
+
+async function chipsOf(page: Page, id: string): Promise<string[]> {
+  return eventRow(page, id)
+    .locator("[data-event-chip]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-event-chip") ?? "")
+    )
+}
+
+function confirmModal(page: Page): Locator {
+  return page.locator("[data-modal=confirm]")
+}
+
+/** Opens a row's ⋯ menu (it shows on hover) and returns its popup. */
+async function rowMenu(page: Page, id: string, force = false) {
+  const row = eventRow(page, id)
+  await row.hover({ force })
+  await row.locator("[data-event-row-menu]").click({ force })
+  const popup = page.locator("[data-event-row-popup]")
+  await expect(popup).toBeVisible()
+  return popup
+}
+
+async function clearWorkspace(page: Page) {
+  await page.locator("[data-event-panel] [data-events-menu]").click()
+  await page
+    .locator("[data-events-menu-popup] [data-menu=clear-workspace]")
+    .click()
+}
+
+async function pickRowIds(page: Page): Promise<string[]> {
+  return page
+    .locator("[data-event-panel] [data-pick-row]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-pick-row") ?? "")
+    )
+}
+
+async function unassociatedRowIds(page: Page): Promise<string[]> {
+  return page
+    .locator("[data-unassociated-row]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-unassociated-row") ?? "")
+    )
+}
+
+function leftEventsTab(page: Page): Locator {
+  return page.locator("[data-left-panel] [data-tab=events]")
+}
+
+async function pushLeftLists(
+  page: Page,
+  lists: {
+    catalog: CatalogItem[]
+    saved: SavedEvent[]
+    auto: AutoEventItem[]
+  }
+) {
+  await pushNotice(page, {
+    type: "catalog",
+    catalog: {
+      state: "ready",
+      items: lists.catalog,
+      fetched_at: lists.catalog[0]?.time ?? null,
+      message: null,
+    },
+  })
+  await pushNotice(page, {
+    type: "saved_events",
+    dir: "/mock/QuakeNeko/events",
+    items: lists.saved,
+  })
+  await pushNotice(page, { type: "auto_events", items: lists.auto })
+}
+
+const QUAKE: CatalogItem = {
+  id: "cwa-1",
+  time: 40,
+  lat: 23.9,
+  lon: 121.6,
+  depth_km: 12,
+  magnitude: 4.1,
+  mag_type: "ML",
+  place: "花蓮縣近海",
+}
+
+const SAVED_PATH = "19700101T000035Z_event.json"
+
+const SAVED: SavedEvent = {
+  path: SAVED_PATH,
+  name: "19700101T000035Z_event",
+  time: 35,
+  magnitude: 3.2,
+  mag_type: "ML",
+  n_picks: 1,
+  located: true,
+}
+
+const AUTO: AutoEventItem = {
+  id: "qn-a",
+  status: "open",
+  revision: 2,
+  created_at: 60,
+  updated_at: 80,
+  origin: {
+    time: 45,
+    lat: 23.8,
+    lon: 121.5,
+    depth_km: 9,
+    rms: 0.2,
+    quality: "B",
+  },
+  magnitude: { value: 3.6, type: "ML" },
+  picks: 9,
+  stations: 6,
+  place: null,
+  path: "/mock/QuakeNeko/events/auto/qn-a.json",
+}
+
+// ------------------------------------------------------------------ waves
+
+test("several P picks on one station: owners, labels, solid or dashed, 45% for other events, filled on their own channel, tooltips", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const own = pick(Z, "P", 30)
+  const theirs = pick(Z, "P", 50, {
+    event_id: "e2",
+    source: "Automatic",
+    method: "PhaseNet",
+    probability: 0.87,
+  })
+  const looseP = pick(N, "P", 70, {
+    event_id: null,
+    source: "Automatic",
+    method: "PhaseNet",
+    probability: 0.42,
+  })
+  const looseS = pick(E, "S", 90, {
+    event_id: null,
+    source: "Automatic",
+    method: "STA/LTA",
+  })
+  await pushEvent(
+    page,
+    eventView({
+      picks: [own],
+      other_picks: [theirs, looseP, looseS],
+      events: [
+        eventItem("e1", 1),
+        eventItem("e2", 2, { time: 50, n_picks: 1, n_stations: 1 }),
+      ],
+    })
+  )
+
+  // A pick shows on every row of its station, filled on the channel it was
+  // made on. KMNB and SSLB have none.
+  await expect
+    .poll(async () =>
+      (await marks(page)).map(
+        (item) =>
+          `${item.row}:${item.phase}:${item.owner}:${item.ink}:${item.line}:${item.label}`
+      )
+    )
+    .toEqual([
+      "1:P:current:filled:solid:P",
+      "1:P:other:filled:solid:P·2",
+      "1:P:unassociated:outlined:dashed:P?",
+      "1:S:unassociated:outlined:dashed:S?",
+      "2:P:current:outlined:solid:P",
+      "2:P:other:outlined:solid:P·2",
+      "2:P:unassociated:filled:dashed:P?",
+      "2:S:unassociated:outlined:dashed:S?",
+      "3:P:current:outlined:solid:P",
+      "3:P:other:outlined:solid:P·2",
+      "3:P:unassociated:outlined:dashed:P?",
+      "3:S:unassociated:filled:dashed:S?",
+    ])
+  expect((await marks(page)).map((item) => item.id).slice(0, 4)).toEqual([
+    own.id,
+    theirs.id,
+    looseP.id,
+    looseS.id,
+  ])
+
+  // Numbers: the current event's #1, event #2's, none when unassociated.
+  await expect(marker(page, own.id)).toHaveAttribute("data-event-number", "1")
+  await expect(marker(page, theirs.id)).toHaveAttribute(
+    "data-event-number",
+    "2"
+  )
+  await expect(marker(page, looseP.id)).not.toHaveAttribute("data-event-number")
+
+  // Another event's pick: its phase colour, solid, at 45%.
+  // The fade sits on the line and the label, not on the zero-width box.
+  const other = marker(page, theirs.id)
+  for (const part of ["[data-pick-line]", "[data-pick-label]"]) {
+    await expect(other.locator(part)).toHaveCSS("opacity", "0.45")
+  }
+  await expect(other.locator("[data-pick-line]")).toHaveCSS(
+    "background-color",
+    RED
+  )
+  await expect(marker(page, own.id)).toHaveCSS("opacity", "1")
+  await expect(marker(page, own.id).locator("[data-pick-line]")).toHaveCSS(
+    "background-color",
+    RED
+  )
+  await expect(marker(page, own.id).locator("[data-pick-label]")).toHaveCSS(
+    "background-color",
+    RED
+  )
+  // Outlined on the station's other rows.
+  await expect(
+    marker(page, own.id, 1).locator("[data-pick-label]")
+  ).not.toHaveCSS("background-color", RED)
+  await expect(marker(page, own.id, 1).locator("[data-pick-label]")).toHaveCSS(
+    "color",
+    RED
+  )
+
+  // Unassociated: grey and dashed, fully opaque; filled grey on BHN only.
+  const grey = await cssColor(page, "--muted-foreground")
+  for (const loose of [looseP, looseS]) {
+    const line = marker(page, loose.id).locator("[data-pick-line]")
+    await expect(marker(page, loose.id)).toHaveCSS("opacity", "1")
+    await expect(line).toHaveCSS("border-left-style", "dashed")
+    await expect(line).toHaveCSS("border-left-color", grey)
+  }
+  await expect(
+    marker(page, looseP.id, 1).locator("[data-pick-label]")
+  ).toHaveCSS("background-color", grey)
+  await expect(
+    marker(page, looseP.id, 0).locator("[data-pick-label]")
+  ).toHaveCSS("color", grey)
+  await expect(
+    marker(page, looseP.id, 0).locator("[data-pick-label]")
+  ).not.toHaveCSS("background-color", grey)
+
+  // Theoretical arrivals are the current event's: one next to its P loses
+  // its label; one next to event #2's P keeps it.
+  const arrivals = page.locator("[data-arrival]")
+  await expect(arrivals).toHaveCount(2)
+  await expect(arrivals.nth(0)).toHaveText("")
+  await expect(arrivals.nth(1)).toHaveText("P")
+  await expect(arrivals.nth(0)).not.toHaveAttribute("data-owner")
+  await expect(arrivals.nth(0)).toHaveCSS("border-left-style", "dashed")
+
+  // Tooltips: whose pick it is, how it was made, its probability. The
+  // current event's picks need none.
+  const tip = page.locator("[data-pick-tip]")
+  await page.mouse.move((await xOf(page, 30)) + 3, await rowMidY(page, 1))
+  await expect(marker(page, own.id)).toHaveAttribute("data-highlighted", "true")
+  await expect(tip).toHaveCount(0)
+  await page.mouse.move((await xOf(page, 50)) + 3, await rowMidY(page, 1))
+  await expect(other).toHaveAttribute("data-highlighted", "true")
+  await expect(tip).toHaveAttribute("data-pick-tip", theirs.id)
+  await expect(tip).toHaveText("事件 #2 · PhaseNet · 機率 0.87")
+  await page.mouse.move((await xOf(page, 70)) + 3, await rowMidY(page, 2))
+  await expect(tip).toHaveAttribute("data-pick-tip", looseP.id)
+  await expect(tip).toHaveText("未關聯 · PhaseNet · 機率 0.42")
+  await page.mouse.move((await xOf(page, 90)) - 3, await rowMidY(page, 3))
+  await expect(tip).toHaveAttribute("data-pick-tip", looseS.id)
+  await expect(tip).toHaveText("未關聯 · STA/LTA · 機率 —")
+  await page.mouse.move(5, 5)
+  await expect(tip).toHaveCount(0)
+})
+
+// Over the WebGL canvas WebKit composites a marker's zero-width box apart
+// and paints its overflowing children at full strength, so a fade on the box
+// shows only in the computed style. The pixels must be faded too.
+test("other events' markers are faded on screen too, not only in the computed style", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const own = pick(Z, "P", 30)
+  const theirs = pick(Z, "P", 60, { event_id: "e2" })
+  await pushEvent(
+    page,
+    eventView({
+      picks: [own],
+      other_picks: [theirs],
+      events: [eventItem("e1", 1), eventItem("e2", 2)],
+    })
+  )
+  await expect(marker(page, theirs.id).locator("[data-pick-label]")).toHaveCSS(
+    "opacity",
+    "0.45"
+  )
+  await page.mouse.move(5, 5)
+  // Inside each filled label, clear of its text: x + 5 px, y + 5 px.
+  const inside = async (id: string) => {
+    const box = await marker(page, id).boundingBox()
+    return screenPixel(page, (box?.x ?? 0) + 5, (box?.y ?? 0) + 5)
+  }
+  const solid = await inside(own.id)
+  expect(solid[0]).toBeGreaterThan(240)
+  // 45% of rgb(255, 91, 80) over the dark plot is about rgb(120, 48, 44).
+  const faded = await inside(theirs.id)
+  expect(faded[0]).toBeLessThan(160)
+})
+
+test("a click selects the pick within 8 px, the current event's first, else the nearest; A, U, Delete and X act on it; Esc clears it", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const px = await secondsPerPx(page)
+  const own = pick(Z, "P", 30)
+  // 3 px from the current event's P.
+  const near = pick(Z, "P", 30 + 3 * px, { event_id: null })
+  const theirs = pick(Z, "P", 50, { event_id: "e2" })
+  // 4 px after event #2's P.
+  const loose = pick(Z, "P", 50 + 4 * px, { event_id: null })
+  await pushEvent(
+    page,
+    eventView({
+      picks: [own],
+      other_picks: [near, theirs, loose],
+      events: [eventItem("e1", 1), eventItem("e2", 2)],
+    })
+  )
+  await expect(page.locator("[data-pick]")).toHaveCount(12)
+  const y = await rowMidY(page, 1)
+  const selected = page.locator("[data-pick][data-selected='true']")
+  const selectedIds = () =>
+    selected.evaluateAll((nodes) => [
+      ...new Set(nodes.map((node) => node.getAttribute("data-pick-id"))),
+    ])
+
+  // Right on the unassociated pick: the current event's P, 3 px off, wins.
+  await page.mouse.click(await xOf(page, near.time), y)
+  await expect.poll(selectedIds).toEqual([own.id])
+  await expect(marker(page, own.id)).toHaveAttribute("data-selected", "true")
+  await expect(marker(page, near.id)).toHaveAttribute("data-selected", "false")
+  // Selected on every row of the station.
+  await expect(selected).toHaveCount(3)
+
+  // Esc clears the selection.
+  await page.keyboard.press("Escape")
+  await expect(selected).toHaveCount(0)
+
+  // No current pick within 8 px: the nearest wins (1 px against 3 px).
+  await page.mouse.click(await xOf(page, 50 + 3 * px), y)
+  await expect.poll(selectedIds).toEqual([loose.id])
+
+  // A plain click away from every pick clears it.
+  await page.mouse.click(await xOf(page, 100), y)
+  await expect(selected).toHaveCount(0)
+
+  // 2 px against 6 px: event #2's P.
+  await page.mouse.click(await xOf(page, 50 - 2 * px), y)
+  await expect.poll(selectedIds).toEqual([theirs.id])
+  expect(await sent(page, ...EDITS)).toEqual([])
+
+  // With the pointer away, the keys act on the selected pick.
+  await page.mouse.move(5, 5)
+  const expected: EventCommand[] = []
+  const press = async (key: string, command: EventCommand) => {
+    await page.keyboard.press(key)
+    expected.push(command)
+    await expect.poll(() => sent(page, ...EDITS)).toEqual(expected)
+  }
+  await press("a", { type: "associate_pick", id: theirs.id })
+  // The engine answered: it is the current event's now, and the current
+  // event's P at that station was let go.
+  await expect(marker(page, theirs.id)).toHaveAttribute("data-owner", "current")
+  await expect(marker(page, own.id)).toHaveAttribute(
+    "data-owner",
+    "unassociated"
+  )
+  await expect(marker(page, theirs.id)).toHaveAttribute("data-selected", "true")
+  await press("u", { type: "unassociate_pick", id: theirs.id })
+  await expect(marker(page, theirs.id)).toHaveAttribute(
+    "data-owner",
+    "unassociated"
+  )
+  await press("Delete", { type: "delete_pick", id: theirs.id })
+  await expect(page.locator(`[data-pick-id="${theirs.id}"]`)).toHaveCount(0)
+  await expect(selected).toHaveCount(0)
+
+  // X deletes too.
+  await page.mouse.click(await xOf(page, loose.time), y)
+  await expect.poll(selectedIds).toEqual([loose.id])
+  await page.mouse.move(5, 5)
+  await press("x", { type: "delete_pick", id: loose.id })
+  await expect(page.locator(`[data-pick-id="${loose.id}"]`)).toHaveCount(0)
+
+  // Nothing selected, nothing hovered: the keys send nothing.
+  await page.keyboard.press("a")
+  await page.keyboard.press("Delete")
+  await settle(page)
+  expect(await sent(page, ...EDITS)).toEqual(expected)
+})
+
+test("the pick menu: items and disabled states for each owner, set_phase, 切換到事件 #n and 刪除挑選", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const own = pick(Z, "P", 30, { polarity: "up", weight: 2 })
+  const theirs = pick(Z, "P", 60, { event_id: "e2" })
+  const loose = pick(Z, "S", 90, { event_id: null })
+  await pushEvent(
+    page,
+    eventView({
+      picks: [own],
+      other_picks: [theirs, loose],
+      events: [
+        eventItem("e1", 1),
+        eventItem("e2", 2, { time: 60, n_picks: 1, n_stations: 1 }),
+        eventItem("e3", 3),
+      ],
+    })
+  )
+  const y = await rowMidY(page, 1)
+  const menu = page.locator("[data-pick-menu]")
+  const open = async (time: number) => {
+    await page.mouse.click((await xOf(page, time)) + 2, y, { button: "right" })
+    await expect(menu).toBeVisible()
+  }
+  const close = async () => {
+    await page.keyboard.press("Escape")
+    await expect(menu).toHaveCount(0)
+  }
+
+  // The current event's pick: no owner line, nothing to add, no switch.
+  await open(30)
+  await expect(menu.locator("[data-pick-owner]")).toHaveCount(0)
+  await expect(menu.locator("[data-menu]")).toHaveText([
+    "相P",
+    "極性",
+    "權重2",
+    "加入目前事件A",
+    "移出事件U",
+    "刪除挑選",
+  ])
+  await expect(menu.locator("[data-menu=associate]")).toHaveAttribute(
+    "data-disabled",
+    ""
+  )
+  for (const item of ["phase", "polarity", "weight", "unassociate"]) {
+    await expect(menu.locator(`[data-menu=${item}]`)).not.toHaveAttribute(
+      "data-disabled"
+    )
+  }
+  await expect(menu.locator("[data-menu=delete-pick]")).not.toHaveAttribute(
+    "data-disabled"
+  )
+  await expect(menu.locator("[data-busy-reason]")).toHaveCount(0)
+  await close()
+
+  // Event #2's pick: add, remove and switch.
+  await open(60)
+  await expect(menu.locator("[data-pick-owner]")).toHaveText("事件 #2")
+  await expect(menu.locator("[data-menu]")).toHaveText([
+    "相P",
+    "極性",
+    "權重0",
+    "加入目前事件A",
+    "移出事件U",
+    "切換到事件 #2",
+    "刪除挑選",
+  ])
+  for (const item of ["associate", "unassociate", "switch-event"]) {
+    await expect(menu.locator(`[data-menu=${item}]`)).not.toHaveAttribute(
+      "data-disabled"
+    )
+  }
+  await close()
+
+  // Unassociated: nothing to remove it from, no event to switch to.
+  await open(90)
+  await expect(menu.locator("[data-pick-owner]")).toHaveText("未關聯")
+  await expect(menu.locator("[data-menu]")).toHaveText([
+    "相S",
+    "極性",
+    "權重0",
+    "加入目前事件A",
+    "移出事件U",
+    "刪除挑選",
+  ])
+  await expect(menu.locator("[data-menu=unassociate]")).toHaveAttribute(
+    "data-disabled",
+    ""
+  )
+  await expect(menu.locator("[data-menu=associate]")).not.toHaveAttribute(
+    "data-disabled"
+  )
+  await expect(menu.locator("[data-menu=switch-event]")).toHaveCount(0)
+
+  // 相 ▸ P sends set_phase with the pick's id.
+  await menu.locator("[data-menu=phase]").hover()
+  const phases = page.locator("[role=menuitemradio][data-phase]")
+  await expect(phases).toHaveText(["P", "✓S"])
+  await page.locator("[role=menuitemradio][data-phase=P]").click()
+  await expect(menu).toHaveCount(0)
+  await expect
+    .poll(() => sent(page, ...EDITS))
+    .toEqual([{ type: "set_phase", id: loose.id, phase: "P" }])
+  await expect(marker(page, loose.id)).toHaveAttribute("data-pick", "P")
+  await expect(marker(page, loose.id).locator("[data-pick-label]")).toHaveText(
+    "P?"
+  )
+
+  // 切換到事件 #2 makes event #2 current: its pick is drawn as the current
+  // event's, and the old current event's as #1's.
+  await open(60)
+  await menu.locator("[data-menu=switch-event]").click()
+  await expect(menu).toHaveCount(0)
+  await expect
+    .poll(() => sent(page, "select_event"))
+    .toEqual([{ type: "select_event", id: "e2" }])
+  await expect(marker(page, theirs.id)).toHaveAttribute("data-owner", "current")
+  await expect(marker(page, theirs.id).locator("[data-pick-label]")).toHaveText(
+    "P"
+  )
+  await expect(marker(page, own.id)).toHaveAttribute("data-owner", "other")
+  await expect(marker(page, own.id)).toHaveAttribute("data-event-number", "1")
+  await expect(marker(page, own.id).locator("[data-pick-label]")).toHaveText(
+    "P·1"
+  )
+  await expect(eventRow(page, "e2")).toHaveAttribute("data-current", "true")
+
+  // 刪除挑選.
+  await open(90)
+  await menu.locator("[data-menu=delete-pick]").click()
+  await expect
+    .poll(async () => (await sent(page, ...EDITS)).at(-1))
+    .toEqual({ type: "delete_pick", id: loose.id })
+  await expect(page.locator(`[data-pick-id="${loose.id}"]`)).toHaveCount(0)
+  expect(await sent(page, ...EDITS)).toHaveLength(2)
+})
+
+test("挑選 ▸ 顯示 目前事件 hides other events' and unassociated picks, and is remembered across a reload", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const own = pick(Z, "P", 30)
+  const theirs = pick(Z, "P", 50, { event_id: "e2" })
+  const loose = pick(Z, "S", 90, { event_id: null })
+  const view = eventView({
+    picks: [own],
+    other_picks: [theirs, loose],
+    events: [eventItem("e1", 1), eventItem("e2", 2)],
+  })
+  await pushEvent(page, view)
+  await expect(page.locator("[data-pick]")).toHaveCount(9)
+
+  const display = page.locator("[data-pick-display]")
+  await expect(display).toHaveAttribute("data-pick-display", "all")
+  await expect(display).toHaveText("挑選")
+  await expect(display).toHaveAttribute(
+    "title",
+    "挑選：只顯示目前事件的，或全部"
+  )
+  await display.click()
+  await expect(page.locator("[data-pick-display-menu]")).toContainText("顯示")
+  await expect(page.locator("[data-pick-display-item]")).toHaveText([
+    "目前事件",
+    "✓全部",
+  ])
+  await page.locator("[data-pick-display-item=current]").click()
+  await expect(display).toHaveAttribute("data-pick-display", "current")
+  await expect(page.locator("[data-pick]")).toHaveCount(3)
+  await expect(page.locator("[data-pick][data-owner=current]")).toHaveCount(3)
+  // The arrivals are the current event's: they stay.
+  await expect(page.locator("[data-arrival]")).toHaveCount(2)
+  const stored = () =>
+    page.evaluate(
+      () =>
+        (
+          JSON.parse(localStorage.getItem("qn.workspace.v2") ?? "{}") as {
+            prefs?: { pickDisplay?: string }
+          }
+        ).prefs?.pickDisplay
+    )
+  await expect.poll(stored).toBe("current")
+
+  // A reload starts a fresh engine; the page keeps the choice.
+  await page.reload()
+  await page.waitForFunction(
+    () => (window.__QN_ENGINE as MockEngine | undefined)?.["lastFrame"] != null,
+    null,
+    { timeout: 15_000 }
+  )
+  await expect(page.locator("[data-row='TW.NACB..BHZ']")).toBeVisible({
+    timeout: 15_000,
+  })
+  await pushFrame(page, buildFrame({ t0: 0, t1: SPAN, rows: ROWS }))
+  await expect(page.locator("[data-row]")).toHaveCount(ROWS.length)
+  await pushEvent(page, view)
+  await expect(display).toHaveAttribute("data-pick-display", "current")
+  await expect(page.locator("[data-pick][data-owner=current]")).toHaveCount(3)
+  await expect(page.locator("[data-pick]")).toHaveCount(3)
+
+  await display.click()
+  await expect(page.locator("[data-pick-display-item]")).toHaveText([
+    "✓目前事件",
+    "全部",
+  ])
+  await page.locator("[data-pick-display-item=all]").click()
+  await expect(page.locator("[data-pick]")).toHaveCount(9)
+  await expect.poll(stored).toBe("all")
+})
+
+// ------------------------------------------------------------ event panel
+
+test("事件清單: number, time, magnitude, depth, quality, picks and chips per event; the accent on the current row; a click selects", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  await pushEvent(
+    page,
+    eventView({
+      revision: 3,
+      dirty: true,
+      origin: origin({ time: 28, depth_km: 14.4, quality: "B" }),
+      magnitudes: [
+        { mag_type: "Mw", value: 4.41, uncertainty: 0.2, n_used: 4 },
+        { mag_type: "ML", value: 4.62, uncertainty: 0.18, n_used: 6 },
+      ],
+      picks: [pick(Z, "P", 30), pick(N, "S", 38), pick(SSLB, "P", 33)],
+      other_picks: [
+        pick(Z, "P", 55, { event_id: "e2" }),
+        pick(SSLB, "P", 57, { event_id: "e2" }),
+        pick(KMNB, "P", 80, { event_id: "e3" }),
+        pick(KMNB, "S", 99, { event_id: null }),
+      ],
+      events: [
+        eventItem("e1", 1),
+        eventItem("e2", 2, {
+          time: 50,
+          lat: 23.9,
+          lon: 121.5,
+          depth_km: 8.2,
+          located: true,
+          origin_stale: true,
+          magnitude: { value: 3.14, type: "ML" },
+          quality: "C",
+          n_picks: 2,
+          n_stations: 2,
+          reference: "cwa-113",
+          edited: true,
+        }),
+        eventItem("e3", 3, {
+          time: 80,
+          n_picks: 1,
+          n_stations: 1,
+          dirty: true,
+          edited: true,
+          auto_id: "qn-a",
+        }),
+      ],
+    })
+  )
+  await expect.poll(() => eventRowIds(page)).toEqual(["e1", "e2", "e3"])
+  const cells = (id: string) =>
+    eventRow(page, id).evaluate((row) =>
+      ["number", "time", "magnitude", "depth", "quality", "picks"].map(
+        (name) =>
+          row.querySelector(`[data-event-${name}]`)?.textContent ?? "<none>"
+      )
+    )
+  expect(await cells("e1")).toEqual([
+    "#1",
+    "08:00:28",
+    "M4.6",
+    "14 km",
+    "B",
+    "3/2",
+  ])
+  expect(await cells("e2")).toEqual([
+    "#2",
+    "08:00:50",
+    "M3.1",
+    "8 km",
+    "C",
+    "2/2",
+  ])
+  expect(await cells("e3")).toEqual(["#3", "08:01:20", "—", "—", "—", "1/1"])
+  // ML is the one shown, with its value in full on hover.
+  await expect(
+    eventRow(page, "e1").locator("[data-event-magnitude]")
+  ).toHaveAttribute("title", "ML 4.62")
+  await expect(
+    eventRow(page, "e1").locator("[data-event-picks]")
+  ).toHaveAttribute("title", "3 筆挑選 · 2 站")
+
+  // Flags and chips.
+  for (const [id, number, current, dirty] of [
+    ["e1", "1", "true", "true"],
+    ["e2", "2", "false", "false"],
+    ["e3", "3", "false", "true"],
+  ] as const) {
+    await expect(eventRow(page, id)).toHaveAttribute("data-number", number)
+    await expect(eventRow(page, id)).toHaveAttribute("data-current", current)
+    await expect(eventRow(page, id)).toHaveAttribute("data-dirty", dirty)
+  }
+  expect(await chipsOf(page, "e1")).toEqual(["dirty"])
+  expect(await chipsOf(page, "e2")).toEqual(["stale", "catalog"])
+  expect(await chipsOf(page, "e3")).toEqual(["unlocated", "dirty", "auto"])
+  await expect(eventRow(page, "e1").locator("[data-event-chip]")).toHaveText([
+    "未儲存",
+  ])
+  await expect(eventRow(page, "e2").locator("[data-event-chip]")).toHaveText([
+    "過期",
+    "目錄",
+  ])
+  await expect(eventRow(page, "e3").locator("[data-event-chip]")).toHaveText([
+    "未定位",
+    "未儲存",
+    "自動",
+  ])
+  // The dirty chip carries the accent dot.
+  await expect(
+    eventRow(page, "e1").locator("[data-event-chip=dirty] > span")
+  ).toHaveCount(1)
+  // The accent bar marks the current row only.
+  await expect(
+    page.locator("[data-event-list] [data-event-accent]")
+  ).toHaveCount(1)
+  await expect(eventRow(page, "e1").locator("[data-event-accent]")).toHaveCount(
+    1
+  )
+  await expect(
+    page.locator("[data-event-panel] [data-unassociated-count]")
+  ).toHaveAttribute("data-unassociated-count", "1")
+
+  // A click on the current row sends nothing; on another row, select_event.
+  await eventRow(page, "e1").click()
+  await settle(page)
+  expect(await sent(page, "select_event")).toEqual([])
+  await eventRow(page, "e2").click()
+  await expect
+    .poll(() => sent(page, "select_event"))
+    .toEqual([{ type: "select_event", id: "e2" }])
+  await expect(eventRow(page, "e2")).toHaveAttribute("data-current", "true")
+  await expect(eventRow(page, "e2").locator("[data-event-accent]")).toHaveCount(
+    1
+  )
+  await expect(eventRow(page, "e1")).toHaveAttribute("data-current", "false")
+  await expect(eventRow(page, "e1")).toHaveAttribute("data-dirty", "true")
+  await expect(eventRow(page, "e1").locator("[data-event-accent]")).toHaveCount(
+    0
+  )
+  // The 挑選 table follows the current event.
+  await expect
+    .poll(async () => (await pickRowIds(page)).sort())
+    .toEqual([pick(Z, "P", 55).id, pick(SSLB, "P", 57).id].sort())
+  await eventRow(page, "e2").click()
+  await settle(page)
+  expect(await sent(page, "select_event")).toHaveLength(1)
+})
+
+test("removing from 事件清單 keeps or deletes the picks, confirms a dirty event, and 清空工作區 confirms only when something is dirty", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const p2 = pick(Z, "P", 50, { event_id: "e2" })
+  const p3 = pick(SSLB, "P", 60, { event_id: "e3" })
+  const p4 = pick(KMNB, "P", 70, { event_id: "e4" })
+  await pushEvent(
+    page,
+    eventView({
+      picks: [pick(Z, "P", 30)],
+      other_picks: [p2, p3, p4],
+      events: [
+        eventItem("e1", 1),
+        eventItem("e2", 2, {
+          time: 50,
+          n_picks: 1,
+          n_stations: 1,
+          dirty: true,
+          edited: true,
+        }),
+        eventItem("e3", 3, { time: 60, n_picks: 1, n_stations: 1 }),
+        eventItem("e4", 4, { time: 70, n_picks: 1, n_stations: 1 }),
+      ],
+    })
+  )
+  await expect(eventRows(page)).toHaveCount(4)
+  const count = page.locator("[data-event-panel] [data-unassociated-count]")
+  await expect(count).toHaveAttribute("data-unassociated-count", "0")
+  const removes = () => sent(page, "remove_event")
+
+  // ⋯ on a clean row: keep its picks, at once.
+  const popup = await rowMenu(page, "e3")
+  await expect(
+    eventRow(page, "e3").locator("[data-event-row-menu]")
+  ).toHaveAttribute("title", "事件選單")
+  await expect(popup.locator("[data-menu]")).toHaveText([
+    "移除事件（挑選改為未關聯）",
+    "移除事件與挑選",
+  ])
+  await expect(popup.locator("[data-busy-reason]")).toHaveCount(0)
+  await popup.locator("[data-menu=remove-keep]").click()
+  await expect
+    .poll(removes)
+    .toEqual([{ type: "remove_event", id: "e3", keep_picks: true }])
+  await expect(confirmModal(page)).toHaveCount(0)
+  await expect.poll(() => eventRowIds(page)).toEqual(["e1", "e2", "e4"])
+  await expect(count).toHaveAttribute("data-unassociated-count", "1")
+  await expect(count).toHaveText("未關聯挑選 1 筆")
+  await expect(marker(page, p3.id)).toHaveAttribute(
+    "data-owner",
+    "unassociated"
+  )
+  // The row menu does not select its row.
+  expect(await sent(page, "select_event")).toEqual([])
+
+  // A right-click on a row opens the same menu: delete the picks too.
+  await eventRow(page, "e4").click({ button: "right" })
+  const context = page.locator("[data-event-row-popup]")
+  await expect(context).toBeVisible()
+  await expect(context.locator("[data-menu]")).toHaveText([
+    "移除事件（挑選改為未關聯）",
+    "移除事件與挑選",
+  ])
+  await context.locator("[data-menu=remove-all]").click()
+  await expect
+    .poll(async () => (await removes()).at(-1))
+    .toEqual({ type: "remove_event", id: "e4", keep_picks: false })
+  await expect.poll(() => eventRowIds(page)).toEqual(["e1", "e2"])
+  await expect(page.locator(`[data-pick-id="${p4.id}"]`)).toHaveCount(0)
+  await expect(count).toHaveAttribute("data-unassociated-count", "1")
+
+  // A dirty event asks first, naming it; 取消 keeps it.
+  await (await rowMenu(page, "e2")).locator("[data-menu=remove-keep]").click()
+  const confirm = confirmModal(page)
+  await expect(confirm).toBeVisible()
+  await expect(confirm.locator("[data-confirm-text]")).toHaveText(
+    "事件 #2 有未儲存的變更。"
+  )
+  await expect(confirm.locator("[data-confirm]")).toHaveText([
+    "取消",
+    "捨棄",
+    "儲存後繼續",
+  ])
+  await confirm.locator("[data-confirm=cancel]").click()
+  await expect(confirm).toHaveCount(0)
+  await settle(page)
+  expect(await removes()).toHaveLength(2)
+  expect(await eventRowIds(page)).toEqual(["e1", "e2"])
+
+  // 捨棄 removes it without saving.
+  await (await rowMenu(page, "e2")).locator("[data-menu=remove-all]").click()
+  await expect(confirm).toBeVisible()
+  await confirm.locator("[data-confirm=discard]").click()
+  await expect(confirm).toHaveCount(0)
+  await expect
+    .poll(async () => (await removes()).at(-1))
+    .toEqual({ type: "remove_event", id: "e2", keep_picks: false })
+  await expect.poll(() => eventRowIds(page)).toEqual(["e1"])
+  await expect(page.locator(`[data-pick-id="${p2.id}"]`)).toHaveCount(0)
+  expect(await sent(page, "save_event")).toEqual([])
+
+  // 清空工作區 with nothing dirty: at once.
+  await page.locator("[data-event-panel] [data-events-menu]").click()
+  await expect(
+    page.locator("[data-events-menu-popup] [data-menu=clear-workspace]")
+  ).toHaveText("清空工作區")
+  await page
+    .locator("[data-events-menu-popup] [data-menu=clear-workspace]")
+    .click()
+  await expect
+    .poll(() => sent(page, "clear_workspace"))
+    .toEqual([{ type: "clear_workspace" }])
+  await expect(confirm).toHaveCount(0)
+  await expect(eventRows(page)).toHaveCount(1)
+  await expect(page.locator("[data-pick]")).toHaveCount(0)
+  await expect(count).toHaveAttribute("data-unassociated-count", "0")
+
+  // With a dirty event: confirm; 取消 keeps everything, 捨棄 clears.
+  await pushEvent(
+    page,
+    eventView({
+      revision: 20,
+      dirty: true,
+      picks: [pick(Z, "P", 30)],
+      other_picks: [pick(SSLB, "P", 60, { event_id: "e2" })],
+      events: [
+        eventItem("e1", 1),
+        eventItem("e2", 2, { time: 60, n_picks: 1, n_stations: 1 }),
+      ],
+    })
+  )
+  await expect(eventRows(page)).toHaveCount(2)
+  await clearWorkspace(page)
+  await expect(confirm).toBeVisible()
+  await expect(confirm.locator("[data-confirm-text]")).toHaveText(
+    "事件 #1 有未儲存的變更。"
+  )
+  await confirm.locator("[data-confirm=cancel]").click()
+  await expect(confirm).toHaveCount(0)
+  await settle(page)
+  expect(await sent(page, "clear_workspace")).toHaveLength(1)
+  await expect(eventRows(page)).toHaveCount(2)
+  await clearWorkspace(page)
+  await confirm.locator("[data-confirm=discard]").click()
+  await expect(confirm).toHaveCount(0)
+  await expect.poll(() => sent(page, "clear_workspace")).toHaveLength(2)
+  await expect(eventRows(page)).toHaveCount(1)
+  expect(await sent(page, "save_event")).toEqual([])
+})
+
+test("未關聯挑選: the count, unfolding the table, a row selects and centres its pick, 加入目前事件 moves it into 挑選", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const own = pick(Z, "P", 30)
+  const theirs = pick(Z, "P", 50, { event_id: "e2" })
+  const u1 = pick(KMNB, "P", 20, {
+    event_id: null,
+    source: "Automatic",
+    method: "PhaseNet",
+    probability: 0.66,
+  })
+  const u2 = pick(N, "P", 70, {
+    event_id: null,
+    source: "Automatic",
+    method: "PhaseNet",
+    probability: 0.42,
+  })
+  const u3 = pick(SSLB, "S", 90, {
+    event_id: null,
+    source: "Automatic",
+    method: "STA/LTA",
+  })
+  await pushEvent(
+    page,
+    eventView({
+      picks: [own],
+      // Out of time order: the table sorts them.
+      other_picks: [theirs, u3, u2, u1],
+      events: [
+        eventItem("e1", 1),
+        eventItem("e2", 2, { time: 50, n_picks: 1, n_stations: 1 }),
+      ],
+    })
+  )
+  const toggle = page.locator("[data-event-panel] [data-unassociated-toggle]")
+  const table = page.locator("[data-event-panel] [data-unassociated-table]")
+  await expect(toggle).toHaveText("未關聯挑選 3 筆")
+  await expect(toggle.locator("[data-unassociated-count]")).toHaveAttribute(
+    "data-unassociated-count",
+    "3"
+  )
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  await expect(table).toHaveCount(0)
+  // The 挑選 table shows the current event's picks only.
+  expect(await pickRowIds(page)).toEqual([own.id])
+
+  await toggle.click()
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
+  await expect(table).toBeVisible()
+  await expect
+    .poll(() => unassociatedRowIds(page))
+    .toEqual([u1.id, u2.id, u3.id])
+  const cells = (id: string) =>
+    page
+      .locator(`[data-unassociated-row="${id}"] td`)
+      .evaluateAll((nodes) => nodes.map((node) => node.textContent ?? ""))
+  expect(await cells(u1.id)).toEqual([
+    "KMNBZ",
+    "P",
+    "08:00:20.000",
+    "PhaseNet",
+    "0.66",
+    "",
+  ])
+  expect(await cells(u3.id)).toEqual([
+    "SSLBZ",
+    "S",
+    "08:01:30.000",
+    "STA/LTA",
+    "—",
+    "",
+  ])
+  await expect(
+    page.locator(`[data-unassociated-row="${u2.id}"]`)
+  ).toHaveAttribute("title", N)
+  for (const id of [u1.id, u2.id, u3.id]) {
+    const add = page.locator(`[data-associate="${id}"]`)
+    await expect(add).toBeEnabled()
+    await expect(add).toHaveAttribute("title", "加入目前事件")
+  }
+
+  // A row selects its pick and centres it in a window of the same span.
+  await page.locator(`[data-unassociated-row="${u3.id}"]`).click()
+  await expect
+    .poll(() => shownWindow(page))
+    .toEqual({ kind: "fixed", t0: 30, t1: 150 })
+  await expect(marker(page, u3.id)).toHaveAttribute("data-selected", "true")
+  await expect(
+    page.locator(`[data-unassociated-row="${u3.id}"]`)
+  ).toHaveAttribute("data-active", "true")
+  await expect(
+    page.locator(`[data-unassociated-row="${u1.id}"]`)
+  ).toHaveAttribute("data-active", "false")
+  await expect(
+    page.locator("[data-row][data-selected='true']")
+  ).toHaveAttribute("data-row", SSLB)
+  const plot = await plotBox(page)
+  await expect
+    .poll(async () => {
+      const box = await marker(page, u3.id).boundingBox()
+      return Math.abs((box?.x ?? 0) - (plot.x + plot.width / 2))
+    })
+    .toBeLessThanOrEqual(2)
+  expect(await sent(page, ...EDITS)).toEqual([])
+
+  // 加入目前事件 sends associate_pick; the pick moves into 挑選.
+  const before = await shownWindow(page)
+  await page.locator(`[data-associate="${u1.id}"]`).click()
+  await expect
+    .poll(() => sent(page, ...EDITS))
+    .toEqual([{ type: "associate_pick", id: u1.id }])
+  await expect(
+    page.locator(`[data-event-panel] [data-pick-row="${u1.id}"]`)
+  ).toBeVisible()
+  await expect(toggle).toHaveText("未關聯挑選 2 筆")
+  await expect.poll(() => unassociatedRowIds(page)).toEqual([u2.id, u3.id])
+  // The button does not focus its row.
+  expect(await shownWindow(page)).toEqual(before)
+  await expect
+    .poll(async () => (await pickRowIds(page)).sort())
+    .toEqual([own.id, u1.id].sort())
+
+  // A 挑選 row is active when its pick is selected.
+  await page.locator(`[data-pick-row="${own.id}"]`).click()
+  await expect(page.locator(`[data-pick-row="${own.id}"]`)).toHaveAttribute(
+    "data-active",
+    "true"
+  )
+  await expect(page.locator(`[data-pick-row="${u1.id}"]`)).toHaveAttribute(
+    "data-active",
+    "false"
+  )
+  await expect(marker(page, own.id)).toHaveAttribute("data-selected", "true")
+
+  // None left: the table says so.
+  await pushEvent(
+    page,
+    eventView({
+      revision: 30,
+      picks: [own, u1],
+      other_picks: [theirs],
+      events: [
+        eventItem("e1", 1),
+        eventItem("e2", 2, { time: 50, n_picks: 1, n_stations: 1 }),
+      ],
+    })
+  )
+  await expect(toggle).toHaveText("未關聯挑選 0 筆")
+  await expect(table).toHaveCount(0)
+  await expect(
+    page.locator("[data-event-panel] [data-unassociated-empty]")
+  ).toHaveText("沒有未關聯的挑選")
+})
+
+test("opening from 目錄, 已儲存 and 自動, +, and ⌘N send at once while the current event is dirty: nothing is discarded", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const own = pick(Z, "P", 30)
+  await pushEvent(page, eventView({ revision: 2, dirty: true, picks: [own] }))
+  // The mock's event folder holds the saved event, so it answers open_event.
+  await page.evaluate(
+    ({ path, view }) => {
+      ;(window.__QN_ENGINE as MockEngine).saved.set(path, view)
+    },
+    {
+      path: SAVED_PATH,
+      view: eventView({
+        revision: 5,
+        path: SAVED_PATH,
+        picks: [pick(SSLB, "P", 40)],
+        origin: origin({ time: 35 }),
+      }),
+    }
+  )
+  await pushLeftLists(page, { catalog: [QUAKE], saved: [SAVED], auto: [AUTO] })
+  await leftEventsTab(page).click()
+  await expect(page.locator("[data-section=catalog]")).toBeVisible()
+  await expect(eventRow(page, "e1")).toHaveAttribute("data-dirty", "true")
+  const opens = () =>
+    sent(
+      page,
+      "load_catalog_event",
+      "open_event",
+      "open_auto_event",
+      "new_event"
+    )
+  const expected: EventCommand[] = []
+  const noDialog = async () => {
+    await expect(confirmModal(page)).toHaveCount(0)
+    await expect(page.locator("[data-confirm]")).toHaveCount(0)
+  }
+
+  // 目錄: the engine adds the catalogue earthquake as the current event.
+  await page.locator("[data-catalog=cwa-1]").click()
+  expected.push({ type: "load_catalog_event", id: "cwa-1" })
+  await expect.poll(opens).toEqual(expected)
+  await noDialog()
+  await pushEvent(
+    page,
+    eventView({
+      revision: 3,
+      current_id: "e2",
+      reference: {
+        catalog_id: "cwa-1",
+        time: 40,
+        lat: 23.9,
+        lon: 121.6,
+        depth_km: 12,
+        magnitude: 4.1,
+        mag_type: "ML",
+        place: "花蓮縣近海",
+      },
+      other_picks: [own],
+      events: [
+        eventItem("e1", 1, {
+          time: 30,
+          n_picks: 1,
+          n_stations: 1,
+          dirty: true,
+          edited: true,
+        }),
+        eventItem("e2", 2),
+      ],
+    })
+  )
+  await expect.poll(() => eventRowIds(page)).toEqual(["e1", "e2"])
+  await expect(eventRow(page, "e1")).toHaveAttribute("data-dirty", "true")
+  expect(await chipsOf(page, "e2")).toContain("catalog")
+
+  // 已儲存: the mock answers with the saved event as a new current event.
+  await page.locator(`[data-saved='${SAVED_PATH}']`).click()
+  expected.push({ type: "open_event", path: SAVED_PATH })
+  await expect.poll(opens).toEqual(expected)
+  await noDialog()
+  await expect(eventRows(page)).toHaveCount(3)
+  await expect(eventRow(page, "e1")).toHaveAttribute("data-dirty", "true")
+  await expect(
+    page.locator("[data-event-list] [data-event-row][data-current=true]")
+  ).not.toHaveAttribute("data-event-row", /^e[12]$/)
+
+  // 自動: recorded; the engine would answer.
+  await page.locator("[data-auto=qn-a]").click()
+  expected.push({ type: "open_auto_event", id: "qn-a" })
+  await expect.poll(opens).toEqual(expected)
+  await noDialog()
+
+  // + and ⌘N add an empty event at once.
+  await page.locator("[data-event-panel] [data-action=new-event]").click()
+  expected.push({ type: "new_event" })
+  await expect.poll(opens).toEqual(expected)
+  await noDialog()
+  await expect(eventRows(page)).toHaveCount(4)
+  await page.keyboard.press("ControlOrMeta+n")
+  expected.push({ type: "new_event" })
+  await expect.poll(opens).toEqual(expected)
+  await noDialog()
+  // The blank event is replaced, not stacked.
+  await expect(eventRows(page)).toHaveCount(4)
+  await expect(eventRow(page, "e1")).toHaveAttribute("data-dirty", "true")
+  expect(await sent(page, "save_event")).toEqual([])
+})
+
+test("the auto-pick result reads under 挑選, with the channels that had no data", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  const base: Partial<EventView> = {
+    picks: [pick(Z, "P", 30), pick(SSLB, "P", 33)],
+    other_picks: [
+      pick(KMNB, "P", 60, { event_id: "e2" }),
+      pick(N, "P", 70, { event_id: null }),
+      pick(E, "S", 80, { event_id: null }),
+      pick(SSLB, "S", 95, { event_id: null }),
+    ],
+    events: [
+      eventItem("e1", 1),
+      eventItem("e2", 2, { time: 60, n_picks: 1, n_stations: 1 }),
+    ],
+    associated: 2,
+    rejected: 3,
+  }
+  await pushEvent(
+    page,
+    eventView({
+      ...base,
+      message: {
+        key: "event.auto_result",
+        args: { events: "2", associated: "9", unassociated: "3" },
+      },
+    })
+  )
+  const picks = page.locator("[data-event-panel] [data-section=picks]")
+  const result = picks.locator("[data-event-message='event.auto_result']")
+  await expect(result).toHaveText("2 個事件 · 9 筆已關聯 · 3 筆未關聯")
+  await expect(eventRows(page)).toHaveCount(2)
+  await expect(
+    page.locator("[data-event-panel] [data-unassociated-toggle]")
+  ).toHaveText("未關聯挑選 3 筆")
+
+  await pushEvent(
+    page,
+    eventView({
+      ...base,
+      revision: 2,
+      message: {
+        key: "event.auto_result_missing",
+        args: {
+          events: "2",
+          associated: "9",
+          unassociated: "3",
+          channels: "TW.KMNB..BHN, TW.SSLB..BHE",
+        },
+      },
+    })
+  )
+  await expect(
+    picks.locator("[data-event-message='event.auto_result_missing']")
+  ).toHaveText(
+    "2 個事件 · 9 筆已關聯 · 3 筆未關聯；這些頻道沒有資料：TW.KMNB..BHN, TW.SSLB..BHE"
+  )
+  await expect(result).toHaveCount(0)
+})
+
+// ------------------------------------------------------- while a job runs
+
+/** A picking job on a workspace of three events and two unassociated picks. */
+function busyView(extra: Partial<EventView> = {}): EventView {
+  return running("picking", 1, 8, {
+    picks: [pick(Z, "P", 30, { polarity: "up", weight: 1 })],
+    other_picks: [
+      pick(Z, "P", 60, {
+        event_id: "e2",
+        source: "Automatic",
+        method: "PhaseNet",
+        probability: 0.87,
+      }),
+      pick(Z, "S", 90, { event_id: null }),
+      pick(SSLB, "P", 40, { event_id: null }),
+      pick(KMNB, "P", 75, { event_id: "e3" }),
+    ],
+    events: [
+      eventItem("e1", 1),
+      eventItem("e2", 2, { time: 60, n_picks: 1, n_stations: 1 }),
+      eventItem("e3", 3, { time: 75, n_picks: 1, n_stations: 1 }),
+    ],
+    ...extra,
+  })
+}
+
+test("while a job runs the wave pane refuses pick edits and says why: menu, tooltip, keys, drag", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  await pushEvent(page, busyView())
+  const own = pick(Z, "P", 30).id
+  const theirs = pick(Z, "P", 60).id
+  await expect(page.locator(PLOT)).toHaveAttribute("data-locked", "true")
+  const y = await rowMidY(page, 1)
+
+  // Hovering any pick says why it cannot be edited.
+  const tip = page.locator("[data-pick-tip]")
+  await page.mouse.move((await xOf(page, 30)) + 2, y)
+  await expect(marker(page, own)).toHaveAttribute("data-highlighted", "true")
+  await expect(tip).toHaveAttribute("data-pick-tip", own)
+  await expect(tip).toContainText(BUSY)
+  await expect(tip.locator("[data-busy-reason]")).toHaveText(BUSY)
+  await page.mouse.move((await xOf(page, 60)) + 2, y)
+  await expect(tip).toHaveAttribute("data-pick-tip", theirs)
+  await expect(tip).toHaveText(`事件 #2 · PhaseNet · 機率 0.87${BUSY}`)
+
+  // The pick keys on the hovered pick send nothing.
+  await page.mouse.move((await xOf(page, 30)) + 2, y)
+  const keys = ["a", "u", "Delete", "x", "c", "d", "n", "0", "1", "2", "3", "4"]
+  for (const key of keys) {
+    await page.keyboard.press(key)
+  }
+  await settle(page)
+  expect(await sent(page, ...LOCKED)).toEqual([])
+
+  // A pick can still be selected; the keys on it send nothing either.
+  await page.mouse.click((await xOf(page, 60)) + 2, y)
+  await expect(marker(page, theirs)).toHaveAttribute("data-selected", "true")
+  await page.mouse.move(5, 5)
+  for (const key of keys) {
+    await page.keyboard.press(key)
+  }
+  await settle(page)
+  expect(await sent(page, ...LOCKED)).toEqual([])
+
+  // The pick menu: every item disabled, with the reason on top.
+  const menu = page.locator("[data-pick-menu]")
+  for (const [time, items] of [
+    [
+      30,
+      [
+        "phase",
+        "polarity",
+        "weight",
+        "associate",
+        "unassociate",
+        "delete-pick",
+      ],
+    ],
+    [
+      60,
+      [
+        "phase",
+        "polarity",
+        "weight",
+        "associate",
+        "unassociate",
+        "switch-event",
+        "delete-pick",
+      ],
+    ],
+    [
+      90,
+      [
+        "phase",
+        "polarity",
+        "weight",
+        "associate",
+        "unassociate",
+        "delete-pick",
+      ],
+    ],
+  ] as const) {
+    await page.mouse.click((await xOf(page, time)) + 2, y, { button: "right" })
+    await expect(menu).toBeVisible()
+    await expect(menu.locator("[data-busy-reason]")).toHaveText(BUSY)
+    await expect(menu.locator("[data-menu]")).toHaveCount(items.length)
+    for (const item of items) {
+      await expect(menu.locator(`[data-menu=${item}]`)).toHaveAttribute(
+        "data-disabled",
+        ""
+      )
+    }
+    await menu.locator("[data-menu=delete-pick]").click({ force: true })
+    await page.keyboard.press("Escape")
+    await expect(menu).toHaveCount(0)
+  }
+  await settle(page)
+  expect(await sent(page, ...LOCKED)).toEqual([])
+
+  // Dragging a pick moves nothing, and does not box zoom either.
+  const shown = await shownWindow(page)
+  const x = Math.round((await xOf(page, 30)) + 1)
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 40, y, { steps: 8 })
+  await page.mouse.up()
+  await settle(page)
+  expect(await sent(page, "move_pick")).toEqual([])
+  expect(await sent(page, ...LOCKED)).toEqual([])
+  expect(await shownWindow(page)).toEqual(shown)
+})
+
+test("while a job runs the event panel refuses switching, removing and pick edits with a reason, and leaves +, ⌘N, 清空工作區 and the 事件 tab rows enabled", async ({
+  page,
+}) => {
+  await openWorkspace(page)
+  await pushEvent(page, busyView())
+  await pushLeftLists(page, {
+    catalog: [QUAKE],
+    saved: [SAVED],
+    auto: [AUTO],
+  })
+  await expect(eventRows(page)).toHaveCount(3)
+
+  // Rows: a click sends nothing, and the title says why.
+  for (const id of ["e2", "e3"]) {
+    await expect(eventRow(page, id)).toHaveAttribute("title", BUSY)
+    // Not aria-disabled: that would disable its ⋯ button, which still opens.
+    await expect(eventRow(page, id)).not.toHaveAttribute("aria-disabled")
+  }
+  await eventRow(page, "e2").click({ force: true })
+  await settle(page)
+  expect(await sent(page, "select_event")).toEqual([])
+  await expect(eventRow(page, "e1")).toHaveAttribute("data-current", "true")
+
+  // The row menu: its button says why, its items are disabled.
+  const popup = await rowMenu(page, "e2")
+  await expect(
+    eventRow(page, "e2").locator("[data-event-row-menu]")
+  ).toHaveAttribute("title", BUSY)
+  await expect(popup.locator("[data-busy-reason]")).toHaveText(BUSY)
+  for (const item of ["remove-keep", "remove-all"]) {
+    await expect(popup.locator(`[data-menu=${item}]`)).toHaveAttribute(
+      "data-disabled",
+      ""
+    )
+  }
+  await popup.locator("[data-menu=remove-all]").click({ force: true })
+  await page.keyboard.press("Escape")
+  await expect(popup).toHaveCount(0)
+  // The same from a right-click.
+  await eventRow(page, "e3").click({ button: "right", force: true })
+  const context = page.locator("[data-event-row-popup]")
+  await expect(context).toBeVisible()
+  await expect(context.locator("[data-busy-reason]")).toHaveText(BUSY)
+  await expect(context.locator("[data-menu=remove-keep]")).toHaveAttribute(
+    "data-disabled",
+    ""
+  )
+  await expect(context.locator("[data-menu=remove-all]")).toHaveAttribute(
+    "data-disabled",
+    ""
+  )
+  await context.locator("[data-menu=remove-keep]").click({ force: true })
+  await page.keyboard.press("Escape")
+  await expect(context).toHaveCount(0)
+  await settle(page)
+  expect(await sent(page, "remove_event")).toEqual([])
+  await expect(confirmModal(page)).toHaveCount(0)
+
+  // 加入目前事件 in the unassociated table.
+  await page.locator("[data-event-panel] [data-unassociated-toggle]").click()
+  const adds = page.locator("[data-event-panel] [data-associate]")
+  await expect(adds).toHaveCount(2)
+  for (const add of await adds.all()) {
+    await expect(add).toBeDisabled()
+    await expect(add).toHaveAttribute("title", BUSY)
+  }
+
+  // The 挑選 table's edit buttons.
+  const row = page.locator(`[data-pick-row="${pick(Z, "P", 30).id}"]`)
+  for (const button of [
+    "[data-polarity]",
+    "[data-weight]",
+    "[data-pick-delete]",
+  ]) {
+    await expect(row.locator(button)).toBeDisabled()
+    await expect(row.locator(button)).toHaveAttribute("title", BUSY)
+  }
+  await settle(page)
+  expect(await sent(page, ...LOCKED)).toEqual([])
+
+  // The engine (and the mock) refuse them anyway: nothing changes.
+  await page.evaluate(async () => {
+    const engine = window.__QN_ENGINE as MockEngine
+    await engine.event({ type: "select_event", id: "e2" })
+    await engine.event({ type: "remove_event", id: "e3", keep_picks: true })
+  })
+  await settle(page)
+  await expect(eventRow(page, "e1")).toHaveAttribute("data-current", "true")
+  await expect(eventRows(page)).toHaveCount(3)
+
+  // These stay enabled: opening cancels the job.
+  await leftEventsTab(page).click()
+  for (const selector of [
+    "[data-catalog=cwa-1]",
+    `[data-saved='${SAVED_PATH}']`,
+    "[data-auto=qn-a]",
+  ]) {
+    const item = page.locator(selector)
+    await expect(item).toBeEnabled()
+    await expect(item).not.toHaveAttribute("title", BUSY)
+    await item.click()
+  }
+  await expect
+    .poll(() =>
+      sent(page, "load_catalog_event", "open_event", "open_auto_event")
+    )
+    .toEqual([
+      { type: "load_catalog_event", id: "cwa-1" },
+      { type: "open_event", path: SAVED_PATH },
+      { type: "open_auto_event", id: "qn-a" },
+    ])
+
+  const newEvent = page.locator("[data-event-panel] [data-action=new-event]")
+  await pushEvent(page, busyView({ revision: 40 }))
+  await expect(newEvent).toBeEnabled()
+  await expect(newEvent).toHaveAttribute("title", /^新事件/)
+  await page.locator("[data-event-panel] [data-events-menu]").click()
+  const clear = page.locator(
+    "[data-events-menu-popup] [data-menu=clear-workspace]"
+  )
+  await expect(clear).not.toHaveAttribute("data-disabled")
+  await clear.click()
+  await expect
+    .poll(() => sent(page, "clear_workspace"))
+    .toEqual([{ type: "clear_workspace" }])
+  await expect(confirmModal(page)).toHaveCount(0)
+
+  await pushEvent(page, busyView({ revision: 41 }))
+  await expect(page.locator(PLOT)).toHaveAttribute("data-locked", "true")
+  await newEvent.click()
+  await expect.poll(() => sent(page, "new_event")).toHaveLength(1)
+  await pushEvent(page, busyView({ revision: 42 }))
+  await expect(page.locator(PLOT)).toHaveAttribute("data-locked", "true")
+  await page.keyboard.press("ControlOrMeta+n")
+  await expect.poll(() => sent(page, "new_event")).toHaveLength(2)
+  await expect(confirmModal(page)).toHaveCount(0)
+})
+
+// ------------------------------------------------------------ screenshots
+
+/** Columns of a synthetic seismogram: noise, then a P and an S coda per event. */
+function quakeColumns(
+  seed: number,
+  arrivals: { p: number; s: number | null; amp: number }[],
+  cols = 400
+): number[] {
+  let state = seed
+  const random = () => {
+    state = (state * 1_664_525 + 1_013_904_223) % 4_294_967_296
+    return state / 4_294_967_296
+  }
+  const out: number[] = []
+  for (let col = 0; col < cols; col += 1) {
+    const t = ((col + 0.5) / cols) * SPAN
+    let envelope = 2.2
+    for (const item of arrivals) {
+      if (t >= item.p) {
+        envelope += item.amp * 0.45 * Math.exp(-(t - item.p) / 3.5)
+      }
+      if (item.s !== null && t >= item.s) {
+        envelope += item.amp * Math.exp(-(t - item.s) / 8)
+      }
+    }
+    const half = Math.min(46, envelope * (0.5 + 0.5 * random()))
+    const mid = 50 + (random() - 0.5) * Math.min(6, envelope * 0.2)
+    out.push(mid - half, mid + half)
+  }
+  return out
+}
+
+test("a busy workspace on the waves and in the event panel (screenshots with QN_WORKSPACE_SHOTS)", async ({
+  page,
+}) => {
+  const YULB = "TW.YULB..BHZ"
+  const TPUB = "TW.TPUB..BHZ"
+  const rows: FrameRow[] = [
+    {
+      label: Z,
+      samples: quakeColumns(11, [
+        { p: 20.4, s: 28.9, amp: 34 },
+        { p: 56.2, s: 64.5, amp: 18 },
+        { p: 92.3, s: null, amp: 10 },
+      ]),
+      arrivals: [
+        { phase: "P", time: 20.6 },
+        { phase: "S", time: 29.3 },
+      ],
+    },
+    {
+      label: N,
+      samples: quakeColumns(23, [
+        { p: 20.4, s: 28.9, amp: 26 },
+        { p: 56.2, s: 64.5, amp: 15 },
+        { p: 92.3, s: null, amp: 7 },
+      ]),
+    },
+    {
+      label: E,
+      samples: quakeColumns(37, [
+        { p: 20.4, s: 28.9, amp: 28 },
+        { p: 56.2, s: 64.5, amp: 16 },
+        { p: 92.3, s: null, amp: 8 },
+      ]),
+    },
+    {
+      label: SSLB,
+      samples: quakeColumns(41, [
+        { p: 22.6, s: 32.1, amp: 30 },
+        { p: 58.0, s: 67.8, amp: 14 },
+        { p: 94.1, s: null, amp: 9 },
+      ]),
+      arrivals: [
+        { phase: "P", time: 22.4 },
+        { phase: "S", time: 32.5 },
+      ],
+    },
+    {
+      label: YULB,
+      samples: quakeColumns(53, [
+        { p: 24.0, s: 34.6, amp: 24 },
+        { p: 59.4, s: 70.2, amp: 12 },
+      ]),
+      arrivals: [{ phase: "P", time: 24.3 }],
+    },
+    {
+      label: TPUB,
+      samples: quakeColumns(67, [
+        { p: 25.8, s: 37.0, amp: 22 },
+        { p: 96.5, s: null, amp: 8 },
+      ]),
+      arrivals: [
+        { phase: "P", time: 25.6 },
+        { phase: "S", time: 37.4 },
+      ],
+    },
+  ]
+  await openWorkspace(page, rows)
+  await pushStations(page, stationList())
+  // The helicorder has no data in the harness: fold it to its toolbar.
+  await page.locator("[data-top-collapse]").click()
+  const auto = (probability: number) => ({
+    source: "Automatic",
+    method: "PhaseNet",
+    probability,
+  })
+  const second = (nslc: string, phase: "P" | "S", time: number, p: number) =>
+    pick(nslc, phase, time, { event_id: "e2", ...auto(p) })
+  const third = (nslc: string, time: number, p: number) =>
+    pick(nslc, "P", time, { event_id: "e3", ...auto(p) })
+  const theirs = second(Z, "P", 56.2, 0.91)
+  await pushEvent(
+    page,
+    eventView({
+      revision: 12,
+      dirty: true,
+      prerequisites: { locate: null, autopick: null, magnitudes: null },
+      origin: origin({ time: 14.1, depth_km: 12.3, quality: "B" }),
+      magnitudes: [
+        { mag_type: "ML", value: 4.62, uncertainty: 0.2, n_used: 6 },
+      ],
+      picks: [
+        pick(Z, "P", 20.4, { polarity: "up", weight: 0 }),
+        pick(N, "S", 28.9, { weight: 1 }),
+        pick(SSLB, "P", 22.6, { polarity: "down" }),
+        pick(SSLB, "S", 32.1, { weight: 1 }),
+        pick(YULB, "P", 24.0, { ...auto(0.94) }),
+        pick(TPUB, "P", 25.8, { ...auto(0.88) }),
+        pick(TPUB, "S", 37.0, { weight: 2 }),
+      ],
+      other_picks: [
+        theirs,
+        second(E, "S", 64.5, 0.78),
+        second(SSLB, "P", 58.0, 0.86),
+        second(YULB, "P", 59.4, 0.72),
+        third(Z, 92.3, 0.64),
+        third(SSLB, 94.1, 0.58),
+        third(TPUB, 96.5, 0.61),
+        pick(Z, "P", 76.0, {
+          event_id: null,
+          source: "Automatic",
+          method: "STA/LTA",
+        }),
+        pick(SSLB, "S", 44.5, { event_id: null, ...auto(0.38) }),
+        pick(YULB, "P", 104.2, {
+          event_id: null,
+          source: "Automatic",
+          method: "STA/LTA",
+        }),
+      ],
+      events: [
+        eventItem("e1", 1),
+        eventItem("e2", 2, {
+          time: 50.1,
+          lat: 23.95,
+          lon: 121.62,
+          depth_km: 8.6,
+          located: true,
+          magnitude: { value: 3.4, type: "ML" },
+          quality: "C",
+          n_picks: 4,
+          n_stations: 3,
+          reference: "cwa-2026111003",
+          edited: true,
+        }),
+        eventItem("e3", 3, {
+          time: 88.0,
+          lat: 23.4,
+          lon: 121.3,
+          depth_km: 5.2,
+          located: true,
+          origin_stale: true,
+          magnitude: { value: 2.1, type: "ML" },
+          quality: "D",
+          n_picks: 3,
+          n_stations: 3,
+          auto_id: "qn-20261110-0347",
+          edited: true,
+        }),
+        eventItem("e4", 4),
+      ],
+      message: {
+        key: "event.auto_result",
+        args: { events: "2", associated: "7", unassociated: "3" },
+      },
+    })
+  )
+  await expect(page.locator("[data-pick][data-owner=current]")).toHaveCount(11)
+  await expect(page.locator("[data-pick][data-owner=other]")).toHaveCount(13)
+  await expect(
+    page.locator("[data-pick][data-owner=unassociated]")
+  ).toHaveCount(5)
+  await expect(eventRows(page)).toHaveCount(4)
+  await page.mouse.move(640, 5)
+  await shot(page, "wave-rows.png")
+
+  await page.locator("[data-event-panel] [data-unassociated-toggle]").click()
+  await expect(page.locator("[data-unassociated-row]")).toHaveCount(3)
+  await expect(
+    eventRow(page, "e1").locator("[data-event-chip=dirty]")
+  ).toBeVisible()
+  await shot(page, "event-panel.png")
+
+  await page.mouse.click((await xOf(page, 56.2)) + 2, await rowMidY(page, 0), {
+    button: "right",
+  })
+  const menu = page.locator("[data-pick-menu]")
+  await expect(menu).toBeVisible()
+  await expect(menu.locator("[data-pick-owner]")).toHaveText("事件 #2")
+  await expect(menu.locator("[data-menu=switch-event]")).toHaveText(
+    "切換到事件 #2"
+  )
+  await shot(page, "pick-menu.png")
+  await page.keyboard.press("Escape")
+  await expect(menu).toHaveCount(0)
+  expect(await sent(page, ...LOCKED)).toEqual([])
+})

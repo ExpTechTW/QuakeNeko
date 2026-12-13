@@ -2,27 +2,45 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import { HELICORDER_ID } from "../src/engine/client.ts"
-import { assertLayout } from "./overlap.ts"
+import type { Station } from "../src/engine/client.ts"
+import {
+  assertShellLayout,
+  DEFAULT_ROWS,
+  heliChannel,
+  openShell,
+  pushStations,
+  SHOTS,
+  SIZES,
+  THEMES,
+  topTab,
+  viewportRows,
+} from "./helpers-shell.ts"
 
-const shots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-channels`
+// The left panel's 頻道 tab (docs/DESIGN.md "Left panel"): network →
+// station → one line per instrument with a chip per component.
 
-const START = 1_700_000_000
-const LINE_S = 900
+const shots = `${SHOTS}/shots-channels-v2`
 
-const stations = [
+const STATIONS: Station[] = [
   {
     id: { net: "TW", sta: "NACB" },
     name: "Nanao",
+    lat: 24.43,
+    lon: 121.75,
     channels: [
       { loc: "", cha: "BHZ" },
       { loc: "", cha: "BHN" },
+      { loc: "", cha: "BHE" },
       { loc: "00", cha: "HHZ" },
+      { loc: "00", cha: "HHN" },
+      { loc: "00", cha: "HHE" },
     ],
   },
   {
     id: { net: "TW", sta: "KMNB" },
     name: "Kinmen",
+    lat: 24.46,
+    lon: 118.39,
     channels: [
       { loc: "", cha: "BHZ" },
       { loc: "", cha: "BHE" },
@@ -30,365 +48,308 @@ const stations = [
   },
   {
     id: { net: "TW", sta: "LONG" },
-    name: "Taiwan Central Weather Administration Seismographic Station at Nanao with an unusually long official name",
+    name: "Central Weather Administration seismographic station with an unusually long official name",
+    lat: 23.1,
+    lon: 121.2,
     channels: [
+      { loc: "", cha: "BHE" },
+      { loc: "", cha: "BHN" },
       { loc: "", cha: "BHZ" },
-      { loc: "00", cha: "HHZ" },
+      { loc: "10", cha: "HNZ" },
+    ],
+  },
+  {
+    id: { net: "IU", sta: "TATO" },
+    name: "Taipei, Taiwan",
+    lat: 24.97,
+    lon: 121.49,
+    channels: [
+      { loc: "00", cha: "BHZ" },
+      { loc: "00", cha: "BH1" },
+      { loc: "00", cha: "BH2" },
     ],
   },
 ]
 
-function encodeFrame(meta: object, samples: number[]): Buffer {
-  const json = Buffer.from(JSON.stringify(meta))
-  const pad = (4 - (json.length % 4)) % 4
-  const header = Buffer.alloc(12)
-  header.write("QNFR", 0, "ascii")
-  header.writeUInt16LE(1, 4)
-  header.writeUInt32LE(json.length, 8)
-  const payload = Buffer.alloc(samples.length * 4)
-  const view = new DataView(
-    payload.buffer,
-    payload.byteOffset,
-    payload.byteLength
-  )
-  for (let i = 0; i < samples.length; i += 1) {
-    view.setFloat32(i * 4, samples[i] ?? Number.NaN, true)
-  }
-  return Buffer.concat([header, json, Buffer.alloc(pad), payload])
+const chip = (page: Page, nslc: string) =>
+  page.locator(`[data-channel="${nslc}"]`)
+const station = (page: Page, id: string) =>
+  page.locator(`[data-station="${id}"]`)
+const stationRow = (page: Page, id: string) =>
+  station(page, id).locator("[data-station-row]")
+
+async function openChannels(page: Page, locale: "en" | "zh-TW" = "en") {
+  await openShell(page, { locale })
+  await expect.poll(() => viewportRows(page)).toEqual(DEFAULT_ROWS)
+  await pushStations(page, STATIONS)
+  await expect(page.locator("[data-panel=channels]")).toBeVisible()
 }
 
-function heliFrame(coverage: string[][]): Buffer {
-  const samples: number[] = []
-  const rows = coverage.map((spans, index) => {
-    samples.push(Number.NaN, Number.NaN)
-    return {
-      label: String(index),
-      rate: 40,
-      y_min: -1,
-      y_max: 1,
-      latency_s: null,
-      mode: "columns",
-      count: 1,
-      coverage: spans.map((state) => ({ state, t0: 0, t1: LINE_S })),
-    }
-  })
-  return encodeFrame(
-    {
-      viewport: HELICORDER_ID,
-      now: START,
-      t0: 0,
-      t1: LINE_S,
-      dt: LINE_S,
-      k0: 0,
-      rows,
-      ticks: [],
-      helicorder: {
-        line_s: LINE_S,
-        lines: rows.map((_, index) => START + index * LINE_S),
-        now_line: null,
-        now_offset_s: null,
-        half: 1,
-      },
-    },
-    samples
-  )
-}
-
-async function openApp(
-  page: Page,
-  options: { rows?: string; theme?: string; width?: number; height?: number } = {}
-) {
-  await page.setViewportSize({
-    width: options.width ?? 1280,
-    height: options.height ?? 800,
-  })
-  const theme = options.theme ?? "dark"
-  const rows = options.rows === undefined ? "" : `&rows=${options.rows}`
-  await page.goto(
-    `/harness.html?theme=${theme}&locale=en&frame=live&readback=1${rows}`
-  )
-  if (options.rows === "0") {
-    await expect(page.locator("[data-waves-empty]")).toBeVisible({
-      timeout: 15_000,
-    })
-  } else {
-    await expect(page.getByText("NACB BHZ").first()).toBeVisible({
-      timeout: 15_000,
-    })
-  }
-}
-
-async function pushStations(page: Page) {
-  await page.evaluate((list) => {
-    window.__QN_ENGINE?.pushEvent({ type: "stations", stations: list })
-  }, stations)
-}
-
-async function pushFrame(page: Page, frame: Buffer) {
-  await page.evaluate((encoded) => {
-    const binary = atob(encoded)
-    const bytes = new Uint8Array(binary.length)
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i)
-    }
-    window.__QN_ENGINE?.pushFrame(bytes.buffer)
-  }, frame.toString("base64"))
-}
-
-async function configured(page: Page): Promise<string[]> {
-  return page.evaluate(() => {
-    const spec = window.__QN_ENGINE?.viewports.get("main")
-    if (!spec) {
-      return []
-    }
-    return spec.rows.map(
-      (row) =>
-        `${row.nslc.net}.${row.nslc.sta}.${row.nslc.loc}.${row.nslc.cha}`
-    )
-  })
-}
-
-async function heliNslc(page: Page): Promise<string> {
-  return page.evaluate((id) => {
-    const spec = window.__QN_ENGINE?.helicorders.get(id)
-    if (!spec) {
-      return ""
-    }
-    return `${spec.nslc.net}.${spec.nslc.sta}.${spec.nslc.loc}.${spec.nslc.cha}`
-  }, HELICORDER_ID)
-}
-
-function channelRow(page: Page, id: string) {
-  return page.locator(`[data-channel="${id}"]`)
-}
-
-function blankAnalyze() {
-  return {
-    mode: "analyze",
-    window: { t0: 1_700_000_000, t1: 1_700_000_120 },
-    channels: [],
-    picks: [],
-    origin: null,
-    magnitudes: [],
-    start: null,
-    prerequisites: { locate: null, autopick: null, magnitudes: null },
-    pending: null,
-    message: null,
-    rejected: null,
-    associated: null,
-    tables: {
-      requested: 0,
-      ready: 0,
-      pending: 0,
-      building: 0,
-      failed: 0,
-    },
-    fallback_1d: false,
-  }
-}
-
-test("station chips toggle channels and show their on state", async ({
+test("the tree shows networks, stations and one line per instrument", async ({
   page,
 }) => {
-  await openApp(page)
-  await expect.poll(() => configured(page)).toHaveLength(8)
-  await pushStations(page)
-  await expect(page.locator("[data-panel=stations]")).toBeVisible()
-  const bhn = channelRow(page, "TW.NACB..BHN")
-  const bhz = channelRow(page, "TW.NACB..BHZ")
-  await expect(bhn).toBeVisible()
-  await expect(bhz).toBeVisible()
-  await expect(bhn).toHaveText("N")
-  await expect(bhz).toHaveText("Z")
-  await expect(channelRow(page, "TW.NACB.00.HHZ")).toHaveText("Z")
-  await expect(channelRow(page, "TW.NACB.00.HHZ")).toHaveAttribute(
-    "title",
-    "00 HHZ"
+  await openChannels(page)
+  await expect(page.locator("[data-network=TW] > button")).toHaveText(
+    "TW3 stations"
   )
-  await expect(bhn).toHaveAttribute("title", "BHN")
-  const name = page.locator("[data-station='TW.NACB'] [data-ui=label]")
-  await expect(name).toHaveText("Nanao")
-  await expect(name).toHaveClass(/text-muted-foreground/)
-  await expect(bhn).toHaveAttribute("aria-pressed", "false")
-  await expect(bhz).toHaveAttribute("aria-pressed", "true")
-  await expect(bhz).toHaveClass(/bg-accent/)
-  await expect(bhn).toHaveAttribute("aria-label", "Add to waves")
-  await expect(bhz).toHaveAttribute("aria-label", "Remove from waves")
-
-  const before = await configured(page)
-  await name.dblclick()
-  await page.waitForTimeout(250)
-  expect(await configured(page)).toEqual(before)
-
-  await bhn.click()
-  await expect.poll(() => configured(page)).toContain("TW.NACB..BHN")
-  await expect(bhn).toHaveAttribute("aria-pressed", "true")
-  await expect(bhn).toHaveAttribute("aria-label", "Remove from waves")
-  await bhn.click()
-  await expect
-    .poll(async () => (await configured(page)).includes("TW.NACB..BHN"))
-    .toBe(false)
-  await expect(bhn).toHaveAttribute("aria-pressed", "false")
-  await expect(bhn).toHaveAttribute("aria-label", "Add to waves")
-})
-
-test("the row menu opens a channel in the helicorder and can remove it", async ({
-  page,
-}) => {
-  mkdirSync(shots, { recursive: true })
-  await openApp(page)
-  await page.locator("[data-row='TW.NACB..BHZ']").click({ button: "right" })
-  const menu = page.locator("[data-row-menu]")
-  await expect(menu.getByRole("menuitem", { name: "Open in helicorder" })).toBeVisible()
-  await expect(menu.getByRole("menuitem", { name: "Remove this row" })).toBeVisible()
-  await expect(menu.locator("[data-kind]")).toHaveCount(4)
-  await page.screenshot({ path: `${shots}/menu-dark.png` })
-  await menu.getByRole("menuitem", { name: "Open in helicorder" }).click()
+  await expect(page.locator("[data-network=IU] > button")).toHaveText(
+    "IU1 stations"
+  )
+  const nacb = stationRow(page, "TW.NACB")
+  await expect(nacb).toContainText("NACB")
+  await expect(nacb).toContainText("Nanao")
+  await expect(nacb.getByText("Nanao")).toHaveClass(/text-muted-foreground/)
+  // Stations with a wave row are open and carry the accent dot.
+  await expect(nacb.locator("[data-in-waves]")).toHaveCount(1)
   await expect(
-    page.getByRole("button", { name: "Helicorder", exact: true })
-  ).toHaveAttribute("aria-pressed", "true")
-  await expect.poll(() => heliNslc(page), { timeout: 15_000 }).toBe("TW.NACB..BHZ")
-  await expect(page.locator("[data-heli-channel]")).toHaveText("NACB BHZ")
+    stationRow(page, "TW.LONG").locator("[data-in-waves]")
+  ).toHaveCount(0)
+  await expect(
+    station(page, "TW.LONG").locator("[data-instrument]")
+  ).toHaveCount(0)
 
-  await page.getByRole("button", { name: "Waves", exact: true }).click()
-  await page.locator("[data-row='TW.NACB..BHZ']").click({ button: "right" })
-  await page
-    .locator("[data-row-menu]")
-    .getByRole("menuitem", { name: "Remove this row" })
-    .click()
-  await expect
-    .poll(async () => (await configured(page)).includes("TW.NACB..BHZ"))
-    .toBe(false)
+  const lines = station(page, "TW.NACB").locator("[data-instrument]")
+  await expect(lines).toHaveCount(2)
+  await expect(lines.nth(0)).toHaveAttribute("data-instrument", "TW.NACB..BH")
+  await expect(lines.nth(0)).toContainText("BH")
+  await expect(lines.nth(1)).toHaveAttribute("data-instrument", "TW.NACB.00.HH")
+  await expect(lines.nth(1)).toContainText("00 HH")
+  const codes = await lines
+    .nth(1)
+    .locator("[data-channel]")
+    .evaluateAll((nodes) => nodes.map((node) => node.textContent))
+  expect(codes).toEqual(["Z", "N", "E"])
+  for (const nslc of ["TW.NACB..BHZ", "TW.NACB..BHN", "TW.NACB.00.HHE"]) {
+    await expect(chip(page, nslc)).toHaveAttribute("title", nslc)
+  }
+  const on = chip(page, "TW.NACB..BHZ")
+  await expect(on).toHaveAttribute("aria-pressed", "true")
+  await expect(on).toHaveClass(/bg-accent/)
+  await expect(on).toHaveAttribute(
+    "aria-label",
+    "Remove from waves TW.NACB..BHZ"
+  )
+  await expect(chip(page, "TW.NACB..BHN")).toHaveAttribute(
+    "aria-pressed",
+    "false"
+  )
+  await expect(chip(page, "TW.NACB..BHN")).toHaveAttribute(
+    "aria-label",
+    "Add to waves TW.NACB..BHN"
+  )
+
+  // Components sort Z N E 1 2 whatever order the station lists them in.
+  await stationRow(page, "TW.LONG").click()
+  const long = station(page, "TW.LONG").locator("[data-instrument]")
+  await expect(long).toHaveCount(2)
+  const longCodes = await long
+    .nth(0)
+    .locator("[data-channel]")
+    .evaluateAll((nodes) => nodes.map((node) => node.textContent))
+  expect(longCodes).toEqual(["Z", "N", "E"])
+  await expect(long.nth(1)).toContainText("10 HN")
+  const tato = await station(page, "IU.TATO")
+    .locator("[data-channel]")
+    .evaluateAll((nodes) => nodes.map((node) => node.textContent))
+  expect(tato).toEqual(["Z", "1", "2"])
+
+  // A network header folds its stations.
+  await page.locator("[data-network=TW] > button").click()
+  await expect(station(page, "TW.NACB")).toHaveCount(0)
+  await page.locator("[data-network=TW] > button").click()
+  await expect(station(page, "TW.NACB")).toBeVisible()
 })
 
-test("remove is hidden for a single row and while analyzing", async ({
+test("a chip toggles its channel as a wave row", async ({ page }) => {
+  await openChannels(page)
+  const bhn = chip(page, "TW.NACB..BHN")
+  await bhn.click()
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual([...DEFAULT_ROWS, "TW.NACB..BHN"])
+  await expect(bhn).toHaveAttribute("aria-pressed", "true")
+  await expect(bhn).toHaveAttribute(
+    "aria-label",
+    "Remove from waves TW.NACB..BHN"
+  )
+  await bhn.click()
+  await expect.poll(() => viewportRows(page)).toEqual(DEFAULT_ROWS)
+  await expect(bhn).toHaveAttribute("aria-pressed", "false")
+
+  // The station's accent dot follows whether any of its channels is a row.
+  const dot = stationRow(page, "TW.NACB").locator("[data-in-waves]")
+  const withoutBhz = DEFAULT_ROWS.filter((nslc) => nslc !== "TW.NACB..BHZ")
+  await chip(page, "TW.NACB.00.HHZ").click()
+  await chip(page, "TW.NACB..BHZ").click()
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual([...withoutBhz, "TW.NACB.00.HHZ"])
+  await expect(dot).toHaveCount(1)
+  await chip(page, "TW.NACB.00.HHZ").click()
+  await expect.poll(() => viewportRows(page)).toEqual(withoutBhz)
+  await expect(dot).toHaveCount(0)
+})
+
+test("turning off a station's last channel keeps the station open", async ({
   page,
 }) => {
-  await openApp(page, { rows: "0" })
-  await pushStations(page)
-  await expect.poll(() => configured(page)).toEqual([])
-  await channelRow(page, "TW.NACB..BHN").click()
-  await expect.poll(() => configured(page)).toEqual(["TW.NACB..BHN"])
-  await expect(channelRow(page, "TW.NACB..BHN")).toHaveAttribute(
+  await openChannels(page)
+  await chip(page, "TW.NACB..BHZ").click()
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual(DEFAULT_ROWS.filter((nslc) => nslc !== "TW.NACB..BHZ"))
+  await expect(
+    station(page, "TW.NACB").locator("[data-instrument]")
+  ).toHaveCount(2)
+  await expect(chip(page, "TW.NACB..BHZ")).toHaveAttribute(
+    "aria-pressed",
+    "false"
+  )
+  // A second click puts the row back, as the chip promised.
+  await chip(page, "TW.NACB..BHZ").click()
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual([
+      ...DEFAULT_ROWS.filter((nslc) => nslc !== "TW.NACB..BHZ"),
+      "TW.NACB..BHZ",
+    ])
+})
+
+test("a station double-click adds the vertical of its first instrument", async ({
+  page,
+}) => {
+  await openChannels(page)
+  const row = stationRow(page, "TW.LONG")
+  await expect(
+    station(page, "TW.LONG").locator("[data-instrument]")
+  ).toHaveCount(0)
+  await row.dblclick()
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual([...DEFAULT_ROWS, "TW.LONG..BHZ"])
+  // The double-click does not leave the station folded differently.
+  await expect(
+    station(page, "TW.LONG").locator("[data-instrument]")
+  ).toHaveCount(0)
+  await expect(row.locator("[data-in-waves]")).toHaveCount(1)
+  // Again: nothing more is added.
+  await row.dblclick()
+  await page.waitForTimeout(150)
+  expect(await viewportRows(page)).toEqual([...DEFAULT_ROWS, "TW.LONG..BHZ"])
+})
+
+test("the station menu adds, removes, and shows the station elsewhere", async ({
+  page,
+}) => {
+  await openChannels(page, "zh-TW")
+  const menu = page.locator("[data-station-menu]")
+  const item = (id: string) => menu.locator(`[data-menu=${id}]`)
+
+  await stationRow(page, "TW.LONG").click({ button: "right" })
+  await expect(menu).toBeVisible()
+  await expect(menu).toContainText("TW.LONG")
+  const labels = await menu
+    .getByRole("menuitem")
+    .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim()))
+  expect(labels).toEqual([
+    "加入垂直分量",
+    "加入三分量",
+    "全部移除",
+    "在連續記錄圖顯示",
+    "在地圖上顯示",
+  ])
+  await expect(item("remove-all")).toHaveAttribute("data-disabled", "")
+  await item("add-three").click()
+  await expect(menu).toHaveCount(0)
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual([...DEFAULT_ROWS, "TW.LONG..BHZ", "TW.LONG..BHN", "TW.LONG..BHE"])
+
+  await stationRow(page, "TW.LONG").click({ button: "right" })
+  await item("remove-all").click()
+  await expect.poll(() => viewportRows(page)).toEqual(DEFAULT_ROWS)
+
+  await stationRow(page, "TW.LONG").click({ button: "right" })
+  await item("add-vertical").click()
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual([...DEFAULT_ROWS, "TW.LONG..BHZ"])
+
+  // 在地圖上顯示 switches the top pane to the map; 在連續記錄圖顯示 back.
+  await stationRow(page, "IU.TATO").click({ button: "right" })
+  await item("map").click()
+  await expect(topTab(page, "map")).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator("[data-map] canvas")).toBeVisible()
+
+  await stationRow(page, "TW.KMNB").click({ button: "right" })
+  await item("helicorder").click()
+  await expect(topTab(page, "helicorder")).toHaveAttribute(
     "aria-pressed",
     "true"
   )
-  await page.locator("[data-row='TW.KMNB..BHZ']").click({ button: "right" })
-  const menu = page.locator("[data-row-menu]")
-  await expect(menu.getByRole("menuitem", { name: "Open in helicorder" })).toBeVisible()
-  await expect(menu.getByRole("menuitem", { name: "Remove this row" })).toHaveCount(0)
-  await page.keyboard.press("Escape")
-
-  await page.goto(
-    "/harness.html?theme=dark&locale=en&frame=live&readback=1"
-  )
-  await expect(page.getByText("NACB BHZ").first()).toBeVisible({ timeout: 15_000 })
-  await page.evaluate((event) => {
-    window.__QN_ENGINE?.pushEvent({ type: "event", event })
-  }, blankAnalyze())
-  await expect(
-    page.getByRole("button", { name: "Analyze", exact: true })
-  ).toHaveAttribute("aria-pressed", "true")
-  await page.locator("[data-row='TW.NACB..BHZ']").click({ button: "right" })
-  await expect(
-    page.locator("[data-row-menu]").getByRole("menuitem", { name: "Open in helicorder" })
-  ).toBeVisible()
-  await expect(
-    page.locator("[data-row-menu]").getByRole("menuitem", { name: "Remove this row" })
-  ).toHaveCount(0)
+  await expect(page.locator("[data-heli]")).toBeVisible()
+  await expect.poll(() => heliChannel(page)).toBe("TW.KMNB..BHZ")
 })
 
-test("the helicorder follows the selected row until a pick or the row menu", async ({
+test("the station menu expands a folded top pane", async ({ page }) => {
+  await openChannels(page)
+  await page.locator("[data-top-collapse]").click()
+  await expect(page.locator("[data-heli]")).toHaveCount(0)
+  await stationRow(page, "TW.NACB").click({ button: "right" })
+  await page.locator("[data-station-menu] [data-menu=helicorder]").click()
+  await expect(page.locator("[data-heli]")).toBeVisible()
+  await expect.poll(() => heliChannel(page)).toBe("TW.NACB..BHZ")
+})
+
+test("search matches NET.STA, the station name and channel codes", async ({
   page,
 }) => {
-  await openApp(page)
-  await pushStations(page)
-  await page.getByRole("button", { name: "Helicorder", exact: true }).click()
-  await expect.poll(() => heliNslc(page), { timeout: 15_000 }).toBe("TW.KMNB..BHZ")
-  await expect(page.locator("[data-heli-channel]")).toHaveText("KMNB BHZ")
-
-  await page.getByRole("button", { name: "Waves", exact: true }).click()
-  await page.locator("[data-row='TW.NACB..BHZ']").click()
-  await page.getByRole("button", { name: "Helicorder", exact: true }).click()
-  await expect.poll(() => heliNslc(page), { timeout: 15_000 }).toBe("TW.NACB..BHZ")
-  await page.locator("[data-heli-channel]").click()
-  await page.getByRole("menuitem", { name: "KMNB BHE", exact: true }).click()
-  await expect.poll(() => heliNslc(page), { timeout: 15_000 }).toBe("TW.KMNB..BHE")
-  await expect(page.locator("[data-heli-channel]")).toHaveText("KMNB BHE")
-
-  await page.getByRole("button", { name: "Waves", exact: true }).click()
-  await page.locator("[data-row='TW.YULB..BHZ']").click()
-  await page.getByRole("button", { name: "Helicorder", exact: true }).click()
-  await expect.poll(() => heliNslc(page), { timeout: 15_000 }).toBe("TW.KMNB..BHE")
-
-  await page.getByRole("button", { name: "Waves", exact: true }).click()
-  await page.locator("[data-row='TW.SSLB..BHZ']").click({ button: "right" })
-  await page
-    .locator("[data-row-menu]")
-    .getByRole("menuitem", { name: "Open in helicorder" })
-    .click()
-  await expect.poll(() => heliNslc(page), { timeout: 15_000 }).toBe("TW.SSLB..BHZ")
-  await expect(page.locator("[data-heli-channel]")).toHaveText("SSLB BHZ")
+  await openChannels(page)
+  const search = page.locator("[data-channel-search]")
+  const shown = () =>
+    page
+      .locator("[data-station]")
+      .evaluateAll((nodes) =>
+        nodes.map((node) => node.getAttribute("data-station"))
+      )
+  await search.fill("kinmen")
+  await expect.poll(shown).toEqual(["TW.KMNB"])
+  await search.fill("TW.NACB")
+  await expect.poll(shown).toEqual(["TW.NACB"])
+  await search.fill("HNZ")
+  await expect.poll(shown).toEqual(["TW.LONG"])
+  // A search opens the matching stations so their chips can be clicked.
+  await expect(chip(page, "TW.LONG.10.HNZ")).toBeVisible()
+  await search.fill("bh1")
+  await expect.poll(shown).toEqual(["IU.TATO"])
+  await search.fill("nothing like this")
+  await expect.poll(shown).toEqual([])
+  await expect(page.getByText("No station matches the search.")).toBeVisible()
+  await search.fill("")
+  await expect.poll(shown).toEqual(["TW.NACB", "TW.KMNB", "TW.LONG", "IU.TATO"])
 })
 
-test("the helicorder says when every line is empty", async ({ page }) => {
-  mkdirSync(shots, { recursive: true })
-  await openApp(page)
-  await page.getByRole("button", { name: "Helicorder", exact: true }).click()
-  await expect(page.locator("[data-heli-channel]")).toHaveText("KMNB BHZ")
-  await expect(page.locator("[data-heli-empty]")).toHaveCount(0)
-
-  await pushFrame(
-    page,
-    heliFrame([["empty"], ["failed"], ["empty"]])
+test("before the station list arrives the tab says why it is empty", async ({
+  page,
+}) => {
+  await openShell(page)
+  await expect(page.locator("[data-panel=channels]")).toContainText(
+    "No stations yet. Connect to a source or refresh stations."
   )
-  const message = page.locator("[data-heli-empty]")
-  await expect(message).toHaveText("No data for KMNB BHZ in this span")
-  const plot = await page.locator("[data-heli] [data-plot]").boundingBox()
-  const box = await message.boundingBox()
-  expect(plot && box && plot.height).toBeTruthy()
-  if (plot && box) {
-    expect(Math.abs(box.x + box.width / 2 - (plot.x + plot.width / 2))).toBeLessThan(
-      16
-    )
-    expect(Math.abs(box.y + box.height / 2 - (plot.y + plot.height / 2))).toBeLessThan(
-      16
-    )
-  }
-  await page.screenshot({ path: `${shots}/no-data-dark.png` })
-
-  await pushFrame(page, heliFrame([[], ["empty"], ["failed"]]))
-  await expect(page.locator("[data-heli-empty]")).toHaveCount(0)
-  await pushFrame(page, heliFrame([["held"], ["empty"], ["failed"]]))
-  await expect(page.locator("[data-heli-empty]")).toHaveCount(0)
-  await pushFrame(page, heliFrame([["loading"], ["empty"]]))
-  await expect(page.locator("[data-heli-empty]")).toHaveCount(0)
 })
 
-for (const item of [
-  { width: 1280, height: 800, theme: "dark" },
-  { width: 1280, height: 800, theme: "light" },
-  { width: 1920, height: 1080, theme: "dark" },
-  { width: 1920, height: 1080, theme: "light" },
-]) {
-  test(`channel list fits ${item.width} ${item.theme}`, async ({ page }) => {
-    mkdirSync(shots, { recursive: true })
-    await openApp(page, {
-      theme: item.theme,
-      width: item.width,
-      height: item.height,
+for (const size of SIZES) {
+  for (const theme of THEMES) {
+    test(`channels tab fits ${size.width} ${theme}`, async ({ page }) => {
+      mkdirSync(shots, { recursive: true })
+      await openShell(page, { ...size, theme, locale: "zh-TW" })
+      await pushStations(page, STATIONS)
+      await stationRow(page, "TW.LONG").click()
+      await expect(chip(page, "TW.LONG.10.HNZ")).toBeVisible()
+      await assertShellLayout(page)
+      await stationRow(page, "TW.NACB").click({ button: "right" })
+      await expect(page.locator("[data-station-menu]")).toBeVisible()
+      await page.screenshot({ path: `${shots}/${size.width}-${theme}.png` })
     })
-    await pushStations(page)
-    await expect(page.locator("[data-panel=stations]")).toBeVisible()
-    await expect(page.locator("[data-station='TW.LONG']")).toBeVisible()
-    await expect(channelRow(page, "TW.LONG..BHZ")).toBeVisible()
-    await expect(channelRow(page, "TW.NACB..BHZ")).toHaveAttribute(
-      "aria-label",
-      "Remove from waves"
-    )
-    await assertLayout(page)
-    await page.screenshot({
-      path: `${shots}/${item.width}x${item.height}-${item.theme}.png`,
-    })
-  })
+  }
 }

@@ -2,6 +2,11 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
+import { blockExternal } from "../helpers-shell.ts"
+
+// Needs QN_REAL: the URL of a desktop bridge (`QN_BRIDGE=<port>`, built with
+// `--features bridge`) that is streaming live EarthScope data.
+
 const shots = process.env.QN_SHOTS_DIR ?? "test-results/shots"
 
 /** Share of each row's width that has to carry trace ink, not coverage hatch. */
@@ -13,6 +18,17 @@ test("live EarthScope rows draw trace ink", async ({ page }) => {
   if (!bridge) {
     throw new Error("QN_REAL is not set")
   }
+  await blockExternal(page)
+  // The helicorder draws with WebGL too. With the top pane folded only the
+  // wave rows own the readback context this test reads.
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "qn.workspace.v2",
+      JSON.stringify({
+        top: { tab: "helicorder", collapsed: true, fraction: 0.4 },
+      })
+    )
+  })
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(
     `/harness.html?bridge=${encodeURIComponent(bridge)}&locale=en&theme=dark&readback=1`
@@ -22,13 +38,13 @@ test("live EarthScope rows draw trace ink", async ({ page }) => {
     "live",
     { timeout: 60_000 }
   )
+  await expect(page.locator("[data-live]")).toBeVisible()
+  await expect(page.locator("[data-heli]")).toHaveCount(0)
   const rows = page.locator("[data-row]")
   await expect(rows).toHaveCount(8, { timeout: 120_000 })
   await expect(rows.first()).toBeVisible()
   await expect(rows.nth(7)).toBeVisible()
-  await expect
-    .poll(async () => rowInk(page), { timeout: 120_000 })
-    .toBe("ok")
+  await expect.poll(async () => rowInk(page), { timeout: 120_000 }).toBe("ok")
   mkdirSync(shots, { recursive: true })
   await page.screenshot({ path: `${shots}/live.png` })
 })

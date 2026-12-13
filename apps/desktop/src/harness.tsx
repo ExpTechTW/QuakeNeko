@@ -9,7 +9,8 @@ import { BridgeEngine } from "@/engine/bridge.ts"
 import { MockEngine } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { isLocale, type Locale } from "@/i18n/index.ts"
-import { HINT_DISMISSED_KEY } from "@/shell/hint.ts"
+import { WorkspaceProvider } from "@/state/provider.tsx"
+import type { WorkspaceState } from "@/state/workspace.ts"
 import archiveUrl from "../e2e/fixtures/archive-3h.bin?url"
 import liveUrl from "../e2e/fixtures/live-120s.bin?url"
 
@@ -23,13 +24,18 @@ if (params.has("readback")) {
   window.__QN_READBACK = true
 }
 
-// Existing specs measure the plot. The hint test opts in with ?hint=1.
-if (!params.has("hint")) {
-  try {
-    localStorage.setItem(HINT_DISMISSED_KEY, "1")
-  } catch {
-    // A blocked store just leaves the banner up.
-  }
+// `?rows=0` starts without wave rows; `?span=<s>` sets the window length and
+// `?fixed` starts on a fixed window instead of live.
+const initial: Partial<WorkspaceState> = {}
+if (params.get("rows") === "0") {
+  initial.rows = []
+}
+const span = Number(params.get("span"))
+const width = Number.isFinite(span) && span >= 5 ? span : 300
+if (params.has("span") || params.has("fixed")) {
+  initial.window = params.has("fixed")
+    ? { kind: "fixed", t0: 0, t1: width }
+    : { kind: "live", span_s: width }
 }
 
 declare global {
@@ -49,7 +55,9 @@ createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ThemeProvider defaultTheme={theme}>
       <TimeZoneProvider>
-        <App client={engine} locale={locale} />
+        <WorkspaceProvider engine={engine} locale={locale} initial={initial}>
+          <App />
+        </WorkspaceProvider>
       </TimeZoneProvider>
     </ThemeProvider>
   </StrictMode>

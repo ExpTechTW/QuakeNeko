@@ -2,213 +2,163 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
+import type { MockEngine } from "../src/engine/client.ts"
 import { NTP_HOST_KEY } from "../src/engine/ntp.ts"
-import { assertLayout } from "./overlap.ts"
+import {
+  assertShellLayout,
+  displayOffset,
+  leftTab,
+  LOCALES,
+  modal,
+  openShell,
+  pick,
+  pushCatalog,
+  pushEvent,
+  pushNotice,
+  pushSaved,
+  SHOTS,
+  viewportWindow,
+  waitReady,
+  zoned,
+} from "./helpers-shell.ts"
 
-const shots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-settings`
+// Settings and the shortcut sheet (docs/DESIGN.md "Modals", "Keyboard"):
+// display zone, NTP server, theme, language, event folder, About.
 
+const shots = `${SHOTS}/shots-settings-v2`
+
+/** 2024-02-29 00:00:00 UTC, 08:00:00 in Taipei. */
 const EPOCH = 1_709_164_800
 
-async function openApp(page: Page, theme = "dark") {
-  await page.goto(
-    `/harness.html?theme=${theme}&locale=en&frame=live&fixed=1&readback=1`
-  )
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-}
-
 async function openSettings(page: Page) {
-  await page.getByRole("button", { name: "Settings", exact: true }).click()
-  await expect(page.locator("[data-modal=settings]")).toBeVisible()
+  await page.locator("[data-open=settings]").click()
+  await expect(modal(page, "settings")).toBeVisible()
 }
 
-async function offset(page: Page, kind: "viewport" | "helicorder") {
-  return page.evaluate((which) => {
-    const engine = window.__QN_ENGINE
-    if (which === "viewport") {
-      return engine?.viewports.get("main")?.display.utc_offset_secs ?? null
-    }
-    return engine?.helicorders.get("helicorder")?.display.utc_offset_secs ?? null
-  }, kind)
+async function closeModal(page: Page) {
+  await page.keyboard.press("Escape")
+  await expect(page.locator("[data-overlay=modal]")).toHaveCount(0)
 }
 
-test("time zone defaults to UTC+8 and UTC follows through the views", async ({
+async function ntpServers(page: Page): Promise<string[]> {
+  return page.evaluate(
+    () => (window.__QN_ENGINE as MockEngine | undefined)?.ntpServers ?? []
+  )
+}
+
+test("the display zone defaults to UTC+8, and UTC follows through every time shown", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await openApp(page)
-  await expect
-    .poll(() => offset(page, "viewport"), { timeout: 15_000 })
-    .toBe(28_800)
+  await openShell(page)
+  await pushEvent(page, {
+    revision: 1,
+    dirty: true,
+    picks: [pick("TW.NACB..BHZ", "P", EPOCH)],
+  })
+  await pushCatalog(page, {
+    state: "ready",
+    items: [
+      {
+        id: "early",
+        time: EPOCH,
+        lat: 23.5,
+        lon: 121.4,
+        depth_km: 10,
+        magnitude: 4.2,
+        mag_type: "mb",
+        place: "Hualien, Taiwan",
+      },
+    ],
+    fetched_at: EPOCH,
+    message: null,
+  })
+  const pickRow = page.locator("[data-pick-row]")
+  await expect.poll(() => displayOffset(page, "viewport")).toBe(28_800)
+  await expect.poll(() => displayOffset(page, "helicorder")).toBe(28_800)
+  await expect(pickRow).toContainText("08:00:00.000")
   await expect(page.locator("[data-clock=local]")).toBeVisible()
   await expect(page.locator("[data-clock=utc]")).toBeVisible()
-
-  await page.evaluate((time) => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "event",
-      event: {
-        mode: "analyze",
-        window: { t0: time - 30, t1: time + 150 },
-        channels: [],
-        picks: [
-          {
-            nslc: "TW.NACB..BHZ",
-            phase: "P",
-            time,
-            uncertainty: null,
-            weight: 0,
-            polarity: "unknown",
-            source: "manual",
-          },
-        ],
-        origin: null,
-        magnitudes: [],
-        start: null,
-        prerequisites: { locate: null, autopick: null, magnitudes: null },
-        pending: null,
-        message: null,
-        rejected: null,
-        associated: null,
-        tables: {
-          requested: 0,
-          ready: 0,
-          pending: 0,
-          building: 0,
-          failed: 0,
-        },
-        fallback_1d: false,
-      },
-    })
-    window.__QN_ENGINE?.pushEvent({
-      type: "catalog",
-      catalog: {
-        state: "ready",
-        items: [
-          {
-            id: "early",
-            time,
-            lat: 23.5,
-            lon: 121.4,
-            depth_km: 10,
-            magnitude: 4.2,
-            mag_type: "mb",
-            place: "Hualien, Taiwan",
-          },
-        ],
-        fetched_at: time,
-        message: null,
-      },
-    })
-    window.__QN_ENGINE?.pushEvent({
-      type: "stations",
-      stations: [
-        {
-          id: { net: "TW", sta: "NACB" },
-          name: "Nanao",
-          channels: [{ loc: "", cha: "BHZ" }],
-        },
-      ],
-    })
-  }, EPOCH)
-  await page.locator("[data-step-header=pick]").click()
-  await expect(page.locator("[data-pick-row]")).toContainText("08:00:00.00")
-  await page.getByRole("button", { name: "Helicorder", exact: true }).click()
-  await expect
-    .poll(() => offset(page, "helicorder"), { timeout: 15_000 })
-    .toBe(28_800)
-  await page.locator("[data-tab=catalog]").click()
+  await leftTab(page, "events").click()
   await expect(page.locator("[data-catalog=early]")).toContainText(
     "02-29 08:00:00"
   )
 
-  await expect(page.getByRole("button", { name: "Settings", exact: true })).toHaveCount(
-    1
-  )
   await openSettings(page)
-  const taipei = page.getByRole("button", { name: "UTC+8 (Taipei)" })
-  const utc = page.getByRole("button", { name: "UTC", exact: true })
-  await expect(page.locator("[data-timezone]")).toHaveAttribute(
-    "data-timezone",
-    "taipei"
-  )
+  const zones = page.locator("[data-timezone]")
+  const taipei = zones.getByRole("button", { name: "UTC+8 (Taipei)" })
+  const utc = zones.getByRole("button", { name: "UTC", exact: true })
+  await expect(zones).toHaveAttribute("data-timezone", "taipei")
   await expect(taipei).toHaveAttribute("aria-pressed", "true")
   await expect(utc).toHaveAttribute("aria-pressed", "false")
   await utc.click()
+  await expect(zones).toHaveAttribute("data-timezone", "utc")
   await expect(utc).toHaveAttribute("aria-pressed", "true")
   await expect(taipei).toHaveAttribute("aria-pressed", "false")
-  await expect(page.locator("[data-timezone]")).toHaveAttribute(
-    "data-timezone",
-    "utc"
-  )
-  await expect
-    .poll(() => offset(page, "viewport"), { timeout: 15_000 })
-    .toBe(0)
-  await expect
-    .poll(() => offset(page, "helicorder"), { timeout: 15_000 })
-    .toBe(0)
-  await expect(page.locator("[data-pick-row]")).toContainText("00:00:00.00")
-  await expect(page.locator("[data-pick-row]")).not.toContainText("08:00:00.00")
-  await page.getByRole("button", { name: "Close", exact: true }).click()
-  await page.locator("[data-tab=catalog]").click()
+  await closeModal(page)
+
+  await expect.poll(() => displayOffset(page, "viewport")).toBe(0)
+  await expect.poll(() => displayOffset(page, "helicorder")).toBe(0)
+  await expect(pickRow).toContainText("00:00:00.000")
+  await expect(pickRow).not.toContainText("08:00:00")
   await expect(page.locator("[data-catalog=early]")).toContainText(
     "02-29 00:00:00"
-  )
-  await expect(page.locator("[data-catalog=early]")).not.toContainText(
-    "02-29 08:00:00"
   )
   await expect(page.locator("[data-clock=local]")).toHaveCount(0)
   await expect(page.locator("[data-clock=utc]")).toBeVisible()
 
-  await page.reload()
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+  // The time field reads the display zone too.
+  const field = page.locator("[data-time-field]")
+  await field.fill("2026-11-09 19:43")
+  await field.press("Enter")
+  const at = zoned(0, 2026, 11, 9, 19, 43)
   await expect
-    .poll(() => offset(page, "viewport"), { timeout: 15_000 })
-    .toBe(0)
+    .poll(() => viewportWindow(page))
+    .toEqual({
+      kind: "fixed",
+      t0: at - 150,
+      t1: at + 150,
+    })
+
+  await page.reload()
+  await waitReady(page)
+  await expect.poll(() => displayOffset(page, "viewport")).toBe(0)
   await expect(page.locator("[data-clock=local]")).toHaveCount(0)
   await openSettings(page)
-  await expect(page.getByRole("button", { name: "UTC", exact: true })).toHaveAttribute(
-    "aria-pressed",
-    "true"
+  await expect(page.locator("[data-timezone]")).toHaveAttribute(
+    "data-timezone",
+    "utc"
   )
 })
 
 test("NTP shows the server in use and Set applies a trimmed host", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await openApp(page)
+  await openShell(page)
   await openSettings(page)
   const input = page.locator("[data-ntp-host]")
-  const set = page.getByRole("button", { name: "Set", exact: true })
+  const set = modal(page, "settings").getByRole("button", {
+    name: "Set",
+    exact: true,
+  })
   await expect(input).toHaveValue("time.exptech.com.tw")
   await expect(set).toBeDisabled()
   await expect(page.locator("[data-ntp-status]")).toHaveText(
     "Synced, offset +2 ms"
   )
 
-  await page.evaluate(() => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "stats",
-      packets_per_s: 42,
-      median_latency_s: 1.2,
-      now: 1_700_000_000,
-      ntp: { synced: false, offset_s: 0, server: "time.exptech.com.tw" },
-      latency: [],
-    })
+  const stats = (synced: boolean, offset: number) => ({
+    type: "stats" as const,
+    packets_per_s: 42,
+    median_latency_s: 1.2,
+    now: 1_794_253_734,
+    ntp: { synced, offset_s: offset, server: "time.exptech.com.tw" },
+    latency: [],
   })
+  await pushNotice(page, stats(false, 0))
   await expect(page.locator("[data-ntp-status]")).toHaveText("Not synced")
-
-  await page.evaluate(() => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "stats",
-      packets_per_s: 42,
-      median_latency_s: 1.2,
-      now: 1_700_000_000,
-      ntp: { synced: true, offset_s: -0.015, server: "time.exptech.com.tw" },
-      latency: [],
-    })
-  })
+  await pushNotice(page, stats(true, -0.015))
   await expect(page.locator("[data-ntp-status]")).toHaveText(
-    "Synced, offset \u221215 ms"
+    "Synced, offset −15 ms"
   )
 
   await input.fill("")
@@ -216,64 +166,192 @@ test("NTP shows the server in use and Set applies a trimmed host", async ({
   await input.fill("  pool.ntp.org  ")
   await expect(set).toBeEnabled()
   await set.click()
-  await expect
-    .poll(() => page.evaluate(() => window.__QN_ENGINE?.ntpServers ?? []))
-    .toEqual(["pool.ntp.org"])
+  await expect.poll(() => ntpServers(page)).toEqual(["pool.ntp.org"])
+  await expect(input).toHaveValue("pool.ntp.org")
 
   await page.evaluate(() => {
-    const engine = window.__QN_ENGINE
+    const engine = window.__QN_ENGINE as MockEngine | undefined
     if (engine) {
       engine.rejectNtp = true
     }
   })
   await input.fill("bad.example")
   await set.click()
-  await expect(page.locator("[data-ntp-error]")).toHaveText("Invalid server name")
+  const error = page.locator("[data-ntp-error]")
+  await expect(error).toHaveText("Invalid server name")
+  await expect(error).toHaveClass(/text-danger/)
   await expect
-    .poll(() => page.evaluate(() => window.__QN_ENGINE?.ntpServers ?? []))
+    .poll(() => ntpServers(page))
     .toEqual(["pool.ntp.org", "bad.example"])
 })
 
 test("a saved NTP host is applied at startup", async ({ page }) => {
-  await page.addInitScript((key) => {
-    localStorage.setItem(key, "pool.ntp.org")
-  }, NTP_HOST_KEY)
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await openApp(page)
-  await expect
-    .poll(() => offset(page, "viewport"), { timeout: 15_000 })
-    .toBe(28_800)
-  await expect
-    .poll(() => page.evaluate(() => window.__QN_ENGINE?.ntpServers ?? []))
-    .toEqual(["pool.ntp.org"])
+  await openShell(page, { storage: { [NTP_HOST_KEY]: "pool.ntp.org" } })
+  await expect.poll(() => ntpServers(page)).toEqual(["pool.ntp.org"])
 })
 
 test("startup leaves NTP alone when nothing was saved", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await openApp(page)
+  await openShell(page)
+  await expect.poll(() => displayOffset(page, "viewport")).toBe(28_800)
+  expect(await ntpServers(page)).toEqual([])
+})
+
+test("Settings holds theme, language, the event folder, About and Quit", async ({
+  page,
+}) => {
+  await openShell(page)
+  await pushSaved(page, "/mock/QuakeNeko/events", [])
+  await openSettings(page)
+  const settings = modal(page, "settings")
+  const html = page.locator("html")
+
+  await expect(html).toHaveClass(/\bdark\b/)
+  await settings.getByRole("button", { name: "Light", exact: true }).click()
+  await expect(html).toHaveClass(/\blight\b/)
+  await expect(
+    settings.getByRole("button", { name: "Light", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await settings.getByRole("button", { name: "Dark", exact: true }).click()
+  await expect(html).toHaveClass(/\bdark\b/)
+
+  await settings.getByRole("button", { name: "日本語", exact: true }).click()
+  await expect(html).toHaveAttribute("lang", "ja")
+  await expect(page.locator("[data-open=settings]")).toHaveAttribute(
+    "aria-label",
+    "設定"
+  )
+  await expect(
+    settings.getByRole("button", { name: "ライト", exact: true })
+  ).toBeVisible()
+  await settings.getByRole("button", { name: "English", exact: true }).click()
+  await expect(html).toHaveAttribute("lang", "en")
+
+  await expect(settings.locator("[data-event-folder]")).toHaveText(
+    "/mock/QuakeNeko/events"
+  )
+  await expect(settings).toContainText("About QuakeNeko")
+  await expect(settings).toContainText("Version 0.1.0")
+  await settings.locator("[data-quit]").click()
   await expect
-    .poll(() => offset(page, "viewport"), { timeout: 15_000 })
-    .toBe(28_800)
-  expect(await page.evaluate(() => window.__QN_ENGINE?.ntpServers ?? [])).toEqual(
-    []
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window.__QN_ENGINE as MockEngine | undefined)?.quitRequested ?? null
+      )
+    )
+    .toBe(true)
+})
+
+/** DESIGN.md "Keyboard", by pane: the i18n key of every row. */
+const BINDINGS = {
+  global: [
+    "keys.undo",
+    "keys.redo",
+    "keys.save",
+    "keys.new",
+    "keys.goto",
+    "keys.settings",
+    "keys.shortcuts",
+    "keys.escape",
+  ],
+  wave: [
+    "keys.pan",
+    "keys.zoom",
+    "keys.back",
+    "keys.live",
+    "keys.kind_wave",
+    "keys.kind_spectra",
+    "keys.kind_spectrogram",
+    "keys.kind_particle",
+    "keys.filter",
+    "keys.pick",
+    "keys.polarity",
+    "keys.weight",
+    "keys.associate",
+    "keys.unassociate",
+    "keys.delete",
+    "keys.select_step",
+    "keys.select_all",
+  ],
+  helicorder: ["keys.heli_scroll", "keys.heli_now"],
+}
+
+test("the shortcut sheet lists every binding, grouped by pane", async ({
+  page,
+}) => {
+  await openShell(page)
+  await page.locator("[data-open=shortcuts]").click()
+  const sheet = modal(page, "shortcuts")
+  await expect(sheet).toBeVisible()
+  for (const [group, labels] of Object.entries(BINDINGS)) {
+    const section = sheet.locator(`[data-shortcut-group=${group}]`)
+    const found = await section
+      .locator("[data-shortcut]")
+      .evaluateAll((nodes) =>
+        nodes.map((node) => node.getAttribute("data-shortcut"))
+      )
+    expect(found).toEqual(labels)
+  }
+  const row = (label: string) => sheet.locator(`[data-shortcut='${label}']`)
+  const caps = (label: string) =>
+    row(label)
+      .locator("kbd")
+      .evaluateAll((nodes) => nodes.map((node) => node.textContent ?? ""))
+  expect(await caps("keys.undo")).toEqual([
+    expect.stringMatching(/^(⌘|Ctrl)$/),
+    "Z",
+  ])
+  expect(await caps("keys.redo")).toEqual([
+    expect.stringMatching(/^(⇧|Shift)$/),
+    expect.stringMatching(/^(⌘|Ctrl)$/),
+    "Z",
+  ])
+  expect(await caps("keys.kind_spectra")).toEqual(["."])
+  expect(await caps("keys.kind_wave")).toEqual(["W", ","])
+  expect(await caps("keys.pick")).toEqual(["P", "S"])
+  expect(await caps("keys.polarity")).toEqual(["C", "D", "N"])
+  expect(await caps("keys.associate")).toEqual(["A"])
+  expect(await caps("keys.unassociate")).toEqual(["U"])
+  expect(await caps("keys.heli_now")).toEqual(["End"])
+  await expect(row("keys.undo")).toContainText(
+    "Undo (picks, origin and magnitudes)"
+  )
+  await expect(row("keys.escape")).toContainText(
+    "Close menu or dialog → cancel drag → disarm P/S → clear selection"
   )
 })
 
-for (const item of [
-  { width: 1280, height: 800, theme: "dark" },
-  { width: 1280, height: 800, theme: "light" },
-  { width: 1920, height: 1080, theme: "dark" },
-  { width: 1920, height: 1080, theme: "light" },
-]) {
-  test(`settings fit ${item.width} ${item.theme}`, async ({ page }) => {
+const MODAL_CASES = [
+  ...LOCALES.map((locale) => ({
+    width: 1280,
+    height: 800,
+    theme: "dark" as const,
+    locale,
+  })),
+  { width: 1920, height: 1080, theme: "light" as const, locale: "en" as const },
+]
+
+for (const item of MODAL_CASES) {
+  test(`settings and shortcut sheet fit ${item.width} ${item.theme} ${item.locale}`, async ({
+    page,
+  }) => {
     mkdirSync(shots, { recursive: true })
-    await page.setViewportSize({ width: item.width, height: item.height })
-    await openApp(page, item.theme)
+    const name = `${item.width}-${item.theme}-${item.locale}`
+    await openShell(page, item)
+    await pushSaved(
+      page,
+      "/Users/someone/Documents/QuakeNeko/events/a/rather/deep/folder/for/events",
+      []
+    )
     await openSettings(page)
     await expect(page.locator("[data-ntp-status]")).toBeVisible()
-    await page.screenshot({
-      path: `${shots}/${item.width}-${item.theme}.png`,
-    })
-    await assertLayout(page)
+    await assertShellLayout(page)
+    await page.screenshot({ path: `${shots}/${name}-settings.png` })
+    await closeModal(page)
+
+    await page.keyboard.press("?")
+    await expect(modal(page, "shortcuts")).toBeVisible()
+    await assertShellLayout(page)
+    await page.screenshot({ path: `${shots}/${name}-shortcuts.png` })
   })
 }

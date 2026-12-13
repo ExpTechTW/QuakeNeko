@@ -2,169 +2,45 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
+import type {
+  CatalogItem,
+  EventView,
+  WorkspaceEvent,
+} from "../src/engine/client.ts"
+import {
+  clock,
+  commandsOf,
+  DEFAULT_ROWS,
+  event,
+  heliView,
+  LIVE_T0,
+  mainView,
+  openApp,
+  origin,
+  persisted,
+  pick,
+  pushCatalog,
+  pushEvent,
+  pushStations,
+  reference,
+  shotsDir,
+  SIZES,
+  spot,
+  SPOTS,
+  type OpenOptions,
+} from "./helpers-event.ts"
 import { assertLayout } from "./overlap.ts"
 
-const shots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-map-ui`
-const emptyShots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-waves-empty`
+/**
+ * 地圖 (docs/DESIGN.md, "Top pane"): base, fits, toggles, station dots and
+ * their clicks and menu, catalogue circles (load at once, loaded ring), the
+ * workspace events (current in accent, `#n` labels, click selects), the
+ * origin star, its ERH circle and the reference circle. ExpTech tiles are
+ * answered with empty bodies (`blockExternal`).
+ */
 
-const EARLY = 1_709_164_800
-
-const WAVE_CHANNELS = [
-  "TW.KMNB..BHZ",
-  "TW.NACB..BHZ",
-  "TW.SSLB..BHZ",
-  "TW.TPUB..BHZ",
-  "TW.TWGB..BHZ",
-  "TW.YHNB..BHZ",
-  "TW.YULB..BHZ",
-  "IU.TATO.00.BHZ",
-].join(",")
-
-async function openMap(page: Page) {
-  await page.route("https://static.lb.exptech.dev/**", (route) =>
-    route.fulfill({
-      status: 200,
-      body: "",
-      contentType: "application/octet-stream",
-    })
-  )
-  await page.route("https://cdn.jsdelivr.net/**", (route) => route.abort())
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(
-    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1"
-  )
-  await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-  await page.getByRole("button", { name: "Map", exact: true }).click()
-  await expect(page.locator("[data-map] canvas")).toBeVisible()
-  await page.waitForFunction(() => window.__QN_MAP?.isStyleLoaded() === true)
-}
-
-function pressed(page: Page) {
-  return page
-    .getByRole("group", { name: "Base map" })
-    .locator("[aria-pressed='true']")
-}
-
-test("the map view shows a canvas", async ({ page }) => {
-  await openMap(page)
-  const stage = await page.locator("[data-map]").boundingBox()
-  const box = await page.locator("[data-map] canvas").boundingBox()
-  expect(box?.width ?? 0).toBeGreaterThan((stage?.width ?? 0) * 0.9)
-  expect(box?.height ?? 0).toBeGreaterThan((stage?.height ?? 0) * 0.9)
-})
-
-test("the base control keeps exactly one choice pressed", async ({ page }) => {
-  await openMap(page)
-  const group = page.getByRole("group", { name: "Base map" })
-  await expect(pressed(page)).toHaveCount(1)
-  await expect(group.getByRole("button", { name: "Standard" })).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
-  await group.getByRole("button", { name: "Terrain" }).click()
-  await expect(pressed(page)).toHaveCount(1)
-  await expect(group.getByRole("button", { name: "Terrain" })).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
-  await group.getByRole("button", { name: "Streets" }).click()
-  await expect(pressed(page)).toHaveCount(1)
-  await expect(group.getByRole("button", { name: "Streets" })).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
-  await group.getByRole("button", { name: "Streets" }).click()
-  await expect(pressed(page)).toHaveCount(1)
-})
-
-test("terrain then streets changes the active style", async ({ page }) => {
-  await openMap(page)
-  const group = page.getByRole("group", { name: "Base map" })
-  const sourceIds = () =>
-    page.evaluate(() => {
-      const style = window.__QN_MAP?.getStyle()
-      if (!style?.sources) {
-        return []
-      }
-      return Object.keys(style.sources)
-    })
-
-  await group.getByRole("button", { name: "Terrain" }).click()
-  await expect.poll(sourceIds).toContain("terrain")
-  await expect.poll(sourceIds).not.toContain("gsi")
-
-  await group.getByRole("button", { name: "Streets" }).click()
-  await expect.poll(sourceIds).toContain("gsi")
-  await expect.poll(sourceIds).not.toContain("terrain")
-})
-
-test("waves stay mounted while the map is hidden", async ({ page }) => {
-  await openMap(page)
-  await page.evaluate(() => {
-    const map = window.__QN_MAP
-    if (map) {
-      map.getCanvas().dataset.token = "kept"
-    }
-  })
-  await page.getByRole("button", { name: "Waves", exact: true }).click()
-  await expect(page.locator("[data-map]")).toBeHidden()
-  await expect(page.getByText("NACB BHZ")).toBeVisible()
-  await expect(page.locator("[data-row]")).toHaveCount(8)
-  await page.getByRole("button", { name: "Map", exact: true }).click()
-  await expect(page.locator("[data-map] canvas")).toBeVisible()
-  await expect(page.locator("[data-map] canvas")).toHaveAttribute(
-    "data-token",
-    "kept"
-  )
-})
-
-test("a station hover shows its code", async ({ page }) => {
-  await openMap(page)
-  await page.evaluate(() => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "stations",
-      stations: [
-        {
-          id: { net: "TW", sta: "NACB" },
-          name: "NACB",
-          lat: 23.7,
-          lon: 120.9,
-          channels: [],
-        },
-      ],
-    })
-  })
-  await page.waitForFunction(() => {
-    const map = window.__QN_MAP
-    if (!map?.isStyleLoaded()) {
-      return false
-    }
-    return map.queryRenderedFeatures({ layers: ["stations"] }).length > 0
-  })
-  const point = await page.evaluate(() => {
-    const map = window.__QN_MAP
-    if (!map) {
-      return null
-    }
-    const projected = map.project([120.9, 23.7])
-    const hits = map.queryRenderedFeatures([projected.x, projected.y], {
-      layers: ["stations"],
-    })
-    return {
-      x: projected.x,
-      y: projected.y,
-      hits: hits.map((feature) => feature.properties?.code ?? ""),
-    }
-  })
-  expect(point?.hits ?? [], JSON.stringify(point)).toContain("TW.NACB")
-  if (!point) {
-    return
-  }
-  await page.locator("[data-map] canvas").hover({
-    position: { x: point.x, y: point.y },
-  })
-  await expect(page.getByRole("tooltip")).toHaveText("TW.NACB")
-})
+const BIG = { width: 1600, height: 1000 }
+const shots = shotsDir("shots-map-ui")
 
 function quake(
   id: string,
@@ -173,421 +49,999 @@ function quake(
   magnitude: number | null,
   time: number,
   place: string
-) {
+): CatalogItem {
   return {
     id,
     time,
     lat,
     lon,
-    depth_km: magnitude === null ? null : 10,
+    depth_km: 12,
     magnitude,
     mag_type: magnitude === null ? null : "mb",
     place,
   }
 }
 
-async function publishCatalog(
-  page: Page,
-  items: ReturnType<typeof quake>[]
-) {
-  await page.evaluate((body) => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "catalog",
-      catalog: {
-        state: "ready",
-        items: body,
-        fetched_at: body[0]?.time ?? null,
-        message: null,
-      },
-    })
-  }, items)
+const QUAKES = [
+  quake("quake-a", 23.7, 121.8, 4.6, LIVE_T0 + 19, "Off Hualien, Taiwan"),
+  quake("quake-b", 23.25, 121.62, 4.1, LIVE_T0 - 3600, "Chenggong, Taiwan"),
+  quake(
+    "quake-c",
+    24.05,
+    122.2,
+    5.2,
+    LIVE_T0 - 86_400,
+    "East of Yilan, Taiwan"
+  ),
+]
+
+/** A workspace event as the engine lists it in `events[]`; unplaced by default. */
+function workspaceEvent(
+  id: string,
+  number: number,
+  extra: Partial<WorkspaceEvent> = {}
+): WorkspaceEvent {
+  return {
+    id,
+    number,
+    time: LIVE_T0 + 10 * number,
+    lat: null,
+    lon: null,
+    depth_km: null,
+    magnitude: null,
+    quality: null,
+    n_picks: 0,
+    n_stations: 0,
+    located: false,
+    origin_stale: false,
+    dirty: false,
+    edited: false,
+    reference: null,
+    auto_id: null,
+    path: null,
+    ...extra,
+  }
 }
 
-test("catalogue earthquakes sit under the stations and the origin", async ({
-  page,
-}) => {
-  await openMap(page)
-  await publishCatalog(page, [
-    quake("bad", Number.NaN, 121, 4, EARLY, "nowhere"),
-    quake("none", 22.4, 122.2, null, EARLY + 86_400, "Taitung, Taiwan"),
-    quake("hualien", 24.2, 121.6, 4.2, EARLY, "Hualien, Taiwan"),
-  ])
-  await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const map = window.__QN_MAP
-          if (!map?.isStyleLoaded()) {
-            return "loading"
-          }
-          const ids = map.getStyle()?.layers.map((layer) => layer.id) ?? []
-          const seen = new Map<
-            string,
-            { id: string; magnitude: unknown; radius: number; lon: number; lat: number }
-          >()
-          for (const feature of map.querySourceFeatures("catalog")) {
-            const id = feature.properties?.id
-            if (typeof id !== "string" || seen.has(id)) {
-              continue
-            }
-            const radius = Number(feature.properties?.radius)
-            const coordinates =
-              feature.geometry.type === "Point" ? feature.geometry.coordinates : []
-            seen.set(id, {
-              id,
-              magnitude: feature.properties?.magnitude ?? null,
-              radius: Math.round(radius * 100) / 100,
-              lon: Math.round(Number(coordinates[0]) * 1000) / 1000,
-              lat: Math.round(Number(coordinates[1]) * 1000) / 1000,
-            })
-          }
-          const features = [...seen.values()].sort((a, b) =>
-            a.id < b.id ? -1 : 1
-          )
-          return JSON.stringify({ order: ids.slice(-3), features })
-        }),
-      { timeout: 15_000 }
-    )
-    .toBe(
-      JSON.stringify({
-        order: ["catalog", "stations", "origin"],
-        features: [
-          {
-            id: "hualien",
-            magnitude: 4.2,
-            radius: 7.6,
-            lon: 121.6,
-            lat: 24.2,
-          },
-          {
-            id: "none",
-            magnitude: null,
-            radius: 4,
-            lon: 122.2,
-            lat: 22.4,
-          },
-        ],
-      })
-    )
-})
+/** Two located events (#1 current, #3) and #2 without a location, apart from stations and circles. */
+const MINE = {
+  one: { lat: 23.45, lon: 122.05 },
+  three: { lat: 23.6, lon: 121.2 },
+}
 
-test("hovering a catalogue earthquake shows its magnitude, time, and place", async ({
-  page,
-}) => {
-  await openMap(page)
-  await publishCatalog(page, [
-    quake("hualien", 24.2, 121.6, 4.2, EARLY, "Hualien, Taiwan"),
-    quake("taitung", 22.6, 121.1, null, EARLY + 86_400, "Taitung, Taiwan"),
-  ])
-  const point = await catalogPoint(page, "hualien", 121.6, 24.2)
-  await page.locator("[data-map] canvas").hover({
-    position: { x: point.x, y: point.y },
-  })
-  await expect(page.getByRole("tooltip")).toHaveText(
-    "M4.2 \u00b7 2024-02-29 08:00:00 \u00b7 Hualien, Taiwan"
-  )
-  const cursor = await page
-    .locator("[data-map] canvas")
-    .evaluate((node) => getComputedStyle(node).cursor)
-  expect(cursor).toBe("pointer")
+function workspaceEvents(): WorkspaceEvent[] {
+  return [
+    workspaceEvent("e1", 1, {
+      ...MINE.one,
+      located: true,
+      depth_km: 10.2,
+      magnitude: { value: 3.8, type: "ML" },
+      quality: "B",
+      n_picks: 9,
+      n_stations: 5,
+    }),
+    workspaceEvent("e2", 2, { n_picks: 3, n_stations: 3 }),
+    workspaceEvent("e3", 3, {
+      ...MINE.three,
+      located: true,
+      depth_km: 21.4,
+      magnitude: { value: 2.5, type: "ML" },
+      quality: "C",
+      n_picks: 6,
+      n_stations: 4,
+    }),
+  ]
+}
 
-  const quiet = await catalogPoint(page, "taitung", 121.1, 22.6)
-  await page.locator("[data-map] canvas").hover({
-    position: { x: quiet.x, y: quiet.y },
-  })
-  await expect(page.getByRole("tooltip")).toHaveText(
-    "\u2014 \u00b7 2024-03-01 08:00:00 \u00b7 Taitung, Taiwan"
-  )
-})
-
-test("clicking a catalogue earthquake analyzes it and shows the waves", async ({
-  page,
-}) => {
-  await openMap(page)
-  await publishCatalog(page, [
-    quake("hualien", 24.2, 121.6, 4.2, EARLY, "Hualien, Taiwan"),
-  ])
-  const point = await catalogPoint(page, "hualien", 121.6, 24.2)
-  await page.locator("[data-map] canvas").click({
-    position: { x: point.x, y: point.y },
-  })
-  await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const command = window.__QN_ENGINE?.events.find(
-            (item) => item.type === "analyze_catalog_event"
-          )
-          if (!command || command.type !== "analyze_catalog_event") {
-            return "missing"
-          }
-          const names = command.channels
-            .map(
-              (channel) =>
-                `${channel.net}.${channel.sta}.${channel.loc}.${channel.cha}`
-            )
-            .join(",")
-          return `${command.id} ${names}`
-        }),
-      { timeout: 15_000 }
-    )
-    .toBe(`hualien ${WAVE_CHANNELS}`)
-  await expect(page.getByRole("button", { name: "Waves", exact: true })).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
-  await expect(page.locator("[data-map]")).toBeHidden()
-  await expect(page.locator("[data-plot]")).toBeVisible()
-})
-
-test("a catalogue earthquake does nothing while there are no rows", async ({
-  page,
-}) => {
-  await page.route("https://static.lb.exptech.dev/**", (route) =>
-    route.fulfill({
-      status: 200,
-      body: "",
-      contentType: "application/octet-stream",
-    })
-  )
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(
-    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&readback=1&rows=0"
-  )
-  await expect(page.locator("[data-waves-empty]")).toBeVisible({
-    timeout: 15_000,
-  })
-  await page.getByRole("button", { name: "Map", exact: true }).click()
-  await expect(page.locator("[data-map] canvas")).toBeVisible()
-  await page.waitForFunction(() => window.__QN_MAP?.isStyleLoaded() === true)
-  await publishCatalog(page, [
-    quake("hualien", 24.2, 121.6, 4.2, EARLY, "Hualien, Taiwan"),
-  ])
-  const point = await catalogPoint(page, "hualien", 121.6, 24.2)
-  await page.locator("[data-map] canvas").hover({
-    position: { x: point.x, y: point.y },
-  })
-  await expect(page.getByRole("tooltip")).toBeVisible()
-  const cursor = await page
-    .locator("[data-map] canvas")
-    .evaluate((node) => getComputedStyle(node).cursor)
-  expect(cursor).not.toBe("pointer")
-  await page.locator("[data-map] canvas").click({
-    position: { x: point.x, y: point.y },
-  })
-  await expect
-    .poll(
-      () =>
-        page.evaluate(
-          () =>
-            window.__QN_ENGINE?.events.filter(
-              (item) => item.type === "analyze_catalog_event"
-            ).length ?? 0
-        ),
-      { timeout: 15_000 }
-    )
-    .toBe(0)
-  await expect(page.getByRole("button", { name: "Map", exact: true })).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
-})
-
-test("station codes are shown beside the dots and follow the station list", async ({
-  page,
-}) => {
-  await openMap(page)
-  await page.evaluate(() => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "stations",
-      stations: [
-        {
-          id: { net: "TW", sta: "NACB" },
-          name: "Nanao",
-          lat: 23.7,
-          lon: 120.9,
-          channels: [],
-        },
-      ],
-    })
-  })
-  const nacb = page.locator("[data-station-code='TW.NACB']")
-  await expect(nacb).toBeVisible()
-  await expect(nacb).toHaveText("NACB")
-  await page.evaluate(() => {
-    window.__QN_ENGINE?.pushEvent({
-      type: "stations",
-      stations: [
-        {
-          id: { net: "TW", sta: "YHNB" },
-          name: "Yilan",
-          lat: 24.67,
-          lon: 121.76,
-          channels: [],
-        },
-      ],
-    })
-  })
-  await expect(page.locator("[data-station-code='TW.NACB']")).toHaveCount(0)
-  await expect(page.locator("[data-station-code='TW.YHNB']")).toHaveText("YHNB")
-})
-
-test("waves with no rows show how to add a channel", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(
-    "/harness.html?theme=dark&locale=en&frame=live&fixed=1&rows=0"
-  )
-  const message = page.locator("[data-waves-empty]")
-  await expect(message).toHaveText("Turn on a channel in Stations")
-  const plot = await page.locator("[data-plot]").boundingBox()
-  const box = await message.boundingBox()
-  if (!plot || !box) {
-    throw new Error("missing plot")
+/**
+ * The view with `current` as the current event of `workspaceEvents()`. Its
+ * origin and ML match its list entry, as the engine's do: `event()` rebuilds
+ * the current event's entry from the view.
+ */
+function workspaceView(
+  current: "e1" | "e3",
+  extra: Partial<EventView> = {}
+): EventView {
+  const events = workspaceEvents()
+  const item = events.find((entry) => entry.id === current)
+  if (!item) {
+    throw new Error(`unknown workspace event ${current}`)
   }
-  const centerX = box.x + box.width / 2
-  const centerY = box.y + box.height / 2
-  expect(centerX).toBeGreaterThan(plot.x + plot.width * 0.35)
-  expect(centerX).toBeLessThan(plot.x + plot.width * 0.65)
-  expect(centerY).toBeGreaterThan(plot.y + plot.height * 0.35)
-  expect(centerY).toBeLessThan(plot.y + plot.height * 0.65)
-})
+  return event({
+    events,
+    current_id: current,
+    origin: origin({
+      time: item.time,
+      lat: item.lat,
+      lon: item.lon,
+      depth_km: item.depth_km,
+      quality: item.quality ?? "",
+    }),
+    magnitudes: item.magnitude
+      ? [
+          {
+            mag_type: item.magnitude.type,
+            value: item.magnitude.value,
+            uncertainty: null,
+            n_used: item.n_stations,
+          },
+        ]
+      : [],
+    ...extra,
+  })
+}
 
-async function catalogPoint(page: Page, id: string, lon: number, lat: number) {
+function quakeAt(id: string): CatalogItem {
+  const found = QUAKES.find((item) => item.id === id)
+  if (!found) {
+    throw new Error(`unknown quake ${id}`)
+  }
+  return found
+}
+
+async function openMap(page: Page, options: OpenOptions = {}) {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await openApp(page, { size: BIG, ...options })
+  await pushStations(page)
+  await pushCatalog(page, QUAKES)
+  await page.locator("[data-top-tab=map]:visible").click()
+  await mapReady(page)
+}
+
+async function mapReady(page: Page) {
+  await expect(page.locator("[data-map] canvas")).toBeVisible()
   await page.waitForFunction(
-    ({ id, lon, lat }) => {
+    () => window.__QN_MAP?.isStyleLoaded() === true,
+    null,
+    {
+      timeout: 20_000,
+    }
+  )
+  await expect
+    .poll(() => renderedCount(page, "stations"), { timeout: 15_000 })
+    .toBeGreaterThan(0)
+}
+
+async function renderedCount(page: Page, layer: string): Promise<number> {
+  return page.evaluate((id) => {
+    const map = window.__QN_MAP
+    if (!map?.getLayer(id)) {
+      return -1
+    }
+    return map.queryRenderedFeatures({ layers: [id] }).length
+  }, layer)
+}
+
+/** Ids (`code` or `id`) drawn on a layer. */
+async function renderedIds(page: Page, layer: string): Promise<string[]> {
+  return page.evaluate((id) => {
+    const map = window.__QN_MAP
+    if (!map?.getLayer(id)) {
+      return []
+    }
+    const ids = map
+      .queryRenderedFeatures({ layers: [id] })
+      .map((feature) =>
+        String(feature.properties?.code ?? feature.properties?.id ?? "")
+      )
+    return [...new Set(ids)].sort()
+  }, layer)
+}
+
+async function shownStations(page: Page): Promise<Record<string, boolean>> {
+  return page.evaluate(() => {
+    const map = window.__QN_MAP
+    const out: Record<string, boolean> = {}
+    for (const feature of map?.querySourceFeatures("stations") ?? []) {
+      const code = feature.properties?.code
+      if (typeof code === "string") {
+        out[code] = feature.properties?.shown === true
+      }
+    }
+    return out
+  })
+}
+
+async function eventKinds(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const map = window.__QN_MAP
+    const kinds = (map?.querySourceFeatures("origin") ?? []).map((feature) =>
+      String(feature.properties?.kind ?? "")
+    )
+    return [...new Set(kinds)].sort()
+  })
+}
+
+async function jumpTo(page: Page, lon: number, lat: number, zoom: number) {
+  await page.evaluate(
+    ({ lon, lat, zoom }) => {
+      window.__QN_MAP?.jumpTo({ center: [lon, lat], zoom })
+    },
+    { lon, lat, zoom }
+  )
+  await idle(page)
+}
+
+/** Waits until the map has stopped moving and drawn a frame since. */
+async function idle(page: Page) {
+  await page.waitForFunction(() => {
+    const map = window.__QN_MAP
+    return map !== undefined && !map.isMoving()
+  })
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      })
+  )
+}
+
+async function center(page: Page): Promise<{ lon: number; lat: number }> {
+  return page.evaluate(() => {
+    const value = window.__QN_MAP?.getCenter()
+    return { lon: value?.lng ?? Number.NaN, lat: value?.lat ?? Number.NaN }
+  })
+}
+
+/** The canvas point of a feature on `layer` whose code or id is `id`, once it is drawn there. */
+async function featurePoint(
+  page: Page,
+  layer: string,
+  id: string,
+  lon: number,
+  lat: number
+): Promise<{ x: number; y: number }> {
+  await page.waitForFunction(
+    ({ layer, id, lon, lat }) => {
       const map = window.__QN_MAP
-      if (!map?.isStyleLoaded()) {
+      if (!map?.getLayer(layer)) {
         return false
       }
-      const projected = map.project([lon, lat])
+      const at = map.project([lon, lat])
       return map
-        .queryRenderedFeatures([projected.x, projected.y], {
-          layers: ["catalog"],
-        })
-        .some((feature) => feature.properties?.id === id)
+        .queryRenderedFeatures([at.x, at.y], { layers: [layer] })
+        .some(
+          (feature) =>
+            feature.properties?.code === id || feature.properties?.id === id
+        )
     },
-    { id, lon, lat }
+    { layer, id, lon, lat },
+    { timeout: 15_000 }
   )
   const point = await page.evaluate(
     ({ lon, lat }) => {
-      const projected = window.__QN_MAP?.project([lon, lat])
-      if (!projected) {
-        return null
-      }
-      return { x: projected.x, y: projected.y }
+      const at = window.__QN_MAP?.project([lon, lat])
+      return at ? { x: at.x, y: at.y } : null
     },
     { lon, lat }
   )
   if (!point) {
-    throw new Error("missing catalogue point")
+    throw new Error(`no point for ${id}`)
   }
   return point
 }
 
-const sampleStations = [
-  {
-    id: { net: "TW", sta: "TATO" },
-    name: "Taipei",
-    lat: 25.02,
-    lon: 121.52,
-    channels: [],
-  },
-  {
-    id: { net: "TW", sta: "TCU" },
-    name: "Taichung",
-    lat: 24.15,
-    lon: 120.68,
-    channels: [],
-  },
-  {
-    id: { net: "TW", sta: "KAU" },
-    name: "Kaohsiung",
-    lat: 22.63,
-    lon: 120.3,
-    channels: [],
-  },
-]
+async function stationPoint(page: Page, sta: string) {
+  const item = spot(sta)
+  return featurePoint(
+    page,
+    "stations",
+    `${item.net}.${item.sta}`,
+    item.lon,
+    item.lat
+  )
+}
 
-for (const item of [
-  { width: 1280, height: 800, theme: "dark" },
-  { width: 1280, height: 800, theme: "light" },
-  { width: 1920, height: 1080, theme: "dark" },
-  { width: 1920, height: 1080, theme: "light" },
-]) {
+async function quakePoint(page: Page, id: string) {
+  const item = quakeAt(id)
+  return featurePoint(page, "catalog", id, item.lon, item.lat)
+}
+
+function canvas(page: Page) {
+  return page.locator("[data-map] canvas")
+}
+
+/** Page coordinates of a map point (`map.project` is relative to the canvas). */
+async function onPage(page: Page, point: { x: number; y: number }) {
+  const box = await canvas(page).boundingBox()
+  if (!box) {
+    throw new Error("missing map canvas")
+  }
+  if (
+    point.x < 4 ||
+    point.y < 4 ||
+    point.x > box.width - 4 ||
+    point.y > box.height - 4
+  ) {
+    throw new Error(
+      `map point ${Math.round(point.x)},${Math.round(point.y)} is outside the ${Math.round(box.width)}×${Math.round(box.height)} canvas`
+    )
+  }
+  return { x: box.x + point.x, y: box.y + point.y }
+}
+
+/**
+ * One click at a map point. Waits first so that two clicks in a row are not
+ * a double-click (which MapLibre turns into a zoom).
+ */
+async function clickMap(
+  page: Page,
+  point: { x: number; y: number },
+  button: "left" | "right" = "left"
+) {
+  await page.waitForTimeout(600)
+  await idle(page)
+  const at = await onPage(page, point)
+  await page.mouse.click(at.x, at.y, { button })
+}
+
+async function hoverMap(page: Page, point: { x: number; y: number }) {
+  const at = await onPage(page, point)
+  await page.mouse.move(at.x, at.y)
+}
+
+/** A view of eastern Taiwan where the stations and circles are apart. */
+async function closeUp(page: Page) {
+  await jumpTo(page, 121.6, 23.64, 7)
+}
+
+test("the base is one segmented control in the toolbar, bound to the store and remembered", async ({
+  page,
+}) => {
+  await openMap(page)
+  const pressed = page.locator("[data-base][aria-pressed=true]")
+  await expect(pressed).toHaveCount(1)
+  await expect(page.locator("[data-base=standard]")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect(page.locator("[data-base]")).toHaveText(["標準", "地形", "街道"])
+  const sources = () =>
+    page.evaluate(() => Object.keys(window.__QN_MAP?.getStyle()?.sources ?? {}))
+
+  await page.locator("[data-base=terrain]").click()
+  await expect(pressed).toHaveCount(1)
+  await expect(page.locator("[data-base=terrain]")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect.poll(sources).toContain("terrain")
+  await expect.poll(sources).not.toContain("gsi")
+  expect((await persisted(page)).map?.base).toBe("terrain")
+
+  await page.locator("[data-base=streets]").click()
+  await page.locator("[data-base=streets]").click()
+  await expect(pressed).toHaveCount(1)
+  await expect.poll(sources).toContain("gsi")
+  await expect.poll(sources).not.toContain("terrain")
+  expect((await persisted(page)).map?.base).toBe("streets")
+
+  // Every toolbar control sits above the map; nothing floats over it.
+  const map = await canvas(page).boundingBox()
+  if (!map) {
+    throw new Error("missing map canvas")
+  }
+  const floating = await page
+    .locator("[data-pane=top] [data-ui=control]")
+    .evaluateAll(
+      (nodes, top) =>
+        nodes.flatMap((node) => {
+          const box = node.getBoundingClientRect()
+          return box.width > 0 && box.bottom > top + 0.5
+            ? [`${node.textContent?.trim() ?? ""} ${box.bottom}`]
+            : []
+        }),
+      map.y
+    )
+  expect(floating).toEqual([])
+
+  await page.reload()
+  await pushStations(page)
+  await mapReady(page)
+  await expect(page.locator("[data-base=streets]")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect.poll(sources).toContain("gsi")
+})
+
+test("全部測站 fits every station; 事件 waits for an origin or reference and says why", async ({
+  page,
+}) => {
+  await openMap(page)
+  const fitEvent = page.locator("[data-map-fit=event]")
+  await expect(fitEvent).toBeDisabled()
+  await expect(
+    page.locator("span:has(> [data-map-fit=event])")
+  ).toHaveAttribute("title", "還沒有震源或目錄參考")
+
+  await jumpTo(page, 124, 27, 8)
+  await page.locator("[data-map-fit=stations]").click()
+  await idle(page)
+  const outside = await page.evaluate((spots) => {
+    const bounds = window.__QN_MAP?.getBounds()
+    return spots.flatMap((item) =>
+      bounds?.contains([item.lon, item.lat]) ? [] : [item.sta]
+    )
+  }, SPOTS)
+  expect(outside).toEqual([])
+
+  const where = reference({ catalog_id: "quake-a", lat: 23.7, lon: 121.8 })
+  await pushEvent(page, event({ reference: where }))
+  await expect(fitEvent).toBeEnabled()
+  await expect(
+    page.locator("span:has(> [data-map-fit=event])")
+  ).toHaveAttribute("title", "移到震源，沒有震源時移到目錄參考")
+  await jumpTo(page, 119, 22, 6)
+  await fitEvent.click()
+  await idle(page)
+  const at = await center(page)
+  expect(Math.abs(at.lon - where.lon)).toBeLessThan(0.05)
+  expect(Math.abs(at.lat - where.lat)).toBeLessThan(0.05)
+})
+
+test("目錄地震 and 測站代碼 toggle the overlays and are remembered", async ({
+  page,
+}) => {
+  await openMap(page)
+  await expect
+    .poll(() => renderedIds(page, "catalog"))
+    .toEqual(["quake-a", "quake-b", "quake-c"])
+  await expect(page.locator("[data-station-code]")).toHaveCount(SPOTS.length)
+  await expect(page.locator("[data-station-code='TW.NACB']")).toHaveText("NACB")
+
+  await page.locator("[data-map-toggle=catalog]").uncheck()
+  await expect.poll(() => renderedCount(page, "catalog")).toBe(0)
+  await page.locator("[data-map-toggle=labels]").uncheck()
+  await expect(page.locator("[data-station-code]")).toHaveCount(0)
+  // The stations themselves stay.
+  expect(await renderedCount(page, "stations")).toBeGreaterThan(0)
+  expect((await persisted(page)).map).toEqual({
+    base: "standard",
+    showCatalog: false,
+    showLabels: false,
+  })
+
+  await page.reload()
+  await pushStations(page)
+  await pushCatalog(page, QUAKES)
+  await mapReady(page)
+  await expect(page.locator("[data-map-toggle=catalog]")).not.toBeChecked()
+  await expect(page.locator("[data-map-toggle=labels]")).not.toBeChecked()
+  await expect(page.locator("[data-station-code]")).toHaveCount(0)
+  expect(await renderedCount(page, "catalog")).toBe(0)
+
+  await page.locator("[data-map-toggle=catalog]").check()
+  await page.locator("[data-map-toggle=labels]").check()
+  await expect.poll(() => renderedCount(page, "catalog")).toBe(3)
+  await expect(page.locator("[data-station-code]")).toHaveCount(SPOTS.length)
+})
+
+test("a station dot is filled while it has a wave row, and a click toggles its vertical channel", async ({
+  page,
+}) => {
+  await openMap(page)
+  const expected = Object.fromEntries(
+    SPOTS.map((item) => [
+      `${item.net}.${item.sta}`,
+      !["HWAB", "CHGB", "LYUB"].includes(item.sta),
+    ])
+  )
+  await expect.poll(() => shownStations(page)).toEqual(expected)
+  // The code beside a filled dot is drawn in the accent, the others are not.
+  const colors = await page.evaluate(() => {
+    const probe = document.createElement("span")
+    probe.style.color = "var(--accent)"
+    document.body.append(probe)
+    const accent = getComputedStyle(probe).color
+    probe.remove()
+    const color = (code: string) => {
+      const node = document.querySelector(`[data-station-code='${code}']`)
+      return node ? getComputedStyle(node).color : ""
+    }
+    return { accent, shown: color("TW.NACB"), outlined: color("TW.HWAB") }
+  })
+  expect(colors.shown).toBe(colors.accent)
+  expect(colors.outlined).not.toBe(colors.accent)
+
+  await closeUp(page)
+  const hwab = await stationPoint(page, "HWAB")
+  await clickMap(page, hwab)
+  await expect
+    .poll(async () => (await mainView(page))?.rows)
+    .toEqual([...DEFAULT_ROWS, "TW.HWAB..BHZ"])
+  await expect
+    .poll(async () => (await shownStations(page))["TW.HWAB"])
+    .toBe(true)
+
+  await clickMap(page, hwab)
+  await expect
+    .poll(async () => (await mainView(page))?.rows)
+    .toEqual(DEFAULT_ROWS)
+  await expect
+    .poll(async () => (await shownStations(page))["TW.HWAB"])
+    .toBe(false)
+
+  const nacb = await stationPoint(page, "NACB")
+  await clickMap(page, nacb)
+  await expect
+    .poll(async () => (await mainView(page))?.rows)
+    .toEqual(DEFAULT_ROWS.filter((row) => row !== "TW.NACB..BHZ"))
+  await expect
+    .poll(async () => (await shownStations(page))["TW.NACB"])
+    .toBe(false)
+})
+
+test("a station hover shows its code, name and channels", async ({ page }) => {
+  await openMap(page)
+  await closeUp(page)
+  const hwab = await stationPoint(page, "HWAB")
+  await hoverMap(page, hwab)
+  const tip = page.locator("[data-map-tip=station]")
+  await expect(tip).toBeVisible()
+  await expect(tip).toContainText("TW.HWAB")
+  await expect(tip).toContainText("Hualien")
+  await expect(tip).toContainText("BH ZNE")
+  expect(
+    await canvas(page).evaluate((node) => getComputedStyle(node).cursor)
+  ).toBe("pointer")
+})
+
+test("a right-click on a station opens the station menu; elsewhere nothing opens", async ({
+  page,
+}) => {
+  await openMap(page)
+  await closeUp(page)
+  const chgb = await stationPoint(page, "CHGB")
+  await clickMap(page, chgb, "right")
+  const menu = page.locator("[data-station-menu]")
+  await expect(menu).toBeVisible()
+  await expect(menu).toContainText("TW.CHGB")
+  await expect(menu.locator("[data-menu]")).toHaveText([
+    "加入垂直分量",
+    "加入三分量",
+    "全部移除",
+    "在連續記錄圖顯示",
+    "在地圖上顯示",
+  ])
+  await expect(menu.locator("[data-menu=remove-all]")).toHaveAttribute(
+    "data-disabled",
+    ""
+  )
+  await menu.locator("[data-menu=add-three]").click()
+  await expect(menu).toBeHidden()
+  await expect
+    .poll(async () => (await mainView(page))?.rows)
+    .toEqual([...DEFAULT_ROWS, "TW.CHGB..BHZ", "TW.CHGB..BHN", "TW.CHGB..BHE"])
+
+  await clickMap(page, chgb, "right")
+  await expect(menu).toBeVisible()
+  await menu.locator("[data-menu=remove-all]").click()
+  await expect
+    .poll(async () => (await mainView(page))?.rows)
+    .toEqual(DEFAULT_ROWS)
+
+  // Open water: no station, no menu.
+  const water = await page.evaluate(() => {
+    const at = window.__QN_MAP?.project([122.4, 23.3])
+    return at ? { x: at.x, y: at.y } : null
+  })
+  if (!water) {
+    throw new Error("no water point")
+  }
+  await clickMap(page, water, "right")
+  await page.waitForTimeout(300)
+  await expect(menu).toHaveCount(0)
+
+  // 在連續記錄圖顯示 switches the top pane and shows that channel.
+  await clickMap(page, chgb, "right")
+  await menu.locator("[data-menu=helicorder]").click()
+  await expect(
+    page.locator("[data-top-tab=helicorder]:visible")
+  ).toHaveAttribute("aria-pressed", "true")
+  await expect
+    .poll(async () => (await heliView(page))?.nslc)
+    .toBe("TW.CHGB..BHZ")
+})
+
+test("a catalogue circle loads the earthquake at once, never asking, even with unsaved edits", async ({
+  page,
+}) => {
+  await openMap(page)
+  await closeUp(page)
+  const a = await quakePoint(page, "quake-a")
+  await hoverMap(page, a)
+  const tip = page.locator("[data-map-tip=catalog]")
+  await expect(tip).toContainText("M4.6")
+  await expect(tip).toContainText("Off Hualien, Taiwan")
+  await expect(tip).toContainText("點一下載入這個地震")
+
+  const modal = page.locator("[data-modal=confirm]")
+  await clickMap(page, a)
+  await expect
+    .poll(() => commandsOf(page, "load_catalog_event"))
+    .toEqual([{ type: "load_catalog_event", id: "quake-a" }])
+  await expect(modal).toHaveCount(0)
+
+  // Unsaved edits: loading adds an event and discards nothing, so it does not ask.
+  await pushEvent(
+    page,
+    event({
+      dirty: true,
+      events: [workspaceEvent("e1", 1, { dirty: true, edited: true })],
+      current_id: "e1",
+    })
+  )
+  const b = await quakePoint(page, "quake-b")
+  await clickMap(page, b)
+  await expect
+    .poll(async () => (await commandsOf(page, "load_catalog_event")).at(-1))
+    .toEqual({ type: "load_catalog_event", id: "quake-b" })
+  await page.waitForTimeout(300)
+  await expect(modal).toHaveCount(0)
+  expect(await commandsOf(page, "load_catalog_event")).toHaveLength(2)
+  expect(await commandsOf(page, "save_event")).toHaveLength(0)
+
+  // While a job runs a circle still loads: loading cancels the job.
+  await pushEvent(
+    page,
+    event({
+      pending: "picking",
+      progress: { stage: "picking", done: 0, total: 0, rows: [] },
+    })
+  )
+  await hoverMap(page, a)
+  await expect(tip).toContainText("點一下載入這個地震")
+  await clickMap(page, a)
+  await expect
+    .poll(() => commandsOf(page, "load_catalog_event"))
+    .toHaveLength(3)
+  await expect(modal).toHaveCount(0)
+})
+
+test("every located workspace event is drawn with its #n, the current one in the accent", async ({
+  page,
+}) => {
+  await openMap(page)
+  await closeUp(page)
+  await pushEvent(page, workspaceView("e1"))
+  await expect.poll(() => renderedIds(page, "workspace")).toEqual(["e3"])
+  await expect
+    .poll(() => renderedIds(page, "workspace-current"))
+    .toEqual(["e1"])
+
+  // Labels: the unlocated #2 has none; the current one is drawn last, on top.
+  const labels = page.locator("[data-workspace-label]")
+  await expect(labels).toHaveText(["#3", "#1"])
+  await expect(page.locator("[data-workspace-label=e1]")).toHaveAttribute(
+    "data-current",
+    "true"
+  )
+  await expect(page.locator("[data-workspace-label=e3]")).toHaveAttribute(
+    "data-current",
+    "false"
+  )
+  await expect(page.locator("[data-workspace-label=e2]")).toHaveCount(0)
+  const colors = await page.evaluate(() => {
+    const probe = document.createElement("span")
+    probe.style.color = "var(--accent)"
+    document.body.append(probe)
+    const accent = getComputedStyle(probe).color
+    probe.remove()
+    const color = (id: string) => {
+      const node = document.querySelector(`[data-workspace-label='${id}']`)
+      return node ? getComputedStyle(node).color : ""
+    }
+    return { accent, current: color("e1"), other: color("e3") }
+  })
+  expect(colors.current).toBe(colors.accent)
+  expect(colors.other).not.toBe(colors.accent)
+  expect(colors.other).not.toBe("")
+
+  // The labels do not follow 測站代碼.
+  await page.locator("[data-map-toggle=labels]").uncheck()
+  await expect(page.locator("[data-station-code]")).toHaveCount(0)
+  await expect(labels).toHaveCount(2)
+
+  // Another current event moves the accent.
+  await pushEvent(page, workspaceView("e3", { revision: 2 }))
+  await expect.poll(() => renderedIds(page, "workspace")).toEqual(["e1"])
+  await expect
+    .poll(() => renderedIds(page, "workspace-current"))
+    .toEqual(["e3"])
+  await expect(labels).toHaveText(["#1", "#3"])
+  await expect(page.locator("[data-workspace-label=e3]")).toHaveAttribute(
+    "data-current",
+    "true"
+  )
+})
+
+test("a click on another workspace event makes it current; the current one only says so", async ({
+  page,
+}) => {
+  await openMap(page)
+  await closeUp(page)
+  await pushEvent(page, workspaceView("e1"))
+  const three = await featurePoint(
+    page,
+    "workspace",
+    "e3",
+    MINE.three.lon,
+    MINE.three.lat
+  )
+  await hoverMap(page, three)
+  const tip = page.locator("[data-map-tip=workspace]")
+  await expect(tip).toBeVisible()
+  await expect(tip).toContainText("#3")
+  await expect(tip).toContainText("ML 2.5")
+  await expect(tip).toContainText("深 21.4 km")
+  await expect(tip).toContainText(clock(Math.round(LIVE_T0 + 30)).slice(0, 8))
+  await expect(tip).toContainText("點一下設為目前事件")
+
+  const one = await featurePoint(
+    page,
+    "workspace-current",
+    "e1",
+    MINE.one.lon,
+    MINE.one.lat
+  )
+  await hoverMap(page, one)
+  await expect(tip).toContainText("#1")
+  await expect(tip).toContainText("ML 3.8")
+  await expect(tip).toContainText("目前事件")
+  await expect(tip).not.toContainText("點一下")
+  // The current one is current already: a click sends nothing.
+  await clickMap(page, one)
+  await page.waitForTimeout(300)
+  expect(await commandsOf(page, "select_event")).toEqual([])
+
+  await clickMap(page, three)
+  await expect
+    .poll(() => commandsOf(page, "select_event"))
+    .toEqual([{ type: "select_event", id: "e3" }])
+  await expect(page.locator("[data-modal=confirm]")).toHaveCount(0)
+  expect(await commandsOf(page, "load_catalog_event")).toEqual([])
+  expect(await commandsOf(page, "open_auto_event")).toEqual([])
+  // The engine's answer makes #3 the accent one.
+  await expect
+    .poll(() => renderedIds(page, "workspace-current"))
+    .toEqual(["e3"])
+})
+
+test("while a job runs, a workspace event click sends nothing", async ({
+  page,
+}) => {
+  await openMap(page)
+  await closeUp(page)
+  await pushEvent(
+    page,
+    workspaceView("e1", {
+      pending: "picking",
+      progress: { stage: "picking", done: 0, total: 0, rows: [] },
+    })
+  )
+  const three = await featurePoint(
+    page,
+    "workspace",
+    "e3",
+    MINE.three.lon,
+    MINE.three.lat
+  )
+  await hoverMap(page, three)
+  await expect(page.locator("[data-map-tip=workspace]")).toContainText(
+    "工作進行中"
+  )
+  await clickMap(page, three)
+  await page.waitForTimeout(300)
+  expect(await commandsOf(page, "select_event")).toEqual([])
+})
+
+test("the loaded earthquake has an accent ring", async ({ page }) => {
+  await openMap(page)
+  await expect.poll(() => renderedIds(page, "catalog-loaded")).toEqual([])
+  await pushEvent(
+    page,
+    event({
+      reference: reference({ catalog_id: "quake-b", lat: 23.25, lon: 121.62 }),
+    })
+  )
+  await expect
+    .poll(() => renderedIds(page, "catalog-loaded"))
+    .toEqual(["quake-b"])
+  await pushEvent(
+    page,
+    event({
+      reference: reference({ catalog_id: "quake-c", lat: 24.05, lon: 122.2 }),
+    })
+  )
+  await expect
+    .poll(() => renderedIds(page, "catalog-loaded"))
+    .toEqual(["quake-c"])
+})
+
+test("the origin is a star with its ERH circle, the reference a hollow circle, and each fits the map once", async ({
+  page,
+}) => {
+  await openMap(page)
+  await expect.poll(() => eventKinds(page)).toEqual([])
+  const where = reference({ catalog_id: "quake-a", lat: 23.7, lon: 121.8 })
+
+  // A loaded catalogue event: the reference circle, and one fit to it.
+  await pushEvent(page, event({ reference: where }))
+  await expect.poll(() => eventKinds(page)).toEqual(["reference"])
+  await idle(page)
+  let at = await center(page)
+  expect(Math.abs(at.lon - where.lon)).toBeLessThan(0.05)
+  expect(Math.abs(at.lat - where.lat)).toBeLessThan(0.05)
+  await expect.poll(() => renderedCount(page, "reference")).toBeGreaterThan(0)
+
+  // An edit of the same event does not fit again.
+  await jumpTo(page, 120.2, 22.4, 7)
+  await pushEvent(
+    page,
+    event({
+      revision: 2,
+      reference: where,
+      dirty: true,
+      picks: [pick("TW.NACB..BHZ", "P", LIVE_T0 + 30)],
+    })
+  )
+  await page.waitForTimeout(300)
+  at = await center(page)
+  expect(Math.abs(at.lon - 120.2)).toBeLessThan(0.01)
+
+  // The first origin: star and ERH circle, and one fit to it.
+  const located = origin({ lat: 23.952, lon: 121.604, erh_km: 5 })
+  await pushEvent(
+    page,
+    event({ revision: 3, reference: where, origin: located })
+  )
+  await expect
+    .poll(() => eventKinds(page))
+    .toEqual(["erh", "origin", "reference"])
+  await idle(page)
+  at = await center(page)
+  expect(Math.abs(at.lon - 121.604)).toBeLessThan(0.05)
+  expect(Math.abs(at.lat - 23.952)).toBeLessThan(0.05)
+  await expect.poll(() => renderedCount(page, "origin")).toBeGreaterThan(0)
+  await expect.poll(() => renderedCount(page, "origin-erh")).toBeGreaterThan(0)
+  await expect.poll(() => renderedCount(page, "reference")).toBeGreaterThan(0)
+
+  // A relocation does not fit again.
+  await jumpTo(page, 120.2, 22.4, 7)
+  await pushEvent(
+    page,
+    event({ revision: 4, reference: where, origin: { ...located, lat: 23.9 } })
+  )
+  await page.waitForTimeout(300)
+  at = await center(page)
+  expect(Math.abs(at.lon - 120.2)).toBeLessThan(0.01)
+  // Without ERH there is no circle.
+  await pushEvent(
+    page,
+    event({
+      revision: 5,
+      reference: where,
+      origin: { ...located, erh_km: null },
+    })
+  )
+  await expect.poll(() => eventKinds(page)).toEqual(["origin", "reference"])
+})
+
+test("the map stays mounted while the helicorder is shown", async ({
+  page,
+}) => {
+  await openMap(page)
+  await canvas(page).evaluate((node) => {
+    node.dataset.token = "kept"
+  })
+  await page.locator("[data-top-tab=helicorder]:visible").click()
+  await expect(page.locator("[data-map]")).toBeHidden()
+  await expect(page.locator("[data-heli]")).toBeVisible()
+  await page.locator("[data-top-tab=map]:visible").click()
+  await expect(canvas(page)).toBeVisible()
+  await expect(canvas(page)).toHaveAttribute("data-token", "kept")
+})
+
+test("a station click fills an empty wave pane", async ({ page }) => {
+  await openMap(page, { query: "rows=0" })
+  await expect(page.locator("[data-waves-empty]")).toHaveText(
+    "在左側「頻道」點分量，或在地圖上點測站，把波形加進來。"
+  )
+  await expect
+    .poll(() => shownStations(page))
+    .toMatchObject({
+      "TW.NACB": false,
+    })
+  await closeUp(page)
+  const nacb = await stationPoint(page, "NACB")
+  await clickMap(page, nacb)
+  await expect
+    .poll(async () => (await persisted(page)).rows)
+    .toEqual([{ nslc: "TW.NACB..BHZ", kind: "wave" }])
+  await expect
+    .poll(async () => (await mainView(page))?.rows)
+    .toEqual(["TW.NACB..BHZ"])
+  await expect(page.locator("[data-waves-empty]")).toHaveCount(0)
+  await expect
+    .poll(async () => (await shownStations(page))["TW.NACB"])
+    .toBe(true)
+})
+
+for (const item of SIZES) {
   test(`map layout holds at ${item.width} ${item.theme}`, async ({ page }) => {
     mkdirSync(shots, { recursive: true })
-    await page.route("https://static.lb.exptech.dev/**", (route) =>
-      route.fulfill({
-        status: 200,
-        body: "",
-        contentType: "application/octet-stream",
-      })
-    )
-    await page.setViewportSize({ width: item.width, height: item.height })
-    await page.goto(
-      `/harness.html?theme=${item.theme}&locale=en&frame=live&fixed=1`
-    )
-    await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
-    await page.getByRole("button", { name: "Map", exact: true }).click()
-    await expect(page.locator("[data-map] canvas")).toBeVisible()
-    await page.evaluate((stations) => {
-      window.__QN_ENGINE?.pushEvent({ type: "stations", stations })
-      window.__QN_ENGINE?.pushEvent({
-        type: "catalog",
-        catalog: {
-          state: "ready",
-          items: [
-            {
-              id: "hualien",
-              time: 1_709_164_800,
-              lat: 23.9,
-              lon: 121.7,
-              depth_km: 12,
-              magnitude: 5.4,
-              mag_type: "mb",
-              place: "Hualien, Taiwan",
-            },
-          ],
-          fetched_at: 1_709_164_800,
-          message: null,
-        },
-      })
-    }, sampleStations)
-    await expect(page.locator("[data-station-code]")).toHaveCount(3)
-    await page.waitForFunction(() => {
-      const map = window.__QN_MAP
-      if (!map?.isStyleLoaded()) {
-        return false
-      }
-      const stations = map.queryRenderedFeatures({ layers: ["stations"] }).length
-      const quakes = map.queryRenderedFeatures({ layers: ["catalog"] }).length
-      return stations >= 3 && quakes >= 1
+    await openMap(page, {
+      size: { width: item.width, height: item.height },
+      theme: item.theme,
     })
+    await pushEvent(
+      page,
+      event({
+        reference: reference({ catalog_id: "quake-a", lat: 23.7, lon: 121.8 }),
+        origin: origin({ erh_km: 4 }),
+      })
+    )
+    await expect.poll(() => renderedCount(page, "origin")).toBeGreaterThan(0)
+    await expect(page.locator("[data-station-code]")).toHaveCount(SPOTS.length)
+    await expect(page.locator("[data-map-fit=event]")).toBeEnabled()
+    await idle(page)
+    await page.screenshot({ path: `${shots}/${item.width}-${item.theme}.png` })
+    // Zoomed to the event, most station codes sit off the map, clipped away.
+    expect(await leaveOffMapCodes(page)).toBeGreaterThan(0)
+    await assertLayout(page)
+
+    // Fitted to every station, every code is on the map and readable.
+    await page.locator("[data-map-fit=stations]").click()
+    await idle(page)
+    await page.waitForTimeout(300)
+    await restoreCodes(page)
+    expect(await leaveOffMapCodes(page)).toBe(0)
     await page.screenshot({
-      path: `${shots}/${item.width}-${item.theme}.png`,
+      path: `${shots}/${item.width}-${item.theme}-stations.png`,
     })
     await assertLayout(page)
   })
 }
 
-for (const item of [
-  { width: 1280, height: 800, theme: "dark" },
-  { width: 1280, height: 800, theme: "light" },
-  { width: 1920, height: 1080, theme: "dark" },
-  { width: 1920, height: 1080, theme: "light" },
-]) {
-  test(`empty waves fit ${item.width} ${item.theme}`, async ({ page }) => {
-    mkdirSync(emptyShots, { recursive: true })
-    await page.setViewportSize({ width: item.width, height: item.height })
-    await page.goto(
-      `/harness.html?theme=${item.theme}&locale=en&frame=live&fixed=1&rows=0`
-    )
-    await expect(page.locator("[data-waves-empty]")).toHaveText(
-      "Turn on a channel in Stations"
-    )
-    await page.screenshot({
-      path: `${emptyShots}/${item.width}-${item.theme}.png`,
-    })
-    await assertLayout(page)
+/**
+ * Drops station codes that are not wholly on the map from the layout check:
+ * the map clips them, and panning a map cuts labels at its edge by design.
+ * Returns how many it dropped.
+ */
+async function leaveOffMapCodes(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const map = document
+      .querySelector("[data-map] canvas")
+      ?.getBoundingClientRect()
+    if (!map) {
+      return -1
+    }
+    let dropped = 0
+    for (const node of document.querySelectorAll<HTMLElement>(
+      "[data-station-code]"
+    )) {
+      const rect = node.getBoundingClientRect()
+      const inside =
+        rect.left >= map.left &&
+        rect.right <= map.right &&
+        rect.top >= map.top &&
+        rect.bottom <= map.bottom
+      if (!inside) {
+        node.removeAttribute("data-ui")
+        dropped += 1
+      }
+    }
+    return dropped
+  })
+}
+
+async function restoreCodes(page: Page) {
+  await page.evaluate(() => {
+    for (const node of document.querySelectorAll<HTMLElement>(
+      "[data-station-code]"
+    )) {
+      node.setAttribute("data-ui", "label")
+    }
   })
 }

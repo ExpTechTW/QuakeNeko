@@ -1,0 +1,626 @@
+import { expect, type Page } from "@playwright/test"
+
+import {
+  emptyEventItem,
+  emptyEventView,
+  withCurrentEvent,
+  type EngineNotice,
+  type EventCommand,
+  type EventView,
+  type MockEngine,
+  type ProgressRow,
+  type Station,
+  type TimeWindow,
+  type ViewportSpec,
+} from "../src/engine/client.ts"
+import { assertLayout } from "./overlap.ts"
+
+/**
+ * Helpers for the wave pane specs (wave-*.spec.ts, job, spectro, xy,
+ * real-frames). The harness runs the page against `MockEngine`: frames and
+ * engine notices are pushed from the test, and what the page asks of the
+ * engine is read back from `viewports` and `events`.
+ */
+
+/** The eight default rows, in the store's default order. */
+export const BHZ = [
+  "TW.KMNB..BHZ",
+  "TW.NACB..BHZ",
+  "TW.SSLB..BHZ",
+  "TW.TPUB..BHZ",
+  "TW.TWGB..BHZ",
+  "TW.YHNB..BHZ",
+  "TW.YULB..BHZ",
+  "IU.TATO.00.BHZ",
+]
+
+/** The wave plot. The helicorder has a `data-plot` of its own. */
+export const PLOT = "[data-pane=wave] [data-plot]"
+
+/** Taipei, the default display zone of the harness. */
+export const TAIPEI_S = 8 * 3600
+
+export interface OpenOptions {
+  theme?: "dark" | "light"
+  locale?: string
+  /** Extra harness parameters, e.g. `&fixed&span=120`. */
+  query?: string
+  width?: number
+  height?: number
+}
+
+/**
+ * Opens the harness and waits until the recorded frame it loads is drawn as
+ * rows. External hosts are blocked: nothing in these specs may reach a real
+ * service (the map tab would otherwise fetch tiles).
+ */
+export async function openWave(page: Page, options: OpenOptions = {}) {
+  await page.setViewportSize({
+    width: options.width ?? 1280,
+    height: options.height ?? 800,
+  })
+  await page.route(
+    (url) => url.hostname !== "127.0.0.1" && url.hostname !== "localhost",
+    (route) => route.abort()
+  )
+  const theme = options.theme ?? "dark"
+  const locale = options.locale ?? "en"
+  await page.goto(
+    `/harness.html?theme=${theme}&locale=${locale}&readback=1${options.query ?? ""}`
+  )
+  await expect(page.locator("[data-row='TW.NACB..BHZ']").first()).toBeVisible({
+    timeout: 15_000,
+  })
+  // The pane sends its viewport once the plot has a width.
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window.__QN_ENGINE as MockEngine).viewports.get("main") !== undefined
+      )
+    )
+    .toBe(true)
+}
+
+/**
+ * `assertLayout` for pages with wave rows. The rows scroll by design once
+ * they would be shorter than 48 px; their scroller is a `data-scroll` region,
+ * so a row below the fold is judged by its part on screen.
+ */
+export async function assertWaveLayout(page: Page) {
+  await assertLayout(page)
+}
+
+// ------------------------------------------------------------------ frames
+
+export interface FrameRow {
+  label: string
+  mode?: "columns" | "spectrogram" | "xy"
+  /** Flat payload floats. Columns rows default to `waveColumns(index)`. */
+  samples?: number[]
+  /** Float pairs in the payload (a spectrogram's cells count two per pair). */
+  count?: number
+  rate?: number
+  yMin?: number
+  yMax?: number
+  coverage?: { state: string; t0: number; t1: number }[]
+  /**
+   * Frame picks have no ids and the page ignores them: pick markers come
+   * from the event view (`pushEvent(page, eventView({ picks }))`).
+   */
+  picks?: { phase: string; time: number; polarity?: string; weight?: number }[]
+  arrivals?: { phase: string; time: number }[]
+  grid?: Record<string, unknown>
+  xy?: Record<string, unknown>
+}
+
+export interface FrameSpec {
+  t0: number
+  t1: number
+  /** Defaults to `t1`. */
+  now?: number
+  /** Columns per columns row. Defaults to 400. */
+  cols?: number
+  dt?: number
+  k0?: number
+  viewport?: string
+  rows: (string | FrameRow)[]
+  ticks?: { t: number; major: boolean; label: string | null }[]
+}
+
+/** A version-1 `QNFR` frame: header, JSON, padding, little-endian f32 payload. */
+export function encodeFrame(meta: object, samples: number[]): Buffer {
+  const json = Buffer.from(JSON.stringify(meta))
+  const pad = (4 - (json.length % 4)) % 4
+  const header = Buffer.alloc(12)
+  header.write("QNFR", 0, "ascii")
+  header.writeUInt16LE(1, 4)
+  header.writeUInt32LE(json.length, 8)
+  const payload = Buffer.alloc(samples.length * 4)
+  const view = new DataView(
+    payload.buffer,
+    payload.byteOffset,
+    payload.byteLength
+  )
+  for (let i = 0; i < samples.length; i += 1) {
+    view.setFloat32(i * 4, samples[i] ?? Number.NaN, true)
+  }
+  return Buffer.concat([header, json, Buffer.alloc(pad), payload])
+}
+
+/** Midpoint of column `col` of the default trace of row `row`. */
+export function columnMid(row: number, col: number): number {
+  return 40 * Math.sin(col / 9 + row) + 50
+}
+
+/** Default columns: a slow sine, 30 counts high, around 50 counts. */
+export function waveColumns(row: number, cols: number): number[] {
+  const out: number[] = []
+  for (let col = 0; col < cols; col += 1) {
+    const mid = columnMid(row, col)
+    out.push(mid - 15, mid + 15)
+  }
+  return out
+}
+
+/** A frame of rows over `[t0, t1]`. Plain strings are default columns rows. */
+export function buildFrame(spec: FrameSpec): Buffer {
+  const cols = spec.cols ?? 400
+  const dt = spec.dt ?? (spec.t1 - spec.t0) / cols
+  const k0 = spec.k0 ?? Math.round(spec.t0 / dt)
+  const samples: number[] = []
+  const rows = spec.rows.map((item, index) => {
+    const row: FrameRow = typeof item === "string" ? { label: item } : item
+    const mode = row.mode ?? "columns"
+    const data =
+      row.samples ?? (mode === "columns" ? waveColumns(index, cols) : [])
+    samples.push(...data)
+    const count = row.count ?? data.length / 2
+    return {
+      label: row.label,
+      rate: row.rate ?? 20,
+      y_min: row.yMin ?? 0,
+      y_max: row.yMax ?? 100,
+      latency_s: null,
+      mode,
+      count,
+      coverage: row.coverage ?? [],
+      picks: (row.picks ?? []).map((pick) => ({
+        phase: pick.phase,
+        time: pick.time,
+        polarity: pick.polarity ?? "unknown",
+        weight: pick.weight ?? 0,
+      })),
+      arrivals: row.arrivals ?? [],
+      ...(row.grid ? { grid: row.grid } : {}),
+      ...(row.xy ? { xy: row.xy } : {}),
+    }
+  })
+  const span = spec.t1 - spec.t0
+  const ticks =
+    spec.ticks ??
+    [0.25, 0.5, 0.75].map((fraction) => ({
+      t: spec.t0 + fraction * span,
+      major: true,
+      label: `+${Math.round(fraction * span)}s`,
+    }))
+  return encodeFrame(
+    {
+      viewport: spec.viewport ?? "main",
+      now: spec.now ?? spec.t1,
+      t0: spec.t0,
+      t1: spec.t1,
+      dt,
+      k0,
+      rows,
+      ticks,
+    },
+    samples
+  )
+}
+
+export async function pushFrame(page: Page, frame: Buffer) {
+  await page.evaluate((encoded) => {
+    const binary = atob(encoded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    ;(window.__QN_ENGINE as MockEngine).pushFrame(bytes.buffer)
+  }, frame.toString("base64"))
+}
+
+// ----------------------------------------------------------------- notices
+
+export async function pushNotice(page: Page, notice: EngineNotice) {
+  await page.evaluate((value) => {
+    ;(window.__QN_ENGINE as MockEngine).pushEvent(value)
+  }, notice)
+}
+
+export async function pushEvent(page: Page, event: EventView) {
+  await pushNotice(page, { type: "event", event })
+}
+
+/** Sets the engine clock the page extrapolates from. */
+export async function pushClock(page: Page, now: number) {
+  await pushNotice(page, {
+    type: "stats",
+    packets_per_s: 42,
+    median_latency_s: 1.2,
+    now,
+    ntp: { synced: true, offset_s: 0.002, server: "time.exptech.com.tw" },
+    latency: [],
+  })
+}
+
+export async function pushStations(page: Page, stations: Station[]) {
+  await pushNotice(page, { type: "stations", stations })
+}
+
+type Pick = EventView["picks"][number]
+type Origin = NonNullable<EventView["origin"]>
+
+/**
+ * The engine's empty event, like `emptyEventView`, with its `events[]` entry
+ * brought up to date and the picks given to the current event.
+ */
+export function eventView(extra: Partial<EventView> = {}): EventView {
+  const base = emptyEventView({ revision: 1 })
+  const current = extra.current_id ?? base.current_id
+  return withCurrentEvent({
+    ...base,
+    ...extra,
+    picks: (extra.picks ?? []).map((item) => ({ ...item, event_id: current })),
+    unassociated:
+      extra.unassociated ??
+      (extra.other_picks ?? []).filter((item) => item.event_id === null).length,
+  })
+}
+
+/** Another workspace event's `events[]` entry (`#number`). */
+export function eventItem(
+  id: string,
+  number: number,
+  extra: Partial<EventView["events"][number]> = {}
+): EventView["events"][number] {
+  return { ...emptyEventItem(id, number), ...extra }
+}
+
+/** The id `pick()` gives a pick, as the page fills one for an older sender. */
+export function pickId(nslc: string, phase: string, time: number): string {
+  return `${nslc}|${phase}|${time}`
+}
+
+export function pick(
+  nslc: string,
+  phase: string,
+  time: number,
+  extra: Partial<Pick> = {}
+): Pick {
+  return {
+    id: pickId(nslc, phase, time),
+    event_id: "e1",
+    nslc,
+    phase,
+    time,
+    uncertainty: null,
+    weight: 0,
+    polarity: "unknown",
+    source: "Manual",
+    method: "manual",
+    probability: null,
+    ...extra,
+  }
+}
+
+export function origin(extra: Partial<Origin> = {}): Origin {
+  return {
+    time: 10,
+    lat: 24.0,
+    lon: 121.6,
+    depth_km: 10,
+    rms: 0.2,
+    erh_km: 1,
+    erz_km: 2,
+    gap_deg: 90,
+    dmin_km: 5,
+    quality: "B",
+    quality_fit: "B",
+    quality_geometry: "B",
+    n_stations: 4,
+    n_p: 4,
+    n_s: 2,
+    velocity_model: "taiwan_h14_1d",
+    unreliable: false,
+    arrivals: [],
+    ...extra,
+  }
+}
+
+const BUSY = { key: "event.busy", args: {} }
+
+/** An event with a job running: `pending`, `progress` and busy prerequisites. */
+export function running(
+  stage: string,
+  done: number,
+  total: number,
+  extra: Partial<EventView> = {}
+): EventView {
+  const pending =
+    stage === "locating" || stage === "magnitudes" || stage === "loading"
+      ? stage
+      : "picking"
+  return eventView({
+    pending,
+    progress: { stage, done, total, rows: [] },
+    prerequisites: { locate: BUSY, autopick: BUSY, magnitudes: BUSY },
+    ...extra,
+  })
+}
+
+/** One station's row in `progress.rows` (the read heads). */
+export function readRow(
+  station: string,
+  state: ProgressRow["state"],
+  t: number | null = null,
+  error: string | null = null
+): ProgressRow {
+  return { station, state, t, error }
+}
+
+/** Auto-pick reading stations: `running("picking")` with these rows. */
+export function picking(
+  done: number,
+  total: number,
+  rows: ProgressRow[],
+  extra: Partial<EventView> = {}
+): EventView {
+  return running("picking", done, total, {
+    progress: { stage: "picking", done, total, rows },
+    ...extra,
+  })
+}
+
+// ------------------------------------------------------------ engine reads
+
+export async function viewportSpec(
+  page: Page
+): Promise<ViewportSpec | undefined> {
+  return page.evaluate(() =>
+    (window.__QN_ENGINE as MockEngine).viewports.get("main")
+  )
+}
+
+export async function shownWindow(page: Page): Promise<TimeWindow | undefined> {
+  return (await viewportSpec(page))?.window
+}
+
+/** The fixed window the engine was last asked for; fails when it is live. */
+export async function fixedWindow(page: Page) {
+  const shown = await shownWindow(page)
+  if (shown?.kind !== "fixed") {
+    throw new Error(`expected a fixed window, got ${JSON.stringify(shown)}`)
+  }
+  return shown
+}
+
+/** Rows the engine was asked for, as `NET.STA.LOC.CHA`. */
+export async function rowKeys(page: Page): Promise<string[]> {
+  const spec = await viewportSpec(page)
+  return (spec?.rows ?? []).map(
+    (row) => `${row.nslc.net}.${row.nslc.sta}.${row.nslc.loc}.${row.nslc.cha}`
+  )
+}
+
+export async function kinds(page: Page): Promise<string[]> {
+  const spec = await viewportSpec(page)
+  return (spec?.rows ?? []).map((row) => row.kind)
+}
+
+/** Every event command the page sent, optionally only of some types. */
+export async function sent(
+  page: Page,
+  ...types: EventCommand["type"][]
+): Promise<EventCommand[]> {
+  const all = await page.evaluate(
+    () => (window.__QN_ENGINE as MockEngine).events
+  )
+  return types.length === 0
+    ? all
+    : all.filter((item) => types.includes(item.type))
+}
+
+/** Pick edits: the commands a locked event must refuse. */
+export const PICK_EDITS: EventCommand["type"][] = [
+  "place_pick",
+  "move_pick",
+  "set_phase",
+  "set_polarity",
+  "set_weight",
+  "delete_pick",
+  "associate_pick",
+  "unassociate_pick",
+  "undo",
+  "redo",
+]
+
+// ---------------------------------------------------------------- geometry
+
+export interface Box {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export async function boxOf(page: Page, selector: string): Promise<Box> {
+  const box = await page.locator(selector).first().boundingBox()
+  if (!box) {
+    throw new Error(`no box for ${selector}`)
+  }
+  return box
+}
+
+export async function plotBox(page: Page): Promise<Box> {
+  return boxOf(page, PLOT)
+}
+
+/** Vertical middle of row `index`, from its label (labels share the rows' y). */
+export async function rowMidY(page: Page, index: number): Promise<number> {
+  const box = await page.locator("[data-row]").nth(index).boundingBox()
+  if (!box) {
+    throw new Error(`no row ${index}`)
+  }
+  return box.y + box.height / 2
+}
+
+export function xAt(
+  plot: Box,
+  window: { t0: number; t1: number },
+  t: number
+): number {
+  return plot.x + ((t - window.t0) / (window.t1 - window.t0)) * plot.width
+}
+
+export function timeAt(
+  plot: Box,
+  window: { t0: number; t1: number },
+  x: number
+): number {
+  return window.t0 + ((x - plot.x) / plot.width) * (window.t1 - window.t0)
+}
+
+/** Labels of the selected rows, top to bottom. */
+export async function selectedRows(page: Page): Promise<string[]> {
+  return page
+    .locator("[data-row][data-selected='true']")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-row") ?? "")
+    )
+}
+
+/** Moves the pointer from `from` to `to` with the button held. */
+export async function drag(
+  page: Page,
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  options: { button?: "left" | "middle"; steps?: number; hold?: string } = {}
+) {
+  if (options.hold) {
+    await page.keyboard.down(options.hold)
+  }
+  await page.mouse.move(from.x, from.y)
+  await page.mouse.down({ button: options.button ?? "left" })
+  await page.mouse.move(to.x, to.y, { steps: options.steps ?? 6 })
+  await page.mouse.up({ button: options.button ?? "left" })
+  if (options.hold) {
+    await page.keyboard.up(options.hold)
+  }
+}
+
+// -------------------------------------------------------------------- time
+
+/** `YYYY-MM-DD HH:MM:SS.mmm` at a fixed offset, what the time field takes. */
+export function zoneText(epoch: number, offsetS = TAIPEI_S): string {
+  return new Date(Math.round((epoch + offsetS) * 1000))
+    .toISOString()
+    .replace("T", " ")
+    .replace("Z", "")
+}
+
+/** `HH:MM:SS.mmm` as the status bar shows it. */
+export function clockText(epoch: number, offsetS = TAIPEI_S): string {
+  return zoneText(epoch, offsetS).slice(11)
+}
+
+/**
+ * Puts the wave pane on a fixed window centred on `centre`, through the top
+ * bar's time field. The span stays what it was.
+ */
+export async function goToTime(page: Page, centre: number) {
+  const field = page.locator("[data-time-field]")
+  await field.fill(zoneText(centre))
+  await field.press("Enter")
+}
+
+// ------------------------------------------------------------------ pixels
+
+/** Fraction of each horizontal band of a WebGL canvas that has ink, top first. */
+export async function bandInk(
+  page: Page,
+  selector: string,
+  bands: number
+): Promise<number[]> {
+  return page.evaluate(
+    ({ selector, bands }) => {
+      const canvas = document.querySelector(selector)
+      if (!(canvas instanceof HTMLCanvasElement)) {
+        return []
+      }
+      const gl = (
+        canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }
+      ).__qnGl
+      if (!gl || canvas.width < 2 || canvas.height < bands) {
+        return []
+      }
+      const { width, height } = canvas
+      const pixels = new Uint8Array(width * height * 4)
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+      const counts = Array.from({ length: bands }, () => 0)
+      for (let y = 0; y < height; y += 1) {
+        const band = bands - 1 - Math.floor((y / height) * bands)
+        for (let x = 0; x < width; x += 1) {
+          if ((pixels[(y * width + x) * 4 + 3] ?? 0) > 0) {
+            counts[band] = (counts[band] ?? 0) + 1
+          }
+        }
+      }
+      return counts.map((count) => count / ((width * height) / bands))
+    },
+    { selector, bands }
+  )
+}
+
+/** Distinct colours in one band, quantised to 5 bits per channel. */
+export async function bandColours(
+  page: Page,
+  selector: string,
+  bands: number,
+  band: number
+): Promise<number> {
+  return page.evaluate(
+    ({ selector, bands, band }) => {
+      const canvas = document.querySelector(selector)
+      if (!(canvas instanceof HTMLCanvasElement)) {
+        return 0
+      }
+      const gl = (
+        canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }
+      ).__qnGl
+      if (!gl) {
+        return 0
+      }
+      const { width, height } = canvas
+      const pixels = new Uint8Array(width * height * 4)
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+      const y0 = Math.floor(height * (1 - (band + 1) / bands))
+      const y1 = Math.floor(height * (1 - band / bands))
+      const seen = new Set<number>()
+      for (let y = y0; y < y1; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          const i = (y * width + x) * 4
+          if ((pixels[i + 3] ?? 0) > 0) {
+            seen.add(
+              (((pixels[i] ?? 0) >> 3) << 10) |
+                (((pixels[i + 1] ?? 0) >> 3) << 5) |
+                ((pixels[i + 2] ?? 0) >> 3)
+            )
+          }
+        }
+      }
+      return seen.size
+    },
+    { selector, bands, band }
+  )
+}

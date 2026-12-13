@@ -2,31 +2,46 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import { assertLayout } from "./overlap.ts"
+import {
+  emptyEventItem,
+  type CatalogItem,
+  type EventView,
+} from "../src/engine/client.ts"
+import {
+  assertShellLayout,
+  commands,
+  commandTypes,
+  leftTab,
+  modal,
+  openShell,
+  origin,
+  pick,
+  pushCatalog,
+  pushEvent,
+  pushSaved,
+  SHOTS,
+  SIZES,
+  THEMES,
+  viewportWindow,
+} from "./helpers-shell.ts"
 
-const shots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-catalog`
+// The left panel's 事件 tab (docs/DESIGN.md "Left panel"): the catalogue and
+// the saved events. Opening either never asks first: the workspace keeps the
+// current event, unsaved edits and all.
 
+const shots = `${SHOTS}/shots-events-v2`
+
+/** 2024-02-29 00:00:00 UTC, 08:00:00 in Taipei. */
 const EARLY = 1_709_164_800
 const LATER = EARLY + 86_400
 
-const channels = [
-  "TW.KMNB..BHZ",
-  "TW.NACB..BHZ",
-  "TW.SSLB..BHZ",
-  "TW.TPUB..BHZ",
-  "TW.TWGB..BHZ",
-  "TW.YHNB..BHZ",
-  "TW.YULB..BHZ",
-  "IU.TATO.00.BHZ",
-].join(",")
-
-function item(
+function quake(
   id: string,
   time: number,
   place: string,
   magnitude: number | null,
   depth: number | null
-) {
+): CatalogItem {
   return {
     id,
     time,
@@ -39,214 +54,369 @@ function item(
   }
 }
 
-const hualien = item("early", EARLY, "Hualien, Taiwan", 4.2, 12.5)
-const taitung = item("late", LATER, "Taitung, Taiwan", null, null)
-const longPlace = item(
-  "long",
-  EARLY,
-  "124 km ESE of Hualien City, Taiwan, where the Philippine Sea plate meets the Ryukyu trench and the written place keeps going",
-  5.6,
-  18
-)
+const hualien = quake("early", EARLY, "Hualien, Taiwan", 4.2, 12.5)
+const taitung = quake("late", LATER, "Taitung, Taiwan", null, null)
+const LONG_PLACE =
+  "124 km ESE of Hualien City, Taiwan, where the Philippine Sea plate meets the Ryukyu trench and the written place keeps going"
 
-async function openApp(page: Page, theme: string, rows: string) {
-  await page.goto(
-    `/harness.html?theme=${theme}&locale=en&frame=live&fixed=1&readback=1${rows}`
-  )
-  if (rows.includes("rows=0")) {
-    await expect(page.locator("[data-waves-empty]")).toBeVisible({
-      timeout: 15_000,
-    })
-  } else {
-    await expect(page.getByText("NACB BHZ")).toBeVisible({ timeout: 15_000 })
+const ready = (items: CatalogItem[]) => ({
+  state: "ready",
+  items,
+  fetched_at: EARLY,
+  message: null,
+})
+
+/** The event the engine reports after loading the `early` catalogue entry. */
+function loaded(extra: Partial<EventView> = {}): Partial<EventView> {
+  return {
+    revision: 3,
+    reference: {
+      catalog_id: "early",
+      time: EARLY,
+      lat: 23.5,
+      lon: 121.4,
+      depth_km: 12.5,
+      magnitude: 4.2,
+      mag_type: "mb",
+      place: "Hualien, Taiwan",
+    },
+    scope: {
+      t0: EARLY - 30,
+      t1: EARLY + 150,
+      channels: ["TW.NACB..BHZ", "TW.NACB..BHN", "TW.NACB..BHE"],
+    },
+    ...extra,
   }
 }
 
-async function publish(
-  page: Page,
-  catalog: {
-    state: string
-    items: ReturnType<typeof item>[]
-    fetched_at: number | null
-    message: { key: string; args: Record<string, string> } | null
-  }
-) {
-  await page.evaluate((body) => {
-    window.__QN_ENGINE?.pushEvent({ type: "catalog", catalog: body })
-  }, catalog)
-}
-
-async function openCatalog(page: Page) {
-  await page.locator("[data-tab=catalog]").click()
-  await expect(page.locator("[data-panel=catalog]")).toBeVisible()
-}
-
-test("catalogue rows, refresh, failure, and the empty list", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await openApp(page, "dark", "")
-  await publish(page, {
-    state: "ready",
-    items: [hualien, taitung],
-    fetched_at: EARLY,
-    message: null,
+/** A located event with picks: what a save writes to the event folder. */
+function located(dirty: boolean): Partial<EventView> {
+  return loaded({
+    revision: 9,
+    dirty,
+    picks: [
+      pick("TW.NACB..BHZ", "P", EARLY + 5),
+      pick("TW.NACB..BHZ", "S", EARLY + 9),
+    ],
+    origin: origin({ time: EARLY + 1 }),
+    magnitudes: [{ mag_type: "ML", value: 4.6, uncertainty: 0.2, n_used: 1 }],
   })
-  await openCatalog(page)
+}
+
+async function openEvents(page: Page) {
+  await leftTab(page, "events").click()
+  await expect(page.locator("[data-section=catalog]")).toBeVisible()
+  await expect(page.locator("[data-section=saved]")).toBeVisible()
+}
+
+test("catalogue rows, refresh, failure with retry, and the empty list", async ({
+  page,
+}) => {
+  await openShell(page)
+  await pushCatalog(page, ready([hualien, taitung]))
+  await openEvents(page)
   await expect(page.locator("[data-catalog-status]")).toHaveText(
     "Updated 2024-02-29 08:00:00"
   )
   const ids = await page
     .locator("[data-catalog]")
-    .evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-catalog")))
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-catalog"))
+    )
   expect(ids).toEqual(["early", "late"])
-  await expect(page.locator("[data-catalog=early]")).toContainText("M4.2")
-  await expect(page.locator("[data-catalog=early]")).toContainText(
-    "02-29 08:00:00"
-  )
-  await expect(page.locator("[data-catalog=early]")).toContainText("Hualien, Taiwan")
-  await expect(page.locator("[data-catalog=early]")).toContainText("Depth 12.5 km")
+  const early = page.locator("[data-catalog=early]")
+  await expect(early).toContainText("M4.2")
+  await expect(early).toContainText("02-29 08:00:00")
+  await expect(early).toContainText("12.5 km")
+  await expect(early).toContainText("Hualien, Taiwan")
   const late = await page.locator("[data-catalog=late]").innerText()
   expect(late).toContain("03-01 08:00:00")
   expect(late).toContain("Taitung, Taiwan")
-  expect(late).toContain("\u2014")
-  expect(late).not.toContain("M")
-  expect(late).not.toContain("Depth")
+  expect(late).toContain("—")
+  expect(late).not.toContain("km")
 
-  await page.locator("[data-catalog=early]").click()
-  await expect(page.locator("[data-panel=catalog]")).toBeVisible()
-  await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const command = window.__QN_ENGINE?.events.find(
-            (item) => item.type === "analyze_catalog_event"
-          )
-          if (!command || command.type !== "analyze_catalog_event") {
-            return "missing"
-          }
-          const names = command.channels
-            .map((channel) =>
-              `${channel.net}.${channel.sta}.${channel.loc}.${channel.cha}`
-            )
-            .join(",")
-          return `${command.id} ${names}`
-        }),
-      { timeout: 15_000 }
-    )
-    .toBe(`early ${channels}`)
+  const refresh = page.locator("[data-catalog-refresh]")
+  await refresh.click()
+  await expect.poll(() => commandTypes(page)).toContain("refresh_catalog")
+  await pushCatalog(page, { ...ready([hualien, taitung]), state: "loading" })
+  await expect(refresh).toBeDisabled()
 
-  await page.evaluate((event) => {
-    window.__QN_ENGINE?.pushEvent({ type: "event", event })
-  }, {
-    mode: "analyze",
-    window: { t0: EARLY, t1: EARLY + 120 },
-    channels: [],
-    picks: [],
-    origin: null,
-    magnitudes: [],
-    start: null,
-    prerequisites: { locate: null, autopick: null, magnitudes: null },
-    pending: null,
-    message: null,
-    rejected: null,
-    associated: null,
-    tables: {
-      requested: 0,
-      ready: 0,
-      pending: 0,
-      building: 0,
-      failed: 0,
-    },
-    fallback_1d: false,
-  })
-  await expect(
-    page.getByRole("button", { name: "Waves", exact: true })
-  ).toHaveAttribute("aria-pressed", "true")
-  await expect(page.locator("[data-panel=catalog]")).toBeVisible()
-  await expect(page.locator("[data-overlay=drawer]")).toHaveCount(0)
-
-  await openCatalog(page)
-  await page.getByRole("button", { name: "Refresh", exact: true }).click()
-  await expect
-    .poll(
-      () =>
-        page.evaluate(
-          () =>
-            window.__QN_ENGINE?.events.filter((item) => item.type === "refresh_catalog")
-              .length ?? 0
-        ),
-      { timeout: 15_000 }
-    )
-    .toBe(1)
-  await publish(page, {
-    state: "loading",
-    items: [hualien, taitung],
-    fetched_at: EARLY,
-    message: null,
-  })
-  await expect(page.getByRole("button", { name: "Refresh", exact: true })).toBeDisabled()
-
-  await publish(page, {
+  await pushCatalog(page, {
+    ...ready([hualien, taitung]),
     state: "failed",
-    items: [hualien, taitung],
-    fetched_at: EARLY,
     message: { key: "catalog.fetch_failed", args: { text: "down" } },
   })
-  await expect(page.locator("[data-catalog-status]")).toHaveText(
-    "Could not update the catalogue: down"
-  )
+  const status = page.locator("[data-catalog-status]")
+  await expect(status).toHaveText("Could not update the catalogue: down")
+  await expect(status).toHaveClass(/text-danger/)
   await expect(page.locator("[data-catalog=early]")).toBeVisible()
-  await expect(page.locator("[data-catalog=late]")).toBeVisible()
-  await expect(page.getByRole("button", { name: "Refresh", exact: true })).toBeEnabled()
+  await expect(refresh).toBeEnabled()
+  await page.locator("[data-catalog-retry]").click()
+  await expect
+    .poll(
+      async () =>
+        (await commandTypes(page)).filter((type) => type === "refresh_catalog")
+          .length
+    )
+    .toBe(2)
 
-  await publish(page, {
-    state: "ready",
-    items: [],
-    fetched_at: EARLY,
-    message: null,
-  })
-  await expect(page.getByText("No M3+ earthquakes in the last 7 days")).toBeVisible()
+  await pushCatalog(page, ready([]))
+  await expect(page.locator("[data-catalog-retry]")).toHaveCount(0)
+  await expect(
+    page.getByText("No M3+ earthquakes in the last 7 days")
+  ).toBeVisible()
   await expect(page.locator("[data-catalog]")).toHaveCount(0)
 })
 
-test("catalogue rows stay disabled until a channel exists", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await openApp(page, "dark", "&rows=0")
-  await publish(page, {
-    state: "ready",
-    items: [hualien],
-    fetched_at: EARLY,
-    message: null,
-  })
-  await openCatalog(page)
+test("a click loads the catalogue earthquake at once when the event is clean", async ({
+  page,
+}) => {
+  await openShell(page)
+  await pushCatalog(page, ready([hualien, taitung]))
+  await openEvents(page)
+  await page.locator("[data-catalog=early]").click()
+  await expect(modal(page, "confirm")).toHaveCount(0)
+  await expect
+    .poll(async () =>
+      (await commands(page)).filter((cmd) => cmd.type !== "list_saved_events")
+    )
+    .toEqual([{ type: "load_catalog_event", id: "early" }])
+
+  await pushEvent(page, loaded())
   const row = page.locator("[data-catalog=early]")
-  await expect(row).toBeDisabled()
-  await expect(row.locator("xpath=..")).toHaveAttribute(
-    "title",
-    "Add a channel first"
+  await expect(row).toHaveAttribute("data-loaded", "true")
+  await expect(page.locator("[data-catalog=late]")).toHaveAttribute(
+    "data-loaded",
+    "false"
   )
+  await expect(page.locator("[data-reference=early]")).toContainText(
+    "Catalogue reference M4.2"
+  )
+  // The wave pane moves to the event's window and leaves live.
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({
+      kind: "fixed",
+      t0: EARLY - 30,
+      t1: EARLY + 150,
+    })
+  await expect(page.locator("[data-go-live]")).toBeVisible()
+  // The tab stays where it was.
+  await expect(leftTab(page, "events")).toHaveAttribute("aria-pressed", "true")
 })
 
-for (const item of [
-  { width: 1280, height: 800, theme: "dark" },
-  { width: 1280, height: 800, theme: "light" },
-  { width: 1920, height: 1080, theme: "dark" },
-  { width: 1920, height: 1080, theme: "light" },
-]) {
-  test(`catalogue fits ${item.width} ${item.theme}`, async ({ page }) => {
-    mkdirSync(shots, { recursive: true })
-    await page.setViewportSize({ width: item.width, height: item.height })
-    await openApp(page, item.theme, "")
-    await publish(page, {
-      state: "ready",
-      items: [longPlace, taitung],
-      fetched_at: EARLY,
-      message: null,
-    })
-    await openCatalog(page)
-    await expect(page.locator("[data-catalog=long]")).toBeVisible()
-    await assertLayout(page)
-    await page.screenshot({
-      path: `${shots}/${item.width}-${item.theme}.png`,
-    })
+test("a click loads the catalogue earthquake at once even when the event is dirty", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushCatalog(page, ready([hualien]))
+  await pushEvent(page, located(true))
+  await openEvents(page)
+  const row = page.locator("[data-catalog=early]")
+  const list = page.locator("[data-event-panel] [data-event-row]")
+  await expect(list).toHaveCount(1)
+  await expect(list.first()).toHaveAttribute("data-dirty", "true")
+
+  // Nothing is discarded, so there is no dialog and nothing is saved.
+  await row.click()
+  await expect
+    .poll(() => commandTypes(page))
+    .toEqual(["list_saved_events", "load_catalog_event"])
+  await expect(page.locator("[data-confirm]")).toHaveCount(0)
+  expect((await commands(page)).at(-1)).toEqual({
+    type: "load_catalog_event",
+    id: "early",
   })
+
+  // The engine answers with the earthquake as a new current event; the
+  // edited one stays in the workspace, still unsaved.
+  await pushEvent(
+    page,
+    loaded({
+      current_id: "e2",
+      events: [{ ...emptyEventItem("e1", 1), dirty: true, n_picks: 2 }],
+    })
+  )
+  await expect(row).toHaveAttribute("data-loaded", "true")
+  await expect(list).toHaveCount(2)
+  await expect(list.nth(0)).toHaveAttribute("data-dirty", "true")
+  await expect(list.nth(0)).toHaveAttribute("data-current", "false")
+  await expect(list.nth(1)).toHaveAttribute("data-current", "true")
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({ kind: "fixed", t0: EARLY - 30, t1: EARLY + 150 })
+  expect(await commandTypes(page)).not.toContain("save_event")
+})
+
+test("saved events list the event folder and open on click", async ({
+  page,
+}) => {
+  await openShell(page)
+  await openEvents(page)
+  await expect(page.locator("[data-section=saved]")).toContainText(
+    "No saved events yet."
+  )
+  const dir = page.locator("[data-saved-dir]")
+  await expect(dir).toHaveText("/mock/QuakeNeko/events")
+  await expect(dir).toHaveAttribute("title", "/mock/QuakeNeko/events")
+
+  await pushEvent(page, located(true))
+  await page.keyboard.press("ControlOrMeta+s")
+  const name = "20240229T000001Z_early.json"
+  const row = page.locator(`[data-saved='${name}']`)
+  await expect(row).toBeVisible()
+  await expect(row).toContainText("ML4.6")
+  await expect(row).toContainText("02-29 08:00:01")
+  await expect(row).toContainText("2 picks")
+  await expect(row).toContainText("Hualien, Taiwan")
+  await expect(row).toHaveAttribute("data-current", "true")
+  await expect(page.locator("[data-event-state=saved]")).toContainText(name)
+
+  await page.keyboard.press("ControlOrMeta+n")
+  await expect(modal(page, "confirm")).toHaveCount(0)
+  await expect(page.locator("[data-event-state=empty]")).toBeVisible()
+  await expect(row).toHaveAttribute("data-current", "false")
+
+  await row.click()
+  await expect(modal(page, "confirm")).toHaveCount(0)
+  await expect
+    .poll(async () => (await commands(page)).at(-1))
+    .toEqual({ type: "open_event", path: name })
+  await expect(row).toHaveAttribute("data-current", "true")
+  await expect(page.locator("[data-event-state=saved]")).toContainText(name)
+  await expect(page.locator("[data-pick-row]")).toHaveCount(2)
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({
+      kind: "fixed",
+      t0: EARLY - 30,
+      t1: EARLY + 150,
+    })
+})
+
+test("opening a saved event sends at once when the current one is dirty", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await openEvents(page)
+  await pushSaved(page, "/mock/QuakeNeko/events", [
+    {
+      path: "20240229T000001Z_early.json",
+      name: "Hualien, Taiwan",
+      time: EARLY + 1,
+      magnitude: 4.6,
+      mag_type: "ML",
+      n_picks: 2,
+      located: true,
+    },
+  ])
+  await pushEvent(page, {
+    revision: 2,
+    dirty: true,
+    picks: [pick("TW.NACB..BHZ", "P", EARLY + 300)],
+  })
+  await page.locator("[data-saved='20240229T000001Z_early.json']").click()
+  await expect
+    .poll(async () => (await commands(page)).at(-1))
+    .toEqual({ type: "open_event", path: "20240229T000001Z_early.json" })
+  await expect(page.locator("[data-confirm]")).toHaveCount(0)
+  expect(await commandTypes(page)).not.toContain("save_event")
+})
+
+test("catalogue and saved rows still open while a job runs: opening cancels it", async ({
+  page,
+}) => {
+  await openShell(page)
+  await pushCatalog(page, ready([hualien]))
+  await openEvents(page)
+  await pushSaved(page, "/mock/QuakeNeko/events", [
+    {
+      path: "a.json",
+      name: "a",
+      time: EARLY,
+      magnitude: null,
+      mag_type: null,
+      n_picks: 0,
+      located: false,
+    },
+  ])
+  await pushEvent(page, {
+    revision: 4,
+    pending: "autopick",
+    progress: { stage: "picking", done: 2, total: 8, rows: [] },
+  })
+  for (const selector of ["[data-catalog=early]", "[data-saved='a.json']"]) {
+    const row = page.locator(selector)
+    await expect(row).toBeEnabled()
+    await expect(row).not.toHaveAttribute(
+      "title",
+      "Wait until the current step finishes"
+    )
+  }
+  await page.locator("[data-catalog=early]").click()
+  await expect
+    .poll(async () => (await commands(page)).at(-1))
+    .toEqual({ type: "load_catalog_event", id: "early" })
+  await page.locator("[data-saved='a.json']").click()
+  await expect
+    .poll(async () => (await commands(page)).at(-1))
+    .toEqual({ type: "open_event", path: "a.json" })
+})
+
+for (const size of SIZES) {
+  for (const theme of THEMES) {
+    test(`events tab fits ${size.width} ${theme}`, async ({ page }) => {
+      mkdirSync(shots, { recursive: true })
+      await openShell(page, { ...size, theme, locale: "zh-TW" })
+      await openEvents(page)
+      await pushCatalog(page, {
+        state: "failed",
+        items: [quake("long", EARLY, LONG_PLACE, 5.6, 18), taitung],
+        fetched_at: EARLY,
+        message: {
+          key: "catalog.fetch_failed",
+          args: {
+            text: "error sending request for url (https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&minmagnitude=3): operation timed out",
+          },
+        },
+      })
+      await pushSaved(
+        page,
+        "/Users/someone/Documents/QuakeNeko/events/with/a/very/deep/folder/path",
+        [
+          {
+            path: "20240229T000001Z_long.json",
+            name: LONG_PLACE,
+            time: EARLY,
+            magnitude: 5.4,
+            mag_type: "ML",
+            n_picks: 128,
+            located: true,
+          },
+        ]
+      )
+      await pushEvent(page, {
+        revision: 2,
+        reference: {
+          catalog_id: "long",
+          time: EARLY,
+          lat: 23.5,
+          lon: 121.4,
+          depth_km: 18,
+          magnitude: 5.6,
+          mag_type: "mb",
+          place: LONG_PLACE,
+        },
+      })
+      await expect(page.locator("[data-catalog=long]")).toHaveAttribute(
+        "data-loaded",
+        "true"
+      )
+      await expect(page.locator("[data-catalog-retry]")).toBeVisible()
+      await assertShellLayout(page)
+      await page.screenshot({
+        path: `${shots}/${size.width}-${theme}.png`,
+      })
+    })
+  }
 }
