@@ -1,5 +1,42 @@
 import type { Row } from "@/engine/frame.ts"
 
+/** Available spectrogram colormaps (shared by WebGL shader, dB legend, and Settings). */
+export const SPECTRO_PALETTES = [
+  "inferno",
+  "viridis",
+  "magma",
+  "plasma",
+  "turbo",
+  "grayscale",
+] as const
+
+export type SpectroPalette = (typeof SPECTRO_PALETTES)[number]
+
+/** Numeric index passed to the WebGL2 `uPalette` uniform. */
+export function spectroPaletteIndex(palette: SpectroPalette): number {
+  const idx = SPECTRO_PALETTES.indexOf(palette)
+  return idx >= 0 ? idx : 0
+}
+
+const PALETTE_STOPS: Record<SpectroPalette, readonly string[]> = {
+  inferno: ["#000004", "#57106e", "#bc3754", "#f98e09", "#fcffa4"],
+  viridis: ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"],
+  magma: ["#000004", "#51127c", "#b73779", "#fc8961", "#fcfdbf"],
+  plasma: ["#0d0887", "#7e03a8", "#cc4778", "#f89540", "#f0f921"],
+  turbo: ["#30123b", "#4662d7", "#1ae4b6", "#faba39", "#7a0403"],
+  grayscale: ["#0a0a0c", "#404044", "#808084", "#c0c0c4", "#f5f5f7"],
+}
+
+/** CSS `linear-gradient` from low→high (`to right`) or high→low (`to bottom`). */
+export function spectroGradient(
+  palette: SpectroPalette,
+  direction: "to bottom" | "to right" = "to bottom"
+): string {
+  const stops = PALETTE_STOPS[palette] ?? PALETTE_STOPS.inferno
+  const ordered = direction === "to bottom" ? [...stops].reverse() : stops
+  return `linear-gradient(${direction}, ${ordered.join(", ")})`
+}
+
 /** Last spectrogram payload kept for the crosshair. Later frames may withhold it. */
 export interface SpectroCopy {
   k0: number

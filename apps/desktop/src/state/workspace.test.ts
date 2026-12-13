@@ -537,7 +537,7 @@ describe("persistence", () => {
     expect(back.heli.end).toBeNull()
     expect(back.selection).toEqual([])
 
-    // Legacy mixed persisted rows unify automatically on load.
+    // Per-channel persisted views are preserved across reloads.
     const mixed = loadWorkspace(
       memoryStorage({
         [STORAGE_KEY]: JSON.stringify({
@@ -550,32 +550,34 @@ describe("persistence", () => {
       })
     )
     expect(mixed.rows.map((row) => row.kind)).toEqual([
-      "spectrogram",
+      "wave",
       "spectrogram",
       "spectrogram",
     ])
   })
 
-  it("persists the pick display and the event list's fold, never the selected pick", () => {
+  it("persists the pick display, spectrogram palette, and event list fold, never the selected pick", () => {
     const storage = memoryStorage()
     const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setPrefs({ pickDisplay: "current" })
+    store.actions.setPrefs({ pickDisplay: "current", spectroPalette: "turbo" })
     store.actions.setEventPanel({ open: { events: false } })
     store.actions.setSelectedPick("p9")
     const back = loadWorkspace(storage)
     expect(back.prefs.pickDisplay).toBe("current")
+    expect(back.prefs.spectroPalette).toBe("turbo")
     expect(back.eventPanel.open.events).toBe(false)
     expect(back.eventPanel.open.picks).toBe(true)
     expect(back.selectedPick).toBeNull()
     const broken = loadWorkspace(
       memoryStorage({
         [STORAGE_KEY]: JSON.stringify({
-          prefs: { pickDisplay: "some" },
+          prefs: { pickDisplay: "some", spectroPalette: "unknown" },
           eventPanel: { open: { events: "no" } },
         }),
       })
     )
     expect(broken.prefs.pickDisplay).toBe("all")
+    expect(broken.prefs.spectroPalette).toBe("inferno")
     expect(broken.eventPanel.open.events).toBe(true)
   })
 

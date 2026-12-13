@@ -13,6 +13,7 @@ import {
   SettingsIcon,
 } from "lucide-react"
 
+import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
@@ -42,12 +43,25 @@ export function TopBar() {
   const mode = useAppMode()
   const engine = useEngine()
   const mseed = useSessionSelector((state) => state.mseed)
+  const version = useSessionSelector((state) => state.version)
   const { stagedVersion, restartToUpdate } = useAppUpdater()
+  const ver = version ? versionLabel(version) : ""
   return (
     <header className="flex h-9 shrink-0 items-center gap-3 border-b bg-panel px-2">
       <div className="flex shrink-0 items-center gap-1.5">
-        <span data-ui="label" className="shrink-0 font-medium whitespace-nowrap">
+        <NekoLogo className="size-4.5 shrink-0 text-foreground" />
+        <span
+          data-ui="label"
+          data-app-title
+          className="shrink-0 font-medium whitespace-nowrap"
+        >
           QuakeNeko
+          {ver ? (
+            <span className="font-mono font-normal text-muted-foreground">
+              {" "}
+              • {ver}
+            </span>
+          ) : null}
         </span>
         <span
           data-ui="label"

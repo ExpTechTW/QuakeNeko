@@ -2100,8 +2100,12 @@ fn open_file_window(
 ) -> Result<String, String> {
     let (label, _) = hub.create_file_shell()?;
     let url = WebviewUrl::App("index.html?mode=file".into());
+    let title = format!(
+        "QuakeNeko • {} — File",
+        version::label(env!("CARGO_PKG_VERSION"))
+    );
     let win = WebviewWindowBuilder::new(&app, &label, url)
-        .title("QuakeNeko — File")
+        .title(&title)
         .inner_size(1200.0, 780.0)
         .resizable(true)
         .build()
@@ -2126,8 +2130,12 @@ fn open_history_window(
 ) -> Result<String, String> {
     let (label, _) = hub.create_history_shell()?;
     let url = WebviewUrl::App("index.html?mode=history".into());
+    let title = format!(
+        "QuakeNeko • {} — History",
+        version::label(env!("CARGO_PKG_VERSION"))
+    );
     let win = WebviewWindowBuilder::new(&app, &label, url)
-        .title("QuakeNeko — History")
+        .title(&title)
         .inner_size(1200.0, 780.0)
         .resizable(true)
         .build()
@@ -2411,6 +2419,10 @@ pub fn run() {
             );
             spawn_forwarder(&live);
             app.manage(Arc::new(ShellHub::new(live, data_dir, events_dir)));
+            if let Some(main_win) = app.get_webview_window("main") {
+                let title = format!("QuakeNeko • {}", version::label(env!("CARGO_PKG_VERSION")));
+                let _ = main_win.set_title(&title);
+            }
             updater::start(app.handle(), mode == Mode::Normal);
             match mode {
                 Mode::Smoke => arm_smoke_timeout(app),

@@ -130,7 +130,11 @@ export function WavePane() {
         if (state.rows.length === 0) {
           return false
         }
-        actions.setAllKind(action.rowKind)
+        if (state.selection.length > 0) {
+          actions.setKind(state.selection, action.rowKind)
+        } else {
+          actions.setAllKind(action.rowKind)
+        }
         return true
       case "filter":
         actions.toggleFilter()

@@ -8,6 +8,10 @@ import {
   type WaveFilter,
 } from "@/engine/client.ts"
 import { markSeen, readSeen, type AutoSeen } from "@/monitor/unread.ts"
+import {
+  SPECTRO_PALETTES,
+  type SpectroPalette,
+} from "@/wave/spectro.ts"
 
 /**
  * All page state that is not engine output, in one store (docs/DESIGN.md,
@@ -99,6 +103,7 @@ export interface Prefs {
   model: string
   stationTerms: boolean
   pickDisplay: PickDisplay
+  spectroPalette: SpectroPalette
 }
 
 export interface Cursor {
@@ -224,6 +229,7 @@ export function defaultWorkspace(): WorkspaceState {
       model: "taiwan_h14_1d",
       stationTerms: true,
       pickDisplay: "all",
+      spectroPalette: "inferno",
     },
     cursor: null,
     selectedPick: null,
@@ -957,12 +963,6 @@ function readRows(value: unknown): WaveRow[] | null {
       rows.push({ nslc, kind: kind as RowKind })
     }
   }
-  if (rows.length > 1) {
-    const unified = activeRowKind(rows)
-    if (rows.some((row) => row.kind !== unified)) {
-      return rows.map((row) => ({ ...row, kind: unified }))
-    }
-  }
   return rows
 }
 
@@ -1108,6 +1108,11 @@ function readPrefs(value: unknown, fallback: Prefs): Prefs {
       value.pickDisplay === "current" || value.pickDisplay === "all"
         ? value.pickDisplay
         : fallback.pickDisplay,
+    spectroPalette: readOneOf(
+      value.spectroPalette,
+      SPECTRO_PALETTES,
+      fallback.spectroPalette
+    ),
   }
 }
 

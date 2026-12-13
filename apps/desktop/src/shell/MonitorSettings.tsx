@@ -82,7 +82,11 @@ function draftOf(
  * when the dialog closes, and only when every field is valid; an invalid one
  * says why under it.
  */
-export function MonitorSettingsSection() {
+export function MonitorSettingsSection({
+  embedded = false,
+}: {
+  embedded?: boolean
+} = {}) {
   const { t } = useLocale()
   const { settings, setSettings } = useMonitor()
   const [texts, setTexts] = useState<Texts>(() => textsOf(settings))
@@ -115,13 +119,18 @@ export function MonitorSettingsSection() {
   })
 
   return (
-    <section data-monitor-settings className="mt-3 border-t pt-3">
-      <p
-        data-ui="label"
-        className="text-[11px] font-medium text-muted-foreground"
-      >
-        {t("settings.monitor")}
-      </p>
+    <section
+      data-monitor-settings
+      className={embedded ? "" : "mt-3 border-t pt-3"}
+    >
+      {embedded ? null : (
+        <p
+          data-ui="label"
+          className="text-[11px] font-medium text-muted-foreground"
+        >
+          {t("settings.monitor")}
+        </p>
+      )}
       <Check
         id="autostart"
         checked={settings.autostart}

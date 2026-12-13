@@ -74,6 +74,7 @@ export function WaveToolbar() {
   const canBack = useWorkspace((state) => state.history.length > 0)
   const armed = useWorkspace((state) => state.armed)
   const rows = useWorkspace((state) => state.rows)
+  const selection = useWorkspace((state) => state.selection)
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
   const sessions = useSessionStore()
   const stations = useSessionSelector((state) => state.stations)
@@ -83,10 +84,12 @@ export function WaveToolbar() {
   const locked = event?.pending != null
   const live = timeWindow.kind === "live"
   const span = windowSpan(timeWindow)
-  const kind = commonKind(
-    rows,
-    rows.map((row) => row.nslc)
-  )
+  const hasPartialSelection =
+    selection.length > 0 && selection.length < rows.length
+  const viewTargets = hasPartialSelection
+    ? selection
+    : rows.map((row) => row.nslc)
+  const kind = commonKind(rows, viewTargets)
   const allChannels = allChannelsOf(stations)
   const allVerticals = allVerticalsOf(stations)
   const allShown = allChannelsShown(rows, stations)
@@ -340,11 +343,59 @@ export function WaveToolbar() {
               aria-pressed={kind === item.kind}
               title={viewReason ? undefined : withKey(t(item.label), item.key)}
               disabled={viewReason !== null}
-              onClick={() => actions.setAllKind(item.kind)}
+              onClick={() => {
+                const current = store.getState()
+                if (
+                  current.selection.length > 0 &&
+                  current.selection.length < current.rows.length
+                ) {
+                  actions.setKind(current.selection, item.kind)
+                } else {
+                  actions.setAllKind(item.kind)
+                }
+              }}
             >
               {item.letter}
             </Button>
           ))}
+          {rows.length > 1 ? (
+            <>
+              <span
+                aria-hidden
+                className="mx-0.5 h-3.5 w-px shrink-0 bg-border"
+              />
+              <Button
+                data-ui="control"
+                data-view-scope={hasPartialSelection ? "selected" : "all"}
+                size="xs"
+                variant="ghost"
+                className={cn(
+                  "h-5 px-1.5 text-[11px]",
+                  hasPartialSelection
+                    ? "text-accent"
+                    : "text-muted-foreground"
+                )}
+                title={
+                  hasPartialSelection
+                    ? t("wave.view_scope_selected_tip")
+                    : t("wave.view_scope_all_tip")
+                }
+                onClick={() => {
+                  if (hasPartialSelection) {
+                    actions.clearSelection()
+                  } else if (rows[0]) {
+                    actions.select(rows[0].nslc, "only")
+                  }
+                }}
+              >
+                {hasPartialSelection
+                  ? fill(t("wave.view_scope_selected"), {
+                      n: String(selection.length),
+                    })
+                  : t("wave.view_scope_all")}
+              </Button>
+            </>
+          ) : null}
         </div>
       </Why>
       <Separator />

@@ -4,7 +4,10 @@ import type { Row } from "@/engine/frame.ts"
 import {
   freqTickPlaces,
   rememberSpectro,
+  SPECTRO_PALETTES,
   spectroCell,
+  spectroGradient,
+  spectroPaletteIndex,
   type SpectroCopy,
 } from "./spectro.ts"
 
@@ -140,4 +143,17 @@ it("maps filtered spectrogram frequency bounds and keeps passband edge ticks", (
     1
   )
   expect(placed.map((tick) => tick.text)).toEqual(["10 Hz", "5", "1"])
+})
+
+it("maps every spectrogram palette to a distinct shader index and gradient", () => {
+  const indices = SPECTRO_PALETTES.map((p) => spectroPaletteIndex(p))
+  expect(indices).toEqual([0, 1, 2, 3, 4, 5])
+  for (const palette of SPECTRO_PALETTES) {
+    expect(spectroGradient(palette, "to bottom")).toMatch(
+      /^linear-gradient\(to bottom,/
+    )
+    expect(spectroGradient(palette, "to right")).toMatch(
+      /^linear-gradient\(to right,/
+    )
+  }
 })

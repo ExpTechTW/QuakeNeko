@@ -36,6 +36,7 @@ import {
 } from "@/i18n/index.ts"
 import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
+import { versionLabel } from "./updater.ts"
 import {
   activeRowKind,
   commandFor,
@@ -293,9 +294,24 @@ export function WorkspaceProvider({
     }
     void engine
       .engineInfo()
-      .then((version) => sessions.update((state) => ({ ...state, version })))
+      .then((version) => {
+        sessions.update((state) => ({ ...state, version }))
+        const label = version ? versionLabel(version) : ""
+        const base = label ? `QuakeNeko • ${label}` : "QuakeNeko"
+        const suffix =
+          mode === "file"
+            ? ` — ${translate(locale, "mode.file")}`
+            : mode === "history"
+              ? ` — ${translate(locale, "mode.history")}`
+              : ""
+        const title = `${base}${suffix}`
+        document.title = title
+        void import("@tauri-apps/api/window")
+          .then(({ getCurrentWindow }) => getCurrentWindow().setTitle(title))
+          .catch(() => undefined)
+      })
       .catch(() => undefined)
-  }, [engine, mode, sessions])
+  }, [engine, locale, mode, sessions])
 
   // File mode: accept drag-and-drop of seismic waveform files directly onto the window.
   useEffect(() => {

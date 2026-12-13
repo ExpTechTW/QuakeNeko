@@ -3,6 +3,7 @@ import { useEffect, useRef, type RefObject } from "react"
 import type { Frame } from "@/engine/frame.ts"
 import { GlPlot, type RowLayout } from "./draw.ts"
 import { hasLoadingCoverage } from "./geometry.ts"
+import type { SpectroPalette } from "./spectro.ts"
 
 /**
  * Shared demand-driven WebGL canvas for both the wave plot and the helicorder.
@@ -19,6 +20,7 @@ export function WaveCanvas({
   scrollRef,
   animate = false,
   paintKey,
+  spectroPalette = "inferno",
   onDrawn,
   onWidth,
 }: {
@@ -33,6 +35,8 @@ export function WaveCanvas({
   animate?: boolean
   /** Any value whose change requires an immediate repaint (e.g. fixed pan/zoom). */
   paintKey?: string | number
+  /** Active spectrogram colormap. */
+  spectroPalette?: SpectroPalette
   onDrawn: (frame: Frame) => void
   /** Plot width in device pixels and in CSS pixels, measured together. */
   onWidth: (devicePx: number, cssPx: number) => void
@@ -41,6 +45,7 @@ export function WaveCanvas({
   const plotRef = useRef<GlPlot | null>(null)
   const frameRef = useRef(frame)
   const modeRef = useRef(mode)
+  const paletteRef = useRef(spectroPalette)
   const getEdgesRef = useRef(getEdges)
   const onDrawnRef = useRef(onDrawn)
   const onWidthRef = useRef(onWidth)
@@ -51,6 +56,7 @@ export function WaveCanvas({
   const paintRef = useRef<() => void>(() => {})
   frameRef.current = frame
   modeRef.current = mode
+  paletteRef.current = spectroPalette
   getEdgesRef.current = getEdges
   onDrawnRef.current = onDrawn
   onWidthRef.current = onWidth
@@ -134,7 +140,8 @@ export function WaveCanvas({
           edges.left,
           edges.span,
           performance.now(),
-          layout
+          layout,
+          paletteRef.current
         )
       }
       if (drew && reportedRef.current !== current) {
@@ -187,7 +194,7 @@ export function WaveCanvas({
 
   useEffect(() => {
     paintRef.current()
-  }, [frame, paintKey])
+  }, [frame, paintKey, spectroPalette])
 
   return (
     <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />

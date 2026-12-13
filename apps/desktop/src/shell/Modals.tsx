@@ -1,6 +1,14 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import { Dialog } from "@base-ui/react/dialog"
+import {
+  ActivityIcon,
+  ClockIcon,
+  InfoIcon,
+  PaletteIcon,
+  SlidersHorizontalIcon,
+} from "lucide-react"
 
+import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { useTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone, type TimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
@@ -30,6 +38,11 @@ import {
   picksText,
   placeText,
 } from "@/monitor/format.ts"
+import {
+  SPECTRO_PALETTES,
+  spectroGradient,
+  type SpectroPalette,
+} from "@/wave/spectro.ts"
 import { cn } from "cn"
 import { MonitorSettingsSection } from "./MonitorSettings.tsx"
 
@@ -115,15 +128,32 @@ function Label({ children }: { children: ReactNode }) {
   )
 }
 
+type SettingsTab = "general" | "display" | "monitor" | "time" | "about"
+
+const SETTINGS_TABS: {
+  id: SettingsTab
+  label: string
+  icon: typeof SlidersHorizontalIcon
+}[] = [
+  { id: "general", label: "settings.cat_general", icon: SlidersHorizontalIcon },
+  { id: "display", label: "settings.cat_display", icon: PaletteIcon },
+  { id: "monitor", label: "settings.cat_monitor", icon: ActivityIcon },
+  { id: "time", label: "settings.cat_time", icon: ClockIcon },
+  { id: "about", label: "settings.cat_about", icon: InfoIcon },
+]
+
 function SettingsModal() {
   const { t, locale, setLocale } = useLocale()
   const { theme, setTheme } = useTheme()
   const { zone, setZone } = useTimeZone()
+  const actions = useActions()
+  const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
   const ntp = useSessionSelector((state) => state.ntp)
   const version = useSessionSelector((state) => state.version)
   const saved = useSessionSelector(savedEventsOf)
   const engine = useEngine()
   const updater = useAppUpdater()
+  const [tab, setTab] = useState<SettingsTab>("general")
   const pct =
     updater.progress && updater.progress.total && updater.progress.total > 0
       ? Math.min(
@@ -131,155 +161,261 @@ function SettingsModal() {
           Math.round((updater.progress.downloaded / updater.progress.total) * 100)
         )
       : null
+  const displayVersion = version ? versionLabel(version) : "—"
   return (
-    <ModalShell kind="settings" title={t("action.settings")}>
-      <Label>{t("settings.theme")}</Label>
-      <div className="mt-1 flex gap-1">
-        {(["dark", "light", "system"] as const).map((item) => (
-          <Button
-            key={item}
-            data-ui="control"
-            size="xs"
-            variant={theme === item ? "secondary" : "ghost"}
-            aria-pressed={theme === item}
-            onClick={() => setTheme(item)}
-          >
-            {t(`settings.theme_${item}`)}
-          </Button>
-        ))}
-      </div>
-      <Label>{t("settings.language")}</Label>
-      <div className="mt-1 flex flex-wrap gap-1">
-        {LOCALES.map((item) => (
-          <Button
-            key={item}
-            data-ui="control"
-            size="xs"
-            variant={locale === item ? "secondary" : "ghost"}
-            aria-pressed={locale === item}
-            onClick={() => setLocale(item)}
-          >
-            {t(`lang.${item}`)}
-          </Button>
-        ))}
-      </div>
-      <Label>{t("settings.timezone")}</Label>
-      <div
-        role="group"
-        aria-label={t("settings.timezone")}
-        data-timezone={zone}
-        className="mt-1 flex flex-wrap gap-1"
-      >
-        {ZONES.map((item) => (
-          <Button
-            key={item}
-            data-ui="control"
-            size="xs"
-            variant={zone === item ? "secondary" : "ghost"}
-            aria-pressed={zone === item}
-            onClick={() => setZone(item)}
-          >
-            {t(
-              item === "utc"
-                ? "settings.timezone_utc"
-                : "settings.timezone_taipei"
-            )}
-          </Button>
-        ))}
-      </div>
-      <NtpServer
-        server={ntp.server}
-        synced={ntp.synced}
-        offsetS={ntp.offset_s}
-        onSet={async (host) => {
-          const trimmed = host.trim()
-          await engine.setNtpServer(trimmed)
-          writeNtpHost(trimmed)
-        }}
-      />
-      <Label>{t("settings.event_folder")}</Label>
-      <p
-        data-ui="label"
-        data-event-folder
-        className="mt-1 font-mono break-all text-muted-foreground"
-      >
-        {saved?.dir || "—"}
-      </p>
-      <MonitorSettingsSection />
-      <div className="mt-3 border-t pt-3">
-        <p className="text-[11px] font-medium text-muted-foreground">
-          {t("about.title")}
-        </p>
-        <p className="mt-1 font-mono">
-          {t("about.version")} {version ? versionLabel(version) : "—"}
-        </p>
-        {updater.supported ? (
-          <div className="mt-2 flex flex-col gap-1.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
+    <ModalShell kind="settings" title={t("action.settings")} width="w-[620px]">
+      <div className="flex h-[380px] min-h-0 gap-3">
+        <nav
+          aria-label={t("action.settings")}
+          data-settings-nav
+          className="flex w-36 shrink-0 flex-col gap-0.5 border-r pr-2"
+        >
+          {SETTINGS_TABS.map((item) => {
+            const Icon = item.icon
+            const active = tab === item.id
+            return (
+              <button
+                key={item.id}
+                type="button"
                 data-ui="control"
-                data-check-update
-                size="xs"
-                variant="outline"
-                disabled={
-                  updater.status === "checking" ||
-                  updater.status === "downloading"
-                }
-                onClick={() => {
-                  void updater.checkNow()
-                }}
+                data-settings-tab={item.id}
+                aria-current={active ? "page" : undefined}
+                onClick={() => setTab(item.id)}
+                className={cn(
+                  "flex h-7 items-center gap-2 rounded-[3px] px-2 text-left text-[12px] transition-colors",
+                  active
+                    ? "bg-secondary font-medium text-foreground"
+                    : "text-muted-foreground hover:bg-raised hover:text-foreground"
+                )}
               >
-                {updater.status === "checking"
-                  ? t("update.checking")
-                  : updater.status === "downloading"
-                    ? pct !== null
-                      ? fill(t("update.downloading_pct"), { pct: String(pct) })
-                      : t("update.downloading")
-                    : t("update.check")}
-              </Button>
-              {updater.stagedVersion ? (
+                <Icon className="size-3.5 shrink-0" />
+                <span className="truncate">{t(item.label)}</span>
+              </button>
+            )
+          })}
+        </nav>
+        <div
+          data-settings-pane={tab}
+          className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1"
+        >
+          {tab === "general" ? (
+            <>
+              <Label>{t("settings.theme")}</Label>
+              <div className="mt-1 flex gap-1">
+                {(["dark", "light", "system"] as const).map((item) => (
+                  <Button
+                    key={item}
+                    data-ui="control"
+                    size="xs"
+                    variant={theme === item ? "secondary" : "ghost"}
+                    aria-pressed={theme === item}
+                    onClick={() => setTheme(item)}
+                  >
+                    {t(`settings.theme_${item}`)}
+                  </Button>
+                ))}
+              </div>
+              <Label>{t("settings.language")}</Label>
+              <div className="mt-1 flex flex-wrap gap-1">
+                {LOCALES.map((item) => (
+                  <Button
+                    key={item}
+                    data-ui="control"
+                    size="xs"
+                    variant={locale === item ? "secondary" : "ghost"}
+                    aria-pressed={locale === item}
+                    onClick={() => setLocale(item)}
+                  >
+                    {t(`lang.${item}`)}
+                  </Button>
+                ))}
+              </div>
+              <Label>{t("settings.event_folder")}</Label>
+              <p
+                data-ui="label"
+                data-event-folder
+                className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1 font-mono text-[11px] break-all text-muted-foreground"
+              >
+                {saved?.dir || "—"}
+              </p>
+            </>
+          ) : tab === "display" ? (
+            <>
+              <Label>{t("settings.spectro_palette")}</Label>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                {t("settings.spectro_palette_tip")}
+              </p>
+              <div
+                role="radiogroup"
+                aria-label={t("settings.spectro_palette")}
+                data-spectro-palettes
+                className="mt-2 grid grid-cols-2 gap-1.5"
+              >
+                {SPECTRO_PALETTES.map((palette: SpectroPalette) => {
+                  const selected = spectroPalette === palette
+                  return (
+                    <button
+                      key={palette}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      data-ui="control"
+                      data-spectro-palette={palette}
+                      onClick={() =>
+                        actions.setPrefs({ spectroPalette: palette })
+                      }
+                      className={cn(
+                        "flex flex-col gap-1.5 rounded-[3px] border p-2 text-left transition-colors",
+                        selected
+                          ? "border-accent bg-secondary/70 text-foreground"
+                          : "border-border bg-background/40 text-muted-foreground hover:bg-raised hover:text-foreground"
+                      )}
+                    >
+                      <span className="flex items-center justify-between text-[11px] font-medium">
+                        <span>{t(`settings.palette_${palette}`)}</span>
+                        {selected ? (
+                          <span className="text-[10px] text-accent">✓</span>
+                        ) : null}
+                      </span>
+                      <span
+                        aria-hidden
+                        className="h-2.5 w-full rounded-[2px] border border-white/15"
+                        style={{
+                          backgroundImage: spectroGradient(palette, "to right"),
+                        }}
+                      />
+                    </button>
+                  )
+                })}
+              </div>
+            </>
+          ) : tab === "monitor" ? (
+            <MonitorSettingsSection embedded />
+          ) : tab === "time" ? (
+            <>
+              <Label>{t("settings.timezone")}</Label>
+              <div
+                role="group"
+                aria-label={t("settings.timezone")}
+                data-timezone={zone}
+                className="mt-1 flex flex-wrap gap-1"
+              >
+                {ZONES.map((item) => (
+                  <Button
+                    key={item}
+                    data-ui="control"
+                    size="xs"
+                    variant={zone === item ? "secondary" : "ghost"}
+                    aria-pressed={zone === item}
+                    onClick={() => setZone(item)}
+                  >
+                    {t(
+                      item === "utc"
+                        ? "settings.timezone_utc"
+                        : "settings.timezone_taipei"
+                    )}
+                  </Button>
+                ))}
+              </div>
+              <div className="mt-3">
+                <NtpServer
+                  server={ntp.server}
+                  synced={ntp.synced}
+                  offsetS={ntp.offset_s}
+                  onSet={async (host) => {
+                    const trimmed = host.trim()
+                    await engine.setNtpServer(trimmed)
+                    writeNtpHost(trimmed)
+                  }}
+                />
+              </div>
+            </>
+          ) : (
+            <div className="flex flex-col gap-3">
+              <div className="flex items-center gap-3 rounded-[3px] border bg-raised/50 p-3">
+                <NekoLogo className="size-10 shrink-0 text-foreground" />
+                <div className="min-w-0">
+                  <p className="text-[13px] font-semibold">
+                    QuakeNeko • {displayVersion}
+                  </p>
+                  <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                    {t("about.version")} {displayVersion}
+                  </p>
+                </div>
+              </div>
+              {updater.supported ? (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      data-ui="control"
+                      data-check-update
+                      size="xs"
+                      variant="outline"
+                      disabled={
+                        updater.status === "checking" ||
+                        updater.status === "downloading"
+                      }
+                      onClick={() => {
+                        void updater.checkNow()
+                      }}
+                    >
+                      {updater.status === "checking"
+                        ? t("update.checking")
+                        : updater.status === "downloading"
+                          ? pct !== null
+                            ? fill(t("update.downloading_pct"), {
+                                pct: String(pct),
+                              })
+                            : t("update.downloading")
+                          : t("update.check")}
+                    </Button>
+                    {updater.stagedVersion ? (
+                      <Button
+                        data-ui="control"
+                        data-settings-restart-update
+                        size="xs"
+                        variant="default"
+                        onClick={updater.restartToUpdate}
+                      >
+                        {fill(t("update.restart_button"), {
+                          version: versionLabel(updater.stagedVersion),
+                        })}
+                      </Button>
+                    ) : null}
+                  </div>
+                  {updater.status === "up_to_date" ? (
+                    <p className="text-[11px] text-muted-foreground">
+                      {t("update.up_to_date")}
+                    </p>
+                  ) : updater.stagedVersion ? (
+                    <p className="text-[11px] text-muted-foreground">
+                      {fill(t("update.staged_note"), {
+                        version: versionLabel(updater.stagedVersion),
+                      })}
+                    </p>
+                  ) : updater.status === "error" && updater.error ? (
+                    <p className="text-[11px] text-danger">
+                      {fill(t("update.failed"), { detail: updater.error })}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+              <div className="border-t pt-3">
                 <Button
                   data-ui="control"
-                  data-settings-restart-update
+                  data-quit
                   size="xs"
-                  variant="default"
-                  onClick={updater.restartToUpdate}
+                  variant="outline"
+                  onClick={() => {
+                    void engine.quit().catch(() => undefined)
+                  }}
                 >
-                  {fill(t("update.restart_button"), {
-                    version: versionLabel(updater.stagedVersion),
-                  })}
+                  {t("action.quit")}
                 </Button>
-              ) : null}
+              </div>
             </div>
-            {updater.status === "up_to_date" ? (
-              <p className="text-[11px] text-muted-foreground">
-                {t("update.up_to_date")}
-              </p>
-            ) : updater.stagedVersion ? (
-              <p className="text-[11px] text-muted-foreground">
-                {fill(t("update.staged_note"), {
-                  version: versionLabel(updater.stagedVersion),
-                })}
-              </p>
-            ) : updater.status === "error" && updater.error ? (
-              <p className="text-[11px] text-danger">
-                {fill(t("update.failed"), { detail: updater.error })}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-        <Button
-          data-ui="control"
-          data-quit
-          size="xs"
-          variant="outline"
-          className="mt-2"
-          onClick={() => {
-            void engine.quit().catch(() => undefined)
-          }}
-        >
-          {t("action.quit")}
-        </Button>
+          )}
+        </div>
       </div>
     </ModalShell>
   )

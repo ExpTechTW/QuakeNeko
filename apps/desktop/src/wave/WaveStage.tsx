@@ -76,7 +76,9 @@ import {
   freqTickPlaces,
   rememberSpectro,
   spectroCell,
+  spectroGradient,
   type SpectroCopy,
+  type SpectroPalette,
 } from "./spectro.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import { axisTickMarks, xyFromPointer, xyPlotRect } from "./xy.ts"
@@ -90,9 +92,6 @@ const GESTURE_MS = 400
 const LABEL_PX = 112
 const NO_MARKS: WaveMark[] = []
 const NO_AUTO_PICKS: MonitorPickItem[] = []
-/** CSS gradient matching the WebGL Inferno LUT (`draw.ts`) from max (top) to min (bottom). */
-const INFERNO_GRADIENT =
-  "linear-gradient(to bottom, #fcffa4, #f98e09, #bc3754, #57106e, #000004)"
 
 /** Positions a floating label near `(x, y)` while flipping inside the plot bounds. */
 function tipStyle(
@@ -278,6 +277,7 @@ export function WaveStage({
   const hoveredRow = useWorkspace((state) => state.cursor?.nslc ?? null)
   const selectedPick = useWorkspace((state) => state.selectedPick)
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
+  const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
   const sessions = useSessionStore()
   const event = useSessionSelector((state) => state.event)
   const monitorScan = useSessionSelector((state) => state.monitorScan)
@@ -1220,6 +1220,7 @@ export function WaveStage({
                     scrollRef={scrollerRef}
                     animate={live}
                     paintKey={`${edges.left}:${edges.span}`}
+                    spectroPalette={spectroPalette}
                     onDrawn={(drawn) => {
                       void engine.frameDrawn(drawn)
                     }}
@@ -1281,6 +1282,7 @@ export function WaveStage({
                             preview={preview}
                             stale={stale}
                             locale={locale}
+                            spectroPalette={spectroPalette}
                           />
                         )
                       })
@@ -1422,7 +1424,7 @@ export function WaveStage({
                           <ContextMenu.RadioGroup
                             value={menuKind}
                             onValueChange={(value: RowKind) =>
-                              actions.setAllKind(value)
+                              actions.setKind([menu.nslc], value)
                             }
                           >
                             {VIEW_KINDS.map((item) => (
@@ -1449,6 +1451,15 @@ export function WaveStage({
                       </ContextMenu.Positioner>
                     </ContextMenu.Portal>
                   </ContextMenu.SubmenuRoot>
+                  {storeRows.length > 1 ? (
+                    <ContextMenu.Item
+                      data-menu="view-apply-all"
+                      className={ITEM}
+                      onClick={() => actions.setAllKind(menuKind)}
+                    >
+                      {t("wave.view_apply_all")}
+                    </ContextMenu.Item>
+                  ) : null}
                   <ContextMenu.Separator className={SEPARATOR} />
                   {(["P", "S"] as const).map((phase) => (
                     <ContextMenu.Item
@@ -1669,6 +1680,7 @@ function RowOverlay({
   preview,
   stale,
   locale,
+  spectroPalette,
 }: {
   row: Row
   index: number
@@ -1692,6 +1704,7 @@ function RowOverlay({
   preview: { id: string; time: number } | null
   stale: boolean
   locale: Locale
+  spectroPalette: SpectroPalette
 }) {
   if (row.mode === "xy") {
     return (
@@ -1787,7 +1800,9 @@ function RowOverlay({
               </div>
               <span
                 className="w-1.5 rounded-[1px] border border-white/25"
-                style={{ backgroundImage: INFERNO_GRADIENT }}
+                style={{
+                  backgroundImage: spectroGradient(spectroPalette, "to bottom"),
+                }}
               />
             </div>
           ) : null}
