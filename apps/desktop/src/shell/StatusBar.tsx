@@ -1,0 +1,222 @@
+import { useEffect, useState } from "react"
+import { TriangleAlertIcon } from "lucide-react"
+
+import { useTimeZone } from "@/components/timezone-provider.tsx"
+import type { EventView } from "@/engine/client.ts"
+import { fixed, preferredMagnitude } from "@/event/format.ts"
+import { fill } from "@/i18n/index.ts"
+import { clockMs, sMinusP } from "@/state/readout.ts"
+import {
+  useActions,
+  useAppMode,
+  useLocale,
+  useSessionSelector,
+  useSessionStore,
+  useWaveFrame,
+  useWorkspace,
+} from "@/state/provider.tsx"
+import type { Cursor } from "@/state/workspace.ts"
+import {
+  formatClock,
+  formatValue,
+  rowLabel,
+  sampleValue,
+} from "@/wave/interact.ts"
+import { useWaveReadout } from "@/wave/readout.ts"
+import { cn } from "cn"
+
+/** Cursor readout, S−P, event summary · problems, link stats, clocks, NTP. */
+export function StatusBar() {
+  const { t } = useLocale()
+  const mode = useAppMode()
+  const event = useSessionSelector((state) => state.event)
+  const mseed = useSessionSelector((state) => state.mseed)
+  const problems = useSessionSelector((state) => state.problems.length)
+  const packetsPerS = useSessionSelector((state) => state.packetsPerS)
+  const medianLatencyS = useSessionSelector((state) => state.medianLatencyS)
+  const actions = useActions()
+  const summary = eventSummary(event, t)
+  const packets = fill(t("status.packets"), {
+    n: packetsPerS.toFixed(1),
+  })
+  const latency = fill(t("status.latency"), {
+    t: medianLatencyS === null ? "—" : `${medianLatencyS.toFixed(1)} s`,
+  })
+  return (
+    <footer
+      data-status-bar
+      className="flex h-[22px] shrink-0 items-center gap-3 overflow-hidden border-t bg-panel px-2 font-mono text-[11px] whitespace-nowrap text-muted-foreground"
+    >
+      <CursorReadout />
+      <span
+        data-ui="label"
+        data-event-summary
+        className="min-w-0 flex-1 truncate"
+        title={summary}
+      >
+        {summary}
+      </span>
+      {problems > 0 ? (
+        <button
+          type="button"
+          data-ui="control"
+          data-problems
+          title={t("status.problems_tip")}
+          className="flex shrink-0 items-center gap-1 rounded-[3px] px-1 text-danger hover:bg-raised"
+          onClick={() => actions.openLog()}
+        >
+          <TriangleAlertIcon className="size-3" />
+          {problems}
+        </button>
+      ) : null}
+      {mode === "live" ? (
+        <>
+          <span data-ui="label" className="shrink-0">
+            {packets}
+          </span>
+          <span data-ui="label" className="shrink-0">
+            {latency}
+          </span>
+        </>
+      ) : (
+        <span data-ui="label" className="shrink-0">
+          {mseed
+            ? fill(t("file.loaded_summary"), {
+                files: String(mseed.files.length),
+                channels: String(mseed.channels.length),
+              })
+            : t("file.none_loaded")}
+        </span>
+      )}
+      <Clocks />
+    </footer>
+  )
+}
+
+function CursorReadout() {
+  const cursor = useWorkspace((state) => state.cursor)
+  if (!cursor) {
+    return null
+  }
+  return <CursorReadoutActive cursor={cursor} />
+}
+
+function CursorReadoutActive({ cursor }: { cursor: Cursor }) {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  const { frame } = useWaveFrame()
+  const picks = useSessionSelector((state) => state.event?.picks ?? EMPTY_PICKS)
+  // `Hz dB` on spectrogram rows and `x y` on spectra / particle rows, which the
+  // store's `{ t, nslc }` cannot carry.
+  const detail = useWaveReadout()
+  const row = cursor.nslc
+    ? frame?.rows.find((item) => item.label === cursor.nslc)
+    : undefined
+  const value =
+    frame && row && (row.mode === "columns" || row.mode === "polyline")
+      ? sampleValue(frame, row, cursor.t)
+      : null
+  const sp = sMinusP(picks, cursor.nslc)
+  return (
+    <span data-ui="label" data-readout="status" className="flex shrink-0 gap-2">
+      <span className="text-foreground">
+        {clockMs(cursor.t, offsetSeconds)}
+      </span>
+      {cursor.nslc ? <span>{rowLabel(cursor.nslc)}</span> : null}
+      {detail !== null ? (
+        <span data-readout-detail>{detail}</span>
+      ) : value !== null ? (
+        <span>
+          {formatValue(value)} {t("status.counts")}
+        </span>
+      ) : null}
+      {sp ? (
+        <span data-sp className="text-foreground">
+          {fill(t("status.s_minus_p"), {
+            s: sp.seconds.toFixed(1),
+            km: sp.km.toFixed(0),
+          })}
+        </span>
+      ) : null}
+    </span>
+  )
+}
+
+const EMPTY_PICKS: NonNullable<EventView["picks"]> = []
+
+function eventSummary(
+  event: EventView | null,
+  t: (key: string) => string
+): string {
+  const origin = event?.origin ?? null
+  const magnitude = preferredMagnitude(event?.magnitudes ?? [])
+  if (!origin && !magnitude) {
+    return "—"
+  }
+  const parts: string[] = []
+  if (magnitude) {
+    parts.push(`${magnitude.mag_type} ${magnitude.value.toFixed(1)}`)
+  }
+  if (origin) {
+    parts.push(
+      fill(t("status.origin"), {
+        lat: fixed(origin.lat, 2),
+        lon: fixed(origin.lon, 2),
+        depth: fixed(origin.depth_km, 1),
+      })
+    )
+    if (origin.quality) {
+      parts.push(origin.quality)
+    }
+  }
+  return parts.join(" · ")
+}
+
+/** Local and UTC clocks from the engine's now, ticking with `performance.now()`. */
+function Clocks() {
+  const { t } = useLocale()
+  const sessions = useSessionStore()
+  const hasClock = useSessionSelector((state) => state.now !== null)
+  const ntp = useSessionSelector((state) => state.ntp)
+  const { zone, offsetSeconds } = useTimeZone()
+  const [, tick] = useState(0)
+  useEffect(() => {
+    if (!hasClock) {
+      return undefined
+    }
+    const id = window.setInterval(() => tick((value) => value + 1), 500)
+    return () => window.clearInterval(id)
+  }, [hasClock])
+  const { now, clockAt } = sessions.getState()
+  const epoch =
+    now === null
+      ? null
+      : now + (clockAt === 0 ? 0 : (performance.now() - clockAt) / 1000)
+  const synced = ntp.synced
+  return (
+    <span className="flex shrink-0 items-center gap-3">
+      {zone !== "utc" ? (
+        <span data-ui="label" data-clock="local">
+          {t("clock.local")}{" "}
+          {epoch === null ? "—" : formatClock(epoch, offsetSeconds)}
+        </span>
+      ) : null}
+      <span data-ui="label" data-clock="utc">
+        {t("clock.utc")} {epoch === null ? "—" : formatClock(epoch, 0)}
+      </span>
+      <span
+        data-led="ntp"
+        data-state={synced ? "live" : "off"}
+        aria-label={t("clock.ntp")}
+        title={
+          synced
+            ? fill(t("settings.ntp_synced"), {
+                ms: String(Math.round(ntp.offset_s * 1000)),
+              })
+            : t("settings.ntp_unsynced")
+        }
+        className={cn("size-1.5 rounded-full", synced ? "bg-live" : "bg-dim")}
+      />
+    </span>
+  )
+}

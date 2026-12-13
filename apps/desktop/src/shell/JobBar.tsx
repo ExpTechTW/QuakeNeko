@@ -4,13 +4,20 @@ import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventView, MessageView } from "@/engine/client.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
-import { jobText } from "./job.ts"
+import {
+  jobText,
+  shownProgress,
+  stageHandover,
+  type JobProgress,
+} from "./job.ts"
 
 const BAR_PX = 24
 const HOLD_MS = 3000
 const SLIDE_MS = 120
 /** A real pick can finish in a few hundred ms. Keep it readable. */
 const MIN_RUN_MS = 700
+/** How long a stage stays on the bar at its full count before the next one. */
+const FULL_MS = 400
 
 /**
  * Centre-column job bar. Stage, count and fraction come from `event.progress`.
@@ -29,24 +36,69 @@ export function JobBar({
   const live = event?.progress ?? null
   const startedAt = useRef<number | null>(null)
   const lastProgress = useRef(live)
+  const drawn = useRef<JobProgress | null>(null)
+  const fullSince = useRef<number | null>(null)
   const [, wake] = useState(0)
-  let progress = live
+  const now = performance.now()
   if (live) {
-    startedAt.current ??= performance.now()
+    startedAt.current ??= now
     lastProgress.current = live
-  } else if (startedAt.current !== null) {
-    if (performance.now() - startedAt.current < MIN_RUN_MS) {
-      progress = lastProgress.current
-    } else {
-      startedAt.current = null
-    }
   }
+  const next =
+    startedAt.current === null
+      ? live
+      : shownProgress(
+          live,
+          lastProgress.current,
+          now - startedAt.current,
+          (event?.message ?? null) !== null,
+          MIN_RUN_MS
+        )
+  const handover = stageHandover(
+    next,
+    drawn.current,
+    fullSince.current,
+    now,
+    FULL_MS
+  )
+  const progress = handover.progress
+  if (progress && progress.total > 0 && progress.done >= progress.total) {
+    const same =
+      drawn.current !== null &&
+      drawn.current.stage === progress.stage &&
+      drawn.current.done === progress.done &&
+      drawn.current.total === progress.total
+    if (!same) {
+      fullSince.current = now
+    }
+  } else {
+    fullSince.current = null
+  }
+  drawn.current = progress
+  if (!progress) {
+    startedAt.current = null
+  }
+  const until = handover.until
+  useEffect(() => {
+    if (until === null) {
+      return undefined
+    }
+    const left = until - performance.now()
+    const id = window.setTimeout(
+      () => wake((n) => n + 1),
+      Math.max(left, 0) + 16
+    )
+    return () => window.clearTimeout(id)
+  }, [until])
   useEffect(() => {
     if (live || startedAt.current === null) {
       return undefined
     }
     const left = MIN_RUN_MS - (performance.now() - startedAt.current)
-    const id = window.setTimeout(() => wake((n) => n + 1), Math.max(left, 0) + 16)
+    const id = window.setTimeout(
+      () => wake((n) => n + 1),
+      Math.max(left, 0) + 16
+    )
     return () => window.clearTimeout(id)
   }, [live])
   const [phase, setPhase] = useState<"idle" | "run" | "hold">("idle")
@@ -104,7 +156,11 @@ export function JobBar({
     body = (
       <>
         <Spinner className="text-accent" />
-        <span data-ui="label" data-job-stage className="shrink-0 whitespace-nowrap">
+        <span
+          data-ui="label"
+          data-job-stage
+          className="shrink-0 whitespace-nowrap"
+        >
           {text.stage}
         </span>
         {text.count ? (
@@ -144,7 +200,11 @@ export function JobBar({
     )
   } else if (hold) {
     body = (
-      <span data-ui="label" data-job-message className="min-w-0 flex-1 truncate">
+      <span
+        data-ui="label"
+        data-job-message
+        className="min-w-0 flex-1 truncate"
+      >
         {fill(t(hold.key), hold.args)}
       </span>
     )

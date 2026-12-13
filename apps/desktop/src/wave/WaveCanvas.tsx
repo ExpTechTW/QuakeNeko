@@ -1,32 +1,57 @@
 import { useEffect, useRef, type RefObject } from "react"
 
 import type { Frame } from "@/engine/frame.ts"
-import { cn } from "cn"
-import { GlPlot } from "./draw.ts"
+import { GlPlot, type RowLayout } from "./draw.ts"
+import { hasLoadingCoverage } from "./geometry.ts"
 
+/**
+ * Shared demand-driven WebGL canvas for both the wave plot and the helicorder.
+ * Only runs a continuous `requestAnimationFrame` loop while `animate` is true
+ * (live scroll) or while a coverage span is actively loading; otherwise paints
+ * on demand when `frame`, `paintKey`, size, scroll, or theme changes.
+ */
 export function WaveCanvas({
+  mode = "wave",
   frame,
   edgesRef,
+  getEdges,
+  layoutRef,
+  scrollRef,
+  animate = false,
+  paintKey,
   onDrawn,
   onWidth,
-  dimmed = false,
 }: {
+  mode?: "wave" | "helicorder"
   frame: Frame | null
-  edgesRef: RefObject<{ left: number; span: number }>
+  edgesRef?: RefObject<{ left: number; span: number }>
+  /** Optional live edge getter evaluated on every WebGL paint (e.g. 60 FPS live scroll). */
+  getEdges?: () => { left: number; span: number }
+  layoutRef?: RefObject<RowLayout | null>
+  scrollRef?: RefObject<HTMLElement | null>
+  /** Run continuous rAF when live-scrolling; idle fixed views stay at 0 FPS. */
+  animate?: boolean
+  /** Any value whose change requires an immediate repaint (e.g. fixed pan/zoom). */
+  paintKey?: string | number
   onDrawn: (frame: Frame) => void
-  onWidth: (px: number) => void
-  dimmed?: boolean
+  /** Plot width in device pixels and in CSS pixels, measured together. */
+  onWidth: (devicePx: number, cssPx: number) => void
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const plotRef = useRef<GlPlot | null>(null)
   const frameRef = useRef(frame)
+  const modeRef = useRef(mode)
+  const getEdgesRef = useRef(getEdges)
   const onDrawnRef = useRef(onDrawn)
   const onWidthRef = useRef(onWidth)
   const reportedRef = useRef<Frame | null>(null)
   const syncedRef = useRef<Frame | null>(null)
   const widthRef = useRef(0)
+  const cssRef = useRef(0)
   const paintRef = useRef<() => void>(() => {})
   frameRef.current = frame
+  modeRef.current = mode
+  getEdgesRef.current = getEdges
   onDrawnRef.current = onDrawn
   onWidthRef.current = onWidth
 
@@ -52,18 +77,30 @@ export function WaveCanvas({
         return null
       }
     }
-    const reportWidth = (drawing: GlPlot | null) => {
-      const width = drawing
+    const measure = (drawing: GlPlot | null) => {
+      const { deviceWidth, cssWidth } = drawing
         ? drawing.resize()
-        : Math.round(canvas.clientWidth * (window.devicePixelRatio || 1))
-      if (width > 0 && width !== widthRef.current) {
-        widthRef.current = width
-        onWidthRef.current(width)
+        : {
+            cssWidth: canvas.clientWidth,
+            deviceWidth: Math.round(
+              canvas.clientWidth * (window.devicePixelRatio || 1)
+            ),
+          }
+      if (
+        deviceWidth > 0 &&
+        cssWidth > 0 &&
+        (deviceWidth !== widthRef.current || cssWidth !== cssRef.current)
+      ) {
+        widthRef.current = deviceWidth
+        cssRef.current = cssWidth
+        onWidthRef.current(deviceWidth, cssWidth)
       }
     }
-    const paint = () => {
+    const paint = (resized = false) => {
       const drawing = ensure()
-      reportWidth(drawing)
+      if (resized || widthRef.current === 0) {
+        measure(drawing)
+      }
       const current = frameRef.current
       if (!current || !drawing) {
         return
@@ -72,49 +109,87 @@ export function WaveCanvas({
         drawing.sync(current)
         syncedRef.current = current
       }
-      const edges = edgesRef.current
-      if (
-        drawing.draw(current, edges.left, edges.span, performance.now()) &&
-        reportedRef.current !== current
-      ) {
+      let drew = false
+      if (modeRef.current === "helicorder") {
+        if (!current.helicorder) {
+          return
+        }
+        drew = drawing.drawHelicorder(current, performance.now())
+      } else {
+        const edges = getEdgesRef.current
+          ? getEdgesRef.current()
+          : (edgesRef?.current ?? {
+              left: current.t0,
+              span: current.t1 - current.t0,
+            })
+        const base = layoutRef?.current ?? null
+        const layout = base
+          ? {
+              rowPx: base.rowPx,
+              scrollPx: scrollRef?.current?.scrollTop ?? base.scrollPx,
+            }
+          : undefined
+        drew = drawing.draw(
+          current,
+          edges.left,
+          edges.span,
+          performance.now(),
+          layout
+        )
+      }
+      if (drew && reportedRef.current !== current) {
         reportedRef.current = current
         onDrawnRef.current(current)
       }
     }
-    paintRef.current = paint
+    paintRef.current = () => paint(false)
     const observer = new ResizeObserver(() => {
-      paint()
+      paint(true)
     })
     observer.observe(canvas)
-    paint()
-    let raf = 0
-    const loop = () => {
-      paint()
-      raf = requestAnimationFrame(loop)
-    }
-    raf = requestAnimationFrame(loop)
+    const themeObserver = new MutationObserver(() => {
+      paint(false)
+    })
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    })
+    const scroller = scrollRef?.current ?? null
+    const onScroll = () => paint(false)
+    scroller?.addEventListener("scroll", onScroll, { passive: true })
+    paint(true)
     return () => {
-      cancelAnimationFrame(raf)
       observer.disconnect()
+      themeObserver.disconnect()
+      scroller?.removeEventListener("scroll", onScroll)
       paintRef.current = () => {}
       plotRef.current?.dispose()
       plotRef.current = null
       syncedRef.current = null
       widthRef.current = 0
+      cssRef.current = 0
     }
-  }, [edgesRef])
+  }, [edgesRef, layoutRef, scrollRef])
+
+  const needsLoop = animate || hasLoadingCoverage(frame)
+  useEffect(() => {
+    if (!needsLoop) {
+      return undefined
+    }
+    let raf = 0
+    const loop = () => {
+      paintRef.current()
+      raf = requestAnimationFrame(loop)
+    }
+    raf = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(raf)
+  }, [needsLoop])
 
   useEffect(() => {
     paintRef.current()
-  }, [frame])
+  }, [frame, paintKey])
 
   return (
-    <canvas
-      ref={canvasRef}
-      className={cn(
-        "absolute inset-0 block h-full w-full",
-        dimmed && "opacity-70"
-      )}
-    />
+    <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />
   )
 }

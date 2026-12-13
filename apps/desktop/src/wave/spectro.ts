@@ -42,7 +42,7 @@ export function rememberSpectro(
         cols: grid.cols,
         bins: grid.bins,
         fMax: grid.fMax,
-        values: Float32Array.from(row.samples.subarray(0, count)),
+        values: row.samples.slice(0, count),
       })
       continue
     }

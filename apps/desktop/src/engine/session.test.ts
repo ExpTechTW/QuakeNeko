@@ -1,6 +1,14 @@
 import { expect, it } from "vitest"
 
-import { addRow, initialSession, reduceNotice, removeRow } from "./session.ts"
+import type { AutoEventItem, MonitorView } from "./client.ts"
+import {
+  addRow,
+  alertRouter,
+  initialSession,
+  monitorAlertOf,
+  reduceNotice,
+  removeRow,
+} from "./session.ts"
 
 it("keeps status, stats and stations from engine notices", () => {
   let state = reduceNotice(initialSession, {
@@ -113,7 +121,182 @@ it("removes the matching row and ignores an unknown channel", () => {
   const removed = removeRow(rows, nacb)
   expect(removed).toEqual([{ nslc: kmnb, kind: "spectrogram" }])
   expect(removeRow(removed, nacb)).toBe(removed)
-  expect(removeRow(rows, { net: "IU", sta: "TATO", loc: "00", cha: "BHZ" })).toBe(
-    rows
-  )
+  expect(
+    removeRow(rows, { net: "IU", sta: "TATO", loc: "00", cha: "BHZ" })
+  ).toBe(rows)
+})
+
+it("keeps the event folder listing and a later notice replaces it", () => {
+  expect(initialSession.savedEvents).toBeNull()
+  const item = {
+    path: "20261108T135000Z_us1.json",
+    name: "Hualien",
+    time: 1_794_145_800,
+    magnitude: 5.1,
+    mag_type: "ML",
+    n_picks: 12,
+    located: true,
+  }
+  let state = reduceNotice(initialSession, {
+    type: "saved_events",
+    dir: "/Users/a/Documents/QuakeNeko/events",
+    items: [item],
+  })
+  expect(state.savedEvents).toEqual({
+    dir: "/Users/a/Documents/QuakeNeko/events",
+    items: [item],
+  })
+  state = reduceNotice(state, { type: "saved_events", dir: "", items: [] })
+  expect(state.savedEvents).toEqual({ dir: "", items: [] })
+})
+
+const RUNNING: MonitorView = {
+  state: "running",
+  stations_live: 12,
+  stations_total: 18,
+  last_cycle_at: 1_794_145_800,
+  cycle_ms: 820,
+  lag_s: 3.2,
+  picks_10m: 14,
+  events_today: 2,
+  error: null,
+  replay: null,
+}
+
+function autoItem(
+  id: string,
+  extra: Partial<AutoEventItem> = {}
+): AutoEventItem {
+  return {
+    id,
+    status: "open",
+    revision: 1,
+    created_at: 1_794_145_800,
+    updated_at: 1_794_145_800,
+    origin: {
+      time: 1_794_145_780,
+      lat: 23.85,
+      lon: 121.6,
+      depth_km: 12,
+      rms: 0.2,
+      quality: "B",
+    },
+    magnitude: { value: 3.4, type: "ML" },
+    picks: 14,
+    stations: 8,
+    place: null,
+    path: null,
+    ...extra,
+  }
+}
+
+it("keeps no monitor state until the engine reports one, then the latest", () => {
+  expect(initialSession.monitor).toBeNull()
+  let state = reduceNotice(initialSession, {
+    type: "monitor",
+    monitor: RUNNING,
+  })
+  expect(state.monitor).toEqual(RUNNING)
+  const stopped: MonitorView = {
+    ...RUNNING,
+    state: "stopped",
+    last_cycle_at: null,
+    cycle_ms: null,
+    lag_s: null,
+  }
+  state = reduceNotice(state, { type: "monitor", monitor: stopped })
+  expect(state.monitor).toEqual(stopped)
+})
+
+it("keeps the automatic events in the engine's order and replaces them", () => {
+  expect(initialSession.autoEvents).toEqual([])
+  const newer = autoItem("b", { origin: { ...autoItem("b").origin, time: 2 } })
+  const older = autoItem("a", { status: "final" })
+  let state = reduceNotice(initialSession, {
+    type: "auto_events",
+    items: [newer, older],
+  })
+  expect(state.autoEvents.map((item) => item.id)).toEqual(["b", "a"])
+  state = reduceNotice(state, { type: "auto_events", items: [] })
+  expect(state.autoEvents).toEqual([])
+})
+
+it("leaves the state alone on a monitor alert and hands the event out", () => {
+  const item = autoItem("a")
+  const notice = { type: "monitor_alert" as const, event: item }
+  expect(reduceNotice(initialSession, notice)).toBe(initialSession)
+  expect(monitorAlertOf(notice)).toEqual(item)
+  expect(monitorAlertOf({ type: "monitor", monitor: RUNNING })).toBeNull()
+  expect(monitorAlertOf({ type: "auto_events", items: [item] })).toBeNull()
+})
+
+it("routes each alerted event once, and nothing else", () => {
+  const seen: string[] = []
+  const route = alertRouter((item) => seen.push(item.id))
+  route({ type: "auto_events", items: [autoItem("a")] })
+  route({ type: "monitor", monitor: RUNNING })
+  route({ type: "problem", message: "x" })
+  expect(seen).toEqual([])
+  route({ type: "monitor_alert", event: autoItem("a") })
+  route({ type: "monitor_alert", event: autoItem("a", { revision: 2 }) })
+  route({ type: "monitor_alert", event: autoItem("b") })
+  expect(seen).toEqual(["a", "b"])
+})
+
+it("stores live monitor scan read heads and picks", () => {
+  expect(initialSession.monitorScan).toBeNull()
+  expect(initialSession.monitorPicks).toEqual([])
+  const scan = {
+    t0: 100,
+    t1: 200,
+    rows: [
+      {
+        station: "TW.YULB",
+        state: "running" as const,
+        t: 150,
+        error: null,
+      },
+    ],
+  }
+  let state = reduceNotice(initialSession, { type: "monitor_scan", scan })
+  expect(state.monitorScan).toEqual(scan)
+  state = reduceNotice(state, { type: "monitor_scan", scan: null })
+  expect(state.monitorScan).toBeNull()
+
+  const picks = [
+    {
+      id: "auto|TW.YULB..BHZ|P|150.000",
+      nslc: "TW.YULB..BHZ",
+      phase: "P",
+      time: 150,
+      probability: 0.91,
+      method: "PhaseNet",
+      auto_id: "20261212154449",
+    },
+  ]
+  state = reduceNotice(state, { type: "monitor_picks", picks })
+  expect(state.monitorPicks).toEqual(picks)
+
+  const circles = {
+    event_id: "20261212154449",
+    lat: 23.74,
+    lon: 121.81,
+    depth_km: 16.9,
+    erh_km: 0.7,
+    circles: [
+      {
+        station: "TW.YULB",
+        lat: 23.39,
+        lon: 121.3,
+        phase: "P",
+        distance_km: 64,
+        residual: 0.1,
+        radius_km: 64.6,
+      },
+    ],
+  }
+  state = reduceNotice(state, { type: "monitor_circles", circles })
+  expect(state.monitorCircles).toEqual(circles)
+  state = reduceNotice(state, { type: "monitor_circles", circles: null })
+  expect(state.monitorCircles).toBeNull()
 })

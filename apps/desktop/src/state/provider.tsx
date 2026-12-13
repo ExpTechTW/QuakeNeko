@@ -1,0 +1,656 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react"
+
+import type {
+  AutoEventItem,
+  EngineClient,
+  EngineNotice,
+  EventCommand,
+  MonitorSettings,
+} from "@/engine/client.ts"
+import { decodeFrame, type Frame } from "@/engine/frame.ts"
+import { applySavedNtpHost } from "@/engine/ntp.ts"
+import { reportToEngine } from "@/engine/report.ts"
+import { alertRouter } from "@/engine/session.ts"
+import {
+  configureCommand,
+  readMonitorSettings,
+  sameMonitorSettings,
+  startMonitorOnce,
+  writeMonitorSettings,
+} from "@/monitor/settings.ts"
+import {
+  readLocale,
+  translate,
+  writeLocale,
+  type Locale,
+} from "@/i18n/index.ts"
+import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
+import { initialPage, reducePage, type PageSession } from "./page.ts"
+import {
+  commandFor,
+  defaultWorkspace,
+  loadWorkspace,
+  nslcKey,
+  WorkspaceStore,
+  type BoundActions,
+  type ConfirmAction,
+  type KeyValueStore,
+  type OpenAction,
+  type PaneId,
+  type WorkspaceState,
+} from "./workspace.ts"
+
+export type AppMode = "live" | "file"
+
+export {
+  savedEventsOf,
+  type PageSession,
+  type SavedEventsView,
+} from "./page.ts"
+
+export interface FrameSlot {
+  frame: Frame | null
+  arrivedAt: number
+}
+
+const EMPTY_SLOT: FrameSlot = { frame: null, arrivedAt: 0 }
+
+/** Latest wave and helicorder frames, outside React state so only panes re-render. */
+export class FrameStore {
+  wave: FrameSlot = EMPTY_SLOT
+  heli: FrameSlot = EMPTY_SLOT
+  private readonly waveListeners = new Set<() => void>()
+  private readonly heliListeners = new Set<() => void>()
+
+  subscribeWave = (listener: () => void): (() => void) => {
+    this.waveListeners.add(listener)
+    return () => {
+      this.waveListeners.delete(listener)
+    }
+  }
+
+  subscribeHeli = (listener: () => void): (() => void) => {
+    this.heliListeners.add(listener)
+    return () => {
+      this.heliListeners.delete(listener)
+    }
+  }
+
+  set(kind: "wave" | "heli", frame: Frame): void {
+    const slot = { frame, arrivedAt: performance.now() }
+    if (kind === "wave") {
+      this.wave = slot
+      for (const listener of this.waveListeners) {
+        listener()
+      }
+    } else {
+      this.heli = slot
+      for (const listener of this.heliListeners) {
+        listener()
+      }
+    }
+  }
+}
+
+/**
+ * Engine session state outside React state so 1 Hz stats updates only re-render
+ * components subscribed to those slices, not the entire workspace tree.
+ */
+export class SessionStore {
+  private state: PageSession = initialPage
+  private readonly listeners = new Set<() => void>()
+
+  getState = (): PageSession => this.state
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  update(fn: (state: PageSession) => PageSession): PageSession {
+    const next = fn(this.state)
+    if (Object.is(next, this.state)) {
+      return this.state
+    }
+    this.state = next
+    for (const listener of this.listeners) {
+      listener()
+    }
+    return next
+  }
+}
+
+interface LocaleState {
+  locale: Locale
+  setLocale: (locale: Locale) => void
+  t: (key: string) => string
+}
+
+interface EventActions {
+  /**
+   * Adds or selects an event. Nothing is discarded, so it never asks; once
+   * the engine has answered, the wave pane moves to the event (`useLoad`).
+   */
+  open: (action: OpenAction) => void
+  /**
+   * Removes an event or clears the workspace, asking first when that would
+   * lose unsaved edits (docs/DESIGN.md, "Confirm discard").
+   */
+  run: (action: ConfirmAction) => void
+  /** Runs a remove or clear now (the confirm dialog calls this). */
+  send: (action: ConfirmAction) => void
+  /** Sends any event command. */
+  command: (cmd: EventCommand) => void
+  /** Sends commands one after the other, each once the previous one is in. */
+  sequence: (cmds: EventCommand[]) => Promise<void>
+}
+
+/**
+ * An open the engine has answered: `seq` counts them, `id` is the event it
+ * made current. The event panel moves the wave pane to it once.
+ */
+export interface LoadSignal {
+  seq: number
+  id: string
+}
+
+/** True when removing (or clearing) would lose unsaved edits. */
+export function losesEdits(
+  event: PageSession["event"],
+  action: ConfirmAction
+): boolean {
+  if (!event) {
+    return false
+  }
+  if (action.kind === "clear_workspace") {
+    return event.dirty || event.events.some((item) => item.dirty)
+  }
+  const item = event.events.find((entry) => entry.id === action.id)
+  return (
+    (item?.dirty ?? false) || (action.id === event.current_id && event.dirty)
+  )
+}
+
+const EngineContext = createContext<EngineClient | null>(null)
+const SessionStoreContext = createContext<SessionStore | null>(null)
+const StoreContext = createContext<WorkspaceStore | null>(null)
+const FramesContext = createContext<FrameStore | null>(null)
+const KeysContext = createContext<KeyRegistry | null>(null)
+const LocaleContext = createContext<LocaleState | null>(null)
+const EventActionsContext = createContext<EventActions | null>(null)
+const NowContext = createContext<(() => number) | null>(null)
+const LoadContext = createContext<LoadSignal | null>(null)
+const ModeContext = createContext<AppMode>("live")
+
+interface MonitorState {
+  settings: MonitorSettings
+  /** Keeps, persists and sends (`monitor_configure`) new settings. */
+  setSettings: (settings: MonitorSettings) => void
+  /** Registers a `monitor_alert` handler; returns its removal. */
+  onAlert: (handler: (event: AutoEventItem) => void) => () => void
+}
+
+const MonitorContext = createContext<MonitorState | null>(null)
+
+function browserStorage(): KeyValueStore | null {
+  try {
+    return localStorage
+  } catch {
+    return null
+  }
+}
+
+function need<T>(value: T | null, name: string): T {
+  if (value === null) {
+    throw new Error(`${name} must be used inside WorkspaceProvider`)
+  }
+  return value
+}
+
+export function WorkspaceProvider({
+  engine,
+  mode = "live",
+  locale: forcedLocale,
+  initial,
+  children,
+}: {
+  engine: EngineClient
+  mode?: AppMode
+  locale?: Locale
+  /** Overrides on top of the persisted workspace (the browser harness uses it). */
+  initial?: Partial<WorkspaceState>
+  children: ReactNode
+}) {
+  const [store] = useState(() => {
+    if (mode === "file") {
+      const base = defaultWorkspace()
+      return new WorkspaceStore(
+        {
+          ...base,
+          rows: [],
+          top: { ...base.top, tab: "map", collapsed: false },
+          left: { ...base.left, tab: "map", collapsed: false },
+          ...initial,
+        },
+        null
+      )
+    }
+    const storage = browserStorage()
+    return new WorkspaceStore(
+      { ...loadWorkspace(storage), ...initial },
+      storage
+    )
+  })
+  const [frames] = useState(() => new FrameStore())
+  const [keys] = useState(() => new KeyRegistry())
+  const [sessions] = useState(() => new SessionStore())
+  const [locale, setLocaleState] = useState<Locale>(
+    () => forcedLocale ?? readLocale()
+  )
+  const intent = useRef<OpenAction | null>(null)
+  const [load, setLoad] = useState<LoadSignal | null>(null)
+  const [monitorSettings, setMonitorSettingsState] = useState(() =>
+    readMonitorSettings()
+  )
+  const monitorRef = useRef(monitorSettings)
+  const [alertHandlers] = useState(
+    () => new Set<(event: AutoEventItem) => void>()
+  )
+  const [routeAlert] = useState(() =>
+    alertRouter((item) => {
+      for (const handler of alertHandlers) {
+        handler(item)
+      }
+    })
+  )
+
+  useEffect(() => {
+    if (forcedLocale) {
+      setLocaleState(forcedLocale)
+    }
+  }, [forcedLocale])
+
+  useEffect(() => {
+    document.documentElement.lang = locale
+  }, [locale])
+
+  useEffect(() => {
+    if (mode === "live") {
+      applySavedNtpHost(engine)
+    }
+    void engine
+      .engineInfo()
+      .then((version) => sessions.update((state) => ({ ...state, version })))
+      .catch(() => undefined)
+  }, [engine, mode, sessions])
+
+  // File mode: accept drag-and-drop of MiniSEED files directly onto the window.
+  useEffect(() => {
+    if (mode !== "file") {
+      return undefined
+    }
+    let active = true
+    let unlisten: (() => void) | null = null
+    void import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((ev) => {
+          if (!active || ev.payload.type !== "drop") {
+            return
+          }
+          const paths = ev.payload.paths.filter((p) =>
+            /\.(mseed|miniseed|seed|ms)$/i.test(p)
+          )
+          if (paths.length > 0) {
+            const append = sessions.getState().mseed !== null
+            void engine.importMseedPaths(paths, append).catch(() => undefined)
+          }
+        })
+      )
+      .then((fn) => {
+        if (active) {
+          unlisten = fn
+        } else {
+          fn()
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+      unlisten?.()
+    }
+  }, [engine, mode, sessions])
+
+  useEffect(() => {
+    let cancelled = false
+    void engine.subscribeFrames((bytes) => {
+      if (cancelled) {
+        return
+      }
+      try {
+        const next = decodeFrame(bytes)
+        // The engine keeps its own viewport to load the event scope. Only the
+        // page's viewports are drawn.
+        if (next.viewport === "analyze") {
+          return
+        }
+        frames.set(next.helicorder ? "heli" : "wave", next)
+      } catch (error) {
+        reportToEngine("error", String(error))
+      }
+    })
+    void engine
+      .subscribeEvents((notice: EngineNotice) => {
+        if (cancelled) {
+          return
+        }
+        const prevEvent = sessions.getState().event
+        const next = sessions.update((state) => {
+          const reduced = reducePage(state, notice)
+          return notice.type === "stats"
+            ? { ...reduced, clockAt: performance.now() }
+            : reduced
+        })
+        if (notice.type === "mseed_loaded") {
+          const { channels, t0, t1 } = notice.mseed
+          const verticals = channels.filter((c) =>
+            c.cha.toUpperCase().endsWith("Z")
+          )
+          const chosen = verticals.length > 0 ? verticals : channels
+          const keys = chosen.map((c) => nslcKey(c))
+          store.update((state) => ({
+            ...state,
+            rows: keys.map((nslc) => ({ nslc, kind: "wave" })),
+            selection: keys.length > 0 ? [keys[0]] : [],
+            anchor: keys[0] ?? null,
+            window:
+              Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0
+                ? { kind: "fixed", t0, t1 }
+                : state.window,
+            history: [],
+          }))
+        }
+        // An open the engine has answered becomes a load signal: the event
+        // panel then moves the wave pane to the event's scope, once.
+        const wanted = intent.current
+        const event = next.event
+        if (wanted && event && event !== prevEvent) {
+          if (wanted.kind === "new_event") {
+            intent.current = null
+          } else {
+            let answered = false
+            switch (wanted.kind) {
+              case "load_catalog_event":
+                answered = event.reference?.catalog_id === wanted.id
+                break
+              case "open_event":
+                answered =
+                  event.path !== null && wanted.path.endsWith(event.path)
+                break
+              case "open_auto_event":
+                answered = event.auto_id === wanted.id
+                break
+            }
+            if (answered) {
+              intent.current = null
+              setLoad((previous) => ({
+                seq: (previous?.seq ?? 0) + 1,
+                id: event.current_id,
+              }))
+            }
+          }
+        }
+        routeAlert(notice)
+      })
+      .then(() => {
+        if (cancelled || mode !== "live") {
+          return
+        }
+        // DESIGN.md "Auto monitor", Contract: configure at startup, then
+        // start when autostart is set. Once per engine.
+        return startMonitorOnce(engine, monitorRef.current)
+      })
+      .catch((error: unknown) => {
+        reportToEngine("error", `monitor startup: ${String(error)}`)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [engine, frames, mode, routeAlert, sessions, store])
+
+  const now = useCallback((): number => {
+    const current = sessions.getState()
+    if (current.now !== null) {
+      const elapsed =
+        current.clockAt === 0 ? 0 : (performance.now() - current.clockAt) / 1000
+      return current.now + elapsed
+    }
+    const wave = frames.wave
+    if (wave.frame) {
+      return wave.frame.now + (performance.now() - wave.arrivedAt) / 1000
+    }
+    return Number.NaN
+  }, [frames, sessions])
+
+  const eventActions = useMemo<EventActions>(() => {
+    const command = (cmd: EventCommand) => {
+      void engine.event(cmd).catch(() => undefined)
+    }
+    const send = (action: ConfirmAction) => command(commandFor(action))
+    return {
+      open: (action) => {
+        intent.current = action
+        command(commandFor(action))
+      },
+      send,
+      run: (action) => {
+        if (losesEdits(sessions.getState().event, action)) {
+          // `then` is the field name DESIGN.md gives; it is data, not a promise.
+          // oxlint-disable-next-line unicorn/no-thenable
+          store.actions.openModal({ kind: "confirm", then: action })
+          return
+        }
+        send(action)
+      },
+      command,
+      sequence: async (cmds) => {
+        for (const cmd of cmds) {
+          await engine.event(cmd).catch(() => undefined)
+        }
+      },
+    }
+  }, [engine, sessions, store])
+
+  const monitor = useMemo<MonitorState>(
+    () => ({
+      settings: monitorSettings,
+      setSettings: (next) => {
+        if (sameMonitorSettings(monitorRef.current, next)) {
+          return
+        }
+        monitorRef.current = next
+        setMonitorSettingsState(next)
+        writeMonitorSettings(next)
+        void engine.monitor(configureCommand(next)).catch(() => undefined)
+      },
+      onAlert: (handler) => {
+        alertHandlers.add(handler)
+        return () => {
+          alertHandlers.delete(handler)
+        }
+      },
+    }),
+    [alertHandlers, engine, monitorSettings]
+  )
+
+  const localeState = useMemo<LocaleState>(
+    () => ({
+      locale,
+      setLocale: (next) => {
+        writeLocale(next)
+        setLocaleState(next)
+      },
+      t: (key) => translate(locale, key),
+    }),
+    [locale]
+  )
+
+  return (
+    <ModeContext.Provider value={mode}>
+      <EngineContext.Provider value={engine}>
+        <StoreContext.Provider value={store}>
+          <FramesContext.Provider value={frames}>
+            <KeysContext.Provider value={keys}>
+              <LocaleContext.Provider value={localeState}>
+                <NowContext.Provider value={now}>
+                  <EventActionsContext.Provider value={eventActions}>
+                    <MonitorContext.Provider value={monitor}>
+                      <LoadContext.Provider value={load}>
+                        <SessionStoreContext.Provider value={sessions}>
+                          {children}
+                        </SessionStoreContext.Provider>
+                      </LoadContext.Provider>
+                    </MonitorContext.Provider>
+                  </EventActionsContext.Provider>
+                </NowContext.Provider>
+              </LocaleContext.Provider>
+            </KeysContext.Provider>
+          </FramesContext.Provider>
+        </StoreContext.Provider>
+      </EngineContext.Provider>
+    </ModeContext.Provider>
+  )
+}
+
+export function useAppMode(): AppMode {
+  return useContext(ModeContext)
+}
+
+/**
+ * A slice of the workspace. The selector must return state it was given (or
+ * a primitive), not a new object, or the component re-renders forever.
+ */
+export function useWorkspace<T>(selector: (state: WorkspaceState) => T): T {
+  const store = need(useContext(StoreContext), "useWorkspace")
+  return useSyncExternalStore(store.subscribe, () => selector(store.getState()))
+}
+
+export function useActions(): BoundActions {
+  return need(useContext(StoreContext), "useActions").actions
+}
+
+/** The store itself, for reading the latest state inside handlers. */
+export function useWorkspaceStore(): WorkspaceStore {
+  return need(useContext(StoreContext), "useWorkspaceStore")
+}
+
+export function useSessionStore(): SessionStore {
+  return need(useContext(SessionStoreContext), "useSessionStore")
+}
+
+/**
+ * A slice of the engine session. The selector must return state it was given
+ * (or a primitive), not a new object, so unrelated notices do not re-render
+ * the caller.
+ */
+export function useSessionSelector<T>(selector: (state: PageSession) => T): T {
+  const store = useContext(SessionStoreContext)
+  return useSyncExternalStore(store ? store.subscribe : noopSubscribe, () =>
+    selector(store ? store.getState() : initialPage)
+  )
+}
+
+function noopSubscribe(): () => void {
+  return () => {}
+}
+
+export function useSession(): PageSession {
+  return useSessionSelector((state) => state)
+}
+
+export function useFrameStore(): FrameStore {
+  return need(useContext(FramesContext), "useFrameStore")
+}
+
+export function useEngine(): EngineClient {
+  return need(useContext(EngineContext), "useEngine")
+}
+
+export function useLocale(): LocaleState {
+  return need(useContext(LocaleContext), "useLocale")
+}
+
+export function useEventActions(): EventActions {
+  return need(useContext(EventActionsContext), "useEventActions")
+}
+
+/** The last open the engine answered, or null before any. */
+export function useLoadSignal(): LoadSignal | null {
+  return useContext(LoadContext)
+}
+
+/** The auto monitor's settings, and the door for its alerts. */
+export function useMonitor(): MonitorState {
+  return need(useContext(MonitorContext), "useMonitor")
+}
+
+/** Calls the latest `handler` for every `monitor_alert` while mounted. */
+export function useMonitorAlerts(
+  handler: (event: AutoEventItem) => void
+): void {
+  const { onAlert } = useMonitor()
+  const latest = useRef(handler)
+  latest.current = handler
+  useEffect(() => onAlert((event) => latest.current(event)), [onAlert])
+}
+
+/** The engine's now, extrapolated with `performance.now()`. NaN before any. */
+export function useEngineNow(): () => number {
+  return need(useContext(NowContext), "useEngineNow")
+}
+
+export function useKeyRegistry(): KeyRegistry {
+  return need(useContext(KeysContext), "useKeyRegistry")
+}
+
+export function useWaveFrame(): FrameSlot {
+  const frames = need(useContext(FramesContext), "useWaveFrame")
+  return useSyncExternalStore(frames.subscribeWave, () => frames.wave)
+}
+
+export function useHeliFrame(): FrameSlot {
+  const frames = need(useContext(FramesContext), "useHeliFrame")
+  return useSyncExternalStore(frames.subscribeHeli, () => frames.heli)
+}
+
+/**
+ * Registers a pane's key handler while the component is mounted. The
+ * dispatcher calls it only when `pane` is the active pane and focus is not
+ * in a text field. The latest handler is always used.
+ */
+export function usePaneKeys(
+  pane: PaneId,
+  handler: PaneKeyHandler,
+  enabled = true
+): void {
+  const keys = useKeyRegistry()
+  const latest = useRef(handler)
+  latest.current = handler
+  useEffect(() => {
+    if (!enabled) {
+      return undefined
+    }
+    return keys.register(pane, (event) => latest.current(event))
+  }, [enabled, keys, pane])
+}

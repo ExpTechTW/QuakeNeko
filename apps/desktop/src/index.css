@@ -12,6 +12,8 @@
     --color-raised: var(--raised);
     --color-dim: var(--dim);
     --color-live: var(--live);
+    --color-ok: var(--ok);
+    --color-warn: var(--warn);
     --color-danger: var(--danger);
     --color-trace: var(--trace);
     --color-phase-p: var(--phase-p);
@@ -69,6 +71,8 @@
     --accent: #e5a23a;
     --accent-foreground: #0a0c0e;
     --live: #3ecf7e;
+    --ok: var(--live);
+    --warn: #e3c64a;
     --danger: #f0564a;
     --phase-p: #ff5b50;
     --phase-s: #35c9a1;
@@ -113,6 +117,8 @@
     --accent: #b4730f;
     --accent-foreground: #ffffff;
     --live: #1f9d57;
+    --ok: var(--live);
+    --warn: #9a7a00;
     --danger: #cf3a2e;
     --phase-p: #d3362b;
     --phase-s: #0f8f6d;
@@ -182,20 +188,6 @@
     }
 }
 
-@keyframes qn-scan {
-  from {
-    left: 0;
-    }
-  to {
-    left: calc(100% - 1px);
-    }
-}
-
-.qn-scan {
-  left: 0;
-  animation: qn-scan 2.4s linear infinite;
-}
-
 @keyframes qn-indet {
   from {
     transform: translateX(-100%);
@@ -210,8 +202,25 @@
   animation: qn-indet 1.4s ease-in-out infinite;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .qn-scan {
-    display: none;
-    }
+@keyframes qn-scan-sweep {
+  0% {
+    transform: translateX(0%);
+    opacity: 0;
+  }
+  8% {
+    opacity: 1;
+  }
+  92% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
+  }
 }
+
+.qn-scan-sweep {
+  animation: qn-scan-sweep 700ms ease-out forwards;
+  will-change: transform, opacity;
+}
+

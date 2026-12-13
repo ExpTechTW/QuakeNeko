@@ -21,16 +21,26 @@ interface RowBuffer {
  * size. The time offset is not stored here: scrolling only changes a uniform.
  */
 export class WaveResources {
-  private rows: RowBuffer[] = []
+  private rows: (RowBuffer | null)[] = []
   private coverage: BufferHandle | null = null
   private coverageFloats = 0
+  private coverageCountValue = 0
 
   sync(device: BufferDevice, frame: Frame): { created: number } {
     let created = 0
-    const next: RowBuffer[] = []
+    const next: (RowBuffer | null)[] = []
     for (let index = 0; index < frame.rows.length; index += 1) {
-      const samples = frame.rows[index].samples
-      const existing = this.rows[index]
+      const row = frame.rows[index]
+      const existing = this.rows[index] ?? null
+      // Spectrogram rows render from R32F textures and never bind a VBO.
+      if (row.mode === "spectrogram") {
+        if (existing) {
+          device.deleteBuffer(existing.buffer)
+        }
+        next.push(null)
+        continue
+      }
+      const samples = row.samples
       if (existing && existing.samples === samples.length) {
         device.upload(existing.buffer, samples)
         next.push(existing)
@@ -45,11 +55,15 @@ export class WaveResources {
       next.push({ buffer, samples: samples.length })
     }
     for (let index = frame.rows.length; index < this.rows.length; index += 1) {
-      device.deleteBuffer(this.rows[index].buffer)
+      const old = this.rows[index]
+      if (old) {
+        device.deleteBuffer(old.buffer)
+      }
     }
     this.rows = next
 
     const coverage = coverageFloats(frame)
+    this.coverageCountValue = coverage.length / 4
     if (this.coverage && this.coverageFloats === coverage.length) {
       device.upload(this.coverage, coverage)
     } else {
@@ -72,16 +86,41 @@ export class WaveResources {
     return this.coverage
   }
 
+  coverageCount(): number {
+    return this.coverageCountValue
+  }
+
   dispose(device: BufferDevice): void {
     for (const row of this.rows) {
-      device.deleteBuffer(row.buffer)
+      if (row) {
+        device.deleteBuffer(row.buffer)
+      }
     }
     if (this.coverage) {
       device.deleteBuffer(this.coverage)
     }
     this.rows = []
     this.coverage = null
+    this.coverageCountValue = 0
   }
+}
+
+/** True when any non-xy row has an animated loading coverage stripe. */
+export function hasLoadingCoverage(frame: Frame | null): boolean {
+  if (!frame) {
+    return false
+  }
+  for (const row of frame.rows) {
+    if (row.mode === "xy") {
+      continue
+    }
+    for (const span of row.coverage) {
+      if (span.state === "loading") {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 /**

@@ -1,0 +1,110 @@
+import { useState } from "react"
+import { XIcon } from "lucide-react"
+
+import { useTimeZone } from "@/components/timezone-provider.tsx"
+import type { AutoEventItem } from "@/engine/client.ts"
+import { fill } from "@/i18n/index.ts"
+import { deliverAlert, playTone } from "@/monitor/alert.ts"
+import { alertBody, alertTitle } from "@/monitor/format.ts"
+import {
+  useEventActions,
+  useLocale,
+  useMonitor,
+  useMonitorAlerts,
+} from "@/state/provider.tsx"
+
+/** Toasts kept on screen at once; the oldest goes first. */
+export const TOAST_MAX = 4
+
+interface Toast {
+  id: string
+  title: string
+  body: string
+}
+
+/**
+ * Turns each `monitor_alert` into a system notification inside Tauri, or a
+ * toast in the browser harness and when notifications are denied (docs/
+ * DESIGN.md, "Auto monitor", Notification). A toast stays until it is
+ * clicked (which opens the event) or dismissed. Nothing here decides that an
+ * event is worth an alert: only the engine's notice does.
+ */
+export function MonitorAlerts() {
+  const { t } = useLocale()
+  const { settings } = useMonitor()
+  const events = useEventActions()
+  const { offsetSeconds } = useTimeZone()
+  const [toasts, setToasts] = useState<Toast[]>([])
+
+  useMonitorAlerts((item: AutoEventItem) => {
+    if (settings.sound) {
+      playTone()
+    }
+    const text = (key: string, args: Record<string, string>) =>
+      fill(t(key), args)
+    const toast = {
+      id: item.id,
+      title: alertTitle(item, text),
+      body: alertBody(item, offsetSeconds, text),
+    }
+    void deliverAlert({ title: toast.title, body: toast.body }).then((how) => {
+      if (how !== "toast") {
+        return
+      }
+      setToasts((list) =>
+        [toast, ...list.filter((other) => other.id !== toast.id)].slice(
+          0,
+          TOAST_MAX
+        )
+      )
+    })
+  })
+
+  if (toasts.length === 0) {
+    return null
+  }
+  const dismiss = (id: string) =>
+    setToasts((list) => list.filter((toast) => toast.id !== id))
+  return (
+    <div
+      data-overlay="toast"
+      className="pointer-events-none fixed right-3 bottom-[30px] z-50 flex w-72 flex-col gap-2"
+    >
+      {toasts.map((toast) => (
+        <div
+          key={toast.id}
+          role="status"
+          data-monitor-toast={toast.id}
+          className="pointer-events-auto relative flex items-start overflow-hidden rounded-[3px] border bg-popover text-popover-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)]"
+        >
+          <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
+          <button
+            type="button"
+            data-monitor-toast-open
+            title={t("monitor.toast_open")}
+            className="flex min-w-0 flex-1 flex-col gap-0.5 py-1.5 pr-1 pl-3 text-left hover:bg-raised"
+            onClick={() => {
+              dismiss(toast.id)
+              events.open({ kind: "open_auto_event", id: toast.id })
+            }}
+          >
+            <span className="font-medium">{toast.title}</span>
+            <span className="text-[11px] break-words text-muted-foreground">
+              {toast.body}
+            </span>
+          </button>
+          <button
+            type="button"
+            data-monitor-toast-close
+            aria-label={t("monitor.toast_close")}
+            title={t("monitor.toast_close")}
+            className="m-1 flex size-5 shrink-0 items-center justify-center rounded-[3px] text-muted-foreground hover:bg-raised hover:text-foreground"
+            onClick={() => dismiss(toast.id)}
+          >
+            <XIcon className="size-3" />
+          </button>
+        </div>
+      ))}
+    </div>
+  )
+}

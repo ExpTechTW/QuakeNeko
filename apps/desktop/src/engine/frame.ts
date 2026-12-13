@@ -172,6 +172,7 @@ interface MetaJson {
 
 const MAGIC = "QNFR"
 const VERSION = 1
+const TEXT_DECODER = new TextDecoder()
 
 function asBytes(input: ArrayBuffer | Uint8Array): {
   buffer: ArrayBuffer
@@ -209,7 +210,7 @@ function readMeta(bytes: Uint8Array): { meta: MetaJson; payload: number } {
   if (jsonEnd > bytes.length) {
     throw new Error("truncated frame")
   }
-  const json = new TextDecoder().decode(bytes.subarray(12, jsonEnd))
+  const json = TEXT_DECODER.decode(bytes.subarray(12, jsonEnd))
   const meta = JSON.parse(json) as MetaJson
   const pad = (4 - (jsonLen % 4)) % 4
   const payload = jsonEnd + pad

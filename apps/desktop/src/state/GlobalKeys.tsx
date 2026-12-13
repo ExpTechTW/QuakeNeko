@@ -1,0 +1,108 @@
+import { useEffect } from "react"
+
+import { globalKeyOf, isTypingTarget } from "./keys.ts"
+import {
+  useEngine,
+  useEventActions,
+  useKeyRegistry,
+  useSessionStore,
+  useWorkspaceStore,
+} from "./provider.tsx"
+
+/** True while a base-ui menu or context menu is open; it handles its own keys. */
+function menuOpen(): boolean {
+  return document.querySelector('[role="menu"]') !== null
+}
+
+/**
+ * The one window key listener. Global keys first, then the active pane's
+ * handler. `Esc` goes innermost first: modal or menu → the active pane (drag,
+ * armed pick) → clear the row and pick selection.
+ */
+export function GlobalKeys() {
+  const engine = useEngine()
+  const store = useWorkspaceStore()
+  const keys = useKeyRegistry()
+  const events = useEventActions()
+  const sessions = useSessionStore()
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) {
+        return
+      }
+      if (isTypingTarget(event.target)) {
+        if (event.key === "Escape" && event.target instanceof HTMLElement) {
+          event.target.blur()
+        }
+        return
+      }
+      const state = store.getState()
+      const { actions } = store
+      const global = globalKeyOf(event)
+      if (state.modal) {
+        if (global === "escape") {
+          actions.closeModal()
+        }
+        return
+      }
+      if (menuOpen()) {
+        return
+      }
+      const locked = sessions.getState().event?.pending != null
+      switch (global) {
+        case "undo":
+        case "redo":
+          event.preventDefault()
+          if (!locked) {
+            void engine.event({ type: global }).catch(() => undefined)
+          }
+          return
+        case "save":
+          event.preventDefault()
+          if (!locked) {
+            void engine.event({ type: "save_event" }).catch(() => undefined)
+          }
+          return
+        case "new":
+          // A new event cancels a running job (the engine's rule).
+          event.preventDefault()
+          events.open({ kind: "new_event" })
+          return
+        case "goto":
+          event.preventDefault()
+          keys.focusTimeField()
+          return
+        case "settings":
+          event.preventDefault()
+          actions.openModal({ kind: "settings" })
+          return
+        case "shortcuts":
+          event.preventDefault()
+          actions.openModal({ kind: "shortcuts" })
+          return
+        case "escape":
+          if (keys.dispatch(state.activePane, event)) {
+            event.preventDefault()
+            return
+          }
+          if (state.armed) {
+            actions.setArmed(null)
+          } else {
+            actions.clearSelection()
+            actions.setSelectedPick(null)
+          }
+          return
+        default:
+          break
+      }
+      if (keys.dispatch(state.activePane, event)) {
+        event.preventDefault()
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [engine, events, keys, sessions, store])
+
+  return null
+}

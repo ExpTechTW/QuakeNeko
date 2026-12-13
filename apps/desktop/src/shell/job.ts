@@ -51,3 +51,63 @@ export function jobFraction(done: number, total: number): number | null {
   }
   return Math.min(1, Math.max(0, done / total))
 }
+
+/**
+ * The progress the bar draws. While a job runs, the engine's live progress.
+ * Once it has ended, its final message takes over at once: holding the last
+ * progress then would show a count the engine has already passed (several
+ * notices can land in one frame). Only a job that ends without a message keeps
+ * its last progress until it has been visible for `minMs`, so it does not flash.
+ */
+export function shownProgress(
+  live: JobProgress | null,
+  last: JobProgress | null,
+  visibleMs: number,
+  hasMessage: boolean,
+  minMs: number
+): JobProgress | null {
+  if (live) {
+    return live
+  }
+  if (hasMessage || !(visibleMs < minMs)) {
+    return null
+  }
+  return last
+}
+
+/** What the bar draws now, and until when it holds it (null: not holding). */
+export interface Handover {
+  progress: JobProgress | null
+  until: number | null
+}
+
+/**
+ * The engine starts the next stage in the same instant the previous count
+ * reaches its total (the last channels settle together, the last station is
+ * picked), so the full count was never drawn and the bar seemed to skip from
+ * 16 / 24 to the next stage. A stage only moves on once its work is done, so
+ * when the stage changes the bar first shows the previous one at its total, for
+ * `minMs` from when that full count was first drawn (`fullSince`). A job that
+ * ends before its count is full (cancelled, failed) is not shown as finished.
+ */
+export function stageHandover(
+  next: JobProgress | null,
+  drawn: JobProgress | null,
+  fullSince: number | null,
+  now: number,
+  minMs: number
+): Handover {
+  const pass = { progress: next, until: null }
+  if (!drawn || !(drawn.total > 0) || (next && next.stage === drawn.stage)) {
+    return pass
+  }
+  const full = drawn.done >= drawn.total
+  if (!next && !full) {
+    return pass
+  }
+  const until = (full ? (fullSince ?? now) : now) + minMs
+  if (!(now < until)) {
+    return pass
+  }
+  return { progress: { ...drawn, done: drawn.total }, until }
+}

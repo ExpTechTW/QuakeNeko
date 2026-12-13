@@ -1,33 +1,55 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Menu } from "@base-ui/react/menu"
+import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
-import { buttonVariants } from "@/components/ui/button.tsx"
-import {
-  HELICORDER_ID,
-  type EngineClient,
-  type Nslc,
-  type Station,
-} from "@/engine/client.ts"
+import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { HELICORDER_ID, type Station } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
-import { fill, translate, type Locale } from "@/i18n/index.ts"
-import { cn } from "cn"
-import { GlPlot } from "./draw.ts"
+import { fill } from "@/i18n/index.ts"
+import { MENU_ITEM, MENU_LABEL, MENU_POPUP } from "@/shell/menu.ts"
 import {
+  useActions,
+  useEngine,
+  useEngineNow,
+  useHeliFrame,
+  useLocale,
+  usePaneKeys,
+  useSessionSelector,
+  useWorkspace,
+  useWorkspaceStore,
+} from "@/state/provider.tsx"
+import {
+  LINE_SECONDS,
+  nslcKey,
+  SPAN_HOURS,
+  toNslc,
+  windowEdges,
+  windowSpan,
+} from "@/state/workspace.ts"
+import { cn } from "cn"
+import { FilterControl } from "./FilterControl.tsx"
+import { WaveCanvas } from "./WaveCanvas.tsx"
+import {
+  bandSegments,
+  channelText,
+  heliChannel,
+  heliSpanSeconds,
   labelStep,
   lineCount,
-  lineTime,
+  markAt,
   nowOffset,
+  pointerTime,
+  scrollEnd,
+  WAVE_ANCHOR,
+  windowAt,
 } from "./helicorder.ts"
-import { formatClock, rowLabel } from "./interact.ts"
 
-const LINE_MINUTES = [5, 10, 15, 30, 60]
-const SPAN_HOURS = [6, 12, 24]
 const LABEL_PX = 10
-
-function channelName(nslc: Nslc): string {
-  return rowLabel(`${nslc.net}.${nslc.sta}.${nslc.loc}.${nslc.cha}`)
-}
+/** A drag moves the wave window at most this often (about 25 Hz). */
+const DRAG_MS = 40
+/** How often a live wave window's band is redrawn. */
+const LIVE_BAND_MS = 500
 
 /** True once every line is a confirmed gap, with no held or loading span. */
 function confirmedGap(frame: Frame): boolean {
@@ -43,164 +65,105 @@ function confirmedGap(frame: Frame): boolean {
   )
 }
 
-function HelicorderCanvas({
-  frame,
-  onDrawn,
-  onWidth,
-}: {
-  frame: Frame | null
-  onDrawn: (frame: Frame) => void
-  onWidth: (devicePx: number, cssPx: number) => void
-}) {
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const plotRef = useRef<GlPlot | null>(null)
-  const frameRef = useRef(frame)
-  const onDrawnRef = useRef(onDrawn)
-  const onWidthRef = useRef(onWidth)
-  const reportedRef = useRef<Frame | null>(null)
-  const syncedRef = useRef<Frame | null>(null)
-  const paintRef = useRef<() => void>(() => {})
-  frameRef.current = frame
-  onDrawnRef.current = onDrawn
-  onWidthRef.current = onWidth
-
+/** Re-renders every `ms` while `active`, for drawings that follow the clock. */
+function useTicker(active: boolean, ms: number): void {
+  const [, setTick] = useState(0)
   useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas) {
+    if (!active) {
       return undefined
     }
-    const ensure = (): GlPlot | null => {
-      const existing = plotRef.current
-      if (existing) {
-        return existing
-      }
-      if (canvas.clientWidth < 1 || canvas.clientHeight < 1) {
-        return null
-      }
-      try {
-        const plot = new GlPlot(canvas)
-        plotRef.current = plot
-        return plot
-      } catch {
-        return null
-      }
-    }
-    const paint = () => {
-      const drawing = ensure()
-      const css = canvas.clientWidth
-      const device = drawing
-        ? drawing.resize()
-        : Math.round(css * (window.devicePixelRatio || 1))
-      if (device > 0 && css > 0) {
-        onWidthRef.current(device, css)
-      }
-      const current = frameRef.current
-      if (!current?.helicorder || !drawing) {
-        return
-      }
-      if (syncedRef.current !== current) {
-        drawing.sync(current)
-        syncedRef.current = current
-      }
-      if (
-        drawing.drawHelicorder(current, performance.now()) &&
-        reportedRef.current !== current
-      ) {
-        reportedRef.current = current
-        onDrawnRef.current(current)
-      }
-    }
-    paintRef.current = paint
-    const observer = new ResizeObserver(() => {
-      paint()
-    })
-    observer.observe(canvas)
-    paint()
-    let raf = 0
-    const loop = () => {
-      paint()
-      raf = requestAnimationFrame(loop)
-    }
-    raf = requestAnimationFrame(loop)
-    return () => {
-      cancelAnimationFrame(raf)
-      observer.disconnect()
-      paintRef.current = () => {}
-      plotRef.current?.dispose()
-      plotRef.current = null
-      syncedRef.current = null
-    }
-  }, [])
-
-  useEffect(() => {
-    paintRef.current()
-  }, [frame])
-
-  return (
-    <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />
-  )
+    const id = window.setInterval(() => setTick((n) => n + 1), ms)
+    return () => window.clearInterval(id)
+  }, [active, ms])
 }
 
+/**
+ * 連續記錄圖 (docs/DESIGN.md, "Top pane"). Reads and writes `workspace.heli`;
+ * a click or drag on the lines moves the wave pane's window, which is drawn
+ * back here as an accent band.
+ */
 export function HelicorderStage({
-  engine,
-  frame,
-  arrivedAt,
-  locale,
-  stations,
-  channel,
-  onPick,
-  onOpenWaves,
-  jobBar = null,
+  toolbarStart = null,
+  toolbarEnd = null,
 }: {
-  engine: EngineClient
-  frame: Frame | null
-  arrivedAt: number
-  locale: Locale
-  stations: Station[]
-  channel: Nslc | null
-  onPick: (nslc: Nslc) => void
-  onOpenWaves: (t: number) => void
-  jobBar?: ReactNode
+  /** The top pane's tab switch, drawn at the toolbar's left. */
+  toolbarStart?: ReactNode
+  /** The top pane's collapse control, drawn at the toolbar's right. */
+  toolbarEnd?: ReactNode
 }) {
-  const t = (key: string) => translate(locale, key)
+  const { t } = useLocale()
+  const engine = useEngine()
+  const store = useWorkspaceStore()
+  const actions = useActions()
+  const now = useEngineNow()
   const { offsetSeconds } = useTimeZone()
-  const [lineMinutes, setLineMinutes] = useState(15)
-  const [spanHours, setSpanHours] = useState(12)
+  const heli = useWorkspace((state) => state.heli)
+  const rows = useWorkspace((state) => state.rows)
+  const selection = useWorkspace((state) => state.selection)
+  const waveWindow = useWorkspace((state) => state.window)
+  const stations = useSessionSelector((state) => state.stations)
+  const event = useSessionSelector((state) => state.event)
+  const { frame, arrivedAt } = useHeliFrame()
   const [width, setWidth] = useState({ device: 0, css: 0 })
   const [plotHeight, setPlotHeight] = useState(0)
-  const [hover, setHover] = useState<{
-    x: number
-    y: number
-    time: number
-  } | null>(null)
   const plotRef = useRef<HTMLDivElement>(null)
   const nowRef = useRef<HTMLDivElement>(null)
+  const dragRef = useRef<{
+    pointer: number
+    last: number
+    pending: number | null
+    timer: number
+  } | null>(null)
+  const channelKey = heliChannel(heli, selection, rows)
+  const lineMinutes = heli.line_s / 60
+
+  // While following, remember the followed row so turning follow off keeps it.
+  const followed = heli.follow ? selection[0] : undefined
+  useEffect(() => {
+    if (followed !== undefined && followed !== heli.nslc) {
+      actions.setHeli({ nslc: followed })
+    }
+  }, [actions, followed, heli.nslc])
 
   useEffect(() => {
-    if (!channel || width.device <= 0 || width.css <= 0) {
+    const nslc = channelKey ? toNslc(channelKey) : null
+    if (!nslc || width.device <= 0 || width.css <= 0) {
       return undefined
     }
-    const nslc = channel
     const id = window.setTimeout(() => {
-      void engine.setHelicorder({
-        id: HELICORDER_ID,
-        nslc,
-        line_s: lineMinutes * 60,
-        lines: lineCount(spanHours, lineMinutes),
-        end: null,
-        px_width: width.device,
-        display: {
-          utc_offset_secs: offsetSeconds,
-          axis_px_width: width.css,
-        },
-      })
+      void engine
+        .setHelicorder({
+          id: HELICORDER_ID,
+          nslc,
+          line_s: heli.line_s,
+          lines: lineCount(heli.span_h, lineMinutes),
+          end: heli.end,
+          px_width: width.device,
+          display: {
+            utc_offset_secs: offsetSeconds,
+            filter: heli.filter,
+            axis_px_width: width.css,
+          },
+        })
+        .catch(() => undefined)
     }, 80)
     return () => window.clearTimeout(id)
-  }, [channel, engine, lineMinutes, offsetSeconds, spanHours, width.css, width.device])
+  }, [
+    channelKey,
+    engine,
+    heli.end,
+    heli.filter,
+    heli.line_s,
+    heli.span_h,
+    lineMinutes,
+    offsetSeconds,
+    width.css,
+    width.device,
+  ])
 
   useEffect(() => {
     return () => {
-      void engine.removeViewport(HELICORDER_ID)
+      void engine.removeViewport(HELICORDER_ID).catch(() => undefined)
     }
   }, [engine])
 
@@ -214,326 +177,577 @@ export function HelicorderStage({
     const observer = new ResizeObserver(update)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [channel])
+  }, [channelKey])
 
-  const heli = frame?.helicorder
+  useEffect(() => {
+    return () => {
+      const drag = dragRef.current
+      if (drag) {
+        window.clearTimeout(drag.timer)
+      }
+    }
+  }, [])
+
+  function scroll(direction: -1 | 1) {
+    const state = store.getState().heli
+    actions.setHeli({
+      end: scrollEnd(
+        state.end,
+        now(),
+        heliSpanSeconds(state.span_h, state.line_s),
+        direction
+      ),
+    })
+  }
+
+  usePaneKeys("top", (key) => {
+    if (key.metaKey || key.ctrlKey || key.altKey || key.shiftKey) {
+      return false
+    }
+    switch (key.key) {
+      case "ArrowLeft":
+        scroll(-1)
+        return true
+      case "ArrowRight":
+        scroll(1)
+        return true
+      case "End":
+        actions.setHeli({ end: null })
+        return true
+      default:
+        return false
+    }
+  })
+
+  const layout = frame?.helicorder
   const rowCount = frame?.rows.length ?? 0
+  const lines = layout?.lines ?? []
+  const lineS = layout?.lineS ?? 0
   const showNow =
-    heli !== undefined &&
-    heli.nowLine !== null &&
-    heli.nowOffsetS !== null &&
-    heli.lineS > 0 &&
-    heli.nowLine >= 0 &&
-    heli.nowLine < rowCount
-  const nowOrigin = showNow && heli ? heli.nowOffsetS : null
+    layout !== undefined &&
+    layout.nowLine !== null &&
+    layout.nowOffsetS !== null &&
+    layout.lineS > 0 &&
+    layout.nowLine >= 0 &&
+    layout.nowLine < rowCount
+  const nowOrigin = showNow && layout ? layout.nowOffsetS : null
 
   useEffect(() => {
     const node = nowRef.current
-    if (!node || !heli || nowOrigin === null || !(heli.lineS > 0)) {
+    if (!node || !layout || nowOrigin === null || !(layout.lineS > 0)) {
       return undefined
     }
-    const lineS = heli.lineS
-    let raf = 0
-    const tick = () => {
-      const elapsed = arrivedAt === 0 ? 0 : (performance.now() - arrivedAt) / 1000
-      const offset = nowOffset(nowOrigin, elapsed, lineS)
-      node.style.left = `${(offset / lineS) * 100}%`
-      raf = requestAnimationFrame(tick)
+    const lineLength = layout.lineS
+    const update = () => {
+      const elapsed =
+        arrivedAt === 0 ? 0 : (performance.now() - arrivedAt) / 1000
+      const offset = nowOffset(nowOrigin, elapsed, lineLength)
+      node.style.left = `${(offset / lineLength) * 100}%`
     }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [arrivedAt, heli, nowOrigin])
+    update()
+    // Helicorder lines span 10–60 minutes; 1 Hz movement is sub-pixel smooth.
+    const id = window.setInterval(update, 1000)
+    return () => window.clearInterval(id)
+  }, [arrivedAt, layout, nowOrigin])
 
-  if (!channel) {
-    return (
-      <div data-heli className="flex h-full min-h-0 flex-col">
-        {jobBar}
-        <div className="flex min-h-0 flex-1 items-center justify-center">
-          <p className="text-sm text-muted-foreground">{t("heli.waiting")}</p>
-        </div>
-      </div>
+  useTicker(waveWindow.kind === "live" && rowCount > 0, LIVE_BAND_MS)
+
+  /** Time under the pointer, from the frame's lines. */
+  function timeAt(clientX: number, clientY: number): number | null {
+    const node = plotRef.current
+    const rect = node?.getBoundingClientRect()
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return null
+    }
+    return pointerTime(
+      lines,
+      lineS,
+      (clientX - rect.left) / rect.width,
+      (clientY - rect.top) / rect.height
     )
   }
 
+  /** Moves the wave window so `time` sits at 25%, keeping its span. No history. */
+  function follow(time: number) {
+    const span = windowSpan(store.getState().window)
+    const next = windowAt(time, span, now(), WAVE_ANCHOR)
+    if (next) {
+      actions.setWindow(next)
+    }
+  }
+
+  function dragTo(time: number) {
+    const drag = dragRef.current
+    if (!drag) {
+      return
+    }
+    const at = performance.now()
+    if (at - drag.last >= DRAG_MS) {
+      drag.last = at
+      drag.pending = null
+      follow(time)
+      return
+    }
+    drag.pending = time
+    if (drag.timer === 0) {
+      drag.timer = window.setTimeout(
+        () => {
+          const current = dragRef.current
+          if (!current) {
+            return
+          }
+          current.timer = 0
+          if (current.pending !== null) {
+            current.last = performance.now()
+            follow(current.pending)
+            current.pending = null
+          }
+        },
+        DRAG_MS - (at - drag.last)
+      )
+    }
+  }
+
+  function endDrag(pointer: number) {
+    const drag = dragRef.current
+    if (!drag || drag.pointer !== pointer) {
+      return
+    }
+    window.clearTimeout(drag.timer)
+    if (drag.pending !== null) {
+      follow(drag.pending)
+    }
+    dragRef.current = null
+    const node = plotRef.current
+    if (node?.hasPointerCapture(pointer)) {
+      node.releasePointerCapture(pointer)
+    }
+  }
+
+  const clock = now()
+  const edges = windowEdges(waveWindow, clock)
+  const band = bandSegments(lines, lineS, edges.t0, edges.t1)
+  const ticks = [
+    { kind: "reference", mark: markAt(lines, lineS, event?.reference?.time) },
+    { kind: "origin", mark: markAt(lines, lineS, event?.origin?.time) },
+  ].flatMap((item) => (item.mark ? [{ kind: item.kind, ...item.mark }] : []))
   const elapsed = arrivedAt === 0 ? 0 : (performance.now() - arrivedAt) / 1000
   const offset =
-    showNow && heli && nowOrigin !== null
-      ? nowOffset(nowOrigin, elapsed, heli.lineS)
+    showNow && layout && nowOrigin !== null
+      ? nowOffset(nowOrigin, elapsed, layout.lineS)
       : null
   const step = labelStep(rowCount > 0 ? plotHeight / rowCount : 0)
-
-  function atPointer(event: {
-    clientX: number
-    clientY: number
-    currentTarget: HTMLDivElement
-  }): { x: number; y: number; time: number } | null {
-    const layout = frame?.helicorder
-    const count = frame?.rows.length ?? 0
-    const rect = event.currentTarget.getBoundingClientRect()
-    if (!layout || count === 0 || rect.width <= 0 || rect.height <= 0) {
-      return null
-    }
-    const fraction = (event.clientX - rect.left) / rect.width
-    const row = Math.min(
-      count - 1,
-      Math.max(0, Math.floor(((event.clientY - rect.top) / rect.height) * count))
-    )
-    const start = layout.lines[row]
-    if (start === undefined || !(layout.lineS > 0)) {
-      return null
-    }
-    return {
-      x: event.clientX - rect.left,
-      y: event.clientY - rect.top,
-      time: lineTime(start, fraction, layout.lineS),
-    }
-  }
+  const rowPct = rowCount > 0 ? 100 / rowCount : 0
 
   return (
     <div
       data-heli
       data-arrived={arrivedAt}
+      data-channel={channelKey ?? ""}
       className="flex h-full min-h-0 flex-col"
     >
-      <div className="flex h-[30px] shrink-0 items-center gap-2 border-b bg-panel px-2">
-        <span data-ui="label" className="text-xs text-muted-foreground">
-          {t("heli.channel")}
-        </span>
-        <Menu.Root>
-          <Menu.Trigger
+      <div className="flex h-[30px] shrink-0 items-center gap-1 border-b bg-panel px-2">
+        {toolbarStart}
+        <ChannelSelect
+          channel={channelKey}
+          stations={stations}
+          rows={rows.map((row) => row.nslc)}
+          onPick={(nslc) => actions.setHeli({ nslc, follow: false })}
+        />
+        <label
+          data-ui="control"
+          title={t("heli.follow_tip")}
+          className="flex h-[22px] shrink-0 items-center gap-1 px-1 whitespace-nowrap text-muted-foreground"
+        >
+          <input
+            type="checkbox"
+            data-heli-follow
+            className="size-3 accent-[var(--accent)]"
+            checked={heli.follow}
+            onChange={(change) =>
+              actions.setHeli({ follow: change.target.checked })
+            }
+          />
+          {t("heli.follow")}
+        </label>
+        <ChoiceMenu
+          data="line"
+          label={t("heli.line_length")}
+          value={heli.line_s}
+          choices={LINE_SECONDS}
+          text={(seconds) =>
+            fill(t("heli.minutes"), { n: String(seconds / 60) })
+          }
+          onChoose={(seconds) => actions.setHeli({ line_s: seconds })}
+        />
+        <ChoiceMenu
+          data="span"
+          label={t("heli.span")}
+          value={heli.span_h}
+          choices={SPAN_HOURS}
+          text={(hours) => fill(t("heli.hours"), { n: String(hours) })}
+          onChoose={(hours) => actions.setHeli({ span_h: hours })}
+        />
+        <Button
+          data-ui="control"
+          data-heli-scroll="back"
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("heli.back")}
+          title={t("heli.back")}
+          onClick={() => scroll(-1)}
+        >
+          <ChevronLeftIcon />
+        </Button>
+        <span title={heli.end === null ? t("heli.at_now") : t("heli.forward")}>
+          <Button
             data-ui="control"
-            data-heli-channel
-            className={buttonVariants({ variant: "outline", size: "xs" })}
+            data-heli-scroll="forward"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={t("heli.forward")}
+            disabled={heli.end === null}
+            onClick={() => scroll(1)}
           >
-            {channelName(channel)}
-          </Menu.Trigger>
-          <Menu.Portal>
-            <Menu.Positioner>
-              <Menu.Popup className="z-50 max-h-72 min-w-40 overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-md">
-                {stations.map((station) => {
-                  const id = `${station.id.net}.${station.id.sta}`
-                  return (
-                    <Menu.Group key={id}>
-                      <Menu.GroupLabel className="max-w-64 truncate px-2 pt-1 text-[10px] text-muted-foreground">
-                        {id}
-                        {station.name ? ` ${station.name}` : ""}
-                      </Menu.GroupLabel>
-                      {station.channels.map((item) => {
-                        const nslc: Nslc = {
-                          net: station.id.net,
-                          sta: station.id.sta,
-                          loc: item.loc,
-                          cha: item.cha,
-                        }
-                        return (
-                          <Menu.Item
-                            key={`${id}.${item.loc}.${item.cha}`}
-                            className="cursor-default rounded-md px-2 py-1 text-xs outline-none data-highlighted:bg-muted"
-                            onClick={() => onPick(nslc)}
-                          >
-                            {channelName(nslc)}
-                          </Menu.Item>
-                        )
-                      })}
-                    </Menu.Group>
-                  )
-                })}
-              </Menu.Popup>
-            </Menu.Positioner>
-          </Menu.Portal>
-        </Menu.Root>
-        <span data-ui="label" className="text-xs text-muted-foreground">
-          {t("heli.line_length")}
+            <ChevronRightIcon />
+          </Button>
         </span>
-        <Menu.Root>
-          <Menu.Trigger
+        {heli.end !== null ? (
+          <Button
             data-ui="control"
-            className={buttonVariants({ variant: "outline", size: "xs" })}
+            data-heli-now
+            size="xs"
+            variant="ghost"
+            title={t("heli.now_tip")}
+            onClick={() => actions.setHeli({ end: null })}
           >
-            {fill(t("heli.minutes"), { n: String(lineMinutes) })}
-          </Menu.Trigger>
-          <Menu.Portal>
-            <Menu.Positioner>
-              <Menu.Popup className="z-50 min-w-28 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md">
-                {LINE_MINUTES.map((minutes) => (
-                  <Menu.Item
-                    key={minutes}
-                    className="cursor-default rounded-md px-2 py-1 text-xs outline-none data-highlighted:bg-muted"
-                    onClick={() => setLineMinutes(minutes)}
-                  >
-                    {fill(t("heli.minutes"), { n: String(minutes) })}
-                  </Menu.Item>
-                ))}
-              </Menu.Popup>
-            </Menu.Positioner>
-          </Menu.Portal>
-        </Menu.Root>
-        <span data-ui="label" className="text-xs text-muted-foreground">
-          {t("heli.span")}
-        </span>
-        <Menu.Root>
-          <Menu.Trigger
-            data-ui="control"
-            className={buttonVariants({ variant: "outline", size: "xs" })}
-          >
-            {fill(t("heli.hours"), { n: String(spanHours) })}
-          </Menu.Trigger>
-          <Menu.Portal>
-            <Menu.Positioner>
-              <Menu.Popup className="z-50 min-w-24 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md">
-                {SPAN_HOURS.map((hours) => (
-                  <Menu.Item
-                    key={hours}
-                    className="cursor-default rounded-md px-2 py-1 text-xs outline-none data-highlighted:bg-muted"
-                    onClick={() => setSpanHours(hours)}
-                  >
-                    {fill(t("heli.hours"), { n: String(hours) })}
-                  </Menu.Item>
-                ))}
-              </Menu.Popup>
-            </Menu.Positioner>
-          </Menu.Portal>
-        </Menu.Root>
+            {t("heli.now")}
+          </Button>
+        ) : null}
+        <FilterControl
+          scope="heli"
+          filter={heli.filter}
+          onFilter={(filter) => actions.setHeli({ filter })}
+        />
+        <div className="min-w-0 flex-1" />
+        {toolbarEnd}
       </div>
-      {jobBar}
-      <div className="flex min-h-0 flex-1">
-        <div className="relative w-[72px] shrink-0 border-r">
-          {frame && plotHeight > 0
-            ? frame.rows.map((row, index) => {
-                if (index % step !== 0) {
-                  return null
-                }
-                const centre = ((index + 0.5) / rowCount) * plotHeight
-                const top = Math.max(
-                  0,
-                  Math.min(plotHeight - LABEL_PX, centre - LABEL_PX / 2)
-                )
-                return (
-                  <span
-                    key={`${index}-${row.label}`}
-                    data-ui="label"
-                    className="absolute left-0 max-w-full truncate px-1 text-[10px] leading-[10px] text-muted-foreground"
-                    style={{ top }}
-                  >
-                    {row.label}
-                  </span>
-                )
-              })
-            : null}
+      {channelKey === null ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <p data-heli-empty className="text-muted-foreground">
+            {t("heli.waiting")}
+          </p>
         </div>
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div
-            ref={plotRef}
-            data-plot
-            className="relative min-h-0 flex-1"
-            onPointerMove={(event) => {
-              setHover(atPointer(event))
-            }}
-            onPointerLeave={() => setHover(null)}
-            onClick={(event) => {
-              if (event.button !== 0) {
-                return
-              }
-              const hit = atPointer(event)
-              if (hit) {
-                onOpenWaves(hit.time)
-              }
-            }}
-          >
-            <HelicorderCanvas
-              frame={frame}
-              onDrawn={(drawn) => {
-                void engine.frameDrawn(drawn)
-              }}
-              onWidth={(device, css) => {
-                setWidth((current) =>
-                  current.device === device && current.css === css
-                    ? current
-                    : { device, css }
-                )
-              }}
-            />
-            {frame && confirmedGap(frame) ? (
-              <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-6">
-                <p
-                  data-ui="label"
-                  data-heli-empty
-                  className="max-w-sm rounded-md bg-background/85 px-3 py-2 text-center text-sm text-muted-foreground"
-                >
-                  {fill(t("heli.no_data"), { channel: channelName(channel) })}
-                </p>
-              </div>
-            ) : null}
-            {offset !== null && heli && showNow && heli.nowLine !== null ? (
-              <div
-                ref={nowRef}
-                data-now
-                className="pointer-events-none absolute z-10 w-px bg-foreground"
-                style={{
-                  left: `${(offset / heli.lineS) * 100}%`,
-                  top: `${(heli.nowLine / rowCount) * 100}%`,
-                  height: `${100 / rowCount}%`,
-                }}
-              />
-            ) : null}
-            {hover ? (
-              <div
-                className="pointer-events-none absolute z-20 rounded-md border bg-popover px-2 py-1 text-[11px] whitespace-nowrap text-popover-foreground"
-                style={{
-                  left: Math.max(
-                    4,
-                    Math.min(
-                      hover.x + 12,
-                      Math.max(4, (plotRef.current?.clientWidth ?? 180) - 88)
-                    )
-                  ),
-                  top: Math.max(
-                    4,
-                    Math.min(
-                      hover.y + 12,
-                      Math.max(4, (plotRef.current?.clientHeight ?? 40) - 28)
-                    )
-                  ),
-                }}
-              >
-                {formatClock(hover.time, offsetSeconds)}
-              </div>
-            ) : null}
-          </div>
-          <div className="relative h-[20px] shrink-0">
-            {heli && heli.lineS > 0
-              ? frame?.ticks.map((tick) => {
-                  const at = (tick.t / heli.lineS) * 100
-                  if (at < 0 || at > 100) {
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          <div className="relative w-[72px] shrink-0 border-r">
+            {frame && plotHeight > 0
+              ? frame.rows.map((row, index) => {
+                  if (index % step !== 0) {
                     return null
                   }
+                  const centre = ((index + 0.5) / rowCount) * plotHeight
+                  const top = Math.max(
+                    0,
+                    Math.min(plotHeight - LABEL_PX, centre - LABEL_PX / 2)
+                  )
                   return (
-                    <div
-                      key={`${tick.t}-${tick.major ? "m" : "n"}`}
-                      className={cn(
-                        "absolute top-0 h-full border-l",
-                        tick.major
-                          ? "border-foreground/30"
-                          : "border-foreground/10"
-                      )}
-                      style={{ left: `${at}%` }}
+                    <span
+                      key={`${index}-${row.label}`}
+                      data-ui="label"
+                      className="absolute left-0 max-w-full truncate px-0.5 font-mono text-[10px] leading-[10px] text-muted-foreground tabular-nums"
+                      style={{ top }}
                     >
-                      {tick.label && at <= 97 ? (
-                        <span
-                          data-ui="label"
-                          data-tick
-                          className="absolute top-0 left-1 text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
-                        >
-                          {tick.label}
-                        </span>
-                      ) : null}
-                    </div>
+                      {row.label}
+                    </span>
                   )
                 })
               : null}
           </div>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <div
+              ref={plotRef}
+              data-plot
+              className="relative min-h-0 flex-1 cursor-crosshair touch-none"
+              onPointerDown={(down) => {
+                if (down.button !== 0) {
+                  return
+                }
+                const time = timeAt(down.clientX, down.clientY)
+                if (time === null) {
+                  return
+                }
+                down.preventDefault()
+                down.currentTarget.setPointerCapture(down.pointerId)
+                dragRef.current = {
+                  pointer: down.pointerId,
+                  last: performance.now(),
+                  pending: null,
+                  timer: 0,
+                }
+                actions.goTo(time, now(), WAVE_ANCHOR)
+              }}
+              onPointerMove={(move) => {
+                const time = timeAt(move.clientX, move.clientY)
+                if (time === null) {
+                  return
+                }
+                actions.setCursor({ t: time, nslc: channelKey })
+                if (dragRef.current?.pointer === move.pointerId) {
+                  dragTo(time)
+                }
+              }}
+              onPointerUp={(up) => endDrag(up.pointerId)}
+              onPointerCancel={(cancel) => endDrag(cancel.pointerId)}
+              onPointerLeave={() => {
+                if (!dragRef.current) {
+                  actions.setCursor(null)
+                }
+              }}
+            >
+              <WaveCanvas
+                mode="helicorder"
+                frame={frame}
+                onDrawn={(drawn) => {
+                  void engine.frameDrawn(drawn).catch(() => undefined)
+                }}
+                onWidth={(device, css) => {
+                  setWidth((current) =>
+                    current.device === device && current.css === css
+                      ? current
+                      : { device, css }
+                  )
+                }}
+              />
+              {band.map((segment) => (
+                <div
+                  key={segment.line}
+                  data-heli-band={segment.line}
+                  aria-hidden
+                  className="pointer-events-none absolute z-10 min-w-[2px] border-x border-accent/70 bg-accent/20"
+                  style={{
+                    left: `${segment.x0 * 100}%`,
+                    width: `${(segment.x1 - segment.x0) * 100}%`,
+                    top: `${segment.line * rowPct}%`,
+                    height: `${rowPct}%`,
+                  }}
+                />
+              ))}
+              {ticks.map((tick) => (
+                <div
+                  key={tick.kind}
+                  data-heli-tick={tick.kind}
+                  aria-hidden
+                  className={cn(
+                    "pointer-events-none absolute z-10 w-[3px] -translate-x-1/2",
+                    tick.kind === "origin"
+                      ? "bg-accent"
+                      : "border border-accent bg-transparent"
+                  )}
+                  style={{
+                    left: `${tick.x * 100}%`,
+                    top: `${tick.line * rowPct}%`,
+                    height: `${rowPct}%`,
+                    minHeight: 6,
+                  }}
+                />
+              ))}
+              {frame && confirmedGap(frame) ? (
+                <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-6">
+                  <p
+                    data-ui="label"
+                    data-heli-nodata
+                    className="max-w-sm rounded-[3px] bg-background/85 px-3 py-2 text-center text-muted-foreground"
+                  >
+                    {fill(t("heli.no_data"), {
+                      channel: channelText(channelKey),
+                    })}
+                  </p>
+                </div>
+              ) : null}
+              {offset !== null &&
+              layout &&
+              showNow &&
+              layout.nowLine !== null ? (
+                <div
+                  ref={nowRef}
+                  data-now
+                  className="pointer-events-none absolute z-10 w-px bg-foreground"
+                  style={{
+                    left: `${(offset / layout.lineS) * 100}%`,
+                    top: `${layout.nowLine * rowPct}%`,
+                    height: `${rowPct}%`,
+                  }}
+                />
+              ) : null}
+            </div>
+            <div className="relative h-[20px] shrink-0">
+              {layout && layout.lineS > 0
+                ? frame?.ticks.map((tick) => {
+                    const at = (tick.t / layout.lineS) * 100
+                    if (at < 0 || at > 100) {
+                      return null
+                    }
+                    return (
+                      <div
+                        key={`${tick.t}-${tick.major ? "m" : "n"}`}
+                        className={cn(
+                          "absolute top-0 h-full border-l",
+                          tick.major
+                            ? "border-foreground/30"
+                            : "border-foreground/10"
+                        )}
+                        style={{ left: `${at}%` }}
+                      >
+                        {tick.label && at <= 97 ? (
+                          <span
+                            data-ui="label"
+                            data-tick
+                            className="absolute top-0 left-1 font-mono text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
+                          >
+                            {tick.label}
+                          </span>
+                        ) : null}
+                      </div>
+                    )
+                  })
+                : null}
+            </div>
+          </div>
         </div>
-      </div>
+      )}
     </div>
+  )
+}
+
+const TRIGGER = cn(
+  buttonVariants({ variant: "ghost", size: "xs" }),
+  "font-mono tabular-nums data-popup-open:bg-raised"
+)
+
+function ChannelSelect({
+  channel,
+  stations,
+  rows,
+  onPick,
+}: {
+  channel: string | null
+  stations: Station[]
+  rows: string[]
+  onPick: (nslc: string) => void
+}) {
+  const { t } = useLocale()
+  const groups =
+    stations.length > 0
+      ? stations.map((station) => ({
+          id: `${station.id.net}.${station.id.sta}`,
+          name: station.name,
+          channels: station.channels.map((item) =>
+            nslcKey({
+              net: station.id.net,
+              sta: station.id.sta,
+              loc: item.loc,
+              cha: item.cha,
+            })
+          ),
+        }))
+      : [{ id: "", name: "", channels: rows }]
+  return (
+    <Menu.Root>
+      <Menu.Trigger
+        data-ui="control"
+        data-heli-channel
+        aria-label={t("heli.channel")}
+        title={t("heli.channel")}
+        className={cn(TRIGGER, "max-w-44 border-border")}
+      >
+        <span className="truncate">
+          {channel ? channelText(channel) : t("heli.channel_none")}
+        </span>
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Positioner align="start" sideOffset={2} className="z-50">
+          <Menu.Popup className={cn(MENU_POPUP, "max-h-80 overflow-y-auto")}>
+            {groups.map((group) => (
+              <Menu.Group key={group.id || "rows"}>
+                {group.id ? (
+                  <Menu.GroupLabel
+                    className={cn(MENU_LABEL, "max-w-64 truncate")}
+                  >
+                    <span className="font-mono">{group.id}</span>
+                    {group.name && group.name !== group.id.split(".")[1]
+                      ? ` ${group.name}`
+                      : ""}
+                  </Menu.GroupLabel>
+                ) : null}
+                {group.channels.map((nslc) => (
+                  <Menu.Item
+                    key={nslc}
+                    data-heli-channel-item={nslc}
+                    className={MENU_ITEM}
+                    onClick={() => onPick(nslc)}
+                  >
+                    <span className="w-3 text-center">
+                      {nslc === channel ? "✓" : ""}
+                    </span>
+                    <span className="font-mono">{channelText(nslc)}</span>
+                  </Menu.Item>
+                ))}
+              </Menu.Group>
+            ))}
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
+  )
+}
+
+function ChoiceMenu({
+  data,
+  label,
+  value,
+  choices,
+  text,
+  onChoose,
+}: {
+  data: string
+  label: string
+  value: number
+  choices: number[]
+  text: (value: number) => string
+  onChoose: (value: number) => void
+}) {
+  return (
+    <Menu.Root>
+      <Menu.Trigger
+        data-ui="control"
+        data-heli-choice={data}
+        aria-label={`${label}: ${text(value)}`}
+        title={label}
+        className={TRIGGER}
+      >
+        {text(value)}
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Positioner align="start" sideOffset={2} className="z-50">
+          <Menu.Popup className={MENU_POPUP}>
+            <div className={MENU_LABEL}>{label}</div>
+            {choices.map((choice) => (
+              <Menu.Item
+                key={choice}
+                data-heli-choice-item={choice}
+                className={MENU_ITEM}
+                onClick={() => onChoose(choice)}
+              >
+                <span className="w-3 text-center">
+                  {choice === value ? "✓" : ""}
+                </span>
+                <span className="font-mono tabular-nums">{text(choice)}</span>
+              </Menu.Item>
+            ))}
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
   )
 }

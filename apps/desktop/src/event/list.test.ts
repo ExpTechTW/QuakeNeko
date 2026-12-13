@@ -1,0 +1,195 @@
+import { describe, expect, it } from "vitest"
+
+import type { PickItem, WorkspaceEvent } from "@/engine/client.ts"
+import {
+  dirtyNumbers,
+  eventChips,
+  eventListRows,
+  unassociatedRows,
+} from "./list.ts"
+
+function item(extra: Partial<WorkspaceEvent> = {}): WorkspaceEvent {
+  return {
+    id: "e1",
+    number: 1,
+    time: null,
+    lat: null,
+    lon: null,
+    depth_km: null,
+    magnitude: null,
+    quality: null,
+    n_picks: 0,
+    n_stations: 0,
+    located: false,
+    origin_stale: false,
+    dirty: false,
+    edited: false,
+    reference: null,
+    auto_id: null,
+    path: null,
+    ...extra,
+  }
+}
+
+function pick(extra: Partial<PickItem> = {}): PickItem {
+  return {
+    id: "p1",
+    event_id: null,
+    nslc: "TW.NACB..BHZ",
+    phase: "P",
+    time: 100,
+    uncertainty: null,
+    weight: 0,
+    polarity: "",
+    source: "Automatic",
+    method: "PhaseNet",
+    probability: 0.87,
+    ...extra,
+  }
+}
+
+describe("eventChips", () => {
+  it("marks an unlocated event, never also stale", () => {
+    expect(eventChips(item({ origin_stale: true }))).toEqual(["unlocated"])
+  })
+
+  it("marks a located event stale only when its origin is", () => {
+    expect(eventChips(item({ located: true }))).toEqual([])
+    expect(eventChips(item({ located: true, origin_stale: true }))).toEqual([
+      "stale",
+    ])
+  })
+
+  it("draws dirty, catalogue and automatic in that order", () => {
+    expect(
+      eventChips(
+        item({
+          located: true,
+          dirty: true,
+          reference: "cwa2024001",
+          auto_id: "a1",
+        })
+      )
+    ).toEqual(["dirty", "catalog", "auto"])
+  })
+})
+
+describe("eventListRows", () => {
+  it("orders rows by number and marks the current one", () => {
+    const rows = eventListRows({
+      current_id: "e2",
+      events: [
+        item({ id: "e3", number: 3 }),
+        item({ id: "e1", number: 1 }),
+        item({ id: "e2", number: 2, dirty: true }),
+      ],
+    })
+    expect(rows.map((row) => row.label)).toEqual(["#1", "#2", "#3"])
+    expect(rows.map((row) => row.current)).toEqual([false, true, false])
+    expect(rows[1]?.dirty).toBe(true)
+  })
+
+  it("formats magnitude, depth, quality and counts", () => {
+    const [row] = eventListRows({
+      current_id: "e1",
+      events: [
+        item({
+          time: 1_700_000_000,
+          located: true,
+          depth_km: 14.4,
+          magnitude: { value: 4.624, type: "ML" },
+          quality: "B",
+          n_picks: 12,
+          n_stations: 7,
+        }),
+      ],
+    })
+    expect(row).toMatchObject({
+      time: 1_700_000_000,
+      magnitude: "M4.6",
+      magnitudeTitle: "ML 4.62",
+      depth: "14 km",
+      quality: "B",
+      picks: 12,
+      stations: 7,
+      chips: [],
+    })
+  })
+
+  it("shows dashes for what the event does not have yet", () => {
+    const [row] = eventListRows({
+      current_id: "e1",
+      events: [
+        item({ magnitude: { value: Number.NaN, type: "ML" }, quality: "" }),
+      ],
+    })
+    expect(row).toMatchObject({
+      time: null,
+      magnitude: "—",
+      magnitudeTitle: null,
+      depth: "—",
+      quality: "—",
+      chips: ["unlocated"],
+    })
+  })
+})
+
+describe("unassociatedRows", () => {
+  it("lists only picks without an event, earliest first", () => {
+    const rows = unassociatedRows({
+      other_picks: [
+        pick({ id: "a", time: 30, nslc: "TW.SSLB..HHN", phase: "S" }),
+        pick({ id: "b", time: 10, event_id: "e2" }),
+        pick({ id: "c", time: 20, method: "STA/LTA", probability: null }),
+        pick({ id: "d", time: 20, nslc: "TW.ELD..EHZ" }),
+      ],
+    })
+    expect(rows.map((row) => row.id)).toEqual(["c", "d", "a"])
+    expect(rows[0]).toEqual({
+      id: "c",
+      nslc: "TW.NACB..BHZ",
+      code: "NACB",
+      component: "Z",
+      phase: "P",
+      time: 20,
+      method: "STA/LTA",
+      probability: null,
+    })
+    expect(rows[2]).toMatchObject({ code: "SSLB", component: "N", phase: "S" })
+  })
+
+  it("puts picks without a finite time last", () => {
+    const rows = unassociatedRows({
+      other_picks: [
+        pick({ id: "x", time: Number.NaN }),
+        pick({ id: "y", time: 5 }),
+      ],
+    })
+    expect(rows.map((row) => row.id)).toEqual(["y", "x"])
+  })
+})
+
+describe("dirtyNumbers", () => {
+  const view = {
+    current_id: "e1",
+    dirty: true,
+    events: [
+      item({ id: "e3", number: 3, dirty: true }),
+      item({ id: "e1", number: 1 }),
+      item({ id: "e2", number: 2 }),
+    ],
+  }
+
+  it("counts the view's own flag for the current event", () => {
+    expect(dirtyNumbers(view, null)).toEqual([1, 3])
+  })
+
+  it("keeps to the ids asked about", () => {
+    expect(dirtyNumbers(view, ["e2", "e3"])).toEqual([3])
+    expect(dirtyNumbers(view, ["e2"])).toEqual([])
+  })
+
+  it("has nothing to lose without a view", () => {
+    expect(dirtyNumbers(null, null)).toEqual([])
+  })
+})

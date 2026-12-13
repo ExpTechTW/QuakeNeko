@@ -12,17 +12,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
     DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
-    HelicorderSpec, LinkPhase, PickMethod, RowKind, RowSpec, SourceConfig, TimeWindow,
-    ViewportSpec, decode_frame, taiwan_bhz,
+    ExportFormat, HelicorderSpec, LinkPhase, MonitorSettings, PickMethod, RowKind, RowSpec,
+    SourceConfig, TimeWindow, ViewportSpec, decode_frame, taiwan_bhz, validate_replay,
 };
 use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, NetClock, NetClockHandle};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{Manager, RunEvent};
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[cfg(feature = "bridge")]
 mod bridge;
+mod nap;
+mod updater;
+mod version;
 
 /// Smoke mode gives the page this long to draw a frame.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,6 +46,8 @@ enum Mode {
     Record,
     /// Run the 2026-11-08 event through the real shell, then exit.
     Eventcheck,
+    /// Offline MiniSEED file-analysis window (independent of the live stream).
+    File,
 }
 
 struct Shell {
@@ -66,9 +71,19 @@ struct Shell {
     status_notice: Mutex<Option<Value>>,
     /// Latest catalogue. The first one usually arrives before the page subscribes.
     catalog_notice: Mutex<Option<Value>>,
+    /// Latest event-folder listing, sent once at startup and after each save.
+    saved_notice: Mutex<Option<Value>>,
+    /// Latest auto monitor state. The first one is sent before the page subscribes.
+    monitor_notice: Mutex<Option<Value>>,
+    /// Latest automatic event list, sent at startup and on every change.
+    auto_events_notice: Mutex<Option<Value>>,
+    monitor_picks_notice: Mutex<Option<Value>>,
+    monitor_circles_notice: Mutex<Option<Value>>,
+    mseed_notice: Mutex<Option<Value>>,
     received: AtomicU64,
     drawn: AtomicU64,
     forwarder: Mutex<Option<JoinHandle<()>>>,
+    events_dir: Option<PathBuf>,
     mode: Mode,
     stop: Arc<AtomicBool>,
 }
@@ -215,6 +230,11 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "type": "catalog",
             "catalog": view,
         })),
+        EngineEvent::SavedEvents(view) => Some(json!({
+            "type": "saved_events",
+            "dir": view.dir,
+            "items": view.items,
+        })),
         EngineEvent::Stats(stats) => Some(json!({
             "type": "stats",
             "packets_per_s": stats.packets_per_s,
@@ -230,18 +250,48 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "type": "problem",
             "message": message,
         })),
+        EngineEvent::Monitor(view) => Some(json!({
+            "type": "monitor",
+            "monitor": view,
+        })),
+        EngineEvent::AutoEvents(items) => Some(json!({
+            "type": "auto_events",
+            "items": items,
+        })),
+        EngineEvent::MonitorAlert(item) => Some(json!({
+            "type": "monitor_alert",
+            "event": item,
+        })),
+        EngineEvent::MonitorScan(scan) => Some(json!({
+            "type": "monitor_scan",
+            "scan": scan,
+        })),
+        EngineEvent::MonitorPicks(picks) => Some(json!({
+            "type": "monitor_picks",
+            "picks": picks,
+        })),
+        EngineEvent::MonitorCircles(circles) => Some(json!({
+            "type": "monitor_circles",
+            "circles": circles,
+        })),
+        EngineEvent::MseedLoaded(mseed) => Some(json!({
+            "type": "mseed_loaded",
+            "mseed": mseed,
+        })),
     }
 }
 
-/// The engine's own viewport for fetching an event's window. Nothing draws it,
+/// The engine's own viewport for fetching the event's scope. Nothing draws it,
 /// so its frames stay out of the page and of the frame counts.
-const ANALYZE_VIEWPORT: &str = "analyze";
+const ANALYZE_VIEWPORT: &str = qn_engine::SCOPE_VIEWPORT;
 
 fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
     if count {
-        if let Ok((meta, _)) = decode_frame(&bytes) {
-            let internal = meta.viewport == ANALYZE_VIEWPORT;
-            lock(&shell.frames_by_id).insert(meta.viewport, bytes.clone());
+        if let Some(viewport) = qn_engine::frame_viewport_id(&bytes) {
+            let internal = viewport == ANALYZE_VIEWPORT;
+            if shell.mode != Mode::Normal || cfg!(test) {
+                lock(&shell.frames_by_id).insert(viewport, bytes.clone());
+            }
             if internal {
                 return;
             }
@@ -275,9 +325,18 @@ fn publish_notice(shell: &Shell, notice: Value) {
         Some("problem") => *lock(&shell.problem_notice) = Some(notice.clone()),
         Some("status") => *lock(&shell.status_notice) = Some(notice.clone()),
         Some("catalog") => *lock(&shell.catalog_notice) = Some(notice.clone()),
+        Some("saved_events") => *lock(&shell.saved_notice) = Some(notice.clone()),
+        Some("monitor") => *lock(&shell.monitor_notice) = Some(notice.clone()),
+        Some("auto_events") => *lock(&shell.auto_events_notice) = Some(notice.clone()),
+        Some("monitor_picks") => *lock(&shell.monitor_picks_notice) = Some(notice.clone()),
+        Some("monitor_circles") => *lock(&shell.monitor_circles_notice) = Some(notice.clone()),
+        Some("mseed_loaded") => *lock(&shell.mseed_notice) = Some(notice.clone()),
         _ => {}
     }
-    *lock(&shell.last_notice) = Some(notice.clone());
+    // An alert is said once: a page that subscribes later must not raise it again.
+    if notice.get("type").and_then(Value::as_str) != Some("monitor_alert") {
+        *lock(&shell.last_notice) = Some(notice.clone());
+    }
     let channel = lock(&shell.notices).clone();
     let output = lock(&shell.output).clone();
     match (channel, output) {
@@ -348,29 +407,43 @@ fn print_realcheck(shell: &Shell) -> i32 {
 }
 
 impl Shell {
-    fn start(mode: Mode, data_dir: Option<PathBuf>) -> Result<Self, String> {
+    fn start(
+        mode: Mode,
+        data_dir: Option<PathBuf>,
+        events_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let (clock_handle, clock) = match mode {
-            Mode::Smoke => {
+            Mode::Smoke | Mode::File => {
                 let clock: Arc<dyn EngineClock> = NetClock::system();
                 (None, clock)
             }
             Mode::Normal | Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck => {
-                let handle = NetClock::spawn(EXPTECH_NTP, DEFAULT_SYNC_INTERVAL);
+                let ntp = bridge_override("QN_NTP_SERVER");
+                let handle =
+                    NetClock::spawn(ntp.as_deref().unwrap_or(EXPTECH_NTP), DEFAULT_SYNC_INTERVAL);
                 let clock: Arc<dyn EngineClock> = handle.clock.clone();
                 (Some(handle), clock)
             }
         };
         let mut config = EngineConfig {
             data_dir,
+            events_dir: events_dir.clone(),
+            offline: mode == Mode::File,
             ..EngineConfig::default()
         };
-        if matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck) {
-            // Smoke stays offline. Record and eventcheck read waveforms from
+        if matches!(
+            mode,
+            Mode::Smoke | Mode::Record | Mode::Eventcheck | Mode::File
+        ) {
+            // Smoke/File stay offline. Record and eventcheck read waveforms from
             // EarthScope and do not call the USGS catalogue.
             config.catalog_url = Some("http://127.0.0.1:1".into());
         }
+        if let Some(url) = bridge_override("QN_CATALOG_URL") {
+            config.catalog_url = Some(url);
+        }
         let engine = Engine::spawn(config, clock);
-        if mode != Mode::Smoke {
+        if !matches!(mode, Mode::Smoke | Mode::File) {
             engine
                 .send(EngineCommand::Connect(SourceConfig::taiwan()))
                 .map_err(|err| err.to_string())?;
@@ -389,9 +462,16 @@ impl Shell {
             problem_notice: Mutex::new(None),
             status_notice: Mutex::new(None),
             catalog_notice: Mutex::new(None),
+            saved_notice: Mutex::new(None),
+            monitor_notice: Mutex::new(None),
+            auto_events_notice: Mutex::new(None),
+            monitor_picks_notice: Mutex::new(None),
+            monitor_circles_notice: Mutex::new(None),
+            mseed_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
+            events_dir,
             mode,
             stop: Arc::new(AtomicBool::new(false)),
         };
@@ -428,6 +508,50 @@ impl Shell {
 
     fn event_command(&self, cmd: EventCommand) -> Result<(), String> {
         self.send(to_engine(cmd)?)
+    }
+
+    /// `monitor_replay` is for the bridge and the browser harness only: the
+    /// windowed app passes `allow_replay` false and gets an error.
+    pub(crate) fn monitor_command(
+        &self,
+        cmd: MonitorCommand,
+        allow_replay: bool,
+    ) -> Result<(), String> {
+        self.send(monitor_to_engine(cmd, allow_replay)?)
+    }
+
+    pub(crate) fn open_auto_events_dir(&self) -> Result<(), String> {
+        let Some(events_dir) = &self.events_dir else {
+            return Err("auto events directory is not configured".into());
+        };
+        let dir = events_dir.join("auto");
+        std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+        open_in_file_manager(&dir)
+    }
+
+    pub(crate) fn load_mseed(
+        &self,
+        paths: Vec<PathBuf>,
+        append: bool,
+        fallback_stations: Vec<qn_core::Station>,
+    ) -> Result<usize, String> {
+        let count = paths.len();
+        self.send(EngineCommand::LoadMseed {
+            paths,
+            append,
+            fallback_stations,
+        })?;
+        Ok(count)
+    }
+
+    /// Snapshot of stations currently known to this shell (for offline MiniSEED
+    /// windows to inherit live FDSN coordinates and sensitivities).
+    fn stations_snapshot(&self) -> Vec<qn_core::Station> {
+        lock(&self.stations_notice)
+            .as_ref()
+            .and_then(|v| v.get("stations"))
+            .and_then(|s| serde_json::from_value(s.clone()).ok())
+            .unwrap_or_default()
     }
 
     /// Trims `host` and rejects an empty result or one that still contains
@@ -511,15 +635,20 @@ fn spawn_forwarder(shell: &Arc<Shell>) {
     let thread = thread::Builder::new()
         .name("qn-frames".into())
         .spawn(move || {
+            // Held here, beside the notices that start and stop the monitor.
+            let mut nap = nap::AppNap::default();
             while let Ok(event) = events.recv() {
                 if shared.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                match &event {
+                if let EngineEvent::Monitor(view) = &event {
+                    nap.hold(nap::wants_activity(view));
+                }
+                match event {
                     EngineEvent::Frame(_) if shared.mode == Mode::Smoke => {}
-                    EngineEvent::Frame(bytes) => publish_frame(&shared, bytes.clone(), true),
-                    _ => {
-                        if let Some(notice) = notice_json(&shared, &event) {
+                    EngineEvent::Frame(bytes) => publish_frame(&shared, bytes, true),
+                    other => {
+                        if let Some(notice) = notice_json(&shared, &other) {
                             publish_notice(&shared, notice);
                         }
                     }
@@ -559,10 +688,11 @@ fn arm_realcheck(app: &tauri::App, seconds: u64) {
     let handle = app.handle().clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(seconds));
-        let Some(shell) = handle.try_state::<Arc<Shell>>() else {
+        let Some(hub) = handle.try_state::<Arc<ShellHub>>() else {
             handle.exit(1);
             return;
         };
+        let shell = Arc::clone(&hub.live);
         if shell.stop.load(Ordering::SeqCst) {
             return;
         }
@@ -789,10 +919,11 @@ fn arm_record(app: &tauri::App) {
     }
     let handle = app.handle().clone();
     thread::spawn(move || {
-        let Some(shell) = handle.try_state::<Arc<Shell>>() else {
+        let Some(hub) = handle.try_state::<Arc<ShellHub>>() else {
             handle.exit(1);
             return;
         };
+        let shell = Arc::clone(&hub.live);
         let dir = record_dir();
         let live_path = dir.join("live-120s.bin");
         let span_path = dir.join("archive-3h.bin");
@@ -1235,7 +1366,6 @@ fn is_step_error(key: &str) -> bool {
             | "event.no_station_coordinates"
             | "event.no_channels"
             | "event.picker_not_built"
-            | "event.open_analyze_window"
             | "event.unknown_model"
             | "event.no_magnitude"
             | "event.need_picks"
@@ -1279,7 +1409,7 @@ fn current_event(shell: &Shell) -> Option<Value> {
 /// what shows the archive window has settled.
 fn analyze_data_loaded(shell: &Shell) -> bool {
     let frames = lock(&shell.frames_by_id);
-    let Some(bytes) = frames.get("analyze") else {
+    let Some(bytes) = frames.get(ANALYZE_VIEWPORT) else {
         return false;
     };
     let Ok((meta, _)) = decode_frame(bytes) else {
@@ -1360,7 +1490,7 @@ fn wait_event(
             let _ = eventcheck_out(&format!("eventcheck: {step} timed out"));
             return Err(1);
         }
-        if step == "analyze"
+        if step == "autopick"
             && !stations_ready(shell)
             && let Some(message) = station_metadata_error(shell)
         {
@@ -1490,7 +1620,7 @@ fn send_event(shell: &Shell, step: &str, command: EngineCommand) -> Result<(), i
     Ok(())
 }
 
-/// Drives Analyze, PhaseNet, locate and magnitudes on the 2026-11-08 window.
+/// Drives PhaseNet auto-pick, locate and magnitudes on the 2026-11-08 window.
 /// The window stays ordered in, off-screen. The shell was started like the
 /// real app, including the cache directory that holds the extracted models.
 fn arm_eventcheck(app: &tauri::App) {
@@ -1500,51 +1630,57 @@ fn arm_eventcheck(app: &tauri::App) {
     }
     let handle = app.handle().clone();
     thread::spawn(move || {
-        let Some(shell) = handle.try_state::<Arc<Shell>>() else {
-            let _ = eventcheck_out("eventcheck: analyze failed: shell was not ready");
+        let Some(hub) = handle.try_state::<Arc<ShellHub>>() else {
+            let _ = eventcheck_out("eventcheck: startup failed: shell was not ready");
             handle.exit(1);
             return;
         };
+        let shell = Arc::clone(&hub.live);
         let code = run_eventcheck(&shell);
         EXIT_CODE.store(code, Ordering::SeqCst);
         handle.exit(code);
     });
 }
 
+/// Station coordinates arrive after discovery. Auto-pick needs them to group
+/// and associate, so the check waits for them first.
+fn wait_stations(shell: &Shell, deadline: Instant) -> Result<(), i32> {
+    let mut last_log = Instant::now();
+    while !stations_ready(shell) {
+        if let Some(message) = station_metadata_error(shell) {
+            return Err(eventcheck_fail("stations", &message));
+        }
+        if Instant::now() >= deadline {
+            let _ = eventcheck_out("eventcheck: stations timed out");
+            return Err(1);
+        }
+        if last_log.elapsed() >= Duration::from_secs(15) {
+            eprintln!("eventcheck: waiting stations");
+            last_log = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
 fn run_eventcheck(shell: &Shell) -> i32 {
     let started = Instant::now();
     let deadline = started + EVENTCHECK_TIMEOUT;
     let Some((t0, t1)) = event_window() else {
-        return eventcheck_fail("analyze", "could not parse the window");
+        return eventcheck_fail("window", "could not parse the window");
     };
-    if send_event(
-        shell,
-        "analyze",
-        EngineCommand::AnalyzeWindow {
-            channels: event_channels(),
-            t0,
-            t1,
-        },
-    )
-    .is_err()
-    {
+    if wait_stations(shell, deadline).is_err() {
         return 1;
     }
-    if wait_event(shell, deadline, "analyze", |shell, event| {
-        event.get("mode").and_then(Value::as_str) == Some("analyze")
-            && pending_clear(event)
-            && analyze_data_loaded(shell)
-            && stations_ready(shell)
-    })
-    .is_err()
-    {
-        return 1;
-    }
+    // Auto-pick makes the window the scope, waits for the archive, then picks.
     if send_event(
         shell,
         "autopick",
         EngineCommand::AutoPick {
             method: PickMethod::PhaseNet,
+            channels: event_channels(),
+            t0,
+            t1,
         },
     )
     .is_err()
@@ -1599,9 +1735,83 @@ fn frontend_log(level: String, message: String) {
     eprintln!("[frontend {level}] {message}");
 }
 
+/// Manages the live streaming shell (`main` window) alongside any number of
+/// independent offline MiniSEED file-mode windows (`file-*`), so real-time
+/// monitoring stays running in the background while analyzing files.
+struct ShellHub {
+    live: Arc<Shell>,
+    files: Mutex<HashMap<String, Arc<Shell>>>,
+    data_dir: Option<PathBuf>,
+    events_dir: Option<PathBuf>,
+    next_file: AtomicU64,
+}
+
+impl ShellHub {
+    fn new(live: Arc<Shell>, data_dir: Option<PathBuf>, events_dir: Option<PathBuf>) -> Self {
+        Self {
+            live,
+            files: Mutex::new(HashMap::new()),
+            data_dir,
+            events_dir,
+            next_file: AtomicU64::new(1),
+        }
+    }
+
+    fn shell_for(&self, label: &str) -> Result<Arc<Shell>, String> {
+        if label == "main" {
+            return Ok(Arc::clone(&self.live));
+        }
+        lock(&self.files)
+            .get(label)
+            .cloned()
+            .ok_or_else(|| format!("unknown window {label}"))
+    }
+
+    fn create_file_shell(&self) -> Result<(String, Arc<Shell>), String> {
+        let seq = self.next_file.fetch_add(1, Ordering::SeqCst);
+        let label = format!("file-{seq}");
+        let shell = Arc::new(Shell::start(
+            Mode::File,
+            self.data_dir.clone(),
+            self.events_dir.clone(),
+        )?);
+        spawn_forwarder(&shell);
+        lock(&self.files).insert(label.clone(), Arc::clone(&shell));
+        Ok((label, shell))
+    }
+
+    fn remove_file_shell(&self, label: &str) {
+        if let Some(shell) = lock(&self.files).remove(label) {
+            shell.shutdown();
+        }
+    }
+
+    fn import_mseed_paths(
+        &self,
+        label: &str,
+        paths: Vec<PathBuf>,
+        append: bool,
+    ) -> Result<usize, String> {
+        let shell = self.shell_for(label)?;
+        let fallback = self.live.stations_snapshot();
+        shell.load_mseed(paths, append, fallback)
+    }
+
+    fn shutdown_all(&self) {
+        let files: Vec<Arc<Shell>> = lock(&self.files).drain().map(|(_, s)| s).collect();
+        for shell in files {
+            shell.shutdown();
+        }
+        self.live.shutdown();
+    }
+}
+
 #[tauri::command]
-fn engine_info(shell: tauri::State<'_, Arc<Shell>>) -> &'static str {
-    shell.engine_info()
+fn engine_info(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<&'static str, String> {
+    Ok(hub.shell_for(window.label())?.engine_info())
 }
 
 #[tauri::command]
@@ -1609,49 +1819,63 @@ fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-/// Analyze commands the page can send. Pick methods are the two the engine runs.
+/// Event commands the page can send. Pick methods are the two the engine runs.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum EventCommand {
-    AnalyzeWindow {
-        channels: Vec<Nslc>,
-        t0: f64,
-        t1: f64,
+    NewEvent,
+    LoadCatalogEvent {
+        id: String,
     },
-    CloseEvent,
     PlacePick {
         nslc: Nslc,
         phase: Phase,
         time: f64,
     },
     MovePick {
-        nslc: Nslc,
-        phase: Phase,
+        id: String,
         time: f64,
     },
-    SetUncertainty {
-        nslc: Nslc,
+    SetPhase {
+        id: String,
         phase: Phase,
+    },
+    SetUncertainty {
+        id: String,
         uncertainty: f64,
     },
     SetPolarity {
-        nslc: Nslc,
-        phase: Phase,
+        id: String,
         polarity: Polarity,
     },
     SetWeight {
-        nslc: Nslc,
-        phase: Phase,
+        id: String,
         weight: u8,
     },
     DeletePick {
-        nslc: Nslc,
-        phase: Phase,
+        id: String,
     },
+    AssociatePick {
+        id: String,
+    },
+    UnassociatePick {
+        id: String,
+    },
+    SelectEvent {
+        id: String,
+    },
+    RemoveEvent {
+        id: String,
+        keep_picks: bool,
+    },
+    ClearWorkspace,
     Undo,
     Redo,
     AutoPick {
         method: String,
+        channels: Vec<Nslc>,
+        t0: f64,
+        t1: f64,
     },
     Locate {
         model: String,
@@ -1661,61 +1885,60 @@ enum EventCommand {
     CancelJob,
     BuildTables3d,
     RefreshCatalog,
-    AnalyzeCatalogEvent {
+    SaveEvent,
+    OpenEvent {
+        path: String,
+    },
+    ExportEvent {
+        format: ExportFormat,
+    },
+    ListSavedEvents,
+    OpenAutoEvent {
         id: String,
-        channels: Vec<Nslc>,
     },
 }
 
 fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
     let command = match cmd {
-        EventCommand::AnalyzeWindow { channels, t0, t1 } => {
-            EngineCommand::AnalyzeWindow { channels, t0, t1 }
-        }
-        EventCommand::CloseEvent => EngineCommand::CloseEvent,
+        EventCommand::NewEvent => EngineCommand::NewEvent,
+        EventCommand::LoadCatalogEvent { id } => EngineCommand::LoadCatalogEvent { id },
         EventCommand::PlacePick { nslc, phase, time } => {
             EngineCommand::PlacePick { nslc, phase, time }
         }
-        EventCommand::MovePick { nslc, phase, time } => {
-            EngineCommand::MovePick { nslc, phase, time }
+        EventCommand::MovePick { id, time } => EngineCommand::MovePick { id, time },
+        EventCommand::SetPhase { id, phase } => EngineCommand::SetPhase { id, phase },
+        EventCommand::SetUncertainty { id, uncertainty } => {
+            EngineCommand::SetUncertainty { id, uncertainty }
         }
-        EventCommand::SetUncertainty {
-            nslc,
-            phase,
-            uncertainty,
-        } => EngineCommand::SetUncertainty {
-            nslc,
-            phase,
-            uncertainty,
-        },
-        EventCommand::SetPolarity {
-            nslc,
-            phase,
-            polarity,
-        } => EngineCommand::SetPolarity {
-            nslc,
-            phase,
-            polarity,
-        },
-        EventCommand::SetWeight {
-            nslc,
-            phase,
-            weight,
-        } => EngineCommand::SetWeight {
-            nslc,
-            phase,
-            weight,
-        },
-        EventCommand::DeletePick { nslc, phase } => EngineCommand::DeletePick { nslc, phase },
+        EventCommand::SetPolarity { id, polarity } => EngineCommand::SetPolarity { id, polarity },
+        EventCommand::SetWeight { id, weight } => EngineCommand::SetWeight { id, weight },
+        EventCommand::DeletePick { id } => EngineCommand::DeletePick { id },
+        EventCommand::AssociatePick { id } => EngineCommand::AssociatePick { id },
+        EventCommand::UnassociatePick { id } => EngineCommand::UnassociatePick { id },
+        EventCommand::SelectEvent { id } => EngineCommand::SelectEvent { id },
+        EventCommand::RemoveEvent { id, keep_picks } => {
+            EngineCommand::RemoveEvent { id, keep_picks }
+        }
+        EventCommand::ClearWorkspace => EngineCommand::ClearWorkspace,
         EventCommand::Undo => EngineCommand::Undo,
         EventCommand::Redo => EngineCommand::Redo,
-        EventCommand::AutoPick { method } => {
+        EventCommand::AutoPick {
+            method,
+            channels,
+            t0,
+            t1,
+        } => {
             let method = match method.as_str() {
                 "phasenet" => PickMethod::PhaseNet,
                 "sta_lta" => PickMethod::StaLta,
                 _ => return Err(format!("unknown pick method {method}")),
             };
-            EngineCommand::AutoPick { method }
+            EngineCommand::AutoPick {
+                method,
+                channels,
+                t0,
+                t1,
+            }
         }
         EventCommand::Locate {
             model,
@@ -1728,62 +1951,242 @@ fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
         EventCommand::CancelJob => EngineCommand::CancelJob,
         EventCommand::BuildTables3d => EngineCommand::BuildTables3d,
         EventCommand::RefreshCatalog => EngineCommand::RefreshCatalog,
-        EventCommand::AnalyzeCatalogEvent { id, channels } => {
-            EngineCommand::AnalyzeCatalogEvent { id, channels }
-        }
+        EventCommand::SaveEvent => EngineCommand::SaveEvent,
+        EventCommand::OpenEvent { path } => EngineCommand::OpenEvent { path },
+        EventCommand::ExportEvent { format } => EngineCommand::ExportEvent { format },
+        EventCommand::ListSavedEvents => EngineCommand::ListSavedEvents,
+        EventCommand::OpenAutoEvent { id } => EngineCommand::OpenAutoEvent { id },
     };
     Ok(command)
 }
 
-#[tauri::command]
-fn event_command(shell: tauri::State<'_, Arc<Shell>>, cmd: EventCommand) -> Result<(), String> {
-    shell.event_command(cmd)
+/// Auto monitor commands (`MonitorCommand` in `src/engine/client.ts`).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+pub(crate) enum MonitorCommand {
+    #[serde(rename = "monitor_start")]
+    Start,
+    #[serde(rename = "monitor_stop")]
+    Stop,
+    #[serde(rename = "monitor_configure")]
+    Configure(MonitorSettings),
+    #[serde(rename = "monitor_replay")]
+    Replay { t0: f64, t1: f64, speed: f64 },
+    #[serde(rename = "monitor_delete")]
+    Delete { id: String },
+}
+
+/// Checks the arguments the engine would refuse, so the page gets the error.
+fn monitor_to_engine(cmd: MonitorCommand, allow_replay: bool) -> Result<EngineCommand, String> {
+    Ok(match cmd {
+        MonitorCommand::Start => EngineCommand::MonitorStart,
+        MonitorCommand::Stop => EngineCommand::MonitorStop,
+        MonitorCommand::Configure(settings) => {
+            settings.validate()?;
+            EngineCommand::MonitorConfigure(settings)
+        }
+        MonitorCommand::Replay { .. } if !allow_replay => {
+            return Err("monitor_replay is only available from the bridge and the harness".into());
+        }
+        MonitorCommand::Replay { t0, t1, speed } => {
+            validate_replay(t0, t1, speed)?;
+            EngineCommand::MonitorReplay { t0, t1, speed }
+        }
+        MonitorCommand::Delete { id } => {
+            let id = id.trim().to_string();
+            if id.is_empty() {
+                return Err("monitor_delete requires a non-empty event id".into());
+            }
+            EngineCommand::MonitorDeleteAutoEvent { id }
+        }
+    })
+}
+
+fn open_in_file_manager(dir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(dir);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(dir);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("open {}: {err}", dir.display()))
 }
 
 #[tauri::command]
-fn set_viewport(shell: tauri::State<'_, Arc<Shell>>, spec: ViewportSpec) -> Result<(), String> {
-    shell.set_viewport(spec)
+fn monitor_command(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    cmd: MonitorCommand,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.monitor_command(cmd, false)
 }
 
 #[tauri::command]
-fn set_helicorder(shell: tauri::State<'_, Arc<Shell>>, spec: HelicorderSpec) -> Result<(), String> {
-    shell.set_helicorder(spec)
+fn open_auto_events_dir(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.open_auto_events_dir()
 }
 
 #[tauri::command]
-fn remove_viewport(shell: tauri::State<'_, Arc<Shell>>, id: String) -> Result<(), String> {
-    shell.remove_viewport(id)
+fn open_file_window(
+    app: tauri::AppHandle,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<String, String> {
+    let (label, _) = hub.create_file_shell()?;
+    let url = WebviewUrl::App("index.html?mode=file".into());
+    let win = WebviewWindowBuilder::new(&app, &label, url)
+        .title("QuakeNeko — File")
+        .inner_size(1200.0, 780.0)
+        .resizable(true)
+        .build()
+        .map_err(|err| {
+            hub.remove_file_shell(&label);
+            err.to_string()
+        })?;
+    let hub_ref = Arc::clone(hub.inner());
+    let close_label = label.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            hub_ref.remove_file_shell(&close_label);
+        }
+    });
+    Ok(label)
 }
 
 #[tauri::command]
-fn connect(shell: tauri::State<'_, Arc<Shell>>) -> Result<(), String> {
-    shell.connect()
+async fn pick_mseed_files(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    append: Option<bool>,
+) -> Result<usize, String> {
+    let (tx, rx) = mpsc::channel::<Option<Vec<PathBuf>>>();
+    app.run_on_main_thread(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Open MiniSEED")
+            .add_filter("MiniSEED", &["mseed", "miniseed", "seed", "ms"])
+            .pick_files();
+        let _ = tx.send(picked);
+    })
+    .map_err(|err| err.to_string())?;
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|err| err.to_string())?;
+    let Some(paths) = picked else {
+        return Ok(0);
+    };
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    hub.import_mseed_paths(window.label(), paths, append.unwrap_or(false))
 }
 
 #[tauri::command]
-fn set_ntp_server(shell: tauri::State<'_, Arc<Shell>>, host: String) -> Result<(), String> {
-    shell.set_ntp_server(&host)
+fn import_mseed_paths(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    paths: Vec<String>,
+    append: Option<bool>,
+) -> Result<usize, String> {
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    hub.import_mseed_paths(window.label(), paths, append.unwrap_or(false))
 }
 
 #[tauri::command]
-fn disconnect(shell: tauri::State<'_, Arc<Shell>>) -> Result<(), String> {
-    shell.disconnect()
+fn event_command(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    cmd: EventCommand,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.event_command(cmd)
+}
+
+#[tauri::command]
+fn set_viewport(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    spec: ViewportSpec,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.set_viewport(spec)
+}
+
+#[tauri::command]
+fn set_helicorder(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    spec: HelicorderSpec,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.set_helicorder(spec)
+}
+
+#[tauri::command]
+fn remove_viewport(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    id: String,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.remove_viewport(id)
+}
+
+#[tauri::command]
+fn connect(window: tauri::Window, hub: tauri::State<'_, Arc<ShellHub>>) -> Result<(), String> {
+    hub.shell_for(window.label())?.connect()
+}
+
+#[tauri::command]
+fn set_ntp_server(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    host: String,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.set_ntp_server(&host)
+}
+
+#[tauri::command]
+fn disconnect(window: tauri::Window, hub: tauri::State<'_, Arc<ShellHub>>) -> Result<(), String> {
+    hub.shell_for(window.label())?.disconnect()
 }
 
 #[tauri::command]
 fn subscribe_frames(
-    shell: tauri::State<'_, Arc<Shell>>,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
     channel: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
-    shell.subscribe_frames(channel)
+    hub.shell_for(window.label())?.subscribe_frames(channel)
 }
 
 #[tauri::command]
 fn subscribe_events(
-    shell: tauri::State<'_, Arc<Shell>>,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
     channel: Channel<Value>,
 ) -> Result<(), String> {
-    shell.subscribe_events(channel)
+    hub.shell_for(window.label())?.subscribe_events(channel)
 }
 
 /// Sends the latest notice again for a page that just subscribed. The lock must be
@@ -1803,6 +2206,12 @@ fn replay_retained(shell: &Shell) {
         lock(&shell.status_notice).clone(),
         lock(&shell.stations_notice).clone(),
         lock(&shell.catalog_notice).clone(),
+        lock(&shell.saved_notice).clone(),
+        lock(&shell.monitor_notice).clone(),
+        lock(&shell.auto_events_notice).clone(),
+        lock(&shell.monitor_picks_notice).clone(),
+        lock(&shell.monitor_circles_notice).clone(),
+        lock(&shell.mseed_notice).clone(),
         lock(&shell.problem_notice).clone(),
         lock(&shell.event_notice).clone(),
     ];
@@ -1827,18 +2236,62 @@ fn replay_status(shell: &Shell) {
 }
 
 #[tauri::command]
-fn frame_drawn(app: tauri::AppHandle, shell: tauri::State<'_, Arc<Shell>>) {
-    shell.frame_drawn(Some(&app));
+fn frame_drawn(app: tauri::AppHandle, window: tauri::Window, hub: tauri::State<'_, Arc<ShellHub>>) {
+    if let Ok(shell) = hub.shell_for(window.label()) {
+        shell.frame_drawn(Some(&app));
+    }
 }
 
 fn shutdown_shell(app: &tauri::AppHandle) {
-    if let Some(shell) = app.try_state::<Arc<Shell>>() {
-        shell.shutdown();
+    if let Some(hub) = app.try_state::<Arc<ShellHub>>() {
+        hub.shutdown_all();
     }
+}
+
+/// `Documents/QuakeNeko/events`. The check modes never write the user's folder:
+/// they save into a temporary one, or `QN_EVENTS_DIR` when it is set.
+fn events_dir(app: &tauri::App, mode: Mode) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("QN_EVENTS_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    match mode {
+        Mode::Normal => app
+            .path()
+            .document_dir()
+            .ok()
+            .map(|dir| dir.join("QuakeNeko").join("events")),
+        Mode::File => app
+            .path()
+            .document_dir()
+            .ok()
+            .map(|dir| dir.join("QuakeNeko").join("events")),
+        Mode::Smoke | Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck => {
+            Some(std::env::temp_dir().join(format!("quakeneko-events-{}", std::process::id())))
+        }
+    }
+}
+
+/// A test-only setting for browser runs over the bridge (`--features bridge`
+/// with `QN_BRIDGE` set): `QN_CATALOG_URL` points the catalogue at another
+/// FDSN event service, `QN_NTP_SERVER` the clock at another NTP host. The
+/// windowed app never reads them.
+fn bridge_override(name: &str) -> Option<String> {
+    if !cfg!(feature = "bridge") || std::env::var_os("QN_BRIDGE").is_none() {
+        return None;
+    }
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Logs (e.g. `RUST_LOG=qn_engine::monitor=debug` for the monitor's
+    // cycles) only when asked for.
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = env_logger::try_init();
+    }
     #[cfg(feature = "bridge")]
     if std::env::var_os("QN_BRIDGE").is_some() {
         if let Err(err) = bridge::run() {
@@ -1850,17 +2303,25 @@ pub fn run() {
 
     let mode = mode_from_env();
     tauri::Builder::default()
+        .manage(updater::UpdaterState::default())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let data_dir = app.path().app_cache_dir().ok();
-            let shell = Arc::new(Shell::start(mode, data_dir).map_err(std::io::Error::other)?);
-            spawn_forwarder(&shell);
-            app.manage(shell);
+            let events_dir = events_dir(app, mode);
+            let live = Arc::new(
+                Shell::start(mode, data_dir.clone(), events_dir.clone())
+                    .map_err(std::io::Error::other)?,
+            );
+            spawn_forwarder(&live);
+            app.manage(Arc::new(ShellHub::new(live, data_dir, events_dir)));
+            updater::start(app.handle(), mode == Mode::Normal);
             match mode {
                 Mode::Smoke => arm_smoke_timeout(app),
                 Mode::Realcheck(seconds) => arm_realcheck(app, seconds),
                 Mode::Record => arm_record(app),
                 Mode::Eventcheck => arm_eventcheck(app),
-                Mode::Normal => {}
+                Mode::Normal | Mode::File => {}
             }
             Ok(())
         })
@@ -1877,7 +2338,15 @@ pub fn run() {
             set_ntp_server,
             subscribe_frames,
             subscribe_events,
-            frame_drawn
+            frame_drawn,
+            monitor_command,
+            open_auto_events_dir,
+            open_file_window,
+            pick_mseed_files,
+            import_mseed_paths,
+            updater::update_pending,
+            updater::update_check,
+            updater::update_restart
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -1897,7 +2366,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qn_engine::{CatalogItem, CatalogView};
+    use qn_engine::{
+        AutoEventItem, AutoMagnitude, AutoOrigin, CatalogItem, CatalogView, EventSession,
+        EventStatus, MonitorState, MonitorView, ReplayView, RowUpdate, SavedEvent, SavedEventsView,
+    };
     use std::io::ErrorKind;
     use std::net::UdpSocket;
     use std::sync::mpsc;
@@ -1989,9 +2461,16 @@ mod tests {
             problem_notice: Mutex::new(None),
             status_notice: Mutex::new(None),
             catalog_notice: Mutex::new(None),
+            saved_notice: Mutex::new(None),
+            monitor_notice: Mutex::new(None),
+            auto_events_notice: Mutex::new(None),
+            monitor_picks_notice: Mutex::new(None),
+            monitor_circles_notice: Mutex::new(None),
+            mseed_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
+            events_dir: None,
             mode,
             stop: Arc::new(AtomicBool::new(false)),
         }
@@ -1999,7 +2478,7 @@ mod tests {
 
     #[test]
     fn replaying_the_last_notice_does_not_deadlock() {
-        let shell = Arc::new(Shell::start(Mode::Smoke, None).expect("shell starts"));
+        let shell = Arc::new(Shell::start(Mode::Smoke, None, None).expect("shell starts"));
         *lock(&shell.last_notice) = Some(serde_json::json!({ "type": "status" }));
         let (done, finished) = mpsc::channel();
         let worker = Arc::clone(&shell);
@@ -2024,18 +2503,14 @@ mod tests {
         let nslc = || json!({"net": "TW", "sta": "NACB", "loc": "", "cha": "BHZ"});
         let channel = Nslc::new("TW", "NACB", "", "BHZ");
         assert_eq!(
-            command(
-                json!({"type": "analyze_window", "channels": [nslc()], "t0": 10.0, "t1": 20.0})
-            ),
-            EngineCommand::AnalyzeWindow {
-                channels: vec![channel.clone()],
-                t0: 10.0,
-                t1: 20.0,
-            }
+            command(json!({"type": "new_event"})),
+            EngineCommand::NewEvent
         );
         assert_eq!(
-            command(json!({"type": "close_event"})),
-            EngineCommand::CloseEvent
+            command(json!({"type": "load_catalog_event", "id": "us1000"})),
+            EngineCommand::LoadCatalogEvent {
+                id: "us1000".into()
+            }
         );
         assert_eq!(
             command(json!({"type": "place_pick", "nslc": nslc(), "phase": "P", "time": 12.5})),
@@ -2045,71 +2520,116 @@ mod tests {
                 time: 12.5,
             }
         );
+        let id = || "p7".to_string();
         assert_eq!(
-            command(json!({"type": "move_pick", "nslc": nslc(), "phase": "S", "time": 18.0})),
+            command(json!({"type": "move_pick", "id": "p7", "time": 18.0})),
             EngineCommand::MovePick {
-                nslc: channel.clone(),
-                phase: Phase::S,
+                id: id(),
                 time: 18.0,
             }
         );
         assert_eq!(
-            command(json!({
-                "type": "set_uncertainty",
-                "nslc": nslc(),
-                "phase": "P",
-                "uncertainty": 0.2
-            })),
+            command(json!({"type": "set_phase", "id": "p7", "phase": "S"})),
+            EngineCommand::SetPhase {
+                id: id(),
+                phase: Phase::S,
+            }
+        );
+        assert_eq!(
+            command(json!({"type": "set_uncertainty", "id": "p7", "uncertainty": 0.2})),
             EngineCommand::SetUncertainty {
-                nslc: channel.clone(),
-                phase: Phase::P,
+                id: id(),
                 uncertainty: 0.2,
             }
         );
         assert_eq!(
-            command(json!({
-                "type": "set_polarity",
-                "nslc": nslc(),
-                "phase": "P",
-                "polarity": "Up"
-            })),
+            command(json!({"type": "set_polarity", "id": "p7", "polarity": "Up"})),
             EngineCommand::SetPolarity {
-                nslc: channel.clone(),
-                phase: Phase::P,
+                id: id(),
                 polarity: Polarity::Up,
             }
         );
         assert_eq!(
-            command(json!({"type": "set_weight", "nslc": nslc(), "phase": "S", "weight": 3})),
+            command(json!({"type": "set_weight", "id": "p7", "weight": 3})),
             EngineCommand::SetWeight {
-                nslc: channel.clone(),
-                phase: Phase::S,
+                id: id(),
                 weight: 3,
             }
         );
         assert_eq!(
-            command(json!({"type": "delete_pick", "nslc": nslc(), "phase": "P"})),
-            EngineCommand::DeletePick {
-                nslc: channel.clone(),
-                phase: Phase::P,
+            command(json!({"type": "delete_pick", "id": "p7"})),
+            EngineCommand::DeletePick { id: id() }
+        );
+        assert_eq!(
+            command(json!({"type": "associate_pick", "id": "p7"})),
+            EngineCommand::AssociatePick { id: id() }
+        );
+        assert_eq!(
+            command(json!({"type": "unassociate_pick", "id": "p7"})),
+            EngineCommand::UnassociatePick { id: id() }
+        );
+        assert_eq!(
+            command(json!({"type": "select_event", "id": "e2"})),
+            EngineCommand::SelectEvent { id: "e2".into() }
+        );
+        assert_eq!(
+            command(json!({"type": "remove_event", "id": "e2", "keep_picks": true})),
+            EngineCommand::RemoveEvent {
+                id: "e2".into(),
+                keep_picks: true,
             }
+        );
+        assert_eq!(
+            command(json!({"type": "clear_workspace"})),
+            EngineCommand::ClearWorkspace
+        );
+        // The old channel-keyed form is refused.
+        assert!(
+            serde_json::from_value::<EventCommand>(
+                json!({"type": "delete_pick", "nslc": nslc(), "phase": "P"})
+            )
+            .is_err()
         );
         assert_eq!(command(json!({"type": "undo"})), EngineCommand::Undo);
         assert_eq!(command(json!({"type": "redo"})), EngineCommand::Redo);
         assert_eq!(
-            command(json!({"type": "auto_pick", "method": "phasenet"})),
+            command(json!({
+                "type": "auto_pick",
+                "method": "phasenet",
+                "channels": [nslc()],
+                "t0": 10.0,
+                "t1": 20.0
+            })),
             EngineCommand::AutoPick {
                 method: PickMethod::PhaseNet,
+                channels: vec![channel.clone()],
+                t0: 10.0,
+                t1: 20.0,
             }
         );
         assert_eq!(
-            command(json!({"type": "auto_pick", "method": "sta_lta"})),
+            command(json!({
+                "type": "auto_pick",
+                "method": "sta_lta",
+                "channels": [],
+                "t0": 1.0,
+                "t1": 2.0
+            })),
             EngineCommand::AutoPick {
                 method: PickMethod::StaLta,
+                channels: Vec::new(),
+                t0: 1.0,
+                t1: 2.0,
             }
         );
-        let unknown: EventCommand =
-            serde_json::from_value(json!({"type": "auto_pick", "method": "aic"})).unwrap();
+        let unknown: EventCommand = serde_json::from_value(json!({
+            "type": "auto_pick",
+            "method": "aic",
+            "channels": [],
+            "t0": 1.0,
+            "t1": 2.0
+        }))
+        .unwrap();
         let err = to_engine(unknown).unwrap_err();
         assert!(err.contains("aic"), "{err}");
         assert_eq!(
@@ -2136,21 +2656,322 @@ mod tests {
             EngineCommand::RefreshCatalog
         );
         assert_eq!(
-            command(json!({
-                "type": "analyze_catalog_event",
-                "id": "us1000",
-                "channels": [nslc()]
-            })),
-            EngineCommand::AnalyzeCatalogEvent {
-                id: "us1000".into(),
-                channels: vec![channel.clone()],
+            command(json!({"type": "save_event"})),
+            EngineCommand::SaveEvent
+        );
+        assert_eq!(
+            command(json!({"type": "open_event", "path": "20261108T135000Z_a.json"})),
+            EngineCommand::OpenEvent {
+                path: "20261108T135000Z_a.json".into()
+            }
+        );
+        for (name, format) in [
+            ("hypo71", ExportFormat::Hypo71),
+            ("quakeml", ExportFormat::Quakeml),
+            ("json", ExportFormat::Json),
+        ] {
+            assert_eq!(
+                command(json!({"type": "export_event", "format": name})),
+                EngineCommand::ExportEvent { format }
+            );
+        }
+        assert!(
+            serde_json::from_value::<EventCommand>(
+                json!({"type": "export_event", "format": "csv"})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            command(json!({"type": "list_saved_events"})),
+            EngineCommand::ListSavedEvents
+        );
+        for old in ["analyze_window", "close_event", "analyze_catalog_event"] {
+            assert!(
+                serde_json::from_value::<EventCommand>(json!({"type": old})).is_err(),
+                "{old}"
+            );
+        }
+    }
+
+    fn monitor(value: Value, allow_replay: bool) -> Result<EngineCommand, String> {
+        let parsed: MonitorCommand =
+            serde_json::from_value(value).map_err(|err| err.to_string())?;
+        monitor_to_engine(parsed, allow_replay)
+    }
+
+    #[test]
+    fn monitor_commands_deserialize_and_map() {
+        assert_eq!(
+            monitor(json!({"type": "monitor_start"}), false),
+            Ok(EngineCommand::MonitorStart)
+        );
+        assert_eq!(
+            monitor(json!({"type": "monitor_stop"}), false),
+            Ok(EngineCommand::MonitorStop)
+        );
+        let settings = json!({
+            "type": "monitor_configure",
+            "step_s": 10,
+            "window_s": 300,
+            "notify_magnitude": 2.5,
+            "sound": true,
+            "autostart": false,
+            "exclude": ["TW.KMNB"],
+        });
+        assert_eq!(
+            monitor(settings.clone(), false),
+            Ok(EngineCommand::MonitorConfigure(MonitorSettings {
+                step_s: 10.0,
+                window_s: 300.0,
+                notify_magnitude: 2.5,
+                sound: true,
+                autostart: false,
+                exclude: vec!["TW.KMNB".into()],
+            }))
+        );
+        // Every field is required, and bad values are refused before the engine.
+        let mut partial = settings.clone();
+        partial.as_object_mut().unwrap().remove("exclude");
+        assert!(monitor(partial, false).is_err());
+        let mut bad = settings;
+        bad["step_s"] = json!(0);
+        assert!(monitor(bad, false).unwrap_err().contains("step_s"));
+        // Replays are for the bridge and the harness.
+        let replay = json!({"type": "monitor_replay", "t0": 100.0, "t1": 760.0, "speed": 20});
+        let refused = monitor(replay.clone(), false).unwrap_err();
+        assert!(refused.contains("monitor_replay"), "{refused}");
+        assert_eq!(
+            monitor(replay, true),
+            Ok(EngineCommand::MonitorReplay {
+                t0: 100.0,
+                t1: 760.0,
+                speed: 20.0
+            })
+        );
+        assert!(
+            monitor(
+                json!({"type": "monitor_replay", "t0": 760.0, "t1": 100.0, "speed": 20}),
+                true
+            )
+            .is_err()
+        );
+        assert!(monitor(json!({"type": "monitor_pause"}), true).is_err());
+        assert_eq!(
+            monitor(
+                json!({"type": "monitor_delete", "id": "20260928182045.10"}),
+                false
+            ),
+            Ok(EngineCommand::MonitorDeleteAutoEvent {
+                id: "20260928182045.10".into()
+            })
+        );
+        assert!(monitor(json!({"type": "monitor_delete", "id": "  "}), false).is_err());
+        // The event command that opens an automatic event.
+        assert_eq!(
+            command(json!({"type": "open_auto_event", "id": "20260928182045.10"})),
+            EngineCommand::OpenAutoEvent {
+                id: "20260928182045.10".into()
             }
         );
     }
 
+    fn auto_item() -> AutoEventItem {
+        AutoEventItem {
+            id: "20260928182045.10".into(),
+            status: EventStatus::Final,
+            revision: 5,
+            created_at: 1_790_619_660.0,
+            updated_at: 1_790_619_720.0,
+            origin: AutoOrigin {
+                time: 1_790_619_645.1,
+                lat: 23.74,
+                lon: 121.81,
+                depth_km: f64::NAN,
+                rms: None,
+                quality: Some("B".into()),
+            },
+            magnitude: Some(AutoMagnitude {
+                value: 5.1,
+                mag_type: "ML".into(),
+            }),
+            picks: 34,
+            stations: 23,
+            place: None,
+            path: Some("/tmp/events/auto/a.json".into()),
+        }
+    }
+
+    #[test]
+    fn monitor_notices_have_the_client_shapes() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let view = MonitorView {
+            state: MonitorState::NoData,
+            busy: false,
+            stations_live: 3,
+            stations_total: 70,
+            last_cycle_at: Some(10.0),
+            cycle_ms: Some(250.0),
+            lag_s: Some(12.5),
+            picks_10m: 4,
+            events_today: 1,
+            error: None,
+            replay: Some(ReplayView {
+                t0: 1.0,
+                t1: 2.0,
+                now: 1.5,
+            }),
+        };
+        let notice = notice_json(&shell, &EngineEvent::Monitor(view)).expect("monitor notice");
+        assert_eq!(notice["type"], "monitor");
+        let m = &notice["monitor"];
+        assert_eq!(m["state"], "no_data");
+        assert_eq!(m["busy"], false);
+        assert_eq!(m["stations_live"], 3);
+        assert_eq!(m["stations_total"], 70);
+        assert_eq!(m["last_cycle_at"], 10.0);
+        assert_eq!(m["cycle_ms"], 250.0);
+        assert_eq!(m["lag_s"], 12.5);
+        assert_eq!(m["picks_10m"], 4);
+        assert_eq!(m["events_today"], 1);
+        assert!(m["error"].is_null());
+        assert_eq!(m["replay"], json!({"t0": 1.0, "t1": 2.0, "now": 1.5}));
+        assert_eq!(m.as_object().unwrap().len(), 11);
+        publish_notice(&shell, notice.clone());
+        assert_eq!(lock(&shell.monitor_notice).as_ref(), Some(&notice));
+
+        let list = notice_json(&shell, &EngineEvent::AutoEvents(vec![auto_item()]))
+            .expect("auto events notice");
+        assert_eq!(list["type"], "auto_events");
+        let item = &list["items"][0];
+        assert_eq!(item["id"], "20260928182045.10");
+        assert_eq!(item["status"], "final");
+        assert_eq!(item["revision"], 5);
+        assert_eq!(item["origin"]["quality"], "B");
+        assert!(item["origin"]["depth_km"].is_null(), "NaN arrives as null");
+        assert!(item["origin"]["rms"].is_null());
+        assert_eq!(item["magnitude"], json!({"value": 5.1, "type": "ML"}));
+        assert_eq!(item["picks"], 34);
+        assert_eq!(item["stations"], 23);
+        assert!(item["place"].is_null());
+        assert_eq!(item["path"], "/tmp/events/auto/a.json");
+        assert_eq!(item.as_object().unwrap().len(), 11);
+        assert!(!list.to_string().contains("NaN"));
+        publish_notice(&shell, list.clone());
+        assert_eq!(lock(&shell.auto_events_notice).as_ref(), Some(&list));
+
+        // An alert goes out once and is never replayed to a late subscriber.
+        let alert =
+            notice_json(&shell, &EngineEvent::MonitorAlert(auto_item())).expect("alert notice");
+        assert_eq!(alert["type"], "monitor_alert");
+        assert_eq!(alert["event"], list["items"][0]);
+        publish_notice(&shell, alert);
+        assert_eq!(lock(&shell.last_notice).as_ref(), Some(&list));
+
+        // Live scan read-heads serialize cleanly and are transient (not retained).
+        let scan = notice_json(
+            &shell,
+            &EngineEvent::MonitorScan(Some(qn_engine::MonitorScanView {
+                t0: 100.0,
+                t1: 200.0,
+                rows: vec![qn_engine::ProgressRow {
+                    station: "TW.YULB".into(),
+                    state: qn_engine::RowState::Running,
+                    t: Some(150.0),
+                    error: None,
+                }],
+            })),
+        )
+        .expect("scan notice");
+        assert_eq!(scan["type"], "monitor_scan");
+        assert_eq!(scan["scan"]["t0"], 100.0);
+        assert_eq!(scan["scan"]["rows"][0]["station"], "TW.YULB");
+        assert_eq!(scan["scan"]["rows"][0]["t"], 150.0);
+        let cleared = notice_json(&shell, &EngineEvent::MonitorScan(None)).expect("scan clear");
+        assert_eq!(cleared["type"], "monitor_scan");
+        assert!(cleared["scan"].is_null());
+
+        // Auto-monitor P/S picks serialize cleanly and are retained for late subscribers.
+        let picks = notice_json(
+            &shell,
+            &EngineEvent::MonitorPicks(vec![qn_engine::MonitorPickItem {
+                id: "auto|TW.YULB..BHZ|P|150.000".into(),
+                nslc: "TW.YULB..BHZ".into(),
+                phase: "P".into(),
+                time: 150.0,
+                probability: Some(0.92),
+                method: "PhaseNet".into(),
+                auto_id: Some("20261213055907".into()),
+            }]),
+        )
+        .expect("picks notice");
+        assert_eq!(picks["type"], "monitor_picks");
+        assert_eq!(picks["picks"][0]["phase"], "P");
+        assert_eq!(picks["picks"][0]["auto_id"], "20261213055907");
+        publish_notice(&shell, picks.clone());
+        assert_eq!(lock(&shell.monitor_picks_notice).as_ref(), Some(&picks));
+
+        // gdms-eq arrival location circles serialize cleanly and are retained.
+        let circles = notice_json(
+            &shell,
+            &EngineEvent::MonitorCircles(Some(qn_engine::MonitorCirclesView {
+                event_id: "20261213055907".into(),
+                lat: 23.74,
+                lon: 121.81,
+                depth_km: 16.9,
+                erh_km: Some(0.7),
+                circles: vec![qn_engine::ArrivalCircleItem {
+                    station: "TW.YULB".into(),
+                    lat: 23.39,
+                    lon: 121.30,
+                    phase: "P".into(),
+                    distance_km: 64.0,
+                    residual: Some(0.12),
+                    radius_km: 64.7,
+                }],
+            })),
+        )
+        .expect("circles notice");
+        assert_eq!(circles["type"], "monitor_circles");
+        assert_eq!(circles["circles"]["event_id"], "20261213055907");
+        assert_eq!(circles["circles"]["circles"][0]["radius_km"], 64.7);
+        publish_notice(&shell, circles.clone());
+        assert_eq!(lock(&shell.monitor_circles_notice).as_ref(), Some(&circles));
+        shell.shutdown();
+    }
+
+    #[test]
+    fn saved_events_notice_is_retained_and_replayed() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let notice = notice_json(
+            &shell,
+            &EngineEvent::SavedEvents(SavedEventsView {
+                dir: "/tmp/events".into(),
+                items: vec![SavedEvent {
+                    path: "20261108T135000Z_a.json".into(),
+                    name: "20261108T135000Z_a".into(),
+                    time: Some(10.0),
+                    magnitude: None,
+                    mag_type: None,
+                    n_picks: 3,
+                    located: false,
+                }],
+            }),
+        )
+        .expect("saved events notice");
+        assert_eq!(notice["type"], "saved_events");
+        assert_eq!(notice["dir"], "/tmp/events");
+        assert_eq!(notice["items"][0]["path"], "20261108T135000Z_a.json");
+        assert_eq!(notice["items"][0]["n_picks"], 3);
+        assert!(notice["items"][0]["magnitude"].is_null());
+        assert_eq!(notice["items"][0]["located"], false);
+        publish_notice(&shell, notice.clone());
+        assert_eq!(lock(&shell.saved_notice).as_ref(), Some(&notice));
+        shell.shutdown();
+    }
+
     #[test]
     fn catalog_notice_is_type_catalog() {
-        let shell = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
         let notice = notice_json(
             &shell,
             &EngineEvent::Catalog(CatalogView {
@@ -2175,6 +2996,95 @@ mod tests {
         assert!(notice["catalog"]["items"][0]["magnitude"].is_null());
         assert!(notice["catalog"]["items"][0]["mag_type"].is_null());
         assert!(!notice.to_string().contains("NaN"));
+        shell.shutdown();
+    }
+
+    #[test]
+    fn event_notice_carries_the_read_head_rows() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let mut session = EventSession::default();
+        session.set_scope(Some(qn_engine::Scope {
+            t0: 100.0,
+            t1: 250.0,
+            channels: vec![
+                Nslc::new("TW", "NACB", "", "BHZ"),
+                Nslc::new("TW", "SSLB", "", "BHZ"),
+            ],
+        }));
+        session.mark_pending("picking");
+        session.set_progress("picking", 0, 2);
+        session.start_rows();
+        session.update_row("TW.NACB", RowUpdate::ReadTo(130.0));
+        session.update_row("TW.SSLB", RowUpdate::Failed("no data".into()));
+        let notice = notice_json(&shell, &EngineEvent::EventChanged(Box::new(session.view())))
+            .expect("event notice");
+        assert_eq!(notice["type"], "event");
+        assert_eq!(
+            notice["event"]["progress"]["rows"],
+            json!([
+                {"station": "TW.NACB", "state": "running", "t": 130.0, "error": null},
+                {"station": "TW.SSLB", "state": "failed", "t": null, "error": "no data"},
+            ])
+        );
+        assert_eq!(notice["event"]["auto_id"], Value::Null);
+        session.add_auto("20261108135028.15", Default::default());
+        let notice = notice_json(&shell, &EngineEvent::EventChanged(Box::new(session.view())))
+            .expect("event notice");
+        assert_eq!(notice["event"]["auto_id"], "20261108135028.15");
+        shell.shutdown();
+    }
+
+    /// The workspace half of `EventView` in `client.ts`: picks with ids and
+    /// their event, every event, the current id, the unassociated count.
+    #[test]
+    fn event_notice_carries_the_workspace() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let mut session = EventSession::default();
+        session.place(Nslc::new("TW", "NACB", "", "BHZ"), Phase::P, 100.0);
+        session.place(Nslc::new("TW", "SSLB", "", "BHZ"), Phase::S, 104.0);
+        session.unassociate_pick("p2");
+        let second = session.new_event();
+        let notice = notice_json(&shell, &EngineEvent::EventChanged(Box::new(session.view())))
+            .expect("event notice");
+        let event = &notice["event"];
+        assert_eq!(event["current_id"], second.as_str());
+        assert_eq!(event["unassociated"], 1);
+        assert_eq!(event["picks"], json!([]));
+        assert_eq!(
+            event["other_picks"][0],
+            json!({
+                "id": "p1",
+                "event_id": "e1",
+                "nslc": "TW.NACB..BHZ",
+                "phase": "P",
+                "time": 100.0,
+                "uncertainty": 0.05,
+                "weight": 0,
+                "polarity": "unknown",
+                "source": "Manual",
+                "method": "manual",
+                "probability": null,
+            })
+        );
+        assert_eq!(event["other_picks"][1]["event_id"], Value::Null);
+        assert_eq!(
+            event["events"],
+            json!([
+                {
+                    "id": "e1", "number": 1, "time": 100.0, "lat": null, "lon": null,
+                    "depth_km": null, "magnitude": null, "quality": null, "n_picks": 1,
+                    "n_stations": 1, "located": false, "origin_stale": false, "dirty": true,
+                    "edited": true, "reference": null, "auto_id": null, "path": null,
+                },
+                {
+                    "id": second, "number": 2, "time": null, "lat": null, "lon": null,
+                    "depth_km": null, "magnitude": null, "quality": null, "n_picks": 0,
+                    "n_stations": 0, "located": false, "origin_stale": false, "dirty": false,
+                    "edited": false, "reference": null, "auto_id": null, "path": null,
+                },
+            ])
+        );
+        assert!(event["rejected"].is_null() && event["associated"].is_null());
         shell.shutdown();
     }
 
@@ -2213,7 +3123,7 @@ mod tests {
 
     #[test]
     fn set_ntp_server_trims_and_rejects_empty_or_spaced_hosts() {
-        let smoke = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let smoke = Shell::start(Mode::Smoke, None, None).expect("shell starts");
         assert!(smoke.set_ntp_server("").is_err());
         assert!(smoke.set_ntp_server("   ").is_err());
         assert!(smoke.set_ntp_server("time host").is_err());
@@ -2240,7 +3150,7 @@ mod tests {
 
     #[test]
     fn ntp_json_includes_the_server_in_use() {
-        let smoke = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let smoke = Shell::start(Mode::Smoke, None, None).expect("shell starts");
         assert_eq!(
             ntp_json(&smoke),
             json!({"synced": false, "offset_s": 0.0, "server": ""})
@@ -2309,7 +3219,7 @@ mod tests {
 
     #[test]
     fn output_sink_receives_frames_notices_and_the_subscribe_replay() {
-        let shell = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
         let (tx, rx) = mpsc::channel();
         shell.set_output(Some(OutputSink::new(tx)));
         let status = json!({
@@ -2340,7 +3250,7 @@ mod tests {
 
     #[test]
     fn the_engines_analyze_viewport_never_reaches_the_page() {
-        let shell = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
         let (tx, rx) = mpsc::channel();
         shell.set_output(Some(OutputSink::new(tx)));
         let meta = |viewport: &str| qn_engine::FrameMeta {
@@ -2373,7 +3283,7 @@ mod tests {
 
     #[test]
     fn a_late_subscriber_gets_what_was_announced_before_it_attached() {
-        let shell = Shell::start(Mode::Smoke, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
         let stations = json!({"type": "stations", "stations": []});
         let catalog = json!({"type": "catalog", "catalog": {"state": "ready"}});
         let stats = json!({"type": "stats", "packets_per_s": 1.0});
@@ -2387,5 +3297,30 @@ mod tests {
         assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stations));
         assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == catalog));
         shell.shutdown();
+    }
+
+    #[test]
+    fn shell_hub_isolates_live_and_file_windows() {
+        let live = Arc::new(Shell::start(Mode::Smoke, None, None).expect("live starts"));
+        let hub = ShellHub::new(live, None, None);
+        assert!(Arc::ptr_eq(&hub.shell_for("main").unwrap(), &hub.live));
+        assert!(hub.shell_for("file-99").is_err());
+
+        let (label1, file1) = hub.create_file_shell().expect("file 1 starts");
+        let (label2, file2) = hub.create_file_shell().expect("file 2 starts");
+        assert_eq!(label1, "file-1");
+        assert_eq!(label2, "file-2");
+        assert!(Arc::ptr_eq(&hub.shell_for("file-1").unwrap(), &file1));
+        assert!(Arc::ptr_eq(&hub.shell_for("file-2").unwrap(), &file2));
+        assert!(!Arc::ptr_eq(&file1, &hub.live));
+        assert!(!Arc::ptr_eq(&file1, &file2));
+
+        // Closing one file window leaves main and other file windows untouched.
+        hub.remove_file_shell("file-1");
+        assert!(hub.shell_for("file-1").is_err());
+        assert!(hub.shell_for("file-2").is_ok());
+        assert!(hub.shell_for("main").is_ok());
+
+        hub.shutdown_all();
     }
 }

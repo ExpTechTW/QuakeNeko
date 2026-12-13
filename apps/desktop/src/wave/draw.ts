@@ -10,11 +10,27 @@ declare global {
 import {
   WaveResources,
   columnPlacement,
-  coverageInstances,
   relativePlacement,
   type BufferDevice,
   type BufferHandle,
 } from "./geometry.ts"
+
+/**
+ * Wave rows of a fixed height that scroll under a viewport-sized canvas, in
+ * CSS pixels. Without it, rows share the canvas height evenly.
+ */
+export interface RowLayout {
+  rowPx: number
+  scrollPx: number
+}
+
+/** Where one row lands: clip-space top and bottom, and CSS top and height. */
+interface RowBand {
+  top: number
+  bottom: number
+  topCss: number
+  rowCss: number
+}
 
 const COLUMN_VS = `#version 300 es
 layout(location = 0) in vec2 aCorner;
@@ -172,13 +188,14 @@ layout(location = 0) in vec2 aCorner;
 layout(location = 1) in vec4 aSpan;
 uniform float uOrigin;
 uniform float uScale;
-uniform float uRows;
+uniform float uBand;
+uniform float uTop0;
 flat out float vKind;
 void main() {
   float rel = mix(aSpan.x, aSpan.y, aCorner.x);
   float x = uOrigin + rel * uScale;
-  float band = 2.0 / max(uRows, 1.0);
-  float top = 1.0 - aSpan.w * band;
+  float band = uBand;
+  float top = uTop0 - aSpan.w * band;
   float y = mix(top - band, top, aCorner.y);
   vKind = aSpan.z;
   gl_Position = vec4(x, y, 0.0, 1.0);
@@ -211,6 +228,7 @@ void main() {
 class WebGlDevice implements BufferDevice {
   private next = 1
   private buffers = new Map<number, WebGLBuffer>()
+  private byteLengths = new Map<number, number>()
 
   private readonly gl: WebGL2RenderingContext
 
@@ -235,6 +253,7 @@ class WebGlDevice implements BufferDevice {
       this.gl.deleteBuffer(glBuffer)
     }
     this.buffers.delete(buffer.id)
+    this.byteLengths.delete(buffer.id)
   }
 
   upload(buffer: BufferHandle, data: Float32Array): void {
@@ -243,7 +262,13 @@ class WebGlDevice implements BufferDevice {
       return
     }
     this.gl.bindBuffer(this.gl.ARRAY_BUFFER, glBuffer)
-    this.gl.bufferData(this.gl.ARRAY_BUFFER, data, this.gl.DYNAMIC_DRAW)
+    const prevBytes = this.byteLengths.get(buffer.id)
+    if (prevBytes === data.byteLength && data.byteLength > 0) {
+      this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, data)
+    } else {
+      this.gl.bufferData(this.gl.ARRAY_BUFFER, data, this.gl.DYNAMIC_DRAW)
+      this.byteLengths.set(buffer.id, data.byteLength)
+    }
   }
 
   glBuffer(id: number): WebGLBuffer | null {
@@ -334,6 +359,60 @@ export class GlPlot {
   private readonly columnVao: WebGLVertexArrayObject
   private readonly lineVao: WebGLVertexArrayObject
   private readonly coverVao: WebGLVertexArrayObject
+  private cssWidth = 0
+  private cssHeight = 0
+  private readonly uColumns: {
+    uCol0: WebGLUniformLocation
+    uColW: WebGLUniformLocation
+    uYMin: WebGLUniformLocation
+    uYMax: WebGLUniformLocation
+    uBottom: WebGLUniformLocation
+    uTop: WebGLUniformLocation
+    uPixelY: WebGLUniformLocation
+    uPixelX: WebGLUniformLocation
+    uSkipNaN: WebGLUniformLocation
+    uColor: WebGLUniformLocation
+  }
+  private readonly uLines: {
+    uOrigin: WebGLUniformLocation
+    uScale: WebGLUniformLocation
+    uYMin: WebGLUniformLocation
+    uYMax: WebGLUniformLocation
+    uBottom: WebGLUniformLocation
+    uTop: WebGLUniformLocation
+    uColor: WebGLUniformLocation
+  }
+  private readonly uXy: {
+    uXMin: WebGLUniformLocation
+    uXMax: WebGLUniformLocation
+    uYMin: WebGLUniformLocation
+    uYMax: WebGLUniformLocation
+    uXLog: WebGLUniformLocation
+    uPlot: WebGLUniformLocation
+    uColor: WebGLUniformLocation
+  }
+  private readonly uCoverage: {
+    uOrigin: WebGLUniformLocation
+    uScale: WebGLUniformLocation
+    uBand: WebGLUniformLocation
+    uTop0: WebGLUniformLocation
+    uPhase: WebGLUniformLocation
+  }
+  private readonly uSolid: {
+    uColor: WebGLUniformLocation
+    uRect: WebGLUniformLocation
+  }
+  private readonly uSpectro: {
+    uGrid: WebGLUniformLocation
+    uColAtLeft: WebGLUniformLocation
+    uColPerPx: WebGLUniformLocation
+    uCols: WebGLUniformLocation
+    uBins: WebGLUniformLocation
+    uDbMin: WebGLUniformLocation
+    uDbMax: WebGLUniformLocation
+    uBottom: WebGLUniformLocation
+    uTop: WebGLUniformLocation
+  }
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas
@@ -353,8 +432,9 @@ export class GlPlot {
     if (window.__QN_READBACK) {
       window.__QN_GL = gl
     }
-    ;(canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }).__qnGl =
-      gl
+    ;(
+      canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }
+    ).__qnGl = gl
     this.device = new WebGlDevice(gl)
     this.columns = program(gl, COLUMN_VS, TRACE_FS)
     this.lines = program(gl, LINE_VS, TRACE_FS)
@@ -362,6 +442,58 @@ export class GlPlot {
     this.coverage = program(gl, COVER_VS, COVER_FS)
     this.solid = program(gl, SOLID_VS, TRACE_FS)
     this.spectro = program(gl, SPECTRO_VS, SPECTRO_FS)
+    this.uColumns = {
+      uCol0: uniform(gl, this.columns, "uCol0"),
+      uColW: uniform(gl, this.columns, "uColW"),
+      uYMin: uniform(gl, this.columns, "uYMin"),
+      uYMax: uniform(gl, this.columns, "uYMax"),
+      uBottom: uniform(gl, this.columns, "uBottom"),
+      uTop: uniform(gl, this.columns, "uTop"),
+      uPixelY: uniform(gl, this.columns, "uPixelY"),
+      uPixelX: uniform(gl, this.columns, "uPixelX"),
+      uSkipNaN: uniform(gl, this.columns, "uSkipNaN"),
+      uColor: uniform(gl, this.columns, "uColor"),
+    }
+    this.uLines = {
+      uOrigin: uniform(gl, this.lines, "uOrigin"),
+      uScale: uniform(gl, this.lines, "uScale"),
+      uYMin: uniform(gl, this.lines, "uYMin"),
+      uYMax: uniform(gl, this.lines, "uYMax"),
+      uBottom: uniform(gl, this.lines, "uBottom"),
+      uTop: uniform(gl, this.lines, "uTop"),
+      uColor: uniform(gl, this.lines, "uColor"),
+    }
+    this.uXy = {
+      uXMin: uniform(gl, this.xyLines, "uXMin"),
+      uXMax: uniform(gl, this.xyLines, "uXMax"),
+      uYMin: uniform(gl, this.xyLines, "uYMin"),
+      uYMax: uniform(gl, this.xyLines, "uYMax"),
+      uXLog: uniform(gl, this.xyLines, "uXLog"),
+      uPlot: uniform(gl, this.xyLines, "uPlot"),
+      uColor: uniform(gl, this.xyLines, "uColor"),
+    }
+    this.uCoverage = {
+      uOrigin: uniform(gl, this.coverage, "uOrigin"),
+      uScale: uniform(gl, this.coverage, "uScale"),
+      uBand: uniform(gl, this.coverage, "uBand"),
+      uTop0: uniform(gl, this.coverage, "uTop0"),
+      uPhase: uniform(gl, this.coverage, "uPhase"),
+    }
+    this.uSolid = {
+      uColor: uniform(gl, this.solid, "uColor"),
+      uRect: uniform(gl, this.solid, "uRect"),
+    }
+    this.uSpectro = {
+      uGrid: uniform(gl, this.spectro, "uGrid"),
+      uColAtLeft: uniform(gl, this.spectro, "uColAtLeft"),
+      uColPerPx: uniform(gl, this.spectro, "uColPerPx"),
+      uCols: uniform(gl, this.spectro, "uCols"),
+      uBins: uniform(gl, this.spectro, "uBins"),
+      uDbMin: uniform(gl, this.spectro, "uDbMin"),
+      uDbMax: uniform(gl, this.spectro, "uDbMax"),
+      uBottom: uniform(gl, this.spectro, "uBottom"),
+      uTop: uniform(gl, this.spectro, "uTop"),
+    }
     const quad = gl.createVertexArray()
     const columnVao = gl.createVertexArray()
     const lineVao = gl.createVertexArray()
@@ -376,17 +508,21 @@ export class GlPlot {
     this.bindQuad()
   }
 
-  resize(): number {
+  resize(): { deviceWidth: number; cssWidth: number } {
     const dpr = window.devicePixelRatio || 1
-    const width = Math.round(this.canvas.clientWidth * dpr)
-    const height = Math.round(this.canvas.clientHeight * dpr)
+    const cssW = this.canvas.clientWidth
+    const cssH = this.canvas.clientHeight
+    this.cssWidth = cssW
+    this.cssHeight = cssH
+    const width = Math.round(cssW * dpr)
+    const height = Math.round(cssH * dpr)
     if (width > 0 && height > 0) {
       if (this.canvas.width !== width || this.canvas.height !== height) {
         this.canvas.width = width
         this.canvas.height = height
       }
     }
-    return width
+    return { deviceWidth: width, cssWidth: cssW }
   }
 
   sync(frame: Frame): void {
@@ -394,8 +530,18 @@ export class GlPlot {
     this.syncSpectros(frame)
   }
 
-  /** Draw `frame` with the view's left edge at `left`. Returns false when the canvas has no pixels yet. */
-  draw(frame: Frame, left: number, span: number, phaseMs: number): boolean {
+  /**
+   * Draw `frame` with the view's left edge at `left`. With `layout`, rows are
+   * `layout.rowPx` tall and scrolled up by `layout.scrollPx`; rows outside the
+   * canvas are skipped. Returns false when the canvas has no pixels yet.
+   */
+  draw(
+    frame: Frame,
+    left: number,
+    span: number,
+    phaseMs: number,
+    layout?: RowLayout
+  ): boolean {
     const gl = this.gl
     const width = this.canvas.width
     const height = this.canvas.height
@@ -405,6 +551,12 @@ export class GlPlot {
     const pixelY = 2 / height
     const place = relativePlacement(frame.t0, left, span)
     const color = plotInk().trace
+    const rows = frame.rows.length
+    const cssH = this.cssHeight > 0 ? this.cssHeight : height
+    const rowCss = layout && layout.rowPx > 0 ? layout.rowPx : cssH / rows
+    const scrollCss = layout ? layout.scrollPx : 0
+    const dprY = height / cssH
+    const clipY = (css: number) => 1 - (css / cssH) * 2
 
     gl.viewport(0, 0, width, height)
     gl.disable(gl.DEPTH_TEST)
@@ -414,11 +566,23 @@ export class GlPlot {
     gl.clear(gl.COLOR_BUFFER_BIT)
     gl.enable(gl.SCISSOR_TEST)
 
-    this.drawCoverage(frame, place.origin, place.scale, phaseMs / 1000)
-    for (let index = 0; index < frame.rows.length; index += 1) {
-      const rowHeight = Math.max(1, Math.floor(height / frame.rows.length))
-      const scissorY = height - (index + 1) * rowHeight
-      gl.scissor(0, Math.max(0, scissorY), width, rowHeight)
+    this.drawCoverage(place.origin, place.scale, phaseMs / 1000, {
+      band: (rowCss / cssH) * 2,
+      top0: clipY(-scrollCss),
+    })
+    for (let index = 0; index < rows; index += 1) {
+      const topCss = index * rowCss - scrollCss
+      if (topCss >= cssH || topCss + rowCss <= 0) {
+        continue
+      }
+      const scissorTop = Math.round(topCss * dprY)
+      const scissorBottom = Math.round((topCss + rowCss) * dprY)
+      const y0 = Math.max(0, height - scissorBottom)
+      const y1 = Math.min(height, height - scissorTop)
+      if (y1 <= y0) {
+        continue
+      }
+      gl.scissor(0, y0, width, y1 - y0)
       this.drawRow(
         frame,
         frame.rows[index],
@@ -426,11 +590,20 @@ export class GlPlot {
         left,
         span,
         pixelY,
-        color
+        color,
+        undefined,
+        {
+          top: clipY(topCss),
+          bottom: clipY(topCss + rowCss),
+          topCss,
+          rowCss,
+        }
       )
     }
     gl.disable(gl.SCISSOR_TEST)
-    this.drawSeparators(frame.rows.length, pixelY)
+    this.drawSeparators(rows, pixelY, (index) =>
+      clipY(index * rowCss - scrollCss)
+    )
     return true
   }
 
@@ -461,7 +634,10 @@ export class GlPlot {
     gl.clear(gl.COLOR_BUFFER_BIT)
 
     const place = relativePlacement(frame.t0, left, span > 0 ? span : 1)
-    this.drawCoverage(frame, place.origin, place.scale, phaseMs / 1000)
+    this.drawCoverage(place.origin, place.scale, phaseMs / 1000, {
+      band: 2 / frame.rows.length,
+      top0: 1,
+    })
     for (let index = 0; index < frame.rows.length; index += 1) {
       const row = frame.rows[index]
       if (!row) {
@@ -545,7 +721,12 @@ export class GlPlot {
         slot.dbMin = grid.dbMin
         slot.dbMax = grid.dbMax
       }
-      if (!grid.hasPayload || grid.cols < 1 || grid.bins < 1 || !(grid.dt > 0)) {
+      if (
+        !grid.hasPayload ||
+        grid.cols < 1 ||
+        grid.bins < 1 ||
+        !(grid.dt > 0)
+      ) {
         continue
       }
       const count = grid.cols * grid.bins
@@ -628,10 +809,10 @@ export class GlPlot {
   }
 
   private drawSpectro(
-    frame: Frame,
     index: number,
     left: number,
-    span: number
+    span: number,
+    place: RowBand
   ): void {
     const slot = this.spectros[index]
     const width = this.canvas.width
@@ -639,31 +820,23 @@ export class GlPlot {
       return
     }
     const gl = this.gl
-    const rows = Math.max(frame.rows.length, 1)
-    const band = 2 / rows
-    const top = 1 - index * band
-    const bottom = top - band
+    const top = place.top
+    const bottom = place.bottom
     const origin = slot.k0 * slot.dt
     gl.disable(gl.SCISSOR_TEST)
     gl.bindVertexArray(this.quad)
     gl.useProgram(this.spectro)
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D, slot.texture)
-    gl.uniform1i(uniform(gl, this.spectro, "uGrid"), 0)
-    gl.uniform1f(
-      uniform(gl, this.spectro, "uColAtLeft"),
-      (left - origin) / slot.dt - 0.5
-    )
-    gl.uniform1f(
-      uniform(gl, this.spectro, "uColPerPx"),
-      span / slot.dt / width
-    )
-    gl.uniform1f(uniform(gl, this.spectro, "uCols"), slot.cols)
-    gl.uniform1f(uniform(gl, this.spectro, "uBins"), slot.bins)
-    gl.uniform1f(uniform(gl, this.spectro, "uDbMin"), slot.dbMin)
-    gl.uniform1f(uniform(gl, this.spectro, "uDbMax"), slot.dbMax)
-    gl.uniform1f(uniform(gl, this.spectro, "uBottom"), bottom)
-    gl.uniform1f(uniform(gl, this.spectro, "uTop"), top)
+    gl.uniform1i(this.uSpectro.uGrid, 0)
+    gl.uniform1f(this.uSpectro.uColAtLeft, (left - origin) / slot.dt - 0.5)
+    gl.uniform1f(this.uSpectro.uColPerPx, span / slot.dt / width)
+    gl.uniform1f(this.uSpectro.uCols, slot.cols)
+    gl.uniform1f(this.uSpectro.uBins, slot.bins)
+    gl.uniform1f(this.uSpectro.uDbMin, slot.dbMin)
+    gl.uniform1f(this.uSpectro.uDbMax, slot.dbMax)
+    gl.uniform1f(this.uSpectro.uBottom, bottom)
+    gl.uniform1f(this.uSpectro.uTop, top)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     gl.bindTexture(gl.TEXTURE_2D, null)
     gl.enable(gl.SCISSOR_TEST)
@@ -671,10 +844,10 @@ export class GlPlot {
 
   /** Line strip in the row's own axes. The plot does not scroll with the view. */
   private drawXy(
-    frame: Frame,
     row: Row,
     index: number,
-    color: number[]
+    color: number[],
+    place: RowBand
   ): void {
     const xy = row.xy
     if (!xy || row.count < 1) {
@@ -686,13 +859,12 @@ export class GlPlot {
     if (!buffer) {
       return
     }
-    const cssW = this.canvas.clientWidth
-    const cssH = this.canvas.clientHeight
-    const rows = Math.max(frame.rows.length, 1)
+    const cssW = this.cssWidth
+    const cssH = this.cssHeight
     if (cssW < 1 || cssH < 1) {
       return
     }
-    const rowH = cssH / rows
+    const rowH = place.rowCss
     const kind = xy.kind === "particle" ? "particle" : "spectra"
     const rect = xyPlotRect(kind, cssW, rowH)
     if (rect.width < 1 || rect.height < 1) {
@@ -707,14 +879,18 @@ export class GlPlot {
     }
     const dprX = this.canvas.width / cssW
     const dprY = this.canvas.height / cssH
-    const rowTop = index * rowH
+    const rowTop = place.topCss
     const sx = Math.round(rect.left * dprX)
-    const sy = Math.round(
-      this.canvas.height - (rowTop + rect.top + rect.height) * dprY
+    const top = Math.max(0, Math.round((rowTop + rect.top) * dprY))
+    const bottom = Math.min(
+      this.canvas.height,
+      Math.round((rowTop + rect.top + rect.height) * dprY)
     )
+    if (bottom <= top) {
+      return
+    }
     const sw = Math.max(0, Math.round(rect.width * dprX))
-    const sh = Math.max(0, Math.round(rect.height * dprY))
-    gl.scissor(sx, Math.max(0, sy), sw, sh)
+    gl.scissor(sx, this.canvas.height - bottom, sw, bottom - top)
 
     const x0 = (rect.left / cssW) * 2 - 1
     const x1 = ((rect.left + rect.width) / cssW) * 2 - 1
@@ -725,13 +901,7 @@ export class GlPlot {
     const pixelY = 2 / Math.max(this.canvas.height, 1)
     gl.bindVertexArray(this.quad)
     gl.useProgram(this.solid)
-    gl.uniform4f(
-      uniform(gl, this.solid, "uColor"),
-      grid[0],
-      grid[1],
-      grid[2],
-      grid[3]
-    )
+    gl.uniform4f(this.uSolid.uColor, grid[0], grid[1], grid[2], grid[3])
     for (const tick of xy.xTicks) {
       const fraction = xFraction(tick.v, scale)
       if (fraction === null || fraction < 0 || fraction > 1) {
@@ -739,7 +909,7 @@ export class GlPlot {
       }
       const x = x0 + fraction * (x1 - x0)
       gl.uniform4f(
-        uniform(gl, this.solid, "uRect"),
+        this.uSolid.uRect,
         x - pixelX / 2,
         x + pixelX / 2,
         yBottom,
@@ -753,13 +923,7 @@ export class GlPlot {
         continue
       }
       const y = yBottom + fraction * (yTop - yBottom)
-      gl.uniform4f(
-        uniform(gl, this.solid, "uRect"),
-        x0,
-        x1,
-        y - pixelY / 2,
-        y + pixelY / 2
-      )
+      gl.uniform4f(this.uSolid.uRect, x0, x1, y - pixelY / 2, y + pixelY / 2)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     }
 
@@ -769,28 +933,22 @@ export class GlPlot {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
     gl.vertexAttribDivisor(0, 0)
     gl.useProgram(this.xyLines)
-    gl.uniform1f(uniform(gl, this.xyLines, "uXMin"), xy.xMin)
-    gl.uniform1f(uniform(gl, this.xyLines, "uXMax"), xy.xMax)
-    gl.uniform1f(uniform(gl, this.xyLines, "uYMin"), xy.yMin)
-    gl.uniform1f(uniform(gl, this.xyLines, "uYMax"), xy.yMax)
-    gl.uniform1f(uniform(gl, this.xyLines, "uXLog"), xy.xLog ? 1 : 0)
-    gl.uniform4f(uniform(gl, this.xyLines, "uPlot"), x0, x1, yBottom, yTop)
-    gl.uniform4f(
-      uniform(gl, this.xyLines, "uColor"),
-      color[0],
-      color[1],
-      color[2],
-      color[3]
-    )
+    gl.uniform1f(this.uXy.uXMin, xy.xMin)
+    gl.uniform1f(this.uXy.uXMax, xy.xMax)
+    gl.uniform1f(this.uXy.uYMin, xy.yMin)
+    gl.uniform1f(this.uXy.uYMax, xy.yMax)
+    gl.uniform1f(this.uXy.uXLog, xy.xLog ? 1 : 0)
+    gl.uniform4f(this.uXy.uPlot, x0, x1, yBottom, yTop)
+    gl.uniform4f(this.uXy.uColor, color[0], color[1], color[2], color[3])
     gl.lineWidth(1)
     gl.drawArrays(gl.LINE_STRIP, 0, row.count)
   }
 
   private drawCoverage(
-    frame: Frame,
     origin: number,
     scale: number,
-    phase: number
+    phase: number,
+    rows: { band: number; top0: number }
   ): void {
     const handle = this.resources.coverageBuffer()
     if (!handle) {
@@ -801,7 +959,7 @@ export class GlPlot {
     if (!buffer) {
       return
     }
-    const instances = coverageInstances(frame)
+    const instances = this.resources.coverageCount()
     if (instances === 0) {
       return
     }
@@ -811,10 +969,11 @@ export class GlPlot {
     gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0)
     gl.vertexAttribDivisor(1, 1)
     gl.useProgram(this.coverage)
-    gl.uniform1f(uniform(gl, this.coverage, "uOrigin"), origin)
-    gl.uniform1f(uniform(gl, this.coverage, "uScale"), scale)
-    gl.uniform1f(uniform(gl, this.coverage, "uRows"), frame.rows.length)
-    gl.uniform1f(uniform(gl, this.coverage, "uPhase"), phase)
+    gl.uniform1f(this.uCoverage.uOrigin, origin)
+    gl.uniform1f(this.uCoverage.uScale, scale)
+    gl.uniform1f(this.uCoverage.uBand, rows.band)
+    gl.uniform1f(this.uCoverage.uTop0, rows.top0)
+    gl.uniform1f(this.uCoverage.uPhase, phase)
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, instances)
   }
 
@@ -826,14 +985,24 @@ export class GlPlot {
     span: number,
     pixelY: number,
     color: number[],
-    range?: { yMin: number; yMax: number; skipNaN: boolean }
+    range?: { yMin: number; yMax: number; skipNaN: boolean },
+    placed?: RowBand
   ): void {
+    const rows = frame.rows.length
+    const band = 2 / rows
+    const cssH = this.cssHeight > 0 ? this.cssHeight : this.canvas.height
+    const slot: RowBand = placed ?? {
+      top: 1 - index * band,
+      bottom: 1 - (index + 1) * band,
+      topCss: (index * cssH) / rows,
+      rowCss: cssH / rows,
+    }
     if (row.mode === "spectrogram") {
-      this.drawSpectro(frame, index, left, span)
+      this.drawSpectro(index, left, span, slot)
       return
     }
     if (row.mode === "xy") {
-      this.drawXy(frame, row, index, color)
+      this.drawXy(row, index, color, slot)
       return
     }
     const handle = this.resources.rowBuffer(index)
@@ -845,13 +1014,13 @@ export class GlPlot {
     if (!buffer) {
       return
     }
-    const rows = frame.rows.length
-    const band = 2 / rows
     // A small margin keeps a peak at the row's limit from being cut by the
     // scissor and from touching the separator. Helicorder lines may overlap.
-    const inset = range ? 0 : Math.min(3 * pixelY, band * 0.1)
-    const top = 1 - index * band - inset
-    const bottom = 1 - (index + 1) * band + inset
+    const inset = range
+      ? 0
+      : Math.min(3 * pixelY, (slot.top - slot.bottom) * 0.1)
+    const top = slot.top - inset
+    const bottom = slot.bottom + inset
     const yMin = range?.yMin ?? row.yMin
     const yMax = range?.yMax ?? row.yMax
     if (row.mode === "polyline") {
@@ -862,13 +1031,13 @@ export class GlPlot {
       gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
       gl.vertexAttribDivisor(0, 0)
       gl.useProgram(this.lines)
-      gl.uniform1f(uniform(gl, this.lines, "uOrigin"), place.origin)
-      gl.uniform1f(uniform(gl, this.lines, "uScale"), place.scale)
-      gl.uniform1f(uniform(gl, this.lines, "uYMin"), yMin)
-      gl.uniform1f(uniform(gl, this.lines, "uYMax"), yMax)
-      gl.uniform1f(uniform(gl, this.lines, "uBottom"), bottom)
-      gl.uniform1f(uniform(gl, this.lines, "uTop"), top)
-      gl.uniform4f(uniform(gl, this.lines, "uColor"), color[0], color[1], color[2], color[3])
+      gl.uniform1f(this.uLines.uOrigin, place.origin)
+      gl.uniform1f(this.uLines.uScale, place.scale)
+      gl.uniform1f(this.uLines.uYMin, yMin)
+      gl.uniform1f(this.uLines.uYMax, yMax)
+      gl.uniform1f(this.uLines.uBottom, bottom)
+      gl.uniform1f(this.uLines.uTop, top)
+      gl.uniform4f(this.uLines.uColor, color[0], color[1], color[2], color[3])
       gl.drawArrays(gl.LINE_STRIP, 0, row.count)
       return
     }
@@ -879,20 +1048,24 @@ export class GlPlot {
     gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0)
     gl.vertexAttribDivisor(1, 1)
     gl.useProgram(this.columns)
-    gl.uniform1f(uniform(gl, this.columns, "uCol0"), place.col0)
-    gl.uniform1f(uniform(gl, this.columns, "uColW"), place.colW)
-    gl.uniform1f(uniform(gl, this.columns, "uYMin"), yMin)
-    gl.uniform1f(uniform(gl, this.columns, "uYMax"), yMax)
-    gl.uniform1f(uniform(gl, this.columns, "uBottom"), bottom)
-    gl.uniform1f(uniform(gl, this.columns, "uTop"), top)
-    gl.uniform1f(uniform(gl, this.columns, "uPixelY"), pixelY)
-    gl.uniform1f(uniform(gl, this.columns, "uPixelX"), 2 / Math.max(this.canvas.width, 1))
-    gl.uniform1f(uniform(gl, this.columns, "uSkipNaN"), range?.skipNaN ? 1 : 0)
-    gl.uniform4f(uniform(gl, this.columns, "uColor"), color[0], color[1], color[2], color[3])
+    gl.uniform1f(this.uColumns.uCol0, place.col0)
+    gl.uniform1f(this.uColumns.uColW, place.colW)
+    gl.uniform1f(this.uColumns.uYMin, yMin)
+    gl.uniform1f(this.uColumns.uYMax, yMax)
+    gl.uniform1f(this.uColumns.uBottom, bottom)
+    gl.uniform1f(this.uColumns.uTop, top)
+    gl.uniform1f(this.uColumns.uPixelY, pixelY)
+    gl.uniform1f(this.uColumns.uPixelX, 2 / Math.max(this.canvas.width, 1))
+    gl.uniform1f(this.uColumns.uSkipNaN, range?.skipNaN ? 1 : 0)
+    gl.uniform4f(this.uColumns.uColor, color[0], color[1], color[2], color[3])
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, row.count)
   }
 
-  private drawSeparators(rows: number, pixelY: number): void {
+  private drawSeparators(
+    rows: number,
+    pixelY: number,
+    rowTop: (index: number) => number
+  ): void {
     if (rows < 2) {
       return
     }
@@ -900,11 +1073,14 @@ export class GlPlot {
     const color = plotInk().border
     gl.bindVertexArray(this.quad)
     gl.useProgram(this.solid)
-    gl.uniform4f(uniform(gl, this.solid, "uColor"), color[0], color[1], color[2], color[3])
+    gl.uniform4f(this.uSolid.uColor, color[0], color[1], color[2], color[3])
     const half = pixelY / 2
     for (let index = 1; index < rows; index += 1) {
-      const y = 1 - (index * 2) / rows
-      gl.uniform4f(uniform(gl, this.solid, "uRect"), -1, 1, y - half, y + half)
+      const y = rowTop(index)
+      if (y > 1 + pixelY || y < -1 - pixelY) {
+        continue
+      }
+      gl.uniform4f(this.uSolid.uRect, -1, 1, y - half, y + half)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     }
   }
@@ -953,4 +1129,3 @@ function tokenColor(name: string): Rgba {
   }
   return [px[0] / 255, px[1] / 255, px[2] / 255, 1]
 }
-

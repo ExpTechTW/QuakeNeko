@@ -1,0 +1,606 @@
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
+import { Dialog } from "@base-ui/react/dialog"
+
+import { useTheme } from "@/components/theme-provider.tsx"
+import { useTimeZone, type TimeZone } from "@/components/timezone-provider.tsx"
+import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { Input } from "@/components/ui/input.tsx"
+import { Spinner } from "@/components/ui/spinner.tsx"
+import { writeNtpHost } from "@/engine/ntp.ts"
+import { signed } from "@/event/format.ts"
+import { fill, LOCALES } from "@/i18n/index.ts"
+import { isMac, keyCap, SHORTCUTS, type ShortcutGroup } from "@/state/keys.ts"
+import { useAppUpdater, versionLabel } from "@/state/updater.ts"
+import {
+  savedEventsOf,
+  useActions,
+  useEngine,
+  useEventActions,
+  useLocale,
+  useSessionSelector,
+  useWorkspace,
+} from "@/state/provider.tsx"
+import type { ConfirmAction } from "@/state/workspace.ts"
+import type { AutoEventItem, EventCommand } from "@/engine/client.ts"
+import { dirtyNumbers } from "@/event/list.ts"
+import {
+  depthText,
+  magnitudeBadge,
+  originStamp,
+  picksText,
+  placeText,
+} from "@/monitor/format.ts"
+import { cn } from "cn"
+import { MonitorSettingsSection } from "./MonitorSettings.tsx"
+
+const ZONES: TimeZone[] = ["utc", "taipei"]
+
+/** The one open modal, from `workspace.modal`. */
+export function Modals() {
+  const modal = useWorkspace((state) => state.modal)
+  if (!modal) {
+    return null
+  }
+  switch (modal.kind) {
+    case "settings":
+      return <SettingsModal />
+    case "shortcuts":
+      return <ShortcutSheet />
+    case "confirm":
+      return <ConfirmDiscard then={modal.then} />
+    case "delete_auto":
+      return <ConfirmDeleteAuto event={modal.event} />
+  }
+}
+
+function ModalShell({
+  kind,
+  title,
+  width = "w-96",
+  children,
+}: {
+  kind: string
+  title: string
+  width?: string
+  children: ReactNode
+}) {
+  const { t } = useLocale()
+  const actions = useActions()
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) {
+          actions.closeModal()
+        }
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop className="fixed inset-0 z-40 bg-black/40" />
+        <Dialog.Popup
+          data-overlay="modal"
+          data-modal={kind}
+          className={cn(
+            "fixed top-1/2 left-1/2 z-50 max-h-[calc(100vh-2rem)] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[3px] border bg-panel p-3 text-[12px] text-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)] outline-none",
+            width
+          )}
+        >
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <Dialog.Title className="text-[12px] font-medium">
+              {title}
+            </Dialog.Title>
+            <Dialog.Close
+              data-ui="control"
+              aria-label={t("action.close")}
+              className={buttonVariants({ variant: "ghost", size: "xs" })}
+            >
+              {t("action.close")}
+            </Dialog.Close>
+          </div>
+          {children}
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  )
+}
+
+function Label({ children }: { children: ReactNode }) {
+  return (
+    <p
+      data-ui="label"
+      className="mt-3 text-[11px] font-medium text-muted-foreground first:mt-0"
+    >
+      {children}
+    </p>
+  )
+}
+
+function SettingsModal() {
+  const { t, locale, setLocale } = useLocale()
+  const { theme, setTheme } = useTheme()
+  const { zone, setZone } = useTimeZone()
+  const ntp = useSessionSelector((state) => state.ntp)
+  const version = useSessionSelector((state) => state.version)
+  const saved = useSessionSelector(savedEventsOf)
+  const engine = useEngine()
+  const updater = useAppUpdater()
+  const pct =
+    updater.progress && updater.progress.total && updater.progress.total > 0
+      ? Math.min(
+          100,
+          Math.round((updater.progress.downloaded / updater.progress.total) * 100)
+        )
+      : null
+  return (
+    <ModalShell kind="settings" title={t("action.settings")}>
+      <Label>{t("settings.theme")}</Label>
+      <div className="mt-1 flex gap-1">
+        {(["dark", "light", "system"] as const).map((item) => (
+          <Button
+            key={item}
+            data-ui="control"
+            size="xs"
+            variant={theme === item ? "secondary" : "ghost"}
+            aria-pressed={theme === item}
+            onClick={() => setTheme(item)}
+          >
+            {t(`settings.theme_${item}`)}
+          </Button>
+        ))}
+      </div>
+      <Label>{t("settings.language")}</Label>
+      <div className="mt-1 flex flex-wrap gap-1">
+        {LOCALES.map((item) => (
+          <Button
+            key={item}
+            data-ui="control"
+            size="xs"
+            variant={locale === item ? "secondary" : "ghost"}
+            aria-pressed={locale === item}
+            onClick={() => setLocale(item)}
+          >
+            {t(`lang.${item}`)}
+          </Button>
+        ))}
+      </div>
+      <Label>{t("settings.timezone")}</Label>
+      <div
+        role="group"
+        aria-label={t("settings.timezone")}
+        data-timezone={zone}
+        className="mt-1 flex flex-wrap gap-1"
+      >
+        {ZONES.map((item) => (
+          <Button
+            key={item}
+            data-ui="control"
+            size="xs"
+            variant={zone === item ? "secondary" : "ghost"}
+            aria-pressed={zone === item}
+            onClick={() => setZone(item)}
+          >
+            {t(
+              item === "utc"
+                ? "settings.timezone_utc"
+                : "settings.timezone_taipei"
+            )}
+          </Button>
+        ))}
+      </div>
+      <NtpServer
+        server={ntp.server}
+        synced={ntp.synced}
+        offsetS={ntp.offset_s}
+        onSet={async (host) => {
+          const trimmed = host.trim()
+          await engine.setNtpServer(trimmed)
+          writeNtpHost(trimmed)
+        }}
+      />
+      <Label>{t("settings.event_folder")}</Label>
+      <p
+        data-ui="label"
+        data-event-folder
+        className="mt-1 font-mono break-all text-muted-foreground"
+      >
+        {saved?.dir || "—"}
+      </p>
+      <MonitorSettingsSection />
+      <div className="mt-3 border-t pt-3">
+        <p className="text-[11px] font-medium text-muted-foreground">
+          {t("about.title")}
+        </p>
+        <p className="mt-1 font-mono">
+          {t("about.version")} {version ? versionLabel(version) : "—"}
+        </p>
+        {updater.supported ? (
+          <div className="mt-2 flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                data-ui="control"
+                data-check-update
+                size="xs"
+                variant="outline"
+                disabled={
+                  updater.status === "checking" ||
+                  updater.status === "downloading"
+                }
+                onClick={() => {
+                  void updater.checkNow()
+                }}
+              >
+                {updater.status === "checking"
+                  ? t("update.checking")
+                  : updater.status === "downloading"
+                    ? pct !== null
+                      ? fill(t("update.downloading_pct"), { pct: String(pct) })
+                      : t("update.downloading")
+                    : t("update.check")}
+              </Button>
+              {updater.stagedVersion ? (
+                <Button
+                  data-ui="control"
+                  data-settings-restart-update
+                  size="xs"
+                  variant="default"
+                  onClick={updater.restartToUpdate}
+                >
+                  {fill(t("update.restart_button"), {
+                    version: versionLabel(updater.stagedVersion),
+                  })}
+                </Button>
+              ) : null}
+            </div>
+            {updater.status === "up_to_date" ? (
+              <p className="text-[11px] text-muted-foreground">
+                {t("update.up_to_date")}
+              </p>
+            ) : updater.stagedVersion ? (
+              <p className="text-[11px] text-muted-foreground">
+                {fill(t("update.staged_note"), {
+                  version: versionLabel(updater.stagedVersion),
+                })}
+              </p>
+            ) : updater.status === "error" && updater.error ? (
+              <p className="text-[11px] text-danger">
+                {fill(t("update.failed"), { detail: updater.error })}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+        <Button
+          data-ui="control"
+          data-quit
+          size="xs"
+          variant="outline"
+          className="mt-2"
+          onClick={() => {
+            void engine.quit().catch(() => undefined)
+          }}
+        >
+          {t("action.quit")}
+        </Button>
+      </div>
+    </ModalShell>
+  )
+}
+
+function NtpServer({
+  server,
+  synced,
+  offsetS,
+  onSet,
+}: {
+  server: string
+  synced: boolean
+  offsetS: number
+  onSet: (host: string) => Promise<void>
+}) {
+  const { t } = useLocale()
+  const [host, setHost] = useState(server)
+  const [invalid, setInvalid] = useState(false)
+  const followed = useRef(server)
+  useEffect(() => {
+    setHost((current) => (current === followed.current ? server : current))
+    followed.current = server
+  }, [server])
+  const trimmed = host.trim()
+  const unchanged = trimmed === "" || trimmed === server
+  const status = synced
+    ? fill(t("settings.ntp_synced"), {
+        ms: signed(Math.round(offsetS * 1000), 0),
+      })
+    : t("settings.ntp_unsynced")
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <Label>{t("settings.ntp")}</Label>
+      <div className="flex min-w-0 items-center gap-1">
+        <Input
+          data-ui="control"
+          data-ntp-host
+          aria-label={t("settings.ntp")}
+          className="min-w-0 flex-1"
+          value={host}
+          onChange={(change) => {
+            setInvalid(false)
+            setHost(change.target.value)
+          }}
+        />
+        <Button
+          data-ui="control"
+          size="xs"
+          className="shrink-0"
+          disabled={unchanged}
+          onClick={() => {
+            setInvalid(false)
+            void onSet(host)
+              .then(() => {
+                const next = host.trim()
+                followed.current = next
+                setHost(next)
+              })
+              .catch(() => setInvalid(true))
+          }}
+        >
+          {t("settings.ntp_set")}
+        </Button>
+      </div>
+      {invalid ? (
+        <p data-ui="label" data-ntp-error className="text-[11px] text-danger">
+          {t("settings.ntp_invalid")}
+        </p>
+      ) : null}
+      <p
+        data-ui="label"
+        data-ntp-status
+        className="text-[11px] text-muted-foreground"
+      >
+        {status}
+      </p>
+    </div>
+  )
+}
+
+const GROUPS: { id: ShortcutGroup; label: string }[] = [
+  { id: "global", label: "keys.group_global" },
+  { id: "wave", label: "keys.group_wave" },
+  { id: "helicorder", label: "keys.group_helicorder" },
+]
+
+function Cap({ children }: { children: ReactNode }) {
+  return (
+    <kbd className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[3px] border bg-background px-1 font-mono text-[11px] leading-none">
+      {children}
+    </kbd>
+  )
+}
+
+/** Every binding of DESIGN.md "Keyboard", grouped by pane. */
+function ShortcutSheet() {
+  const { t } = useLocale()
+  const mac = isMac()
+  return (
+    <ModalShell kind="shortcuts" title={t("top.shortcuts")} width="w-[640px]">
+      <p className="mb-2 text-[11px] text-muted-foreground">{t("keys.note")}</p>
+      <div className="grid grid-cols-2 gap-x-6">
+        {[
+          GROUPS.filter((g) => g.id !== "wave"),
+          GROUPS.filter((g) => g.id === "wave"),
+        ].map((column, index) => (
+          <div key={index} className="flex min-w-0 flex-col gap-3">
+            {column.map((group) => (
+              <section key={group.id} data-shortcut-group={group.id}>
+                <h3 className="mb-1 border-b pb-1 text-[11px] font-medium text-muted-foreground">
+                  {t(group.label)}
+                </h3>
+                {SHORTCUTS.filter((item) => item.group === group.id).map(
+                  (item) => (
+                    <div
+                      key={item.label}
+                      data-shortcut={item.label}
+                      className="flex min-h-[22px] min-w-0 items-center gap-2 py-0.5"
+                    >
+                      <span className="flex shrink-0 items-center gap-1">
+                        {item.keys.map((combo, comboIndex) => (
+                          <Fragment key={comboIndex}>
+                            {comboIndex > 0 ? (
+                              <span className="text-dim">
+                                {item.label === "keys.weight" ? "–" : "/"}
+                              </span>
+                            ) : null}
+                            <span className="flex items-center gap-0.5">
+                              {combo.map((cap) => (
+                                <Cap key={cap}>{keyCap(cap, mac)}</Cap>
+                              ))}
+                            </span>
+                          </Fragment>
+                        ))}
+                      </span>
+                      <span className="min-w-0 flex-1 break-words">
+                        {t(item.label)}
+                      </span>
+                    </div>
+                  )
+                )}
+              </section>
+            ))}
+          </div>
+        ))}
+      </div>
+    </ModalShell>
+  )
+}
+
+/**
+ * `事件 #n 有未儲存的變更。` before a remove or clear that would lose them.
+ * 儲存後繼續 saves each of those events (selecting it first when it is not
+ * current, and going back to the current one after a remove), waits until
+ * none is dirty, then runs the action. 捨棄 runs it at once.
+ */
+function ConfirmDiscard({ then }: { then: ConfirmAction }) {
+  const { t } = useLocale()
+  const actions = useActions()
+  const events = useEventActions()
+  const event = useSessionSelector((state) => state.event)
+  const [saving, setSaving] = useState(false)
+  const ids = then.kind === "remove_event" ? [then.id] : null
+  const numbers = dirtyNumbers(event, ids)
+  const message = event?.message ?? null
+  const unsaved = numbers.length > 0
+  const text = fill(
+    t(numbers.length > 1 ? "confirm.unsaved_many" : "confirm.unsaved_one"),
+    {
+      events: numbers
+        .map((number) => `#${number}`)
+        .join(t("confirm.separator")),
+    }
+  )
+  // The text stays as it was asked, while the saves clear the dirty flags.
+  const [shown] = useState(text)
+
+  useEffect(() => {
+    if (saving && !unsaved) {
+      events.send(then)
+      actions.closeModal()
+    }
+  }, [actions, events, saving, then, unsaved])
+
+  const save = () => {
+    if (!event) {
+      return
+    }
+    setSaving(true)
+    const current = event.current_id
+    const targets = event.events.filter(
+      (item) =>
+        (ids === null || ids.includes(item.id)) &&
+        (item.dirty || (item.id === current && event.dirty))
+    )
+    const cmds: EventCommand[] = []
+    for (const item of targets) {
+      if (item.id !== current) {
+        cmds.push({ type: "select_event", id: item.id })
+      }
+      cmds.push({ type: "save_event" })
+    }
+    const away = targets.some((item) => item.id !== current)
+    if (then.kind === "remove_event" && away && then.id !== current) {
+      cmds.push({ type: "select_event", id: current })
+    }
+    void events.sequence(cmds)
+  }
+
+  return (
+    <ModalShell kind="confirm" title={t("confirm.title")}>
+      <p data-confirm-text>{shown}</p>
+      {saving && message ? (
+        <p
+          data-ui="label"
+          className="mt-2 text-[11px] break-words text-muted-foreground"
+        >
+          {fill(t(message.key), message.args)}
+        </p>
+      ) : null}
+      <div className="mt-4 flex items-center justify-end gap-1">
+        <Button
+          data-ui="control"
+          data-confirm="cancel"
+          size="xs"
+          variant="ghost"
+          onClick={() => actions.closeModal()}
+        >
+          {t("confirm.cancel")}
+        </Button>
+        <Button
+          data-ui="control"
+          data-confirm="discard"
+          size="xs"
+          variant="destructive"
+          disabled={saving}
+          onClick={() => {
+            events.send(then)
+            actions.closeModal()
+          }}
+        >
+          {t("confirm.discard")}
+        </Button>
+        <Button
+          data-ui="control"
+          data-confirm="save"
+          size="xs"
+          variant="default"
+          disabled={saving}
+          onClick={save}
+        >
+          {saving ? <Spinner /> : null}
+          {t("confirm.save_continue")}
+        </Button>
+      </div>
+    </ModalShell>
+  )
+}
+
+function ConfirmDeleteAuto({ event }: { event: AutoEventItem }) {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  const actions = useActions()
+  const engine = useEngine()
+  const [deleting, setDeleting] = useState(false)
+
+  const confirm = () => {
+    setDeleting(true)
+    void engine
+      .monitor({ type: "monitor_delete", id: event.id })
+      .catch(() => undefined)
+      .finally(() => {
+        actions.closeModal()
+      })
+  }
+
+  return (
+    <ModalShell kind="delete_auto" title={t("monitor.delete_title")}>
+      <p data-confirm-text>{t("monitor.delete_body")}</p>
+      <div className="mt-2 rounded-[2px] border bg-raised/60 px-2 py-1.5 font-mono text-[11px]">
+        <div className="flex items-center gap-2">
+          <span className="font-medium text-foreground">
+            {magnitudeBadge(event)}
+          </span>
+          <span className="text-muted-foreground">
+            {originStamp(event.origin.time, offsetSeconds)}
+          </span>
+          <span className="ml-auto text-muted-foreground">
+            r{event.revision}
+          </span>
+        </div>
+        <div className="mt-0.5 flex items-center justify-between gap-2 text-muted-foreground">
+          <span className="truncate">{placeText(event)}</span>
+          <span className="shrink-0">
+            {depthText(event.origin.depth_km)} · {picksText(event)}
+          </span>
+        </div>
+      </div>
+      <div className="mt-4 flex items-center justify-end gap-1">
+        <Button
+          data-ui="control"
+          data-confirm="cancel"
+          size="xs"
+          variant="ghost"
+          disabled={deleting}
+          onClick={() => actions.closeModal()}
+        >
+          {t("confirm.cancel")}
+        </Button>
+        <Button
+          data-ui="control"
+          data-confirm="delete"
+          size="xs"
+          variant="destructive"
+          disabled={deleting}
+          onClick={confirm}
+        >
+          {t("monitor.delete_confirm")}
+        </Button>
+      </div>
+    </ModalShell>
+  )
+}

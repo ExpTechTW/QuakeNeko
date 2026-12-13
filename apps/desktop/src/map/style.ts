@@ -489,8 +489,57 @@ function frameLayers(theme: MapTheme): LayerSpecification[] {
   ]
 }
 
+/** Page tokens (`src/index.css`) the overlays draw with. */
+export const OVERLAY_COLORS = {
+  dark: {
+    accent: "#e5a23a",
+    muted: "#7c8792",
+    foreground: "#d6dde4",
+    background: "#0a0c0e",
+    hole: PALETTE.dark.background,
+    circleP: "#4ea1ff",
+    circleS: "#ff7d45",
+  },
+  light: {
+    accent: "#b4730f",
+    muted: "#5f6973",
+    foreground: "#1b2025",
+    background: "#f6f7f8",
+    hole: PALETTE.light.background,
+    circleP: "#2a78d6",
+    circleS: "#eb6834",
+  },
+} as const
+
+/** The image the `origin` symbol layer draws; `MapStage` registers it. */
+export const ORIGIN_STAR = "qn-origin-star"
+
+/** Overlay layer ids, bottom to top. */
+export const OVERLAY_LAYERS = [
+  "catalog",
+  "catalog-loaded",
+  "auto",
+  "auto-opened",
+  "workspace",
+  "workspace-current",
+  "arrival-s",
+  "arrival-p",
+  "arrival-erh",
+  "origin-erh",
+  "origin-erh-line",
+  "stations",
+  "reference",
+  "origin",
+] as const
+
+function kindIs(kind: string): FilterSpecification {
+  return filter(["==", ["get", "kind"], kind])
+}
+
 function overlayLayers(theme: MapTheme): LayerSpecification[] {
   const dark = theme === "dark"
+  const ink = OVERLAY_COLORS[theme]
+  const shown = ["==", ["get", "shown"], true]
   return [
     {
       id: "catalog",
@@ -499,8 +548,149 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       paint: {
         "circle-radius": expression(["get", "radius"]),
         "circle-color": "#e4572e",
+        "circle-opacity": 0.85,
         "circle-stroke-width": 1,
         "circle-stroke-color": dark ? "#ffd9cc" : "#5c1a0c",
+      },
+    },
+    {
+      id: "catalog-loaded",
+      type: "circle",
+      source: "catalog",
+      filter: filter(["==", ["get", "loaded"], true]),
+      paint: {
+        "circle-radius": expression(["+", ["get", "radius"], 4]),
+        "circle-color": "rgba(0,0,0,0)",
+        "circle-stroke-width": 2.5,
+        "circle-stroke-color": ink.accent,
+      },
+    },
+    {
+      // Automatic events: final solid, open outlined, the newest in the accent.
+      id: "auto",
+      type: "circle",
+      source: "auto",
+      paint: {
+        "circle-radius": expression(["get", "radius"]),
+        "circle-color": expression([
+          "case",
+          ["!=", ["get", "status"], "final"],
+          "rgba(0,0,0,0)",
+          ["get", "newest"],
+          ink.accent,
+          ink.foreground,
+        ]),
+        "circle-opacity": 0.85,
+        "circle-stroke-width": expression([
+          "case",
+          ["==", ["get", "status"], "final"],
+          1,
+          2,
+        ]),
+        "circle-stroke-color": expression([
+          "case",
+          ["get", "newest"],
+          ink.accent,
+          ["==", ["get", "status"], "final"],
+          ink.background,
+          ink.foreground,
+        ]),
+      },
+    },
+    {
+      id: "auto-opened",
+      type: "circle",
+      source: "auto",
+      filter: filter(["==", ["get", "opened"], true]),
+      paint: {
+        "circle-radius": expression(["+", ["get", "radius"], 4]),
+        "circle-color": "rgba(0,0,0,0)",
+        "circle-stroke-width": 2.5,
+        "circle-stroke-color": ink.accent,
+      },
+    },
+    {
+      // Workspace events other than the current one: muted, translucent.
+      id: "workspace",
+      type: "circle",
+      source: "workspace",
+      filter: filter(["!=", ["get", "current"], true]),
+      paint: {
+        "circle-radius": expression(["get", "radius"]),
+        "circle-color": ink.muted,
+        "circle-opacity": 0.3,
+        "circle-stroke-width": 1.5,
+        "circle-stroke-color": ink.muted,
+      },
+    },
+    {
+      // The current workspace event, in the accent.
+      id: "workspace-current",
+      type: "circle",
+      source: "workspace",
+      filter: filter(["==", ["get", "current"], true]),
+      paint: {
+        "circle-radius": expression(["get", "radius"]),
+        "circle-color": ink.accent,
+        "circle-opacity": 0.3,
+        "circle-stroke-width": 2,
+        "circle-stroke-color": ink.accent,
+      },
+    },
+    {
+      // gdms-eq S arrival location circles (dashed, drawn under P).
+      id: "arrival-s",
+      type: "line",
+      source: "circles",
+      filter: filter(["==", ["get", "phase"], "S"]),
+      paint: {
+        "line-color": ink.circleS,
+        "line-dasharray": [5, 3],
+        "line-width": expression(["case", ["get", "dense"], 0.8, 1.2]),
+        "line-opacity": expression(["case", ["get", "dense"], 0.48, 0.72]),
+      },
+    },
+    {
+      // gdms-eq P arrival location circles (solid, drawn on top of S).
+      id: "arrival-p",
+      type: "line",
+      source: "circles",
+      filter: filter(["==", ["get", "phase"], "P"]),
+      paint: {
+        "line-color": ink.circleP,
+        "line-width": expression(["case", ["get", "dense"], 0.8, 1.2]),
+        "line-opacity": expression(["case", ["get", "dense"], 0.48, 0.78]),
+      },
+    },
+    {
+      // Dotted ERH circle for the live auto-monitor event's circles fallback.
+      id: "arrival-erh",
+      type: "line",
+      source: "circles",
+      filter: kindIs("erh"),
+      paint: {
+        "line-color": ink.foreground,
+        "line-dasharray": [1.5, 2.5],
+        "line-width": 1,
+        "line-opacity": 0.7,
+      },
+    },
+    {
+      id: "origin-erh",
+      type: "fill",
+      source: "origin",
+      filter: kindIs("erh"),
+      paint: { "fill-color": ink.accent, "fill-opacity": 0.14 },
+    },
+    {
+      id: "origin-erh-line",
+      type: "line",
+      source: "origin",
+      filter: kindIs("erh"),
+      paint: {
+        "line-color": ink.accent,
+        "line-dasharray": [2, 2],
+        "line-width": 1,
       },
     },
     {
@@ -508,21 +698,39 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       type: "circle",
       source: "stations",
       paint: {
-        "circle-radius": 5.5,
-        "circle-color": dark ? "#8ecbff" : "#0b3a82",
-        "circle-stroke-width": 1.5,
-        "circle-stroke-color": dark ? "#041018" : "#ffffff",
+        "circle-radius": expression(["case", shown, 5.5, 4.5]),
+        "circle-color": expression(["case", shown, ink.accent, ink.hole]),
+        "circle-opacity": expression(["case", shown, 1, 0.75]),
+        "circle-stroke-width": expression(["case", shown, 1, 1.5]),
+        "circle-stroke-color": expression([
+          "case",
+          shown,
+          ink.background,
+          ink.muted,
+        ]),
+      },
+    },
+    {
+      id: "reference",
+      type: "circle",
+      source: "origin",
+      filter: kindIs("reference"),
+      paint: {
+        "circle-radius": 7,
+        "circle-color": "rgba(0,0,0,0)",
+        "circle-stroke-width": 2,
+        "circle-stroke-color": ink.foreground,
       },
     },
     {
       id: "origin",
-      type: "circle",
+      type: "symbol",
       source: "origin",
-      paint: {
-        "circle-radius": 8,
-        "circle-color": "#ffd166",
-        "circle-stroke-width": 2,
-        "circle-stroke-color": "#1a1200",
+      filter: kindIs("origin"),
+      layout: {
+        "icon-image": ORIGIN_STAR,
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
       },
     },
   ]
@@ -539,6 +747,9 @@ export function mapStyle(base: MapBase, theme: MapTheme): StyleSpecification {
       promoteId: { town: "CODE" },
     },
     catalog: { type: "geojson", data: EMPTY },
+    auto: { type: "geojson", data: EMPTY },
+    workspace: { type: "geojson", data: EMPTY },
+    circles: { type: "geojson", data: EMPTY },
     stations: { type: "geojson", data: EMPTY },
     origin: { type: "geojson", data: EMPTY },
   }

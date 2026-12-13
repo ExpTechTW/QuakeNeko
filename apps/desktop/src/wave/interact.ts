@@ -1,4 +1,4 @@
-import type { Frame, Row } from "@/engine/frame.ts"
+import type { Frame, Row, Tick } from "@/engine/frame.ts"
 
 export const MIN_SPAN_S = 0.05
 export const MAX_SPAN_S = 400 * 86400
@@ -21,11 +21,17 @@ export function clampEdgesToNow(
   return { left: now - edges.span, span: edges.span }
 }
 
+/** A box zoom must cover this much time and this many CSS pixels (Swarm). */
+export const BOX_MIN_S = 0.5
+export const BOX_MIN_PX = 4
+/** A pick marker this close to the pointer is the one under it. */
+export const HIT_PX = 8
+
 /**
- * A Shift-drag in Monitor. Times may arrive in either order. The drag has to
- * cover a second and 4 CSS pixels, otherwise it is not a selection.
+ * The range a left-drag zooms to. Times may arrive in either order. The drag
+ * has to cover half a second and 4 CSS pixels, otherwise it is not a box.
  */
-export function analyzeSelection(
+export function boxZoomRange(
   startTime: number,
   endTime: number,
   startX: number,
@@ -34,8 +40,8 @@ export function analyzeSelection(
   if (
     !Number.isFinite(startTime) ||
     !Number.isFinite(endTime) ||
-    !(Math.abs(endX - startX) >= 4) ||
-    !(Math.abs(endTime - startTime) >= 1)
+    !(Math.abs(endX - startX) >= BOX_MIN_PX) ||
+    !(Math.abs(endTime - startTime) >= BOX_MIN_S)
   ) {
     return null
   }
@@ -92,7 +98,11 @@ export function rowLabel(label: string): string {
  * Value at `time` from the frame. Columns use the midpoint of the lo/hi pair.
  * Polyline points are seconds relative to `frame.t0`.
  */
-export function sampleValue(frame: Frame, row: Row, time: number): number | null {
+export function sampleValue(
+  frame: Frame,
+  row: Row,
+  time: number
+): number | null {
   if (row.mode === "spectrogram" || row.mode === "xy") {
     return null
   }
@@ -140,6 +150,41 @@ export function formatValue(value: number): string {
   return value.toFixed(2)
 }
 
+const SCALE_UNITS = [
+  [1e9, "G"],
+  [1e6, "M"],
+  [1e3, "k"],
+] as const
+
+function shortNumber(value: number): string {
+  return Math.abs(value) >= 99.5
+    ? value.toFixed(0)
+    : String(Number(value.toPrecision(2)))
+}
+
+/**
+ * A row's scale in at most five characters for the label column: two
+ * significant digits with a k / M / G suffix, so `3520` reads `3.5k`.
+ */
+export function formatScale(value: number): string {
+  if (!Number.isFinite(value)) {
+    return "—"
+  }
+  const abs = Math.abs(value)
+  if (abs === 0) {
+    return "0"
+  }
+  for (const [unit, suffix] of SCALE_UNITS) {
+    if (abs >= unit * 0.9995) {
+      return `${shortNumber(value / unit)}${suffix}`
+    }
+  }
+  if (abs < 0.01) {
+    return value.toExponential(1)
+  }
+  return shortNumber(value)
+}
+
 /**
  * Which tick labels fit on one line. `x` is the label's left edge in pixels.
  * A label that would land on the previous kept label is dropped.
@@ -165,6 +210,73 @@ export function keptTickLabels(
     }
   }
   return keep
+}
+
+/**
+ * Width of one character of a time-axis label (10 px mono), rounded up: SF
+ * Mono advances 6.2 px and Menlo 6.0. The default 5.8 of
+ * {@link keptTickLabels} is narrower than the real glyphs, so kept labels
+ * touched (`03:44:0003:44:25`).
+ */
+export const AXIS_CHAR_PX = 6.5
+/** Clear space kept between two time-axis labels. */
+export const AXIS_GAP_PX = 8
+/** A time-axis label starts this far right of its tick line (`left-1`). */
+export const AXIS_LABEL_INSET_PX = 4
+
+export interface TimeAxisTick {
+  t: number
+  major: boolean
+  /** Percent of the plot width from its left edge. */
+  at: number
+  label: string
+  showLabel: boolean
+}
+
+/**
+ * The frame's ticks placed on a plot `plotWidth` CSS pixels wide showing
+ * `edges`. The engine spaces its labels for the axis width the page sends,
+ * but a frame can carry more labels than fit (one made for another width, or
+ * still in flight after a span change), so labels that would land on the
+ * previous one, or run past the plot's right edge, are hidden. Tick lines
+ * stay.
+ */
+export function timeAxisTicks(
+  ticks: Tick[],
+  edges: { left: number; span: number },
+  plotWidth: number
+): TimeAxisTick[] {
+  if (!(edges.span > 0)) {
+    return []
+  }
+  const placed = ticks.flatMap((tick) => {
+    const at = ((tick.t - edges.left) / edges.span) * 100
+    if (!Number.isFinite(at) || at < 0 || at > 100) {
+      return []
+    }
+    const label = tick.label ?? ""
+    const x = (at / 100) * plotWidth + AXIS_LABEL_INSET_PX
+    const fits = x + label.length * AXIS_CHAR_PX <= plotWidth
+    return [{ tick, at, label, x, fits }]
+  })
+  const keep =
+    plotWidth > 0
+      ? keptTickLabels(
+          placed.map((item) => ({
+            x: item.x,
+            text: item.fits ? item.label : "",
+          })),
+          AXIS_CHAR_PX,
+          AXIS_GAP_PX
+        )
+      : placed.map(() => false)
+  return placed.map((item, index) => ({
+    t: item.tick.t,
+    major: item.tick.major,
+    at: item.at,
+    label: item.label,
+    showLabel: keep[index] === true,
+  }))
 }
 
 /** `HH:MM:SS` from an epoch plus a fixed offset. No wall clock. */
@@ -202,49 +314,72 @@ export function coverageCaption(state: string): CoverageCaption | null {
   return null
 }
 
-export interface MarkerPlacement {
-  kind: "pick" | "arrival"
+/** The pick fields a placement needs (a `WaveMark` from `marks.ts` fits). */
+export interface PlacedPick {
+  id: string
+  nslc: string
   phase: string
-  leftPercent: number
-  polarity: string
-  showLabel: boolean
+  time: number
+  owner: "current" | "other" | "unassociated"
 }
 
-/** Marks whose time falls inside `[left, left + span]`. */
-export function markerLayout(
+export type MarkerPlacement<P extends PlacedPick = PlacedPick> =
+  | {
+      kind: "pick"
+      pick: P
+      leftPercent: number
+      /** Filled on the channel the pick was made on, outlined on the others. */
+      ink: "filled" | "outlined"
+    }
+  | {
+      kind: "arrival"
+      phase: string
+      time: number
+      leftPercent: number
+      /** False next to the current event's pick of the same phase (within 1 s). */
+      showLabel: boolean
+    }
+
+/**
+ * The station's picks (`picks`, every owner) and the row's theoretical
+ * arrivals whose time falls inside `[left, left + span]`, picks first.
+ */
+export function markerLayout<P extends PlacedPick>(
   row: Row,
+  picks: P[],
   edges: { left: number; span: number }
-): MarkerPlacement[] {
+): MarkerPlacement<P>[] {
   if (row.mode === "xy" || !(edges.span > 0)) {
     return []
   }
   const right = edges.left + edges.span
-  const placed: MarkerPlacement[] = []
-  for (const pick of row.picks) {
+  const placed: MarkerPlacement<P>[] = []
+  for (const pick of picks) {
     if (!inside(pick.time, edges.left, right)) {
       continue
     }
     placed.push({
       kind: "pick",
-      phase: pick.phase,
+      pick,
       leftPercent: percent(pick.time, edges.left, edges.span),
-      polarity: pick.polarity,
-      showLabel: true,
+      ink: pick.nslc === row.label ? "filled" : "outlined",
     })
   }
   for (const arrival of row.arrivals) {
     if (!inside(arrival.time, edges.left, right)) {
       continue
     }
-    const nearPick = row.picks.some(
+    const nearPick = picks.some(
       (pick) =>
-        pick.phase === arrival.phase && Math.abs(pick.time - arrival.time) <= 1
+        pick.owner === "current" &&
+        pick.phase === arrival.phase &&
+        Math.abs(pick.time - arrival.time) <= 1
     )
     placed.push({
       kind: "arrival",
       phase: arrival.phase,
+      time: arrival.time,
       leftPercent: percent(arrival.time, edges.left, edges.span),
-      polarity: "",
       showLabel: !nearPick,
     })
   }
@@ -259,30 +394,29 @@ function percent(time: number, left: number, span: number): number {
   return ((time - left) / span) * 100
 }
 
-/** The pick closest to `time`, when it is within `maxPixels` on screen. */
-export function nearestPick(
-  row: Row,
-  time: number,
-  pixelsPerSecond: number,
-  maxPixels = 12
-): Row["picks"][number] | null {
-  if (!(pixelsPerSecond > 0) || !Number.isFinite(time)) {
-    return null
+/** `up` / `down` / anything else, whatever case the engine used. */
+export function polarityOf(text: string): "Up" | "Down" | "Unknown" {
+  const value = text.trim().toLowerCase()
+  if (value === "up" || value === "u" || value === "c" || value === "+") {
+    return "Up"
   }
-  const limit = maxPixels / pixelsPerSecond
-  let best: Row["picks"][number] | null = null
-  let bestDist = Infinity
-  for (const pick of row.picks) {
-    const dist = Math.abs(pick.time - time)
-    if (dist < bestDist) {
-      best = pick
-      bestDist = dist
-    }
+  if (value === "down" || value === "d" || value === "-") {
+    return "Down"
   }
-  if (!best || bestDist > limit) {
-    return null
-  }
-  return best
+  return "Unknown"
+}
+
+/** The marker label: `P▲`, `P▼2`, `S`, `S1`. The weight shows when above 0. */
+export function pickLabel(
+  phase: string,
+  polarity: string,
+  weight: number
+): string {
+  const sense = polarityOf(polarity)
+  const arrow = sense === "Up" ? "▲" : sense === "Down" ? "▼" : ""
+  const suffix =
+    Number.isFinite(weight) && weight > 0 ? String(Math.round(weight)) : ""
+  return `${phase}${arrow}${suffix}`
 }
 
 /** The visible span is wide enough for the whole caption, including padding. */

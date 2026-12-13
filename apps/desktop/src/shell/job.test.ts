@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 
-import { jobFraction, jobText } from "./job.ts"
+import { jobFraction, jobText, shownProgress, stageHandover } from "./job.ts"
 
 const en: Record<string, string> = {
   "job.loading": "Loading waveforms",
@@ -54,4 +54,75 @@ it("is indeterminate when the engine has no total", () => {
   expect(jobFraction(4, 4)).toBe(1)
   expect(jobFraction(9, 8)).toBe(1)
   expect(jobFraction(Number.NaN, 4)).toBeNull()
+})
+
+it("hands over to the final message instead of a count the engine has passed", () => {
+  const early = { stage: "picking", done: 0, total: 8 }
+  const live = { stage: "associating", done: 0, total: 0 }
+  expect(shownProgress(live, early, 50, false, 700)).toBe(live)
+  // picking 8/8, associating and the result landed in one frame: the bar
+  // last drew 0 / 8. With a result message, that stale count is not shown.
+  expect(shownProgress(null, early, 300, true, 700)).toBeNull()
+  // A job that ends without a message stays readable for the minimum time.
+  expect(shownProgress(null, early, 300, false, 700)).toBe(early)
+  expect(shownProgress(null, early, 700, false, 700)).toBeNull()
+  expect(shownProgress(null, null, 0, false, 700)).toBeNull()
+})
+
+it("counts loading in channels and picking in stations, up to the total", () => {
+  expect(jobText({ stage: "loading", done: 24, total: 24 }, t)).toEqual({
+    stage: "Loading waveforms",
+    count: "24 / 24 channels",
+    fraction: 1,
+  })
+  expect(jobText({ stage: "picking", done: 8, total: 8 }, t).count).toBe(
+    "8 / 8 stations"
+  )
+})
+
+it("shows a stage at its full count before the next one takes over", () => {
+  const partial = { stage: "loading", done: 16, total: 24 }
+  const full = { stage: "loading", done: 24, total: 24 }
+  const picking = { stage: "picking", done: 0, total: 0 }
+  const associating = { stage: "associating", done: 0, total: 0 }
+  // The last 8 channels settled and picking started in the same instant: the
+  // bar last drew 16 / 24, so it first draws 24 / 24 for the minimum time.
+  expect(stageHandover(picking, partial, null, 1000, 400)).toEqual({
+    progress: full,
+    until: 1400,
+  })
+  // Later stages landing meanwhile do not cut the full count short.
+  expect(stageHandover(associating, full, 1000, 1200, 400)).toEqual({
+    progress: full,
+    until: 1400,
+  })
+  // Nor does the end of the job: the result message follows the full count.
+  expect(stageHandover(null, full, 1000, 1300, 400)).toEqual({
+    progress: full,
+    until: 1400,
+  })
+  expect(stageHandover(associating, full, 1000, 1400, 400)).toEqual({
+    progress: associating,
+    until: null,
+  })
+  // A full count already drawn long enough hands over at once.
+  expect(stageHandover(picking, full, 0, 1000, 400).progress).toBe(picking)
+})
+
+it("hands over at once when nothing was counted or the job stopped short", () => {
+  const partial = { stage: "loading", done: 16, total: 24 }
+  const more = { stage: "loading", done: 20, total: 24 }
+  const model = { stage: "model", done: 0, total: 0 }
+  const picking = { stage: "picking", done: 0, total: 8 }
+  expect(stageHandover(more, partial, null, 1000, 400)).toEqual({
+    progress: more,
+    until: null,
+  })
+  expect(stageHandover(picking, model, null, 1000, 400).progress).toBe(picking)
+  expect(stageHandover(picking, null, null, 1000, 400).progress).toBe(picking)
+  // Ended before the count was full (cancelled, failed): not shown as done.
+  expect(stageHandover(null, partial, null, 1000, 400)).toEqual({
+    progress: null,
+    until: null,
+  })
 })

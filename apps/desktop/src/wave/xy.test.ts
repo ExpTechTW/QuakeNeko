@@ -1,10 +1,13 @@
 import { expect, it } from "vitest"
 
 import {
+  PARTICLE_TICK_MIN_PX,
+  SPECTRA_PLOT_MIN_PX,
   XY_INSET,
   axisTickMarks,
   xFraction,
   xyFromPointer,
+  xyLayout,
   xyPlotRect,
   yFraction,
   type XyScale,
@@ -53,9 +56,7 @@ it("reads the pointer back through the same mapping", () => {
   )
   expect(mid?.x).toBeCloseTo(10)
   expect(mid?.y).toBeCloseTo(-20)
-  expect(
-    xyFromPointer(rect.left - 2, rect.top, rect, logScale)
-  ).toBeNull()
+  expect(xyFromPointer(rect.left - 2, rect.top, rect, logScale)).toBeNull()
   const corner = xyFromPointer(rect.left, rect.top + rect.height, rect, linear)
   expect(corner?.x).toBeCloseTo(-10)
   expect(corner?.y).toBeCloseTo(0)
@@ -184,4 +185,96 @@ it("keeps only the end spectra labels on a short row, and never stacks long ones
     "spectra"
   )
   expect(piled).toHaveLength(1)
+})
+
+it("drops particle ticks whenever the square falls back to the titles-only layout", () => {
+  const scale = { xMin: -10, xMax: 10, yMin: -10, yMax: 10, xLog: false }
+  const ticks = [
+    { v: -5, label: "-5" },
+    { v: 0, label: "0" },
+    { v: 5, label: "5" },
+  ]
+  // 128 to 154 px rows (three rows at 1280 x 800): the labelled square is
+  // under 100 px, while the titles-only square that replaces it is not.
+  for (const rowH of [128, 130, 140, 153]) {
+    const layout = xyLayout("particle", 1000, rowH)
+    expect(layout.xTicks).toBe(false)
+    expect(layout.yTicks).toBe(false)
+    expect(layout.rect.width).toBeGreaterThanOrEqual(PARTICLE_TICK_MIN_PX)
+    expect(layout.rect.top).toBe(14)
+    for (const axis of ["x", "y"] as const) {
+      expect(
+        axisTickMarks(ticks, axis, layout.rect, scale, 1000, rowH, "particle")
+      ).toEqual([])
+    }
+  }
+  const labelled = xyLayout("particle", 1000, 154)
+  expect(labelled.xTicks).toBe(true)
+  expect(labelled.rect.width).toBe(PARTICLE_TICK_MIN_PX)
+  const marks = axisTickMarks(
+    ticks,
+    "x",
+    labelled.rect,
+    scale,
+    1000,
+    154,
+    "particle"
+  )
+  expect(marks.map((tick) => tick.text)).toEqual(["-5", "0", "5"])
+  // The x tick row ends above the "East" title at the row's bottom 13 px.
+  for (const tick of marks) {
+    expect(tick.y + 12).toBeLessThanOrEqual(154 - 13)
+  }
+})
+
+it("draws spectra in a compact layout down to the 48 px minimum row", () => {
+  // 22 + 32 px of insets leave nothing of a 48 px row.
+  expect(48 - XY_INSET.top - XY_INSET.bottom).toBeLessThan(SPECTRA_PLOT_MIN_PX)
+  for (const rowH of [48, 60, 77]) {
+    const layout = xyLayout("spectra", 400, rowH)
+    expect(layout.rect.top).toBe(14)
+    expect(layout.rect.height).toBe(rowH - 28)
+    expect(layout.rect.left).toBe(XY_INSET.left)
+    expect(layout.rect.width).toBe(400 - XY_INSET.left - XY_INSET.right)
+    expect(layout.xTicks).toBe(false)
+    expect(layout.yTicks).toBe(true)
+    expect(
+      axisTickMarks(
+        [
+          { v: 1, label: "1" },
+          { v: 10, label: "10" },
+        ],
+        "x",
+        layout.rect,
+        logScale,
+        400,
+        rowH
+      )
+    ).toEqual([])
+    // Y labels stay between the titles: below "Amplitude", above "Frequency".
+    const yMarks = axisTickMarks(
+      [
+        { v: -40, label: "-40" },
+        { v: -20, label: "-20" },
+        { v: 0, label: "0" },
+      ],
+      "y",
+      layout.rect,
+      logScale,
+      400,
+      rowH
+    )
+    expect(yMarks.length).toBeGreaterThanOrEqual(1)
+    for (const tick of yMarks) {
+      expect(tick.y - 6).toBeGreaterThanOrEqual(14)
+      expect(tick.y + 6).toBeLessThanOrEqual(rowH - 13)
+    }
+  }
+  const labelled = xyLayout("spectra", 400, 78)
+  expect(labelled.rect.top).toBe(XY_INSET.top)
+  expect(labelled.rect.height).toBe(SPECTRA_PLOT_MIN_PX)
+  expect(labelled.xTicks).toBe(true)
+  expect(xyPlotRect("spectra", 400, 48)).toEqual(
+    xyLayout("spectra", 400, 48).rect
+  )
 })

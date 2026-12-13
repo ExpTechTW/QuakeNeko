@@ -39,13 +39,26 @@ pub(crate) fn run() -> Result<(), String> {
         .parse()
         .map_err(|_| format!("QN_BRIDGE must be a TCP port, got {raw}"))?;
     let cache = cache_dir()?;
-    let shell = Arc::new(Shell::start(Mode::Normal, Some(cache))?);
+    let shell = Arc::new(Shell::start(
+        Mode::Normal,
+        Some(cache),
+        Some(bridge_events_dir()),
+    )?);
     spawn_forwarder(&shell);
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| err.to_string())?;
     let addr = listener.local_addr().map_err(|err| err.to_string())?;
     eprintln!("bridge: listening on {addr}");
     let _ = io::stderr().flush();
     serve(shell, listener, Arc::new(AtomicBool::new(false)))
+}
+
+/// Browser tests save events here, never into the user's Documents folder:
+/// `QN_EVENTS_DIR`, else a folder of this process under the temp directory.
+fn bridge_events_dir() -> PathBuf {
+    std::env::var_os("QN_EVENTS_DIR").map_or_else(
+        || std::env::temp_dir().join(format!("quakeneko-events-{}", std::process::id())),
+        PathBuf::from,
+    )
 }
 
 fn cache_dir() -> Result<PathBuf, String> {
@@ -224,6 +237,27 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             shell.event_command(argument(args, "cmd")?)?;
             Ok(Value::Null)
         }
+        // The bridge serves the browser harness, so replays are allowed here.
+        "monitor_command" => {
+            shell.monitor_command(argument(args, "cmd")?, true)?;
+            Ok(Value::Null)
+        }
+        "open_auto_events_dir" => {
+            shell.open_auto_events_dir()?;
+            Ok(Value::Null)
+        }
+        "open_file_window" => Err("open_file_window is only available in the desktop app".into()),
+        "pick_mseed_files" => Err("pick_mseed_files is only available in the desktop app".into()),
+        "import_mseed_paths" => {
+            let paths: Vec<String> = argument(args, "paths")?;
+            let append: bool = args.get("append").and_then(Value::as_bool).unwrap_or(false);
+            let n = shell.load_mseed(
+                paths.into_iter().map(PathBuf::from).collect(),
+                append,
+                Vec::new(),
+            )?;
+            Ok(json!(n))
+        }
         "frame_drawn" => {
             shell.frame_drawn(None);
             Ok(Value::Null)
@@ -340,6 +374,21 @@ mod tests {
     }
 
     #[test]
+    fn monitor_commands_reach_the_engine_and_replays_are_allowed() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let cmd = |value: Value| dispatch(&shell, "monitor_command", &json!({ "cmd": value }));
+        assert_eq!(cmd(json!({"type": "monitor_start"})), Ok(Value::Null));
+        assert_eq!(cmd(json!({"type": "monitor_stop"})), Ok(Value::Null));
+        assert_eq!(
+            cmd(json!({"type": "monitor_replay", "t0": 100.0, "t1": 760.0, "speed": 20})),
+            Ok(Value::Null)
+        );
+        assert!(cmd(json!({"type": "monitor_replay", "t0": 1.0, "t1": 0.0, "speed": 20})).is_err());
+        assert!(dispatch(&shell, "monitor_command", &json!({})).is_err());
+        shell.shutdown();
+    }
+
+    #[test]
     fn cache_dir_is_the_tauri_cache_directory() {
         let dir = cache_dir().expect("cache dir");
         assert!(dir.ends_with(CACHE_ID), "{}", dir.display());
@@ -348,7 +397,7 @@ mod tests {
 
     #[test]
     fn websocket_speaks_the_tauri_command_protocol() {
-        let shell = Arc::new(Shell::start(Mode::Smoke, None).expect("shell starts"));
+        let shell = Arc::new(Shell::start(Mode::Smoke, None, None).expect("shell starts"));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));

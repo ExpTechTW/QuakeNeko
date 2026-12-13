@@ -14,6 +14,13 @@ const CHAR_PX = 5.8
 /** Particle squares smaller than this keep the axis titles and drop tick labels. */
 export const PARTICLE_TICK_MIN_PX = 100
 
+/**
+ * Spectra whose labelled plot would be shorter than this use the compact
+ * layout: the plot fills the space between the axis titles and the x tick
+ * labels are dropped.
+ */
+export const SPECTRA_PLOT_MIN_PX = 24
+
 /** Spectra rows shorter than this keep only the lowest and highest y labels. */
 export const SPECTRA_Y_ENDS_PX = 70
 
@@ -33,42 +40,81 @@ export interface PlotRect {
   height: number
 }
 
-/** Room for the axis titles when a particle square is too small for tick labels. */
-const PARTICLE_TITLE = { top: 14, bottom: 14 } as const
+/** Room for the axis titles alone, when there is no room for tick labels. */
+const TITLE_INSET = { top: 14, bottom: 14 } as const
+
+/** Where an xy row's plot goes, and which axes have room for tick labels. */
+export interface XyLayout {
+  rect: PlotRect
+  xTicks: boolean
+  yTicks: boolean
+}
 
 /**
- * Spectra use the row width inside the label insets. Particle motion uses a
- * centred square so East and North share one scale. A square that would be
- * under {@link PARTICLE_TICK_MIN_PX} drops the tick-label insets and fills
- * the space between the axis titles.
+ * Spectra use the row width inside the label insets; when that leaves under
+ * {@link SPECTRA_PLOT_MIN_PX} of height the plot fills the space between the
+ * axis titles and keeps only its y tick labels. Particle motion uses a centred
+ * square so East and North share one scale. A square that would be under
+ * {@link PARTICLE_TICK_MIN_PX} drops the tick labels and fills the space
+ * between the axis titles.
  */
+export function xyLayout(
+  kind: "spectra" | "particle",
+  rowWidth: number,
+  rowHeight: number
+): XyLayout {
+  const { top, bottom, left, right } = XY_INSET
+  if (!(rowWidth > 0) || !(rowHeight > 0)) {
+    return {
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+      xTicks: false,
+      yTicks: false,
+    }
+  }
+  if (kind === "particle") {
+    const labelled = particleSquare(rowWidth, rowHeight, top, bottom)
+    if (labelled.width >= PARTICLE_TICK_MIN_PX) {
+      return { rect: labelled, xTicks: true, yTicks: true }
+    }
+    return {
+      rect: particleSquare(
+        rowWidth,
+        rowHeight,
+        TITLE_INSET.top,
+        TITLE_INSET.bottom
+      ),
+      xTicks: false,
+      yTicks: false,
+    }
+  }
+  const width = Math.max(0, rowWidth - left - right)
+  const labelled = rowHeight - top - bottom
+  if (labelled >= SPECTRA_PLOT_MIN_PX) {
+    return {
+      rect: { left, top, width, height: labelled },
+      xTicks: true,
+      yTicks: true,
+    }
+  }
+  return {
+    rect: {
+      left,
+      top: TITLE_INSET.top,
+      width,
+      height: Math.max(0, rowHeight - TITLE_INSET.top - TITLE_INSET.bottom),
+    },
+    xTicks: false,
+    yTicks: true,
+  }
+}
+
+/** The plot rectangle of {@link xyLayout}. */
 export function xyPlotRect(
   kind: "spectra" | "particle",
   rowWidth: number,
   rowHeight: number
 ): PlotRect {
-  const { top, bottom, left, right } = XY_INSET
-  if (!(rowWidth > 0) || !(rowHeight > 0)) {
-    return { left: 0, top: 0, width: 0, height: 0 }
-  }
-  if (kind === "particle") {
-    const labelled = particleSquare(rowWidth, rowHeight, top, bottom)
-    if (labelled.width >= PARTICLE_TICK_MIN_PX) {
-      return labelled
-    }
-    return particleSquare(
-      rowWidth,
-      rowHeight,
-      PARTICLE_TITLE.top,
-      PARTICLE_TITLE.bottom
-    )
-  }
-  return {
-    left,
-    top,
-    width: Math.max(0, rowWidth - left - right),
-    height: Math.max(0, rowHeight - top - bottom),
-  }
+  return xyLayout(kind, rowWidth, rowHeight).rect
 }
 
 function particleSquare(
@@ -152,7 +198,8 @@ export interface AxisTickMark {
 
 /**
  * Tick labels that fit without covering each other or leaving the row.
- * X labels sit just under the plot. Y labels sit just left of it.
+ * X labels sit just under the plot. Y labels sit just left of it. None on an
+ * axis that {@link xyLayout} gives no room for tick labels.
  */
 export function axisTickMarks(
   ticks: { v: number; label: string }[],
@@ -166,8 +213,9 @@ export function axisTickMarks(
   if (!(rect.width > 0) || !(rect.height > 0)) {
     return []
   }
-  // The square's side is `rect.width`. A small particle plot keeps its titles only.
-  if (kind === "particle" && rect.width < PARTICLE_TICK_MIN_PX) {
+  // A plot that fell back to the titles-only layout has no room for these.
+  const layout = xyLayout(kind, rowWidth, rowHeight)
+  if (!(axis === "x" ? layout.xTicks : layout.yTicks)) {
     return []
   }
   const source =

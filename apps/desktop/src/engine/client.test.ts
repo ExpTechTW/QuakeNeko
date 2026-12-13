@@ -4,7 +4,19 @@ import { fileURLToPath } from "node:url"
 
 import { expect, it } from "vitest"
 
-import { MockEngine, taiwanBhzRows, type EventView } from "./client.ts"
+import {
+  emptyEventView,
+  MockEngine,
+  progressView,
+  taiwanBhzRows,
+  withCurrentEvent,
+  type EngineNotice,
+  type EventCommand,
+  type EventView,
+  type PickItem,
+  type ProgressRow,
+  type WorkspaceEvent,
+} from "./client.ts"
 import { decodeFrame } from "./frame.ts"
 
 it("replays frames and remembers the viewport", async () => {
@@ -47,14 +59,116 @@ it("replays frames and remembers the viewport", async () => {
 
 it("records an event command", async () => {
   const engine = new MockEngine()
-  await engine.event({ type: "close_event" })
-  await engine.event({ type: "auto_pick", method: "phasenet" })
+  const nslc = { net: "TW", sta: "NACB", loc: "", cha: "BHZ" }
+  await engine.event({ type: "load_catalog_event", id: "us1" })
+  await engine.event({
+    type: "auto_pick",
+    method: "phasenet",
+    channels: [nslc],
+    t0: 10,
+    t1: 20,
+  })
   await engine.event({ type: "cancel_job" })
   expect(engine.events).toEqual([
-    { type: "close_event" },
-    { type: "auto_pick", method: "phasenet" },
+    { type: "load_catalog_event", id: "us1" },
+    { type: "auto_pick", method: "phasenet", channels: [nslc], t0: 10, t1: 20 },
     { type: "cancel_job" },
   ])
+})
+
+it("saves, lists, opens and exports through the mock event folder", async () => {
+  const engine = new MockEngine()
+  const seen: EngineNotice[] = []
+  await engine.subscribeEvents((notice) => {
+    seen.push(notice)
+  })
+  const lastEvent = (): EventView | undefined =>
+    seen.findLast((notice) => notice.type === "event")?.event as
+      EventView | undefined
+  const lastSaved = () =>
+    seen.findLast((notice) => notice.type === "saved_events")
+
+  await engine.event({ type: "list_saved_events" })
+  expect(lastSaved()).toEqual({
+    type: "saved_events",
+    dir: engine.savedDir,
+    items: [],
+  })
+
+  const pick: PickItem = {
+    id: "k1",
+    event_id: "e1",
+    nslc: "TW.NACB..BHZ",
+    phase: "P",
+    time: 1_794_145_810.5,
+    uncertainty: null,
+    weight: 0,
+    polarity: "Unknown",
+    source: "manual",
+    method: "manual",
+    probability: null,
+  }
+  engine.pushEvent({
+    type: "event",
+    event: emptyEventView({ revision: 4, dirty: true, picks: [pick] }),
+  })
+  await engine.event({ type: "save_event" })
+  const saved = lastEvent()
+  expect(saved?.dirty).toBe(false)
+  expect(saved?.revision).toBe(5)
+  expect(saved?.path).toBe("20261108T135010Z_event.json")
+  expect(saved?.message?.key).toBe("event.saved")
+  expect(saved?.events).toMatchObject([
+    {
+      id: "e1",
+      dirty: false,
+      edited: true,
+      path: "20261108T135010Z_event.json",
+    },
+  ])
+  expect(lastSaved()).toMatchObject({
+    items: [
+      {
+        path: "20261108T135010Z_event.json",
+        time: pick.time,
+        n_picks: 1,
+        located: false,
+        magnitude: null,
+      },
+    ],
+  })
+
+  await engine.event({ type: "export_event", format: "quakeml" })
+  expect(lastEvent()?.message).toEqual({
+    key: "event.exported",
+    args: {
+      format: "quakeml",
+      path: `${engine.savedDir}/20261108T135010Z_event.xml`,
+    },
+  })
+
+  await engine.event({ type: "new_event" })
+  expect(lastEvent()).toMatchObject({
+    picks: [],
+    other_picks: [pick],
+    path: null,
+    dirty: false,
+    current_id: "e2",
+  })
+  expect(lastEvent()?.revision).toBe(7)
+
+  // The saved event is still in the workspace: opening its file selects it.
+  await engine.event({
+    type: "open_event",
+    path: "20261108T135010Z_event.json",
+  })
+  expect(lastEvent()?.current_id).toBe("e1")
+  expect(lastEvent()?.picks).toEqual([pick])
+  expect(lastEvent()?.events).toHaveLength(2)
+  expect(lastEvent()?.message?.key).toBe("event.opened")
+  await engine.event({ type: "open_event", path: "../x.json" })
+  expect(lastEvent()?.message?.key).toBe("event.open_failed")
+  expect(lastEvent()?.picks).toEqual([pick])
 })
 
 it("publishes job progress for the page to draw", async () => {
@@ -65,32 +179,668 @@ it("publishes job progress for the page to draw", async () => {
       seen.push(notice.event)
     }
   })
+  const rows: ProgressRow[] = [
+    { station: "TW.NACB", state: "running", t: 30, error: null },
+    { station: "TW.SSLB", state: "failed", t: null, error: "no data" },
+    { station: "TW.YULB", state: "waiting", t: null, error: null },
+  ]
   const event = blankEvent({
     pending: "picking",
-    progress: { stage: "picking", done: 2, total: 8 },
+    progress: progressView("picking", 2, 8, rows),
   })
   engine.pushEvent({ type: "event", event })
-  expect(seen.at(-1)?.progress).toEqual({ stage: "picking", done: 2, total: 8 })
+  expect(seen.at(-1)?.progress).toEqual({
+    stage: "picking",
+    done: 2,
+    total: 8,
+    rows,
+  })
   expect(seen.at(-1)?.pending).toBe("picking")
+  expect(progressView("locating", 0, 0)).toEqual({
+    stage: "locating",
+    done: 0,
+    total: 0,
+    rows: [],
+  })
 })
 
 function blankEvent(extra: Partial<EventView>): EventView {
-  return {
-    mode: "analyze",
-    window: { t0: 0, t1: 120 },
-    channels: [],
-    picks: [],
-    origin: null,
-    magnitudes: [],
-    start: null,
+  return emptyEventView({
+    scope: { t0: 0, t1: 120, channels: [] },
     prerequisites: { locate: null, autopick: null, magnitudes: null },
-    pending: null,
-    progress: null,
-    message: null,
-    rejected: null,
-    associated: null,
-    tables: { requested: 0, ready: 0, pending: 0, building: 0, failed: 0 },
-    fallback_1d: false,
+    ...extra,
+  })
+}
+
+// ------------------------------------------------------------- workspace
+
+type Origin = NonNullable<EventView["origin"]>
+
+function pickItem(
+  id: string,
+  event_id: string | null,
+  nslc: string,
+  phase: string,
+  time: number,
+  extra: Partial<PickItem> = {}
+): PickItem {
+  return {
+    id,
+    event_id,
+    nslc,
+    phase,
+    time,
+    uncertainty: null,
+    weight: 0,
+    polarity: "unknown",
+    source: "Automatic",
+    method: "PhaseNet",
+    probability: 0.9,
     ...extra,
   }
 }
+
+function summary(extra: Partial<WorkspaceEvent>): WorkspaceEvent {
+  return { ...emptyEventView().events[0]!, ...extra }
+}
+
+const ORIGIN: Origin = {
+  time: 99,
+  lat: 24.1,
+  lon: 121.6,
+  depth_km: 10,
+  rms: 0.2,
+  erh_km: 1,
+  erz_km: 2,
+  gap_deg: 90,
+  dmin_km: 5,
+  quality: "B",
+  quality_fit: "B",
+  quality_geometry: "B",
+  n_stations: 2,
+  n_p: 2,
+  n_s: 1,
+  velocity_model: "taiwan_h14_1d",
+  unreliable: false,
+  arrivals: [],
+}
+
+const REFERENCE: NonNullable<EventView["reference"]> = {
+  catalog_id: "us1",
+  time: 99,
+  lat: 24,
+  lon: 121.5,
+  depth_km: 12,
+  magnitude: 3.3,
+  mag_type: "mb",
+  place: "Hualien",
+}
+
+/**
+ * Two events and two unassociated picks. `ev1` (current, #1) is located with
+ * an ML and a catalogue reference; `ev2` (#2) is known only from its summary.
+ */
+function workspace(): EventView {
+  return withCurrentEvent(
+    emptyEventView({
+      revision: 10,
+      current_id: "ev1",
+      origin: ORIGIN,
+      magnitudes: [{ mag_type: "ML", value: 3.1, uncertainty: 0.2, n_used: 2 }],
+      reference: REFERENCE,
+      scope: { t0: 90, t1: 400, channels: ["TW.NACB..BHZ"] },
+      tables: { requested: 3, ready: 3, pending: 0, building: 0, failed: 0 },
+      picks: [
+        pickItem("a1", "ev1", "TW.NACB..BHZ", "P", 100),
+        pickItem("a2", "ev1", "TW.NACB..BHN", "S", 105),
+        pickItem("a3", "ev1", "TW.SSLB..BHZ", "P", 101),
+      ],
+      other_picks: [
+        pickItem("b1", "ev2", "TW.NACB..BHZ", "P", 300),
+        pickItem("b2", "ev2", "TW.YULB..BHZ", "P", 302),
+        pickItem("u1", null, "TW.SSLB..BHZ", "P", 301.5),
+        pickItem("u2", null, "TW.TPUB..BHZ", "S", 400),
+      ],
+      events: [
+        summary({ id: "ev1", number: 1 }),
+        summary({
+          id: "ev2",
+          number: 2,
+          time: 299,
+          lat: 23.5,
+          lon: 121,
+          depth_km: 12,
+          magnitude: { value: 2.4, type: "ML" },
+          quality: "C",
+          n_picks: 2,
+          n_stations: 2,
+          located: true,
+          dirty: true,
+          edited: true,
+          path: "x.json",
+        }),
+      ],
+      unassociated: 2,
+    })
+  )
+}
+
+/** Every view the mock pushes must describe one consistent workspace. */
+function expectConsistent(view: EventView): void {
+  const all = [...view.picks, ...view.other_picks]
+  expect(view.picks.every((pick) => pick.event_id === view.current_id)).toBe(
+    true
+  )
+  expect(
+    view.other_picks.every((pick) => pick.event_id !== view.current_id)
+  ).toBe(true)
+  expect(new Set(all.map((pick) => pick.id)).size).toBe(all.length)
+  expect(view.unassociated).toBe(
+    all.filter((pick) => pick.event_id === null).length
+  )
+  const numbers = view.events.map((item) => item.number)
+  expect(numbers).toEqual([...numbers].sort((a, b) => a - b))
+  expect(
+    view.events.filter((item) => item.id === view.current_id)
+  ).toHaveLength(1)
+  for (const pick of all) {
+    if (pick.event_id !== null) {
+      expect(view.events.map((item) => item.id)).toContain(pick.event_id)
+    }
+  }
+  for (const item of view.events) {
+    const own = all.filter((pick) => pick.event_id === item.id)
+    expect(item.n_picks).toBe(own.length)
+    expect(item.n_stations).toBe(
+      new Set(own.map((pick) => pick.nslc.split(".").slice(0, 2).join(".")))
+        .size
+    )
+  }
+}
+
+/** A mock started from `start`; `run` sends a command and returns the new view. */
+async function driven(start: EventView = workspace()) {
+  const engine = new MockEngine()
+  const views: EventView[] = []
+  await engine.subscribeEvents((notice) => {
+    if (notice.type === "event") {
+      views.push(notice.event)
+    }
+  })
+  engine.pushEvent({ type: "event", event: start })
+  const run = async (cmd: EventCommand): Promise<EventView> => {
+    const before = views.length
+    await engine.event(cmd)
+    expect(views).toHaveLength(before + 1)
+    const view = views.at(-1)!
+    expect(view.revision).toBe(views.at(-2)!.revision + 1)
+    expectConsistent(view)
+    return view
+  }
+  return { engine, run }
+}
+
+const byId = (view: EventView, id: string): PickItem | undefined =>
+  [...view.picks, ...view.other_picks].find((pick) => pick.id === id)
+const eventOf = (view: EventView, id: string): WorkspaceEvent | undefined =>
+  view.events.find((item) => item.id === id)
+const NACB_E = { net: "TW", sta: "NACB", loc: "", cha: "BHE" }
+const YULB_Z = { net: "TW", sta: "YULB", loc: "", cha: "BHZ" }
+
+it("places a new pick for the current event, or moves its pick of that station and phase", async () => {
+  const { run } = await driven()
+  let view = await run({
+    type: "place_pick",
+    nslc: YULB_Z,
+    phase: "P",
+    time: 102,
+  })
+  expect(view.picks).toHaveLength(4)
+  expect(view.picks.at(-1)).toEqual({
+    id: "p1",
+    event_id: "ev1",
+    nslc: "TW.YULB..BHZ",
+    phase: "P",
+    time: 102,
+    uncertainty: null,
+    weight: 0,
+    polarity: "unknown",
+    source: "Manual",
+    method: "manual",
+    probability: null,
+  })
+  // Another event's pick at that station is left alone.
+  expect(byId(view, "b2")).toMatchObject({ event_id: "ev2", time: 302 })
+  expect(view).toMatchObject({
+    dirty: true,
+    origin_stale: true,
+    magnitudes_stale: true,
+    message: null,
+  })
+  expect(eventOf(view, "ev1")).toMatchObject({ dirty: true, edited: true })
+
+  view = await run({ type: "place_pick", nslc: NACB_E, phase: "P", time: 99 })
+  expect(view.picks).toHaveLength(4)
+  expect(byId(view, "a1")).toMatchObject({
+    event_id: "ev1",
+    nslc: "TW.NACB..BHE",
+    time: 99,
+    source: "Manual",
+    method: "manual",
+    probability: null,
+  })
+  expect(byId(view, "b1")?.time).toBe(300)
+})
+
+it("edits picks by id, in the current event, another event or none", async () => {
+  const { run } = await driven()
+  let view = await run({ type: "move_pick", id: "b1", time: 299.5 })
+  expect(byId(view, "b1")).toMatchObject({
+    event_id: "ev2",
+    time: 299.5,
+    source: "Manual",
+    method: "manual",
+  })
+  expect(view.dirty).toBe(false)
+  expect(eventOf(view, "ev1")?.dirty).toBe(false)
+  expect(eventOf(view, "ev2")).toMatchObject({ dirty: true, edited: true })
+
+  view = await run({ type: "set_polarity", id: "a3", polarity: "Up" })
+  expect(byId(view, "a3")).toMatchObject({
+    polarity: "up",
+    source: "Automatic",
+  })
+  expect(view).toMatchObject({ dirty: true, origin_stale: true })
+
+  view = await run({ type: "set_weight", id: "b2", weight: 2 })
+  expect(byId(view, "b2")?.weight).toBe(2)
+  view = await run({ type: "set_uncertainty", id: "u1", uncertainty: 0.1 })
+  expect(byId(view, "u1")).toMatchObject({ uncertainty: 0.1, event_id: null })
+
+  view = await run({ type: "move_pick", id: "nope", time: 1 })
+  expect(view.message).toEqual({ key: "event.no_such_pick", args: {} })
+})
+
+it("changes a phase, displacing the event's other pick of that phase", async () => {
+  const { run } = await driven()
+  const view = await run({ type: "set_phase", id: "a2", phase: "P" })
+  expect(byId(view, "a2")).toMatchObject({ phase: "P", event_id: "ev1" })
+  expect(byId(view, "a1")?.event_id).toBeNull()
+  expect(view.unassociated).toBe(3)
+  expect(view.picks.map((pick) => pick.id)).toEqual(["a2", "a3"])
+})
+
+it("deletes a pick and marks its event", async () => {
+  const { run } = await driven()
+  let view = await run({ type: "delete_pick", id: "b2" })
+  expect(byId(view, "b2")).toBeUndefined()
+  expect(eventOf(view, "ev2")).toMatchObject({ n_picks: 1, dirty: true })
+  view = await run({ type: "delete_pick", id: "u2" })
+  expect(view.unassociated).toBe(1)
+  expect(view.dirty).toBe(false)
+})
+
+it("associates a pick with the current event and unassociates it again", async () => {
+  const { run } = await driven()
+  let view = await run({ type: "associate_pick", id: "u1" })
+  expect(byId(view, "u1")?.event_id).toBe("ev1")
+  expect(byId(view, "a3")?.event_id).toBeNull()
+  expect(view.unassociated).toBe(2)
+  expect(view.dirty).toBe(true)
+
+  view = await run({ type: "associate_pick", id: "b1" })
+  expect(byId(view, "b1")?.event_id).toBe("ev1")
+  expect(byId(view, "a1")?.event_id).toBeNull()
+  expect(eventOf(view, "ev2")).toMatchObject({
+    n_picks: 1,
+    dirty: true,
+    edited: true,
+  })
+
+  view = await run({ type: "unassociate_pick", id: "a2" })
+  expect(byId(view, "a2")?.event_id).toBeNull()
+  expect(view.picks.map((pick) => pick.id).sort()).toEqual(["b1", "u1"])
+  // a1, a2, a3 and u2.
+  expect(view.unassociated).toBe(4)
+})
+
+it("adds an empty current event and keeps the others", async () => {
+  const { run } = await driven()
+  const view = await run({ type: "new_event" })
+  expect(view.current_id).toBe("e1")
+  expect(view).toMatchObject({
+    picks: [],
+    origin: null,
+    magnitudes: [],
+    reference: null,
+    scope: null,
+    dirty: false,
+    path: null,
+    tables: { requested: 3, ready: 3 },
+    prerequisites: emptyEventView().prerequisites,
+  })
+  expect(view.other_picks).toHaveLength(7)
+  expect(view.events.map((item) => [item.id, item.number])).toEqual([
+    ["ev1", 1],
+    ["ev2", 2],
+    ["e1", 3],
+  ])
+  expect(eventOf(view, "e1")).toMatchObject({ dirty: false, edited: false })
+  expect(eventOf(view, "ev1")).toMatchObject({
+    located: true,
+    magnitude: { value: 3.1, type: "ML" },
+    reference: "us1",
+    n_picks: 3,
+  })
+})
+
+it("adds an event in place of a completely blank current one", async () => {
+  const { run } = await driven()
+  let view = await run({ type: "new_event" })
+  expect(view.current_id).toBe("e1")
+  view = await run({ type: "new_event" })
+  expect(view.current_id).toBe("e2")
+  expect(view.events.map((item) => [item.id, item.number])).toEqual([
+    ["ev1", 1],
+    ["ev2", 2],
+    ["e2", 3],
+  ])
+  // A blank event with a pick is no longer blank: it stays.
+  view = await run({
+    type: "place_pick",
+    nslc: YULB_Z,
+    phase: "P",
+    time: 40,
+  })
+  view = await run({ type: "new_event" })
+  expect(view.events.map((item) => item.id)).toEqual(["ev1", "ev2", "e2", "e3"])
+})
+
+it("refuses event switches and pick edits while a job runs; adding cancels it", async () => {
+  const start = workspace()
+  const { engine, run } = await driven({
+    ...start,
+    pending: "picking",
+    progress: { stage: "picking", done: 1, total: 3, rows: [] },
+  })
+  const refused: EventCommand[] = [
+    { type: "select_event", id: "ev2" },
+    { type: "remove_event", id: "ev2", keep_picks: true },
+    { type: "move_pick", id: "a1", time: 1 },
+    { type: "delete_pick", id: "a1" },
+    { type: "associate_pick", id: "u1" },
+    { type: "unassociate_pick", id: "a1" },
+    { type: "place_pick", nslc: YULB_Z, phase: "P", time: 40 },
+  ]
+  const pushed: EventView[] = []
+  await engine.subscribeEvents((notice) => {
+    if (notice.type === "event") {
+      pushed.push(notice.event)
+    }
+  })
+  pushed.length = 0
+  for (const cmd of refused) {
+    await engine.event(cmd)
+  }
+  expect(pushed).toEqual([])
+  expect(engine.events.slice(-refused.length)).toEqual(refused)
+
+  const view = await run({ type: "new_event" })
+  expect(view).toMatchObject({ pending: null, progress: null })
+  expect(view.current_id).toBe("e1")
+})
+
+it("selects events and keeps each event's fields across the switch", async () => {
+  const { run } = await driven()
+  let view = await run({ type: "select_event", id: "ev2" })
+  expect(view.current_id).toBe("ev2")
+  expect(view.picks.map((pick) => pick.id)).toEqual(["b1", "b2"])
+  // Known only from its summary: a minimal origin and magnitude from it.
+  expect(view.origin).toMatchObject({
+    time: 299,
+    lat: 23.5,
+    lon: 121,
+    depth_km: 12,
+    quality: "C",
+  })
+  expect(view.magnitudes).toEqual([
+    { mag_type: "ML", value: 2.4, uncertainty: null, n_used: 0 },
+  ])
+  expect(view).toMatchObject({ dirty: true, path: "x.json", reference: null })
+  expect(eventOf(view, "ev2")).toMatchObject({ located: true, dirty: true })
+
+  view = await run({ type: "select_event", id: "ev1" })
+  expect(view).toMatchObject({
+    current_id: "ev1",
+    origin: ORIGIN,
+    magnitudes: [{ mag_type: "ML", value: 3.1, uncertainty: 0.2, n_used: 2 }],
+    reference: REFERENCE,
+    scope: { t0: 90, t1: 400, channels: ["TW.NACB..BHZ"] },
+    dirty: false,
+    origin_stale: false,
+  })
+
+  view = await run({ type: "select_event", id: "nope" })
+  expect(view.current_id).toBe("ev1")
+  expect(view.message).toEqual({
+    key: "event.no_such_event",
+    args: { id: "nope" },
+  })
+})
+
+it("keeps the catalogue id of an event known only from its summary", async () => {
+  const start = workspace()
+  const { run } = await driven({
+    ...start,
+    events: [
+      ...start.events,
+      summary({
+        id: "ev3",
+        number: 3,
+        time: 500,
+        lat: 22.9,
+        lon: 120.5,
+        depth_km: 8,
+        magnitude: { value: 4.1, type: "Mw" },
+        located: true,
+        reference: "us9",
+      }),
+    ],
+  })
+  const view = await run({ type: "select_event", id: "ev3" })
+  expect(view.reference).toEqual({
+    catalog_id: "us9",
+    time: 500,
+    lat: 22.9,
+    lon: 120.5,
+    depth_km: 8,
+    magnitude: 4.1,
+    mag_type: "Mw",
+    place: "",
+  })
+  expect(eventOf(view, "ev3")?.reference).toBe("us9")
+})
+
+it("keeps an edited non-current event's stale flags until it is current again", async () => {
+  const { run } = await driven()
+  await run({ type: "select_event", id: "ev2" })
+  await run({ type: "new_event" })
+  // ev1 is not current: editing its pick marks it, nothing else.
+  let view = await run({ type: "move_pick", id: "a1", time: 100.2 })
+  expect(eventOf(view, "ev1")).toMatchObject({
+    dirty: true,
+    edited: true,
+    origin_stale: true,
+  })
+  expect(view.dirty).toBe(false)
+  view = await run({ type: "select_event", id: "ev1" })
+  expect(view).toMatchObject({
+    origin: ORIGIN,
+    reference: REFERENCE,
+    dirty: true,
+    origin_stale: true,
+    magnitudes_stale: true,
+  })
+})
+
+it("removes events, keeping or deleting their picks", async () => {
+  let { run } = await driven()
+  let view = await run({ type: "remove_event", id: "ev2", keep_picks: true })
+  expect(view.events.map((item) => item.id)).toEqual(["ev1"])
+  expect(byId(view, "b1")?.event_id).toBeNull()
+  expect(view.unassociated).toBe(4)
+  expect(view.current_id).toBe("ev1")
+
+  ;({ run } = await driven())
+  view = await run({ type: "remove_event", id: "ev2", keep_picks: false })
+  expect(byId(view, "b1")).toBeUndefined()
+  expect(byId(view, "b2")).toBeUndefined()
+  expect(view.other_picks.map((pick) => pick.id)).toEqual(["u1", "u2"])
+
+  view = await run({ type: "remove_event", id: "nope", keep_picks: true })
+  expect(view.message).toEqual({
+    key: "event.no_such_event",
+    args: { id: "nope" },
+  })
+})
+
+it("hands the current event over when it is removed, and keeps one event", async () => {
+  const { run } = await driven()
+  await run({ type: "new_event" })
+  await run({ type: "select_event", id: "ev1" })
+  // #1 removed: the next higher number becomes current.
+  let view = await run({ type: "remove_event", id: "ev1", keep_picks: false })
+  expect(view.current_id).toBe("ev2")
+  expect(view.origin?.lat).toBe(23.5)
+  expect(byId(view, "a1")).toBeUndefined()
+  // #3 is the highest; removing it falls back to the highest left.
+  await run({ type: "select_event", id: "e1" })
+  view = await run({ type: "remove_event", id: "e1", keep_picks: true })
+  expect(view.current_id).toBe("ev2")
+  // The last event: a new empty one takes its place.
+  view = await run({ type: "remove_event", id: "ev2", keep_picks: true })
+  expect(view.events).toHaveLength(1)
+  expect(view.current_id).toBe("e2")
+  expect(view.events[0]).toMatchObject({ number: 1, n_picks: 0 })
+  expect(view).toMatchObject({ picks: [], origin: null, dirty: false })
+  expect(view.other_picks.map((pick) => pick.id).sort()).toEqual([
+    "b1",
+    "b2",
+    "u1",
+    "u2",
+  ])
+  expect(view.unassociated).toBe(4)
+})
+
+it("clears the workspace down to one new empty event", async () => {
+  const { run } = await driven()
+  await run({ type: "new_event" })
+  const view = await run({ type: "clear_workspace" })
+  expect(view).toMatchObject({
+    picks: [],
+    other_picks: [],
+    unassociated: 0,
+    current_id: "e2",
+    origin: null,
+    magnitudes: [],
+    dirty: false,
+  })
+  expect(view.events).toEqual([summary({ id: "e2", number: 1, edited: false })])
+})
+
+it("opens a saved event as a new current event, reusing identical unassociated picks", async () => {
+  const { engine, run } = await driven()
+  const stored = emptyEventView({
+    origin: { ...ORIGIN, time: 300, lat: 23 },
+    magnitudes: [{ mag_type: "ML", value: 2, uncertainty: null, n_used: 3 }],
+    picks: [
+      pickItem("s1", "e1", "TW.SSLB..BHZ", "P", 301.5004),
+      pickItem("s2", "e1", "TW.SSLB..BHN", "S", 304),
+      pickItem("s3", "e1", "TW.TPUB..BHZ", "S", 400.01),
+    ],
+  })
+  engine.saved.set("old.json", stored)
+
+  let view = await run({ type: "open_event", path: "old.json" })
+  expect(view.current_id).toBe("e1")
+  expect(view.message).toEqual({
+    key: "event.opened",
+    args: { name: "old.json" },
+  })
+  expect(view).toMatchObject({
+    origin: { time: 300, lat: 23 },
+    path: "old.json",
+    dirty: false,
+    auto_id: null,
+  })
+  // u1 is within 1 ms: reused. u2 is 10 ms off: a new pick.
+  expect(view.picks.map((pick) => pick.id)).toEqual(["u1", "p1", "p2"])
+  expect(byId(view, "u1")?.time).toBe(301.5)
+  expect(byId(view, "u2")?.event_id).toBeNull()
+  expect(view.unassociated).toBe(1)
+  expect(eventOf(view, "e1")).toMatchObject({
+    number: 3,
+    edited: true,
+    dirty: false,
+    path: "old.json",
+  })
+  expect(view.other_picks).toHaveLength(6)
+
+  // Opening it again only selects it.
+  await run({ type: "select_event", id: "ev1" })
+  view = await run({ type: "open_event", path: "old.json" })
+  expect(view.current_id).toBe("e1")
+  expect(view.events).toHaveLength(3)
+})
+
+it("starts from a pushed view without the workspace fields", async () => {
+  const legacy = {
+    ...emptyEventView({
+      revision: 3,
+      picks: [
+        {
+          nslc: "TW.NACB..BHZ",
+          phase: "P",
+          time: 30,
+          uncertainty: null,
+          weight: 0,
+          polarity: "unknown",
+          source: "manual",
+        } as unknown as PickItem,
+      ],
+    }),
+  } as Partial<EventView>
+  delete legacy.other_picks
+  delete legacy.events
+  delete legacy.current_id
+  delete legacy.unassociated
+  delete legacy.auto_id
+  const { run } = await driven(legacy as EventView)
+
+  let view = await run({ type: "select_event", id: "current" })
+  expect(view.revision).toBe(4)
+  expect(view.current_id).toBe("current")
+  expect(view.picks).toMatchObject([
+    { id: "TW.NACB..BHZ|P|30", event_id: "current" },
+  ])
+  expect(view.other_picks).toEqual([])
+  expect(view.unassociated).toBe(0)
+  expect(view.events).toMatchObject([
+    { id: "current", number: 1, n_picks: 1, edited: false, auto_id: null },
+  ])
+
+  view = await run({
+    type: "place_pick",
+    nslc: { net: "TW", sta: "SSLB", loc: "", cha: "BHZ" },
+    phase: "S",
+    time: 35,
+  })
+  expect(view.picks.map((pick) => pick.id)).toEqual(["TW.NACB..BHZ|P|30", "p1"])
+  expect(view.events[0]).toMatchObject({ n_picks: 2, edited: true })
+
+  view = await run({ type: "new_event" })
+  expect(view.events.map((item) => [item.id, item.number])).toEqual([
+    ["current", 1],
+    ["e1", 2],
+  ])
+})

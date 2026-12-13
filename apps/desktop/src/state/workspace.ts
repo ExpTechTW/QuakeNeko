@@ -1,0 +1,1222 @@
+import {
+  taiwanBhzRows,
+  type AutoEventItem,
+  type EventCommand,
+  type Nslc,
+  type RowKind,
+  type TimeWindow,
+  type WaveFilter,
+} from "@/engine/client.ts"
+import { markSeen, readSeen, type AutoSeen } from "@/monitor/unread.ts"
+
+/**
+ * All page state that is not engine output, in one store (docs/DESIGN.md,
+ * "Frontend state"). Actions are pure `(state, ...args) => state` functions
+ * that return the same object when nothing changes, so subscribers only
+ * re-render on real changes.
+ */
+
+export type PaneId = "wave" | "top"
+export type Phase = "P" | "S"
+export type SelectMode = "only" | "toggle" | "range"
+export type TopTab = "helicorder" | "map"
+export type LeftTab = "channels" | "map" | "events" | "log"
+export type MapBase = "standard" | "terrain" | "streets"
+export type EventSection = "events" | "picks" | "locate" | "magnitude"
+
+export interface WaveRow {
+  nslc: string
+  kind: RowKind
+}
+
+/**
+ * What runs after the confirm-discard dialog, or at once when it would lose
+ * no unsaved edits (docs/DESIGN.md, "Workspace": only removing an event or
+ * clearing the workspace discards anything).
+ */
+export type ConfirmAction =
+  | { kind: "remove_event"; id: string; keep_picks: boolean }
+  | { kind: "clear_workspace" }
+
+/**
+ * Adds an event to the workspace or selects it there. Never discards
+ * anything, so it never asks; the wave pane moves to the event once the
+ * engine has answered.
+ */
+export type OpenAction =
+  | { kind: "new_event" }
+  | { kind: "load_catalog_event"; id: string }
+  | { kind: "open_event"; path: string }
+  | { kind: "open_auto_event"; id: string }
+
+export type Modal =
+  | null
+  | { kind: "settings" }
+  | { kind: "shortcuts" }
+  | { kind: "confirm"; then: ConfirmAction }
+  | { kind: "delete_auto"; event: AutoEventItem }
+
+export interface TopState {
+  tab: TopTab
+  collapsed: boolean
+  /** Share of the centre column the top pane takes. */
+  fraction: number
+}
+
+export interface LeftState {
+  tab: LeftTab
+  collapsed: boolean
+}
+
+export interface EventPanelState {
+  collapsed: boolean
+  open: Record<EventSection, boolean>
+}
+
+export interface HeliState {
+  nslc: string | null
+  follow: boolean
+  line_s: number
+  span_h: number
+  /** Null follows now. Not persisted. */
+  end: number | null
+  filter: WaveFilter
+}
+
+export interface MapState {
+  base: MapBase
+  showCatalog: boolean
+  showLabels: boolean
+  /** Draw gdms-eq P (solid) / S (dashed) arrival location circles on the map. */
+  showCircles: boolean
+}
+
+/** Which picks the wave rows draw (docs/DESIGN.md, "Workspace"). */
+export type PickDisplay = "current" | "all"
+
+export interface Prefs {
+  method: string
+  model: string
+  stationTerms: boolean
+  pickDisplay: PickDisplay
+}
+
+export interface Cursor {
+  t: number
+  nslc: string | null
+}
+
+export interface WorkspaceState {
+  rows: WaveRow[]
+  /** Selected rows, always in row order. */
+  selection: string[]
+  /** Where a range selection starts. */
+  anchor: string | null
+  window: TimeWindow
+  history: TimeWindow[]
+  filter: WaveFilter
+  lastFilter: WaveFilter
+  armed: Phase | null
+  activePane: PaneId
+  top: TopState
+  left: LeftState
+  eventPanel: EventPanelState
+  heli: HeliState
+  map: MapState
+  prefs: Prefs
+  cursor: Cursor | null
+  /**
+   * The selected pick (a `PickItem.id`): ringed on the rows, marked in the
+   * tables, and the pick the pick keys act on. Not persisted.
+   */
+  selectedPick: string | null
+  logSeen: number
+  /** (P) Each automatic event's revision when the 事件 tab last showed it. */
+  autoSeen: AutoSeen
+  modal: Modal
+  /** A one-shot "fly here" request for the map; `seq` makes repeats distinct. */
+  mapFocus: { lat: number; lon: number; seq: number } | null
+}
+
+export const STORAGE_KEY = "qn.workspace.v2"
+export const HISTORY_MAX = 50
+export const MIN_SPAN_S = 0.5
+export const MAX_SPAN_S = 2 * 86400
+export const BOX_MIN_S = 0.5
+// Real traces lag by about a minute, so a short live span would look empty.
+export const DEFAULT_LIVE_SPAN_S = 300
+export const TOP_MIN_FRACTION = 0.15
+export const TOP_MAX_FRACTION = 0.85
+export const LINE_SECONDS = [300, 600, 900, 1800, 3600]
+export const SPAN_HOURS = [2, 6, 12, 24, 48]
+
+export const NO_FILTER: WaveFilter = { kind: "none" }
+export const DEFAULT_LAST_FILTER: WaveFilter = {
+  kind: "bandpass",
+  low_hz: 1,
+  high_hz: 10,
+}
+
+/** `NET.STA.LOC.CHA`; an empty location gives two dots in a row. */
+export function nslcKey(nslc: Nslc): string {
+  return `${nslc.net}.${nslc.sta}.${nslc.loc}.${nslc.cha}`
+}
+
+/** Inverse of `nslcKey`. A `--` location reads as empty. */
+export function toNslc(key: string): Nslc | null {
+  const parts = key.split(".")
+  if (parts.length !== 4) {
+    return null
+  }
+  const [net = "", sta = "", loc = "", cha = ""] = parts
+  if (sta === "" || cha === "") {
+    return null
+  }
+  return { net, sta, loc: loc === "--" ? "" : loc, cha }
+}
+
+/** `NET.STA` of an NSLC key. */
+export function stationOf(key: string): string {
+  const parts = key.split(".")
+  return `${parts[0] ?? ""}.${parts[1] ?? ""}`
+}
+
+export function defaultRows(): WaveRow[] {
+  return taiwanBhzRows().map((row) => ({
+    nslc: nslcKey(row.nslc),
+    kind: row.kind,
+  }))
+}
+
+export function defaultWorkspace(): WorkspaceState {
+  return {
+    rows: defaultRows(),
+    selection: [],
+    anchor: null,
+    window: { kind: "live", span_s: DEFAULT_LIVE_SPAN_S },
+    history: [],
+    filter: NO_FILTER,
+    lastFilter: DEFAULT_LAST_FILTER,
+    armed: null,
+    activePane: "wave",
+    top: { tab: "helicorder", collapsed: false, fraction: 0.4 },
+    left: { tab: "channels", collapsed: false },
+    eventPanel: {
+      collapsed: false,
+      open: { events: true, picks: true, locate: true, magnitude: true },
+    },
+    heli: {
+      nslc: null,
+      follow: true,
+      line_s: 900,
+      span_h: 12,
+      end: null,
+      filter: NO_FILTER,
+    },
+    map: {
+      base: "standard",
+      showCatalog: true,
+      showLabels: true,
+      showCircles: true,
+    },
+    prefs: {
+      method: "phasenet",
+      model: "taiwan_h14_1d",
+      stationTerms: true,
+      pickDisplay: "all",
+    },
+    cursor: null,
+    selectedPick: null,
+    logSeen: 0,
+    autoSeen: {},
+    modal: null,
+    mapFocus: null,
+  }
+}
+
+// ---------------------------------------------------------------- helpers
+
+export function clampSpan(span: number): number {
+  if (!Number.isFinite(span)) {
+    return DEFAULT_LIVE_SPAN_S
+  }
+  return Math.min(MAX_SPAN_S, Math.max(MIN_SPAN_S, span))
+}
+
+/** The window's edges; a live window ends at `now`. */
+export function windowEdges(
+  window: TimeWindow,
+  now: number
+): { t0: number; t1: number } {
+  if (window.kind === "live") {
+    return { t0: now - window.span_s, t1: now }
+  }
+  return { t0: window.t0, t1: window.t1 }
+}
+
+export function windowSpan(window: TimeWindow): number {
+  return window.kind === "live" ? window.span_s : window.t1 - window.t0
+}
+
+/** A fixed window, shifted back so it never ends after `now`. */
+export function fixedAt(t0: number, t1: number, now: number): TimeWindow {
+  if (Number.isFinite(now) && t1 > now) {
+    return { kind: "fixed", t0: t0 - (t1 - now), t1: now }
+  }
+  return { kind: "fixed", t0, t1 }
+}
+
+export function sameWindow(a: TimeWindow, b: TimeWindow): boolean {
+  if (a.kind === "live" && b.kind === "live") {
+    return a.span_s === b.span_s
+  }
+  if (a.kind === "fixed" && b.kind === "fixed") {
+    return a.t0 === b.t0 && a.t1 === b.t1
+  }
+  return false
+}
+
+export function sameFilter(a: WaveFilter, b: WaveFilter): boolean {
+  if (a.kind !== b.kind) {
+    return false
+  }
+  switch (a.kind) {
+    case "none":
+      return true
+    case "highpass":
+      return b.kind === "highpass" && a.low_hz === b.low_hz
+    case "lowpass":
+      return b.kind === "lowpass" && a.high_hz === b.high_hz
+    case "bandpass":
+      return (
+        b.kind === "bandpass" &&
+        a.low_hz === b.low_hz &&
+        a.high_hz === b.high_hz
+      )
+  }
+}
+
+function pushHistory(history: TimeWindow[], window: TimeWindow): TimeWindow[] {
+  return [...history, window].slice(-HISTORY_MAX)
+}
+
+function navigate(state: WorkspaceState, next: TimeWindow): WorkspaceState {
+  if (sameWindow(state.window, next)) {
+    return state
+  }
+  return {
+    ...state,
+    window: next,
+    history: pushHistory(state.history, state.window),
+  }
+}
+
+function inRowOrder(rows: WaveRow[], keys: Iterable<string>): string[] {
+  const wanted = new Set(keys)
+  return rows.filter((row) => wanted.has(row.nslc)).map((row) => row.nslc)
+}
+
+function sameList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index])
+}
+
+function withSelection(
+  state: WorkspaceState,
+  selection: string[],
+  anchor: string | null
+): WorkspaceState {
+  if (sameList(state.selection, selection) && state.anchor === anchor) {
+    return state
+  }
+  return { ...state, selection, anchor }
+}
+
+function merge<T extends object>(current: T, patch: Partial<T>): T {
+  const keys = Object.keys(patch) as (keyof T)[]
+  if (keys.every((key) => Object.is(current[key], patch[key]))) {
+    return current
+  }
+  return { ...current, ...patch }
+}
+
+function withSlice<K extends keyof WorkspaceState>(
+  state: WorkspaceState,
+  key: K,
+  value: WorkspaceState[K]
+): WorkspaceState {
+  return Object.is(state[key], value) ? state : { ...state, [key]: value }
+}
+
+// ---------------------------------------------------------------- actions
+
+/** Appends the channels not shown yet, in the given order. */
+function addRows(
+  state: WorkspaceState,
+  nslcs: string[],
+  kind: RowKind = "wave"
+): WorkspaceState {
+  const present = new Set(state.rows.map((row) => row.nslc))
+  const added: WaveRow[] = []
+  for (const nslc of nslcs) {
+    if (!present.has(nslc)) {
+      present.add(nslc)
+      added.push({ nslc, kind })
+    }
+  }
+  if (added.length === 0) {
+    return state
+  }
+  return { ...state, rows: [...state.rows, ...added] }
+}
+
+function removeRows(state: WorkspaceState, nslcs: string[]): WorkspaceState {
+  const gone = new Set(nslcs)
+  const rows = state.rows.filter((row) => !gone.has(row.nslc))
+  if (rows.length === state.rows.length) {
+    return state
+  }
+  return {
+    ...state,
+    rows,
+    selection: state.selection.filter((nslc) => !gone.has(nslc)),
+    anchor:
+      state.anchor !== null && gone.has(state.anchor) ? null : state.anchor,
+  }
+}
+
+/** Removes the channels when all are shown, otherwise adds the missing ones. */
+function toggleRows(state: WorkspaceState, nslcs: string[]): WorkspaceState {
+  if (nslcs.length === 0) {
+    return state
+  }
+  const present = new Set(state.rows.map((row) => row.nslc))
+  return nslcs.every((nslc) => present.has(nslc))
+    ? removeRows(state, nslcs)
+    : addRows(state, nslcs)
+}
+
+/** Moves a row up (`-1`) or down (`+1`), stopping at the ends. */
+function moveRow(
+  state: WorkspaceState,
+  nslc: string,
+  delta: number
+): WorkspaceState {
+  const from = state.rows.findIndex((row) => row.nslc === nslc)
+  if (from < 0) {
+    return state
+  }
+  const to = Math.min(state.rows.length - 1, Math.max(0, from + delta))
+  if (to === from) {
+    return state
+  }
+  const rows = [...state.rows]
+  const [moved] = rows.splice(from, 1)
+  if (!moved) {
+    return state
+  }
+  rows.splice(to, 0, moved)
+  return {
+    ...state,
+    rows,
+    selection: inRowOrder(rows, state.selection),
+  }
+}
+
+function setKind(
+  state: WorkspaceState,
+  nslcs: string[],
+  kind: RowKind
+): WorkspaceState {
+  const targets = new Set(nslcs)
+  if (!state.rows.some((row) => targets.has(row.nslc) && row.kind !== kind)) {
+    return state
+  }
+  return {
+    ...state,
+    rows: state.rows.map((row) =>
+      targets.has(row.nslc) ? { ...row, kind } : row
+    ),
+  }
+}
+
+function select(
+  state: WorkspaceState,
+  nslc: string,
+  mode: SelectMode
+): WorkspaceState {
+  const index = state.rows.findIndex((row) => row.nslc === nslc)
+  if (index < 0) {
+    return state
+  }
+  if (mode === "only") {
+    return withSelection(state, [nslc], nslc)
+  }
+  if (mode === "toggle") {
+    const next = state.selection.includes(nslc)
+      ? state.selection.filter((item) => item !== nslc)
+      : inRowOrder(state.rows, [...state.selection, nslc])
+    return withSelection(state, next, nslc)
+  }
+  const anchorIndex =
+    state.anchor === null
+      ? -1
+      : state.rows.findIndex((row) => row.nslc === state.anchor)
+  if (anchorIndex < 0) {
+    return withSelection(state, [nslc], nslc)
+  }
+  const lo = Math.min(anchorIndex, index)
+  const hi = Math.max(anchorIndex, index)
+  return withSelection(
+    state,
+    state.rows.slice(lo, hi + 1).map((row) => row.nslc),
+    state.anchor
+  )
+}
+
+function selectAll(state: WorkspaceState): WorkspaceState {
+  return withSelection(
+    state,
+    state.rows.map((row) => row.nslc),
+    state.anchor ?? state.rows[0]?.nslc ?? null
+  )
+}
+
+function clearSelection(state: WorkspaceState): WorkspaceState {
+  return withSelection(state, [], null)
+}
+
+function step(state: WorkspaceState, delta: 1 | -1): WorkspaceState {
+  const count = state.rows.length
+  if (count === 0) {
+    return state
+  }
+  const focus = state.anchor ?? state.selection.at(-1) ?? null
+  const at =
+    focus === null ? -1 : state.rows.findIndex((row) => row.nslc === focus)
+  const next =
+    at < 0
+      ? delta > 0
+        ? 0
+        : count - 1
+      : Math.min(count - 1, Math.max(0, at + delta))
+  const nslc = state.rows[next]?.nslc
+  return nslc === undefined ? state : withSelection(state, [nslc], nslc)
+}
+
+function selectPrev(state: WorkspaceState): WorkspaceState {
+  return step(state, -1)
+}
+
+function selectNext(state: WorkspaceState): WorkspaceState {
+  return step(state, 1)
+}
+
+/**
+ * Sets the window. With `push`, the previous window goes on the history.
+ * With `now`, a fixed window is shifted back so it does not end in the future.
+ */
+function setWindow(
+  state: WorkspaceState,
+  window: TimeWindow,
+  options: { push?: boolean; now?: number } = {}
+): WorkspaceState {
+  let next = window
+  if (next.kind === "fixed") {
+    if (!(next.t1 > next.t0)) {
+      return state
+    }
+    if (options.now !== undefined) {
+      next = fixedAt(next.t0, next.t1, options.now)
+    }
+  } else {
+    next = { kind: "live", span_s: clampSpan(next.span_s) }
+  }
+  if (sameWindow(state.window, next)) {
+    return state
+  }
+  return options.push ? navigate(state, next) : { ...state, window: next }
+}
+
+function back(state: WorkspaceState): WorkspaceState {
+  const previous = state.history.at(-1)
+  if (!previous) {
+    return state
+  }
+  return { ...state, window: previous, history: state.history.slice(0, -1) }
+}
+
+/** Follows now again with the current span. Pushes the fixed window. */
+function goLive(state: WorkspaceState): WorkspaceState {
+  if (state.window.kind === "live") {
+    return state
+  }
+  return navigate(state, {
+    kind: "live",
+    span_s: clampSpan(windowSpan(state.window)),
+  })
+}
+
+/**
+ * Moves the window by `fraction` of its span (positive is later). A live
+ * window cannot move later; moving it earlier fixes it.
+ */
+function pan(
+  state: WorkspaceState,
+  fraction: number,
+  now: number
+): WorkspaceState {
+  if (!Number.isFinite(fraction) || fraction === 0) {
+    return state
+  }
+  if (state.window.kind === "live" && (fraction > 0 || !Number.isFinite(now))) {
+    return state
+  }
+  const { t0, t1 } = windowEdges(state.window, now)
+  const shift = fraction * (t1 - t0)
+  return navigate(state, fixedAt(t0 + shift, t1 + shift, now))
+}
+
+/** Multiplies the span around the centre (2 = out, 0.5 = in). Live stays live. */
+function zoom(
+  state: WorkspaceState,
+  factor: number,
+  now: number
+): WorkspaceState {
+  if (!(factor > 0)) {
+    return state
+  }
+  if (state.window.kind === "live") {
+    return navigate(state, {
+      kind: "live",
+      span_s: clampSpan(state.window.span_s * factor),
+    })
+  }
+  const { t0, t1 } = windowEdges(state.window, now)
+  const span = clampSpan((t1 - t0) * factor)
+  const mid = (t0 + t1) / 2
+  return navigate(state, fixedAt(mid - span / 2, mid + span / 2, now))
+}
+
+/** Zooms to `[a, b]` in either order; shorter than `BOX_MIN_S` does nothing. */
+function boxZoom(
+  state: WorkspaceState,
+  a: number,
+  b: number,
+  now: number
+): WorkspaceState {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) {
+    return state
+  }
+  const t0 = Math.min(a, b)
+  const t1 = Math.max(a, b)
+  if (t1 - t0 < BOX_MIN_S) {
+    return state
+  }
+  const span = clampSpan(t1 - t0)
+  return navigate(state, fixedAt(t0, t0 + span, now))
+}
+
+/** A fixed window of the current span with `t` at `at` (0..1) from the left. */
+function goTo(
+  state: WorkspaceState,
+  t: number,
+  now: number,
+  at = 0.5
+): WorkspaceState {
+  if (!Number.isFinite(t)) {
+    return state
+  }
+  const span = clampSpan(windowSpan(state.window))
+  const t0 = t - at * span
+  return navigate(state, fixedAt(t0, t0 + span, now))
+}
+
+function setFilter(state: WorkspaceState, filter: WaveFilter): WorkspaceState {
+  if (sameFilter(state.filter, filter)) {
+    return state
+  }
+  return {
+    ...state,
+    filter,
+    lastFilter: filter.kind === "none" ? state.lastFilter : filter,
+  }
+}
+
+/** `F`: off when on; otherwise back to the last filter that was on. */
+function toggleFilter(state: WorkspaceState): WorkspaceState {
+  if (state.filter.kind !== "none") {
+    return { ...state, filter: NO_FILTER, lastFilter: state.filter }
+  }
+  const next =
+    state.lastFilter.kind === "none" ? DEFAULT_LAST_FILTER : state.lastFilter
+  return { ...state, filter: next, lastFilter: next }
+}
+
+function setArmed(state: WorkspaceState, armed: Phase | null): WorkspaceState {
+  return withSlice(state, "armed", armed)
+}
+
+function setActivePane(state: WorkspaceState, pane: PaneId): WorkspaceState {
+  return withSlice(state, "activePane", pane)
+}
+
+function setTop(
+  state: WorkspaceState,
+  patch: Partial<TopState>
+): WorkspaceState {
+  const fixedPatch =
+    patch.fraction === undefined
+      ? patch
+      : {
+          ...patch,
+          fraction: Math.min(
+            TOP_MAX_FRACTION,
+            Math.max(TOP_MIN_FRACTION, patch.fraction)
+          ),
+        }
+  return withSlice(state, "top", merge(state.top, fixedPatch))
+}
+
+function setLeft(
+  state: WorkspaceState,
+  patch: Partial<LeftState>
+): WorkspaceState {
+  return withSlice(state, "left", merge(state.left, patch))
+}
+
+function setEventPanel(
+  state: WorkspaceState,
+  patch: { collapsed?: boolean; open?: Partial<Record<EventSection, boolean>> }
+): WorkspaceState {
+  const open = patch.open
+    ? merge(state.eventPanel.open, patch.open)
+    : state.eventPanel.open
+  const next =
+    patch.collapsed === undefined
+      ? merge(state.eventPanel, { open })
+      : merge(state.eventPanel, { open, collapsed: patch.collapsed })
+  return withSlice(state, "eventPanel", next)
+}
+
+function setHeli(
+  state: WorkspaceState,
+  patch: Partial<HeliState>
+): WorkspaceState {
+  return withSlice(state, "heli", merge(state.heli, patch))
+}
+
+function setMap(
+  state: WorkspaceState,
+  patch: Partial<MapState>
+): WorkspaceState {
+  return withSlice(state, "map", merge(state.map, patch))
+}
+
+function setPrefs(
+  state: WorkspaceState,
+  patch: Partial<Prefs>
+): WorkspaceState {
+  return withSlice(state, "prefs", merge(state.prefs, patch))
+}
+
+function setCursor(
+  state: WorkspaceState,
+  cursor: Cursor | null
+): WorkspaceState {
+  const current = state.cursor
+  if (
+    current === cursor ||
+    (current &&
+      cursor &&
+      current.t === cursor.t &&
+      current.nslc === cursor.nslc)
+  ) {
+    return state
+  }
+  return { ...state, cursor }
+}
+
+function setSelectedPick(
+  state: WorkspaceState,
+  selectedPick: string | null
+): WorkspaceState {
+  return state.selectedPick === selectedPick
+    ? state
+    : { ...state, selectedPick }
+}
+
+function setLogSeen(state: WorkspaceState, count: number): WorkspaceState {
+  return withSlice(state, "logSeen", count)
+}
+
+/** Marks every listed automatic event as viewed (the 事件 tab is showing it). */
+function markAutoSeen(
+  state: WorkspaceState,
+  items: Pick<AutoEventItem, "id" | "revision">[]
+): WorkspaceState {
+  return withSlice(state, "autoSeen", markSeen(state.autoSeen, items))
+}
+
+function openModal(state: WorkspaceState, modal: Modal): WorkspaceState {
+  return withSlice(state, "modal", modal)
+}
+
+function closeModal(state: WorkspaceState): WorkspaceState {
+  return withSlice(state, "modal", null)
+}
+
+/** Shows a channel in the helicorder: switches and expands the top pane. */
+function showInHelicorder(state: WorkspaceState, nslc: string): WorkspaceState {
+  return setTop(setHeli(state, { nslc, follow: false }), {
+    tab: "helicorder",
+    collapsed: false,
+  })
+}
+
+/** Switches the map into view (left panel), optionally flying to a point. */
+function showOnMap(
+  state: WorkspaceState,
+  at: { lat: number; lon: number } | null = null
+): WorkspaceState {
+  const shown = setLeft(setTop(state, { tab: "map", collapsed: false }), {
+    tab: "map",
+    collapsed: false,
+  })
+  if (!at || !Number.isFinite(at.lat) || !Number.isFinite(at.lon)) {
+    return shown
+  }
+  return {
+    ...shown,
+    mapFocus: { lat: at.lat, lon: at.lon, seq: (state.mapFocus?.seq ?? 0) + 1 },
+  }
+}
+
+function openLog(state: WorkspaceState): WorkspaceState {
+  return setLeft(state, { tab: "log", collapsed: false })
+}
+
+export const actions = {
+  addRows,
+  removeRows,
+  toggleRows,
+  moveRow,
+  setKind,
+  select,
+  selectAll,
+  clearSelection,
+  selectPrev,
+  selectNext,
+  setWindow,
+  back,
+  goLive,
+  pan,
+  zoom,
+  boxZoom,
+  goTo,
+  setFilter,
+  toggleFilter,
+  setArmed,
+  setActivePane,
+  setTop,
+  setLeft,
+  setEventPanel,
+  setHeli,
+  setMap,
+  setPrefs,
+  setCursor,
+  setSelectedPick,
+  setLogSeen,
+  markAutoSeen,
+  openModal,
+  closeModal,
+  showInHelicorder,
+  showOnMap,
+  openLog,
+}
+
+type Actions = typeof actions
+
+export type BoundActions = {
+  [K in keyof Actions]: Actions[K] extends (
+    state: WorkspaceState,
+    ...args: infer A
+  ) => WorkspaceState
+    ? (...args: A) => void
+    : never
+}
+
+/** The engine command an open or confirmed action sends. */
+export function commandFor(action: ConfirmAction | OpenAction): EventCommand {
+  switch (action.kind) {
+    case "remove_event":
+      return {
+        type: "remove_event",
+        id: action.id,
+        keep_picks: action.keep_picks,
+      }
+    case "clear_workspace":
+      return { type: "clear_workspace" }
+    case "new_event":
+      return { type: "new_event" }
+    case "load_catalog_event":
+      return { type: "load_catalog_event", id: action.id }
+    case "open_event":
+      return { type: "open_event", path: action.path }
+    case "open_auto_event":
+      return { type: "open_auto_event", id: action.id }
+  }
+}
+
+// ------------------------------------------------------------ persistence
+
+export type KeyValueStore = Pick<Storage, "getItem" | "setItem">
+
+interface Persisted {
+  rows: WaveRow[]
+  liveSpan: number
+  filter: WaveFilter
+  lastFilter: WaveFilter
+  top: TopState
+  left: LeftState
+  eventPanel: EventPanelState
+  heli: Omit<HeliState, "end">
+  map: MapState
+  prefs: Prefs
+  autoSeen: AutoSeen
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isHz(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+}
+
+const ROW_KINDS: RowKind[] = [
+  "wave",
+  "spectrogram",
+  "spectra",
+  "particle_motion",
+]
+
+function readRows(value: unknown): WaveRow[] | null {
+  if (!Array.isArray(value)) {
+    return null
+  }
+  const rows: WaveRow[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (!isRecord(item)) {
+      return null
+    }
+    const { nslc, kind } = item
+    if (
+      typeof nslc !== "string" ||
+      toNslc(nslc) === null ||
+      !ROW_KINDS.includes(kind as RowKind)
+    ) {
+      return null
+    }
+    if (!seen.has(nslc)) {
+      seen.add(nslc)
+      rows.push({ nslc, kind: kind as RowKind })
+    }
+  }
+  return rows
+}
+
+export function readFilter(value: unknown): WaveFilter | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  switch (value.kind) {
+    case "none":
+      return NO_FILTER
+    case "highpass":
+      return isHz(value.low_hz)
+        ? { kind: "highpass", low_hz: value.low_hz }
+        : null
+    case "lowpass":
+      return isHz(value.high_hz)
+        ? { kind: "lowpass", high_hz: value.high_hz }
+        : null
+    case "bandpass":
+      return isHz(value.low_hz) &&
+        isHz(value.high_hz) &&
+        value.low_hz < value.high_hz
+        ? { kind: "bandpass", low_hz: value.low_hz, high_hz: value.high_hz }
+        : null
+    default:
+      return null
+  }
+}
+
+function readBool(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback
+}
+
+function readOneOf<T extends string>(
+  value: unknown,
+  choices: readonly T[],
+  fallback: T
+): T {
+  return choices.includes(value as T) ? (value as T) : fallback
+}
+
+function readTop(value: unknown, fallback: TopState): TopState {
+  if (!isRecord(value)) {
+    return fallback
+  }
+  const fraction =
+    typeof value.fraction === "number" && Number.isFinite(value.fraction)
+      ? Math.min(TOP_MAX_FRACTION, Math.max(TOP_MIN_FRACTION, value.fraction))
+      : fallback.fraction
+  return {
+    tab: readOneOf(value.tab, ["helicorder", "map"] as const, fallback.tab),
+    collapsed: readBool(value.collapsed, fallback.collapsed),
+    fraction,
+  }
+}
+
+function readLeft(value: unknown, fallback: LeftState): LeftState {
+  if (!isRecord(value)) {
+    return fallback
+  }
+  return {
+    tab: readOneOf(
+      value.tab,
+      ["channels", "map", "events", "log"] as const,
+      fallback.tab
+    ),
+    collapsed: readBool(value.collapsed, fallback.collapsed),
+  }
+}
+
+function readEventPanel(
+  value: unknown,
+  fallback: EventPanelState
+): EventPanelState {
+  if (!isRecord(value)) {
+    return fallback
+  }
+  const open = isRecord(value.open) ? value.open : {}
+  return {
+    collapsed: readBool(value.collapsed, fallback.collapsed),
+    open: {
+      events: readBool(open.events, fallback.open.events),
+      picks: readBool(open.picks, fallback.open.picks),
+      locate: readBool(open.locate, fallback.open.locate),
+      magnitude: readBool(open.magnitude, fallback.open.magnitude),
+    },
+  }
+}
+
+function readHeli(value: unknown, fallback: HeliState): HeliState {
+  if (!isRecord(value)) {
+    return fallback
+  }
+  const nslc =
+    typeof value.nslc === "string" && toNslc(value.nslc) !== null
+      ? value.nslc
+      : null
+  return {
+    nslc,
+    follow: readBool(value.follow, fallback.follow),
+    line_s: LINE_SECONDS.includes(value.line_s as number)
+      ? (value.line_s as number)
+      : fallback.line_s,
+    span_h: SPAN_HOURS.includes(value.span_h as number)
+      ? (value.span_h as number)
+      : fallback.span_h,
+    end: null,
+    filter: readFilter(value.filter) ?? fallback.filter,
+  }
+}
+
+function readMap(value: unknown, fallback: MapState): MapState {
+  if (!isRecord(value)) {
+    return fallback
+  }
+  return {
+    base: readOneOf(
+      value.base,
+      ["standard", "terrain", "streets"] as const,
+      fallback.base
+    ),
+    showCatalog: readBool(value.showCatalog, fallback.showCatalog),
+    showLabels: readBool(value.showLabels, fallback.showLabels),
+    showCircles: readBool(value.showCircles, fallback.showCircles),
+  }
+}
+
+function readPrefs(value: unknown, fallback: Prefs): Prefs {
+  if (!isRecord(value)) {
+    return fallback
+  }
+  return {
+    method:
+      typeof value.method === "string" && value.method !== ""
+        ? value.method
+        : fallback.method,
+    model:
+      typeof value.model === "string" && value.model !== ""
+        ? value.model
+        : fallback.model,
+    stationTerms: readBool(value.stationTerms, fallback.stationTerms),
+    pickDisplay:
+      value.pickDisplay === "current" || value.pickDisplay === "all"
+        ? value.pickDisplay
+        : fallback.pickDisplay,
+  }
+}
+
+/**
+ * The persisted workspace, or defaults. Each field falls back on its own, so
+ * one broken value does not reset the rest.
+ */
+export function loadWorkspace(storage: KeyValueStore | null): WorkspaceState {
+  const base = defaultWorkspace()
+  let raw: unknown = null
+  try {
+    const text = storage?.getItem(STORAGE_KEY) ?? null
+    raw = text === null ? null : (JSON.parse(text) as unknown)
+  } catch {
+    raw = null
+  }
+  if (!isRecord(raw)) {
+    return base
+  }
+  const liveSpan =
+    typeof raw.liveSpan === "number" && Number.isFinite(raw.liveSpan)
+      ? clampSpan(raw.liveSpan)
+      : DEFAULT_LIVE_SPAN_S
+  const filter = readFilter(raw.filter) ?? base.filter
+  const lastFilter = readFilter(raw.lastFilter)
+  return {
+    ...base,
+    rows: readRows(raw.rows) ?? base.rows,
+    window: { kind: "live", span_s: liveSpan },
+    filter,
+    lastFilter:
+      lastFilter && lastFilter.kind !== "none" ? lastFilter : base.lastFilter,
+    top: readTop(raw.top, base.top),
+    left: readLeft(raw.left, base.left),
+    eventPanel: readEventPanel(raw.eventPanel, base.eventPanel),
+    heli: readHeli(raw.heli, base.heli),
+    map: readMap(raw.map, base.map),
+    prefs: readPrefs(raw.prefs, base.prefs),
+    autoSeen: readSeen(raw.autoSeen),
+  }
+}
+
+function persistedOf(state: WorkspaceState, liveSpan: number): Persisted {
+  const heli = {
+    nslc: state.heli.nslc,
+    follow: state.heli.follow,
+    line_s: state.heli.line_s,
+    span_h: state.heli.span_h,
+    filter: state.heli.filter,
+  }
+  return {
+    rows: state.rows,
+    liveSpan,
+    filter: state.filter,
+    lastFilter: state.lastFilter,
+    top: state.top,
+    left: state.left,
+    eventPanel: state.eventPanel,
+    heli,
+    map: state.map,
+    prefs: state.prefs,
+    autoSeen: state.autoSeen,
+  }
+}
+
+const PERSISTED_SLICES = [
+  "rows",
+  "filter",
+  "lastFilter",
+  "top",
+  "left",
+  "eventPanel",
+  "heli",
+  "map",
+  "prefs",
+  "autoSeen",
+] as const
+
+// ------------------------------------------------------------------ store
+
+/** The page store. `subscribe` and `getState` fit `useSyncExternalStore`. */
+export class WorkspaceStore {
+  readonly actions: BoundActions
+  private state: WorkspaceState
+  private readonly listeners = new Set<() => void>()
+  private readonly storage: KeyValueStore | null
+  private liveSpan: number
+
+  constructor(initial: WorkspaceState, storage: KeyValueStore | null = null) {
+    this.state = initial
+    this.storage = storage
+    this.liveSpan =
+      initial.window.kind === "live"
+        ? initial.window.span_s
+        : DEFAULT_LIVE_SPAN_S
+    const bound: Record<string, (...args: never[]) => void> = {}
+    for (const [name, action] of Object.entries(actions)) {
+      const run = action as (
+        state: WorkspaceState,
+        ...args: unknown[]
+      ) => WorkspaceState
+      bound[name] = (...args: unknown[]) => {
+        this.update((state) => run(state, ...args))
+      }
+    }
+    this.actions = bound as unknown as BoundActions
+  }
+
+  getState = (): WorkspaceState => this.state
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  update(change: (state: WorkspaceState) => WorkspaceState): void {
+    const previous = this.state
+    const next = change(previous)
+    if (next === previous) {
+      return
+    }
+    this.state = next
+    this.persist(previous, next)
+    for (const listener of this.listeners) {
+      listener()
+    }
+  }
+
+  private persist(previous: WorkspaceState, next: WorkspaceState): void {
+    if (!this.storage) {
+      return
+    }
+    let changed = PERSISTED_SLICES.some((key) => previous[key] !== next[key])
+    if (next.window.kind === "live" && next.window.span_s !== this.liveSpan) {
+      this.liveSpan = next.window.span_s
+      changed = true
+    }
+    if (!changed) {
+      return
+    }
+    try {
+      this.storage.setItem(
+        STORAGE_KEY,
+        JSON.stringify(persistedOf(next, this.liveSpan))
+      )
+    } catch {
+      // Blocked or full storage keeps the state for this session only.
+    }
+  }
+}

@@ -20,7 +20,16 @@ export interface RowSpec {
 export type TimeWindow =
   { kind: "live"; span_s: number } | { kind: "fixed"; t0: number; t1: number }
 
-export type WaveFilter = "none" | "highpass" | "bandpass"
+/**
+ * Butterworth display filter, order 4, causal (as v1, so onsets get no
+ * acausal precursor). Mirrors the Rust
+ * `WaveFilter` (`#[serde(tag = "kind", rename_all = "snake_case")]`).
+ */
+export type WaveFilter =
+  | { kind: "none" }
+  | { kind: "highpass"; low_hz: number }
+  | { kind: "lowpass"; high_hz: number }
+  | { kind: "bandpass"; low_hz: number; high_hz: number }
 
 export interface ViewportSpec {
   id: string
@@ -64,35 +73,133 @@ export interface Station {
   channels: StationChannel[]
 }
 
-/** Analyze commands. `type` strings match the Rust `EventCommand` serde names. */
+/**
+ * Event commands. `type` strings match the Rust `EventCommand` serde names.
+ * There is always exactly one current event; there is no Monitor/Analyze mode.
+ * Every pick command works at any time, whatever the wave window shows.
+ */
 export type EventCommand =
-  | { type: "analyze_window"; channels: Nslc[]; t0: number; t1: number }
-  | { type: "close_event" }
+  /** Adds an empty event to the workspace and makes it current. */
+  | { type: "new_event" }
+  /**
+   * Adds a catalogue earthquake to the workspace as the current event (or
+   * selects it when already there): sets `reference` and `scope` (the engine
+   * picks the stations nearest the epicentre).
+   */
+  | { type: "load_catalog_event"; id: string }
+  /**
+   * Places a pick for the current event: moves the current event's pick of
+   * that phase at that station when it has one, else creates a new pick
+   * associated to the current event.
+   */
   | { type: "place_pick"; nslc: Nslc; phase: "P" | "S"; time: number }
-  | { type: "move_pick"; nslc: Nslc; phase: "P" | "S"; time: number }
-  | {
-      type: "set_uncertainty"
-      nslc: Nslc
-      phase: "P" | "S"
-      uncertainty: number
-    }
+  /** Pick edits take the pick `id`. Editing an automatic pick turns it manual. */
+  | { type: "move_pick"; id: string; time: number }
+  | { type: "set_phase"; id: string; phase: "P" | "S" }
+  | { type: "set_uncertainty"; id: string; uncertainty: number }
   | {
       type: "set_polarity"
-      nslc: Nslc
-      phase: "P" | "S"
+      id: string
       polarity: "Up" | "Down" | "Unknown"
     }
-  | { type: "set_weight"; nslc: Nslc; phase: "P" | "S"; weight: number }
-  | { type: "delete_pick"; nslc: Nslc; phase: "P" | "S" }
+  | { type: "set_weight"; id: string; weight: number }
+  | { type: "delete_pick"; id: string }
+  /**
+   * Associates a pick with the current event. The current event's other pick
+   * of that phase at that station, if any, becomes unassociated.
+   */
+  | { type: "associate_pick"; id: string }
+  /** Makes a pick unassociated (it stays in the workspace). */
+  | { type: "unassociate_pick"; id: string }
+  /** Makes a workspace event the current one. */
+  | { type: "select_event"; id: string }
+  /**
+   * Removes an event from the workspace (the page confirms first when it is
+   * `dirty`). `keep_picks`: its picks become unassociated; else they are deleted.
+   */
+  | { type: "remove_event"; id: string; keep_picks: boolean }
+  /** Removes every pick and event (the page confirms first when any is dirty). */
+  | { type: "clear_workspace" }
   | { type: "undo" }
   | { type: "redo" }
-  | { type: "auto_pick"; method: string }
+  /**
+   * Auto-picks `[t0, t1]` on `channels` (the wave rows on screen; the engine
+   * adds the other components of each instrument) and makes that the scope.
+   * Manual picks are kept; earlier automatic picks are replaced.
+   */
+  | {
+      type: "auto_pick"
+      method: string
+      channels: Nslc[]
+      t0: number
+      t1: number
+    }
   | { type: "locate"; model: string; station_terms: boolean }
   | { type: "compute_magnitudes" }
   | { type: "cancel_job" }
   | { type: "build_tables3d" }
   | { type: "refresh_catalog" }
-  | { type: "analyze_catalog_event"; id: string; channels: Nslc[] }
+  /** Writes the event as JSON into the event folder; sets `path`, clears `dirty`. */
+  | { type: "save_event" }
+  /** Opens a saved event (a `path` from the `saved_events` notice). */
+  | { type: "open_event"; path: string }
+  /** Writes the event in another format next to the saved JSON. */
+  | { type: "export_event"; format: "hypo71" | "quakeml" | "json" }
+  /** Asks for a fresh `saved_events` notice. */
+  | { type: "list_saved_events" }
+  /**
+   * Adds an automatic event (an `id` from the `auto_events` notice) to the
+   * workspace as the current event, or selects it when already there: its
+   * picks, origin and magnitudes, its stations as the scope. Saving it writes
+   * a normal saved event; the automatic file is left as it is.
+   */
+  | { type: "open_auto_event"; id: string }
+
+/** One pick of the workspace (docs/DESIGN.md, "Workspace"). */
+export interface PickItem {
+  /** Engine-assigned, unique in the workspace, never reused. */
+  id: string
+  /** The event it belongs to; null = unassociated. */
+  event_id: string | null
+  nslc: string
+  phase: string
+  time: number
+  uncertainty: number | null
+  weight: number
+  polarity: string
+  /** "Manual" or "Automatic". */
+  source: string
+  /** "PhaseNet", "STA/LTA" or "manual". */
+  method: string
+  /** Model probability for automatic picks (0-1). */
+  probability: number | null
+}
+
+/** One event of the workspace, for the event list and the map. */
+export interface WorkspaceEvent {
+  id: string
+  /** Display number `#n`: origin-time order, else first-pick-time order. */
+  number: number
+  /** Origin time, else the first pick time; null when empty. */
+  time: number | null
+  lat: number | null
+  lon: number | null
+  depth_km: number | null
+  /** ML when measured, else the preferred magnitude. */
+  magnitude: { value: number; type: string } | null
+  quality: string | null
+  n_picks: number
+  n_stations: number
+  located: boolean
+  origin_stale: boolean
+  dirty: boolean
+  /** Changed by the user, saved, or opened from a file, the catalogue or the monitor. */
+  edited: boolean
+  /** Catalogue id when it came from the catalogue. */
+  reference: string | null
+  auto_id: string | null
+  path: string | null
+}
 
 export interface MessageView {
   key: string
@@ -104,22 +211,72 @@ export interface ProgressView {
   stage: string
   done: number
   total: number
+  /**
+   * Per-station state of the running stage, for the read heads on the plot
+   * (DESIGN.md "Read heads"). Empty when the stage has no per-station work.
+   */
+  rows: ProgressRow[]
+}
+
+/** One station of a running job. `station` is `NET.STA`. */
+export interface ProgressRow {
+  station: string
+  state: "waiting" | "running" | "done" | "failed"
+  /**
+   * How far the engine has really read this station: the end (epoch s) of
+   * the last PhaseNet window it finished. Null when the stage has no time
+   * position (STA/LTA, magnitudes) or nothing is finished yet.
+   */
+  t: number | null
+  /** The failure text when `state` is `failed`. */
+  error: string | null
 }
 
 /** Mirrors `EventView` in `qn-engine`. Numbers that were not determined are null. */
 export interface EventView {
-  mode: string
-  window: { t0: number; t1: number } | null
-  channels: string[]
-  picks: {
-    nslc: string
-    phase: string
+  /** Changes on every edit, job result, open or new event. */
+  revision: number
+  /** True when there are edits since the last save or open. */
+  dirty: boolean
+  /** File name in the event folder after a save or open, else null. */
+  path: string | null
+  /**
+   * The automatic event this one was opened from (`open_auto_event`), kept
+   * through edits and saves; null after `new_event`, `open_event` or
+   * `load_catalog_event`.
+   */
+  auto_id: string | null
+  /**
+   * What auto-pick, data loading and magnitudes work on: the auto-pick window,
+   * the catalogue window, or the span around the picks. `channels` are full
+   * NSLC strings including the components added by the engine.
+   */
+  scope: { t0: number; t1: number; channels: string[] } | null
+  /** The catalogue earthquake this event was loaded from, for comparison. */
+  reference: {
+    catalog_id: string
     time: number
-    uncertainty: number | null
-    weight: number
-    polarity: string
-    source: string
-  }[]
+    lat: number
+    lon: number
+    depth_km: number | null
+    magnitude: number | null
+    mag_type: string | null
+    place: string
+  } | null
+  /** Picks changed after the last location: the origin is kept but outdated. */
+  origin_stale: boolean
+  /** Picks or origin changed after the magnitudes were computed. */
+  magnitudes_stale: boolean
+  /** The current event's picks. */
+  picks: PickItem[]
+  /** Every other pick: other events' picks and unassociated ones. */
+  other_picks: PickItem[]
+  /** Every workspace event, current one included, in `number` order. */
+  events: WorkspaceEvent[]
+  /** The current event's id (always one of `events`). */
+  current_id: string
+  /** How many picks belong to no event. */
+  unassociated: number
   origin: {
     time: number | null
     lat: number | null
@@ -146,6 +303,8 @@ export interface EventView {
       residual: number | null
       weight: number | null
       used: boolean
+      /** gdms-eq arrival location circle radius (`dist_km + residual / dtdd`), km. */
+      radius_km?: number | null
     }[]
   } | null
   magnitudes: {
@@ -154,12 +313,6 @@ export interface EventView {
     uncertainty: number | null
     n_used: number
   }[]
-  start: {
-    time: number | null
-    lat: number | null
-    lon: number | null
-    depth_km: number | null
-  } | null
   prerequisites: {
     locate: MessageView | null
     autopick: MessageView | null
@@ -169,7 +322,9 @@ export interface EventView {
   /** Set only while `pending` is set. Null when nothing is running. */
   progress: ProgressView | null
   message: MessageView | null
+  /** Picks the last auto-pick left unassociated; null before any auto-pick. */
   rejected: number | null
+  /** Events the last auto-pick created or extended; null before any auto-pick. */
   associated: number | null
   tables: {
     requested: number
@@ -217,6 +372,174 @@ export type EngineNotice =
   | { type: "problem"; message: string }
   | { type: "event"; event: EventView }
   | { type: "catalog"; catalog: CatalogView }
+  | { type: "saved_events"; dir: string; items: SavedEvent[] }
+  /** The auto monitor's state: at startup, on every change, at most 1 Hz. */
+  | { type: "monitor"; monitor: MonitorView }
+  /** Every automatic event of the last 7 days, newest first: at startup and on any change. */
+  | { type: "auto_events"; items: AutoEventItem[] }
+  /**
+   * Sent once per event, when its magnitude first reaches the notification
+   * threshold (never for a withdrawn event, never for one without a magnitude).
+   */
+  | { type: "monitor_alert"; event: AutoEventItem }
+  /** Live auto-monitor read-head scan progress (`null` when idle). */
+  | { type: "monitor_scan"; scan: MonitorScanView | null }
+  /** Current P/S picks held by the monitor within its rolling window. */
+  | { type: "monitor_picks"; picks: MonitorPickItem[] }
+  /** gdms-eq arrival location circles for the newest active automatic event. */
+  | { type: "monitor_circles"; circles: MonitorCirclesView | null }
+  /** Local MiniSEED files were loaded in offline file mode. */
+  | { type: "mseed_loaded"; mseed: MseedLoadedView }
+
+/**
+ * The auto monitor's settings (docs/DESIGN.md, "Auto monitor"). The page
+ * keeps them and sends `monitor_configure` at startup and on change.
+ */
+export interface MonitorSettings {
+  /** Seconds between cycles. Default 30. */
+  step_s: number
+  /** Association window in seconds; older open events become final. Default 3600. */
+  window_s: number
+  /** Alert threshold (ML, else the event's preferred magnitude). Default 3.0. */
+  notify_magnitude: number
+  /** Play a sound with the alert. Default false. */
+  sound: boolean
+  /** Start the monitor when the app starts. Default false. */
+  autostart: boolean
+  /** `NET.STA` codes to leave out. */
+  exclude: string[]
+}
+
+export const DEFAULT_MONITOR_SETTINGS: MonitorSettings = {
+  step_s: 30,
+  window_s: 3600,
+  notify_magnitude: 3,
+  sound: false,
+  autostart: false,
+  exclude: [],
+}
+
+export type MonitorCommand =
+  | { type: "monitor_start" }
+  | { type: "monitor_stop" }
+  | ({ type: "monitor_configure" } & MonitorSettings)
+  /**
+   * Bridge and harness only: feeds archived FDSN data for `[t0, t1]` through
+   * the same monitor at `speed`x real time on the engine clock. Starts the
+   * monitor; `monitor_stop` ends the replay.
+   */
+  | { type: "monitor_replay"; t0: number; t1: number; speed: number }
+  | { type: "monitor_delete"; id: string }
+
+/** Every number here is measured by the engine; nothing is estimated. */
+export interface MonitorView {
+  state: "stopped" | "running" | "no_data" | "error"
+  /** True while a cycle or startup backfill is actively running. */
+  busy?: boolean
+  /** Monitor stations with three live components now. */
+  stations_live: number
+  /** Monitor stations of the active source (exclusions removed). */
+  stations_total: number
+  /** Epoch when the last cycle finished. */
+  last_cycle_at: number | null
+  /** How long the last cycle took. */
+  cycle_ms: number | null
+  /** How far the last cycle's data end lagged behind now, in seconds. */
+  lag_s: number | null
+  /** Picks in the pool from the last 10 minutes. */
+  picks_10m: number
+  /** Automatic events (not withdrawn) with an origin time since local midnight. */
+  events_today: number
+  error: string | null
+  /** While a replay runs: its window and the replay clock. */
+  replay: { t0: number; t1: number; now: number } | null
+}
+
+/** Live read-head scan progress emitted while the auto monitor picks. */
+export interface MonitorScanView {
+  t0: number
+  t1: number
+  rows: ProgressRow[]
+}
+
+/** One P/S pick held by the auto monitor for direct waveform display. */
+export interface MonitorPickItem {
+  id: string
+  nslc: string
+  phase: string
+  time: number
+  probability: number | null
+  method: string
+  auto_id: string | null
+}
+
+/** One station arrival location circle (gdms-eq style: P solid, S dashed). */
+export interface ArrivalCircleItem {
+  station: string
+  lat: number
+  lon: number
+  phase: string
+  distance_km: number
+  residual: number | null
+  radius_km: number
+}
+
+/** gdms-eq arrival location circles for the newest active automatic event. */
+export interface MonitorCirclesView {
+  event_id: string
+  lat: number
+  lon: number
+  depth_km: number
+  erh_km: number | null
+  circles: ArrivalCircleItem[]
+}
+
+/** Summary of MiniSEED files currently loaded in offline file mode. */
+export interface MseedLoadedView {
+  files: string[]
+  channels: Nslc[]
+  t0: number
+  t1: number
+  traces: number
+}
+
+/** One automatic event. Missing numbers arrive as JSON null. */
+export interface AutoEventItem {
+  id: string
+  status: "open" | "final" | "withdrawn"
+  revision: number
+  created_at: number
+  updated_at: number
+  origin: {
+    time: number
+    lat: number
+    lon: number
+    depth_km: number
+    rms: number | null
+    /** HYPO71 quality A-D. */
+    quality: string | null
+  }
+  /** ML when measured, else the preferred magnitude. */
+  magnitude: { value: number; type: string } | null
+  picks: number
+  stations: number
+  /** A place name when the engine has one; the page falls back to lat/lon. */
+  place: string | null
+  /** The QuakeML XML file under `<event folder>/auto/`. */
+  path: string | null
+}
+
+/** One event file in the event folder, newest first. */
+export interface SavedEvent {
+  path: string
+  name: string
+  /** Origin time, else the first pick time. */
+  time: number | null
+  magnitude: number | null
+  mag_type: string | null
+  n_picks: number
+  located: boolean
+}
 
 export interface DrawReport {
   rows: number
@@ -240,6 +563,11 @@ export interface EngineClient {
   engineInfo(): Promise<string>
   quit(): Promise<void>
   setNtpServer(host: string): Promise<void>
+  monitor(cmd: MonitorCommand): Promise<void>
+  openAutoEventsDir(): Promise<void>
+  openFileWindow(): Promise<void>
+  pickMseedFiles(append?: boolean): Promise<number>
+  importMseedPaths(paths: string[], append?: boolean): Promise<number>
 }
 
 /** Tauri commands. Each one forwards to `qn-engine`. */
@@ -300,6 +628,26 @@ export class TauriEngine implements EngineClient {
   setNtpServer(host: string): Promise<void> {
     return invoke("set_ntp_server", { host })
   }
+
+  monitor(cmd: MonitorCommand): Promise<void> {
+    return invoke("monitor_command", { cmd })
+  }
+
+  openAutoEventsDir(): Promise<void> {
+    return invoke("open_auto_events_dir")
+  }
+
+  async openFileWindow(): Promise<void> {
+    await invoke("open_file_window")
+  }
+
+  pickMseedFiles(append = false): Promise<number> {
+    return invoke("pick_mseed_files", { append })
+  }
+
+  importMseedPaths(paths: string[], append = false): Promise<number> {
+    return invoke("import_mseed_paths", { paths, append })
+  }
 }
 
 /** Replays frames from memory. Tests and, later, Playwright use this. */
@@ -310,13 +658,29 @@ export class MockEngine implements EngineClient {
   readonly drawn: Frame[] = []
   readonly events: EventCommand[] = []
   readonly ntpServers: string[] = []
+  readonly monitorCommands: MonitorCommand[] = []
+  autoEventsDirOpened = 0
+  fileWindowsOpened = 0
+  readonly mseedImports: { paths: string[]; append: boolean }[] = []
   rejectNtp = false
   connected = false
   quitRequested = false
+  /** The mock event folder. Saving adds to it; tests may fill it directly. */
+  readonly savedDir = "/mock/QuakeNeko/events"
+  readonly saved = new Map<string, EventView>()
   private frameHandlers: ((bytes: ArrayBuffer) => void)[] = []
   private eventHandlers: ((event: EngineNotice) => void)[] = []
   private lastFrame: ArrayBuffer | null = null
   private notices: EngineNotice[] = []
+  /**
+   * Event-level fields of the workspace events, so a non-current event keeps
+   * its origin, magnitudes and flags while another one is current. Filled from
+   * every pushed view's current event and whenever an event stops being current.
+   */
+  private readonly details = new Map<string, EventDetail>()
+  /** Every pick and event id seen so far: new ids never reuse one. */
+  private readonly seenIds = new Set<string>()
+  private readonly counters = { p: 0, e: 0 }
 
   setViewport(spec: ViewportSpec): Promise<void> {
     this.viewports.set(spec.id, spec)
@@ -367,6 +731,31 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
+  /** Records the command. Tests push `monitor` / `auto_events` notices themselves. */
+  monitor(cmd: MonitorCommand): Promise<void> {
+    this.monitorCommands.push(cmd)
+    return Promise.resolve()
+  }
+
+  openAutoEventsDir(): Promise<void> {
+    this.autoEventsDirOpened += 1
+    return Promise.resolve()
+  }
+
+  openFileWindow(): Promise<void> {
+    this.fileWindowsOpened += 1
+    return Promise.resolve()
+  }
+
+  pickMseedFiles(_append = false): Promise<number> {
+    return Promise.resolve(0)
+  }
+
+  importMseedPaths(paths: string[], append = false): Promise<number> {
+    this.mseedImports.push({ paths, append })
+    return Promise.resolve(paths.length)
+  }
+
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void> {
     this.frameHandlers.push(handler)
     if (this.lastFrame) {
@@ -375,36 +764,546 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
+  /**
+   * Records every command, then answers the workspace commands the way the
+   * engine does, without a clock, so the page can be driven end to end. The
+   * workspace is the last pushed `event` view: each command is applied to it
+   * and the whole resulting view is pushed. Job commands (`auto_pick`,
+   * `locate`, ...) are only recorded: tests push those results themselves.
+   */
   event(cmd: EventCommand): Promise<void> {
     this.events.push(cmd)
-    if (cmd.type === "build_tables3d") {
-      let current: Extract<EngineNotice, { type: "event" }> | null = null
-      for (let i = this.notices.length - 1; i >= 0; i -= 1) {
-        const notice = this.notices[i]
-        if (notice?.type === "event") {
-          current = notice
+    switch (cmd.type) {
+      case "load_catalog_event":
+      case "open_auto_event":
+      case "auto_pick":
+      case "locate":
+      case "compute_magnitudes":
+      case "undo":
+      case "redo":
+      case "cancel_job":
+      case "refresh_catalog":
+        break
+      case "list_saved_events":
+        this.pushSavedEvents()
+        break
+      case "build_tables3d":
+        if (this.currentEvent()) {
+          this.pushEventView(
+            this.render(this.load(), null, {
+              pending: null,
+              progress: null,
+              tables: {
+                requested: 5,
+                ready: 0,
+                pending: 5,
+                building: 0,
+                failed: 0,
+              },
+            })
+          )
+        }
+        break
+      default:
+        // Refused while a job runs: the workspace stays as it is.
+        if (
+          LOCKED_WHILE_PENDING.has(cmd.type) &&
+          this.currentEvent()?.pending != null
+        ) {
           break
         }
-      }
-      if (current) {
-        this.pushEvent({
-          type: "event",
-          event: {
-            ...current.event,
-            pending: null,
-            progress: null,
-            tables: {
-              requested: 5,
-              ready: 0,
-              pending: 5,
-              building: 0,
-              failed: 0,
-            },
-          },
-        })
-      }
+        this.pushEventView(this.apply(this.load(), cmd))
+        if (cmd.type === "save_event") {
+          this.pushSavedEvents()
+        }
+        break
     }
     return Promise.resolve()
+  }
+
+  /** Applies one workspace command and returns the view to push. */
+  private apply(ws: Workspace, cmd: EventCommand): EventView {
+    switch (cmd.type) {
+      case "place_pick": {
+        const nslc = nslcText(cmd.nslc)
+        const station = stationOf(nslc)
+        const existing = ws.picks.find(
+          (pick) =>
+            pick.event_id === ws.currentId &&
+            pick.phase === cmd.phase &&
+            stationOf(pick.nslc) === station
+        )
+        if (existing) {
+          setPick(ws, existing.id, { nslc, time: cmd.time, ...MANUAL })
+        } else {
+          ws.picks = [
+            ...ws.picks,
+            {
+              id: this.newId("p"),
+              event_id: ws.currentId,
+              nslc,
+              phase: cmd.phase,
+              time: cmd.time,
+              uncertainty: null,
+              weight: 0,
+              polarity: "unknown",
+              ...MANUAL,
+            },
+          ]
+        }
+        this.touch(ws.currentId)
+        return this.render(ws, null)
+      }
+      case "move_pick":
+        return this.editPick(ws, cmd.id, { time: cmd.time, ...MANUAL })
+      case "set_polarity":
+        return this.editPick(ws, cmd.id, {
+          polarity: cmd.polarity.toLowerCase(),
+        })
+      case "set_weight":
+        return this.editPick(ws, cmd.id, { weight: cmd.weight })
+      case "set_uncertainty":
+        return this.editPick(ws, cmd.id, { uncertainty: cmd.uncertainty })
+      case "set_phase": {
+        const pick = findPick(ws, cmd.id)
+        if (!pick) {
+          return this.render(ws, noSuchPick())
+        }
+        if (pick.event_id !== null) {
+          release(ws, pick.event_id, stationOf(pick.nslc), cmd.phase, pick.id)
+        }
+        setPick(ws, pick.id, { phase: cmd.phase })
+        this.touch(pick.event_id)
+        return this.render(ws, null)
+      }
+      case "delete_pick": {
+        const pick = findPick(ws, cmd.id)
+        if (!pick) {
+          return this.render(ws, noSuchPick())
+        }
+        ws.picks = ws.picks.filter((item) => item.id !== pick.id)
+        this.touch(pick.event_id)
+        return this.render(ws, null)
+      }
+      case "associate_pick": {
+        const pick = findPick(ws, cmd.id)
+        if (!pick) {
+          return this.render(ws, noSuchPick())
+        }
+        if (pick.event_id !== ws.currentId) {
+          release(ws, ws.currentId, stationOf(pick.nslc), pick.phase, pick.id)
+          setPick(ws, pick.id, { event_id: ws.currentId })
+          this.touch(pick.event_id)
+          this.touch(ws.currentId)
+        }
+        return this.render(ws, null)
+      }
+      case "unassociate_pick": {
+        const pick = findPick(ws, cmd.id)
+        if (!pick) {
+          return this.render(ws, noSuchPick())
+        }
+        setPick(ws, pick.id, { event_id: null })
+        this.touch(pick.event_id)
+        return this.render(ws, null)
+      }
+      case "new_event":
+        this.addEmptyEvent(ws)
+        return this.render(ws, null, freshPrerequisites())
+      case "select_event":
+        if (!ws.events.some((item) => item.id === cmd.id)) {
+          return this.render(ws, noSuchEvent(cmd.id))
+        }
+        ws.currentId = cmd.id
+        return this.render(ws, null)
+      case "remove_event":
+        return this.removeEvent(ws, cmd.id, cmd.keep_picks)
+      case "clear_workspace":
+        ws.picks = []
+        ws.events = []
+        this.details.clear()
+        this.addEmptyEvent(ws)
+        return this.render(ws, null, freshPrerequisites())
+      case "save_event": {
+        const current = this.detailOf(ws.currentId)
+        const path =
+          current.path ??
+          savedFileName({
+            origin: current.origin,
+            picks: currentPicks(ws),
+            reference: current.reference,
+          })
+        this.details.set(ws.currentId, {
+          ...current,
+          dirty: false,
+          path,
+          edited: true,
+        })
+        const view = this.render(
+          ws,
+          message("event.saved", {
+            name: path,
+            path: `${this.savedDir}/${path}`,
+          })
+        )
+        this.saved.set(path, { ...view, message: null })
+        return view
+      }
+      case "open_event":
+        return this.openEvent(ws, cmd.path)
+      case "export_event": {
+        const current = this.detailOf(ws.currentId)
+        const path =
+          current.path ??
+          savedFileName({
+            origin: current.origin,
+            picks: currentPicks(ws),
+            reference: current.reference,
+          })
+        const stem = path.replace(/\.json$/, "")
+        const ext = { hypo71: "hypo71", quakeml: "xml", json: "json" }[
+          cmd.format
+        ]
+        return this.render(
+          ws,
+          message("event.exported", {
+            format: cmd.format,
+            path: `${this.savedDir}/${stem}.${ext}`,
+          })
+        )
+      }
+      default:
+        return this.render(ws, null)
+    }
+  }
+
+  /** Edits one pick by id; its event (if any) becomes dirty and edited. */
+  private editPick(
+    ws: Workspace,
+    id: string,
+    patch: Partial<PickItem>
+  ): EventView {
+    const pick = findPick(ws, id)
+    if (!pick) {
+      return this.render(ws, noSuchPick())
+    }
+    setPick(ws, id, patch)
+    this.touch(pick.event_id)
+    return this.render(ws, null)
+  }
+
+  /**
+   * Drops an event: its picks become unassociated or are deleted. A removed
+   * current event hands over to the next higher number, else the highest
+   * left, else a new empty event.
+   */
+  private removeEvent(
+    ws: Workspace,
+    id: string,
+    keepPicks: boolean
+  ): EventView {
+    const target = ws.events.find((item) => item.id === id)
+    if (!target) {
+      return this.render(ws, noSuchEvent(id))
+    }
+    ws.picks = keepPicks
+      ? ws.picks.map((pick) =>
+          pick.event_id === id ? { ...pick, event_id: null } : pick
+        )
+      : ws.picks.filter((pick) => pick.event_id !== id)
+    ws.events = ws.events.filter((item) => item.id !== id)
+    this.details.delete(id)
+    if (id !== ws.currentId) {
+      return this.render(ws, null)
+    }
+    const byNumber = [...ws.events].sort((a, b) => a.number - b.number)
+    const next =
+      byNumber.find((item) => item.number > target.number) ?? byNumber.at(-1)
+    if (next) {
+      ws.currentId = next.id
+      return this.render(ws, null)
+    }
+    this.addEmptyEvent(ws)
+    return this.render(ws, null, freshPrerequisites())
+  }
+
+  /**
+   * Adds a saved event as the new current event (or selects it when an event
+   * with that path is already there). Its picks get new ids; an identical
+   * unassociated pick (same channel and phase, within 1 ms) is reused.
+   */
+  private openEvent(ws: Workspace, path: string): EventView {
+    const opened = message("event.opened", { name: path })
+    const present = ws.events.find((item) => item.path === path)
+    if (present) {
+      ws.currentId = present.id
+      return this.render(ws, opened, cancelledJob(ws.base))
+    }
+    const stored = this.saved.get(path)
+    if (!stored) {
+      return this.render(
+        ws,
+        message("event.open_failed", { name: path, text: "no such file" })
+      )
+    }
+    this.dropBlankCurrent(ws)
+    const id = this.newId("e")
+    const reused = new Set<string>()
+    for (const pick of stored.picks ?? []) {
+      const twin = ws.picks.find(
+        (item) =>
+          item.event_id === null &&
+          !reused.has(item.id) &&
+          item.nslc === pick.nslc &&
+          item.phase === pick.phase &&
+          Math.abs(item.time - pick.time) <= 0.001
+      )
+      if (twin) {
+        reused.add(twin.id)
+        setPick(ws, twin.id, { event_id: id })
+      } else {
+        ws.picks = [...ws.picks, { ...pick, id: this.newId("p"), event_id: id }]
+      }
+    }
+    ws.events = [...ws.events, emptyEventItem(id, nextNumber(ws.events))]
+    this.details.set(id, {
+      origin: stored.origin ?? null,
+      magnitudes: stored.magnitudes ?? [],
+      reference: stored.reference ?? null,
+      path,
+      auto_id: null,
+      dirty: false,
+      scope: stored.scope ?? null,
+      origin_stale: stored.origin_stale ?? false,
+      magnitudes_stale: stored.magnitudes_stale ?? false,
+      edited: true,
+    })
+    ws.currentId = id
+    return this.render(ws, opened, cancelledJob(ws.base))
+  }
+
+  /**
+   * Like the engine, adding an event drops the current one when it is
+   * completely blank (no picks, no origin, no reference), so the list does
+   * not fill with empty events.
+   */
+  private dropBlankCurrent(ws: Workspace): void {
+    const id = ws.currentId
+    const detail = this.details.get(id) ?? emptyDetail()
+    const blank =
+      ws.events.some((item) => item.id === id) &&
+      !ws.picks.some((pick) => pick.event_id === id) &&
+      detail.origin === null &&
+      detail.reference === null
+    if (blank) {
+      ws.events = ws.events.filter((item) => item.id !== id)
+      this.details.delete(id)
+    }
+  }
+
+  /**
+   * Adds an empty event (not dirty, not edited) and makes it current, in
+   * place of a blank current event.
+   */
+  private addEmptyEvent(ws: Workspace): void {
+    this.dropBlankCurrent(ws)
+    const id = this.newId("e")
+    ws.events = [...ws.events, emptyEventItem(id, nextNumber(ws.events))]
+    this.details.set(id, emptyDetail())
+    ws.currentId = id
+  }
+
+  /**
+   * Marks an event dirty and edited; its origin and magnitudes, when it has
+   * them, become stale.
+   */
+  private touch(eventId: string | null): void {
+    if (eventId === null) {
+      return
+    }
+    const detail = this.detailOf(eventId)
+    this.details.set(eventId, {
+      ...detail,
+      dirty: true,
+      edited: true,
+      origin_stale: detail.origin_stale || detail.origin !== null,
+      magnitudes_stale: detail.magnitudes_stale || detail.magnitudes.length > 0,
+    })
+  }
+
+  private detailOf(eventId: string): EventDetail {
+    return this.details.get(eventId) ?? emptyDetail()
+  }
+
+  /** A fresh `p<N>` / `e<N>` id that was never seen in this workspace. */
+  private newId(prefix: "p" | "e"): string {
+    for (;;) {
+      this.counters[prefix] += 1
+      const id = `${prefix}${this.counters[prefix]}`
+      if (!this.seenIds.has(id)) {
+        this.seenIds.add(id)
+        return id
+      }
+    }
+  }
+
+  /**
+   * The workspace as the last pushed view describes it (an empty event when
+   * nothing was pushed yet), filled in where an older sender left fields out:
+   * missing arrays are empty, a pick without id gets `nslc|phase|time`, a pick
+   * without `event_id` belongs to the current event (`picks`) or to none
+   * (`other_picks`), and a view without `events` gets one summarised from it.
+   */
+  private load(): Workspace {
+    const raw: Partial<EventView> = this.currentEvent() ?? emptyEventView()
+    const currentId = currentIdOf(raw)
+    const given = [
+      ...(raw.picks ?? []).map((pick) => ({ pick, owner: currentId })),
+      ...(raw.other_picks ?? []).map((pick) => ({ pick, owner: null })),
+    ]
+    for (const { pick } of given) {
+      if (typeof pick.id === "string") {
+        this.seenIds.add(pick.id)
+      }
+    }
+    const used = new Set<string>()
+    const picks = given.map(({ pick, owner }): PickItem => {
+      let id =
+        typeof pick.id === "string"
+          ? pick.id
+          : `${pick.nslc}|${pick.phase}|${pick.time}`
+      if (used.has(id)) {
+        id = this.newId("p")
+      }
+      used.add(id)
+      this.seenIds.add(id)
+      return {
+        ...pick,
+        id,
+        event_id: pick.event_id === undefined ? owner : pick.event_id,
+      }
+    })
+    const base = withCurrentEvent({
+      ...emptyEventView(),
+      ...raw,
+      revision: raw.revision ?? 0,
+      dirty: raw.dirty ?? false,
+      path: raw.path ?? null,
+      auto_id: raw.auto_id ?? null,
+      scope: raw.scope ?? null,
+      reference: raw.reference ?? null,
+      origin_stale: raw.origin_stale ?? false,
+      magnitudes_stale: raw.magnitudes_stale ?? false,
+      origin: raw.origin ?? null,
+      magnitudes: raw.magnitudes ?? [],
+      picks: picks.filter((pick) => pick.event_id === currentId),
+      other_picks: picks.filter((pick) => pick.event_id !== currentId),
+      events: Array.isArray(raw.events) ? raw.events : [],
+      current_id: currentId,
+      unassociated: picks.filter((pick) => pick.event_id === null).length,
+    })
+    for (const item of base.events) {
+      this.seenIds.add(item.id)
+      this.details.set(
+        item.id,
+        item.id === currentId
+          ? viewDetail(base, item)
+          : mergedDetail(this.details.get(item.id), item)
+      )
+    }
+    return { base, picks, events: [...base.events], currentId }
+  }
+
+  /**
+   * The full view of the workspace: the current event's fields from its
+   * detail, `picks` / `other_picks` split by `current_id`, the event list
+   * recounted and in number order. `patch` overrides workspace-wide fields.
+   */
+  private render(
+    ws: Workspace,
+    note: MessageView | null,
+    patch: Partial<EventView> = {}
+  ): EventView {
+    const current = this.detailOf(ws.currentId)
+    const picks = ws.picks.filter((pick) => pick.event_id === ws.currentId)
+    const others = ws.picks.filter((pick) => pick.event_id !== ws.currentId)
+    const events = ws.events.map((item) =>
+      item.id === ws.currentId
+        ? { ...item, edited: current.edited }
+        : refreshedItem(
+            item,
+            this.details.get(item.id),
+            others.filter((pick) => pick.event_id === item.id)
+          )
+    )
+    const view = withCurrentEvent({
+      ...ws.base,
+      ...patch,
+      revision: ws.base.revision + 1,
+      message: note,
+      dirty: current.dirty,
+      path: current.path,
+      auto_id: current.auto_id,
+      scope: current.scope,
+      reference: current.reference,
+      origin_stale: current.origin_stale,
+      magnitudes_stale: current.magnitudes_stale,
+      origin: current.origin,
+      magnitudes: current.magnitudes,
+      picks,
+      other_picks: others,
+      events,
+      current_id: ws.currentId,
+      unassociated: ws.picks.filter((pick) => pick.event_id === null).length,
+    })
+    return {
+      ...view,
+      events: [...view.events].sort((a, b) => a.number - b.number),
+    }
+  }
+
+  private currentEvent(): EventView | null {
+    for (let i = this.notices.length - 1; i >= 0; i -= 1) {
+      const notice = this.notices[i]
+      if (notice?.type === "event") {
+        return notice.event
+      }
+    }
+    return null
+  }
+
+  /** Keeps the event-level fields of a pushed view's current event. */
+  private remember(view: EventView): void {
+    const raw = view as Partial<EventView>
+    const id = currentIdOf(raw)
+    const listed = Array.isArray(raw.events) ? raw.events : []
+    for (const item of listed) {
+      this.seenIds.add(item.id)
+    }
+    for (const pick of [...(raw.picks ?? []), ...(raw.other_picks ?? [])]) {
+      if (typeof pick.id === "string") {
+        this.seenIds.add(pick.id)
+      }
+    }
+    this.details.set(
+      id,
+      viewDetail(
+        raw,
+        listed.find((item) => item.id === id)
+      )
+    )
+  }
+
+  private pushEventView(event: EventView): void {
+    this.pushEvent({ type: "event", event })
+  }
+
+  private pushSavedEvents(): void {
+    const items = [...this.saved.entries()].map(([path, event]) =>
+      savedItem(path, event)
+    )
+    items.sort((a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity))
+    this.pushEvent({ type: "saved_events", dir: this.savedDir, items })
   }
 
   subscribeEvents(handler: (event: EngineNotice) => void): Promise<void> {
@@ -423,10 +1322,516 @@ export class MockEngine implements EngineClient {
   }
 
   pushEvent(event: EngineNotice): void {
+    if (event.type === "event") {
+      this.remember(event.event)
+    }
     this.notices.push(event)
     for (const handler of this.eventHandlers) {
       handler(event)
     }
+  }
+}
+
+/**
+ * A running stage's progress as the engine reports it. `rows` is always
+ * present: empty for stages that do not read stations one by one.
+ */
+export function progressView(
+  stage: string,
+  done: number,
+  total: number,
+  rows: ProgressRow[] = []
+): ProgressView {
+  return { stage, done, total, rows }
+}
+
+/** A new, empty event as the engine reports it. `extra` overrides fields. */
+export function emptyEventView(extra: Partial<EventView> = {}): EventView {
+  return {
+    revision: 0,
+    dirty: false,
+    path: null,
+    auto_id: null,
+    scope: null,
+    reference: null,
+    origin_stale: false,
+    magnitudes_stale: false,
+    picks: [],
+    other_picks: [],
+    events: [emptyEventItem("e1", 1)],
+    current_id: "e1",
+    unassociated: 0,
+    origin: null,
+    magnitudes: [],
+    prerequisites: {
+      locate: { key: "event.need_picks", args: {} },
+      autopick: null,
+      magnitudes: { key: "event.locate_first", args: {} },
+    },
+    pending: null,
+    progress: null,
+    message: null,
+    rejected: null,
+    associated: null,
+    tables: { requested: 0, ready: 0, pending: 0, building: 0, failed: 0 },
+    fallback_1d: false,
+    ...extra,
+  }
+}
+
+/**
+ * The `events[]` entry of the view's current event, summarised from the
+ * view's own fields the way the engine does: origin time else first pick,
+ * ML else the first magnitude with a value, picks and stations counted.
+ * `extra` overrides fields (`number` keeps the existing entry's by default).
+ */
+export function currentEventItem(
+  view: EventView,
+  extra: Partial<WorkspaceEvent> = {}
+): WorkspaceEvent {
+  const id = view.current_id
+  const known = (view.events ?? []).find((item) => item.id === id)
+  const origin = view.origin
+  const magnitudes = view.magnitudes ?? []
+  const ml = magnitudes.find(
+    (item) => item.mag_type === "ML" && item.value != null
+  )
+  const chosen = ml ?? magnitudes.find((item) => item.value != null)
+  const located = origin?.lat != null && origin.lon != null
+  return {
+    id,
+    number: known?.number ?? 1,
+    time: eventTime(view),
+    lat: located ? origin.lat : null,
+    lon: located ? origin.lon : null,
+    depth_km: located ? origin.depth_km : null,
+    magnitude:
+      chosen?.value != null
+        ? { value: chosen.value, type: chosen.mag_type }
+        : null,
+    quality: located && origin.quality !== "" ? origin.quality : null,
+    n_picks: view.picks.length,
+    n_stations: new Set(
+      view.picks.map((pick) => pick.nslc.split(".").slice(0, 2).join("."))
+    ).size,
+    located,
+    origin_stale: view.origin_stale,
+    dirty: view.dirty,
+    // `!= null`: a view from an older sender may leave these fields out.
+    edited:
+      known?.edited === true ||
+      view.dirty ||
+      view.path != null ||
+      view.reference != null ||
+      view.auto_id != null,
+    reference: view.reference?.catalog_id ?? null,
+    auto_id: view.auto_id ?? null,
+    path: view.path ?? null,
+    ...extra,
+  }
+}
+
+/**
+ * The view with its `events[]` entry for the current event brought up to
+ * date (added when missing), so the event list matches the view's own
+ * picks, origin and flags. Other entries are kept as they are.
+ */
+export function withCurrentEvent(view: EventView): EventView {
+  const events = view.events ?? []
+  const index = events.findIndex((item) => item.id === view.current_id)
+  const number =
+    index >= 0
+      ? (events[index]?.number ?? 1)
+      : events.reduce((top, item) => Math.max(top, item.number), 0) + 1
+  const item = currentEventItem(view, { number })
+  const next =
+    index >= 0
+      ? events.map((entry, at) => (at === index ? item : entry))
+      : [...events, item]
+  return { ...view, events: next }
+}
+
+/** The view fields that belong to one event, kept for non-current events. */
+interface EventDetail {
+  origin: EventView["origin"]
+  magnitudes: EventView["magnitudes"]
+  reference: EventView["reference"]
+  path: string | null
+  auto_id: string | null
+  dirty: boolean
+  scope: EventView["scope"]
+  origin_stale: boolean
+  magnitudes_stale: boolean
+  edited: boolean
+}
+
+/** The mock's working copy of the workspace while one command runs. */
+interface Workspace {
+  /** The previous view, filled in: workspace-wide fields come from it. */
+  base: EventView
+  /** Every pick: the current event's, other events' and unassociated ones. */
+  picks: PickItem[]
+  /** Every event's summary; the current one is refreshed when rendered. */
+  events: WorkspaceEvent[]
+  currentId: string
+}
+
+/** What moving or placing a pick makes of it. */
+const MANUAL = {
+  source: "Manual",
+  method: "manual",
+  probability: null,
+} satisfies Partial<PickItem>
+
+/** The current event's id; the first listed event, else `current`, when unset. */
+function currentIdOf(view: Partial<EventView>): string {
+  if (typeof view.current_id === "string") {
+    return view.current_id
+  }
+  const listed = Array.isArray(view.events) ? view.events : []
+  return listed[0]?.id ?? "current"
+}
+
+function nslcText(nslc: Nslc): string {
+  return `${nslc.net}.${nslc.sta}.${nslc.loc}.${nslc.cha}`
+}
+
+/** `NET.STA` of an NSLC string. */
+function stationOf(nslc: string): string {
+  return nslc.split(".").slice(0, 2).join(".")
+}
+
+function findPick(ws: Workspace, id: string): PickItem | null {
+  return ws.picks.find((pick) => pick.id === id) ?? null
+}
+
+function setPick(ws: Workspace, id: string, patch: Partial<PickItem>): void {
+  ws.picks = ws.picks.map((pick) =>
+    pick.id === id ? { ...pick, ...patch } : pick
+  )
+}
+
+/**
+ * Makes the event's pick of `phase` at `station` unassociated (one P and one
+ * S per station per event), except the pick `keep`.
+ */
+function release(
+  ws: Workspace,
+  eventId: string,
+  station: string,
+  phase: string,
+  keep: string
+): void {
+  ws.picks = ws.picks.map((pick) =>
+    pick.id !== keep &&
+    pick.event_id === eventId &&
+    pick.phase === phase &&
+    stationOf(pick.nslc) === station
+      ? { ...pick, event_id: null }
+      : pick
+  )
+}
+
+function currentPicks(ws: Workspace): PickItem[] {
+  return ws.picks.filter((pick) => pick.event_id === ws.currentId)
+}
+
+/** The engine's answer to an id it does not know. */
+function noSuchPick(): MessageView {
+  return message("event.no_such_pick", {})
+}
+
+function noSuchEvent(id: string): MessageView {
+  return message("event.no_such_event", { id })
+}
+
+/** Commands the engine refuses while a job runs (`pending` set). */
+const LOCKED_WHILE_PENDING = new Set<EventCommand["type"]>([
+  "select_event",
+  "remove_event",
+  "place_pick",
+  "move_pick",
+  "set_phase",
+  "set_uncertainty",
+  "set_polarity",
+  "set_weight",
+  "delete_pick",
+  "associate_pick",
+  "unassociate_pick",
+])
+
+/**
+ * A new empty current event: its prerequisites, and no job. Adding or
+ * clearing events cancels a running job, as the engine does.
+ */
+function freshPrerequisites(): Partial<EventView> {
+  return {
+    pending: null,
+    progress: null,
+    prerequisites: emptyEventView().prerequisites,
+  }
+}
+
+/** Opening an event cancels a running job; otherwise the view's fields stay. */
+function cancelledJob(base: EventView): Partial<EventView> {
+  return base.pending == null ? {} : freshPrerequisites()
+}
+
+function nextNumber(events: WorkspaceEvent[]): number {
+  return events.reduce((top, item) => Math.max(top, item.number), 0) + 1
+}
+
+/** The `events[]` entry of a new, empty event. */
+export function emptyEventItem(id: string, number: number): WorkspaceEvent {
+  return {
+    id,
+    number,
+    time: null,
+    lat: null,
+    lon: null,
+    depth_km: null,
+    magnitude: null,
+    quality: null,
+    n_picks: 0,
+    n_stations: 0,
+    located: false,
+    origin_stale: false,
+    dirty: false,
+    edited: false,
+    reference: null,
+    auto_id: null,
+    path: null,
+  }
+}
+
+function emptyDetail(): EventDetail {
+  return {
+    origin: null,
+    magnitudes: [],
+    reference: null,
+    path: null,
+    auto_id: null,
+    dirty: false,
+    scope: null,
+    origin_stale: false,
+    magnitudes_stale: false,
+    edited: false,
+  }
+}
+
+/** The current event's detail from a view (`item` = its `events[]` entry). */
+function viewDetail(
+  view: Partial<EventView>,
+  item: WorkspaceEvent | undefined
+): EventDetail {
+  const path = view.path ?? null
+  const reference = view.reference ?? null
+  const auto_id = view.auto_id ?? null
+  const dirty = view.dirty ?? false
+  return {
+    origin: view.origin ?? null,
+    magnitudes: view.magnitudes ?? [],
+    reference,
+    path,
+    auto_id,
+    dirty,
+    scope: view.scope ?? null,
+    origin_stale: view.origin_stale ?? false,
+    magnitudes_stale: view.magnitudes_stale ?? false,
+    edited:
+      item?.edited === true ||
+      dirty ||
+      path !== null ||
+      reference !== null ||
+      auto_id !== null,
+  }
+}
+
+/**
+ * A minimal detail for an event known only from its `events[]` summary: an
+ * origin from time/lat/lon/depth/quality when located, one magnitude.
+ */
+function summaryDetail(item: WorkspaceEvent): EventDetail {
+  return {
+    origin: item.located
+      ? {
+          time: item.time,
+          lat: item.lat,
+          lon: item.lon,
+          depth_km: item.depth_km,
+          rms: null,
+          erh_km: null,
+          erz_km: null,
+          gap_deg: null,
+          dmin_km: null,
+          quality: item.quality ?? "",
+          quality_fit: "",
+          quality_geometry: "",
+          n_stations: item.n_stations,
+          n_p: 0,
+          n_s: 0,
+          velocity_model: "",
+          unreliable: false,
+          arrivals: [],
+        }
+      : null,
+    magnitudes: item.magnitude
+      ? [
+          {
+            mag_type: item.magnitude.type,
+            value: item.magnitude.value,
+            uncertainty: null,
+            n_used: 0,
+          },
+        ]
+      : [],
+    // The summary has only the catalogue id: the rest is filled from it so
+    // the event keeps its 目錄 mark once selected.
+    reference:
+      item.reference != null
+        ? {
+            catalog_id: item.reference,
+            time: item.time ?? 0,
+            lat: item.lat ?? 0,
+            lon: item.lon ?? 0,
+            depth_km: item.depth_km,
+            magnitude: item.magnitude?.value ?? null,
+            mag_type: item.magnitude?.type ?? null,
+            place: "",
+          }
+        : null,
+    path: item.path ?? null,
+    auto_id: item.auto_id ?? null,
+    dirty: item.dirty ?? false,
+    scope: null,
+    origin_stale: item.origin_stale ?? false,
+    magnitudes_stale: false,
+    edited: item.edited ?? false,
+  }
+}
+
+/**
+ * A non-current event's detail: the kept one where it still agrees with the
+ * summary the view lists (located, has a magnitude, reference), the summary's
+ * flags always.
+ */
+function mergedDetail(
+  known: EventDetail | undefined,
+  item: WorkspaceEvent
+): EventDetail {
+  const derived = summaryDetail(item)
+  if (!known) {
+    return derived
+  }
+  const located = known.origin?.lat != null && known.origin.lon != null
+  const measured = known.magnitudes.some((mag) => mag.value != null)
+  return {
+    ...known,
+    origin: located === item.located ? known.origin : derived.origin,
+    magnitudes:
+      measured === (item.magnitude != null)
+        ? known.magnitudes
+        : derived.magnitudes,
+    reference:
+      (known.reference?.catalog_id ?? null) === (item.reference ?? null)
+        ? known.reference
+        : derived.reference,
+    path: derived.path,
+    auto_id: derived.auto_id,
+    dirty: derived.dirty,
+    origin_stale: derived.origin_stale,
+    edited: derived.edited,
+  }
+}
+
+/** A non-current event's summary with its picks recounted and its flags. */
+function refreshedItem(
+  item: WorkspaceEvent,
+  detail: EventDetail | undefined,
+  picks: PickItem[]
+): WorkspaceEvent {
+  const times = picks.map((pick) => pick.time)
+  return {
+    ...item,
+    time: item.located || times.length === 0 ? item.time : Math.min(...times),
+    n_picks: picks.length,
+    n_stations: new Set(picks.map((pick) => stationOf(pick.nslc))).size,
+    ...(detail
+      ? {
+          dirty: detail.dirty,
+          edited: detail.edited,
+          origin_stale: detail.origin_stale,
+        }
+      : {}),
+  }
+}
+
+function message(key: string, args: Record<string, string>): MessageView {
+  return { key, args }
+}
+
+/** The origin time, else the first pick time, else null. */
+function eventTime(event: Pick<EventView, "origin" | "picks">): number | null {
+  if (event.origin?.time != null) {
+    return event.origin.time
+  }
+  const times = event.picks.map((pick) => pick.time)
+  return times.length > 0 ? Math.min(...times) : null
+}
+
+/** `YYYYMMDDTHHMMSSZ` in UTC, from epoch seconds (no wall clock involved). */
+function utcStamp(epoch: number): string {
+  const secs = Math.floor(epoch)
+  const days = Math.floor(secs / 86_400)
+  const rem = secs - days * 86_400
+  // Civil date from days since 1970-01-01 (proleptic Gregorian).
+  const z = days + 719_468
+  const era = Math.floor(z / 146_097)
+  const doe = z - era * 146_097
+  const yoe = Math.floor(
+    (doe -
+      Math.floor(doe / 1460) +
+      Math.floor(doe / 36_524) -
+      Math.floor(doe / 146_096)) /
+      365
+  )
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100))
+  const mp = Math.floor((5 * doy + 2) / 153)
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1
+  const month = mp < 10 ? mp + 3 : mp - 9
+  const year = yoe + era * 400 + (month <= 2 ? 1 : 0)
+  const two = (value: number) => String(value).padStart(2, "0")
+  return (
+    `${String(year).padStart(4, "0")}${two(month)}${two(day)}T` +
+    `${two(Math.floor(rem / 3600))}${two(Math.floor((rem % 3600) / 60))}${two(rem % 60)}Z`
+  )
+}
+
+/** `YYYYMMDDTHHMMSSZ_<id>.json`, like the engine; `id` is the catalogue id or `event`. */
+function savedFileName(
+  event: Pick<EventView, "origin" | "picks" | "reference">
+): string {
+  const stamp = utcStamp(eventTime(event) ?? 0)
+  const id = (event.reference?.catalog_id ?? "event").replace(
+    /[^A-Za-z0-9_-]/g,
+    "_"
+  )
+  return `${stamp}_${id}.json`
+}
+
+function savedItem(path: string, event: EventView): SavedEvent {
+  const ml = event.magnitudes.find(
+    (m) => m.mag_type === "ML" && m.value != null
+  )
+  const any = ml ?? event.magnitudes.find((m) => m.value != null)
+  return {
+    path,
+    name: event.reference?.place || path.replace(/\.json$/, ""),
+    time: eventTime(event),
+    magnitude: any?.value ?? null,
+    mag_type: any?.mag_type ?? null,
+    n_picks: event.picks.length,
+    located: event.origin != null,
   }
 }
 

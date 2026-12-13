@@ -22,6 +22,18 @@ export function preferredMagnitude(
   return finite[0] ?? null
 }
 
+/** `M3.4` or `ML3.4` when a type starting with `M` is given, or an em dash. */
+export function magnitudeText(
+  value: number | null,
+  type: string | null = null
+): string {
+  if (value === null || !Number.isFinite(value)) {
+    return DASH
+  }
+  const prefix = type && type.toUpperCase().startsWith("M") ? type : "M"
+  return `${prefix}${value.toFixed(1)}`
+}
+
 /** Fixed-point, or an em dash when the number was not determined. */
 export function fixed(value: number | null, digits: number): string {
   if (value === null || !Number.isFinite(value)) {
@@ -55,81 +67,107 @@ export function parseNslc(text: string): Nslc | null {
   return { net, sta, loc: loc === "--" ? "" : loc, cha }
 }
 
-/** `HH:MM:SS.ss` at a fixed offset from UTC, or an em dash. */
-export function localClock(epoch: number, offsetSeconds: number): string {
-  if (!Number.isFinite(epoch) || !Number.isFinite(offsetSeconds)) {
-    return DASH
-  }
-  let centis = Math.round((epoch + offsetSeconds) * 100)
-  const day = 8_640_000
-  let days = Math.floor(centis / day)
-  let sod = centis - days * day
-  if (sod < 0) {
-    days -= 1
-    sod += day
-  }
-  const cs = sod % 100
-  const secs = Math.floor(sod / 100)
-  const ss = secs % 60
-  const mm = Math.floor(secs / 60) % 60
-  const hh = Math.floor(secs / 3600)
-  const pad = (n: number, width: number) => String(n).padStart(width, "0")
-  return `${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}.${pad(cs, 2)}`
+function pad(n: number, width: number): string {
+  return String(n).padStart(width, "0")
 }
 
-/** `YYYY-MM-DD HH:MM:SS` at a fixed offset from UTC, or an em dash. */
-export function localStamp(epoch: number | null, offsetSeconds: number): string {
+interface TimeParts {
+  days: number
+  hh: number
+  mm: number
+  ss: number
+  frac: number
+}
+
+function splitEpoch(
+  epoch: number | null,
+  offsetSeconds: number,
+  scale: number
+): TimeParts | null {
   if (
     epoch === null ||
     !Number.isFinite(epoch) ||
     !Number.isFinite(offsetSeconds)
   ) {
+    return null
+  }
+  const dayUnits = 86_400 * scale
+  const total = Math.round((epoch + offsetSeconds) * scale)
+  const days = Math.floor(total / dayUnits)
+  const sod = total - days * dayUnits
+  const secs = Math.floor(sod / scale)
+  return {
+    days,
+    hh: Math.floor(secs / 3600),
+    mm: Math.floor(secs / 60) % 60,
+    ss: secs % 60,
+    frac: sod - secs * scale,
+  }
+}
+
+/** `HH:MM:SS.ss` at a fixed offset from UTC, or an em dash. */
+export function localClock(epoch: number, offsetSeconds: number): string {
+  const parts = splitEpoch(epoch, offsetSeconds, 100)
+  if (!parts) {
     return DASH
   }
-  let seconds = Math.round(epoch + offsetSeconds)
-  const day = 86_400
-  let days = Math.floor(seconds / day)
-  let sod = seconds - days * day
-  if (sod < 0) {
-    days -= 1
-    sod += day
+  return `${pad(parts.hh, 2)}:${pad(parts.mm, 2)}:${pad(parts.ss, 2)}.${pad(parts.frac, 2)}`
+}
+
+/** `HH:MM:SS.sss` at a fixed offset from UTC (the display zone), or an em dash. */
+export function clockMs(epoch: number | null, offsetSeconds: number): string {
+  const parts = splitEpoch(epoch, offsetSeconds, 1000)
+  if (!parts) {
+    return DASH
   }
-  const date = civilFromDays(days)
-  const ss = sod % 60
-  const mm = Math.floor(sod / 60) % 60
-  const hh = Math.floor(sod / 3600)
-  const pad = (n: number, width: number) => String(n).padStart(width, "0")
-  return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}`
+  return `${pad(parts.hh, 2)}:${pad(parts.mm, 2)}:${pad(parts.ss, 2)}.${pad(parts.frac, 3)}`
+}
+
+/** `NET.STA` of a dotted NSLC (the whole text when it has no dot). */
+export function stationKey(nslc: string): string {
+  const parts = nslc.split(".")
+  return parts.length < 2 ? nslc : `${parts[0]}.${parts[1]}`
+}
+
+/** The station code (`STA`) of a dotted NSLC. */
+export function stationCode(nslc: string): string {
+  return nslc.split(".")[1] || nslc
+}
+
+/** The component letter (last character of the channel code), or `""`. */
+export function componentLetter(nslc: string): string {
+  const parts = nslc.split(".")
+  const cha = parts.length === 4 ? (parts[3] ?? "") : ""
+  return cha.slice(-1)
+}
+
+/** `YYYY-MM-DD HH:MM:SS` at a fixed offset from UTC, or an em dash. */
+export function localStamp(
+  epoch: number | null,
+  offsetSeconds: number
+): string {
+  const parts = splitEpoch(epoch, offsetSeconds, 1)
+  if (!parts) {
+    return DASH
+  }
+  const date = civilFromDays(parts.days)
+  return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(parts.hh, 2)}:${pad(parts.mm, 2)}:${pad(parts.ss, 2)}`
 }
 
 /**
  * `YYYY-MM-DD HH:MM:SS.sss UTC+8` at a fixed offset from UTC, or an em dash.
  * A zero offset is labelled `UTC`.
  */
-export function originTime(epoch: number | null, offsetSeconds: number): string {
-  if (
-    epoch === null ||
-    !Number.isFinite(epoch) ||
-    !Number.isFinite(offsetSeconds)
-  ) {
+export function originTime(
+  epoch: number | null,
+  offsetSeconds: number
+): string {
+  const parts = splitEpoch(epoch, offsetSeconds, 1000)
+  if (!parts) {
     return DASH
   }
-  let millis = Math.round((epoch + offsetSeconds) * 1000)
-  const day = 86_400_000
-  let days = Math.floor(millis / day)
-  millis -= days * day
-  if (millis < 0) {
-    days -= 1
-    millis += day
-  }
-  const date = civilFromDays(days)
-  const milli = millis % 1000
-  const secs = Math.floor(millis / 1000)
-  const ss = secs % 60
-  const mm = Math.floor(secs / 60) % 60
-  const hh = Math.floor(secs / 3600)
-  const pad = (n: number, width: number) => String(n).padStart(width, "0")
-  return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(hh, 2)}:${pad(mm, 2)}:${pad(ss, 2)}.${pad(milli, 3)} ${zoneLabel(offsetSeconds)}`
+  const date = civilFromDays(parts.days)
+  return `${pad(date.y, 4)}-${pad(date.m, 2)}-${pad(date.d, 2)} ${pad(parts.hh, 2)}:${pad(parts.mm, 2)}:${pad(parts.ss, 2)}.${pad(parts.frac, 3)} ${zoneLabel(offsetSeconds)}`
 }
 
 /** `YYYY-MM-DD HH:MM:SS.sss UTC` from a UTC epoch, or an em dash. */
@@ -174,7 +212,10 @@ function civilFromDays(days: number): { y: number; m: number; d: number } {
   const era = Math.trunc((z >= 0 ? z : z - 146096) / 146097)
   const doe = z - era * 146097
   const yoe = Math.floor(
-    (doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) /
+    (doe -
+      Math.floor(doe / 1460) +
+      Math.floor(doe / 36524) -
+      Math.floor(doe / 146096)) /
       365
   )
   const y = yoe + era * 400

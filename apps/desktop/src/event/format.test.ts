@@ -1,6 +1,8 @@
 import { expect, it } from "vitest"
 
 import {
+  clockMs,
+  componentLetter,
   fixed,
   localClock,
   localStamp,
@@ -9,6 +11,8 @@ import {
   preferredMagnitude,
   qualityText,
   signed,
+  stationCode,
+  stationKey,
   utcStamp,
 } from "./format.ts"
 
@@ -129,4 +133,31 @@ it("appends fit and geometry only when both are A–D", () => {
   expect(
     qualityText({ quality: "B", quality_fit: "a", quality_geometry: "A" })
   ).toBe("B")
+})
+
+it("shows pick and arrival times in the display zone to the millisecond", () => {
+  const epoch = 1_794_145_828.031
+  expect(clockMs(epoch, 0)).toBe("13:50:28.031")
+  expect(clockMs(epoch, 8 * 3600)).toBe("21:50:28.031")
+  // Crossing midnight in the display zone wraps the clock, not the date.
+  expect(clockMs(1_709_164_800 - 0.5, 8 * 3600)).toBe("07:59:59.500")
+  expect(clockMs(1_709_164_800 + 16 * 3600 + 0.0004, 8 * 3600)).toBe(
+    "00:00:00.000"
+  )
+  expect(clockMs(0.9996, 0)).toBe("00:00:01.000")
+  expect(clockMs(-0.25, 0)).toBe("23:59:59.750")
+  expect(clockMs(null, 0)).toBe("\u2014")
+  expect(clockMs(Number.NaN, 0)).toBe("\u2014")
+  expect(clockMs(epoch, Number.NaN)).toBe("\u2014")
+})
+
+it("splits a dotted NSLC into station key, code and component", () => {
+  expect(stationKey("TW.NACB..BHZ")).toBe("TW.NACB")
+  expect(stationKey("IU.TATO.00.BH1")).toBe("IU.TATO")
+  expect(stationKey("TATO")).toBe("TATO")
+  expect(stationCode("TW.NACB..BHZ")).toBe("NACB")
+  expect(stationCode("TATO")).toBe("TATO")
+  expect(componentLetter("TW.NACB..BHN")).toBe("N")
+  expect(componentLetter("IU.TATO.00.BH1")).toBe("1")
+  expect(componentLetter("TW.NACB")).toBe("")
 })

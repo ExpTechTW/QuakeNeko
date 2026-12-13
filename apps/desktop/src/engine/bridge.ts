@@ -3,6 +3,7 @@ import type {
   EngineNotice,
   EventCommand,
   HelicorderSpec,
+  MonitorCommand,
   ViewportSpec,
 } from "./client.ts"
 import type { Frame } from "./frame.ts"
@@ -143,11 +144,36 @@ export class BridgeEngine implements EngineClient {
     return this.call("set_ntp_server", { host })
   }
 
+  monitor(cmd: MonitorCommand): Promise<void> {
+    return this.call("monitor_command", { cmd })
+  }
+
+  openAutoEventsDir(): Promise<void> {
+    return this.call("open_auto_events_dir", {})
+  }
+
+  openFileWindow(): Promise<void> {
+    return this.call("open_file_window", {})
+  }
+
+  async pickMseedFiles(append = false): Promise<number> {
+    const value = await this.request("pick_mseed_files", { append })
+    return typeof value === "number" ? value : 0
+  }
+
+  async importMseedPaths(paths: string[], append = false): Promise<number> {
+    const value = await this.request("import_mseed_paths", { paths, append })
+    return typeof value === "number" ? value : 0
+  }
+
   private call(cmd: string, args: Record<string, unknown>): Promise<void> {
     return this.request(cmd, args).then(() => undefined)
   }
 
-  private request(cmd: string, args: Record<string, unknown>): Promise<unknown> {
+  private request(
+    cmd: string,
+    args: Record<string, unknown>
+  ): Promise<unknown> {
     if (this.failed) {
       return Promise.reject(this.failed)
     }
@@ -210,6 +236,9 @@ export class BridgeEngine implements EngineClient {
     }
     if (message.notice) {
       this.notices.push(message.notice)
+      if (this.notices.length > 500) {
+        this.notices.splice(0, this.notices.length - 500)
+      }
       for (const handler of this.eventHandlers) {
         handler(message.notice)
       }

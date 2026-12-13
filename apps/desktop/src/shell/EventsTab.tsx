@@ -1,0 +1,537 @@
+import { useEffect, useRef, useState, type ReactNode } from "react"
+import { FolderOpenIcon, RefreshCwIcon, Trash2Icon } from "lucide-react"
+
+import { useTimeZone } from "@/components/timezone-provider.tsx"
+import { Button } from "@/components/ui/button.tsx"
+import type { AutoEventItem, CatalogItem, SavedEvent } from "@/engine/client.ts"
+import { fixed, localStamp, magnitudeText } from "@/event/format.ts"
+import { fill } from "@/i18n/index.ts"
+import {
+  depthText,
+  magnitudeBadge,
+  monitorActive,
+  monitorStateKey,
+  monitorTone,
+  originStamp,
+  picksText,
+  placeText,
+  statusChip,
+} from "@/monitor/format.ts"
+import { isUnread } from "@/monitor/unread.ts"
+import {
+  savedEventsOf,
+  useActions,
+  useAppMode,
+  useEngine,
+  useEventActions,
+  useLocale,
+  useSessionSelector,
+  useWorkspaceStore,
+} from "@/state/provider.tsx"
+import { cn } from "cn"
+import { TONE_CLASS } from "./MonitorControl.tsx"
+
+/** 自動 (the auto monitor), 目錄 (USGS catalogue) and 已儲存 (the event folder). */
+export function EventsTab() {
+  const mode = useAppMode()
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {mode === "live" ? (
+        <>
+          <AutoSection />
+          <CatalogSection />
+        </>
+      ) : null}
+      <SavedSection />
+    </div>
+  )
+}
+
+function SectionHeader({
+  title,
+  children,
+}: {
+  title: string
+  children?: ReactNode
+}) {
+  return (
+    <div className="flex h-6 shrink-0 items-center gap-1 border-b px-2">
+      <h3 className="shrink-0 text-[11px] font-medium text-muted-foreground">
+        {title}
+      </h3>
+      {children}
+    </div>
+  )
+}
+
+/**
+ * The auto monitor's events, newest first (docs/DESIGN.md, 事件 tab). This
+ * component lives only while the tab is shown: the unread dots compare with
+ * what was seen before it opened, and everything listed counts as seen.
+ */
+function AutoSection() {
+  const { t } = useLocale()
+  const engine = useEngine()
+  const opened = useSessionSelector((state) => state.event?.auto_id ?? null)
+  const items = useSessionSelector((state) => state.autoEvents)
+  const monitor = useSessionSelector((state) => state.monitor)
+  const events = useEventActions()
+  const actions = useActions()
+  const store = useWorkspaceStore()
+  const [baseline] = useState(() => store.getState().autoSeen)
+  const state = monitor?.state ?? null
+  const stateKey = monitorStateKey(state)
+
+  useEffect(() => {
+    actions.markAutoSeen(items)
+  }, [actions, items])
+
+  return (
+    <section data-section="auto" className="flex min-h-0 flex-[2] flex-col">
+      <SectionHeader title={t("events.auto")}>
+        <span
+          data-ui="label"
+          data-auto-monitor={state ?? "unknown"}
+          className="flex min-w-0 flex-1 items-center justify-end gap-1 text-[11px] text-muted-foreground"
+        >
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              TONE_CLASS[monitorTone(state)]
+            )}
+          />
+          <span className={cn("truncate", state === "error" && "text-danger")}>
+            {stateKey ? t(stateKey) : "—"}
+          </span>
+          {monitor?.replay ? (
+            <span className="shrink-0 text-accent">{t("monitor.replay")}</span>
+          ) : null}
+        </span>
+        <Button
+          data-ui="control"
+          data-auto-open-dir
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("monitor.open_folder")}
+          title={t("monitor.open_folder")}
+          onClick={() => {
+            void engine.openAutoEventsDir().catch(() => undefined)
+          }}
+        >
+          <FolderOpenIcon className="size-3.5" />
+        </Button>
+      </SectionHeader>
+      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+        {items.length === 0 ? (
+          <div
+            data-auto-empty
+            className="flex h-full flex-col items-center justify-center gap-1 px-3 text-center"
+          >
+            <p className="text-muted-foreground">{t("monitor.none")}</p>
+            {monitorActive(state) ? null : (
+              <>
+                <p className="text-[11px] text-dim">{t("monitor.none_hint")}</p>
+                <Button
+                  data-ui="control"
+                  data-auto-start
+                  size="xs"
+                  variant="outline"
+                  className="mt-1"
+                  onClick={() => {
+                    void engine
+                      .monitor({ type: "monitor_start" })
+                      .catch(() => undefined)
+                  }}
+                >
+                  {t("monitor.start")}
+                </Button>
+              </>
+            )}
+          </div>
+        ) : (
+          items.map((item) => (
+            <AutoRow
+              key={item.id}
+              item={item}
+              unread={isUnread(item, baseline)}
+              opened={opened === item.id}
+              onOpen={() =>
+                events.open({ kind: "open_auto_event", id: item.id })
+              }
+              onDelete={() =>
+                actions.openModal({ kind: "delete_auto", event: item })
+              }
+            />
+          ))
+        )}
+      </div>
+    </section>
+  )
+}
+
+const CHIP_CLASS: Record<AutoEventItem["status"], string> = {
+  open: "border-accent/60 text-accent",
+  final: "border-border text-foreground",
+  withdrawn: "border-border text-muted-foreground",
+}
+
+function AutoRow({
+  item,
+  unread,
+  opened,
+  onOpen,
+  onDelete,
+}: {
+  item: AutoEventItem
+  unread: boolean
+  opened: boolean
+  onOpen: () => void
+  onDelete: () => void
+}) {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  const chip = statusChip(item)
+  const place = placeText(item)
+  const withdrawn = item.status === "withdrawn"
+  return (
+    <div
+      className={cn(
+        "group relative flex w-full min-w-0 items-stretch border-b hover:bg-raised",
+        opened && "bg-raised",
+        withdrawn && "opacity-50"
+      )}
+    >
+      {opened ? (
+        <span className="pointer-events-none absolute inset-y-0 left-0 w-[2px] bg-accent" />
+      ) : null}
+      <button
+        type="button"
+        data-ui="control"
+        data-auto={item.id}
+        data-status={item.status}
+        data-auto-unread={unread ? "true" : "false"}
+        data-opened={opened ? "true" : "false"}
+        title={`${place} · ${t("monitor.open_hint")}`}
+        className="relative flex min-w-0 flex-1 flex-col gap-0.5 py-1 pr-1 pl-3 text-left disabled:opacity-50"
+        onClick={onOpen}
+      >
+        <span
+          data-auto-dot={unread ? "true" : "false"}
+          title={unread ? t("monitor.unread") : undefined}
+          className={cn(
+            "absolute top-[11px] left-[4px] size-1.5 rounded-full",
+            unread ? "bg-accent" : "bg-transparent"
+          )}
+        />
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="inline-flex h-4 shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono whitespace-nowrap">
+            {magnitudeBadge(item)}
+          </span>
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] whitespace-nowrap text-muted-foreground">
+            {originStamp(item.origin.time, offsetSeconds)}
+          </span>
+          <span
+            data-auto-chip={item.status}
+            className={cn(
+              "inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 text-[11px] whitespace-nowrap",
+              CHIP_CLASS[item.status]
+            )}
+          >
+            {fill(t(chip.key), chip.args)}
+          </span>
+        </span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span data-auto-place className="min-w-0 flex-1 truncate">
+            {place}
+          </span>
+          <span
+            data-auto-facts
+            className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] whitespace-nowrap text-muted-foreground"
+          >
+            <span title={t("monitor.depth")}>
+              {depthText(item.origin.depth_km)}
+            </span>
+            <span title={t("monitor.quality")}>
+              {item.origin.quality || "—"}
+            </span>
+            <span
+              title={fill(t("monitor.picks_tip"), {
+                picks: String(item.picks),
+                stations: String(item.stations),
+              })}
+            >
+              {picksText(item)}
+            </span>
+          </span>
+        </span>
+      </button>
+      <div className="flex shrink-0 items-center pr-1">
+        <Button
+          data-ui="control"
+          data-auto-delete={item.id}
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("monitor.delete")}
+          title={t("monitor.delete")}
+          className="text-muted-foreground opacity-60 hover:text-danger hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100"
+          onClick={(e) => {
+            e.stopPropagation()
+            onDelete()
+          }}
+        >
+          <Trash2Icon className="size-3.5" />
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+function CatalogSection() {
+  const { t } = useLocale()
+  const catalog = useSessionSelector((state) => state.catalog)
+  const loadedCatalogId = useSessionSelector(
+    (state) => state.event?.reference?.catalog_id ?? null
+  )
+  const events = useEventActions()
+  const { offsetSeconds } = useTimeZone()
+  const loading = catalog?.state === "loading"
+  const failed = catalog?.message != null
+  const status =
+    loading && (catalog?.items.length ?? 0) === 0
+      ? t("catalog.loading")
+      : catalog?.message
+        ? fill(t(catalog.message.key), catalog.message.args)
+        : catalog
+          ? fill(t("catalog.updated_at"), {
+              time: localStamp(catalog.fetched_at, offsetSeconds),
+            })
+          : t("catalog.loading")
+  const refresh = () => events.command({ type: "refresh_catalog" })
+  return (
+    <section
+      data-section="catalog"
+      className="flex min-h-0 flex-[3] flex-col border-t"
+    >
+      <SectionHeader title={t("events.catalog")}>
+        <span
+          className="min-w-0 flex-1 truncate text-[11px] text-dim"
+          title={t("catalog.source")}
+        >
+          {t("catalog.source")}
+        </span>
+        <Button
+          data-ui="control"
+          data-catalog-refresh
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("catalog.refresh")}
+          title={t("catalog.refresh")}
+          disabled={loading}
+          onClick={refresh}
+        >
+          <RefreshCwIcon className={cn(loading && "animate-spin")} />
+        </Button>
+      </SectionHeader>
+      <div className="flex shrink-0 items-start gap-1 px-2 py-1">
+        <p
+          data-ui="label"
+          data-catalog-status
+          className={cn(
+            "min-w-0 flex-1 text-[11px] break-words",
+            failed ? "text-danger" : "text-muted-foreground"
+          )}
+        >
+          {status}
+        </p>
+        {failed ? (
+          <Button
+            data-ui="control"
+            data-catalog-retry
+            size="xs"
+            variant="outline"
+            onClick={refresh}
+          >
+            {t("catalog.retry")}
+          </Button>
+        ) : null}
+      </div>
+      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+        {catalog?.state === "ready" && catalog.items.length === 0 ? (
+          <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
+            {t("catalog.none")}
+          </p>
+        ) : (
+          catalog?.items.map((item) => (
+            <CatalogRow
+              key={item.id}
+              item={item}
+              loaded={loadedCatalogId === item.id}
+              onOpen={() =>
+                events.open({ kind: "load_catalog_event", id: item.id })
+              }
+            />
+          ))
+        )}
+      </div>
+    </section>
+  )
+}
+
+function CatalogRow({
+  item,
+  loaded,
+  onOpen,
+}: {
+  item: CatalogItem
+  loaded: boolean
+  onOpen: () => void
+}) {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  const depth =
+    item.depth_km === null || !Number.isFinite(item.depth_km)
+      ? null
+      : `${fixed(item.depth_km, 1)} km`
+  return (
+    <button
+      type="button"
+      data-ui="control"
+      data-catalog={item.id}
+      data-loaded={loaded ? "true" : "false"}
+      title={item.place}
+      className={cn(
+        "relative flex w-full min-w-0 flex-col gap-0.5 border-b px-2 py-1 text-left hover:bg-raised disabled:opacity-50",
+        loaded && "bg-raised"
+      )}
+      onClick={onOpen}
+    >
+      {loaded ? (
+        <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
+      ) : null}
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="inline-flex h-4 w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised font-mono">
+          {magnitudeText(item.magnitude)}
+        </span>
+        <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
+          {localStamp(item.time, offsetSeconds).slice(5)}
+        </span>
+        {depth ? (
+          <span
+            className="min-w-0 flex-1 truncate text-right font-mono text-muted-foreground"
+            title={fill(t("catalog.depth"), { km: fixed(item.depth_km, 1) })}
+          >
+            {depth}
+          </span>
+        ) : null}
+      </span>
+      <span className="block truncate">{item.place}</span>
+    </button>
+  )
+}
+
+function SavedSection() {
+  const { t } = useLocale()
+  const saved = useSessionSelector(savedEventsOf)
+  const eventPath = useSessionSelector((state) => state.event?.path ?? null)
+  const engine = useEngine()
+  const events = useEventActions()
+  const asked = useRef(false)
+
+  // The engine sends the list at startup; ask once if it has not arrived.
+  useEffect(() => {
+    if (saved || asked.current) {
+      return
+    }
+    asked.current = true
+    void engine.event({ type: "list_saved_events" }).catch(() => undefined)
+  }, [engine, saved])
+
+  return (
+    <section
+      data-section="saved"
+      className="flex min-h-0 flex-[2] flex-col border-t"
+    >
+      <SectionHeader title={t("events.saved")}>
+        <span
+          data-saved-dir
+          className="min-w-0 flex-1 truncate text-left text-[11px] text-dim"
+          title={saved?.dir ?? ""}
+          dir="rtl"
+        >
+          <bdi>{saved?.dir ?? ""}</bdi>
+        </span>
+        <Button
+          data-ui="control"
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("events.saved_refresh")}
+          title={t("events.saved_refresh")}
+          onClick={() => events.command({ type: "list_saved_events" })}
+        >
+          <RefreshCwIcon />
+        </Button>
+      </SectionHeader>
+      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+        {!saved || saved.items.length === 0 ? (
+          <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
+            {saved ? t("events.saved_none") : t("events.saved_loading")}
+          </p>
+        ) : (
+          saved.items.map((item) => (
+            <SavedRow
+              key={item.path}
+              item={item}
+              current={eventPath != null && item.path.endsWith(eventPath)}
+              onOpen={() =>
+                events.open({ kind: "open_event", path: item.path })
+              }
+            />
+          ))
+        )}
+      </div>
+    </section>
+  )
+}
+
+function SavedRow({
+  item,
+  current,
+  onOpen,
+}: {
+  item: SavedEvent
+  current: boolean
+  onOpen: () => void
+}) {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  return (
+    <button
+      type="button"
+      data-ui="control"
+      data-saved={item.path}
+      data-current={current ? "true" : "false"}
+      title={item.path}
+      className={cn(
+        "relative flex w-full min-w-0 flex-col gap-0.5 border-b px-2 py-1 text-left hover:bg-raised disabled:opacity-50",
+        current && "bg-raised"
+      )}
+      onClick={onOpen}
+    >
+      {current ? (
+        <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
+      ) : null}
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="inline-flex h-4 w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised font-mono">
+          {magnitudeText(item.magnitude, item.mag_type)}
+        </span>
+        <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
+          {localStamp(item.time, offsetSeconds).slice(5)}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-right text-muted-foreground">
+          {fill(t("events.saved_picks"), { n: String(item.n_picks) })}
+        </span>
+      </span>
+      <span className="block truncate font-mono">{item.name}</span>
+    </button>
+  )
+}

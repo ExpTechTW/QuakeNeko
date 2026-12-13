@@ -1,0 +1,526 @@
+import { useState, type ReactNode } from "react"
+import { ContextMenu } from "@base-ui/react/context-menu"
+import { Menu } from "@base-ui/react/menu"
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  EllipsisIcon,
+  PlusIcon,
+  XIcon,
+} from "lucide-react"
+
+import { useTimeZone } from "@/components/timezone-provider.tsx"
+import { Button } from "@/components/ui/button.tsx"
+import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
+import { fill } from "@/i18n/index.ts"
+import {
+  MENU_ITEM,
+  MENU_LABEL,
+  MENU_POPUP,
+  MENU_POSITIONER,
+} from "@/shell/menu.ts"
+import { isMac, keyCap } from "@/state/keys.ts"
+import { useActions, useEventActions, useWorkspace } from "@/state/provider.tsx"
+import { probabilityText } from "@/wave/marks.ts"
+import { cn } from "cn"
+import { MessageLine, PanelSection } from "./controls.tsx"
+import { clockMs, localStamp } from "./format.ts"
+import {
+  eventListRows,
+  unassociatedRows,
+  type EventChip,
+  type EventListRow,
+  type UnassociatedRow,
+} from "./list.ts"
+import type { Section, Translate } from "./panel.ts"
+import { useFocusPick } from "./PicksSection.tsx"
+
+const CHIP_TEXT: Record<EventChip, string> = {
+  unlocated: "events.chip_unlocated",
+  stale: "events.chip_stale",
+  dirty: "eventpanel.unsaved",
+  catalog: "events.catalog",
+  auto: "events.auto",
+}
+
+/**
+ * 0 事件清單 (docs/DESIGN.md, "Workspace", Display): every workspace event,
+ * the current one with the accent bar; a click selects one. `+` adds an empty
+ * event, `⋯` clears the workspace, a row's menu removes it (asking first when
+ * that loses unsaved edits). The last line unfolds the unassociated picks.
+ */
+export function EventsSection({
+  event,
+  t,
+  open,
+  message,
+  send,
+}: {
+  event: EventView
+  t: Translate
+  open: boolean
+  message: MessageView | null
+  send: (section: Section, cmd: EventCommand) => void
+}) {
+  const actions = useActions()
+  const events = useEventActions()
+  const [unfolded, setUnfolded] = useState(false)
+  const locked = event.pending !== null
+  const rows = eventListRows(event)
+  const loose = unassociatedRows(event)
+  const count = Math.max(event.unassociated, loose.length)
+  const mod = keyCap("Mod", isMac())
+
+  const tools = (
+    <>
+      <Button
+        data-ui="control"
+        data-action="new-event"
+        size="icon-xs"
+        variant="ghost"
+        aria-label={t("eventpanel.new")}
+        title={`${t("eventpanel.new")}  ${mod}N`}
+        onClick={() => {
+          send("events", { type: "new_event" })
+        }}
+      >
+        <PlusIcon />
+      </Button>
+      <Menu.Root>
+        <Menu.Trigger
+          data-ui="control"
+          data-events-menu
+          aria-label={t("events.menu")}
+          title={t("events.menu")}
+          className="inline-flex size-[22px] items-center justify-center rounded-[3px] hover:bg-raised data-popup-open:bg-raised"
+        >
+          <EllipsisIcon className="size-3.5" />
+        </Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Positioner
+            className={MENU_POSITIONER}
+            align="end"
+            sideOffset={4}
+          >
+            <Menu.Popup data-events-menu-popup className={MENU_POPUP}>
+              <Menu.Item
+                data-menu="clear-workspace"
+                className={cn(MENU_ITEM, "text-danger")}
+                onClick={() => events.run({ kind: "clear_workspace" })}
+              >
+                {t("events.clear")}
+              </Menu.Item>
+            </Menu.Popup>
+          </Menu.Positioner>
+        </Menu.Portal>
+      </Menu.Root>
+    </>
+  )
+
+  return (
+    <PanelSection
+      id="events"
+      index={0}
+      title={t("events.list")}
+      open={open}
+      summary={fill(t("events.list_summary"), { events: String(rows.length) })}
+      tools={tools}
+      onToggle={() => actions.setEventPanel({ open: { events: !open } })}
+    >
+      <div
+        data-event-list
+        data-scroll
+        className="-mx-2 max-h-[192px] min-w-0 overflow-y-auto"
+      >
+        {rows.map((row) => (
+          <EventRow
+            key={row.id}
+            row={row}
+            t={t}
+            locked={locked}
+            onSelect={() => {
+              if (!row.current) {
+                send("events", { type: "select_event", id: row.id })
+              }
+            }}
+            onRemove={(keepPicks) =>
+              events.run({
+                kind: "remove_event",
+                id: row.id,
+                keep_picks: keepPicks,
+              })
+            }
+          />
+        ))}
+      </div>
+      <div className="-mx-2 flex h-6 min-w-0 items-center pr-1">
+        <button
+          type="button"
+          data-ui="control"
+          data-unassociated-toggle
+          aria-expanded={unfolded}
+          className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-muted-foreground hover:bg-raised hover:text-foreground"
+          onClick={() => setUnfolded(!unfolded)}
+        >
+          {unfolded ? (
+            <ChevronDownIcon className="size-3 shrink-0" />
+          ) : (
+            <ChevronRightIcon className="size-3 shrink-0" />
+          )}
+          <span data-unassociated-count={count} className="truncate">
+            {fill(t("events.unassociated"), { count: String(count) })}
+          </span>
+        </button>
+        {unfolded && loose.length > 1 ? (
+          <Button
+            data-ui="control"
+            data-associate-all
+            size="xs"
+            variant="ghost"
+            disabled={locked}
+            title={locked ? t("events.busy") : t("events.associate_all")}
+            className="h-5 shrink-0 px-1.5 text-[11px] text-accent"
+            onClick={() => {
+              void events.sequence(
+                loose.map((row) => ({ type: "associate_pick", id: row.id }))
+              )
+            }}
+          >
+            {t("events.associate_all")}
+          </Button>
+        ) : null}
+      </div>
+      {unfolded ? (
+        <UnassociatedTable
+          rows={loose}
+          t={t}
+          locked={locked}
+          onAssociate={(id) => send("events", { type: "associate_pick", id })}
+          onDelete={(id) => send("events", { type: "delete_pick", id })}
+        />
+      ) : null}
+      <MessageLine message={message} t={t} />
+    </PanelSection>
+  )
+}
+
+function EventRow({
+  row,
+  t,
+  locked,
+  onSelect,
+  onRemove,
+}: {
+  row: EventListRow
+  t: Translate
+  locked: boolean
+  onSelect: () => void
+  onRemove: (keepPicks: boolean) => void
+}) {
+  const { offsetSeconds } = useTimeZone()
+  const stamp = localStamp(row.time, offsetSeconds)
+  const picksTip = fill(t("events.picks_tip"), {
+    picks: String(row.picks),
+    stations: String(row.stations),
+  })
+  // While a job runs the engine refuses switching and removing events.
+  const items = (Item: typeof Menu.Item | typeof ContextMenu.Item) => (
+    <>
+      {locked ? (
+        <div data-busy-reason className={MENU_LABEL}>
+          {t("events.busy")}
+        </div>
+      ) : null}
+      <Item
+        data-menu="remove-keep"
+        className={MENU_ITEM}
+        disabled={locked}
+        onClick={() => onRemove(true)}
+      >
+        {t("events.remove_keep")}
+      </Item>
+      <Item
+        data-menu="remove-all"
+        className={cn(MENU_ITEM, "text-danger")}
+        disabled={locked}
+        onClick={() => onRemove(false)}
+      >
+        {t("events.remove_all")}
+      </Item>
+    </>
+  )
+  return (
+    <ContextMenu.Root>
+      <ContextMenu.Trigger
+        data-event-row={row.id}
+        data-number={row.number}
+        data-current={row.current ? "true" : "false"}
+        data-dirty={row.dirty ? "true" : "false"}
+        role="button"
+        tabIndex={-1}
+        title={locked && !row.current ? t("events.busy") : stamp}
+        className={cn(
+          "group relative flex h-6 min-w-0 cursor-default items-center gap-1.5 pr-1 pl-2.5 font-mono text-[11px] tabular-nums select-none",
+          row.current ? "bg-raised" : "hover:bg-raised/60"
+        )}
+        onClick={(click) => {
+          // Clicks in the row menu's popup bubble here through the portal.
+          if (!locked && click.currentTarget.contains(click.target as Node)) {
+            onSelect()
+          }
+        }}
+      >
+        {row.current ? (
+          <span
+            data-event-accent
+            className="absolute inset-y-0 left-0 w-[2px] bg-accent"
+          />
+        ) : null}
+        <span
+          data-event-number
+          className={cn(
+            "w-6 shrink-0",
+            row.current ? "text-foreground" : "text-muted-foreground"
+          )}
+        >
+          {row.label}
+        </span>
+        <span data-event-time className="w-[52px] shrink-0">
+          {row.time === null ? "—" : stamp.slice(11)}
+        </span>
+        <span
+          data-event-magnitude
+          className="w-8 shrink-0"
+          title={row.magnitudeTitle ?? undefined}
+        >
+          {row.magnitude}
+        </span>
+        <span
+          data-event-depth
+          className="w-10 shrink-0 text-right text-muted-foreground"
+        >
+          {row.depth}
+        </span>
+        <span data-event-quality className="w-3 shrink-0 text-center">
+          {row.quality}
+        </span>
+        <span
+          data-event-picks
+          className="w-9 shrink-0 text-right text-muted-foreground"
+          title={picksTip}
+        >
+          {row.picks}/{row.stations}
+        </span>
+        {/* Whole chips only: one that does not fit wraps out of sight, and
+            the title lists them all. */}
+        <span
+          data-event-chips
+          title={row.chips.map((chip) => t(CHIP_TEXT[chip])).join(" · ")}
+          className="flex h-4 min-w-0 flex-1 flex-wrap items-center gap-0.5 overflow-hidden"
+        >
+          {row.chips.map((chip) => (
+            <Chip key={chip} chip={chip}>
+              {t(CHIP_TEXT[chip])}
+            </Chip>
+          ))}
+        </span>
+        <Menu.Root>
+          <Menu.Trigger
+            data-ui="control"
+            data-event-row-menu
+            aria-label={t("events.row_menu")}
+            title={locked ? t("events.busy") : t("events.row_menu")}
+            className="invisible inline-flex size-[18px] shrink-0 items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground focus-visible:visible data-popup-open:visible"
+            onClick={(click) => click.stopPropagation()}
+          >
+            <EllipsisIcon className="size-3" />
+          </Menu.Trigger>
+          <Menu.Portal>
+            <Menu.Positioner
+              className={MENU_POSITIONER}
+              align="end"
+              sideOffset={2}
+            >
+              <Menu.Popup data-event-row-popup className={MENU_POPUP}>
+                {items(Menu.Item)}
+              </Menu.Popup>
+            </Menu.Positioner>
+          </Menu.Portal>
+        </Menu.Root>
+      </ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Positioner className={MENU_POSITIONER}>
+          <ContextMenu.Popup data-event-row-popup className={MENU_POPUP}>
+            {items(ContextMenu.Item)}
+          </ContextMenu.Popup>
+        </ContextMenu.Positioner>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
+  )
+}
+
+function Chip({ chip, children }: { chip: EventChip; children: ReactNode }) {
+  return (
+    <span
+      data-event-chip={chip}
+      className={cn(
+        "flex h-4 shrink-0 items-center gap-0.5 rounded-[3px] px-1 font-sans text-[10px] leading-none",
+        chip === "dirty"
+          ? "bg-panel text-foreground"
+          : chip === "stale"
+            ? "border border-accent/60 text-accent"
+            : "border text-muted-foreground"
+      )}
+    >
+      {children}
+      {chip === "dirty" ? (
+        <span className="size-1.5 rounded-full bg-accent" />
+      ) : null}
+    </span>
+  )
+}
+
+function UnassociatedTable({
+  rows,
+  t,
+  locked,
+  onAssociate,
+  onDelete,
+}: {
+  rows: UnassociatedRow[]
+  t: Translate
+  locked: boolean
+  onAssociate: (id: string) => void
+  onDelete: (id: string) => void
+}) {
+  const { offsetSeconds } = useTimeZone()
+  const selectedPick = useWorkspace((state) => state.selectedPick)
+  const focus = useFocusPick()
+  if (rows.length === 0) {
+    return (
+      <p
+        data-ui="label"
+        data-unassociated-empty
+        className="px-2 py-1 text-center text-[11px] text-muted-foreground"
+      >
+        {t("events.unassociated_none")}
+      </p>
+    )
+  }
+  return (
+    <div
+      data-unassociated-table
+      data-scroll
+      className="max-h-[192px] min-w-0 overflow-y-auto"
+    >
+      <table className="w-full table-fixed border-collapse">
+        <colgroup>
+          <col />
+          <col className="w-[18px]" />
+          {/* Time as wide as in 挑選: `HH:MM:SS.sss` in full. */}
+          <col className="w-[100px]" />
+          <col className="w-[54px]" />
+          <col className="w-[34px]" />
+          <col className="w-[38px]" />
+        </colgroup>
+        <thead className="sticky top-0 z-10 bg-panel">
+          <tr className="h-5 text-[11px] text-muted-foreground">
+            <th className="truncate px-1 text-left font-normal">
+              {t("event.col_station")}
+            </th>
+            <th className="truncate text-left font-normal">
+              {t("event.col_phase")}
+            </th>
+            <th className="truncate px-1 text-left font-normal">
+              {t("event.col_time")}
+            </th>
+            <th className="truncate px-1 text-left font-normal">
+              {t("events.col_method")}
+            </th>
+            <th className="truncate px-1 text-right font-normal">
+              {t("events.col_probability")}
+            </th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => {
+            const active = selectedPick === row.id
+            return (
+              <tr
+                key={row.id}
+                data-unassociated-row={row.id}
+                data-active={active ? "true" : "false"}
+                title={row.nslc}
+                className={cn(
+                  "group h-6 cursor-default font-mono text-[11px] tabular-nums hover:bg-raised",
+                  active && "bg-raised shadow-[inset_2px_0_0_var(--accent)]"
+                )}
+                onClick={() => focus(row)}
+              >
+                <td className="truncate px-1">
+                  {row.code}
+                  <span className="ml-0.5 text-dim">{row.component}</span>
+                </td>
+                <td
+                  className={cn(
+                    row.phase === "P"
+                      ? "text-phase-p"
+                      : row.phase === "S"
+                        ? "text-phase-s"
+                        : "text-muted-foreground"
+                  )}
+                >
+                  {row.phase}
+                </td>
+                <td className="truncate px-1">
+                  {clockMs(row.time, offsetSeconds)}
+                </td>
+                <td className="truncate px-1 font-sans text-muted-foreground">
+                  {row.method}
+                </td>
+                <td className="truncate px-1 text-right">
+                  {probabilityText(row.probability)}
+                </td>
+                <td className="text-right whitespace-nowrap">
+                  <button
+                    type="button"
+                    data-ui="control"
+                    data-associate={row.id}
+                    disabled={locked}
+                    aria-label={t("pick.associate")}
+                    title={locked ? t("events.busy") : t("pick.associate")}
+                    className="inline-flex size-[18px] items-center justify-center rounded-[3px] text-muted-foreground hover:bg-panel hover:text-accent disabled:opacity-50"
+                    onClick={(click) => {
+                      click.stopPropagation()
+                      onAssociate(row.id)
+                    }}
+                  >
+                    <PlusIcon className="size-3" />
+                  </button>
+                  <button
+                    type="button"
+                    data-ui="control"
+                    data-unassociated-delete={row.id}
+                    disabled={locked}
+                    aria-label={t("inspector.pick_delete")}
+                    title={
+                      locked ? t("events.busy") : t("inspector.pick_delete")
+                    }
+                    className="invisible inline-flex size-[18px] items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-danger focus-visible:visible disabled:opacity-50"
+                    onClick={(click) => {
+                      click.stopPropagation()
+                      onDelete(row.id)
+                    }}
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}

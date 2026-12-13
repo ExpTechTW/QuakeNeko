@@ -1,1130 +1,1512 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import {
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type Ref,
+} from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
-import { Menu } from "@base-ui/react/menu"
+import { ChevronRightIcon, XIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
-import { Button, buttonVariants } from "@/components/ui/button.tsx"
-import type {
-  EngineClient,
-  EventCommand,
-  Nslc,
-  RowKind,
-  TimeWindow,
-  WaveFilter,
-} from "@/engine/client.ts"
+import type { MonitorPickItem, RowKind, TimeWindow } from "@/engine/client.ts"
 import type { Frame, Row, XyAxes } from "@/engine/frame.ts"
+import { clockMs, signed } from "@/event/format.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
-import { readHintDismissed, writeHintDismissed } from "@/shell/hint.ts"
+import {
+  useActions,
+  useEngine,
+  useEngineNow,
+  useEventActions,
+  useLocale,
+  useSessionSelector,
+  useSessionStore,
+  useWaveFrame,
+  useWorkspace,
+  useWorkspaceStore,
+} from "@/state/provider.tsx"
+import {
+  clampSpan as clampWindowSpan,
+  stationOf,
+  type Phase,
+  type SelectMode,
+} from "@/state/workspace.ts"
+import { Spinner } from "@/components/ui/spinner.tsx"
 import { cn } from "cn"
+import { usePickCommands } from "./commands.ts"
+import type { RowLayout as CanvasLayout } from "./draw.ts"
+import { readRow, type ReadRow } from "./heads.ts"
+import {
+  BOX_MIN_PX,
+  boxZoomRange,
+  captionFits,
+  coverageCaption,
+  formatScale,
+  formatValue,
+  HIT_PX,
+  liveEdgesAt,
+  markerLayout,
+  polarityOf,
+  rowLabel,
+  rowParts,
+  timeAxisTicks,
+  type CoverageCaption,
+} from "./interact.ts"
+import { CHECK, ITEM, LABEL, POPUP, POSITIONER, SEPARATOR } from "./menu.ts"
+import { setWaveReadout } from "./readout.ts"
+import {
+  hitMark,
+  markLabel,
+  marksByStation,
+  probabilityText,
+  waveMarks,
+  type WaveMark,
+} from "./marks.ts"
+import {
+  labelCaption,
+  rowAtY,
+  rowLayout,
+  VIEW_KINDS,
+  visibleRange,
+} from "./rows.ts"
 import {
   freqTickPlaces,
   rememberSpectro,
   spectroCell,
   type SpectroCopy,
 } from "./spectro.ts"
-import { axisTickMarks, xyFromPointer, xyPlotRect } from "./xy.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
-import {
-  analyzeSelection,
-  captionFits,
-  clampSpan,
-  coverageCaption,
-  formatClock,
-  formatValue,
-  keptTickLabels,
-  liveEdgesAt,
-  markerLayout,
-  nearestPick,
-  panBy,
-  rowAt,
-  rowLabel,
-  rowParts,
-  sampleValue,
-  clampEdgesToNow,
-} from "./interact.ts"
-import { formatSpan } from "./span.ts"
+import { axisTickMarks, xyFromPointer, xyPlotRect } from "./xy.ts"
 
-const FILTERS: WaveFilter[] = ["none", "highpass", "bandpass"]
+type ContextMenuEvent = Parameters<
+  NonNullable<ContextMenu.Trigger.Props["onContextMenu"]>
+>[0]
 
-type PickEdit =
-  Extract<EventCommand, { nslc: Nslc }> extends infer Command
-    ? Command extends { nslc: Nslc }
-      ? Omit<Command, "nslc">
-      : never
-    : never
+/** Window changes from one wheel burst closer together than this are one history entry. */
+const GESTURE_MS = 400
+const LABEL_PX = 112
+const NO_MARKS: WaveMark[] = []
+const NO_AUTO_PICKS: MonitorPickItem[] = []
+/** CSS gradient matching the WebGL Inferno LUT (`draw.ts`) from max (top) to min (bottom). */
+const INFERNO_GRADIENT =
+  "linear-gradient(to bottom, #fcffa4, #f98e09, #bc3754, #57106e, #000004)"
 
+/** Positions a floating label near `(x, y)` while flipping inside the plot bounds. */
+function tipStyle(
+  x: number,
+  y: number,
+  plotWidth: number,
+  contentPx: number,
+  gap = 12
+): { left?: number; right?: number; top?: number; bottom?: number } {
+  const flipX = plotWidth > 0 && x > plotWidth - 200
+  const flipY = contentPx > 0 && y > contentPx - 48
+  return {
+    ...(flipX
+      ? { right: Math.max(4, plotWidth - x + gap) }
+      : { left: x + gap }),
+    ...(flipY
+      ? { bottom: Math.max(4, contentPx - y + gap) }
+      : { top: y + gap }),
+  }
+}
+
+export interface WaveStageHandle {
+  /** `Esc`: cancels a box zoom, pick move or pan in progress. */
+  cancelDrag: () => boolean
+  /** The pick under the pointer (or whose menu is open), for the pick keys. */
+  hoveredPick: () => string | null
+}
+
+type Edges = { left: number; span: number }
+
+type Gesture =
+  | {
+      kind: "press"
+      pointerId: number
+      startX: number
+      x0: number
+      time0: number
+      nslc: string
+      mode: SelectMode
+      boxable: boolean
+      /** Pressed on a marker while a job runs: that pick got selected. */
+      onPick: boolean
+    }
+  | {
+      kind: "box"
+      pointerId: number
+      x0: number
+      time0: number
+      x1: number
+      time1: number
+    }
+  | {
+      kind: "pick"
+      pointerId: number
+      startX: number
+      rowNslc: string
+      mode: SelectMode
+      id: string
+      from: number
+      time: number
+      moved: boolean
+    }
+  | {
+      kind: "pan"
+      pointerId: number
+      startX: number
+      left: number
+      span: number
+      width: number
+      moved: boolean
+    }
+
+type MenuTarget =
+  | {
+      kind: "row"
+      nslc: string
+      time: number | null
+      timeAxis: boolean
+    }
+  | {
+      kind: "pick"
+      mark: WaveMark
+      rowNslc: string
+      polarity: "Up" | "Down" | "Unknown"
+      label: string
+    }
+
+interface Located {
+  x: number
+  y: number
+  width: number
+  time: number
+  index: number | null
+  row: Row | undefined
+  timeAxis: boolean
+}
+
+interface Hover {
+  x: number
+  y: number
+  timeAxis: boolean
+  /** The marker within 8 px of the pointer, if any. */
+  pick: WaveMark | null
+}
+
+function selectMode(event: {
+  metaKey: boolean
+  ctrlKey: boolean
+  shiftKey: boolean
+}): SelectMode {
+  return event.shiftKey
+    ? "range"
+    : event.metaKey || event.ctrlKey
+      ? "toggle"
+      : "only"
+}
+
+function phaseColor(phase: string): string {
+  return phase === "P"
+    ? "var(--phase-p)"
+    : phase === "S"
+      ? "var(--phase-s)"
+      : "var(--foreground)"
+}
+
+/** Unassociated picks are grey whatever their phase. */
+function markColor(mark: Pick<WaveMark, "phase" | "owner">): string {
+  return mark.owner === "unassociated"
+    ? "var(--muted-foreground)"
+    : phaseColor(mark.phase)
+}
+
+function rateText(rate: number): string {
+  if (!Number.isFinite(rate) || rate <= 0) {
+    return "—"
+  }
+  return Number.isInteger(rate) ? String(rate) : rate.toFixed(1)
+}
+
+/** The drawn time range: a live window ends at the frame's now plus the time since it arrived. */
+function edgesOf(
+  window: TimeWindow,
+  frame: Frame | null,
+  arrivedAt: number,
+  clock: number
+): Edges {
+  if (window.kind === "live") {
+    if (frame) {
+      const elapsed =
+        arrivedAt === 0 ? 0 : (performance.now() - arrivedAt) / 1000
+      return liveEdgesAt(frame.now, elapsed, window.span_s)
+    }
+    return { left: clock - window.span_s, span: window.span_s }
+  }
+  return { left: window.t0, span: Math.max(window.t1 - window.t0, 1e-3) }
+}
+
+/**
+ * Wave rows: the label column, the plot (WebGL traces, DOM marks, crosshair,
+ * box zoom) and the row and pick context menus. Rows are at least 48 px tall
+ * and scroll vertically; all rows share one time axis.
+ */
 export function WaveStage({
-  engine,
-  frame,
-  arrivedAt,
-  locale,
-  filter,
-  onFilter,
-  timeWindow,
-  onTimeWindow,
+  handle,
   onWidth,
-  analyzing,
-  visibleEdgesRef,
-  onAnalyzeWindow,
-  onPlacePick,
-  onEditPick,
-  onEventCommand,
-  kinds,
-  selected,
-  onSelect,
-  onOpenHelicorder,
-  onRemoveRow,
-  onRowKind,
-  active,
-  locked,
-  jobBar,
 }: {
-  engine: EngineClient
-  frame: Frame | null
-  arrivedAt: number
-  locale: Locale
-  filter: WaveFilter
-  onFilter: (filter: WaveFilter) => void
-  timeWindow: TimeWindow
-  onTimeWindow: (window: TimeWindow) => void
-  onWidth: (px: number) => void
-  analyzing: boolean
-  visibleEdgesRef: RefObject<{ left: number; span: number }>
-  onAnalyzeWindow: (t0: number, t1: number) => void
-  onPlacePick: (row: number, phase: "P" | "S", time: number) => void
-  onEditPick: (row: number, command: PickEdit) => void
-  onEventCommand: (command: EventCommand) => void
-  kinds: RowKind[]
-  selected: number | null
-  onSelect: (index: number) => void
-  onOpenHelicorder: (index: number) => void
-  onRemoveRow: (index: number) => void
-  onRowKind: (index: number | null, kind: RowKind) => void
-  active: boolean
-  locked: boolean
-  jobBar: ReactNode
+  handle: Ref<WaveStageHandle>
+  onWidth: (devicePx: number, cssPx: number) => void
 }) {
-  const t = (key: string) => translate(locale, key)
+  const { t, locale } = useLocale()
   const { offsetSeconds } = useTimeZone()
-  const [hover, setHover] = useState<number | null>(null)
-  const [plotHeight, setPlotHeight] = useState(0)
-  const [plotWidth, setPlotWidth] = useState(0)
-  const [override, setOverride] = useState<{
-    left: number
-    span: number
-  } | null>(null)
-  const [liveTick, setLiveTick] = useState(0)
-  const [crosshair, setCrosshair] = useState<{
-    x: number
-    y: number
-    time: number
-    row: number
-  } | null>(null)
-  const [tool, setTool] = useState<"cursor" | "P" | "S">("cursor")
-  const [hintDismissed, setHintDismissed] = useState(() => readHintDismissed())
-  const spectroCopies = useRef<(SpectroCopy | null)[]>([])
-  const [dragPreview, setDragPreview] = useState<{
-    row: number
-    phase: "P" | "S"
-    time: number
-  } | null>(null)
+  const engine = useEngine()
+  const actions = useActions()
+  const store = useWorkspaceStore()
+  const now = useEngineNow()
+  const picks = usePickCommands()
+  const events = useEventActions()
+  const { frame, arrivedAt } = useWaveFrame()
+  const timeWindow = useWorkspace((state) => state.window)
+  const storeRows = useWorkspace((state) => state.rows)
+  const selection = useWorkspace((state) => state.selection)
+  const armed = useWorkspace((state) => state.armed)
+  const hoveredRow = useWorkspace((state) => state.cursor?.nslc ?? null)
+  const selectedPick = useWorkspace((state) => state.selectedPick)
+  const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
+  const sessions = useSessionStore()
+  const event = useSessionSelector((state) => state.event)
+  const monitorScan = useSessionSelector((state) => state.monitorScan)
+  const monitorPicks = useSessionSelector((state) => state.monitorPicks)
+  const monitorLastCycle = useSessionSelector(
+    (state) => state.monitor?.last_cycle_at ?? null
+  )
+  const locked = picks.locked
+  const stale = event?.origin_stale ?? false
+
+  const scrollerRef = useRef<HTMLDivElement>(null)
   const plotRef = useRef<HTMLDivElement>(null)
-  const pickDrag = useRef<{
-    row: number
-    phase: "P" | "S"
-    time: number
-    startX: number
-  } | null>(null)
-  const dragPreviewRef = useRef(dragPreview)
-  dragPreviewRef.current = dragPreview
-  const crosshairRef = useRef(crosshair)
-  crosshairRef.current = crosshair
-  const onPlacePickRef = useRef(onPlacePick)
-  onPlacePickRef.current = onPlacePick
-  const onEditPickRef = useRef(onEditPick)
-  onEditPickRef.current = onEditPick
-  const onEventCommandRef = useRef(onEventCommand)
-  onEventCommandRef.current = onEventCommand
+  const plotRectRef = useRef<DOMRect | null>(null)
   const frameRef = useRef(frame)
   frameRef.current = frame
-  const edgesRef = useRef({ left: 0, span: 120 })
-  const drag = useRef<{ x: number; left: number; span: number } | null>(null)
-  const [menuRow, setMenuRow] = useState<number | null>(null)
-  const [selection, setSelection] = useState<{ x0: number; x1: number } | null>(
-    null
-  )
-  const selectDrag = useRef<{
-    pointerId: number
-    x0: number
-    time0: number
-    clientX0: number
-    x1: number
-    time1: number
-    clientX1: number
+  const nowRef = useRef(now)
+  nowRef.current = now
+  const [viewportPx, setViewportPx] = useState(0)
+  const [plotWidth, setPlotWidth] = useState(0)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [hover, setHover] = useState<Hover | null>(null)
+  const hoverActiveRef = useRef(false)
+  hoverActiveRef.current = hover !== null
+  const [box, setBox] = useState<{ x0: number; x1: number } | null>(null)
+  const [preview, setPreview] = useState<{
+    id: string
+    from: number
+    time: number
+    x: number
+    y: number
   } | null>(null)
-  const onTimeWindowRef = useRef(onTimeWindow)
-  onTimeWindowRef.current = onTimeWindow
-  const lockedRef = useRef(locked)
-  lockedRef.current = locked
+  const [panning, setPanning] = useState(false)
+  const [menu, setMenu] = useState<MenuTarget | null>(null)
+  const [, setTick] = useState(0)
+  const gesture = useRef<Gesture | null>(null)
+  // The pick under the pointer: drawn highlighted, and the pick keys act on it.
+  const [hovered, setHovered] = useState<string | null>(null)
+  const hoveredRef = useRef<string | null>(null)
+  // The pick a context menu is open on stays highlighted until the menu closes.
+  const menuPick = useRef<string | null>(null)
+  const spectro = useRef<{
+    frame: Frame | null
+    copies: (SpectroCopy | null)[]
+  }>({
+    frame: null,
+    copies: [],
+  })
+  if (spectro.current.frame !== frame) {
+    spectro.current = {
+      frame,
+      copies: frame ? rememberSpectro(spectro.current.copies, frame.rows) : [],
+    }
+  }
 
+  const empty = storeRows.length === 0
+  const live = timeWindow.kind === "live"
+
+  // A live window scrolls: WebGL draws at 60 FPS via WaveCanvas, while DOM
+  // overlays (ticks, picks) advance at 10 Hz to avoid 60–120 FPS React churn.
   useEffect(() => {
-    if (!frame || timeWindow.kind !== "live") {
+    if (!frame || !live) {
       return undefined
     }
-    let raf = 0
-    const loop = () => {
-      setLiveTick((value) => value + 1)
-      raf = requestAnimationFrame(loop)
-    }
-    raf = requestAnimationFrame(loop)
-    return () => cancelAnimationFrame(raf)
-  }, [arrivedAt, frame, timeWindow])
+    const id = window.setInterval(() => {
+      setTick((value) => (value + 1) % 1_000_000)
+    }, 100)
+    return () => window.clearInterval(id)
+  }, [frame, live])
 
-  useEffect(() => {
-    if (!frame || !override || timeWindow.kind === "live") {
-      return
-    }
-    const span = frame.t1 - frame.t0
-    if (
-      Math.abs(frame.t0 - override.left) < 0.05 &&
-      Math.abs(span - override.span) < 0.05
-    ) {
-      setOverride(null)
-    }
-  }, [frame, override, timeWindow.kind])
-
-  let edges = {
-    left: 0,
-    span: timeWindow.kind === "live" ? timeWindow.span_s : 120,
-  }
-  if (timeWindow.kind === "live" && frame) {
-    const elapsed = arrivedAt === 0 ? 0 : (performance.now() - arrivedAt) / 1000
-    edges = liveEdgesAt(frame.now, elapsed, timeWindow.span_s)
-  } else if (override) {
-    edges = override
-  } else if (frame) {
-    edges = { left: frame.t0, span: Math.max(frame.t1 - frame.t0, 0.05) }
-  }
+  const getEdges = () => edgesOf(timeWindow, frame, arrivedAt, now())
+  const edges = getEdges()
+  const edgesRef = useRef(edges)
   edgesRef.current = edges
-  visibleEdgesRef.current = edges
-  void liveTick
+  // The time axis as last drawn. A read head may slide to a new notice's
+  // position, but never when the view itself moved (pan, zoom): it would
+  // trail the traces.
+  const drawnEdges = useRef(edges)
+  const viewMoved =
+    drawnEdges.current.left !== edges.left ||
+    drawnEdges.current.span !== edges.span
+  useLayoutEffect(() => {
+    drawnEdges.current = edges
+  })
 
-  function pauseAt(next: { left: number; span: number }) {
-    const span = clampSpan(next.span)
-    // The engine shifts a window that ends past now, and a local view left
-    // past now would never match the frame it gets back.
-    const now = frame ? frame.now + (performance.now() - arrivedAt) / 1000 : NaN
-    if (timeWindow.kind === "live" && next.left + span >= now) {
+  const count = frame?.rows.length ?? 0
+  const layout = rowLayout(count, viewportPx)
+  const layoutRef = useRef<CanvasLayout | null>(null)
+  layoutRef.current = { rowPx: layout.rowPx, scrollPx: scrollTop }
+  const range = visibleRange(scrollTop, viewportPx, layout.rowPx, count)
+  const marks = useMemo(
+    () => marksByStation(waveMarks(event, pickDisplay)),
+    [event, pickDisplay]
+  )
+  const marksRef = useRef(marks)
+  marksRef.current = marks
+  const autoPicksByStation = useMemo(() => {
+    const out = new Map<string, MonitorPickItem[]>()
+    for (const pick of monitorPicks) {
+      if (pickDisplay === "current" && pick.auto_id === null) {
+        continue
+      }
+      const station = stationOf(pick.nslc)
+      const list = out.get(station)
+      if (list) {
+        list.push(pick)
+      } else {
+        out.set(station, [pick])
+      }
+    }
+    return out
+  }, [monitorPicks, pickDisplay])
+  // Sweep line across the waveform plot whenever a fast periodic / STA
+  // monitor cycle finishes without a long in-window per-station read head.
+  const [sweepKey, setSweepKey] = useState(0)
+  const prevCycleRef = useRef<number | null>(monitorLastCycle)
+  const visibleScanMsRef = useRef(0)
+  const scanSeenAtRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (!monitorScan || locked) {
+      if (scanSeenAtRef.current !== null) {
+        visibleScanMsRef.current += performance.now() - scanSeenAtRef.current
+        scanSeenAtRef.current = null
+      }
       return
     }
-    const view = clampEdgesToNow({ left: next.left, span }, now)
-    setOverride(view)
-    onTimeWindowRef.current({
-      kind: "fixed",
-      t0: view.left,
-      t1: view.left + span,
-    })
-  }
-
-  useEffect(() => {
-    if (!analyzing) {
-      setTool("cursor")
+    const { left, span } = edgesRef.current
+    const inView =
+      span > 0 &&
+      monitorScan.rows.some(
+        (r) =>
+          r.state === "running" &&
+          r.t !== null &&
+          r.t >= left &&
+          r.t <= left + span * 0.92
+      )
+    if (inView && scanSeenAtRef.current === null) {
+      scanSeenAtRef.current = performance.now()
     }
-  }, [analyzing])
-
-  const onRowKindRef = useRef(onRowKind)
-  onRowKindRef.current = onRowKind
-  const selectedRef = useRef(selected)
-  selectedRef.current = selected
+  }, [monitorScan, locked])
+  useEffect(() => {
+    const prev = prevCycleRef.current
+    prevCycleRef.current = monitorLastCycle
+    if (monitorLastCycle === null || monitorLastCycle === prev || locked) {
+      return
+    }
+    if (scanSeenAtRef.current !== null) {
+      visibleScanMsRef.current += performance.now() - scanSeenAtRef.current
+      scanSeenAtRef.current = null
+    }
+    const hadLongHead = visibleScanMsRef.current >= 300
+    visibleScanMsRef.current = 0
+    if (!hadLongHead) {
+      setSweepKey((k) => k + 1)
+    }
+  }, [monitorLastCycle, locked])
+  const kindOf = useMemo(
+    () => new Map(storeRows.map((row) => [row.nslc, row.kind])),
+    [storeRows]
+  )
 
   useEffect(() => {
+    const scroller = scrollerRef.current
     const plot = plotRef.current
-    if (!plot) {
+    if (!scroller || !plot) {
       return undefined
     }
     const measure = () => {
-      setPlotHeight(plot.clientHeight)
+      plotRectRef.current = null
+      setViewportPx(scroller.clientHeight)
       setPlotWidth(plot.clientWidth)
+      setScrollTop(scroller.scrollTop)
     }
     measure()
     const observer = new ResizeObserver(measure)
+    observer.observe(scroller)
     observer.observe(plot)
-    return () => observer.disconnect()
-  }, [])
+    const invalidate = () => {
+      plotRectRef.current = null
+    }
+    window.addEventListener("resize", invalidate, { passive: true })
+    return () => {
+      observer.disconnect()
+      window.removeEventListener("resize", invalidate)
+    }
+  }, [empty])
 
+  // Horizontal wheel / trackpad swipe pans time; Ctrl/Cmd+wheel (and trackpad
+  // pinch, which sets `ctrlKey`) zooms around the pointer; plain vertical wheel
+  // scrolls rows (the browser does that) and never zooms.
   useEffect(() => {
-    if (!active) {
+    const scroller = scrollerRef.current
+    if (!scroller) {
       return undefined
     }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && selectDrag.current) {
+    let last = 0
+    const onWheel = (wheel: WheelEvent) => {
+      if ((wheel.ctrlKey || wheel.metaKey) && wheel.deltaY !== 0) {
         const plot = plotRef.current
-        const pointerId = selectDrag.current.pointerId
-        selectDrag.current = null
-        setSelection(null)
-        if (plot?.hasPointerCapture(pointerId)) {
-          plot.releasePointerCapture(pointerId)
-        }
-        event.preventDefault()
-        return
-      }
-      if (event.metaKey || event.ctrlKey || event.altKey) {
-        return
-      }
-      const target = event.target
-      if (
-        target instanceof HTMLElement &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return
-      }
-      if (event.key === "," || event.key === "w" || event.key === "W") {
-        onRowKindRef.current(selectedRef.current, "wave")
-        return
-      }
-      if (event.key === "/" || event.key === "g" || event.key === "G") {
-        onRowKindRef.current(selectedRef.current, "spectrogram")
-        return
-      }
-      if (event.key === ".") {
-        onRowKindRef.current(selectedRef.current, "spectra")
-        return
-      }
-      if (event.key === ";" || event.key === "o" || event.key === "O") {
-        onRowKindRef.current(selectedRef.current, "particle_motion")
-      }
-    }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [active])
-
-  useEffect(() => {
-    if (!analyzing) {
-      return undefined
-    }
-    const editAtCrosshair = (key: string): PickEdit | null => {
-      const hit = crosshairRef.current
-      const drawn = frameRef.current
-      const plot = plotRef.current
-      const span = edgesRef.current.span
-      if (!hit || !drawn || !plot || !(span > 0)) {
-        return null
-      }
-      const row = drawn.rows[hit.row]
-      if (!row) {
-        return null
-      }
-      const pick = nearestPick(row, hit.time, plot.clientWidth / span)
-      if (!pick || (pick.phase !== "P" && pick.phase !== "S")) {
-        return null
-      }
-      const phase = pick.phase
-      if (key === "u" || key === "U") {
-        return { type: "set_polarity", phase, polarity: "Up" }
-      }
-      if (key === "d" || key === "D") {
-        return { type: "set_polarity", phase, polarity: "Down" }
-      }
-      if (key === "n" || key === "N") {
-        return { type: "set_polarity", phase, polarity: "Unknown" }
-      }
-      if (key.length === 1 && key >= "0" && key <= "4") {
-        return { type: "set_weight", phase, weight: Number(key) }
-      }
-      if (key === "Delete" || key === "Backspace") {
-        return { type: "delete_pick", phase }
-      }
-      return null
-    }
-    const onKey = (event: KeyboardEvent) => {
-      const target = event.target
-      if (
-        target instanceof HTMLElement &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return
-      }
-      if (event.key === "Escape") {
-        setTool("cursor")
-        return
-      }
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        (event.key === "z" || event.key === "Z")
-      ) {
-        event.preventDefault()
-        if (!lockedRef.current) {
-          onEventCommandRef.current(
-            event.shiftKey ? { type: "redo" } : { type: "undo" }
-          )
-        }
-        return
-      }
-      if (lockedRef.current) {
-        return
-      }
-      const phase =
-        event.key === "p" || event.key === "P"
-          ? "P"
-          : event.key === "s" || event.key === "S"
-            ? "S"
-            : null
-      const hit = crosshairRef.current
-      if (phase) {
-        if (!hit) {
+        if (!plot) {
           return
         }
-        onPlacePickRef.current(hit.row, phase, hit.time)
+        const rect = plot.getBoundingClientRect()
+        if (!(rect.width > 0)) {
+          return
+        }
+        wheel.preventDefault()
+        const frac = Math.min(
+          1,
+          Math.max(0, (wheel.clientX - rect.left) / rect.width)
+        )
+        const state = store.getState()
+        const view =
+          state.window.kind === "fixed"
+            ? { left: state.window.t0, span: state.window.t1 - state.window.t0 }
+            : edgesRef.current
+        const unit =
+          wheel.deltaMode === 1 ? 16 : wheel.deltaMode === 2 ? rect.height : 1
+        const factor = Math.exp(
+          Math.max(-1.2, Math.min(1.2, wheel.deltaY * unit * 0.004))
+        )
+        const nextSpan = clampWindowSpan(view.span * factor)
+        if (Math.abs(nextSpan - view.span) < 1e-6) {
+          return
+        }
+        const at = performance.now()
+        const push = at - last > GESTURE_MS
+        last = at
+        if (state.window.kind === "live") {
+          actions.setWindow({ kind: "live", span_s: nextSpan }, { push })
+          return
+        }
+        const anchor = view.left + frac * view.span
+        const t0 = anchor - frac * nextSpan
+        actions.setWindow(
+          { kind: "fixed", t0, t1: t0 + nextSpan },
+          { push, now: nowRef.current() }
+        )
         return
       }
-      const edit = editAtCrosshair(event.key)
-      if (edit && hit) {
-        onEditPickRef.current(hit.row, edit)
+      const dx =
+        Math.abs(wheel.deltaX) > Math.abs(wheel.deltaY)
+          ? wheel.deltaX
+          : wheel.shiftKey
+            ? wheel.deltaY
+            : 0
+      if (dx === 0) {
+        return
       }
+      wheel.preventDefault()
+      const width = plotRef.current?.clientWidth ?? 0
+      if (!(width > 0)) {
+        return
+      }
+      const unit =
+        wheel.deltaMode === 1 ? 16 : wheel.deltaMode === 2 ? width : 1
+      const state = store.getState()
+      const view =
+        state.window.kind === "fixed"
+          ? { left: state.window.t0, span: state.window.t1 - state.window.t0 }
+          : edgesRef.current
+      const shift = ((dx * unit) / width) * view.span
+      if (state.window.kind === "live" && shift >= 0) {
+        return
+      }
+      const at = performance.now()
+      const push = at - last > GESTURE_MS
+      last = at
+      actions.setWindow(
+        {
+          kind: "fixed",
+          t0: view.left + shift,
+          t1: view.left + view.span + shift,
+        },
+        { push, now: nowRef.current() }
+      )
     }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [analyzing])
+    scroller.addEventListener("wheel", onWheel, { passive: false })
+    return () => scroller.removeEventListener("wheel", onWheel)
+  }, [actions, empty, store])
 
-  function changeSpan(factor: number) {
-    if (timeWindow.kind === "live") {
-      onTimeWindow({
-        kind: "live",
-        span_s: clampSpan(timeWindow.span_s * factor),
+  useEffect(() => {
+    return () => setWaveReadout(null)
+  }, [])
+
+  function locate(clientX: number, clientY: number): Located | null {
+    const plot = plotRef.current
+    const current = frameRef.current
+    if (!plot || !current) {
+      return null
+    }
+    const rect = (plotRectRef.current ??= plot.getBoundingClientRect())
+    const x = clientX - rect.left
+    const y = clientY - rect.top
+    const view = edgesRef.current
+    const time =
+      rect.width > 0 ? view.left + (x / rect.width) * view.span : Number.NaN
+    const index = rowAtY(y, layoutRef.current?.rowPx ?? 0, current.rows.length)
+    const row = index === null ? undefined : current.rows[index]
+    return {
+      x,
+      y,
+      width: rect.width,
+      time,
+      index,
+      row,
+      timeAxis: row !== undefined && row.mode !== "xy",
+    }
+  }
+
+  /** The marker within 8 px of the pointer on its row's station, if any. */
+  function hitPick(loc: Located): WaveMark | null {
+    if (!loc.row || !loc.timeAxis || !(loc.width > 0)) {
+      return null
+    }
+    return hitMark(
+      marksRef.current.get(stationOf(loc.row.label)) ?? [],
+      loc.time,
+      loc.width / edgesRef.current.span,
+      HIT_PX
+    )
+  }
+
+  function setHoveredPick(id: string | null) {
+    if (hoveredRef.current === id) {
+      return
+    }
+    hoveredRef.current = id
+    setHovered(id)
+  }
+
+  function releaseMenuPick() {
+    menuPick.current = null
+  }
+
+  function clearHover() {
+    actions.setCursor(null)
+    setHoveredPick(null)
+    setWaveReadout(null)
+    if (hoverActiveRef.current) {
+      setHover(null)
+    }
+  }
+
+  function readoutOf(loc: Located): string | null {
+    const row = loc.row
+    if (!row || loc.index === null) {
+      return null
+    }
+    const rowPx = layoutRef.current?.rowPx ?? 0
+    const localY = loc.y - loc.index * rowPx
+    if (row.mode === "spectrogram" && row.grid && rowPx > 0) {
+      const fraction = Math.min(1, Math.max(0, 1 - localY / rowPx))
+      const hz = fraction * row.grid.fMax
+      const copy = spectro.current.copies[loc.index] ?? null
+      const db = copy ? spectroCell(copy, loc.time, fraction).db : null
+      const freq = Number.isFinite(hz) ? `${hz.toFixed(2)} Hz` : "—"
+      return `${freq} ${db === null ? "—" : `${db.toFixed(1)} dB`}`
+    }
+    if (row.mode === "xy" && row.xy) {
+      return xyReadout(locale, row.xy, loc.x, localY, loc.width, rowPx)
+    }
+    return null
+  }
+
+  function onHover(loc: Located | null) {
+    if (!loc || loc.index === null || !loc.row) {
+      clearHover()
+      return
+    }
+    const row = loc.row
+    actions.setCursor({
+      t: loc.timeAxis ? loc.time : Number.NaN,
+      nslc: row.label,
+    })
+    const state = store.getState()
+    const dragging = gesture.current?.kind === "pick"
+    const pick = !state.armed && !dragging ? hitPick(loc) : null
+    if (!dragging) {
+      setHoveredPick(pick?.id ?? null)
+    }
+    setWaveReadout(readoutOf(loc))
+    if (state.armed !== null || pick !== null) {
+      setHover({
+        x: loc.x,
+        y: loc.y,
+        timeAxis: loc.timeAxis,
+        pick,
+      })
+    } else if (hoverActiveRef.current) {
+      setHover(null)
+    }
+  }
+
+  function endGesture(target: Element | null) {
+    const current = gesture.current
+    gesture.current = null
+    if (current && target?.hasPointerCapture(current.pointerId)) {
+      target.releasePointerCapture(current.pointerId)
+    }
+    setBox(null)
+    setPreview(null)
+    setPanning(false)
+    return current
+  }
+
+  useImperativeHandle(handle, () => ({
+    cancelDrag: () => {
+      const current = gesture.current
+      if (!current || current.kind === "press") {
+        return false
+      }
+      endGesture(plotRef.current)
+      if (current.kind === "pan" && current.moved) {
+        actions.back()
+      }
+      return true
+    },
+    hoveredPick: () => menuPick.current ?? hoveredRef.current,
+  }))
+
+  function onPointerDown(down: ReactPointerEvent<HTMLDivElement>) {
+    // Right button and Control-click open the context menu.
+    if (down.button === 2 || (down.button === 0 && down.ctrlKey)) {
+      return
+    }
+    const loc = locate(down.clientX, down.clientY)
+    if (!loc || loc.index === null || !loc.row) {
+      return
+    }
+    const target = down.currentTarget
+    if (down.button === 1 || (down.button === 0 && down.altKey)) {
+      down.preventDefault()
+      if (!loc.timeAxis || !(loc.width > 0)) {
+        return
+      }
+      target.setPointerCapture(down.pointerId)
+      gesture.current = {
+        kind: "pan",
+        pointerId: down.pointerId,
+        startX: down.clientX,
+        left: edgesRef.current.left,
+        span: edgesRef.current.span,
+        width: loc.width,
+        moved: false,
+      }
+      setPanning(true)
+      return
+    }
+    if (down.button !== 0) {
+      return
+    }
+    const state = store.getState()
+    if (state.armed) {
+      if (loc.timeAxis && !locked) {
+        picks.place(loc.row.label, state.armed, loc.time)
+      }
+      return
+    }
+    down.preventDefault()
+    target.setPointerCapture(down.pointerId)
+    const pick = hitPick(loc)
+    if (pick && locked) {
+      // A running job refuses edits, but a pick can still be selected.
+      actions.setSelectedPick(pick.id)
+    } else if (pick) {
+      gesture.current = {
+        kind: "pick",
+        pointerId: down.pointerId,
+        startX: down.clientX,
+        rowNslc: loc.row.label,
+        mode: selectMode(down),
+        id: pick.id,
+        from: pick.time,
+        time: pick.time,
+        moved: false,
+      }
+      setPreview({
+        id: pick.id,
+        from: pick.time,
+        time: pick.time,
+        x: loc.x,
+        y: loc.y,
       })
       return
     }
-    const current = edgesRef.current
-    const nextSpan = clampSpan(current.span * factor)
-    const mid = current.left + current.span / 2
-    pauseAt({ left: mid - nextSpan / 2, span: nextSpan })
+    gesture.current = {
+      kind: "press",
+      pointerId: down.pointerId,
+      startX: down.clientX,
+      x0: loc.x,
+      time0: loc.time,
+      nslc: loc.row.label,
+      mode: selectMode(down),
+      // A drag that starts on a pick moves it (DESIGN.md), never boxes: while
+      // a job runs it does nothing at all.
+      boxable: loc.timeAxis && pick === null,
+      onPick: pick !== null,
+    }
   }
 
-  function followLive() {
-    setOverride(null)
-    onTimeWindow({ kind: "live", span_s: edgesRef.current.span })
+  function onPointerMove(move: ReactPointerEvent<HTMLDivElement>) {
+    const loc = locate(move.clientX, move.clientY)
+    const current = gesture.current
+    if (loc && current) {
+      const view = edgesRef.current
+      const clampX = Math.min(loc.width, Math.max(0, loc.x))
+      const timeAt = (x: number) =>
+        loc.width > 0 ? view.left + (x / loc.width) * view.span : Number.NaN
+      if (current.kind === "press") {
+        if (
+          current.boxable &&
+          Math.abs(move.clientX - current.startX) >= BOX_MIN_PX
+        ) {
+          gesture.current = {
+            kind: "box",
+            pointerId: current.pointerId,
+            x0: current.x0,
+            time0: current.time0,
+            x1: clampX,
+            time1: timeAt(clampX),
+          }
+          setBox({ x0: current.x0, x1: clampX })
+        }
+      } else if (current.kind === "box") {
+        current.x1 = clampX
+        current.time1 = timeAt(clampX)
+        setBox({ x0: current.x0, x1: clampX })
+      } else if (current.kind === "pick") {
+        current.time = timeAt(clampX)
+        current.moved ||= Math.abs(move.clientX - current.startX) >= 1
+        setPreview({
+          id: current.id,
+          from: current.from,
+          time: current.time,
+          x: clampX,
+          y: loc.y,
+        })
+      } else if (current.width > 0) {
+        const delta =
+          ((move.clientX - current.startX) / current.width) * current.span
+        const left = current.left - delta
+        const state = store.getState()
+        // A live window cannot move later; it fixes once it moves into the past.
+        if (
+          state.window.kind !== "live" ||
+          left + current.span < nowRef.current()
+        ) {
+          actions.setWindow(
+            { kind: "fixed", t0: left, t1: left + current.span },
+            { push: !current.moved }
+          )
+          current.moved = true
+        }
+      }
+    }
+    onHover(loc)
   }
 
-  const rowCount = frame?.rows.length ?? 0
-  spectroCopies.current = frame
-    ? rememberSpectro(spectroCopies.current, frame.rows)
-    : []
-  const crossRow = frame && crosshair ? frame.rows[crosshair.row] : undefined
-  const spectroCross = crossRow?.mode === "spectrogram"
-  const xyCross = crossRow?.mode === "xy" ? crossRow.xy : undefined
-  const xyHit =
-    xyCross && crosshair && frame && plotWidth > 0 && plotHeight > 0
-      ? xyFromPointer(
-          crosshair.x,
-          crosshair.y - (crosshair.row * plotHeight) / frame.rows.length,
-          xyPlotRect(
-            xyCross.kind === "particle" ? "particle" : "spectra",
-            plotWidth,
-            plotHeight / frame.rows.length
-          ),
-          xyCross
-        )
-      : null
-  const rowBand = rowCount > 0 ? plotHeight / rowCount : 0
-  const spectroFraction =
-    crosshair && rowBand > 0
-      ? 1 - (crosshair.y - crosshair.row * rowBand) / rowBand
-      : 0
-  const spectroRead =
-    spectroCross && crossRow?.grid && crosshair && rowBand > 0
-      ? spectroReadout(
-          crossRow.grid.fMax,
-          spectroCopies.current[crosshair.row] ?? null,
-          crosshair.time,
-          Math.min(1, Math.max(0, spectroFraction))
-        )
-      : null
-  const crossValue =
-    frame && crossRow && !spectroCross && !xyCross
-      ? sampleValue(frame, crossRow, crosshair?.time ?? 0)
-      : null
-  const menuKind: RowKind = (menuRow === null ? undefined : kinds[menuRow]) ?? "wave"
-  const menuLabel = menuRow === null ? undefined : frame?.rows[menuRow]?.label
-  const canRemove =
-    !analyzing &&
-    kinds.length > 1 &&
-    menuRow !== null &&
-    menuRow < kinds.length
+  function onPointerUp(up: ReactPointerEvent<HTMLDivElement>) {
+    const done = endGesture(up.currentTarget)
+    if (!done) {
+      return
+    }
+    switch (done.kind) {
+      case "press":
+        actions.select(done.nslc, done.mode)
+        if (!done.onPick) {
+          actions.setSelectedPick(null)
+        }
+        return
+      case "box": {
+        const chosen = boxZoomRange(done.time0, done.time1, done.x0, done.x1)
+        if (chosen) {
+          actions.boxZoom(chosen.t0, chosen.t1, nowRef.current())
+        }
+        return
+      }
+      case "pick":
+        // A click on a marker selects that pick (and its row, as before); a
+        // drag moves it and keeps it selected.
+        actions.setSelectedPick(done.id)
+        if (done.moved && done.time !== done.from) {
+          picks.move(done.id, done.time)
+        } else {
+          actions.select(done.rowNslc, done.mode)
+        }
+        return
+      case "pan": {
+        // Past now is allowed while dragging; release clamps it.
+        const state = store.getState()
+        if (done.moved && state.window.kind === "fixed") {
+          actions.setWindow(state.window, { now: nowRef.current() })
+        }
+        return
+      }
+    }
+  }
 
-  const hintTitle = t("hint.title")
-  const hintBody = t("hint.body")
+  function onContextMenu(open: ContextMenuEvent) {
+    const loc = locate(open.clientX, open.clientY)
+    const inPlot =
+      open.target instanceof Element &&
+      open.target.closest("[data-plot]") !== null
+    if (!loc || loc.index === null || !loc.row || gesture.current) {
+      open.preventDefault()
+      open.preventBaseUIHandler()
+      return
+    }
+    const row = loc.row
+    if (inPlot && loc.timeAxis && !store.getState().armed) {
+      const pick = hitPick(loc)
+      if (pick) {
+        menuPick.current = pick.id
+        setHoveredPick(pick.id)
+        setMenu({
+          kind: "pick",
+          mark: pick,
+          rowNslc: row.label,
+          polarity: polarityOf(pick.polarity),
+          label: markLabel(pick),
+        })
+        return
+      }
+    }
+    releaseMenuPick()
+    setMenu({
+      kind: "row",
+      nslc: row.label,
+      time: inPlot && loc.timeAxis ? loc.time : null,
+      timeAxis: loc.timeAxis,
+    })
+  }
+
+  if (empty) {
+    return (
+      <div className="relative flex min-h-0 flex-1 items-center justify-center px-6">
+        <p
+          data-ui="label"
+          data-waves-empty
+          className="text-center text-muted-foreground"
+        >
+          {t("waves.empty")}
+        </p>
+      </div>
+    )
+  }
+
+  const rowPx = layout.rowPx
+  const contentPx = Math.max(layout.contentPx, viewportPx)
+  const chosen = new Set(selection)
+  // Read heads: per-row state from the engine's `progress.rows` while locked,
+  // or from the live auto monitor's `monitorScan` (without row spinners).
+  const monitorScanning = !locked && monitorScan !== null
+  const scanProgress = locked
+    ? (event?.progress ?? null)
+    : monitorScan
+      ? {
+          stage: "monitor",
+          done: 0,
+          total: monitorScan.rows.length,
+          rows: monitorScan.rows,
+        }
+      : null
+  const scanScope = locked
+    ? (event?.scope ?? null)
+    : monitorScan
+      ? { t0: edges.left, t1: monitorScan.t1 }
+      : null
+  const reads = (frame?.rows ?? []).map((row) => {
+    const read = readRow(
+      row.label,
+      row.mode !== "xy",
+      locked || monitorScanning,
+      scanProgress,
+      edges,
+      scanScope
+    )
+    if (read && monitorScanning) {
+      return { ...read, spinner: false }
+    }
+    return read
+  })
+  const pointerMode = panning
+    ? "pan"
+    : !hover
+      ? "idle"
+      : armed
+        ? hover.timeAxis && !locked
+          ? "armed"
+          : "blocked"
+        : hover.pick && !locked
+          ? "pick"
+          : "idle"
+  const captionText = (caption: CoverageCaption) =>
+    caption === "loading"
+      ? t("waves.archive_loading")
+      : caption === "empty"
+        ? t("waves.archive_empty")
+        : t("waves.failed")
+
+  /** Coverage captions per row: placed in the plot, or on the label when they do not fit. */
+  const captions = (frame?.rows ?? []).map((row) => {
+    if (row.mode === "xy" || !(edges.span > 0)) {
+      return { placed: [], label: null }
+    }
+    const items = row.coverage.flatMap((span) => {
+      const caption = coverageCaption(span.state)
+      if (!caption) {
+        return []
+      }
+      const left = ((span.t0 - edges.left) / edges.span) * 100
+      const width = ((span.t1 - span.t0) / edges.span) * 100
+      const visible = (Math.min(left + width, 100) - Math.max(left, 0)) / 100
+      if (width <= 0 || visible <= 0) {
+        return []
+      }
+      return [
+        {
+          caption,
+          left,
+          width,
+          t0: span.t0,
+          fits: captionFits(visible, plotWidth, captionText(caption)),
+        },
+      ]
+    })
+    return {
+      placed: items.filter((item) => item.fits),
+      label: labelCaption(items),
+    }
+  })
+
+  const menuNslc = menu?.kind === "row" ? menu.nslc : null
+  const menuIndex = menuNslc
+    ? storeRows.findIndex((row) => row.nslc === menuNslc)
+    : -1
+  const menuKind: RowKind =
+    (menuNslc ? kindOf.get(menuNslc) : undefined) ?? "wave"
+  const menuStation = menuNslc
+    ? sessions
+        .getState()
+        .stations.find(
+          (station) =>
+            `${station.id.net}.${station.id.sta}` === stationOf(menuNslc)
+        )
+    : undefined
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {hintDismissed ? null : (
-        <div
-          data-hint
-          title={`${hintTitle} ${hintBody}`}
-          className="flex h-[30px] min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b bg-panel px-2 text-[12px]"
-        >
-          <span data-ui="label" className="shrink-0 font-medium whitespace-nowrap">
-            {hintTitle}
-          </span>
-          <span
-            data-ui="label"
-            className="min-w-0 flex-1 truncate whitespace-nowrap text-muted-foreground"
-          >
-            {hintBody}
-          </span>
-          <Button
-            data-ui="control"
-            size="xs"
-            variant="outline"
-            className="shrink-0"
-            onClick={() => {
-              writeHintDismissed()
-              setHintDismissed(true)
-            }}
-          >
-            {t("hint.dismiss")}
-          </Button>
-        </div>
-      )}
-      <div
-        data-tool-strip
-        className="flex h-[30px] shrink-0 items-center gap-1 border-b bg-panel px-2"
-      >
-        {analyzing ? (
-          <div className="flex shrink-0 items-center">
-            {(
-              [
-                ["cursor", t("waves.tool_cursor"), false],
-                ["P", "P", true],
-                ["S", "S", true],
-              ] as const
-            ).map(([value, label, key]) => (
-              <Button
-                key={value}
-                size="xs"
-                variant={tool === value ? "secondary" : "ghost"}
-                data-ui="control"
-                data-pick-tool={value}
-                aria-pressed={tool === value}
-                disabled={locked && key}
-                title={locked && key ? t("event.busy") : undefined}
-                className={key && tool !== value ? "text-dim" : undefined}
-                onClick={() => setTool(value)}
-              >
-                {label}
-              </Button>
-            ))}
-          </div>
-        ) : null}
-        <Button
-          data-ui="control"
-          size="icon-xs"
-          variant="ghost"
-          aria-label={t("action.zoom_out")}
-          onClick={() => changeSpan(2)}
-        >
-          −
-        </Button>
-        <span
-          data-ui="label"
-          data-span
-          className="shrink-0 px-1 font-mono whitespace-nowrap tabular-nums"
-        >
-          {formatSpan(edges.span, t)}
-        </span>
-        <Button
-          data-ui="control"
-          size="icon-xs"
-          variant="ghost"
-          aria-label={t("action.zoom_in")}
-          onClick={() => changeSpan(0.5)}
-        >
-          +
-        </Button>
-        <Menu.Root>
-          <Menu.Trigger
-            data-ui="control"
-            className={buttonVariants({ variant: "ghost", size: "xs" })}
-          >
-            {t(`filter.${filter}`)}
-          </Menu.Trigger>
-          <Menu.Portal>
-            <Menu.Positioner>
-              <Menu.Popup className="z-50 min-w-36 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md">
-                {FILTERS.map((item) => (
-                  <Menu.Item
-                    key={item}
-                    className="cursor-default rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-muted"
-                    onClick={() => onFilter(item)}
-                  >
-                    {t(`filter.${item}`)}
-                  </Menu.Item>
-                ))}
-              </Menu.Popup>
-            </Menu.Positioner>
-          </Menu.Portal>
-        </Menu.Root>
-        <div className="min-w-0 flex-1" />
-        {analyzing ? null : timeWindow.kind === "live" ? (
-          <span
-            data-ui="label"
-            className="shrink-0 px-1 text-xs whitespace-nowrap text-muted-foreground"
-          >
-            {t("waves.live")}
-          </span>
-        ) : (
-          <Button
-            data-ui="control"
-            size="xs"
-            variant="ghost"
-            onClick={followLive}
-          >
-            {t("waves.back_to_live")}
-          </Button>
-        )}
-      </div>
-      {jobBar}
-      <ContextMenu.Root>
-      <ContextMenu.Trigger
-        className="flex min-h-0 flex-1"
-        onContextMenu={(event) => {
-          const rect = plotRef.current?.getBoundingClientRect()
-          const row = rect
-            ? rowAt(event.clientY, rect.top, rect.height, rowCount)
-            : null
-          setMenuRow(row)
-          if (row === null) {
-            event.preventDefault()
-            event.preventBaseUIHandler()
+      <ContextMenu.Root
+        onOpenChange={(open) => {
+          if (!open) {
+            releaseMenuPick()
           }
         }}
       >
-        {kinds.length === 0 ? null : (
-        <div
-          data-row-column
-          className="flex w-[112px] shrink-0 flex-col border-r"
+        <ContextMenu.Trigger
+          className="flex min-h-0 flex-1 flex-col"
+          onContextMenu={onContextMenu}
         >
-          {frame?.rows.map((row, index) => {
-            const show = hover === index || selected === index
-            const parts = rowParts(row.label)
-            const half = Math.abs(row.yMax - row.yMin) / 2
-            const latency =
-              row.latencyS === null || !Number.isFinite(row.latencyS)
-                ? "—"
-                : fill(t("status.latency"), {
-                    t: `${row.latencyS.toFixed(1)} s`,
-                  })
-            return (
-              <button
-                key={`${index}-${row.label}`}
-                type="button"
-                data-ui="control"
-                data-row={row.label}
-                data-selected={selected === index ? "true" : "false"}
-                title={t("wave.row_menu_hint")}
-                className="relative flex min-h-0 w-full flex-1 flex-col justify-center overflow-hidden px-2 text-left"
-                onClick={() => onSelect(index)}
-                onPointerEnter={() => setHover(index)}
-                onPointerLeave={() =>
-                  setHover((current) => (current === index ? null : current))
-                }
-              >
-                {selected === index ? (
-                  <span
-                    data-row-accent
-                    className="absolute inset-y-0 left-0 w-[2px] bg-accent"
-                  />
-                ) : null}
-                <span className="flex min-w-0 items-baseline whitespace-nowrap text-[12px]">
-                  <span data-row-station className="shrink-0 font-mono">
-                    {parts.station}
-                  </span>
-                  {parts.channel ? (
-                    <span data-row-channel className="ml-1 truncate text-dim">
-                      {" "}
-                      {parts.channel}
-                    </span>
-                  ) : null}
-                </span>
-                {show ? (
-                  <span
-                    data-row-meta
-                    className="truncate text-[10px] whitespace-nowrap text-muted-foreground"
-                  >
-                    {row.rate.toFixed(0)} Hz · {latency} · ±{half.toFixed(2)}
-                  </span>
-                ) : null}
-              </button>
-            )
-          })}
-          <div className="h-5 shrink-0" />
-        </div>
-        )}
-        <div className="flex min-w-0 flex-1 flex-col">
           <div
-            ref={plotRef}
-            data-plot
-            data-locked={locked ? "true" : "false"}
-            className={cn(
-              "relative min-h-0 flex-1",
-              locked && "cursor-progress"
-            )}
-            onPointerDown={(event) => {
-              // Control-click opens the row menu on macOS.
-              if (event.button !== 0 || event.ctrlKey) {
-                return
-              }
-              if (locked && event.shiftKey) {
-                return
-              }
-              const rect = event.currentTarget.getBoundingClientRect()
-              if (analyzing && tool !== "cursor" && !locked) {
-                if (
-                  !frame ||
-                  rect.width <= 0 ||
-                  rect.height <= 0 ||
-                  frame.rows.length === 0
-                ) {
-                  return
-                }
-                const fraction = (event.clientX - rect.left) / rect.width
-                const time =
-                  edgesRef.current.left + fraction * edgesRef.current.span
-                const row = Math.min(
-                  frame.rows.length - 1,
-                  Math.max(
-                    0,
-                    Math.floor(
-                      ((event.clientY - rect.top) / rect.height) *
-                        frame.rows.length
-                    )
-                  )
-                )
-                onPlacePick(row, tool, time)
-                return
-              }
-              if (
-                analyzing &&
-                tool === "cursor" &&
-                frame &&
-                rect.width > 0 &&
-                rect.height > 0 &&
-                frame.rows.length > 0 &&
-                edgesRef.current.span > 0
-              ) {
-                const fraction = (event.clientX - rect.left) / rect.width
-                const time =
-                  edgesRef.current.left + fraction * edgesRef.current.span
-                const row = Math.min(
-                  frame.rows.length - 1,
-                  Math.max(
-                    0,
-                    Math.floor(
-                      ((event.clientY - rect.top) / rect.height) *
-                        frame.rows.length
-                    )
-                  )
-                )
-                const pick = nearestPick(
-                  frame.rows[row],
-                  time,
-                  rect.width / edgesRef.current.span
-                )
-                const phase: "P" | "S" | null =
-                  pick?.phase === "P" ? "P" : pick?.phase === "S" ? "S" : null
-                if (pick && phase) {
-                  if (locked) {
-                    return
-                  }
-                  event.currentTarget.setPointerCapture(event.pointerId)
-                  pickDrag.current = {
-                    row,
-                    phase,
-                    time: pick.time,
-                    startX: event.clientX,
-                  }
-                  const preview = { row, phase, time: pick.time }
-                  dragPreviewRef.current = preview
-                  setDragPreview(preview)
-                  return
-                }
-              }
-              if (!analyzing && event.shiftKey && rect.width > 0) {
-                event.preventDefault()
-                event.currentTarget.setPointerCapture(event.pointerId)
-                const fraction = (event.clientX - rect.left) / rect.width
-                const time =
-                  edgesRef.current.left + fraction * edgesRef.current.span
-                const x = event.clientX - rect.left
-                selectDrag.current = {
-                  pointerId: event.pointerId,
-                  x0: x,
-                  time0: time,
-                  clientX0: event.clientX,
-                  x1: x,
-                  time1: time,
-                  clientX1: event.clientX,
-                }
-                setSelection({ x0: x, x1: x })
-                return
-              }
-              event.currentTarget.setPointerCapture(event.pointerId)
-              drag.current = {
-                x: event.clientX,
-                left: edgesRef.current.left,
-                span: edgesRef.current.span,
-              }
-            }}
-            onPointerMove={(event) => {
-              const rect = event.currentTarget.getBoundingClientRect()
-              const selecting = selectDrag.current
-              if (selecting && rect.width > 0) {
-                const fraction = (event.clientX - rect.left) / rect.width
-                selecting.time1 =
-                  edgesRef.current.left + fraction * edgesRef.current.span
-                selecting.clientX1 = event.clientX
-                selecting.x1 = event.clientX - rect.left
-                setSelection({ x0: selecting.x0, x1: selecting.x1 })
-              }
-              if (!selecting) {
-                const picking = pickDrag.current
-                if (picking && locked) {
-                  pickDrag.current = null
-                  dragPreviewRef.current = null
-                  setDragPreview(null)
-                } else if (picking && rect.width > 0) {
-                  const left = edgesRef.current.left
-                  const span = edgesRef.current.span
-                  const fraction = (event.clientX - rect.left) / rect.width
-                  const time = Math.min(
-                    left + span,
-                    Math.max(left, left + fraction * span)
-                  )
-                  const preview = {
-                    row: picking.row,
-                    phase: picking.phase,
-                    time,
-                  }
-                  dragPreviewRef.current = preview
-                  setDragPreview(preview)
-                } else {
-                  const current = drag.current
-                  if (current && rect.width > 0) {
-                    const delta =
-                      ((event.clientX - current.x) / rect.width) * current.span
-                    pauseAt(panBy(current.left, current.span, -delta))
-                  }
-                }
-              }
-              if (
-                !frame ||
-                rect.width <= 0 ||
-                rect.height <= 0 ||
-                frame.rows.length === 0
-              ) {
-                return
-              }
-              const fraction = (event.clientX - rect.left) / rect.width
-              const time =
-                edgesRef.current.left + fraction * edgesRef.current.span
-              const row = Math.min(
-                frame.rows.length - 1,
-                Math.max(
-                  0,
-                  Math.floor(
-                    ((event.clientY - rect.top) / rect.height) *
-                      frame.rows.length
-                  )
-                )
-              )
-              const next = {
-                x: event.clientX - rect.left,
-                y: event.clientY - rect.top,
-                time,
-                row,
-              }
-              crosshairRef.current = next
-              setCrosshair(next)
-            }}
-            onPointerUp={(event) => {
-              const selecting = selectDrag.current
-              if (selecting) {
-                selectDrag.current = null
-                setSelection(null)
-                drag.current = null
-                const chosen = analyzeSelection(
-                  selecting.time0,
-                  selecting.time1,
-                  selecting.clientX0,
-                  selecting.clientX1
-                )
-                if (chosen) {
-                  onAnalyzeWindow(chosen.t0, chosen.t1)
-                }
-                return
-              }
-              const picking = pickDrag.current
-              const preview = dragPreviewRef.current
-              if (
-                picking &&
-                preview &&
-                !locked &&
-                Math.abs(event.clientX - picking.startX) >= 1
-              ) {
-                onEditPick(picking.row, {
-                  type: "move_pick",
-                  phase: picking.phase,
-                  time: preview.time,
-                })
-              }
-              pickDrag.current = null
-              dragPreviewRef.current = null
-              setDragPreview(null)
-              drag.current = null
-            }}
-            onPointerLeave={() => {
-              if (selectDrag.current) {
-                return
-              }
-              pickDrag.current = null
-              dragPreviewRef.current = null
-              setDragPreview(null)
-              drag.current = null
-              crosshairRef.current = null
-              setCrosshair(null)
+            ref={scrollerRef}
+            data-wave-rows
+            data-scroll={layout.scrolls ? "true" : "false"}
+            className="relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+            onScroll={(scroll) => {
+              plotRectRef.current = null
+              setScrollTop(scroll.currentTarget.scrollTop)
             }}
           >
-            <WaveCanvas
-              frame={frame}
-              edgesRef={edgesRef}
-              dimmed={locked}
-              onDrawn={(drawn) => {
-                void engine.frameDrawn(drawn)
-              }}
-              onWidth={onWidth}
-            />
-            {locked ? (
+            <div className="flex" style={{ height: contentPx }}>
               <div
-                data-scan
-                className="qn-scan pointer-events-none absolute top-0 bottom-0 z-[2] w-px bg-accent"
-              />
-            ) : null}
-            {selection ? (
-              <div
-                data-select
-                className="pointer-events-none absolute inset-y-0 z-[1] bg-primary/25"
-                style={{
-                  left: `${Math.min(selection.x0, selection.x1)}px`,
-                  width: `${Math.abs(selection.x1 - selection.x0)}px`,
-                }}
-              />
-            ) : null}
-            {frame?.rows.map((row, index) => {
-              if (row.mode === "xy") {
-                return null
-              }
-              return row.coverage.map((span) => {
-                const caption = coverageCaption(span.state)
-                if (!caption || edges.span <= 0) {
-                  return null
-                }
-                const left = ((span.t0 - edges.left) / edges.span) * 100
-                const width = ((span.t1 - span.t0) / edges.span) * 100
-                if (width <= 0) {
-                  return null
-                }
-                const text =
-                  caption === "loading"
-                    ? t("waves.archive_loading")
-                    : caption === "empty"
-                      ? t("waves.archive_empty")
-                      : t("waves.failed")
-                const fraction =
-                  (Math.min(left + width, 100) - Math.max(left, 0)) / 100
-                if (
-                  !captionFits(
-                    fraction,
-                    plotRef.current?.clientWidth ?? 0,
-                    text
-                  )
-                ) {
-                  return null
-                }
-                return (
-                  <div
-                    key={`${row.label}-${span.state}-${span.t0}`}
-                    data-coverage-label
-                    className={cn(
-                      "pointer-events-none absolute flex items-center justify-center text-[11px] whitespace-nowrap",
-                      caption === "failed"
-                        ? "text-destructive"
-                        : "text-muted-foreground"
-                    )}
-                    style={{
-                      top: `${(index / rowCount) * 100}%`,
-                      height: `${100 / rowCount}%`,
-                      left: `${left}%`,
-                      width: `${width}%`,
-                    }}
-                  >
-                    {text}
-                  </div>
-                )
-              })
-            })}
-            {frame?.rows.map((row, index) => {
-              if (row.mode === "xy") {
-                return null
-              }
-              const source =
-                dragPreview && dragPreview.row === index
-                  ? {
-                      ...row,
-                      picks: row.picks.map((pick) =>
-                        pick.phase === dragPreview.phase
-                          ? { ...pick, time: dragPreview.time }
-                          : pick
-                      ),
-                    }
-                  : row
-              return markerLayout(source, edges).map((mark) => {
-                const band = {
-                  top: `${(index / rowCount) * 100}%`,
-                  height: `${100 / rowCount}%`,
-                  left: `${mark.leftPercent}%`,
-                }
-                if (mark.kind === "pick") {
-                  const arrow =
-                    mark.polarity === "up"
-                      ? "▲"
-                      : mark.polarity === "down"
-                        ? "▼"
-                        : ""
+                data-row-column
+                className="relative shrink-0 border-r"
+                style={{ width: LABEL_PX }}
+              >
+                {frame?.rows.map((row, index) => {
+                  const isSelected = chosen.has(row.label)
+                  const showMeta = isSelected || hoveredRow === row.label
+                  const parts = rowParts(row.label)
+                  const timeRow =
+                    row.mode === "columns" || row.mode === "polyline"
+                  const half = Math.abs(row.yMax - row.yMin) / 2
+                  const meta = timeRow
+                    ? `${rateText(row.rate)} Hz · ±${formatScale(half)}`
+                    : `${rateText(row.rate)} Hz`
+                  const caption = captions[index]?.label ?? null
+                  const read = reads[index] ?? null
+                  const failed = read?.state === "failed"
                   return (
                     <div
-                      key={`${row.label}-pick-${mark.phase}-${mark.leftPercent}`}
-                      data-pick={mark.phase}
-                      className="pointer-events-none absolute w-[2px]"
-                      style={{
-                        ...band,
-                        backgroundColor:
-                          mark.phase === "P" ? "var(--phase-p)" : "var(--phase-s)",
-                        color:
-                          mark.phase === "P" ? "var(--phase-p)" : "var(--phase-s)",
-                      }}
+                      key={`${index}-${row.label}`}
+                      role="button"
+                      tabIndex={-1}
+                      data-ui="control"
+                      data-row={row.label}
+                      data-selected={isSelected ? "true" : "false"}
+                      title={
+                        failed && read.error ? read.error : t("wave.label_tip")
+                      }
+                      className={cn(
+                        "group absolute inset-x-0 flex cursor-default flex-col justify-center overflow-hidden border-b border-border/60 pr-2 pl-2 select-none group-hover:pr-5",
+                        isSelected ? "bg-raised" : "hover:bg-raised/40"
+                      )}
+                      style={{ top: index * rowPx, height: rowPx }}
+                      onClick={(click) =>
+                        actions.select(row.label, selectMode(click))
+                      }
+                      onDoubleClick={() => actions.showInHelicorder(row.label)}
                     >
-                      <span className="absolute top-0 left-1 text-[10px] leading-none whitespace-nowrap">
-                        {mark.phase}
-                        {arrow}
+                      {isSelected ? (
+                        <span
+                          data-row-accent
+                          className="absolute inset-y-0 left-0 w-[2px] bg-accent"
+                        />
+                      ) : null}
+                      <span className="flex min-w-0 items-baseline gap-1 whitespace-nowrap">
+                        <span
+                          data-row-station
+                          className={cn(
+                            "shrink-0 font-mono",
+                            failed ? "text-danger" : "text-foreground"
+                          )}
+                        >
+                          {parts.station}
+                        </span>
+                        {parts.channel ? (
+                          <span
+                            data-row-channel
+                            className="truncate font-mono text-dim"
+                          >
+                            {parts.channel}
+                          </span>
+                        ) : null}
+                        {read?.spinner ? (
+                          <Spinner className="size-2.5 self-center text-muted-foreground" />
+                        ) : null}
                       </span>
+                      <span
+                        data-row-meta
+                        className={cn(
+                          "truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground",
+                          !caption && !showMeta && "hidden group-hover:block"
+                        )}
+                      >
+                        {caption ? (
+                          <span
+                            data-row-caption={caption}
+                            className={
+                              caption === "failed" ? "text-danger" : undefined
+                            }
+                          >
+                            {captionText(caption)}
+                          </span>
+                        ) : null}
+                        <span
+                          className={
+                            showMeta ? undefined : "hidden group-hover:inline"
+                          }
+                        >
+                          {caption ? " · " : ""}
+                          {meta}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        data-ui="control"
+                        data-row-remove
+                        aria-label={t("wave.remove_row")}
+                        title={t("wave.remove_row")}
+                        className="absolute top-1/2 right-1 hidden size-4 -translate-y-1/2 items-center justify-center rounded-[2px] text-muted-foreground group-hover:flex hover:bg-panel hover:text-foreground"
+                        onClick={(click) => {
+                          click.stopPropagation()
+                          actions.removeRows([row.label])
+                        }}
+                        onDoubleClick={(click) => click.stopPropagation()}
+                      >
+                        <XIcon className="size-3" />
+                      </button>
                     </div>
                   )
-                }
-                return (
-                  <div
-                    key={`${row.label}-arrival-${mark.phase}-${mark.leftPercent}`}
-                    data-arrival={mark.phase}
-                    className="pointer-events-none absolute border-l border-dashed"
-                    style={{
-                      ...band,
-                      borderColor:
-                        mark.phase === "P" ? "var(--phase-p)" : "var(--phase-s)",
-                    }}
-                  >
-                    {mark.showLabel ? (
-                      <span className="absolute top-0 left-1 text-[10px] leading-none whitespace-nowrap">
-                        {mark.phase}*
-                      </span>
-                    ) : null}
-                  </div>
-                )
-              })
-            })}
-            {frame && plotHeight > 0
-              ? frame.rows.map((row, index) => {
-                  const grid = row.grid
-                  if (row.mode !== "spectrogram" || !grid || rowCount === 0) {
-                    return null
-                  }
-                  const places = freqTickPlaces(
-                    grid.freqTicks,
-                    grid.fMax,
-                    plotHeight / rowCount
-                  )
-                  return places.map((place) => (
-                    <span
-                      key={`${index}-${place.text}`}
-                      data-ui="label"
-                      data-freq
-                      className="pointer-events-none absolute left-1 z-10 rounded-sm bg-black/55 px-0.5 text-[10px] leading-[12px] whitespace-nowrap text-white"
-                      style={{
-                        top: `${((index + place.top) / rowCount) * 100}%`,
-                        transform: "translateY(-50%)",
-                      }}
-                    >
-                      {place.text}
-                    </span>
-                  ))
-                })
-              : null}
-            {frame && plotWidth > 0 && plotHeight > 0
-              ? frame.rows.map((row, index) => (
-                  <XyChrome
-                    key={`${index}-${row.label}-xy`}
-                    row={row}
-                    index={index}
-                    rowCount={rowCount}
-                    plotWidth={plotWidth}
-                    plotHeight={plotHeight}
-                    locale={locale}
-                  />
-                ))
-              : null}
-            {crosshair && frame ? (
+                })}
+              </div>
               <div
-                data-readout
-                className="pointer-events-none absolute z-10 rounded-md border bg-popover px-2 py-1 text-[11px] whitespace-nowrap text-popover-foreground"
-                style={{
-                  left: Math.max(
-                    4,
-                    Math.min(
-                      crosshair.x + 12,
-                      (plotRef.current?.clientWidth ?? 160) -
-                        (xyCross ? 300 : spectroCross ? 260 : 148)
-                    )
-                  ),
-                  top: Math.max(
-                    4,
-                    Math.min(
-                      crosshair.y + 12,
-                      (plotRef.current?.clientHeight ?? 40) - 28
-                    )
-                  ),
+                ref={plotRef}
+                data-plot
+                data-locked={locked ? "true" : "false"}
+                data-pointer={pointerMode}
+                className={cn(
+                  "relative min-w-0 flex-1 overflow-x-clip",
+                  pointerMode === "pan" && "cursor-grabbing",
+                  pointerMode === "pick" && "cursor-ew-resize",
+                  pointerMode === "armed" && "cursor-crosshair",
+                  pointerMode === "blocked" && "cursor-not-allowed",
+                  pointerMode === "idle" &&
+                    (locked ? "cursor-progress" : "cursor-default")
+                )}
+                style={{ height: contentPx }}
+                onPointerEnter={() => {
+                  plotRectRef.current = null
+                }}
+                onPointerDown={onPointerDown}
+                onPointerMove={onPointerMove}
+                onPointerUp={onPointerUp}
+                onPointerCancel={(cancel) => endGesture(cancel.currentTarget)}
+                onPointerLeave={() => {
+                  if (!gesture.current) {
+                    clearHover()
+                  }
                 }}
               >
-                {xyCross
-                  ? xyReadout(locale, xyCross, xyHit)
-                  : `${formatClock(crosshair.time, offsetSeconds)}${spectroRead ?? ""}`}
-                {spectroCross || xyCross
-                  ? null
-                  : ` ${crossValue === null ? "—" : formatValue(crossValue)}`}
+                <div className="sticky top-0" style={{ height: viewportPx }}>
+                  <WaveCanvas
+                    frame={frame}
+                    edgesRef={edgesRef}
+                    getEdges={getEdges}
+                    layoutRef={layoutRef}
+                    scrollRef={scrollerRef}
+                    animate={live}
+                    paintKey={`${edges.left}:${edges.span}`}
+                    onDrawn={(drawn) => {
+                      void engine.frameDrawn(drawn)
+                    }}
+                    onWidth={onWidth}
+                  />
+                </div>
+                {reads
+                  .slice(range.first, range.last + 1)
+                  .map((read, offset) => {
+                    const index = range.first + offset
+                    return read ? (
+                      <ReadOverlay
+                        key={`read-${index}-${read.station}`}
+                        label={frame?.rows[index]?.label ?? ""}
+                        read={read}
+                        top={index * rowPx}
+                        rowPx={rowPx}
+                        moving={(!live && !viewMoved) || monitorScanning}
+                      />
+                    ) : null
+                  })}
+                {sweepKey > 0 && !locked && frame ? (
+                  <div
+                    key={`sweep-${sweepKey}`}
+                    data-monitor-sweep
+                    aria-hidden
+                    className="qn-scan-sweep pointer-events-none absolute inset-x-0 top-0 z-[3] motion-reduce:hidden"
+                    style={{ height: contentPx }}
+                    onAnimationEnd={() => setSweepKey(0)}
+                  >
+                    <span className="absolute inset-y-0 right-full w-10 bg-gradient-to-r from-transparent to-accent/15" />
+                    <span className="absolute inset-y-0 left-0 w-px bg-accent" />
+                  </div>
+                ) : null}
+                {frame
+                  ? frame.rows
+                      .slice(range.first, range.last + 1)
+                      .map((row, offset) => {
+                        const index = range.first + offset
+                        const top = index * rowPx
+                        const station = stationOf(row.label)
+                        return (
+                          <RowOverlay
+                            key={`${index}-${row.label}`}
+                            row={row}
+                            index={index}
+                            top={top}
+                            rowPx={rowPx}
+                            plotWidth={plotWidth}
+                            edges={edges}
+                            placed={captions[index]?.placed ?? []}
+                            captionText={captionText}
+                            marks={marks.get(station) ?? NO_MARKS}
+                            autoPicks={
+                              autoPicksByStation.get(station) ?? NO_AUTO_PICKS
+                            }
+                            hovered={menuPick.current ?? hovered}
+                            selected={selectedPick}
+                            preview={preview}
+                            stale={stale}
+                            locale={locale}
+                          />
+                        )
+                      })
+                  : null}
+                {frame ? (
+                  <CrosshairLayer
+                    rows={frame.rows}
+                    first={range.first}
+                    last={range.last}
+                    rowPx={rowPx}
+                    edges={edges}
+                  />
+                ) : null}
+                {box ? (
+                  <div
+                    data-box
+                    className="pointer-events-none absolute top-0 z-[4] border-x border-accent/70 bg-accent/15"
+                    style={{
+                      height: contentPx,
+                      left: Math.min(box.x0, box.x1),
+                      width: Math.abs(box.x1 - box.x0),
+                    }}
+                  />
+                ) : null}
+                {pointerMode === "armed" && hover && armed ? (
+                  <span
+                    data-armed-cursor={armed}
+                    className="pointer-events-none absolute z-[6] font-mono text-[11px] leading-none font-semibold"
+                    style={{
+                      ...tipStyle(hover.x, hover.y, plotWidth, contentPx, 8),
+                      color: phaseColor(armed),
+                    }}
+                  >
+                    {armed}
+                  </span>
+                ) : null}
+                {preview && preview.time !== preview.from ? (
+                  <span
+                    data-ui="label"
+                    data-pick-drag-readout
+                    className="pointer-events-none absolute z-[6] rounded-[3px] border bg-popover px-1.5 py-0.5 font-mono text-[11px] whitespace-nowrap text-foreground tabular-nums shadow-sm"
+                    style={tipStyle(preview.x, preview.y, plotWidth, contentPx)}
+                  >
+                    {clockMs(preview.time, offsetSeconds)}{" "}
+                    <span className="text-muted-foreground">
+                      ({signed(preview.time - preview.from, 2)}s)
+                    </span>
+                  </span>
+                ) : null}
+                {hover?.pick &&
+                (hover.pick.owner !== "current" || locked) &&
+                !preview ? (
+                  <span
+                    data-ui="label"
+                    data-pick-tip={hover.pick.id}
+                    className="pointer-events-none absolute z-[6] flex flex-col rounded-[3px] border bg-popover px-1.5 py-0.5 font-mono text-[11px] whitespace-nowrap text-muted-foreground"
+                    style={tipStyle(hover.x, hover.y, plotWidth, contentPx)}
+                  >
+                    {hover.pick.owner !== "current" ? (
+                      <span>
+                        {fill(t("pick.tip"), {
+                          owner:
+                            hover.pick.owner === "unassociated"
+                              ? t("pick.unassociated")
+                              : fill(t("pick.event"), {
+                                  number: String(hover.pick.number ?? "?"),
+                                }),
+                          method: hover.pick.method,
+                          probability: probabilityText(hover.pick.probability),
+                        })}
+                      </span>
+                    ) : null}
+                    {/* The engine refuses pick edits while a job runs. */}
+                    {locked ? (
+                      <span data-busy-reason className="font-sans">
+                        {t("events.busy")}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
+                {pointerMode === "blocked" && hover ? (
+                  <span
+                    data-ui="label"
+                    className="pointer-events-none absolute z-[6] rounded-[3px] border bg-popover px-1.5 py-0.5 text-[11px] whitespace-nowrap text-muted-foreground"
+                    style={tipStyle(hover.x, hover.y, plotWidth, contentPx)}
+                  >
+                    {t("wave.no_time")}
+                  </span>
+                ) : null}
+                {!frame ? (
+                  <p
+                    data-ui="label"
+                    className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-center text-muted-foreground"
+                    style={{ height: viewportPx }}
+                  >
+                    {t("wave.waiting")}
+                  </p>
+                ) : null}
               </div>
-            ) : null}
-            {kinds.length === 0 ? (
-              <p
-                data-ui="label"
-                data-waves-empty
-                className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-background px-6 text-center text-sm text-muted-foreground"
-              >
-                {t("waves.empty")}
-              </p>
-            ) : null}
+            </div>
           </div>
-          {kinds.length === 0 ? null : (
-          <div className="pointer-events-none relative h-5 shrink-0">
-            {axisTicks(frame, edges, plotWidth).map((tick) => (
+        </ContextMenu.Trigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Positioner className={POSITIONER}>
+            <ContextMenu.Popup
+              data-row-menu={menu?.kind === "row" ? "" : undefined}
+              data-pick-menu={menu?.kind === "pick" ? "" : undefined}
+              className={POPUP}
+            >
+              {menu?.kind === "pick" ? (
+                <PickMenu
+                  target={menu}
+                  locked={locked}
+                  locale={locale}
+                  onSwitch={(id) =>
+                    events.command({ type: "select_event", id })
+                  }
+                />
+              ) : menu?.kind === "row" ? (
+                <>
+                  <div className={cn(LABEL, "font-mono")}>
+                    {rowLabel(menu.nslc)}
+                  </div>
+                  <ContextMenu.SubmenuRoot>
+                    <ContextMenu.SubmenuTrigger
+                      data-menu="view"
+                      className={cn(ITEM, "justify-between")}
+                    >
+                      {t("wave.view")}
+                      <ChevronRightIcon className="size-3 text-dim" />
+                    </ContextMenu.SubmenuTrigger>
+                    <ContextMenu.Portal>
+                      <ContextMenu.Positioner
+                        className={POSITIONER}
+                        alignOffset={-4}
+                        sideOffset={2}
+                      >
+                        <ContextMenu.Popup className={POPUP}>
+                          <ContextMenu.RadioGroup
+                            value={menuKind}
+                            onValueChange={(value: RowKind) =>
+                              actions.setKind([menu.nslc], value)
+                            }
+                          >
+                            {VIEW_KINDS.map((item) => (
+                              <ContextMenu.RadioItem
+                                key={item.kind}
+                                value={item.kind}
+                                closeOnClick
+                                data-kind={item.kind}
+                                className={ITEM}
+                              >
+                                <span className={CHECK}>
+                                  <ContextMenu.RadioItemIndicator>
+                                    ✓
+                                  </ContextMenu.RadioItemIndicator>
+                                </span>
+                                {t(item.label)}
+                                <span className="ml-auto pl-4 font-mono text-dim">
+                                  {item.letter}
+                                </span>
+                              </ContextMenu.RadioItem>
+                            ))}
+                          </ContextMenu.RadioGroup>
+                        </ContextMenu.Popup>
+                      </ContextMenu.Positioner>
+                    </ContextMenu.Portal>
+                  </ContextMenu.SubmenuRoot>
+                  <ContextMenu.Separator className={SEPARATOR} />
+                  {(["P", "S"] as const).map((phase) => (
+                    <ContextMenu.Item
+                      key={phase}
+                      data-menu={`place-${phase}`}
+                      className={ITEM}
+                      disabled={menu.time === null || !menu.timeAxis || locked}
+                      title={locked ? t("events.busy") : undefined}
+                      onClick={() => {
+                        if (menu.time !== null) {
+                          picks.place(menu.nslc, phase, menu.time)
+                        }
+                      }}
+                    >
+                      {t(phase === "P" ? "wave.place_p" : "wave.place_s")}
+                    </ContextMenu.Item>
+                  ))}
+                  <ContextMenu.Separator className={SEPARATOR} />
+                  <ContextMenu.Item
+                    data-menu="up"
+                    className={ITEM}
+                    disabled={menuIndex <= 0}
+                    onClick={() => actions.moveRow(menu.nslc, -1)}
+                  >
+                    {t("wave.move_up")}
+                  </ContextMenu.Item>
+                  <ContextMenu.Item
+                    data-menu="down"
+                    className={ITEM}
+                    disabled={
+                      menuIndex < 0 || menuIndex >= storeRows.length - 1
+                    }
+                    onClick={() => actions.moveRow(menu.nslc, 1)}
+                  >
+                    {t("wave.move_down")}
+                  </ContextMenu.Item>
+                  <ContextMenu.Separator className={SEPARATOR} />
+                  <ContextMenu.Item
+                    data-menu="helicorder"
+                    className={ITEM}
+                    onClick={() => actions.showInHelicorder(menu.nslc)}
+                  >
+                    {t("wave.show_helicorder")}
+                  </ContextMenu.Item>
+                  <ContextMenu.Item
+                    data-menu="map"
+                    className={ITEM}
+                    onClick={() =>
+                      actions.showOnMap(
+                        typeof menuStation?.lat === "number" &&
+                          typeof menuStation.lon === "number"
+                          ? { lat: menuStation.lat, lon: menuStation.lon }
+                          : null
+                      )
+                    }
+                  >
+                    {t("wave.show_map")}
+                  </ContextMenu.Item>
+                  <ContextMenu.Separator className={SEPARATOR} />
+                  <ContextMenu.Item
+                    data-menu="remove"
+                    className={ITEM}
+                    onClick={() => actions.removeRows([menu.nslc])}
+                  >
+                    {t("wave.remove_row")}
+                  </ContextMenu.Item>
+                </>
+              ) : null}
+            </ContextMenu.Popup>
+          </ContextMenu.Positioner>
+        </ContextMenu.Portal>
+      </ContextMenu.Root>
+      <div className="flex h-5 shrink-0 border-t">
+        <div className="shrink-0 border-r" style={{ width: LABEL_PX }} />
+        <div
+          className="pointer-events-none relative h-full"
+          style={{ width: plotWidth }}
+        >
+          {(frame ? timeAxisTicks(frame.ticks, edges, plotWidth) : []).map(
+            (tick) => (
               <div
                 key={`${tick.t}-${tick.major ? "m" : "n"}`}
                 className={
@@ -1138,157 +1520,700 @@ export function WaveStage({
                   <span
                     data-ui="label"
                     data-tick
-                    className="absolute top-0 left-1 text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
+                    className="absolute top-0 left-1 font-mono text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
                   >
                     {tick.label}
                   </span>
                 ) : null}
               </div>
-            ))}
-          </div>
+            )
           )}
         </div>
-      </ContextMenu.Trigger>
-      <ContextMenu.Portal>
-        <ContextMenu.Positioner>
-          <ContextMenu.Popup
-            data-row-menu
-            className="z-50 min-w-40 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md"
-          >
-            {menuLabel ? (
-              <div className="px-2 py-1 text-xs text-muted-foreground">
-                {rowLabel(menuLabel)}
-              </div>
-            ) : null}
-            <ContextMenu.RadioGroup
-              value={menuKind}
-              onValueChange={(value: RowKind) => {
-                if (menuRow !== null) {
-                  onRowKind(menuRow, value)
-                }
-              }}
-            >
-              {(
-                [
-                  ["wave", t("wave.kind_wave")],
-                  ["spectrogram", t("wave.kind_spectrogram")],
-                  ["spectra", t("wave.kind_spectra")],
-                  ["particle_motion", t("wave.kind_particle")],
-                ] as const
-              ).map(([value, label]) => (
-                <ContextMenu.RadioItem
-                  key={value}
-                  value={value}
-                  closeOnClick
-                  data-kind={value}
-                  className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-muted"
-                >
-                  <span className="w-3 text-center">
-                    <ContextMenu.RadioItemIndicator>✓</ContextMenu.RadioItemIndicator>
-                  </span>
-                  {label}
-                </ContextMenu.RadioItem>
-              ))}
-            </ContextMenu.RadioGroup>
-            {rowCount > 1 ? (
-              <>
-                <ContextMenu.Separator className="my-1 h-px bg-border" />
-                <ContextMenu.Item
-                  data-kind-all
-                  className="cursor-default rounded-md py-1.5 pr-2 pl-7 text-sm outline-none data-highlighted:bg-muted"
-                  onClick={() => onRowKind(null, menuKind)}
-                >
-                  {t("wave.kind_apply_all")}
-                </ContextMenu.Item>
-              </>
-            ) : null}
-            <ContextMenu.Separator className="my-1 h-px bg-border" />
-            <ContextMenu.Item
-              data-menu="helicorder"
-              className="cursor-default rounded-md py-1.5 pr-2 pl-7 text-sm whitespace-nowrap outline-none data-highlighted:bg-muted"
-              onClick={() => {
-                if (menuRow !== null) {
-                  onOpenHelicorder(menuRow)
-                }
-              }}
-            >
-              {t("wave.open_helicorder")}
-            </ContextMenu.Item>
-            {canRemove ? (
-              <ContextMenu.Item
-                data-menu="remove"
-                className="cursor-default rounded-md py-1.5 pr-2 pl-7 text-sm whitespace-nowrap outline-none data-highlighted:bg-muted"
-                onClick={() => {
-                  if (menuRow !== null) {
-                    onRemoveRow(menuRow)
-                  }
-                }}
-              >
-                {t("wave.remove_row")}
-              </ContextMenu.Item>
-            ) : null}
-          </ContextMenu.Popup>
-        </ContextMenu.Positioner>
-      </ContextMenu.Portal>
-      </ContextMenu.Root>
+      </div>
     </div>
   )
 }
 
-function axisTicks(
-  frame: Frame | null,
-  edges: { left: number; span: number },
-  plotWidth: number
-): {
-  t: number
-  major: boolean
-  at: number
+/**
+ * One row's read state while a job runs (DESIGN.md "Read heads"): the parts
+ * the engine has not read are drawn at 70% (a 30% veil of the plot
+ * background, which is what dimming the canvas did), and the head is a 1 px
+ * accent line at the reported position. It sits right above the canvas and
+ * under every mark. It moves only when a notice moves it; `moving` allows a
+ * 120 ms slide then (none while live or while the view moves, where it would
+ * trail the traces, and none under reduced motion).
+ */
+function ReadOverlay({
+  label,
+  read,
+  top,
+  rowPx,
+  moving,
+}: {
   label: string
-  showLabel: boolean
-}[] {
-  if (!frame || !(edges.span > 0)) {
-    return []
-  }
-  const placed = frame.ticks.flatMap((tick) => {
-    const at = ((tick.t - edges.left) / edges.span) * 100
-    if (at < 0 || at > 92) {
-      return []
-    }
-    return [{ tick, at, x: (at / 100) * plotWidth + 4 }]
-  })
-  const keep =
-    plotWidth > 0
-      ? keptTickLabels(
-          placed.map((item) => ({ x: item.x, text: item.tick.label ?? "" }))
-        )
-      : placed.map((item) => (item.tick.label ?? "") !== "")
-  return placed.map((item, index) => ({
-    t: item.tick.t,
-    major: item.tick.major,
-    at: item.at,
-    label: item.tick.label ?? "",
-    showLabel: keep[index] === true,
-  }))
+  read: ReadRow
+  top: number
+  rowPx: number
+  moving: boolean
+}) {
+  const motion = moving
+    ? "transition-[left,width] duration-[120ms] ease-linear motion-reduce:transition-none"
+    : undefined
+  return (
+    <div
+      data-row-state={read.state}
+      data-read-row={label}
+      data-station={read.station}
+      className="pointer-events-none absolute inset-x-0"
+      style={{ top, height: rowPx }}
+    >
+      {read.dims.map((span) => (
+        <div
+          key={span.left === 0 ? "lead" : "tail"}
+          data-read-dim
+          className={cn("absolute inset-y-0 bg-background opacity-30", motion)}
+          style={{ left: `${span.left}%`, width: `${span.width}%` }}
+        />
+      ))}
+      {read.head !== null ? (
+        <div
+          data-read-head
+          data-station={read.station}
+          className={cn("absolute inset-y-0 w-px bg-accent", motion)}
+          style={{ left: `${read.head}%` }}
+        />
+      ) : null}
+    </div>
+  )
 }
 
-function spectroReadout(
-  fMax: number,
-  copy: SpectroCopy | null,
-  time: number,
-  fraction: number
-): string {
-  const hz = fraction * fMax
-  const db = copy ? spectroCell(copy, time, fraction).db : null
-  const freq = Number.isFinite(hz) ? `${hz.toFixed(2)} Hz` : "\u2014"
-  const power = db === null ? "\u2014" : `${db.toFixed(1)} dB`
-  return ` ${freq} ${power}`
+/**
+ * Isolated crosshair overlay subscribed to `cursor` so horizontal pointer
+ * movement does not re-render `WaveStage` or any row/pick overlays.
+ */
+function CrosshairLayer({
+  rows,
+  first,
+  last,
+  rowPx,
+  edges,
+}: {
+  rows: Row[]
+  first: number
+  last: number
+  rowPx: number
+  edges: Edges
+}) {
+  const cursor = useWorkspace((state) => state.cursor)
+  if (!cursor || !Number.isFinite(cursor.t) || !(edges.span > 0)) {
+    return null
+  }
+  const crossX = ((cursor.t - edges.left) / edges.span) * 100
+  if (crossX < 0 || crossX > 100) {
+    return null
+  }
+  const end = Math.min(rows.length - 1, last)
+  const items = []
+  for (let index = Math.max(0, first); index <= end; index++) {
+    const row = rows[index]
+    if (row && row.mode !== "xy") {
+      items.push(
+        <div
+          key={`cross-${index}-${row.label}`}
+          data-crosshair
+          className="pointer-events-none absolute z-[5] w-px bg-foreground/50"
+          style={{ top: index * rowPx, height: rowPx, left: `${crossX}%` }}
+        />
+      )
+    }
+  }
+  return <>{items}</>
+}
+
+/** Marks of one visible row: coverage captions, picks, arrivals and axes chrome. */
+function RowOverlay({
+  row,
+  index,
+  top,
+  rowPx,
+  plotWidth,
+  edges,
+  placed,
+  captionText,
+  marks,
+  autoPicks,
+  hovered,
+  selected,
+  preview,
+  stale,
+  locale,
+}: {
+  row: Row
+  index: number
+  top: number
+  rowPx: number
+  plotWidth: number
+  edges: Edges
+  placed: {
+    caption: CoverageCaption
+    left: number
+    width: number
+    t0: number
+  }[]
+  captionText: (caption: CoverageCaption) => string
+  /** The workspace picks of this row's station. */
+  marks: WaveMark[]
+  /** Live auto-monitor P/S picks of this row's station. */
+  autoPicks: MonitorPickItem[]
+  hovered: string | null
+  selected: string | null
+  preview: { id: string; time: number } | null
+  stale: boolean
+  locale: Locale
+}) {
+  if (row.mode === "xy") {
+    return (
+      <XyChrome
+        row={row}
+        index={index}
+        rowTop={top}
+        rowH={rowPx}
+        plotWidth={plotWidth}
+        locale={locale}
+      />
+    )
+  }
+  const shown = preview
+    ? marks.map((mark) =>
+        mark.id === preview.id ? { ...mark, time: preview.time } : mark
+      )
+    : marks
+  const laid = markerLayout(row, shown, edges)
+  const visibleAutoPicks =
+    edges.span > 0 && autoPicks.length > 0
+      ? autoPicks.flatMap((pick) => {
+          const leftPercent = ((pick.time - edges.left) / edges.span) * 100
+          if (leftPercent < 0 || leftPercent > 100) {
+            return []
+          }
+          if (
+            shown.some(
+              (m) => m.phase === pick.phase && Math.abs(m.time - pick.time) <= 0.5
+            )
+          ) {
+            return []
+          }
+          return [{ pick, leftPercent }]
+        })
+      : []
+  const band = { top, height: rowPx }
+  return (
+    <>
+      {placed.map((item) => (
+        <div
+          key={`cov-${item.caption}-${item.t0}`}
+          data-coverage-label
+          className={cn(
+            "pointer-events-none absolute flex items-center justify-center text-[11px] whitespace-nowrap",
+            item.caption === "failed" ? "text-danger" : "text-muted-foreground"
+          )}
+          style={{ ...band, left: `${item.left}%`, width: `${item.width}%` }}
+        >
+          {captionText(item.caption)}
+        </div>
+      ))}
+      {row.mode === "spectrogram" && row.grid ? (
+        <>
+          {freqTickPlaces(row.grid.freqTicks, row.grid.fMax, rowPx).map(
+            (place) => (
+              <span
+                key={`f-${place.text}`}
+                data-ui="label"
+                data-freq
+                className="pointer-events-none absolute left-1 z-[5] rounded-sm bg-black/55 px-0.5 font-mono text-[10px] leading-[12px] whitespace-nowrap text-white"
+                style={{
+                  top: top + place.top * rowPx,
+                  transform: "translateY(-50%)",
+                }}
+              >
+                {place.text}
+              </span>
+            )
+          )}
+          {rowPx >= 48 &&
+          Number.isFinite(row.grid.dbMin) &&
+          Number.isFinite(row.grid.dbMax) ? (
+            <div
+              data-spectro-scale
+              aria-hidden
+              className="pointer-events-none absolute right-1 z-[5] flex items-stretch gap-1 py-1"
+              style={band}
+            >
+              <div className="flex flex-col justify-between text-right font-mono text-[9px] leading-none text-white">
+                <span className="rounded-sm bg-black/55 px-0.5">
+                  {Math.round(row.grid.dbMax)} dB
+                </span>
+                <span className="rounded-sm bg-black/55 px-0.5">
+                  {Math.round(row.grid.dbMin)}
+                </span>
+              </div>
+              <span
+                className="w-1.5 rounded-[1px] border border-white/25"
+                style={{ backgroundImage: INFERNO_GRADIENT }}
+              />
+            </div>
+          ) : null}
+        </>
+      ) : null}
+      {visibleAutoPicks.map(({ pick, leftPercent }) => {
+        const color = phaseColor(pick.phase)
+        const associated = pick.auto_id !== null
+        const filled = associated && pick.nslc === row.label
+        const opacity = associated ? 1 : 0.85
+        return (
+          <div
+            key={pick.id}
+            data-auto-pick={pick.phase}
+            data-auto-pick-id={pick.id}
+            data-associated={associated ? "true" : "false"}
+            className="pointer-events-none absolute z-[2]"
+            style={{
+              ...band,
+              left: `${leftPercent}%`,
+            }}
+          >
+            <span
+              className="absolute inset-y-0"
+              style={
+                associated
+                  ? {
+                      left: 0,
+                      width: 1,
+                      backgroundColor: color,
+                      opacity,
+                    }
+                  : {
+                      left: 0,
+                      width: 0,
+                      borderLeft: `1px dashed ${color}`,
+                      opacity,
+                    }
+              }
+            />
+            <span
+              className="absolute top-[2px] left-[3px] rounded-[2px] px-[3px] font-mono text-[10px] leading-[13px] font-semibold whitespace-nowrap"
+              style={{
+                opacity,
+                ...(filled
+                  ? {
+                      backgroundColor: color,
+                      color: "var(--background)",
+                      border: `1px solid ${color}`,
+                    }
+                  : {
+                      backgroundColor: "var(--background)",
+                      color,
+                      border: `1px solid ${color}`,
+                    }),
+              }}
+            >
+              {pick.phase}
+            </span>
+          </div>
+        )
+      })}
+      {laid.map((mark) =>
+        mark.kind === "pick" ? (
+          <PickMark
+            key={`pick-${mark.pick.id}`}
+            mark={mark.pick}
+            leftPercent={mark.leftPercent}
+            band={band}
+            ink={mark.ink}
+            highlighted={hovered === mark.pick.id}
+            selected={selected === mark.pick.id}
+          />
+        ) : (
+          <div
+            key={`arr-${mark.phase}-${mark.time}`}
+            data-arrival={mark.phase}
+            data-stale={stale ? "true" : "false"}
+            className="pointer-events-none absolute z-[2] border-l border-dashed"
+            style={{
+              ...band,
+              left: `${mark.leftPercent}%`,
+              borderColor: phaseColor(mark.phase),
+              opacity: stale ? 0.4 : 0.9,
+            }}
+          >
+            {mark.showLabel ? (
+              <span
+                className="absolute bottom-[3px] left-[3px] font-mono text-[10px] leading-none"
+                style={{ color: phaseColor(mark.phase) }}
+              >
+                {mark.phase}
+              </span>
+            ) : null}
+          </div>
+        )
+      )}
+    </>
+  )
+}
+
+/**
+ * One pick marker (docs/DESIGN.md, "Workspace", Display): the current
+ * event's in its phase colour, another event's at 45% opacity with the event
+ * number (`P·2`), an unassociated one as a grey dashed line (`P?`). The label
+ * is filled on the channel the pick was made on, outlined on the station's
+ * other rows. The hovered pick is thicker; the selected one has a ring.
+ */
+function PickMark({
+  mark,
+  leftPercent,
+  band,
+  ink,
+  highlighted,
+  selected,
+}: {
+  mark: WaveMark
+  leftPercent: number
+  band: { top: number; height: number }
+  ink: "filled" | "outlined"
+  highlighted: boolean
+  selected: boolean
+}) {
+  const color = markColor(mark)
+  const filled = highlighted || ink === "filled"
+  const dashed = mark.owner === "unassociated"
+  const width = highlighted ? 3 : 1
+  // On the children, not the zero-width box: over the WebGL canvas WebKit
+  // composites that box apart and draws its overflowing children unfaded.
+  const opacity = mark.owner === "other" ? 0.45 : 1
+  return (
+    <div
+      data-pick={mark.phase}
+      data-pick-id={mark.id}
+      data-owner={mark.owner}
+      data-event-number={mark.number ?? undefined}
+      data-ink={ink}
+      data-highlighted={highlighted ? "true" : "false"}
+      data-selected={selected ? "true" : "false"}
+      className={cn(
+        "pointer-events-none absolute",
+        selected ? "z-[4]" : mark.owner === "current" ? "z-[3]" : "z-[2]"
+      )}
+      style={{
+        ...band,
+        left: `${leftPercent}%`,
+      }}
+    >
+      <span
+        data-pick-line={dashed ? "dashed" : "solid"}
+        className="absolute inset-y-0"
+        style={
+          dashed
+            ? {
+                left: highlighted ? -1 : 0,
+                width: 0,
+                borderLeft: `${width}px dashed ${color}`,
+                opacity,
+              }
+            : {
+                left: highlighted ? -1 : 0,
+                width,
+                backgroundColor: color,
+                opacity,
+              }
+        }
+      />
+      <span
+        data-pick-label
+        className="absolute top-[2px] left-[3px] rounded-[2px] px-[3px] font-mono text-[10px] leading-[13px] font-semibold whitespace-nowrap"
+        style={{
+          opacity,
+          ...(filled
+            ? {
+                backgroundColor: color,
+                color: "var(--background)",
+                border: `1px solid ${color}`,
+              }
+            : {
+                border: `1px solid ${color}`,
+                color,
+                backgroundColor:
+                  "color-mix(in srgb, var(--background) 75%, transparent)",
+              }),
+          ...(selected
+            ? { outline: "1px solid var(--foreground)", outlineOffset: 1 }
+            : {}),
+        }}
+      >
+        {markLabel(mark)}
+      </span>
+    </div>
+  )
+}
+
+const POLARITIES: {
+  value: "Up" | "Down" | "Unknown"
+  label: string
+  glyph: string
+}[] = [
+  { value: "Up", label: "wave.polarity_up", glyph: "▲" },
+  { value: "Down", label: "wave.polarity_down", glyph: "▼" },
+  { value: "Unknown", label: "wave.polarity_unknown", glyph: "" },
+]
+
+function PickMenu({
+  target,
+  locked,
+  locale,
+  onSwitch,
+}: {
+  target: Extract<MenuTarget, { kind: "pick" }>
+  locked: boolean
+  locale: Locale
+  onSwitch: (eventId: string) => void
+}) {
+  const picks = usePickCommands()
+  const t = (key: string) => translate(locale, key)
+  const mark = target.mark
+  const id = mark.id
+  const owner =
+    mark.owner === "unassociated"
+      ? t("pick.unassociated")
+      : mark.owner === "other"
+        ? fill(t("pick.event"), { number: String(mark.number ?? "?") })
+        : null
+  return (
+    <>
+      <div className={cn(LABEL, "flex items-center gap-2")}>
+        <span
+          className="font-mono font-semibold"
+          style={{ color: markColor(mark) }}
+        >
+          {target.label}
+        </span>
+        <span className="font-mono">{rowLabel(mark.nslc)}</span>
+        {owner ? (
+          <span data-pick-owner className="ml-auto pl-2">
+            {owner}
+          </span>
+        ) : null}
+      </div>
+      {/* The engine refuses pick edits while a job runs. */}
+      {locked ? (
+        <div data-busy-reason className={LABEL}>
+          {t("events.busy")}
+        </div>
+      ) : null}
+      <ContextMenu.SubmenuRoot disabled={locked}>
+        <ContextMenu.SubmenuTrigger
+          data-menu="phase"
+          className={cn(ITEM, "justify-between")}
+        >
+          {t("wave.phase")}
+          <span className="flex items-center gap-1">
+            <span className="font-mono text-dim">{mark.phase}</span>
+            <ChevronRightIcon className="size-3 text-dim" />
+          </span>
+        </ContextMenu.SubmenuTrigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Positioner
+            className={POSITIONER}
+            alignOffset={-4}
+            sideOffset={2}
+          >
+            <ContextMenu.Popup className={POPUP}>
+              <ContextMenu.RadioGroup
+                value={mark.phase}
+                onValueChange={(value: Phase) => {
+                  if (value !== mark.phase) {
+                    picks.phase(id, value)
+                  }
+                }}
+              >
+                {(["P", "S"] as const).map((phase) => (
+                  <ContextMenu.RadioItem
+                    key={phase}
+                    value={phase}
+                    closeOnClick
+                    data-phase={phase}
+                    className={ITEM}
+                  >
+                    <span className={CHECK}>
+                      <ContextMenu.RadioItemIndicator>
+                        ✓
+                      </ContextMenu.RadioItemIndicator>
+                    </span>
+                    <span
+                      className="font-mono"
+                      style={{ color: phaseColor(phase) }}
+                    >
+                      {phase}
+                    </span>
+                  </ContextMenu.RadioItem>
+                ))}
+              </ContextMenu.RadioGroup>
+            </ContextMenu.Popup>
+          </ContextMenu.Positioner>
+        </ContextMenu.Portal>
+      </ContextMenu.SubmenuRoot>
+      <ContextMenu.SubmenuRoot disabled={locked}>
+        <ContextMenu.SubmenuTrigger
+          data-menu="polarity"
+          className={cn(ITEM, "justify-between")}
+        >
+          {t("wave.polarity")}
+          <ChevronRightIcon className="size-3 text-dim" />
+        </ContextMenu.SubmenuTrigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Positioner
+            className={POSITIONER}
+            alignOffset={-4}
+            sideOffset={2}
+          >
+            <ContextMenu.Popup className={POPUP}>
+              <ContextMenu.RadioGroup
+                value={target.polarity}
+                onValueChange={(value: "Up" | "Down" | "Unknown") =>
+                  picks.polarity(id, value)
+                }
+              >
+                {POLARITIES.map((item) => (
+                  <ContextMenu.RadioItem
+                    key={item.value}
+                    value={item.value}
+                    closeOnClick
+                    data-polarity={item.value}
+                    className={ITEM}
+                  >
+                    <span className={CHECK}>
+                      <ContextMenu.RadioItemIndicator>
+                        ✓
+                      </ContextMenu.RadioItemIndicator>
+                    </span>
+                    {t(item.label)}
+                    <span className="ml-auto pl-4 text-dim">{item.glyph}</span>
+                  </ContextMenu.RadioItem>
+                ))}
+              </ContextMenu.RadioGroup>
+            </ContextMenu.Popup>
+          </ContextMenu.Positioner>
+        </ContextMenu.Portal>
+      </ContextMenu.SubmenuRoot>
+      <ContextMenu.SubmenuRoot disabled={locked}>
+        <ContextMenu.SubmenuTrigger
+          data-menu="weight"
+          className={cn(ITEM, "justify-between")}
+        >
+          {t("wave.weight")}
+          <span className="flex items-center gap-1">
+            <span className="font-mono text-dim">{mark.weight}</span>
+            <ChevronRightIcon className="size-3 text-dim" />
+          </span>
+        </ContextMenu.SubmenuTrigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Positioner
+            className={POSITIONER}
+            alignOffset={-4}
+            sideOffset={2}
+          >
+            <ContextMenu.Popup className={POPUP}>
+              <ContextMenu.RadioGroup
+                value={mark.weight}
+                onValueChange={(value: number) => picks.weight(id, value)}
+              >
+                {[0, 1, 2, 3, 4].map((weight) => (
+                  <ContextMenu.RadioItem
+                    key={weight}
+                    value={weight}
+                    closeOnClick
+                    data-weight={weight}
+                    className={ITEM}
+                  >
+                    <span className={CHECK}>
+                      <ContextMenu.RadioItemIndicator>
+                        ✓
+                      </ContextMenu.RadioItemIndicator>
+                    </span>
+                    <span className="font-mono">{weight}</span>
+                  </ContextMenu.RadioItem>
+                ))}
+              </ContextMenu.RadioGroup>
+            </ContextMenu.Popup>
+          </ContextMenu.Positioner>
+        </ContextMenu.Portal>
+      </ContextMenu.SubmenuRoot>
+      <ContextMenu.Separator className={SEPARATOR} />
+      <ContextMenu.Item
+        data-menu="associate"
+        className={ITEM}
+        disabled={locked || mark.owner === "current"}
+        onClick={() => picks.associate(id)}
+      >
+        {t("pick.associate")}
+        <span className="ml-auto pl-4 font-mono text-dim">A</span>
+      </ContextMenu.Item>
+      <ContextMenu.Item
+        data-menu="unassociate"
+        className={ITEM}
+        disabled={locked || mark.owner === "unassociated"}
+        onClick={() => picks.unassociate(id)}
+      >
+        {t("pick.unassociate")}
+        <span className="ml-auto pl-4 font-mono text-dim">U</span>
+      </ContextMenu.Item>
+      {mark.owner === "other" && mark.eventId !== null ? (
+        <ContextMenu.Item
+          data-menu="switch-event"
+          className={ITEM}
+          disabled={locked}
+          onClick={() => {
+            if (mark.eventId !== null) {
+              onSwitch(mark.eventId)
+            }
+          }}
+        >
+          {fill(t("pick.switch_event"), {
+            number: String(mark.number ?? "?"),
+          })}
+        </ContextMenu.Item>
+      ) : null}
+      <ContextMenu.Separator className={SEPARATOR} />
+      <ContextMenu.Item
+        data-menu="delete-pick"
+        className={cn(ITEM, "text-danger")}
+        disabled={locked}
+        onClick={() => picks.remove(id)}
+      >
+        {t("wave.delete_pick")}
+      </ContextMenu.Item>
+    </>
+  )
 }
 
 function xyReadout(
   locale: Locale,
   xy: XyAxes,
-  hit: { x: number; y: number } | null
+  x: number,
+  localY: number,
+  plotWidth: number,
+  rowPx: number
 ): string {
+  const rect = xyPlotRect(
+    xy.kind === "particle" ? "particle" : "spectra",
+    plotWidth,
+    rowPx
+  )
+  const hit = xyFromPointer(x, localY, rect, {
+    xMin: xy.xMin,
+    xMax: xy.xMax,
+    yMin: xy.yMin,
+    yMax: xy.yMax,
+    xLog: xy.xLog,
+  })
   const xText = hit ? formatValue(hit.x) : "—"
   const yText = hit ? formatValue(hit.y) : "—"
   return `${translate(locale, xy.xLabel)} ${xText}  ${translate(locale, xy.yLabel)} ${yText}`
@@ -1297,24 +2222,22 @@ function xyReadout(
 function XyChrome({
   row,
   index,
-  rowCount,
+  rowTop,
+  rowH,
   plotWidth,
-  plotHeight,
   locale,
 }: {
   row: Row
   index: number
-  rowCount: number
+  rowTop: number
+  rowH: number
   plotWidth: number
-  plotHeight: number
   locale: Locale
 }) {
   const xy = row.xy
-  if (row.mode !== "xy" || !xy || rowCount <= 0) {
+  if (row.mode !== "xy" || !xy || !(rowH > 0) || !(plotWidth > 0)) {
     return null
   }
-  const rowH = plotHeight / rowCount
-  const rowTop = index * rowH
   const t = (key: string) => translate(locale, key)
   if (row.count === 0) {
     const text =
@@ -1375,11 +2298,7 @@ function XyChrome({
         data-xy-title="x"
         data-xy-row={index}
         className="pointer-events-none absolute text-center text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
-        style={{
-          top: rowTop + rowH - 13,
-          left: rect.left,
-          width: rect.width,
-        }}
+        style={{ top: rowTop + rowH - 13, left: rect.left, width: rect.width }}
       >
         {t(xy.xLabel)}
       </span>
@@ -1389,7 +2308,7 @@ function XyChrome({
           data-ui="label"
           data-xy-tick="x"
           data-xy-row={index}
-          className="pointer-events-none absolute h-3 text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+          className="pointer-events-none absolute h-3 font-mono text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
           style={{
             top: rowTop + tick.y,
             left: tick.x,
@@ -1405,7 +2324,7 @@ function XyChrome({
           data-ui="label"
           data-xy-tick="y"
           data-xy-row={index}
-          className="pointer-events-none absolute h-3 text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+          className="pointer-events-none absolute h-3 font-mono text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
           style={{
             top: rowTop + tick.y,
             left: tick.x,
