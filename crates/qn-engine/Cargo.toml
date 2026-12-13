@@ -19,6 +19,7 @@ qn-velocity.workspace = true
 qn-locate.workspace = true
 qn-picker.workspace = true
 qn-pipeline.workspace = true
+qn-report.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

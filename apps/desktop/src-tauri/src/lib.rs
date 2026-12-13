@@ -555,6 +555,24 @@ impl Shell {
         open_in_file_manager(&dir)
     }
 
+    pub(crate) fn render_report_png(
+        &self,
+        theme: &str,
+        tz_offset_secs: i32,
+    ) -> Result<Vec<u8>, String> {
+        let parsed_theme = match theme {
+            "light" => qn_engine::ReportTheme::Light,
+            _ => qn_engine::ReportTheme::Dark,
+        };
+        let ver = env!("CARGO_PKG_VERSION");
+        let display_ver = ver
+            .split_once('-')
+            .map(|(_, pre)| pre.to_string())
+            .unwrap_or_else(|| ver.to_string());
+        self.engine
+            .render_report_png(parsed_theme, tz_offset_secs, display_ver)
+    }
+
     pub(crate) fn load_mseed(
         &self,
         paths: Vec<PathBuf>,
@@ -2121,6 +2139,54 @@ fn open_auto_events_dir(
 }
 
 #[tauri::command]
+async fn render_report_png(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    theme: String,
+    tz_offset_secs: i32,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    let shell = hub.shell_for(window.label())?;
+    let png = tokio::task::spawn_blocking(move || shell.render_report_png(&theme, tz_offset_secs))
+        .await
+        .map_err(|err| format!("report task failed: {err}"))??;
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+#[tauri::command]
+async fn save_report_png(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    theme: String,
+    tz_offset_secs: i32,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let shell = hub.shell_for(window.label())?;
+    let png = tokio::task::spawn_blocking(move || shell.render_report_png(&theme, tz_offset_secs))
+        .await
+        .map_err(|err| format!("report task failed: {err}"))??;
+    let file_name = default_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "quakeneko-report.png".into());
+    let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+    app.run_on_main_thread(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Save Location Report Image")
+            .add_filter("PNG Image", &["png"])
+            .set_file_name(&file_name)
+            .save_file();
+        let _ = tx.send(picked);
+    })
+    .map_err(|err| err.to_string())?;
+    let Some(path) = rx.recv().map_err(|err| err.to_string())? else {
+        return Ok(None);
+    };
+    std::fs::write(&path, &png).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[tauri::command]
 fn log_dir() -> Option<String> {
     logging::active_dir().map(|dir| dir.display().to_string())
 }
@@ -2557,6 +2623,8 @@ pub fn run() {
             frame_drawn,
             monitor_command,
             open_auto_events_dir,
+            render_report_png,
+            save_report_png,
             log_dir,
             open_log_dir,
             open_file_window,

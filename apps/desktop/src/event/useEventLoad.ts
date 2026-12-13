@@ -53,7 +53,7 @@ export function useEventLoad(): void {
       const window = loadWindow(event)
       if (window) {
         load.windowSet = true
-        store.actions.setWindow(
+        store.actions.enterEventWindow(
           { kind: "fixed", t0: window.t0, t1: window.t1 },
           { push: true, now: now() }
         )

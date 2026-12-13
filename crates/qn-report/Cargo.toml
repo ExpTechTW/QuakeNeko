@@ -1,0 +1,12 @@
+[package]
+name = "qn-report"
+description = "Pure-Rust headless seismological location share-image renderer (PNG)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+tiny-skia.workspace = true
+ttf-parser.workspace = true

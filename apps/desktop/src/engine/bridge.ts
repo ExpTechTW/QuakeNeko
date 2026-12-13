@@ -5,6 +5,7 @@ import type {
   EventCommand,
   HelicorderSpec,
   MonitorCommand,
+  ReportTheme,
   SourceProtocol,
   SourceTestResult,
   ViewportSpec,
@@ -162,6 +163,30 @@ export class BridgeEngine implements EngineClient {
 
   openAutoEventsDir(): Promise<void> {
     return this.call("open_auto_events_dir", {})
+  }
+
+  async renderReportPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number
+  ): Promise<string> {
+    const value = await this.request("render_report_png", {
+      theme,
+      tzOffsetSecs,
+    })
+    return typeof value === "string" ? value : ""
+  }
+
+  async saveReportPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    defaultName?: string
+  ): Promise<string | null> {
+    const value = await this.request("save_report_png", {
+      theme,
+      tzOffsetSecs,
+      defaultName: defaultName ?? null,
+    })
+    return typeof value === "string" ? value : null
   }
 
   async logDir(): Promise<string | null> {

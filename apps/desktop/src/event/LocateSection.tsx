@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react"
-import { CheckIcon, CopyIcon, MapPinIcon } from "lucide-react"
+import { CheckIcon, CopyIcon, MapPinIcon, Share2Icon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
@@ -180,6 +180,17 @@ export function LocateSection({
               ) : (
                 <CopyIcon className="size-3" />
               )}
+            </Button>
+            <Button
+              data-ui="control"
+              data-origin-share
+              size="icon-xs"
+              variant="ghost"
+              aria-label={t("share.button")}
+              title={t("share.button")}
+              onClick={() => actions.openModal({ kind: "share_report" })}
+            >
+              <Share2Icon className="size-3" />
             </Button>
           </div>
         ) : null}

@@ -27,6 +27,8 @@ export interface EventActions {
   run: (action: ConfirmAction) => void
   send: (action: ConfirmAction) => void
   command: (cmd: EventCommand) => void
+  /** Returns to live mode, automatically exiting any opened event and restoring pre-event channels & span. */
+  returnToLive: () => void
   sequence: (cmds: EventCommand[]) => Promise<void>
 }
 

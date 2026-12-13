@@ -56,6 +56,7 @@ import {
   activeRowKind,
   commandFor,
   defaultWorkspace,
+  groupStationRows,
   loadWorkspace,
   nslcKey,
   WorkspaceStore,
@@ -356,11 +357,12 @@ export function WorkspaceProvider({
           const keys = chosen.map((c) => nslcKey(c))
           store.update((state) => {
             const kind = activeRowKind(state.rows)
+            const rows = groupStationRows(keys.map((nslc) => ({ nslc, kind })))
             return {
               ...state,
-              rows: keys.map((nslc) => ({ nslc, kind })),
-              selection: keys.length > 0 ? [keys[0]] : [],
-              anchor: keys[0] ?? null,
+              rows,
+              selection: rows.length > 0 ? [rows[0].nslc] : [],
+              anchor: rows[0]?.nslc ?? null,
               window:
                 Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0
                   ? { kind: "fixed", t0, t1 }
@@ -380,11 +382,12 @@ export function WorkspaceProvider({
           const keys = chosen.map((c) => nslcKey(c))
           store.update((state) => {
             const kind = activeRowKind(state.rows)
+            const rows = groupStationRows(keys.map((nslc) => ({ nslc, kind })))
             return {
               ...state,
-              rows: keys.map((nslc) => ({ nslc, kind })),
-              selection: keys.length > 0 ? [keys[0]] : [],
-              anchor: keys[0] ?? null,
+              rows,
+              selection: rows.length > 0 ? [rows[0].nslc] : [],
+              anchor: rows[0]?.nslc ?? null,
               window:
                 t0 !== null &&
                 t1 !== null &&
@@ -500,6 +503,24 @@ export function WorkspaceProvider({
         send(action)
       },
       command,
+      returnToLive: () => {
+        const cur = sessions.getState().event
+        const ws = store.getState()
+        const inEvent =
+          ws.savedRows !== null ||
+          ws.savedWindow !== null ||
+          (cur !== null &&
+            (cur.auto_id !== null ||
+              cur.reference !== null ||
+              cur.path !== null ||
+              cur.origin !== null ||
+              cur.picks.length > 0))
+        if (inEvent) {
+          intent.current = { kind: "new_event" }
+          command({ type: "new_event" })
+        }
+        store.actions.goLive()
+      },
       sequence: async (cmds) => {
         for (const cmd of cmds) {
           await engine.event(cmd).catch(() => undefined)

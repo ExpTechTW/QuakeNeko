@@ -71,6 +71,7 @@ export type Modal =
   | { kind: "shortcuts" }
   | { kind: "confirm"; then: ConfirmAction }
   | { kind: "delete_auto"; event: AutoEventItem }
+  | { kind: "share_report"; waitAutoId?: string }
 
 export interface TopState {
   tab: TopTab
@@ -118,6 +119,8 @@ export interface Prefs {
   pickDisplay: PickDisplay
   spectroPalette: SpectroPalette
   spectroDb: SpectroDbRange
+  /** Default live waveform window span (seconds) used on startup. */
+  startupSpanS: number
 }
 
 export interface Cursor {
@@ -133,6 +136,12 @@ export interface WorkspaceState {
    * Transient — never persisted over the user's channels.
    */
   savedRows: WaveRow[] | null
+  /**
+   * User's time window captured before opening an event so exiting the event
+   * restores their exact pre-event span (e.g. 10m / 1h live spectrogram).
+   * Transient — never persisted over the user's window.
+   */
+  savedWindow: TimeWindow | null
   /** Selected rows, always in row order. */
   selection: string[]
   /** Where a range selection starts. */
@@ -168,8 +177,11 @@ export const HISTORY_MAX = 50
 export const MIN_SPAN_S = 0.5
 export const MAX_SPAN_S = 2 * 86400
 export const BOX_MIN_S = 0.5
-// Real traces lag by about a minute, so a short live span would look empty.
-export const DEFAULT_LIVE_SPAN_S = 300
+// Default live startup window: 10 minutes.
+export const DEFAULT_LIVE_SPAN_S = 600
+export const STARTUP_SPAN_PRESETS = [
+  60, 180, 300, 600, 900, 1800, 3600, 7200,
+] as const
 export const TOP_MIN_FRACTION = 0.15
 export const TOP_MAX_FRACTION = 0.85
 export const LINE_SECONDS = [300, 600, 900, 1800, 3600]
@@ -217,6 +229,7 @@ export function defaultWorkspace(): WorkspaceState {
   return {
     rows: defaultRows(),
     savedRows: null,
+    savedWindow: null,
     selection: [],
     anchor: null,
     window: { kind: "live", span_s: DEFAULT_LIVE_SPAN_S },
@@ -253,6 +266,7 @@ export function defaultWorkspace(): WorkspaceState {
       pickDisplay: "all",
       spectroPalette: "inferno",
       spectroDb: { ...DEFAULT_SPECTRO_DB },
+      startupSpanS: DEFAULT_LIVE_SPAN_S,
     },
     cursor: null,
     selectedPick: null,
@@ -397,7 +411,66 @@ export function activeRowKind(rows: readonly WaveRow[]): RowKind {
   return best
 }
 
-/** Appends the channels not shown yet, in the given order. */
+function channelComponentRank(cha: string): number {
+  const last = cha.at(-1)?.toUpperCase() ?? ""
+  if (last === "Z") {
+    return 0
+  }
+  if (last === "N" || last === "1") {
+    return 1
+  }
+  if (last === "E" || last === "2") {
+    return 2
+  }
+  return 3
+}
+
+/** Ordering among components of the same station: net, loc, band, Z -> N/1 -> E/2. */
+function compareStationComponent(a: string, b: string): number {
+  const [na = "", , la = "", ca = ""] = a.split(".")
+  const [nb = "", , lb = "", cb = ""] = b.split(".")
+  return (
+    na.localeCompare(nb) ||
+    la.localeCompare(lb) ||
+    ca.slice(0, -1).localeCompare(cb.slice(0, -1)) ||
+    channelComponentRank(ca) - channelComponentRank(cb) ||
+    ca.localeCompare(cb)
+  )
+}
+
+/**
+ * Groups channels sharing the same station name together in canonical
+ * three-component order (`Z`, `N`/`1`, `E`/`2`), preserving the first-appearance
+ * order of distinct stations.
+ */
+export function groupStationRows(rows: WaveRow[]): WaveRow[] {
+  if (rows.length <= 1) {
+    return rows
+  }
+  const order: string[] = []
+  const buckets = new Map<string, WaveRow[]>()
+  for (const row of rows) {
+    const sta = row.nslc.split(".")[1] || row.nslc
+    let group = buckets.get(sta)
+    if (!group) {
+      group = []
+      buckets.set(sta, group)
+      order.push(sta)
+    }
+    group.push(row)
+  }
+  const grouped: WaveRow[] = []
+  for (const sta of order) {
+    const group = buckets.get(sta)!
+    if (group.length > 1) {
+      group.sort((a, b) => compareStationComponent(a.nslc, b.nslc))
+    }
+    grouped.push(...group)
+  }
+  return grouped
+}
+
+/** Adds channels not shown yet, grouping three components of the same station together. */
 function addRows(
   state: WorkspaceState,
   nslcs: string[],
@@ -415,7 +488,13 @@ function addRows(
   if (added.length === 0) {
     return state
   }
-  return { ...state, rows: [...state.rows, ...added] }
+  const rows = groupStationRows([...state.rows, ...added])
+  const selected = new Set(state.selection)
+  const selection =
+    selected.size > 1
+      ? rows.filter((row) => selected.has(row.nslc)).map((row) => row.nslc)
+      : state.selection
+  return { ...state, rows, selection }
 }
 
 function removeRows(state: WorkspaceState, nslcs: string[]): WorkspaceState {
@@ -600,22 +679,48 @@ function setWindow(
 }
 
 function restoreSavedRows(state: WorkspaceState): WorkspaceState {
-  const saved = state.savedRows
-  if (!saved) {
+  const savedRows = state.savedRows
+  const savedWindow = state.savedWindow
+  if (!savedRows && !savedWindow) {
     return state
   }
-  const kept = new Set(saved.map((row) => row.nslc))
-  const selection = saved
+  const rows = savedRows ?? state.rows
+  const kept = new Set(rows.map((row) => row.nslc))
+  const selection = rows
     .filter((row) => state.selection.includes(row.nslc))
     .map((row) => row.nslc)
+  const window = savedWindow
+    ? savedWindow.kind === "live"
+      ? { kind: "live" as const, span_s: clampSpan(savedWindow.span_s) }
+      : savedWindow
+    : state.window
   return {
     ...state,
-    rows: saved,
+    rows,
     savedRows: null,
+    savedWindow: null,
+    window,
     selection,
     anchor:
       state.anchor !== null && kept.has(state.anchor) ? state.anchor : null,
   }
+}
+
+/**
+ * Switches the wave window to an opened event's scope, preserving the user's
+ * pre-event window in `savedWindow` (captured once per event session so
+ * hopping from event A to event B keeps the original live/fixed span intact).
+ */
+function enterEventWindow(
+  state: WorkspaceState,
+  next: TimeWindow,
+  options: { push?: boolean; now?: number } = {}
+): WorkspaceState {
+  const savedWindow = state.savedWindow ?? state.window
+  const updated = setWindow(state, next, options)
+  return updated.savedWindow === savedWindow
+    ? updated
+    : { ...updated, savedWindow }
 }
 
 /**
@@ -625,15 +730,17 @@ function restoreSavedRows(state: WorkspaceState): WorkspaceState {
  */
 function enterEventRows(state: WorkspaceState, nslcs: string[]): WorkspaceState {
   const savedRows = state.savedRows ?? state.rows
+  const savedWindow = state.savedWindow ?? state.window
   const kind = activeRowKind(state.rows)
   const seen = new Set<string>()
-  const rows: WaveRow[] = []
+  const deduped: WaveRow[] = []
   for (const nslc of nslcs) {
     if (!seen.has(nslc)) {
       seen.add(nslc)
-      rows.push({ nslc, kind })
+      deduped.push({ nslc, kind })
     }
   }
+  const rows = groupStationRows(deduped)
   const selection = rows
     .filter((row) => state.selection.includes(row.nslc))
     .map((row) => row.nslc)
@@ -641,6 +748,7 @@ function enterEventRows(state: WorkspaceState, nslcs: string[]): WorkspaceState 
     ...state,
     rows,
     savedRows,
+    savedWindow,
     selection,
     anchor:
       state.anchor !== null && seen.has(state.anchor) ? state.anchor : null,
@@ -657,19 +765,28 @@ function back(state: WorkspaceState): WorkspaceState {
     window: previous,
     history: state.history.slice(0, -1),
   }
-  return previous.kind === "live" ? restoreSavedRows(next) : next
+  if (previous.kind !== "live") {
+    return next
+  }
+  return restoreSavedRows({ ...next, savedWindow: null })
 }
 
-/** Follows now again with the current span and restores pre-event channels if saved. */
+/** Follows now again, restoring pre-event channels and pre-event span if saved. */
 function goLive(state: WorkspaceState): WorkspaceState {
+  const targetSpan = clampSpan(windowSpan(state.savedWindow ?? state.window))
+  const hadSavedWindow = state.savedWindow !== null
   const restored = restoreSavedRows(state)
-  if (restored.window.kind === "live") {
+  const next: TimeWindow = { kind: "live", span_s: targetSpan }
+  if (
+    restored.window.kind === "live" &&
+    restored.window.span_s === targetSpan
+  ) {
     return restored
   }
-  return navigate(restored, {
-    kind: "live",
-    span_s: clampSpan(windowSpan(restored.window)),
-  })
+  if (hadSavedWindow) {
+    return { ...restored, window: next }
+  }
+  return navigate(restored, next)
 }
 
 /**
@@ -837,11 +954,21 @@ function setPrefs(
   state: WorkspaceState,
   patch: Partial<Prefs>
 ): WorkspaceState {
-  if (patch.spectroDb) {
-    const nextDb = normalizeSpectroDb(patch.spectroDb, state.prefs.spectroDb)
+  let nextPatch = patch
+  if (patch.startupSpanS !== undefined) {
+    const clamped = Number.isFinite(patch.startupSpanS)
+      ? clampSpan(patch.startupSpanS)
+      : state.prefs.startupSpanS
+    nextPatch = { ...nextPatch, startupSpanS: clamped }
+  }
+  if (nextPatch.spectroDb) {
+    const nextDb = normalizeSpectroDb(
+      nextPatch.spectroDb,
+      state.prefs.spectroDb
+    )
     const cur = state.prefs.spectroDb
-    const normalizedPatch: Partial<Prefs> = {
-      ...patch,
+    nextPatch = {
+      ...nextPatch,
       spectroDb:
         nextDb.mode === cur.mode &&
         nextDb.min === cur.min &&
@@ -849,9 +976,8 @@ function setPrefs(
           ? cur
           : nextDb,
     }
-    return withSlice(state, "prefs", merge(state.prefs, normalizedPatch))
   }
-  return withSlice(state, "prefs", merge(state.prefs, patch))
+  return withSlice(state, "prefs", merge(state.prefs, nextPatch))
 }
 
 function setCursor(
@@ -935,6 +1061,7 @@ export const actions = {
   setKind,
   setAllKind,
   enterEventRows,
+  enterEventWindow,
   restoreSavedRows,
   select,
   selectAll,
@@ -1211,6 +1338,11 @@ function readPrefs(value: unknown, fallback: Prefs): Prefs {
         : undefined,
       fallback.spectroDb
     ),
+    startupSpanS:
+      typeof value.startupSpanS === "number" &&
+      Number.isFinite(value.startupSpanS)
+        ? clampSpan(value.startupSpanS)
+        : fallback.startupSpanS,
   }
 }
 
@@ -1230,16 +1362,13 @@ export function loadWorkspace(storage: KeyValueStore | null): WorkspaceState {
   if (!isRecord(raw)) {
     return base
   }
-  const liveSpan =
-    typeof raw.liveSpan === "number" && Number.isFinite(raw.liveSpan)
-      ? clampSpan(raw.liveSpan)
-      : DEFAULT_LIVE_SPAN_S
+  const prefs = readPrefs(raw.prefs, base.prefs)
   const filter = readFilter(raw.filter) ?? base.filter
   const lastFilter = readFilter(raw.lastFilter)
   return {
     ...base,
-    rows: readRows(raw.rows) ?? base.rows,
-    window: { kind: "live", span_s: liveSpan },
+    rows: groupStationRows(readRows(raw.rows) ?? base.rows),
+    window: { kind: "live", span_s: prefs.startupSpanS },
     filter,
     lastFilter:
       lastFilter && lastFilter.kind !== "none" ? lastFilter : base.lastFilter,
@@ -1248,7 +1377,7 @@ export function loadWorkspace(storage: KeyValueStore | null): WorkspaceState {
     eventPanel: readEventPanel(raw.eventPanel, base.eventPanel),
     heli: readHeli(raw.heli, base.heli),
     map: readMap(raw.map, base.map),
-    prefs: readPrefs(raw.prefs, base.prefs),
+    prefs,
     autoSeen: readSeen(raw.autoSeen),
   }
 }

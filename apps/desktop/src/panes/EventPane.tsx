@@ -5,6 +5,7 @@ import {
   ChevronRightIcon,
   CrosshairIcon,
   EllipsisIcon,
+  Share2Icon,
   SparklesIcon,
 } from "lucide-react"
 
@@ -74,6 +75,7 @@ const WAITING: EventView = emptyEventView({
 export function EventPane() {
   const { t } = useLocale()
   const mode = useAppMode()
+  const actions = useActions()
   const open = useWorkspace((state) => state.eventPanel.open)
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)
@@ -111,8 +113,24 @@ export function EventPane() {
       <div className="flex h-7 shrink-0 items-center gap-1 border-b px-2">
         <StateChip event={event} t={t} />
         <div className="min-w-0 flex-1" />
+        <Button
+          data-ui="control"
+          data-event-share
+          size="xs"
+          variant="ghost"
+          className="h-5 gap-1 px-1.5 text-[11px]"
+          disabled={view.origin === null}
+          title={
+            view.origin === null ? t("share.locate_first") : t("share.button")
+          }
+          onClick={() => actions.openModal({ kind: "share_report" })}
+        >
+          <Share2Icon className="size-3" />
+          <span>{t("share.button_short")}</span>
+        </Button>
         <EventMenu
           locked={locked}
+          hasOrigin={view.origin !== null}
           t={t}
           onHeader={() => setLastPlace("header")}
         />
@@ -408,10 +426,12 @@ function StateChip({ event, t }: { event: EventView | null; t: Translate }) {
 
 function EventMenu({
   locked,
+  hasOrigin,
   t,
   onHeader,
 }: {
   locked: boolean
+  hasOrigin: boolean
   t: Translate
   onHeader: () => void
 }) {
@@ -491,6 +511,15 @@ function EventMenu({
                 </Menu.Positioner>
               </Menu.Portal>
             </Menu.SubmenuRoot>
+            <Menu.Item
+              data-menu="share-image"
+              className={MENU_ITEM}
+              disabled={!hasOrigin}
+              title={!hasOrigin ? t("share.locate_first") : undefined}
+              onClick={() => actions.openModal({ kind: "share_report" })}
+            >
+              <span className="flex-1">{t("share.button")}</span>
+            </Menu.Item>
             <Menu.Separator className={MENU_SEPARATOR} />
             <Menu.Item
               data-menu="open-saved"

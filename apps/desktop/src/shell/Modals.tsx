@@ -30,7 +30,11 @@ import {
   useSessionSelector,
   useWorkspace,
 } from "@/state/provider.tsx"
-import type { ConfirmAction, SettingsTab } from "@/state/workspace.ts"
+import {
+  STARTUP_SPAN_PRESETS,
+  type ConfirmAction,
+  type SettingsTab,
+} from "@/state/workspace.ts"
 import type { AutoEventItem, EventCommand } from "@/engine/client.ts"
 import { dirtyNumbers } from "@/event/list.ts"
 import {
@@ -40,6 +44,7 @@ import {
   picksText,
   placeText,
 } from "@/monitor/format.ts"
+import { formatSpan } from "@/wave/span.ts"
 import { SpectroDbEditor } from "@/wave/SpectroDbControl.tsx"
 import {
   SPECTRO_PALETTES,
@@ -48,6 +53,7 @@ import {
 } from "@/wave/spectro.ts"
 import { cn } from "cn"
 import { MonitorSettingsSection } from "./MonitorSettings.tsx"
+import { ShareReportModal } from "./ShareReportModal.tsx"
 import { SourcesSettingsSection } from "./SourcesSettings.tsx"
 
 const ZONES: TimeZone[] = ["utc", "taipei"]
@@ -67,6 +73,8 @@ export function Modals() {
       return <ConfirmDiscard then={modal.then} />
     case "delete_auto":
       return <ConfirmDeleteAuto event={modal.event} />
+    case "share_report":
+      return <ShareReportModal waitAutoId={modal.waitAutoId} />
   }
 }
 
@@ -152,6 +160,8 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
   const actions = useActions()
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
   const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
+  const startupSpanS = useWorkspace((state) => state.prefs.startupSpanS)
+  const waveWindow = useWorkspace((state) => state.window)
   const ntp = useSessionSelector((state) => state.ntp)
   const version = useSessionSelector((state) => state.version)
   const saved = useSessionSelector(savedEventsOf)
@@ -292,7 +302,40 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
             <SourcesSettingsSection />
           ) : tab === "display" ? (
             <>
-              <Label>{t("settings.spectro_palette")}</Label>
+              <Label>{t("settings.startup_span")}</Label>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                {t("settings.startup_span_tip")}
+              </p>
+              <div
+                role="group"
+                aria-label={t("settings.startup_span")}
+                data-startup-span={startupSpanS}
+                className="mt-1.5 flex flex-wrap gap-1"
+              >
+                {STARTUP_SPAN_PRESETS.map((secs) => {
+                  const selected = Math.abs(startupSpanS - secs) < 1
+                  return (
+                    <Button
+                      key={secs}
+                      data-ui="control"
+                      data-startup-span-opt={secs}
+                      size="xs"
+                      variant={selected ? "secondary" : "ghost"}
+                      aria-pressed={selected}
+                      onClick={() => {
+                        actions.setPrefs({ startupSpanS: secs })
+                        if (waveWindow.kind === "live") {
+                          actions.setWindow({ kind: "live", span_s: secs })
+                        }
+                      }}
+                    >
+                      {formatSpan(secs, t)}
+                    </Button>
+                  )
+                })}
+              </div>
+              <div className="mt-4 border-t pt-3">
+                <Label>{t("settings.spectro_palette")}</Label>
               <p className="mt-0.5 text-[11px] text-muted-foreground">
                 {t("settings.spectro_palette_tip")}
               </p>
@@ -338,6 +381,7 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
                     </button>
                   )
                 })}
+              </div>
               </div>
               <div className="mt-4 border-t pt-3">
                 <Label>{t("wave.spectro_db")}</Label>

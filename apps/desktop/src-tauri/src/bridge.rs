@@ -256,6 +256,24 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             shell.open_auto_events_dir()?;
             Ok(Value::Null)
         }
+        "render_report_png" => {
+            use base64::Engine as _;
+            let theme: String = args
+                .get("theme")
+                .and_then(Value::as_str)
+                .unwrap_or("dark")
+                .to_string();
+            let tz_offset_secs: i32 = args
+                .get("tzOffsetSecs")
+                .or_else(|| args.get("tz_offset_secs"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32;
+            let png = shell.render_report_png(&theme, tz_offset_secs)?;
+            Ok(Value::String(
+                base64::engine::general_purpose::STANDARD.encode(png),
+            ))
+        }
+        "save_report_png" => Err("save_report_png is only available in the desktop app".into()),
         "log_dir" => Ok(crate::logging::active_dir()
             .map(|dir| Value::String(dir.display().to_string()))
             .unwrap_or(Value::Null)),

@@ -3,6 +3,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   FileTextIcon,
+  Share2Icon,
   XIcon,
   ZapIcon,
 } from "lucide-react"
@@ -46,7 +47,9 @@ export function RightColumn() {
   const events = useEventActions()
   const tab = useWorkspace((state) => state.eventPanel.tab)
   const collapsed = useWorkspace((state) => state.eventPanel.collapsed)
-  const hasSavedRows = useWorkspace((state) => state.savedRows !== null)
+  const hasSavedEvent = useWorkspace(
+    (state) => state.savedRows !== null || state.savedWindow !== null
+  )
   const autoSeen = useWorkspace((state) => state.autoSeen)
   const autoEvents = useSessionSelector((state) => state.autoEvents)
   const event = useSessionSelector((state) => state.event)
@@ -60,18 +63,17 @@ export function RightColumn() {
     collapsed || tab !== "locate" ? unreadAutoCount(autoEvents, autoSeen) : 0
 
   const canExitEvent =
-    hasSavedRows ||
+    hasSavedEvent ||
     (event !== null &&
       (event.auto_id !== null ||
         event.reference !== null ||
         event.path !== null))
 
   const exitEvent = () => {
-    events.open({ kind: "new_event" })
     if (mode === "live") {
-      actions.goLive()
+      events.returnToLive()
     } else {
-      actions.restoreSavedRows()
+      events.open({ kind: "new_event" })
     }
   }
 
@@ -195,6 +197,20 @@ export function RightColumn() {
           </Button>
         ))}
         <div className="min-w-0 flex-1" />
+        {event?.origin ? (
+          <Button
+            data-ui="control"
+            data-right-share
+            size="xs"
+            variant="ghost"
+            className="h-5 gap-0.5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+            title={t("share.button")}
+            onClick={() => actions.openModal({ kind: "share_report" })}
+          >
+            <Share2Icon className="size-3" />
+            <span>{t("share.button_short")}</span>
+          </Button>
+        ) : null}
         {canExitEvent ? (
           <Button
             data-ui="control"

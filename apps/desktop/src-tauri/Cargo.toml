@@ -19,6 +19,7 @@ tauri-build = { version = "2.7.4", features = [] }
 bridge = ["dep:tungstenite"]
 
 [dependencies]
+base64 = "0.22"
 chrono.workspace = true
 env_logger.workspace = true
 log.workspace = true
@@ -36,7 +37,6 @@ tungstenite = { version = "0.30", optional = true }
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
 minisign-verify = "0.2"
-base64 = "0.22"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"

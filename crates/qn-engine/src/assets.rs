@@ -11,8 +11,10 @@ use std::sync::{Arc, OnceLock};
 use qn_magnitude::GfStore;
 
 const GF_STORE_FILENAME: &str = "gf_taiwan_reg.bin.zst";
+const REPORT_FONT_FILES: &[&str] = &["mplus-2p-bold.ttf", "NotoSansTC-Black.ttf"];
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static GF_STORE_CACHE: OnceLock<Option<Arc<GfStore>>> = OnceLock::new();
+static REPORT_FONTS_CACHE: OnceLock<Result<Arc<qn_report::Fonts>, String>> = OnceLock::new();
 
 /// Registers the packaged application resource directory (called by the Tauri shell).
 pub fn register_resource_dir(dir: PathBuf) {
@@ -73,6 +75,53 @@ pub fn load_gf_store(data_dir: Option<&Path>) -> Option<Arc<GfStore>> {
                     None
                 }
             }
+        })
+        .clone()
+}
+
+/// Lazily loads and caches the TrueType fonts for pure-Rust headless report rendering.
+pub fn load_report_fonts(data_dir: Option<&Path>) -> Result<Arc<qn_report::Fonts>, String> {
+    REPORT_FONTS_CACHE
+        .get_or_init(|| {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Some(res) = RESOURCE_DIR.get() {
+                dirs.push(res.join("fonts"));
+                dirs.push(res.clone());
+            }
+            if let Some(base) = data_dir {
+                dirs.push(base.join("fonts"));
+            }
+            dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"));
+
+            let mut loaded: Vec<Vec<u8>> = Vec::new();
+            for name in REPORT_FONT_FILES {
+                for dir in &dirs {
+                    let p = dir.join(name);
+                    if p.is_file()
+                        && let Ok(bytes) = std::fs::read(&p)
+                    {
+                        log::info!("report: loaded font {}", p.display());
+                        loaded.push(bytes);
+                        break;
+                    }
+                }
+            }
+            if loaded.is_empty() {
+                // OS fallback fonts if bundled fonts are missing.
+                for sys in [
+                    "/System/Library/Fonts/PingFang.ttc",
+                    "/System/Library/Fonts/Helvetica.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                    "C:\\Windows\\Fonts\\msjhbd.ttc",
+                    "C:\\Windows\\Fonts\\arialbd.ttf",
+                ] {
+                    if let Ok(bytes) = std::fs::read(sys) {
+                        loaded.push(bytes);
+                    }
+                }
+            }
+            qn_report::Fonts::new(loaded).map(Arc::new)
         })
         .clone()
 }

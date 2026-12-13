@@ -53,7 +53,8 @@ describe("defaults", () => {
       "TW.YULB..BHZ",
       "IU.TATO.00.BHZ",
     ])
-    expect(state.window).toEqual({ kind: "live", span_s: 300 })
+    expect(state.window).toEqual({ kind: "live", span_s: 600 })
+    expect(state.prefs.startupSpanS).toBe(600)
     expect(state.filter).toEqual({ kind: "none" })
     expect(state.top).toEqual({
       tab: "helicorder",
@@ -84,6 +85,42 @@ describe("rows", () => {
       "A.D..Z",
     ])
     expect(a.addRows(next, ["A.C..Z"])).toBe(next)
+  })
+
+  it("add groups three components of the same station together in Z/N/E order", () => {
+    let state = withRows("TW.KMNB..BHZ", "TW.NACB..BHZ", "TW.SSLB..BHZ")
+    // Adding E then N for NACB inserts them right beside NACB BHZ in Z -> N -> E order.
+    state = a.addRows(state, ["TW.NACB..BHE"])
+    expect(state.rows.map((row) => row.nslc)).toEqual([
+      "TW.KMNB..BHZ",
+      "TW.NACB..BHZ",
+      "TW.NACB..BHE",
+      "TW.SSLB..BHZ",
+    ])
+    state = a.addRows(state, ["TW.NACB..BHN"])
+    expect(state.rows.map((row) => row.nslc)).toEqual([
+      "TW.KMNB..BHZ",
+      "TW.NACB..BHZ",
+      "TW.NACB..BHN",
+      "TW.NACB..BHE",
+      "TW.SSLB..BHZ",
+    ])
+    // Adding 2, 1, Z for a new station (TATO) groups them as Z -> 1 -> 2.
+    state = a.addRows(state, [
+      "IU.TATO.00.BH2",
+      "IU.TATO.00.BH1",
+      "IU.TATO.00.BHZ",
+    ])
+    expect(state.rows.map((row) => row.nslc)).toEqual([
+      "TW.KMNB..BHZ",
+      "TW.NACB..BHZ",
+      "TW.NACB..BHN",
+      "TW.NACB..BHE",
+      "TW.SSLB..BHZ",
+      "IU.TATO.00.BHZ",
+      "IU.TATO.00.BH1",
+      "IU.TATO.00.BH2",
+    ])
   })
 
   it("add uses the given kind or inherits the active unified kind", () => {
@@ -213,7 +250,7 @@ describe("window", () => {
     const quiet = a.setWindow(live, { kind: "fixed", t0: 0, t1: 10 })
     expect(quiet.history).toEqual([])
     expect(a.setWindow(live, { kind: "fixed", t0: 10, t1: 10 })).toBe(live)
-    expect(a.setWindow(live, { kind: "live", span_s: 300 })).toBe(live)
+    expect(a.setWindow(live, { kind: "live", span_s: 600 })).toBe(live)
   })
 
   it("history keeps the last 50 windows and back pops them", () => {
@@ -246,7 +283,7 @@ describe("window", () => {
     expect(a.pan(live, 0.2, NOW)).toBe(live)
     expect(a.pan(live, -0.2, Number.NaN)).toBe(live)
     const next = a.pan(live, -0.2, NOW)
-    expect(next.window).toEqual({ kind: "fixed", t0: NOW - 360, t1: NOW - 60 })
+    expect(next.window).toEqual({ kind: "fixed", t0: NOW - 720, t1: NOW - 120 })
     expect(next.history).toEqual([live.window])
   })
 
@@ -262,7 +299,7 @@ describe("window", () => {
   })
 
   it("zoom keeps live live and zooms fixed windows around the centre", () => {
-    expect(a.zoom(live, 0.5, NOW).window).toEqual({ kind: "live", span_s: 150 })
+    expect(a.zoom(live, 0.5, NOW).window).toEqual({ kind: "live", span_s: 300 })
     const state = fixed(NOW - 1000, NOW - 800)
     expect(a.zoom(state, 0.5, NOW).window).toEqual({
       kind: "fixed",
@@ -299,24 +336,24 @@ describe("window", () => {
     const centred = a.goTo(live, NOW - 1000, NOW)
     expect(centred.window).toEqual({
       kind: "fixed",
-      t0: NOW - 1150,
-      t1: NOW - 850,
+      t0: NOW - 1300,
+      t1: NOW - 700,
     })
     const quarter = a.goTo(live, NOW - 1000, NOW, 0.25)
     expect(quarter.window).toEqual({
       kind: "fixed",
-      t0: NOW - 1075,
-      t1: NOW - 775,
+      t0: NOW - 1150,
+      t1: NOW - 550,
     })
     expect(a.goTo(live, NOW, NOW).window).toEqual({
       kind: "fixed",
-      t0: NOW - 300,
+      t0: NOW - 600,
       t1: NOW,
     })
   })
 
   it("windowEdges ends a live window at now", () => {
-    expect(windowEdges(live.window, NOW)).toEqual({ t0: NOW - 300, t1: NOW })
+    expect(windowEdges(live.window, NOW)).toEqual({ t0: NOW - 600, t1: NOW })
   })
 })
 
@@ -448,6 +485,60 @@ describe("panels and transient state", () => {
     store.actions.goLive()
     expect(store.getState().rows).toEqual(customRows)
     expect(store.getState().savedRows).toBeNull()
+    expect(store.getState().savedWindow).toBeNull()
+  })
+
+  it("exiting an event restores the exact pre-event spectrogram live span", () => {
+    const storage = memoryStorage()
+    const base = defaultWorkspace()
+    const customRows = [
+      { nslc: "TW.NACB..BHZ", kind: "spectrogram" as const },
+      { nslc: "TW.YULB..BHZ", kind: "spectrogram" as const },
+    ]
+    const store = new WorkspaceStore(
+      { ...base, rows: customRows, window: { kind: "live", span_s: 3600 } },
+      storage
+    )
+
+    // Opening Event A fixes the window to a short 150s event scope.
+    store.actions.enterEventWindow(
+      { kind: "fixed", t0: NOW - 2000, t1: NOW - 1850 },
+      { push: true, now: NOW }
+    )
+    store.actions.enterEventRows(["TW.TATO.00.BHZ", "TW.YHNB..BHZ"])
+    expect(store.getState().window).toEqual({
+      kind: "fixed",
+      t0: NOW - 2000,
+      t1: NOW - 1850,
+    })
+    expect(store.getState().savedWindow).toEqual({ kind: "live", span_s: 3600 })
+
+    // Hopping to Event B and zooming further in still preserves the original 1h span.
+    store.actions.enterEventWindow(
+      { kind: "fixed", t0: NOW - 900, t1: NOW - 800 },
+      { push: true, now: NOW }
+    )
+    store.actions.zoom(0.25, NOW)
+    expect(store.getState().savedWindow).toEqual({ kind: "live", span_s: 3600 })
+
+    // Returning to live restores the exact 1h live span and original spectrogram rows.
+    store.actions.goLive()
+    expect(store.getState().window).toEqual({ kind: "live", span_s: 3600 })
+    expect(store.getState().rows).toEqual(customRows)
+    expect(store.getState().savedWindow).toBeNull()
+    expect(store.getState().savedRows).toBeNull()
+
+    // Non-live restoreSavedRows also restores a pre-event fixed window verbatim.
+    store.actions.setWindow({ kind: "fixed", t0: 1000, t1: 4600 })
+    store.actions.enterEventWindow({ kind: "fixed", t0: 2000, t1: 2150 })
+    store.actions.enterEventRows(["TW.TWGB..BHZ"])
+    store.actions.restoreSavedRows()
+    expect(store.getState().window).toEqual({
+      kind: "fixed",
+      t0: 1000,
+      t1: 4600,
+    })
+    expect(store.getState().rows).toEqual(customRows)
   })
 
   it("open and confirm actions map to engine commands", () => {
@@ -533,7 +624,7 @@ describe("persistence", () => {
       memoryStorage({ [STORAGE_KEY]: JSON.stringify(stored) })
     )
     expect(state.rows).toEqual([{ nslc: "A.B..Z", kind: "spectra" }])
-    expect(state.window).toEqual({ kind: "live", span_s: 300 })
+    expect(state.window).toEqual({ kind: "live", span_s: 600 })
     expect(state.filter).toEqual({ kind: "none" })
     expect(state.top).toEqual({ tab: "map", collapsed: false, fraction: 0.6 })
     expect(state.heli).toMatchObject({
@@ -558,7 +649,8 @@ describe("persistence", () => {
     store.actions.addRows(["X.Y..BHZ"])
     store.actions.setFilter({ kind: "highpass", low_hz: 2 })
     store.actions.setTop({ tab: "map", fraction: 0.3 })
-    store.actions.setWindow({ kind: "live", span_s: 600 })
+    store.actions.setPrefs({ startupSpanS: 1800 })
+    store.actions.setWindow({ kind: "live", span_s: 300 })
     store.actions.setWindow({ kind: "fixed", t0: 1, t1: 2 })
     store.actions.setHeli({ end: 123 })
     const back = loadWorkspace(storage)
@@ -567,7 +659,8 @@ describe("persistence", () => {
     expect(back.filter).toEqual({ kind: "highpass", low_hz: 2 })
     expect(back.lastFilter).toEqual({ kind: "highpass", low_hz: 2 })
     expect(back.top).toEqual({ tab: "map", collapsed: false, fraction: 0.3 })
-    expect(back.window).toEqual({ kind: "live", span_s: 600 })
+    expect(back.prefs.startupSpanS).toBe(1800)
+    expect(back.window).toEqual({ kind: "live", span_s: 1800 })
     expect(back.heli.end).toBeNull()
     expect(back.selection).toEqual([])
 

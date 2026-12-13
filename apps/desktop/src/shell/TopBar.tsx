@@ -31,6 +31,7 @@ import {
   useAppMode,
   useEngine,
   useEngineNow,
+  useEventActions,
   useKeyRegistry,
   useLocale,
   useSessionSelector,
@@ -357,6 +358,7 @@ function SourceControl() {
 function TimeField() {
   const { t } = useLocale()
   const actions = useActions()
+  const events = useEventActions()
   const now = useEngineNow()
   const keys = useKeyRegistry()
   const { offsetSeconds } = useTimeZone()
@@ -378,7 +380,7 @@ function TimeField() {
       return
     }
     if (isNowInput(text)) {
-      actions.goLive()
+      events.returnToLive()
       setInvalid(false)
       inputRef.current?.blur()
       return

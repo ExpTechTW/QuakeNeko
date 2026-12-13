@@ -1067,6 +1067,7 @@ pub struct PickAssociation {
 }
 
 /// A notification from the backend to the UI.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     /// Connection state of a source changed.

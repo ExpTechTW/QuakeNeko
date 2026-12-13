@@ -30,7 +30,9 @@
     "createUpdaterArtifacts": true,
     "license": "AGPL-3.0-only",
     "resources": {
-      "../../../assets/gf/gf_taiwan_reg.bin.zst": "gf_taiwan_reg.bin.zst"
+      "../../../assets/gf/gf_taiwan_reg.bin.zst": "gf_taiwan_reg.bin.zst",
+      "../../../assets/fonts/mplus-2p-bold.ttf": "fonts/mplus-2p-bold.ttf",
+      "../../../assets/fonts/NotoSansTC-Black.ttf": "fonts/NotoSansTC-Black.ttf"
     },
     "targets": [
       "nsis",

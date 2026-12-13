@@ -80,7 +80,9 @@ const WORKSPACE_LAYERS = new Set(["workspace-current", "workspace"])
 /** The 24 h window of automatic events moves in whole minutes, not every stats tick. */
 const AUTO_CLOCK_STEP_S = 60
 const FIT_PADDING = 32
-const FIT_MAX_ZOOM = 9.5
+const STATIONS_FIT_MAX_ZOOM = 8.0
+/** Cap event-mode map zoom so epicentre, nearby stations, and coastline stay visible together. */
+const EVENT_FIT_MAX_ZOOM = 7.2
 
 declare global {
   interface Window {
@@ -651,7 +653,7 @@ export function MapStage({
     return () => cancelAnimationFrame(id)
   }, [visible, mapInstance])
 
-  function fit(bounds: Bounds | null) {
+  function fit(bounds: Bounds | null, maxZoom = STATIONS_FIT_MAX_ZOOM) {
     const map = mapRef.current
     if (!map || !bounds) {
       return
@@ -659,7 +661,7 @@ export function MapStage({
     map.resize()
     map.fitBounds(bounds, {
       padding: FIT_PADDING,
-      maxZoom: FIT_MAX_ZOOM,
+      maxZoom,
       duration: reducedMotion() ? 0 : 400,
     })
   }
@@ -678,7 +680,7 @@ export function MapStage({
     }
     if (pendingFit.current && visible && mapInstance && target) {
       pendingFit.current = false
-      fitRef.current(focusBounds(target))
+      fitRef.current(focusBounds(target), EVENT_FIT_MAX_ZOOM)
     }
   }, [origin, reference, target, visible, mapInstance])
 
@@ -693,7 +695,7 @@ export function MapStage({
     }
     map.flyTo({
       center: [wanted.lon, wanted.lat],
-      zoom: Math.max(map.getZoom(), 8),
+      zoom: Math.min(EVENT_FIT_MAX_ZOOM, Math.max(map.getZoom(), 6.8)),
       duration: reducedMotion() ? 0 : 600,
     })
   }, [focusSeq, mapInstance])
@@ -758,7 +760,9 @@ export function MapStage({
             size="xs"
             variant="ghost"
             disabled={!target}
-            onClick={() => fit(target ? focusBounds(target) : null)}
+            onClick={() =>
+              fit(target ? focusBounds(target) : null, EVENT_FIT_MAX_ZOOM)
+            }
           >
             {t("map.fit_event")}
           </Button>

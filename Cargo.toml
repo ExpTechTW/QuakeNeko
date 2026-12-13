@@ -25,6 +25,7 @@ qn-waveview = { path = "crates/qn-waveview" }
 qn-pipeline = { path = "crates/qn-pipeline" }
 qn-engine = { path = "crates/qn-engine" }
 qn-map = { path = "crates/qn-map" }
+qn-report = { path = "crates/qn-report" }
 
 # general
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +44,8 @@ rustfft = "6"
 realfft = "3"
 nalgebra = "0.34"
 quick-xml = "0.38"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "glyph-names"] }
 ruzstd = "0.8"
 ureq = "3"
 tract-onnx = "0.23"

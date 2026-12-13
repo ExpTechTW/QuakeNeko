@@ -604,6 +604,8 @@ export interface DrawReport {
  * The only door to the engine. The page and the canvas talk to this,
  * never to Tauri directly.
  */
+export type ReportTheme = "dark" | "light"
+
 export interface EngineClient {
   setViewport(spec: ViewportSpec): Promise<void>
   setHelicorder(spec: HelicorderSpec): Promise<void>
@@ -621,6 +623,12 @@ export interface EngineClient {
   setNtpServer(host: string): Promise<void>
   monitor(cmd: MonitorCommand): Promise<void>
   openAutoEventsDir(): Promise<void>
+  renderReportPng(theme: ReportTheme, tzOffsetSecs: number): Promise<string>
+  saveReportPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    defaultName?: string
+  ): Promise<string | null>
   logDir(): Promise<string | null>
   openLogDir(): Promise<void>
   openFileWindow(): Promise<void>
@@ -709,6 +717,22 @@ export class TauriEngine implements EngineClient {
 
   openAutoEventsDir(): Promise<void> {
     return invoke("open_auto_events_dir")
+  }
+
+  renderReportPng(theme: ReportTheme, tzOffsetSecs: number): Promise<string> {
+    return invoke("render_report_png", { theme, tzOffsetSecs })
+  }
+
+  saveReportPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    defaultName?: string
+  ): Promise<string | null> {
+    return invoke("save_report_png", {
+      theme,
+      tzOffsetSecs,
+      defaultName: defaultName ?? null,
+    })
   }
 
   logDir(): Promise<string | null> {
@@ -855,6 +879,21 @@ export class MockEngine implements EngineClient {
   openAutoEventsDir(): Promise<void> {
     this.autoEventsDirOpened += 1
     return Promise.resolve()
+  }
+
+  renderReportPng(_theme: ReportTheme, _tzOffsetSecs: number): Promise<string> {
+    // 1x1 transparent PNG base64 placeholder for unit tests.
+    return Promise.resolve(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    )
+  }
+
+  saveReportPng(
+    _theme: ReportTheme,
+    _tzOffsetSecs: number,
+    defaultName?: string
+  ): Promise<string | null> {
+    return Promise.resolve(defaultName ?? "quakeneko-report.png")
   }
 
   logDir(): Promise<string | null> {

@@ -1017,6 +1017,26 @@ impl EngineHandle {
             .map_err(|_| EngineStopped)
     }
 
+    /// Renders a 1920×1080 headless PNG location report for the active event.
+    pub fn render_report_png(
+        &self,
+        theme: qn_report::Theme,
+        tz_offset_secs: i32,
+        version: String,
+    ) -> Result<Vec<u8>, String> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(Msg::RenderReport {
+                theme,
+                tz_offset_secs,
+                version,
+                reply,
+            })
+            .map_err(|_| "engine has stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "report rendering timed out".to_string())?
+    }
+
     pub fn shutdown(&self) {
         let (ack, _rx) = bounded(1);
         let _ = self.tx.send(Msg::Cmd(EngineCommand::Shutdown, ack));
@@ -1145,6 +1165,12 @@ enum Msg {
     PickerReady {
         method: PickMethod,
         picker: Arc<Picker>,
+    },
+    RenderReport {
+        theme: qn_report::Theme,
+        tz_offset_secs: i32,
+        version: String,
+        reply: Sender<Result<Vec<u8>, String>>,
     },
 }
 
@@ -2113,6 +2139,14 @@ impl Actor {
                 let now = self.effective_now();
                 self.refresh_viewports(now);
                 let _ = reply.send(self.viewports.resolved(&id, now));
+            }
+            Msg::RenderReport {
+                theme,
+                tz_offset_secs,
+                version,
+                reply,
+            } => {
+                let _ = reply.send(self.render_report_png(theme, tz_offset_secs, version));
             }
         }
     }
@@ -4077,6 +4111,288 @@ impl Actor {
         self.emit(EngineEvent::Catalog(self.catalog.view()));
     }
 
+    fn render_report_png(
+        &self,
+        theme: qn_report::Theme,
+        tz_offset_secs: i32,
+        version: String,
+    ) -> Result<Vec<u8>, String> {
+        let view = self.session.view();
+        let origin = view
+            .origin
+            .as_ref()
+            .ok_or_else(|| "目前事件尚未定位，無法產生定位報告圖片".to_string())?;
+        let (Some(origin_t), Some(lat), Some(lon), Some(depth_km)) =
+            (origin.time, origin.lat, origin.lon, origin.depth_km)
+        else {
+            return Err("定位參數不完整，無法產生報告圖片".into());
+        };
+
+        let cur_ws = view.events.iter().find(|e| e.id == view.current_id);
+        let (source_label, source_note) = classify_report_source(cur_ws, &view.picks);
+        let revision_label = if origin.unreliable {
+            Some("參考解".to_string())
+        } else if cur_ws.is_some_and(|e| e.origin_stale) {
+            Some("待更新".to_string())
+        } else {
+            source_note
+        };
+
+        // Preferred magnitude: ML > Mw* > Mw > first finite.
+        let finite_mags: Vec<_> = view
+            .magnitudes
+            .iter()
+            .filter(|m| m.value.is_some_and(f64::is_finite))
+            .collect();
+        let preferred_idx = ["ML", "Mw*", "Mw", "ML*", "Mpd", "Md"]
+            .iter()
+            .find_map(|want| finite_mags.iter().position(|m| m.mag_type == *want))
+            .or_else(|| (!finite_mags.is_empty()).then_some(0));
+        let pref = preferred_idx.map(|i| finite_mags[i]);
+
+        let magnitudes: Vec<qn_report::MagnitudeInput> = finite_mags
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| qn_report::MagnitudeInput {
+                label: m.mag_type.clone(),
+                value: m.value.unwrap_or(0.0),
+                uncertainty: m.uncertainty.filter(|v| v.is_finite()),
+                stations: (m.n_used > 0).then_some(m.n_used),
+                preferred: preferred_idx == Some(idx),
+            })
+            .collect();
+
+        let cmt = view.cmt.as_ref().and_then(|c| {
+            let mw = c.mw?;
+            Some(qn_report::CmtInput {
+                mw,
+                variance_reduction: c.vr.unwrap_or(0.0) * 100.0,
+                double_couple: c.dc * 100.0,
+                depth_km: c.depth_km,
+                stations: c.n_sta,
+                moment_tensor: c.mt,
+                np1: qn_report::FocalPlaneInput {
+                    strike_deg: c.plane1.strike,
+                    dip_deg: c.plane1.dip,
+                    rake_deg: c.plane1.rake,
+                },
+                np2: qn_report::FocalPlaneInput {
+                    strike_deg: c.plane2.strike,
+                    dip_deg: c.plane2.dip,
+                    rake_deg: c.plane2.rake,
+                },
+            })
+        });
+
+        // Map station code -> mean signed residual across used arrivals.
+        let mut sta_res: std::collections::HashMap<String, (f64, usize)> =
+            std::collections::HashMap::new();
+        for arr in &origin.arrivals {
+            if !arr.used {
+                continue;
+            }
+            let sta_code = arr.nslc.split('.').nth(1).unwrap_or(&arr.nslc).to_string();
+            let entry = sta_res.entry(sta_code).or_insert((0.0, 0));
+            if let Some(r) = arr.residual.filter(|v| v.is_finite()) {
+                entry.0 += r;
+                entry.1 += 1;
+            }
+        }
+
+        let mut seen_sta = std::collections::HashSet::new();
+        let mut stations: Vec<qn_report::StationPinInput> = Vec::new();
+        for st in &self.stations {
+            if !(st.lat.is_finite() && st.lon.is_finite() && seen_sta.insert(st.id.sta.clone())) {
+                continue;
+            }
+            let (used, residual_s) = match sta_res.get(&st.id.sta) {
+                Some(&(sum, cnt)) => (true, (cnt > 0).then_some(sum / cnt as f64)),
+                None => (false, None),
+            };
+            stations.push(qn_report::StationPinInput {
+                code: st.id.sta.clone(),
+                lat: st.lat,
+                lon: st.lon,
+                used,
+                residual_s,
+            });
+        }
+
+        // Build arrivals table sorted by epicentral distance.
+        let mut arrivals: Vec<qn_report::ArrivalRowInput> = origin
+            .arrivals
+            .iter()
+            .filter(|a| a.used)
+            .map(|a| {
+                let sta_code = a.nslc.split('.').nth(1).unwrap_or(&a.nslc).to_string();
+                let phase = a.phase.clone().unwrap_or_else(|| "P".into());
+                let pick_time = view
+                    .picks
+                    .iter()
+                    .find(|p| p.nslc == a.nslc && p.phase == phase)
+                    .or_else(|| {
+                        view.picks.iter().find(|p| {
+                            p.nslc.split('.').nth(1) == Some(sta_code.as_str()) && p.phase == phase
+                        })
+                    })
+                    .map(|p| p.time);
+                let time_str = pick_time
+                    .map(|t| format_hms_tz(t, tz_offset_secs))
+                    .unwrap_or_else(|| "—".into());
+                qn_report::ArrivalRowInput {
+                    station: sta_code,
+                    phase,
+                    time_str,
+                    distance_km: a.distance_km.unwrap_or(0.0),
+                    azimuth_deg: a.azimuth.unwrap_or(0.0),
+                    residual_s: a.residual.unwrap_or(0.0),
+                    weight: a.weight.unwrap_or(0.0),
+                }
+            })
+            .collect();
+        arrivals.sort_by(|a, b| {
+            a.distance_km
+                .total_cmp(&b.distance_km)
+                .then_with(|| a.phase.cmp(&b.phase))
+        });
+
+        let waveforms = self.build_report_waveforms(origin_t, &arrivals, &view.picks);
+
+        let input = qn_report::LocationReportInput {
+            source_label,
+            revision_label,
+            place_override: self
+                .session
+                .reference()
+                .map(|r| r.place.clone())
+                .filter(|s| !s.trim().is_empty()),
+            origin_time_str: format_epoch_tz(origin_t, tz_offset_secs),
+            lat,
+            lon,
+            depth_km,
+            rms_s: origin.rms.unwrap_or(0.0),
+            erh_km: origin.erh_km.filter(|v| v.is_finite()),
+            erz_km: origin.erz_km.filter(|v| v.is_finite()),
+            gap_deg: origin.gap_deg.unwrap_or(0.0),
+            dmin_km: origin.dmin_km.unwrap_or(0.0),
+            p_phases: origin.n_p,
+            s_phases: origin.n_s,
+            used_stations: origin.n_stations,
+            quality: origin.quality.clone(),
+            model_name: origin.velocity_model.clone(),
+            preferred_mag_label: pref.map(|m| m.mag_type.clone()),
+            preferred_mag_value: pref.and_then(|m| m.value),
+            preferred_mag_err: pref.and_then(|m| m.uncertainty.filter(|v| v.is_finite())),
+            preferred_mag_stations: pref.map(|m| m.n_used),
+            magnitudes,
+            cmt,
+            stations,
+            arrivals,
+            waveforms,
+            app_version: version,
+        };
+
+        let fonts = crate::assets::load_report_fonts(self.cfg.data_dir.as_deref())?;
+        qn_report::render_location_report(&input, theme, &fonts)
+    }
+
+    fn build_report_waveforms(
+        &self,
+        origin_t: f64,
+        arrivals: &[qn_report::ArrivalRowInput],
+        picks: &[crate::PickItem],
+    ) -> Vec<qn_report::WaveformStripInput> {
+        let mut chosen_stations: Vec<(String, f64)> = Vec::new();
+        for a in arrivals {
+            if chosen_stations.iter().any(|(s, _)| s == &a.station) {
+                continue;
+            }
+            chosen_stations.push((a.station.clone(), a.distance_km));
+            if chosen_stations.len() >= 4 {
+                break;
+            }
+        }
+        if chosen_stations.is_empty() {
+            return Vec::new();
+        }
+
+        // Determine shared relative time window covering P & S picks of the selected stations.
+        let mut latest_rel = 22.0_f64;
+        for (sta, _) in &chosen_stations {
+            for p in picks {
+                if p.nslc.split('.').nth(1) == Some(sta.as_str()) {
+                    let rel = p.time - origin_t;
+                    if rel.is_finite() && (0.0..=180.0).contains(&rel) {
+                        latest_rel = latest_rel.max(rel + 18.0);
+                    }
+                }
+            }
+        }
+        let start_rel_s = -6.0_f64;
+        let duration_s = (latest_rel - start_rel_s).clamp(36.0, 96.0);
+        let t0 = origin_t + start_rel_s;
+        let t1 = origin_t + start_rel_s + duration_s;
+
+        // Candidate vertical NSLCs present in store.
+        let mut out = Vec::new();
+        for (sta, dist_km) in chosen_stations {
+            let mut candidates: Vec<Nslc> = self
+                .subscribed
+                .iter()
+                .filter(|n| n.sta == sta)
+                .cloned()
+                .collect();
+            for p in picks {
+                if let Some(nslc) = Nslc::parse(&p.nslc)
+                    && nslc.sta == sta
+                    && !candidates.contains(&nslc)
+                {
+                    candidates.push(nslc);
+                }
+            }
+            // Prefer vertical components (BHZ > HHZ > HLZ > EHZ > any *Z > any).
+            candidates.sort_by_key(|n| match n.cha.as_str() {
+                "BHZ" => 0u8,
+                "HHZ" => 1,
+                "HLZ" => 2,
+                "EHZ" => 3,
+                "SHZ" => 4,
+                c if c.ends_with('Z') => 5,
+                _ => 6,
+            });
+
+            let Some((nslc, samples)) = candidates.into_iter().find_map(|n| {
+                let buf = self.store.buffer(&n)?;
+                let traces = buf.extract(t0, t1);
+                let s = rasterize_report_trace(&traces, origin_t + start_rel_s, duration_s, 360)?;
+                Some((n, s))
+            }) else {
+                continue;
+            };
+
+            let p_rel_s = picks
+                .iter()
+                .find(|p| p.nslc.split('.').nth(1) == Some(sta.as_str()) && p.phase == "P")
+                .map(|p| p.time - origin_t);
+            let s_rel_s = picks
+                .iter()
+                .find(|p| p.nslc.split('.').nth(1) == Some(sta.as_str()) && p.phase == "S")
+                .map(|p| p.time - origin_t);
+
+            out.push(qn_report::WaveformStripInput {
+                station: sta,
+                channel: nslc.cha,
+                distance_km: dist_km,
+                start_rel_s,
+                duration_s,
+                samples,
+                p_rel_s,
+                s_rel_s,
+            });
+        }
+        out
+    }
+
     /// Starts whichever job is waiting on the store once its data has settled.
     fn pump_waiting(&mut self) {
         if self.session.magnitudes_waiting {
@@ -5893,9 +6209,250 @@ fn watchable_stations(mut stations: Vec<Station>, streams: &[Nslc], now: Epoch) 
     stations
 }
 
+fn classify_report_source(
+    cur_ws: Option<&crate::WorkspaceEvent>,
+    picks: &[crate::PickItem],
+) -> (String, Option<String>) {
+    let has_auto = picks.iter().any(|p| p.source == "Automatic");
+    let has_manual = picks.iter().any(|p| p.source == "Manual");
+    let is_auto_event = cur_ws.is_some_and(|e| e.auto_id.is_some());
+    let edited = cur_ws.is_some_and(|e| e.edited);
+
+    if is_auto_event && !edited && !has_manual {
+        return ("自動定位".into(), None);
+    }
+    if has_auto && !has_manual {
+        let mut methods = picks
+            .iter()
+            .filter(|p| p.source == "Automatic")
+            .map(|p| p.method.as_str());
+        let first = methods.next();
+        let uniform = first.filter(|f| !f.is_empty() && methods.all(|m| m == *f));
+        return ("自動撿拾".into(), uniform.map(str::to_string));
+    }
+    let extra = if is_auto_event || has_auto {
+        Some("人工修正".to_string())
+    } else {
+        None
+    };
+    ("手動撿拾".into(), extra)
+}
+
+fn format_tz_label(tz_offset_secs: i32) -> String {
+    if tz_offset_secs == 0 {
+        return "UTC".into();
+    }
+    let sign = if tz_offset_secs >= 0 { '+' } else { '-' };
+    let abs = tz_offset_secs.unsigned_abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    if mins == 0 {
+        format!("UTC{sign}{hours}")
+    } else {
+        format!("UTC{sign}{hours}:{mins:02}")
+    }
+}
+
+fn epoch_to_offset_dt_cs(
+    epoch_s: f64,
+    tz_offset_secs: i32,
+) -> Option<(chrono::DateTime<chrono::FixedOffset>, u32)> {
+    if !epoch_s.is_finite() {
+        return None;
+    }
+    let total_cs = (epoch_s * 100.0).round() as i64;
+    let whole = total_cs.div_euclid(100);
+    let cs = total_cs.rem_euclid(100) as u32;
+    let utc = chrono::DateTime::from_timestamp(whole, cs * 10_000_000)?;
+    let offset = chrono::FixedOffset::east_opt(tz_offset_secs)
+        .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+    Some((utc.with_timezone(&offset), cs))
+}
+
+fn format_epoch_tz(epoch_s: f64, tz_offset_secs: i32) -> String {
+    use chrono::{Datelike, Timelike};
+    match epoch_to_offset_dt_cs(epoch_s, tz_offset_secs) {
+        Some((dt, cs)) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:02} ({})",
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+            cs,
+            format_tz_label(tz_offset_secs)
+        ),
+        None => "—".into(),
+    }
+}
+
+fn format_hms_tz(epoch_s: f64, tz_offset_secs: i32) -> String {
+    use chrono::Timelike;
+    match epoch_to_offset_dt_cs(epoch_s, tz_offset_secs) {
+        Some((dt, cs)) => format!(
+            "{:02}:{:02}:{:02}.{:02}",
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+            cs
+        ),
+        None => "—".into(),
+    }
+}
+
+fn rasterize_report_trace(
+    traces: &[qn_core::Trace],
+    t0: f64,
+    duration_s: f64,
+    bins: usize,
+) -> Option<Vec<f32>> {
+    if traces.is_empty() || !duration_s.is_finite() || duration_s <= 0.0 || bins < 4 {
+        return None;
+    }
+    let mut best_mag = vec![0.0_f64; bins];
+    let mut best_val = vec![0.0_f64; bins];
+    let mut any_sample = false;
+
+    for tr in traces {
+        if tr.data.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 {
+            continue;
+        }
+        let mut vals: Vec<f64> = tr.data.iter().map(|&v| f64::from(v)).collect();
+        qn_dsp::demean(&mut vals);
+        let nyq = tr.rate * 0.5;
+        if vals.len() >= 32
+            && nyq > 4.0
+            && let Ok(sos) = qn_dsp::butter(
+                2,
+                qn_dsp::Band::Bandpass(1.0, (10.0_f64).min(nyq * 0.82)),
+                tr.rate,
+            )
+        {
+            let _ = qn_dsp::sosfiltfilt(&sos, &mut vals);
+        }
+        let dt = 1.0 / tr.rate;
+        let start = tr.start;
+        for (i, &v) in vals.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            let frac = ((start + i as f64 * dt) - t0) / duration_s;
+            if !(0.0..=1.0).contains(&frac) {
+                continue;
+            }
+            let idx = ((frac * (bins - 1) as f64).round() as usize).min(bins - 1);
+            let mag = v.abs();
+            if mag >= best_mag[idx] {
+                best_mag[idx] = mag;
+                best_val[idx] = v;
+                any_sample = true;
+            }
+        }
+    }
+
+    if !any_sample {
+        return None;
+    }
+    let peak = best_mag.iter().copied().fold(0.0_f64, f64::max);
+    if !peak.is_finite() || peak <= 0.0 {
+        return Some(vec![0.0_f32; bins]);
+    }
+    Some(
+        best_val
+            .into_iter()
+            .map(|v| (v / peak).clamp(-1.0, 1.0) as f32)
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_time_formatters_never_panic_and_round_centiseconds() {
+        let t = qn_core::time::from_ymdhms(2026, 12, 13, 9, 39, 6.867);
+        assert_eq!(
+            format_epoch_tz(t, 8 * 3600),
+            "2026-12-13 17:39:06.87 (UTC+8)"
+        );
+        assert_eq!(format_hms_tz(t, 8 * 3600), "17:39:06.87");
+        assert_eq!(format_epoch_tz(t, 0), "2026-12-13 09:39:06.87 (UTC)");
+        // Rollover at .996 -> next whole second .00
+        let rollover = qn_core::time::from_ymdhms(2026, 12, 13, 9, 39, 59.996);
+        assert_eq!(format_hms_tz(rollover, 0), "09:40:00.00");
+        assert_eq!(format_epoch_tz(f64::NAN, 0), "—");
+    }
+
+    #[test]
+    fn report_source_distinguishes_auto_locate_auto_pick_and_manual_pick() {
+        let pick = |source: &str, method: &str| crate::PickItem {
+            id: "p1".into(),
+            event_id: Some("e1".into()),
+            nslc: "TW.NACB..BHZ".into(),
+            phase: "P".into(),
+            time: 0.0,
+            uncertainty: None,
+            weight: 0,
+            polarity: "unknown".into(),
+            source: source.into(),
+            method: method.into(),
+            probability: None,
+        };
+        let ws = |auto_id: Option<&str>, edited: bool| crate::WorkspaceEvent {
+            id: "e1".into(),
+            number: 1,
+            time: Some(0.0),
+            lat: Some(24.0),
+            lon: Some(121.5),
+            depth_km: Some(10.0),
+            magnitude: None,
+            quality: Some("A".into()),
+            n_picks: 4,
+            n_stations: 4,
+            located: true,
+            origin_stale: false,
+            dirty: false,
+            edited,
+            reference: None,
+            auto_id: auto_id.map(str::to_string),
+            path: None,
+        };
+
+        // 1. Unedited background auto event -> 自動定位
+        let auto_ev = ws(Some("auto-1"), false);
+        assert_eq!(
+            classify_report_source(Some(&auto_ev), &[pick("Automatic", "PhaseNet")]),
+            ("自動定位".into(), None)
+        );
+
+        // 2. Non-auto event with automatic picks -> 自動撿拾 (+ picker method)
+        let manual_ev = ws(None, false);
+        assert_eq!(
+            classify_report_source(
+                Some(&manual_ev),
+                &[pick("Automatic", "PhaseNet"), pick("Automatic", "PhaseNet")]
+            ),
+            ("自動撿拾".into(), Some("PhaseNet".into()))
+        );
+
+        // 3. Pure manual picks -> 手動撿拾
+        assert_eq!(
+            classify_report_source(Some(&manual_ev), &[pick("Manual", "manual")]),
+            ("手動撿拾".into(), None)
+        );
+
+        // 4. Edited auto event or mixed auto+manual picks -> 手動撿拾 (人工修正)
+        let edited_auto = ws(Some("auto-1"), true);
+        assert_eq!(
+            classify_report_source(
+                Some(&edited_auto),
+                &[pick("Automatic", "PhaseNet"), pick("Manual", "manual")]
+            ),
+            ("手動撿拾".into(), Some("人工修正".into()))
+        );
+    }
 
     fn channel(loc: &str, cha: &str, start: f64, end: Option<f64>) -> qn_core::ChannelInfo {
         qn_core::ChannelInfo {

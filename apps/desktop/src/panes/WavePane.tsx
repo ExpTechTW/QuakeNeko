@@ -52,6 +52,7 @@ export function WavePane() {
   const mode = useAppMode()
   const store = useWorkspaceStore()
   const actions = useActions()
+  const events = useEventActions()
   const now = useEngineNow()
   const picks = usePickCommands()
   const { t, locale } = useLocale()
@@ -128,7 +129,7 @@ export function WavePane() {
         return true
       case "live":
         if (mode === "live") {
-          actions.goLive()
+          events.returnToLive()
         }
         return true
       case "view":

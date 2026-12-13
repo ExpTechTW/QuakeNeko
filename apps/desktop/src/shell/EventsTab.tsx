@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { FolderOpenIcon, RefreshCwIcon, Trash2Icon } from "lucide-react"
+import {
+  FolderOpenIcon,
+  RefreshCwIcon,
+  Share2Icon,
+  Trash2Icon,
+} from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
@@ -270,6 +275,17 @@ function AutoSection() {
               onOpen={() =>
                 events.open({ kind: "open_auto_event", id: item.id })
               }
+              onShare={() => {
+                if (opened !== item.id) {
+                  events.open({ kind: "open_auto_event", id: item.id })
+                  actions.openModal({
+                    kind: "share_report",
+                    waitAutoId: item.id,
+                  })
+                } else {
+                  actions.openModal({ kind: "share_report" })
+                }
+              }}
               onDelete={() =>
                 actions.openModal({ kind: "delete_auto", event: item })
               }
@@ -292,12 +308,14 @@ function AutoRow({
   unread,
   opened,
   onOpen,
+  onShare,
   onDelete,
 }: {
   item: AutoEventItem
   unread: boolean
   opened: boolean
   onOpen: () => void
+  onShare: () => void
   onDelete: () => void
 }) {
   const { t } = useLocale()
@@ -377,7 +395,22 @@ function AutoRow({
           </span>
         </span>
       </button>
-      <div className="flex shrink-0 items-center pr-1">
+      <div className="flex shrink-0 items-center gap-0.5 pr-1">
+        <Button
+          data-ui="control"
+          data-auto-share={item.id}
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("share.button")}
+          title={t("share.button")}
+          className="text-muted-foreground opacity-60 hover:text-foreground hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100"
+          onClick={(e) => {
+            e.stopPropagation()
+            onShare()
+          }}
+        >
+          <Share2Icon className="size-3.5" />
+        </Button>
         <Button
           data-ui="control"
           data-auto-delete={item.id}

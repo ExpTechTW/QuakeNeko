@@ -21,6 +21,7 @@ import {
   useActions,
   useAppMode,
   useEngineNow,
+  useEventActions,
   useLocale,
   useSessionSelector,
   useSessionStore,
@@ -69,6 +70,7 @@ export function WaveToolbar() {
   const { t } = useLocale()
   const mode = useAppMode()
   const actions = useActions()
+  const events = useEventActions()
   const store = useWorkspaceStore()
   const now = useEngineNow()
   const timeWindow = useWorkspace((state) => state.window)
@@ -280,7 +282,7 @@ export function WaveToolbar() {
             size="xs"
             variant="outline"
             title={t("wave.back_to_live_tip")}
-            onClick={() => actions.goLive()}
+            onClick={() => events.returnToLive()}
           >
             <span aria-hidden className="size-1.5 rounded-full bg-dim" />
             {t("waves.back_to_live")}

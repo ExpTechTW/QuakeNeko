@@ -47,6 +47,7 @@ pub use monitor::{
 };
 /// An automatic event's status, as [`AutoEventItem::status`] carries it.
 pub use qn_pipeline::realtime::EventStatus;
+pub use qn_report::Theme as ReportTheme;
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
 pub use viewport::{
     DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportId, ViewportSpec, WAVE_FILTER_ORDER,
