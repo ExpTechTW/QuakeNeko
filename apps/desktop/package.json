@@ -2,6 +2,7 @@
   "name": "quakeneko-desktop",
   "private": true,
   "version": "26.1.0-26w50a",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "vite",
