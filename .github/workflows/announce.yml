@@ -1,0 +1,30 @@
+name: Announce
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  discord:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Announce on Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          QN_EMOJI_WINDOWS: "<:trem_windows:1552130602348707880>"
+          QN_EMOJI_MACOS: "<:trem_macos:1552130669940052019>"
+          QN_EMOJI_LINUX: "<:trem_linux:1552130706698670184>"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -z "${DISCORD_WEBHOOK:-}" ]; then
+            echo "::notice::DISCORD_WEBHOOK is not set — nothing announced"
+            exit 0
+          fi
+          python3 tool/release/discord.py "$TAG"
