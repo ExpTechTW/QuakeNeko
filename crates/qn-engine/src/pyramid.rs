@@ -1085,8 +1085,7 @@ mod tests {
                         c.hi = if c.hi.is_nan() { prev } else { c.hi.max(prev) };
                     }
                 }
-                for j in a..b {
-                    let v = seg.data[j];
+                for &v in &seg.data[a..b] {
                     if c.count == 0 {
                         c.first = v;
                     }
