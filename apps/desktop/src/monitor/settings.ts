@@ -10,10 +10,12 @@ import {
  * monitor", Contract): one `localStorage` entry, read back field by field so
  * one broken value does not reset the rest.
  */
-export const MONITOR_SETTINGS_KEY = "qn.monitor.v2"
+export const MONITOR_SETTINGS_KEY = "qn.monitor.v3"
+const LEGACY_V2_KEY = "qn.monitor.v2"
 const LEGACY_MONITOR_SETTINGS_KEY = "qn.monitor.v1"
 const LEGACY_DEFAULT_STEP_S = 15
 const LEGACY_DEFAULT_WINDOW_S = 240
+const LEGACY_V2_DEFAULT_WINDOW_S = 3600
 
 export const STEP_RANGE = { min: 5, max: 300 } as const
 export const WINDOW_RANGE = { min: 60, max: 3600 } as const
@@ -195,7 +197,12 @@ export function readMonitorSettings(
     if (text !== null) {
       raw = JSON.parse(text) as unknown
     } else {
-      const legacy = storage?.getItem(LEGACY_MONITOR_SETTINGS_KEY) ?? null
+      const legacyV2 = storage?.getItem(LEGACY_V2_KEY) ?? null
+      const legacyV1 =
+        legacyV2 === null
+          ? (storage?.getItem(LEGACY_MONITOR_SETTINGS_KEY) ?? null)
+          : null
+      const legacy = legacyV2 ?? legacyV1
       if (legacy !== null) {
         const parsed = JSON.parse(legacy) as unknown
         if (isRecord(parsed)) {
@@ -203,7 +210,11 @@ export function readMonitorSettings(
           if (migrated.step_s === LEGACY_DEFAULT_STEP_S) {
             migrated.step_s = DEFAULT_MONITOR_SETTINGS.step_s
           }
-          if (migrated.window_s === LEGACY_DEFAULT_WINDOW_S) {
+          if (
+            migrated.window_s === LEGACY_DEFAULT_WINDOW_S ||
+            (legacyV2 !== null &&
+              migrated.window_s === LEGACY_V2_DEFAULT_WINDOW_S)
+          ) {
             migrated.window_s = DEFAULT_MONITOR_SETTINGS.window_s
           }
           const sanitized = sanitizeMonitorSettings(migrated)

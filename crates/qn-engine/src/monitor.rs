@@ -79,7 +79,7 @@ pub struct MonitorSettings {
     pub step_s: f64,
     /// Association and revision window, s; every cycle re-evaluates all data
     /// within `[now − window_s, now]` so open events can be revised until
-    /// their origin leaves the window. Default 3600 (1 hour).
+    /// their origin leaves the window. Default 300 (5 minutes).
     pub window_s: f64,
     /// Alert threshold (ML, else the preferred magnitude). Default 3.0.
     pub notify_magnitude: f64,
@@ -95,7 +95,7 @@ impl Default for MonitorSettings {
     fn default() -> Self {
         Self {
             step_s: 30.0,
-            window_s: 3600.0,
+            window_s: 300.0,
             notify_magnitude: 3.0,
             sound: false,
             autostart: false,
@@ -1963,7 +1963,7 @@ mod tests {
         let s = MonitorSettings::default();
         assert_eq!(
             (s.step_s, s.window_s, s.notify_magnitude),
-            (30.0, 3600.0, 3.0)
+            (30.0, 300.0, 3.0)
         );
         assert!(!s.sound && !s.autostart && s.exclude.is_empty());
         assert!(s.validate().is_ok());
@@ -2022,7 +2022,7 @@ mod tests {
         assert!(c.magnitude.is_some());
         assert!(c.validate().is_ok());
         let c = monitor_config(&MonitorSettings::default());
-        assert_eq!(c.pool_keep_s, 3600.0);
+        assert_eq!((c.step_s, c.window_s, c.pool_keep_s), (30.0, 300.0, 600.0));
         assert_eq!(new_monitor(&s).config().window_s, 900.0);
     }
 

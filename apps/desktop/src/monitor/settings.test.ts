@@ -147,7 +147,7 @@ describe("persistence", () => {
     expect(readMonitorSettings(storage)).toEqual(CUSTOM)
   })
 
-  it("migrates legacy v1 15s/240s defaults to 30s/3600s while preserving preferences", () => {
+  it("migrates legacy v1 15s/240s and v2 3600s defaults to 30s/300s while preserving preferences", () => {
     const storage = memoryStorage({
       "qn.monitor.v1": JSON.stringify({
         step_s: 15,
@@ -160,16 +160,32 @@ describe("persistence", () => {
     })
     expect(readMonitorSettings(storage)).toEqual({
       step_s: 30,
-      window_s: 3600,
+      window_s: 300,
       notify_magnitude: 2.5,
       sound: true,
       autostart: true,
       exclude: ["TW.KMNB"],
     })
     expect(storage.data.has(MONITOR_SETTINGS_KEY)).toBe(true)
+
+    const v2Default = memoryStorage({
+      "qn.monitor.v2": JSON.stringify({
+        step_s: 30,
+        window_s: 3600,
+        notify_magnitude: 3,
+        sound: false,
+        autostart: true,
+        exclude: [],
+      }),
+    })
+    expect(readMonitorSettings(v2Default)).toMatchObject({
+      step_s: 30,
+      window_s: 300,
+      autostart: true,
+    })
   })
 
-  it("preserves custom v1 values and lets v2 override legacy v1", () => {
+  it("preserves custom v1/v2 values and lets v3 override legacy keys", () => {
     const customV1 = memoryStorage({
       "qn.monitor.v1": JSON.stringify({
         step_s: 20,
@@ -191,11 +207,11 @@ describe("persistence", () => {
     })
     expect(readMonitorSettings(partialV1)).toMatchObject({
       step_s: 20,
-      window_s: 3600,
+      window_s: 300,
     })
 
-    // Once v2 is written, an explicit 15s/240s choice is respected and not re-migrated.
-    const explicitV2 = memoryStorage({
+    // Once v3 is written, an explicit 15s/240s choice is respected and not re-migrated.
+    const explicitV3 = memoryStorage({
       "qn.monitor.v1": JSON.stringify({ step_s: 15, window_s: 240 }),
       [MONITOR_SETTINGS_KEY]: JSON.stringify({
         ...DEFAULT_MONITOR_SETTINGS,
@@ -203,7 +219,7 @@ describe("persistence", () => {
         window_s: 240,
       }),
     })
-    expect(readMonitorSettings(explicitV2)).toMatchObject({
+    expect(readMonitorSettings(explicitV3)).toMatchObject({
       step_s: 15,
       window_s: 240,
     })
@@ -222,7 +238,7 @@ describe("persistence", () => {
     ).toEqual({ ...DEFAULT_MONITOR_SETTINGS, window_s: 600, autostart: true })
     expect(
       sanitizeMonitorSettings({ step_s: 300, window_s: 240 })
-    ).toMatchObject({ step_s: 300, window_s: 3600 })
+    ).toMatchObject({ step_s: 300, window_s: 600 })
   })
 
   it("compares settings by value", () => {
