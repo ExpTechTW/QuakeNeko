@@ -40,6 +40,7 @@ import {
 } from "./rows.ts"
 import { formatSpan, presetIndex, SPAN_PRESETS } from "./span.ts"
 import { FilterControl } from "./FilterControl.tsx"
+import { SpectroDbControl } from "./SpectroDbControl.tsx"
 
 function Separator() {
   return <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-border" />
@@ -86,6 +87,7 @@ export function WaveToolbar() {
   const span = windowSpan(timeWindow)
   const hasPartialSelection =
     selection.length > 0 && selection.length < rows.length
+  const hasSpectro = rows.some((row) => row.kind === "spectrogram")
   const viewTargets = hasPartialSelection
     ? selection
     : rows.map((row) => row.nslc)
@@ -400,6 +402,7 @@ export function WaveToolbar() {
       </Why>
       <Separator />
       <WaveFilterControl />
+      {hasSpectro ? <SpectroDbControl /> : null}
       <Separator />
       <Why reason={locked ? t("events.busy") : null}>
         <div className="flex shrink-0 items-center gap-0.5">

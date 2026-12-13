@@ -847,6 +847,7 @@ fn auto_event(id: &str, origin: f64, status: EventStatus, stations: &[&str]) -> 
                 uncertainty: 0.2,
                 station_magnitudes: Vec::new(),
             }],
+            cmt: None,
             comment: String::new(),
         },
         revisions: Vec::new(),

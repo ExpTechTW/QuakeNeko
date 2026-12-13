@@ -9,7 +9,10 @@ import {
 } from "@/engine/client.ts"
 import { markSeen, readSeen, type AutoSeen } from "@/monitor/unread.ts"
 import {
+  DEFAULT_SPECTRO_DB,
+  normalizeSpectroDb,
   SPECTRO_PALETTES,
+  type SpectroDbRange,
   type SpectroPalette,
 } from "@/wave/spectro.ts"
 
@@ -104,6 +107,7 @@ export interface Prefs {
   stationTerms: boolean
   pickDisplay: PickDisplay
   spectroPalette: SpectroPalette
+  spectroDb: SpectroDbRange
 }
 
 export interface Cursor {
@@ -230,6 +234,7 @@ export function defaultWorkspace(): WorkspaceState {
       stationTerms: true,
       pickDisplay: "all",
       spectroPalette: "inferno",
+      spectroDb: { ...DEFAULT_SPECTRO_DB },
     },
     cursor: null,
     selectedPick: null,
@@ -755,6 +760,20 @@ function setPrefs(
   state: WorkspaceState,
   patch: Partial<Prefs>
 ): WorkspaceState {
+  if (patch.spectroDb) {
+    const nextDb = normalizeSpectroDb(patch.spectroDb, state.prefs.spectroDb)
+    const cur = state.prefs.spectroDb
+    const normalizedPatch: Partial<Prefs> = {
+      ...patch,
+      spectroDb:
+        nextDb.mode === cur.mode &&
+        nextDb.min === cur.min &&
+        nextDb.max === cur.max
+          ? cur
+          : nextDb,
+    }
+    return withSlice(state, "prefs", merge(state.prefs, normalizedPatch))
+  }
   return withSlice(state, "prefs", merge(state.prefs, patch))
 }
 
@@ -1112,6 +1131,12 @@ function readPrefs(value: unknown, fallback: Prefs): Prefs {
       value.spectroPalette,
       SPECTRO_PALETTES,
       fallback.spectroPalette
+    ),
+    spectroDb: normalizeSpectroDb(
+      isRecord(value.spectroDb)
+        ? (value.spectroDb as Partial<SpectroDbRange>)
+        : undefined,
+      fallback.spectroDb
     ),
   }
 }

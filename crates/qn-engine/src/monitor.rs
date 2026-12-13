@@ -1841,9 +1841,11 @@ fn active_state(stats: &Stats, stations_live: usize) -> MonitorState {
 /// A monitor for validated `settings`. Settings are validated before they
 /// are stored, so the pipeline accepts them; the defaults are the fallback.
 pub(crate) fn new_monitor(settings: &MonitorSettings) -> Monitor {
-    Monitor::new(monitor_config(settings)).unwrap_or_else(|_| {
+    let mut monitor = Monitor::new(monitor_config(settings)).unwrap_or_else(|_| {
         Monitor::new(MonitorConfig::default()).expect("the default monitor config is valid")
-    })
+    });
+    monitor.set_gf_store_path(crate::assets::gf_store_path(None));
+    monitor
 }
 
 /// A new replay of `instruments` over `[t0, t1]` at `speed`.
@@ -1952,6 +1954,7 @@ mod tests {
                     ..Default::default()
                 }),
                 magnitudes: vec![magnitude(MagType::Mw, 3.9), magnitude(MagType::ML, 3.4)],
+                cmt: None,
                 comment: String::new(),
             },
             revisions: Vec::new(),

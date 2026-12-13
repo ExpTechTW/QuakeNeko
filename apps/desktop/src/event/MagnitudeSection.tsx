@@ -1,6 +1,7 @@
 import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
 import { useActions } from "@/state/provider.tsx"
 import { cn } from "cn"
+import { Beachball } from "./Beachball.tsx"
 import {
   ActionButton,
   MessageLine,
@@ -123,6 +124,51 @@ export function MagnitudeSection({
             ))}
           </tbody>
         </table>
+      ) : null}
+      {event.cmt ? (
+        <div
+          data-cmt-card
+          className={cn(
+            "mt-2 flex items-center gap-2.5 rounded-[3px] border bg-raised/50 p-2",
+            stale && "opacity-60"
+          )}
+        >
+          <Beachball
+            mt={event.cmt.mt}
+            plane1={event.cmt.plane1}
+            plane2={event.cmt.plane2}
+            size={54}
+            className="shrink-0"
+          />
+          <div className="min-w-0 flex-1 font-mono text-[11px] leading-tight tabular-nums">
+            <div className="flex items-center justify-between gap-1">
+              <span className="font-semibold text-foreground">
+                Mw* {fixed(event.cmt.mw, 2)}
+              </span>
+              <span className="rounded-[2px] border px-1 text-[10px] text-muted-foreground">
+                {t("event.cmt_quality")} {event.cmt.quality}
+              </span>
+            </div>
+            <div className="mt-0.5 text-[10px] text-muted-foreground">
+              VR {event.cmt.vr !== null ? `${Math.round(event.cmt.vr * 100)}%` : "—"} · DC{" "}
+              {Math.round(event.cmt.dc * 100)}% · {event.cmt.depth_km.toFixed(0)} km
+            </div>
+            <div className="mt-1 text-[10px] text-foreground/90">
+              NP1 {Math.round(event.cmt.plane1.strike)}° /{" "}
+              {Math.round(event.cmt.plane1.dip)}° /{" "}
+              {Math.round(event.cmt.plane1.rake)}°
+            </div>
+            <div className="text-[10px] text-foreground/90">
+              NP2 {Math.round(event.cmt.plane2.strike)}° /{" "}
+              {Math.round(event.cmt.plane2.dip)}° /{" "}
+              {Math.round(event.cmt.plane2.rake)}°
+            </div>
+            <div className="mt-0.5 text-[10px] text-muted-foreground">
+              {event.cmt.n_sta} {t("event.col_stations")} · {event.cmt.band_lo}–
+              {event.cmt.band_hi} Hz
+            </div>
+          </div>
+        </div>
       ) : null}
     </PanelSection>
   )

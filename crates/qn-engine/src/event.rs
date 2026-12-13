@@ -12,8 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use qn_core::{
-    Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, PickSource, Polarity, Station,
-    StationId,
+    CmtSolution, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase, PickSource,
+    Polarity, Station, StationId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -389,6 +389,7 @@ pub struct EventView {
     pub unassociated: usize,
     pub origin: Option<OriginView>,
     pub magnitudes: Vec<MagnitudeView>,
+    pub cmt: Option<CmtView>,
     pub prerequisites: PrerequisiteView,
     /// `loading` while waveforms or stations are still arriving, otherwise the
     /// running job: `picking`, `locating`, or `magnitudes`.
@@ -508,6 +509,61 @@ pub struct MagnitudeView {
     pub value: Option<f64>,
     pub uncertainty: Option<f64>,
     pub n_used: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct FocalPlaneView {
+    pub strike: f64,
+    pub dip: f64,
+    pub rake: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CmtView {
+    pub lat: f64,
+    pub lon: f64,
+    pub depth_km: f64,
+    pub shift_s: f64,
+    pub mt: [f64; 6],
+    pub m0: f64,
+    pub mw: Option<f64>,
+    pub dc: f64,
+    pub plane1: FocalPlaneView,
+    pub plane2: FocalPlaneView,
+    pub vr: Option<f64>,
+    pub n_sta: usize,
+    pub n_comp: usize,
+    pub gap_deg: Option<f64>,
+    pub band_lo: f64,
+    pub band_hi: f64,
+    pub quality: String,
+}
+
+fn cmt_view(cmt: &CmtSolution) -> CmtView {
+    let plane = |p: FocalPlane| FocalPlaneView {
+        strike: p.strike,
+        dip: p.dip,
+        rake: p.rake,
+    };
+    CmtView {
+        lat: cmt.lat,
+        lon: cmt.lon,
+        depth_km: cmt.depth_km,
+        shift_s: cmt.shift_s,
+        mt: cmt.mt,
+        m0: cmt.m0,
+        mw: finite(cmt.mw),
+        dc: cmt.dc,
+        plane1: plane(cmt.plane1),
+        plane2: plane(cmt.plane2),
+        vr: finite(cmt.vr),
+        n_sta: cmt.n_sta,
+        n_comp: cmt.n_comp,
+        gap_deg: finite(cmt.gap_deg),
+        band_lo: cmt.band_lo,
+        band_hi: cmt.band_hi,
+        quality: cmt.quality.to_string(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -733,6 +789,7 @@ impl EventSession {
             magnitudes_stale: state.magnitudes_stale && measured,
             origin: event.origin,
             magnitudes: event.magnitudes,
+            cmt: event.cmt,
             path: Some(path),
             edited: true,
             ..WsEvent::default()
@@ -762,6 +819,7 @@ impl EventSession {
             start: event.origin.as_ref().map(|origin| origin.hypo),
             origin: event.origin,
             magnitudes: event.magnitudes,
+            cmt: event.cmt,
             auto_id: Some(auto_id.to_owned()),
             edited: true,
             ..WsEvent::default()
@@ -1175,6 +1233,15 @@ impl EventSession {
 
     /// New magnitudes of event `target`. Clears its `magnitudes_stale`.
     pub fn set_magnitudes_for(&mut self, target: &str, magnitudes: Vec<Magnitude>) {
+        self.set_magnitudes_and_cmt_for(target, magnitudes, None);
+    }
+
+    pub fn set_magnitudes_and_cmt_for(
+        &mut self,
+        target: &str,
+        magnitudes: Vec<Magnitude>,
+        cmt: Option<CmtSolution>,
+    ) {
         self.magnitudes_waiting = false;
         self.pending = None;
         self.progress = None;
@@ -1185,6 +1252,7 @@ impl EventSession {
         }
         if let Some(event) = self.ws.event_mut(target) {
             event.magnitudes = magnitudes;
+            event.cmt = cmt;
             event.magnitudes_stale = false;
             event.dirty = true;
         }
@@ -1240,6 +1308,7 @@ impl EventSession {
                     n_used: mag.n_used(),
                 })
                 .collect(),
+            cmt: current.cmt.as_ref().map(cmt_view),
             prerequisites: self.prerequisites(),
             pending: self.pending.clone(),
             progress: self.progress.clone(),
@@ -2725,6 +2794,7 @@ mod tests {
             [
                 "associated",
                 "auto_id",
+                "cmt",
                 "current_id",
                 "dirty",
                 "events",

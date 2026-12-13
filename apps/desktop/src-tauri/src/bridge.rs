@@ -246,6 +246,13 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             shell.open_auto_events_dir()?;
             Ok(Value::Null)
         }
+        "log_dir" => Ok(crate::logging::active_dir()
+            .map(|dir| Value::String(dir.display().to_string()))
+            .unwrap_or(Value::Null)),
+        "open_log_dir" => {
+            crate::open_log_dir()?;
+            Ok(Value::Null)
+        }
         "open_file_window" => Err("open_file_window is only available in the desktop app".into()),
         "pick_mseed_files" => Err("pick_mseed_files is only available in the desktop app".into()),
         "import_mseed_paths" => {

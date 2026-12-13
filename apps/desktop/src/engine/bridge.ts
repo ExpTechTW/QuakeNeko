@@ -152,6 +152,15 @@ export class BridgeEngine implements EngineClient {
     return this.call("open_auto_events_dir", {})
   }
 
+  async logDir(): Promise<string | null> {
+    const value = await this.request("log_dir", {})
+    return typeof value === "string" ? value : null
+  }
+
+  openLogDir(): Promise<void> {
+    return this.call("open_log_dir", {})
+  }
+
   openFileWindow(): Promise<void> {
     return this.call("open_file_window", {})
   }

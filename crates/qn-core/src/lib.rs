@@ -19,7 +19,10 @@ pub mod time;
 pub mod trace;
 pub mod traveltime;
 
-pub use event::{Arrival, Event, Hypocenter, MagType, Magnitude, Origin, StationMagnitude};
+pub use event::{
+    Arrival, CmtSolution, Event, FocalPlane, Hypocenter, MagType, Magnitude, Origin,
+    StationMagnitude,
+};
 pub use nslc::{Nslc, StationId};
 pub use pick::{Onset, Phase, Pick, PickSource, Polarity};
 pub use station::{ChannelInfo, Paz, ResponseUnits, Station};

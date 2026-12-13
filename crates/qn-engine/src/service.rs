@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 
 use qn_core::{
-    ChannelInfo, Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick, Polarity, Station,
-    StationId, Trace,
+    ChannelInfo, CmtSolution, Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick,
+    Polarity, Station, StationId, Trace,
 };
 use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
@@ -31,7 +31,7 @@ use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
-use qn_pipeline::magnitude::compute_magnitudes;
+use qn_pipeline::magnitude::compute_magnitudes_with_cmt;
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel, TableProgress};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
@@ -900,6 +900,7 @@ struct MagnitudeJob {
     stations: Vec<Station>,
     traces: Vec<Trace>,
     model: ResolvedModel,
+    data_dir: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     delay: Duration,
 }
@@ -908,7 +909,10 @@ enum AnalysisResult {
     Cancelled,
     Pick(Result<AutoOutcome, MessageView>),
     Locate(Result<Located, MessageView>),
-    Magnitudes(Vec<Magnitude>),
+    Magnitudes {
+        magnitudes: Vec<Magnitude>,
+        cmt: Option<CmtSolution>,
+    },
 }
 
 struct Located {
@@ -3212,8 +3216,9 @@ impl Actor {
                 self.session.fail(message);
                 self.emit_event();
             }
-            AnalysisResult::Magnitudes(magnitudes) => {
-                self.session.set_magnitudes_for(&target, magnitudes);
+            AnalysisResult::Magnitudes { magnitudes, cmt } => {
+                self.session
+                    .set_magnitudes_and_cmt_for(&target, magnitudes, cmt);
                 if !missing.is_empty() {
                     self.session.note(missing_message(&missing));
                 }
@@ -3412,6 +3417,7 @@ impl Actor {
             stations,
             traces,
             model: resolved,
+            data_dir: self.cfg.data_dir.clone(),
             cancel: Arc::clone(&cancel),
             delay,
         });
@@ -4462,19 +4468,21 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         finish(tx, job.id, AnalysisResult::Cancelled);
         return;
     }
-    let magnitudes = compute_magnitudes(
+    let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
+    let (magnitudes, cmt) = compute_magnitudes_with_cmt(
         &job.event,
         &job.stations,
         &job.traces,
         Some(&job.model),
         &[],
         &MagnitudeConfig::default(),
+        gf_store.as_deref(),
     );
     if job.cancel.load(Ordering::SeqCst) {
         finish(tx, job.id, AnalysisResult::Cancelled);
         return;
     }
-    finish(tx, job.id, AnalysisResult::Magnitudes(magnitudes));
+    finish(tx, job.id, AnalysisResult::Magnitudes { magnitudes, cmt });
 }
 
 fn as_u32(n: usize) -> u32 {

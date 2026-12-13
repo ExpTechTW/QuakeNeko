@@ -75,9 +75,11 @@ import {
 import {
   freqTickPlaces,
   rememberSpectro,
+  resolveSpectroDb,
   spectroCell,
   spectroGradient,
   type SpectroCopy,
+  type SpectroDbRange,
   type SpectroPalette,
 } from "./spectro.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
@@ -278,6 +280,7 @@ export function WaveStage({
   const selectedPick = useWorkspace((state) => state.selectedPick)
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
+  const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
   const sessions = useSessionStore()
   const event = useSessionSelector((state) => state.event)
   const monitorScan = useSessionSelector((state) => state.monitorScan)
@@ -1221,6 +1224,7 @@ export function WaveStage({
                     animate={live}
                     paintKey={`${edges.left}:${edges.span}`}
                     spectroPalette={spectroPalette}
+                    spectroDb={spectroDb}
                     onDrawn={(drawn) => {
                       void engine.frameDrawn(drawn)
                     }}
@@ -1283,6 +1287,7 @@ export function WaveStage({
                             stale={stale}
                             locale={locale}
                             spectroPalette={spectroPalette}
+                            spectroDb={spectroDb}
                           />
                         )
                       })
@@ -1681,6 +1686,7 @@ function RowOverlay({
   stale,
   locale,
   spectroPalette,
+  spectroDb,
 }: {
   row: Row
   index: number
@@ -1705,6 +1711,7 @@ function RowOverlay({
   stale: boolean
   locale: Locale
   spectroPalette: SpectroPalette
+  spectroDb: SpectroDbRange
 }) {
   if (row.mode === "xy") {
     return (
@@ -1783,29 +1790,41 @@ function RowOverlay({
           )}
           {rowPx >= 48 &&
           Number.isFinite(row.grid.dbMin) &&
-          Number.isFinite(row.grid.dbMax) ? (
-            <div
-              data-spectro-scale
-              aria-hidden
-              className="pointer-events-none absolute right-1 z-[5] flex items-stretch gap-1 py-1"
-              style={band}
-            >
-              <div className="flex flex-col justify-between text-right font-mono text-[9px] leading-none text-white">
-                <span className="rounded-sm bg-black/55 px-0.5">
-                  {Math.round(row.grid.dbMax)} dB
-                </span>
-                <span className="rounded-sm bg-black/55 px-0.5">
-                  {Math.round(row.grid.dbMin)}
-                </span>
-              </div>
-              <span
-                className="w-1.5 rounded-[1px] border border-white/25"
-                style={{
-                  backgroundImage: spectroGradient(spectroPalette, "to bottom"),
-                }}
-              />
-            </div>
-          ) : null}
+          Number.isFinite(row.grid.dbMax)
+            ? (() => {
+                const { dbMin, dbMax } = resolveSpectroDb(
+                  row.grid.dbMin,
+                  row.grid.dbMax,
+                  spectroDb
+                )
+                return (
+                  <div
+                    data-spectro-scale
+                    aria-hidden
+                    className="pointer-events-none absolute right-1 z-[5] flex items-stretch gap-1 py-1"
+                    style={band}
+                  >
+                    <div className="flex flex-col justify-between text-right font-mono text-[9px] leading-none text-white">
+                      <span className="rounded-sm bg-black/55 px-0.5">
+                        {Math.round(dbMax)} dB
+                      </span>
+                      <span className="rounded-sm bg-black/55 px-0.5">
+                        {Math.round(dbMin)}
+                      </span>
+                    </div>
+                    <span
+                      className="w-1.5 rounded-[1px] border border-white/25"
+                      style={{
+                        backgroundImage: spectroGradient(
+                          spectroPalette,
+                          "to bottom"
+                        ),
+                      }}
+                    />
+                  </div>
+                )
+              })()
+            : null}
         </>
       ) : null}
       {visibleAutoPicks.map(({ pick, leftPercent }) => {

@@ -136,8 +136,10 @@ fn parse_report_kind(s: &str) -> Option<ReportKind> {
 fn mag_type_str(t: MagType) -> &'static str {
     match t {
         MagType::ML => "ML",
+        MagType::MlStar => "ML*",
         MagType::Md => "Md",
         MagType::Mw => "Mw",
+        MagType::MwStar => "Mw*",
         MagType::Mpd => "Mpd",
     }
 }
@@ -145,8 +147,10 @@ fn mag_type_str(t: MagType) -> &'static str {
 fn parse_mag_type(s: &str) -> Option<MagType> {
     match s.trim() {
         "ML" => Some(MagType::ML),
+        "ML*" => Some(MagType::MlStar),
         "Md" => Some(MagType::Md),
         "Mw" => Some(MagType::Mw),
+        "Mw*" => Some(MagType::MwStar),
         "Mpd" => Some(MagType::Mpd),
         _ => None,
     }
@@ -578,6 +582,42 @@ pub fn auto_event_xml(e: &AutoEvent) -> String {
         simple(&mut out, i2, "qn:updatedAtLocal", iso_local(e.updated_at));
     }
     let _ = writeln!(out, "{i1}</qn:monitor>");
+
+    if let Some(cmt) = &e.event.cmt {
+        let _ = writeln!(
+            out,
+            "{i1}<qn:cmt mw=\"{:.3}\" m0=\"{:.6e}\" dc=\"{:.4}\" vr=\"{:.4}\" quality=\"{}\" nSta=\"{}\" nComp=\"{}\" lat=\"{:.4}\" lon=\"{:.4}\" depthKm=\"{:.2}\" shiftS=\"{:.2}\" bandLo=\"{}\" bandHi=\"{}\">",
+            cmt.mw,
+            cmt.m0,
+            cmt.dc,
+            cmt.vr,
+            cmt.quality,
+            cmt.n_sta,
+            cmt.n_comp,
+            cmt.lat,
+            cmt.lon,
+            cmt.depth_km,
+            cmt.shift_s,
+            cmt.band_lo,
+            cmt.band_hi,
+        );
+        let _ = writeln!(
+            out,
+            "{i2}<qn:nodalPlane index=\"1\" strike=\"{:.1}\" dip=\"{:.1}\" rake=\"{:.1}\"/>",
+            cmt.plane1.strike, cmt.plane1.dip, cmt.plane1.rake
+        );
+        let _ = writeln!(
+            out,
+            "{i2}<qn:nodalPlane index=\"2\" strike=\"{:.1}\" dip=\"{:.1}\" rake=\"{:.1}\"/>",
+            cmt.plane2.strike, cmt.plane2.dip, cmt.plane2.rake
+        );
+        let _ = writeln!(
+            out,
+            "{i2}<qn:momentTensor nn=\"{:.6e}\" ee=\"{:.6e}\" dd=\"{:.6e}\" ne=\"{:.6e}\" nd=\"{:.6e}\" ed=\"{:.6e}\"/>",
+            cmt.mt[0], cmt.mt[1], cmt.mt[2], cmt.mt[3], cmt.mt[4], cmt.mt[5]
+        );
+        let _ = writeln!(out, "{i1}</qn:cmt>");
+    }
 
     // Complete revision bulletin (初報 / 更正報 / 最終報 / 撤銷報 + deltas).
     if !e.revisions.is_empty() {
@@ -1901,6 +1941,7 @@ pub fn parse_auto_event_xml(text: &str) -> Result<AutoEvent> {
             picks,
             origin,
             magnitudes,
+            cmt: None,
             comment,
         },
         revisions,
@@ -2044,6 +2085,7 @@ mod tests {
                 picks: vec![p1, p2],
                 origin: Some(orig2.clone()),
                 magnitudes: vec![mag2.clone()],
+                cmt: None,
                 comment: "auto monitor & <test>".into(),
             },
             revisions: vec![

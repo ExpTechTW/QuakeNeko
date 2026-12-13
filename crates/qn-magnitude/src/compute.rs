@@ -3,6 +3,7 @@
 //! Mw from predicted P/S windows, Mpd from the P picks, each window ending
 //! where the next located event arrives; plus Md when configured.
 
+use crate::cmt::{CmtResult, GfStore, measure_cmt};
 use crate::config::MagnitudeConfig;
 use crate::input::{Instrument3C, group_instruments};
 use crate::md::{MdResult, MdSite, measure_md};
@@ -10,7 +11,10 @@ use crate::ml::{MlResult, MlSite, measure_ml, rescale};
 use crate::mw::{MwResult, MwSite, measure_mw};
 use crate::pd::{PdResult, PdSite, measure_pd};
 use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTimeModel};
-use qn_core::{Epoch, Event, Hypocenter, Magnitude, Phase, Station, StationId, Trace, geo};
+use qn_core::{
+    CmtSolution, Epoch, Event, Hypocenter, MagType, Magnitude, Phase, Station, StationId, Trace,
+    geo,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What [`compute_all`] reads.
@@ -32,33 +36,46 @@ pub struct MagnitudeInput<'a> {
 }
 
 /// Every magnitude's detailed result (`None`: not configured, or no origin).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct MagnitudeReport {
-    /// ML on the configured scale.
+    /// ML on the configured scale (default Shin 1993).
     pub ml: Option<MlResult>,
-    /// ML on `star_scale` (gdms-eq's ML*), from the same readings.
+    /// ML* on `star_scale` (default Guan 2020), from the same readings.
     pub ml_star: Option<MlResult>,
-    /// Mpd.
+    /// Mpd (P-wave initial peak displacement).
     pub mpd: Option<PdResult>,
-    /// Mw.
+    /// Mw (S-wave Brune spectral fit).
     pub mw: Option<MwResult>,
-    /// Md.
+    /// Mw* (CMT centroid moment tensor inversion).
+    pub cmt: Option<CmtResult>,
+    /// Md (coda duration magnitude).
     pub md: Option<MdResult>,
 }
 
 impl MagnitudeReport {
-    /// The network magnitudes that could be determined, in the order ML,
-    /// Mw, Mpd, Md (ML* is not included: it shares ML's type).
+    /// The network magnitudes that could be determined, in gdms-eq's order:
+    /// `ML`, `ML*`, `Mw`, `Mw*`, `Mpd`, `Md`.
     pub fn magnitudes(&self) -> Vec<Magnitude> {
         [
-            self.ml.as_ref().and_then(MlResult::to_magnitude),
+            self.ml
+                .as_ref()
+                .and_then(|r| r.to_magnitude_as(MagType::ML)),
+            self.ml_star
+                .as_ref()
+                .and_then(|r| r.to_magnitude_as(MagType::MlStar)),
             self.mw.as_ref().and_then(MwResult::to_magnitude),
+            self.cmt.as_ref().and_then(CmtResult::to_magnitude),
             self.mpd.as_ref().and_then(PdResult::to_magnitude),
             self.md.as_ref().and_then(MdResult::to_magnitude),
         ]
         .into_iter()
         .flatten()
         .collect()
+    }
+
+    /// The CMT focal mechanism / centroid solution, when `Mw*` succeeded.
+    pub fn cmt_solution(&self) -> Option<CmtSolution> {
+        self.cmt.as_ref().map(CmtResult::to_solution)
     }
 }
 
@@ -283,8 +300,26 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
     report
 }
 
+/// Computes every configured magnitude plus optional CMT (`Mw*`) when a
+/// Green's-function store is provided.
+pub fn compute_report_with_cmt(
+    input: &MagnitudeInput,
+    cfg: &MagnitudeConfig,
+    gf_store: Option<&GfStore>,
+) -> MagnitudeReport {
+    let mut report = compute_report(input, cfg);
+    if let Some(store) = gf_store {
+        let mw_val = report.mw.as_ref().map_or(f64::NAN, |r| r.mw);
+        let ml_val = report.ml.as_ref().map_or(f64::NAN, |r| r.ml);
+        let mpd_val = report.mpd.as_ref().map_or(f64::NAN, |r| r.m);
+        let refs = [("Mw", mw_val), ("ML", ml_val), ("Mpd", mpd_val)];
+        report.cmt = measure_cmt(store, input, &cfg.borehole_locations, &refs);
+    }
+    report
+}
+
 /// Every configured magnitude that could be determined for the event, in
-/// the order ML, Mw, Mpd, Md ([`MagnitudeReport::magnitudes`]). Empty when
+/// the order ML, ML*, Mw, Mw*, Mpd, Md ([`MagnitudeReport::magnitudes`]). Empty when
 /// the event has no origin.
 pub fn compute_all(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Vec<Magnitude> {
     compute_report(input, cfg).magnitudes()

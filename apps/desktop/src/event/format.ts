@@ -3,9 +3,9 @@ import type { Nslc } from "@/engine/client.ts"
 const DASH = "\u2014"
 const MINUS = "\u2212"
 
-const MAGNITUDE_ORDER = ["ML", "Mw", "Md", "Mpd"]
+const MAGNITUDE_ORDER = ["ML", "ML*", "Mw", "Mw*", "Mpd", "Md"]
 
-/** ML (the local scale in Taiwan), then Mw, Md, Mpd, otherwise the first finite one. */
+/** ML (Taiwan CWA), then ML*, Mw, Mw*, Mpd, Md, otherwise the first finite one. */
 export function preferredMagnitude(
   magnitudes: { mag_type: string; value: number | null }[]
 ): { mag_type: string; value: number } | null {

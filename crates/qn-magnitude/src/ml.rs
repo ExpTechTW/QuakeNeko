@@ -97,11 +97,16 @@ impl StationMl {
     /// As a [`StationMagnitude`]: amplitude = vector sum (mm), distance =
     /// hypocentral, channel = band + `?` (e.g. `HH?`).
     pub fn to_station_magnitude(&self) -> StationMagnitude {
+        self.to_station_magnitude_as(MagType::ML)
+    }
+
+    /// As a [`StationMagnitude`] tagged with `mag_type` (`ML` or `ML*`).
+    pub fn to_station_magnitude_as(&self, mag_type: MagType) -> StationMagnitude {
         let band = self.instrument.rsplit('.').next().unwrap_or("");
         StationMagnitude {
             station: self.station.clone(),
             channel: format!("{band}?"),
-            mag_type: MagType::ML,
+            mag_type,
             value: self.ml,
             amplitude: self.amplitude_mm(),
             period: None,
@@ -129,14 +134,19 @@ pub struct MlResult {
 impl MlResult {
     /// As a network [`Magnitude`] (`None` when there is no ML).
     pub fn to_magnitude(&self) -> Option<Magnitude> {
+        self.to_magnitude_as(MagType::ML)
+    }
+
+    /// As a network [`Magnitude`] tagged with `mag_type` (`ML` or `ML*`).
+    pub fn to_magnitude_as(&self, mag_type: MagType) -> Option<Magnitude> {
         self.ml.is_finite().then(|| Magnitude {
-            mag_type: MagType::ML,
+            mag_type,
             value: self.ml,
             uncertainty: self.sd,
             station_magnitudes: self
                 .stations
                 .iter()
-                .map(StationMl::to_station_magnitude)
+                .map(|s| s.to_station_magnitude_as(mag_type))
                 .collect(),
         })
     }

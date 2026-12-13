@@ -29,6 +29,9 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "license": "AGPL-3.0-only",
+    "resources": {
+      "../../../assets/gf/gf_taiwan_reg.bin.zst": "gf_taiwan_reg.bin.zst"
+    },
     "targets": [
       "nsis",
       "app",

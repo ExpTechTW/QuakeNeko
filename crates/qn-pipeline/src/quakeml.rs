@@ -76,8 +76,10 @@ fn waveform_id(n: &Nslc) -> String {
 fn mag_type(t: MagType) -> &'static str {
     match t {
         MagType::ML => "ML",
+        MagType::MlStar => "ML*",
         MagType::Md => "Md",
         MagType::Mw => "Mw",
+        MagType::MwStar => "Mw*",
         MagType::Mpd => "Mpd",
     }
 }
@@ -405,6 +407,7 @@ mod tests {
                     used: true,
                 }],
             }],
+            cmt: None,
             comment: "a & b".into(),
         }
     }

@@ -19,6 +19,7 @@ tauri-build = { version = "2.7.4", features = [] }
 bridge = ["dep:tungstenite"]
 
 [dependencies]
+chrono.workspace = true
 env_logger.workspace = true
 log.workspace = true
 qn-core.workspace = true

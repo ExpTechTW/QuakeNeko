@@ -394,6 +394,7 @@ mod tests {
                     used: true,
                 }],
             }],
+            cmt: None,
             comment: "test \"quoted\" ünïcode".into(),
         }
     }

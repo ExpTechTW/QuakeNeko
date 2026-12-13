@@ -23,6 +23,7 @@ use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[cfg(feature = "bridge")]
 mod bridge;
+mod logging;
 mod nap;
 mod updater;
 mod version;
@@ -249,10 +250,13 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
                 "latency_s": item.latency_s,
             })).collect::<Vec<_>>(),
         })),
-        EngineEvent::Problem { message } => Some(json!({
-            "type": "problem",
-            "message": message,
-        })),
+        EngineEvent::Problem { message } => {
+            log::warn!(target: "qn_engine::problem", "{message}");
+            Some(json!({
+                "type": "problem",
+                "message": message,
+            }))
+        }
         EngineEvent::Monitor(view) => Some(json!({
             "type": "monitor",
             "monitor": view,
@@ -1757,7 +1761,11 @@ fn run_eventcheck(shell: &Shell) -> i32 {
 /// Reports a frontend failure in the process log; the page has no console of its own.
 #[tauri::command]
 fn frontend_log(level: String, message: String) {
-    eprintln!("[frontend {level}] {message}");
+    if logging::active_dir().is_some() {
+        logging::record_frontend(&level, &message);
+    } else {
+        eprintln!("[frontend {level}] {message}");
+    }
 }
 
 /// Manages the live streaming shell (`main` window) alongside any number of
@@ -2094,6 +2102,20 @@ fn open_auto_events_dir(
 }
 
 #[tauri::command]
+fn log_dir() -> Option<String> {
+    logging::active_dir().map(|dir| dir.display().to_string())
+}
+
+#[tauri::command]
+fn open_log_dir() -> Result<(), String> {
+    let Some(dir) = logging::active_dir() else {
+        return Err("log directory is not configured".into());
+    };
+    std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    open_in_file_manager(dir)
+}
+
+#[tauri::command]
 fn open_file_window(
     app: tauri::AppHandle,
     hub: tauri::State<'_, Arc<ShellHub>>,
@@ -2352,8 +2374,30 @@ fn frame_drawn(app: tauri::AppHandle, window: tauri::Window, hub: tauri::State<'
 }
 
 fn shutdown_shell(app: &tauri::AppHandle) {
+    log::info!("QuakeNeko shutting down");
     if let Some(hub) = app.try_state::<Arc<ShellHub>>() {
         hub.shutdown_all();
+    }
+    logging::flush();
+}
+
+/// Platform log directory (`~/Library/Logs/<id>` on macOS, `%LOCALAPPDATA%\<id>\logs`
+/// on Windows, `$XDG_DATA_HOME/<id>/logs` on Linux), with `QN_LOG_DIR` override.
+/// Check modes write into a temporary directory so automated runs never pollute user logs.
+fn resolve_log_dir(app: &tauri::App, mode: Mode) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("QN_LOG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    match mode {
+        Mode::Normal | Mode::File | Mode::History => app.path().app_log_dir().ok().or_else(|| {
+            app.path()
+                .document_dir()
+                .ok()
+                .map(|dir| dir.join("QuakeNeko").join("logs"))
+        }),
+        Mode::Smoke | Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck => {
+            Some(std::env::temp_dir().join(format!("quakeneko-logs-{}", std::process::id())))
+        }
     }
 }
 
@@ -2391,13 +2435,13 @@ fn bridge_override(name: &str) -> Option<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Logs (e.g. `RUST_LOG=qn_engine::monitor=debug` for the monitor's
-    // cycles) only when asked for.
-    if std::env::var_os("RUST_LOG").is_some() {
-        let _ = env_logger::try_init();
-    }
     #[cfg(feature = "bridge")]
     if std::env::var_os("QN_BRIDGE").is_some() {
+        if let Some(dir) = std::env::var_os("QN_LOG_DIR") {
+            let _ = logging::init(PathBuf::from(dir));
+        } else if std::env::var_os("RUST_LOG").is_some() {
+            let _ = env_logger::try_init();
+        }
         if let Err(err) = bridge::run() {
             eprintln!("bridge: {err}");
             std::process::exit(1);
@@ -2411,6 +2455,28 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            if let Some(dir) = resolve_log_dir(app, mode) {
+                if let Err(err) = logging::init(dir.clone()) {
+                    eprintln!("logging: failed to open {}: {err}", dir.display());
+                    if std::env::var_os("RUST_LOG").is_some() {
+                        let _ = env_logger::try_init();
+                    }
+                } else {
+                    log::info!(
+                        "QuakeNeko {} starting (mode={:?}, log_dir={}, os={}/{})",
+                        version::label(env!("CARGO_PKG_VERSION")),
+                        mode,
+                        dir.display(),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    );
+                }
+            } else if std::env::var_os("RUST_LOG").is_some() {
+                let _ = env_logger::try_init();
+            }
+            if let Ok(res_dir) = app.path().resource_dir() {
+                qn_engine::assets::register_resource_dir(res_dir);
+            }
             let data_dir = app.path().app_cache_dir().ok();
             let events_dir = events_dir(app, mode);
             let live = Arc::new(
@@ -2449,6 +2515,8 @@ pub fn run() {
             frame_drawn,
             monitor_command,
             open_auto_events_dir,
+            log_dir,
+            open_log_dir,
             open_file_window,
             open_history_window,
             fetch_history,

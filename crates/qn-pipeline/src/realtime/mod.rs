@@ -43,11 +43,13 @@ mod tracker;
 mod xml;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use qn_core::traveltime::{Source, TravelTimeModel};
 use qn_core::{Epoch, Event, Magnitude, Origin, Phase, StationId, Trace, geo};
-use qn_magnitude::MagnitudeConfig;
+use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, measure_cmt};
 use qn_picker::{PhaseNet, PhaseNetConfig, Picker};
 use serde::{Deserialize, Serialize};
 
@@ -375,6 +377,10 @@ pub struct Monitor {
     /// Cached association grid so cycles do not rebuild 920k 1-D ray traces
     /// + 41k × N_sta travel times on every tick.
     cached_grid: Option<CachedGrid>,
+    /// Optional Green's-function store path for automatic CMT (`Mw*`) on M ≥ 3 events.
+    gf_store_path: Option<PathBuf>,
+    /// Lazily loaded GF store once an event reaches the CMT magnitude threshold.
+    gf_store: Option<Arc<GfStore>>,
 }
 
 /// Every maximal contiguous finite run of `t`, as `[start, end]` sample times.
@@ -471,7 +477,16 @@ impl Monitor {
             tracker: Tracker::new(),
             picked: HashMap::new(),
             cached_grid: None,
+            gf_store_path: None,
+            gf_store: None,
         })
+    }
+
+    /// Configures the Taiwan regional Green's-function store path used to compute
+    /// CMT (`Mw*`) automatically when an event reaches M ≥ 3.0.
+    pub fn set_gf_store_path(&mut self, path: Option<PathBuf>) {
+        self.gf_store_path = path;
+        self.gf_store = None;
     }
 
     /// The settings.
@@ -681,6 +696,8 @@ impl Monitor {
                 }
             }
             let snapshot = solutions.clone();
+            let gf_path = self.gf_store_path.clone();
+            let gf_cache = &mut self.gf_store;
             let mut measure = |e: &mut Event| {
                 if let Some(mc) = &cfg.magnitude {
                     let others = other_hypocenters(e, &snapshot);
@@ -692,6 +709,59 @@ impl Monitor {
                         &others,
                         mc,
                     );
+                    let max_mag = e
+                        .magnitudes
+                        .iter()
+                        .map(|m| m.value)
+                        .filter(|v| v.is_finite())
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    if max_mag >= 3.0 {
+                        if gf_cache.is_none()
+                            && let Some(path) = &gf_path
+                        {
+                            match GfStore::load(path) {
+                                Ok(store) => *gf_cache = Some(Arc::new(store)),
+                                Err(err) => {
+                                    log::warn!("cmt: failed to load {}: {err}", path.display());
+                                }
+                            }
+                        }
+                        if let Some(store) = gf_cache.as_deref() {
+                            let mw_v = e
+                                .magnitudes
+                                .iter()
+                                .find(|m| m.mag_type == qn_core::MagType::Mw)
+                                .map_or(f64::NAN, |m| m.value);
+                            let ml_v = e
+                                .magnitudes
+                                .iter()
+                                .find(|m| m.mag_type == qn_core::MagType::ML)
+                                .map_or(f64::NAN, |m| m.value);
+                            let mpd_v = e
+                                .magnitudes
+                                .iter()
+                                .find(|m| m.mag_type == qn_core::MagType::Mpd)
+                                .map_or(f64::NAN, |m| m.value);
+                            let input = MagnitudeInput {
+                                event: e,
+                                stations: stations.stations(),
+                                traces,
+                                travel_times: Some(model),
+                                later_events: &others,
+                            };
+                            if let Some(cmt) = measure_cmt(
+                                store,
+                                &input,
+                                &mc.borehole_locations,
+                                &[("Mw", mw_v), ("ML", ml_v), ("Mpd", mpd_v)],
+                            ) {
+                                if let Some(mag) = cmt.to_magnitude() {
+                                    e.magnitudes.push(mag);
+                                }
+                                e.cmt = Some(cmt.to_solution());
+                            }
+                        }
+                    }
                 }
             };
             changes.extend(self.tracker.track(now, solutions, cfg, &mut measure));

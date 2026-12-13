@@ -3,7 +3,7 @@ import { useEffect, useRef, type RefObject } from "react"
 import type { Frame } from "@/engine/frame.ts"
 import { GlPlot, type RowLayout } from "./draw.ts"
 import { hasLoadingCoverage } from "./geometry.ts"
-import type { SpectroPalette } from "./spectro.ts"
+import type { SpectroDbRange, SpectroPalette } from "./spectro.ts"
 
 /**
  * Shared demand-driven WebGL canvas for both the wave plot and the helicorder.
@@ -21,6 +21,7 @@ export function WaveCanvas({
   animate = false,
   paintKey,
   spectroPalette = "inferno",
+  spectroDb,
   onDrawn,
   onWidth,
 }: {
@@ -37,6 +38,8 @@ export function WaveCanvas({
   paintKey?: string | number
   /** Active spectrogram colormap. */
   spectroPalette?: SpectroPalette
+  /** Optional manual dB scale override for spectrograms. */
+  spectroDb?: SpectroDbRange
   onDrawn: (frame: Frame) => void
   /** Plot width in device pixels and in CSS pixels, measured together. */
   onWidth: (devicePx: number, cssPx: number) => void
@@ -46,6 +49,7 @@ export function WaveCanvas({
   const frameRef = useRef(frame)
   const modeRef = useRef(mode)
   const paletteRef = useRef(spectroPalette)
+  const spectroDbRef = useRef(spectroDb)
   const getEdgesRef = useRef(getEdges)
   const onDrawnRef = useRef(onDrawn)
   const onWidthRef = useRef(onWidth)
@@ -57,6 +61,7 @@ export function WaveCanvas({
   frameRef.current = frame
   modeRef.current = mode
   paletteRef.current = spectroPalette
+  spectroDbRef.current = spectroDb
   getEdgesRef.current = getEdges
   onDrawnRef.current = onDrawn
   onWidthRef.current = onWidth
@@ -141,7 +146,8 @@ export function WaveCanvas({
           edges.span,
           performance.now(),
           layout,
-          paletteRef.current
+          paletteRef.current,
+          spectroDbRef.current
         )
       }
       if (drew && reportedRef.current !== current) {
@@ -194,7 +200,7 @@ export function WaveCanvas({
 
   useEffect(() => {
     paintRef.current()
-  }, [frame, paintKey, spectroPalette])
+  }, [frame, paintKey, spectroPalette, spectroDb])
 
   return (
     <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />

@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use qn_core::{
-    Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase, Pick, PickSource, Polarity,
-    StationId,
+    CmtSolution, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase, Pick,
+    PickSource, Polarity, StationId,
 };
 
 use crate::event::{EditResult, Reference};
@@ -47,6 +47,7 @@ pub struct WsEvent {
     pub comment: String,
     pub origin: Option<Origin>,
     pub magnitudes: Vec<Magnitude>,
+    pub cmt: Option<CmtSolution>,
     /// Predicted arrivals of the origin, for the wave rows.
     pub arrivals: Vec<(String, ArrivalMark)>,
     /// The 3-D model was solved on its 1-D fallback.
@@ -91,14 +92,21 @@ impl WsEvent {
             .filter(finite)
             .find(|m| m.mag_type == MagType::ML)
             .or_else(|| {
-                [MagType::Mw, MagType::ML, MagType::Md, MagType::Mpd]
-                    .iter()
-                    .find_map(|t| {
-                        self.magnitudes
-                            .iter()
-                            .filter(finite)
-                            .find(|m| m.mag_type == *t)
-                    })
+                [
+                    MagType::Mw,
+                    MagType::MwStar,
+                    MagType::ML,
+                    MagType::MlStar,
+                    MagType::Md,
+                    MagType::Mpd,
+                ]
+                .iter()
+                .find_map(|t| {
+                    self.magnitudes
+                        .iter()
+                        .filter(finite)
+                        .find(|m| m.mag_type == *t)
+                })
             })
             .or_else(|| self.magnitudes.iter().find(finite))
     }
@@ -217,6 +225,7 @@ impl Workspace {
             picks,
             origin,
             magnitudes: event.magnitudes.clone(),
+            cmt: event.cmt.clone(),
             comment: event.comment.clone(),
         })
     }

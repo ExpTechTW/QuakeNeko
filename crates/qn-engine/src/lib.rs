@@ -26,11 +26,11 @@ pub use auto::{
     grid_config, integrate,
 };
 pub use event::{
-    AutoOutcome, AutoSummary, ChannelFill, EditResult, EventMagnitude, EventSession, EventView,
-    MessageView, PickItem, PickMethod, ProgressRow, ProgressView, Reference, RowState, RowUpdate,
-    SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S, SavedState, Scope, ScopeView, WindowData, WorkspaceEvent,
-    classify_window, file_safe_id, nearest_station_channels, origin_unreliable, settled_count,
-    with_all_components,
+    AutoOutcome, AutoSummary, ChannelFill, CmtView, EditResult, EventMagnitude, EventSession,
+    EventView, FocalPlaneView, MessageView, PickItem, PickMethod, ProgressRow, ProgressView,
+    Reference, RowState, RowUpdate, SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S, SavedState, Scope,
+    ScopeView, WindowData, WorkspaceEvent, classify_window, file_safe_id, nearest_station_channels,
+    origin_unreliable, settled_count, with_all_components,
 };
 pub use frame::{
     AxisTick, FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta,

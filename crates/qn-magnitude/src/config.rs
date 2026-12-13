@@ -73,7 +73,7 @@ impl Default for MlConfig {
             surface_only: false,
             min_stations: 2,
             scale: MlScale::Shin1993,
-            star_scale: None,
+            star_scale: Some(MlScale::Guan2020),
             pre_filts: vec![
                 [0.5, 1.0, 30.0, 40.0],
                 [1.0, 2.0, 30.0, 40.0],
@@ -322,7 +322,7 @@ impl Default for MagnitudeConfig {
             ml: Some(MlConfig::default()),
             mpd: Some(PdConfig::default()),
             mw: Some(MwConfig::default()),
-            md: None,
+            md: Some(MdConfig::default()),
             borehole_locations: vec!["00".to_string()],
             vp_vs: 3f64.sqrt(),
         }

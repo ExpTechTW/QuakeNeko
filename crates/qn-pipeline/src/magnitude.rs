@@ -8,8 +8,8 @@
 //! [`crate::resp::attach_responses`] (or [`with_responses`] here).
 
 use qn_core::traveltime::TravelTimeModel;
-use qn_core::{Event, Hypocenter, Magnitude, Station, Trace};
-use qn_magnitude::{MagnitudeConfig, MagnitudeInput, MagnitudeReport};
+use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Station, Trace};
+use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
 
 use crate::resp::RespSet;
 
@@ -50,8 +50,8 @@ pub fn magnitude_report(
     qn_magnitude::compute_report(&input, cfg)
 }
 
-/// The network magnitudes that could be determined (ML, Mw, Mpd, Md, in that
-/// order), as [`magnitude_report`] measures them.
+/// The network magnitudes that could be determined (ML, ML*, Mw, Mpd, Md, in
+/// that order), as [`magnitude_report`] measures them.
 pub fn compute_magnitudes(
     event: &Event,
     stations: &[Station],
@@ -61,6 +61,29 @@ pub fn compute_magnitudes(
     cfg: &MagnitudeConfig,
 ) -> Vec<Magnitude> {
     magnitude_report(event, stations, traces, model, others, cfg).magnitudes()
+}
+
+/// Computes every configured magnitude plus optional CMT (`Mw*`) when a
+/// Green's-function store is provided, returning `(magnitudes, cmt)`.
+pub fn compute_magnitudes_with_cmt(
+    event: &Event,
+    stations: &[Station],
+    traces: &[Trace],
+    model: Option<&dyn TravelTimeModel>,
+    others: &[Hypocenter],
+    cfg: &MagnitudeConfig,
+    gf_store: Option<&GfStore>,
+) -> (Vec<Magnitude>, Option<CmtSolution>) {
+    let input = MagnitudeInput {
+        event,
+        stations,
+        traces,
+        travel_times: model,
+        later_events: others,
+    };
+    let report = qn_magnitude::compute_report_with_cmt(&input, cfg, gf_store);
+    let cmt = report.cmt_solution();
+    (report.magnitudes(), cmt)
 }
 
 /// Copies of `stations` with their RESP epochs attached.

@@ -3,6 +3,7 @@ import { Dialog } from "@base-ui/react/dialog"
 import {
   ActivityIcon,
   ClockIcon,
+  FolderOpenIcon,
   InfoIcon,
   PaletteIcon,
   SlidersHorizontalIcon,
@@ -38,6 +39,7 @@ import {
   picksText,
   placeText,
 } from "@/monitor/format.ts"
+import { SpectroDbEditor } from "@/wave/SpectroDbControl.tsx"
 import {
   SPECTRO_PALETTES,
   spectroGradient,
@@ -148,12 +150,28 @@ function SettingsModal() {
   const { zone, setZone } = useTimeZone()
   const actions = useActions()
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
+  const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
   const ntp = useSessionSelector((state) => state.ntp)
   const version = useSessionSelector((state) => state.version)
   const saved = useSessionSelector(savedEventsOf)
   const engine = useEngine()
   const updater = useAppUpdater()
   const [tab, setTab] = useState<SettingsTab>("general")
+  const [logFolder, setLogFolder] = useState<string | null>(null)
+  useEffect(() => {
+    let active = true
+    void engine
+      .logDir()
+      .then((dir) => {
+        if (active) {
+          setLogFolder(dir)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [engine])
   const pct =
     updater.progress && updater.progress.total && updater.progress.total > 0
       ? Math.min(
@@ -238,6 +256,36 @@ function SettingsModal() {
               >
                 {saved?.dir || "—"}
               </p>
+              <div className="mt-3 flex items-center justify-between gap-2">
+                <span
+                  data-ui="label"
+                  className="text-[11px] font-medium text-muted-foreground"
+                >
+                  {t("settings.log_folder")}
+                </span>
+                <Button
+                  data-ui="control"
+                  data-settings-open-log-dir
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    void engine.openLogDir().catch(() => undefined)
+                  }}
+                >
+                  <FolderOpenIcon className="size-3.5" />
+                  <span>{t("log.open_folder")}</span>
+                </Button>
+              </div>
+              <p
+                data-ui="label"
+                data-log-folder
+                className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1 font-mono text-[11px] break-all text-muted-foreground"
+              >
+                {logFolder || "—"}
+              </p>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {t("settings.log_rotation_hint")}
+              </p>
             </>
           ) : tab === "display" ? (
             <>
@@ -287,6 +335,20 @@ function SettingsModal() {
                     </button>
                   )
                 })}
+              </div>
+              <div className="mt-4 border-t pt-3">
+                <Label>{t("wave.spectro_db")}</Label>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  {t("wave.spectro_db_tip")}
+                </p>
+                <div className="mt-2">
+                  <SpectroDbEditor
+                    value={spectroDb}
+                    palette={spectroPalette}
+                    autoRange={null}
+                    onChange={(next) => actions.setPrefs({ spectroDb: next })}
+                  />
+                </div>
               </div>
             </>
           ) : tab === "monitor" ? (

@@ -1,5 +1,10 @@
 import type { Frame, Row } from "@/engine/frame.ts"
-import { spectroPaletteIndex, type SpectroPalette } from "./spectro.ts"
+import {
+  resolveSpectroDb,
+  spectroPaletteIndex,
+  type SpectroDbRange,
+  type SpectroPalette,
+} from "./spectro.ts"
 import { xFraction, xyPlotRect, yFraction } from "./xy.ts"
 
 declare global {
@@ -157,13 +162,24 @@ vec3 turbo(float x) {
   ), 0.0, 1.0);
 }
 
+// Classic Swarm / spectrogram-js Jet: dark blue -> blue -> cyan -> yellow -> red -> dark red.
+vec3 swarmJet(float t) {
+  float v = clamp(t, 0.0, 1.0);
+  return clamp(vec3(
+    min(4.0 * v - 1.5, -4.0 * v + 4.5),
+    min(4.0 * v - 0.5, -4.0 * v + 3.5),
+    min(4.0 * v + 0.5, -4.0 * v + 2.5)
+  ), 0.0, 1.0);
+}
+
 vec3 colormap(float t) {
   t = clamp(t, 0.0, 1.0);
-  if (uPalette == 1) return viridis(t);
-  if (uPalette == 2) return magma(t);
-  if (uPalette == 3) return plasma(t);
-  if (uPalette == 4) return turbo(t);
-  if (uPalette == 5) return vec3(mix(0.04, 0.96, t));
+  if (uPalette == 1) return swarmJet(t);
+  if (uPalette == 2) return viridis(t);
+  if (uPalette == 3) return magma(t);
+  if (uPalette == 4) return plasma(t);
+  if (uPalette == 5) return turbo(t);
+  if (uPalette == 6) return vec3(mix(0.04, 0.96, t));
   return inferno(t);
 }
 
@@ -615,7 +631,8 @@ export class GlPlot {
     span: number,
     phaseMs: number,
     layout?: RowLayout,
-    palette: SpectroPalette = "inferno"
+    palette: SpectroPalette = "inferno",
+    spectroDb?: SpectroDbRange
   ): boolean {
     const gl = this.gl
     const width = this.canvas.width
@@ -673,7 +690,8 @@ export class GlPlot {
           topCss,
           rowCss,
         },
-        palette
+        palette,
+        spectroDb
       )
     }
     gl.disable(gl.SCISSOR_TEST)
@@ -901,13 +919,19 @@ export class GlPlot {
     left: number,
     span: number,
     place: RowBand,
-    palette: SpectroPalette
+    palette: SpectroPalette,
+    spectroDb?: SpectroDbRange
   ): void {
     const slot = this.spectros[index]
     const width = this.canvas.width
     if (!slot || !(slot.dt > 0) || !(span > 0) || width < 1) {
       return
     }
+    const { dbMin, dbMax } = resolveSpectroDb(
+      slot.dbMin,
+      slot.dbMax,
+      spectroDb
+    )
     const gl = this.gl
     const top = place.top
     const bottom = place.bottom
@@ -924,8 +948,8 @@ export class GlPlot {
     gl.uniform1f(this.uSpectro.uBins, slot.bins)
     gl.uniform1f(this.uSpectro.uYMin, slot.yMin)
     gl.uniform1f(this.uSpectro.uYMax, slot.yMax)
-    gl.uniform1f(this.uSpectro.uDbMin, slot.dbMin)
-    gl.uniform1f(this.uSpectro.uDbMax, slot.dbMax)
+    gl.uniform1f(this.uSpectro.uDbMin, dbMin)
+    gl.uniform1f(this.uSpectro.uDbMax, dbMax)
     gl.uniform1i(this.uSpectro.uPalette, spectroPaletteIndex(palette))
     gl.uniform1f(this.uSpectro.uBottom, bottom)
     gl.uniform1f(this.uSpectro.uTop, top)
@@ -1079,7 +1103,8 @@ export class GlPlot {
     color: number[],
     range?: { yMin: number; yMax: number; skipNaN: boolean },
     placed?: RowBand,
-    palette: SpectroPalette = "inferno"
+    palette: SpectroPalette = "inferno",
+    spectroDb?: SpectroDbRange
   ): void {
     const rows = frame.rows.length
     const band = 2 / rows
@@ -1091,7 +1116,7 @@ export class GlPlot {
       rowCss: cssH / rows,
     }
     if (row.mode === "spectrogram") {
-      this.drawSpectro(index, left, span, slot, palette)
+      this.drawSpectro(index, left, span, slot, palette, spectroDb)
       return
     }
     if (row.mode === "xy") {

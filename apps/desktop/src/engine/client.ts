@@ -206,6 +206,32 @@ export interface MessageView {
   args: Record<string, string>
 }
 
+export interface FocalPlaneView {
+  strike: number
+  dip: number
+  rake: number
+}
+
+export interface CmtView {
+  lat: number
+  lon: number
+  depth_km: number
+  shift_s: number
+  mt: [number, number, number, number, number, number]
+  m0: number
+  mw: number | null
+  dc: number
+  plane1: FocalPlaneView
+  plane2: FocalPlaneView
+  vr: number | null
+  n_sta: number
+  n_comp: number
+  gap_deg: number | null
+  band_lo: number
+  band_hi: number
+  quality: string
+}
+
 /** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
 export interface ProgressView {
   stage: string
@@ -313,6 +339,7 @@ export interface EventView {
     uncertainty: number | null
     n_used: number
   }[]
+  cmt?: CmtView | null
   prerequisites: {
     locate: MessageView | null
     autopick: MessageView | null
@@ -577,6 +604,8 @@ export interface EngineClient {
   setNtpServer(host: string): Promise<void>
   monitor(cmd: MonitorCommand): Promise<void>
   openAutoEventsDir(): Promise<void>
+  logDir(): Promise<string | null>
+  openLogDir(): Promise<void>
   openFileWindow(): Promise<void>
   openHistoryWindow(): Promise<void>
   fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void>
@@ -651,6 +680,14 @@ export class TauriEngine implements EngineClient {
     return invoke("open_auto_events_dir")
   }
 
+  logDir(): Promise<string | null> {
+    return invoke("log_dir")
+  }
+
+  openLogDir(): Promise<void> {
+    return invoke("open_log_dir")
+  }
+
   async openFileWindow(): Promise<void> {
     await invoke("open_file_window")
   }
@@ -682,6 +719,8 @@ export class MockEngine implements EngineClient {
   readonly ntpServers: string[] = []
   readonly monitorCommands: MonitorCommand[] = []
   autoEventsDirOpened = 0
+  logDirOpened = 0
+  readonly mockLogDir = "/mock/QuakeNeko/logs"
   fileWindowsOpened = 0
   historyWindowsOpened = 0
   readonly historyFetches: { t0: number; t1: number; fdsnUrl?: string }[] = []
@@ -763,6 +802,15 @@ export class MockEngine implements EngineClient {
 
   openAutoEventsDir(): Promise<void> {
     this.autoEventsDirOpened += 1
+    return Promise.resolve()
+  }
+
+  logDir(): Promise<string | null> {
+    return Promise.resolve(this.mockLogDir)
+  }
+
+  openLogDir(): Promise<void> {
+    this.logDirOpened += 1
     return Promise.resolve()
   }
 

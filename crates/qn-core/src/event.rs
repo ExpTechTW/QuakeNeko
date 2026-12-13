@@ -88,10 +88,16 @@ impl Origin {
 pub enum MagType {
     /// Local magnitude (Wood-Anderson), e.g. Shin (1993) for Taiwan.
     ML,
+    /// Revised local magnitude (Guan, Kuo-Chen & Sun 2020, gdms-eq's ML*).
+    #[serde(rename = "ML*")]
+    MlStar,
     /// Duration magnitude.
     Md,
-    /// Moment magnitude from displacement spectra.
+    /// Moment magnitude from S-wave displacement spectra (Brune ω²).
     Mw,
+    /// Centroid moment tensor (CMT) moment magnitude (gdms-eq's Mw*).
+    #[serde(rename = "Mw*")]
+    MwStar,
     /// Peak-displacement magnitude from the P wave.
     Mpd,
 }
@@ -100,12 +106,52 @@ impl fmt::Display for MagType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             MagType::ML => "ML",
+            MagType::MlStar => "ML*",
             MagType::Md => "Md",
             MagType::Mw => "Mw",
+            MagType::MwStar => "Mw*",
             MagType::Mpd => "Mpd",
         };
         f.write_str(s)
     }
+}
+
+/// One nodal plane of a double-couple focal mechanism (Aki & Richards convention, degrees).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FocalPlane {
+    pub strike: f64,
+    pub dip: f64,
+    pub rake: f64,
+}
+
+/// Centroid moment tensor solution (gdms-eq `cmt.Result`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CmtSolution {
+    pub lat: f64,
+    pub lon: f64,
+    pub depth_km: f64,
+    /// Centroid time shift after origin time, seconds.
+    pub shift_s: f64,
+    /// Deviatoric moment tensor in North–East–Down (N·m): `[Mnn, Mee, Mdd, Mne, Mnd, Med]`.
+    pub mt: [f64; 6],
+    /// Scalar seismic moment in N·m.
+    pub m0: f64,
+    /// Moment magnitude `Mw*`.
+    pub mw: f64,
+    /// Double-couple fraction (0..=1).
+    pub dc: f64,
+    pub plane1: FocalPlane,
+    pub plane2: FocalPlane,
+    /// Unweighted waveform variance reduction (0..=1).
+    pub vr: f64,
+    pub n_sta: usize,
+    pub n_comp: usize,
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub gap_deg: f64,
+    pub band_lo: f64,
+    pub band_hi: f64,
+    /// AQUA-style quality grade `A`–`D`.
+    pub quality: char,
 }
 
 /// One station's (or channel's) magnitude reading.
@@ -145,22 +191,31 @@ impl Magnitude {
     }
 }
 
-/// An event: picks, an optional origin, and magnitudes.
+/// An event: picks, an optional origin, magnitudes, and optional CMT solution.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub id: String,
     pub picks: Vec<Pick>,
     pub origin: Option<Origin>,
     pub magnitudes: Vec<Magnitude>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmt: Option<CmtSolution>,
     pub comment: String,
 }
 
 impl Event {
-    /// The preferred magnitude: Mw, then ML, then any.
+    /// The preferred magnitude: Mw, Mw*, ML, ML*, Md, Mpd, then any.
     pub fn preferred_magnitude(&self) -> Option<&Magnitude> {
-        [MagType::Mw, MagType::ML, MagType::Md, MagType::Mpd]
-            .iter()
-            .find_map(|t| self.magnitudes.iter().find(|m| m.mag_type == *t))
+        [
+            MagType::Mw,
+            MagType::MwStar,
+            MagType::ML,
+            MagType::MlStar,
+            MagType::Md,
+            MagType::Mpd,
+        ]
+        .iter()
+        .find_map(|t| self.magnitudes.iter().find(|m| m.mag_type == *t))
     }
 
     /// Picks on one station, in time order.

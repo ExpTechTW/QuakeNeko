@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
+  FolderOpenIcon,
   ListTreeIcon,
   MapIcon,
   ScrollTextIcon,
@@ -14,6 +15,7 @@ import { unreadAutoCount } from "@/monitor/unread.ts"
 import { unreadCount } from "@/state/readout.ts"
 import {
   useActions,
+  useEngine,
   useLocale,
   useSessionSelector,
   useWorkspace,
@@ -221,26 +223,46 @@ export function LeftPanel() {
 
 function LogTab() {
   const { t } = useLocale()
+  const engine = useEngine()
   const problems = useSessionSelector((state) => state.problems)
-  if (problems.length === 0) {
-    return (
-      <p className="flex flex-1 items-center justify-center px-3 text-center text-muted-foreground">
-        {t("log.empty")}
-      </p>
-    )
-  }
   const newest = [...problems].reverse()
   return (
-    <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
-      {newest.map((message, index) => (
-        <p
-          key={`${problems.length - index}-${message}`}
-          data-log-line
-          className={cn("border-b px-2 py-1 break-words")}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex h-7 shrink-0 items-center justify-between border-b px-2">
+        <span className="text-[11px] font-medium text-muted-foreground">
+          {t("log.header")}
+        </span>
+        <Button
+          data-ui="control"
+          data-log-open-dir
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("log.open_folder")}
+          title={t("log.open_folder")}
+          onClick={() => {
+            void engine.openLogDir().catch(() => undefined)
+          }}
         >
-          {message}
+          <FolderOpenIcon className="size-3.5" />
+        </Button>
+      </div>
+      {problems.length === 0 ? (
+        <p className="flex flex-1 items-center justify-center px-3 text-center text-muted-foreground">
+          {t("log.empty")}
         </p>
-      ))}
+      ) : (
+        <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+          {newest.map((message, index) => (
+            <p
+              key={`${problems.length - index}-${message}`}
+              data-log-line
+              className={cn("border-b px-2 py-1 break-words")}
+            >
+              {message}
+            </p>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

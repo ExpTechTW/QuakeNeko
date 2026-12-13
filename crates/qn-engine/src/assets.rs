@@ -6,6 +6,76 @@
 //! given. Files already there with the right size are kept.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use qn_magnitude::GfStore;
+
+const GF_STORE_FILENAME: &str = "gf_taiwan_reg.bin.zst";
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static GF_STORE_CACHE: OnceLock<Option<Arc<GfStore>>> = OnceLock::new();
+
+/// Registers the packaged application resource directory (called by the Tauri shell).
+pub fn register_resource_dir(dir: PathBuf) {
+    let _ = RESOURCE_DIR.set(dir);
+}
+
+/// Resolves the Taiwan regional Green's-function store path (`gf_taiwan_reg.bin.zst`).
+pub fn gf_store_path(data_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(env_path) = std::env::var_os("QN_GF_STORE") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(res) = RESOURCE_DIR.get() {
+        for candidate in [
+            res.join(GF_STORE_FILENAME),
+            res.join("gf").join(GF_STORE_FILENAME),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(base) = data_dir {
+        let p = base.join("gf").join(GF_STORE_FILENAME);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // Dev / workspace fallback (never embedded into the binary).
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/gf")
+        .join(GF_STORE_FILENAME);
+    if dev.is_file() {
+        return Some(dev);
+    }
+    None
+}
+
+/// Lazily loads and caches the Taiwan regional Green's-function store for CMT (`Mw*`).
+pub fn load_gf_store(data_dir: Option<&Path>) -> Option<Arc<GfStore>> {
+    GF_STORE_CACHE
+        .get_or_init(|| {
+            let path = gf_store_path(data_dir)?;
+            match GfStore::load(&path) {
+                Ok(store) => {
+                    log::info!(
+                        "cmt: loaded Green's-function store {} ({} depths × {} dists)",
+                        path.display(),
+                        store.n_depth,
+                        store.n_dist
+                    );
+                    Some(Arc::new(store))
+                }
+                Err(err) => {
+                    log::warn!("cmt: failed to load {}: {err}", path.display());
+                    None
+                }
+            }
+        })
+        .clone()
+}
 
 /// The PhaseNet ETHZ 100 Hz ONNX export.
 pub const PHASENET_ONNX: &[u8] = include_bytes!("../../../assets/models/phasenet_ethz_100hz.onnx");

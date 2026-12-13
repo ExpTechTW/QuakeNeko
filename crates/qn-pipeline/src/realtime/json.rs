@@ -116,6 +116,7 @@ mod tests {
                     ..Default::default()
                 }),
                 magnitudes: Vec::new(),
+                cmt: None,
                 comment: String::new(),
             },
         }

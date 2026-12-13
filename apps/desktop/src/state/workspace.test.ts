@@ -559,25 +559,35 @@ describe("persistence", () => {
   it("persists the pick display, spectrogram palette, and event list fold, never the selected pick", () => {
     const storage = memoryStorage()
     const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setPrefs({ pickDisplay: "current", spectroPalette: "turbo" })
+    store.actions.setPrefs({
+      pickDisplay: "current",
+      spectroPalette: "swarm",
+      spectroDb: { mode: "manual", min: 15, max: 85 },
+    })
     store.actions.setEventPanel({ open: { events: false } })
     store.actions.setSelectedPick("p9")
     const back = loadWorkspace(storage)
     expect(back.prefs.pickDisplay).toBe("current")
-    expect(back.prefs.spectroPalette).toBe("turbo")
+    expect(back.prefs.spectroPalette).toBe("swarm")
+    expect(back.prefs.spectroDb).toEqual({ mode: "manual", min: 15, max: 85 })
     expect(back.eventPanel.open.events).toBe(false)
     expect(back.eventPanel.open.picks).toBe(true)
     expect(back.selectedPick).toBeNull()
     const broken = loadWorkspace(
       memoryStorage({
         [STORAGE_KEY]: JSON.stringify({
-          prefs: { pickDisplay: "some", spectroPalette: "unknown" },
+          prefs: {
+            pickDisplay: "some",
+            spectroPalette: "unknown",
+            spectroDb: { mode: "bogus", min: 90, max: 10 },
+          },
           eventPanel: { open: { events: "no" } },
         }),
       })
     )
     expect(broken.prefs.pickDisplay).toBe("all")
     expect(broken.prefs.spectroPalette).toBe("inferno")
+    expect(broken.prefs.spectroDb).toEqual({ mode: "auto", min: 0, max: 100 })
     expect(broken.eventPanel.open.events).toBe(true)
   })
 

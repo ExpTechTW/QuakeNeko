@@ -411,6 +411,7 @@ pub fn associate_and_locate_ext(
             picks: ev_picks,
             origin: Some(o),
             magnitudes: Vec::new(),
+            cmt: None,
             comment: String::new(),
         });
         Some((used, absorbed))

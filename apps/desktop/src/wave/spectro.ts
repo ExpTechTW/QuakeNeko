@@ -3,6 +3,7 @@ import type { Row } from "@/engine/frame.ts"
 /** Available spectrogram colormaps (shared by WebGL shader, dB legend, and Settings). */
 export const SPECTRO_PALETTES = [
   "inferno",
+  "swarm",
   "viridis",
   "magma",
   "plasma",
@@ -12,6 +13,69 @@ export const SPECTRO_PALETTES = [
 
 export type SpectroPalette = (typeof SPECTRO_PALETTES)[number]
 
+/** Spectrogram color-scale range in dB: either per-channel automatic or fixed manual bounds. */
+export interface SpectroDbRange {
+  mode: "auto" | "manual"
+  min: number
+  max: number
+}
+
+export const SPECTRO_DB_MIN_LIMIT = -240
+export const SPECTRO_DB_MAX_LIMIT = 240
+
+export const DEFAULT_SPECTRO_DB: SpectroDbRange = {
+  mode: "auto",
+  min: 0,
+  max: 100,
+}
+
+/** Clamps and validates a `SpectroDbRange`; falls back to `fallback` if invalid. */
+export function normalizeSpectroDb(
+  value: Partial<SpectroDbRange> | null | undefined,
+  fallback: SpectroDbRange = DEFAULT_SPECTRO_DB
+): SpectroDbRange {
+  if (!value || typeof value !== "object") {
+    return fallback
+  }
+  const mode =
+    value.mode === "manual" || value.mode === "auto"
+      ? value.mode
+      : fallback.mode
+  const rawMin =
+    typeof value.min === "number" && Number.isFinite(value.min)
+      ? Math.max(SPECTRO_DB_MIN_LIMIT, Math.min(SPECTRO_DB_MAX_LIMIT, value.min))
+      : fallback.min
+  const rawMax =
+    typeof value.max === "number" && Number.isFinite(value.max)
+      ? Math.max(SPECTRO_DB_MIN_LIMIT, Math.min(SPECTRO_DB_MAX_LIMIT, value.max))
+      : fallback.max
+  if (!(rawMax > rawMin)) {
+    return {
+      mode,
+      min: fallback.min,
+      max: fallback.max,
+    }
+  }
+  return { mode, min: rawMin, max: rawMax }
+}
+
+/** Resolves effective `[dbMin, dbMax]` for a spectrogram row given the user preference. */
+export function resolveSpectroDb(
+  autoMin: number,
+  autoMax: number,
+  range?: SpectroDbRange
+): { dbMin: number; dbMax: number } {
+  if (
+    range?.mode === "manual" &&
+    Number.isFinite(range.min) &&
+    Number.isFinite(range.max) &&
+    range.max > range.min
+  ) {
+    return { dbMin: range.min, dbMax: range.max }
+  }
+  return { dbMin: autoMin, dbMax: autoMax }
+}
+
 /** Numeric index passed to the WebGL2 `uPalette` uniform. */
 export function spectroPaletteIndex(palette: SpectroPalette): number {
   const idx = SPECTRO_PALETTES.indexOf(palette)
@@ -20,6 +84,18 @@ export function spectroPaletteIndex(palette: SpectroPalette): number {
 
 const PALETTE_STOPS: Record<SpectroPalette, readonly string[]> = {
   inferno: ["#000004", "#57106e", "#bc3754", "#f98e09", "#fcffa4"],
+  // Classic Swarm / spectrogram-js Jet (exact piecewise stops at 12.5% increments).
+  swarm: [
+    "#000080",
+    "#0000ff",
+    "#0080ff",
+    "#00ffff",
+    "#80ff80",
+    "#ffff00",
+    "#ff8000",
+    "#ff0000",
+    "#800000",
+  ],
   viridis: ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"],
   magma: ["#000004", "#51127c", "#b73779", "#fc8961", "#fcfdbf"],
   plasma: ["#0d0887", "#7e03a8", "#cc4778", "#f89540", "#f0f921"],

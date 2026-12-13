@@ -2,8 +2,11 @@ import { expect, it } from "vitest"
 
 import type { Row } from "@/engine/frame.ts"
 import {
+  DEFAULT_SPECTRO_DB,
   freqTickPlaces,
+  normalizeSpectroDb,
   rememberSpectro,
+  resolveSpectroDb,
   SPECTRO_PALETTES,
   spectroCell,
   spectroGradient,
@@ -147,7 +150,11 @@ it("maps filtered spectrogram frequency bounds and keeps passband edge ticks", (
 
 it("maps every spectrogram palette to a distinct shader index and gradient", () => {
   const indices = SPECTRO_PALETTES.map((p) => spectroPaletteIndex(p))
-  expect(indices).toEqual([0, 1, 2, 3, 4, 5])
+  expect(indices).toEqual([0, 1, 2, 3, 4, 5, 6])
+  expect(spectroPaletteIndex("swarm")).toBe(1)
+  expect(spectroGradient("swarm", "to right")).toContain("#000080")
+  expect(spectroGradient("swarm", "to right")).toContain("#00ffff")
+  expect(spectroGradient("swarm", "to right")).toContain("#800000")
   for (const palette of SPECTRO_PALETTES) {
     expect(spectroGradient(palette, "to bottom")).toMatch(
       /^linear-gradient\(to bottom,/
@@ -156,4 +163,38 @@ it("maps every spectrogram palette to a distinct shader index and gradient", () 
       /^linear-gradient\(to right,/
     )
   }
+})
+
+it("resolves and normalizes spectrogram dB ranges safely", () => {
+  expect(resolveSpectroDb(12, 88, { mode: "auto", min: 0, max: 100 })).toEqual({
+    dbMin: 12,
+    dbMax: 88,
+  })
+  expect(
+    resolveSpectroDb(12, 88, { mode: "manual", min: -20, max: 60 })
+  ).toEqual({
+    dbMin: -20,
+    dbMax: 60,
+  })
+  // Invalid inverted manual bounds fall back to auto range.
+  expect(
+    resolveSpectroDb(12, 88, { mode: "manual", min: 80, max: 40 })
+  ).toEqual({
+    dbMin: 12,
+    dbMax: 88,
+  })
+  expect(
+    normalizeSpectroDb({ mode: "manual", min: -500, max: 500 })
+  ).toEqual({
+    mode: "manual",
+    min: -240,
+    max: 240,
+  })
+  expect(
+    normalizeSpectroDb({ mode: "manual", min: 50, max: 50 }, DEFAULT_SPECTRO_DB)
+  ).toEqual({
+    mode: "manual",
+    min: 0,
+    max: 100,
+  })
 })

@@ -238,7 +238,14 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 
 /// ML, then Mw, then any finite magnitude.
 fn listed_magnitude(event: &Event) -> Option<(f64, String)> {
-    let order = [MagType::ML, MagType::Mw, MagType::Md, MagType::Mpd];
+    let order = [
+        MagType::ML,
+        MagType::MlStar,
+        MagType::Mw,
+        MagType::MwStar,
+        MagType::Md,
+        MagType::Mpd,
+    ];
     order
         .iter()
         .find_map(|kind| {
