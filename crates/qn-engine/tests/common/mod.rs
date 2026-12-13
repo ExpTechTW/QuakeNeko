@@ -134,6 +134,26 @@ impl MockHttp {
         }
     }
 
+    /// Like [`Self::spawn`], but every connection is answered on its own
+    /// thread, so a handler that holds one request back does not stall the
+    /// others (the engine fetches with several workers at once).
+    pub fn spawn_concurrent(handler: Handler) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind http");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop_w = Arc::clone(&stop);
+        let seen_w = Arc::clone(&seen);
+        let join =
+            std::thread::spawn(move || http_loop_concurrent(listener, handler, seen_w, stop_w));
+        Self {
+            url,
+            seen,
+            stop,
+            join: Some(join),
+        }
+    }
+
     pub fn requests(&self) -> Vec<HttpRequest> {
         self.seen.lock().expect("http log").clone()
     }
@@ -165,6 +185,36 @@ fn http_loop(
                     seen.lock().expect("http log").push(req);
                     let _ = write_http(&mut stream, &reply);
                 }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn http_loop_concurrent(
+    listener: TcpListener,
+    handler: Handler,
+    seen: Arc<Mutex<Vec<HttpRequest>>>,
+    stop: Arc<AtomicBool>,
+) {
+    listener.set_nonblocking(true).expect("nonblocking");
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let handler = Arc::clone(&handler);
+                let seen = Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    stream.set_nonblocking(false).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                    if let Some(req) = read_http(&mut stream) {
+                        let reply = handler(&req);
+                        seen.lock().expect("http log").push(req);
+                        let _ = write_http(&mut stream, &reply);
+                    }
+                });
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -238,6 +288,8 @@ fn write_http(stream: &mut TcpStream, reply: &HttpReply) -> std::io::Result<()> 
 pub struct MockSeedlink {
     pub addr: String,
     log: Arc<Mutex<Vec<Vec<String>>>>,
+    /// Packets [`MockSeedlink::feed`] queued for a streaming session.
+    queue: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -245,17 +297,43 @@ pub struct MockSeedlink {
 impl MockSeedlink {
     /// `info` is the answer to the first `INFO` command: XML packets, or `Err` for `ERROR`.
     pub fn spawn(info: Option<Result<String, ()>>, packets: Vec<Vec<u8>>) -> Self {
+        Self::start(info, packets, false)
+    }
+
+    /// A source that, after `END`, keeps streaming whatever [`Self::feed`]
+    /// queues, in order, until the client goes away.
+    pub fn spawn_streaming() -> Self {
+        Self::start(None, Vec::new(), true)
+    }
+
+    /// Queues `packets` for the streaming session.
+    pub fn feed(&self, packets: Vec<Vec<u8>>) {
+        self.queue.lock().expect("feed").extend(packets);
+    }
+
+    /// Packets queued and not yet written.
+    pub fn queued(&self) -> usize {
+        self.queue.lock().expect("feed").len()
+    }
+
+    fn start(info: Option<Result<String, ()>>, packets: Vec<Vec<u8>>, streaming: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind seedlink");
         let addr = listener.local_addr().unwrap().to_string();
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
-        let script = Arc::new(Mutex::new(Script { info, packets }));
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let script = Arc::new(Mutex::new(Script {
+            info,
+            packets,
+            stream: streaming.then(|| Arc::clone(&queue)),
+        }));
         let stop_w = Arc::clone(&stop);
         let log_w = Arc::clone(&log);
         let join = std::thread::spawn(move || sl_loop(listener, script, log_w, stop_w));
         Self {
             addr,
             log,
+            queue,
             stop,
             join: Some(join),
         }
@@ -278,6 +356,8 @@ impl Drop for MockSeedlink {
 struct Script {
     info: Option<Result<String, ()>>,
     packets: Vec<Vec<u8>>,
+    /// Streaming: the queue to drain after `END`.
+    stream: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
 }
 
 fn sl_loop(
@@ -345,11 +425,27 @@ fn sl_session(
             break;
         }
         if cmd == "END" {
-            let packets = script.lock().expect("script").packets.clone();
+            let (packets, queue) = {
+                let script = script.lock().expect("script");
+                (script.packets.clone(), script.stream.clone())
+            };
             for packet in &packets {
                 if write_flush(&mut stream, packet).is_err() {
                     return;
                 }
+            }
+            if let Some(queue) = queue {
+                while !stop.load(Ordering::SeqCst) {
+                    let batch: Vec<Vec<u8>> = std::mem::take(&mut *queue.lock().expect("feed"));
+                    if batch.is_empty() {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    if write_flush(&mut stream, &batch.concat()).is_err() {
+                        return;
+                    }
+                }
+                return;
             }
             continue;
         }

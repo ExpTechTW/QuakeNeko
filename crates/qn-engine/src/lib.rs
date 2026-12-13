@@ -4,36 +4,60 @@
 //! The desktop frontend only displays what this crate returns.
 
 pub mod assets;
+mod auto;
 mod event;
 mod frame;
 mod helicorder;
+mod monitor;
 pub mod pyramid;
+mod saved;
 pub mod scale;
 mod service;
 mod spectro;
 mod store;
 pub mod time_axis;
 mod viewport;
+mod workspace;
 mod xy;
 
+pub use auto::{
+    ABSORB_LEAD_S, AutoContext, AutoWindow, DUPLICATE_PICK_S, REFERENCE_DEPTH_KM, arrival_marks,
+    grid_config, integrate,
+};
 pub use event::{
-    AutoOutcome, EditResult, EventSession, EventView, PickMethod, ProgressView, WindowData,
-    classify_window, origin_unreliable,
+    AutoOutcome, AutoSummary, ChannelFill, EditResult, EventMagnitude, EventSession, EventView,
+    MessageView, PickItem, PickMethod, ProgressRow, ProgressView, Reference, RowState, RowUpdate,
+    SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S, SavedState, Scope, ScopeView, WindowData, WorkspaceEvent,
+    classify_window, file_safe_id, nearest_station_channels, origin_unreliable, settled_count,
+    with_all_components,
 };
 pub use frame::{
     AxisTick, FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta,
     HelicorderMeta, PickMark, RowMeta, SpanMeta, TickMeta, XyMeta, decode_frame, encode_frame,
+    frame_viewport_id,
 };
 pub use helicorder::HelicorderSpec;
-pub use viewport::{
-    DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportId, ViewportSpec, WaveFilter,
-    clamp_to_now, pan_window, resolve_window, zoom_window,
+pub use monitor::{
+    AUTO_EVENTS_KEEP_S, ArrivalCircleItem, AutoEventItem, AutoMagnitude, AutoOrigin,
+    MONITOR_MIN_INTERVAL_S, MONITOR_MIN_STATIONS, MonitorCirclesView, MonitorInstrument,
+    MonitorPickItem, MonitorScanView, MonitorSettings, MonitorState, MonitorView, ReplayView,
+    alert_magnitude, auto_event_item, auto_file_name, local_midnight, monitor_config,
+    monitor_instruments, monitor_picks, read_auto_events, validate_replay, write_auto_event,
 };
+/// An automatic event's status, as [`AutoEventItem::status`] carries it.
+pub use qn_pipeline::realtime::EventStatus;
+pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
+pub use viewport::{
+    DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportId, ViewportSpec, WAVE_FILTER_ORDER,
+    WaveFilter, clamp_to_now, pan_window, resolve_window, zoom_window,
+};
+pub use workspace::{SAME_PICK_S, Workspace, WsEvent, WsPick};
 
 pub use service::{
     CatalogItem, CatalogView, ChannelLatency, Engine, EngineClock, EngineCommand, EngineConfig,
     EngineEvent, EngineHandle, EngineStopped, Inspect, LinkPhase, LinkStats, ManualClock,
-    SourceConfig, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
+    MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, is_taiwan_stream, taiwan_bhz,
+    taiwan_fallback_streams,
 };
 pub use store::{
     ChannelStore, Coverage, CoverageSpan, FetchError, FetchLimits, FetchRequest, ViewerId,

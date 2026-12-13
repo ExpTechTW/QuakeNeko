@@ -1,21 +1,31 @@
-//! The one event: Monitor or Analyze, its picks, and what each action still needs.
+//! The workspace session: picks and events (SeisComP-style, DESIGN.md
+//! "Workspace: many picks, many events"), the current event the panel edits,
+//! the scope data is loaded for, and what each action still needs.
 //!
-//! Analyze freezes a window into an empty event. Pick edits are undoable
-//! snapshots of the pick list (200 steps). Automatic picks are kept only when
-//! association finds an event; the grid hypocentre is the next location's start.
+//! There is always a current event; there are no modes. Pick edits work at
+//! any time. Every change of the workspace is an undoable snapshot of all
+//! picks and events and the current event (200 steps); the id counters are
+//! not part of it, so ids are never reused. An edit keeps an event's origin
+//! and magnitudes and marks them stale. Auto-pick results arrive as a whole
+//! new workspace from [`crate::auto`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use qn_core::{
-    Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick, PickSource, Polarity, StationId,
+    Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, PickSource, Polarity, Station,
+    StationId,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::store::{Coverage, CoverageSpan};
+use crate::frame::ArrivalMark;
+use crate::workspace::{Workspace, WsEvent, WsPick};
 
 const UNDO_DEPTH: usize = 200;
 const RMS_UNRELIABLE_S: f64 = 3.0;
-
+/// A manual pick widens the scope to start this long before the first pick.
+pub const SCOPE_PICK_PRE_S: f64 = 60.0;
+/// A manual pick widens the scope to end this long after the last pick.
+pub const SCOPE_PICK_POST_S: f64 = 120.0;
 /// Which picker [`crate::EngineCommand::AutoPick`] runs. PhaseNet is the default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PickMethod {
@@ -24,20 +34,48 @@ pub enum PickMethod {
     PhaseNet,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    Monitor,
-    Analyze,
+/// What the engine loads data for, and what auto-pick and magnitudes use.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scope {
+    pub t0: Epoch,
+    pub t1: Epoch,
+    pub channels: Vec<Nslc>,
 }
 
+/// The catalogue earthquake an event was loaded from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    pub catalog_id: String,
+    pub time: Epoch,
+    pub lat: f64,
+    pub lon: f64,
+    pub depth_km: Option<f64>,
+    pub magnitude: Option<f64>,
+    pub mag_type: Option<String>,
+    pub place: String,
+}
+
+impl Reference {
+    /// The catalogue hypocentre, the start of the next location.
+    pub fn hypocenter(&self) -> Hypocenter {
+        Hypocenter {
+            time: self.time,
+            lat: self.lat,
+            lon: self.lon,
+            depth_km: self.depth_km.unwrap_or(f64::NAN),
+        }
+    }
+}
+
+/// Whole-workspace snapshots: what undo and redo restore.
 #[derive(Clone, Debug, Default)]
 struct Undo {
-    undo: Vec<Vec<Pick>>,
-    redo: Vec<Vec<Pick>>,
+    undo: Vec<Workspace>,
+    redo: Vec<Workspace>,
 }
 
 impl Undo {
-    fn record(&mut self, before: Vec<Pick>) {
+    fn record(&mut self, before: Workspace) {
         self.undo.push(before);
         if self.undo.len() > UNDO_DEPTH {
             self.undo.remove(0);
@@ -45,21 +83,16 @@ impl Undo {
         self.redo.clear();
     }
 
-    fn undo(&mut self, current: Vec<Pick>) -> Option<Vec<Pick>> {
+    fn undo(&mut self, current: Workspace) -> Option<Workspace> {
         let prev = self.undo.pop()?;
         self.redo.push(current);
         Some(prev)
     }
 
-    fn redo(&mut self, current: Vec<Pick>) -> Option<Vec<Pick>> {
+    fn redo(&mut self, current: Workspace) -> Option<Workspace> {
         let next = self.redo.pop()?;
         self.undo.push(current);
         Some(next)
-    }
-
-    fn clear(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
     }
 }
 
@@ -67,16 +100,14 @@ impl Undo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditResult {
     Applied,
-    /// Monitor has no event to edit.
-    NotAnalyzing,
-    /// The station and phase are not in the event.
+    /// The station and phase are not in the event, or the time is not finite.
     Missing,
 }
 
-/// Whether the analyze window can be picked yet.
+/// Whether the scope can be picked yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowData {
-    /// Archive requests are still outstanding, or the channels are not classified.
+    /// The archive still owes at least one channel part of the window.
     Loading,
     /// Every channel has settled and none of them hold samples.
     Missing(Vec<Nslc>),
@@ -84,31 +115,40 @@ pub enum WindowData {
     Ready { missing: Vec<Nslc> },
 }
 
-/// Classify coverage of an analyze window.
+/// What one scope channel has of the scope window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelFill {
+    /// Some samples of the window are held.
+    pub held: bool,
+    /// The archive still owes part of the window: a read is in flight or the
+    /// scheduler is about to issue one ([`crate::store::ChannelStore::archive_pending`]).
+    pub pending: bool,
+}
+
+impl ChannelFill {
+    /// Nothing more is coming for this channel's window from the archive.
+    pub fn settled(self) -> bool {
+        !self.pending
+    }
+}
+
+/// Classify the scope window.
 ///
-/// `Loading` or `Unknown` keeps the window loading, and so does a channel that
-/// is only `AwaitingLive`. A live tail on a channel that already holds samples
-/// does not. Empty and failed channels are listed once nothing is still loading.
-pub fn classify_window(
-    channels: &[Nslc],
-    spans_of: impl Fn(&Nslc) -> Vec<CoverageSpan>,
-) -> WindowData {
+/// A channel the archive still owes anything keeps the whole window loading,
+/// even when it already holds part of it: picking a half-loaded window
+/// misses what has not arrived. A live tail inside the grace period, a
+/// near-now archive gap, and failures waiting out their backoff are not owed,
+/// so they never hold the window. Channels that settled without samples are
+/// listed once nothing is owed.
+pub fn classify_window(channels: &[Nslc], fill_of: impl Fn(&Nslc) -> ChannelFill) -> WindowData {
     let mut loading = false;
     let mut missing = Vec::new();
     let mut ready = false;
     for nslc in channels {
-        let mut held = false;
-        let mut waiting = false;
-        for span in spans_of(nslc) {
-            match span.state {
-                Coverage::Held => held = true,
-                Coverage::Loading | Coverage::Unknown | Coverage::AwaitingLive => waiting = true,
-                Coverage::Empty | Coverage::Failed => {}
-            }
-        }
-        if waiting && !held {
+        let fill = fill_of(nslc);
+        if fill.pending {
             loading = true;
-        } else if held {
+        } else if fill.held {
             ready = true;
         } else {
             missing.push(nslc.clone());
@@ -123,14 +163,13 @@ pub fn classify_window(
     }
 }
 
-/// Whether this channel's window counts as loaded.
-///
-/// Fully held, or known empty from the archive. A mix, a failure, or a gap
-/// still in flight does not count.
-pub fn channel_settled(spans: &[CoverageSpan]) -> bool {
-    !spans.is_empty()
-        && (spans.iter().all(|span| span.state == Coverage::Held)
-            || spans.iter().all(|span| span.state == Coverage::Empty))
+/// How many of `channels` have settled. The loading count reaches
+/// `channels.len()` exactly when [`classify_window`] stops reporting `Loading`.
+pub fn settled_count(channels: &[Nslc], fill_of: impl Fn(&Nslc) -> ChannelFill) -> usize {
+    channels
+        .iter()
+        .filter(|nslc| fill_of(nslc).settled())
+        .count()
 }
 
 /// RMS above 3 s, or quality D whose horizontal or vertical error was not determined.
@@ -138,6 +177,76 @@ pub fn origin_unreliable(origin: &Origin) -> bool {
     !origin.rms.is_finite()
         || origin.rms > RMS_UNRELIABLE_S
         || (origin.quality == 'D' && (!origin.erh_km.is_finite() || !origin.erz_km.is_finite()))
+}
+
+/// Adds the other streamed components of each channel's instrument (same
+/// network, station, location and band). The rows on screen are usually
+/// verticals only, but picking S and computing ML need the horizontals as well.
+pub fn with_all_components(channels: Vec<Nslc>, streams: &[Nslc]) -> Vec<Nslc> {
+    let mut out: Vec<Nslc> = Vec::with_capacity(channels.len());
+    for channel in &channels {
+        if !out.contains(channel) {
+            out.push(channel.clone());
+        }
+    }
+    for channel in &channels {
+        for stream in streams {
+            let same_instrument = stream.net == channel.net
+                && stream.sta == channel.sta
+                && stream.loc == channel.loc
+                && stream.cha.get(..2) == channel.cha.get(..2);
+            if same_instrument && !out.contains(stream) {
+                out.push(stream.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Every streamed channel of the `n` stations nearest `(lat, lon)` that have
+/// coordinates and at least one stream, nearest first.
+pub fn nearest_station_channels(
+    stations: &[Station],
+    streams: &[Nslc],
+    lat: f64,
+    lon: f64,
+    n: usize,
+) -> Vec<Nslc> {
+    if !(lat.is_finite() && lon.is_finite()) {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(f64, &StationId)> = Vec::new();
+    for station in stations {
+        if !(station.lat.is_finite() && station.lon.is_finite()) {
+            continue;
+        }
+        if ranked.iter().any(|(_, id)| **id == station.id) {
+            continue;
+        }
+        let streamed = streams
+            .iter()
+            .any(|s| s.net == station.id.net && s.sta == station.id.sta);
+        if !streamed {
+            continue;
+        }
+        let distance = qn_core::geo::distance_km(lat, lon, station.lat, station.lon);
+        if distance.is_finite() {
+            ranked.push((distance, &station.id));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let mut out = Vec::new();
+    for (_, id) in ranked.into_iter().take(n) {
+        let mut own: Vec<Nslc> = streams
+            .iter()
+            .filter(|s| s.net == id.net && s.sta == id.sta)
+            .cloned()
+            .collect();
+        own.sort();
+        own.dedup();
+        out.extend(own);
+    }
+    out
 }
 
 fn finite(value: f64) -> Option<f64> {
@@ -152,10 +261,20 @@ fn polarity_name(polarity: Polarity) -> &'static str {
     }
 }
 
-fn source_name(source: &PickSource) -> String {
+/// `Manual` or `Automatic`.
+fn source_name(source: &PickSource) -> &'static str {
+    match source {
+        PickSource::Manual => "Manual",
+        PickSource::StaLta | PickSource::Ml(_) => "Automatic",
+    }
+}
+
+/// `manual`, `STA/LTA`, `PhaseNet` (any PhaseNet export), or the model's name.
+fn method_name(source: &PickSource) -> String {
     match source {
         PickSource::Manual => "manual".into(),
-        PickSource::StaLta => "sta_lta".into(),
+        PickSource::StaLta => "STA/LTA".into(),
+        PickSource::Ml(name) if name.starts_with("PhaseNet") => "PhaseNet".into(),
         PickSource::Ml(name) => name.clone(),
     }
 }
@@ -164,13 +283,57 @@ fn source_name(source: &PickSource) -> String {
 ///
 /// `total == 0` means the stage has no count yet (the bar is indeterminate).
 /// Auto-pick reports `loading`, then `model` while PhaseNet is loaded the
-/// first time, then `picking`, then `associating`. Locate reports `locating`.
-/// Magnitudes report `magnitudes`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// first time, then `picking`, `associating`, `locating` and `magnitudes`
+/// (those two count events). Locate reports `locating`. Magnitudes report
+/// `magnitudes`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ProgressView {
     pub stage: String,
     pub done: u32,
     pub total: u32,
+    /// One entry per scope station while `picking`, for the read heads on the
+    /// plot (DESIGN.md "Read heads"). Empty for every other stage: none of
+    /// them works station by station at a position the engine can report.
+    pub rows: Vec<ProgressRow>,
+}
+
+/// One station of the running `picking` stage. Mirrors `ProgressRow` in
+/// `apps/desktop/src/engine/client.ts`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProgressRow {
+    /// `NET.STA`.
+    pub station: String,
+    pub state: RowState,
+    /// How far the picker has really read this station: the end (epoch s)
+    /// of the last PhaseNet window it finished, inside the scope. `None`
+    /// before the first window and for STA/LTA, which has no position.
+    pub t: Option<f64>,
+    /// The picker's error when `state` is `failed`.
+    pub error: Option<String>,
+}
+
+/// Where a station is in the running stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RowState {
+    /// Not started (or never will be: the station had no usable data).
+    Waiting,
+    Running,
+    Done,
+    Failed,
+}
+
+/// What a picker worker reported about one station.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowUpdate {
+    /// The station entered the picker.
+    Started,
+    /// The end of the furthest PhaseNet window finished.
+    ReadTo(Epoch),
+    /// Picked without error.
+    Done,
+    /// The picker's error.
+    Failed(String),
 }
 
 /// A sentence the frontend translates. `args` holds the variable parts.
@@ -194,17 +357,38 @@ impl MessageView {
     }
 }
 
-/// The notice the shell forwards as `type: event`.
+/// The notice the shell forwards as `type: event`. Mirrors `EventView` in
+/// `apps/desktop/src/engine/client.ts`: the workspace (`picks`,
+/// `other_picks`, `events`, `current_id`, `unassociated`) and, in every
+/// other field, its current event.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EventView {
-    pub mode: String,
-    pub window: Option<WindowView>,
-    pub channels: Vec<String>,
-    pub picks: Vec<PickView>,
+    /// Changes on every change of this view.
+    pub revision: u64,
+    /// The current event changed since its last save or open.
+    pub dirty: bool,
+    /// File name in the event folder after a save or open.
+    pub path: Option<String>,
+    /// The automatic event the current event was opened from.
+    pub auto_id: Option<String>,
+    pub scope: Option<ScopeView>,
+    pub reference: Option<Reference>,
+    /// Picks changed after the last location.
+    pub origin_stale: bool,
+    /// Picks or the origin changed after the magnitudes were computed.
+    pub magnitudes_stale: bool,
+    /// The current event's picks.
+    pub picks: Vec<PickItem>,
+    /// Every other pick: other events' picks and unassociated ones.
+    pub other_picks: Vec<PickItem>,
+    /// Every workspace event, the current one included, in `number` order.
+    pub events: Vec<WorkspaceEvent>,
+    /// The current event's id (always one of `events`).
+    pub current_id: String,
+    /// How many picks belong to no event.
+    pub unassociated: usize,
     pub origin: Option<OriginView>,
     pub magnitudes: Vec<MagnitudeView>,
-    /// Grid hypocentre from the last association, when one event was found.
-    pub start: Option<HypoView>,
     pub prerequisites: PrerequisiteView,
     /// `loading` while waveforms or stations are still arriving, otherwise the
     /// running job: `picking`, `locating`, or `magnitudes`.
@@ -212,37 +396,75 @@ pub struct EventView {
     /// Set only while [`Self::pending`] is set. `None` when nothing is running.
     pub progress: Option<ProgressView>,
     pub message: Option<MessageView>,
+    /// Picks the last auto-pick left unassociated.
     pub rejected: Option<usize>,
-    /// How many events association found on the last auto-pick.
+    /// Events the last auto-pick created or extended.
     pub associated: Option<usize>,
     pub tables: TableView,
     /// The 3-D model was solved on its 1-D fallback because no table was ready.
     pub fallback_1d: bool,
 }
 
+/// [`Scope`] with full NSLC strings.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct WindowView {
+pub struct ScopeView {
     pub t0: f64,
     pub t1: f64,
+    pub channels: Vec<String>,
 }
 
+/// One workspace pick. Mirrors `PickItem` in `client.ts`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct PickView {
+pub struct PickItem {
+    pub id: String,
+    /// `None` = unassociated.
+    pub event_id: Option<String>,
     pub nslc: String,
     pub phase: String,
     pub time: f64,
     pub uncertainty: Option<f64>,
     pub weight: u8,
     pub polarity: String,
+    /// `Manual` or `Automatic`.
     pub source: String,
+    /// `PhaseNet`, `STA/LTA` or `manual`.
+    pub method: String,
+    pub probability: Option<f64>,
 }
 
+/// One workspace event, for the event list and the map. Mirrors
+/// `WorkspaceEvent` in `client.ts`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct HypoView {
+pub struct WorkspaceEvent {
+    pub id: String,
+    /// Display number: origin-time order, else first-pick-time order, else
+    /// creation order.
+    pub number: usize,
+    /// Origin time, else the first pick time.
     pub time: Option<f64>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub depth_km: Option<f64>,
+    /// ML when measured, else the preferred magnitude.
+    pub magnitude: Option<EventMagnitude>,
+    pub quality: Option<String>,
+    pub n_picks: usize,
+    pub n_stations: usize,
+    pub located: bool,
+    pub origin_stale: bool,
+    pub dirty: bool,
+    pub edited: bool,
+    /// The catalogue id when it came from the catalogue.
+    pub reference: Option<String>,
+    pub auto_id: Option<String>,
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EventMagnitude {
+    pub value: f64,
+    #[serde(rename = "type")]
+    pub mag_type: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -276,6 +498,8 @@ pub struct ArrivalView {
     pub residual: Option<f64>,
     pub weight: Option<f64>,
     pub used: bool,
+    /// gdms-eq arrival location circle radius (`dist_km + residual / dtdd`), km.
+    pub radius_km: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -306,172 +530,378 @@ pub struct TableView {
 #[derive(Clone, Debug, Default)]
 pub struct FrameOverlay {
     pub picks: Vec<(String, crate::frame::PickMark)>,
-    pub arrivals: Vec<(String, crate::frame::ArrivalMark)>,
+    pub arrivals: Vec<(String, ArrivalMark)>,
 }
 
-/// Result of associating one auto-pick pass.
+/// What one auto-pick did, counted for its message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoSummary {
+    /// Events created or extended.
+    pub events: usize,
+    /// This run's picks that ended in an event.
+    pub associated: usize,
+    /// This run's picks left unassociated.
+    pub unassociated: usize,
+    /// The events created, by origin time.
+    pub created: Vec<String>,
+}
+
+/// An auto-pick's result: the workspace after its steps, and what they did.
 #[derive(Clone, Debug)]
 pub struct AutoOutcome {
-    pub picks: Vec<Pick>,
-    pub rejected: usize,
-    pub events: usize,
-    pub start: Option<Hypocenter>,
+    pub workspace: Workspace,
+    pub summary: AutoSummary,
 }
 
-#[derive(Clone, Debug)]
+/// What a saved event file holds beside the event itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedState {
+    pub reference: Option<Reference>,
+    pub scope: Option<Scope>,
+    pub arrivals: Vec<(String, ArrivalMark)>,
+    pub fallback_1d: bool,
+    pub origin_stale: bool,
+    pub magnitudes_stale: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct EventSession {
-    mode: Mode,
-    id: u64,
-    window: Option<(Epoch, Epoch)>,
-    channels: Vec<Nslc>,
-    event: Event,
+    ws: Workspace,
     undo: Undo,
-    /// Association start for the next location.
-    start: Option<Hypocenter>,
+    scope: Option<Scope>,
+    revision: u64,
     pending: Option<String>,
     progress: Option<ProgressView>,
     message: Option<MessageView>,
     rejected: Option<usize>,
     associated: Option<usize>,
     tables: TableView,
-    fallback_1d: bool,
-    arrivals: Vec<(String, crate::frame::ArrivalMark)>,
     /// Set while [`crate::EngineCommand::AutoPick`] is waiting on the store.
     pub autopick: Option<PickMethod>,
-}
-
-impl Default for EventSession {
-    fn default() -> Self {
-        Self {
-            mode: Mode::Monitor,
-            id: 0,
-            window: None,
-            channels: Vec::new(),
-            event: Event::default(),
-            undo: Undo::default(),
-            start: None,
-            pending: None,
-            progress: None,
-            message: None,
-            rejected: None,
-            associated: None,
-            tables: TableView::default(),
-            fallback_1d: false,
-            arrivals: Vec::new(),
-            autopick: None,
-        }
-    }
+    /// Set while [`crate::EngineCommand::ComputeMagnitudes`] is waiting on the store.
+    pub magnitudes_waiting: bool,
 }
 
 impl EventSession {
+    /// Scope window, if there is a scope.
     pub fn window(&self) -> Option<(Epoch, Epoch)> {
-        self.window
+        self.scope.as_ref().map(|scope| (scope.t0, scope.t1))
     }
 
+    /// Scope channels. Empty without a scope.
     pub fn channels(&self) -> &[Nslc] {
-        &self.channels
+        self.scope.as_ref().map_or(&[], |scope| &scope.channels)
     }
 
-    pub fn event(&self) -> &Event {
-        &self.event
+    pub fn scope(&self) -> Option<&Scope> {
+        self.scope.as_ref()
     }
 
+    pub fn workspace(&self) -> &Workspace {
+        &self.ws
+    }
+
+    pub fn current_id(&self) -> &str {
+        self.ws.current_id()
+    }
+
+    /// The current event's catalogue earthquake.
+    pub fn reference(&self) -> Option<&Reference> {
+        self.ws.current().reference.as_ref()
+    }
+
+    /// The current event with its picks, as locate, magnitudes, save and
+    /// export use it.
+    pub fn event(&self) -> Event {
+        self.ws.core_event(self.ws.current_id()).unwrap_or_default()
+    }
+
+    /// Where the current event's next location starts: its association or
+    /// automatic hypocentre, else its catalogue hypocentre.
     pub fn start(&self) -> Option<Hypocenter> {
-        self.start
+        let current = self.ws.current();
+        current
+            .start
+            .or_else(|| current.reference.as_ref().map(Reference::hypocenter))
     }
 
-    /// Seeds the next location. A catalogue hypocentre is stored here before Locate.
-    pub fn set_start(&mut self, hypo: Hypocenter) {
-        self.start = Some(hypo);
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
-    /// Opens a new empty event on `[t0, t1]`. The caller has already clamped to now.
-    pub fn open(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch) {
-        self.id += 1;
-        self.mode = Mode::Analyze;
-        self.window = Some((t0, t1));
-        self.channels = channels;
-        self.event = Event {
-            id: self.id.to_string(),
-            ..Event::default()
+    pub fn is_dirty(&self) -> bool {
+        self.ws.current().dirty
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.ws.current().path.as_deref()
+    }
+
+    /// The automatic event the current event was opened from.
+    pub fn auto_id(&self) -> Option<&str> {
+        self.ws.current().auto_id.as_deref()
+    }
+
+    /// What a save writes beside the current event.
+    pub fn saved_state(&self) -> SavedState {
+        let current = self.ws.current();
+        SavedState {
+            reference: current.reference.clone(),
+            scope: self.scope.clone(),
+            arrivals: current.arrivals.clone(),
+            fallback_1d: current.fallback_1d,
+            origin_stale: current.origin_stale,
+            magnitudes_stale: current.magnitudes_stale,
+        }
+    }
+
+    /// Adds an empty event and makes it current. Nothing is discarded.
+    /// Returns its id.
+    pub fn new_event(&mut self) -> String {
+        self.change(false, |ws| {
+            let id = ws.add_event(WsEvent::default());
+            ws.select(&id);
+            id
+        })
+    }
+
+    /// Makes event `id` current. `false` when there is no such event.
+    pub fn select_event(&mut self, id: &str) -> bool {
+        if !self.ws.select(id) {
+            return false;
+        }
+        self.touch();
+        true
+    }
+
+    /// Selects the first event `matches` accepts. `true` when there was one.
+    fn select_existing(&mut self, matches: impl Fn(&WsEvent) -> bool) -> bool {
+        match self.ws.find_event(matches) {
+            Some(id) => self.select_event(&id),
+            None => false,
+        }
+    }
+
+    /// Adds a catalogue earthquake as the current event (named after the
+    /// catalogue id, the next location starting at its hypocentre), or
+    /// selects the event already loaded from it. Returns whether it was added.
+    /// Adding drops the event left behind when it is blank and empty.
+    pub fn add_reference(&mut self, reference: Reference) -> bool {
+        let catalog_id = reference.catalog_id.clone();
+        if self.select_existing(|e| {
+            e.reference
+                .as_ref()
+                .is_some_and(|r| r.catalog_id == catalog_id)
+        }) {
+            return false;
+        }
+        let template = WsEvent {
+            name: file_safe_id(&reference.catalog_id),
+            start: Some(reference.hypocenter()),
+            reference: Some(reference),
+            edited: true,
+            ..WsEvent::default()
         };
-        self.undo.clear();
-        self.start = None;
-        self.pending = None;
-        self.progress = None;
-        self.message = None;
-        self.rejected = None;
-        self.associated = None;
-        self.fallback_1d = false;
-        self.arrivals.clear();
-        self.autopick = None;
+        self.change(false, |ws| {
+            let left = ws.current_id().to_string();
+            let id = ws.add_event(template);
+            ws.select(&id);
+            ws.drop_if_blank(&left);
+        });
+        true
     }
 
-    pub fn close(&mut self) {
-        *self = Self {
-            id: self.id,
-            tables: self.tables,
-            ..Self::default()
+    /// Adds the event read from `path` as the current event, not dirty, or
+    /// selects the event already opened from that file. Its picks get new
+    /// ids unless an identical unassociated pick is there. Returns whether
+    /// it was added. Adding drops the event left behind when it is blank and
+    /// empty.
+    pub fn add_opened(&mut self, event: Event, state: SavedState, path: String) -> bool {
+        if self.select_existing(|e| e.path.as_deref() == Some(path.as_str())) {
+            return false;
+        }
+        let located = event.origin.is_some();
+        let measured = !event.magnitudes.is_empty();
+        let template = WsEvent {
+            name: event.id,
+            comment: event.comment,
+            start: state.reference.as_ref().map(Reference::hypocenter),
+            reference: state.reference,
+            arrivals: state.arrivals,
+            fallback_1d: state.fallback_1d,
+            origin_stale: state.origin_stale && located,
+            magnitudes_stale: state.magnitudes_stale && measured,
+            origin: event.origin,
+            magnitudes: event.magnitudes,
+            path: Some(path),
+            edited: true,
+            ..WsEvent::default()
         };
+        let picks = event.picks;
+        self.change(false, |ws| {
+            let left = ws.current_id().to_string();
+            let id = ws.add_with_picks(template, picks);
+            ws.select(&id);
+            ws.drop_if_blank(&left);
+        });
+        true
     }
 
+    /// Adds the automatic event `auto_id` (its picks, origin and
+    /// magnitudes) as the current event: no path, not dirty, the next
+    /// location starting at its hypocentre. Selects it instead when it is
+    /// already in the workspace. Returns whether it was added. Adding drops
+    /// the event left behind when it is blank and empty.
+    pub fn add_auto(&mut self, auto_id: &str, event: Event) -> bool {
+        if self.select_existing(|e| e.auto_id.as_deref() == Some(auto_id)) {
+            return false;
+        }
+        let template = WsEvent {
+            name: event.id,
+            comment: event.comment,
+            start: event.origin.as_ref().map(|origin| origin.hypo),
+            origin: event.origin,
+            magnitudes: event.magnitudes,
+            auto_id: Some(auto_id.to_owned()),
+            edited: true,
+            ..WsEvent::default()
+        };
+        let picks = event.picks;
+        self.change(false, |ws| {
+            let left = ws.current_id().to_string();
+            let id = ws.add_with_picks(template, picks);
+            ws.select(&id);
+            ws.drop_if_blank(&left);
+        });
+        true
+    }
+
+    /// The current event was written to `path`. Clears its `dirty`; a
+    /// saved event is edited.
+    pub fn mark_saved(&mut self, path: String, message: MessageView) {
+        let current = self.ws.current_mut();
+        current.path = Some(path);
+        current.dirty = false;
+        current.edited = true;
+        self.message = Some(message);
+        self.touch();
+    }
+
+    /// Gives an unnamed current event a name. Returns the name in use.
+    pub fn ensure_id(&mut self, fallback: impl FnOnce() -> String) -> String {
+        if self.ws.current().name.trim().is_empty() {
+            self.ws.current_mut().name = file_safe_id(&fallback());
+            self.touch();
+        }
+        self.ws.current().name.clone()
+    }
+
+    /// Replaces the scope. Returns whether it changed.
+    pub fn set_scope(&mut self, scope: Option<Scope>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.scope = scope;
+        self.touch();
+        true
+    }
+
+    /// A manual pick on `nslc` adds its instrument's streamed components and
+    /// widens the window to the current event's `first pick − 60 s … last
+    /// pick + 120 s`, never past `now`. The scope only grows. Returns
+    /// whether it changed.
+    pub fn grow_scope(&mut self, nslc: &Nslc, streams: &[Nslc], now: Epoch) -> bool {
+        let times: Vec<f64> = self
+            .ws
+            .event_picks(self.ws.current_id())
+            .map(|pick| pick.pick.time)
+            .filter(|t| t.is_finite())
+            .collect();
+        let (Some(first), Some(last)) = (
+            times.iter().copied().reduce(f64::min),
+            times.iter().copied().reduce(f64::max),
+        ) else {
+            return false;
+        };
+        let want0 = first - SCOPE_PICK_PRE_S;
+        let want1 = last + SCOPE_PICK_POST_S;
+        let mut next = self.scope.clone().unwrap_or(Scope {
+            t0: want0,
+            t1: want1,
+            channels: Vec::new(),
+        });
+        next.t0 = next.t0.min(want0);
+        next.t1 = next.t1.max(want1);
+        if now.is_finite() {
+            if next.t0 < now {
+                next.t1 = next.t1.min(now);
+            } else {
+                let view = crate::viewport::clamp_to_now(
+                    crate::time_axis::TimeView {
+                        t0: next.t0,
+                        t1: next.t1,
+                    },
+                    now,
+                );
+                next.t0 = view.t0;
+                next.t1 = view.t1;
+            }
+        }
+        for channel in with_all_components(vec![nslc.clone()], streams) {
+            if !next.channels.contains(&channel) {
+                next.channels.push(channel);
+            }
+        }
+        self.set_scope(Some(next))
+    }
+
+    /// A manual pick for the current event (see [`Workspace::place`]).
     pub fn place(&mut self, nslc: Nslc, phase: Phase, time: Epoch) -> EditResult {
-        if self.mode != Mode::Analyze {
-            return EditResult::NotAnalyzing;
-        }
-        if !time.is_finite() {
-            return EditResult::Missing;
-        }
-        let mut pick = Pick::manual(nslc.clone(), phase, time);
-        pick.uncertainty = 0.05;
-        pick.set_weight_from_uncertainty(&qn_core::pick::DEFAULT_WEIGHT_BOUNDS);
-        if let Some(old) = find(&self.event, &nslc.station_id(), phase) {
-            pick.polarity = old.polarity;
-        }
-        self.change(|event| {
-            event.upsert_pick(pick);
-        });
-        EditResult::Applied
+        self.change(true, |ws| ws.place(nslc, phase, time))
     }
 
-    pub fn move_pick(&mut self, nslc: &Nslc, phase: Phase, time: Epoch) -> EditResult {
-        self.edit_existing(nslc, phase, |pick| {
-            if time.is_finite() {
-                pick.time = time;
-                pick.source = PickSource::Manual;
-            }
-        })
+    pub fn move_pick(&mut self, id: &str, time: Epoch) -> EditResult {
+        self.change(true, |ws| ws.move_pick(id, time))
     }
 
-    pub fn set_uncertainty(&mut self, nslc: &Nslc, phase: Phase, uncertainty: f64) -> EditResult {
-        self.edit_existing(nslc, phase, |pick| {
-            if uncertainty.is_finite() {
-                pick.uncertainty = uncertainty.max(0.0);
-                pick.set_weight_from_uncertainty(&qn_core::pick::DEFAULT_WEIGHT_BOUNDS);
-            }
-        })
+    pub fn set_phase(&mut self, id: &str, phase: Phase) -> EditResult {
+        self.change(true, |ws| ws.set_phase(id, phase))
     }
 
-    pub fn set_polarity(&mut self, nslc: &Nslc, phase: Phase, polarity: Polarity) -> EditResult {
-        self.edit_existing(nslc, phase, |pick| pick.polarity = polarity)
+    pub fn set_uncertainty(&mut self, id: &str, uncertainty: f64) -> EditResult {
+        self.change(true, |ws| ws.set_uncertainty(id, uncertainty))
     }
 
-    pub fn set_weight(&mut self, nslc: &Nslc, phase: Phase, weight: u8) -> EditResult {
-        self.edit_existing(nslc, phase, |pick| pick.weight = weight.min(4))
+    pub fn set_polarity(&mut self, id: &str, polarity: Polarity) -> EditResult {
+        self.change(true, |ws| ws.set_polarity(id, polarity))
     }
 
-    pub fn delete_pick(&mut self, nslc: &Nslc, phase: Phase) -> EditResult {
-        if self.mode != Mode::Analyze {
-            return EditResult::NotAnalyzing;
-        }
-        let sta = nslc.station_id();
-        if find(&self.event, &sta, phase).is_none() {
-            return EditResult::Missing;
-        }
-        self.change(|event| {
-            event.remove_pick(&sta, phase);
-        });
-        EditResult::Applied
+    pub fn set_weight(&mut self, id: &str, weight: u8) -> EditResult {
+        self.change(true, |ws| ws.set_weight(id, weight))
+    }
+
+    pub fn delete_pick(&mut self, id: &str) -> EditResult {
+        self.change(true, |ws| ws.delete_pick(id))
+    }
+
+    /// Moves pick `id` into the current event (see [`Workspace::associate`]).
+    pub fn associate_pick(&mut self, id: &str) -> EditResult {
+        self.change(true, |ws| ws.associate(id))
+    }
+
+    pub fn unassociate_pick(&mut self, id: &str) -> EditResult {
+        self.change(true, |ws| ws.unassociate(id))
+    }
+
+    /// Removes event `id` (see [`Workspace::remove_event`]). `false` when
+    /// there is no such event.
+    pub fn remove_event(&mut self, id: &str, keep_picks: bool) -> bool {
+        self.change(true, |ws| ws.remove_event(id, keep_picks))
+    }
+
+    /// Removes every pick and event; a new empty event is current.
+    pub fn clear_workspace(&mut self) {
+        self.change(false, Workspace::clear);
     }
 
     pub fn undo(&mut self) -> bool {
@@ -487,19 +917,135 @@ impl EventSession {
         let changed = self.pending.as_deref() != Some("loading");
         self.pending = Some("loading".into());
         self.message = Some(MessageView::new("event.loading"));
+        self.touch();
         changed
     }
 
+    /// A job starts. The "loading this window" note it may have shown while
+    /// waiting no longer describes what the engine is doing, so it goes.
     pub fn mark_pending(&mut self, job: &str) {
         self.pending = Some(job.into());
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| message.key == "event.loading")
+        {
+            self.message = None;
+        }
+        self.touch();
     }
-
+    /// Stage and count. The per-station rows stay while the stage stays the
+    /// same and are dropped when it changes.
     pub fn set_progress(&mut self, stage: impl Into<String>, done: u32, total: u32) {
+        let stage = stage.into();
+        let rows = match self.progress.take() {
+            Some(progress) if progress.stage == stage => progress.rows,
+            _ => Vec::new(),
+        };
         self.progress = Some(ProgressView {
-            stage: stage.into(),
+            stage,
             done,
             total,
+            rows,
         });
+        self.touch();
+    }
+
+    /// One `waiting` row per scope station (`NET.STA`, sorted), replacing any
+    /// rows. Without a running stage there is nothing to attach them to.
+    pub fn start_rows(&mut self) {
+        let stations: BTreeSet<String> = self
+            .channels()
+            .iter()
+            .map(|nslc| nslc.station_id().to_string())
+            .collect();
+        let Some(progress) = self.progress.as_mut() else {
+            return;
+        };
+        progress.rows = stations
+            .into_iter()
+            .map(|station| ProgressRow {
+                station,
+                state: RowState::Waiting,
+                t: None,
+                error: None,
+            })
+            .collect();
+        self.touch();
+    }
+
+    /// Applies one worker report to its station's row. Returns whether the
+    /// progress changed.
+    ///
+    /// A row only moves forward: `waiting` → `running` → `done` or `failed`,
+    /// and a finished row ignores later reports. `t` only grows and is kept
+    /// inside the scope window. A station without a row (not expected: the
+    /// picker only reads scope channels) gets one. Without rows (another
+    /// stage, or no job) nothing changes.
+    ///
+    /// `Done` and `Failed` also count one finished instrument in `done` (up
+    /// to `total`). The row and the count change in this one call, so no
+    /// notice can show them apart; the workers' own counts, sent from other
+    /// threads, can arrive in any order and are not used while rows exist.
+    /// The count is per instrument, like `total`: auto-pick picks one
+    /// instrument per station, and should a station ever have two, the
+    /// second still counts while its row stays as the first left it.
+    pub fn update_row(&mut self, station: &str, update: RowUpdate) -> bool {
+        let window = self.window();
+        let Some(progress) = self.progress.as_mut().filter(|p| !p.rows.is_empty()) else {
+            return false;
+        };
+        let finishes = matches!(update, RowUpdate::Done | RowUpdate::Failed(_));
+        if finishes {
+            let done = progress.done.saturating_add(1);
+            progress.done = if progress.total > 0 {
+                done.min(progress.total)
+            } else {
+                done
+            };
+        }
+        let index = match progress.rows.iter().position(|row| row.station == station) {
+            Some(index) => index,
+            None => {
+                progress.rows.push(ProgressRow {
+                    station: station.to_string(),
+                    state: RowState::Waiting,
+                    t: None,
+                    error: None,
+                });
+                progress.rows.len() - 1
+            }
+        };
+        let row = &mut progress.rows[index];
+        if matches!(row.state, RowState::Done | RowState::Failed) {
+            if finishes {
+                self.touch();
+            }
+            return finishes;
+        }
+        let before = row.clone();
+        match update {
+            RowUpdate::Started => row.state = RowState::Running,
+            RowUpdate::ReadTo(t) if t.is_finite() => {
+                let t = match window {
+                    Some((t0, t1)) => t.clamp(t0, t1.max(t0)),
+                    None => t,
+                };
+                row.state = RowState::Running;
+                row.t = Some(row.t.map_or(t, |old| old.max(t)));
+            }
+            RowUpdate::ReadTo(_) => {}
+            RowUpdate::Done => row.state = RowState::Done,
+            RowUpdate::Failed(error) => {
+                row.state = RowState::Failed;
+                row.error = Some(error);
+            }
+        }
+        let changed = finishes || *row != before;
+        if changed {
+            self.touch();
+        }
+        changed
     }
 
     pub fn progress(&self) -> Option<&ProgressView> {
@@ -514,8 +1060,10 @@ impl EventSession {
     /// Drops the running-job flags without touching picks or the origin.
     pub fn stop_running(&mut self) {
         self.autopick = None;
+        self.magnitudes_waiting = false;
         self.pending = None;
         self.progress = None;
+        self.touch();
     }
 
     /// The job was cancelled. Picks and the origin stay as they were.
@@ -524,86 +1072,30 @@ impl EventSession {
         self.message = Some(MessageView::new("event.cancelled"));
     }
 
-    pub fn apply_auto(&mut self, outcome: AutoOutcome) {
-        self.autopick = None;
-        self.pending = None;
-        self.progress = None;
-        self.rejected = Some(outcome.rejected);
-        self.associated = Some(outcome.events);
-        self.start = outcome.start;
-        if outcome.events == 0 {
-            self.message =
-                Some(MessageView::new("event.no_earthquake").arg("rejected", outcome.rejected));
-            self.change(|event| {
-                event.picks.retain(|pick| pick.source == PickSource::Manual);
-            });
-        } else {
-            let note = (outcome.rejected > 0).then(|| {
-                MessageView::new("event.picks_kept")
-                    .arg("picks", outcome.picks.len())
-                    .arg("rejected", outcome.rejected)
-            });
-            self.message = note;
-            let incoming = outcome.picks;
-            self.change(|event| {
-                event.picks.retain(|pick| pick.source == PickSource::Manual);
-                for pick in incoming {
-                    let sta = pick.nslc.station_id();
-                    let manual = event
-                        .picks
-                        .iter()
-                        .any(|kept| kept.phase == pick.phase && kept.nslc.station_id() == sta);
-                    if !manual {
-                        event.picks.push(pick);
-                    }
-                }
-            });
-        }
-    }
-
     pub fn set_message(&mut self, message: MessageView) {
         self.message = Some(message);
+        self.touch();
     }
 
     /// Replaces any current message. The previous one is not kept.
     pub fn note(&mut self, text: MessageView) {
-        self.message = Some(text);
+        self.set_message(text);
     }
 
     pub fn fail(&mut self, message: MessageView) {
         self.autopick = None;
+        self.magnitudes_waiting = false;
         self.pending = None;
         self.progress = None;
         self.message = Some(message);
-    }
-
-    pub fn set_origin(
-        &mut self,
-        origin: Origin,
-        arrivals: Vec<(String, crate::frame::ArrivalMark)>,
-        fallback_1d: bool,
-    ) {
-        self.pending = None;
-        self.progress = None;
-        self.fallback_1d = fallback_1d;
-        self.arrivals = arrivals;
-        self.event.origin = Some(origin);
-        self.message = fallback_1d.then(|| MessageView::new("event.fallback_1d"));
-    }
-
-    pub fn set_magnitudes(&mut self, magnitudes: Vec<Magnitude>) {
-        self.pending = None;
-        self.progress = None;
-        if magnitudes.is_empty() {
-            self.message = Some(MessageView::new("event.no_magnitude"));
-        } else {
-            self.message = None;
-        }
-        self.event.magnitudes = magnitudes;
+        self.touch();
     }
 
     pub fn set_tables(&mut self, tables: TableView) {
-        self.tables = tables;
+        if self.tables != tables {
+            self.tables = tables;
+            self.touch();
+        }
     }
 
     pub fn tables_changed(&mut self, tables: TableView) -> bool {
@@ -622,32 +1114,123 @@ impl EventSession {
         self.prerequisites().magnitudes
     }
 
-    pub fn view(&self) -> EventView {
-        EventView {
-            mode: match self.mode {
-                Mode::Monitor => "monitor",
-                Mode::Analyze => "analyze",
+    /// An auto-pick's result replaces the workspace in one undo step.
+    ///
+    /// The message always says what happened: how many events were created
+    /// or extended and how many of this run's picks were associated and left
+    /// unassociated (`event.auto_result`), or that no earthquake was found
+    /// (`event.no_earthquake`, `rejected` = the unassociated picks), and
+    /// which scope channels had no data (`missing`, the `_missing` keys with
+    /// `channels`) when there were any.
+    pub fn apply_auto(&mut self, outcome: AutoOutcome, missing: &[Nslc]) {
+        self.autopick = None;
+        self.pending = None;
+        self.progress = None;
+        let AutoOutcome { workspace, summary } = outcome;
+        self.rejected = Some(summary.unassociated);
+        self.associated = Some(summary.events);
+        self.message = Some(auto_message(&summary, missing));
+        if !workspace.same_content(&self.ws) {
+            let before = std::mem::replace(&mut self.ws, workspace);
+            self.undo.record(before);
+        }
+        self.touch();
+    }
+
+    /// A new location of event `target` (the event the job started on).
+    /// Clears its `origin_stale`; magnitudes it has are now stale.
+    pub fn set_origin_for(
+        &mut self,
+        target: &str,
+        origin: Origin,
+        arrivals: Vec<(String, ArrivalMark)>,
+        fallback_1d: bool,
+    ) {
+        self.pending = None;
+        self.progress = None;
+        if let Some(event) = self.ws.event_mut(target) {
+            event.fallback_1d = fallback_1d;
+            event.arrivals = arrivals;
+            event.origin = Some(origin);
+            event.origin_stale = false;
+            if !event.magnitudes.is_empty() {
+                event.magnitudes_stale = true;
             }
-            .into(),
-            window: self.window.map(|(t0, t1)| WindowView { t0, t1 }),
-            channels: self.channels.iter().map(ToString::to_string).collect(),
-            picks: self
-                .event
-                .picks
+            event.dirty = true;
+        }
+        self.message = fallback_1d.then(|| MessageView::new("event.fallback_1d"));
+        self.touch();
+    }
+
+    /// [`Self::set_origin_for`] the current event.
+    pub fn set_origin(
+        &mut self,
+        origin: Origin,
+        arrivals: Vec<(String, ArrivalMark)>,
+        fallback_1d: bool,
+    ) {
+        let target = self.ws.current_id().to_string();
+        self.set_origin_for(&target, origin, arrivals, fallback_1d);
+    }
+
+    /// New magnitudes of event `target`. Clears its `magnitudes_stale`.
+    pub fn set_magnitudes_for(&mut self, target: &str, magnitudes: Vec<Magnitude>) {
+        self.magnitudes_waiting = false;
+        self.pending = None;
+        self.progress = None;
+        if magnitudes.is_empty() {
+            self.message = Some(MessageView::new("event.no_magnitude"));
+        } else {
+            self.message = None;
+        }
+        if let Some(event) = self.ws.event_mut(target) {
+            event.magnitudes = magnitudes;
+            event.magnitudes_stale = false;
+            event.dirty = true;
+        }
+        self.touch();
+    }
+
+    /// [`Self::set_magnitudes_for`] the current event.
+    pub fn set_magnitudes(&mut self, magnitudes: Vec<Magnitude>) {
+        let target = self.ws.current_id().to_string();
+        self.set_magnitudes_for(&target, magnitudes);
+    }
+
+    pub fn view(&self) -> EventView {
+        let ws = &self.ws;
+        let current = ws.current();
+        let current_id = current.id.as_str();
+        EventView {
+            revision: self.revision,
+            dirty: current.dirty,
+            path: current.path.clone(),
+            auto_id: current.auto_id.clone(),
+            scope: self.scope.as_ref().map(|scope| ScopeView {
+                t0: scope.t0,
+                t1: scope.t1,
+                channels: scope.channels.iter().map(ToString::to_string).collect(),
+            }),
+            reference: current.reference.clone(),
+            origin_stale: current.origin_stale,
+            magnitudes_stale: current.magnitudes_stale,
+            picks: ws.event_picks(current_id).map(pick_item).collect(),
+            other_picks: ws
+                .picks()
                 .iter()
-                .map(|pick| PickView {
-                    nslc: pick.nslc.to_string(),
-                    phase: pick.phase.to_string(),
-                    time: pick.time,
-                    uncertainty: finite(pick.uncertainty),
-                    weight: pick.weight,
-                    polarity: polarity_name(pick.polarity).into(),
-                    source: source_name(&pick.source),
-                })
+                .filter(|pick| pick.event_id.as_deref() != Some(current_id))
+                .map(pick_item)
                 .collect(),
-            origin: self.event.origin.as_ref().map(origin_view),
-            magnitudes: self
-                .event
+            events: ws
+                .ordered()
+                .into_iter()
+                .enumerate()
+                .map(|(index, event)| workspace_event(ws, event, index + 1))
+                .collect(),
+            current_id: current_id.to_string(),
+            unassociated: ws.unassociated(),
+            origin: current.origin.as_ref().map(origin_view),
+            magnitudes: current
                 .magnitudes
                 .iter()
                 .map(|mag| MagnitudeView {
@@ -657,12 +1240,6 @@ impl EventSession {
                     n_used: mag.n_used(),
                 })
                 .collect(),
-            start: self.start.map(|hypo| HypoView {
-                time: finite(hypo.time),
-                lat: finite(hypo.lat),
-                lon: finite(hypo.lon),
-                depth_km: finite(hypo.depth_km),
-            }),
             prerequisites: self.prerequisites(),
             pending: self.pending.clone(),
             progress: self.progress.clone(),
@@ -670,17 +1247,19 @@ impl EventSession {
             rejected: self.rejected,
             associated: self.associated,
             tables: self.tables,
-            fallback_1d: self.fallback_1d,
+            fallback_1d: current.fallback_1d,
         }
     }
 
+    /// The current event's picks and predicted arrivals, for the frames.
     pub fn overlay(&self) -> FrameOverlay {
+        let current = self.ws.current();
         FrameOverlay {
             picks: self
-                .event
-                .picks
-                .iter()
+                .ws
+                .event_picks(&current.id)
                 .map(|pick| {
+                    let pick = &pick.pick;
                     (
                         pick.nslc.station_id().to_string(),
                         crate::frame::PickMark {
@@ -692,8 +1271,12 @@ impl EventSession {
                     )
                 })
                 .collect(),
-            arrivals: self.arrivals.clone(),
+            arrivals: current.arrivals.clone(),
         }
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn prerequisites(&self) -> PrerequisiteView {
@@ -705,101 +1288,228 @@ impl EventSession {
                 magnitudes: busy,
             };
         }
-        if self.mode != Mode::Analyze {
-            let closed = Some(MessageView::new("event.open_analyze_window"));
-            return PrerequisiteView {
-                locate: closed.clone(),
-                autopick: closed.clone(),
-                magnitudes: closed,
-            };
-        }
-        let picks = self.event.picks.len();
-        let mut stations: Vec<StationId> = self
-            .event
-            .picks
+        let current = self.ws.current();
+        let picks: Vec<&WsPick> = self.ws.event_picks(&current.id).collect();
+        let stations: BTreeSet<StationId> = picks
             .iter()
-            .map(|pick| pick.nslc.station_id())
+            .map(|pick| pick.pick.nslc.station_id())
             .collect();
-        stations.sort();
-        stations.dedup();
-        let locate = if picks >= 4 && stations.len() >= 3 {
+        let locate = if picks.len() >= 4 && stations.len() >= 3 {
             None
         } else {
             Some(
                 MessageView::new("event.need_picks")
-                    .arg("picks", picks)
+                    .arg("picks", picks.len())
                     .arg("stations", stations.len()),
             )
         };
-        let autopick = self
-            .channels
-            .is_empty()
-            .then(|| MessageView::new("event.no_channels"));
-        let magnitudes = self
-            .event
+        let magnitudes = current
             .origin
             .is_none()
             .then(|| MessageView::new("event.locate_first"));
         PrerequisiteView {
             locate,
-            autopick,
+            autopick: None,
             magnitudes,
         }
     }
 
-    fn edit_existing(
-        &mut self,
-        nslc: &Nslc,
-        phase: Phase,
-        f: impl FnOnce(&mut Pick),
-    ) -> EditResult {
-        if self.mode != Mode::Analyze {
-            return EditResult::NotAnalyzing;
+    /// Applies a workspace change as one undo step. Events present before
+    /// whose picks changed keep their origin and magnitudes, marked stale,
+    /// and become dirty; with `edit` (a user's edit) also edited.
+    fn change<R>(&mut self, edit: bool, f: impl FnOnce(&mut Workspace) -> R) -> R {
+        let before = self.ws.clone();
+        let out = f(&mut self.ws);
+        if self.ws.same_content(&before) {
+            return out;
         }
-        if find(&self.event, &nslc.station_id(), phase).is_none() {
-            return EditResult::Missing;
-        }
-        let sta = nslc.station_id();
-        self.change(|event| {
-            if let Some(pick) = find_mut(event, &sta, phase) {
-                f(pick);
-            }
-        });
-        EditResult::Applied
-    }
-
-    fn change(&mut self, f: impl FnOnce(&mut Event)) -> bool {
-        let before = self.event.picks.clone();
-        f(&mut self.event);
-        if self.event.picks == before {
-            return false;
-        }
+        mark_touched(&mut self.ws, &before, edit);
         self.undo.record(before);
-        self.event.origin = None;
-        self.event.magnitudes.clear();
-        self.arrivals.clear();
-        self.fallback_1d = false;
-        true
+        self.touch();
+        out
     }
 
     fn swap_history(&mut self, undo: bool) -> bool {
-        if self.mode != Mode::Analyze {
-            return false;
-        }
-        let current = self.event.picks.clone();
-        let Some(picks) = (if undo {
+        let current = self.ws.clone();
+        let Some(snapshot) = (if undo {
             self.undo.undo(current)
         } else {
             self.undo.redo(current)
         }) else {
             return false;
         };
-        self.event.picks = picks;
-        self.event.origin = None;
-        self.event.magnitudes.clear();
-        self.arrivals.clear();
+        let live = self.ws.clone();
+        self.ws.restore(snapshot);
+        adopt_history(&mut self.ws, &live);
+        self.touch();
         true
     }
+}
+
+/// Marks the events of `before` whose picks differ in `ws`.
+fn mark_touched(ws: &mut Workspace, before: &Workspace, edit: bool) {
+    let changed: Vec<String> = {
+        let old = before.picks_by_event();
+        let new = ws.picks_by_event();
+        ws.events()
+            .iter()
+            .filter(|event| before.event(&event.id).is_some())
+            .filter(|event| old.get(event.id.as_str()) != new.get(event.id.as_str()))
+            .map(|event| event.id.clone())
+            .collect()
+    };
+    for id in changed {
+        if let Some(event) = ws.event_mut(&id) {
+            if event.origin.is_some() {
+                event.origin_stale = true;
+            }
+            if !event.magnitudes.is_empty() {
+                event.magnitudes_stale = true;
+            }
+            event.dirty = true;
+            if edit {
+                event.edited = true;
+            }
+        }
+    }
+}
+
+/// After undo or redo restored `ws` from a snapshot: an event that is the
+/// same as in `live` keeps its `dirty`, a changed one is dirty, and the file
+/// it was saved to since stays its file (a saved event stays edited).
+fn adopt_history(ws: &mut Workspace, live: &Workspace) {
+    let plain = |event: &WsEvent| WsEvent {
+        dirty: false,
+        path: None,
+        edited: false,
+        ..event.clone()
+    };
+    let updates: Vec<(String, Option<String>, bool, bool)> = {
+        let live_picks = live.picks_by_event();
+        let restored_picks = ws.picks_by_event();
+        ws.events()
+            .iter()
+            .map(|event| match live.event(&event.id) {
+                Some(old) => {
+                    let same = plain(event) == plain(old)
+                        && live_picks.get(event.id.as_str())
+                            == restored_picks.get(event.id.as_str());
+                    (
+                        event.id.clone(),
+                        old.path.clone().or_else(|| event.path.clone()),
+                        if same { old.dirty } else { true },
+                        old.path.is_some(),
+                    )
+                }
+                None => (event.id.clone(), event.path.clone(), event.dirty, false),
+            })
+            .collect()
+    };
+    for (id, path, dirty, saved) in updates {
+        if let Some(event) = ws.event_mut(&id) {
+            event.path = path;
+            event.dirty = dirty;
+            event.edited |= saved;
+        }
+    }
+}
+
+fn auto_message(summary: &AutoSummary, missing: &[Nslc]) -> MessageView {
+    let channels: Vec<String> = missing.iter().map(ToString::to_string).collect();
+    let (message, missing_key) = if summary.events > 0 {
+        (
+            MessageView::new("event.auto_result")
+                .arg("events", summary.events)
+                .arg("associated", summary.associated)
+                .arg("unassociated", summary.unassociated),
+            "event.auto_result_missing",
+        )
+    } else {
+        (
+            MessageView::new("event.no_earthquake").arg("rejected", summary.unassociated),
+            "event.no_earthquake_missing",
+        )
+    };
+    if channels.is_empty() {
+        message
+    } else {
+        MessageView {
+            key: missing_key.into(),
+            ..message
+        }
+        .arg("channels", channels.join(", "))
+    }
+}
+
+fn pick_item(entry: &WsPick) -> PickItem {
+    let pick = &entry.pick;
+    PickItem {
+        id: entry.id.clone(),
+        event_id: entry.event_id.clone(),
+        nslc: pick.nslc.to_string(),
+        phase: pick.phase.to_string(),
+        time: pick.time,
+        uncertainty: finite(pick.uncertainty),
+        weight: pick.weight,
+        polarity: polarity_name(pick.polarity).into(),
+        source: source_name(&pick.source).into(),
+        method: method_name(&pick.source),
+        probability: pick
+            .probability
+            .map(f64::from)
+            .filter(|value| value.is_finite()),
+    }
+}
+
+fn workspace_event(ws: &Workspace, event: &WsEvent, number: usize) -> WorkspaceEvent {
+    let picks: Vec<&WsPick> = ws.event_picks(&event.id).collect();
+    let stations: BTreeSet<StationId> = picks
+        .iter()
+        .map(|pick| pick.pick.nslc.station_id())
+        .collect();
+    let origin = event.origin.as_ref();
+    WorkspaceEvent {
+        id: event.id.clone(),
+        number,
+        time: ws.event_time(event),
+        lat: origin.and_then(|o| finite(o.hypo.lat)),
+        lon: origin.and_then(|o| finite(o.hypo.lon)),
+        depth_km: origin.and_then(|o| finite(o.hypo.depth_km)),
+        magnitude: event.summary_magnitude().map(|mag| EventMagnitude {
+            value: mag.value,
+            mag_type: mag.mag_type.to_string(),
+        }),
+        quality: origin
+            .map(|o| letter(o.quality))
+            .filter(|quality| !quality.is_empty()),
+        n_picks: picks.len(),
+        n_stations: stations.len(),
+        located: origin.is_some(),
+        origin_stale: event.origin_stale,
+        dirty: event.dirty,
+        edited: event.edited,
+        reference: event.reference.as_ref().map(|r| r.catalog_id.clone()),
+        auto_id: event.auto_id.clone(),
+        path: event.path.clone(),
+    }
+}
+
+/// Letters, digits, `_` and `-` only, at most 64 characters, so the id
+/// can be part of a file name.
+pub fn file_safe_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    cleaned.trim_matches('_').to_string()
 }
 
 fn origin_view(origin: &Origin) -> OriginView {
@@ -832,6 +1542,7 @@ fn origin_view(origin: &Origin) -> OriginView {
                 residual: finite(arrival.residual),
                 weight: finite(arrival.weight),
                 used: arrival.used,
+                radius_km: None,
             })
             .collect(),
     }
@@ -845,20 +1556,6 @@ fn letter(quality: char) -> String {
     }
 }
 
-fn find<'a>(event: &'a Event, sta: &StationId, phase: Phase) -> Option<&'a Pick> {
-    event
-        .picks
-        .iter()
-        .find(|pick| pick.phase == phase && pick.nslc.station_id() == *sta)
-}
-
-fn find_mut<'a>(event: &'a mut Event, sta: &StationId, phase: Phase) -> Option<&'a mut Pick> {
-    event
-        .picks
-        .iter_mut()
-        .find(|pick| pick.phase == phase && pick.nslc.station_id() == *sta)
-}
-
 /// Channels named in a "no data" message, in order.
 pub fn missing_message(channels: &[Nslc]) -> MessageView {
     let names: Vec<String> = channels.iter().map(ToString::to_string).collect();
@@ -868,44 +1565,58 @@ pub fn missing_message(channels: &[Nslc]) -> MessageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qn_core::{MagType, Pick, StationMagnitude};
 
     fn nslc(sta: &str) -> Nslc {
         Nslc::new("TW", sta, "", "BHZ")
     }
 
-    fn span(state: Coverage) -> CoverageSpan {
-        CoverageSpan {
-            t0: 0.0,
-            t1: 1.0,
-            state,
+    fn located(rms: f64) -> Origin {
+        Origin {
+            rms,
+            erh_km: 1.0,
+            erz_km: 2.0,
+            quality: 'A',
+            ..Origin::default()
         }
+    }
+
+    fn magnitude(value: f64) -> Magnitude {
+        Magnitude {
+            mag_type: MagType::ML,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: Vec::<StationMagnitude>::new(),
+        }
+    }
+
+    fn arrival(time: f64) -> Vec<(String, ArrivalMark)> {
+        vec![(
+            "TW.NACB".into(),
+            ArrivalMark {
+                phase: "P".into(),
+                time,
+            },
+        )]
+    }
+
+    fn fill(held: bool, pending: bool) -> ChannelFill {
+        ChannelFill { held, pending }
     }
 
     #[test]
     fn loading_is_not_reported_as_missing_data() {
         let channels = vec![nslc("NACB"), nslc("SSLB")];
-        let report = classify_window(&channels, |n| {
-            if n.sta == "NACB" {
-                vec![span(Coverage::Unknown)]
-            } else {
-                vec![span(Coverage::Empty)]
-            }
-        });
+        let report = classify_window(&channels, |n| fill(false, n.sta == "NACB"));
         assert_eq!(report, WindowData::Loading);
-        let settled = classify_window(&channels, |_| vec![span(Coverage::Empty)]);
+        let settled = classify_window(&channels, |_| fill(false, false));
         assert_eq!(settled, WindowData::Missing(channels));
     }
 
     #[test]
     fn a_held_channel_is_ready_and_names_the_gaps() {
         let channels = vec![nslc("NACB"), nslc("SSLB")];
-        let report = classify_window(&channels, |n| {
-            vec![span(if n.sta == "NACB" {
-                Coverage::Held
-            } else {
-                Coverage::Failed
-            })]
-        });
+        let report = classify_window(&channels, |n| fill(n.sta == "NACB", false));
         assert_eq!(
             report,
             WindowData::Ready {
@@ -914,15 +1625,22 @@ mod tests {
         );
     }
 
+    /// Regression: a channel holding one archive chunk while the next is still
+    /// in flight used to count as ready, so auto-pick ran on half the window.
+    #[test]
+    fn a_partly_held_channel_still_owed_data_keeps_the_window_loading() {
+        let channels = vec![nslc("NACB"), nslc("SSLB")];
+        let report = classify_window(&channels, |n| fill(true, n.sta == "SSLB"));
+        assert_eq!(report, WindowData::Loading);
+        assert_eq!(settled_count(&channels, |n| fill(true, n.sta == "SSLB")), 1);
+        assert_eq!(settled_count(&channels, |_| fill(true, false)), 2);
+        assert_eq!(settled_count(&channels, |_| fill(false, false)), 2);
+        assert_eq!(settled_count(&channels, |_| fill(true, true)), 0);
+    }
+
     #[test]
     fn unreliable_covers_rms_and_undetermined_errors() {
-        let mut origin = Origin {
-            rms: 0.2,
-            erh_km: 1.0,
-            erz_km: 2.0,
-            quality: 'A',
-            ..Origin::default()
-        };
+        let mut origin = located(0.2);
         assert!(!origin_unreliable(&origin));
         origin.rms = 3.1;
         assert!(origin_unreliable(&origin));
@@ -940,14 +1658,131 @@ mod tests {
     }
 
     #[test]
+    fn analysing_a_vertical_also_brings_its_horizontals() {
+        let streams = vec![
+            Nslc::new("TW", "NACB", "", "BHE"),
+            Nslc::new("TW", "NACB", "", "BHN"),
+            Nslc::new("TW", "NACB", "", "BHZ"),
+            Nslc::new("TW", "NACB", "", "HHZ"),
+            Nslc::new("TW", "SSLB", "", "BHE"),
+            Nslc::new("IU", "TATO", "00", "BH1"),
+            Nslc::new("IU", "TATO", "00", "BH2"),
+            Nslc::new("IU", "TATO", "00", "BHZ"),
+            Nslc::new("IU", "TATO", "10", "BH1"),
+        ];
+        let got = with_all_components(
+            vec![
+                Nslc::new("TW", "NACB", "", "BHZ"),
+                Nslc::new("IU", "TATO", "00", "BHZ"),
+                Nslc::new("TW", "NACB", "", "BHZ"),
+            ],
+            &streams,
+        );
+        assert_eq!(
+            got,
+            vec![
+                Nslc::new("TW", "NACB", "", "BHZ"),
+                Nslc::new("IU", "TATO", "00", "BHZ"),
+                Nslc::new("TW", "NACB", "", "BHE"),
+                Nslc::new("TW", "NACB", "", "BHN"),
+                Nslc::new("IU", "TATO", "00", "BH1"),
+                Nslc::new("IU", "TATO", "00", "BH2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn nearest_stations_need_streams_and_coordinates() {
+        let mut stations = Vec::new();
+        // Twelve stations east of the epicentre, 0.1° apart, plus a closer one
+        // without coordinates and a closer one that is not streamed.
+        for i in 0..12 {
+            stations.push(Station::new(
+                "TW",
+                &format!("S{i:02}"),
+                23.0,
+                121.0 + 0.1 * f64::from(i + 1),
+                0.0,
+            ));
+        }
+        stations.push(Station::new("TW", "NOXY", f64::NAN, f64::NAN, 0.0));
+        stations.push(Station::new("TW", "MUTE", 23.0, 121.01, 0.0));
+        stations.push(Station::new("TW", "S03", 23.0, 121.4, 0.0));
+        let mut streams = Vec::new();
+        for i in 0..12 {
+            for cha in ["BHZ", "BHN", "BHE"] {
+                streams.push(Nslc::new("TW", &format!("S{i:02}"), "", cha));
+            }
+        }
+        streams.push(Nslc::new("TW", "NOXY", "", "BHZ"));
+        let got = nearest_station_channels(&stations, &streams, 23.0, 121.0, 10);
+        assert_eq!(got.len(), 30, "ten stations, three components each");
+        let mut order: Vec<String> = got.iter().map(|n| n.sta.clone()).collect();
+        order.dedup();
+        let want: Vec<String> = (0..10).map(|i| format!("S{i:02}")).collect();
+        assert_eq!(order, want, "nearest first, no duplicates");
+        assert_eq!(
+            &got[..3],
+            &[
+                Nslc::new("TW", "S00", "", "BHE"),
+                Nslc::new("TW", "S00", "", "BHN"),
+                Nslc::new("TW", "S00", "", "BHZ"),
+            ]
+        );
+        assert!(nearest_station_channels(&stations, &streams, f64::NAN, 121.0, 10).is_empty());
+        assert!(nearest_station_channels(&[], &streams, 23.0, 121.0, 10).is_empty());
+    }
+
+    #[test]
+    fn file_safe_ids_keep_only_safe_characters() {
+        assert_eq!(file_safe_id("us7000abcd"), "us7000abcd");
+        assert_eq!(file_safe_id(" ../evil/../id "), "evil____id");
+        assert_eq!(file_safe_id("a:b?c"), "a_b_c");
+        assert_eq!(file_safe_id(&"x".repeat(100)).len(), 64);
+        assert_eq!(file_safe_id(""), "");
+    }
+
+    fn reference(id: &str, time: f64) -> Reference {
+        Reference {
+            catalog_id: id.into(),
+            time,
+            lat: 23.5,
+            lon: 121.5,
+            depth_km: Some(12.0),
+            magnitude: Some(4.6),
+            mag_type: Some("mb".into()),
+            place: "Hualien".into(),
+        }
+    }
+
+    fn automatic(sta: &str, phase: Phase, time: f64) -> Pick {
+        let mut pick = Pick::manual(nslc(sta), phase, time);
+        pick.source = PickSource::Ml("PhaseNet ETHZ".into());
+        pick.probability = Some(0.8);
+        pick
+    }
+
+    /// The id of the pick of `phase` at `sta` in event `event` (`None` =
+    /// unassociated).
+    fn pick_id(session: &EventSession, sta: &str, phase: Phase, event: Option<&str>) -> String {
+        session
+            .workspace()
+            .picks()
+            .iter()
+            .find(|p| {
+                p.pick.nslc.sta == sta && p.pick.phase == phase && p.event_id.as_deref() == event
+            })
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| panic!("no {phase} at {sta} in {event:?}"))
+    }
+
+    fn pick_of<'a>(session: &'a EventSession, id: &str) -> &'a Pick {
+        &session.workspace().pick(id).expect("pick").pick
+    }
+
+    #[test]
     fn prerequisites_name_what_is_missing() {
         let mut session = EventSession::default();
-        let closed = session.view();
-        assert_eq!(
-            closed.prerequisites.locate,
-            Some(MessageView::new("event.open_analyze_window"))
-        );
-        session.open(vec![nslc("NACB")], 0.0, 10.0);
         let empty = session.view();
         assert_eq!(
             empty.prerequisites.locate,
@@ -971,90 +1806,882 @@ mod tests {
             assert_eq!(session.place(nslc(sta), phase, 1.0), EditResult::Applied);
         }
         assert!(session.view().prerequisites.locate.is_none());
+        // Other events' picks do not count for the current one.
+        session.new_event();
+        assert!(session.view().prerequisites.locate.is_some());
     }
 
     #[test]
-    fn every_edit_undoes_and_redoes_and_replacing_keeps_polarity() {
+    fn picking_works_with_no_prior_event_and_grows_the_scope() {
+        let mut session = EventSession::default();
+        assert!(session.scope().is_none());
+        let streams = vec![
+            Nslc::new("TW", "NACB", "", "BHE"),
+            Nslc::new("TW", "NACB", "", "BHN"),
+            Nslc::new("TW", "NACB", "", "BHZ"),
+            Nslc::new("TW", "SSLB", "", "BHZ"),
+        ];
+        assert_eq!(
+            session.place(nslc("NACB"), Phase::P, 1_000.0),
+            EditResult::Applied
+        );
+        assert!(session.grow_scope(&nslc("NACB"), &streams, 5_000.0));
+        let scope = session.scope().unwrap().clone();
+        assert_eq!(scope.t0, 940.0);
+        assert_eq!(scope.t1, 1_120.0);
+        assert_eq!(
+            scope.channels,
+            vec![
+                Nslc::new("TW", "NACB", "", "BHZ"),
+                Nslc::new("TW", "NACB", "", "BHE"),
+                Nslc::new("TW", "NACB", "", "BHN"),
+            ]
+        );
+        assert!(!session.grow_scope(&nslc("NACB"), &streams, 5_000.0));
+
+        session.place(nslc("SSLB"), Phase::S, 1_200.0);
+        assert!(session.grow_scope(&nslc("SSLB"), &streams, 5_000.0));
+        let scope = session.scope().unwrap();
+        assert_eq!(scope.t0, 940.0);
+        assert_eq!(scope.t1, 1_320.0);
+        assert_eq!(scope.channels.len(), 4);
+        assert_eq!(scope.channels[3], nslc("SSLB"));
+
+        // Never past now, and a pick placed inside the scope does not shrink it.
+        session.place(nslc("SSLB"), Phase::P, 1_190.0);
+        assert!(!session.grow_scope(&nslc("SSLB"), &streams, 5_000.0));
+        let mut late = EventSession::default();
+        late.place(nslc("NACB"), Phase::P, 1_000.0);
+        late.grow_scope(&nslc("NACB"), &[], 1_050.0);
+        let scope = late.scope().unwrap();
+        assert_eq!(scope.t0, 940.0);
+        assert_eq!(scope.t1, 1_050.0);
+        assert_eq!(scope.channels, vec![nslc("NACB")]);
+    }
+
+    #[test]
+    fn pick_commands_take_ids_and_every_edit_undoes_and_redoes() {
         let mut session = EventSession::default();
         let channel = nslc("NACB");
-        assert_eq!(
-            session.place(channel.clone(), Phase::P, 1.0),
-            EditResult::NotAnalyzing
-        );
-        session.open(vec![channel.clone()], 0.0, 10.0);
         assert!(session.view().picks.is_empty());
         session.place(channel.clone(), Phase::P, 1.0);
-        session.set_polarity(&channel, Phase::P, Polarity::Down);
+        let p = pick_id(&session, "NACB", Phase::P, Some("e1"));
+        assert_eq!(p, "p1");
+        session.set_polarity(&p, Polarity::Down);
         session.place(channel.clone(), Phase::P, 2.0);
-        assert_eq!(session.event.picks[0].polarity, Polarity::Down);
-        assert!((session.event.picks[0].time - 2.0).abs() < 1e-9);
-        session.move_pick(&channel, Phase::P, 3.0);
-        session.set_uncertainty(&channel, Phase::P, 0.3);
-        assert_eq!(session.event.picks[0].weight, 3);
-        session.set_weight(&channel, Phase::P, 1);
-        assert_eq!(session.event.picks[0].weight, 1);
+        assert_eq!(
+            pick_of(&session, &p).polarity,
+            Polarity::Down,
+            "moved, same pick"
+        );
+        assert!((pick_of(&session, &p).time - 2.0).abs() < 1e-9);
+        session.move_pick(&p, 3.0);
+        session.set_uncertainty(&p, 0.3);
+        assert_eq!(pick_of(&session, &p).weight, 3);
+        session.set_weight(&p, 1);
+        assert_eq!(pick_of(&session, &p).weight, 1);
         session.place(nslc("SSLB"), Phase::S, 4.0);
-        session.delete_pick(&channel, Phase::P);
-        assert_eq!(session.event.picks.len(), 1);
+        session.delete_pick(&p);
+        assert_eq!(session.view().picks.len(), 1);
         assert!(session.undo());
-        assert_eq!(session.event.picks.len(), 2);
+        assert_eq!(session.view().picks.len(), 2);
         assert!(session.redo());
-        assert_eq!(session.event.picks.len(), 1);
+        assert_eq!(session.view().picks.len(), 1);
         assert!(session.undo());
-        assert_eq!(session.event.picks.len(), 2);
-        assert_eq!(session.event.picks[0].weight, 1);
+        assert_eq!(pick_of(&session, &p).weight, 1);
         assert!(session.undo());
-        assert_eq!(session.event.picks.len(), 1);
-        assert_eq!(session.event.picks[0].weight, 1);
+        assert_eq!(session.view().picks.len(), 1);
         assert!(session.undo());
-        assert_eq!(session.event.picks[0].weight, 3);
+        assert_eq!(pick_of(&session, &p).weight, 3);
         assert!(session.undo());
-        assert!((session.event.picks[0].time - 3.0).abs() < 1e-9);
-        assert_eq!(session.event.picks[0].weight, 0);
+        assert!((pick_of(&session, &p).time - 3.0).abs() < 1e-9);
+        assert_eq!(pick_of(&session, &p).weight, 0);
         assert!(session.undo());
-        assert!((session.event.picks[0].time - 2.0).abs() < 1e-9);
+        assert!((pick_of(&session, &p).time - 2.0).abs() < 1e-9);
         assert!(session.undo());
-        assert!((session.event.picks[0].time - 1.0).abs() < 1e-9);
-        assert_eq!(session.event.picks[0].polarity, Polarity::Down);
+        assert!((pick_of(&session, &p).time - 1.0).abs() < 1e-9);
+        assert_eq!(pick_of(&session, &p).polarity, Polarity::Down);
         assert!(session.undo());
-        assert_eq!(session.event.picks[0].polarity, Polarity::Unknown);
+        assert_eq!(pick_of(&session, &p).polarity, Polarity::Unknown);
         assert!(session.redo());
-        assert_eq!(session.event.picks[0].polarity, Polarity::Down);
+        assert_eq!(pick_of(&session, &p).polarity, Polarity::Down);
+        for missing in [
+            session.move_pick("p99", 1.0),
+            session.move_pick(&p, f64::NAN),
+            session.set_phase("p99", Phase::S),
+            session.set_uncertainty("p99", 0.1),
+            session.set_polarity("p99", Polarity::Up),
+            session.set_weight("p99", 1),
+            session.delete_pick("p99"),
+            session.associate_pick("p99"),
+            session.unassociate_pick("p99"),
+            session.place(nslc("A"), Phase::P, f64::INFINITY),
+        ] {
+            assert_eq!(missing, EditResult::Missing);
+        }
     }
 
     #[test]
-    fn nothing_associated_keeps_no_automatic_picks() {
+    fn an_event_has_one_p_and_one_s_per_station() {
         let mut session = EventSession::default();
-        session.open(vec![nslc("NACB")], 0.0, 10.0);
-        session.place(nslc("NACB"), Phase::P, 1.0);
-        session.apply_auto(AutoOutcome {
-            picks: vec![],
-            rejected: 4,
-            events: 0,
-            start: None,
-        });
-        assert_eq!(session.event.picks.len(), 1, "a manual pick stays");
-        assert_eq!(session.view().rejected, Some(4));
+        session.place(nslc("NACB"), Phase::P, 10.0);
+        session.place(nslc("NACB"), Phase::P, 11.0);
+        session.place(Nslc::new("TW", "NACB", "", "BHN"), Phase::P, 12.0);
+        session.place(nslc("NACB"), Phase::S, 15.0);
+        let view = session.view();
+        assert_eq!(view.picks.len(), 2, "{:?}", view.picks);
+        let p = &view.picks[0];
+        assert_eq!((p.id.as_str(), p.phase.as_str()), ("p1", "P"));
+        assert_eq!(p.nslc, "TW.NACB..BHN", "the pick moved to the new channel");
+        assert_eq!(p.time, 12.0);
+        assert_eq!(view.picks[1].phase, "S");
+        // Relabelling the S as P releases the event's old P.
+        let s = view.picks[1].id.clone();
+        assert_eq!(session.set_phase(&s, Phase::P), EditResult::Applied);
+        let view = session.view();
+        assert_eq!(view.picks.len(), 1);
+        assert_eq!(view.picks[0].id, s);
+        assert_eq!(view.picks[0].phase, "P");
+        assert_eq!(view.other_picks.len(), 1);
+        assert_eq!(view.other_picks[0].id, "p1");
+        assert_eq!(view.other_picks[0].event_id, None);
+        assert_eq!(view.unassociated, 1);
+        // The same phase again changes nothing.
+        let revision = session.revision();
+        assert_eq!(session.set_phase(&s, Phase::P), EditResult::Applied);
+        assert_eq!(session.revision(), revision);
+    }
+
+    #[test]
+    fn associating_takes_the_place_of_the_current_events_pick() {
+        let mut session = EventSession::default();
+        session.place(nslc("NACB"), Phase::P, 10.0);
+        let mine = pick_id(&session, "NACB", Phase::P, Some("e1"));
+        let other = session.new_event();
+        session.place(nslc("NACB"), Phase::P, 10.4);
+        let theirs = pick_id(&session, "NACB", Phase::P, Some(&other));
+        assert_eq!(session.unassociate_pick(&theirs), EditResult::Applied);
+        assert_eq!(session.workspace().pick(&theirs).unwrap().event_id, None);
+        assert!(session.select_event("e1"));
+        assert_eq!(session.associate_pick(&theirs), EditResult::Applied);
+        let ws = session.workspace();
+        assert_eq!(ws.pick(&theirs).unwrap().event_id.as_deref(), Some("e1"));
+        assert_eq!(ws.pick(&mine).unwrap().event_id, None, "swapped out");
+        let view = session.view();
+        assert_eq!(view.picks.len(), 1);
+        assert_eq!(view.picks[0].id, theirs);
+        assert_eq!(view.unassociated, 1);
+        // Associating a pick already in the current event changes nothing.
+        let revision = session.revision();
+        assert_eq!(session.associate_pick(&theirs), EditResult::Applied);
+        assert_eq!(session.revision(), revision);
+        // An S of the same station does not swap a P out.
+        session.place(nslc("NACB"), Phase::S, 14.0);
+        assert_eq!(session.view().picks.len(), 2);
+    }
+
+    #[test]
+    fn a_channel_carries_a_p_per_event_and_any_number_unassociated() {
+        let mut session = EventSession::default();
+        session.place(nslc("NACB"), Phase::P, 100.0);
+        let second = session.new_event();
+        session.place(nslc("NACB"), Phase::P, 400.0);
+        session.place(nslc("NACB"), Phase::P, 700.0);
+        let free = pick_id(&session, "NACB", Phase::P, Some(&second));
+        session.unassociate_pick(&free);
+        session.place(nslc("NACB"), Phase::P, 400.0);
+        let p = |view: &EventView| -> usize {
+            view.picks
+                .iter()
+                .chain(&view.other_picks)
+                .filter(|pick| pick.nslc == "TW.NACB..BHZ" && pick.phase == "P")
+                .count()
+        };
+        let view = session.view();
+        assert_eq!(p(&view), 3, "{:?} {:?}", view.picks, view.other_picks);
+        assert_eq!(view.current_id, second);
+        assert_eq!(view.picks.len(), 1);
+        assert_eq!(view.picks[0].time, 400.0);
+        let mut others: Vec<(Option<&str>, f64)> = view
+            .other_picks
+            .iter()
+            .map(|pick| (pick.event_id.as_deref(), pick.time))
+            .collect();
+        others.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(others, [(Some("e1"), 100.0), (None, 700.0)]);
+        assert_eq!(view.unassociated, 1);
+        let events: Vec<(&str, usize, usize)> = view
+            .events
+            .iter()
+            .map(|e| (e.id.as_str(), e.number, e.n_picks))
+            .collect();
+        assert_eq!(events, [("e1", 1, 1), (second.as_str(), 2, 1)]);
+    }
+
+    #[test]
+    fn removing_an_event_keeps_or_deletes_its_picks() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 100.0);
+        session.place(nslc("B"), Phase::P, 101.0);
+        let second = session.new_event();
+        session.place(nslc("A"), Phase::P, 300.0);
+        let third = session.new_event();
+        session.place(nslc("A"), Phase::P, 500.0);
+        // Removing a non-current event keeps the current one.
+        assert!(session.remove_event("e1", true));
+        let view = session.view();
+        assert_eq!(view.current_id, third);
+        assert_eq!(view.events.len(), 2);
+        assert_eq!(view.unassociated, 2, "its picks stay, unassociated");
+        // Removing the current event selects the one before it in order.
+        assert!(session.remove_event(&third, false));
+        let view = session.view();
+        assert_eq!(view.current_id, second);
+        assert_eq!(
+            view.picks.len() + view.other_picks.len(),
+            3,
+            "its pick went"
+        );
+        // The next one in order wins over the previous one.
+        let fourth = session.new_event();
+        session.place(nslc("A"), Phase::P, 200.0);
+        assert!(session.select_event(&fourth));
+        assert!(session.remove_event(&fourth, false));
+        assert_eq!(session.current_id(), second);
+        // The last event leaves a new empty one.
+        assert!(session.remove_event(&second, false));
+        let view = session.view();
+        assert_eq!(view.events.len(), 1);
+        assert!(view.picks.is_empty());
+        assert!(!["e1", "e2", "e3", "e4"].contains(&view.current_id.as_str()));
+        assert!(!session.remove_event("e1", true), "already gone");
+        // Undo brings it back with its picks and makes it current again.
+        assert!(session.undo());
+        assert_eq!(session.current_id(), second);
+        assert_eq!(session.view().picks.len(), 1);
+    }
+
+    #[test]
+    fn clearing_the_workspace_leaves_one_new_empty_event() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 100.0);
+        session.new_event();
+        session.place(nslc("A"), Phase::P, 300.0);
+        session.clear_workspace();
+        let view = session.view();
+        assert_eq!(view.events.len(), 1);
+        assert_eq!(view.current_id, "e3", "a new id");
+        assert!(view.picks.is_empty() && view.other_picks.is_empty());
+        assert!(!view.dirty);
+        assert!(session.undo());
+        assert_eq!(session.view().events.len(), 2);
+    }
+
+    #[test]
+    fn selecting_an_event_makes_it_current_without_an_undo_step() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 100.0);
+        let second = session.new_event();
+        session.place(nslc("B"), Phase::P, 300.0);
+        let revision = session.revision();
+        assert!(session.select_event("e1"));
+        assert!(session.revision() > revision);
+        let view = session.view();
+        assert_eq!(view.current_id, "e1");
+        assert_eq!(view.picks[0].nslc, "TW.A..BHZ");
+        assert_eq!(
+            view.other_picks[0].event_id.as_deref(),
+            Some(second.as_str())
+        );
+        assert!(!session.select_event("e99"));
+        assert_eq!(session.current_id(), "e1");
+        // Undo goes back to the last change, and to the event it was made on.
+        assert!(session.undo());
+        assert_eq!(session.current_id(), second);
+        assert!(session.view().picks.is_empty());
+        // Redo goes back to the state undone, selection included.
+        assert!(session.redo());
+        assert_eq!(session.current_id(), "e1");
+        assert_eq!(session.workspace().event_picks(&second).count(), 1);
+    }
+
+    #[test]
+    fn ids_are_never_reused_across_deletes_and_undo() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        session.place(nslc("B"), Phase::P, 2.0);
+        assert_eq!(session.delete_pick("p2"), EditResult::Applied);
+        assert!(session.undo());
+        assert!(session.workspace().pick("p2").is_some());
+        assert!(session.undo());
+        assert!(session.workspace().pick("p2").is_none());
+        session.place(nslc("C"), Phase::P, 3.0);
+        assert_eq!(pick_id(&session, "C", Phase::P, Some("e1")), "p3");
+        let e2 = session.new_event();
+        assert_eq!(e2, "e2");
+        assert!(session.undo());
+        assert!(session.workspace().event("e2").is_none());
+        assert_eq!(session.new_event(), "e3");
+        assert!(session.remove_event("e3", false));
+        assert_eq!(session.new_event(), "e4");
+    }
+
+    #[test]
+    fn undo_and_redo_restore_picks_events_and_the_current_event_exactly() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        session.place(nslc("B"), Phase::S, 2.0);
+        session.new_event();
+        session.place(nslc("A"), Phase::P, 9.0);
+        let before = session.workspace().clone();
+        let before_view = session.view();
+        session.unassociate_pick("p3");
+        session.select_event("e1");
+        session.associate_pick("p3");
+        session.remove_event("e2", false);
+        let after = session.workspace().clone();
+        for _ in 0..3 {
+            assert!(session.undo());
+        }
+        assert!(session.workspace().same_content(&before));
+        let undone = session.view();
+        assert_eq!(undone.picks, before_view.picks);
+        assert_eq!(undone.other_picks, before_view.other_picks);
+        assert_eq!(undone.events, before_view.events);
+        assert_eq!(undone.current_id, before_view.current_id);
+        for _ in 0..3 {
+            assert!(session.redo());
+        }
+        assert!(session.workspace().same_content(&after));
+        assert!(!session.redo());
+    }
+
+    #[test]
+    fn opening_loading_and_automatic_events_add_once_then_select() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        let free = pick_id(&session, "A", Phase::P, Some("e1"));
+        session.unassociate_pick(&free);
+        // A file whose NACB-free A pick is the unassociated one, 0.5 ms apart.
+        let mut event = Event {
+            id: "saved".into(),
+            ..Event::default()
+        };
+        event.picks.push(Pick::manual(nslc("A"), Phase::P, 1.0005));
+        event.picks.push(Pick::manual(nslc("B"), Phase::P, 2.0));
+        event.picks.push(Pick::manual(nslc("B"), Phase::P, 2.5));
+        event.origin = Some(located(0.2));
+        assert!(session.add_opened(event.clone(), SavedState::default(), "a.json".into()));
+        let opened = session.current_id().to_string();
+        let view = session.view();
+        assert!(!view.dirty);
+        assert_eq!(view.path.as_deref(), Some("a.json"));
+        assert_eq!(view.picks.len(), 2, "one P per station");
+        assert_eq!(view.picks[0].id, free, "the identical pick is reused");
+        assert_eq!(view.picks[0].time, 1.0005);
+        assert_eq!(view.unassociated, 1, "the second B P stays unassociated");
+        assert!(view.events.iter().all(|e| e.id != opened || e.edited));
+        session.select_event("e1");
+        assert!(!session.add_opened(event, SavedState::default(), "a.json".into()));
+        assert_eq!(session.current_id(), opened, "selected, not added again");
+        assert_eq!(session.view().events.len(), 2);
+
+        assert!(session.add_reference(reference("us1", 50.0)));
+        let catalogue = session.current_id().to_string();
+        session.select_event("e1");
+        assert!(!session.add_reference(reference("us1", 50.0)));
+        assert_eq!(session.current_id(), catalogue);
+
+        let auto = Event {
+            id: "20260928182045_10".into(),
+            picks: vec![automatic("C", Phase::P, 30.0)],
+            ..Event::default()
+        };
+        assert!(session.add_auto("20260928182045.10", auto.clone()));
+        let automatic_event = session.current_id().to_string();
+        session.select_event("e1");
+        assert!(!session.add_auto("20260928182045.10", auto));
+        assert_eq!(session.current_id(), automatic_event);
+        assert_eq!(session.view().events.len(), 4);
+        // Each add is one undo step.
+        assert!(session.undo());
+        assert!(session.workspace().event(&automatic_event).is_none());
+    }
+
+    #[test]
+    fn an_added_event_takes_the_place_of_a_blank_empty_one() {
+        let mut session = EventSession::default();
+        assert!(session.add_reference(reference("us1", 50.0)));
+        let view = session.view();
+        assert_eq!(view.events.len(), 1, "the blank e1 went");
+        assert_eq!(view.current_id, "e2");
+        assert!(session.undo());
+        assert_eq!(session.current_id(), "e1");
+        assert_eq!(session.view().events.len(), 1);
+        // An event with picks, or one left behind by a select, stays.
+        session.place(nslc("A"), Phase::P, 1.0);
+        session.add_auto("a1", Event::default());
+        assert_eq!(session.view().events.len(), 2);
+        let blank = session.new_event();
+        session.select_event("e1");
+        session.add_opened(Event::default(), SavedState::default(), "x.json".into());
+        assert!(session.workspace().event(&blank).is_some());
+    }
+
+    #[test]
+    fn events_are_numbered_by_origin_then_first_pick_then_creation() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 500.0);
+        let located_late = session.new_event();
+        session.place(nslc("A"), Phase::P, 900.0);
+        session.set_origin(
+            Origin {
+                hypo: Hypocenter {
+                    time: 300.0,
+                    lat: 23.0,
+                    lon: 121.0,
+                    depth_km: 10.0,
+                },
+                ..located(0.2)
+            },
+            Vec::new(),
+            false,
+        );
+        let empty = session.new_event();
+        let view = session.view();
+        let order: Vec<(&str, usize, Option<f64>)> = view
+            .events
+            .iter()
+            .map(|e| (e.id.as_str(), e.number, e.time))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (located_late.as_str(), 1, Some(300.0)),
+                ("e1", 2, Some(500.0)),
+                (empty.as_str(), 3, None),
+            ]
+        );
+        let first = &view.events[0];
+        assert!(first.located);
+        assert_eq!(first.lat, Some(23.0));
+        assert_eq!(first.quality.as_deref(), Some("A"));
+        assert_eq!(view.events[1].quality, None);
+    }
+
+    #[test]
+    fn editing_an_automatic_pick_turns_it_manual_and_the_event_edited() {
+        let mut session = EventSession::default();
+        let event = Event {
+            id: "auto".into(),
+            picks: vec![
+                automatic("A", Phase::P, 10.0),
+                automatic("B", Phase::P, 11.0),
+            ],
+            ..Event::default()
+        };
+        let mut ws = session.workspace().clone();
+        let id = ws.add_with_picks(WsEvent::default(), event.picks);
+        ws.select(&id);
+        session.apply_auto(
+            AutoOutcome {
+                workspace: ws,
+                summary: AutoSummary {
+                    events: 1,
+                    associated: 2,
+                    ..AutoSummary::default()
+                },
+            },
+            &[],
+        );
+        let view = session.view();
+        let events =
+            |view: &EventView| -> Vec<bool> { view.events.iter().map(|e| e.edited).collect() };
+        assert_eq!(events(&view), [false, false]);
+        assert_eq!(view.picks[0].source, "Automatic");
+        assert_eq!(view.picks[0].method, "PhaseNet");
+        assert_eq!(view.picks[0].probability, Some(f64::from(0.8f32)));
+        let a = view.picks[0].id.clone();
+        // A change that changes nothing is not an edit.
+        session.set_weight(&a, view.picks[0].weight);
+        assert_eq!(session.view().picks[0].source, "Automatic");
+        session.set_polarity(&a, Polarity::Up);
+        let view = session.view();
+        assert_eq!(view.picks[0].source, "Manual");
+        assert_eq!(view.picks[0].method, "manual");
+        assert!(view.events.iter().find(|e| e.id == id).unwrap().edited);
+        assert!(view.dirty);
+        // Saving marks an event edited; a new event is not.
+        let fresh = session.new_event();
+        session.mark_saved("x.json".into(), MessageView::new("event.saved"));
+        let saved = session.view();
+        let entry = saved.events.iter().find(|e| e.id == fresh).unwrap();
+        assert!(entry.edited && !entry.dirty);
+        assert_eq!(entry.path.as_deref(), Some("x.json"));
+    }
+
+    #[test]
+    fn edits_keep_results_and_mark_them_stale() {
+        let mut session = EventSession::default();
+        for (sta, t) in [("A", 1.0), ("B", 2.0), ("C", 3.0), ("D", 4.0)] {
+            session.place(nslc(sta), Phase::P, t);
+        }
+        let view = session.view();
+        assert!(!view.origin_stale && !view.magnitudes_stale);
+        session.set_origin(located(0.3), arrival(5.0), false);
+        assert!(!session.view().origin_stale);
+        assert!(
+            !session.view().magnitudes_stale,
+            "no magnitudes to be stale"
+        );
+        session.set_magnitudes(vec![magnitude(3.2)]);
+        let fresh = session.view();
+        assert!(!fresh.origin_stale && !fresh.magnitudes_stale);
+
+        let a = pick_id(&session, "A", Phase::P, Some("e1"));
+        session.move_pick(&a, 1.5);
+        let edited = session.view();
+        assert!(edited.origin.is_some(), "an edit keeps the origin");
+        assert_eq!(edited.magnitudes.len(), 1, "an edit keeps the magnitudes");
+        assert!(edited.origin_stale && edited.magnitudes_stale);
+        assert_eq!(session.overlay().arrivals, arrival(5.0));
+
+        session.set_origin(located(0.2), arrival(6.0), false);
+        let relocated = session.view();
+        assert!(!relocated.origin_stale);
+        assert!(
+            relocated.magnitudes_stale,
+            "a new origin outdates magnitudes"
+        );
+        session.set_magnitudes(vec![magnitude(3.4)]);
+        assert!(!session.view().magnitudes_stale);
+        // Taking a pick out of the event is an edit of the event too.
+        session.unassociate_pick(&a);
+        assert!(session.view().origin_stale);
+        // A located event's results go to that event, current or not.
+        let other = session.new_event();
+        session.set_origin_for("e1", located(0.1), Vec::new(), false);
+        session.set_magnitudes_for("e1", vec![magnitude(3.0)]);
+        assert_eq!(session.current_id(), other);
+        assert!(session.view().origin.is_none());
+        session.select_event("e1");
+        assert_eq!(session.view().magnitudes[0].value, Some(3.0));
+        assert!(!session.view().origin_stale);
+    }
+
+    #[test]
+    fn undo_and_redo_restore_origin_magnitudes_and_flags_exactly() {
+        let mut session = EventSession::default();
+        for (sta, t) in [("A", 1.0), ("B", 2.0), ("C", 3.0), ("D", 4.0)] {
+            session.place(nslc(sta), Phase::P, t);
+        }
+        session.set_origin(located(0.3), arrival(5.0), true);
+        session.set_magnitudes(vec![magnitude(3.2)]);
+        let before = session.view();
+        let before_overlay = session.overlay().arrivals;
+
+        session.delete_pick("p4");
+        session.set_origin(located(0.9), arrival(7.0), false);
+        let after = session.view();
+        assert!(after.magnitudes_stale);
+        assert!(!after.origin_stale);
+
+        assert!(session.undo());
+        let undone = session.view();
+        assert_eq!(undone.picks, before.picks);
+        assert_eq!(undone.origin, before.origin);
+        assert_eq!(undone.magnitudes, before.magnitudes);
+        assert_eq!(undone.origin_stale, before.origin_stale);
+        assert_eq!(undone.magnitudes_stale, before.magnitudes_stale);
+        assert_eq!(undone.fallback_1d, before.fallback_1d);
+        assert_eq!(session.overlay().arrivals, before_overlay);
+
+        assert!(session.redo());
+        let redone = session.view();
+        assert_eq!(redone.picks, after.picks);
+        assert_eq!(redone.origin, after.origin);
+        assert_eq!(redone.magnitudes, after.magnitudes);
+        assert_eq!(redone.origin_stale, after.origin_stale);
+        assert_eq!(redone.magnitudes_stale, after.magnitudes_stale);
+        assert_eq!(redone.fallback_1d, after.fallback_1d);
+        assert!(!session.redo());
+    }
+
+    #[test]
+    fn revision_and_dirty_follow_every_change() {
+        let mut session = EventSession::default();
+        let r0 = session.view().revision;
+        assert!(!session.view().dirty);
+        session.place(nslc("A"), Phase::P, 1.0);
+        let r1 = session.view().revision;
+        assert!(r1 > r0);
+        assert!(session.view().dirty);
+        session.mark_saved("a.json".into(), MessageView::new("event.saved"));
+        let saved = session.view();
+        assert!(!saved.dirty);
+        assert_eq!(saved.path.as_deref(), Some("a.json"));
+        assert!(saved.revision > r1);
+        session.set_message(MessageView::new("x"));
+        assert!(session.view().revision > saved.revision);
+        assert!(!session.view().dirty, "a message is not an edit");
+        session.set_origin(located(0.1), Vec::new(), false);
+        assert!(session.view().dirty, "a new location is unsaved");
+        session.mark_saved("a.json".into(), MessageView::new("event.saved"));
+        session.set_magnitudes(vec![magnitude(2.0)]);
+        assert!(session.view().dirty, "new magnitudes are unsaved");
+        session.mark_saved("a.json".into(), MessageView::new("event.saved"));
+        assert!(session.undo());
+        let undone = session.view();
+        assert!(undone.dirty, "undoing a saved change is an edit");
+        assert_eq!(undone.path.as_deref(), Some("a.json"), "the file stays");
+        assert!(undone.events[0].edited);
+
+        let r = session.view().revision;
+        session.new_event();
+        let fresh = session.view();
+        assert!(fresh.revision > r, "a new event is a new revision");
+        assert!(!fresh.dirty);
+        assert!(fresh.path.is_none());
+        assert!(fresh.picks.is_empty());
+        assert!(fresh.origin.is_none());
+        assert_eq!(fresh.other_picks.len(), 0, "the undone pick is gone");
+        let r = fresh.revision;
+        assert!(session.set_scope(Some(Scope {
+            t0: 0.0,
+            t1: 1.0,
+            channels: vec![nslc("A")],
+        })));
+        assert!(session.view().revision > r);
+        assert!(!session.view().dirty);
+        // An unchanged event keeps its own dirty flag through undo.
+        session.select_event("e1");
+        assert!(session.undo(), "the new event goes");
+        assert_eq!(session.current_id(), "e1");
+        assert!(session.view().dirty);
+    }
+
+    #[test]
+    fn a_catalogue_event_seeds_the_start_and_an_opened_one_keeps_its_state() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        let reference = reference("us7000/abc", 100.0);
+        session.add_reference(reference.clone());
+        let view = session.view();
+        assert!(view.picks.is_empty());
+        assert!(!view.dirty);
+        assert_eq!(view.reference, Some(reference.clone()));
+        assert_eq!(session.event().id, "us7000_abc");
+        let start = session.start().unwrap();
+        assert_eq!(start.time, 100.0);
+        assert_eq!(start.lat, 23.5);
+        assert_eq!(start.depth_km, 12.0);
+        let entry = view
+            .events
+            .iter()
+            .find(|e| e.id == view.current_id)
+            .unwrap();
+        assert_eq!(entry.reference.as_deref(), Some("us7000/abc"));
+        assert!(entry.edited);
+        assert_eq!(view.other_picks.len(), 1, "the earlier event stays");
+
+        let mut event = Event::default();
+        event.picks.push(Pick::manual(nslc("B"), Phase::P, 5.0));
+        event.origin = Some(located(0.2));
+        let scope = Scope {
+            t0: 70.0,
+            t1: 250.0,
+            channels: vec![nslc("A")],
+        };
+        session.add_opened(
+            event,
+            SavedState {
+                reference: Some(reference),
+                scope: Some(scope),
+                arrivals: arrival(6.0),
+                fallback_1d: true,
+                origin_stale: true,
+                magnitudes_stale: true,
+            },
+            "x.json".into(),
+        );
+        let opened = session.view();
+        assert_eq!(opened.picks.len(), 1);
+        assert!(opened.origin_stale);
+        assert!(!opened.magnitudes_stale, "no magnitudes, nothing stale");
+        assert!(opened.fallback_1d);
+        assert!(!opened.dirty);
+        assert_eq!(opened.path.as_deref(), Some("x.json"));
+        assert_eq!(session.overlay().arrivals, arrival(6.0));
+        let state = session.saved_state();
+        assert!(state.fallback_1d && state.origin_stale);
+        assert_eq!(state.arrivals, arrival(6.0));
+    }
+
+    #[test]
+    fn an_automatic_event_loads_unsaved_and_clean() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        session.mark_saved("old.json".into(), MessageView::new("event.saved"));
+        session.place(nslc("B"), Phase::P, 2.0);
+        let before = session.revision();
+        let mut event = Event {
+            id: "20260928182045_10".into(),
+            ..Event::default()
+        };
+        event.picks.push(automatic("C", Phase::P, 5.0));
+        let mut origin = located(0.2);
+        origin.hypo.time = 1.5;
+        origin.hypo.depth_km = 9.0;
+        event.origin = Some(origin);
+        event.magnitudes.push(magnitude(3.4));
+        assert_eq!(session.view().auto_id, None);
+        session.add_auto("20260928182045.10", event);
+        let view = session.view();
+        assert!(view.revision > before);
+        assert!(!view.dirty);
+        assert!(view.path.is_none());
+        assert_eq!(view.auto_id.as_deref(), Some("20260928182045.10"));
+        assert!(view.reference.is_none());
+        assert_eq!(view.picks.len(), 1);
+        assert_eq!(view.magnitudes.len(), 1);
+        assert!(view.origin.is_some());
+        assert!(!view.origin_stale && !view.magnitudes_stale);
+        assert_eq!(session.event().id, "20260928182045_10");
+        assert_eq!(session.start().map(|h| h.depth_km), Some(9.0));
+        let entry = view
+            .events
+            .iter()
+            .find(|e| e.id == view.current_id)
+            .unwrap();
+        assert_eq!(entry.magnitude.as_ref().map(|m| m.value), Some(3.4));
+        assert_eq!(
+            entry.magnitude.as_ref().map(|m| m.mag_type.as_str()),
+            Some("ML")
+        );
+        assert!(entry.edited);
+
+        // Edits, undo/redo and saves keep the automatic id.
+        let auto_id = Some("20260928182045.10");
+        session.place(nslc("D"), Phase::S, 7.0);
+        assert!(session.view().dirty);
+        assert_eq!(session.auto_id(), auto_id);
+        assert!(session.undo());
+        assert_eq!(session.auto_id(), auto_id);
+        assert!(session.redo());
+        assert_eq!(session.auto_id(), auto_id);
+        session.mark_saved("auto.json".into(), MessageView::new("event.saved"));
+        let saved = session.view();
+        assert_eq!(saved.path.as_deref(), Some("auto.json"));
+        assert_eq!(saved.auto_id.as_deref(), auto_id);
+        // A new event has none; the automatic one keeps it.
+        session.new_event();
+        assert_eq!(session.view().auto_id, None);
+        assert_eq!(session.view().events.len(), 3);
+    }
+
+    fn outcome(session: &EventSession, summary: AutoSummary) -> AutoOutcome {
+        AutoOutcome {
+            workspace: session.workspace().clone(),
+            summary,
+        }
+    }
+
+    /// The auto-pick result is always stated, with the channels that had no data.
+    #[test]
+    fn the_auto_pick_result_names_events_picks_and_gaps() {
+        let mut session = EventSession::default();
+        session.mark_loading();
+        session.mark_pending("picking");
+        assert_eq!(session.view().message, None, "picking is not loading");
+        let found = AutoSummary {
+            events: 2,
+            associated: 41,
+            unassociated: 18,
+            created: Vec::new(),
+        };
+        session.apply_auto(outcome(&session, found.clone()), &[]);
+        let view = session.view();
+        assert_eq!(
+            view.message,
+            Some(
+                MessageView::new("event.auto_result")
+                    .arg("events", 2)
+                    .arg("associated", 41)
+                    .arg("unassociated", 18)
+            )
+        );
+        assert_eq!((view.associated, view.rejected), (Some(2), Some(18)));
+        assert!(view.pending.is_none() && view.progress.is_none());
+        let gaps = [nslc("TPUB"), Nslc::new("TW", "TPUB", "", "BHN")];
+        session.apply_auto(outcome(&session, found), &gaps);
         assert_eq!(
             session.view().message,
-            Some(MessageView::new("event.no_earthquake").arg("rejected", 4))
+            Some(
+                MessageView::new("event.auto_result_missing")
+                    .arg("events", 2)
+                    .arg("associated", 41)
+                    .arg("unassociated", 18)
+                    .arg("channels", "TW.TPUB..BHZ, TW.TPUB..BHN")
+            )
         );
-        session.delete_pick(&nslc("NACB"), Phase::P);
-        session.apply_auto(AutoOutcome {
-            picks: vec![],
-            rejected: 2,
-            events: 0,
-            start: None,
-        });
-        assert!(session.event.picks.is_empty());
-        let json = serde_json::to_string(&session.view()).unwrap();
-        assert!(!json.contains("NaN"));
+        let none = AutoSummary {
+            unassociated: 3,
+            ..AutoSummary::default()
+        };
+        session.apply_auto(outcome(&session, none.clone()), &[]);
+        assert_eq!(
+            session.view().message,
+            Some(MessageView::new("event.no_earthquake").arg("rejected", 3))
+        );
+        session.apply_auto(outcome(&session, none), &gaps[..1]);
+        assert_eq!(
+            session.view().message,
+            Some(
+                MessageView::new("event.no_earthquake_missing")
+                    .arg("rejected", 3)
+                    .arg("channels", "TW.TPUB..BHZ")
+            )
+        );
+        let view = session.view();
+        assert_eq!((view.associated, view.rejected), (Some(0), Some(3)));
+        assert!(!session.undo(), "an unchanged workspace is no undo step");
+    }
+
+    #[test]
+    fn an_auto_pick_result_is_one_undo_step() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        let before = session.workspace().clone();
+        let mut ws = before.clone();
+        ws.add_pick(automatic("B", Phase::P, 2.0), None);
+        let id = ws.add_with_picks(
+            WsEvent {
+                dirty: true,
+                ..WsEvent::default()
+            },
+            vec![automatic("C", Phase::P, 3.0)],
+        );
+        session.apply_auto(
+            AutoOutcome {
+                workspace: ws,
+                summary: AutoSummary {
+                    events: 1,
+                    associated: 1,
+                    unassociated: 1,
+                    created: vec![id],
+                },
+            },
+            &[],
+        );
+        assert_eq!(session.view().events.len(), 2);
+        assert_eq!(session.view().unassociated, 1);
+        assert!(session.undo());
+        assert!(session.workspace().same_content(&before));
     }
 
     #[test]
     fn an_undetermined_origin_serializes_null() {
         let mut session = EventSession::default();
-        session.open(vec![nslc("NACB")], 0.0, 1.0);
         session.set_origin(
             Origin {
                 rms: f64::NAN,
@@ -1072,6 +2699,121 @@ mod tests {
         let json = serde_json::to_string(&view).unwrap();
         assert!(json.contains("\"rms\":null"));
         assert!(!json.contains("NaN"));
+    }
+
+    fn keys(value: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Mirrors `EventView`, `PickItem` and `WorkspaceEvent` in `client.ts`.
+    #[test]
+    fn the_view_has_exactly_the_contract_fields() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        session.add_auto(
+            "x",
+            Event {
+                magnitudes: vec![magnitude(2.5)],
+                ..Event::default()
+            },
+        );
+        let value = serde_json::to_value(session.view()).unwrap();
+        assert_eq!(
+            keys(&value),
+            [
+                "associated",
+                "auto_id",
+                "current_id",
+                "dirty",
+                "events",
+                "fallback_1d",
+                "magnitudes",
+                "magnitudes_stale",
+                "message",
+                "origin",
+                "origin_stale",
+                "other_picks",
+                "path",
+                "pending",
+                "picks",
+                "prerequisites",
+                "progress",
+                "reference",
+                "rejected",
+                "revision",
+                "scope",
+                "tables",
+                "unassociated",
+            ]
+        );
+        assert_eq!(
+            keys(&value["other_picks"][0]),
+            [
+                "event_id",
+                "id",
+                "method",
+                "nslc",
+                "phase",
+                "polarity",
+                "probability",
+                "source",
+                "time",
+                "uncertainty",
+                "weight",
+            ]
+        );
+        assert_eq!(value["other_picks"][0]["event_id"], "e1");
+        assert_eq!(value["other_picks"][0]["source"], "Manual");
+        assert!(value["other_picks"][0]["probability"].is_null());
+        assert_eq!(
+            keys(&value["events"][0]),
+            [
+                "auto_id",
+                "depth_km",
+                "dirty",
+                "edited",
+                "id",
+                "lat",
+                "located",
+                "lon",
+                "magnitude",
+                "n_picks",
+                "n_stations",
+                "number",
+                "origin_stale",
+                "path",
+                "quality",
+                "reference",
+                "time",
+            ]
+        );
+        let auto = value["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["auto_id"] == "x")
+            .unwrap();
+        assert_eq!(
+            auto["magnitude"],
+            serde_json::json!({"value": 2.5, "type": "ML"})
+        );
+        assert_eq!(value["current_id"], auto["id"]);
+        assert_eq!(value["unassociated"], 0);
+    }
+
+    #[test]
+    fn methods_name_the_picker() {
+        assert_eq!(source_name(&PickSource::Manual), "Manual");
+        assert_eq!(source_name(&PickSource::StaLta), "Automatic");
+        assert_eq!(method_name(&PickSource::Manual), "manual");
+        assert_eq!(method_name(&PickSource::StaLta), "STA/LTA");
+        assert_eq!(
+            method_name(&PickSource::Ml("PhaseNet ETHZ".into())),
+            "PhaseNet"
+        );
+        assert_eq!(method_name(&PickSource::Ml("EQT".into())), "EQT");
     }
 
     #[test]
@@ -1102,29 +2844,17 @@ mod tests {
         assert!(!session.tables_changed(next));
         assert_eq!(session.view().pending.as_deref(), Some("picking"));
         assert!(session.view().progress.is_none());
-    }
-
-    #[test]
-    fn a_settled_channel_is_fully_held_or_known_empty() {
-        assert!(!channel_settled(&[]));
-        assert!(channel_settled(&[span(Coverage::Held)]));
-        assert!(channel_settled(&[span(Coverage::Empty)]));
-        assert!(!channel_settled(&[span(Coverage::Failed)]));
-        assert!(!channel_settled(&[
-            span(Coverage::Held),
-            span(Coverage::Empty)
-        ]));
-        assert!(!channel_settled(&[
-            span(Coverage::Held),
-            span(Coverage::Loading)
-        ]));
-        assert!(!channel_settled(&[span(Coverage::Unknown)]));
+        session.new_event();
+        assert_eq!(
+            session.view().tables,
+            next,
+            "table progress outlives the event"
+        );
     }
 
     #[test]
     fn a_running_job_is_busy_until_it_is_cancelled() {
         let mut session = EventSession::default();
-        session.open(vec![nslc("NACB")], 0.0, 10.0);
         session.mark_pending("locating");
         session.set_progress("locating", 0, 0);
         let view = session.view();
@@ -1143,5 +2873,126 @@ mod tests {
         assert_eq!(done.message.unwrap().key, "event.cancelled");
         assert_eq!(done.picks.len(), 1, "cancelling does not drop picks");
         assert!(done.prerequisites.locate.unwrap().key != "event.busy");
+    }
+
+    fn picking_session() -> EventSession {
+        let mut session = EventSession::default();
+        let channels = ["NACB", "SSLB"]
+            .iter()
+            .flat_map(|sta| ["BHZ", "BHN", "BHE"].map(|cha| Nslc::new("TW", sta, "", cha)))
+            .chain([Nslc::new("IU", "TATO", "00", "BHZ")])
+            .collect();
+        session.set_scope(Some(Scope {
+            t0: 100.0,
+            t1: 250.0,
+            channels,
+        }));
+        session.mark_pending("picking");
+        session.set_progress("picking", 0, 3);
+        session.start_rows();
+        session
+    }
+
+    fn row<'a>(view: &'a EventView, station: &str) -> &'a ProgressRow {
+        view.progress
+            .as_ref()
+            .and_then(|p| p.rows.iter().find(|row| row.station == station))
+            .unwrap_or_else(|| panic!("no row for {station}"))
+    }
+
+    #[test]
+    fn picking_rows_start_waiting_one_per_scope_station() {
+        let session = picking_session();
+        let view = session.view();
+        let rows = &view.progress.as_ref().unwrap().rows;
+        let names: Vec<&str> = rows.iter().map(|row| row.station.as_str()).collect();
+        assert_eq!(names, ["IU.TATO", "TW.NACB", "TW.SSLB"]);
+        assert!(
+            rows.iter().all(|row| row.state == RowState::Waiting
+                && row.t.is_none()
+                && row.error.is_none())
+        );
+        let json = serde_json::to_value(&view.progress).unwrap();
+        assert_eq!(
+            json["rows"][0],
+            serde_json::json!({"station": "IU.TATO", "state": "waiting", "t": null, "error": null})
+        );
+    }
+
+    #[test]
+    fn a_row_only_moves_forward_and_stays_in_the_scope() {
+        let mut session = picking_session();
+        assert!(session.update_row("TW.NACB", RowUpdate::Started));
+        assert_eq!(row(&session.view(), "TW.NACB").state, RowState::Running);
+        assert!(session.update_row("TW.NACB", RowUpdate::ReadTo(130.0)));
+        assert!(
+            !session.update_row("TW.NACB", RowUpdate::ReadTo(120.0)),
+            "t never goes back"
+        );
+        assert!(!session.update_row("TW.NACB", RowUpdate::ReadTo(f64::NAN)));
+        assert_eq!(row(&session.view(), "TW.NACB").t, Some(130.0));
+        assert!(session.update_row("TW.NACB", RowUpdate::ReadTo(400.0)));
+        assert_eq!(
+            row(&session.view(), "TW.NACB").t,
+            Some(250.0),
+            "clamped to t1"
+        );
+        assert!(session.update_row("TW.SSLB", RowUpdate::ReadTo(50.0)));
+        let sslb = row(&session.view(), "TW.SSLB").clone();
+        assert_eq!((sslb.state, sslb.t), (RowState::Running, Some(100.0)));
+
+        let done = |session: &EventSession| session.view().progress.unwrap().done;
+        assert_eq!(done(&session), 0, "positions are not finished stations");
+        assert!(session.update_row("TW.NACB", RowUpdate::Done));
+        assert_eq!(done(&session), 1, "the row and its count change together");
+        assert!(!session.update_row("TW.NACB", RowUpdate::ReadTo(260.0)));
+        assert!(!session.update_row("TW.NACB", RowUpdate::Started));
+        let nacb = row(&session.view(), "TW.NACB").clone();
+        assert_eq!((nacb.state, nacb.error), (RowState::Done, None));
+
+        assert!(session.update_row("TW.SSLB", RowUpdate::Failed("rate 1 Hz".into())));
+        assert_eq!(done(&session), 2);
+        let sslb = row(&session.view(), "TW.SSLB").clone();
+        assert_eq!(sslb.state, RowState::Failed);
+        assert_eq!(sslb.error.as_deref(), Some("rate 1 Hz"));
+        assert_eq!(row(&session.view(), "IU.TATO").state, RowState::Waiting);
+
+        // A second instrument of a finished station still counts; its row
+        // stays as the first left it. The count never passes the total.
+        assert!(session.update_row("TW.NACB", RowUpdate::Failed("late".into())));
+        assert_eq!(row(&session.view(), "TW.NACB").state, RowState::Done);
+        assert_eq!(done(&session), 3);
+        assert!(session.update_row("TW.SSLB", RowUpdate::Done));
+        assert_eq!(done(&session), 3, "capped at total");
+
+        // A station the scope did not list still gets a row.
+        assert!(session.update_row("TW.KMNB", RowUpdate::Started));
+        assert_eq!(row(&session.view(), "TW.KMNB").state, RowState::Running);
+    }
+
+    #[test]
+    fn rows_stay_with_their_stage_and_go_with_the_job() {
+        let mut session = picking_session();
+        session.update_row("TW.NACB", RowUpdate::ReadTo(140.0));
+        session.set_progress("picking", 1, 3);
+        assert_eq!(
+            row(&session.view(), "TW.NACB").t,
+            Some(140.0),
+            "a count keeps rows"
+        );
+        session.set_progress("associating", 0, 0);
+        assert!(session.view().progress.unwrap().rows.is_empty());
+        assert!(
+            !session.update_row("TW.NACB", RowUpdate::Done),
+            "no rows outside picking"
+        );
+        session.set_progress("picking", 0, 3);
+        session.start_rows();
+        session.finish_cancelled();
+        assert!(session.view().progress.is_none());
+        assert!(!session.update_row("TW.NACB", RowUpdate::Started));
+        let mut idle = EventSession::default();
+        idle.start_rows();
+        assert!(idle.view().progress.is_none(), "no stage, no rows");
     }
 }

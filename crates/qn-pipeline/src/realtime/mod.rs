@@ -1,0 +1,950 @@
+//! The unattended automatic monitor (SeisComP-style: scautopick →
+//! scautoloc → scmag → scevent), as a state machine the caller drives.
+//!
+//! Every cycle ([`Monitor::step`], every [`MonitorConfig::step_s`]):
+//!
+//! 1. *Pick.* The live traces are grouped into one instrument per station
+//!    ([`crate::grouping`]). Each instrument has a cursor: the end of the
+//!    data picked so far. The picker runs over the instrument's new
+//!    contiguous data, starting [`MonitorConfig::pick_lead_s`] before the
+//!    cursor so that every arrival is seen whole by one PhaseNet window; the
+//!    end is the earliest end of its components. A gap after the cursor, or
+//!    data ending before it (time went backwards), restarts the cursor at
+//!    the new data. The cursor does not move until the new data span a
+//!    picker window (30 s for PhaseNet). New picks merge into the
+//!    [`PickPool`]: the same station and phase within
+//!    [`MonitorConfig::dedupe_s`] is one pick, the higher probability kept;
+//!    picks older than [`MonitorConfig::pool_keep_s`] are dropped.
+//! 2. *Close.* Open events whose origin time is before `now − window_s`
+//!    are closed for good: final when they were matched in each of their
+//!    last [`MonitorConfig::withdraw_after`] cycles, else withdrawn (a ghost
+//!    flickering at the window's edge never becomes final).
+//! 3. *Associate and locate* the pool's picks within `[now − window_s, now]`
+//!    ([`crate::workflow::associate_and_locate`]) — unless fewer than
+//!    [`MonitorConfig::min_stations`] instruments have data
+//!    ([`StepReport::no_data`]).
+//! 4. *Track* the solutions ([`Tracker::track`]): matched and changed →
+//!    updated, unmatched → created, open and missing for
+//!    [`MonitorConfig::withdraw_after`] cycles → withdrawn, a match to a
+//!    final event (or a withdrawn one out of the window) → ignored. A
+//!    withdrawn event inside the window that is matched again reopens, and
+//!    needs `withdraw_after` matched cycles in a row again to become final.
+//!    Created and updated events get their magnitudes
+//!    (with [`MonitorConfig::magnitude`]) as [`crate::workflow::process_window`]
+//!    measures them.
+//!
+//! The monitor keeps no clock: `now` is the caller's (the engine clock, or a
+//! replay's). Persist each [`EventChange`] with [`auto_event_json`] and read
+//! the files back with [`parse_auto_event_json`] and [`Monitor::restore`].
+
+mod json;
+mod pool;
+mod tracker;
+mod xml;
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use qn_core::traveltime::{Source, TravelTimeModel};
+use qn_core::{Epoch, Event, Magnitude, Origin, Phase, StationId, Trace, geo};
+use qn_magnitude::MagnitudeConfig;
+use qn_picker::{PhaseNet, PhaseNetConfig, Picker};
+use serde::{Deserialize, Serialize};
+
+pub use json::{MONITOR_FIELD, auto_event_json, parse_auto_event_json};
+pub use pool::PickPool;
+pub use tracker::Tracker;
+pub use xml::{auto_event_xml, parse_auto_event_xml};
+
+use crate::assoc::{AssocConfig, AssocGrid, AssocStation};
+use crate::autopick::{AutoPickConfig, PickControl, auto_pick, auto_pick_with};
+use crate::error::{PipelineError, Result};
+use crate::grouping::{GroupConfig, Instrument, group_traces};
+use crate::magnitude::{compute_magnitudes, other_hypocenters};
+use crate::models::ResolvedModel;
+use crate::stations::{StationIndex, receiver_id};
+use crate::workflow::{AutoLocateConfig, associate_and_locate_ext};
+
+/// The monitor's settings. The defaults are the design's: a 15 s cycle, a
+/// 240 s association window, PhaseNet restarted 30 s before each cursor, a
+/// 10 min pick pool, and the batch pipeline's grouping, picking and
+/// location settings ([`crate::workflow::WindowConfig`]) — except that a
+/// monitor station needs a horizontal (`group.vertical_only` false) and no
+/// coverage of a fixed window (`group.min_coverage` 0: the live store's
+/// extent is the window).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    /// Seconds between cycles: the caller's cadence. Default 15.
+    pub step_s: f64,
+    /// Association window ending at `now`, s; events whose origin time is
+    /// older are final. Default 240.
+    pub window_s: f64,
+    /// How far before each instrument's cursor the picker restarts, s.
+    /// Default 30 (one PhaseNet window).
+    pub pick_lead_s: f64,
+    /// How long picks stay in the pool, s. Default 600.
+    pub pool_keep_s: f64,
+    /// Picks of one station and phase this close (s) are one pick. Default
+    /// 0.5.
+    pub dedupe_s: f64,
+    /// A solution matches an event sharing at least this fraction of the
+    /// smaller pick set. Default 0.5.
+    pub match_share: f64,
+    /// … or with origin times this close, s … Default 5.
+    pub match_dt_s: f64,
+    /// … and epicentres this close, km. Default 50.
+    pub match_km: f64,
+    /// Consecutive cycles an open event may be missing before it is
+    /// withdrawn, and the cycles in a row it must have been matched in to
+    /// become final when its origin leaves the window. Default 2.
+    pub withdraw_after: u32,
+    /// The fewest instruments with data to associate at all. Default 4.
+    pub min_stations: usize,
+    /// Channel grouping.
+    pub group: GroupConfig,
+    /// Picking.
+    pub pick: AutoPickConfig,
+    /// Association, location and acceptance.
+    pub locate: AutoLocateConfig,
+    /// Magnitudes (`None`: not measured).
+    pub magnitude: Option<MagnitudeConfig>,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            step_s: 15.0,
+            window_s: 240.0,
+            pick_lead_s: 30.0,
+            pool_keep_s: 600.0,
+            dedupe_s: 0.5,
+            match_share: 0.5,
+            match_dt_s: 5.0,
+            match_km: 50.0,
+            withdraw_after: 2,
+            min_stations: 4,
+            group: GroupConfig {
+                vertical_only: false,
+                min_coverage: 0.0,
+                ..GroupConfig::default()
+            },
+            pick: AutoPickConfig::default(),
+            locate: AutoLocateConfig::default(),
+            magnitude: None,
+        }
+    }
+}
+
+impl MonitorConfig {
+    /// Checks the monitor's own values: durations finite and positive (the
+    /// lead and dedupe interval may be 0), the pool at least as long as the
+    /// window, `match_share` in (0, 1], `withdraw_after` ≥ 1.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |what: String| Err(PipelineError::InvalidInput(what));
+        for (name, v) in [
+            ("step_s", self.step_s),
+            ("window_s", self.window_s),
+            ("pool_keep_s", self.pool_keep_s),
+        ] {
+            if !(v.is_finite() && v > 0.0) {
+                return bad(format!("{name} {v} must be finite and > 0"));
+            }
+        }
+        for (name, v) in [
+            ("pick_lead_s", self.pick_lead_s),
+            ("dedupe_s", self.dedupe_s),
+            ("match_dt_s", self.match_dt_s),
+            ("match_km", self.match_km),
+        ] {
+            if !(v.is_finite() && v >= 0.0) {
+                return bad(format!("{name} {v} must be finite and ≥ 0"));
+            }
+        }
+        if self.pool_keep_s < self.window_s {
+            return bad(format!(
+                "pool_keep_s {} is shorter than window_s {}",
+                self.pool_keep_s, self.window_s
+            ));
+        }
+        if !(self.match_share > 0.0 && self.match_share <= 1.0) {
+            return bad(format!(
+                "match_share {} must be in (0, 1]",
+                self.match_share
+            ));
+        }
+        if self.withdraw_after == 0 {
+            return bad("withdraw_after must be ≥ 1".into());
+        }
+        Ok(())
+    }
+}
+
+/// Where an automatic event stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventStatus {
+    /// Still inside the window: may be updated or withdrawn.
+    Open,
+    /// Its origin time left the window: never changed again.
+    Final,
+    /// Missing from consecutive cycles, or not matched in each of its last
+    /// cycles when its origin left the window: kept, but not an event.
+    /// Reopened when matched again while inside the window; never after.
+    Withdrawn,
+}
+
+/// Kind of issued report in an automatic event's revision history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportKind {
+    /// Initial detection report (初報).
+    Initial,
+    /// Revised report with updated picks / origin / magnitude (更正報).
+    Update,
+    /// Finalized report once P/S waves passed all online stations (最終報).
+    Final,
+    /// Withdrawn report when an open event vanished (撤銷報).
+    Withdrawn,
+}
+
+/// One issued report snapshot preserved in [`AutoEvent::revisions`] so the
+/// exported QuakeML XML carries the full initial + revision bulletin history.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RevisionRecord {
+    /// Event revision number (`1` for initial, incremented on each change).
+    pub revision: u32,
+    /// Lifecycle status when this report was issued.
+    pub status: EventStatus,
+    /// Bulletin kind (`Initial`, `Update`, `Final`, `Withdrawn`).
+    pub kind: ReportKind,
+    /// Monitor clock time when this report was issued.
+    pub reported_at: Epoch,
+    /// Origin solution at this revision (arrivals omitted for compact history).
+    pub origin: Option<Origin>,
+    /// Network magnitudes at this revision.
+    pub magnitudes: Vec<Magnitude>,
+    /// Total pick count at this revision.
+    pub n_picks: usize,
+}
+
+impl RevisionRecord {
+    pub(crate) fn from_event(
+        revision: u32,
+        status: EventStatus,
+        kind: ReportKind,
+        reported_at: Epoch,
+        event: &Event,
+    ) -> Self {
+        Self {
+            revision,
+            status,
+            kind,
+            reported_at,
+            origin: event.origin.as_ref().map(|o| {
+                let mut compact = o.clone();
+                compact.arrivals.clear();
+                compact
+            }),
+            magnitudes: event.magnitudes.clone(),
+            n_picks: event.picks.len(),
+        }
+    }
+}
+
+/// An event the monitor made.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutoEvent {
+    /// Stable id: [`crate::workflow::event_id`] of the first origin time,
+    /// `-2`, `-3`, … appended when taken. `event.id` is the same.
+    pub id: String,
+    /// Open, final or withdrawn.
+    pub status: EventStatus,
+    /// 1 when created, + 1 on every update.
+    pub revision: u32,
+    /// Monitor time (`now`) of creation, epoch s.
+    pub created_at: Epoch,
+    /// Monitor time of the last update (creation, else the last revision).
+    pub updated_at: Epoch,
+    /// The picks, origin and magnitudes.
+    pub event: Event,
+    /// Chronological report history (initial, revisions, final/withdrawn).
+    #[serde(default)]
+    pub revisions: Vec<RevisionRecord>,
+}
+
+/// What happened to an event in a cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    /// A new event.
+    Created,
+    /// A new revision (or a withdrawn event found again).
+    Updated,
+    /// Became final.
+    Finalized,
+    /// Withdrawn: missing from consecutive cycles, or closed at the window's
+    /// edge without being steadily matched.
+    Withdrawn,
+}
+
+/// One event's change, with the event as it now is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventChange {
+    /// What happened.
+    pub kind: ChangeKind,
+    /// The event after the change.
+    pub event: AutoEvent,
+}
+
+/// What one cycle did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepReport {
+    /// The events created, updated, finalized or withdrawn.
+    pub changes: Vec<EventChange>,
+    /// Instruments with data (one per station).
+    pub instruments: usize,
+    /// Instruments the picker ran on (those with enough new data).
+    pub instruments_picked: usize,
+    /// Picks new to the pool (not merged into one already there).
+    pub picks_added: usize,
+    /// Picks in the pool after the cycle.
+    pub pool: usize,
+    /// Wall-clock time of the cycle.
+    pub took: Duration,
+    /// Fewer than [`MonitorConfig::min_stations`] instruments had data: no
+    /// association was done.
+    pub no_data: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GridKey {
+    lat_min: u64,
+    lat_max: u64,
+    lon_min: u64,
+    lon_max: u64,
+    step: u64,
+    max_tt: u64,
+    depths: Vec<u64>,
+}
+
+impl GridKey {
+    fn from_cfg(cfg: &AssocConfig) -> Self {
+        Self {
+            lat_min: cfg.lat_min.to_bits(),
+            lat_max: cfg.lat_max.to_bits(),
+            lon_min: cfg.lon_min.to_bits(),
+            lon_max: cfg.lon_max.to_bits(),
+            step: cfg.step.to_bits(),
+            max_tt: cfg.max_tt.to_bits(),
+            depths: cfg.depths.iter().map(|d| d.to_bits()).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedGrid {
+    stations: Vec<AssocStation>,
+    model_name: String,
+    tables_ready: usize,
+    grid_key: GridKey,
+    grid: AssocGrid,
+}
+
+/// Grace window defining whether a station in the trace buffer is currently
+/// online (matches `FetchLimits::live_grace_secs`).
+const ONLINE_GRACE_S: f64 = 180.0;
+/// Post-S margin so PhaseNet finishes picking S and ML captures the S peak at
+/// the farthest reachable online station before the event finalizes.
+const WAVE_FINALIZE_MARGIN_S: f64 = 15.0;
+
+/// The automatic monitor's state: picked spans, pick pool and events.
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    cfg: MonitorConfig,
+    pool: PickPool,
+    /// Persistent fallback pick pool (1.5 Hz / 0.2 threshold on sparse networks)
+    /// so staggered station arrivals across consecutive cycles accumulate instead
+    /// of being discarded between cycles.
+    fb_pool: PickPool,
+    tracker: Tracker,
+    /// Per instrument (`NET.STA.LOC.BAND`): merged intervals already picked,
+    /// so normal live data advance incrementally while any backfilled gap
+    /// inside the window is also picked automatically.
+    picked: HashMap<String, Vec<(Epoch, Epoch)>>,
+    /// Cached association grid so cycles do not rebuild 920k 1-D ray traces
+    /// + 41k × N_sta travel times on every tick.
+    cached_grid: Option<CachedGrid>,
+}
+
+/// Every maximal contiguous finite run of `t`, as `[start, end]` sample times.
+fn finite_runs(t: &Trace) -> Vec<(Epoch, Epoch)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.data.len() {
+        if !t.data[i].is_finite() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < t.data.len() && t.data[i].is_finite() {
+            i += 1;
+        }
+        if i > start + 1 {
+            out.push((t.time_at(start), t.time_at(i - 1)));
+        }
+    }
+    out
+}
+
+/// All maximal contiguous runs where every present component of `inst` has
+/// finite data, sorted by time.
+fn segments(inst: &Instrument) -> Vec<(Epoch, Epoch)> {
+    let mut traces = inst.traces().into_iter();
+    let Some(first) = traces.next() else {
+        return Vec::new();
+    };
+    let mut common = finite_runs(first);
+    for t in traces {
+        let runs = finite_runs(t);
+        let mut next = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < common.len() && j < runs.len() {
+            let a = common[i];
+            let b = runs[j];
+            let s = a.0.max(b.0);
+            let e = a.1.min(b.1);
+            if e > s {
+                next.push((s, e));
+            }
+            if a.1 < b.1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        common = next;
+        if common.is_empty() {
+            break;
+        }
+    }
+    common
+}
+
+/// The latest contiguous data of every component, `[start, end]` (sample
+/// times): the latest finite run of each, and their common part.
+#[cfg(test)]
+fn segment(inst: &Instrument) -> Option<(Epoch, Epoch)> {
+    segments(inst).into_iter().last()
+}
+
+/// `inst` cut to `[t0, t1]` (`None` when its vertical has nothing there).
+fn cut(inst: &Instrument, t0: Epoch, t1: Epoch) -> Option<Instrument> {
+    let c = &inst.components;
+    let z = c.z.slice(t0, t1)?;
+    let n = c.n.as_ref().and_then(|t| t.slice(t0, t1));
+    let e = c.e.as_ref().and_then(|t| t.slice(t0, t1));
+    Some(Instrument {
+        components: qn_picker::ThreeComponent::new(z, n, e),
+        coverage: 1.0,
+        ..inst.clone()
+    })
+}
+
+/// The shortest span the picker reads: one PhaseNet window (STA/LTA: none).
+fn min_span_s(picker: &Picker) -> f64 {
+    match picker {
+        Picker::PhaseNet(pn) => pn.window_len().saturating_sub(1) as f64 / PhaseNet::RATE,
+        Picker::StaLta(_) => 0.0,
+    }
+}
+
+impl Monitor {
+    /// A monitor with no events, no picks and no cursors. Errors when
+    /// `cfg` does not [validate](MonitorConfig::validate).
+    pub fn new(cfg: MonitorConfig) -> Result<Self> {
+        cfg.validate()?;
+        Ok(Self {
+            pool: PickPool::new(cfg.dedupe_s),
+            fb_pool: PickPool::new(cfg.dedupe_s),
+            cfg,
+            tracker: Tracker::new(),
+            picked: HashMap::new(),
+            cached_grid: None,
+        })
+    }
+
+    /// The settings.
+    pub fn config(&self) -> &MonitorConfig {
+        &self.cfg
+    }
+
+    /// Every event, in the order they were created (restored ones first),
+    /// withdrawn and final ones included.
+    pub fn events(&self) -> &[AutoEvent] {
+        self.tracker.events()
+    }
+
+    /// The pick pool (the last [`MonitorConfig::pool_keep_s`] of picks).
+    pub fn pool(&self) -> &PickPool {
+        &self.pool
+    }
+
+    /// Reloads persisted events (see [`Tracker::restore`]): open ones whose
+    /// origin time is before `now − window_s` become final, and those
+    /// changes are returned so the caller can rewrite their files. Open
+    /// events inside the window are tracked on.
+    pub fn restore(&mut self, events: Vec<AutoEvent>, now: Epoch) -> Vec<EventChange> {
+        self.tracker.restore(events, now, &self.cfg)
+    }
+
+    /// Deletes an automatic event by id and suppresses immediate resurrection
+    /// while it remains inside the rolling window.
+    pub fn delete_event(&mut self, id: &str) -> Option<AutoEvent> {
+        self.tracker.delete_event(id)
+    }
+
+    /// One cycle at `now` (epoch s) over the caller's live `traces` (any
+    /// channels, several segments each, gaps allowed; typically the last
+    /// `window_s + pick_lead_s`). `stations` locate the picks (and carry the
+    /// responses magnitudes need); `model` is the association and location
+    /// model. See the module docs for what a cycle does. Errors on a
+    /// non-finite `now` and when association fails (a bad model or grid);
+    /// a station whose picker fails is skipped and logged.
+    pub fn step(
+        &mut self,
+        now: Epoch,
+        traces: &[Trace],
+        stations: &StationIndex,
+        picker: &Picker,
+        model: &ResolvedModel,
+    ) -> Result<StepReport> {
+        self.step_with_control(now, traces, stations, picker, model, None)
+    }
+
+    /// Like [`Self::step`], forwarding optional per-station picking progress
+    /// (`control`) so callers can render live read-head scan lines.
+    pub fn step_with_control(
+        &mut self,
+        now: Epoch,
+        traces: &[Trace],
+        stations: &StationIndex,
+        picker: &Picker,
+        model: &ResolvedModel,
+        control: Option<&PickControl<'_>>,
+    ) -> Result<StepReport> {
+        let started = Instant::now();
+        if !now.is_finite() {
+            return Err(PipelineError::InvalidInput(format!(
+                "monitor time {now} is not finite"
+            )));
+        }
+        let cfg = &self.cfg;
+
+        // 1. Pick each instrument's unpicked data (tail growth and any
+        //    backfilled gaps inside the window).
+        let instruments = group_traces(traces, None, &cfg.group)?;
+        let min_span = min_span_s(picker);
+        let mut live = 0;
+        let mut seen = HashSet::new();
+        let mut to_pick = Vec::new();
+        let mut instruments_picked = 0;
+        let mut station_ends: Vec<(StationId, Epoch)> = Vec::new();
+        let pool_horizon = now - cfg.pool_keep_s;
+        for inst in &instruments {
+            let segs = segments(inst);
+            if segs.is_empty() {
+                continue;
+            }
+            live += 1;
+            if let Some(&(_, seg_end)) = segs.last()
+                && seg_end.is_finite()
+            {
+                station_ends.push((inst.station.clone(), seg_end));
+            }
+            let key = format!("{}.{}.{}", inst.station, inst.location, inst.band);
+            let tol = 1.5 / inst.components.z.rate;
+            let entry = self.picked.entry(key.clone()).or_default();
+            pool::evict_intervals_before(entry, pool_horizon);
+            let spans = pool::unpicked_spans(entry, &segs, cfg.pick_lead_s, min_span, tol);
+            seen.insert(key);
+            let mut added_for_inst = false;
+            for (t0, t1) in spans {
+                if let Some(c) = cut(inst, t0, t1) {
+                    to_pick.push(c);
+                    added_for_inst = true;
+                }
+            }
+            if added_for_inst {
+                instruments_picked += 1;
+            }
+        }
+        // A station whose data stopped leaves; it restarts at its new data.
+        self.picked.retain(|k, _| seen.contains(k));
+        let picked = match control {
+            Some(c) => auto_pick_with(picker, &to_pick, Some(stations), None, &cfg.pick, c),
+            None => auto_pick(picker, &to_pick, Some(stations), None, &cfg.pick),
+        };
+        for s in picked.failures() {
+            log::warn!(
+                "monitor: {} not picked: {}",
+                s.instrument,
+                s.error.as_deref().unwrap_or("")
+            );
+        }
+        let mut picks_added = self.pool.merge(picked.picks.iter().cloned());
+        self.fb_pool.merge(picked.picks);
+        self.pool.evict_before(pool_horizon);
+        self.fb_pool.evict_before(pool_horizon);
+
+        // 2. Events whose origin left the window are final.
+        let mut changes = self.tracker.finalize(now, cfg);
+
+        // 3–4. Associate, locate, track, measure over the full window.
+        let no_data = live < cfg.min_stations;
+        if !no_data {
+            let default_locate = AutoLocateConfig::default();
+            let auto_tuned = cfg.locate == default_locate;
+            let locate_cfg = if auto_tuned {
+                AutoLocateConfig::for_network(live)
+            } else {
+                cfg.locate.clone()
+            };
+            // On sparse networks (<= 12 stations), strong 1–2 Hz ocean
+            // microseism can suppress weak PhaseNet arrivals under the default
+            // 1.0 Hz high-pass. Accumulate 1.5 Hz / 0.2 fallback picks into a
+            // persistent pool so staggered station arrivals across cycles meet
+            // and every missed earthquake in the window is recovered under a
+            // tight RMS gate.
+            let mut fb_curves = Vec::new();
+            if auto_tuned
+                && live <= 12
+                && !to_pick.is_empty()
+                && let Picker::PhaseNet(pn) = picker
+                && let Ok(fb_pn) = pn.with_config(PhaseNetConfig {
+                    high_pass_hz: 1.5,
+                    p_threshold: 0.2,
+                    s_threshold: 0.2,
+                    ..pn.config().clone()
+                })
+            {
+                let fb_picker = Picker::from(fb_pn);
+                let fb_pick_cfg = AutoPickConfig {
+                    keep_curves: true,
+                    ..cfg.pick.clone()
+                };
+                let fb_out = auto_pick(&fb_picker, &to_pick, Some(stations), None, &fb_pick_cfg);
+                if !fb_out.picks.is_empty() {
+                    self.fb_pool.merge(fb_out.picks.iter().cloned());
+                    self.fb_pool.evict_before(pool_horizon);
+                }
+                fb_curves = fb_out.curves();
+            }
+            let picks = self.pool.within(now - cfg.window_s, now);
+            let mut solutions = if picks.len() < locate_cfg.assoc.min_picks {
+                Vec::new()
+            } else {
+                let cached =
+                    cached_grid_for(&mut self.cached_grid, stations, model, &locate_cfg.assoc)?;
+                associate_and_locate_ext(&picks, stations, model, &locate_cfg, None, Some(cached))?
+            };
+            if auto_tuned && live <= 12 && matches!(picker, Picker::PhaseNet(_)) {
+                let fb_picks = self.fb_pool.within(now - cfg.window_s, now);
+                let mut fb_locate = locate_cfg.clone();
+                fb_locate.assoc.min_prob = 0.2;
+                fb_locate.gate.max_rms = 0.6;
+                if fb_picks.len() >= fb_locate.assoc.min_picks {
+                    let cached =
+                        cached_grid_for(&mut self.cached_grid, stations, model, &fb_locate.assoc)?;
+                    let curves = (!fb_curves.is_empty()).then_some(fb_curves.as_slice());
+                    if let Ok(fb_sols) = associate_and_locate_ext(
+                        &fb_picks,
+                        stations,
+                        model,
+                        &fb_locate,
+                        curves,
+                        Some(cached),
+                    ) {
+                        for cand in fb_sols {
+                            if !solutions
+                                .iter()
+                                .any(|existing| events_match(&cand, existing, cfg))
+                            {
+                                // Keep only the fallback picks that formed a
+                                // gated solution so quiet noise never pollutes
+                                // the primary pick pool.
+                                picks_added += self.pool.merge(cand.picks.clone());
+                                solutions.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            let snapshot = solutions.clone();
+            let mut measure = |e: &mut Event| {
+                if let Some(mc) = &cfg.magnitude {
+                    let others = other_hypocenters(e, &snapshot);
+                    e.magnitudes = compute_magnitudes(
+                        e,
+                        stations.stations(),
+                        traces,
+                        Some(model),
+                        &others,
+                        mc,
+                    );
+                }
+            };
+            changes.extend(self.tracker.track(now, solutions, cfg, &mut measure));
+            let max_end = station_ends
+                .iter()
+                .map(|(_, t)| *t)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if max_end.is_finite() {
+                let cutoff = max_end - ONLINE_GRACE_S;
+                let online_ends: Vec<(StationId, Epoch)> = station_ends
+                    .into_iter()
+                    .filter(|(_, t)| *t >= cutoff)
+                    .collect();
+                let max_tt = locate_cfg.assoc.max_tt;
+                changes.extend(self.tracker.finalize_where(now, cfg, |ev| {
+                    waves_passed(&ev.event, &online_ends, stations, model, max_tt)
+                }));
+            }
+        }
+        Ok(StepReport {
+            changes,
+            instruments: live,
+            instruments_picked,
+            picks_added,
+            pool: self.pool.len(),
+            took: started.elapsed(),
+            no_data,
+        })
+    }
+}
+
+fn cached_grid_for<'a>(
+    slot: &'a mut Option<CachedGrid>,
+    stations: &StationIndex,
+    model: &ResolvedModel,
+    assoc_cfg: &AssocConfig,
+) -> Result<(&'a [AssocStation], &'a AssocGrid)> {
+    let mut assoc_list: Vec<AssocStation> = stations
+        .stations()
+        .iter()
+        .filter(|s| s.lat.is_finite() && s.lon.is_finite())
+        .map(|s| AssocStation {
+            code: receiver_id(&s.id),
+            lat: s.lat,
+            lon: s.lon,
+            elev_km: s.elev_km(),
+        })
+        .collect();
+    assoc_list.sort_by(|a, b| a.code.cmp(&b.code));
+    assoc_list.dedup_by(|a, b| a.code == b.code);
+    let model_name = model.layered.name();
+    let tables_ready = model.tables_ready();
+    let grid_key = GridKey::from_cfg(assoc_cfg);
+    let cache_hit = slot.as_ref().is_some_and(|c| {
+        c.stations == assoc_list
+            && c.model_name == model_name
+            && c.tables_ready == tables_ready
+            && c.grid_key == grid_key
+    });
+    if !cache_hit {
+        let grid = AssocGrid::new(
+            &model.layered,
+            &assoc_list,
+            assoc_cfg,
+            model.tables.as_ref(),
+        )?;
+        *slot = Some(CachedGrid {
+            stations: assoc_list,
+            model_name: model_name.to_owned(),
+            tables_ready,
+            grid_key,
+            grid,
+        });
+    }
+    let cached = slot
+        .as_ref()
+        .expect("cached_grid populated immediately above");
+    Ok((cached.stations.as_slice(), &cached.grid))
+}
+
+fn events_match(a: &Event, b: &Event, cfg: &MonitorConfig) -> bool {
+    if let (Some(oa), Some(ob)) = (&a.origin, &b.origin) {
+        let dt = (oa.hypo.time - ob.hypo.time).abs();
+        let km = geo::distance_km(oa.hypo.lat, oa.hypo.lon, ob.hypo.lat, ob.hypo.lon);
+        if dt <= cfg.match_dt_s && km <= cfg.match_km {
+            return true;
+        }
+    }
+    let smaller = a.picks.len().min(b.picks.len());
+    if smaller == 0 {
+        return false;
+    }
+    let shared = a
+        .picks
+        .iter()
+        .filter(|pa| {
+            b.picks.iter().any(|pb| {
+                pa.nslc.net == pb.nslc.net
+                    && pa.nslc.sta == pb.nslc.sta
+                    && pa.phase == pb.phase
+                    && (pa.time - pb.time).abs() <= cfg.dedupe_s
+            })
+        })
+        .count();
+    (shared as f64 / smaller as f64) >= cfg.match_share
+}
+
+/// Returns `true` when theoretical P and S waves from `event` (+ margin) have
+/// passed every reachable online station (`tt_p <= max_tt`).
+fn waves_passed(
+    event: &Event,
+    online_ends: &[(StationId, Epoch)],
+    stations: &StationIndex,
+    model: &ResolvedModel,
+    max_tt: f64,
+) -> bool {
+    let Some(origin) = &event.origin else {
+        return false;
+    };
+    let hypo = &origin.hypo;
+    if !(hypo.time.is_finite()
+        && hypo.lat.is_finite()
+        && hypo.lon.is_finite()
+        && hypo.depth_km.is_finite())
+    {
+        return false;
+    }
+    let src = Source {
+        lat: hypo.lat,
+        lon: hypo.lon,
+        depth_km: hypo.depth_km.max(0.0),
+    };
+    let mut reachable = 0usize;
+    for (sta_id, data_end) in online_ends {
+        let Some(rec) = stations.receiver(sta_id) else {
+            continue;
+        };
+        let Some(tt_p) = model
+            .travel_time(Phase::P, &src, &rec)
+            .filter(|t| t.time.is_finite())
+        else {
+            continue;
+        };
+        if tt_p.time > max_tt {
+            continue;
+        }
+        let tt_s = model
+            .travel_time(Phase::S, &src, &rec)
+            .map(|t| t.time)
+            .filter(|t| t.is_finite())
+            .unwrap_or(tt_p.time * 1.73);
+        let need_end = hypo.time + tt_p.time.max(tt_s) + WAVE_FINALIZE_MARGIN_S;
+        reachable += 1;
+        if *data_end < need_end {
+            return false;
+        }
+    }
+    reachable > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qn_core::Nslc;
+
+    #[test]
+    fn defaults_and_validation() {
+        let c = MonitorConfig::default();
+        assert_eq!(
+            (
+                c.step_s,
+                c.window_s,
+                c.pick_lead_s,
+                c.pool_keep_s,
+                c.dedupe_s
+            ),
+            (15.0, 240.0, 30.0, 600.0, 0.5)
+        );
+        assert_eq!(
+            (
+                c.match_share,
+                c.match_dt_s,
+                c.match_km,
+                c.withdraw_after,
+                c.min_stations
+            ),
+            (0.5, 5.0, 50.0, 2, 4)
+        );
+        assert_eq!(c.locate, AutoLocateConfig::default());
+        assert!(!c.group.vertical_only);
+        assert!(c.validate().is_ok());
+        let m = Monitor::new(c.clone()).unwrap();
+        assert_eq!(m.config(), &c);
+        assert!(m.events().is_empty() && m.pool().is_empty());
+        let bad: [fn(&mut MonitorConfig); 6] = [
+            |c| c.window_s = 0.0,
+            |c| c.step_s = f64::NAN,
+            |c| c.pick_lead_s = -1.0,
+            |c| c.pool_keep_s = 100.0,
+            |c| c.match_share = 0.0,
+            |c| c.withdraw_after = 0,
+        ];
+        for f in bad {
+            let mut c = MonitorConfig::default();
+            f(&mut c);
+            assert!(matches!(c.validate(), Err(PipelineError::InvalidInput(_))));
+            assert!(Monitor::new(c).is_err());
+        }
+        // serde: every field defaults.
+        let c: MonitorConfig = serde_json::from_str(r#"{"window_s": 300}"#).unwrap();
+        assert_eq!(c.window_s, 300.0);
+        assert_eq!(c.step_s, 15.0);
+        let back: MonitorConfig =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+    }
+
+    fn tr(cha: &str, start: f64, data: Vec<f32>) -> Trace {
+        Trace::new(Nslc::new("TW", "A", "", cha), start, 100.0, data)
+    }
+
+    fn inst(z: Trace, n: Trace, e: Trace) -> Instrument {
+        let mut v = group_traces(&[z, n, e], None, &MonitorConfig::default().group).unwrap();
+        assert_eq!(v.len(), 1);
+        v.remove(0)
+    }
+
+    #[test]
+    fn segment_is_the_common_latest_run() {
+        // Z has a gap at samples 300..400; N ends 1 s early; E starts late.
+        let mut z: Vec<f32> = vec![1.0; 1000];
+        for v in &mut z[300..400] {
+            *v = f32::NAN;
+        }
+        let i = inst(
+            tr("HHZ", 0.0, z),
+            tr("HHN", 0.0, vec![1.0; 900]),
+            tr("HHE", 1.0, vec![1.0; 900]),
+        );
+        let (s, e) = segment(&i).unwrap();
+        assert!((s - 4.0).abs() < 1e-9, "{s}");
+        assert!((e - 8.99).abs() < 1e-9, "{e}");
+        let c = cut(&i, s, e).unwrap();
+        assert_eq!(c.components.z.len(), 500);
+        assert_eq!(c.components.n.as_ref().unwrap().len(), 500);
+        assert_eq!(c.components.e.as_ref().unwrap().start, 4.0);
+        assert!(cut(&i, 20.0, 30.0).is_none());
+        // A component without data after the others: no common part.
+        let late = inst(
+            tr("HHZ", 0.0, vec![1.0; 100]),
+            tr("HHN", 5.0, vec![1.0; 100]),
+            tr("HHE", 0.0, vec![1.0; 100]),
+        );
+        assert_eq!(segment(&late), None);
+    }
+}

@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 
 use qn_core::{
-    Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick, Polarity, Station, StationId,
-    Trace,
+    ChannelInfo, Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick, Polarity, Station,
+    StationId, Trace,
 };
 use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
@@ -28,26 +28,37 @@ use qn_net::{
     SeedLinkEvent, SeedLinkHandle, StationQuery, StreamInfo, StreamRequest, USGS_FDSN,
 };
 use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
-use qn_pipeline::assoc::{AssocConfig, assoc_stations, associate};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
 use qn_pipeline::magnitude::compute_magnitudes;
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel, TableProgress};
 use qn_pipeline::stations::StationIndex;
+use qn_pipeline::workflow::AutoLocateConfig;
 use qn_velocity::{BuildParams, BundledModel};
 
+use crate::auto::{AutoContext, AutoWindow, integrate};
 use crate::event::{
-    AutoOutcome, EditResult, EventSession, EventView, MessageView, PickMethod, TableView,
-    WindowData, channel_settled, classify_window, missing_message,
+    AutoOutcome, ChannelFill, EditResult, EventSession, EventView, MessageView, PickMethod,
+    Reference, RowUpdate, SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S, Scope, TableView, WindowData,
+    classify_window, file_safe_id, missing_message, nearest_station_channels, settled_count,
+    with_all_components,
 };
 use crate::frame::ArrivalMark;
 use crate::helicorder::{HelicorderSpec, Helicorders};
-use crate::store::{ChannelStore, CoverageSpan, FetchError, FetchLimits, VisibleWindow};
+use crate::monitor::{
+    AutoEventItem, CycleData, CycleJob, CycleKind, InFlight, MonitorCirclesView, MonitorJob,
+    MonitorOutcome, MonitorPickItem, MonitorRuntime, MonitorScanView, MonitorSettings, MonitorView,
+    ReplayPhase, VIEW_INTERVAL, collect_monitor_picks, cycle_traces, live_count, monitor_circles,
+    monitor_instruments, new_replay, recent_picks, replay_requests, validate_replay,
+};
+use crate::saved::{ExportFormat, SavedEventsView};
+use crate::store::{ChannelStore, Coverage, CoverageSpan, FetchError, FetchLimits, VisibleWindow};
 use crate::time_axis::TimeView;
 use crate::viewport::{
     DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportSpec, Viewports, clamp_to_now,
 };
+use crate::workspace::Workspace;
 use serde::Serialize;
 
 /// How long the catalogue looks back from now.
@@ -57,10 +68,14 @@ const CATALOG_REFRESH_S: f64 = 300.0;
 /// First retry after a failed catalogue fetch. Doubles up to [`CATALOG_BACKOFF_MAX_S`].
 const CATALOG_BACKOFF_MIN_S: f64 = 30.0;
 const CATALOG_BACKOFF_MAX_S: f64 = 300.0;
-/// Analyze window before a catalogue origin.
+/// Scope before a catalogue origin.
 const CATALOG_PRE_S: f64 = 30.0;
-/// Analyze window after a catalogue origin.
+/// Scope after a catalogue origin.
 const CATALOG_POST_S: f64 = 150.0;
+/// A catalogue event's scope holds this many stations nearest the epicentre.
+const CATALOG_STATIONS: usize = 10;
+/// The engine's own viewport over the scope. It loads data; nothing draws it.
+pub const SCOPE_VIEWPORT: &str = "analyze";
 
 const DEFAULT_TICK: Duration = Duration::from_millis(200);
 /// Progress notices are kept to this pace, except a stage change or a finished count.
@@ -152,10 +167,21 @@ pub struct EngineConfig {
     pub data_dir: Option<PathBuf>,
     /// Earthquake-catalogue base URL. `None` is the USGS FDSN service.
     pub catalog_url: Option<String>,
+    /// The event folder saved events go to. Created on the first save.
+    /// `None` refuses saving and lists no saved events.
+    pub events_dir: Option<PathBuf>,
+    /// Offline file mode (MiniSEED analysis window): skips catalogue polling,
+    /// auto-monitor startup, and sample eviction.
+    pub offline: bool,
     /// How long an analysis job waits before its work. Zero in the product.
     /// Tests set it so they can see progress, refuse edits, and cancel.
     #[doc(hidden)]
     pub job_delay: Duration,
+    /// How long auto-pick pauses after each read position it reports. Zero in
+    /// the product. Tests set it so the read heads move slowly enough to
+    /// watch and a cancel lands while stations are still being read.
+    #[doc(hidden)]
+    pub step_delay: Duration,
 }
 
 impl Default for EngineConfig {
@@ -174,7 +200,10 @@ impl Default for EngineConfig {
             problem_interval: Duration::from_secs(1),
             data_dir: None,
             catalog_url: None,
+            events_dir: None,
+            offline: false,
             job_delay: Duration::ZERO,
+            step_delay: Duration::ZERO,
         }
     }
 }
@@ -198,48 +227,84 @@ pub enum EngineCommand {
     SetHelicorder(HelicorderSpec),
     /// Drop a viewport or a helicorder with this id.
     RemoveViewport(crate::viewport::ViewportId),
-    /// Freeze `[t0, t1]` into a new empty event. The window is clamped so it ends at now.
-    AnalyzeWindow {
-        channels: Vec<Nslc>,
-        t0: Epoch,
-        t1: Epoch,
+    /// Add an empty event to the workspace and make it current. Nothing is
+    /// discarded; the scope stays.
+    NewEvent,
+    /// Add a catalogue earthquake to the workspace as the current event, or
+    /// select it when it is already there. Its reference is the catalogue
+    /// item, the next location starts at that hypocentre, and the scope is
+    /// every streamed component of the ten stations nearest the epicentre
+    /// over `time − 30 s .. time + 150 s`, clamped so it ends at now.
+    LoadCatalogEvent {
+        id: String,
     },
-    /// Leave Analyze and drop the event. Monitor follows live viewports again.
-    CloseEvent,
+    /// Place a pick for the current event: move its pick of that phase at
+    /// that station, else create one. Works at any time. The station's
+    /// components join the scope, which widens to `first pick − 60 s ..
+    /// last pick + 120 s` of the current event.
     PlacePick {
         nslc: Nslc,
         phase: Phase,
         time: Epoch,
     },
+    /// Pick edits take the pick id. Editing an automatic pick turns it
+    /// manual and marks its event edited.
     MovePick {
-        nslc: Nslc,
-        phase: Phase,
+        id: String,
         time: Epoch,
     },
-    SetUncertainty {
-        nslc: Nslc,
+    SetPhase {
+        id: String,
         phase: Phase,
+    },
+    SetUncertainty {
+        id: String,
         uncertainty: f64,
     },
     SetPolarity {
-        nslc: Nslc,
-        phase: Phase,
+        id: String,
         polarity: Polarity,
     },
     SetWeight {
-        nslc: Nslc,
-        phase: Phase,
+        id: String,
         weight: u8,
     },
     DeletePick {
-        nslc: Nslc,
-        phase: Phase,
+        id: String,
     },
+    /// Move a pick into the current event; the current event's other pick
+    /// of that phase at that station becomes unassociated.
+    AssociatePick {
+        id: String,
+    },
+    /// Make a pick unassociated.
+    UnassociatePick {
+        id: String,
+    },
+    /// Make a workspace event current. The scope becomes its stations
+    /// around its origin (or picks).
+    SelectEvent {
+        id: String,
+    },
+    /// Remove an event; `keep_picks` leaves its picks unassociated,
+    /// otherwise they are deleted.
+    RemoveEvent {
+        id: String,
+        keep_picks: bool,
+    },
+    /// Remove every pick and event; a new empty event is current.
+    ClearWorkspace,
     Undo,
     Redo,
-    /// Pick the analyze window. PhaseNet is the default method.
+    /// Make `channels` (with the other components of each instrument) over
+    /// `[t0, t1]`, clamped so it ends at now, the scope, load it, pick it,
+    /// and associate (DESIGN.md "Workspace", Auto-pick): unedited automatic
+    /// results are replaced, edited events and manual picks stay.
     AutoPick {
         method: PickMethod,
+        channels: Vec<Nslc>,
+        t0: Epoch,
+        t1: Epoch,
     },
     Locate {
         model: String,
@@ -253,11 +318,59 @@ pub enum EngineCommand {
     BuildTables3d,
     /// Fetch the earthquake catalogue now. Ignored while a fetch is already running.
     RefreshCatalog,
-    /// Open Analyze on a catalogue event. The window is `time − 30 s .. time + 150 s`,
-    /// clamped so it ends at now, and the next Locate starts at that hypocentre.
-    AnalyzeCatalogEvent {
+    /// Write the current event into the event folder as JSON, named
+    /// `YYYYMMDDTHHMMSSZ_<id>.json` from the origin time, else the first pick,
+    /// else now. A saved event overwrites its own file. Clears `dirty`.
+    SaveEvent,
+    /// Add the saved event `path` (a file name inside the event folder) to
+    /// the workspace as the current event, or select it when it is already
+    /// there.
+    OpenEvent {
+        path: String,
+    },
+    /// Write the event in `format` next to its saved file, saving it first
+    /// when it was never saved. The message names the written path.
+    ExportEvent {
+        format: ExportFormat,
+    },
+    /// Send [`EngineEvent::SavedEvents`] again.
+    ListSavedEvents,
+    /// Add the automatic event `id` (from [`EngineEvent::AutoEvents`]) to the
+    /// workspace as the current event (or select it when it is already
+    /// there): its picks, origin and magnitudes, no path, not dirty. The
+    /// scope is every streamed component of its stations over
+    /// `origin − 30 s .. origin + 150 s`. An unknown id says so in the message.
+    OpenAutoEvent {
         id: String,
-        channels: Vec<Nslc>,
+    },
+    /// Delete one automatic event (`id`) from memory, suppress resurrection
+    /// inside the rolling window, and remove its XML/JSON file on disk.
+    MonitorDeleteAutoEvent {
+        id: String,
+    },
+    /// Run the live auto monitor (ends a replay first).
+    MonitorStart,
+    /// Stop the live monitor, or end a replay. Both return to the live list.
+    MonitorStop,
+    /// New monitor settings, applied without stopping it. Invalid settings
+    /// are refused with a problem notice.
+    MonitorConfigure(MonitorSettings),
+    /// Fetch archived data for the monitor stations over
+    /// `[t0 − window − 30 s, t1]` into a buffer of its own and run a separate
+    /// monitor over it at `speed`× on a replay clock, until every event is
+    /// final. For tests and demos (the bridge); the live store is untouched.
+    MonitorReplay {
+        t0: Epoch,
+        t1: Epoch,
+        speed: f64,
+    },
+    /// Load one or more local MiniSEED files into offline file mode.
+    /// When `append` is false, replaces any previously loaded files and clears
+    /// the workspace; when true, merges the new traces into the current set.
+    LoadMseed {
+        paths: Vec<PathBuf>,
+        append: bool,
+        fallback_stations: Vec<Station>,
     },
     Shutdown,
 }
@@ -330,6 +443,16 @@ pub struct CatalogView {
     pub message: Option<MessageView>,
 }
 
+/// Summary of MiniSEED files currently loaded in an offline file-mode engine.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MseedLoadedView {
+    pub files: Vec<String>,
+    pub channels: Vec<Nslc>,
+    pub t0: Epoch,
+    pub t1: Epoch,
+    pub traces: usize,
+}
+
 /// What the engine tells the app. `DataChanged` and `CoverageChanged` are
 /// coalesced to at most one of each per tick.
 #[derive(Clone, Debug)]
@@ -349,10 +472,30 @@ pub enum EngineEvent {
     CoverageChanged,
     /// One viewport frame, in the versioned layout documented in `frame`.
     Frame(Vec<u8>),
-    /// The whole event: mode, window, picks, origin, magnitudes, prerequisites.
+    /// The whole event: scope, reference, picks, origin, magnitudes, prerequisites.
     EventChanged(Box<EventView>),
+    /// The event folder's files, newest first. Sent at startup, after a save,
+    /// and on [`EngineCommand::ListSavedEvents`].
+    SavedEvents(SavedEventsView),
     /// Earthquake catalogue. A failed refresh keeps the previous items.
     Catalog(CatalogView),
+    /// The auto monitor's state. Sent at startup and when it changes, at
+    /// most once a second.
+    Monitor(MonitorView),
+    /// The automatic events of the last 7 days, newest first (the replay's
+    /// while one is set). Sent at startup and on every change.
+    AutoEvents(Vec<AutoEventItem>),
+    /// An automatic event whose magnitude has just reached the threshold.
+    /// Once per event; never for a withdrawn event or one without a magnitude.
+    MonitorAlert(AutoEventItem),
+    /// Live auto-monitor scan read-head positions across stations (`None` when idle).
+    MonitorScan(Option<MonitorScanView>),
+    /// Current P/S picks held by the monitor within its rolling window.
+    MonitorPicks(Vec<MonitorPickItem>),
+    /// gdms-eq arrival location circles for the newest active automatic event.
+    MonitorCircles(Option<MonitorCirclesView>),
+    /// Local MiniSEED files were loaded in offline file mode.
+    MseedLoaded(MseedLoadedView),
     Stats(LinkStats),
     /// A failure worth logging. Repeated failures inside [`EngineConfig::problem_interval`]
     /// are counted and folded into the next line.
@@ -423,7 +566,13 @@ impl Engine {
             .name("qn-analysis".into())
             .spawn(move || analysis_worker(analysis_rx, to_actor))
             .expect("spawn analysis worker");
-        let actor = Actor::new(
+        let (monitor_tx, monitor_jobs) = unbounded();
+        let (monitor_out, monitor_rx) = unbounded();
+        let monitor = std::thread::Builder::new()
+            .name("qn-monitor".into())
+            .spawn(move || crate::monitor::monitor_worker(monitor_jobs, monitor_out))
+            .expect("spawn monitor worker");
+        let mut actor = Actor::new(
             config,
             clock,
             event_tx,
@@ -432,6 +581,9 @@ impl Engine {
             analysis_tx,
             analysis,
         );
+        actor.monitor_tx = monitor_tx;
+        actor.monitor_rx = monitor_rx;
+        actor.monitor_thread = Some(monitor);
         let thread = std::thread::Builder::new()
             .name("qn-engine".into())
             .spawn(move || actor.run(cmd_rx, done_rx))
@@ -606,6 +758,13 @@ enum Msg {
         done: u32,
         total: u32,
     },
+    /// A picker worker reporting on one station (`NET.STA`). A stale `id`
+    /// is ignored.
+    AnalysisRow {
+        id: u64,
+        station: String,
+        update: RowUpdate,
+    },
     /// An analysis job finished. A stale `id` is ignored.
     AnalysisDone {
         id: u64,
@@ -646,6 +805,8 @@ struct ActiveJob {
     cancel: Arc<AtomicBool>,
     /// Channels that settled empty when auto-pick started. Noted if the pick is kept.
     missing: Vec<Nslc>,
+    /// The event a locate or magnitude job works on.
+    target: Option<String>,
 }
 
 enum AnalysisJob {
@@ -662,9 +823,13 @@ struct PickJob {
     window: (Epoch, Epoch),
     channels: Vec<Nslc>,
     stations: Vec<Station>,
-    velocity_dir: PathBuf,
+    /// Association and automatic location: the auto monitor's choice.
+    model: ResolvedModel,
+    /// The workspace when the job started; nothing can change it meanwhile.
+    workspace: Workspace,
     cancel: Arc<AtomicBool>,
     delay: Duration,
+    step_delay: Duration,
 }
 
 struct LocateJob {
@@ -821,8 +986,15 @@ struct Actor {
     job_seq: u64,
     /// Stage last sent to the UI. Used so a stage change is never throttled.
     emitted_stage: Option<String>,
+    /// Scope channels that have settled during the current wait for data.
+    /// A settled channel stays settled until the next wait starts, so a
+    /// near-now archive recheck does not take back a counted channel or hold
+    /// the job.
+    scope_settled: BTreeSet<Nslc>,
     last_progress_emit: Option<Instant>,
     progress_dirty: bool,
+    last_stats_now: Option<Epoch>,
+    last_evict_now: Option<Epoch>,
     source: Option<SourceConfig>,
     generation: u64,
     subscribed: Vec<Nslc>,
@@ -853,6 +1025,14 @@ struct Actor {
     phasenet: Option<Arc<Picker>>,
     stalta: Option<Arc<Picker>>,
     catalog: CatalogState,
+    monitor: MonitorRuntime,
+    monitor_tx: Sender<MonitorJob>,
+    monitor_rx: Receiver<MonitorOutcome>,
+    monitor_thread: Option<JoinHandle<()>>,
+    offline_mode: bool,
+    offline_files: Vec<String>,
+    offline_span: Option<(Epoch, Epoch)>,
+    offline_traces: usize,
 }
 
 impl Actor {
@@ -867,6 +1047,10 @@ impl Actor {
     ) -> Self {
         let mut store = ChannelStore::new();
         store.set_policy(config.limits.clone());
+        if config.offline {
+            store.set_offline(true);
+        }
+        let offline_mode = config.offline;
         let velocity = velocity_dir(config.data_dir.as_deref());
         Self {
             cfg: config,
@@ -880,8 +1064,11 @@ impl Actor {
             active: None,
             job_seq: 0,
             emitted_stage: None,
+            scope_settled: BTreeSet::new(),
             last_progress_emit: None,
             progress_dirty: false,
+            last_stats_now: None,
+            last_evict_now: None,
             source: None,
             generation: 0,
             subscribed: Vec::new(),
@@ -909,11 +1096,37 @@ impl Actor {
             phasenet: None,
             stalta: None,
             catalog: CatalogState::new(),
+            monitor: MonitorRuntime::new(),
+            monitor_tx: unbounded().0,
+            monitor_rx: unbounded().1,
+            monitor_thread: None,
+            offline_mode,
+            offline_files: Vec::new(),
+            offline_span: None,
+            offline_traces: 0,
+        }
+    }
+
+    fn effective_now(&self) -> Epoch {
+        let now = self.clock.now();
+        if let Some((_, max_t)) = self.offline_span
+            && self.offline_mode
+            && max_t.is_finite()
+        {
+            now.max(max_t)
+        } else {
+            now
         }
     }
 
     fn run(mut self, cmd_rx: Receiver<Msg>, done_rx: Receiver<JobOut>) {
-        self.poll_catalog(false);
+        if !self.cfg.offline {
+            self.poll_catalog(false);
+        }
+        self.emit_saved_events();
+        if !self.cfg.offline {
+            self.monitor_startup();
+        }
         let mut next_tick = Instant::now();
         while !self.quit {
             while let Ok(msg) = cmd_rx.try_recv() {
@@ -929,9 +1142,18 @@ impl Actor {
             while let Ok(job) = done_rx.try_recv() {
                 self.on_job(job);
             }
+            while let Ok(out) = self.monitor_rx.try_recv() {
+                self.on_monitor(out);
+            }
             if let Some(rx) = self.link.as_ref().map(|h| h.events.clone()) {
+                let mut sta_triggered = false;
                 while let Ok(ev) = rx.try_recv() {
-                    self.on_seedlink(ev);
+                    if self.on_seedlink(ev) {
+                        sta_triggered = true;
+                    }
+                }
+                if sta_triggered {
+                    self.pump_monitor();
                 }
             }
             if self.link.as_ref().is_some_and(|h| h.is_finished()) {
@@ -946,9 +1168,11 @@ impl Actor {
             }
             let wait = next_tick.saturating_duration_since(Instant::now());
             let link_rx = self.link.as_ref().map(|h| h.events.clone());
+            let monitor_rx = self.monitor_rx.clone();
             let mut sel = crossbeam_channel::Select::new();
             let _cmd = sel.recv(&cmd_rx);
             let _job = sel.recv(&done_rx);
+            let _monitor = sel.recv(&monitor_rx);
             let _link = link_rx.as_ref().map(|rx| sel.recv(rx));
             let _ = sel.ready_timeout(wait);
         }
@@ -975,6 +1199,11 @@ impl Actor {
                 done,
                 total,
             } => self.on_analysis_progress(id, stage, done, total),
+            Msg::AnalysisRow {
+                id,
+                station,
+                update,
+            } => self.on_analysis_row(id, &station, update),
             Msg::AnalysisDone { id, result } => self.on_analysis_done(id, result),
             Msg::PickerReady { method, picker } => self.store_picker(method, picker),
             Msg::Coverage {
@@ -983,7 +1212,7 @@ impl Actor {
                 t1,
                 reply,
             } => {
-                let now = self.clock.now();
+                let now = self.effective_now();
                 let _ = reply.send(self.store.coverage(&nslc, t0, t1, now));
             }
             Msg::Inspect(reply) => {
@@ -998,7 +1227,7 @@ impl Actor {
                 let _ = reply.send(n);
             }
             Msg::Viewport { id, reply } => {
-                let now = self.clock.now();
+                let now = self.effective_now();
                 self.refresh_viewports(now);
                 let _ = reply.send(self.viewports.resolved(&id, now));
             }
@@ -1019,13 +1248,13 @@ impl Actor {
             }
             EngineCommand::SetViewport(spec) => {
                 if self.viewports.set(spec) {
-                    self.refresh_viewports(self.clock.now());
+                    self.refresh_viewports(self.effective_now());
                     self.emit_frames();
                 }
             }
             EngineCommand::SetHelicorder(spec) => {
                 if self.helicorders.set(spec) {
-                    self.refresh_viewports(self.clock.now());
+                    self.refresh_viewports(self.effective_now());
                     self.emit_frames();
                 }
             }
@@ -1035,68 +1264,43 @@ impl Actor {
                     self.refresh_viewports(self.clock.now());
                 }
             }
-            EngineCommand::AnalyzeWindow { channels, t0, t1 } => {
-                self.abandon_job();
-                self.analyze(channels, t0, t1, None)
-            }
-            EngineCommand::CloseEvent => {
-                self.abandon_job();
-                self.close_event();
-            }
+            EngineCommand::NewEvent => self.new_event(),
+            EngineCommand::LoadCatalogEvent { id } => self.load_catalog_event(id),
             EngineCommand::PlacePick { nslc, phase, time } => {
                 if self.refuse_if_busy() {
                     return;
                 }
-                let result = self.session.place(nslc, phase, time);
+                let result = self.session.place(nslc.clone(), phase, time);
+                self.grow_scope_after(result, &nslc);
                 self.finish_edit(result);
             }
-            EngineCommand::MovePick { nslc, phase, time } => {
-                if self.refuse_if_busy() {
-                    return;
-                }
-                let result = self.session.move_pick(&nslc, phase, time);
-                self.finish_edit(result);
+            EngineCommand::MovePick { id, time } => {
+                self.pick_edit_growing(&id, |session| session.move_pick(&id, time));
             }
-            EngineCommand::SetUncertainty {
-                nslc,
-                phase,
-                uncertainty,
-            } => {
-                if self.refuse_if_busy() {
-                    return;
-                }
-                let result = self.session.set_uncertainty(&nslc, phase, uncertainty);
-                self.finish_edit(result);
+            EngineCommand::SetPhase { id, phase } => {
+                self.pick_edit(|session| session.set_phase(&id, phase));
             }
-            EngineCommand::SetPolarity {
-                nslc,
-                phase,
-                polarity,
-            } => {
-                if self.refuse_if_busy() {
-                    return;
-                }
-                let result = self.session.set_polarity(&nslc, phase, polarity);
-                self.finish_edit(result);
+            EngineCommand::SetUncertainty { id, uncertainty } => {
+                self.pick_edit(|session| session.set_uncertainty(&id, uncertainty));
             }
-            EngineCommand::SetWeight {
-                nslc,
-                phase,
-                weight,
-            } => {
-                if self.refuse_if_busy() {
-                    return;
-                }
-                let result = self.session.set_weight(&nslc, phase, weight);
-                self.finish_edit(result);
+            EngineCommand::SetPolarity { id, polarity } => {
+                self.pick_edit(|session| session.set_polarity(&id, polarity));
             }
-            EngineCommand::DeletePick { nslc, phase } => {
-                if self.refuse_if_busy() {
-                    return;
-                }
-                let result = self.session.delete_pick(&nslc, phase);
-                self.finish_edit(result);
+            EngineCommand::SetWeight { id, weight } => {
+                self.pick_edit(|session| session.set_weight(&id, weight));
             }
+            EngineCommand::DeletePick { id } => {
+                self.pick_edit(|session| session.delete_pick(&id));
+            }
+            EngineCommand::AssociatePick { id } => {
+                self.pick_edit_growing(&id, |session| session.associate_pick(&id));
+            }
+            EngineCommand::UnassociatePick { id } => {
+                self.pick_edit(|session| session.unassociate_pick(&id));
+            }
+            EngineCommand::SelectEvent { id } => self.select_event(&id),
+            EngineCommand::RemoveEvent { id, keep_picks } => self.remove_event(&id, keep_picks),
+            EngineCommand::ClearWorkspace => self.clear_workspace(),
             EngineCommand::Undo => {
                 if self.refuse_if_busy() {
                     return;
@@ -1111,18 +1315,16 @@ impl Actor {
                 let applied = self.session.redo();
                 self.finish_history(applied, MessageView::new("event.nothing_to_redo"));
             }
-            EngineCommand::AutoPick { method } => {
+            EngineCommand::AutoPick {
+                method,
+                channels,
+                t0,
+                t1,
+            } => {
                 if self.refuse_if_busy() {
                     return;
                 }
-                self.session.autopick = Some(method);
-                if self.session.window().is_none() {
-                    self.session
-                        .fail(MessageView::new("event.open_analyze_window"));
-                    self.emit_event();
-                    return;
-                }
-                self.pump_autopick();
+                self.auto_pick(method, channels, t0, t1);
             }
             EngineCommand::Locate {
                 model,
@@ -1137,15 +1339,28 @@ impl Actor {
                 if self.refuse_if_busy() {
                     return;
                 }
-                self.start_magnitudes();
+                self.compute_magnitudes();
             }
             EngineCommand::CancelJob => self.cancel_requested(),
             EngineCommand::BuildTables3d => self.build_tables(),
             EngineCommand::RefreshCatalog => self.poll_catalog(true),
-            EngineCommand::AnalyzeCatalogEvent { id, channels } => {
-                self.abandon_job();
-                self.analyze_catalog(id, channels)
+            EngineCommand::SaveEvent => {
+                let _ = self.save_event();
             }
+            EngineCommand::OpenEvent { path } => self.open_event(&path),
+            EngineCommand::ExportEvent { format } => self.export_event(format),
+            EngineCommand::ListSavedEvents => self.emit_saved_events(),
+            EngineCommand::OpenAutoEvent { id } => self.open_auto_event(&id),
+            EngineCommand::MonitorDeleteAutoEvent { id } => self.monitor_delete_auto_event(&id),
+            EngineCommand::MonitorStart => self.monitor_start(),
+            EngineCommand::MonitorStop => self.monitor_stop(),
+            EngineCommand::MonitorConfigure(settings) => self.monitor_configure(settings),
+            EngineCommand::MonitorReplay { t0, t1, speed } => self.monitor_replay(t0, t1, speed),
+            EngineCommand::LoadMseed {
+                paths,
+                append,
+                fallback_stations,
+            } => self.load_mseed(paths, append, fallback_stations),
             EngineCommand::Shutdown => self.quit = true,
         }
     }
@@ -1162,6 +1377,9 @@ impl Actor {
         self.subscribed.clear();
         self.stations.clear();
         self.stations_pending = false;
+        self.monitor.reset_backfill();
+        self.monitor.reset_schedule();
+        self.monitor.sta.reset();
         self.store.set_live(Vec::<Nslc>::new());
         self.client = Some(FdsnClient::new(&src.fdsn).with_timeout(self.cfg.fdsn_timeout));
         let discover = src.discover_taiwan;
@@ -1186,6 +1404,124 @@ impl Actor {
         }
     }
 
+    fn load_mseed(&mut self, paths: Vec<PathBuf>, append: bool, fallback_stations: Vec<Station>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.stop_link();
+        self.client = None;
+        self.source = None;
+        self.offline_mode = true;
+        self.store.set_offline(true);
+        self.store.set_live(Vec::<Nslc>::new());
+
+        let mut decoded: Vec<Trace> = Vec::new();
+        let mut loaded_names: Vec<String> = Vec::new();
+        for path in &paths {
+            let label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| path.display().to_string(), str::to_string);
+            match std::fs::read(path) {
+                Ok(bytes) => match qn_mseed::read_traces(&bytes) {
+                    Ok(traces) if !traces.is_empty() => {
+                        decoded.extend(traces);
+                        loaded_names.push(label);
+                    }
+                    Ok(_) => self.problem(format!("MiniSEED {label}: no waveform records")),
+                    Err(err) => self.problem(format!("MiniSEED {label}: {err}")),
+                },
+                Err(err) => self.problem(format!("MiniSEED {label}: {err}")),
+            }
+        }
+        if decoded.is_empty() {
+            return;
+        }
+
+        if !append {
+            self.abandon_job();
+            self.store.clear();
+            self.subscribed.clear();
+            self.stations.clear();
+            self.offline_files.clear();
+            self.offline_span = None;
+            self.offline_traces = 0;
+            self.session.clear_workspace();
+        }
+
+        let mut min_t = self.offline_span.map_or(f64::INFINITY, |(t0, _)| t0);
+        let mut max_t = self.offline_span.map_or(f64::NEG_INFINITY, |(_, t1)| t1);
+        let mut rates: HashMap<Nslc, f64> = HashMap::new();
+        let now = self.clock.now();
+        for trace in decoded {
+            if trace.data.is_empty() || !trace.start.is_finite() || !trace.rate.is_finite() {
+                continue;
+            }
+            let nslc = trace.nslc.clone();
+            let t0 = trace.start;
+            let t1 = trace.end_exclusive();
+            if t0 < min_t {
+                min_t = t0;
+            }
+            if t1 > max_t {
+                max_t = t1;
+            }
+            rates.entry(nslc.clone()).or_insert(trace.rate);
+            self.viewports.note_samples(&nslc, t0, t1);
+            self.helicorders.note_samples(&nslc, t0, t1);
+            self.store.insert_live(trace, now);
+            self.dirty.insert(nslc.clone());
+            if !self.subscribed.contains(&nslc) {
+                self.subscribed.push(nslc);
+            }
+            self.offline_traces += 1;
+        }
+        sort_unique(&mut self.subscribed);
+        for name in loaded_names {
+            if !self.offline_files.contains(&name) {
+                self.offline_files.push(name);
+            }
+        }
+        if !(min_t.is_finite() && max_t.is_finite() && max_t > min_t) {
+            return;
+        }
+        self.offline_span = Some((min_t, max_t));
+
+        // Merge station metadata: existing stations + live fallback + bundled GDMS stations.
+        let mut hints = self.stations.clone();
+        hints.extend(fallback_stations);
+        self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
+        self.stations_pending = false;
+        self.coverage_dirty = true;
+
+        self.emit(EngineEvent::StationsUpdated {
+            stations: self.stations.clone(),
+        });
+        let nslcs: Vec<Nslc> = self.dirty.iter().cloned().collect();
+        let version = nslcs
+            .iter()
+            .filter_map(|n| self.store.buffer(n).map(qn_core::TraceBuffer::version))
+            .max()
+            .unwrap_or(0);
+        self.dirty.clear();
+        if !nslcs.is_empty() {
+            self.emit(EngineEvent::DataChanged { nslcs, version });
+        }
+        self.emit(EngineEvent::MseedLoaded(MseedLoadedView {
+            files: self.offline_files.clone(),
+            channels: self.subscribed.clone(),
+            t0: min_t,
+            t1: max_t,
+            traces: self.offline_traces,
+        }));
+        if !append {
+            self.event_replaced();
+        } else {
+            self.emit_event();
+            self.emit_frames();
+        }
+    }
+
     fn disconnect(&mut self) {
         let name = self.source.as_ref().map(|s| s.name.clone());
         self.stop_link();
@@ -1196,11 +1532,16 @@ impl Actor {
         self.client = None;
         self.source = None;
         self.stations_pending = false;
+        self.monitor.reset_backfill();
+        self.monitor.reset_schedule();
+        self.monitor.sta.reset();
+        self.emit(EngineEvent::MonitorScan(None));
         if let Some(name) = name {
             self.phase = LinkPhase::Disconnected;
             self.emit_status(&name, String::new());
         }
-        self.pump_autopick();
+        self.pump_waiting();
+        self.emit_monitor_view(true);
     }
 
     fn subscribe(&mut self, nslcs: Vec<Nslc>) {
@@ -1272,7 +1613,7 @@ impl Actor {
             }
         }
         self.coverage_dirty = true;
-        self.pump_autopick();
+        self.pump_waiting();
     }
 
     fn on_stations(&mut self, generation: u64, result: Result<Vec<Station>, String>) {
@@ -1285,10 +1626,16 @@ impl Actor {
                 self.stations = stations.clone();
                 let stations = watchable_stations(stations, &self.subscribed, self.clock.now());
                 self.emit(EngineEvent::StationsUpdated { stations });
+                self.refill_catalog_scope();
+                self.emit_monitor_circles(false);
+                if self.session.event().origin.is_some() {
+                    self.emit_event();
+                }
             }
             Err(err) => self.problem(format!("station metadata: {err}")),
         }
-        self.pump_autopick();
+        self.pump_waiting();
+        self.pump_monitor();
     }
 
     fn on_discover(&mut self, generation: u64, result: Result<Vec<StreamInfo>, String>) {
@@ -1316,19 +1663,21 @@ impl Actor {
             self.emit_status_current("discovery returned no Taiwan streams");
             self.problem("discovery returned no Taiwan streams".into());
             self.stations_pending = false;
-            self.pump_autopick();
+            self.pump_waiting();
             return;
         }
         self.start_link();
         self.fetch_stations();
-        self.pump_autopick();
+        self.pump_waiting();
     }
 
-    fn on_seedlink(&mut self, ev: SeedLinkEvent) {
+    /// Handles one SeedLink event; returns `true` when live STA/LTA triggered.
+    fn on_seedlink(&mut self, ev: SeedLinkEvent) -> bool {
         match ev {
             SeedLinkEvent::Connected { .. } => {
                 self.phase = LinkPhase::Connected;
                 self.emit_status_current(String::new());
+                false
             }
             SeedLinkEvent::Data(trace) => {
                 let nslc = trace.nslc.clone();
@@ -1337,14 +1686,17 @@ impl Actor {
                 let now = self.clock.now();
                 self.viewports.note_samples(&nslc, t0, t1);
                 self.helicorders.note_samples(&nslc, t0, t1);
+                let triggered = self.monitor.observe_live(&trace);
                 self.store.insert_live(trace, now);
                 self.dirty.insert(nslc);
                 self.coverage_dirty = true;
                 self.packets.push_back(now);
+                triggered
             }
             SeedLinkEvent::Disconnected { reason } => {
                 self.phase = LinkPhase::Reconnecting;
                 self.emit_status_current(reason);
+                false
             }
             SeedLinkEvent::Error(message) => {
                 let connection_failure = self
@@ -1357,8 +1709,12 @@ impl Actor {
                     self.emit_status_current(message.clone());
                 }
                 self.problem(message);
+                false
             }
-            SeedLinkEvent::Stopped => self.link_finished = true,
+            SeedLinkEvent::Stopped => {
+                self.link_finished = true;
+                false
+            }
         }
     }
 
@@ -1373,16 +1729,25 @@ impl Actor {
         }
         let mut windows = self.viewports.visible_windows(now);
         windows.extend(self.helicorders.visible_windows(now));
-        let changed = windows != self.viewport_windows;
+        // Only mark global coverage dirty when the set of visible viewers or
+        // channels changes (or a fixed window jumps). Smooth live-tail ticking
+        // already triggers `moved` on the live viewport itself without forcing
+        // every fixed viewport (and hidden analyze scope) to redraw at 5 Hz.
+        let same_shape = windows.len() == self.viewport_windows.len()
+            && windows.iter().zip(&self.viewport_windows).all(|(a, b)| {
+                a.viewer == b.viewer
+                    && a.nslc == b.nslc
+                    && ((a.t1 - b.t1).abs() <= 2.0 && ((a.t1 - a.t0) - (b.t1 - b.t0)).abs() <= 1e-6)
+            });
         self.viewport_windows = windows.clone();
         self.store.set_visible(windows);
-        if changed {
+        if !same_shape {
             self.coverage_dirty = true;
         }
     }
 
     fn on_tick(&mut self) {
-        let now = self.clock.now();
+        let now = self.effective_now();
         self.refresh_viewports(now);
         if let Some(client) = self.client.clone() {
             let reqs = self.store.next_requests(now, &self.cfg.limits);
@@ -1414,7 +1779,8 @@ impl Actor {
                 }
             }
         }
-        if !self.dirty.is_empty() {
+        let had_data = !self.dirty.is_empty();
+        if had_data {
             let nslcs: Vec<Nslc> = self.dirty.iter().cloned().collect();
             let version = nslcs
                 .iter()
@@ -1425,11 +1791,31 @@ impl Actor {
             self.emit(EngineEvent::DataChanged { nslcs, version });
         }
         self.emit_frames();
-        self.emit_stats(now);
+        if had_data
+            || self
+                .last_stats_now
+                .is_none_or(|prev| (now - prev).abs() >= 1.0)
+        {
+            self.last_stats_now = Some(now);
+            self.emit_stats(now);
+        }
+        // Bound long-running live RAM usage: evict oldest out-of-view samples
+        // every 30 s when the store exceeds 512 MiB.
+        if self
+            .last_evict_now
+            .is_none_or(|prev| (now - prev).abs() >= 30.0)
+        {
+            self.last_evict_now = Some(now);
+            self.store.evict(512 * 1024 * 1024, now);
+        }
         self.flush_progress();
-        self.pump_autopick();
+        self.pump_waiting();
         self.refresh_tables();
-        self.poll_catalog(false);
+        if !self.cfg.offline {
+            self.poll_catalog(false);
+            self.pump_monitor();
+            self.emit_monitor_view(false);
+        }
     }
 
     fn emit_frames(&mut self) {
@@ -1438,13 +1824,18 @@ impl Actor {
             self.coverage_dirty = false;
             self.emit(EngineEvent::CoverageChanged);
         }
-        let now = self.clock.now();
+        let now = self.effective_now();
         let overlay = self.session.overlay();
         for bytes in self.viewports.poll_frames(&self.store, now, &overlay) {
             self.emit(EngineEvent::Frame(bytes));
         }
         for bytes in self.helicorders.poll_frames(&self.store, now) {
             self.emit(EngineEvent::Frame(bytes));
+        }
+        let mut problems = self.viewports.take_problems();
+        problems.extend(self.helicorders.take_problems());
+        for message in problems {
+            self.problem(message);
         }
     }
 
@@ -1632,18 +2023,51 @@ impl Actor {
         });
     }
 
+    fn circle_model(&self) -> Option<Arc<qn_velocity::LayeredModel>> {
+        self.registry
+            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+            .ok()
+            .map(|resolved| resolved.layered)
+    }
+
     fn emit_event(&mut self) {
-        let view = self.session.view();
+        let mut view = self.session.view();
+        if let Some(origin) = view.origin.as_mut()
+            && let Some(depth_km) = origin.depth_km
+            && let Some(layered) = self.circle_model()
+        {
+            for arrival in &mut origin.arrivals {
+                let Some(dist_km) = arrival.distance_km else {
+                    continue;
+                };
+                let Some(phase) = arrival.phase.as_deref().and_then(|p| match p {
+                    "P" => Some(Phase::P),
+                    "S" => Some(Phase::S),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let elev_km = Nslc::parse(&arrival.nslc)
+                    .map(|n| n.station_id())
+                    .and_then(|id| self.stations.iter().find(|s| s.id == id))
+                    .map_or(0.0, qn_core::Station::elev_km);
+                let r = qn_pipeline::locate::circle_radius(
+                    &layered,
+                    phase,
+                    dist_km,
+                    depth_km,
+                    elev_km,
+                    arrival.residual.unwrap_or(0.0),
+                );
+                arrival.radius_km = (r.is_finite() && r > 0.0).then_some(r);
+            }
+        }
         self.emit(EngineEvent::EventChanged(Box::new(view)));
     }
 
     fn finish_edit(&mut self, result: EditResult) {
         match result {
             EditResult::Applied => self.viewports.note_event(),
-            EditResult::NotAnalyzing => {
-                self.session
-                    .set_message(MessageView::new("event.open_analyze_window"));
-            }
             EditResult::Missing => self
                 .session
                 .set_message(MessageView::new("event.no_such_pick")),
@@ -1666,34 +2090,436 @@ impl Actor {
         }
     }
 
-    fn analyze(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch, start: Option<Hypocenter>) {
-        let channels = with_all_components(channels, &self.subscribed);
-        let now = self.clock.now();
-        let view = clamp_to_now(TimeView { t0, t1 }, now);
-        self.session.open(channels.clone(), view.t0, view.t1);
-        if let Some(hypo) = start {
-            self.session.set_start(hypo);
+    /// Points the engine's own viewport at the scope, so its data is loaded.
+    /// No scope, or no channels, removes it.
+    fn sync_scope(&mut self) {
+        let spec = self
+            .session
+            .scope()
+            .filter(|scope| !scope.channels.is_empty())
+            .map(|scope| ViewportSpec {
+                id: SCOPE_VIEWPORT.into(),
+                rows: scope
+                    .channels
+                    .iter()
+                    .map(|nslc| RowSpec {
+                        nslc: nslc.clone(),
+                        kind: RowKind::Wave,
+                    })
+                    .collect(),
+                window: TimeWindow::Fixed {
+                    t0: scope.t0,
+                    t1: scope.t1,
+                },
+                px_width: 800.0,
+                display: DisplayOptions::default(),
+            });
+        match spec {
+            Some(spec) => {
+                let _ = self.viewports.set(spec);
+            }
+            None => {
+                self.viewports.remove(SCOPE_VIEWPORT);
+            }
         }
-        let spec = ViewportSpec {
-            id: "analyze".into(),
-            rows: channels
-                .into_iter()
-                .map(|nslc| RowSpec {
-                    nslc,
-                    kind: RowKind::Wave,
-                })
-                .collect(),
-            window: TimeWindow::Fixed {
-                t0: view.t0,
-                t1: view.t1,
-            },
-            px_width: 800.0,
-            display: DisplayOptions::default(),
-        };
-        let _ = self.viewports.set(spec);
-        self.refresh_viewports(now);
+        self.refresh_viewports(self.clock.now());
+    }
+
+    fn grow_scope_after(&mut self, result: EditResult, nslc: &Nslc) {
+        if result != EditResult::Applied {
+            return;
+        }
+        let now = self.clock.now();
+        if self.session.grow_scope(nslc, &self.subscribed, now) {
+            self.sync_scope();
+        }
+    }
+
+    /// Emits the event and redraws its picks after the event was replaced.
+    fn event_replaced(&mut self) {
+        self.sync_scope();
+        self.viewports.note_event();
         self.emit_event();
         self.emit_frames();
+    }
+
+    /// A pick edit by id: refused while a job runs, then sent like any edit.
+    fn pick_edit(&mut self, edit: impl FnOnce(&mut EventSession) -> EditResult) {
+        if self.refuse_if_busy() {
+            return;
+        }
+        let result = edit(&mut self.session);
+        self.finish_edit(result);
+    }
+
+    /// [`pick_edit`](Self::pick_edit) that then grows the scope over pick
+    /// `id` (moved, or taken into the current event).
+    fn pick_edit_growing(&mut self, id: &str, edit: impl FnOnce(&mut EventSession) -> EditResult) {
+        if self.refuse_if_busy() {
+            return;
+        }
+        let result = edit(&mut self.session);
+        if let Some(nslc) = self
+            .session
+            .workspace()
+            .pick(id)
+            .map(|entry| entry.pick.nslc.clone())
+        {
+            self.grow_scope_after(result, &nslc);
+        }
+        self.finish_edit(result);
+    }
+
+    /// Adds an empty event and makes it current. The scope stays.
+    fn new_event(&mut self) {
+        self.abandon_job();
+        self.session.new_event();
+        self.event_replaced();
+    }
+
+    fn no_such_event(&mut self, id: &str) {
+        self.session
+            .set_message(MessageView::new("event.no_such_event").arg("id", id));
+        self.emit_event();
+    }
+
+    fn select_event(&mut self, id: &str) {
+        if self.refuse_if_busy() {
+            return;
+        }
+        if !self.session.select_event(id) {
+            self.no_such_event(id);
+            return;
+        }
+        self.scope_to_current(None);
+        self.event_replaced();
+    }
+
+    fn remove_event(&mut self, id: &str, keep_picks: bool) {
+        if self.refuse_if_busy() {
+            return;
+        }
+        let was_current = self.session.current_id() == id;
+        if !self.session.remove_event(id, keep_picks) {
+            self.no_such_event(id);
+            return;
+        }
+        if was_current {
+            self.scope_to_current(None);
+        }
+        self.event_replaced();
+    }
+
+    /// Starts over: a running job is dropped like for a new event.
+    fn clear_workspace(&mut self) {
+        self.abandon_job();
+        self.session.clear_workspace();
+        self.event_replaced();
+    }
+
+    /// The current event's scope (DESIGN.md "Workspace"): every streamed
+    /// component of its picked stations (and, for a catalogue event, of the
+    /// ten stations nearest the epicentre) over `origin − 30 s .. origin +
+    /// 150 s`, else `first pick − 60 s .. last pick + 120 s`, else the
+    /// catalogue time `− 30 s .. + 150 s`, clamped so it ends at now. `None`
+    /// when the event has nothing that places it in time.
+    fn current_scope(&self) -> Option<Scope> {
+        let ws = self.session.workspace();
+        let event = ws.current();
+        let picks: Vec<&Pick> = ws.event_picks(&event.id).map(|entry| &entry.pick).collect();
+        let times: Vec<Epoch> = picks
+            .iter()
+            .map(|pick| pick.time)
+            .filter(|t| t.is_finite())
+            .collect();
+        let origin_time = event
+            .origin
+            .as_ref()
+            .map(|origin| origin.hypo.time)
+            .filter(|t| t.is_finite());
+        let first = times.iter().copied().reduce(f64::min);
+        let last = times.iter().copied().reduce(f64::max);
+        let (t0, t1) = match (origin_time, first, last, event.reference.as_ref()) {
+            (Some(t), ..) => (t - CATALOG_PRE_S, t + CATALOG_POST_S),
+            (None, Some(first), Some(last), _) => {
+                (first - SCOPE_PICK_PRE_S, last + SCOPE_PICK_POST_S)
+            }
+            (None, _, _, Some(reference)) => (
+                reference.time - CATALOG_PRE_S,
+                reference.time + CATALOG_POST_S,
+            ),
+            _ => return None,
+        };
+        let view = clamp_to_now(TimeView { t0, t1 }, self.clock.now());
+        let picked: Vec<Nslc> = picks.iter().map(|pick| pick.nslc.clone()).collect();
+        let mut channels = with_all_components(picked, &self.subscribed);
+        sort_unique(&mut channels);
+        if let Some(reference) = &event.reference {
+            let nearest = nearest_station_channels(
+                &self.stations,
+                &self.subscribed,
+                reference.lat,
+                reference.lon,
+                CATALOG_STATIONS,
+            );
+            for channel in nearest {
+                if !channels.contains(&channel) {
+                    channels.push(channel);
+                }
+            }
+        }
+        Some(Scope {
+            t0: view.t0,
+            t1: view.t1,
+            channels,
+        })
+    }
+
+    /// Points the scope at the current event; `fallback` when the event has
+    /// nothing that places it in time; otherwise the scope stays.
+    fn scope_to_current(&mut self, fallback: Option<Scope>) {
+        if let Some(scope) = self.current_scope().or(fallback) {
+            self.session.set_scope(Some(scope));
+        }
+    }
+
+    fn auto_pick(&mut self, method: PickMethod, channels: Vec<Nslc>, t0: Epoch, t1: Epoch) {
+        if channels.is_empty() {
+            self.session.fail(MessageView::new("event.no_channels"));
+            self.emit_event();
+            return;
+        }
+        if !(t0.is_finite() && t1.is_finite()) {
+            self.session.fail(
+                MessageView::new("event.error").arg("text", "auto-pick window is not finite"),
+            );
+            self.emit_event();
+            return;
+        }
+        let channels = with_all_components(channels, &self.subscribed);
+        let view = clamp_to_now(TimeView { t0, t1 }, self.effective_now());
+        self.session.set_scope(Some(Scope {
+            t0: view.t0,
+            t1: view.t1,
+            channels,
+        }));
+        self.sync_scope();
+        self.scope_settled.clear();
+        self.session.autopick = Some(method);
+        // Every branch of the pump emits the event, scope included.
+        self.pump_waiting();
+    }
+
+    fn load_catalog_event(&mut self, id: String) {
+        let Some(item) = self
+            .catalog
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+        else {
+            self.session
+                .set_message(MessageView::new("event.unknown_catalog_id").arg("id", id));
+            self.emit_event();
+            return;
+        };
+        self.abandon_job();
+        let reference = Reference {
+            catalog_id: item.id,
+            time: item.time,
+            lat: item.lat,
+            lon: item.lon,
+            depth_km: item.depth_km,
+            magnitude: item.magnitude,
+            mag_type: item.mag_type,
+            place: item.place,
+        };
+        self.session.add_reference(reference);
+        self.scope_to_current(None);
+        self.event_replaced();
+    }
+
+    /// A catalogue event loaded before station metadata arrived has no
+    /// channels yet. Fill them in now.
+    fn refill_catalog_scope(&mut self) {
+        let Some(reference) = self.session.reference().cloned() else {
+            return;
+        };
+        if self
+            .session
+            .workspace()
+            .event_picks(self.session.current_id())
+            .next()
+            .is_some()
+        {
+            return;
+        }
+        let Some(scope) = self.session.scope().cloned() else {
+            return;
+        };
+        if !scope.channels.is_empty() || self.session.is_busy() {
+            return;
+        }
+        let channels = nearest_station_channels(
+            &self.stations,
+            &self.subscribed,
+            reference.lat,
+            reference.lon,
+            CATALOG_STATIONS,
+        );
+        if channels.is_empty() {
+            return;
+        }
+        self.session.set_scope(Some(Scope { channels, ..scope }));
+        self.sync_scope();
+        self.emit_event();
+    }
+
+    fn events_dir(&mut self) -> Option<PathBuf> {
+        let dir = self.cfg.events_dir.clone();
+        if dir.is_none() {
+            self.session
+                .set_message(MessageView::new("event.no_events_dir"));
+        }
+        dir
+    }
+
+    /// Writes the event file. Returns its full path.
+    fn save_event(&mut self) -> Option<PathBuf> {
+        let Some(dir) = self.events_dir() else {
+            self.emit_event();
+            return None;
+        };
+        let written = self.write_event_file(&dir);
+        match written {
+            Ok((name, path)) => {
+                self.session.mark_saved(
+                    name.clone(),
+                    MessageView::new("event.saved")
+                        .arg("name", &name)
+                        .arg("path", path.display()),
+                );
+                self.emit_event();
+                self.emit_saved_events();
+                Some(path)
+            }
+            Err(text) => {
+                self.session
+                    .set_message(MessageView::new("event.save_failed").arg("text", text));
+                self.emit_event();
+                None
+            }
+        }
+    }
+
+    fn write_event_file(&mut self, dir: &Path) -> Result<(String, PathBuf), String> {
+        std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+        let now = self.clock.now();
+        let id = self
+            .session
+            .ensure_id(|| qn_core::time::format(now.floor(), "%Y%m%d%H%M%S"));
+        let name = match self.session.path() {
+            Some(name) => name.to_string(),
+            None => {
+                let time = crate::saved::event_time(&self.session.event()).unwrap_or(now);
+                crate::saved::unused_name(dir, &crate::saved::file_name(time, &id))
+            }
+        };
+        let path = crate::saved::resolve(dir, &name)?;
+        let text = crate::saved::encode(&self.session.event(), &self.session.saved_state())?;
+        crate::saved::write_atomic(&path, &text)?;
+        Ok((name, path))
+    }
+
+    fn open_event(&mut self, name: &str) {
+        let Some(dir) = self.events_dir() else {
+            self.emit_event();
+            return;
+        };
+        let read = crate::saved::resolve(&dir, name).and_then(|path| {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+            crate::saved::decode(&text)
+        });
+        let (event, state) = match read {
+            Ok(decoded) => decoded,
+            Err(text) => {
+                self.session.set_message(
+                    MessageView::new("event.open_failed")
+                        .arg("name", name)
+                        .arg("text", text),
+                );
+                self.emit_event();
+                return;
+            }
+        };
+        self.abandon_job();
+        let saved_scope = state.scope.clone();
+        self.session.add_opened(event, state, name.to_string());
+        self.scope_to_current(saved_scope);
+        self.session
+            .set_message(MessageView::new("event.opened").arg("name", name));
+        self.event_replaced();
+    }
+
+    fn export_event(&mut self, format: ExportFormat) {
+        let saved = self.session.path().is_some() && !self.session.is_dirty();
+        if !saved && (format == ExportFormat::Json || self.session.path().is_none()) {
+            let Some(_) = self.save_event() else {
+                return;
+            };
+        }
+        let Some(dir) = self.events_dir() else {
+            self.emit_event();
+            return;
+        };
+        let Some(name) = self.session.path().map(str::to_string) else {
+            return;
+        };
+        let written = match format {
+            ExportFormat::Json => crate::saved::resolve(&dir, &name),
+            ExportFormat::Hypo71 | ExportFormat::Quakeml => {
+                let stem = name.strip_suffix(".json").unwrap_or(&name);
+                let path = dir.join(format!("{stem}.{}", format.extension()));
+                let event = self.session.event();
+                let text = if format == ExportFormat::Hypo71 {
+                    qn_pipeline::hypo71::hypo71_phase_file(
+                        std::slice::from_ref(&event),
+                        &qn_pipeline::hypo71::Hypo71Options::default(),
+                    )
+                    .map_err(|err| err.to_string())
+                } else {
+                    Ok(qn_pipeline::quakeml::quakeml(std::slice::from_ref(&event)))
+                };
+                text.and_then(|text| crate::saved::write_atomic(&path, &text))
+                    .map(|()| path)
+            }
+        };
+        match written {
+            Ok(path) => self.session.set_message(
+                MessageView::new("event.exported")
+                    .arg("format", format.name())
+                    .arg("path", path.display()),
+            ),
+            Err(text) => self.session.set_message(
+                MessageView::new("event.export_failed")
+                    .arg("format", format.name())
+                    .arg("text", text),
+            ),
+        }
+        self.emit_event();
+    }
+
+    fn emit_saved_events(&mut self) {
+        let dir = self.cfg.events_dir.clone();
+        let (items, problems) = dir.as_deref().map(crate::saved::list).unwrap_or_default();
+        for message in problems {
+            self.problem(message);
+        }
+        self.emit(EngineEvent::SavedEvents(SavedEventsView {
+            dir: dir.map(|dir| dir.display().to_string()).unwrap_or_default(),
+            items,
+        }));
     }
 
     fn poll_catalog(&mut self, force: bool) {
@@ -1763,56 +2589,75 @@ impl Actor {
         self.emit(EngineEvent::Catalog(self.catalog.view()));
     }
 
-    fn analyze_catalog(&mut self, id: String, channels: Vec<Nslc>) {
-        let Some(item) = self
-            .catalog
-            .items
-            .iter()
-            .find(|item| item.id == id)
-            .cloned()
-        else {
-            self.session
-                .set_message(MessageView::new("event.unknown_catalog_id").arg("id", id));
-            self.emit_event();
-            return;
-        };
-        self.analyze(
-            channels,
-            item.time - CATALOG_PRE_S,
-            item.time + CATALOG_POST_S,
-            Some(Hypocenter {
-                time: item.time,
-                lat: item.lat,
-                lon: item.lon,
-                depth_km: item.depth_km.unwrap_or(f64::NAN),
-            }),
-        );
+    /// Starts whichever job is waiting on the store once its data has settled.
+    fn pump_waiting(&mut self) {
+        if self.session.magnitudes_waiting {
+            self.pump_magnitudes();
+        } else {
+            self.pump_autopick();
+        }
     }
 
-    fn close_event(&mut self) {
-        self.session.close();
-        if self.viewports.remove("analyze") {
-            self.refresh_viewports(self.clock.now());
+    /// Magnitudes read the scope's waveforms, so they wait for the window to
+    /// settle like auto-pick does. Without a scope there is nothing to wait for.
+    fn compute_magnitudes(&mut self) {
+        if let Some(why) = self.session.magnitude_block() {
+            self.session.set_message(why);
+            self.emit_event();
+            return;
         }
-        self.emit_event();
+        if self.session.channels().is_empty() {
+            self.start_magnitudes(Vec::new());
+            return;
+        }
+        self.scope_settled.clear();
+        self.session.magnitudes_waiting = true;
+        self.pump_magnitudes();
+    }
+
+    /// Channels that settled without samples are left out and named in the
+    /// result's message; they do not stop the computation.
+    fn pump_magnitudes(&mut self) {
+        if !self.session.magnitudes_waiting || self.active.is_some() {
+            return;
+        }
+        let now = self.settle_now();
+        if self.stations.is_empty() && self.stations_pending {
+            self.announce_loading(now);
+            return;
+        }
+        let missing = match self.window_data(now) {
+            WindowData::Loading => {
+                self.announce_loading(now);
+                return;
+            }
+            WindowData::Missing(channels) => channels,
+            WindowData::Ready { missing } => missing,
+        };
+        self.finish_loading(now);
+        self.session.magnitudes_waiting = false;
+        self.reset_progress_gate();
+        self.start_magnitudes(missing);
     }
 
     fn pump_autopick(&mut self) {
         if self.session.autopick.is_none() || self.active.is_some() {
             return;
         }
+        let now = self.settle_now();
         if self.stations.is_empty() && self.stations_pending {
-            self.announce_loading();
+            self.announce_loading(now);
             return;
         }
-        match self.window_data() {
-            WindowData::Loading => self.announce_loading(),
+        match self.window_data(now) {
+            WindowData::Loading => self.announce_loading(now),
             WindowData::Missing(channels) => {
                 let message = if channels.is_empty() {
                     MessageView::new("event.no_channels")
                 } else {
                     missing_message(&channels)
                 };
+                self.finish_loading(now);
                 self.reset_progress_gate();
                 self.session.fail(message);
                 self.emit_event();
@@ -1826,41 +2671,105 @@ impl Actor {
                     return;
                 }
                 let method = self.session.autopick.take().unwrap_or_default();
+                self.finish_loading(now);
                 self.start_pick(method, missing);
             }
         }
     }
 
-    fn announce_loading(&mut self) {
+    fn announce_loading(&mut self, now: Epoch) {
         self.session.mark_loading();
-        let (done, total) = self.loading_counts();
+        let (done, total) = self.loading_counts(now);
         self.update_progress("loading", done, total);
     }
 
-    fn loading_counts(&self) -> (u32, u32) {
+    /// Scope channels settled out of all of them. The unit is channels, the
+    /// same ones [`Self::window_data`] waits on, so the count reaches its total
+    /// exactly when the job can start.
+    fn loading_counts(&self, now: Epoch) -> (u32, u32) {
         let channels = self.session.channels();
         let total = as_u32(channels.len());
         let Some((t0, t1)) = self.session.window() else {
             return (0, total);
         };
-        let now = self.clock.now();
-        let done = channels
-            .iter()
-            .filter(|nslc| channel_settled(&self.store.coverage(nslc, t0, t1, now)))
-            .count();
+        let done = settled_count(channels, |nslc| self.channel_fill(nslc, t0, t1, now));
         (as_u32(done), total)
     }
 
+    /// Sends the loading count at its total once the scope has settled, so
+    /// the bar never jumps from a partial count to the next stage.
+    fn finish_loading(&mut self, now: Epoch) {
+        if self
+            .session
+            .progress()
+            .is_some_and(|progress| progress.stage == "loading")
+        {
+            let (_, total) = self.loading_counts(now);
+            self.update_progress("loading", total, total);
+        }
+    }
+
+    /// One clock reading for a whole check of the scope. The visible windows
+    /// are refreshed at that same instant first: they end at `now` when they
+    /// follow it, and the scheduler only treats a tail as live latency (not
+    /// something to fetch) when its window reaches `now`. Read at two instants,
+    /// a latency tail looked like a hole the archive still owed, and auto-pick
+    /// on a live window waited for the live data to fill it.
+    fn settle_now(&mut self) -> Epoch {
+        let now = self.effective_now();
+        self.refresh_viewports(now);
+        self.latch_settled(now);
+        now
+    }
+
+    /// Adds the scope channels the archive no longer owes anything to
+    /// [`Self::scope_settled`].
+    fn latch_settled(&mut self, now: Epoch) {
+        let Some((t0, t1)) = self.session.window() else {
+            return;
+        };
+        let newly: Vec<Nslc> = self
+            .session
+            .channels()
+            .iter()
+            .filter(|nslc| {
+                !self.scope_settled.contains(*nslc)
+                    && !self.store.archive_pending(nslc, t0, t1, now)
+            })
+            .cloned()
+            .collect();
+        self.scope_settled.extend(newly);
+    }
+
+    fn channel_fill(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> ChannelFill {
+        ChannelFill {
+            held: self
+                .store
+                .coverage(nslc, t0, t1, now)
+                .iter()
+                .any(|span| span.state == Coverage::Held),
+            pending: !self.scope_settled.contains(nslc)
+                && self.store.archive_pending(nslc, t0, t1, now),
+        }
+    }
+
     /// At most ten progress notices a second. A new stage, and a count that
-    /// has reached its total, are sent at once.
+    /// has reached its total, are sent at once. Entering `picking` lists
+    /// every scope station as waiting; from then on its count comes from the
+    /// rows (see [`Self::on_analysis_row`]).
     fn update_progress(&mut self, stage: &str, done: u32, total: u32) {
-        let same = self.session.progress().is_some_and(|progress| {
+        let current = self.session.progress();
+        let same = current.is_some_and(|progress| {
             progress.stage == stage && progress.done == done && progress.total == total
         });
         if same && self.emitted_stage.as_deref() == Some(stage) && !self.progress_dirty {
             return;
         }
+        let entering = current.is_none_or(|progress| progress.stage != stage);
         self.session.set_progress(stage, done, total);
+        if entering && stage == "picking" {
+            self.session.start_rows();
+        }
         let stage_changed = self.emitted_stage.as_deref() != Some(stage);
         let complete = total > 0 && done == total;
         let due = self
@@ -1883,6 +2792,8 @@ impl Actor {
         self.emit_event();
     }
 
+    /// Runs after every batch of messages: a pending change goes out once
+    /// the pace allows.
     fn flush_progress(&mut self) {
         if !self.progress_dirty {
             return;
@@ -1921,9 +2832,14 @@ impl Actor {
     fn cancel_requested(&mut self) {
         if let Some(job) = self.active.as_ref() {
             job.cancel.store(true, Ordering::SeqCst);
+            // Positions held back by the pace describe a job that is stopping.
+            self.progress_dirty = false;
             return;
         }
-        if self.session.autopick.is_some() || self.session.is_busy() {
+        if self.session.autopick.is_some()
+            || self.session.magnitudes_waiting
+            || self.session.is_busy()
+        {
             self.reset_progress_gate();
             self.session.finish_cancelled();
             self.emit_event();
@@ -1944,6 +2860,30 @@ impl Actor {
         self.update_progress(&stage, done, total);
     }
 
+    /// A station's row. Positions and starts keep to the progress pace; a
+    /// finished or failed station goes out at once, so the last one (the
+    /// full count) is sent before the next stage can replace it. Finishing
+    /// also counts the station in `done`, in the same update
+    /// ([`EventSession::update_row`]): one message carries both, so no
+    /// notice shows a finished row without its count, or the reverse.
+    fn on_analysis_row(&mut self, id: u64, station: &str, update: RowUpdate) {
+        let Some(job) = self.active.as_ref().filter(|job| job.id == id) else {
+            return;
+        };
+        if job.cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let finished = matches!(update, RowUpdate::Done | RowUpdate::Failed(_));
+        if !self.session.update_row(station, update) {
+            return;
+        }
+        if finished {
+            self.push_progress();
+        } else {
+            self.progress_dirty = true;
+        }
+    }
+
     fn on_analysis_done(&mut self, id: u64, result: AnalysisResult) {
         if self.active.as_ref().map(|job| job.id) != Some(id) {
             return;
@@ -1952,11 +2892,12 @@ impl Actor {
             .active
             .as_ref()
             .is_some_and(|job| job.cancel.load(Ordering::SeqCst));
-        let missing = self
+        let (missing, target) = self
             .active
             .take()
-            .map(|job| job.missing)
+            .map(|job| (job.missing, job.target))
             .unwrap_or_default();
+        let target = target.unwrap_or_else(|| self.session.current_id().to_string());
         self.reset_progress_gate();
         if cancelled {
             self.session.finish_cancelled();
@@ -1969,10 +2910,7 @@ impl Actor {
                 self.emit_event();
             }
             AnalysisResult::Pick(Ok(outcome)) => {
-                self.session.apply_auto(outcome);
-                if !missing.is_empty() {
-                    self.session.note(missing_message(&missing));
-                }
+                self.session.apply_auto(outcome, &missing);
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
@@ -1982,8 +2920,12 @@ impl Actor {
                 self.emit_event();
             }
             AnalysisResult::Locate(Ok(located)) => {
-                self.session
-                    .set_origin(located.origin, located.arrivals, located.fallback_1d);
+                self.session.set_origin_for(
+                    &target,
+                    located.origin,
+                    located.arrivals,
+                    located.fallback_1d,
+                );
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
@@ -1993,7 +2935,10 @@ impl Actor {
                 self.emit_event();
             }
             AnalysisResult::Magnitudes(magnitudes) => {
-                self.session.set_magnitudes(magnitudes);
+                self.session.set_magnitudes_for(&target, magnitudes);
+                if !missing.is_empty() {
+                    self.session.note(missing_message(&missing));
+                }
                 self.emit_event();
             }
         }
@@ -2013,10 +2958,17 @@ impl Actor {
     }
 
     fn launch(&mut self, id: u64, cancel: Arc<AtomicBool>, missing: Vec<Nslc>, job: AnalysisJob) {
+        let target = match &job {
+            AnalysisJob::Pick(_) => None,
+            AnalysisJob::Locate(_) | AnalysisJob::Magnitudes(_) => {
+                Some(self.session.current_id().to_string())
+            }
+        };
         self.active = Some(ActiveJob {
             id,
             cancel,
             missing,
+            target,
         });
         if self.analysis_tx.send(job).is_err() {
             self.active = None;
@@ -2027,13 +2979,12 @@ impl Actor {
         }
     }
 
-    fn window_data(&self) -> WindowData {
+    fn window_data(&self, now: Epoch) -> WindowData {
         let Some((t0, t1)) = self.session.window() else {
             return WindowData::Missing(Vec::new());
         };
-        let now = self.clock.now();
         classify_window(self.session.channels(), |nslc| {
-            self.store.coverage(nslc, t0, t1, now)
+            self.channel_fill(nslc, t0, t1, now)
         })
     }
 
@@ -2052,10 +3003,18 @@ impl Actor {
 
     fn start_pick(&mut self, method: PickMethod, missing: Vec<Nslc>) {
         let Some(window) = self.session.window() else {
-            self.session
-                .fail(MessageView::new("event.open_analyze_window"));
+            self.session.fail(MessageView::new("event.no_channels"));
             self.emit_event();
             return;
+        };
+        let model = match self.monitor_model() {
+            Ok(model) => model,
+            Err(text) => {
+                self.session
+                    .fail(MessageView::new("event.error").arg("text", text));
+                self.emit_event();
+                return;
+            }
         };
         let picker = match method {
             PickMethod::PhaseNet => self.phasenet.clone(),
@@ -2064,8 +3023,9 @@ impl Actor {
         let traces = self.window_traces();
         let channels = self.session.channels().to_vec();
         let stations = self.stations.clone();
-        let velocity = velocity_dir(self.cfg.data_dir.as_deref());
+        let workspace = self.session.workspace().clone();
         let delay = self.cfg.job_delay;
+        let step_delay = self.cfg.step_delay;
         self.session.mark_pending("picking");
         if method == PickMethod::PhaseNet && picker.is_none() {
             self.update_progress("model", 0, 0);
@@ -2081,9 +3041,11 @@ impl Actor {
             window,
             channels,
             stations,
-            velocity_dir: velocity,
+            model,
+            workspace,
             cancel: Arc::clone(&cancel),
             delay,
+            step_delay,
         });
         self.launch(id, cancel, missing, job);
     }
@@ -2145,12 +3107,9 @@ impl Actor {
         self.launch(id, cancel, Vec::new(), job);
     }
 
-    fn start_magnitudes(&mut self) {
-        if let Some(why) = self.session.magnitude_block() {
-            self.session.set_message(why);
-            self.emit_event();
-            return;
-        }
+    /// [`Self::compute_magnitudes`] has checked the prerequisites; nothing can
+    /// change them while the data loads because edits are refused then.
+    fn start_magnitudes(&mut self, missing: Vec<Nslc>) {
         let resolved = match self
             .registry
             .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
@@ -2178,7 +3137,7 @@ impl Actor {
             cancel: Arc::clone(&cancel),
             delay,
         });
-        self.launch(id, cancel, Vec::new(), job);
+        self.launch(id, cancel, missing, job);
     }
 
     fn build_tables(&mut self) {
@@ -2251,6 +3210,645 @@ impl Actor {
             .collect()
     }
 
+    // ------------------------------------------------------------ monitor
+
+    /// `<event folder>/auto`, or `auto/replay` for a replay's events.
+    fn auto_dir(&self, replay: bool) -> Option<PathBuf> {
+        self.cfg.events_dir.as_ref().map(|dir| {
+            let auto = dir.join("auto");
+            if replay { auto.join("replay") } else { auto }
+        })
+    }
+
+    /// Reads back the last 7 days of automatic events, then announces the
+    /// list and the monitor's state.
+    fn monitor_startup(&mut self) {
+        let now = self.clock.now();
+        let dir = self.auto_dir(false);
+        for message in self.monitor.restore(dir.as_deref(), now) {
+            self.problem(message);
+        }
+        self.emit_auto_events();
+        self.emit_monitor_picks(true);
+        self.emit_monitor_circles(true);
+        self.emit_monitor_view(true);
+    }
+
+    fn emit_auto_events(&mut self) {
+        let now = self.monitor.clock(self.clock.now());
+        let items = self.monitor.shown().items(now);
+        self.emit(EngineEvent::AutoEvents(items));
+    }
+
+    fn emit_monitor_circles(&mut self, force: bool) {
+        let now = self.monitor.clock(self.clock.now());
+        let circles = self.circle_model().and_then(|layered| {
+            monitor_circles(&self.monitor.shown().events, &self.stations, &layered, now)
+        });
+        if !force && self.monitor.sent_circles == circles {
+            return;
+        }
+        self.monitor.sent_circles = circles.clone();
+        self.emit(EngineEvent::MonitorCircles(circles));
+    }
+
+    fn emit_monitor_picks(&mut self, force: bool) {
+        let now = self.monitor.clock(self.clock.now());
+        let (track, window_s) = match &self.monitor.replay {
+            Some(replay) => (&replay.track, replay.window_s),
+            None => (&self.monitor.live, self.monitor.settings.window_s),
+        };
+        let picks = collect_monitor_picks(&track.events, track.monitor.as_ref(), now, window_s);
+        if !force && self.monitor.sent_picks == picks {
+            return;
+        }
+        self.monitor.sent_picks = picks.clone();
+        self.emit(EngineEvent::MonitorPicks(picks));
+    }
+
+    /// Monitor stations, live of total, at the monitor clock. Live: data on
+    /// all three components within the store's live grace.
+    fn monitor_counts(&self, engine_now: Epoch) -> (usize, usize) {
+        let live_s = self.store.policy().live_grace_secs;
+        match &self.monitor.replay {
+            Some(replay) => (
+                live_count(&replay.instruments, replay.now, live_s, |n| {
+                    replay.buffers.get(n)
+                }),
+                replay.instruments.len(),
+            ),
+            None => {
+                let instruments = monitor_instruments(&self.subscribed, &self.monitor.settings);
+                (
+                    live_count(&instruments, engine_now, live_s, |n| self.store.buffer(n)),
+                    instruments.len(),
+                )
+            }
+        }
+    }
+
+    /// Sends the monitor's state when it changed, at most once a second
+    /// (`force`: now, whatever it was).
+    fn emit_monitor_view(&mut self, force: bool) {
+        if !force
+            && self
+                .monitor
+                .sent_at
+                .is_some_and(|at| at.elapsed() < VIEW_INTERVAL)
+        {
+            return;
+        }
+        let now = self.clock.now();
+        let (live, total) = self.monitor_counts(now);
+        let view = self.monitor.view(now, live, total);
+        if !force && self.monitor.sent.as_ref() == Some(&view) {
+            return;
+        }
+        self.monitor.sent = Some(view.clone());
+        self.monitor.sent_at = Some(Instant::now());
+        self.emit(EngineEvent::Monitor(view));
+    }
+
+    fn sync_monitor_store_keep(&mut self) {
+        let keep = if self.monitor.running {
+            self.monitor.settings.window_s + 60.0
+        } else {
+            0.0
+        };
+        self.store.set_monitor_keep(keep);
+    }
+
+    fn monitor_delete_auto_event(&mut self, id: &str) {
+        let track = match self.monitor.replay.as_mut() {
+            Some(r) => &mut r.track,
+            None => &mut self.monitor.live,
+        };
+        match track.delete_event(id) {
+            Ok(true) => {
+                self.emit_auto_events();
+                self.emit_monitor_picks(false);
+                self.emit_monitor_circles(false);
+                self.emit_monitor_view(true);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.problem(err);
+                self.emit_auto_events();
+                self.emit_monitor_picks(false);
+                self.emit_monitor_circles(false);
+                self.emit_monitor_view(true);
+            }
+        }
+    }
+
+    fn monitor_start(&mut self) {
+        let had_replay = self.monitor.replay.take().is_some();
+        self.monitor.running = true;
+        self.monitor.reset_schedule();
+        self.sync_monitor_store_keep();
+        let instruments = monitor_instruments(&self.subscribed, &self.monitor.settings);
+        let now = self.clock.now();
+        self.monitor
+            .sta
+            .warm_up(&instruments, now, |n| self.store.buffer(n));
+        if had_replay {
+            self.emit_auto_events();
+            self.emit_monitor_picks(false);
+            self.emit_monitor_circles(false);
+        }
+        self.pump_monitor();
+        self.emit_monitor_view(false);
+    }
+
+    fn monitor_stop(&mut self) {
+        let had_replay = self.monitor.replay.take().is_some();
+        self.monitor.running = false;
+        self.monitor.reset_schedule();
+        self.sync_monitor_store_keep();
+        if self.monitor.backfilling {
+            self.monitor.backfilling = false;
+            self.monitor.backfill_seq = self.monitor.backfill_seq.wrapping_add(1);
+        }
+        self.monitor.sta.reset();
+        self.emit(EngineEvent::MonitorScan(None));
+        if had_replay {
+            self.emit_auto_events();
+            self.emit_monitor_picks(false);
+            self.emit_monitor_circles(false);
+        }
+        self.emit_monitor_view(true);
+    }
+
+    /// New settings take effect at once: the cadence and the exclusions on
+    /// the next cycle, the threshold on the next change. A new window
+    /// rebuilds the live monitor around its events (see
+    /// [`MonitorRuntime::rebuild_live`]); it keeps running.
+    fn monitor_configure(&mut self, settings: MonitorSettings) {
+        if let Err(err) = settings.validate() {
+            self.problem(format!("monitor settings refused: {err}"));
+            return;
+        }
+        let prev_window = self.monitor.settings.window_s;
+        let exclude_shrunk = self
+            .monitor
+            .settings
+            .exclude
+            .iter()
+            .any(|code| !settings.excludes(code));
+        let window_changed = settings.window_s.to_bits() != prev_window.to_bits();
+        let window_grew = settings.window_s > prev_window;
+        self.monitor.settings = settings;
+        self.monitor.reschedule_from_settings();
+        self.sync_monitor_store_keep();
+        if window_changed {
+            let changes = self.monitor.rebuild_live(self.clock.now());
+            self.monitor_changes(false, &changes);
+            self.emit_monitor_picks(false);
+        }
+        if window_grew || exclude_shrunk {
+            self.monitor.reset_backfill();
+            self.monitor.next_periodic_at = None;
+            self.pump_monitor();
+        }
+        self.emit_monitor_view(false);
+    }
+
+    fn monitor_replay(&mut self, t0: Epoch, t1: Epoch, speed: f64) {
+        if let Err(err) = validate_replay(t0, t1, speed) {
+            self.problem(format!("monitor replay refused: {err}"));
+            return;
+        }
+        let instruments = monitor_instruments(&self.subscribed, &self.monitor.settings);
+        self.monitor.running = false;
+        self.monitor.reset_schedule();
+        self.monitor.sta.reset();
+        self.monitor.replay_seq = self.monitor.replay_seq.wrapping_add(1);
+        let generation = self.monitor.replay_seq;
+        let mut replay = new_replay(
+            generation,
+            &self.monitor.settings,
+            instruments,
+            (t0, t1, speed),
+        );
+        let failed = match self.client.clone() {
+            None => Some("no source is connected".to_string()),
+            Some(_) if replay.instruments.is_empty() => {
+                Some("the source has no 3-component monitor stations".to_string())
+            }
+            Some(client) => {
+                let chunks = replay_requests(&replay.instruments, t0, t1, replay.window_s);
+                let job = MonitorJob::Fetch {
+                    generation,
+                    client: Box::new(client),
+                    chunks,
+                };
+                self.monitor_tx
+                    .send(job)
+                    .err()
+                    .map(|_| "the monitor worker has stopped".to_string())
+            }
+        };
+        if let Some(text) = failed {
+            replay.phase = ReplayPhase::Done;
+            replay.track.stats.error = Some(text);
+        }
+        self.monitor.replay = Some(replay);
+        self.emit(EngineEvent::MonitorScan(None));
+        self.emit_auto_events();
+        self.emit_monitor_picks(false);
+        self.emit_monitor_circles(false);
+        self.emit_monitor_view(false);
+    }
+
+    /// Writes the live (or replay) monitor's `changes`, sends their alerts,
+    /// and sends `auto_events` when the list shown changed.
+    fn monitor_changes(&mut self, replay: bool, changes: &[qn_pipeline::realtime::EventChange]) {
+        let dir = self.auto_dir(replay);
+        let threshold = self.monitor.settings.notify_magnitude;
+        let track = if replay {
+            match self.monitor.replay.as_mut() {
+                Some(r) => &mut r.track,
+                None => return,
+            }
+        } else {
+            &mut self.monitor.live
+        };
+        let (alerts, problems) = track.apply(changes, dir.as_deref(), threshold);
+        for message in problems {
+            self.problem(message);
+        }
+        for alert in alerts {
+            self.emit(EngineEvent::MonitorAlert(alert));
+        }
+        if replay == self.monitor.replay.is_some() && !changes.is_empty() {
+            self.emit_auto_events();
+            self.emit_monitor_circles(false);
+        }
+    }
+
+    /// Starts the next cycle when it is due and none is running.
+    fn pump_monitor(&mut self) {
+        if self.monitor.in_flight.is_some() {
+            return;
+        }
+        if self.monitor.replay.is_some() {
+            self.pump_replay();
+        } else if self.monitor.running {
+            self.pump_live();
+        }
+    }
+
+    fn pump_live(&mut self) {
+        let now = self.clock.now();
+        if !self.monitor.live_due(now) {
+            return;
+        }
+        // Wait until stream discovery and station metadata finish before the
+        // very first cycle so startup does not waste its initial run on zero
+        // stations and push the real first scan out by 30 s.
+        if self.monitor.last_finish.is_none()
+            && (self.stations_pending || (self.source.is_some() && self.subscribed.is_empty()))
+        {
+            return;
+        }
+        let instruments = monitor_instruments(&self.subscribed, &self.monitor.settings);
+        // Once per connection, pull the recent `window_s` (1 h) of 3-C data
+        // from FDSN so the very first auto-locate immediately covers the last
+        // hour instead of waiting for live SeedLink packets to accumulate.
+        if !self.monitor.backfilled
+            && !self.monitor.backfilling
+            && !instruments.is_empty()
+            && let Some(client) = self.client.clone()
+        {
+            self.monitor.backfill_seq = self.monitor.backfill_seq.wrapping_add(1);
+            let generation = self.monitor.backfill_seq;
+            let chunks = replay_requests(&instruments, now, now, self.monitor.settings.window_s);
+            let job = MonitorJob::Backfill {
+                generation,
+                client: Box::new(client),
+                chunks,
+            };
+            if self.monitor_tx.send(job).is_ok() {
+                self.monitor.backfilling = true;
+                self.emit_monitor_view(true);
+                return;
+            }
+            self.monitor.backfilled = true;
+        }
+        if self.monitor.rebuild {
+            let changes = self.monitor.rebuild_live(now);
+            self.monitor_changes(false, &changes);
+        }
+        let Some(monitor) = self.monitor.live.monitor.take() else {
+            return;
+        };
+        let traces = cycle_traces(&instruments, now, self.monitor.settings.window_s, |n| {
+            self.store.buffer(n)
+        });
+        let data = CycleData::measure(&instruments, &traces, now);
+        self.monitor.sta_pending = false;
+        self.launch_cycle(CycleKind::Live, monitor, now, traces, data);
+    }
+
+    fn pump_replay(&mut self) {
+        let Some(replay) = self.monitor.replay.as_mut() else {
+            return;
+        };
+        if replay.phase != ReplayPhase::Running {
+            return;
+        }
+        if replay.finished() {
+            replay.phase = ReplayPhase::Done;
+            return;
+        }
+        if !replay.due() {
+            return;
+        }
+        let Some(monitor) = replay.track.monitor.take() else {
+            return;
+        };
+        let now = replay.next_time();
+        replay.now = now;
+        replay.cycles += 1;
+        replay.advanced_at = Some(Instant::now());
+        let traces = cycle_traces(&replay.instruments, now, replay.window_s, |n| {
+            replay.buffers.get(n)
+        });
+        let data = CycleData::measure(&replay.instruments, &traces, now);
+        let kind = CycleKind::Replay(replay.generation);
+        self.launch_cycle(kind, monitor, now, traces, data);
+    }
+
+    fn launch_cycle(
+        &mut self,
+        kind: CycleKind,
+        monitor: qn_pipeline::realtime::Monitor,
+        now: Epoch,
+        traces: Vec<Trace>,
+        data: CycleData,
+    ) {
+        let job = CycleJob {
+            kind,
+            monitor,
+            now,
+            traces,
+            stations: self.stations.clone(),
+            picker: self.phasenet.clone(),
+            model: self.monitor_model(),
+        };
+        self.monitor.in_flight = Some(InFlight { kind, data, now });
+        if let Err(err) = self.monitor_tx.send(MonitorJob::Cycle(Box::new(job))) {
+            self.monitor.in_flight = None;
+            if let MonitorJob::Cycle(job) = err.into_inner() {
+                let error = Err("the monitor worker has stopped".to_string());
+                self.on_cycle(kind, job.monitor, error, Duration::ZERO, None);
+            }
+        } else {
+            self.emit_monitor_view(true);
+        }
+    }
+
+    /// The event panel's association model: TW-H14 1-D, or the 3-D tables
+    /// once some have been built (stations without one use the 1-D model).
+    fn monitor_model(&self) -> Result<ResolvedModel, String> {
+        let three_d = self
+            .tables
+            .as_ref()
+            .filter(|registry| registry.table_progress().ready > 0);
+        match three_d {
+            Some(registry) => registry.resolve(&ModelChoice::new(BundledModel::TwPsH14_3D)),
+            None => self
+                .registry
+                .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D)),
+        }
+        .map_err(|err| err.to_string())
+    }
+
+    fn on_monitor(&mut self, out: MonitorOutcome) {
+        match out {
+            MonitorOutcome::Scan { kind, scan } => {
+                if kind == CycleKind::Live
+                    && self
+                        .monitor
+                        .in_flight
+                        .as_ref()
+                        .is_some_and(|f| f.kind == kind)
+                {
+                    self.emit(EngineEvent::MonitorScan(Some(scan)));
+                }
+                return;
+            }
+            MonitorOutcome::Fetched {
+                generation,
+                traces,
+                failures,
+            } => self.on_replay_data(generation, traces, failures),
+            MonitorOutcome::Backfilled {
+                generation,
+                traces,
+                failures,
+            } => self.on_backfill_data(generation, traces, failures),
+            MonitorOutcome::Cycle {
+                kind,
+                monitor,
+                result,
+                took,
+                loaded,
+            } => {
+                if let Some(picker) = loaded {
+                    self.store_picker(PickMethod::PhaseNet, picker);
+                }
+                let flight = self.monitor.in_flight.take().filter(|f| f.kind == kind);
+                if kind == CycleKind::Live {
+                    self.emit(EngineEvent::MonitorScan(None));
+                }
+                self.on_cycle(kind, *monitor, result, took, flight);
+            }
+        }
+        self.pump_monitor();
+        self.emit_monitor_view(true);
+    }
+
+    fn on_backfill_data(&mut self, generation: u64, traces: Vec<Trace>, failures: Vec<String>) {
+        if generation != self.monitor.backfill_seq {
+            return;
+        }
+        self.monitor.backfilling = false;
+        let now = self.clock.now();
+        if traces.is_empty() && !failures.is_empty() {
+            self.monitor.backfill_attempts = self.monitor.backfill_attempts.saturating_add(1);
+            for failure in &failures {
+                log::warn!(
+                    "monitor startup backfill attempt {} failed: {failure}",
+                    self.monitor.backfill_attempts
+                );
+            }
+            if self.monitor.backfill_attempts < 3 {
+                // Transient FDSN error: keep backfilled = false and retry in 10 s
+                // rather than permanently giving up on the 1-hour history.
+                if self.monitor.running && self.monitor.replay.is_none() {
+                    self.monitor.next_periodic_at = Some(now + 10.0);
+                }
+                return;
+            }
+        }
+        self.monitor.backfilled = true;
+        self.monitor.backfill_attempts = 0;
+        if !traces.is_empty() {
+            for trace in traces {
+                let nslc = trace.nslc.clone();
+                let t0 = trace.start;
+                let t1 = trace.end_exclusive();
+                self.viewports.note_samples(&nslc, t0, t1);
+                self.helicorders.note_samples(&nslc, t0, t1);
+                self.store.insert_live(trace, now);
+                self.dirty.insert(nslc);
+            }
+            self.coverage_dirty = true;
+            let instruments = monitor_instruments(&self.subscribed, &self.monitor.settings);
+            self.monitor
+                .sta
+                .warm_up(&instruments, now, |n| self.store.buffer(n));
+        }
+        for failure in failures {
+            log::warn!("monitor startup backfill partial failure: {failure}");
+        }
+        // Trigger the initial 1-hour auto-locate immediately after backfill.
+        if self.monitor.running && self.monitor.replay.is_none() {
+            self.monitor.next_periodic_at = None;
+        }
+    }
+
+    fn on_replay_data(&mut self, generation: u64, traces: Vec<Trace>, failures: Vec<String>) {
+        let Some(replay) = self
+            .monitor
+            .replay
+            .as_mut()
+            .filter(|r| r.generation == generation && r.phase == ReplayPhase::Fetching)
+        else {
+            return;
+        };
+        if traces.is_empty() && !failures.is_empty() {
+            replay.phase = ReplayPhase::Done;
+            replay.track.stats.error = Some(failures.join("; "));
+            return;
+        }
+        replay.fill(traces);
+        replay.phase = ReplayPhase::Running;
+        for failure in failures {
+            self.problem(format!("replay data: {failure}"));
+        }
+    }
+
+    /// A cycle came back: the monitor returns to its owner, the numbers and
+    /// the changes are recorded. A replay's cycle after that replay has ended
+    /// is dropped.
+    fn on_cycle(
+        &mut self,
+        kind: CycleKind,
+        monitor: qn_pipeline::realtime::Monitor,
+        result: Result<qn_pipeline::realtime::StepReport, String>,
+        took: Duration,
+        flight: Option<InFlight>,
+    ) {
+        let engine_now = self.clock.now();
+        let (replay, finished_at) = match kind {
+            CycleKind::Live => {
+                self.monitor.live.monitor = Some(monitor);
+                self.monitor.note_live_finished(engine_now);
+                (false, engine_now)
+            }
+            CycleKind::Replay(generation) => {
+                let Some(r) = self
+                    .monitor
+                    .replay
+                    .as_mut()
+                    .filter(|r| r.generation == generation)
+                else {
+                    return;
+                };
+                r.track.monitor = Some(monitor);
+                (true, r.now)
+            }
+        };
+        let cycle_now = flight.as_ref().map_or(finished_at, |f| f.now);
+        let data = flight.map(|f| f.data).unwrap_or_default();
+        let track = match self.monitor.replay.as_mut() {
+            Some(r) if replay => &mut r.track,
+            _ => &mut self.monitor.live,
+        };
+        track.stats.last_cycle_at = Some(finished_at);
+        track.stats.cycle_ms = Some(took.as_secs_f64() * 1e3);
+        track.stats.lag_s = data.median_end().map(|end| finished_at - end);
+        let mut problem_msg = None;
+        let mut changes = match result {
+            Ok(report) => {
+                track.stats.picks_10m = track
+                    .monitor
+                    .as_ref()
+                    .map_or(0, |m| recent_picks(m, cycle_now));
+                track.stats.error = None;
+                let label = if replay { "replay" } else { "live" };
+                track.log_cycle(label, cycle_now, &report, &data);
+                report.changes
+            }
+            Err(err) => {
+                track.stats.error = Some(err.clone());
+                problem_msg = Some(format!("monitor cycle failed: {err}"));
+                Vec::new()
+            }
+        };
+        if !track.pending_deletes.is_empty() {
+            let deleted: std::collections::HashSet<String> =
+                track.pending_deletes.drain(..).collect();
+            if let Some(m) = track.monitor.as_mut() {
+                for id in &deleted {
+                    m.delete_event(id);
+                }
+            }
+            changes.retain(|c| !deleted.contains(&c.event.id));
+            track.events.retain(|e| !deleted.contains(&e.id));
+        }
+        if let Some(msg) = problem_msg {
+            self.problem(msg);
+        }
+        self.monitor_changes(replay, &changes);
+        if !replay && self.monitor.rebuild {
+            let changes = self.monitor.rebuild_live(engine_now);
+            self.monitor_changes(false, &changes);
+        }
+        if replay == self.monitor.replay.is_some() {
+            self.emit_monitor_picks(false);
+        }
+        if let Some(r) = self.monitor.replay.as_mut().filter(|_| replay)
+            && r.finished()
+        {
+            r.phase = ReplayPhase::Done;
+        }
+    }
+
+    /// Adds an automatic event to the workspace as the current event,
+    /// unsaved and clean, or selects it when it is already there.
+    fn open_auto_event(&mut self, id: &str) {
+        let Some(auto) = self.monitor.find(id).cloned() else {
+            self.session.set_message(
+                MessageView::new("event.open_failed")
+                    .arg("name", id)
+                    .arg("text", format!("no automatic event {id}")),
+            );
+            self.emit_event();
+            return;
+        };
+        self.abandon_job();
+        let mut event = auto.event;
+        event.id = file_safe_id(&auto.id);
+        self.session.add_auto(&auto.id, event);
+        self.scope_to_current(None);
+        self.session
+            .set_message(MessageView::new("event.opened").arg("name", &auto.id));
+        self.event_replaced();
+    }
+
     fn emit(&mut self, event: EngineEvent) {
         if self.events.send(event).is_err() {
             self.quit = true;
@@ -2265,6 +3863,11 @@ impl Actor {
         let (dummy_analysis, _) = unbounded();
         drop(std::mem::replace(&mut self.analysis_tx, dummy_analysis));
         if let Some(thread) = self.analysis.take() {
+            let _ = thread.join();
+        }
+        let (dummy_monitor, _) = unbounded();
+        drop(std::mem::replace(&mut self.monitor_tx, dummy_monitor));
+        if let Some(thread) = self.monitor_thread.take() {
             let _ = thread.join();
         }
         let (dummy, _) = unbounded();
@@ -2383,13 +3986,30 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
         return;
     }
     let total = as_u32(instruments.len());
+    // The only count message: after it, each finished instrument's row
+    // message is its count (`on_station`'s counts, sent from several threads,
+    // could overtake one another and the rows).
     report(tx, job.id, "picking", 0, total);
     let index = StationIndex::new(job.stations);
-    let progress_tx = tx.clone();
     let id = job.id;
-    let on_station = move |done: usize, total: usize| {
-        report(&progress_tx, id, "picking", as_u32(done), as_u32(total));
+    let row_tx = tx.clone();
+    let row = move |station: &StationId, update: RowUpdate| {
+        let _ = row_tx.send(Msg::AnalysisRow {
+            id,
+            station: station.to_string(),
+            update,
+        });
     };
+    let on_start = |station: &StationId| row(station, RowUpdate::Started);
+    let on_position = |station: &StationId, t: Epoch| {
+        row(station, RowUpdate::ReadTo(t));
+        if !job.step_delay.is_zero() {
+            std::thread::sleep(job.step_delay);
+        }
+    };
+    let on_finish = |station: &StationId| row(station, RowUpdate::Done);
+    let on_failure =
+        |station: &StationId, error: &str| row(station, RowUpdate::Failed(error.to_string()));
     let picked = auto_pick_with(
         &picker,
         &instruments,
@@ -2400,8 +4020,12 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
             ..AutoPickConfig::default()
         },
         &PickControl {
-            on_station: Some(&on_station),
+            on_station: None,
             cancel: Some(&job.cancel),
+            on_start: Some(&on_start),
+            on_position: Some(&on_position),
+            on_finish: Some(&on_finish),
+            on_failure: Some(&on_failure),
         },
     );
     if picked.cancelled || job.cancel.load(Ordering::SeqCst) {
@@ -2413,64 +4037,101 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
         finish(tx, job.id, AnalysisResult::Cancelled);
         return;
     }
-    match associate_picks(picked.picks, &index, &job.velocity_dir) {
-        Ok(_) if job.cancel.load(Ordering::SeqCst) => {
-            finish(tx, job.id, AnalysisResult::Cancelled);
-        }
-        Ok(outcome) => finish(tx, job.id, AnalysisResult::Pick(Ok(outcome))),
-        Err(_) if job.cancel.load(Ordering::SeqCst) => {
-            finish(tx, job.id, AnalysisResult::Cancelled);
-        }
-        Err(message) => finish(tx, job.id, AnalysisResult::Pick(Err(message))),
-    }
-}
-
-fn associate_picks(
-    picks: Vec<Pick>,
-    stations: &StationIndex,
-    velocity_dir: &Path,
-) -> Result<AutoOutcome, MessageView> {
-    let total = picks.len();
-    if total == 0 {
-        return Ok(AutoOutcome {
-            picks,
-            rejected: 0,
-            events: 0,
-            start: None,
-        });
-    }
-    let model = ModelRegistry::new(velocity_dir)
-        .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
-        .map_err(error_text)?;
-    let (list, _) = assoc_stations(&picks, stations);
-    let cfg = AssocConfig::default().around_stations(&list, 1.0);
-    let found =
-        associate(&picks, stations, model.layered.as_ref(), None, &cfg).map_err(error_text)?;
-    let events = found.len();
-    let Some(best) = found.into_iter().max_by(|a, b| {
-        a.score
-            .total_cmp(&b.score)
-            .then(a.picks.len().cmp(&b.picks.len()))
-    }) else {
-        return Ok(AutoOutcome {
-            picks: Vec::new(),
-            rejected: total,
-            events: 0,
-            start: None,
-        });
+    let orig_workspace = job.workspace;
+    let mut workspace = orig_workspace.clone();
+    let window = AutoWindow {
+        t0: job.window.0,
+        t1: job.window.1,
+        channels: job.channels,
     };
-    let rejected = total.saturating_sub(best.picks.len());
-    Ok(AutoOutcome {
-        picks: best.picks,
-        rejected,
-        events,
-        start: Some(Hypocenter {
-            time: best.origin_time,
-            lat: best.lat,
-            lon: best.lon,
-            depth_km: best.depth_km,
-        }),
-    })
+    let locate = AutoLocateConfig::for_network(instruments.len());
+    let magnitude = MagnitudeConfig::default();
+    let ctx = AutoContext {
+        stations: &index,
+        model: &job.model,
+        traces: &job.traces,
+        locate: &locate,
+        magnitude: Some(&magnitude),
+        curves: None,
+        cancel: Some(&job.cancel),
+    };
+    let mut progress = |stage: &str, done: u32, total: u32| report(tx, id, stage, done, total);
+    let mut result = integrate(&mut workspace, picked.picks, &window, &ctx, &mut progress);
+    // Microseism fallback: on sparse networks (≤ 12 stations) when strong
+    // 1–2 Hz ocean microseism flattens a local earthquake under the default
+    // 1 Hz high-pass, re-run PhaseNet at 1.5 Hz / 0.2 threshold with a tight
+    // RMS gate (0.6 s, ≥ 5 phases, ≥ 3 stations) so real events are recovered
+    // without false positives on quiet noise.
+    if let Ok(Some(ref summary)) = result
+        && summary.events == 0
+        && instruments.len() <= 12
+        && !job.cancel.load(Ordering::SeqCst)
+        && let Picker::PhaseNet(pn) = picker.as_ref()
+    {
+        let fb_cfg = PhaseNetConfig {
+            high_pass_hz: 1.5,
+            p_threshold: 0.2,
+            s_threshold: 0.2,
+            ..pn.config().clone()
+        };
+        if let Ok(fb_pn) = pn.with_config(fb_cfg) {
+            let fb_picker = Picker::from(fb_pn);
+            let fb_picked = auto_pick_with(
+                &fb_picker,
+                &instruments,
+                Some(&index),
+                None,
+                &AutoPickConfig {
+                    keep_curves: true,
+                    ..AutoPickConfig::default()
+                },
+                &PickControl {
+                    cancel: Some(&job.cancel),
+                    ..PickControl::default()
+                },
+            );
+            if !fb_picked.cancelled && !job.cancel.load(Ordering::SeqCst) {
+                let mut fb_locate = AutoLocateConfig::for_network(instruments.len());
+                fb_locate.assoc.min_prob = 0.2;
+                fb_locate.gate.max_rms = 0.6;
+                let fb_curves = fb_picked.curves();
+                let mut fb_ws = orig_workspace;
+                let fb_ctx = AutoContext {
+                    stations: &index,
+                    model: &job.model,
+                    traces: &job.traces,
+                    locate: &fb_locate,
+                    magnitude: Some(&magnitude),
+                    curves: (!fb_curves.is_empty()).then_some(fb_curves.as_slice()),
+                    cancel: Some(&job.cancel),
+                };
+                if let Ok(Some(fb_summary)) =
+                    integrate(&mut fb_ws, fb_picked.picks, &window, &fb_ctx, &mut progress)
+                    && fb_summary.events > 0
+                {
+                    workspace = fb_ws;
+                    result = Ok(Some(fb_summary));
+                }
+            }
+        }
+    }
+    if job.cancel.load(Ordering::SeqCst) {
+        finish(tx, id, AnalysisResult::Cancelled);
+        return;
+    }
+    match result {
+        Ok(Some(summary)) => finish(
+            tx,
+            id,
+            AnalysisResult::Pick(Ok(AutoOutcome { workspace, summary })),
+        ),
+        Ok(None) => finish(tx, id, AnalysisResult::Cancelled),
+        Err(text) => finish(
+            tx,
+            id,
+            AnalysisResult::Pick(Err(MessageView::new("event.error").arg("text", text))),
+        ),
+    }
 }
 
 fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
@@ -2642,27 +4303,69 @@ fn sort_unique(nslcs: &mut Vec<Nslc>) {
     nslcs.dedup();
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
-}
+/// Builds station metadata for offline MiniSEED channels from live fallback
+/// stations, bundled `GDMSstations.csv`, and placeholder stations for unknown
+/// codes so every imported channel renders and is selectable.
+fn build_offline_stations(
+    channels: &[Nslc],
+    rates: &HashMap<Nslc, f64>,
+    hints: &[Station],
+) -> Vec<Station> {
+    let gdms_raw = qn_pipeline::stations::parse_station_csv(crate::assets::GDMS_STATIONS_CSV, None)
+        .unwrap_or_default();
+    let gdms_tw =
+        qn_pipeline::stations::parse_station_csv(crate::assets::GDMS_STATIONS_CSV, Some("TW"))
+            .unwrap_or_default();
 
-/// Adds the other streamed components of each channel's instrument. The rows on
-/// screen are usually verticals only, but picking S and computing ML need the
-/// horizontals as well.
-fn with_all_components(channels: Vec<Nslc>, streams: &[Nslc]) -> Vec<Nslc> {
-    let mut out = channels.clone();
-    for channel in &channels {
-        for stream in streams {
-            let same_instrument = stream.net == channel.net
-                && stream.sta == channel.sta
-                && stream.loc == channel.loc
-                && stream.cha.get(..2) == channel.cha.get(..2);
-            if same_instrument && !out.contains(stream) {
-                out.push(stream.clone());
+    let mut by_sta: std::collections::BTreeMap<StationId, Station> =
+        std::collections::BTreeMap::new();
+    for nslc in channels {
+        let sid = nslc.station_id();
+        let entry = by_sta.entry(sid.clone()).or_insert_with(|| {
+            let matched = hints
+                .iter()
+                .find(|s| s.id == sid)
+                .or_else(|| gdms_raw.iter().find(|s| s.id == sid))
+                .or_else(|| gdms_tw.iter().find(|s| s.id == sid))
+                .or_else(|| gdms_raw.iter().find(|s| s.id.sta == sid.sta));
+            match matched {
+                Some(s) => Station {
+                    id: sid.clone(),
+                    lat: s.lat,
+                    lon: s.lon,
+                    elev_m: s.elev_m,
+                    name: s.name.clone(),
+                    channels: s.channels.clone(),
+                },
+                None => Station {
+                    id: sid.clone(),
+                    lat: f64::NAN,
+                    lon: f64::NAN,
+                    elev_m: 0.0,
+                    name: String::new(),
+                    channels: Vec::new(),
+                },
             }
+        });
+        let rate = rates.get(nslc).copied().unwrap_or(100.0);
+        if !entry
+            .channels
+            .iter()
+            .any(|c| c.loc == nslc.loc && c.cha == nslc.cha)
+        {
+            entry.channels.push(ChannelInfo {
+                loc: nslc.loc.clone(),
+                cha: nslc.cha.clone(),
+                rate,
+                ..ChannelInfo::default()
+            });
         }
     }
-    out
+    by_sta.into_values().collect()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// Seconds of arrivals behind the reported packet rate. A 20 Hz channel's
@@ -2710,38 +4413,6 @@ mod tests {
             end,
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn analysing_a_vertical_also_brings_its_horizontals() {
-        let streams = vec![
-            Nslc::new("TW", "NACB", "", "BHE"),
-            Nslc::new("TW", "NACB", "", "BHN"),
-            Nslc::new("TW", "NACB", "", "BHZ"),
-            Nslc::new("TW", "SSLB", "", "BHE"),
-            Nslc::new("IU", "TATO", "00", "BH1"),
-            Nslc::new("IU", "TATO", "00", "BH2"),
-            Nslc::new("IU", "TATO", "00", "BHZ"),
-            Nslc::new("IU", "TATO", "10", "BH1"),
-        ];
-        let got = with_all_components(
-            vec![
-                Nslc::new("TW", "NACB", "", "BHZ"),
-                Nslc::new("IU", "TATO", "00", "BHZ"),
-            ],
-            &streams,
-        );
-        assert_eq!(
-            got,
-            vec![
-                Nslc::new("TW", "NACB", "", "BHZ"),
-                Nslc::new("IU", "TATO", "00", "BHZ"),
-                Nslc::new("TW", "NACB", "", "BHE"),
-                Nslc::new("TW", "NACB", "", "BHN"),
-                Nslc::new("IU", "TATO", "00", "BH1"),
-                Nslc::new("IU", "TATO", "00", "BH2"),
-            ]
-        );
     }
 
     #[test]

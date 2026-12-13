@@ -58,6 +58,7 @@ pub mod magnitude;
 pub mod models;
 pub mod mseed_export;
 pub mod quakeml;
+pub mod realtime;
 pub mod resp;
 pub mod stations;
 pub mod workflow;

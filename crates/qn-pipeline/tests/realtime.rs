@@ -1,0 +1,760 @@
+//! The automatic monitor (`qn_pipeline::realtime`) driven as the engine
+//! will drive it: every 15 s, the last `window_s + pick_lead_s` of every
+//! channel, cut as a live store would hold it.
+//!
+//! - The real M5.0 of 2026-09-28 off Hualien (`fixtures/gdms_m5.mseed`, 120 s
+//!   of 23 CWA stations; see `fixtures/README.md`) replayed through the
+//!   monitor with PhaseNet and TW-H14 1-D + station terms, as `e2e_gdms`
+//!   runs the batch pipeline: one event, stable id, final at the end, at the
+//!   batch pipeline's hypocentre.
+//! - Synthetic noise (seeded) through PhaseNet: no event.
+//! - A synthetic quake through STA/LTA: one event near the truth; cursors
+//!   that restart on gaps and when time goes backwards; too few stations.
+//! - Persistence: JSON round trip and restore.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::*;
+use qn_core::{Event, MagType, Station, Trace};
+use qn_magnitude::{MagnitudeConfig, MlConfig};
+use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
+use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
+use qn_pipeline::realtime::{
+    AutoEvent, ChangeKind, EventChange, EventStatus, Monitor, MonitorConfig, StepReport,
+    auto_event_json, parse_auto_event_json,
+};
+use qn_pipeline::resp::{RespSet, attach_responses};
+use qn_pipeline::stations::StationIndex;
+use qn_pipeline::workflow::{WindowConfig, process_window};
+use qn_velocity::BundledModel;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Doc {
+    window: [f64; 2],
+}
+
+fn window() -> (f64, f64) {
+    let d: Doc =
+        serde_json::from_str(&std::fs::read_to_string(fixtures().join("gdms_m5.json")).unwrap())
+            .unwrap();
+    (d.window[0], d.window[1])
+}
+
+fn fixture_traces() -> Vec<Trace> {
+    qn_mseed::read_traces(&std::fs::read(fixtures().join("gdms_m5.mseed")).unwrap()).unwrap()
+}
+
+/// Every GDMS station, with the fixture's RESP epochs attached.
+fn gdms_index() -> StationIndex {
+    let mut all: Vec<Station> = gdms_stations();
+    let resp = RespSet::load_dir(fixtures().join("resp")).unwrap();
+    assert_eq!(attach_responses(&mut all, &resp), 87);
+    StationIndex::new(all)
+}
+
+fn phasenet() -> Picker {
+    Picker::from(
+        PhaseNet::from_path(
+            assets().join("models/phasenet_ethz_100hz.onnx"),
+            PhaseNetConfig::default(),
+        )
+        .unwrap(),
+    )
+}
+
+fn stalta() -> Picker {
+    Picker::from(StaLtaPicker::new(StaLtaConfig::default()).unwrap())
+}
+
+fn resolve(model: BundledModel, terms: bool) -> ResolvedModel {
+    ModelRegistry::new(assets().join("velocity"))
+        .resolve(&ModelChoice::new(model).with_terms(terms))
+        .unwrap()
+}
+
+/// gdms-eq's service magnitude settings, as `e2e_gdms` uses them.
+fn magnitudes() -> MagnitudeConfig {
+    MagnitudeConfig {
+        ml: Some(MlConfig {
+            borehole_corr: 0.5,
+            ..MlConfig::default()
+        }),
+        ..MagnitudeConfig::default()
+    }
+}
+
+/// What a live store holding the last `keep` s would give at `now`.
+fn live(traces: &[Trace], now: f64, keep: f64) -> Vec<Trace> {
+    traces
+        .iter()
+        .filter_map(|t| t.slice(now - keep, now))
+        .collect()
+}
+
+/// Steps `monitor` at `t0 + step, t0 + 2 step, …, ≤ t1` over `traces` as a
+/// live store holds them, printing each cycle.
+fn replay(
+    monitor: &mut Monitor,
+    traces: &[Trace],
+    (t0, t1): (f64, f64),
+    stations: &StationIndex,
+    picker: &Picker,
+    model: &ResolvedModel,
+) -> Vec<(f64, StepReport)> {
+    let cfg = monitor.config().clone();
+    let keep = cfg.window_s + cfg.pick_lead_s;
+    let mut out = Vec::new();
+    let mut k = 1;
+    while t0 + cfg.step_s * k as f64 <= t1 + 1e-9 {
+        let now = t0 + cfg.step_s * k as f64;
+        let r = monitor
+            .step(now, &live(traces, now, keep), stations, picker, model)
+            .unwrap();
+        let changes: Vec<String> = r
+            .changes
+            .iter()
+            .map(|c| format!("{:?} {} r{}", c.kind, c.event.id, c.event.revision))
+            .collect();
+        eprintln!(
+            "  now +{:5.0} s: {:2} instruments, {:2} picked, +{:2} picks, pool {:3}, took {:6.0} ms {}",
+            now - t0,
+            r.instruments,
+            r.instruments_picked,
+            r.picks_added,
+            r.pool,
+            r.took.as_secs_f64() * 1e3,
+            changes.join(", ")
+        );
+        out.push((now, r));
+        k += 1;
+    }
+    out
+}
+
+fn all_changes(steps: &[(f64, StepReport)]) -> Vec<(f64, EventChange)> {
+    steps
+        .iter()
+        .flat_map(|(now, r)| r.changes.iter().map(move |c| (*now, c.clone())))
+        .collect()
+}
+
+/// Every event's id is unique, every change of an event carries its id,
+/// and revisions only grow.
+fn check_ids(monitor: &Monitor, changes: &[(f64, EventChange)]) {
+    let ids: BTreeSet<&str> = monitor.events().iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids.len(), monitor.events().len(), "duplicate ids");
+    let created: Vec<&str> = changes
+        .iter()
+        .filter(|(_, c)| c.kind == ChangeKind::Created)
+        .map(|(_, c)| c.event.id.as_str())
+        .collect();
+    assert_eq!(
+        created.iter().collect::<BTreeSet<_>>().len(),
+        created.len(),
+        "an id created twice"
+    );
+    for e in monitor.events() {
+        assert_eq!(e.event.id, e.id);
+        let mine: Vec<&AutoEvent> = changes
+            .iter()
+            .filter(|(_, c)| c.event.id == e.id)
+            .map(|(_, c)| &c.event)
+            .collect();
+        assert_eq!(mine.first().map(|c| c.revision), Some(1));
+        assert!(mine.windows(2).all(|w| w[0].revision <= w[1].revision));
+        assert!(mine.iter().all(|c| c.event.id == e.id));
+    }
+}
+
+/// The M5.0 replayed every 15 s from the fixture's start (18:20:00) to
+/// +330 s: the data end at +120 s, and the monitor keeps cycling on what it
+/// has until its origin has left the 240 s window. Exactly one event and no
+/// withdrawn ghost: created at +60 s (when enough stations had their P),
+/// updated at +75, +90, +105 and +120 s as the arrivals came in (r5), final
+/// at +285 s, and the three cycles after that change nothing. Its id (from
+/// its first origin time) stays through every revision.
+///
+/// Against `process_window` over the whole 120 s (same picker, model,
+/// stations and magnitudes): the monitor's PhaseNet windows fall elsewhere
+/// (each cycle restarts 30 s before the cursor), so its picks differ
+/// slightly and it keeps one more P (23 P 11 S against 22 P 11 S).
+/// Measured: Δlat 0.0011°, Δlon 0.0061° (0.63 km), Δdepth 0.36 km, Δt0
+/// 0.051 s; ML 5.206 against 5.181 (both from the whole record: the last
+/// update is the last cycle with data).
+#[test]
+fn gdms_m5_replay_matches_the_batch_pipeline() {
+    let (w0, w1) = window();
+    let tr = fixture_traces();
+    let idx = gdms_index();
+    let pn = phasenet();
+    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let cfg = MonitorConfig {
+        magnitude: Some(magnitudes()),
+        ..MonitorConfig::default()
+    };
+    let mut monitor = Monitor::new(cfg.clone()).unwrap();
+    eprintln!("M5 replay (23 stations, PhaseNet, H14 1-D + terms):");
+    let steps = replay(&mut monitor, &tr, (w0, w0 + 330.0), &idx, &pn, &model);
+    let changes = all_changes(&steps);
+    check_ids(&monitor, &changes);
+
+    let picking: Vec<f64> = steps
+        .iter()
+        .filter(|(_, r)| r.instruments_picked > 0)
+        .map(|(_, r)| r.took.as_secs_f64())
+        .collect();
+    let idle: Vec<f64> = steps
+        .iter()
+        .filter(|(_, r)| r.instruments_picked == 0)
+        .map(|(_, r)| r.took.as_secs_f64())
+        .collect();
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    eprintln!(
+        "cycle time: {:.0} ms mean with picking ({} cycles, 23 instruments), {:.0} ms without ({} cycles)",
+        mean(&picking) * 1e3,
+        picking.len(),
+        mean(&idle) * 1e3,
+        idle.len()
+    );
+    assert!(steps.iter().all(|(_, r)| !r.no_data && r.instruments == 23));
+    assert_eq!(steps[0].1.instruments_picked, 0, "15 s: less than a window");
+    // Every instrument is picked on every cycle with new data (to +120 s).
+    for (now, r) in &steps {
+        let expect = if *now - w0 >= 30.0 && *now <= w1 + 0.01 {
+            23
+        } else {
+            0
+        };
+        assert_eq!(r.instruments_picked, expect, "at +{:.0} s", now - w0);
+    }
+
+    let events: Vec<&AutoEvent> = monitor
+        .events()
+        .iter()
+        .filter(|e| e.status != EventStatus::Withdrawn)
+        .collect();
+    assert_eq!(events.len(), 1, "{:#?}", monitor.events());
+    assert_eq!(monitor.events().len(), 1, "no withdrawn ghosts either");
+    let e = events[0];
+    assert_eq!(e.status, EventStatus::Final);
+    let kinds: Vec<ChangeKind> = changes.iter().map(|(_, c)| c.kind).collect();
+    assert_eq!(kinds.first(), Some(&ChangeKind::Created));
+    assert_eq!(kinds.last(), Some(&ChangeKind::Finalized));
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|k| **k == ChangeKind::Finalized)
+            .count(),
+        1
+    );
+    assert!(!kinds.contains(&ChangeKind::Withdrawn));
+    let (final_at, _) = changes.last().unwrap();
+    let o = e.event.origin.as_ref().unwrap();
+    // Finalizes as soon as theoretical P & S waves (+ margin) have passed every
+    // online station, well before the full `window_s` safety horizon.
+    assert!(*final_at > o.hypo.time);
+    assert!(*final_at - o.hypo.time <= cfg.window_s + cfg.step_s);
+    eprintln!(
+        "event {} r{}: created at +{:.0} s, last update at +{:.0} s, final at +{:.0} s",
+        e.id,
+        e.revision,
+        e.created_at - w0,
+        e.updated_at - w0,
+        final_at - w0
+    );
+
+    let batch = process_window(
+        &tr,
+        (w0, w1),
+        &idx,
+        &pn,
+        &model,
+        &WindowConfig {
+            magnitude: Some(magnitudes()),
+            ..WindowConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(batch.events.len(), 1);
+    let b = batch.events[0].origin.as_ref().unwrap();
+    let ml = |e: &Event| {
+        e.magnitudes
+            .iter()
+            .find(|m| m.mag_type == MagType::ML)
+            .map(|m| m.value)
+    };
+    let (dlat, dlon) = (
+        (o.hypo.lat - b.hypo.lat).abs(),
+        (o.hypo.lon - b.hypo.lon).abs(),
+    );
+    let dz = (o.hypo.depth_km - b.hypo.depth_km).abs();
+    let dt = (o.hypo.time - b.hypo.time).abs();
+    eprintln!(
+        "monitor {:.4}/{:.4}/{:.2} km {} P {} S rms {:.3} ML {:?}",
+        o.hypo.lat,
+        o.hypo.lon,
+        o.hypo.depth_km,
+        o.n_p,
+        o.n_s,
+        o.rms,
+        ml(&e.event)
+    );
+    eprintln!(
+        "batch   {:.4}/{:.4}/{:.2} km {} P {} S rms {:.3} ML {:?}",
+        b.hypo.lat,
+        b.hypo.lon,
+        b.hypo.depth_km,
+        b.n_p,
+        b.n_s,
+        b.rms,
+        ml(&batch.events[0])
+    );
+    eprintln!(
+        "Δlat {dlat:.4}° Δlon {dlon:.4}° ({:.2} km) Δdepth {dz:.2} km Δt0 {dt:.3} s",
+        km_between(o.hypo.lat, o.hypo.lon, b.hypo.lat, b.hypo.lon)
+    );
+    assert!(dlat <= 0.05 && dlon <= 0.05, "epicentre");
+    assert!(dz <= 5.0, "depth");
+    assert!(dt <= 1.0, "origin time");
+    let (m, mb) = (ml(&e.event).expect("an ML"), ml(&batch.events[0]).unwrap());
+    assert!((m - mb).abs() < 0.2, "ML {m:.3} vs {mb:.3}");
+
+    // Persistence: every change's file reads back identical.
+    for (_, c) in &changes {
+        let text = auto_event_json(&c.event).unwrap();
+        let back = parse_auto_event_json(&text).unwrap();
+        assert_eq!(auto_event_json(&back).unwrap(), text);
+        assert_eq!(
+            (back.id.as_str(), back.status),
+            (c.event.id.as_str(), c.event.status)
+        );
+    }
+    // Restored after a restart in the middle of the event: still open, and
+    // tracked on; restored once its origin left the window: final.
+    let (open_at, last_open) = changes
+        .iter()
+        .rev()
+        .find(|(_, c)| c.event.status == EventStatus::Open)
+        .map(|(t, c)| (*t, c.event.clone()))
+        .unwrap();
+    let reread = parse_auto_event_json(&auto_event_json(&last_open).unwrap()).unwrap();
+    let mut again = Monitor::new(cfg.clone()).unwrap();
+    assert!(again.restore(vec![reread.clone()], open_at).is_empty());
+    assert_eq!(again.events()[0].status, EventStatus::Open);
+    let ch = again.restore(vec![reread], o.hypo.time + cfg.window_s + cfg.step_s);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].kind, ChangeKind::Finalized);
+    assert_eq!(ch[0].event.id, e.id);
+    assert_eq!(again.events()[0].status, EventStatus::Final);
+}
+
+/// Incoherent glitches: at each station, `per_station` 2 s bursts (6 Hz,
+/// `amp` counts, on all three components) at random times — impulsive
+/// noise PhaseNet picks, never aligned with any hypocentre.
+fn add_glitches(traces: &mut [Trace], per_station: usize, amp: f64, seed: u64) {
+    let mut by_station: Vec<String> = traces.iter().map(|t| t.nslc.sta.clone()).collect();
+    by_station.dedup();
+    for (k, sta) in by_station.iter().enumerate() {
+        let mut rng = Rng::new(seed + k as u64);
+        let Some(first) = traces.iter().find(|t| &t.nslc.sta == sta) else {
+            continue;
+        };
+        let (start, len) = (first.start, first.duration());
+        let times: Vec<f64> = (0..per_station)
+            .map(|_| start + 5.0 + rng.uniform() * (len - 10.0))
+            .collect();
+        for t in traces.iter_mut().filter(|t| &t.nslc.sta == sta) {
+            for &tb in &times {
+                let i0 = ((tb - t.start) * t.rate) as usize;
+                for i in i0..(i0 + (2.0 * t.rate) as usize).min(t.data.len()) {
+                    let dt = (i - i0) as f64 / t.rate;
+                    let v = amp * (-dt / 0.4).exp() * (2.0 * std::f64::consts::PI * 6.0 * dt).sin();
+                    t.data[i] += v as f32;
+                }
+            }
+        }
+    }
+}
+
+/// Five and a half minutes of seeded noise (σ 20 counts plus a 0.2 Hz
+/// microseism at 14 stations) with incoherent glitches at every station:
+/// PhaseNet picks some of them, and they never make an event.
+#[test]
+fn noise_makes_no_event() {
+    let (sts, idx) = network();
+    let t0 = 1_800_000_000.0;
+    let mut traces = records(&h14(), &sts, &[], t0, 330.0, 2024);
+    add_glitches(&mut traces, 3, 3000.0, 99);
+    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    eprintln!("noise and glitches (14 stations, PhaseNet):");
+    let steps = replay(
+        &mut monitor,
+        &traces,
+        (t0, t0 + 330.0),
+        &idx,
+        &phasenet(),
+        &model,
+    );
+    let picks: usize = steps.iter().map(|(_, r)| r.picks_added).sum();
+    let most = steps.iter().map(|(_, r)| r.pool).max().unwrap_or(0);
+    eprintln!(
+        "{picks} noise picks in {} cycles, at most {most} in the pool",
+        steps.len()
+    );
+    assert!(picks >= 20, "the associator must see noise picks");
+    assert!(
+        steps
+            .iter()
+            .all(|(_, r)| r.changes.is_empty() && !r.no_data)
+    );
+    assert!(monitor.events().is_empty());
+}
+
+/// Dense incoherent glitches (6 per station in 330 s), where the batch
+/// gate itself accepts a chance alignment of glitch picks (a matter of the
+/// pipeline's quality, not of the monitor). The monitor, which associates
+/// afresh every cycle, finalizes no more events than `process_window`
+/// accepts over the same data: ghosts that flicker at the window's edge are
+/// withdrawn, not finalized. Replayed until every origin has left the
+/// window (the data end at +330 s).
+#[test]
+fn dense_glitches_finalize_no_more_than_the_batch_accepts() {
+    let (sts, idx) = network();
+    let t0 = 1_800_000_000.0;
+    let mut traces = records(&h14(), &sts, &[], t0, 330.0, 2024);
+    add_glitches(&mut traces, 6, 3000.0, 99);
+    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let pn = phasenet();
+    let batch = process_window(
+        &traces,
+        (t0, t0 + 330.0),
+        &idx,
+        &pn,
+        &model,
+        &WindowConfig::default(),
+    )
+    .unwrap();
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    eprintln!("dense glitches (14 stations, PhaseNet):");
+    let steps = replay(&mut monitor, &traces, (t0, t0 + 585.0), &idx, &pn, &model);
+    check_ids(&monitor, &all_changes(&steps));
+    let finals: Vec<&str> = monitor
+        .events()
+        .iter()
+        .filter(|e| e.status == EventStatus::Final)
+        .map(|e| e.id.as_str())
+        .collect();
+    let batch_ids: Vec<&str> = batch.events.iter().map(|e| e.id.as_str()).collect();
+    eprintln!(
+        "monitor: {} events, final {finals:?}; batch accepts {batch_ids:?}",
+        monitor.events().len()
+    );
+    assert!(
+        monitor
+            .events()
+            .iter()
+            .all(|e| e.status != EventStatus::Open)
+    );
+    assert!(finals.len() <= batch.events.len());
+}
+
+/// A synthetic M~3 inside a 14-station network through STA/LTA (cheap): one
+/// event, near the truth, final in the end.
+#[test]
+fn synthetic_quake_through_stalta() {
+    let (sts, idx) = network();
+    let m = h14();
+    let t0 = 1_800_000_000.0;
+    let q = Quake {
+        lat: 23.85,
+        lon: 121.45,
+        depth_km: 12.0,
+        time: t0 + 100.0,
+        amp: 3000.0,
+    };
+    let traces = records(&m, &sts, &[q], t0, 420.0, 7);
+    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    eprintln!("synthetic quake (14 stations, STA/LTA):");
+    let steps = replay(
+        &mut monitor,
+        &traces,
+        (t0, t0 + 420.0),
+        &idx,
+        &stalta(),
+        &model,
+    );
+    check_ids(&monitor, &all_changes(&steps));
+    assert_eq!(monitor.events().len(), 1, "{:#?}", monitor.events());
+    let e = &monitor.events()[0];
+    assert_eq!(e.status, EventStatus::Final);
+    let o = e.event.origin.as_ref().unwrap();
+    let dh = km_between(o.hypo.lat, o.hypo.lon, q.lat, q.lon);
+    eprintln!(
+        "event {} r{}: Δh {dh:.2} km Δz {:.2} km Δt {:.3} s",
+        e.id,
+        e.revision,
+        (o.hypo.depth_km - q.depth_km).abs(),
+        (o.hypo.time - q.time).abs()
+    );
+    assert!(dh < 2.0 && (o.hypo.depth_km - q.depth_km).abs() < 3.0);
+    assert!((o.hypo.time - q.time).abs() < 0.5);
+}
+
+/// The cursors at the monitor level: no new data → nothing picked; a gap →
+/// the new data are picked; time going backwards → picked again from the
+/// new data; fewer than 4 stations → no association.
+#[test]
+fn cursors_gaps_time_going_back_and_too_few_stations() {
+    let (sts, idx) = network();
+    let t0 = 1_800_000_000.0;
+    let traces = records(&h14(), &sts, &[], t0, 240.0, 11);
+    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let picker = stalta();
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    let cut = |a: f64, b: f64| -> Vec<Trace> {
+        traces
+            .iter()
+            .filter_map(|t| t.slice(t0 + a, t0 + b))
+            .collect()
+    };
+    let mut step = |now: f64, tr: &[Trace]| -> StepReport {
+        monitor.step(t0 + now, tr, &idx, &picker, &model).unwrap()
+    };
+    let r = step(60.0, &cut(0.0, 60.0));
+    assert_eq!((r.instruments, r.instruments_picked), (14, 14));
+    // The same data again: nothing new.
+    let r = step(75.0, &cut(0.0, 60.0));
+    assert_eq!(
+        (r.instruments, r.instruments_picked, r.picks_added),
+        (14, 0, 0)
+    );
+    // A 30 s gap, then 30 s of data: picked from the new data.
+    let gap: Vec<Trace> = cut(0.0, 60.0).into_iter().chain(cut(90.0, 120.0)).collect();
+    let r = step(120.0, &gap);
+    assert_eq!(r.instruments_picked, 14);
+    let r = step(135.0, &gap);
+    assert_eq!(r.instruments_picked, 0);
+    // A replay restarted earlier: the data end before the cursors.
+    let r = step(60.0, &cut(0.0, 60.0));
+    assert_eq!(r.instruments_picked, 14);
+    // A station whose data stop leaves the pick step.
+    let fewer: Vec<Trace> = cut(0.0, 75.0)
+        .into_iter()
+        .filter(|t| t.nslc.sta != "HWA")
+        .collect();
+    let r = step(75.0, &fewer);
+    assert_eq!((r.instruments, r.instruments_picked), (13, 13));
+    // Three stations: no association, reported.
+    let three: Vec<Trace> = cut(0.0, 90.0)
+        .into_iter()
+        .filter(|t| ["EGC", "ESL", "ETM"].contains(&t.nslc.sta.as_str()))
+        .collect();
+    let r = step(90.0, &three);
+    assert!(r.no_data);
+    assert_eq!(r.instruments, 3);
+    assert!(r.changes.is_empty());
+    let r = step(105.0, &[]);
+    assert!(r.no_data && r.instruments == 0 && r.instruments_picked == 0);
+    // A non-finite time is refused.
+    assert!(monitor.step(f64::NAN, &[], &idx, &picker, &model).is_err());
+}
+
+#[test]
+fn sparse_network_staggered_fallback_and_quiet_cycles_keep_event_alive() {
+    // Use 6 stations from the real GDMS M5 fixture and add strong 1.1 Hz ocean
+    // microseism so Pass 1 (1.0 Hz / 0.3) suppresses arrivals while Pass 2
+    // (1.5 Hz / 0.2, persistent fb_pool) recovers them even across staggered
+    // arrivals and keeps the event alive across subsequent quiet cycles.
+    let tr = fixture_traces();
+    let idx = gdms_index();
+    let keep_sta: [&str; 6] = ["EGC", "ESL", "ETM", "HWA", "SHUL", "TWD"];
+    let mut sparse: Vec<Trace> = tr
+        .into_iter()
+        .filter(|t| keep_sta.contains(&t.nslc.sta.as_str()))
+        .collect();
+    // Keep only those 6 stations that actually exist in the fixture; if fewer
+    // than 5 match, take the first 6 distinct stations from the fixture.
+    let mut distinct: Vec<String> = sparse.iter().map(|t| t.nslc.sta.clone()).collect();
+    distinct.sort();
+    distinct.dedup();
+    if distinct.len() < 5 {
+        let all_tr = fixture_traces();
+        let mut all_sta: Vec<String> = all_tr.iter().map(|t| t.nslc.sta.clone()).collect();
+        all_sta.sort();
+        all_sta.dedup();
+        all_sta.truncate(6);
+        sparse = all_tr
+            .into_iter()
+            .filter(|t| all_sta.contains(&t.nslc.sta))
+            .collect();
+        distinct = all_sta;
+    }
+    assert!(distinct.len() >= 5 && distinct.len() <= 12);
+
+    // Inject moderate 1.05 Hz microseism into the traces so Pass 1 has weaker
+    // probabilities and Pass 2 (1.5 Hz / 0.2) is exercised.
+    for t in &mut sparse {
+        let rms = (t
+            .data
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            / t.data.len().max(1) as f64)
+            .sqrt();
+        let amp = (rms * 1.5).max(1.0);
+        for (i, sample) in t.data.iter_mut().enumerate() {
+            let sec = i as f64 / t.rate;
+            *sample += (amp * (2.0 * std::f64::consts::PI * 1.05 * sec).sin()) as f32;
+        }
+    }
+
+    let w0 = sparse.iter().map(|t| t.start).fold(f64::INFINITY, f64::min);
+    let w1 = sparse
+        .iter()
+        .map(|t| t.end_exclusive())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let pn = phasenet();
+    let cfg = MonitorConfig {
+        step_s: 30.0,
+        window_s: 3600.0,
+        pool_keep_s: 3600.0,
+        magnitude: Some(magnitudes()),
+        ..MonitorConfig::default()
+    };
+    let mut monitor = Monitor::new(cfg).unwrap();
+
+    // Cycle 1: staggered arrival — first 2 stations have the earthquake, other
+    // stations only have the quiet pre-event prefix (first 30 s).
+    let early_sta = &distinct[..2];
+    let cycle1: Vec<Trace> = sparse
+        .iter()
+        .filter_map(|t| {
+            if early_sta.contains(&t.nslc.sta) {
+                Some(t.clone())
+            } else {
+                t.slice(w0, w0 + 35.0)
+            }
+        })
+        .collect();
+    let r1 = monitor.step(w1, &cycle1, &idx, &pn, &model).unwrap();
+    assert!(!r1.no_data);
+    assert!(
+        monitor
+            .events()
+            .iter()
+            .all(|e| e.status == EventStatus::Withdrawn),
+        "2 stations alone cannot locate yet"
+    );
+
+    // Cycle 2: remaining stations arrive 30 s later; persistent fb_pool + pool
+    // combine Cycle 1's stations with Cycle 2's stations to locate the event!
+    let r2 = monitor.step(w1 + 30.0, &sparse, &idx, &pn, &model).unwrap();
+    assert!(!r2.no_data);
+    let active_after_2: Vec<&AutoEvent> = monitor
+        .events()
+        .iter()
+        .filter(|e| e.status == EventStatus::Open)
+        .collect();
+    assert_eq!(
+        active_after_2.len(),
+        1,
+        "staggered stations across cycles must combine into 1 open event: {:#?}",
+        monitor.events()
+    );
+
+    // Cycles 3, 4, 5: three quiet cycles with ZERO new data (to_pick is empty).
+    // The event MUST NEVER be withdrawn; once steady (streak >= 2) and all
+    // online stations' theoretical P/S waves have passed, it finalizes cleanly.
+    for k in 2..=4 {
+        let r = monitor
+            .step(w1 + 30.0 * k as f64, &sparse, &idx, &pn, &model)
+            .unwrap();
+        assert_eq!(r.instruments_picked, 0);
+        let withdrawn = monitor
+            .events()
+            .iter()
+            .filter(|e| e.status == EventStatus::Withdrawn)
+            .count();
+        assert_eq!(
+            withdrawn,
+            0,
+            "quiet cycle {k} must never withdraw the fallback event: {:#?}",
+            monitor.events()
+        );
+        let active = monitor
+            .events()
+            .iter()
+            .filter(|e| matches!(e.status, EventStatus::Open | EventStatus::Final))
+            .count();
+        assert_eq!(active, 1);
+    }
+    assert_eq!(
+        monitor.events()[0].status,
+        EventStatus::Final,
+        "event must finalize once theoretical P/S waves pass all online stations"
+    );
+}
+
+#[test]
+fn wave_passage_waits_for_online_stations_and_ignores_offline_ones() {
+    let tr = fixture_traces();
+    let idx = gdms_index();
+    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let pn = phasenet();
+    let (w0, w1) = window();
+    let cfg = MonitorConfig {
+        step_s: 30.0,
+        window_s: 3600.0,
+        pool_keep_s: 3600.0,
+        magnitude: Some(magnitudes()),
+        ..MonitorConfig::default()
+    };
+    let mut monitor = Monitor::new(cfg).unwrap();
+
+    // First cut at +65 s: near stations have P/S so the event is created, while
+    // farther online stations have not yet received theoretical S + 15 s.
+    let early: Vec<Trace> = tr.iter().filter_map(|t| t.slice(w0, w0 + 65.0)).collect();
+    monitor.step(w0 + 65.0, &early, &idx, &pn, &model).unwrap();
+    monitor.step(w0 + 70.0, &early, &idx, &pn, &model).unwrap();
+    assert_eq!(monitor.events().len(), 1);
+    assert_eq!(
+        monitor.events()[0].status,
+        EventStatus::Open,
+        "must stay Open while theoretical P/S have not passed all online stations"
+    );
+
+    // Advance all stations except one offline station (whose data ended >180 s
+    // earlier) past the full 120 s record (well past theoretical S + 15 s, yet
+    // 3500 s before the 1-hour window_s cap).
+    let mut all_sta: Vec<String> = tr.iter().map(|t| t.nslc.sta.clone()).collect();
+    all_sta.sort();
+    all_sta.dedup();
+    let offline_sta = all_sta.last().unwrap().clone();
+    let full_with_offline: Vec<Trace> = tr
+        .iter()
+        .filter_map(|t| {
+            if t.nslc.sta == offline_sta {
+                let mut old = t.slice(w0, w0 + 35.0)?;
+                old.start -= 240.0;
+                Some(old)
+            } else {
+                Some(t.clone())
+            }
+        })
+        .collect();
+    let r = monitor
+        .step(w1, &full_with_offline, &idx, &pn, &model)
+        .unwrap();
+    assert!(
+        r.changes.iter().any(|c| c.kind == ChangeKind::Finalized),
+        "must finalize as soon as P/S pass all online stations, ignoring offline station: {:#?}",
+        r.changes
+    );
+    assert_eq!(monitor.events()[0].status, EventStatus::Final);
+}

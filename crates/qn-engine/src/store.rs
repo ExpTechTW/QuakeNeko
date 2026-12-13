@@ -309,6 +309,11 @@ pub struct ChannelStore {
     next_id: u64,
     /// Rules for coverage, eviction, and the default scheduler.
     policy: FetchLimits,
+    /// Extra live retention protected from eviction for the auto monitor's
+    /// rolling window (e.g. 3660 s when the 1-hour monitor is active).
+    monitor_keep_secs: f64,
+    /// Offline file mode: never evict imported samples and never wait on archive fetches.
+    offline: bool,
 }
 
 impl Default for ChannelStore {
@@ -327,7 +332,32 @@ impl ChannelStore {
             attempts: HashMap::new(),
             next_id: 1,
             policy: FetchLimits::default(),
+            monitor_keep_secs: 0.0,
+            offline: false,
         }
+    }
+
+    /// Enables or disables offline file mode (disables eviction and archive-pending waits).
+    pub fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
+    }
+
+    /// Drops all stored waveforms, in-flight marks, and backoff state.
+    pub fn clear(&mut self) {
+        self.channels.clear();
+        self.inflight.clear();
+        self.attempts.clear();
+    }
+
+    /// Protects `[now - secs, now]` on live channels from [`Self::evict`],
+    /// so the auto monitor's horizontal components are not evicted while
+    /// out of every visible viewport.
+    pub fn set_monitor_keep(&mut self, secs: f64) {
+        self.monitor_keep_secs = if secs.is_finite() && secs > 0.0 {
+            secs
+        } else {
+            0.0
+        };
     }
 
     /// Scheduling, coverage, and eviction all read this.
@@ -433,14 +463,8 @@ impl ChannelStore {
         let windows = self.visible.clone();
         let mut pieces = Vec::new();
         for window in &windows {
-            let holes = self.requestable_holes(&window.nslc, window.t0, window.t1, now, limits);
-            for hole in holes {
-                for piece in chunk_hole(hole, limits.chunk_secs) {
-                    if piece.len() + EPS < limits.min_hole_secs {
-                        continue;
-                    }
-                    pieces.push((piece.t0, piece.t1, window.nslc.clone()));
-                }
+            for piece in self.wanted_pieces(window, now, limits) {
+                pieces.push((piece.t0, piece.t1, window.nslc.clone()));
             }
         }
         pieces.sort_by(|a, b| {
@@ -499,6 +523,60 @@ impl ChannelStore {
             }
         }
         issued
+    }
+
+    /// Whether the archive still owes this channel part of `[t0, t1]`: a read
+    /// for it is in flight, or a visible window has a hole there that
+    /// [`Self::next_requests`] would ask for (the same chunks, minimum hole,
+    /// live grace and ledger rules, with the current policy).
+    ///
+    /// Held time, settled empties (a near-now empty included until it
+    /// expires), failures waiting out their backoff, a live tail inside the
+    /// grace period, and time no visible window covers are not owed: nothing
+    /// is going to fill them now. Jobs that wait on data poll this, so it
+    /// becomes `false` exactly when the scheduler has nothing left to fetch.
+    /// The visible windows must have been set at this same `now`: a window
+    /// that follows now ends there, and only then is its tail live latency.
+    pub fn archive_pending(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> bool {
+        if self.offline {
+            return false;
+        }
+        let Some(end) = query_end(t0, t1, now) else {
+            return false;
+        };
+        let overlaps = |a: Epoch, b: Epoch| a < end - EPS && b > t0 + EPS;
+        let in_flight = self
+            .inflight
+            .values()
+            .any(|req| overlaps(req.t0, req.t1) && req.nslcs.iter().any(|n| n == nslc));
+        if in_flight {
+            return true;
+        }
+        if self.policy.max_in_flight == 0 {
+            return false;
+        }
+        self.visible
+            .iter()
+            .filter(|window| &window.nslc == nslc)
+            .any(|window| {
+                self.wanted_pieces(window, now, &self.policy)
+                    .iter()
+                    .any(|piece| overlaps(piece.t0, piece.t1))
+            })
+    }
+
+    /// The chunks of `window` the scheduler would request, before the
+    /// in-flight limit and the per-call de-duplication.
+    fn wanted_pieces(&self, window: &VisibleWindow, now: Epoch, limits: &FetchLimits) -> Vec<Iv> {
+        let mut pieces = Vec::new();
+        for hole in self.requestable_holes(&window.nslc, window.t0, window.t1, now, limits) {
+            for piece in chunk_hole(hole, limits.chunk_secs) {
+                if piece.len() + EPS >= limits.min_hole_secs {
+                    pieces.push(piece);
+                }
+            }
+        }
+        pieces
     }
 
     pub fn apply_fetch_reply(&mut self, request_id: u64, traces: Vec<Trace>, now: Epoch) {
@@ -590,7 +668,7 @@ impl ChannelStore {
     /// the live grace tail, until the store is within `byte_budget`. Visible
     /// samples and that live tail stay even when they already exceed the budget.
     pub fn evict(&mut self, byte_budget: usize, now: Epoch) {
-        if self.stored_bytes() <= byte_budget {
+        if self.offline || self.stored_bytes() <= byte_budget {
             return;
         }
         let mut pieces = Vec::new();
@@ -778,8 +856,9 @@ impl ChannelStore {
                 ivs.push(iv);
             }
         }
+        let keep = self.policy.live_grace_secs.max(self.monitor_keep_secs);
         if self.live.contains(nslc)
-            && let Some(iv) = Iv::new(now - self.policy.live_grace_secs, now)
+            && let Some(iv) = Iv::new(now - keep, now)
         {
             ivs.push(iv);
         }
@@ -1403,6 +1482,96 @@ mod tests {
         }
     }
 
+    /// A window that straddles a chunk boundary is owed until both chunks
+    /// have answered: one answered chunk is not the whole window.
+    #[test]
+    fn archive_pending_lasts_until_every_chunk_has_answered() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 100_000.0;
+        let (t0, t1) = (5_970.0, 6_120.0);
+        store.set_visible(vec![window("analyze", z.clone(), t0, t1)]);
+        assert!(
+            store.archive_pending(&z, t0, t1, now),
+            "nothing requested yet"
+        );
+        let reqs = store.next_requests(now, &FetchLimits::default());
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        assert!(store.archive_pending(&z, t0, t1, now));
+        let newer = reqs.iter().find(|req| req.t0 >= 6_000.0 - EPS).unwrap();
+        let older = reqs.iter().find(|req| req.t1 <= 6_000.0 + EPS).unwrap();
+        store.apply_fetch_reply(newer.id, vec![ones(z.clone(), 6_000.0, t1)], now);
+        let spans = store.coverage(&z, t0, t1, now);
+        assert!(spans.iter().any(|span| span.state == Coverage::Held));
+        assert!(spans.iter().any(|span| span.state == Coverage::Loading));
+        assert!(
+            store.archive_pending(&z, t0, t1, now),
+            "the older chunk is still in flight"
+        );
+        assert!(
+            !store.archive_pending(&z, 6_000.0, t1, now),
+            "the answered part alone is not owed"
+        );
+        store.apply_fetch_reply(older.id, vec![ones(z.clone(), t0, 6_000.0)], now);
+        assert!(!store.archive_pending(&z, t0, t1, now));
+    }
+
+    /// Settled empties, failures in backoff, a live tail inside the grace
+    /// period, holes below the minimum, and time no window covers are not
+    /// owed, so a job never waits on them.
+    #[test]
+    fn archive_pending_ignores_what_nothing_will_fetch() {
+        let limits = FetchLimits::default();
+        let now = 100_000.0;
+        let z = ch("BHZ");
+
+        let mut empty = ChannelStore::new();
+        empty.set_visible(vec![window("analyze", z.clone(), 1_000.0, 1_100.0)]);
+        let req = empty.next_requests(now, &limits).remove(0);
+        empty.apply_fetch_reply(req.id, Vec::new(), now);
+        assert!(!empty.archive_pending(&z, 1_000.0, 1_100.0, now));
+
+        let mut lag = ChannelStore::new();
+        lag.set_visible(vec![window("analyze", z.clone(), now - 600.0, now - 300.0)]);
+        for req in lag.next_requests(now, &limits) {
+            lag.apply_fetch_reply(req.id, Vec::new(), now);
+        }
+        let spans = lag.coverage(&z, now - 600.0, now - 300.0, now);
+        assert!(
+            spans.iter().all(|span| span.state == Coverage::Loading),
+            "a near-now empty draws as loading: {spans:?}"
+        );
+        assert!(
+            !lag.archive_pending(&z, now - 600.0, now - 300.0, now),
+            "but nothing is owed until it expires"
+        );
+        assert!(
+            lag.archive_pending(&z, now - 600.0, now - 300.0, now + limits.empty_ttl_secs),
+            "an expired near-now empty is asked again"
+        );
+
+        let mut failed = ChannelStore::new();
+        failed.set_visible(vec![window("analyze", z.clone(), 1_000.0, 1_100.0)]);
+        let req = failed.next_requests(now, &limits).remove(0);
+        failed.fetch_finished(req.id, Err(FetchError), now);
+        assert!(!failed.archive_pending(&z, 1_000.0, 1_100.0, now));
+        assert!(failed.archive_pending(&z, 1_000.0, 1_100.0, now + limits.backoff_max_secs));
+
+        let mut live = ChannelStore::new();
+        live.set_live([z.clone()]);
+        live.set_visible(vec![window("analyze", z.clone(), now - 150.0, now)]);
+        assert!(!live.archive_pending(&z, now - 150.0, now, now));
+        assert!(!live.archive_pending(&z, now - 150.0, now - 1.0, now));
+
+        let mut tiny = ChannelStore::new();
+        tiny.ingest(ones(z.clone(), 1_000.0, 1_099.0));
+        tiny.set_visible(vec![window("analyze", z.clone(), 1_000.0, 1_100.0)]);
+        assert!(!tiny.archive_pending(&z, 1_000.0, 1_100.0, now));
+
+        let hidden = ChannelStore::new();
+        assert!(!hidden.archive_pending(&z, 1_000.0, 1_100.0, now));
+    }
+
     #[test]
     fn stalled_live_channel_is_fetched_beyond_grace() {
         let mut store = ChannelStore::new();
@@ -1527,6 +1696,40 @@ mod tests {
         );
         store.fetch_finished(999_999, Err(FetchError), now);
         assert_eq!(store.in_flight(), 0);
+    }
+
+    #[test]
+    fn monitor_keep_protects_live_horizontal_channels_from_eviction() {
+        let mut store = ChannelStore::new();
+        let bhn = ch("BHN");
+        let now = 20_000.0;
+        store.set_live([bhn.clone()]);
+        store.set_monitor_keep(3_660.0);
+        // Samples outside the 1-hour monitor window (old) and inside it (kept).
+        store.insert_live(ones(bhn.clone(), now - 7_200.0, now - 7_100.0), now);
+        store.insert_live(ones(bhn.clone(), now - 3_500.0, now - 3_400.0), now);
+        store.insert_live(ones(bhn.clone(), now - 50.0, now), now);
+        // No visible viewport includes BHN, yet evict must keep the 1-hour window.
+        store.evict(40, now);
+        let buf = store.buffer(&bhn).unwrap();
+        assert!(
+            buf.extract(now - 7_200.0, now - 7_101.0).is_empty(),
+            "older than monitor_keep_secs is evicted"
+        );
+        assert!(
+            buf.extract(now - 3_500.0, now - 3_401.0)
+                .iter()
+                .any(|t| !t.is_empty()),
+            "inside monitor_keep_secs stays protected even off-viewport"
+        );
+        // Once the monitor stops, samples older than live_grace_secs can be evicted.
+        store.set_monitor_keep(0.0);
+        store.evict(40, now);
+        let buf = store.buffer(&bhn).unwrap();
+        assert!(
+            buf.extract(now - 3_500.0, now - 3_401.0).is_empty(),
+            "after monitor stops, off-viewport horizontal data can be evicted"
+        );
     }
 
     fn single(store: &mut ChannelStore, now: f64) -> FetchRequest {

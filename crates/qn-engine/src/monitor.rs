@@ -1,0 +1,2514 @@
+//! The unattended auto monitor (docs/DESIGN.md, "Auto monitor").
+//!
+//! The engine actor owns one [`MonitorRuntime`]. It drives
+//! [`qn_pipeline::realtime::Monitor`]: every `step_s` on the engine clock it
+//! hands the live store's data for the monitor channels to one cycle on the
+//! monitor worker thread ([`monitor_worker`]), one cycle at a time. The
+//! cycle takes the `Monitor` with it and brings it back, so a cycle that
+//! overruns simply delays the next one. Every event change is written to
+//! `<event folder>/auto/` and read back at startup.
+//!
+//! The live monitor's clock is the engine clock (wall time), not the data's.
+//! The source runs behind it: EarthScope's relay of TW BH data ends about
+//! 60 s (records arrive per component, up to about 90 s) before now. So a
+//! station counts as live while its three components have data within the
+//! store's live grace (`FetchLimits::live_grace_secs`, 180 s), and an event
+//! closes (final or withdrawn) `window_s` after its origin on the wall
+//! clock, which is about `window_s` − 60…90 s of data after it: 150–180 s
+//! with the default 240 s window, enough for P and S across Taiwan and its
+//! offshore events. A source much further behind shortens that.
+//!
+//! A replay runs a second `Monitor` over archived data held in a buffer of
+//! its own, on a replay clock that advances `step_s` every `step_s / speed`
+//! wall seconds (an overrunning cycle holds the clock back), and writes
+//! under `auto/replay/`. The live store, the current event and the viewports
+//! are never touched by either.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{Local, NaiveDateTime, TimeZone};
+use crossbeam_channel::{Receiver, Sender};
+use qn_core::{Epoch, Event, MagType, Nslc, PickSource, Station, StationId, Trace, TraceBuffer};
+use qn_dsp::{Band, SosFilter, butter};
+use qn_magnitude::MagnitudeConfig;
+use qn_net::{DataRequest, FdsnClient};
+use qn_picker::{PhaseNet, PhaseNetConfig, Picker};
+use qn_pipeline::autopick::{AutoPickConfig, PickControl};
+use qn_pipeline::models::ResolvedModel;
+use qn_pipeline::realtime::{
+    AutoEvent, EventChange, EventStatus, Monitor, MonitorConfig, StepReport, auto_event_xml,
+    parse_auto_event_json, parse_auto_event_xml,
+};
+use qn_pipeline::stations::StationIndex;
+use serde::{Deserialize, Serialize};
+
+use crate::event::{ProgressRow, RowState};
+
+/// Fewer live monitor stations than this is `no_data`.
+pub const MONITOR_MIN_STATIONS: usize = 4;
+/// Minimum interval between consecutive live auto-locate cycles when woken
+/// early by the streaming STA/LTA detector, s.
+pub const MONITOR_MIN_INTERVAL_S: f64 = 5.0;
+/// Automatic events read back and listed: the last 7 days.
+pub const AUTO_EVENTS_KEEP_S: f64 = 7.0 * 86_400.0;
+/// `picks_10m` counts pool picks this recent, s.
+const PICKS_RECENT_S: f64 = 600.0;
+/// Each cycle gets `window_s + PICK_LEAD_S + DATA_MARGIN_S` of data.
+const PICK_LEAD_S: f64 = 30.0;
+/// Extra data before the window, so the picker's lead stays inside it when
+/// the live data lag behind the clock.
+const DATA_MARGIN_S: f64 = 30.0;
+/// The `monitor` notice is sent at most this often.
+pub(crate) const VIEW_INTERVAL: Duration = Duration::from_secs(1);
+/// Replay data are fetched in requests of at most this many channels.
+const REPLAY_CHUNK: usize = 90;
+/// The longest replay window, s.
+const REPLAY_MAX_S: f64 = 6.0 * 3600.0;
+/// A replay stops at the latest this many steps after `t1 + window_s`.
+const REPLAY_TAIL_STEPS: f64 = 4.0;
+
+/// The monitor's settings, as the page sends them in `monitor_configure`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MonitorSettings {
+    /// Seconds between periodic cycles (and how far completion defers the
+    /// next periodic cycle). STA/LTA triggers may wake a cycle earlier, down
+    /// to [`MONITOR_MIN_INTERVAL_S`] (5 s). Default 30.
+    pub step_s: f64,
+    /// Association and revision window, s; every cycle re-evaluates all data
+    /// within `[now − window_s, now]` so open events can be revised until
+    /// their origin leaves the window. Default 3600 (1 hour).
+    pub window_s: f64,
+    /// Alert threshold (ML, else the preferred magnitude). Default 3.0.
+    pub notify_magnitude: f64,
+    /// Play a sound with the alert (the page's). Default false.
+    pub sound: bool,
+    /// Start the monitor when the app starts (the page's). Default false.
+    pub autostart: bool,
+    /// `NET.STA` codes to leave out.
+    pub exclude: Vec<String>,
+}
+
+impl Default for MonitorSettings {
+    fn default() -> Self {
+        Self {
+            step_s: 30.0,
+            window_s: 3600.0,
+            notify_magnitude: 3.0,
+            sound: false,
+            autostart: false,
+            exclude: Vec::new(),
+        }
+    }
+}
+
+impl MonitorSettings {
+    /// `step_s` in 1…600 s, `window_s` in 30…3600 s, `notify_magnitude`
+    /// finite in −5…10.
+    pub fn validate(&self) -> Result<(), String> {
+        let range = |name: &str, v: f64, lo: f64, hi: f64| {
+            if v.is_finite() && (lo..=hi).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("{name} {v} must be between {lo} and {hi}"))
+            }
+        };
+        range("step_s", self.step_s, 1.0, 600.0)?;
+        range("window_s", self.window_s, 30.0, 3600.0)?;
+        range("notify_magnitude", self.notify_magnitude, -5.0, 10.0)
+    }
+
+    /// Whether `station` (`NET.STA`) is left out. Case and spaces are ignored.
+    pub fn excludes(&self, station: &str) -> bool {
+        self.exclude
+            .iter()
+            .any(|code| code.trim().eq_ignore_ascii_case(station.trim()))
+    }
+}
+
+/// Checks a `monitor_replay` request: finite times, `t1 > t0`, at most 6 h,
+/// and a finite speed in (0, 10 000].
+pub fn validate_replay(t0: Epoch, t1: Epoch, speed: f64) -> Result<(), String> {
+    if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+        return Err(format!("replay window {t0} … {t1} is not a forward window"));
+    }
+    if t1 - t0 > REPLAY_MAX_S {
+        return Err(format!(
+            "replay window of {:.0} s is longer than {REPLAY_MAX_S:.0} s",
+            t1 - t0
+        ));
+    }
+    if !(speed.is_finite() && speed > 0.0 && speed <= 10_000.0) {
+        return Err(format!("replay speed {speed} must be in (0, 10000]"));
+    }
+    Ok(())
+}
+
+/// The pipeline settings for `settings`: the design's defaults, the event
+/// panel's magnitudes (ML first), no picker curves kept, and a pick pool at
+/// least as long as the window.
+pub fn monitor_config(settings: &MonitorSettings) -> MonitorConfig {
+    let base = MonitorConfig::default();
+    MonitorConfig {
+        step_s: settings.step_s,
+        window_s: settings.window_s,
+        pool_keep_s: base.pool_keep_s.max(settings.window_s),
+        pick: AutoPickConfig {
+            keep_curves: false,
+            ..AutoPickConfig::default()
+        },
+        magnitude: Some(MagnitudeConfig::default()),
+        ..base
+    }
+}
+
+/// `stopped`, `running`, `no_data` or `error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorState {
+    Stopped,
+    Running,
+    NoData,
+    Error,
+}
+
+/// A replay's window and its clock.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ReplayView {
+    pub t0: Epoch,
+    pub t1: Epoch,
+    pub now: Epoch,
+}
+
+/// The `monitor` notice. Every number is measured.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MonitorView {
+    pub state: MonitorState,
+    /// True while a cycle or startup backfill is actively running.
+    pub busy: bool,
+    /// Monitor stations whose three components each have data within the
+    /// store's live grace (180 s) before the monitor clock: a station is out
+    /// only once it has really stopped, not because the source runs about a
+    /// minute behind.
+    pub stations_live: usize,
+    /// Monitor stations: the source's 3-C instruments, exclusions removed.
+    pub stations_total: usize,
+    /// Monitor time when the last cycle finished.
+    pub last_cycle_at: Option<Epoch>,
+    /// How long the last cycle took, ms.
+    pub cycle_ms: Option<f64>,
+    /// How far behind the monitor clock (when the last cycle finished) the
+    /// data that cycle used end, s: the median, over the monitor stations
+    /// with data on all three components, of each station's common end (the
+    /// earliest end of its three components, where its picker cursor
+    /// stops).
+    pub lag_s: Option<f64>,
+    /// Pool picks from the last 10 minutes.
+    pub picks_10m: usize,
+    /// Events (not withdrawn) with an origin time since local midnight.
+    pub events_today: usize,
+    pub error: Option<String>,
+    pub replay: Option<ReplayView>,
+}
+
+/// An automatic event's origin in [`AutoEventItem`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AutoOrigin {
+    pub time: Epoch,
+    pub lat: f64,
+    pub lon: f64,
+    pub depth_km: f64,
+    pub rms: Option<f64>,
+    /// HYPO71 quality `A`–`D`.
+    pub quality: Option<String>,
+}
+
+/// The magnitude an [`AutoEventItem`] shows.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AutoMagnitude {
+    pub value: f64,
+    #[serde(rename = "type")]
+    pub mag_type: String,
+}
+
+/// Live read-head scan progress emitted while the auto monitor picks.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MonitorScanView {
+    pub t0: Epoch,
+    pub t1: Epoch,
+    pub rows: Vec<ProgressRow>,
+}
+
+/// One station arrival location circle (gdms-eq style: P solid, S dashed).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ArrivalCircleItem {
+    pub station: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub phase: String,
+    pub distance_km: f64,
+    pub residual: Option<f64>,
+    pub radius_km: f64,
+}
+
+/// gdms-eq arrival location circles for the newest active automatic event.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MonitorCirclesView {
+    pub event_id: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub depth_km: f64,
+    pub erh_km: Option<f64>,
+    pub circles: Vec<ArrivalCircleItem>,
+}
+
+/// How far back the map draws automatic events' location circles (24 h).
+const AUTO_CIRCLES_WINDOW_S: f64 = 86_400.0;
+
+/// Builds gdms-eq arrival location circles for the newest non-withdrawn
+/// automatic event within the last 24 h.
+pub(crate) fn monitor_circles(
+    events: &[AutoEvent],
+    stations: &[Station],
+    model: &qn_velocity::LayeredModel,
+    now: Epoch,
+) -> Option<MonitorCirclesView> {
+    if !now.is_finite() {
+        return None;
+    }
+    let best = events
+        .iter()
+        .filter(|e| e.status != EventStatus::Withdrawn)
+        .filter_map(|e| {
+            let o = e.event.origin.as_ref()?;
+            let t = o.hypo.time;
+            (t.is_finite()
+                && o.hypo.lat.is_finite()
+                && o.hypo.lon.is_finite()
+                && o.hypo.depth_km.is_finite()
+                && t >= now - AUTO_CIRCLES_WINDOW_S)
+                .then_some((t, e, o))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let (_, event, origin) = best;
+    let mut circles = Vec::new();
+    for arrival in &origin.arrivals {
+        if !arrival.used {
+            continue;
+        }
+        let Some(phase) = arrival.phase else {
+            continue;
+        };
+        if !arrival.distance_km.is_finite() || arrival.distance_km < 0.0 {
+            continue;
+        }
+        let sta_id = arrival.nslc.station_id();
+        let Some(sta) = stations.iter().find(|s| s.id == sta_id) else {
+            continue;
+        };
+        if !sta.lat.is_finite() || !sta.lon.is_finite() {
+            continue;
+        }
+        let elev_km = sta.elev_km();
+        let r = qn_pipeline::locate::circle_radius(
+            model,
+            phase,
+            arrival.distance_km,
+            origin.hypo.depth_km,
+            elev_km,
+            arrival.residual,
+        );
+        if !r.is_finite() || r <= 0.0 {
+            continue;
+        }
+        circles.push(ArrivalCircleItem {
+            station: sta_id.to_string(),
+            lat: sta.lat,
+            lon: sta.lon,
+            phase: phase.to_string(),
+            distance_km: arrival.distance_km,
+            residual: finite(arrival.residual),
+            radius_km: r,
+        });
+    }
+    if circles.is_empty() {
+        return None;
+    }
+    // S first so P circles draw cleanly on top (gdms-eq convention).
+    circles.sort_by(|a, b| {
+        let rank = |p: &str| usize::from(p != "S");
+        rank(&a.phase)
+            .cmp(&rank(&b.phase))
+            .then_with(|| a.station.cmp(&b.station))
+    });
+    Some(MonitorCirclesView {
+        event_id: event.id.clone(),
+        lat: origin.hypo.lat,
+        lon: origin.hypo.lon,
+        depth_km: origin.hypo.depth_km,
+        erh_km: finite(origin.erh_km).filter(|&v| v > 0.0),
+        circles,
+    })
+}
+
+/// One P/S pick from the live auto monitor (associated to an automatic event
+/// or unassociated in the 1-hour pick pool) for direct waveform overlay.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MonitorPickItem {
+    pub id: String,
+    pub nslc: String,
+    pub phase: String,
+    pub time: Epoch,
+    pub probability: Option<f32>,
+    pub method: String,
+    pub auto_id: Option<String>,
+}
+
+fn pick_method_name(source: &PickSource) -> String {
+    match source {
+        PickSource::Ml(name) if name.to_ascii_lowercase().contains("phasenet") => {
+            "PhaseNet".to_string()
+        }
+        PickSource::Ml(name) => name.clone(),
+        PickSource::StaLta => "STA/LTA".to_string(),
+        PickSource::Manual => "Manual".to_string(),
+    }
+}
+
+/// Every P/S pick known to `monitor` inside `[now − window_s, now]`: first
+/// picks belonging to active (non-withdrawn) automatic events, then any
+/// remaining unassociated picks from the pick pool.
+pub fn monitor_picks(monitor: &Monitor, now: Epoch, window_s: f64) -> Vec<MonitorPickItem> {
+    collect_monitor_picks(monitor.events(), Some(monitor), now, window_s)
+}
+
+/// Every P/S pick from all retained non-withdrawn automatic events (including
+/// restored/finalized events from the last 7 days) plus any remaining
+/// unassociated picks in `monitor`'s rolling pick pool.
+pub(crate) fn collect_monitor_picks(
+    events: &[AutoEvent],
+    monitor: Option<&Monitor>,
+    now: Epoch,
+    window_s: f64,
+) -> Vec<MonitorPickItem> {
+    if !now.is_finite() || !window_s.is_finite() || window_s <= 0.0 {
+        return Vec::new();
+    }
+    let pool_t0 = now - window_s;
+    let event_t0 = now - AUTO_EVENTS_KEEP_S;
+    let mut out: Vec<MonitorPickItem> = Vec::new();
+    let mut seen: Vec<(String, String, Epoch)> = Vec::new();
+    let mut push = |p: &qn_core::Pick, auto_id: Option<String>, min_t: Epoch| {
+        if !p.time.is_finite() || p.time < min_t || p.time > now {
+            return;
+        }
+        let sta = format!("{}.{}", p.nslc.net, p.nslc.sta);
+        let phase = p.phase.to_string();
+        if seen
+            .iter()
+            .any(|(s, ph, t)| s == &sta && ph == &phase && (*t - p.time).abs() <= 0.5)
+        {
+            return;
+        }
+        seen.push((sta, phase.clone(), p.time));
+        let nslc = p.nslc.to_string();
+        let id = format!("auto|{}|{}|{:.3}", nslc, phase, p.time);
+        out.push(MonitorPickItem {
+            id,
+            nslc,
+            phase,
+            time: p.time,
+            probability: p.probability.filter(|v| v.is_finite()),
+            method: pick_method_name(&p.source),
+            auto_id,
+        });
+    };
+    for e in events {
+        if e.status == EventStatus::Withdrawn {
+            continue;
+        }
+        for p in &e.event.picks {
+            push(p, Some(e.id.clone()), event_t0);
+        }
+    }
+    if let Some(m) = monitor {
+        for e in m.events() {
+            if e.status == EventStatus::Withdrawn {
+                continue;
+            }
+            for p in &e.event.picks {
+                push(p, Some(e.id.clone()), event_t0);
+            }
+        }
+        for p in m.pool().within(pool_t0, now) {
+            push(&p, None, pool_t0);
+        }
+    }
+    out.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+/// One automatic event in the `auto_events` and `monitor_alert` notices.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AutoEventItem {
+    pub id: String,
+    pub status: EventStatus,
+    pub revision: u32,
+    pub created_at: Epoch,
+    pub updated_at: Epoch,
+    pub origin: AutoOrigin,
+    /// ML when measured, else the preferred magnitude.
+    pub magnitude: Option<AutoMagnitude>,
+    pub picks: usize,
+    pub stations: usize,
+    /// No place lookup exists yet: always `None`.
+    pub place: Option<String>,
+    /// The event's file.
+    pub path: Option<String>,
+}
+
+fn finite(v: f64) -> Option<f64> {
+    v.is_finite().then_some(v)
+}
+
+/// ML when finite, else the first finite magnitude (the pipeline lists ML,
+/// Mw, Mpd, Md in that order).
+pub fn alert_magnitude(event: &Event) -> Option<(f64, MagType)> {
+    event
+        .magnitudes
+        .iter()
+        .find(|m| m.mag_type == MagType::ML && m.value.is_finite())
+        .or_else(|| event.magnitudes.iter().find(|m| m.value.is_finite()))
+        .map(|m| (m.value, m.mag_type))
+}
+
+/// The list entry for `e`, or `None` without an origin (a monitor event
+/// always has one).
+pub fn auto_event_item(e: &AutoEvent, path: Option<&Path>) -> Option<AutoEventItem> {
+    let o = e.event.origin.as_ref()?;
+    let mut stations: Vec<(&str, &str)> = e
+        .event
+        .picks
+        .iter()
+        .map(|p| (p.nslc.net.as_str(), p.nslc.sta.as_str()))
+        .collect();
+    stations.sort_unstable();
+    stations.dedup();
+    Some(AutoEventItem {
+        id: e.id.clone(),
+        status: e.status,
+        revision: e.revision,
+        created_at: e.created_at,
+        updated_at: e.updated_at,
+        origin: AutoOrigin {
+            time: o.hypo.time,
+            lat: o.hypo.lat,
+            lon: o.hypo.lon,
+            depth_km: o.hypo.depth_km,
+            rms: finite(o.rms),
+            quality: ('A'..='D')
+                .contains(&o.quality)
+                .then(|| o.quality.to_string()),
+        },
+        magnitude: alert_magnitude(&e.event).map(|(value, kind)| AutoMagnitude {
+            value,
+            mag_type: kind.to_string(),
+        }),
+        picks: e.event.picks.len(),
+        stations: stations.len(),
+        place: None,
+        path: path.map(|p| p.display().to_string()),
+    })
+}
+
+/// The start of the local (system time zone) day holding `t`. A
+/// non-finite `t` is returned as it is.
+pub fn local_midnight(t: Epoch) -> Epoch {
+    if !t.is_finite() {
+        return t;
+    }
+    let secs = t.floor() as i64;
+    let Some(local) = Local.timestamp_opt(secs, 0).earliest() else {
+        return t;
+    };
+    let midnight = local.date_naive().and_time(chrono::NaiveTime::MIN);
+    match Local.from_local_datetime(&midnight).earliest() {
+        Some(start) => start.timestamp() as f64,
+        // Midnight skipped by a clock change: the day starts at the first
+        // local time after it, `secs` minus the local time of day.
+        None => {
+            use chrono::Timelike;
+            (secs - i64::from(local.num_seconds_from_midnight())) as f64
+        }
+    }
+}
+
+/// When an automatic event's id says it happened: its first 14 digits as
+/// `YYYYMMDDhhmmss` UTC.
+fn id_time(id: &str) -> Option<Epoch> {
+    let stamp = id.get(..14)?;
+    if !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(stamp, "%Y%m%d%H%M%S")
+        .ok()
+        .map(|dt| dt.and_utc().timestamp() as f64)
+}
+
+/// `YYYYMMDDTHHMMSSZ_<id>.xml`, from the time in the id (stable through
+/// every revision), else the origin time, else the creation time. Characters
+/// other than letters, digits, `.`, `-` and `_` in the id become `_`.
+pub fn auto_file_name(e: &AutoEvent) -> String {
+    let time = id_time(&e.id)
+        .or_else(|| {
+            e.event
+                .origin
+                .as_ref()
+                .map(|o| o.hypo.time)
+                .filter(|t| t.is_finite())
+        })
+        .unwrap_or(e.created_at);
+    let id: String =
+        e.id.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+    let base = crate::saved::file_name(if time.is_finite() { time } else { 0.0 }, &id);
+    format!("{}.xml", base.strip_suffix(".json").unwrap_or(&base))
+}
+
+/// The time an automatic event is kept and listed by: its origin time,
+/// else its creation time.
+fn event_time(e: &AutoEvent) -> Epoch {
+    e.event
+        .origin
+        .as_ref()
+        .map(|o| o.hypo.time)
+        .filter(|t| t.is_finite())
+        .unwrap_or(e.created_at)
+}
+
+/// Writes `e` as QuakeML 1.2 XML at `dir/<name>` (the folder is created),
+/// atomically.
+pub fn write_auto_event(dir: &Path, name: &str, e: &AutoEvent) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let text = auto_event_xml(e);
+    let path = dir.join(name);
+    crate::saved::write_atomic(&path, &text)?;
+    Ok(path)
+}
+
+/// Every automatic event file (`.xml`, plus legacy `.json` fallback) directly
+/// in `dir` whose event time is at or after `since`, oldest creation first,
+/// with the file it came from. When both `.xml` and `.json` exist for the
+/// same event id, `.xml` wins (or the higher revision). A missing folder is
+/// empty; files that do not parse are named in the second list.
+pub fn read_auto_events(dir: &Path, since: Epoch) -> (Vec<(AutoEvent, PathBuf)>, Vec<String>) {
+    let mut by_id: HashMap<String, (AutoEvent, PathBuf, bool)> = HashMap::new();
+    let mut problems = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (Vec::new(), problems);
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_xml = name.ends_with(".xml");
+        let is_json = name.ends_with(".json");
+        if !is_xml && !is_json {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let parsed = std::fs::read_to_string(entry.path())
+            .map_err(|err| err.to_string())
+            .and_then(|text| {
+                if is_xml {
+                    parse_auto_event_xml(&text).map_err(|err| err.to_string())
+                } else {
+                    parse_auto_event_json(&text).map_err(|err| err.to_string())
+                }
+            });
+        match parsed {
+            Ok(e) if event_time(&e) >= since => {
+                let replace = match by_id.get(&e.id) {
+                    None => true,
+                    Some((prev, _, prev_xml)) => {
+                        e.revision > prev.revision
+                            || (e.revision == prev.revision && is_xml && !*prev_xml)
+                    }
+                };
+                if replace {
+                    by_id.insert(e.id.clone(), (e, entry.path(), is_xml));
+                }
+            }
+            Ok(_) => {}
+            Err(err) => problems.push(format!("automatic event {name}: {err}")),
+        }
+    }
+    let mut out: Vec<(AutoEvent, PathBuf)> =
+        by_id.into_values().map(|(e, path, _)| (e, path)).collect();
+    out.sort_by(|a, b| {
+        a.0.created_at
+            .total_cmp(&b.0.created_at)
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    (out, problems)
+}
+
+/// One 3-C instrument the monitor runs on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorInstrument {
+    /// `NET.STA`.
+    pub station: String,
+    /// Vertical, then the two horizontals.
+    pub channels: [Nslc; 3],
+}
+
+/// The 3-C instruments among `streams`: channels grouped by network,
+/// station, location and band (the first two letters of the channel), kept
+/// when there is a vertical (`Z`) and two horizontals (`N`/`E` or `1`/`2`).
+/// One per station (the first in code order); stations `settings` excludes
+/// are left out.
+pub fn monitor_instruments(streams: &[Nslc], settings: &MonitorSettings) -> Vec<MonitorInstrument> {
+    let mut groups: BTreeMap<(&str, &str, &str, &str), Vec<&Nslc>> = BTreeMap::new();
+    for n in streams {
+        if n.cha.len() != 3 || !n.cha.is_ascii() {
+            continue;
+        }
+        groups
+            .entry((&n.net, &n.sta, &n.loc, &n.cha[..2]))
+            .or_default()
+            .push(n);
+    }
+    let mut out: Vec<MonitorInstrument> = Vec::new();
+    for ((net, sta, _, _), chans) in groups {
+        let station = format!("{net}.{sta}");
+        if settings.excludes(&station) || out.iter().any(|i| i.station == station) {
+            continue;
+        }
+        let comp = |c: u8| {
+            chans
+                .iter()
+                .find(|n| n.cha.as_bytes()[2].eq_ignore_ascii_case(&c))
+                .map(|n| (*n).clone())
+        };
+        let Some(z) = comp(b'Z') else { continue };
+        let horizontals = match (comp(b'N'), comp(b'E')) {
+            (Some(n), Some(e)) => Some((n, e)),
+            _ => comp(b'1').zip(comp(b'2')),
+        };
+        if let Some((h1, h2)) = horizontals {
+            out.push(MonitorInstrument {
+                station,
+                channels: [z, h1, h2],
+            });
+        }
+    }
+    out
+}
+
+/// Whether `buffer` holds samples inside `[t0, t1]`.
+pub(crate) fn has_data(buffer: &TraceBuffer, t0: Epoch, t1: Epoch) -> bool {
+    buffer
+        .segments()
+        .iter()
+        .any(|s| !s.is_empty() && s.start <= t1 && s.end() >= t0)
+}
+
+/// Instruments whose three components all have data in `[now − live_s, now]`.
+pub(crate) fn live_count<'a>(
+    instruments: &[MonitorInstrument],
+    now: Epoch,
+    live_s: f64,
+    buffer: impl Fn(&Nslc) -> Option<&'a TraceBuffer>,
+) -> usize {
+    instruments
+        .iter()
+        .filter(|inst| {
+            inst.channels
+                .iter()
+                .all(|n| buffer(n).is_some_and(|b| has_data(b, now - live_s, now)))
+        })
+        .count()
+}
+
+/// The data a cycle at `now` reads: `window_s + 30 s` and a margin, ending
+/// at `now`.
+pub(crate) fn cycle_traces<'a>(
+    instruments: &[MonitorInstrument],
+    now: Epoch,
+    window_s: f64,
+    buffer: impl Fn(&Nslc) -> Option<&'a TraceBuffer>,
+) -> Vec<Trace> {
+    let t0 = now - window_s - PICK_LEAD_S - DATA_MARGIN_S;
+    let mut traces = Vec::new();
+    for inst in instruments {
+        for n in &inst.channels {
+            if let Some(b) = buffer(n) {
+                traces.extend(b.extract(t0, now));
+            }
+        }
+    }
+    traces
+}
+
+/// What a cycle's data looked like when it was handed over: where each
+/// station's data end and how far behind the cycle's clock each channel is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CycleData {
+    /// Each monitor station with data on all three components and its
+    /// common end: the earliest of its components' ends (sample end,
+    /// exclusive), where the picker's cursor stops.
+    pub ends: Vec<(String, Epoch)>,
+    /// `now` − the channel's data end, for every monitor channel with data.
+    pub channel_lags: Vec<f64>,
+}
+
+impl CycleData {
+    /// Measures `traces` (a cycle's data for `instruments`) at `now`.
+    pub fn measure(instruments: &[MonitorInstrument], traces: &[Trace], now: Epoch) -> Self {
+        let mut channel_end: HashMap<&Nslc, Epoch> = HashMap::new();
+        for t in traces.iter().filter(|t| !t.data.is_empty()) {
+            let end = t.end_exclusive();
+            if end.is_finite() {
+                let e = channel_end.entry(&t.nslc).or_insert(end);
+                *e = e.max(end);
+            }
+        }
+        let mut out = Self::default();
+        for inst in instruments {
+            let ends: Vec<Option<Epoch>> = inst
+                .channels
+                .iter()
+                .map(|n| channel_end.get(n).copied())
+                .collect();
+            out.channel_lags
+                .extend(ends.iter().flatten().map(|end| now - end));
+            if let Some(common) = ends
+                .iter()
+                .copied()
+                .collect::<Option<Vec<Epoch>>>()
+                .and_then(|v| v.into_iter().reduce(f64::min))
+            {
+                out.ends.push((inst.station.clone(), common));
+            }
+        }
+        out
+    }
+
+    /// The median common end (see [`MonitorView::lag_s`]).
+    pub fn median_end(&self) -> Option<Epoch> {
+        let ends: Vec<Epoch> = self.ends.iter().map(|(_, end)| *end).collect();
+        quantile(&ends, 0.5)
+    }
+}
+
+/// The `q` quantile of `values` (linear between ranks), `None` when empty.
+pub(crate) fn quantile(values: &[f64], q: f64) -> Option<f64> {
+    let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let pos = q.clamp(0.0, 1.0) * (v.len() - 1) as f64;
+    let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
+    Some(v[lo] + (v[hi] - v[lo]) * (pos - lo as f64))
+}
+
+// ------------------------------------------------------------- worker
+
+/// Which monitor a cycle belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CycleKind {
+    Live,
+    /// The replay with this generation.
+    Replay(u64),
+}
+
+pub(crate) struct CycleJob {
+    pub kind: CycleKind,
+    pub monitor: Monitor,
+    pub now: Epoch,
+    pub traces: Vec<Trace>,
+    pub stations: Vec<Station>,
+    /// `None`: the worker loads PhaseNet and hands it back.
+    pub picker: Option<Arc<Picker>>,
+    pub model: Result<ResolvedModel, String>,
+}
+
+pub(crate) enum MonitorJob {
+    Cycle(Box<CycleJob>),
+    /// Archived data for a replay, one request per chunk.
+    Fetch {
+        generation: u64,
+        client: Box<FdsnClient>,
+        chunks: Vec<Vec<DataRequest>>,
+    },
+    /// Initial 1-hour FDSN backfill when the live monitor starts.
+    Backfill {
+        generation: u64,
+        client: Box<FdsnClient>,
+        chunks: Vec<Vec<DataRequest>>,
+    },
+}
+
+pub(crate) enum MonitorOutcome {
+    Scan {
+        kind: CycleKind,
+        scan: MonitorScanView,
+    },
+    Cycle {
+        kind: CycleKind,
+        monitor: Box<Monitor>,
+        result: Result<StepReport, String>,
+        took: Duration,
+        /// PhaseNet, when this cycle loaded it.
+        loaded: Option<Arc<Picker>>,
+    },
+    Fetched {
+        generation: u64,
+        traces: Vec<Trace>,
+        failures: Vec<String>,
+    },
+    Backfilled {
+        generation: u64,
+        traces: Vec<Trace>,
+        failures: Vec<String>,
+    },
+}
+
+/// The monitor thread: one job at a time, in order.
+pub(crate) fn monitor_worker(rx: Receiver<MonitorJob>, tx: Sender<MonitorOutcome>) {
+    while let Ok(job) = rx.recv() {
+        let out = match job {
+            MonitorJob::Cycle(job) => run_cycle(*job, &tx),
+            MonitorJob::Fetch {
+                generation,
+                client,
+                chunks,
+            } => {
+                let (traces, failures) = fetch_chunks(&client, chunks);
+                MonitorOutcome::Fetched {
+                    generation,
+                    traces,
+                    failures,
+                }
+            }
+            MonitorJob::Backfill {
+                generation,
+                client,
+                chunks,
+            } => {
+                let (traces, failures) = fetch_chunks(&client, chunks);
+                MonitorOutcome::Backfilled {
+                    generation,
+                    traces,
+                    failures,
+                }
+            }
+        };
+        if tx.send(out).is_err() {
+            break;
+        }
+    }
+}
+
+fn run_cycle(job: CycleJob, tx: &Sender<MonitorOutcome>) -> MonitorOutcome {
+    let started = Instant::now();
+    let CycleJob {
+        kind,
+        mut monitor,
+        now,
+        traces,
+        stations,
+        picker,
+        model,
+    } = job;
+    let mut loaded = None;
+    let picker = match picker {
+        Some(picker) => Ok(picker),
+        None => PhaseNet::from_onnx_bytes(crate::assets::PHASENET_ONNX, PhaseNetConfig::default())
+            .map(|net| {
+                let picker = Arc::new(Picker::from(net));
+                loaded = Some(Arc::clone(&picker));
+                picker
+            })
+            .map_err(|err| format!("PhaseNet: {err}")),
+    };
+    let result = picker.and_then(|picker| {
+        let model = model?;
+        let index = StationIndex::new(stations);
+        if kind == CycleKind::Live {
+            let mut sta_names: Vec<String> = traces
+                .iter()
+                .map(|t| format!("{}.{}", t.nslc.net, t.nslc.sta))
+                .collect();
+            sta_names.sort();
+            sta_names.dedup();
+            let t0 = traces
+                .iter()
+                .map(|t| t.start)
+                .filter(|t| t.is_finite())
+                .fold(f64::INFINITY, f64::min);
+            let t1 = traces
+                .iter()
+                .map(|t| t.end_exclusive())
+                .filter(|t| t.is_finite())
+                .fold(f64::NEG_INFINITY, f64::max);
+            let scan_t0 = if t0.is_finite() { t0 } else { now };
+            let scan_t1 = if t1.is_finite() { t1 } else { now };
+            let rows = std::sync::Mutex::new(
+                sta_names
+                    .into_iter()
+                    .map(|station| ProgressRow {
+                        station,
+                        state: RowState::Waiting,
+                        t: None,
+                        error: None,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let last_sent = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
+            let emit_scan = |force: bool| {
+                let mut sent = last_sent.lock().unwrap_or_else(|e| e.into_inner());
+                if !force && sent.elapsed() < Duration::from_millis(60) {
+                    return;
+                }
+                *sent = Instant::now();
+                let snapshot = rows.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let _ = tx.send(MonitorOutcome::Scan {
+                    kind,
+                    scan: MonitorScanView {
+                        t0: scan_t0,
+                        t1: scan_t1,
+                        rows: snapshot,
+                    },
+                });
+            };
+            let on_start = |station: &StationId| {
+                let code = station.to_string();
+                {
+                    let mut list = rows.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(row) = list.iter_mut().find(|r| r.station == code) {
+                        row.state = RowState::Running;
+                        row.t = None;
+                    }
+                }
+                emit_scan(true);
+            };
+            let on_position = |station: &StationId, t: Epoch| {
+                let code = station.to_string();
+                {
+                    let mut list = rows.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(row) = list.iter_mut().find(|r| r.station == code) {
+                        row.state = RowState::Running;
+                        row.t = Some(t);
+                    }
+                }
+                emit_scan(false);
+            };
+            let on_finish = |station: &StationId| {
+                let code = station.to_string();
+                {
+                    let mut list = rows.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(row) = list.iter_mut().find(|r| r.station == code) {
+                        row.state = RowState::Done;
+                        row.t = None;
+                    }
+                }
+                emit_scan(true);
+            };
+            let on_failure = |station: &StationId, err: &str| {
+                let code = station.to_string();
+                {
+                    let mut list = rows.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(row) = list.iter_mut().find(|r| r.station == code) {
+                        row.state = RowState::Failed;
+                        row.error = Some(err.to_string());
+                    }
+                }
+                emit_scan(true);
+            };
+            let control = PickControl {
+                on_start: Some(&on_start),
+                on_position: Some(&on_position),
+                on_finish: Some(&on_finish),
+                on_failure: Some(&on_failure),
+                ..PickControl::default()
+            };
+            monitor
+                .step_with_control(now, &traces, &index, &picker, &model, Some(&control))
+                .map_err(|err| err.to_string())
+        } else {
+            monitor
+                .step(now, &traces, &index, &picker, &model)
+                .map_err(|err| err.to_string())
+        }
+    });
+    MonitorOutcome::Cycle {
+        kind,
+        monitor: Box::new(monitor),
+        result,
+        took: started.elapsed(),
+        loaded,
+    }
+}
+
+fn fetch_chunks(client: &FdsnClient, chunks: Vec<Vec<DataRequest>>) -> (Vec<Trace>, Vec<String>) {
+    let mut traces = Vec::new();
+    let mut failures = Vec::new();
+    for chunk in chunks {
+        match client.dataselect(&chunk) {
+            // Keep only what this chunk asked for, so overlapping replies
+            // cannot double a channel.
+            Ok(got) => traces.extend(got.into_iter().filter(|t| {
+                chunk.iter().any(|r| {
+                    r.net == t.nslc.net
+                        && r.sta == t.nslc.sta
+                        && r.loc == t.nslc.loc
+                        && r.cha == t.nslc.cha
+                })
+            })),
+            Err(err) => failures.push(err.to_string()),
+        }
+    }
+    (traces, failures)
+}
+
+// ------------------------------------------------------------- STA/LTA trigger
+
+const STA_LOW_HZ: f64 = 2.0;
+const STA_HIGH_HZ: f64 = 10.0;
+const STA_S: f64 = 0.5;
+const LTA_S: f64 = 10.0;
+const STA_TRIGGER_ON: f64 = 3.5;
+const STA_TRIGGER_OFF: f64 = 1.5;
+/// Two or more stations triggering within this data-time span wake auto-locate.
+const STA_COINCIDENCE_S: f64 = 30.0;
+const STA_MIN_STATIONS: usize = 2;
+/// How much recent vertical data to prime the STA/LTA baseline with on start.
+const STA_WARMUP_PULL_S: f64 = 20.0;
+
+struct StaChannel {
+    rate: f64,
+    filter: SosFilter,
+    c_sta: f64,
+    c_lta: f64,
+    warmup: usize,
+    sta: f64,
+    lta: f64,
+    samples: usize,
+    active: bool,
+    last_end: Epoch,
+}
+
+impl StaChannel {
+    fn new(rate: f64) -> Option<Self> {
+        if !(rate.is_finite() && rate > 2.2 * STA_LOW_HZ) {
+            return None;
+        }
+        let band = if STA_HIGH_HZ < 0.45 * rate {
+            Band::Bandpass(STA_LOW_HZ, STA_HIGH_HZ)
+        } else {
+            Band::Highpass(STA_LOW_HZ)
+        };
+        let sos = butter(2, band, rate).ok()?;
+        Some(Self {
+            rate,
+            filter: SosFilter::new(sos).with_steady_start(true),
+            c_sta: (1.0 / (STA_S * rate)).clamp(1e-6, 1.0),
+            c_lta: (1.0 / (LTA_S * rate)).clamp(1e-6, 1.0),
+            warmup: (LTA_S * rate).round().max(1.0) as usize,
+            sta: 0.0,
+            lta: 0.0,
+            samples: 0,
+            active: false,
+            last_end: f64::NEG_INFINITY,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.filter.reset();
+        self.sta = 0.0;
+        self.lta = 0.0;
+        self.samples = 0;
+        self.active = false;
+    }
+
+    /// Feeds `trace` through the streaming bandpass + recursive STA/LTA.
+    /// Returns the latest sample time where the channel transitioned off → on.
+    fn feed(&mut self, trace: &Trace) -> Option<Epoch> {
+        if trace.data.is_empty() || !trace.start.is_finite() {
+            return None;
+        }
+        let dt = 1.0 / self.rate;
+        let tol = 1.5 * dt;
+        // Gap or backwards jump resets the causal filter and warmup.
+        if self.last_end.is_finite()
+            && (trace.start > self.last_end + tol || trace.end_exclusive() < self.last_end - tol)
+        {
+            self.reset();
+            self.last_end = f64::NEG_INFINITY;
+        }
+        let mut fired = None;
+        for (i, &sample) in trace.data.iter().enumerate() {
+            let t = trace.start + i as f64 * dt;
+            if self.last_end.is_finite() && t <= self.last_end + 0.5 * dt {
+                continue;
+            }
+            self.last_end = t;
+            if !sample.is_finite() {
+                self.reset();
+                continue;
+            }
+            let y = self.filter.process_sample(f64::from(sample));
+            if !y.is_finite() {
+                self.reset();
+                continue;
+            }
+            let e = y * y;
+            if self.samples == 0 {
+                self.sta = e;
+                self.lta = e;
+            } else {
+                self.sta = self.c_sta * e + (1.0 - self.c_sta) * self.sta;
+                self.lta = self.c_lta * e + (1.0 - self.c_lta) * self.lta;
+            }
+            self.samples += 1;
+            if self.samples < self.warmup {
+                continue;
+            }
+            let ratio = if self.lta > 1e-12 {
+                self.sta / self.lta
+            } else {
+                0.0
+            };
+            if !self.active && ratio >= STA_TRIGGER_ON {
+                self.active = true;
+                fired = Some(t);
+            } else if self.active && ratio <= STA_TRIGGER_OFF {
+                self.active = false;
+            }
+        }
+        fired
+    }
+}
+
+/// Lightweight streaming vertical-channel STA/LTA coincidence detector.
+/// Watches incoming SeedLink packets with near-zero CPU cost and wakes full
+/// PhaseNet auto-locate immediately when ≥ 2 stations trigger within 30 s.
+#[derive(Default)]
+pub(crate) struct LiveStaDetector {
+    channels: HashMap<Nslc, StaChannel>,
+    /// Latest trigger data-time per `NET.STA` station.
+    recent: HashMap<String, Epoch>,
+    max_trigger_t: Epoch,
+}
+
+impl LiveStaDetector {
+    pub fn reset(&mut self) {
+        self.channels.clear();
+        self.recent.clear();
+        self.max_trigger_t = f64::NEG_INFINITY;
+    }
+
+    /// Primes each monitor station's vertical channel from the store's recent
+    /// samples without firing historical triggers.
+    pub fn warm_up<'a>(
+        &mut self,
+        instruments: &[MonitorInstrument],
+        now: Epoch,
+        buffer: impl Fn(&Nslc) -> Option<&'a TraceBuffer>,
+    ) {
+        self.reset();
+        if !now.is_finite() {
+            return;
+        }
+        for inst in instruments {
+            let z = &inst.channels[0];
+            if let Some(buf) = buffer(z) {
+                for trace in buf.extract(now - STA_WARMUP_PULL_S - 120.0, now) {
+                    let _ = self.observe_inner(&trace, false);
+                }
+            }
+        }
+    }
+
+    /// Processes a live packet; returns `true` if a multi-station STA/LTA
+    /// coincidence fired.
+    pub fn observe(&mut self, trace: &Trace, excluded: bool) -> bool {
+        if excluded {
+            return false;
+        }
+        self.observe_inner(trace, true)
+    }
+
+    fn observe_inner(&mut self, trace: &Trace, emit: bool) -> bool {
+        if !trace.nslc.is_vertical() || trace.data.is_empty() || !trace.rate.is_finite() {
+            return false;
+        }
+        let needs_new = self
+            .channels
+            .get(&trace.nslc)
+            .is_none_or(|c| (c.rate - trace.rate).abs() > 1e-3);
+        if needs_new {
+            let Some(ch) = StaChannel::new(trace.rate) else {
+                return false;
+            };
+            self.channels.insert(trace.nslc.clone(), ch);
+        }
+        let ch = self
+            .channels
+            .get_mut(&trace.nslc)
+            .expect("channel inserted above");
+        let Some(trig_t) = ch.feed(trace) else {
+            return false;
+        };
+        if !emit {
+            return false;
+        }
+        let station = format!("{}.{}", trace.nslc.net, trace.nslc.sta);
+        let entry = self.recent.entry(station).or_insert(trig_t);
+        if trig_t > *entry {
+            *entry = trig_t;
+        }
+        if !self.max_trigger_t.is_finite() || trig_t > self.max_trigger_t {
+            self.max_trigger_t = trig_t;
+        }
+        let cutoff = self.max_trigger_t - 2.0 * STA_COINCIDENCE_S;
+        self.recent.retain(|_, &mut t| t >= cutoff);
+        let coincident = self
+            .recent
+            .values()
+            .filter(|&&t| (t - trig_t).abs() <= STA_COINCIDENCE_S)
+            .count();
+        coincident >= STA_MIN_STATIONS
+    }
+}
+
+// ------------------------------------------------------------- state
+
+/// Measured numbers of one monitor's last cycle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Stats {
+    pub last_cycle_at: Option<Epoch>,
+    pub cycle_ms: Option<f64>,
+    pub lag_s: Option<f64>,
+    pub picks_10m: usize,
+    pub error: Option<String>,
+}
+
+/// One monitor (live or replay), its events and their files.
+pub(crate) struct Track {
+    /// `None` while its cycle runs on the worker.
+    pub monitor: Option<Monitor>,
+    /// The monitor's events as of its last cycle (kept while it is away).
+    pub events: Vec<AutoEvent>,
+    /// Events that have alerted (or count as having alerted).
+    pub alerted: HashSet<String>,
+    /// Each event's file, once written or read.
+    pub paths: HashMap<String, PathBuf>,
+    /// Deletions requested while `monitor` was running on the worker thread.
+    pub pending_deletes: Vec<String>,
+    pub stats: Stats,
+    /// Each station's common end at the last cycle (for the debug log).
+    pub ends: HashMap<String, Epoch>,
+}
+
+impl Track {
+    fn new(monitor: Monitor) -> Self {
+        Self {
+            monitor: Some(monitor),
+            events: Vec::new(),
+            alerted: HashSet::new(),
+            paths: HashMap::new(),
+            pending_deletes: Vec::new(),
+            stats: Stats::default(),
+            ends: HashMap::new(),
+        }
+    }
+
+    /// Removes automatic event `id` from memory, installs a rolling-window
+    /// tombstone (or queues it if a cycle is currently running on the worker),
+    /// and deletes its XML/JSON file on disk.
+    pub fn delete_event(&mut self, id: &str) -> Result<bool, String> {
+        let mut removed = false;
+        if let Some(monitor) = self.monitor.as_mut() {
+            if monitor.delete_event(id).is_some() {
+                removed = true;
+            }
+        } else if !self.pending_deletes.iter().any(|x| x == id) {
+            self.pending_deletes.push(id.to_string());
+        }
+        let before = self.events.len();
+        self.events.retain(|e| e.id != id);
+        if self.events.len() != before {
+            removed = true;
+        }
+        self.alerted.remove(id);
+        if let Some(path) = self.paths.remove(id) {
+            removed = true;
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("delete {}: {err}", path.display()));
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Logs a finished cycle (`debug` on `qn_engine::monitor`): what the
+    /// pipeline did, how far behind `now` the data were, and how far each
+    /// station's common end (its picker cursor once picked) moved since the
+    /// last cycle. Remembers the ends for the next one.
+    pub fn log_cycle(&mut self, label: &str, now: Epoch, report: &StepReport, data: &CycleData) {
+        if log::log_enabled!(target: "qn_engine::monitor", log::Level::Debug) {
+            let lags: Vec<f64> = data.ends.iter().map(|(_, end)| now - end).collect();
+            let q = |v: &[f64], q: f64| quantile(v, q).map_or("-".into(), |x| format!("{x:.1}"));
+            log::debug!(
+                target: "qn_engine::monitor",
+                "{label} cycle at {}: {} instruments, {} picked, {} picks added, pool {}, {} ms; \
+                 common end behind now min/median/max {}/{}/{} s over {} stations; \
+                 channel latency p10/p50/p90/max {}/{}/{}/{} s over {} channels",
+                qn_core::time::format_iso(now),
+                report.instruments,
+                report.instruments_picked,
+                report.picks_added,
+                report.pool,
+                report.took.as_millis(),
+                q(&lags, 0.0),
+                q(&lags, 0.5),
+                q(&lags, 1.0),
+                lags.len(),
+                q(&data.channel_lags, 0.1),
+                q(&data.channel_lags, 0.5),
+                q(&data.channel_lags, 0.9),
+                q(&data.channel_lags, 1.0),
+                data.channel_lags.len(),
+            );
+            let stations: Vec<String> = data
+                .ends
+                .iter()
+                .map(|(station, end)| match self.ends.get(station) {
+                    Some(prev) => format!("{station} {:.1} (+{:.1})", now - end, end - prev),
+                    None => format!("{station} {:.1} (new)", now - end),
+                })
+                .collect();
+            log::debug!(
+                target: "qn_engine::monitor",
+                "{label} ends behind now (+advance since the last cycle), s: {}",
+                stations.join(", ")
+            );
+        }
+        self.ends = data.ends.iter().cloned().collect();
+    }
+
+    /// The list entries of the events whose time is within 7 days of `now`,
+    /// newest first.
+    pub fn items(&self, now: Epoch) -> Vec<AutoEventItem> {
+        let mut events: Vec<&AutoEvent> = self
+            .events
+            .iter()
+            .filter(|e| event_time(e) >= now - AUTO_EVENTS_KEEP_S)
+            .collect();
+        events.sort_by(|a, b| event_time(b).total_cmp(&event_time(a)));
+        events
+            .into_iter()
+            .filter_map(|e| auto_event_item(e, self.paths.get(&e.id).map(PathBuf::as_path)))
+            .collect()
+    }
+
+    /// Events (not withdrawn) with an origin time since local midnight of `now`.
+    fn events_today(&self, now: Epoch) -> usize {
+        let midnight = local_midnight(now);
+        self.events
+            .iter()
+            .filter(|e| e.status != EventStatus::Withdrawn)
+            .filter(|e| {
+                e.event
+                    .origin
+                    .as_ref()
+                    .is_some_and(|o| o.hypo.time >= midnight)
+            })
+            .count()
+    }
+
+    /// Writes every change into `dir` (when there is one), refreshes the
+    /// events from the monitor, and returns the alerts due at `threshold` and
+    /// the write failures.
+    pub fn apply(
+        &mut self,
+        changes: &[EventChange],
+        dir: Option<&Path>,
+        threshold: f64,
+    ) -> (Vec<AutoEventItem>, Vec<String>) {
+        let mut problems = Vec::new();
+        for change in changes {
+            let e = &change.event;
+            if let Some(dir) = dir {
+                let prev_path = self.paths.get(&e.id).cloned();
+                let name = prev_path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .filter(|n| n.ends_with(".xml"))
+                    .map_or_else(|| auto_file_name(e), str::to_string);
+                match write_auto_event(dir, &name, e) {
+                    Ok(path) => {
+                        if let Some(old) = prev_path
+                            && old != path
+                        {
+                            let _ = std::fs::remove_file(old);
+                        }
+                        self.paths.insert(e.id.clone(), path);
+                    }
+                    Err(err) => problems.push(format!("automatic event {}: {err}", e.id)),
+                }
+            }
+        }
+        if let Some(monitor) = &self.monitor {
+            self.events = monitor.events().to_vec();
+        }
+        let mut alerts = Vec::new();
+        for change in changes {
+            let e = &change.event;
+            if e.status == EventStatus::Withdrawn || self.alerted.contains(&e.id) {
+                continue;
+            }
+            let due = alert_magnitude(&e.event).is_some_and(|(value, _)| value >= threshold);
+            if due
+                && let Some(item) = auto_event_item(e, self.paths.get(&e.id).map(PathBuf::as_path))
+            {
+                self.alerted.insert(e.id.clone());
+                alerts.push(item);
+            }
+        }
+        (alerts, problems)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayPhase {
+    Fetching,
+    Running,
+    Done,
+}
+
+/// A replay: its own monitor, data and clock.
+pub(crate) struct Replay {
+    pub generation: u64,
+    pub t0: Epoch,
+    pub t1: Epoch,
+    pub speed: f64,
+    pub step_s: f64,
+    pub window_s: f64,
+    pub phase: ReplayPhase,
+    pub instruments: Vec<MonitorInstrument>,
+    pub buffers: BTreeMap<Nslc, TraceBuffer>,
+    /// The replay clock: `t0 + k · step_s` after `k` advances.
+    pub now: Epoch,
+    pub cycles: u64,
+    /// When the clock last advanced.
+    pub advanced_at: Option<Instant>,
+    pub track: Track,
+}
+
+impl Replay {
+    /// Whether the clock may advance: never while a cycle runs (the caller
+    /// checks), and `step_s / speed` wall seconds after the last advance.
+    pub fn due(&self) -> bool {
+        self.phase == ReplayPhase::Running
+            && self
+                .advanced_at
+                .is_none_or(|at| at.elapsed().as_secs_f64() >= self.step_s / self.speed)
+    }
+
+    /// The next cycle's time: `t0` first, then a step later each time.
+    pub fn next_time(&self) -> Epoch {
+        if self.cycles == 0 {
+            self.t0
+        } else {
+            self.now + self.step_s
+        }
+    }
+
+    /// Past the end and nothing open (or the hard stop after the window).
+    pub fn finished(&self) -> bool {
+        let open = self
+            .track
+            .events
+            .iter()
+            .any(|e| e.status == EventStatus::Open);
+        (self.cycles > 0 && self.now >= self.t1 && !open)
+            || self.next_time() > self.t1 + self.window_s + REPLAY_TAIL_STEPS * self.step_s
+    }
+
+    pub fn fill(&mut self, traces: Vec<Trace>) {
+        for t in traces {
+            self.buffers
+                .entry(t.nslc.clone())
+                .or_insert_with(|| TraceBuffer::new(None))
+                .insert(t);
+        }
+    }
+}
+
+/// The cycle on the worker.
+#[derive(Clone, Debug)]
+pub(crate) struct InFlight {
+    pub kind: CycleKind,
+    /// The cycle's data, measured when it was handed over.
+    pub data: CycleData,
+    /// The cycle's monitor time.
+    pub now: Epoch,
+}
+
+/// Everything the actor keeps for the monitor.
+pub(crate) struct MonitorRuntime {
+    pub settings: MonitorSettings,
+    pub live: Track,
+    /// The live monitor runs (cycles are scheduled).
+    pub running: bool,
+    /// Engine time the last live cycle finished.
+    pub last_finish: Option<Epoch>,
+    /// Next scheduled periodic cycle (`last_finish + step_s`, default +30 s).
+    pub next_periodic_at: Option<Epoch>,
+    /// Earliest time an STA-triggered cycle may start (`last_finish + 5 s`).
+    pub earliest_trigger_at: Option<Epoch>,
+    /// A streaming STA/LTA coincidence fired and awaits auto-locate.
+    pub sta_pending: bool,
+    /// Streaming vertical-channel STA/LTA detector over live SeedLink packets.
+    pub sta: LiveStaDetector,
+    /// Whether the startup FDSN backfill for the current source completed.
+    pub backfilled: bool,
+    /// True while a startup FDSN backfill is running on the monitor worker.
+    pub backfilling: bool,
+    pub backfill_seq: u64,
+    /// Consecutive failed backfill attempts since the last reset.
+    pub backfill_attempts: u8,
+    /// The window changed while the live monitor was on the worker.
+    pub rebuild: bool,
+    pub in_flight: Option<InFlight>,
+    pub replay: Option<Replay>,
+    pub replay_seq: u64,
+    pub sent: Option<MonitorView>,
+    pub sent_at: Option<Instant>,
+    pub sent_picks: Vec<MonitorPickItem>,
+    pub sent_circles: Option<MonitorCirclesView>,
+}
+
+impl MonitorRuntime {
+    pub fn new() -> Self {
+        let settings = MonitorSettings::default();
+        let monitor = new_monitor(&settings);
+        Self {
+            settings,
+            live: Track::new(monitor),
+            running: false,
+            last_finish: None,
+            next_periodic_at: None,
+            earliest_trigger_at: None,
+            sta_pending: false,
+            sta: LiveStaDetector::default(),
+            backfilled: false,
+            backfilling: false,
+            backfill_seq: 0,
+            backfill_attempts: 0,
+            rebuild: false,
+            in_flight: None,
+            replay: None,
+            replay_seq: 0,
+            sent: None,
+            sent_at: None,
+            sent_picks: Vec::new(),
+            sent_circles: None,
+        }
+    }
+
+    /// Resets live scheduling (used on start/stop).
+    pub fn reset_schedule(&mut self) {
+        self.last_finish = None;
+        self.next_periodic_at = None;
+        self.earliest_trigger_at = None;
+        self.sta_pending = false;
+    }
+
+    /// Resets startup backfill tracking (used when connecting to a new source).
+    pub fn reset_backfill(&mut self) {
+        self.backfilled = false;
+        self.backfilling = false;
+        self.backfill_seq = self.backfill_seq.wrapping_add(1);
+        self.backfill_attempts = 0;
+    }
+
+    /// Feeds a live packet to the STA/LTA trigger; sets `sta_pending` on
+    /// multi-station coincidence.
+    pub fn observe_live(&mut self, trace: &Trace) -> bool {
+        if !self.running || self.replay.is_some() {
+            return false;
+        }
+        let station = format!("{}.{}", trace.nslc.net, trace.nslc.sta);
+        let excluded = self.settings.excludes(&station);
+        if self.sta.observe(trace, excluded) {
+            self.sta_pending = true;
+            return true;
+        }
+        false
+    }
+
+    /// Whether a live auto-locate cycle should start at `now`:
+    /// - immediately on the first cycle after start (`next_periodic_at` is `None`);
+    /// - every `step_s` (default 30 s) after the previous cycle finished;
+    /// - earlier when STA/LTA triggered (`sta_pending`), respecting the
+    ///   minimum 5 s interval (`earliest_trigger_at`).
+    pub fn live_due(&self, now: Epoch) -> bool {
+        if !self.running || self.in_flight.is_some() || self.backfilling || !now.is_finite() {
+            return false;
+        }
+        match self.next_periodic_at {
+            None => true,
+            Some(periodic) if now >= periodic => true,
+            Some(_) => self.sta_pending && self.earliest_trigger_at.is_none_or(|t| now >= t),
+        }
+    }
+
+    /// Records live cycle completion: defers the next periodic cycle by
+    /// `step_s` (30 s) and enforces at least 5 s before the next STA trigger.
+    pub fn note_live_finished(&mut self, finished_at: Epoch) {
+        if !finished_at.is_finite() {
+            return;
+        }
+        self.last_finish = Some(finished_at);
+        self.reschedule_from_settings();
+    }
+
+    /// Recomputes `next_periodic_at` and `earliest_trigger_at` after
+    /// `settings.step_s` changes or a live cycle finishes.
+    pub fn reschedule_from_settings(&mut self) {
+        let Some(finished_at) = self.last_finish else {
+            return;
+        };
+        let step = self.settings.step_s;
+        let min_gap = step.min(MONITOR_MIN_INTERVAL_S);
+        self.next_periodic_at = Some(finished_at + step);
+        self.earliest_trigger_at = Some(finished_at + min_gap);
+    }
+
+    /// Reads back the last 7 days from `auto_dir` and restores them at
+    /// `now`: open events older than the window become final (their files
+    /// are rewritten), and every event read back counts as alerted.
+    pub fn restore(&mut self, auto_dir: Option<&Path>, now: Epoch) -> Vec<String> {
+        let Some(dir) = auto_dir else {
+            return Vec::new();
+        };
+        let (read, mut problems) = read_auto_events(dir, now - AUTO_EVENTS_KEEP_S);
+        if read.is_empty() {
+            return problems;
+        }
+        let mut events = Vec::with_capacity(read.len());
+        for (e, path) in read {
+            self.live.alerted.insert(e.id.clone());
+            self.live.paths.insert(e.id.clone(), path);
+            events.push(e);
+        }
+        let Some(monitor) = self.live.monitor.as_mut() else {
+            return problems;
+        };
+        let changes = monitor.restore(events, now);
+        let threshold = self.settings.notify_magnitude;
+        let (_, written) = self.live.apply(&changes, Some(dir), threshold);
+        problems.extend(written);
+        problems
+    }
+
+    /// Rebuilds the live monitor with the current settings, keeping its
+    /// events (restored at `now`; open ones older than the new window become
+    /// final). The pick pool and cursors start afresh: the next cycle picks
+    /// the whole window again. Returns the changes to persist.
+    pub fn rebuild_live(&mut self, now: Epoch) -> Vec<EventChange> {
+        let Some(old) = self.live.monitor.take() else {
+            self.rebuild = true;
+            return Vec::new();
+        };
+        self.rebuild = false;
+        let mut monitor = new_monitor(&self.settings);
+        let changes = monitor.restore(old.events().to_vec(), now);
+        self.live.monitor = Some(monitor);
+        changes
+    }
+
+    /// The track the notices show: the replay's while one is set.
+    pub fn shown(&self) -> &Track {
+        self.replay.as_ref().map_or(&self.live, |r| &r.track)
+    }
+
+    /// The automatic event `id`: the shown list first, then the other.
+    pub fn find(&self, id: &str) -> Option<&AutoEvent> {
+        let other = if self.replay.is_some() {
+            Some(&self.live)
+        } else {
+            None
+        };
+        std::iter::once(self.shown())
+            .chain(other)
+            .find_map(|t| t.events.iter().find(|e| e.id == id))
+    }
+
+    /// The monitor clock: the replay's, else the engine's.
+    pub fn clock(&self, engine_now: Epoch) -> Epoch {
+        self.replay.as_ref().map_or(engine_now, |r| r.now)
+    }
+
+    /// The `monitor` notice for `stations_live` of `stations_total`.
+    pub fn view(
+        &self,
+        engine_now: Epoch,
+        stations_live: usize,
+        stations_total: usize,
+    ) -> MonitorView {
+        let now = self.clock(engine_now);
+        let track = self.shown();
+        let stats = &track.stats;
+        let state = match &self.replay {
+            Some(r) => match r.phase {
+                ReplayPhase::Done if stats.error.is_some() => MonitorState::Error,
+                ReplayPhase::Done => MonitorState::Stopped,
+                ReplayPhase::Fetching => MonitorState::Running,
+                ReplayPhase::Running => active_state(stats, stations_live),
+            },
+            None if !self.running => MonitorState::Stopped,
+            None => active_state(stats, stations_live),
+        };
+        let busy = match &self.replay {
+            Some(r) => {
+                r.phase == ReplayPhase::Fetching
+                    || self
+                        .in_flight
+                        .as_ref()
+                        .is_some_and(|f| f.kind == CycleKind::Replay(r.generation))
+            }
+            None => {
+                self.running
+                    && (self.backfilling
+                        || self
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|f| f.kind == CycleKind::Live))
+            }
+        };
+        MonitorView {
+            state,
+            busy,
+            stations_live,
+            stations_total,
+            last_cycle_at: stats.last_cycle_at,
+            cycle_ms: stats.cycle_ms,
+            lag_s: stats.lag_s,
+            picks_10m: stats.picks_10m,
+            events_today: track.events_today(now),
+            error: stats.error.clone(),
+            replay: self.replay.as_ref().map(|r| ReplayView {
+                t0: r.t0,
+                t1: r.t1,
+                now: r.now,
+            }),
+        }
+    }
+}
+
+fn active_state(stats: &Stats, stations_live: usize) -> MonitorState {
+    if stats.error.is_some() {
+        MonitorState::Error
+    } else if stations_live < MONITOR_MIN_STATIONS {
+        MonitorState::NoData
+    } else {
+        MonitorState::Running
+    }
+}
+
+/// A monitor for validated `settings`. Settings are validated before they
+/// are stored, so the pipeline accepts them; the defaults are the fallback.
+pub(crate) fn new_monitor(settings: &MonitorSettings) -> Monitor {
+    Monitor::new(monitor_config(settings)).unwrap_or_else(|_| {
+        Monitor::new(MonitorConfig::default()).expect("the default monitor config is valid")
+    })
+}
+
+/// A new replay of `instruments` over `[t0, t1]` at `speed`.
+pub(crate) fn new_replay(
+    generation: u64,
+    settings: &MonitorSettings,
+    instruments: Vec<MonitorInstrument>,
+    (t0, t1, speed): (Epoch, Epoch, f64),
+) -> Replay {
+    Replay {
+        generation,
+        t0,
+        t1,
+        speed,
+        step_s: settings.step_s,
+        window_s: settings.window_s,
+        phase: ReplayPhase::Fetching,
+        instruments,
+        buffers: BTreeMap::new(),
+        now: t0,
+        cycles: 0,
+        advanced_at: None,
+        track: Track::new(new_monitor(settings)),
+    }
+}
+
+/// The dataselect requests of a replay: every channel of `instruments` over
+/// `[t0 − window_s − 30 s, t1]`, in chunks.
+pub(crate) fn replay_requests(
+    instruments: &[MonitorInstrument],
+    t0: Epoch,
+    t1: Epoch,
+    window_s: f64,
+) -> Vec<Vec<DataRequest>> {
+    let start = t0 - window_s - PICK_LEAD_S;
+    let all: Vec<DataRequest> = instruments
+        .iter()
+        .flat_map(|i| i.channels.iter())
+        .map(|n| DataRequest::from_nslc(n, start, t1))
+        .collect();
+    all.chunks(REPLAY_CHUNK)
+        .map(<[DataRequest]>::to_vec)
+        .collect()
+}
+
+/// `pool` picks in `[now − 10 min, now]`.
+pub(crate) fn recent_picks(monitor: &Monitor, now: Epoch) -> usize {
+    monitor.pool().within(now - PICKS_RECENT_S, now).len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qn_core::{Hypocenter, Magnitude, Origin, Phase, Pick};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qn-engine-monitor-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn magnitude(kind: MagType, value: f64) -> Magnitude {
+        Magnitude {
+            mag_type: kind,
+            value,
+            uncertainty: f64::NAN,
+            station_magnitudes: Vec::new(),
+        }
+    }
+
+    const T0: f64 = 1_790_000_000.0;
+
+    fn auto(id: &str, t: f64, status: EventStatus) -> AutoEvent {
+        let picks = ["A", "B", "B", "C"]
+            .iter()
+            .enumerate()
+            .map(|(k, sta)| {
+                let phase = if k == 2 { Phase::S } else { Phase::P };
+                Pick::manual(Nslc::new("TW", sta, "", "BHZ"), phase, t + 5.0 + k as f64)
+            })
+            .collect();
+        AutoEvent {
+            id: id.into(),
+            status,
+            revision: 2,
+            created_at: t + 60.0,
+            updated_at: t + 75.0,
+            event: Event {
+                id: id.into(),
+                picks,
+                origin: Some(Origin {
+                    hypo: Hypocenter {
+                        time: t,
+                        lat: 23.8,
+                        lon: 121.6,
+                        depth_km: 12.0,
+                    },
+                    rms: 0.2,
+                    quality: 'B',
+                    ..Default::default()
+                }),
+                magnitudes: vec![magnitude(MagType::Mw, 3.9), magnitude(MagType::ML, 3.4)],
+                comment: String::new(),
+            },
+            revisions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn settings_default_validate_and_exclude() {
+        let s = MonitorSettings::default();
+        assert_eq!(
+            (s.step_s, s.window_s, s.notify_magnitude),
+            (30.0, 3600.0, 3.0)
+        );
+        assert!(!s.sound && !s.autostart && s.exclude.is_empty());
+        assert!(s.validate().is_ok());
+        for bad in [
+            MonitorSettings {
+                step_s: 0.5,
+                ..s.clone()
+            },
+            MonitorSettings {
+                window_s: f64::NAN,
+                ..s.clone()
+            },
+            MonitorSettings {
+                notify_magnitude: f64::INFINITY,
+                ..s.clone()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let s = MonitorSettings {
+            exclude: vec![" tw.nacb ".into()],
+            ..s
+        };
+        assert!(s.excludes("TW.NACB"));
+        assert!(!s.excludes("TW.SSLB"));
+        // The page's JSON, field for field.
+        let parsed: MonitorSettings = serde_json::from_str(
+            r#"{"step_s":10,"window_s":300,"notify_magnitude":2.5,"sound":true,"autostart":true,"exclude":["TW.KMNB"]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.window_s, 300.0);
+        assert_eq!(parsed.exclude, ["TW.KMNB"]);
+        assert!(serde_json::from_str::<MonitorSettings>(r#"{"step_s":10}"#).is_err());
+    }
+
+    #[test]
+    fn replay_requests_are_checked() {
+        assert!(validate_replay(0.0, 60.0, 20.0).is_ok());
+        assert!(validate_replay(60.0, 0.0, 20.0).is_err());
+        assert!(validate_replay(0.0, f64::NAN, 20.0).is_err());
+        assert!(validate_replay(0.0, 7.0 * 3600.0, 20.0).is_err());
+        assert!(validate_replay(0.0, 60.0, 0.0).is_err());
+        assert!(validate_replay(0.0, 60.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn config_follows_the_settings() {
+        let s = MonitorSettings {
+            step_s: 10.0,
+            window_s: 900.0,
+            ..MonitorSettings::default()
+        };
+        let c = monitor_config(&s);
+        assert_eq!((c.step_s, c.window_s, c.pool_keep_s), (10.0, 900.0, 900.0));
+        assert!(!c.pick.keep_curves);
+        assert!(c.magnitude.is_some());
+        assert!(c.validate().is_ok());
+        let c = monitor_config(&MonitorSettings::default());
+        assert_eq!(c.pool_keep_s, 3600.0);
+        assert_eq!(new_monitor(&s).config().window_s, 900.0);
+    }
+
+    #[test]
+    fn instruments_need_three_components_once_per_station() {
+        let n = |sta: &str, loc: &str, cha: &str| Nslc::new("TW", sta, loc, cha);
+        let streams = vec![
+            n("A", "", "BHZ"),
+            n("A", "", "BHN"),
+            n("A", "", "BHE"),
+            n("A", "10", "HHZ"),
+            n("A", "10", "HHN"),
+            n("A", "10", "HHE"),
+            n("B", "", "BHZ"),
+            n("B", "", "BHN"),
+            Nslc::new("IU", "TATO", "00", "BH1"),
+            Nslc::new("IU", "TATO", "00", "BH2"),
+            Nslc::new("IU", "TATO", "00", "BHZ"),
+            n("C", "", "BHZ"),
+            n("C", "", "BHN"),
+            n("C", "", "BHE"),
+        ];
+        let all = monitor_instruments(&streams, &MonitorSettings::default());
+        let names: Vec<&str> = all.iter().map(|i| i.station.as_str()).collect();
+        assert_eq!(names, ["IU.TATO", "TW.A", "TW.C"]);
+        assert_eq!(all[0].channels[0].cha, "BHZ");
+        assert_eq!(all[0].channels[1].cha, "BH1");
+        assert_eq!(
+            all[1].channels[0].loc, "",
+            "the first instrument in code order"
+        );
+        let settings = MonitorSettings {
+            exclude: vec!["TW.A".into()],
+            ..MonitorSettings::default()
+        };
+        let some = monitor_instruments(&streams, &settings);
+        assert_eq!(some.len(), 2);
+        assert!(some.iter().all(|i| i.station != "TW.A"));
+    }
+
+    #[test]
+    fn cycle_data_take_each_station_at_its_slowest_component() {
+        let a = bh_instrument("A");
+        let b = bh_instrument("B");
+        let c = bh_instrument("C");
+        let now = 1000.0;
+        let tr = |n: &Nslc, end: f64| {
+            Trace::new(
+                n.clone(),
+                700.0,
+                10.0,
+                vec![0.0; ((end - 700.0) * 10.0).round() as usize],
+            )
+        };
+        let mut traces = vec![
+            // A: Z 50 s behind, N 62 s, E 70 s, and an older segment of E.
+            tr(&a.channels[0], 950.0),
+            tr(&a.channels[1], 938.0),
+            Trace::new(a.channels[2].clone(), 600.0, 10.0, vec![0.0; 100]),
+            tr(&a.channels[2], 930.0),
+            // B: all 60 s behind.
+            tr(&b.channels[0], 940.0),
+            tr(&b.channels[1], 940.0),
+            tr(&b.channels[2], 940.0),
+            // C: no E at all.
+            tr(&c.channels[0], 990.0),
+            tr(&c.channels[1], 990.0),
+        ];
+        traces.push(Trace::new(
+            Nslc::new("TW", "Z", "", "BHZ"),
+            700.0,
+            10.0,
+            vec![0.0; 10],
+        ));
+        let data = CycleData::measure(&[a, b, c], &traces, now);
+        assert_eq!(
+            data.ends,
+            vec![("TW.A".to_string(), 930.0), ("TW.B".to_string(), 940.0)]
+        );
+        // 8 channels with data (C's two included), not the one outside.
+        let mut lags = data.channel_lags.clone();
+        lags.sort_by(f64::total_cmp);
+        assert_eq!(lags, vec![10.0, 10.0, 50.0, 60.0, 60.0, 60.0, 62.0, 70.0]);
+        // The median of 930 and 940; not the freshest channel (10 s behind).
+        assert_eq!(data.median_end(), Some(935.0));
+        assert_eq!(quantile(&[3.0, 1.0, 2.0], 0.5), Some(2.0));
+        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.5), Some(2.5));
+        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 1.0), Some(4.0));
+        assert_eq!(quantile(&[1.0, 2.0, 3.0, 4.0], 0.0), Some(1.0));
+        assert_eq!(quantile(&[f64::NAN], 0.5), None);
+        assert_eq!(quantile(&[], 0.5), None);
+    }
+
+    fn bh_instrument(sta: &str) -> MonitorInstrument {
+        let channels = ["BHZ", "BHN", "BHE"].map(|cha| Nslc::new("TW", sta, "", cha));
+        let mut v = monitor_instruments(&channels, &MonitorSettings::default());
+        assert_eq!(v.len(), 1);
+        v.remove(0)
+    }
+
+    #[test]
+    fn live_count_and_cycle_data_use_the_buffers() {
+        let inst = monitor_instruments(
+            &[
+                Nslc::new("TW", "A", "", "BHZ"),
+                Nslc::new("TW", "A", "", "BHN"),
+                Nslc::new("TW", "A", "", "BHE"),
+            ],
+            &MonitorSettings::default(),
+        );
+        let mut buffers: BTreeMap<Nslc, TraceBuffer> = BTreeMap::new();
+        for n in &inst[0].channels {
+            let mut b = TraceBuffer::new(None);
+            b.insert(Trace::new(n.clone(), 1000.0, 10.0, vec![1.0; 1000]));
+            buffers.insert(n.clone(), b);
+        }
+        let get = |n: &Nslc| buffers.get(n);
+        assert!(has_data(&buffers[&inst[0].channels[0]], 1050.0, 1060.0));
+        assert!(!has_data(&buffers[&inst[0].channels[0]], 1200.0, 1300.0));
+        // The data end at 1100.
+        assert_eq!(live_count(&inst, 1150.0, 60.0, get), 1);
+        assert_eq!(live_count(&inst, 1161.0, 60.0, get), 0, "61 s old");
+        assert_eq!(live_count(&inst, 1161.0, 180.0, get), 1, "within the grace");
+        assert_eq!(live_count(&inst, 1281.0, 180.0, get), 0, "stopped");
+        assert_eq!(live_count(&inst, 990.0, 180.0, get), 0, "no data yet");
+        let traces = cycle_traces(&inst, 1080.0, 40.0, get);
+        assert_eq!(traces.len(), 3);
+        assert!((traces[0].start - 1000.0).abs() < 1e-9);
+        let data = CycleData::measure(&inst, &traces, 1080.0);
+        assert_eq!(data.ends.len(), 1);
+        assert!((data.median_end().unwrap() - 1080.1).abs() < 1e-6);
+        let traces = cycle_traces(&inst, 1100.0, 0.0, get);
+        assert!(
+            (traces[0].start - 1040.0).abs() < 1e-9,
+            "window + lead + margin"
+        );
+        assert_eq!(CycleData::measure(&inst, &[], 1100.0), CycleData::default());
+        let chunks = replay_requests(&inst, 2000.0, 2100.0, 240.0);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 3);
+        assert!((chunks[0][0].start - 1730.0).abs() < 1e-9);
+        assert!((chunks[0][0].end - 2100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn alert_magnitude_prefers_ml() {
+        let mut e = auto("x", T0, EventStatus::Open).event;
+        assert_eq!(alert_magnitude(&e), Some((3.4, MagType::ML)));
+        e.magnitudes[1].value = f64::NAN;
+        assert_eq!(alert_magnitude(&e), Some((3.9, MagType::Mw)));
+        e.magnitudes.clear();
+        assert_eq!(alert_magnitude(&e), None);
+    }
+
+    #[test]
+    fn item_has_the_contract_fields() {
+        let a = auto("20260928182045.10", T0, EventStatus::Open);
+        let item = auto_event_item(&a, Some(Path::new("/x/auto/a.json"))).unwrap();
+        assert_eq!(item.stations, 3);
+        assert_eq!(item.picks, 4);
+        let v = serde_json::to_value(&item).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "created_at",
+                "id",
+                "magnitude",
+                "origin",
+                "path",
+                "picks",
+                "place",
+                "revision",
+                "stations",
+                "status",
+                "updated_at"
+            ]
+        );
+        assert_eq!(v["status"], "open");
+        assert_eq!(v["magnitude"]["type"], "ML");
+        assert_eq!(v["magnitude"]["value"], 3.4);
+        assert_eq!(v["origin"]["quality"], "B");
+        assert!(v["place"].is_null());
+        assert_eq!(v["path"], "/x/auto/a.json");
+        let mut o: Vec<&str> = v["origin"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        o.sort_unstable();
+        assert_eq!(o, ["depth_km", "lat", "lon", "quality", "rms", "time"]);
+        let mut bare = a.clone();
+        bare.event.origin.as_mut().unwrap().rms = f64::NAN;
+        bare.event.origin.as_mut().unwrap().quality = '\0';
+        bare.event.magnitudes.clear();
+        let v = serde_json::to_value(auto_event_item(&bare, None).unwrap()).unwrap();
+        assert!(v["origin"]["rms"].is_null() && v["origin"]["quality"].is_null());
+        assert!(v["magnitude"].is_null() && v["path"].is_null());
+        bare.event.origin = None;
+        assert!(auto_event_item(&bare, None).is_none());
+    }
+
+    #[test]
+    fn local_midnight_starts_the_local_day() {
+        use chrono::Timelike;
+        for t in [T0, T0 + 12_345.0, T0 + 86_399.0, 1_700_000_000.5] {
+            let m = local_midnight(t);
+            assert!(m <= t && t - m < 90_000.0, "{t} {m}");
+            let local = Local.timestamp_opt(m as i64, 0).earliest().unwrap();
+            assert_eq!(
+                local.date_naive(),
+                Local
+                    .timestamp_opt(t as i64, 0)
+                    .earliest()
+                    .unwrap()
+                    .date_naive()
+            );
+            assert!(local.num_seconds_from_midnight() < 3600);
+            assert_eq!(local_midnight(m), m);
+        }
+        assert!(local_midnight(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn file_names_come_from_the_id() {
+        let a = auto("20260928182045.10", T0, EventStatus::Open);
+        assert_eq!(auto_file_name(&a), "20260928T182045Z_20260928182045.10.xml");
+        let mut b = a.clone();
+        b.id = "odd/id".into();
+        let name = auto_file_name(&b);
+        assert!(name.ends_with("_odd_id.xml"), "{name}");
+        assert!(name.starts_with(&qn_core::time::format(T0, "%Y%m%dT%H%M%SZ")));
+        assert_eq!(id_time("2026092818204"), None);
+        assert_eq!(id_time("2026x928182045"), None);
+    }
+
+    #[test]
+    fn files_round_trip_and_old_ones_are_skipped() {
+        let dir = temp_dir("files");
+        let a = auto("20260928182045.10", T0, EventStatus::Final);
+        let b = auto("old", T0 - 8.0 * 86_400.0, EventStatus::Final);
+        let pa = write_auto_event(&dir, &auto_file_name(&a), &a).unwrap();
+        write_auto_event(&dir, &auto_file_name(&b), &b).unwrap();
+        // Legacy JSON auto event still reads cleanly too.
+        let legacy = auto("20260928183500.00", T0 + 60.0, EventStatus::Final);
+        let legacy_path = dir.join("20260928T183500Z_20260928183500.00.json");
+        std::fs::write(
+            &legacy_path,
+            qn_pipeline::realtime::auto_event_json(&legacy).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("broken.xml"), "<q:quakeml><unclosed>").unwrap();
+        std::fs::create_dir_all(dir.join("replay")).unwrap();
+        let (read, problems) = read_auto_events(&dir, T0 - AUTO_EVENTS_KEEP_S);
+        assert_eq!(read.len(), 2);
+        assert_eq!(
+            auto_event_xml(&read[0].0),
+            auto_event_xml(&a),
+            "read back XML as written"
+        );
+        assert_eq!(read[0].1, pa);
+        assert_eq!(read[1].0.id, legacy.id);
+        assert_eq!(read[1].1, legacy_path);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("broken.xml"), "{problems:?}");
+        let (none, _) = read_auto_events(&dir.join("missing"), 0.0);
+        assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_finalizes_marks_alerted_and_lists_newest_first() {
+        let dir = temp_dir("restore");
+        let open = auto("20260928182045.10", T0, EventStatus::Open);
+        let later = auto("20260928183000.00", T0 + 900.0, EventStatus::Final);
+        write_auto_event(&dir, &auto_file_name(&open), &open).unwrap();
+        write_auto_event(&dir, &auto_file_name(&later), &later).unwrap();
+        let mut rt = MonitorRuntime::new();
+        // Past the 1-hour (3600 s) window: `open` becomes Final.
+        let now = T0 + 3601.0;
+        let problems = rt.restore(Some(&dir), now);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(rt.live.alerted.contains(&open.id) && rt.live.alerted.contains(&later.id));
+        let items = rt.live.items(now);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, later.id, "newest first");
+        assert_eq!(
+            items[1].status,
+            EventStatus::Final,
+            "open and out of the window"
+        );
+        let back = std::fs::read_to_string(dir.join(auto_file_name(&open))).unwrap();
+        assert!(back.contains("status=\"final\""));
+        assert!(back.contains("label=\"最終報\""));
+        assert_eq!(
+            rt.find(&open.id).map(|e| e.status),
+            Some(EventStatus::Final)
+        );
+        assert!(rt.find("nope").is_none());
+        // Deleting removes both the in-memory entry and the XML file on disk.
+        assert!(rt.live.delete_event(&open.id).unwrap());
+        assert!(!dir.join(auto_file_name(&open)).exists());
+        assert_eq!(rt.live.items(now).len(), 1);
+        assert!(rt.find(&open.id).is_none());
+        // A rebuilt monitor keeps the remaining event.
+        let changes = rt.rebuild_live(now);
+        assert!(changes.is_empty());
+        assert_eq!(rt.live.monitor.as_ref().unwrap().events().len(), 1);
+        assert!(rt.restore(None, now).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_writes_and_alerts_once() {
+        let dir = temp_dir("apply");
+        let mut track = Track::new(new_monitor(&MonitorSettings::default()));
+        let a = auto("20260928182045.10", T0, EventStatus::Open);
+        let change = |kind, e: &AutoEvent| EventChange {
+            kind,
+            event: e.clone(),
+        };
+        use qn_pipeline::realtime::ChangeKind;
+        let (alerts, problems) = track.apply(&[change(ChangeKind::Created, &a)], Some(&dir), 3.4);
+        assert!(problems.is_empty());
+        assert_eq!(alerts.len(), 1, "3.4 reaches 3.4");
+        assert!(dir.join(auto_file_name(&a)).is_file());
+        assert_eq!(
+            alerts[0].path.as_deref(),
+            track.paths.get(&a.id).and_then(|p| p.to_str())
+        );
+        let (again, _) = track.apply(&[change(ChangeKind::Updated, &a)], Some(&dir), 3.0);
+        assert!(again.is_empty(), "once per event");
+        let b = auto("b", T0, EventStatus::Withdrawn);
+        let (none, _) = track.apply(&[change(ChangeKind::Withdrawn, &b)], None, 0.0);
+        assert!(none.is_empty(), "withdrawn never alerts");
+        let mut c = auto("c", T0, EventStatus::Open);
+        c.event.magnitudes.clear();
+        let (none, _) = track.apply(&[change(ChangeKind::Created, &c)], None, -5.0);
+        assert!(none.is_empty(), "no magnitude, no alert");
+        let d = auto("d", T0, EventStatus::Open);
+        let (none, _) = track.apply(&[change(ChangeKind::Created, &d)], None, 3.5);
+        assert!(none.is_empty(), "below the threshold");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_states_follow_the_runtime() {
+        let mut rt = MonitorRuntime::new();
+        let v = rt.view(T0, 10, 12);
+        assert_eq!(v.state, MonitorState::Stopped);
+        assert_eq!((v.stations_live, v.stations_total), (10, 12));
+        rt.running = true;
+        assert_eq!(rt.view(T0, 10, 12).state, MonitorState::Running);
+        assert_eq!(rt.view(T0, 3, 12).state, MonitorState::NoData);
+        rt.live.stats.error = Some("boom".into());
+        let v = rt.view(T0, 10, 12);
+        assert_eq!(
+            (v.state, v.error.as_deref()),
+            (MonitorState::Error, Some("boom"))
+        );
+        rt.live.stats.error = None;
+        let mut r = new_replay(1, &rt.settings, Vec::new(), (T0, T0 + 60.0, 50.0));
+        assert!(!r.due(), "fetching");
+        r.phase = ReplayPhase::Running;
+        assert!(r.due());
+        assert_eq!(r.next_time(), T0);
+        assert!(!r.finished());
+        r.cycles = 5;
+        r.now = T0 + 60.0;
+        assert!(r.finished(), "past t1 and nothing open");
+        rt.replay = Some(r);
+        let v = rt.view(T0 + 1e6, 5, 6);
+        assert_eq!(
+            v.replay,
+            Some(ReplayView {
+                t0: T0,
+                t1: T0 + 60.0,
+                now: T0 + 60.0
+            })
+        );
+        assert_eq!(v.state, MonitorState::Running);
+        rt.replay.as_mut().unwrap().phase = ReplayPhase::Done;
+        assert_eq!(rt.view(T0, 5, 6).state, MonitorState::Stopped);
+        assert_eq!(rt.clock(0.0), T0 + 60.0);
+        let json = serde_json::to_value(rt.view(T0, 5, 6)).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "busy",
+                "cycle_ms",
+                "error",
+                "events_today",
+                "lag_s",
+                "last_cycle_at",
+                "picks_10m",
+                "replay",
+                "state",
+                "stations_live",
+                "stations_total"
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(MonitorState::NoData).unwrap(),
+            "no_data"
+        );
+    }
+
+    #[test]
+    fn live_schedule_defers_30s_after_completion_and_respects_5s_min_interval() {
+        let mut rt = MonitorRuntime::new();
+        assert!(!rt.live_due(1000.0), "stopped");
+        rt.running = true;
+        // First cycle after start is immediately due.
+        assert!(rt.live_due(1000.0));
+        // Cycle 1 completes at 1002 -> next periodic 1032, earliest STA 1007.
+        rt.note_live_finished(1002.0);
+        assert_eq!(rt.next_periodic_at, Some(1032.0));
+        assert_eq!(rt.earliest_trigger_at, Some(1007.0));
+        assert!(!rt.live_due(1010.0));
+        assert!(!rt.live_due(1031.9));
+        assert!(rt.live_due(1032.0));
+        // STA trigger arrives at 1004: blocked by 5 s min interval until 1007.
+        rt.sta_pending = true;
+        assert!(!rt.live_due(1004.0));
+        assert!(!rt.live_due(1006.9));
+        assert!(rt.live_due(1007.0));
+        // Triggered cycle finishes at 1009 -> next periodic deferred to 1039.
+        rt.sta_pending = false;
+        rt.note_live_finished(1009.0);
+        assert_eq!(rt.next_periodic_at, Some(1039.0));
+        assert_eq!(rt.earliest_trigger_at, Some(1014.0));
+        assert!(!rt.live_due(1032.0), "old periodic deadline was deferred");
+        assert!(!rt.live_due(1038.9));
+        assert!(rt.live_due(1039.0));
+    }
+
+    #[test]
+    fn sta_detector_triggers_on_coincidence_and_ignores_single_station() {
+        let rate = 20.0;
+        let quiet = |sta: &str, t0: f64, dur: f64, seed: u64| -> Trace {
+            let n = (dur * rate).round() as usize;
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let data = (0..n)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 10.0
+                })
+                .collect();
+            Trace::new(Nslc::new("TW", sta, "", "BHZ"), t0, rate, data)
+        };
+        let with_burst = |sta: &str, t0: f64, dur: f64, at: f64, seed: u64| -> Trace {
+            let mut tr = quiet(sta, t0, dur, seed);
+            let i0 = ((at - t0) * rate).round() as usize;
+            for k in 0..(2.0 * rate) as usize {
+                if let Some(slot) = tr.data.get_mut(i0 + k) {
+                    let dt = k as f64 / rate;
+                    *slot += (500.0 * (2.0 * std::f64::consts::PI * 5.0 * dt).sin()) as f32;
+                }
+            }
+            tr
+        };
+        let mut det = LiveStaDetector::default();
+        // 20 s of quiet background on 3 stations never triggers.
+        for (k, sta) in ["AAA", "BBB", "CCC"].iter().enumerate() {
+            assert!(!det.observe(&quiet(sta, 1000.0, 20.0, k as u64 + 1), false));
+        }
+        // Horizontal channels are ignored.
+        let mut horiz = with_burst("AAA", 1020.0, 10.0, 1022.0, 10);
+        horiz.nslc.cha = "BHN".into();
+        assert!(!det.observe(&horiz, false));
+        // Single-station burst does not trigger alone.
+        assert!(!det.observe(&with_burst("AAA", 1020.0, 10.0, 1022.0, 11), false));
+        // Excluded second station does not trigger.
+        assert!(!det.observe(&with_burst("BBB", 1020.0, 10.0, 1024.0, 12), true));
+        // Non-excluded second station within 30 s triggers coincidence!
+        assert!(det.observe(&with_burst("CCC", 1020.0, 10.0, 1025.0, 13), false));
+    }
+}

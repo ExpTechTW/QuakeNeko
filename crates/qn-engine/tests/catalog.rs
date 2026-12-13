@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use qn_core::Nslc;
+use qn_core::{Nslc, Phase};
 use qn_engine::{
     CatalogView, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
-    EventView, FetchLimits, ManualClock,
+    EventView, FetchLimits, ManualClock, SourceConfig,
 };
 
-use common::{Handler, HttpReply, MockHttp};
+use common::{Handler, HttpReply, MockHttp, MockSeedlink};
 
 const NOW: f64 = 1_700_000_000.0;
 
@@ -66,7 +66,10 @@ fn catalog_config(url: &str) -> EngineConfig {
         problem_interval: Duration::from_secs(60),
         data_dir: None,
         catalog_url: Some(url.to_string()),
+        events_dir: None,
+        offline: false,
         job_delay: Duration::ZERO,
+        step_delay: Duration::ZERO,
     }
 }
 
@@ -134,13 +137,13 @@ fn wait_event(
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(EngineEvent::EventChanged(view)) if pred(&view) => return *view,
-            Ok(EngineEvent::EventChanged(view)) => last = Some(view.mode.clone()),
+            Ok(EngineEvent::EventChanged(view)) => last = Some(view.message.clone()),
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    panic!("timed out waiting for an event notice, last mode {last:?}");
+    panic!("timed out waiting for an event notice, last message {last:?}");
 }
 
 fn ready_catalog(run: &CatalogRun) -> CatalogView {
@@ -392,7 +395,7 @@ fn analyze_body(now: f64) -> String {
 }
 
 #[test]
-fn analyze_catalog_event_sets_window_clamp_and_start() {
+fn load_catalog_event_sets_reference_scope_clamp_and_start() {
     let run = CatalogRun::spawn(NOW, text_handler(analyze_body(NOW)));
     let ready = ready_catalog(&run);
     let deep = ready
@@ -409,75 +412,66 @@ fn analyze_catalog_event_sets_window_clamp_and_start() {
         .clone();
     assert!(deep.time + 150.0 <= NOW);
     assert!(near.time + 150.0 > NOW);
-    let channel = Nslc::new("TW", "NACB", "", "BHZ");
 
     run.eng
-        .send(EngineCommand::AnalyzeCatalogEvent {
+        .send(EngineCommand::LoadCatalogEvent {
             id: deep.id.clone(),
-            channels: vec![channel.clone()],
         })
         .unwrap();
     let opened = wait_event(&run.events, Duration::from_secs(5), |view| {
-        view.start
+        view.reference
             .as_ref()
-            .is_some_and(|start| start.lat == Some(deep.lat))
+            .is_some_and(|reference| reference.catalog_id == "deep")
     });
-    assert_eq!(opened.mode, "analyze");
-    assert_eq!(opened.channels.len(), 1);
-    let window = opened.window.expect("analyze window");
-    assert!((window.t0 - (deep.time - 30.0)).abs() < 1e-6);
-    assert!((window.t1 - (deep.time + 150.0)).abs() < 1e-6);
-    let start = opened.start.expect("hypocentre");
-    assert_eq!(start.time, Some(deep.time));
-    assert_eq!(start.lat, Some(deep.lat));
-    assert_eq!(start.lon, Some(deep.lon));
-    assert_eq!(start.depth_km, Some(8.0));
+    let reference = opened.reference.clone().unwrap();
+    assert_eq!(reference.time, deep.time);
+    assert_eq!(reference.lat, deep.lat);
+    assert_eq!(reference.lon, deep.lon);
+    assert_eq!(reference.depth_km, Some(8.0));
+    assert_eq!(reference.magnitude, Some(5.2));
+    assert_eq!(reference.mag_type.as_deref(), Some("mw"));
+    assert_eq!(reference.place, "Taitung");
+    let scope = opened.scope.clone().expect("catalogue scope");
+    assert!((scope.t0 - (deep.time - 30.0)).abs() < 1e-6);
+    assert!((scope.t1 - (deep.time + 150.0)).abs() < 1e-6);
+    assert!(scope.channels.is_empty(), "no station metadata yet");
+    assert!(!opened.dirty && opened.path.is_none());
+    assert!(opened.picks.is_empty() && opened.origin.is_none());
 
     run.eng
-        .send(EngineCommand::AnalyzeCatalogEvent {
+        .send(EngineCommand::LoadCatalogEvent {
             id: near.id.clone(),
-            channels: vec![channel],
         })
         .unwrap();
     let clamped = wait_event(&run.events, Duration::from_secs(5), |view| {
-        view.start
+        view.reference
             .as_ref()
-            .is_some_and(|start| start.lat == Some(near.lat))
+            .is_some_and(|reference| reference.catalog_id == "near")
     });
-    let window = clamped.window.expect("clamped window");
-    assert!((window.t1 - NOW).abs() < 1e-6);
-    assert!((window.t0 - (NOW - 180.0)).abs() < 1e-6);
-    let start = clamped.start.expect("hypocentre");
-    assert_eq!(start.time, Some(near.time));
-    assert_eq!(start.lat, Some(near.lat));
-    assert_eq!(start.lon, Some(near.lon));
-    assert!(start.depth_km.is_none());
+    let scope = clamped.scope.clone().expect("clamped scope");
+    assert!((scope.t1 - NOW).abs() < 1e-6);
+    assert!((scope.t0 - (NOW - 180.0)).abs() < 1e-6);
+    let reference = clamped.reference.unwrap();
+    assert_eq!(reference.time, near.time);
+    assert!(reference.depth_km.is_none());
+    assert!(reference.magnitude.is_none());
     run.eng.shutdown();
 }
 
 #[test]
-fn analyze_catalog_event_unknown_id_leaves_the_event() {
+fn load_catalog_event_unknown_id_leaves_the_event() {
     let run = CatalogRun::spawn(NOW, text_handler(CATALOG_BODY));
     ready_catalog(&run);
-    let channel = Nslc::new("TW", "NACB", "", "BHZ");
     run.eng
-        .send(EngineCommand::AnalyzeCatalogEvent {
-            id: "new".into(),
-            channels: vec![channel.clone()],
-        })
+        .send(EngineCommand::LoadCatalogEvent { id: "new".into() })
         .unwrap();
     let opened = wait_event(&run.events, Duration::from_secs(5), |view| {
-        view.mode == "analyze" && view.start.is_some()
+        view.reference.is_some()
     });
-    let mode = opened.mode.clone();
-    let window = opened.window.clone();
-    let start = opened.start.clone();
-    let channels = opened.channels.clone();
 
     run.eng
-        .send(EngineCommand::AnalyzeCatalogEvent {
+        .send(EngineCommand::LoadCatalogEvent {
             id: "missing".into(),
-            channels: vec![channel],
         })
         .unwrap();
     let after = wait_event(&run.events, Duration::from_secs(5), |view| {
@@ -485,11 +479,264 @@ fn analyze_catalog_event_unknown_id_leaves_the_event() {
             .as_ref()
             .is_some_and(|message| message.key == "event.unknown_catalog_id")
     });
-    assert_eq!(after.mode, mode);
-    assert_eq!(after.window, window);
-    assert_eq!(after.start, start);
-    assert_eq!(after.channels, channels);
+    assert_eq!(after.reference, opened.reference);
+    assert_eq!(after.scope, opened.scope);
+    assert_eq!(after.picks, opened.picks);
     let message = after.message.expect("unknown id");
     assert_eq!(message.args.get("id").map(String::as_str), Some("missing"));
     run.eng.shutdown();
+}
+
+/// `ST01` … `ST12` step north from the epicentre. `NOST` sits on it with no
+/// stream and `NOCO` streams with no coordinates; neither may be chosen.
+fn nearest_fixture() -> (String, Vec<Nslc>) {
+    let mut text = String::from("TW|NOST|24.0|121.0|10|NOST|2000-01-01T00:00:00|\n");
+    let mut streams = vec![
+        Nslc::new("TW", "NOCO", "", "BHZ"),
+        Nslc::new("TW", "ST01", "", "BHE"),
+        Nslc::new("TW", "ST01", "", "BHN"),
+    ];
+    for k in 1..=12 {
+        let lat = 24.0 + 0.1 * f64::from(k);
+        text.push_str(&format!(
+            "TW|ST{k:02}|{lat}|121.0|10|ST{k:02}|2000-01-01T00:00:00|\n"
+        ));
+        streams.push(Nslc::new("TW", &format!("ST{k:02}"), "", "BHZ"));
+    }
+    (text, streams)
+}
+
+#[test]
+fn a_catalogue_event_scopes_the_ten_nearest_streamed_stations() {
+    let catalog = analyze_body(NOW);
+    let (stations, streams) = nearest_fixture();
+    let run = CatalogRun::spawn(
+        NOW,
+        Arc::new(move |req| {
+            if req.target.contains("/fdsnws/event/") {
+                HttpReply::text(200, &catalog)
+            } else if req.target.contains("/fdsnws/station/") {
+                HttpReply::text(200, &stations)
+            } else {
+                HttpReply::empty(204)
+            }
+        }),
+    );
+    let seedlink = MockSeedlink::spawn(None, Vec::new());
+    ready_catalog(&run);
+    // Loaded before any station is known: the scope fills in once they arrive.
+    run.eng
+        .send(EngineCommand::LoadCatalogEvent { id: "near".into() })
+        .unwrap();
+    let empty = wait_event(&run.events, Duration::from_secs(5), |view| {
+        view.reference.is_some()
+    });
+    assert!(empty.scope.as_ref().unwrap().channels.is_empty());
+    run.eng
+        .send(EngineCommand::Connect(SourceConfig {
+            name: "mock".into(),
+            seedlink: seedlink.addr.clone(),
+            fdsn: run.http.url.clone(),
+            discover_taiwan: false,
+            streams,
+        }))
+        .unwrap();
+    let filled = wait_event(&run.events, Duration::from_secs(10), |view| {
+        view.scope
+            .as_ref()
+            .is_some_and(|scope| !scope.channels.is_empty())
+    });
+    let mut expected = vec![
+        "TW.ST01..BHE".to_string(),
+        "TW.ST01..BHN".to_string(),
+        "TW.ST01..BHZ".to_string(),
+    ];
+    expected.extend((2..=10).map(|k| format!("TW.ST{k:02}..BHZ")));
+    assert_eq!(filled.scope.as_ref().unwrap().channels, expected);
+    assert_eq!(filled.scope, {
+        let mut scope = empty.scope.clone().unwrap();
+        scope.channels = expected.clone();
+        Some(scope)
+    });
+
+    // Loading again once stations are known picks the same ten at once.
+    run.eng
+        .send(EngineCommand::LoadCatalogEvent { id: "deep".into() })
+        .unwrap();
+    let deep = wait_event(&run.events, Duration::from_secs(5), |view| {
+        view.reference
+            .as_ref()
+            .is_some_and(|reference| reference.catalog_id == "deep")
+    });
+    let channels = &deep.scope.as_ref().unwrap().channels;
+    assert_eq!(channels.len(), 12);
+    assert!(
+        !channels
+            .iter()
+            .any(|id| id.contains("NOST") || id.contains("NOCO"))
+    );
+    run.eng.shutdown();
+}
+
+/// Magnitudes read the scope's waveforms. Asked for while the archive is
+/// still answering, they wait (cancellably) and then name the empty channels.
+#[test]
+fn magnitudes_wait_for_the_scope_data_after_load_catalog_event() {
+    let time = NOW - 3_000.0;
+    let catalog = format!(
+        "quake|{}|23.75|121.06|10.0|us|us|us|quake|ml|4.0|us|Nantou\n",
+        qn_core::time::format_fdsn(time)
+    );
+    let stations = "\
+TW|NACB|24.1738|121.5947|130|NACB|2000-01-01T00:00:00|
+TW|SSLB|23.7876|120.9540|450|SSLB|2000-01-01T00:00:00|
+TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
+";
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&release);
+    let archive_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&archive_hits);
+    // The mock answers one request at a time, so station metadata has to be
+    // in before the first archive request holds the line.
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("/fdsnws/event/") {
+            HttpReply::text(200, &catalog)
+        } else if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(200, stations)
+        } else if req.target.contains("dataselect") {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let start = Instant::now();
+            while !gate.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            HttpReply::empty(204)
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+    let seedlink = MockSeedlink::spawn(None, Vec::new());
+    let clock = Arc::new(ManualClock::new(NOW));
+    let eng = Engine::spawn(
+        EngineConfig {
+            fdsn_timeout: Duration::from_secs(30),
+            ..catalog_config(&http.url)
+        },
+        clock as Arc<dyn EngineClock>,
+    );
+    let events = eng.events();
+    let channels: Vec<Nslc> = ["NACB", "SSLB", "TPUB"]
+        .into_iter()
+        .map(|sta| Nslc::new("TW", sta, "", "BHZ"))
+        .collect();
+    eng.send(EngineCommand::Connect(SourceConfig {
+        name: "mock".into(),
+        seedlink: seedlink.addr.clone(),
+        fdsn: http.url.clone(),
+        discover_taiwan: false,
+        streams: channels.clone(),
+    }))
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut catalog_ready, mut station_count) = (false, 0);
+    while Instant::now() < deadline && !(catalog_ready && station_count == 3) {
+        match events.recv_timeout(Duration::from_millis(30)) {
+            Ok(EngineEvent::Catalog(view)) => catalog_ready |= view.state == "ready",
+            Ok(EngineEvent::StationsUpdated { stations }) => station_count = stations.len(),
+            _ => {}
+        }
+    }
+    assert!(
+        catalog_ready && station_count == 3,
+        "catalogue and stations"
+    );
+
+    eng.send(EngineCommand::LoadCatalogEvent { id: "quake".into() })
+        .unwrap();
+    let loaded = wait_event(&events, Duration::from_secs(5), |view| {
+        view.reference.is_some()
+    });
+    assert_eq!(loaded.scope.as_ref().unwrap().channels.len(), 3);
+    for (nslc, phase, offset) in [
+        (&channels[0], Phase::P, 10.0),
+        (&channels[0], Phase::S, 16.0),
+        (&channels[1], Phase::P, 12.0),
+        (&channels[2], Phase::P, 14.0),
+    ] {
+        eng.send(EngineCommand::PlacePick {
+            nslc: nslc.clone(),
+            phase,
+            time: time + offset,
+        })
+        .unwrap();
+    }
+    let _ = wait_event(&events, Duration::from_secs(5), |view| {
+        view.picks.len() == 4 && view.prerequisites.locate.is_none()
+    });
+    eng.send(EngineCommand::Locate {
+        model: "taiwan_h14_1d".into(),
+        station_terms: false,
+    })
+    .unwrap();
+    let located = wait_event(&events, Duration::from_secs(10), |view| {
+        view.origin.is_some() && view.pending.is_none()
+    });
+    assert!(wait_until(Duration::from_secs(5), || {
+        archive_hits.load(Ordering::SeqCst) > 0
+    }));
+
+    // Asked for while the archive still holds the request: they wait.
+    eng.send(EngineCommand::ComputeMagnitudes).unwrap();
+    let waiting = wait_event(&events, Duration::from_secs(5), |view| {
+        view.pending.as_deref() == Some("loading")
+    });
+    assert_eq!(waiting.progress.as_ref().unwrap().stage, "loading");
+    assert_eq!(waiting.progress.as_ref().unwrap().total, 3);
+    assert_eq!(
+        waiting.prerequisites.magnitudes.as_ref().unwrap().key,
+        "event.busy"
+    );
+    // Whatever the engine says for a while keeps it waiting.
+    let settle = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < settle {
+        if let Ok(EngineEvent::EventChanged(view)) = events.recv_timeout(Duration::from_millis(30))
+        {
+            assert_eq!(
+                view.pending.as_deref(),
+                Some("loading"),
+                "nothing computed yet"
+            );
+            assert!(view.magnitudes.is_empty());
+        }
+    }
+
+    eng.send(EngineCommand::CancelJob).unwrap();
+    let cancelled = wait_event(&events, Duration::from_secs(5), |view| {
+        view.message
+            .as_ref()
+            .is_some_and(|message| message.key == "event.cancelled")
+    });
+    assert!(cancelled.pending.is_none() && cancelled.progress.is_none());
+    assert_eq!(cancelled.origin, located.origin);
+    assert!(cancelled.magnitudes.is_empty());
+
+    eng.send(EngineCommand::ComputeMagnitudes).unwrap();
+    let _ = wait_event(&events, Duration::from_secs(5), |view| {
+        view.pending.as_deref() == Some("loading")
+    });
+    release.store(true, Ordering::SeqCst);
+    let done = wait_event(&events, Duration::from_secs(10), |view| {
+        view.pending.is_none()
+            && view
+                .message
+                .as_ref()
+                .is_some_and(|message| message.key == "event.no_data")
+    });
+    let missing = done.message.unwrap().args["channels"].clone();
+    for nslc in &channels {
+        assert!(missing.contains(&nslc.to_string()), "{missing}");
+    }
+    assert!(done.magnitudes.is_empty(), "no samples settled");
+    assert!(!done.magnitudes_stale);
+    assert_eq!(done.origin, located.origin);
+    eng.shutdown();
 }

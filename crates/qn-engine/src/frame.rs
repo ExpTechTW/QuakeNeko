@@ -273,6 +273,29 @@ pub fn encode_frame(meta: &FrameMeta, samples: &[f32]) -> Result<Vec<u8>, FrameE
     Ok(out)
 }
 
+/// Read only the `viewport` field from a version-1 frame header without
+/// decoding the `f32` sample payload.
+pub fn frame_viewport_id(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 12 || bytes[0..4] != *FRAME_MAGIC {
+        return None;
+    }
+    if u16::from_le_bytes([bytes[4], bytes[5]]) != FRAME_VERSION {
+        return None;
+    }
+    let json_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let json_end = 12usize.checked_add(json_len)?;
+    if bytes.len() < json_end {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct HeaderOnly {
+        viewport: String,
+    }
+    serde_json::from_slice::<HeaderOnly>(&bytes[12..json_end])
+        .ok()
+        .map(|h| h.viewport)
+}
+
 /// Decode a version-1 frame into metadata and the `f32` payload.
 pub fn decode_frame(bytes: &[u8]) -> Result<(FrameMeta, Vec<f32>), FrameError> {
     if bytes.len() < 12 {

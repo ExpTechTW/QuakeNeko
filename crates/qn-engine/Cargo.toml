@@ -7,7 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 crossbeam-channel.workspace = true
+log.workspace = true
 qn-core.workspace = true
 qn-mseed.workspace = true
 qn-net.workspace = true

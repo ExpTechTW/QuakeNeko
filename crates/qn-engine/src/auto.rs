@@ -1,0 +1,989 @@
+//! Auto-pick steps 2–6 (DESIGN.md "Workspace", Auto-pick), the way SeisComP
+//! chains scautopick → scanloc → scamp/scmag. They run on the analysis
+//! worker over a copy of the workspace, after step 1 (the picker) and
+//! before the session takes the result as one undo step:
+//!
+//! 2. *Replace*: earlier automatic picks inside `[t0, t1]` on the scope
+//!    channels that are unassociated or belong to an unedited event are
+//!    deleted, and such events left empty go. Edited events keep all their
+//!    picks. A new pick within [`DUPLICATE_PICK_S`] of a pick that stays (same
+//!    station and phase) is that arrival again and is not added.
+//! 3. *Absorb*: each event with an origin in or near the window takes the
+//!    free picks [`rescan_matches`] gives it, one per station and phase.
+//!    An edited event that gains picks gets `origin_stale`; an unedited one
+//!    is relocated in step 5. A catalogue event without an origin predicts
+//!    from its reference hypocentre; when it gains picks it is located in
+//!    step 5 from the reference (a first location, not stale) and measured.
+//! 4. *Associate*: [`associate_and_locate`] over the free picks in the
+//!    window. Each accepted solution is a new event (not edited).
+//! 5. *Locate* the unedited events steps 2–3 changed and the catalogue
+//!    events step 3 gave their first picks, then *magnitudes* for the new
+//!    and located events, from the scope's data.
+//! 6. Every pick no event took stays unassociated.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use qn_core::traveltime::TravelTimeModel;
+use qn_core::{Epoch, Hypocenter, Nslc, Phase, Pick, PickSource, StationId, Trace};
+use qn_magnitude::MagnitudeConfig;
+use qn_pipeline::assoc::assoc_stations;
+use qn_pipeline::autopick::StationCurves;
+use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
+use qn_pipeline::magnitude::{compute_magnitudes, other_hypocenters};
+use qn_pipeline::models::ResolvedModel;
+use qn_pipeline::stations::StationIndex;
+use qn_pipeline::workflow::{AutoLocateConfig, associate_and_locate_ext, rescan_matches};
+
+use crate::event::{AutoSummary, file_safe_id};
+use crate::frame::ArrivalMark;
+use crate::workspace::{Workspace, WsEvent};
+
+/// An event whose origin is up to this long before the window can still
+/// have arrivals inside it.
+pub const ABSORB_LEAD_S: f64 = 300.0;
+/// A new pick this close to a pick that stays (same station and phase) is
+/// the same arrival: the auto monitor's pool rule.
+pub const DUPLICATE_PICK_S: f64 = 0.5;
+/// The depth a catalogue reference without one is predicted from, km.
+pub const REFERENCE_DEPTH_KM: f64 = 10.0;
+
+/// What was picked: the window and the scope channels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoWindow {
+    pub t0: Epoch,
+    pub t1: Epoch,
+    pub channels: Vec<Nslc>,
+}
+
+/// What the steps need besides the workspace and the picks.
+pub struct AutoContext<'a> {
+    /// Station coordinates (and responses, for magnitudes).
+    pub stations: &'a StationIndex,
+    /// The auto monitor's choice: 3-D tables when built, else TW-H14 1-D.
+    pub model: &'a ResolvedModel,
+    /// The scope's waveforms, for magnitudes.
+    pub traces: &'a [Trace],
+    /// Association, location, rescan and gate (the grid box is widened by
+    /// [`grid_config`]).
+    pub locate: &'a AutoLocateConfig,
+    /// `None`: no magnitudes.
+    pub magnitude: Option<&'a MagnitudeConfig>,
+    /// Optional PhaseNet probability curves for rescanning weaker arrivals.
+    pub curves: Option<&'a [StationCurves]>,
+    /// Checked between steps and events.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// The association grid: Taiwan's box (the auto monitor's) widened to the
+/// picked stations' extent plus 1°, or only the stations' box when none of
+/// them lies in Taiwan's.
+pub fn grid_config(
+    picks: &[Pick],
+    stations: &StationIndex,
+    base: &AutoLocateConfig,
+) -> AutoLocateConfig {
+    let (list, _) = assoc_stations(picks, stations);
+    let mut cfg = base.clone();
+    if list.is_empty() {
+        return cfg;
+    }
+    let around = base.assoc.around_stations(&list, 1.0);
+    let b = &base.assoc;
+    let inside = list.iter().any(|s| {
+        (b.lat_min..=b.lat_max).contains(&s.lat) && (b.lon_min..=b.lon_max).contains(&s.lon)
+    });
+    if inside {
+        cfg.assoc.lat_min = b.lat_min.min(around.lat_min);
+        cfg.assoc.lat_max = b.lat_max.max(around.lat_max);
+        cfg.assoc.lon_min = b.lon_min.min(around.lon_min);
+        cfg.assoc.lon_max = b.lon_max.max(around.lon_max);
+    } else {
+        cfg.assoc = around;
+    }
+    cfg
+}
+
+/// Steps 2–6 on `ws` for the picker's `picks` over `window`. Progress is
+/// `locating` and `magnitudes`, counting events. `Ok(None)` when cancelled
+/// (`ws` is then a half-done copy to throw away).
+///
+/// The current event stays current. When it was deleted in step 2, or is
+/// still empty and blank (what `new_event` adds), the earliest new event
+/// becomes current and the blank one is dropped. An empty catalogue event
+/// that took nothing stays current.
+pub fn integrate(
+    ws: &mut Workspace,
+    picks: Vec<Pick>,
+    window: &AutoWindow,
+    ctx: &AutoContext,
+    progress: &mut dyn FnMut(&str, u32, u32),
+) -> Result<Option<AutoSummary>, String> {
+    let cancelled = || ctx.cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
+    let (t0, t1) = (window.t0, window.t1);
+    let inside = |pick: &Pick| pick.time >= t0 && pick.time <= t1;
+    let original = ws.current_id().to_string();
+
+    // 2. Replace.
+    let unedited: BTreeSet<String> = ws
+        .events()
+        .iter()
+        .filter(|e| !e.edited)
+        .map(|e| e.id.clone())
+        .collect();
+    let channels: BTreeSet<&Nslc> = window.channels.iter().collect();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    ws.picks_mut().retain(|entry| {
+        let pick = &entry.pick;
+        let replace = pick.source != PickSource::Manual
+            && inside(pick)
+            && channels.contains(&pick.nslc)
+            && entry
+                .event_id
+                .as_ref()
+                .is_none_or(|event| unedited.contains(event));
+        if replace && let Some(event) = &entry.event_id {
+            touched.insert(event.clone());
+        }
+        !replace
+    });
+    let emptied: BTreeSet<String> = touched
+        .iter()
+        .filter(|id| ws.event_picks(id).next().is_none())
+        .cloned()
+        .collect();
+    ws.events_mut().retain(|e| !emptied.contains(&e.id));
+    let current_deleted = emptied.contains(&original);
+    if current_deleted {
+        let placeholder = ws.add_event(WsEvent::default());
+        ws.set_current_unchecked(placeholder);
+    }
+    let kept: Vec<(StationId, Phase, Epoch)> = ws
+        .picks()
+        .iter()
+        .map(|e| (e.pick.nslc.station_id(), e.pick.phase, e.pick.time))
+        .collect();
+    let mut new_ids: BTreeSet<String> = BTreeSet::new();
+    for pick in picks {
+        if !pick.time.is_finite() {
+            continue;
+        }
+        let sta = pick.nslc.station_id();
+        let again = kept.iter().any(|(s, phase, t)| {
+            *s == sta && *phase == pick.phase && (t - pick.time).abs() <= DUPLICATE_PICK_S
+        });
+        if !again {
+            new_ids.insert(ws.add_pick(pick, None));
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+
+    // 3. Absorb.
+    let mut near: Vec<(Epoch, String, qn_core::Origin)> = ws
+        .events()
+        .iter()
+        .filter_map(|e| {
+            let origin = absorb_origin(e)?;
+            let t = origin.hypo.time;
+            (t.is_finite() && t >= t0 - ABSORB_LEAD_S && t <= t1).then(|| (t, e.id.clone(), origin))
+        })
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut extended: BTreeSet<String> = BTreeSet::new();
+    let mut first_located: BTreeSet<String> = BTreeSet::new();
+    for (_, id, origin) in &near {
+        let free: Vec<usize> = free_inside(ws, &inside);
+        if free.is_empty() {
+            break;
+        }
+        let free_picks: Vec<Pick> = free.iter().map(|&i| ws.picks()[i].pick.clone()).collect();
+        let has: BTreeSet<(StationId, Phase)> = ws
+            .event_picks(id)
+            .map(|e| (e.pick.nslc.station_id(), e.pick.phase))
+            .collect();
+        let taken: Vec<usize> = rescan_matches(
+            origin,
+            &free_picks,
+            ctx.stations,
+            ctx.model,
+            &ctx.locate.rescan,
+        )
+        .into_iter()
+        .filter(|&k| !has.contains(&(free_picks[k].nslc.station_id(), free_picks[k].phase)))
+        .map(|k| free[k])
+        .collect();
+        if taken.is_empty() {
+            continue;
+        }
+        for &index in &taken {
+            ws.picks_mut()[index].event_id = Some(id.clone());
+        }
+        extended.insert(id.clone());
+        if ws.event(id).is_some_and(|e| e.origin.is_none()) {
+            first_located.insert(id.clone());
+        }
+    }
+    for id in &extended {
+        if let Some(event) = ws.event_mut(id).filter(|e| e.edited) {
+            event.origin_stale = event.origin.is_some();
+            event.magnitudes_stale = !event.magnitudes.is_empty();
+            event.dirty = true;
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+
+    // 4. Associate.
+    let free: Vec<usize> = free_inside(ws, &inside);
+    let free_ids: Vec<String> = free.iter().map(|&i| ws.picks()[i].id.clone()).collect();
+    let free_picks: Vec<Pick> = free.iter().map(|&i| ws.picks()[i].pick.clone()).collect();
+    let solutions = if free_picks.is_empty() {
+        Vec::new()
+    } else {
+        let cfg = grid_config(&free_picks, ctx.stations, ctx.locate);
+        associate_and_locate_ext(&free_picks, ctx.stations, ctx.model, &cfg, ctx.curves, None)
+            .map_err(|err| err.to_string())?
+    };
+    if cancelled() {
+        return Ok(None);
+    }
+    let mut by_key: HashMap<(String, Phase, u64), Vec<usize>> = HashMap::new();
+    for (k, pick) in free_picks.iter().enumerate() {
+        by_key.entry(pick_key(pick)).or_default().push(k);
+    }
+    let mut created: Vec<(Epoch, String)> = Vec::new();
+    for solution in solutions {
+        let Some(origin) = solution.origin else {
+            continue;
+        };
+        let mut members: Vec<String> = Vec::with_capacity(solution.picks.len());
+        let mut extra: Vec<Pick> = Vec::new();
+        for pick in solution.picks {
+            if let Some(list) = by_key.get_mut(&pick_key(&pick))
+                && !list.is_empty()
+            {
+                members.push(free_ids[list.remove(0)].clone());
+            } else {
+                extra.push(pick);
+            }
+        }
+        if members.is_empty() && extra.is_empty() {
+            continue;
+        }
+        let time = origin.hypo.time;
+        let id = ws.add_event(WsEvent {
+            name: file_safe_id(&solution.id),
+            start: Some(origin.hypo),
+            origin: Some(origin),
+            dirty: true,
+            ..WsEvent::default()
+        });
+        for pick in extra {
+            let pid = ws.add_pick(pick, None);
+            new_ids.insert(pid.clone());
+            members.push(pid);
+        }
+        ws.assign_in_order(&members, &id);
+        created.push((time, id));
+    }
+    created.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let created: Vec<String> = created.into_iter().map(|(_, id)| id).collect();
+
+    // 5. Locate what changed, then magnitudes.
+    let mut relocate: Vec<String> = extended
+        .iter()
+        .chain(touched.difference(&emptied))
+        .filter(|id| first_located.contains(*id) || ws.event(id).is_some_and(|e| !e.edited))
+        .cloned()
+        .collect();
+    relocate.sort();
+    relocate.dedup();
+    let total = as_u32(relocate.len() + created.len());
+    let mut done = 0u32;
+    progress("locating", 0, total);
+    let mut measure: Vec<String> = Vec::new();
+    for id in &relocate {
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(event) = ws.core_event(id) else {
+            continue;
+        };
+        let start = ws.event(id).and_then(|e| {
+            e.origin
+                .as_ref()
+                .map(|o| o.hypo)
+                .or_else(|| absorb_origin(e).map(|o| o.hypo))
+                .or(e.start)
+        });
+        let located = if event.picks.is_empty() {
+            None
+        } else {
+            locate_with_model(&event, ctx.stations, ctx.model, &ctx.locate.locate, start).ok()
+        };
+        let arrivals = located
+            .as_ref()
+            .map(|origin| arrival_marks(ctx.model, &origin.hypo, ctx.stations));
+        if let Some(entry) = ws.event_mut(id) {
+            match (located, arrivals) {
+                (Some(origin), Some(arrivals)) => {
+                    entry.start = Some(origin.hypo);
+                    entry.origin = Some(origin);
+                    entry.arrivals = arrivals;
+                    entry.origin_stale = false;
+                    entry.fallback_1d = false;
+                    measure.push(id.clone());
+                }
+                _ => {
+                    entry.origin_stale = entry.origin.is_some();
+                    entry.magnitudes_stale = !entry.magnitudes.is_empty();
+                }
+            }
+            entry.dirty = true;
+        }
+        done += 1;
+        progress("locating", done, total);
+    }
+    for id in &created {
+        let hypo = ws.event(id).and_then(|e| e.origin.as_ref().map(|o| o.hypo));
+        if let (Some(hypo), Some(entry)) = (hypo, ws.event_mut(id)) {
+            entry.arrivals = arrival_marks(ctx.model, &hypo, ctx.stations);
+        }
+        measure.push(id.clone());
+        done += 1;
+        progress("locating", done, total);
+    }
+    if let Some(mc) = ctx.magnitude {
+        let located: Vec<qn_core::Event> = ws
+            .events()
+            .iter()
+            .filter(|e| e.origin.is_some())
+            .filter_map(|e| ws.core_event(&e.id))
+            .collect();
+        let total = as_u32(measure.len());
+        progress("magnitudes", 0, total);
+        for (k, id) in measure.iter().enumerate() {
+            if cancelled() {
+                return Ok(None);
+            }
+            let Some(event) = ws.core_event(id) else {
+                continue;
+            };
+            let others = other_hypocenters(&event, &located);
+            let model: &dyn TravelTimeModel = ctx.model;
+            let magnitudes = compute_magnitudes(
+                &event,
+                ctx.stations.stations(),
+                ctx.traces,
+                Some(model),
+                &others,
+                mc,
+            );
+            if let Some(entry) = ws.event_mut(id) {
+                entry.magnitudes = magnitudes;
+                entry.magnitudes_stale = false;
+            }
+            progress("magnitudes", as_u32(k + 1), total);
+        }
+    }
+
+    // 6. What stayed free stays unassociated; the current event.
+    let associated = ws
+        .picks()
+        .iter()
+        .filter(|e| new_ids.contains(&e.id) && e.event_id.is_some())
+        .count();
+    let unassociated = ws
+        .picks()
+        .iter()
+        .filter(|e| new_ids.contains(&e.id) && e.event_id.is_none())
+        .count();
+    let current_blank = ws.event(ws.current_id()).is_some_and(WsEvent::is_blank)
+        && ws.event_picks(ws.current_id()).next().is_none();
+    if (current_deleted || current_blank)
+        && let Some(first) = created.first()
+    {
+        let left = ws.current_id().to_string();
+        ws.select(first);
+        ws.drop_if_blank(&left);
+    }
+    Ok(Some(AutoSummary {
+        events: created.len() + extended.len(),
+        associated,
+        unassociated,
+        created,
+    }))
+}
+
+/// The origin step 3 predicts from: the event's own, else its catalogue
+/// reference's hypocentre ([`REFERENCE_DEPTH_KM`] when it has no depth).
+fn absorb_origin(event: &WsEvent) -> Option<qn_core::Origin> {
+    if let Some(origin) = &event.origin {
+        return Some(origin.clone());
+    }
+    let reference = event.reference.as_ref()?;
+    let mut hypo = reference.hypocenter();
+    if !hypo.depth_km.is_finite() {
+        hypo.depth_km = REFERENCE_DEPTH_KM;
+    }
+    Some(qn_core::Origin {
+        hypo,
+        ..qn_core::Origin::default()
+    })
+}
+
+/// Indices of the unassociated picks inside the window.
+fn free_inside(ws: &Workspace, inside: &impl Fn(&Pick) -> bool) -> Vec<usize> {
+    ws.picks()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.event_id.is_none() && inside(&e.pick))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// A pick as `associate_and_locate` returns a copy of it.
+fn pick_key(pick: &Pick) -> (String, Phase, u64) {
+    (pick.nslc.to_string(), pick.phase, pick.time.to_bits())
+}
+
+/// The arrivals the model predicts at every station, for the wave rows.
+pub fn arrival_marks(
+    model: &ResolvedModel,
+    hypo: &Hypocenter,
+    stations: &StationIndex,
+) -> Vec<(String, ArrivalMark)> {
+    theoretical_arrivals(model, hypo, stations)
+        .into_iter()
+        .map(|arrival| {
+            (
+                arrival.receiver_id,
+                ArrivalMark {
+                    phase: arrival.phase.to_string(),
+                    time: arrival.time,
+                },
+            )
+        })
+        .collect()
+}
+
+fn as_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::EditResult;
+    use crate::workspace::WsPick;
+    use qn_core::traveltime::Source;
+    use qn_core::{MagType, Magnitude, Station};
+    use qn_velocity::LayeredModel;
+
+    const STATIONS: [(&str, f64, f64); 10] = [
+        ("A", 24.0, 121.6),
+        ("B", 23.5, 121.4),
+        ("C", 23.1, 121.2),
+        ("D", 24.4, 121.7),
+        ("E", 23.9, 121.0),
+        ("F", 23.0, 120.6),
+        ("G", 24.2, 120.7),
+        ("H", 23.6, 120.9),
+        ("I", 22.8, 121.0),
+        ("J", 24.6, 121.2),
+    ];
+
+    const FIRST: Hypocenter = Hypocenter {
+        time: 1_000.0,
+        lat: 23.7,
+        lon: 121.3,
+        depth_km: 10.0,
+    };
+
+    const SECOND: Hypocenter = Hypocenter {
+        time: 1_300.0,
+        lat: 23.3,
+        lon: 120.9,
+        depth_km: 15.0,
+    };
+
+    struct Setup {
+        stations: StationIndex,
+        model: ResolvedModel,
+        locate: AutoLocateConfig,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let layered = LayeredModel::from_vel_str(
+                "TW-H14",
+                include_str!("../../../assets/velocity/taiwan_h14_1d.vel"),
+            )
+            .expect("H14 model");
+            Setup {
+                stations: StationIndex::new(
+                    STATIONS
+                        .iter()
+                        .map(|&(sta, lat, lon)| Station::new("TW", sta, lat, lon, 0.0)),
+                ),
+                model: ResolvedModel::layered_only(layered),
+                locate: AutoLocateConfig::default(),
+            }
+        }
+
+        fn context<'a>(&'a self, cancel: Option<&'a AtomicBool>) -> AutoContext<'a> {
+            AutoContext {
+                stations: &self.stations,
+                model: &self.model,
+                traces: &[],
+                locate: &self.locate,
+                magnitude: None,
+                curves: None,
+                cancel,
+            }
+        }
+
+        fn arrival(&self, sta: &str, phase: Phase, quake: &Hypocenter) -> Epoch {
+            let rcv = self
+                .stations
+                .receiver(&StationId::new("TW", sta))
+                .expect("station");
+            let src = Source {
+                lat: quake.lat,
+                lon: quake.lon,
+                depth_km: quake.depth_km,
+            };
+            let tt = self.model.travel_time(phase, &src, &rcv).expect("tt");
+            quake.time + tt.time
+        }
+
+        /// PhaseNet's P (vertical) and S (north) at `stations` for `quake`.
+        fn quake(&self, quake: &Hypocenter, stations: &[&str]) -> Vec<Pick> {
+            stations
+                .iter()
+                .flat_map(|sta| {
+                    [
+                        automatic(sta, "BHZ", Phase::P, self.arrival(sta, Phase::P, quake)),
+                        automatic(sta, "BHN", Phase::S, self.arrival(sta, Phase::S, quake)),
+                    ]
+                })
+                .collect()
+        }
+    }
+
+    fn automatic(sta: &str, cha: &str, phase: Phase, time: Epoch) -> Pick {
+        let mut pick = Pick::manual(Nslc::new("TW", sta, "", cha), phase, time);
+        pick.source = PickSource::Ml("PhaseNet ETHZ".into());
+        pick.probability = Some(0.7);
+        pick
+    }
+
+    fn all() -> Vec<&'static str> {
+        STATIONS.iter().map(|s| s.0).collect()
+    }
+
+    /// Three P that fit no earthquake (50 s apart over 150 km, then later).
+    fn noise() -> Vec<Pick> {
+        vec![
+            automatic("A", "BHZ", Phase::P, 1_150.0),
+            automatic("F", "BHZ", Phase::P, 1_200.0),
+            automatic("J", "BHZ", Phase::P, 1_450.0),
+        ]
+    }
+
+    fn window() -> AutoWindow {
+        AutoWindow {
+            t0: 900.0,
+            t1: 1_600.0,
+            channels: STATIONS
+                .iter()
+                .flat_map(|s| ["BHZ", "BHN", "BHE"].map(|cha| Nslc::new("TW", s.0, "", cha)))
+                .collect(),
+        }
+    }
+
+    fn both_quakes(setup: &Setup) -> Vec<Pick> {
+        let mut picks = setup.quake(&FIRST, &all());
+        picks.extend(setup.quake(&SECOND, &all()));
+        picks.extend(noise());
+        picks
+    }
+
+    fn run(
+        ws: &mut Workspace,
+        picks: Vec<Pick>,
+        setup: &Setup,
+        stages: &mut Vec<(String, u32, u32)>,
+    ) -> AutoSummary {
+        let mut progress = |stage: &str, done: u32, total: u32| {
+            stages.push((stage.to_string(), done, total));
+        };
+        integrate(ws, picks, &window(), &setup.context(None), &mut progress)
+            .expect("integrate")
+            .expect("not cancelled")
+    }
+
+    fn event_near<'a>(ws: &'a Workspace, quake: &Hypocenter) -> &'a WsEvent {
+        ws.events()
+            .iter()
+            .find(|e| {
+                e.origin
+                    .as_ref()
+                    .is_some_and(|o| (o.hypo.time - quake.time).abs() < 2.0)
+            })
+            .unwrap_or_else(|| panic!("no event near {}", quake.time))
+    }
+
+    fn assert_near(origin: &qn_core::Origin, quake: &Hypocenter) {
+        let h = origin.hypo;
+        assert!((h.time - quake.time).abs() < 0.3, "{h:?}");
+        assert!((h.lat - quake.lat).abs() < 0.05, "{h:?}");
+        assert!((h.lon - quake.lon).abs() < 0.05, "{h:?}");
+        assert!((h.depth_km - quake.depth_km).abs() < 5.0, "{h:?}");
+    }
+
+    #[test]
+    fn two_earthquakes_become_two_events_and_noise_stays_unassociated() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        let mut stages = Vec::new();
+        let summary = run(&mut ws, both_quakes(&setup), &setup, &mut stages);
+        assert_eq!(summary.events, 2);
+        assert_eq!(summary.created.len(), 2);
+        assert_eq!(summary.associated, 40);
+        assert_eq!(summary.unassociated, 3);
+        assert_eq!(ws.events().len(), 2, "the blank e1 went");
+        assert!(ws.event("e1").is_none());
+        let first = event_near(&ws, &FIRST);
+        let second = event_near(&ws, &SECOND);
+        assert_eq!(summary.created, [first.id.clone(), second.id.clone()]);
+        assert_eq!(ws.current_id(), first.id, "the earliest new event");
+        for (event, quake) in [(first, &FIRST), (second, &SECOND)] {
+            assert_near(event.origin.as_ref().unwrap(), quake);
+            assert_eq!(ws.event_picks(&event.id).count(), 20);
+            assert!(event.dirty && !event.edited && !event.origin_stale);
+            assert!(event.name.starts_with("19700101"), "{}", event.name);
+            assert_eq!(event.arrivals.len(), 20, "P and S at every station");
+            assert!(event.start.is_some());
+        }
+        // Every station carries two P (one per event) and A three.
+        for (sta, _, _) in STATIONS {
+            let p = ws
+                .picks()
+                .iter()
+                .filter(|e| e.pick.nslc.sta == sta && e.pick.phase == Phase::P)
+                .count();
+            assert_eq!(p, if ["A", "F", "J"].contains(&sta) { 3 } else { 2 });
+        }
+        assert_eq!(ws.unassociated(), 3);
+        assert_eq!(
+            stages,
+            [
+                ("locating".to_string(), 0, 2),
+                ("locating".to_string(), 1, 2),
+                ("locating".to_string(), 2, 2),
+            ],
+            "no magnitudes without a configuration"
+        );
+        // Each arrival points at its own pick.
+        let core = ws.core_event(&first.id).unwrap();
+        for arrival in &core.origin.as_ref().unwrap().arrivals {
+            let pick = &core.picks[arrival.pick_index];
+            assert_eq!(Some(pick.phase), arrival.phase);
+            assert_eq!(pick.nslc.station_id(), arrival.nslc.station_id());
+        }
+    }
+
+    #[test]
+    fn a_rerun_replaces_unedited_events_and_keeps_edited_ones() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        run(&mut ws, both_quakes(&setup), &setup, &mut Vec::new());
+        let edited = event_near(&ws, &FIRST).id.clone();
+        let replaced = event_near(&ws, &SECOND).id.clone();
+        let moved = ws
+            .event_picks(&edited)
+            .find(|e| e.pick.nslc.sta == "C" && e.pick.phase == Phase::P)
+            .unwrap()
+            .id
+            .clone();
+        let time = ws.pick(&moved).unwrap().pick.time + 0.3;
+        assert_eq!(ws.move_pick(&moved, time), EditResult::Applied);
+        ws.event_mut(&edited).unwrap().edited = true;
+        let origin = ws.event(&edited).unwrap().origin.clone();
+        let picks_before = ws.picks().len();
+
+        let summary = run(&mut ws, both_quakes(&setup), &setup, &mut Vec::new());
+        assert_eq!(summary.events, 1);
+        assert_eq!(summary.associated, 20);
+        assert_eq!(summary.unassociated, 3);
+        assert_eq!(
+            ws.picks().len(),
+            picks_before,
+            "no duplicates of kept picks"
+        );
+        assert_eq!(ws.current_id(), edited, "the current event stays");
+        let kept = ws.event(&edited).unwrap();
+        assert_eq!(kept.origin, origin, "an edited event is not relocated");
+        assert!(!kept.origin_stale);
+        let manual = ws.pick(&moved).unwrap();
+        assert_eq!(manual.event_id.as_deref(), Some(edited.as_str()));
+        assert_eq!(manual.pick.source, PickSource::Manual);
+        assert_eq!(manual.pick.time, time);
+        assert_eq!(ws.event_picks(&edited).count(), 20);
+        assert!(ws.event(&replaced).is_none(), "the unedited event went");
+        let again = event_near(&ws, &SECOND);
+        assert_ne!(again.id, replaced, "ids are not reused");
+        assert_eq!(summary.created, std::slice::from_ref(&again.id));
+        assert_eq!(ws.event_picks(&again.id).count(), 20);
+        assert_eq!(ws.events().len(), 2);
+    }
+
+    #[test]
+    fn an_edited_event_absorbs_a_matching_free_pick_and_goes_stale() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        let manual: Vec<Pick> = setup
+            .quake(&FIRST, &["A", "B", "C", "D", "E", "F"])
+            .into_iter()
+            .map(|mut pick| {
+                pick.source = PickSource::Manual;
+                pick.probability = None;
+                pick
+            })
+            .collect();
+        let id = ws.add_with_picks(
+            WsEvent {
+                origin: Some(qn_core::Origin {
+                    hypo: FIRST,
+                    ..qn_core::Origin::default()
+                }),
+                magnitudes: vec![Magnitude {
+                    mag_type: MagType::ML,
+                    value: 3.1,
+                    uncertainty: 0.1,
+                    station_magnitudes: Vec::new(),
+                }],
+                edited: true,
+                ..WsEvent::default()
+            },
+            manual,
+        );
+        ws.select(&id);
+        let mut picks = setup.quake(&FIRST, &["A", "B", "C", "D", "E", "F", "G"]);
+        picks.extend(noise());
+        let summary = run(&mut ws, picks, &setup, &mut Vec::new());
+        assert_eq!(summary.events, 1, "one event extended");
+        assert!(summary.created.is_empty());
+        assert_eq!(summary.associated, 2, "G's P and S");
+        assert_eq!(summary.unassociated, 3);
+        let event = ws.event(&id).unwrap();
+        assert!(event.origin_stale && event.magnitudes_stale && event.dirty);
+        assert_eq!(event.origin.as_ref().unwrap().hypo, FIRST, "not relocated");
+        let g: Vec<&WsPick> = ws
+            .event_picks(&id)
+            .filter(|e| e.pick.nslc.sta == "G")
+            .collect();
+        assert_eq!(g.len(), 2);
+        assert!(g.iter().all(|e| e.pick.source != PickSource::Manual));
+        assert_eq!(ws.event_picks(&id).count(), 14);
+        assert_eq!(ws.current_id(), id);
+    }
+
+    #[test]
+    fn an_unedited_event_takes_new_stations_and_is_relocated() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        let start = Hypocenter {
+            lat: FIRST.lat + 0.1,
+            ..FIRST
+        };
+        let id = ws.add_with_picks(
+            WsEvent {
+                origin: Some(qn_core::Origin {
+                    hypo: start,
+                    ..qn_core::Origin::default()
+                }),
+                ..WsEvent::default()
+            },
+            setup.quake(&FIRST, &["A", "B", "C", "D", "E", "F"]),
+        );
+        // Only G is picked again, so the event's automatic picks stay.
+        let mut only_g = window();
+        only_g.channels.retain(|n| n.sta == "G");
+        let picks = setup.quake(&FIRST, &["G"]);
+        let summary = integrate(
+            &mut ws,
+            picks,
+            &only_g,
+            &setup.context(None),
+            &mut |_, _, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(summary.events, 1);
+        assert_eq!(summary.associated, 2);
+        let event = ws.event(&id).unwrap();
+        assert_eq!(ws.event_picks(&id).count(), 14);
+        assert!(!event.origin_stale && event.dirty);
+        assert_near(event.origin.as_ref().unwrap(), &FIRST);
+        assert_eq!(event.arrivals.len(), 20);
+    }
+
+    fn catalogue(quake: &Hypocenter, depth_km: Option<f64>) -> WsEvent {
+        WsEvent {
+            reference: Some(crate::event::Reference {
+                catalog_id: "us7000abcd".into(),
+                time: quake.time + 0.8,
+                lat: quake.lat + 0.03,
+                lon: quake.lon - 0.03,
+                depth_km,
+                magnitude: Some(4.2),
+                mag_type: Some("mb".into()),
+                place: "Taiwan".into(),
+            }),
+            edited: true,
+            ..WsEvent::default()
+        }
+    }
+
+    /// A catalogue event (reference, no origin) takes its earthquake's picks
+    /// by the rescan rule from the reference hypocentre, is located from it
+    /// (fresh, not stale), stays current, and leaves the other earthquake
+    /// to a new event.
+    #[test]
+    fn a_catalogue_event_takes_its_own_earthquake() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        let id = ws.add_event(catalogue(&FIRST, None));
+        ws.select(&id);
+        ws.drop_if_blank("e1");
+        let summary = run(&mut ws, both_quakes(&setup), &setup, &mut Vec::new());
+        assert_eq!(ws.current_id(), id, "the catalogue event stays current");
+        assert_eq!(summary.events, 2, "one taken, one created");
+        assert_eq!(summary.created.len(), 1);
+        assert_eq!(summary.associated, 40);
+        assert_eq!(
+            ws.event_picks(&id).count(),
+            20,
+            "one P and one S per station"
+        );
+        let event = ws.event(&id).unwrap();
+        assert_near(event.origin.as_ref().expect("located"), &FIRST);
+        assert!(!event.origin_stale && !event.magnitudes_stale);
+        assert!(event.edited && event.dirty);
+        assert_eq!(event.arrivals.len(), 20);
+        let other = ws.event(&summary.created[0]).unwrap();
+        assert_near(other.origin.as_ref().unwrap(), &SECOND);
+        assert_eq!(ws.events().len(), 2, "no duplicate for the catalogue quake");
+    }
+
+    #[test]
+    fn a_catalogue_event_that_takes_nothing_stays_empty_and_current() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        let far = Hypocenter {
+            time: 5_000.0,
+            ..FIRST
+        };
+        let id = ws.add_event(catalogue(&far, Some(12.0)));
+        ws.select(&id);
+        let summary = run(&mut ws, both_quakes(&setup), &setup, &mut Vec::new());
+        assert_eq!(summary.created.len(), 2);
+        assert_eq!(ws.current_id(), id);
+        let event = ws.event(&id).unwrap();
+        assert!(event.origin.is_none() && !event.origin_stale && !event.dirty);
+        assert_eq!(ws.event_picks(&id).count(), 0);
+    }
+
+    #[test]
+    fn the_current_event_stays_when_it_has_picks() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        ws.place(Nslc::new("TW", "A", "", "BHZ"), Phase::P, 5_000.0);
+        let summary = run(&mut ws, both_quakes(&setup), &setup, &mut Vec::new());
+        assert_eq!(summary.created.len(), 2);
+        assert_eq!(ws.current_id(), "e1");
+        assert_eq!(ws.events().len(), 3);
+    }
+
+    #[test]
+    fn noise_alone_makes_no_event() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        let mut stages = Vec::new();
+        let summary = run(&mut ws, noise(), &setup, &mut stages);
+        assert_eq!(summary.events, 0);
+        assert_eq!(summary.associated, 0);
+        assert_eq!(summary.unassociated, 3);
+        assert_eq!(ws.current_id(), "e1");
+        assert_eq!(ws.events().len(), 1);
+        assert_eq!(ws.unassociated(), 3);
+        assert_eq!(stages, [("locating".to_string(), 0, 0)]);
+        // A re-run replaces them rather than piling up.
+        run(&mut ws, noise(), &setup, &mut Vec::new());
+        assert_eq!(ws.picks().len(), 3);
+        assert!(ws.pick("p1").is_none(), "replaced with new ids");
+    }
+
+    #[test]
+    fn a_cancelled_run_returns_nothing() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        let cancel = AtomicBool::new(true);
+        let out = integrate(
+            &mut ws,
+            both_quakes(&setup),
+            &window(),
+            &setup.context(Some(&cancel)),
+            &mut |_, _, _| {},
+        );
+        assert_eq!(out, Ok(None));
+    }
+
+    #[test]
+    fn the_grid_covers_taiwan_and_the_picked_stations() {
+        let base = AutoLocateConfig::default();
+        let far = StationIndex::new([
+            Station::new("TW", "A", 24.0, 121.6, 0.0),
+            Station::new("JP", "Z", 24.5, 125.5, 0.0),
+            Station::new("JP", "Y", 35.0, 139.0, 0.0),
+        ]);
+        let pick =
+            |net: &str, sta: &str| Pick::manual(Nslc::new(net, sta, "", "BHZ"), Phase::P, 1.0);
+        let widened = grid_config(&[pick("TW", "A"), pick("JP", "Z")], &far, &base);
+        assert_eq!(widened.assoc.lat_min, base.assoc.lat_min);
+        assert_eq!(widened.assoc.lat_max, base.assoc.lat_max);
+        assert_eq!(widened.assoc.lon_min, base.assoc.lon_min);
+        assert!((widened.assoc.lon_max - 126.5).abs() < 1e-9);
+        let away = grid_config(&[pick("JP", "Y")], &far, &base);
+        assert!((away.assoc.lat_min - 34.0).abs() < 1e-9);
+        assert!((away.assoc.lon_max - 140.0).abs() < 1e-9);
+        let none = grid_config(&[pick("XX", "Q")], &far, &base);
+        assert_eq!(none.assoc.lat_min, base.assoc.lat_min);
+        assert_eq!(none.assoc.lon_max, base.assoc.lon_max);
+    }
+
+    #[test]
+    fn arrival_marks_predict_p_then_s_at_every_station() {
+        let setup = Setup::new();
+        let marks = arrival_marks(&setup.model, &FIRST, &setup.stations);
+        assert_eq!(marks.len(), 2 * STATIONS.len());
+        for (sta, _, _) in STATIONS {
+            let id = format!("TW.{sta}");
+            let p = marks
+                .iter()
+                .find(|(r, m)| *r == id && m.phase == "P")
+                .unwrap();
+            let s = marks
+                .iter()
+                .find(|(r, m)| *r == id && m.phase == "S")
+                .unwrap();
+            assert!(FIRST.time < p.1.time && p.1.time < s.1.time);
+            assert!((p.1.time - setup.arrival(sta, Phase::P, &FIRST)).abs() < 1e-9);
+        }
+    }
+}

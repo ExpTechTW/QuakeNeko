@@ -1,0 +1,688 @@
+//! The workspace (DESIGN.md "Workspace: many picks, many events"): picks are
+//! independent objects, events reference them, and one event is current.
+//!
+//! - A pick belongs to at most one event (`event_id`; `None` = unassociated).
+//! - Within one event a station has at most one P and one S.
+//! - A channel can carry any number of picks: one per event, plus any number
+//!   of unassociated ones.
+//! - There is always a current event, possibly empty.
+//!
+//! Pick ids are `p<n>` and event ids `e<n>`, from counters that only grow,
+//! so an id is never reused, not even after an undo restored an older state.
+//! The rules here change the data only; [`crate::EventSession`] records the
+//! undo steps and marks the events an edit touched.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use qn_core::{
+    Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase, Pick, PickSource, Polarity,
+    StationId,
+};
+
+use crate::event::{EditResult, Reference};
+use crate::frame::ArrivalMark;
+
+/// An opened pick this close in time (same channel and phase) to an
+/// unassociated pick is that pick, not a new one.
+pub const SAME_PICK_S: f64 = 1e-3;
+
+/// One pick of the workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WsPick {
+    /// `p<n>`, never reused.
+    pub id: String,
+    /// The event it belongs to; `None` = unassociated.
+    pub event_id: Option<String>,
+    pub pick: Pick,
+}
+
+/// One event of the workspace. Its picks are the workspace picks whose
+/// `event_id` is this `id`, in workspace order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WsEvent {
+    /// `e<n>`, never reused.
+    pub id: String,
+    /// The event's own id ([`Event::id`]), part of its file name.
+    pub name: String,
+    pub comment: String,
+    pub origin: Option<Origin>,
+    pub magnitudes: Vec<Magnitude>,
+    /// Predicted arrivals of the origin, for the wave rows.
+    pub arrivals: Vec<(String, ArrivalMark)>,
+    /// The 3-D model was solved on its 1-D fallback.
+    pub fallback_1d: bool,
+    /// Picks changed after the last location.
+    pub origin_stale: bool,
+    /// Picks or the origin changed after the magnitudes were computed.
+    pub magnitudes_stale: bool,
+    /// The catalogue earthquake it was loaded from.
+    pub reference: Option<Reference>,
+    /// The automatic event it was opened from.
+    pub auto_id: Option<String>,
+    /// File name in the event folder after a save or open.
+    pub path: Option<String>,
+    /// Changes since the last save or open.
+    pub dirty: bool,
+    /// Changed by the user, saved, or opened from a file, the catalogue or
+    /// the monitor. Auto-pick never replaces an edited event.
+    pub edited: bool,
+    /// Where the next location starts.
+    pub start: Option<Hypocenter>,
+    /// Creation order (the number in the id).
+    pub seq: u64,
+}
+
+impl WsEvent {
+    /// An event that holds nothing: what `new_event` adds.
+    pub fn is_blank(&self) -> bool {
+        self.origin.is_none()
+            && self.magnitudes.is_empty()
+            && self.reference.is_none()
+            && self.auto_id.is_none()
+            && self.path.is_none()
+            && !self.edited
+    }
+
+    /// ML when measured, else the preferred magnitude; finite values only.
+    pub fn summary_magnitude(&self) -> Option<&Magnitude> {
+        let finite = |m: &&Magnitude| m.value.is_finite();
+        self.magnitudes
+            .iter()
+            .filter(finite)
+            .find(|m| m.mag_type == MagType::ML)
+            .or_else(|| {
+                [MagType::Mw, MagType::ML, MagType::Md, MagType::Mpd]
+                    .iter()
+                    .find_map(|t| {
+                        self.magnitudes
+                            .iter()
+                            .filter(finite)
+                            .find(|m| m.mag_type == *t)
+                    })
+            })
+            .or_else(|| self.magnitudes.iter().find(finite))
+    }
+}
+
+/// Picks and events, and which event is current.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workspace {
+    picks: Vec<WsPick>,
+    events: Vec<WsEvent>,
+    current: String,
+    next_pick: u64,
+    next_event: u64,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Workspace {
+    /// One empty event, `e1`, current.
+    pub fn new() -> Self {
+        let mut ws = Self {
+            picks: Vec::new(),
+            events: Vec::new(),
+            current: String::new(),
+            next_pick: 1,
+            next_event: 1,
+        };
+        ws.current = ws.add_event(WsEvent::default());
+        ws
+    }
+
+    pub fn picks(&self) -> &[WsPick] {
+        &self.picks
+    }
+
+    /// Events in creation order.
+    pub fn events(&self) -> &[WsEvent] {
+        &self.events
+    }
+
+    pub fn pick(&self, id: &str) -> Option<&WsPick> {
+        self.picks.iter().find(|p| p.id == id)
+    }
+
+    pub fn event(&self, id: &str) -> Option<&WsEvent> {
+        self.events.iter().find(|e| e.id == id)
+    }
+
+    pub fn event_mut(&mut self, id: &str) -> Option<&mut WsEvent> {
+        self.events.iter_mut().find(|e| e.id == id)
+    }
+
+    pub fn current_id(&self) -> &str {
+        &self.current
+    }
+
+    /// The current event. There always is one.
+    pub fn current(&self) -> &WsEvent {
+        let index = self.current_index();
+        &self.events[index]
+    }
+
+    pub fn current_mut(&mut self) -> &mut WsEvent {
+        let index = self.current_index();
+        &mut self.events[index]
+    }
+
+    fn current_index(&self) -> usize {
+        // `current` always names an event, and there is always at least one.
+        self.events
+            .iter()
+            .position(|e| e.id == self.current)
+            .unwrap_or(0)
+    }
+
+    /// The picks of event `id`, in workspace order.
+    pub fn event_picks<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a WsPick> + 'a {
+        self.picks
+            .iter()
+            .filter(move |p| p.event_id.as_deref() == Some(id))
+    }
+
+    /// How many picks belong to no event.
+    pub fn unassociated(&self) -> usize {
+        self.picks.iter().filter(|p| p.event_id.is_none()).count()
+    }
+
+    /// Event `id` as a [`qn_core::Event`]: its name, picks (workspace order),
+    /// origin, magnitudes and comment. Arrivals whose `pick_index` no
+    /// longer points at a pick of their station and phase are pointed at
+    /// the one that is there.
+    pub fn core_event(&self, id: &str) -> Option<Event> {
+        let event = self.event(id)?;
+        let picks: Vec<Pick> = self.event_picks(id).map(|p| p.pick.clone()).collect();
+        let mut origin = event.origin.clone();
+        if let Some(origin) = origin.as_mut() {
+            for arrival in &mut origin.arrivals {
+                let sta = arrival.nslc.station_id();
+                let fits = |p: &Pick| {
+                    p.nslc.station_id() == sta && arrival.phase.is_none_or(|ph| ph == p.phase)
+                };
+                if picks.get(arrival.pick_index).is_some_and(fits) {
+                    continue;
+                }
+                if let Some(k) = picks.iter().position(fits) {
+                    arrival.pick_index = k;
+                }
+            }
+        }
+        Some(Event {
+            id: event.name.clone(),
+            picks,
+            origin,
+            magnitudes: event.magnitudes.clone(),
+            comment: event.comment.clone(),
+        })
+    }
+
+    /// Origin time, else the first pick time.
+    pub fn event_time(&self, event: &WsEvent) -> Option<Epoch> {
+        event
+            .origin
+            .as_ref()
+            .map(|o| o.hypo.time)
+            .filter(|t| t.is_finite())
+            .or_else(|| {
+                self.event_picks(&event.id)
+                    .map(|p| p.pick.time)
+                    .filter(|t| t.is_finite())
+                    .reduce(f64::min)
+            })
+    }
+
+    /// Events in display order: by origin time, else first pick time, else
+    /// creation order (timeless events last). `number` is the position + 1.
+    pub fn ordered(&self) -> Vec<&WsEvent> {
+        let mut list: Vec<(Option<Epoch>, &WsEvent)> = self
+            .events
+            .iter()
+            .map(|e| (self.event_time(e), e))
+            .collect();
+        list.sort_by(|(ta, a), (tb, b)| {
+            let key = |t: &Option<Epoch>| t.unwrap_or(f64::INFINITY);
+            key(ta).total_cmp(&key(tb)).then(a.seq.cmp(&b.seq))
+        });
+        list.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// Whether the picks, events and current event are the same (the id
+    /// counters are not compared).
+    pub fn same_content(&self, other: &Workspace) -> bool {
+        self.current == other.current && self.picks == other.picks && self.events == other.events
+    }
+
+    /// Adds `template` as a new event with the next id; returns the id.
+    /// Does not make it current.
+    pub fn add_event(&mut self, template: WsEvent) -> String {
+        let seq = self.next_event;
+        self.next_event += 1;
+        let id = format!("e{seq}");
+        self.events.push(WsEvent {
+            id: id.clone(),
+            seq,
+            ..template
+        });
+        id
+    }
+
+    /// Adds `pick` with the next id at the end; returns the id.
+    pub fn add_pick(&mut self, pick: Pick, event_id: Option<String>) -> String {
+        let id = format!("p{}", self.next_pick);
+        self.next_pick += 1;
+        self.picks.push(WsPick {
+            id: id.clone(),
+            event_id,
+            pick,
+        });
+        id
+    }
+
+    /// Makes `id` current. `false` when there is no such event.
+    pub fn select(&mut self, id: &str) -> bool {
+        if self.event(id).is_none() {
+            return false;
+        }
+        self.current = id.to_string();
+        true
+    }
+
+    /// The first event `matches` accepts.
+    pub fn find_event(&self, matches: impl Fn(&WsEvent) -> bool) -> Option<String> {
+        self.events
+            .iter()
+            .find(|e| matches(e))
+            .map(|e| e.id.clone())
+    }
+
+    /// A manual pick for the current event: moves the current event's pick
+    /// of that phase at that station (keeping its polarity) when it has one,
+    /// otherwise creates a new pick associated with it.
+    pub fn place(&mut self, nslc: Nslc, phase: Phase, time: Epoch) -> EditResult {
+        if !time.is_finite() {
+            return EditResult::Missing;
+        }
+        let current = self.current.clone();
+        let sta = nslc.station_id();
+        let mut pick = Pick::manual(nslc, phase, time);
+        pick.uncertainty = 0.05;
+        pick.set_weight_from_uncertainty(&qn_core::pick::DEFAULT_WEIGHT_BOUNDS);
+        let own = self.picks.iter_mut().find(|p| {
+            p.event_id.as_deref() == Some(current.as_str())
+                && p.pick.phase == phase
+                && p.pick.nslc.station_id() == sta
+        });
+        match own {
+            Some(existing) => {
+                pick.polarity = existing.pick.polarity;
+                existing.pick = pick;
+            }
+            None => {
+                self.add_pick(pick, Some(current));
+            }
+        }
+        EditResult::Applied
+    }
+
+    /// Changes pick `id` with `edit`. A change turns an automatic pick manual.
+    fn edit_pick(&mut self, id: &str, edit: impl FnOnce(&mut Pick)) -> EditResult {
+        let Some(entry) = self.picks.iter_mut().find(|p| p.id == id) else {
+            return EditResult::Missing;
+        };
+        let mut next = entry.pick.clone();
+        edit(&mut next);
+        if next != entry.pick {
+            next.source = PickSource::Manual;
+            entry.pick = next;
+        }
+        EditResult::Applied
+    }
+
+    pub fn move_pick(&mut self, id: &str, time: Epoch) -> EditResult {
+        if !time.is_finite() {
+            return EditResult::Missing;
+        }
+        self.edit_pick(id, |pick| pick.time = time)
+    }
+
+    pub fn set_uncertainty(&mut self, id: &str, uncertainty: f64) -> EditResult {
+        self.edit_pick(id, |pick| {
+            if uncertainty.is_finite() {
+                pick.uncertainty = uncertainty.max(0.0);
+                pick.set_weight_from_uncertainty(&qn_core::pick::DEFAULT_WEIGHT_BOUNDS);
+            }
+        })
+    }
+
+    pub fn set_polarity(&mut self, id: &str, polarity: Polarity) -> EditResult {
+        self.edit_pick(id, |pick| pick.polarity = polarity)
+    }
+
+    pub fn set_weight(&mut self, id: &str, weight: u8) -> EditResult {
+        self.edit_pick(id, |pick| pick.weight = weight.min(4))
+    }
+
+    /// Relabels pick `id`. In its event, the station's other pick of the
+    /// new phase becomes unassociated.
+    pub fn set_phase(&mut self, id: &str, phase: Phase) -> EditResult {
+        let Some(entry) = self.pick(id) else {
+            return EditResult::Missing;
+        };
+        if entry.pick.phase == phase {
+            return EditResult::Applied;
+        }
+        if let Some(event_id) = entry.event_id.clone() {
+            let sta = entry.pick.nslc.station_id();
+            self.release(&event_id, &sta, phase, id);
+        }
+        self.edit_pick(id, |pick| pick.phase = phase)
+    }
+
+    /// Makes event `event_id`'s pick of `phase` at `sta` (other than
+    /// `keep`) unassociated.
+    fn release(&mut self, event_id: &str, sta: &StationId, phase: Phase, keep: &str) {
+        for other in &mut self.picks {
+            if other.id != keep
+                && other.event_id.as_deref() == Some(event_id)
+                && other.pick.phase == phase
+                && other.pick.nslc.station_id() == *sta
+            {
+                other.event_id = None;
+            }
+        }
+    }
+
+    pub fn delete_pick(&mut self, id: &str) -> EditResult {
+        let before = self.picks.len();
+        self.picks.retain(|p| p.id != id);
+        if self.picks.len() == before {
+            EditResult::Missing
+        } else {
+            EditResult::Applied
+        }
+    }
+
+    /// Moves pick `id` into the current event (and to the end of the list,
+    /// after the event's other picks). The current event's other pick of
+    /// that phase at that station becomes unassociated.
+    pub fn associate(&mut self, id: &str) -> EditResult {
+        let Some(index) = self.picks.iter().position(|p| p.id == id) else {
+            return EditResult::Missing;
+        };
+        let current = self.current.clone();
+        if self.picks[index].event_id.as_deref() == Some(current.as_str()) {
+            return EditResult::Applied;
+        }
+        let sta = self.picks[index].pick.nslc.station_id();
+        let phase = self.picks[index].pick.phase;
+        self.release(&current, &sta, phase, id);
+        let mut entry = self.picks.remove(index);
+        entry.event_id = Some(current);
+        self.picks.push(entry);
+        EditResult::Applied
+    }
+
+    /// Makes pick `id` unassociated.
+    pub fn unassociate(&mut self, id: &str) -> EditResult {
+        let Some(entry) = self.picks.iter_mut().find(|p| p.id == id) else {
+            return EditResult::Missing;
+        };
+        entry.event_id = None;
+        EditResult::Applied
+    }
+
+    /// Removes event `id`. With `keep_picks` its picks become unassociated,
+    /// otherwise they are deleted. When it was current, the next event in
+    /// display order (else the previous one, else a new empty event) becomes
+    /// current. `false` when there is no such event.
+    pub fn remove_event(&mut self, id: &str, keep_picks: bool) -> bool {
+        let Some(position) = self.events.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        let next_current = (self.current == id).then(|| {
+            let order: Vec<String> = self.ordered().iter().map(|e| e.id.clone()).collect();
+            let at = order.iter().position(|e| e == id).unwrap_or(0);
+            order
+                .get(at + 1)
+                .or_else(|| at.checked_sub(1).and_then(|k| order.get(k)))
+                .cloned()
+        });
+        if keep_picks {
+            for pick in &mut self.picks {
+                if pick.event_id.as_deref() == Some(id) {
+                    pick.event_id = None;
+                }
+            }
+        } else {
+            self.picks.retain(|p| p.event_id.as_deref() != Some(id));
+        }
+        self.events.remove(position);
+        if let Some(next) = next_current {
+            self.current = match next {
+                Some(next) => next,
+                None => self.add_event(WsEvent::default()),
+            };
+        }
+        true
+    }
+
+    /// Removes every pick and event; a new empty event is current.
+    pub fn clear(&mut self) {
+        self.picks.clear();
+        self.events.clear();
+        self.current = self.add_event(WsEvent::default());
+    }
+
+    /// Adds `template` as a new event with `picks`, in their order, at the
+    /// end of the list. A pick identical to an unassociated one (same
+    /// channel and phase, within [`SAME_PICK_S`]) reuses that pick and its
+    /// id. A second pick of a phase at a station is added unassociated.
+    /// Returns the new event's id; it is not made current.
+    pub fn add_with_picks(&mut self, template: WsEvent, picks: Vec<Pick>) -> String {
+        let id = self.add_event(template);
+        let mut taken: BTreeSet<(StationId, Phase)> = BTreeSet::new();
+        for pick in picks {
+            let slot = (pick.nslc.station_id(), pick.phase);
+            let event_id = taken.insert(slot).then(|| id.clone());
+            let same = self.picks.iter().position(|p| {
+                p.event_id.is_none()
+                    && p.pick.nslc == pick.nslc
+                    && p.pick.phase == pick.phase
+                    && (p.pick.time - pick.time).abs() <= SAME_PICK_S
+            });
+            match same {
+                Some(index) => {
+                    let mut entry = self.picks.remove(index);
+                    entry.pick = pick;
+                    entry.event_id = event_id;
+                    self.picks.push(entry);
+                }
+                None => {
+                    self.add_pick(pick, event_id);
+                }
+            }
+        }
+        id
+    }
+
+    /// Each event's picks, by event id, for telling which events a change touched.
+    pub(crate) fn picks_by_event(&self) -> BTreeMap<&str, Vec<&WsPick>> {
+        let mut map: BTreeMap<&str, Vec<&WsPick>> = BTreeMap::new();
+        for pick in &self.picks {
+            if let Some(event) = pick.event_id.as_deref() {
+                map.entry(event).or_default().push(pick);
+            }
+        }
+        map
+    }
+
+    /// Takes `snapshot`'s picks, events and current event; the id counters
+    /// stay, so ids are never handed out twice.
+    /// Removes event `id` when it is not current, blank and has no picks
+    /// (the empty event a new workspace or `new_event` starts with, left
+    /// behind when another event was added). Returns whether it went.
+    pub(crate) fn drop_if_blank(&mut self, id: &str) -> bool {
+        let blank = id != self.current
+            && self.event(id).is_some_and(WsEvent::is_blank)
+            && self.event_picks(id).next().is_none();
+        if blank {
+            self.events.retain(|e| e.id != id);
+        }
+        blank
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: Workspace) {
+        let (next_pick, next_event) = (self.next_pick, self.next_event);
+        *self = Workspace {
+            next_pick,
+            next_event,
+            ..snapshot
+        };
+    }
+
+    /// Puts picks `ids` into event `event`, moved to the end of the list in
+    /// this order (so the event's picks keep the order its origin's
+    /// arrivals index). Unknown ids are skipped.
+    pub(crate) fn assign_in_order(&mut self, ids: &[String], event: &str) {
+        let mut moved = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(index) = self.picks.iter().position(|p| &p.id == id) {
+                let mut entry = self.picks.remove(index);
+                entry.event_id = Some(event.to_string());
+                moved.push(entry);
+            }
+        }
+        self.picks.extend(moved);
+    }
+
+    pub(crate) fn picks_mut(&mut self) -> &mut Vec<WsPick> {
+        &mut self.picks
+    }
+
+    pub(crate) fn events_mut(&mut self) -> &mut Vec<WsEvent> {
+        &mut self.events
+    }
+
+    /// Sets the current event without checking it exists: callers keep the
+    /// invariant.
+    pub(crate) fn set_current_unchecked(&mut self, id: String) {
+        self.current = id;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nslc(sta: &str) -> Nslc {
+        Nslc::new("TW", sta, "", "BHZ")
+    }
+
+    fn origin_at(time: f64) -> Origin {
+        Origin {
+            hypo: Hypocenter {
+                time,
+                lat: 23.5,
+                lon: 121.5,
+                depth_km: 10.0,
+            },
+            ..Origin::default()
+        }
+    }
+
+    #[test]
+    fn a_new_workspace_has_one_empty_current_event() {
+        let ws = Workspace::new();
+        assert_eq!(ws.events().len(), 1);
+        assert_eq!(ws.current_id(), "e1");
+        assert!(ws.current().is_blank());
+        assert!(ws.picks().is_empty());
+        assert_eq!(ws.unassociated(), 0);
+        assert_eq!(Workspace::default(), ws);
+    }
+
+    #[test]
+    fn display_order_is_origin_then_first_pick_then_creation() {
+        let mut ws = Workspace::new();
+        let late = ws.add_event(WsEvent {
+            origin: Some(origin_at(500.0)),
+            ..WsEvent::default()
+        });
+        let picked = ws.add_with_picks(
+            WsEvent::default(),
+            vec![Pick::manual(nslc("A"), Phase::P, 300.0)],
+        );
+        let early = ws.add_event(WsEvent {
+            origin: Some(origin_at(100.0)),
+            ..WsEvent::default()
+        });
+        let blank = ws.add_event(WsEvent::default());
+        let order: Vec<&str> = ws.ordered().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(order, [early.as_str(), &picked, &late, "e1", &blank]);
+        assert_eq!(ws.event_time(ws.event(&picked).unwrap()), Some(300.0));
+        assert_eq!(ws.event_time(ws.current()), None);
+    }
+
+    #[test]
+    fn the_summary_magnitude_prefers_a_measured_ml() {
+        let mag = |mag_type: MagType, value: f64| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: Vec::new(),
+        };
+        let mut event = WsEvent {
+            magnitudes: vec![mag(MagType::Mw, 4.1), mag(MagType::ML, 3.9)],
+            ..WsEvent::default()
+        };
+        assert_eq!(event.summary_magnitude().map(|m| m.value), Some(3.9));
+        event.magnitudes[1].value = f64::NAN;
+        assert_eq!(event.summary_magnitude().map(|m| m.value), Some(4.1));
+        event.magnitudes.clear();
+        assert!(event.summary_magnitude().is_none());
+    }
+
+    #[test]
+    fn core_events_point_arrivals_at_their_own_picks() {
+        let mut ws = Workspace::new();
+        let mut origin = origin_at(10.0);
+        origin.arrivals = vec![
+            qn_core::Arrival {
+                pick_index: 1,
+                nslc: nslc("B"),
+                phase: Some(Phase::P),
+                ..Default::default()
+            },
+            qn_core::Arrival {
+                pick_index: 0,
+                nslc: nslc("C"),
+                phase: Some(Phase::P),
+                ..Default::default()
+            },
+        ];
+        let id = ws.add_with_picks(
+            WsEvent {
+                name: "x".into(),
+                origin: Some(origin),
+                ..WsEvent::default()
+            },
+            vec![
+                Pick::manual(nslc("A"), Phase::P, 11.0),
+                Pick::manual(nslc("B"), Phase::P, 12.0),
+                Pick::manual(nslc("C"), Phase::P, 13.0),
+            ],
+        );
+        let event = ws.core_event(&id).unwrap();
+        assert_eq!(event.id, "x");
+        assert_eq!(event.picks.len(), 3);
+        let arrivals = &event.origin.unwrap().arrivals;
+        assert_eq!(arrivals[0].pick_index, 1, "already right");
+        assert_eq!(arrivals[1].pick_index, 2, "repointed at C");
+        assert!(ws.core_event("e99").is_none());
+    }
+}
