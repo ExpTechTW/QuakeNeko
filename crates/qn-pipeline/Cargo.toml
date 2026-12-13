@@ -18,6 +18,7 @@ thiserror.workspace = true
 serde.workspace = true
 # float_roundtrip: event files read back bit-exact (times, coordinates).
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+quick-xml = { workspace = true }
 rayon.workspace = true
 log.workspace = true
 parking_lot.workspace = true

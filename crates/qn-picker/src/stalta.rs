@@ -469,8 +469,18 @@ impl StaLtaPicker {
         let (k, coarse_width) = aic_min(&sum, c.aic_delta)?;
         let (ks, fine_width) = self.refine(&[&fn_.high, &fe.high], lo + k, rate);
         let width = if c.refine { fine_width } else { coarse_width };
-        let amp: Vec<f64> = (0..n).map(|i| energy(i).sqrt()).collect();
-        let s_snr = snr(&amp, ks, w)?;
+        // Compute S SNR directly over [ks - w, ks + w) from horizontal energy
+        // (avoids allocating an O(N) sqrt vector just to square it back in snr()).
+        if ks < w || ks + w > n || w == 0 {
+            return None;
+        }
+        let before: f64 = (ks - w..ks).map(&energy).sum::<f64>() / w as f64;
+        let after: f64 = (ks..ks + w).map(&energy).sum::<f64>() / w as f64;
+        let s_snr = if before > 0.0 && after.is_finite() {
+            (after / before).sqrt()
+        } else {
+            return None;
+        };
         (s_snr >= c.s_min_snr).then_some((ks, s_snr, width))
     }
 

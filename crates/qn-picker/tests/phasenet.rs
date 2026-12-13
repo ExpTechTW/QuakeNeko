@@ -365,3 +365,113 @@ fn batch_size_and_stacking() {
             .all(|(x, y)| x + 1e-6 >= *y)
     );
 }
+
+/// Every time `run_with_progress` reported, in order.
+fn progress_of(net: &PhaseNet, tc: &ThreeComponent) -> (Vec<f64>, qn_picker::PhaseNetOutput) {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let out = net
+        .run_with_progress(tc, &|t| seen.borrow_mut().push(t))
+        .expect("run");
+    (seen.into_inner(), out)
+}
+
+#[test]
+fn progress_reports_the_end_of_each_window_in_order() {
+    // 90 s at 100 Hz = 9000 samples: 3001-sample windows overlapping by 1500
+    // start at 0, 1501, 3002, 4503 and the end-aligned 5999, so they end on
+    // samples 3000, 4501, 6002, 7503, 8999.
+    let tc = event(100.0, 2000.0, 21);
+    let (seen, out) = progress_of(phasenet(), &tc);
+    let want: Vec<f64> = [3000.0, 4501.0, 6002.0, 7503.0, 8999.0]
+        .iter()
+        .map(|i| T0 + i / 100.0)
+        .collect();
+    assert_eq!(seen.len(), want.len(), "{seen:?}");
+    for (got, want) in seen.iter().zip(&want) {
+        assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+    }
+    assert_eq!(out.stats.windows, want.len());
+    // Reporting changes nothing (curves compared bit for bit: NaN ≠ NaN).
+    let plain = phasenet().run(&tc).expect("run");
+    assert_eq!((&out.picks, out.stats), (&plain.picks, plain.stats));
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&out.curves.p), bits(&plain.curves.p));
+    assert_eq!(bits(&out.curves.s), bits(&plain.curves.s));
+    assert_eq!(
+        phasenet().pick_with_progress(&tc, &|_| {}).expect("pick"),
+        out.picks
+    );
+
+    // A batch of two reports once per batch, at its furthest window.
+    let cfg = PhaseNetConfig {
+        batch_size: 2,
+        ..Default::default()
+    };
+    let net = PhaseNet::from_onnx_bytes(model_bytes(), cfg).expect("model");
+    let (batched, _) = progress_of(&net, &tc);
+    let want: Vec<f64> = [4501.0, 7503.0, 8999.0]
+        .iter()
+        .map(|i| T0 + i / 100.0)
+        .collect();
+    assert_eq!(batched.len(), want.len(), "{batched:?}");
+    for (got, want) in batched.iter().zip(&want) {
+        assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+    }
+}
+
+#[test]
+fn progress_only_grows_and_never_passes_the_data() {
+    // A gap splits the record: both segments report, in time order, and no
+    // report falls inside the gap.
+    let mut tc = synth(&Synth {
+        rate: 100.0,
+        secs: 130.0,
+        noise: 30.0,
+        p: Some((TP, 2000.0)),
+        s: Some((TS, 2500.0)),
+        seed: 22,
+    });
+    for i in 6000..6500 {
+        tc.n.as_mut().expect("n").data[i] = f32::NAN;
+    }
+    let (seen, out) = progress_of(phasenet(), &tc);
+    assert_eq!(out.stats.segments, 2);
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    assert!(
+        seen.iter().all(|t| !(T0 + 60.0..T0 + 65.0).contains(t)),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|t| *t < T0 + 60.0));
+    let last_sample = T0 + 12_999.0 / 100.0;
+    assert!((seen.last().copied().unwrap() - last_sample).abs() < 1e-9);
+
+    // Resampled 40 Hz input: the model grid's last sample is not after the
+    // record's last sample.
+    let tc = event(40.0, 2000.0, 23);
+    let (seen, _) = progress_of(phasenet(), &tc);
+    assert!(!seen.is_empty());
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    let last_input = T0 + (tc.z.len() - 1) as f64 / 40.0;
+    assert!(seen.iter().all(|t| *t > T0 && *t <= last_input + 1e-9));
+
+    // Too short for one window, or no data: nothing to report.
+    let short = synth(&Synth {
+        rate: 100.0,
+        secs: 20.0,
+        noise: 30.0,
+        p: None,
+        s: None,
+        seed: 24,
+    });
+    assert!(progress_of(phasenet(), &short).0.is_empty());
+    // A bad rate fails before any window.
+    let mut bad = event(100.0, 2000.0, 25);
+    bad.z.rate = 10.0;
+    let called = std::cell::Cell::new(false);
+    assert!(
+        phasenet()
+            .run_with_progress(&bad, &|_| called.set(true))
+            .is_err()
+    );
+    assert!(!called.get());
+}

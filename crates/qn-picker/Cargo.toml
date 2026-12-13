@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 qn-core.workspace = true
+qn-dsp.workspace = true
 thiserror.workspace = true
 tract-onnx.workspace = true
 log.workspace = true

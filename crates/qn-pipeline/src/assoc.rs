@@ -234,6 +234,8 @@ pub struct AssocGrid {
     n_sta: usize,
     tt_p: Vec<f32>,
     tt_s: Vec<f32>,
+    /// Per station: ascending node indices whose P travel time is ≤ `cfg.seed_reach`.
+    reachable: Vec<Vec<u32>>,
 }
 
 /// The most node × station entries a grid may hold.
@@ -290,11 +292,13 @@ impl AssocGrid {
                 "association grid too large: ~{est:.0} node × station entries"
             )));
         }
+        let mut columns = Vec::new();
         let mut nodes = Vec::new();
         let mut lat = cfg.lat_min;
         while lat <= cfg.lat_max + 1e-9 {
             let mut lon = cfg.lon_min;
             while lon <= cfg.lon_max + 1e-9 {
+                columns.push((lat, lon));
                 for &z in &cfg.depths {
                     nodes.push(Node { lat, lon, z });
                 }
@@ -305,35 +309,58 @@ impl AssocGrid {
         let max_z = cfg.depths.last().copied().unwrap_or(0.0) + 5.0;
         let tab = model.table(900.0, 1.0, max_z.max(1.0), 0.5)?;
         let n_sta = stations.len();
+        let n_z = cfg.depths.len();
         let mut tt_p = vec![0f32; nodes.len() * n_sta];
         let mut tt_s = vec![0f32; nodes.len() * n_sta];
-        if n_sta > 0 {
-            tt_p.par_chunks_mut(n_sta)
-                .zip(tt_s.par_chunks_mut(n_sta))
-                .zip(nodes.par_iter())
-                .for_each(|((rp, rs), nd)| {
+        let sta_tables: Vec<_> = stations
+            .iter()
+            .map(|s| tables.and_then(|t| t.lookup(&s.code)))
+            .collect();
+        if n_sta > 0 && n_z > 0 {
+            let col_stride = n_z * n_sta;
+            tt_p.par_chunks_mut(col_stride)
+                .zip(tt_s.par_chunks_mut(col_stride))
+                .zip(columns.par_iter())
+                .for_each(|((cp, cs), &(lat, lon))| {
                     for (si, s) in stations.iter().enumerate() {
-                        let d = dist_km(nd.lat, nd.lon, s.lat, s.lon);
-                        let z = nd.z + s.elev_km;
-                        rp[si] = tab.lookup(Phase::P, d, z) as f32;
-                        rs[si] = tab.lookup(Phase::S, d, z) as f32;
-                        if let Some(t) = tables {
-                            if let Some(v) = t.time(&s.code, Phase::P, nd.lat, nd.lon, nd.z) {
-                                rp[si] = v as f32;
-                            }
-                            if let Some(v) = t.time(&s.code, Phase::S, nd.lat, nd.lon, nd.z) {
-                                rs[si] = v as f32;
-                            }
+                        let d = dist_km(lat, lon, s.lat, s.lon);
+                        let proj = sta_tables[si].map(|st| (st, st.project(lat, lon)));
+                        for (zi, &z0) in cfg.depths.iter().enumerate() {
+                            let off = zi * n_sta + si;
+                            let (p3, s3) = match proj {
+                                Some((st, (x, y))) => (
+                                    st.at_depth(Phase::P, x, y, z0),
+                                    st.at_depth(Phase::S, x, y, z0),
+                                ),
+                                None => (None, None),
+                            };
+                            let z = z0 + s.elev_km;
+                            cp[off] = p3.unwrap_or_else(|| tab.lookup(Phase::P, d, z)) as f32;
+                            cs[off] = s3.unwrap_or_else(|| tab.lookup(Phase::S, d, z)) as f32;
                         }
                     }
                 });
         }
+        let reach = cfg.seed_reach;
+        let reachable: Vec<Vec<u32>> = (0..n_sta)
+            .into_par_iter()
+            .map(|si| {
+                let mut v = Vec::new();
+                for ni in 0..nodes.len() {
+                    if f64::from(tt_p[ni * n_sta + si]) <= reach {
+                        v.push(ni as u32);
+                    }
+                }
+                v
+            })
+            .collect();
         Ok(Self {
             cfg,
             nodes,
             n_sta,
             tt_p,
             tt_s,
+            reachable,
         })
     }
 
@@ -456,7 +483,8 @@ impl AssocGrid {
         let lo = picks.partition_point(|p| p.t < seed.t - cfg.seed_reach);
         sc.cand.clear();
         sc.mark += 1;
-        let mut stations = 0;
+        let mut p_stations = 0;
+        let mut all_stations = 0;
         for (k, p) in picks.iter().enumerate().skip(lo) {
             if p.t > seed.t + cfg.max_tt {
                 break;
@@ -465,12 +493,16 @@ impl AssocGrid {
                 continue;
             }
             sc.cand.push(k);
-            if p.phase == Phase::P && sc.seen[p.sta] != sc.mark {
-                sc.seen[p.sta] = sc.mark;
-                stations += 1;
+            if sc.seen_any[p.sta] != sc.mark {
+                sc.seen_any[p.sta] = sc.mark;
+                all_stations += 1;
+            }
+            if p.phase == Phase::P && sc.seen_p[p.sta] != sc.mark {
+                sc.seen_p[p.sta] = sc.mark;
+                p_stations += 1;
             }
         }
-        if sc.cand.len() < cfg.min_picks || stations < cfg.min_sta {
+        if sc.cand.len() < cfg.min_picks || p_stations < cfg.min_p || all_stations < cfg.min_sta {
             return None;
         }
         self.search(picks, si, sc)
@@ -483,38 +515,84 @@ impl AssocGrid {
         let n = self.n_sta;
         let (mut b_score, mut b_node, mut b_t0) = (-1.0f64, 0usize, 0.0f64);
         let (mut b_np, mut b_ns, mut b_nsta) = (0usize, 0usize, 0usize);
-        let cand = std::mem::take(&mut sc.cand);
-        for ni in 0..self.nodes.len() {
+        // Flatten candidate picks once per seed into separate P and S arrays
+        // and precompute the maximum possible S score for exact upper-bound
+        // pruning (preserving strict `score > b_score` and tie-breaking).
+        sc.cand_p.clear();
+        sc.cand_s.clear();
+        sc.s_mark += 1;
+        let sm = sc.s_mark;
+        sc.touch.clear();
+        for &ci in &sc.cand {
+            let p = picks[ci];
+            let fp = FlatPick {
+                sta: p.sta,
+                t: p.t,
+                prob: p.prob,
+            };
+            match p.phase {
+                Phase::P => sc.cand_p.push(fp),
+                Phase::S => {
+                    sc.cand_s.push(fp);
+                    if sc.stamp[p.sta] != sm {
+                        sc.stamp[p.sta] = sm;
+                        sc.bs[p.sta] = p.prob;
+                        sc.touch.push(p.sta);
+                    } else {
+                        sc.bs[p.sta] = go_max(sc.bs[p.sta], p.prob);
+                    }
+                }
+            }
+        }
+        let max_s_score: f64 = sc.touch.iter().map(|&s| sc.bs[s]).sum();
+        let tol_p = cfg.tol_p;
+        let tol_s = cfg.tol_s;
+        let max_tt = cfg.max_tt;
+        for &ni_u32 in &self.reachable[seed.sta] {
+            let ni = ni_u32 as usize;
             let base = ni * n;
             let tp = f64::from(self.tt_p[base + seed.sta]);
-            if tp > cfg.seed_reach {
-                continue;
-            }
             let t0 = seed.t - tp;
             sc.s_mark += 1;
             let mark = sc.s_mark;
             sc.touch.clear();
-            for &ci in &cand {
-                let p = picks[ci];
-                let (tt, tol) = match p.phase {
-                    Phase::P => (f64::from(self.tt_p[base + p.sta]), cfg.tol_p),
-                    Phase::S => (f64::from(self.tt_s[base + p.sta]), cfg.tol_s),
-                };
-                let r = (p.t - t0 - tt).abs();
-                if tt > cfg.max_tt || r > tol {
+            let row_p = &self.tt_p[base..base + n];
+            for fp in &sc.cand_p {
+                let tt = f64::from(row_p[fp.sta]);
+                let r = (fp.t - t0 - tt).abs();
+                if tt > max_tt || r > tol_p {
                     continue;
                 }
-                if sc.stamp[p.sta] != mark {
-                    sc.stamp[p.sta] = mark;
-                    sc.bp[p.sta] = 0.0;
-                    sc.bs[p.sta] = 0.0;
-                    sc.touch.push(p.sta);
+                if sc.stamp[fp.sta] != mark {
+                    sc.stamp[fp.sta] = mark;
+                    sc.bp[fp.sta] = 0.0;
+                    sc.bs[fp.sta] = 0.0;
+                    sc.touch.push(fp.sta);
                 }
-                let v = p.prob * (1.0 - 0.5 * r / tol);
-                match p.phase {
-                    Phase::P => sc.bp[p.sta] = go_max(sc.bp[p.sta], v),
-                    Phase::S => sc.bs[p.sta] = go_max(sc.bs[p.sta], v),
+                let v = fp.prob * (1.0 - 0.5 * r / tol_p);
+                sc.bp[fp.sta] = go_max(sc.bp[fp.sta], v);
+            }
+            if b_score >= 0.0 {
+                let p_score: f64 = sc.touch.iter().map(|&s| sc.bp[s]).sum();
+                if p_score + max_s_score <= b_score {
+                    continue;
                 }
+            }
+            let row_s = &self.tt_s[base..base + n];
+            for fp in &sc.cand_s {
+                let tt = f64::from(row_s[fp.sta]);
+                let r = (fp.t - t0 - tt).abs();
+                if tt > max_tt || r > tol_s {
+                    continue;
+                }
+                if sc.stamp[fp.sta] != mark {
+                    sc.stamp[fp.sta] = mark;
+                    sc.bp[fp.sta] = 0.0;
+                    sc.bs[fp.sta] = 0.0;
+                    sc.touch.push(fp.sta);
+                }
+                let v = fp.prob * (1.0 - 0.5 * r / tol_s);
+                sc.bs[fp.sta] = go_max(sc.bs[fp.sta], v);
             }
             let (mut score, mut np, mut ns) = (0.0, 0, 0);
             for &s in &sc.touch {
@@ -531,7 +609,6 @@ impl AssocGrid {
                 (b_np, b_ns, b_nsta) = (np, ns, sc.touch.len());
             }
         }
-        sc.cand = cand;
         if b_score < 0.0 || b_np < cfg.min_p || b_np + b_ns < cfg.min_picks || b_nsta < cfg.min_sta
         {
             return None;
@@ -574,10 +651,20 @@ fn go_max(a: f64, b: f64) -> f64 {
     if a > b { a } else { b }
 }
 
+#[derive(Clone, Copy)]
+struct FlatPick {
+    sta: usize,
+    t: f64,
+    prob: f64,
+}
+
 /// One thread's working memory.
 struct Scratch {
     cand: Vec<usize>,
-    seen: Vec<u64>,
+    cand_p: Vec<FlatPick>,
+    cand_s: Vec<FlatPick>,
+    seen_p: Vec<u64>,
+    seen_any: Vec<u64>,
     mark: u64,
     bp: Vec<f64>,
     bs: Vec<f64>,
@@ -590,7 +677,10 @@ impl Scratch {
     fn new(n: usize) -> Self {
         Self {
             cand: Vec::new(),
-            seen: vec![0; n],
+            cand_p: Vec::new(),
+            cand_s: Vec::new(),
+            seen_p: vec![0; n],
+            seen_any: vec![0; n],
             mark: 0,
             bp: vec![0.0; n],
             bs: vec![0.0; n],

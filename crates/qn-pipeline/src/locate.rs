@@ -21,6 +21,7 @@ use qn_core::{
 };
 use qn_locate::{LocateConfig, Observation, TheoreticalArrival, observations_from_picks};
 use qn_picker::{PhaseNet, repick_aic};
+use qn_velocity::LayeredModel;
 use serde::{Deserialize, Serialize};
 
 use crate::autopick::StationCurves;
@@ -57,6 +58,37 @@ pub fn theoretical_arrivals(
     stations: &StationIndex,
 ) -> Vec<TheoreticalArrival> {
     qn_locate::theoretical_arrivals(model, hypo, &stations.receivers())
+}
+
+/// Radius (km) of an arrival's gdms-eq location circle: the epicentral
+/// distance its travel time puts the station at (`dist_km + residual / dtdd`),
+/// clamped to `>= 0`.
+///
+/// Exact port of `gdms-eq/internal/pipeline.CircleRadius`: the residual is
+/// whatever the active model (1-D or 3-D, corrected) left, while the
+/// slowness `dtdd` converting residual seconds to km comes from the 1-D
+/// layered model.
+pub fn circle_radius(
+    model: &LayeredModel,
+    phase: Phase,
+    dist_km: f64,
+    depth_km: f64,
+    elev_km: f64,
+    residual: f64,
+) -> f64 {
+    if !(dist_km.is_finite() && dist_km >= 0.0) {
+        return f64::NAN;
+    }
+    if !residual.is_finite() || !depth_km.is_finite() {
+        return dist_km;
+    }
+    let elev = if elev_km.is_finite() { elev_km } else { 0.0 };
+    let s = model.travel(phase, dist_km, depth_km.max(0.0), elev).dtdd;
+    if s.is_finite() && s > 1e-3 {
+        (dist_km + residual / s).max(0.0)
+    } else {
+        dist_km
+    }
 }
 
 impl ModelRegistry {
@@ -742,5 +774,35 @@ mod tests {
         );
         assert_eq!(both.len(), 1);
         assert!(matches!(both[0].source, PickSource::Ml(_)));
+    }
+
+    #[test]
+    fn circle_radius_matches_gdms_eq_slowness_formula() {
+        let model = LayeredModel::new(
+            "test-1d",
+            vec![
+                qn_velocity::Layer::new(0.0, 5.5, 3.18),
+                qn_velocity::Layer::new(15.0, 6.8, 3.93),
+                qn_velocity::Layer::new(35.0, 8.0, 4.62),
+            ],
+        )
+        .expect("valid layered model");
+        let dist = 45.0;
+        let depth = 12.0;
+        let elev = 0.2;
+        assert!((circle_radius(&model, Phase::P, dist, depth, elev, 0.0) - dist).abs() < 1e-12);
+        let dtdd_p = model.travel(Phase::P, dist, depth, elev).dtdd;
+        let dtdd_s = model.travel(Phase::S, dist, depth, elev).dtdd;
+        assert!(dtdd_s > dtdd_p && dtdd_p > 1e-3);
+        let r_p = circle_radius(&model, Phase::P, dist, depth, elev, 0.5);
+        assert!((r_p - (dist + 0.5 / dtdd_p)).abs() < 1e-12);
+        let r_s = circle_radius(&model, Phase::S, dist, depth, elev, -0.4);
+        assert!((r_s - (dist - 0.4 / dtdd_s)).abs() < 1e-12);
+        // Large negative residual clamps to 0 km; NaN distance returns NaN.
+        assert_eq!(
+            circle_radius(&model, Phase::P, 2.0, depth, elev, -100.0),
+            0.0
+        );
+        assert!(circle_radius(&model, Phase::P, f64::NAN, depth, elev, 0.0).is_nan());
     }
 }

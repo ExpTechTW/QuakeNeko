@@ -26,11 +26,11 @@ use qn_magnitude::MagnitudeConfig;
 use qn_picker::Picker;
 use serde::{Deserialize, Serialize};
 
-use crate::assoc::{AssocConfig, AssocGrid, assoc_picks, assoc_stations};
-use crate::autopick::{AutoPickConfig, AutoPickResult, auto_pick};
+use crate::assoc::{AssocConfig, AssocGrid, AssocStation, assoc_picks, assoc_stations};
+use crate::autopick::{AutoPickConfig, AutoPickResult, StationCurves, auto_pick};
 use crate::error::Result;
 use crate::grouping::{GroupConfig, group_traces};
-use crate::locate::{RescanConfig, observations};
+use crate::locate::{RescanConfig, RescanSource, observations, rescan};
 use crate::magnitude::{compute_magnitudes, other_hypocenters};
 use crate::models::ResolvedModel;
 use crate::stations::{StationIndex, receiver_of};
@@ -114,6 +114,41 @@ impl Default for AutoLocateConfig {
     }
 }
 
+impl AutoLocateConfig {
+    /// Network-aware defaults: dense networks (> 12 stations, e.g. CWA/GDMS)
+    /// use [`Self::default`]; sparse networks (≤ 12 stations, e.g. EarthScope
+    /// Taiwan BATS's 8 stations) allow 3-station / 2-P associations with a
+    /// tighter RMS gate so real local earthquakes are not dropped.
+    pub fn for_network(n_stations: usize) -> Self {
+        if n_stations > 12 {
+            return Self::default();
+        }
+        Self {
+            assoc: AssocConfig {
+                min_p: 2,
+                min_picks: 4,
+                min_sta: 3,
+                min_prob: 0.3,
+                ..AssocConfig::default()
+            },
+            locate: LocateConfig::default(),
+            rescan: RescanConfig {
+                min_phases: 4,
+                reselect: true,
+                ..RescanConfig::default()
+            },
+            gate: QualityGate {
+                min_p: 2,
+                min_phases: 5,
+                min_stations: 3,
+                max_rms: 0.8,
+                max_erh_km: 15.0,
+                max_erz_km: 25.0,
+            },
+        }
+    }
+}
+
 /// gdms-eq's event id: the origin time as `YYYYMMDDhhmmss.cc` (UTC).
 pub fn event_id(t: Epoch) -> String {
     if !t.is_finite() {
@@ -141,6 +176,71 @@ fn predict(
     tt.is_finite().then_some((tt, h.time + tt))
 }
 
+/// The rescan rule: of `candidates` (index, time), the one closest to
+/// `pred` within `tol`; the first of equally close ones.
+fn closest(
+    pred: Epoch,
+    tol: f64,
+    candidates: impl IntoIterator<Item = (usize, Epoch)>,
+) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (k, t) in candidates {
+        let r = (t - pred).abs();
+        if r <= tol && best.is_none_or(|(_, b)| r < b) {
+            best = Some((k, r));
+        }
+    }
+    best.map(|(k, _)| k)
+}
+
+/// The picks `origin` takes from `picks` under [`associate_and_locate`]'s
+/// rescan rule: at every station `stations` knows, for P and for S, the pick
+/// of that phase closest to the time `model` predicts, when it lies within
+/// `rescan.tolerance(phase, travel time)`. At most one pick per station and
+/// phase; indices into `picks`, ascending. Picks on unknown stations, with
+/// a non-finite time, or whose station has no prediction are not taken.
+/// An origin with a non-finite hypocentre takes nothing.
+pub fn rescan_matches(
+    origin: &qn_core::Origin,
+    picks: &[Pick],
+    stations: &StationIndex,
+    model: &dyn TravelTimeModel,
+    rescan: &RescanConfig,
+) -> Vec<usize> {
+    let h = origin.hypo;
+    if ![h.time, h.lat, h.lon, h.depth_km]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Vec::new();
+    }
+    let mut by_station: std::collections::BTreeMap<qn_core::StationId, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (k, p) in picks.iter().enumerate() {
+        if p.time.is_finite() {
+            by_station.entry(p.nslc.station_id()).or_default().push(k);
+        }
+    }
+    let mut out = Vec::new();
+    for (id, ks) in &by_station {
+        let Some(rcv) = stations.get(id).map(receiver_of) else {
+            continue;
+        };
+        for phase in [Phase::P, Phase::S] {
+            let Some((tt, pred)) = predict(model, origin, &rcv, phase) else {
+                continue;
+            };
+            let candidates = ks
+                .iter()
+                .filter(|&&k| picks[k].phase == phase)
+                .map(|&k| (k, picks[k].time));
+            out.extend(closest(pred, rescan.tolerance(phase, tt), candidates));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// Associates and locates `picks` (any order) into events, by origin time —
 /// gdms-eq's `pipeline.associate` (see the module docs). Picks on stations
 /// `stations` does not know are ignored. `model` gives the grid's 1-D (and
@@ -151,7 +251,37 @@ pub fn associate_and_locate(
     model: &ResolvedModel,
     cfg: &AutoLocateConfig,
 ) -> Result<Vec<Event>> {
-    let (list, sta_of) = assoc_stations(picks, stations);
+    associate_and_locate_ext(picks, stations, model, cfg, None, None)
+}
+
+/// Like [`associate_and_locate`], optionally reusing a cached [`AssocGrid`]
+/// (matching `cached_stations`) and/or rescanning PhaseNet probability
+/// `curves` to recover weaker arrivals on stations without a pool pick.
+pub fn associate_and_locate_ext(
+    picks: &[Pick],
+    stations: &StationIndex,
+    model: &ResolvedModel,
+    cfg: &AutoLocateConfig,
+    curves: Option<&[StationCurves]>,
+    cached_grid: Option<(&[AssocStation], &AssocGrid)>,
+) -> Result<Vec<Event>> {
+    let (list, sta_of) = match cached_grid {
+        Some((cached_list, _)) => {
+            let mut pos = std::collections::HashMap::with_capacity(cached_list.len());
+            for (i, s) in cached_list.iter().enumerate() {
+                pos.insert(s.code.as_str(), i);
+            }
+            let map = picks
+                .iter()
+                .map(|p| {
+                    let code = crate::stations::receiver_id(&p.nslc.station_id());
+                    pos.get(code.as_str()).copied()
+                })
+                .collect();
+            (cached_list.to_vec(), map)
+        }
+        None => assoc_stations(picks, stations),
+    };
     let reference = picks
         .iter()
         .map(|p| p.time)
@@ -162,7 +292,14 @@ pub fn associate_and_locate(
     }
     let reference = reference.floor();
     let (ap, order) = assoc_picks(picks, &sta_of, reference);
-    let grid = AssocGrid::new(&model.layered, &list, &cfg.assoc, model.tables.as_ref())?;
+    let owned_grid;
+    let grid: &AssocGrid = match cached_grid {
+        Some((_, g)) => g,
+        None => {
+            owned_grid = AssocGrid::new(&model.layered, &list, &cfg.assoc, model.tables.as_ref())?;
+            &owned_grid
+        }
+    };
     let receivers: Vec<_> = list
         .iter()
         .map(|s| {
@@ -182,6 +319,7 @@ pub fn associate_and_locate(
 
     grid.run(&ap, |cand| {
         let mut obs_idx = cand.picks.clone();
+        let mut extra_picks: Vec<Pick> = Vec::new();
         let mut start = Hypocenter {
             time: reference + cand.t0,
             lat: cand.lat,
@@ -190,7 +328,8 @@ pub fn associate_and_locate(
         };
         let mut origin = None;
         for pass in 0..=rc.passes {
-            let ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| pick_of(k)).collect();
+            let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| pick_of(k)).collect();
+            ev_picks.extend(extra_picks.iter().cloned());
             let obs = observations(&ev_picks, stations);
             let Ok(o) = qn_locate::locate(tm, &obs, Some(start), &cfg.locate) else {
                 return None;
@@ -208,25 +347,29 @@ pub fn associate_and_locate(
                     let Some((tt, pred)) = predict(tm, &o, rcv, phase) else {
                         continue;
                     };
-                    let tol = rc.tolerance(phase, tt);
-                    let mut best: Option<(usize, f64)> = None;
-                    for &k in &by_station[si] {
-                        if taken[k] || ap[k].phase != phase {
-                            continue;
-                        }
-                        let r = (reference + ap[k].t - pred).abs();
-                        if r <= tol && best.is_none_or(|(_, b)| r < b) {
-                            best = Some((k, r));
-                        }
-                    }
-                    next.extend(best.map(|(k, _)| k));
+                    let free = by_station[si]
+                        .iter()
+                        .filter(|&&k| !taken[k] && ap[k].phase == phase)
+                        .map(|&k| (k, reference + ap[k].t));
+                    next.extend(closest(pred, rc.tolerance(phase, tt), free));
                 }
             }
             next.sort_unstable();
-            if next.len() < rc.min_phases {
+            // When PhaseNet curves are kept, also fill missing station/phase
+            // arrivals from sub-threshold curve peaks (`rc.min_probability`).
+            let mut next_extra = Vec::new();
+            if let Some(sc) = curves {
+                let seed_ev = Event {
+                    picks: next.iter().map(|&k| pick_of(k)).collect(),
+                    ..Event::default()
+                };
+                next_extra = rescan(&seed_ev, &o, stations, tm, &[RescanSource::Curves(sc)], rc);
+            }
+            if next.len() + next_extra.len() < rc.min_phases {
                 return None;
             }
             obs_idx = next;
+            extra_picks = next_extra;
         }
         let o = origin?;
         if !cfg.gate.passes(&o) {
@@ -261,9 +404,11 @@ pub fn associate_and_locate(
             taken[k] = true;
         }
         taken[cand.seed] = true;
+        let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| pick_of(k)).collect();
+        ev_picks.extend(extra_picks);
         events.push(Event {
             id: event_id(o.hypo.time),
-            picks: obs_idx.iter().map(|&k| pick_of(k)).collect(),
+            picks: ev_picks,
             origin: Some(o),
             magnitudes: Vec::new(),
             comment: String::new(),
@@ -359,6 +504,68 @@ mod tests {
         let d = AutoLocateConfig::default();
         assert_eq!(d.assoc.min_p, 3);
         assert!(d.rescan.reselect);
+    }
+
+    /// The rescan rule, taken alone: per station and phase the closest pick
+    /// within `tol + frac × tt`; nothing from unknown stations, other
+    /// phases, non-finite times or a non-finite origin.
+    #[test]
+    fn rescan_matches_take_the_closest_pick_per_station_and_phase() {
+        let m = ResolvedModel::layered_only(
+            qn_velocity::LayeredModel::from_vel_str("m", "0 6 3.5\n").unwrap(),
+        );
+        let tm: &dyn TravelTimeModel = m.model.as_ref();
+        let idx = StationIndex::new([
+            Station::new("TW", "A", 23.0, 121.0, 0.0),
+            Station::new("TW", "B", 23.5, 121.0, 0.0),
+            Station::new("TW", "C", 24.0, 121.0, 0.0),
+        ]);
+        let origin = Origin {
+            hypo: Hypocenter {
+                time: 1000.0,
+                lat: 23.0,
+                lon: 121.1,
+                depth_km: 10.0,
+            },
+            ..Default::default()
+        };
+        let at = |sta: &str, phase: Phase| {
+            let rcv = receiver_of(idx.get(&qn_core::StationId::new("TW", sta)).unwrap());
+            predict(tm, &origin, &rcv, phase).unwrap()
+        };
+        let pick = |sta: &str, phase: Phase, time: f64| {
+            Pick::manual(qn_core::Nslc::new("TW", sta, "", "BHZ"), phase, time)
+        };
+        let rc = RescanConfig::default();
+        let (tt_a, pa) = at("A", Phase::P);
+        let (_, sa) = at("A", Phase::S);
+        let (tt_b, pb) = at("B", Phase::P);
+        let (_, pc) = at("C", Phase::P);
+        let picks = vec![
+            pick("A", Phase::P, pa + 1.0), // 0: farther
+            pick("A", Phase::P, pa - 0.2), // 1: closest P at A
+            pick("A", Phase::S, sa + 2.0), // 2: S within 2.5 s
+            pick("B", Phase::P, pb + rc.tolerance(Phase::P, tt_b) + 0.01), // 3: just outside
+            pick("C", Phase::P, f64::NAN), // 4: no time
+            pick("C", Phase::P, pc + 0.3), // 5: taken
+            pick("Z", Phase::P, pa),       // 6: unknown station
+            pick("B", Phase::S, pb),       // 7: an S at the P time
+        ];
+        assert!(
+            rc.tolerance(Phase::P, tt_a) > 1.5,
+            "the window grows with tt"
+        );
+        assert_eq!(
+            rescan_matches(&origin, &picks, &idx, tm, &rc),
+            vec![1, 2, 5]
+        );
+        // Equally close picks: the first one.
+        let tie = vec![pick("A", Phase::P, pa + 0.5), pick("A", Phase::P, pa - 0.5)];
+        assert_eq!(rescan_matches(&origin, &tie, &idx, tm, &rc), vec![0]);
+        let mut lost = origin.clone();
+        lost.hypo.lat = f64::NAN;
+        assert!(rescan_matches(&lost, &picks, &idx, tm, &rc).is_empty());
+        assert!(rescan_matches(&origin, &[], &idx, tm, &rc).is_empty());
     }
 
     #[test]

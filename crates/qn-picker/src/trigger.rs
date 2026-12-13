@@ -15,6 +15,31 @@ use std::collections::VecDeque;
 /// exceeds a threshold, as in NumPy's comparison. When `off > on` and nothing
 /// exceeds `off` there are no triggers.
 pub fn trigger_onset(c: &[f64], on: f64, off: f64) -> Vec<(usize, usize)> {
+    // Fast single-pass state machine for the standard case (off <= on): zero
+    // intermediate allocations and exact ObsPy parity.
+    if off <= on {
+        let mut out = Vec::new();
+        let mut start: Option<usize> = None;
+        for (i, &v) in c.iter().enumerate() {
+            match start {
+                None => {
+                    if v > on {
+                        start = Some(i);
+                    }
+                }
+                Some(s) => {
+                    if v <= off || v.is_nan() {
+                        out.push((s, i - 1));
+                        start = None;
+                    }
+                }
+            }
+        }
+        if let Some(s) = start {
+            out.push((s, c.len() - 1));
+        }
+        return out;
+    }
     let ind1: Vec<i64> = (0..c.len())
         .filter(|&i| c[i] > on)
         .map(|i| i as i64)

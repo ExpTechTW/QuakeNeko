@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::input::ThreeComponent;
 use crate::phasenet::PhaseNet;
 use crate::stalta::StaLtaPicker;
-use qn_core::Pick;
+use qn_core::{Epoch, Pick};
 
 /// Anything that turns one station's three components into P/S picks.
 ///
@@ -52,6 +52,21 @@ impl Picker {
     pub fn pick(&self, station: &ThreeComponent) -> Result<Vec<Pick>> {
         match self {
             Picker::PhaseNet(p) => p.pick(station),
+            Picker::StaLta(p) => p.pick(station),
+        }
+    }
+
+    /// [`pick`](Self::pick), reporting how far the picker has read the
+    /// record: PhaseNet calls `on_progress` with the end of the furthest
+    /// window it has finished (see [`PhaseNet::run_with_progress`]). STA/LTA
+    /// has no such position and never calls it.
+    pub fn pick_with_progress(
+        &self,
+        station: &ThreeComponent,
+        on_progress: &dyn Fn(Epoch),
+    ) -> Result<Vec<Pick>> {
+        match self {
+            Picker::PhaseNet(p) => p.pick_with_progress(station, on_progress),
             Picker::StaLta(p) => p.pick(station),
         }
     }

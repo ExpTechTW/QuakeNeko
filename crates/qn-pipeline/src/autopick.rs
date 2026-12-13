@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use qn_core::{Hypocenter, Nslc, Phase, Pick, StationId, geo};
+use qn_core::{Epoch, Hypocenter, Nslc, Phase, Pick, StationId, geo};
 use qn_picker::{Curves, Picker};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -87,17 +87,41 @@ pub struct AutoPickResult {
     pub cancelled: bool,
 }
 
+/// A [`PickControl`] callback given an instrument's station.
+pub type StationCallback<'a> = dyn Fn(&StationId) + Sync + 'a;
+/// A [`PickControl`] callback given an instrument's station and how far
+/// PhaseNet has read it (epoch s).
+pub type PositionCallback<'a> = dyn Fn(&StationId, Epoch) + Sync + 'a;
+/// A [`PickControl`] callback given an instrument's station and its error.
+pub type FailureCallback<'a> = dyn Fn(&StationId, &str) + Sync + 'a;
+
 /// Progress and cancellation for [`auto_pick_with`].
 ///
-/// `on_station` may run on several threads at once: picking is parallel, and
-/// the done count is an atomic counter. A set `cancel` flag skips instruments
-/// that have not started; an instrument already inside the picker finishes.
+/// Every callback may run on several threads at once: instruments are picked
+/// in parallel, and the done count is an atomic counter. The per-instrument
+/// callbacks are keyed by the instrument's station and run on the thread
+/// picking it, in this order: `on_start`, any number of `on_position`, then
+/// `on_finish` or `on_failure`, then `on_station`. A set `cancel` flag skips
+/// instruments that have not started (none of their callbacks run); an
+/// instrument already inside the picker finishes.
 #[derive(Default)]
 pub struct PickControl<'a> {
     /// Called once per finished instrument with `(done, total)`.
     pub on_station: Option<&'a (dyn Fn(usize, usize) + Sync)>,
     /// When this flag is set, instruments that have not started are skipped.
     pub cancel: Option<&'a AtomicBool>,
+    /// Called when an instrument enters the picker.
+    pub on_start: Option<&'a StationCallback<'a>>,
+    /// Called while PhaseNet reads an instrument, after each model batch,
+    /// with the end (epoch s) of the furthest window finished so far (see
+    /// [`qn_picker::PhaseNet::run_with_progress`]): increasing, and never
+    /// past the data. STA/LTA has no such position and never calls it.
+    pub on_position: Option<&'a PositionCallback<'a>>,
+    /// Called when an instrument has been picked without error.
+    pub on_finish: Option<&'a StationCallback<'a>>,
+    /// Called with [`StationPicks::error`] when an instrument has one: its
+    /// picker failed, or its picks were dropped as a flood.
+    pub on_failure: Option<&'a FailureCallback<'a>>,
 }
 
 impl AutoPickResult {
@@ -127,21 +151,28 @@ fn pick_one(
     inst: &Instrument,
     distance_km: Option<f64>,
     cfg: &AutoPickConfig,
+    on_position: &dyn Fn(Epoch),
 ) -> StationPicks {
     let t0 = Instant::now();
     let mut curves = None;
     let res = match picker {
-        Picker::PhaseNet(pn) if cfg.keep_curves => pn.run(&inst.components).map(|o| {
-            curves = Some(StationCurves {
-                station: inst.station.clone(),
-                p_channel: inst.components.z.nslc.clone(),
-                s_channel: s_channel(inst),
-                curves: o.curves,
-            });
-            o.picks
-        }),
+        Picker::PhaseNet(pn) => {
+            if cfg.keep_curves {
+                pn.run_with_progress(&inst.components, on_position)
+                    .map(|o| {
+                        curves = Some(StationCurves {
+                            station: inst.station.clone(),
+                            p_channel: inst.components.z.nslc.clone(),
+                            s_channel: s_channel(inst),
+                            curves: o.curves,
+                        });
+                        o.picks
+                    })
+            } else {
+                pn.pick_with_progress(&inst.components, on_position)
+            }
+        }
         Picker::StaLta(sl) => sl.pick_with_distance(&inst.components, distance_km),
-        _ => picker.pick(&inst.components),
     };
     let (mut picks, mut error) = match res {
         Ok(p) => (p, None),
@@ -221,7 +252,21 @@ pub fn auto_pick_with(
                 skipped.store(true, Ordering::Release);
                 return skipped_station(inst);
             }
-            let one = pick_one(picker, inst, distance(inst), cfg);
+            let station = &inst.station;
+            if let Some(callback) = control.on_start {
+                callback(station);
+            }
+            let on_position = |t: Epoch| {
+                if let Some(callback) = control.on_position {
+                    callback(station, t);
+                }
+            };
+            let one = pick_one(picker, inst, distance(inst), cfg, &on_position);
+            match (&one.error, control.on_finish, control.on_failure) {
+                (Some(error), _, Some(callback)) => callback(station, error),
+                (None, Some(callback), _) => callback(station),
+                _ => {}
+            }
             let done = finished.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(callback) = control.on_station {
                 callback(done, total);
@@ -397,6 +442,7 @@ mod tests {
                     seen.lock().expect("progress lock").push((done, total));
                 }),
                 cancel: None,
+                ..PickControl::default()
             },
         );
         let calls = seen.lock().expect("progress lock").clone();
@@ -431,6 +477,10 @@ mod tests {
                     seen.lock().expect("progress lock").push((0, 0));
                 }),
                 cancel: Some(&cancel),
+                on_start: Some(&|_station| {
+                    seen.lock().expect("progress lock").push((0, 1));
+                }),
+                ..PickControl::default()
             },
         );
         assert!(stopped.cancelled);
@@ -447,5 +497,102 @@ mod tests {
             insts.len(),
             "skipped instruments are not reported as finished"
         );
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Seen {
+        Start,
+        At(f64),
+        Finish,
+        Fail(String),
+    }
+
+    /// Every per-instrument callback, in the order each thread made them.
+    fn watch(picker: &Picker, insts: &[Instrument]) -> (Vec<(String, Seen)>, usize) {
+        let seen: Mutex<Vec<(String, Seen)>> = Mutex::new(Vec::new());
+        let counts = AtomicUsize::new(0);
+        let push = |station: &StationId, what: Seen| {
+            seen.lock()
+                .expect("seen lock")
+                .push((station.to_string(), what));
+        };
+        auto_pick_with(
+            picker,
+            insts,
+            None,
+            None,
+            &AutoPickConfig::default(),
+            &PickControl {
+                on_station: Some(&|_done, _total| {
+                    counts.fetch_add(1, Ordering::SeqCst);
+                }),
+                cancel: None,
+                on_start: Some(&|station| push(station, Seen::Start)),
+                on_position: Some(&|station, t| push(station, Seen::At(t))),
+                on_finish: Some(&|station| push(station, Seen::Finish)),
+                on_failure: Some(&|station, error| push(station, Seen::Fail(error.into()))),
+            },
+        );
+        (
+            seen.into_inner().expect("seen lock"),
+            counts.load(Ordering::SeqCst),
+        )
+    }
+
+    fn of(seen: &[(String, Seen)], station: &str) -> Vec<Seen> {
+        seen.iter()
+            .filter(|(s, _)| s == station)
+            .map(|(_, what)| what.clone())
+            .collect()
+    }
+
+    #[test]
+    fn each_instrument_reports_start_position_and_end_by_station() {
+        let model = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/models/phasenet_ethz_100hz.onnx"
+        );
+        let phasenet = Picker::from(
+            qn_picker::PhaseNet::from_path(model, qn_picker::PhaseNetConfig::default())
+                .expect("model"),
+        );
+        let mut bad = inst("BAD", 9);
+        bad.components.z.rate = 1.0;
+        let insts = vec![inst("AAA", 1), bad, inst("CCC", 5)];
+        let (seen, counts) = watch(&phasenet, &insts);
+        assert_eq!(counts, insts.len());
+        // 60 s at 100 Hz from t = 1000: windows end on samples 3000, 4501, 5999.
+        let ends = [1030.0, 1045.01, 1059.99];
+        for station in ["TW.AAA", "TW.CCC"] {
+            let got = of(&seen, station);
+            assert_eq!(got.len(), 2 + ends.len(), "{station}: {got:?}");
+            assert_eq!(got[0], Seen::Start);
+            for (what, end) in got[1..=ends.len()].iter().zip(ends) {
+                match what {
+                    Seen::At(t) => assert!((t - end).abs() < 1e-9, "{station}: {t} vs {end}"),
+                    other => panic!("{station}: {other:?}"),
+                }
+            }
+            assert_eq!(got.last(), Some(&Seen::Finish));
+        }
+        let failed = of(&seen, "TW.BAD");
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert_eq!(failed[0], Seen::Start);
+        assert!(
+            matches!(&failed[1], Seen::Fail(error) if error.contains("rate")),
+            "{failed:?}"
+        );
+
+        // STA/LTA has no read position: start and end only.
+        let stalta = Picker::from(StaLtaPicker::new(StaLtaConfig::default()).unwrap());
+        let (seen, counts) = watch(&stalta, &insts);
+        assert_eq!(counts, insts.len());
+        for station in ["TW.AAA", "TW.CCC"] {
+            assert_eq!(of(&seen, station), [Seen::Start, Seen::Finish]);
+        }
+        assert!(matches!(
+            of(&seen, "TW.BAD").as_slice(),
+            [Seen::Start, Seen::Fail(_)]
+        ));
     }
 }

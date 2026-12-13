@@ -1,16 +1,9 @@
-//! The few filters the pickers need, ported one for one from gdms-eq
-//! (`internal/dsp/dsp.go`, `internal/dsp/resample.go`) so that the picks match
-//! the Go service sample for sample.
-//!
-//! Kept private on purpose: `qn-dsp` is the workspace's general filter crate;
-//! these copies exist only to pin gdms-eq's exact semantics (steady-state
-//! causal start, Kaiser-sinc resampling) and may be swapped for `qn-dsp` once
-//! it provides the same behaviour. All arithmetic is `f64`.
+//! The few filters the pickers need, delegating baselines, steady-state
+//! filtering, and Kaiser-sinc resampling to `qn-dsp`, while keeping gdms-eq's
+//! per-section Butterworth factorisation for bit-exact parity.
 
-use std::collections::HashMap;
-
-/// One second-order section: `b0 b1 b2 a0 a1 a2` with `a0 = 1`.
-pub(crate) type Sos = [f64; 6];
+/// One second-order section, re-exported from `qn-dsp`.
+pub(crate) type Sos = qn_dsp::Sos;
 
 /// Whether a sample rate is usable at all: finite and positive.
 pub(crate) fn positive_finite(rate: f64) -> bool {
@@ -19,41 +12,12 @@ pub(crate) fn positive_finite(rate: f64) -> bool {
 
 /// Subtracts the mean in place and returns it (0 for an empty slice).
 pub(crate) fn demean(x: &mut [f64]) -> f64 {
-    if x.is_empty() {
-        return 0.0;
-    }
-    let m = x.iter().sum::<f64>() / x.len() as f64;
-    for v in x.iter_mut() {
-        *v -= m;
-    }
-    m
+    qn_dsp::demean(x)
 }
 
 /// Removes the mean and the least-squares line in place (gdms-eq `Detrend`).
 pub(crate) fn detrend(x: &mut [f64]) {
-    let n = x.len() as f64;
-    if x.len() < 2 {
-        demean(x);
-        return;
-    }
-    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
-    for (i, &v) in x.iter().enumerate() {
-        let t = i as f64;
-        sx += t;
-        sy += v;
-        sxx += t * t;
-        sxy += t * v;
-    }
-    let den = n * sxx - sx * sx;
-    let b = if den != 0.0 {
-        (n * sxy - sx * sy) / den
-    } else {
-        0.0
-    };
-    let a = (sy - b * sx) / n;
-    for (i, v) in x.iter_mut().enumerate() {
-        *v -= a + b * i as f64;
-    }
+    qn_dsp::detrend_linear(x);
 }
 
 /// Even-order Butterworth high-pass by the bilinear transform with the corner
@@ -67,14 +31,14 @@ pub(crate) fn butter_highpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
             let theta = std::f64::consts::PI * (2 * k + 1) as f64 / (2 * order) as f64;
             let b = 2.0 * theta.sin() * w;
             let a0 = c * c + b * c + w * w;
-            [
+            Sos::from_row([
                 c * c / a0,
                 -2.0 * c * c / a0,
                 c * c / a0,
                 1.0,
                 (2.0 * w * w - 2.0 * c * c) / a0,
                 (c * c - b * c + w * w) / a0,
-            ]
+            ])
         })
         .collect()
 }
@@ -88,127 +52,31 @@ pub(crate) fn butter_lowpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
             let theta = std::f64::consts::PI * (2 * k + 1) as f64 / (2 * order) as f64;
             let b = 2.0 * theta.sin() * w;
             let a0 = c * c + b * c + w * w;
-            [
+            Sos::from_row([
                 w * w / a0,
                 2.0 * w * w / a0,
                 w * w / a0,
                 1.0,
                 (2.0 * w * w - 2.0 * c * c) / a0,
                 (c * c - b * c + w * w) / a0,
-            ]
+            ])
         })
         .collect()
 }
 
 /// Runs the cascade causally over `x` in place (transposed direct form II).
-///
-/// With `steady`, each section starts in the state it would hold had the input
-/// been `x[0]` forever (scipy `sosfilt_zi` scaled by `x[0]`), so a record that
-/// begins off zero enters a high-pass without ringing — the transient that would
-/// otherwise hand the picker a false onset at every gap edge (gdms-eq `SosFilt`).
 pub(crate) fn sosfilt(sos: &[Sos], x: &mut [f64], steady: bool) {
-    let Some(&first) = x.first() else {
-        return;
-    };
-    let mut in0 = first;
-    for s in sos {
-        let (b0, b1, b2, a1, a2) = (s[0], s[1], s[2], s[4], s[5]);
-        let (mut z1, mut z2) = (0.0, 0.0);
-        if steady {
-            let g = (b0 + b1 + b2) / (1.0 + a1 + a2);
-            z2 = (b2 - a2 * g) * in0;
-            z1 = (b1 - a1 * g) * in0 + z2;
-            in0 *= g;
-        }
-        for v in x.iter_mut() {
-            let u = *v;
-            let y = b0 * u + z1;
-            z1 = b1 * u - a1 * y + z2;
-            z2 = b2 * u - a2 * y;
-            *v = y;
-        }
-    }
-}
-
-const KAISER_BETA: f64 = 8.0;
-const HALF_TAPS: f64 = 16.0;
-
-fn sinc(x: f64) -> f64 {
-    if x == 0.0 {
-        1.0
+    if steady {
+        qn_dsp::sosfilt_steady(sos, x);
     } else {
-        (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+        qn_dsp::sosfilt(sos, x);
     }
 }
 
-/// Modified Bessel function of the first kind, order 0 (series).
-fn bessel_i0(x: f64) -> f64 {
-    let (mut sum, mut term) = (1.0, 1.0);
-    let q = x * x / 4.0;
-    for k in 1..50 {
-        term *= q / (k * k) as f64;
-        sum += term;
-        if term < 1e-12 * sum {
-            break;
-        }
-    }
-    sum
-}
-
-/// Interpolates `x`, sampled at `fs_in`, onto a grid at `fs_out` that starts at
-/// the same instant (gdms-eq `Resample`): a Kaiser-windowed sinc (β 8, 16 input
-/// samples a side), normalised so a constant stays constant up to the edges;
-/// going down in rate it low-passes at the output's Nyquist first. The output
-/// has `floor((n − 1)·fs_out/fs_in) + 1` samples. Empty for empty input or
-/// non-positive rates; a copy when the rates are equal.
+/// Interpolates `x`, sampled at `fs_in`, onto a grid at `fs_out` starting at
+/// the same instant (gdms-eq `Resample`, via `qn-dsp`).
 pub(crate) fn resample(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
-    if x.is_empty() || !positive_finite(fs_in) || !positive_finite(fs_out) {
-        return Vec::new();
-    }
-    if fs_in == fs_out {
-        return x.to_vec();
-    }
-    let ratio = fs_in / fs_out;
-    let cut = (fs_out / fs_in).min(1.0);
-    let a = HALF_TAPS / cut;
-    let n = x.len();
-    let m = ((n - 1) as f64 / ratio).floor() as usize + 1;
-    let i0 = bessel_i0(KAISER_BETA);
-    let lo = (-a).floor() as i64 + 1;
-    let hi = a.ceil() as i64;
-    // For a rational ratio the fractional offsets repeat; keep their weights.
-    let mut cache: HashMap<i64, Vec<f64>> = HashMap::new();
-    let mut out = Vec::with_capacity(m);
-    for i in 0..m {
-        let u = i as f64 * ratio;
-        let fl = u.floor();
-        let frac = u - fl;
-        let key = (frac * 1e9).round() as i64;
-        let kernel = cache.entry(key).or_insert_with(|| {
-            (lo..=hi)
-                .map(|k| {
-                    let d = frac - k as f64;
-                    if d.abs() >= a {
-                        return 0.0;
-                    }
-                    let r = d / a;
-                    cut * sinc(cut * d) * bessel_i0(KAISER_BETA * (1.0 - r * r).sqrt()) / i0
-                })
-                .collect()
-        });
-        let base = fl as i64 + lo;
-        let (mut s, mut ws) = (0.0, 0.0);
-        for (j, &w) in kernel.iter().enumerate() {
-            let k = base + j as i64;
-            if k < 0 || k >= n as i64 || w == 0.0 {
-                continue;
-            }
-            s += w * x[k as usize];
-            ws += w;
-        }
-        out.push(if ws != 0.0 { s / ws } else { 0.0 });
-    }
-    out
+    qn_dsp::resample(x, fs_in, fs_out)
 }
 
 #[cfg(test)]
@@ -250,10 +118,10 @@ pub(crate) mod tests {
         let (c1, s1, c2, s2) = (w.cos(), -w.sin(), (2.0 * w).cos(), -(2.0 * w).sin());
         sos.iter()
             .map(|s| {
-                let nr = s[0] + s[1] * c1 + s[2] * c2;
-                let ni = s[1] * s1 + s[2] * s2;
-                let dr = 1.0 + s[4] * c1 + s[5] * c2;
-                let di = s[4] * s1 + s[5] * s2;
+                let nr = s.b[0] + s.b[1] * c1 + s.b[2] * c2;
+                let ni = s.b[1] * s1 + s.b[2] * s2;
+                let dr = 1.0 + s.a[1] * c1 + s.a[2] * c2;
+                let di = s.a[1] * s1 + s.a[2] * s2;
                 ((nr * nr + ni * ni) / (dr * dr + di * di)).sqrt()
             })
             .product()
@@ -284,7 +152,7 @@ pub(crate) mod tests {
 
     #[test]
     fn butterworth_coefficients_match_gdms_eq() {
-        let flat = |s: Vec<Sos>| s.into_iter().flatten().collect::<Vec<f64>>();
+        let flat = |s: Vec<Sos>| s.into_iter().flat_map(|x| x.to_row()).collect::<Vec<f64>>();
         assert!(
             max_abs_diff(
                 &flat(butter_highpass(4, 1.0, 100.0)),

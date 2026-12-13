@@ -92,10 +92,17 @@ impl RespEpoch {
     /// or the sensitivity alone without poles and zeros (gdms-eq
     /// `Epoch.Response`).
     pub fn response(&self, f: f64) -> Complex64 {
-        match self.paz() {
-            Some(p) => p.response(f),
-            None => Complex64::new(self.sensitivity, 0.0),
+        if self.poles.is_empty() && self.zeros.is_empty() {
+            return Complex64::new(self.sensitivity, 0.0);
         }
+        let s = if self.hertz {
+            Complex64::new(0.0, f)
+        } else {
+            Complex64::new(0.0, 2.0 * std::f64::consts::PI * f)
+        };
+        let num: Complex64 = self.zeros.iter().map(|z| s - z).product();
+        let den: Complex64 = self.poles.iter().map(|p| s - p).product();
+        num / den * self.a0 * self.sensitivity
     }
 
     /// The epoch as station metadata. RESP files carry no orientation: Z is

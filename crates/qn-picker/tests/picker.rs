@@ -103,3 +103,31 @@ fn pick_all_keeps_going_past_a_bad_station() {
         assert_eq!(res[0].as_ref().ok(), res[2].as_ref().ok());
     }
 }
+
+#[test]
+fn only_phasenet_reports_a_read_position() {
+    let ev = synth(&Synth {
+        rate: 100.0,
+        secs: 90.0,
+        noise: 30.0,
+        p: Some((40.0, 2000.0)),
+        s: None,
+        seed: 14,
+    });
+    for picker in pickers() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let picks = picker
+            .pick_with_progress(&ev, &|t| seen.borrow_mut().push(t))
+            .expect("pick");
+        assert_eq!(picks, picker.pick(&ev).expect("pick"), "{}", picker.name());
+        let seen = seen.into_inner();
+        match picker {
+            Picker::PhaseNet(_) => {
+                assert_eq!(seen.len(), 5, "{seen:?}");
+                assert!(seen.windows(2).all(|w| w[0] < w[1]));
+                assert!((seen[4] - (T0 + 89.99)).abs() < 1e-9);
+            }
+            Picker::StaLta(_) => assert!(seen.is_empty(), "{seen:?}"),
+        }
+    }
+}

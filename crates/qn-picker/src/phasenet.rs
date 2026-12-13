@@ -356,6 +356,25 @@ impl PhaseNet {
         self.window
     }
 
+    /// Returns a cheap clone of this loaded model with different picking /
+    /// preprocessing settings (reusing the compiled ONNX plans; `batch_size`
+    /// must match the loaded plan's batch size).
+    pub fn with_config(&self, config: PhaseNetConfig) -> Result<Self> {
+        config.validate(self.window)?;
+        if config.batch_size != self.config.batch_size {
+            return Err(PickerError::InvalidConfig(format!(
+                "with_config cannot change batch_size ({} -> {})",
+                self.config.batch_size, config.batch_size
+            )));
+        }
+        Ok(Self {
+            config,
+            window: self.window,
+            batch: Arc::clone(&self.batch),
+            single: self.single.as_ref().map(Arc::clone),
+        })
+    }
+
     /// Model level: `batch` raw windows `(batch, 3, W)` flattened (Z, N, E,
     /// counts) → probabilities `(batch, 3, W)` flattened (P, S, noise).
     pub fn predict_windows(&self, windows: &[f32], batch: usize) -> Result<Vec<f32>> {
@@ -374,17 +393,29 @@ impl PhaseNet {
         Ok(out)
     }
 
-    /// Runs `nb ≤ batch_size` windows.
-    fn infer(&self, input: &[f32], nb: usize) -> Result<Vec<f32>> {
+    /// Runs `nb ≤ batch_size` windows, passing each inferred slice directly
+    /// to `visit(window_offset, slice)` without copying the output tensor.
+    fn infer_with(
+        &self,
+        input: &[f32],
+        nb: usize,
+        mut visit: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
         let per = 3 * self.window;
         if nb == self.config.batch_size {
-            return run_plan(&self.batch, input, nb, self.window);
+            return run_plan_with(&self.batch, input, nb, self.window, |v| visit(0, v));
         }
         let single = self.single.as_ref().unwrap_or(&self.batch);
-        let mut out = Vec::with_capacity(input.len());
-        for w in input.chunks(per) {
-            out.extend(run_plan(single, w, 1, self.window)?);
+        for (wi, w) in input.chunks(per).enumerate() {
+            run_plan_with(single, w, 1, self.window, |v| visit(wi, v))?;
         }
+        Ok(())
+    }
+
+    /// Runs `nb ≤ batch_size` windows.
+    fn infer(&self, input: &[f32], nb: usize) -> Result<Vec<f32>> {
+        let mut out = Vec::with_capacity(input.len());
+        self.infer_with(input, nb, |_, v| out.extend_from_slice(v))?;
         Ok(out)
     }
 
@@ -394,13 +425,42 @@ impl PhaseNet {
     /// different rates); records too short or too gappy give empty picks and
     /// NaN curves.
     pub fn run(&self, tc: &ThreeComponent) -> Result<PhaseNetOutput> {
+        self.run_with_progress(tc, &|_| {})
+    }
+
+    /// [`run`](Self::run), reporting how far the model has read.
+    ///
+    /// After each model batch, `on_progress` gets the time (epoch s) of the
+    /// last sample of the furthest window finished so far: with the default
+    /// `batch_size` 1, once per window, in steps of the stride (15 s at
+    /// 100 Hz). The times only grow and never pass a sample the model has
+    /// seen. Nothing is reported while a segment is prepared, for segments
+    /// shorter than a window, or for gaps. The output is the same as `run`'s.
+    pub fn run_with_progress(
+        &self,
+        tc: &ThreeComponent,
+        on_progress: &dyn Fn(Epoch),
+    ) -> Result<PhaseNetOutput> {
+        self.run_impl(tc, true, on_progress)
+    }
+
+    fn run_impl(
+        &self,
+        tc: &ThreeComponent,
+        keep_curves: bool,
+        on_progress: &dyn Fn(Epoch),
+    ) -> Result<PhaseNetOutput> {
         let aligned = align(tc, Self::MIN_RATE)?;
         let resampled = !same_rate(aligned.rate, Self::RATE);
         let mrate = if resampled { Self::RATE } else { aligned.rate };
-        let total = match aligned.len {
-            0 => 0,
-            n if resampled => ((n - 1) as f64 * Self::RATE / aligned.rate).floor() as usize + 1,
-            n => n,
+        let total = if !keep_curves {
+            0
+        } else {
+            match aligned.len {
+                0 => 0,
+                n if resampled => ((n - 1) as f64 * Self::RATE / aligned.rate).floor() as usize + 1,
+                n => n,
+            }
         };
         let mut curves = Curves {
             start: aligned.start,
@@ -410,22 +470,34 @@ impl PhaseNet {
         };
         let mut stats = RunStats::default();
         let mut picks = Vec::new();
-        let keep_s = tc.horizontals() != Horizontals::None || self.config.vertical_only_s;
+        let horiz = tc.horizontals();
+        let keep_s = horiz != Horizontals::None || self.config.vertical_only_s;
+        let mut furthest = f64::NEG_INFINITY;
         for seg in &aligned.segments {
-            let Some(prep) = self.prepare(seg, aligned.rate, resampled) else {
+            let Some(prep) = self.prepare(seg, aligned.rate, resampled, horiz) else {
                 stats.short += 1;
                 continue;
             };
-            let sc = self.segment_curves(&prep)?;
+            let sc = self.segment_curves(&prep, &mut |end| {
+                // `end` samples of this segment have been through the model.
+                let t = seg.start + (end - 1) as f64 / mrate;
+                if t > furthest {
+                    furthest = t;
+                    on_progress(t);
+                }
+            })?;
             stats.segments += 1;
             stats.windows += sc.windows;
             stats.seconds += seg.len() as f64 / aligned.rate;
-            let off = ((seg.start - curves.start) * mrate).round().max(0.0) as usize;
-            for (i, (&p, &s)) in sc.p.iter().zip(&sc.s).enumerate() {
-                if let (Some(cp), Some(cs)) = (curves.p.get_mut(off + i), curves.s.get_mut(off + i))
-                {
-                    *cp = p as f32;
-                    *cs = s as f32;
+            if keep_curves {
+                let off = ((seg.start - curves.start) * mrate).round().max(0.0) as usize;
+                for (i, (&p, &s)) in sc.p.iter().zip(&sc.s).enumerate() {
+                    if let (Some(cp), Some(cs)) =
+                        (curves.p.get_mut(off + i), curves.s.get_mut(off + i))
+                    {
+                        *cp = p as f32;
+                        *cs = s as f32;
+                    }
                 }
             }
             self.segment_picks(tc, seg, aligned.rate, mrate, &sc, keep_s, &mut picks);
@@ -445,12 +517,28 @@ impl PhaseNet {
 
     /// The picks (see [`run`](Self::run)).
     pub fn pick(&self, tc: &ThreeComponent) -> Result<Vec<Pick>> {
-        self.run(tc).map(|o| o.picks)
+        self.run_impl(tc, false, &|_| {}).map(|o| o.picks)
+    }
+
+    /// The picks, reporting how far the model has read (see
+    /// [`run_with_progress`](Self::run_with_progress)).
+    pub fn pick_with_progress(
+        &self,
+        tc: &ThreeComponent,
+        on_progress: &dyn Fn(Epoch),
+    ) -> Result<Vec<Pick>> {
+        self.run_impl(tc, false, on_progress).map(|o| o.picks)
     }
 
     /// gdms-eq `Prepare`: detrend, resample to 100 Hz, high-pass, f32.
     /// `None` when the segment is shorter than one window at 100 Hz.
-    fn prepare(&self, seg: &Segment3, rate: f64, resampled: bool) -> Option<[Vec<f32>; 3]> {
+    fn prepare(
+        &self,
+        seg: &Segment3,
+        rate: f64,
+        resampled: bool,
+        horiz: Horizontals,
+    ) -> Option<[Vec<f32>; 3]> {
         let hp = (self.config.high_pass_hz > 0.0)
             .then(|| butter_highpass(4, self.config.high_pass_hz, Self::RATE));
         let one = |src: &[f64]| -> Option<Vec<f32>> {
@@ -467,11 +555,26 @@ impl PhaseNet {
             }
             Some(x.into_iter().map(|v| v as f32).collect())
         };
-        Some([one(&seg.z)?, one(&seg.n)?, one(&seg.e)?])
+        let z = one(&seg.z)?;
+        // Deduplicate preprocessing when missing components were aliased in `align`.
+        match horiz {
+            Horizontals::None => Some([z.clone(), z.clone(), z]),
+            Horizontals::One => {
+                let h = one(&seg.n)?;
+                Some([z, h.clone(), h])
+            }
+            Horizontals::Both => Some([z, one(&seg.n)?, one(&seg.e)?]),
+        }
     }
 
     /// gdms-eq `curves`: windows, batched inference, blinded stacking.
-    fn segment_curves(&self, prep: &[Vec<f32>; 3]) -> Result<SegmentCurves> {
+    /// After each batch, `on_batch` gets the end (exclusive sample index) of
+    /// the furthest window run so far.
+    fn segment_curves(
+        &self,
+        prep: &[Vec<f32>; 3],
+        on_batch: &mut dyn FnMut(usize),
+    ) -> Result<SegmentCurves> {
         let w = self.window;
         let n = prep[0].len();
         let starts = window_starts(n, w, self.config.overlap);
@@ -480,6 +583,7 @@ impl PhaseNet {
         let mut sum_s = vec![0.0f64; n];
         let mut cnt = vec![0u32; n];
         let mut batch = Vec::with_capacity(self.config.batch_size * 3 * w);
+        let stacking = self.config.stacking;
         for chunk in starts.chunks(self.config.batch_size) {
             batch.clear();
             for &st in chunk {
@@ -487,25 +591,37 @@ impl PhaseNet {
                     batch.extend_from_slice(&comp[st..st + w]);
                 }
             }
-            let out = self.infer(&batch, chunk.len())?;
-            for (wi, &st) in chunk.iter().enumerate() {
-                let bp = &out[wi * 3 * w..(wi * 3 + 1) * w];
-                let bs = &out[(wi * 3 + 1) * w..(wi * 3 + 2) * w];
-                for t in blind..w - blind {
-                    let g = st + t;
-                    match self.config.stacking {
+            self.infer_with(&batch, chunk.len(), |base_wi, out| {
+                let count = out.len() / (3 * w);
+                for local_wi in 0..count {
+                    let st = chunk[base_wi + local_wi];
+                    let bp = &out[local_wi * 3 * w..(local_wi * 3 + 1) * w];
+                    let bs = &out[(local_wi * 3 + 1) * w..(local_wi * 3 + 2) * w];
+                    let dst_p = &mut sum_p[st + blind..st + w - blind];
+                    let dst_s = &mut sum_s[st + blind..st + w - blind];
+                    let dst_c = &mut cnt[st + blind..st + w - blind];
+                    let src_p = &bp[blind..w - blind];
+                    let src_s = &bs[blind..w - blind];
+                    match stacking {
                         Stacking::Avg => {
-                            sum_p[g] += f64::from(bp[t]);
-                            sum_s[g] += f64::from(bs[t]);
-                            cnt[g] += 1;
+                            for i in 0..dst_p.len() {
+                                dst_p[i] += f64::from(src_p[i]);
+                                dst_s[i] += f64::from(src_s[i]);
+                                dst_c[i] += 1;
+                            }
                         }
                         Stacking::Max => {
-                            sum_p[g] = sum_p[g].max(f64::from(bp[t]));
-                            sum_s[g] = sum_s[g].max(f64::from(bs[t]));
-                            cnt[g] = 1;
+                            for i in 0..dst_p.len() {
+                                dst_p[i] = dst_p[i].max(f64::from(src_p[i]));
+                                dst_s[i] = dst_s[i].max(f64::from(src_s[i]));
+                                dst_c[i] = 1;
+                            }
                         }
                     }
                 }
+            })?;
+            if let Some(end) = chunk.iter().map(|&st| st + w).max() {
+                on_batch(end);
             }
         }
         for ((p, s), &c) in sum_p.iter_mut().zip(sum_s.iter_mut()).zip(&cnt) {
@@ -581,7 +697,13 @@ impl PhaseNet {
     }
 }
 
-fn run_plan(plan: &Plan, input: &[f32], nb: usize, w: usize) -> Result<Vec<f32>> {
+fn run_plan_with(
+    plan: &Plan,
+    input: &[f32],
+    nb: usize,
+    w: usize,
+    mut visit: impl FnMut(&[f32]),
+) -> Result<()> {
     let t = Tensor::from_shape(&[nb, 3, w], input).map_err(model_err)?;
     let out = plan.run(tvec!(t.into_tvalue())).map_err(model_err)?;
     let o = out
@@ -596,7 +718,8 @@ fn run_plan(plan: &Plan, input: &[f32], nb: usize, w: usize) -> Result<Vec<f32>>
             nb * 3 * w
         )));
     }
-    Ok(v.to_vec())
+    visit(v);
+    Ok(())
 }
 
 #[cfg(test)]

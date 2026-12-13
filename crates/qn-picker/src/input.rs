@@ -182,12 +182,15 @@ pub(crate) fn align(tc: &ThreeComponent, min_rate: f64) -> Result<Aligned> {
     for i in lo..hi {
         let (vz, vn, ve) = (at(&tc.z, 0, i), at(n, on, i), at(e, oe, i));
         if vz.is_finite() && vn.is_finite() && ve.is_finite() {
-            let seg = cur.get_or_insert_with(|| Segment3 {
-                offset: (i - lo) as usize,
-                start: tc.z.start + i as f64 / rate,
-                z: Vec::new(),
-                n: Vec::new(),
-                e: Vec::new(),
+            let seg = cur.get_or_insert_with(|| {
+                let rem = (hi - i) as usize;
+                Segment3 {
+                    offset: (i - lo) as usize,
+                    start: tc.z.start + i as f64 / rate,
+                    z: Vec::with_capacity(rem),
+                    n: Vec::with_capacity(rem),
+                    e: Vec::with_capacity(rem),
+                }
             });
             seg.z.push(vz);
             seg.n.push(vn);
