@@ -14,7 +14,6 @@ import {
   ChoiceMenu,
   MessageLine,
   PanelSection,
-  ReasonLine,
   StaleBanner,
 } from "./controls.tsx"
 import {
@@ -33,7 +32,6 @@ import {
   modelLabel,
   MODELS,
   originSummary,
-  runningSection,
   staleBanners,
   TABLE_MODEL,
   type Section,
@@ -78,7 +76,6 @@ export function LocateSection({
       model: prefs.model,
       station_terms: terms && prefs.stationTerms,
     })
-  const running = runningSection(event.pending) === "locate"
   const origin = event.origin
   const canMap =
     origin !== null &&
@@ -119,7 +116,7 @@ export function LocateSection({
       onToggle={() => actions.setEventPanel({ open: { locate: !open } })}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="shrink-0 text-muted-foreground">
+        <span className="shrink-0 text-[11px] text-muted-foreground">
           {t("inspector.model")}
         </span>
         <ChoiceMenu
@@ -130,7 +127,10 @@ export function LocateSection({
           onChange={(value) => actions.setPrefs({ model: value })}
         />
         {terms ? (
-          <label data-ui="control" className="flex shrink-0 items-center gap-1">
+          <label
+            data-ui="control"
+            className="flex shrink-0 items-center gap-1 text-[11px]"
+          >
             <input
               type="checkbox"
               data-station-terms
@@ -144,25 +144,6 @@ export function LocateSection({
             {t("inspector.station_terms")}
           </label>
         ) : null}
-      </div>
-      {prefs.model === TABLE_MODEL ? (
-        <TablesLine
-          event={event}
-          t={t}
-          locked={locked}
-          onBuild={() => send("locate", { type: "build_tables3d" })}
-        />
-      ) : null}
-      <div className="flex items-center gap-1">
-        <ActionButton
-          data="locate"
-          label={t("inspector.run_locate")}
-          primary={primary && !stale}
-          running={running}
-          disabled={disabled}
-          reason={reason}
-          onClick={locate}
-        />
         {origin ? (
           <div className="ml-auto flex items-center gap-0.5">
             {canMap ? (
@@ -203,7 +184,14 @@ export function LocateSection({
           </div>
         ) : null}
       </div>
-      <ReasonLine data="locate" reason={disabled ? reason : null} />
+      {prefs.model === TABLE_MODEL ? (
+        <TablesLine
+          event={event}
+          t={t}
+          locked={locked}
+          onBuild={() => send("locate", { type: "build_tables3d" })}
+        />
+      ) : null}
       <MessageLine message={message} t={t} />
       {stale ? (
         <StaleBanner data="origin" text={t("event.origin_stale")}>

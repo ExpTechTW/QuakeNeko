@@ -229,6 +229,16 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             shell.connect()?;
             Ok(Value::Null)
         }
+        "connect_sources" => {
+            shell.connect_sources(argument(args, "sources")?)?;
+            Ok(Value::Null)
+        }
+        "test_source" => {
+            let source: qn_engine::DataSourceConfig = argument(args, "source")?;
+            let result =
+                qn_engine::test_source_connection(&source, std::time::Duration::from_secs(12));
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
         "disconnect" => {
             shell.disconnect()?;
             Ok(Value::Null)

@@ -2,49 +2,30 @@ import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
 import { useActions } from "@/state/provider.tsx"
 import { cn } from "cn"
 import { Beachball } from "./Beachball.tsx"
-import {
-  ActionButton,
-  MessageLine,
-  PanelSection,
-  ReasonLine,
-  StaleBanner,
-} from "./controls.tsx"
+import { MessageLine, PanelSection, StaleBanner } from "./controls.tsx"
 import { fixed, preferredMagnitude } from "./format.ts"
 import {
-  disabledReason,
   magnitudeSummary,
-  runningSection,
   staleBanners,
   type Section,
   type Translate,
 } from "./panel.ts"
 
-/** 3 規模: Compute magnitude and its results (type, value, ±, stations). */
+/** 3 規模: magnitude results (type, value, ±, stations) and CMT beachball. */
 export function MagnitudeSection({
   event,
   t,
   open,
-  primary,
   message,
-  send,
 }: {
   event: EventView
   t: Translate
   open: boolean
-  primary: boolean
   message: MessageView | null
   send: (section: Section, cmd: EventCommand) => void
 }) {
   const actions = useActions()
-  const locked = event.pending !== null
   const stale = staleBanners(event).magnitudes
-  const reason = disabledReason(
-    "magnitude",
-    event.pending,
-    event.prerequisites.magnitudes,
-    t
-  )
-  const disabled = locked || event.prerequisites.magnitudes !== null
   const preferred = preferredMagnitude(event.magnitudes)
 
   return (
@@ -56,18 +37,6 @@ export function MagnitudeSection({
       summary={open ? null : magnitudeSummary(event.magnitudes)}
       onToggle={() => actions.setEventPanel({ open: { magnitude: !open } })}
     >
-      <div>
-        <ActionButton
-          data="magnitude"
-          label={t("inspector.run_magnitude")}
-          primary={primary}
-          running={runningSection(event.pending) === "magnitude"}
-          disabled={disabled}
-          reason={reason}
-          onClick={() => send("magnitude", { type: "compute_magnitudes" })}
-        />
-      </div>
-      <ReasonLine data="magnitude" reason={disabled ? reason : null} />
       <MessageLine message={message} t={t} />
       {stale ? (
         <StaleBanner data="magnitudes" text={t("event.magnitudes_stale")} />

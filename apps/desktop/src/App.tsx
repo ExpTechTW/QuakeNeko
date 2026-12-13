@@ -1,4 +1,4 @@
-import { EventPane } from "@/panes/EventPane.tsx"
+import { RightColumn } from "@/panes/RightColumn.tsx"
 import { WavePane } from "@/panes/WavePane.tsx"
 import { LeftPanel } from "@/shell/LeftPanel.tsx"
 import { Modals } from "@/shell/Modals.tsx"
@@ -9,8 +9,8 @@ import { GlobalKeys } from "@/state/GlobalKeys.tsx"
 import { useAppMode } from "@/state/provider.tsx"
 
 /**
- * 3-column layout: LeftPanel (頻道 / 地圖 / 事件 / 紀錄), Centre (multi-channel
- * WavePane), Right (EventPane info panel).
+ * 3-column layout: LeftPanel (頻道 · 地圖 · 紀錄), Centre (WavePane),
+ * RightColumn (定位 · 事件).
  */
 export function App() {
   const mode = useAppMode()
@@ -25,7 +25,7 @@ export function App() {
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           <WavePane />
         </main>
-        <EventPane />
+        <RightColumn />
       </div>
       <StatusBar />
       <Modals />

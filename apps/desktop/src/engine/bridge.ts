@@ -1,9 +1,12 @@
 import type {
+  DataSourceConfig,
   EngineClient,
   EngineNotice,
   EventCommand,
   HelicorderSpec,
   MonitorCommand,
+  SourceProtocol,
+  SourceTestResult,
   ViewportSpec,
 } from "./client.ts"
 import type { Frame } from "./frame.ts"
@@ -94,6 +97,15 @@ export class BridgeEngine implements EngineClient {
     return this.call("connect", {})
   }
 
+  connectSources(sources: DataSourceConfig[]): Promise<void> {
+    return this.call("connect_sources", { sources })
+  }
+
+  async testSource(source: DataSourceConfig): Promise<SourceTestResult> {
+    const value = await this.request("test_source", { source })
+    return value as SourceTestResult
+  }
+
   disconnect(): Promise<void> {
     return this.call("disconnect", {})
   }
@@ -169,8 +181,21 @@ export class BridgeEngine implements EngineClient {
     return this.call("open_history_window", {})
   }
 
-  fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void> {
-    return this.call("fetch_history", { t0, t1, fdsnUrl: fdsnUrl ?? null })
+  fetchHistory(
+    t0: number,
+    t1: number,
+    opts?:
+      | string
+      | { fdsnUrl?: string; protocol?: SourceProtocol; filter?: string }
+  ): Promise<void> {
+    const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
+    return this.call("fetch_history", {
+      t0,
+      t1,
+      fdsnUrl: resolved.fdsnUrl ?? null,
+      protocol: resolved.protocol ?? null,
+      filter: resolved.filter ?? null,
+    })
   }
 
   async pickMseedFiles(append = false): Promise<number> {

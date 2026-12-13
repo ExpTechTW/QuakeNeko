@@ -1,4 +1,4 @@
-import { StrictMode } from "react"
+import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 
 import "./index.css"
@@ -6,10 +6,49 @@ import App from "./App.tsx"
 import { ThemeProvider } from "@/components/theme-provider.tsx"
 import { TimeZoneProvider } from "@/components/timezone-provider.tsx"
 import { TauriEngine } from "@/engine/client.ts"
-import { installErrorReporting } from "@/engine/report.ts"
+import { installErrorReporting, reportToEngine } from "@/engine/report.ts"
 import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
 
 installErrorReporting()
+
+class ErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    reportToEngine(
+      "error",
+      `[react] ${error.message}\n${error.stack ?? ""}\n${info.componentStack ?? ""}`
+    )
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="flex h-svh flex-col items-center justify-center gap-3 bg-background p-6 text-center text-[13px] text-foreground">
+          <p className="font-medium">QuakeNeko 介面發生錯誤</p>
+          <pre className="max-w-xl overflow-auto rounded border bg-panel p-3 text-left font-mono text-[11px] text-muted-foreground">
+            {this.state.error.message}
+          </pre>
+          <button
+            type="button"
+            className="rounded border bg-raised px-3 py-1 text-[12px] hover:bg-accent/20"
+            onClick={() => window.location.reload()}
+          >
+            重新載入
+          </button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 
 const modeParam = new URLSearchParams(window.location.search).get("mode")
 const mode: AppMode =
@@ -23,12 +62,14 @@ const engine = new TauriEngine()
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <ThemeProvider defaultTheme="dark">
-      <TimeZoneProvider>
-        <WorkspaceProvider engine={engine} mode={mode}>
-          <App />
-        </WorkspaceProvider>
-      </TimeZoneProvider>
-    </ThemeProvider>
+    <ErrorBoundary>
+      <ThemeProvider defaultTheme="dark">
+        <TimeZoneProvider>
+          <WorkspaceProvider engine={engine} mode={mode}>
+            <App />
+          </WorkspaceProvider>
+        </TimeZoneProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
   </StrictMode>
 )

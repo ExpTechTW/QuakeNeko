@@ -1653,6 +1653,8 @@ fn history_fetch_pulls_fdsn_waveforms_and_runs_autopick() {
 
     eng.send(EngineCommand::FetchHistory {
         fdsn_url: Some(http.url.clone()),
+        protocol: None,
+        filter: None,
         t0,
         t1,
         channels: channels.clone(),

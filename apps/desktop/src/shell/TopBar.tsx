@@ -18,6 +18,11 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
+import {
+  historySourcesOf,
+  protocolLabel,
+  readSources,
+} from "@/engine/sources.ts"
 import { localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
@@ -214,12 +219,14 @@ export function TopBar() {
   )
 }
 
-/** LED, source name and link state; the menu connects and shows the detail. */
+/** LED, source name(s) and link state; the menu lists every active source and opens source settings. */
 function SourceControl() {
   const { t } = useLocale()
+  const actions = useActions()
   const phase = useSessionSelector((state) => state.phase)
   const source = useSessionSelector((state) => state.source)
   const detail = useSessionSelector((state) => state.detail)
+  const sources = useSessionSelector((state) => state.sources)
   const engine = useEngine()
   const up =
     phase === "connected" || phase === "connecting" || phase === "reconnecting"
@@ -272,21 +279,72 @@ function SourceControl() {
           align="start"
           sideOffset={4}
         >
-          <Menu.Popup className={cn(MENU_POPUP, "max-w-96")}>
-            <div className="px-2 py-1 text-[11px] break-words text-muted-foreground">
-              {detail || source || "—"}
-            </div>
+          <Menu.Popup className={cn(MENU_POPUP, "min-w-64 max-w-96")}>
+            {sources.length > 0 ? (
+              <div className="flex flex-col gap-1 px-2 py-1">
+                {sources.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-1.5 text-[11px]"
+                  >
+                    <span
+                      className={cn(
+                        "size-1.5 shrink-0 rounded-full",
+                        item.phase === "connected"
+                          ? "bg-live"
+                          : item.phase === "error"
+                            ? "bg-danger"
+                            : item.phase === "disconnected"
+                              ? "bg-dim"
+                              : "bg-accent"
+                      )}
+                    />
+                    <span className="truncate font-medium">{item.name}</span>
+                    <span className="rounded-[2px] border px-1 font-mono text-[9px] text-muted-foreground">
+                      {protocolLabel(item.protocol)}
+                    </span>
+                    <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
+                      {item.channels > 0
+                        ? fill(t("sources.channel_count"), {
+                            n: String(item.channels),
+                          })
+                        : item.detail || item.phase}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="px-2 py-1 text-[11px] break-words text-muted-foreground">
+                {detail || source || "—"}
+              </div>
+            )}
             <Menu.Separator className="my-1 h-px bg-border" />
             <Menu.Item
               data-menu={up ? "disconnect" : "connect"}
               className={MENU_ITEM}
               onClick={() => {
-                void (up ? engine.disconnect() : engine.connect()).catch(
-                  () => undefined
-                )
+                if (up) {
+                  void engine.disconnect().catch(() => undefined)
+                } else {
+                  const configured = readSources()
+                  const hasEnabled = configured.some((s) => s.enabled)
+                  void (hasEnabled
+                    ? engine.connectSources(configured)
+                    : engine.connect()
+                  ).catch(() => undefined)
+                }
               }}
             >
               {up ? t("action.disconnect") : t("action.connect")}
+            </Menu.Item>
+            <Menu.Item
+              data-menu="manage-sources"
+              className={MENU_ITEM}
+              onClick={() =>
+                actions.openModal({ kind: "settings", tab: "sources" })
+              }
+            >
+              {t("sources.manage")}
             </Menu.Item>
           </Menu.Popup>
         </Menu.Positioner>
@@ -390,13 +448,19 @@ function formatLocalInput(epoch: number, offsetSeconds: number): string {
   return stamp === "\u2014" ? "" : stamp
 }
 
-/** History-mode query bar: start time + duration -> fetch 3-C waveforms from FDSN. */
+/** History-mode query bar: source + start time + duration -> fetch 3-C waveforms from FDSN / WaveServer. */
 function HistoryQueryBar() {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
   const engine = useEngine()
   const now = useEngineNow()
   const history = useSessionSelector((state) => state.history)
+  const historySources = historySourcesOf(readSources())
+  const [sourceId, setSourceId] = useState<string>(
+    () => historySources[0]?.id ?? ""
+  )
+  const selectedSource =
+    historySources.find((s) => s.id === sourceId) ?? historySources[0]
   const [spanS, setSpanS] = useState<number>(600)
   const [startText, setStartText] = useState<string>(() =>
     formatLocalInput(Math.floor(now()) - 690, offsetSeconds)
@@ -430,11 +494,33 @@ function HistoryQueryBar() {
       setInvalid(true)
       return
     }
-    void engine.fetchHistory(t0, t1).catch(() => undefined)
+    void engine
+      .fetchHistory(t0, t1, {
+        fdsnUrl: selectedSource?.endpoint,
+        protocol: selectedSource?.protocol,
+        filter: selectedSource?.filter || undefined,
+      })
+      .catch(() => undefined)
   }
 
   return (
     <div className="flex min-w-0 items-center gap-1.5">
+      {historySources.length > 1 ? (
+        <select
+          data-ui="control"
+          data-history-source
+          aria-label={t("settings.cat_sources")}
+          value={selectedSource?.id ?? ""}
+          onChange={(ev) => setSourceId(ev.target.value)}
+          className="h-[26px] max-w-44 rounded-[3px] border border-input bg-panel px-2 text-[12px] text-foreground outline-none focus-visible:border-accent"
+        >
+          {historySources.map((src) => (
+            <option key={src.id} value={src.id}>
+              {src.name}
+            </option>
+          ))}
+        </select>
+      ) : null}
       <Input
         data-ui="control"
         data-history-start
@@ -443,7 +529,7 @@ function HistoryQueryBar() {
         value={startText}
         placeholder="YYYY-MM-DD HH:MM:SS"
         className={cn(
-          "h-[22px] w-44 font-mono text-[11px]",
+          "h-[26px] w-44 font-mono text-[12px]",
           invalid && "border-danger"
         )}
         onChange={(ev) => {
@@ -463,7 +549,7 @@ function HistoryQueryBar() {
         aria-label={t("history.duration")}
         value={spanS}
         onChange={(ev) => setSpanS(Number(ev.target.value))}
-        className="h-[22px] rounded-[3px] border border-input bg-panel px-1.5 text-[11px] text-foreground outline-none focus-visible:border-accent"
+        className="h-[26px] rounded-[3px] border border-input bg-panel px-2 text-[12px] text-foreground outline-none focus-visible:border-accent"
       >
         {HISTORY_SPANS.map((opt) => (
           <option key={opt.secs} value={opt.secs}>
@@ -474,16 +560,16 @@ function HistoryQueryBar() {
       <Button
         data-ui="control"
         data-history-fetch
-        size="xs"
-        variant="default"
+        size="sm"
+        variant={history?.state === "ready" ? "outline" : "default"}
         disabled={loading}
-        className="shrink-0 gap-1"
+        className="h-[26px] shrink-0 gap-1.5 px-2.5 text-[12px] font-medium"
         onClick={submit}
       >
         {loading ? (
-          <Spinner className="size-3" />
+          <Spinner className="size-3.5" />
         ) : (
-          <DownloadIcon className="size-3" />
+          <DownloadIcon className="size-3.5" />
         )}
         {loading ? t("history.loading_short") : t("history.fetch")}
       </Button>

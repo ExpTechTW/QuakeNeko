@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use qn_core::{Nslc, Trace};
 use qn_engine::{
-    Coverage, DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent,
-    FetchLimits, HelicorderSpec, LinkPhase, ManualClock, RowKind, RowSpec, SourceConfig,
-    TimeWindow, ViewportSpec, VisibleWindow, decode_frame, is_taiwan_stream, taiwan_bhz,
-    taiwan_fallback_streams,
+    Coverage, DataSourceConfig, DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig,
+    EngineEvent, FetchLimits, HelicorderSpec, LinkPhase, ManualClock, RowKind, RowSpec,
+    SourceConfig, SourceProtocol, TimeWindow, ViewportSpec, VisibleWindow, decode_frame,
+    is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
 };
 
 use common::{
@@ -1010,6 +1010,67 @@ fn spectra_and_particle_rows_fill_from_mock_fdsn() {
     let Some(EngineEvent::Frame(_)) = frame else {
         panic!("no filled spectra and particle frame");
     };
+    eng.shutdown();
+}
+
+#[test]
+fn connect_sources_streams_multiple_seedlinks_concurrently() {
+    let now = 1_700_000_200.0;
+    let a = Nslc::new("TW", "NACB", "", "BHZ");
+    let b = Nslc::new("GE", "APE", "", "BHZ");
+    let trace_a = trace_covering(&a, now - 10.0, now - 8.0, 20.0);
+    let trace_b = trace_covering(&b, now - 10.0, now - 8.0, 20.0);
+    let sl_a = MockSeedlink::spawn(None, sl_packets(&common::encode_traces(&[trace_a]), 1));
+    let sl_b = MockSeedlink::spawn(None, sl_packets(&common::encode_traces(&[trace_b]), 1));
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    let events = eng.events();
+
+    eng.send(EngineCommand::ConnectSources(vec![
+        DataSourceConfig {
+            id: "sl-a".into(),
+            name: "SourceA".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl_a.addr.clone(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            streams: vec![a.clone()],
+        },
+        DataSourceConfig {
+            id: "sl-b".into(),
+            name: "SourceB".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl_b.addr.clone(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            streams: vec![b.clone()],
+        },
+    ]))
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            eng.samples(&a).unwrap_or(0) > 0 && eng.samples(&b).unwrap_or(0) > 0
+        }),
+        "expected samples from both SeedLink sources (a={}, b={})",
+        eng.samples(&a).unwrap_or(0),
+        eng.samples(&b).unwrap_or(0)
+    );
+
+    let both_connected = recv_matching(&events, Duration::from_secs(5), |ev| {
+        matches!(ev, EngineEvent::SourcesStatus(list)
+            if list.len() == 2 && list.iter().all(|s| s.phase == "connected"))
+    });
+    assert!(both_connected.is_some(), "expected both sources connected");
+    let snap = eng.inspect().unwrap();
+    assert_eq!(snap.source, "SourceA +1");
+    assert_eq!(snap.phase, LinkPhase::Connected);
     eng.shutdown();
 }
 

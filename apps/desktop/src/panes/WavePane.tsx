@@ -1,16 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { FileUpIcon, HistoryIcon } from "lucide-react"
+import { FileUpIcon, HistoryIcon, Maximize2Icon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import type { RowSpec } from "@/engine/client.ts"
+import type { EventView, RowSpec } from "@/engine/client.ts"
+import { localStamp } from "@/event/format.ts"
+import { eventFocusWindow, eventListRows } from "@/event/list.ts"
+import { fill } from "@/i18n/index.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
 import {
   useActions,
   useAppMode,
   useEngine,
   useEngineNow,
+  useEventActions,
   useFrameStore,
   useLocale,
   usePaneKeys,
@@ -18,6 +22,7 @@ import {
   useWorkspace,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
+import { cn } from "cn"
 import { toNslc } from "@/state/workspace.ts"
 import { usePickCommands } from "@/wave/commands.ts"
 import { waveKeyAction } from "@/wave/keys.ts"
@@ -222,6 +227,9 @@ export function WavePane() {
           void engine.event({ type: "cancel_job" }).catch(() => undefined)
         }}
       />
+      {event && event.events.length > 1 ? (
+        <MultiEventStrip event={event} />
+      ) : null}
       {mode === "file" && mseed === null ? (
         <div
           data-file-empty
@@ -273,7 +281,7 @@ export function WavePane() {
                   {history.error}
                 </p>
               ) : null}
-              <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                 {[
                   { secs: 300, key: "history.quick_5m" },
                   { secs: 600, key: "history.quick_10m" },
@@ -284,8 +292,9 @@ export function WavePane() {
                     key={preset.secs}
                     data-ui="control"
                     data-history-quick={preset.secs}
-                    size="xs"
+                    size="sm"
                     variant="outline"
+                    className="h-7 px-3 text-[12px]"
                     onClick={() => {
                       const t1 = Math.floor(now()) - 90
                       const t0 = t1 - preset.secs
@@ -312,5 +321,103 @@ export function WavePane() {
         />
       )}
     </PaneFrame>
+  )
+}
+
+/**
+ * Horizontal multi-earthquake switcher shown above the waveforms whenever
+ * the workspace holds 2+ events (e.g. a 30-min / 1-hour historical scan or
+ * aftershock sequence). Clicking a pill selects the event and zooms directly
+ * to its waveform window; "Full range" restores the entire loaded span.
+ */
+function MultiEventStrip({ event }: { event: EventView }) {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  const actions = useActions()
+  const events = useEventActions()
+  const now = useEngineNow()
+  const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
+  const rows = eventListRows(event)
+  const locked = event.pending !== null
+
+  const bounds =
+    history?.state === "ready" && history.t0 !== null && history.t1 !== null
+      ? { t0: history.t0, t1: history.t1 }
+      : mseed && mseed.t0 !== null && mseed.t1 !== null
+        ? { t0: mseed.t0, t1: mseed.t1 }
+        : null
+
+  return (
+    <div
+      data-multi-event-strip
+      className="flex h-8 shrink-0 items-center gap-1.5 border-b bg-panel/80 px-2"
+    >
+      <span className="inline-flex h-5 shrink-0 items-center rounded-[3px] border border-accent/40 bg-accent/10 px-1.5 text-[11px] font-medium text-accent">
+        {fill(t("events.multi_count"), { n: String(rows.length) })}
+      </span>
+      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        {rows.map((row) => {
+          const timeText =
+            row.time === null ? "—" : localStamp(row.time, offsetSeconds).slice(11)
+          return (
+            <button
+              key={row.id}
+              type="button"
+              data-ui="control"
+              data-strip-event={row.id}
+              data-current={row.current ? "true" : "false"}
+              disabled={locked}
+              title={row.magnitudeTitle ?? timeText}
+              className={cn(
+                "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-[3px] border px-2 font-mono text-[11px] tabular-nums transition-colors disabled:opacity-50",
+                row.current
+                  ? "border-accent bg-accent/15 text-foreground"
+                  : "border-border bg-raised/50 text-muted-foreground hover:border-foreground/30 hover:text-foreground"
+              )}
+              onClick={() => {
+                if (!row.current) {
+                  events.command({ type: "select_event", id: row.id })
+                }
+                const win = eventFocusWindow(row.time, bounds)
+                if (win) {
+                  actions.setWindow(
+                    { kind: "fixed", t0: win.t0, t1: win.t1 },
+                    { push: true, now: now() }
+                  )
+                }
+              }}
+            >
+              <span className="font-semibold">{row.label}</span>
+              <span>{timeText}</span>
+              {row.magnitude !== "—" ? (
+                <span className="font-semibold text-foreground">
+                  {row.magnitude}
+                </span>
+              ) : null}
+            </button>
+          )
+        })}
+      </div>
+      {bounds ? (
+        <Button
+          data-ui="control"
+          data-strip-fit-all
+          size="xs"
+          variant="ghost"
+          className="h-6 shrink-0 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+          title={t("history.fit_range_tip")}
+          onClick={() => {
+            actions.setWindow(
+              { kind: "fixed", t0: bounds.t0, t1: bounds.t1 },
+              { push: true, now: now() }
+            )
+          }}
+        >
+          <Maximize2Icon className="size-3" />
+          {t("events.fit_all")}
+        </Button>
+      ) : null}
+    </div>
   )
 }

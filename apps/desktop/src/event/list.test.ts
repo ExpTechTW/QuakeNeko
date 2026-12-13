@@ -4,6 +4,7 @@ import type { PickItem, WorkspaceEvent } from "@/engine/client.ts"
 import {
   dirtyNumbers,
   eventChips,
+  eventFocusWindow,
   eventListRows,
   unassociatedRows,
 } from "./list.ts"
@@ -191,5 +192,24 @@ describe("dirtyNumbers", () => {
 
   it("has nothing to lose without a view", () => {
     expect(dirtyNumbers(null, null)).toEqual([])
+  })
+})
+
+describe("eventFocusWindow", () => {
+  it("builds a 150 s window around the event time and clamps to loaded bounds", () => {
+    expect(eventFocusWindow(null)).toBeNull()
+    expect(eventFocusWindow(1000)).toEqual({ t0: 975, t1: 1125 })
+    expect(eventFocusWindow(1000, { t0: 990, t1: 2000 })).toEqual({
+      t0: 990,
+      t1: 1140,
+    })
+    expect(eventFocusWindow(1950, { t0: 1000, t1: 2000 })).toEqual({
+      t0: 1850,
+      t1: 2000,
+    })
+    expect(eventFocusWindow(1050, { t0: 1000, t1: 1100 })).toEqual({
+      t0: 1000,
+      t1: 1100,
+    })
   })
 })

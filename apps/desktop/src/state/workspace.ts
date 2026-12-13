@@ -27,7 +27,8 @@ export type PaneId = "wave" | "top"
 export type Phase = "P" | "S"
 export type SelectMode = "only" | "toggle" | "range"
 export type TopTab = "helicorder" | "map"
-export type LeftTab = "channels" | "map" | "events" | "log"
+export type LeftTab = "map" | "channels" | "log"
+export type RightTab = "locate" | "event"
 export type MapBase = "standard" | "terrain" | "streets"
 export type EventSection = "events" | "picks" | "locate" | "magnitude"
 
@@ -56,9 +57,17 @@ export type OpenAction =
   | { kind: "open_event"; path: string }
   | { kind: "open_auto_event"; id: string }
 
+export type SettingsTab =
+  | "general"
+  | "sources"
+  | "display"
+  | "monitor"
+  | "time"
+  | "about"
+
 export type Modal =
   | null
-  | { kind: "settings" }
+  | { kind: "settings"; tab?: SettingsTab }
   | { kind: "shortcuts" }
   | { kind: "confirm"; then: ConfirmAction }
   | { kind: "delete_auto"; event: AutoEventItem }
@@ -76,6 +85,7 @@ export interface LeftState {
 }
 
 export interface EventPanelState {
+  tab: RightTab
   collapsed: boolean
   open: Record<EventSection, boolean>
 }
@@ -117,6 +127,12 @@ export interface Cursor {
 
 export interface WorkspaceState {
   rows: WaveRow[]
+  /**
+   * User's channel list captured before opening an event (catalogue, saved,
+   * automatic) so exiting the event restores their channels and view kinds.
+   * Transient — never persisted over the user's channels.
+   */
+  savedRows: WaveRow[] | null
   /** Selected rows, always in row order. */
   selection: string[]
   /** Where a range selection starts. */
@@ -200,6 +216,7 @@ export function defaultRows(): WaveRow[] {
 export function defaultWorkspace(): WorkspaceState {
   return {
     rows: defaultRows(),
+    savedRows: null,
     selection: [],
     anchor: null,
     window: { kind: "live", span_s: DEFAULT_LIVE_SPAN_S },
@@ -209,8 +226,9 @@ export function defaultWorkspace(): WorkspaceState {
     armed: null,
     activePane: "wave",
     top: { tab: "helicorder", collapsed: false, fraction: 0.4 },
-    left: { tab: "channels", collapsed: false },
+    left: { tab: "map", collapsed: false },
     eventPanel: {
+      tab: "locate",
       collapsed: false,
       open: { events: true, picks: true, locate: true, magnitude: true },
     },
@@ -581,22 +599,76 @@ function setWindow(
   return options.push ? navigate(state, next) : { ...state, window: next }
 }
 
+function restoreSavedRows(state: WorkspaceState): WorkspaceState {
+  const saved = state.savedRows
+  if (!saved) {
+    return state
+  }
+  const kept = new Set(saved.map((row) => row.nslc))
+  const selection = saved
+    .filter((row) => state.selection.includes(row.nslc))
+    .map((row) => row.nslc)
+  return {
+    ...state,
+    rows: saved,
+    savedRows: null,
+    selection,
+    anchor:
+      state.anchor !== null && kept.has(state.anchor) ? state.anchor : null,
+  }
+}
+
+/**
+ * Replaces the wave rows with an opened event's channels, preserving the user's
+ * original channels in `savedRows` (only captured once per event session so
+ * hopping from event A to event B keeps the pre-event channels intact).
+ */
+function enterEventRows(state: WorkspaceState, nslcs: string[]): WorkspaceState {
+  const savedRows = state.savedRows ?? state.rows
+  const kind = activeRowKind(state.rows)
+  const seen = new Set<string>()
+  const rows: WaveRow[] = []
+  for (const nslc of nslcs) {
+    if (!seen.has(nslc)) {
+      seen.add(nslc)
+      rows.push({ nslc, kind })
+    }
+  }
+  const selection = rows
+    .filter((row) => state.selection.includes(row.nslc))
+    .map((row) => row.nslc)
+  return {
+    ...state,
+    rows,
+    savedRows,
+    selection,
+    anchor:
+      state.anchor !== null && seen.has(state.anchor) ? state.anchor : null,
+  }
+}
+
 function back(state: WorkspaceState): WorkspaceState {
   const previous = state.history.at(-1)
   if (!previous) {
     return state
   }
-  return { ...state, window: previous, history: state.history.slice(0, -1) }
+  const next: WorkspaceState = {
+    ...state,
+    window: previous,
+    history: state.history.slice(0, -1),
+  }
+  return previous.kind === "live" ? restoreSavedRows(next) : next
 }
 
-/** Follows now again with the current span. Pushes the fixed window. */
+/** Follows now again with the current span and restores pre-event channels if saved. */
 function goLive(state: WorkspaceState): WorkspaceState {
-  if (state.window.kind === "live") {
-    return state
+  const restored = restoreSavedRows(state)
+  if (restored.window.kind === "live") {
+    return restored
   }
-  return navigate(state, {
+  return navigate(restored, {
     kind: "live",
-    span_s: clampSpan(windowSpan(state.window)),
+    span_s: clampSpan(windowSpan(restored.window)),
   })
 }
 
@@ -730,15 +802,20 @@ function setLeft(
 
 function setEventPanel(
   state: WorkspaceState,
-  patch: { collapsed?: boolean; open?: Partial<Record<EventSection, boolean>> }
+  patch: {
+    tab?: RightTab
+    collapsed?: boolean
+    open?: Partial<Record<EventSection, boolean>>
+  }
 ): WorkspaceState {
   const open = patch.open
     ? merge(state.eventPanel.open, patch.open)
     : state.eventPanel.open
-  const next =
-    patch.collapsed === undefined
-      ? merge(state.eventPanel, { open })
-      : merge(state.eventPanel, { open, collapsed: patch.collapsed })
+  const next = merge(state.eventPanel, {
+    ...(patch.tab !== undefined ? { tab: patch.tab } : {}),
+    ...(patch.collapsed !== undefined ? { collapsed: patch.collapsed } : {}),
+    open,
+  })
   return withSlice(state, "eventPanel", next)
 }
 
@@ -831,15 +908,12 @@ function showInHelicorder(state: WorkspaceState, nslc: string): WorkspaceState {
   })
 }
 
-/** Switches the map into view (left panel), optionally flying to a point. */
+/** Switches to and expands the left-column map tab, optionally flying to a point. */
 function showOnMap(
   state: WorkspaceState,
   at: { lat: number; lon: number } | null = null
 ): WorkspaceState {
-  const shown = setLeft(setTop(state, { tab: "map", collapsed: false }), {
-    tab: "map",
-    collapsed: false,
-  })
+  const shown = setLeft(state, { tab: "map", collapsed: false })
   if (!at || !Number.isFinite(at.lat) || !Number.isFinite(at.lon)) {
     return shown
   }
@@ -860,6 +934,8 @@ export const actions = {
   moveRow,
   setKind,
   setAllKind,
+  enterEventRows,
+  restoreSavedRows,
   select,
   selectAll,
   clearSelection,
@@ -1043,11 +1119,7 @@ function readLeft(value: unknown, fallback: LeftState): LeftState {
     return fallback
   }
   return {
-    tab: readOneOf(
-      value.tab,
-      ["channels", "map", "events", "log"] as const,
-      fallback.tab
-    ),
+    tab: readOneOf(value.tab, ["map", "channels", "log"] as const, fallback.tab),
     collapsed: readBool(value.collapsed, fallback.collapsed),
   }
 }
@@ -1061,6 +1133,7 @@ function readEventPanel(
   }
   const open = isRecord(value.open) ? value.open : {}
   return {
+    tab: readOneOf(value.tab, ["locate", "event"] as const, fallback.tab),
     collapsed: readBool(value.collapsed, fallback.collapsed),
     open: {
       events: readBool(open.events, fallback.open.events),
@@ -1189,7 +1262,8 @@ function persistedOf(state: WorkspaceState, liveSpan: number): Persisted {
     filter: state.heli.filter,
   }
   return {
-    rows: state.rows,
+    // Persist the user's pre-event channels when temporarily inspecting an event.
+    rows: state.savedRows ?? state.rows,
     liveSpan,
     filter: state.filter,
     lastFilter: state.lastFilter,

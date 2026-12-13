@@ -3,8 +3,11 @@ import { ContextMenu } from "@base-ui/react/context-menu"
 import { Menu } from "@base-ui/react/menu"
 import {
   ChevronDownIcon,
+  ChevronLeftIcon,
   ChevronRightIcon,
+  CrosshairIcon,
   EllipsisIcon,
+  MapPinIcon,
   PlusIcon,
   XIcon,
 } from "lucide-react"
@@ -20,12 +23,19 @@ import {
   MENU_POSITIONER,
 } from "@/shell/menu.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
-import { useActions, useEventActions, useWorkspace } from "@/state/provider.tsx"
+import {
+  useActions,
+  useEngineNow,
+  useEventActions,
+  useSessionSelector,
+  useWorkspace,
+} from "@/state/provider.tsx"
 import { probabilityText } from "@/wave/marks.ts"
 import { cn } from "cn"
 import { MessageLine, PanelSection } from "./controls.tsx"
 import { clockMs, localStamp } from "./format.ts"
 import {
+  eventFocusWindow,
   eventListRows,
   unassociatedRows,
   type EventChip,
@@ -64,6 +74,9 @@ export function EventsSection({
 }) {
   const actions = useActions()
   const events = useEventActions()
+  const now = useEngineNow()
+  const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
   const [unfolded, setUnfolded] = useState(false)
   const locked = event.pending !== null
   const rows = eventListRows(event)
@@ -71,8 +84,72 @@ export function EventsSection({
   const count = Math.max(event.unassociated, loose.length)
   const mod = keyCap("Mod", isMac())
 
+  const bounds =
+    history?.state === "ready" && history.t0 !== null && history.t1 !== null
+      ? { t0: history.t0, t1: history.t1 }
+      : mseed && mseed.t0 !== null && mseed.t1 !== null
+        ? { t0: mseed.t0, t1: mseed.t1 }
+        : null
+
+  const focusWave = (row: EventListRow) => {
+    const win = eventFocusWindow(row.time, bounds)
+    if (win) {
+      actions.setWindow(
+        { kind: "fixed", t0: win.t0, t1: win.t1 },
+        { push: true, now: now() }
+      )
+    }
+  }
+
+  const selectAndFocus = (row: EventListRow) => {
+    if (!row.current) {
+      send("events", { type: "select_event", id: row.id })
+    }
+    focusWave(row)
+  }
+
+  const currentIdx = rows.findIndex((r) => r.current)
+  const stepEvent = (delta: number) => {
+    if (locked || rows.length <= 1) {
+      return
+    }
+    const base = currentIdx < 0 ? 0 : currentIdx
+    const next = rows[(base + delta + rows.length) % rows.length]
+    if (next) {
+      selectAndFocus(next)
+    }
+  }
+
   const tools = (
     <>
+      {rows.length > 1 ? (
+        <>
+          <Button
+            data-ui="control"
+            data-action="prev-event"
+            size="icon-xs"
+            variant="ghost"
+            disabled={locked}
+            aria-label={t("events.prev_event")}
+            title={t("events.prev_event")}
+            onClick={() => stepEvent(-1)}
+          >
+            <ChevronLeftIcon />
+          </Button>
+          <Button
+            data-ui="control"
+            data-action="next-event"
+            size="icon-xs"
+            variant="ghost"
+            disabled={locked}
+            aria-label={t("events.next_event")}
+            title={t("events.next_event")}
+            onClick={() => stepEvent(1)}
+          >
+            <ChevronRightIcon />
+          </Button>
+        </>
+      ) : null}
       <Button
         data-ui="control"
         data-action="new-event"
@@ -130,7 +207,7 @@ export function EventsSection({
       <div
         data-event-list
         data-scroll
-        className="-mx-2 max-h-[192px] min-w-0 overflow-y-auto"
+        className="-mx-2 max-h-[240px] min-w-0 divide-y overflow-y-auto border-b"
       >
         {rows.map((row) => (
           <EventRow
@@ -138,11 +215,17 @@ export function EventsSection({
             row={row}
             t={t}
             locked={locked}
-            onSelect={() => {
-              if (!row.current) {
-                send("events", { type: "select_event", id: row.id })
-              }
-            }}
+            onSelect={() => selectAndFocus(row)}
+            onFocusWave={() => focusWave(row)}
+            onShowMap={
+              row.lat !== null && row.lon !== null
+                ? () =>
+                    actions.showOnMap({
+                      lat: row.lat as number,
+                      lon: row.lon as number,
+                    })
+                : null
+            }
             onRemove={(keepPicks) =>
               events.run({
                 kind: "remove_event",
@@ -204,21 +287,35 @@ export function EventsSection({
   )
 }
 
+function shortCoords(lat: number | null, lon: number | null): string | null {
+  if (lat === null || lon === null) {
+    return null
+  }
+  const ns = lat < 0 ? "S" : "N"
+  const ew = lon < 0 ? "W" : "E"
+  return `${Math.abs(lat).toFixed(2)}°${ns} ${Math.abs(lon).toFixed(2)}°${ew}`
+}
+
 function EventRow({
   row,
   t,
   locked,
   onSelect,
+  onFocusWave,
+  onShowMap,
   onRemove,
 }: {
   row: EventListRow
   t: Translate
   locked: boolean
   onSelect: () => void
+  onFocusWave: () => void
+  onShowMap: (() => void) | null
   onRemove: (keepPicks: boolean) => void
 }) {
   const { offsetSeconds } = useTimeZone()
   const stamp = localStamp(row.time, offsetSeconds)
+  const coords = shortCoords(row.lat, row.lon)
   const picksTip = fill(t("events.picks_tip"), {
     picks: String(row.picks),
     stations: String(row.stations),
@@ -260,7 +357,7 @@ function EventRow({
         tabIndex={-1}
         title={locked && !row.current ? t("events.busy") : stamp}
         className={cn(
-          "group relative flex h-6 min-w-0 cursor-default items-center gap-1.5 pr-1 pl-2.5 font-mono text-[11px] tabular-nums select-none",
+          "group relative flex min-w-0 cursor-pointer flex-col gap-0.5 py-1.5 pr-1.5 pl-2.5 text-[11px] select-none",
           row.current ? "bg-raised" : "hover:bg-raised/60"
         )}
         onClick={(click) => {
@@ -276,77 +373,117 @@ function EventRow({
             className="absolute inset-y-0 left-0 w-[2px] bg-accent"
           />
         ) : null}
-        <span
-          data-event-number
-          className={cn(
-            "w-6 shrink-0",
-            row.current ? "text-foreground" : "text-muted-foreground"
-          )}
-        >
-          {row.label}
-        </span>
-        <span data-event-time className="w-[52px] shrink-0">
-          {row.time === null ? "—" : stamp.slice(11)}
-        </span>
-        <span
-          data-event-magnitude
-          className="w-8 shrink-0"
-          title={row.magnitudeTitle ?? undefined}
-        >
-          {row.magnitude}
-        </span>
-        <span
-          data-event-depth
-          className="w-10 shrink-0 text-right text-muted-foreground"
-        >
-          {row.depth}
-        </span>
-        <span data-event-quality className="w-3 shrink-0 text-center">
-          {row.quality}
-        </span>
-        <span
-          data-event-picks
-          className="w-9 shrink-0 text-right text-muted-foreground"
-          title={picksTip}
-        >
-          {row.picks}/{row.stations}
-        </span>
-        {/* Whole chips only: one that does not fit wraps out of sight, and
-            the title lists them all. */}
-        <span
-          data-event-chips
-          title={row.chips.map((chip) => t(CHIP_TEXT[chip])).join(" · ")}
-          className="flex h-4 min-w-0 flex-1 flex-wrap items-center gap-0.5 overflow-hidden"
-        >
-          {row.chips.map((chip) => (
-            <Chip key={chip} chip={chip}>
-              {t(CHIP_TEXT[chip])}
-            </Chip>
-          ))}
-        </span>
-        <Menu.Root>
-          <Menu.Trigger
-            data-ui="control"
-            data-event-row-menu
-            aria-label={t("events.row_menu")}
-            title={locked ? t("events.busy") : t("events.row_menu")}
-            className="invisible inline-flex size-[18px] shrink-0 items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground focus-visible:visible data-popup-open:visible"
-            onClick={(click) => click.stopPropagation()}
+        <div className="flex min-w-0 items-center gap-1.5 font-mono tabular-nums">
+          <span
+            data-event-number
+            className={cn(
+              "inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded-[2px] px-1 text-[10px] font-semibold",
+              row.current
+                ? "bg-accent text-accent-foreground"
+                : "bg-raised text-muted-foreground"
+            )}
           >
-            <EllipsisIcon className="size-3" />
-          </Menu.Trigger>
-          <Menu.Portal>
-            <Menu.Positioner
-              className={MENU_POSITIONER}
-              align="end"
-              sideOffset={2}
-            >
-              <Menu.Popup data-event-row-popup className={MENU_POPUP}>
-                {items(Menu.Item)}
-              </Menu.Popup>
-            </Menu.Positioner>
-          </Menu.Portal>
-        </Menu.Root>
+            {row.label}
+          </span>
+          <span
+            data-event-magnitude
+            className={cn(
+              "inline-flex h-4 shrink-0 items-center rounded-[2px] px-1 font-semibold",
+              row.magnitude === "—"
+                ? "text-muted-foreground"
+                : "bg-panel text-foreground"
+            )}
+            title={row.magnitudeTitle ?? undefined}
+          >
+            {row.magnitude}
+          </span>
+          <span
+            data-event-time
+            className="shrink-0 text-foreground/90"
+          >
+            {row.time === null ? "—" : stamp.slice(11)}
+          </span>
+          <span
+            data-event-chips
+            title={row.chips.map((chip) => t(CHIP_TEXT[chip])).join(" · ")}
+            className="flex h-4 min-w-0 flex-1 flex-wrap items-center gap-0.5 overflow-hidden"
+          >
+            {row.chips.map((chip) => (
+              <Chip key={chip} chip={chip}>
+                {t(CHIP_TEXT[chip])}
+              </Chip>
+            ))}
+          </span>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {row.time !== null ? (
+              <button
+                type="button"
+                data-ui="control"
+                data-event-focus-wave
+                aria-label={t("events.focus_wave")}
+                title={t("events.focus_wave")}
+                className="invisible inline-flex size-[18px] items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground focus-visible:visible"
+                onClick={(click) => {
+                  click.stopPropagation()
+                  onFocusWave()
+                }}
+              >
+                <CrosshairIcon className="size-3" />
+              </button>
+            ) : null}
+            {onShowMap ? (
+              <button
+                type="button"
+                data-ui="control"
+                data-event-show-map
+                aria-label={t("inspector.show_on_map")}
+                title={t("inspector.show_on_map")}
+                className="invisible inline-flex size-[18px] items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground focus-visible:visible"
+                onClick={(click) => {
+                  click.stopPropagation()
+                  onShowMap()
+                }}
+              >
+                <MapPinIcon className="size-3" />
+              </button>
+            ) : null}
+            <Menu.Root>
+              <Menu.Trigger
+                data-ui="control"
+                data-event-row-menu
+                aria-label={t("events.row_menu")}
+                title={locked ? t("events.busy") : t("events.row_menu")}
+                className="invisible inline-flex size-[18px] shrink-0 items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground focus-visible:visible data-popup-open:visible"
+                onClick={(click) => click.stopPropagation()}
+              >
+                <EllipsisIcon className="size-3" />
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Positioner
+                  className={MENU_POSITIONER}
+                  align="end"
+                  sideOffset={2}
+                >
+                  <Menu.Popup data-event-row-popup className={MENU_POPUP}>
+                    {items(Menu.Item)}
+                  </Menu.Popup>
+                </Menu.Positioner>
+              </Menu.Portal>
+            </Menu.Root>
+          </div>
+        </div>
+        <div className="flex min-w-0 items-center justify-between gap-2 pl-7 font-mono text-[10px] text-muted-foreground tabular-nums">
+          <span className="min-w-0 truncate">
+            {coords ? `${coords} · ` : ""}
+            <span data-event-depth>{row.depth}</span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1.5">
+            <span data-event-quality>{row.quality}</span>
+            <span data-event-picks title={picksTip}>
+              {row.picks}/{row.stations}
+            </span>
+          </span>
+        </div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
         <ContextMenu.Positioner className={MENU_POSITIONER}>

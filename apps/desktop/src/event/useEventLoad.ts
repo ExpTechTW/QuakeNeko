@@ -6,7 +6,7 @@ import {
   useSessionSelector,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
-import { eventRows, loadWindow, replaceRows } from "./load.ts"
+import { eventRows, loadWindow } from "./load.ts"
 
 interface PendingLoad {
   /** The event the open made current. */
@@ -63,7 +63,7 @@ export function useEventLoad(): void {
       const rows = eventRows(event, stations)
       if (rows.length > 0) {
         load.rowsSet = true
-        store.update((state) => replaceRows(state, rows))
+        store.actions.enterEventRows(rows)
       }
     }
     if (load.windowSet && load.rowsSet) {

@@ -16,6 +16,8 @@ export interface EventListRow {
   number: number
   /** Origin time, else first pick time; null for an empty event. */
   time: number | null
+  lat: number | null
+  lon: number | null
   /** `M4.6` (ML when measured), or an em dash. */
   magnitude: string
   /** `ML 4.62` for the tooltip, or null. */
@@ -53,6 +55,44 @@ export function eventChips(item: WorkspaceEvent): EventChip[] {
   return chips
 }
 
+/**
+ * Builds a focused 150 s waveform window around an earthquake's origin/first
+ * pick time (`[t - 25, t + 125]`), optionally bounded by the loaded file or
+ * historical time range so the zoomed view stays inside available data.
+ */
+export function eventFocusWindow(
+  time: number | null,
+  bounds: { t0: number; t1: number } | null = null
+): { t0: number; t1: number } | null {
+  if (time === null || !Number.isFinite(time)) {
+    return null
+  }
+  const pre = 25
+  const post = 125
+  let t0 = time - pre
+  let t1 = time + post
+  if (
+    bounds &&
+    Number.isFinite(bounds.t0) &&
+    Number.isFinite(bounds.t1) &&
+    bounds.t1 > bounds.t0
+  ) {
+    const maxSpan = bounds.t1 - bounds.t0
+    if (maxSpan <= pre + post) {
+      return { t0: bounds.t0, t1: bounds.t1 }
+    }
+    if (t0 < bounds.t0) {
+      t0 = bounds.t0
+      t1 = Math.min(bounds.t1, t0 + pre + post)
+    }
+    if (t1 > bounds.t1) {
+      t1 = bounds.t1
+      t0 = Math.max(bounds.t0, t1 - (pre + post))
+    }
+  }
+  return t1 > t0 ? { t0, t1 } : null
+}
+
 /** The event list, in the engine's `number` order; the current row marked. */
 export function eventListRows(
   view: Pick<EventView, "events" | "current_id">
@@ -70,6 +110,8 @@ export function eventListRows(
         label: `#${item.number}`,
         number: item.number,
         time: item.time,
+        lat: item.lat !== null && Number.isFinite(item.lat) ? item.lat : null,
+        lon: item.lon !== null && Number.isFinite(item.lon) ? item.lon : null,
         magnitude: value === null ? DASH : `M${value.toFixed(1)}`,
         magnitudeTitle:
           value === null || magnitude === null

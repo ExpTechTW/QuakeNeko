@@ -14,9 +14,21 @@ type TimeZoneState = {
   setZone: (zone: TimeZone) => void
 }
 
-const TimeZoneContext = React.createContext<TimeZoneState | undefined>(
-  undefined
-)
+const TimeZoneContext: React.Context<TimeZoneState | undefined> = (() => {
+  if (import.meta.env.DEV) {
+    const bag = globalThis as Record<string, unknown>
+    const existing = bag.__QN_TZ_CTX__ as
+      | React.Context<TimeZoneState | undefined>
+      | undefined
+    if (existing) {
+      return existing
+    }
+    const created = React.createContext<TimeZoneState | undefined>(undefined)
+    bag.__QN_TZ_CTX__ = created
+    return created
+  }
+  return React.createContext<TimeZoneState | undefined>(undefined)
+})()
 
 export function isTimeZone(value: string | null): value is TimeZone {
   return value !== null && ZONES.includes(value as TimeZone)

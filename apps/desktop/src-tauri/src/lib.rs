@@ -11,9 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
-    DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
-    ExportFormat, HelicorderSpec, LinkPhase, MonitorSettings, PickMethod, RowKind, RowSpec,
-    SourceConfig, TimeWindow, ViewportSpec, decode_frame, taiwan_bhz, validate_replay,
+    DataSourceConfig, DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig,
+    EngineEvent, EngineHandle, ExportFormat, HelicorderSpec, LinkPhase, MonitorSettings,
+    PickMethod, RowKind, RowSpec, SourceConfig, SourceProtocol, SourceTestResult, TimeWindow,
+    ViewportSpec, decode_frame, taiwan_bhz, test_source_connection, validate_replay,
 };
 use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, NetClock, NetClockHandle};
 use serde::Deserialize;
@@ -72,6 +73,8 @@ struct Shell {
     /// Latest status notice. Stats replace [`Self::last_notice`].
     #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
     status_notice: Mutex<Option<Value>>,
+    /// Latest per-source status list across all configured sources.
+    sources_notice: Mutex<Option<Value>>,
     /// Latest catalogue. The first one usually arrives before the page subscribes.
     catalog_notice: Mutex<Option<Value>>,
     /// Latest event-folder listing, sent once at startup and after each save.
@@ -216,6 +219,10 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "phase": phase_name(*phase),
             "detail": detail,
         })),
+        EngineEvent::SourcesStatus(sources) => Some(json!({
+            "type": "sources",
+            "sources": sources,
+        })),
         EngineEvent::StationsUpdated { stations } => Some(json!({
             "type": "stations",
             "stations": stations,
@@ -335,6 +342,7 @@ fn publish_notice(shell: &Shell, notice: Value) {
         Some("stations") => *lock(&shell.stations_notice) = Some(notice.clone()),
         Some("problem") => *lock(&shell.problem_notice) = Some(notice.clone()),
         Some("status") => *lock(&shell.status_notice) = Some(notice.clone()),
+        Some("sources") => *lock(&shell.sources_notice) = Some(notice.clone()),
         Some("catalog") => *lock(&shell.catalog_notice) = Some(notice.clone()),
         Some("saved_events") => *lock(&shell.saved_notice) = Some(notice.clone()),
         Some("monitor") => *lock(&shell.monitor_notice) = Some(notice.clone()),
@@ -473,6 +481,7 @@ impl Shell {
             stations_notice: Mutex::new(None),
             problem_notice: Mutex::new(None),
             status_notice: Mutex::new(None),
+            sources_notice: Mutex::new(None),
             catalog_notice: Mutex::new(None),
             saved_notice: Mutex::new(None),
             monitor_notice: Mutex::new(None),
@@ -513,6 +522,10 @@ impl Shell {
 
     fn connect(&self) -> Result<(), String> {
         self.send(EngineCommand::Connect(SourceConfig::taiwan()))
+    }
+
+    pub(crate) fn connect_sources(&self, sources: Vec<DataSourceConfig>) -> Result<(), String> {
+        self.send(EngineCommand::ConnectSources(sources))
     }
 
     fn disconnect(&self) -> Result<(), String> {
@@ -560,12 +573,16 @@ impl Shell {
     pub(crate) fn fetch_history(
         &self,
         fdsn_url: Option<String>,
+        protocol: Option<SourceProtocol>,
+        filter: Option<String>,
         t0: f64,
         t1: f64,
         fallback_stations: Vec<qn_core::Station>,
     ) -> Result<(), String> {
         self.send(EngineCommand::FetchHistory {
             fdsn_url,
+            protocol,
+            filter,
             t0,
             t1,
             channels: Vec::new(),
@@ -1847,12 +1864,14 @@ impl ShellHub {
         &self,
         label: &str,
         fdsn_url: Option<String>,
+        protocol: Option<SourceProtocol>,
+        filter: Option<String>,
         t0: f64,
         t1: f64,
     ) -> Result<(), String> {
         let shell = self.shell_for(label)?;
         let fallback = self.live.stations_snapshot();
-        shell.fetch_history(fdsn_url, t0, t1, fallback)
+        shell.fetch_history(fdsn_url, protocol, filter, t0, t1, fallback)
     }
 
     fn shutdown_all(&self) {
@@ -2182,8 +2201,10 @@ fn fetch_history(
     t0: f64,
     t1: f64,
     fdsn_url: Option<String>,
+    protocol: Option<SourceProtocol>,
+    filter: Option<String>,
 ) -> Result<(), String> {
-    hub.fetch_history(window.label(), fdsn_url, t0, t1)
+    hub.fetch_history(window.label(), fdsn_url, protocol, filter, t0, t1)
 }
 
 #[tauri::command]
@@ -2288,6 +2309,24 @@ fn connect(window: tauri::Window, hub: tauri::State<'_, Arc<ShellHub>>) -> Resul
 }
 
 #[tauri::command]
+fn connect_sources(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    sources: Vec<DataSourceConfig>,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.connect_sources(sources)
+}
+
+#[tauri::command]
+async fn test_source(source: DataSourceConfig) -> Result<SourceTestResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        test_source_connection(&source, Duration::from_secs(12))
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 fn set_ntp_server(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
@@ -2334,6 +2373,7 @@ fn replay_last_notice(shell: &Shell) {
 fn replay_retained(shell: &Shell) {
     let retained = [
         lock(&shell.status_notice).clone(),
+        lock(&shell.sources_notice).clone(),
         lock(&shell.stations_notice).clone(),
         lock(&shell.catalog_notice).clone(),
         lock(&shell.saved_notice).clone(),
@@ -2508,6 +2548,8 @@ pub fn run() {
             event_command,
             remove_viewport,
             connect,
+            connect_sources,
+            test_source,
             disconnect,
             set_ntp_server,
             subscribe_frames,
@@ -2638,6 +2680,7 @@ mod tests {
             stations_notice: Mutex::new(None),
             problem_notice: Mutex::new(None),
             status_notice: Mutex::new(None),
+            sources_notice: Mutex::new(None),
             catalog_notice: Mutex::new(None),
             saved_notice: Mutex::new(None),
             monitor_notice: Mutex::new(None),

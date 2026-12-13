@@ -15,17 +15,9 @@ import {
 } from "@/state/provider.tsx"
 import { probabilityText } from "@/wave/marks.ts"
 import { cn } from "cn"
-import {
-  ActionButton,
-  ChoiceMenu,
-  MessageLine,
-  PanelSection,
-  ReasonLine,
-} from "./controls.tsx"
+import { ChoiceMenu, MessageLine, PanelSection } from "./controls.tsx"
 import { clockMs, signed } from "./format.ts"
 import {
-  autoPickCommand,
-  disabledReason,
   isManual,
   isPhase,
   METHODS,
@@ -35,25 +27,22 @@ import {
   pickSummary,
   polarityGlyph,
   rowForPick,
-  runningSection,
   type PickRow,
   type Section,
   type Translate,
 } from "./panel.ts"
 
-/** 1 挑選: the pick table, undo/redo, and auto-pick over what is on screen. */
+/** 1 挑選: the pick table, undo/redo, and auto-pick method selector. */
 export function PicksSection({
   event,
   t,
   open,
-  primary,
   message,
   send,
 }: {
   event: EventView
   t: Translate
   open: boolean
-  primary: boolean
   message: MessageView | null
   send: (section: Section, cmd: EventCommand) => void
 }) {
@@ -61,13 +50,9 @@ export function PicksSection({
   const mode = useAppMode()
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
-  const store = useWorkspaceStore()
-  const now = useEngineNow()
   const showAutoPick =
     (mode === "file" && mseed !== null) ||
     (mode === "history" && history?.state === "ready")
-  const waveRows = useWorkspace((state) => state.rows)
-  const waveWindow = useWorkspace((state) => state.window)
   const method = useWorkspace((state) => state.prefs.method)
   const selectedPick = useWorkspace((state) => state.selectedPick)
   const locked = event.pending !== null
@@ -75,21 +60,6 @@ export function PicksSection({
   const mac = isMac()
   const mod = keyCap("Mod", mac)
   const shift = keyCap("Shift", mac)
-
-  const auto = autoPickCommand(
-    { rows: waveRows, window: waveWindow },
-    method,
-    now()
-  )
-  const autoReason = disabledReason(
-    "picks",
-    event.pending,
-    event.prerequisites.autopick,
-    t,
-    "reason" in auto ? auto.reason : null
-  )
-  const autoDisabled =
-    locked || event.prerequisites.autopick !== null || "reason" in auto
 
   const focus = useFocusPick()
 
@@ -216,43 +186,19 @@ export function PicksSection({
         </div>
       )}
       {showAutoPick ? (
-        <>
-          <div className="flex min-w-0 items-center gap-1.5">
-            <ChoiceMenu
-              data="method"
-              value={method}
-              choices={METHODS}
-              disabled={locked}
-              title={t("inspector.auto_method")}
-              onChange={(value) => actions.setPrefs({ method: value })}
-            />
-            <ActionButton
-              data="autopick"
-              label={t("inspector.run_auto")}
-              primary={primary}
-              running={runningSection(event.pending) === "picks"}
-              disabled={autoDisabled}
-              reason={autoReason}
-              title={fill(t("event.autopick_hint"), {
-                rows: String(waveRows.length),
-              })}
-              onClick={() => {
-                const next = autoPickCommand(
-                  store.getState(),
-                  store.getState().prefs.method,
-                  now()
-                )
-                if ("cmd" in next) {
-                  send("picks", next.cmd)
-                }
-              }}
-            />
-          </div>
-          <ReasonLine
-            data="autopick"
-            reason={autoDisabled ? autoReason : null}
+        <div className="flex min-w-0 items-center justify-between gap-2 pt-0.5">
+          <span className="shrink-0 text-[11px] text-muted-foreground">
+            {t("inspector.auto_method")}
+          </span>
+          <ChoiceMenu
+            data="method"
+            value={method}
+            choices={METHODS}
+            disabled={locked}
+            title={t("inspector.auto_method")}
+            onChange={(value) => actions.setPrefs({ method: value })}
           />
-        </>
+        </div>
       ) : null}
       <MessageLine message={message} t={t} />
     </PanelSection>

@@ -25,7 +25,8 @@ use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
 use qn_net::{
     Area, DataRequest, EventQuery, EventSummary, FdsnClient, OrderBy, SeedLinkConfig,
-    SeedLinkEvent, SeedLinkHandle, StationQuery, StreamInfo, StreamRequest, USGS_FDSN,
+    SeedLinkEvent, SeedLinkHandle, StationQuery, StreamFilter, StreamRequest, USGS_FDSN,
+    WaveServerClient,
 };
 use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
@@ -59,7 +60,7 @@ use crate::viewport::{
     DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportSpec, Viewports, clamp_to_now,
 };
 use crate::workspace::Workspace;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How long the catalogue looks back from now.
 const CATALOG_SPAN_S: f64 = 7.0 * 86_400.0;
@@ -117,6 +118,328 @@ impl ManualClock {
 impl EngineClock for ManualClock {
     fn now(&self) -> Epoch {
         self.get()
+    }
+}
+
+/// Supported waveform acquisition protocols.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceProtocol {
+    #[default]
+    Seedlink,
+    Fdsn,
+    Winston,
+    Earthworm,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_poll_secs() -> u64 {
+    10
+}
+
+/// Configurable data source supporting SeedLink, FDSN Web Services, Winston
+/// Wave Server (WWS), and Earthworm WaveServerV. Multiple sources may be
+/// enabled simultaneously via [`EngineCommand::ConnectSources`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataSourceConfig {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub protocol: SourceProtocol,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Endpoint: `host:port` for SeedLink / Winston / Earthworm, or base URL for FDSN.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Optional paired FDSN base URL for StationXML metadata and archive backfill.
+    #[serde(default)]
+    pub fdsn: String,
+    /// Legacy Taiwan discovery flag (`TW.*.*.BH?` + `IU.TATO.00.BH?`, with fallback).
+    #[serde(default)]
+    pub discover_taiwan: bool,
+    /// Comma/space-separated NSLC wildcard filter (e.g. `TW.*.*.BH?, IU.TATO.00.BH?`).
+    #[serde(default)]
+    pub filter: String,
+    /// Live poll interval in seconds for FDSN / Winston / Earthworm sources.
+    #[serde(default = "default_poll_secs")]
+    pub poll_secs: u64,
+    /// Explicit initial stream subscription (used when neither discovery nor filter is set).
+    #[serde(default)]
+    pub streams: Vec<Nslc>,
+}
+
+impl DataSourceConfig {
+    /// EarthScope ring server and FDSN, with Taiwan discovery.
+    pub fn taiwan() -> Self {
+        Self {
+            id: "earthscope-tw".into(),
+            name: "EarthScope".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: qn_net::DEFAULT_SEEDLINK.into(),
+            fdsn: qn_net::EARTHSCOPE_FDSN.into(),
+            discover_taiwan: true,
+            filter: "TW.*.*.BH?, IU.TATO.00.BH?".into(),
+            poll_secs: 10,
+            streams: Vec::new(),
+        }
+    }
+
+    /// Effective FDSN base URL (either the primary endpoint for FDSN protocol,
+    /// or the optional paired FDSN URL for SeedLink/Winston/Earthworm).
+    pub fn effective_fdsn(&self) -> Option<&str> {
+        let raw = match self.protocol {
+            SourceProtocol::Fdsn => {
+                if !self.endpoint.trim().is_empty() {
+                    self.endpoint.trim()
+                } else {
+                    self.fdsn.trim()
+                }
+            }
+            _ => self.fdsn.trim(),
+        };
+        (!raw.is_empty()).then_some(raw)
+    }
+
+    /// Effective TCP `host:port` endpoint for SeedLink / Winston / Earthworm.
+    pub fn effective_host(&self) -> String {
+        let raw = self
+            .endpoint
+            .trim()
+            .trim_start_matches("seedlink://")
+            .trim_start_matches("slink://")
+            .trim_start_matches("wws://")
+            .trim_start_matches("winston://")
+            .trim_start_matches("earthworm://")
+            .trim_start_matches("ew://");
+        if raw.is_empty() || raw.contains(':') {
+            raw.to_string()
+        } else {
+            let port = match self.protocol {
+                SourceProtocol::Seedlink => 18000,
+                SourceProtocol::Winston | SourceProtocol::Earthworm => {
+                    qn_net::DEFAULT_WAVESERVER_PORT
+                }
+                SourceProtocol::Fdsn => return raw.to_string(),
+            };
+            format!("{raw}:{port}")
+        }
+    }
+}
+
+impl From<SourceConfig> for DataSourceConfig {
+    fn from(src: SourceConfig) -> Self {
+        let id = src
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        Self {
+            id,
+            name: src.name,
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: src.seedlink,
+            fdsn: src.fdsn,
+            discover_taiwan: src.discover_taiwan,
+            filter: String::new(),
+            poll_secs: 10,
+            streams: src.streams,
+        }
+    }
+}
+
+/// Per-source connection status reported to the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SourceStatusView {
+    pub id: String,
+    pub name: String,
+    pub protocol: SourceProtocol,
+    pub endpoint: String,
+    pub phase: String,
+    pub detail: String,
+    pub channels: usize,
+}
+
+/// Result of a one-shot connection test for any supported protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SourceTestResult {
+    pub ok: bool,
+    pub protocol: SourceProtocol,
+    pub endpoint: String,
+    pub channels: usize,
+    pub stations: usize,
+    pub detail: String,
+}
+
+/// Tests reachability of a [`DataSourceConfig`] and counts matching streams/stations.
+pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> SourceTestResult {
+    let filter = StreamFilter::parse(&src.filter);
+    match src.protocol {
+        SourceProtocol::Seedlink => {
+            let host = src.effective_host();
+            if host.is_empty() {
+                return SourceTestResult {
+                    ok: false,
+                    protocol: src.protocol,
+                    endpoint: host,
+                    channels: 0,
+                    stations: 0,
+                    detail: "empty SeedLink host".into(),
+                };
+            }
+            match qn_net::list_streams(&host, timeout) {
+                Ok(list) => {
+                    let matched: Vec<Nslc> = list
+                        .iter()
+                        .filter(|s| s.kind == 'D' || s.kind == '\0')
+                        .map(|s| s.nslc())
+                        .filter(|n| {
+                            if !filter.is_empty() {
+                                filter.matches(n)
+                            } else if src.discover_taiwan {
+                                is_taiwan_stream(n)
+                            } else {
+                                true
+                            }
+                        })
+                        .collect();
+                    let stations: BTreeSet<StationId> =
+                        matched.iter().map(Nslc::station_id).collect();
+                    SourceTestResult {
+                        ok: true,
+                        protocol: src.protocol,
+                        endpoint: host,
+                        channels: matched.len(),
+                        stations: stations.len(),
+                        detail: format!(
+                            "SeedLink OK ({} matched / {} total streams)",
+                            matched.len(),
+                            list.len()
+                        ),
+                    }
+                }
+                Err(err) => SourceTestResult {
+                    ok: false,
+                    protocol: src.protocol,
+                    endpoint: host,
+                    channels: 0,
+                    stations: 0,
+                    detail: err.to_string(),
+                },
+            }
+        }
+        SourceProtocol::Fdsn => {
+            let Some(url) = src.effective_fdsn() else {
+                return SourceTestResult {
+                    ok: false,
+                    protocol: src.protocol,
+                    endpoint: String::new(),
+                    channels: 0,
+                    stations: 0,
+                    detail: "empty FDSN base URL".into(),
+                };
+            };
+            let client = FdsnClient::new(url).with_timeout(timeout);
+            let queries = if filter.is_empty() {
+                vec![StationQuery {
+                    network: Some("TW".into()),
+                    channel: Some("BH?".into()),
+                    ..Default::default()
+                }]
+            } else {
+                filter.to_station_queries()
+            };
+            let mut stations = Vec::new();
+            for q in &queries {
+                match client.stations(q) {
+                    Ok(mut found) => stations.append(&mut found),
+                    Err(err) => {
+                        return SourceTestResult {
+                            ok: false,
+                            protocol: src.protocol,
+                            endpoint: url.to_string(),
+                            channels: 0,
+                            stations: 0,
+                            detail: err.to_string(),
+                        };
+                    }
+                }
+            }
+            let channels: usize = stations.iter().map(|s| s.channels.len()).sum();
+            SourceTestResult {
+                ok: true,
+                protocol: src.protocol,
+                endpoint: url.to_string(),
+                channels,
+                stations: stations.len(),
+                detail: format!(
+                    "FDSN OK ({} stations, {} channels)",
+                    stations.len(),
+                    channels
+                ),
+            }
+        }
+        SourceProtocol::Winston | SourceProtocol::Earthworm => {
+            let host = src.effective_host();
+            if host.is_empty() {
+                return SourceTestResult {
+                    ok: false,
+                    protocol: src.protocol,
+                    endpoint: host,
+                    channels: 0,
+                    stations: 0,
+                    detail: "empty WaveServer host".into(),
+                };
+            }
+            let client = WaveServerClient::new(&host).with_timeout(timeout);
+            match client.menu() {
+                Ok(entries) => {
+                    let matched: Vec<Nslc> = entries
+                        .iter()
+                        .map(|e| e.nslc.clone())
+                        .filter(|n| filter.is_empty() || filter.matches(n))
+                        .collect();
+                    let stations: BTreeSet<StationId> =
+                        matched.iter().map(Nslc::station_id).collect();
+                    SourceTestResult {
+                        ok: true,
+                        protocol: src.protocol,
+                        endpoint: host,
+                        channels: matched.len(),
+                        stations: stations.len(),
+                        detail: format!(
+                            "{} OK ({} matched / {} total channels)",
+                            if src.protocol == SourceProtocol::Winston {
+                                "Winston"
+                            } else {
+                                "WaveServerV"
+                            },
+                            matched.len(),
+                            entries.len()
+                        ),
+                    }
+                }
+                Err(err) => SourceTestResult {
+                    ok: false,
+                    protocol: src.protocol,
+                    endpoint: host,
+                    channels: 0,
+                    stations: 0,
+                    detail: err.to_string(),
+                },
+            }
+        }
     }
 }
 
@@ -211,8 +534,10 @@ impl Default for EngineConfig {
 /// What the app asks the engine to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
-    /// Connect this source. An existing source is disconnected first.
+    /// Connect this source. Existing sources are disconnected first.
     Connect(SourceConfig),
+    /// Connect one or more data sources concurrently (SeedLink, FDSN, Winston, Earthworm).
+    ConnectSources(Vec<DataSourceConfig>),
     Disconnect,
     /// Add channels to the subscription and restart SeedLink, resuming sequences.
     Subscribe(Vec<Nslc>),
@@ -373,10 +698,12 @@ pub enum EngineCommand {
         append: bool,
         fallback_stations: Vec<Station>,
     },
-    /// Fetch historical 3-C waveforms from an FDSN server for `[t0, t1]`
-    /// (up to 6 hours) in History mode, without opening a live SeedLink stream.
+    /// Fetch historical 3-C waveforms from an FDSN / Winston / Earthworm server
+    /// for `[t0, t1]` (up to 6 hours) in History mode, without opening a live stream.
     FetchHistory {
         fdsn_url: Option<String>,
+        protocol: Option<SourceProtocol>,
+        filter: Option<String>,
         t0: Epoch,
         t1: Epoch,
         channels: Vec<Nslc>,
@@ -484,6 +811,8 @@ pub enum EngineEvent {
         phase: LinkPhase,
         detail: String,
     },
+    /// Per-source connection status across all configured data sources.
+    SourcesStatus(Vec<SourceStatusView>),
     StationsUpdated {
         stations: Vec<Station>,
     },
@@ -819,21 +1148,57 @@ enum Msg {
     },
 }
 
+const MAX_AUTO_DISCOVER_CHANNELS: usize = 120;
+const MAX_POLL_CHANNELS: usize = 24;
+
+fn link_phase_str(phase: LinkPhase) -> &'static str {
+    match phase {
+        LinkPhase::Connecting => "connecting",
+        LinkPhase::Connected => "connected",
+        LinkPhase::Reconnecting => "reconnecting",
+        LinkPhase::Error => "error",
+        LinkPhase::Disconnected => "disconnected",
+    }
+}
+
+#[derive(Clone)]
+enum ArchiveClient {
+    Fdsn(FdsnClient),
+    WaveServer(WaveServerClient),
+}
+
 enum Job {
     Fetch {
         id: u64,
         client: Box<FdsnClient>,
         reqs: Vec<DataRequest>,
     },
+    FetchWaveServer {
+        id: u64,
+        client: WaveServerClient,
+        nslcs: Vec<Nslc>,
+        t0: Epoch,
+        t1: Epoch,
+    },
     Stations {
         generation: u64,
+        source_idx: usize,
         client: Box<FdsnClient>,
         query: StationQuery,
     },
     Discover {
         generation: u64,
-        server: String,
+        source_idx: usize,
+        config: DataSourceConfig,
         timeout: Duration,
+    },
+    PollSource {
+        generation: u64,
+        source_idx: usize,
+        client: ArchiveClient,
+        nslcs: Vec<Nslc>,
+        t0: Epoch,
+        t1: Epoch,
     },
     Catalog {
         id: u64,
@@ -842,11 +1207,13 @@ enum Job {
     },
     HistoryFetch {
         seq: u64,
-        client: Box<FdsnClient>,
+        protocol: SourceProtocol,
+        endpoint: String,
+        filter: String,
+        timeout: Duration,
         t0: Epoch,
         t1: Epoch,
-        reqs: Vec<DataRequest>,
-        station_query: Option<StationQuery>,
+        channels: Vec<Nslc>,
         fallback_stations: Vec<Station>,
     },
 }
@@ -928,11 +1295,21 @@ enum JobOut {
     },
     Stations {
         generation: u64,
+        source_idx: usize,
         result: Result<Vec<Station>, String>,
     },
     Discover {
         generation: u64,
-        result: Result<Vec<StreamInfo>, String>,
+        source_idx: usize,
+        streams: Vec<Nslc>,
+        stations: Vec<Station>,
+        warning: Option<String>,
+        error: Option<String>,
+    },
+    PollSource {
+        generation: u64,
+        source_idx: usize,
+        result: Result<Vec<Trace>, String>,
     },
     Catalog {
         id: u64,
@@ -948,6 +1325,190 @@ enum JobOut {
     },
 }
 
+fn is_broadband_or_short(cha: &str) -> bool {
+    let bytes = cha.as_bytes();
+    bytes.len() == 3
+        && matches!(bytes[0], b'B' | b'H' | b'E' | b'S')
+        && matches!(bytes[1], b'H' | b'L' | b'N')
+}
+
+fn discover_source_streams(
+    config: &DataSourceConfig,
+    timeout: Duration,
+) -> (Vec<Nslc>, Vec<Station>, Option<String>, Option<String>) {
+    let filter = StreamFilter::parse(&config.filter);
+    match config.protocol {
+        SourceProtocol::Seedlink => {
+            let host = config.effective_host();
+            if host.is_empty() {
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some("empty SeedLink host".into()),
+                );
+            }
+            match qn_net::list_streams(&host, timeout) {
+                Ok(list) => {
+                    let mut streams: Vec<Nslc> = list
+                        .iter()
+                        .filter(|s| s.kind == 'D' || s.kind == '\0')
+                        .map(|s| s.nslc())
+                        .filter(|n| {
+                            if !filter.is_empty() {
+                                filter.matches(n)
+                            } else if config.discover_taiwan {
+                                is_taiwan_stream(n)
+                            } else {
+                                is_broadband_or_short(&n.cha)
+                            }
+                        })
+                        .collect();
+                    if streams.is_empty() && !filter.is_empty() {
+                        streams = filter.exact_nslcs();
+                    }
+                    sort_unique(&mut streams);
+                    if filter.is_empty()
+                        && !config.discover_taiwan
+                        && streams.len() > MAX_AUTO_DISCOVER_CHANNELS
+                    {
+                        streams.truncate(MAX_AUTO_DISCOVER_CHANNELS);
+                    }
+                    if streams.is_empty() {
+                        let msg = if config.discover_taiwan && filter.is_empty() {
+                            "discovery returned no Taiwan streams".to_string()
+                        } else {
+                            format!("{}: no matching streams found", config.name)
+                        };
+                        (Vec::new(), Vec::new(), None, Some(msg))
+                    } else {
+                        (streams, Vec::new(), None, None)
+                    }
+                }
+                Err(err) => {
+                    let exact = filter.exact_nslcs();
+                    if !exact.is_empty() {
+                        let warn = format!(
+                            "{}: INFO STREAMS failed ({err}); subscribing explicit filter channels",
+                            config.name
+                        );
+                        (exact, Vec::new(), Some(warn), None)
+                    } else if config.discover_taiwan {
+                        let warn =
+                            format!("INFO STREAMS failed ({err}); using the fallback station list");
+                        (taiwan_fallback_streams(), Vec::new(), Some(warn), None)
+                    } else {
+                        (Vec::new(), Vec::new(), None, Some(format!("{host}: {err}")))
+                    }
+                }
+            }
+        }
+        SourceProtocol::Fdsn => {
+            let Some(url) = config.effective_fdsn() else {
+                return (Vec::new(), Vec::new(), None, Some("empty FDSN URL".into()));
+            };
+            let client = FdsnClient::new(url).with_timeout(timeout);
+            let queries = if filter.is_empty() {
+                vec![StationQuery {
+                    network: Some("TW".into()),
+                    channel: Some("BH?".into()),
+                    ..Default::default()
+                }]
+            } else {
+                filter.to_station_queries()
+            };
+            let mut stations = Vec::new();
+            for q in &queries {
+                match client.stations(q) {
+                    Ok(mut found) => stations.append(&mut found),
+                    Err(err) => {
+                        return (Vec::new(), Vec::new(), None, Some(format!("{url}: {err}")));
+                    }
+                }
+            }
+            let mut streams = Vec::new();
+            for st in &stations {
+                for ch in &st.channels {
+                    let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
+                    if filter.is_empty() || filter.matches(&nslc) {
+                        streams.push(nslc);
+                    }
+                }
+            }
+            sort_unique(&mut streams);
+            if streams.len() > MAX_AUTO_DISCOVER_CHANNELS {
+                streams.truncate(MAX_AUTO_DISCOVER_CHANNELS);
+            }
+            if streams.is_empty() {
+                let exact = filter.exact_nslcs();
+                if !exact.is_empty() {
+                    return (exact, stations, None, None);
+                }
+                return (
+                    Vec::new(),
+                    stations,
+                    None,
+                    Some(format!(
+                        "{}: FDSN returned no matching channels",
+                        config.name
+                    )),
+                );
+            }
+            (streams, stations, None, None)
+        }
+        SourceProtocol::Winston | SourceProtocol::Earthworm => {
+            let host = config.effective_host();
+            if host.is_empty() {
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some("empty WaveServer host".into()),
+                );
+            }
+            let client = WaveServerClient::new(&host).with_timeout(timeout);
+            let entries = match client.menu() {
+                Ok(entries) => entries,
+                Err(err) => {
+                    return (Vec::new(), Vec::new(), None, Some(format!("{host}: {err}")));
+                }
+            };
+            let mut streams: Vec<Nslc> = entries
+                .into_iter()
+                .map(|e| e.nslc)
+                .filter(|n| {
+                    if !filter.is_empty() {
+                        filter.matches(n)
+                    } else {
+                        is_broadband_or_short(&n.cha)
+                    }
+                })
+                .collect();
+            sort_unique(&mut streams);
+            if streams.len() > MAX_AUTO_DISCOVER_CHANNELS {
+                streams.truncate(MAX_AUTO_DISCOVER_CHANNELS);
+            }
+            let stations = if config.protocol == SourceProtocol::Winston {
+                client.winston_channels().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if streams.is_empty() {
+                return (
+                    Vec::new(),
+                    stations,
+                    None,
+                    Some(format!(
+                        "{}: WaveServer returned no matching channels",
+                        config.name
+                    )),
+                );
+            }
+            (streams, stations, None, None)
+        }
+    }
+}
+
 fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
     while let Ok(job) = rx.recv() {
         let out = match job {
@@ -955,46 +1516,227 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                 id,
                 result: client.dataselect(&reqs).map_err(|e| e.to_string()),
             },
+            Job::FetchWaveServer {
+                id,
+                client,
+                nslcs,
+                t0,
+                t1,
+            } => {
+                let mut all = Vec::new();
+                let mut last_err = None;
+                for nslc in &nslcs {
+                    match client.get_raw(nslc, t0, t1) {
+                        Ok(mut traces) => all.append(&mut traces),
+                        Err(err) => last_err = Some(err.to_string()),
+                    }
+                }
+                let result = if all.is_empty() {
+                    match last_err {
+                        Some(err) => Err(err),
+                        None => Ok(all),
+                    }
+                } else {
+                    Ok(all)
+                };
+                JobOut::Fetch { id, result }
+            }
             Job::Stations {
                 generation,
+                source_idx,
                 client,
                 query,
             } => JobOut::Stations {
                 generation,
+                source_idx,
                 result: client.stations(&query).map_err(|e| e.to_string()),
             },
             Job::Discover {
                 generation,
-                server,
+                source_idx,
+                config,
                 timeout,
-            } => JobOut::Discover {
+            } => {
+                let (streams, stations, warning, error) = discover_source_streams(&config, timeout);
+                JobOut::Discover {
+                    generation,
+                    source_idx,
+                    streams,
+                    stations,
+                    warning,
+                    error,
+                }
+            }
+            Job::PollSource {
                 generation,
-                result: qn_net::list_streams(&server, timeout).map_err(|e| e.to_string()),
-            },
+                source_idx,
+                client,
+                nslcs,
+                t0,
+                t1,
+            } => {
+                let result = match client {
+                    ArchiveClient::Fdsn(c) => {
+                        let reqs: Vec<DataRequest> = nslcs
+                            .iter()
+                            .map(|n| DataRequest::from_nslc(n, t0, t1))
+                            .collect();
+                        c.dataselect(&reqs).map_err(|e| e.to_string())
+                    }
+                    ArchiveClient::WaveServer(c) => {
+                        let mut all = Vec::new();
+                        let mut last_err = None;
+                        for nslc in &nslcs {
+                            match c.get_raw(nslc, t0, t1) {
+                                Ok(mut traces) => all.append(&mut traces),
+                                Err(err) => last_err = Some(err.to_string()),
+                            }
+                        }
+                        if all.is_empty() {
+                            match last_err {
+                                Some(err) => Err(err),
+                                None => Ok(all),
+                            }
+                        } else {
+                            Ok(all)
+                        }
+                    }
+                };
+                JobOut::PollSource {
+                    generation,
+                    source_idx,
+                    result,
+                }
+            }
             Job::Catalog { id, client, query } => JobOut::Catalog {
                 id,
                 result: client.events(&query).map_err(|err| err.to_string()),
             },
             Job::HistoryFetch {
                 seq,
-                client,
+                protocol,
+                endpoint,
+                filter,
+                timeout,
                 t0,
                 t1,
-                reqs,
-                station_query,
+                channels,
                 fallback_stations,
             } => {
-                let traces = client.dataselect(&reqs).map_err(|err| err.to_string());
-                let stations = station_query
-                    .and_then(|q| client.stations(&q).ok())
-                    .unwrap_or_default();
-                JobOut::HistoryFetch {
-                    seq,
-                    t0,
-                    t1,
-                    traces,
-                    stations,
-                    fallback_stations,
+                const HISTORY_MARGIN_S: f64 = 30.0;
+                match protocol {
+                    SourceProtocol::Winston | SourceProtocol::Earthworm => {
+                        let client = WaveServerClient::new(&endpoint).with_timeout(timeout);
+                        let sf = StreamFilter::parse(&filter);
+                        let list = if !channels.is_empty() {
+                            channels
+                        } else {
+                            match client.menu() {
+                                Ok(entries) => {
+                                    let mut found: Vec<Nslc> = entries
+                                        .into_iter()
+                                        .map(|e| e.nslc)
+                                        .filter(|n| {
+                                            if !sf.is_empty() {
+                                                sf.matches(n)
+                                            } else {
+                                                is_broadband_or_short(&n.cha)
+                                            }
+                                        })
+                                        .collect();
+                                    sort_unique(&mut found);
+                                    found.truncate(60);
+                                    found
+                                }
+                                Err(_) => sf.exact_nslcs(),
+                            }
+                        };
+                        let mut all = Vec::new();
+                        let mut last_err = None;
+                        for n in &list {
+                            match client.get_raw(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S) {
+                                Ok(mut traces) => all.append(&mut traces),
+                                Err(err) => last_err = Some(err.to_string()),
+                            }
+                        }
+                        let traces = if all.is_empty() {
+                            match last_err {
+                                Some(err) => Err(err),
+                                None => Ok(all),
+                            }
+                        } else {
+                            Ok(all)
+                        };
+                        let stations = if protocol == SourceProtocol::Winston {
+                            client.winston_channels().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        JobOut::HistoryFetch {
+                            seq,
+                            t0,
+                            t1,
+                            traces,
+                            stations,
+                            fallback_stations,
+                        }
+                    }
+                    SourceProtocol::Fdsn | SourceProtocol::Seedlink => {
+                        let client = FdsnClient::new(&endpoint).with_timeout(timeout);
+                        let sf = StreamFilter::parse(&filter);
+                        let mut stations = Vec::new();
+                        let list = if !channels.is_empty() {
+                            channels
+                        } else if !sf.is_empty() {
+                            let mut discovered = Vec::new();
+                            for q in sf.to_station_queries() {
+                                if let Ok(mut found) = client.stations(&q) {
+                                    for st in &found {
+                                        for ch in &st.channels {
+                                            let n =
+                                                Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
+                                            if sf.matches(&n) {
+                                                discovered.push(n);
+                                            }
+                                        }
+                                    }
+                                    stations.append(&mut found);
+                                }
+                            }
+                            if discovered.is_empty() {
+                                discovered = sf.exact_nslcs();
+                            }
+                            sort_unique(&mut discovered);
+                            discovered.truncate(60);
+                            discovered
+                        } else {
+                            taiwan_fallback_streams()
+                        };
+                        let reqs: Vec<DataRequest> = list
+                            .iter()
+                            .map(|n| {
+                                DataRequest::from_nslc(
+                                    n,
+                                    t0 - HISTORY_MARGIN_S,
+                                    t1 + HISTORY_MARGIN_S,
+                                )
+                            })
+                            .collect();
+                        let traces = client.dataselect(&reqs).map_err(|err| err.to_string());
+                        if stations.is_empty()
+                            && let Some(q) = station_query_for(&list)
+                        {
+                            stations = client.stations(&q).unwrap_or_default();
+                        }
+                        JobOut::HistoryFetch {
+                            seq,
+                            t0,
+                            t1,
+                            traces,
+                            stations,
+                            fallback_stations,
+                        }
+                    }
                 }
             }
         };
@@ -1058,6 +1800,50 @@ impl CatalogState {
     }
 }
 
+struct ActiveSource {
+    config: DataSourceConfig,
+    phase: LinkPhase,
+    detail: String,
+    subscribed: Vec<Nslc>,
+    resume: HashMap<StationId, u32>,
+    link: Option<SeedLinkHandle>,
+    link_finished: bool,
+    fdsn_client: Option<FdsnClient>,
+    ws_client: Option<WaveServerClient>,
+    stations: Vec<Station>,
+    stations_pending: bool,
+    last_poll: Option<Instant>,
+    poll_in_flight: bool,
+}
+
+impl ActiveSource {
+    fn status_view(&self) -> SourceStatusView {
+        let endpoint = match self.config.protocol {
+            SourceProtocol::Fdsn => self.config.effective_fdsn().unwrap_or("").to_string(),
+            _ => self.config.effective_host(),
+        };
+        SourceStatusView {
+            id: self.config.id.clone(),
+            name: self.config.name.clone(),
+            protocol: self.config.protocol,
+            endpoint,
+            phase: link_phase_str(self.phase).to_string(),
+            detail: self.detail.clone(),
+            channels: self.subscribed.len(),
+        }
+    }
+
+    fn archive_client(&self) -> Option<ArchiveClient> {
+        if let Some(c) = &self.fdsn_client {
+            Some(ArchiveClient::Fdsn(c.clone()))
+        } else {
+            self.ws_client
+                .as_ref()
+                .map(|c| ArchiveClient::WaveServer(c.clone()))
+        }
+    }
+}
+
 struct Actor {
     cfg: EngineConfig,
     clock: Arc<dyn EngineClock>,
@@ -1080,17 +1866,13 @@ struct Actor {
     progress_dirty: bool,
     last_stats_now: Option<Epoch>,
     last_evict_now: Option<Epoch>,
-    source: Option<SourceConfig>,
+    sources: Vec<ActiveSource>,
     generation: u64,
     subscribed: Vec<Nslc>,
-    resume: HashMap<StationId, u32>,
-    link: Option<SeedLinkHandle>,
-    link_finished: bool,
     phase: LinkPhase,
-    client: Option<FdsnClient>,
     dirty: BTreeSet<Nslc>,
     coverage_dirty: bool,
-    /// Arrival times of recent SeedLink packets.
+    /// Arrival times of recent live packets.
     packets: VecDeque<Epoch>,
     requests_issued: u64,
     max_request_end: Option<Epoch>,
@@ -1155,14 +1937,10 @@ impl Actor {
             progress_dirty: false,
             last_stats_now: None,
             last_evict_now: None,
-            source: None,
+            sources: Vec::new(),
             generation: 0,
             subscribed: Vec::new(),
-            resume: HashMap::new(),
-            link: None,
-            link_finished: false,
             phase: LinkPhase::Disconnected,
-            client: None,
             dirty: BTreeSet::new(),
             coverage_dirty: false,
             packets: VecDeque::new(),
@@ -1232,35 +2010,53 @@ impl Actor {
             while let Ok(out) = self.monitor_rx.try_recv() {
                 self.on_monitor(out);
             }
-            if let Some(rx) = self.link.as_ref().map(|h| h.events.clone()) {
-                let mut sta_triggered = false;
+            let mut sta_triggered = false;
+            let link_rxs: Vec<(usize, Receiver<SeedLinkEvent>)> = self
+                .sources
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.link.as_ref().map(|h| (i, h.events.clone())))
+                .collect();
+            for (idx, rx) in &link_rxs {
                 while let Ok(ev) = rx.try_recv() {
-                    if self.on_seedlink(ev) {
+                    if self.on_seedlink(*idx, ev) {
                         sta_triggered = true;
                     }
                 }
-                if sta_triggered {
-                    self.pump_monitor();
+            }
+            if sta_triggered {
+                self.pump_monitor();
+            }
+            for idx in 0..self.sources.len() {
+                if self.sources[idx]
+                    .link
+                    .as_ref()
+                    .is_some_and(|h| h.is_finished())
+                {
+                    self.sources[idx].link_finished = true;
                 }
-            }
-            if self.link.as_ref().is_some_and(|h| h.is_finished()) {
-                self.link_finished = true;
-            }
-            if self.link_finished {
-                self.reap_link();
+                if self.sources[idx].link_finished {
+                    self.reap_source_link(idx);
+                }
             }
             if Instant::now() >= next_tick {
                 self.on_tick();
                 next_tick = Instant::now() + self.tick_period();
             }
             let wait = next_tick.saturating_duration_since(Instant::now());
-            let link_rx = self.link.as_ref().map(|h| h.events.clone());
+            let active_rxs: Vec<Receiver<SeedLinkEvent>> = self
+                .sources
+                .iter()
+                .filter_map(|s| s.link.as_ref().map(|h| h.events.clone()))
+                .collect();
             let monitor_rx = self.monitor_rx.clone();
             let mut sel = crossbeam_channel::Select::new();
             let _cmd = sel.recv(&cmd_rx);
             let _job = sel.recv(&done_rx);
             let _monitor = sel.recv(&monitor_rx);
-            let _link = link_rx.as_ref().map(|rx| sel.recv(rx));
+            for rx in &active_rxs {
+                sel.recv(rx);
+            }
             let _ = sel.ready_timeout(wait);
         }
         self.shutdown_threads(done_rx);
@@ -1323,7 +2119,8 @@ impl Actor {
 
     fn on_command(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::Connect(src) => self.connect(src),
+            EngineCommand::Connect(src) => self.connect_sources(vec![src.into()]),
+            EngineCommand::ConnectSources(list) => self.connect_sources(list),
             EngineCommand::Disconnect => self.disconnect(),
             EngineCommand::Subscribe(nslcs) => self.subscribe(nslcs),
             EngineCommand::Unsubscribe(nslcs) => self.unsubscribe(&nslcs),
@@ -1450,24 +2247,34 @@ impl Actor {
             } => self.load_mseed(paths, append, fallback_stations),
             EngineCommand::FetchHistory {
                 fdsn_url,
+                protocol,
+                filter,
                 t0,
                 t1,
                 channels,
                 fallback_stations,
-            } => self.fetch_history(fdsn_url, t0, t1, channels, fallback_stations),
+            } => self.fetch_history(
+                fdsn_url,
+                protocol,
+                filter,
+                t0,
+                t1,
+                channels,
+                fallback_stations,
+            ),
             EngineCommand::Shutdown => self.quit = true,
         }
     }
 
-    fn connect(&mut self, src: SourceConfig) {
-        let old = self.source.as_ref().map(|s| s.name.clone());
-        self.stop_link();
-        self.resume.clear();
-        if let Some(name) = old {
+    fn connect_sources(&mut self, list: Vec<DataSourceConfig>) {
+        let old_name = self.aggregate_source_name();
+        self.stop_all_links();
+        if let Some(name) = old_name {
             self.phase = LinkPhase::Disconnected;
             self.emit_status(&name, String::new());
         }
         self.generation = self.generation.wrapping_add(1);
+        self.sources.clear();
         self.subscribed.clear();
         self.stations.clear();
         self.stations_pending = false;
@@ -1475,36 +2282,96 @@ impl Actor {
         self.monitor.reset_schedule();
         self.monitor.sta.reset();
         self.store.set_live(Vec::<Nslc>::new());
-        self.client = Some(FdsnClient::new(&src.fdsn).with_timeout(self.cfg.fdsn_timeout));
-        let discover = src.discover_taiwan;
-        let seedlink = src.seedlink.clone();
-        let streams = src.streams.clone();
-        self.source = Some(src);
-        if discover {
-            // The station request follows discovery, so an auto-pick waits for it.
-            self.stations_pending = true;
-            self.phase = LinkPhase::Connecting;
-            self.emit_status_current("discovering streams");
-            let _ = self.jobs.send(Job::Discover {
-                generation: self.generation,
-                server: seedlink,
-                timeout: self.cfg.discover_timeout,
-            });
-        } else {
-            self.subscribed = streams;
-            sort_unique(&mut self.subscribed);
-            self.start_link();
-            self.fetch_stations();
+
+        let enabled: Vec<DataSourceConfig> = list.into_iter().filter(|s| s.enabled).collect();
+        if enabled.is_empty() {
+            self.phase = LinkPhase::Disconnected;
+            self.emit_all_status();
+            return;
         }
+
+        for (idx, mut cfg) in enabled.into_iter().enumerate() {
+            if cfg.id.trim().is_empty() {
+                cfg.id = format!("src-{idx}");
+            }
+            if cfg.poll_secs == 0 {
+                cfg.poll_secs = 10;
+            }
+            let fdsn_client = cfg
+                .effective_fdsn()
+                .map(|url| FdsnClient::new(url).with_timeout(self.cfg.fdsn_timeout));
+            let ws_client = matches!(
+                cfg.protocol,
+                SourceProtocol::Winston | SourceProtocol::Earthworm
+            )
+            .then(|| {
+                let host = cfg.effective_host();
+                (!host.is_empty())
+                    .then(|| WaveServerClient::new(host).with_timeout(self.cfg.fdsn_timeout))
+            })
+            .flatten();
+
+            let needs_discover = match cfg.protocol {
+                SourceProtocol::Seedlink => {
+                    cfg.discover_taiwan || !cfg.filter.trim().is_empty() || cfg.streams.is_empty()
+                }
+                SourceProtocol::Fdsn | SourceProtocol::Winston | SourceProtocol::Earthworm => {
+                    cfg.streams.is_empty()
+                }
+            };
+
+            let explicit = cfg.streams.clone();
+            self.sources.push(ActiveSource {
+                config: cfg.clone(),
+                phase: LinkPhase::Connecting,
+                detail: if needs_discover {
+                    "discovering streams".into()
+                } else {
+                    String::new()
+                },
+                subscribed: Vec::new(),
+                resume: HashMap::new(),
+                link: None,
+                link_finished: false,
+                fdsn_client,
+                ws_client,
+                stations: Vec::new(),
+                stations_pending: needs_discover,
+                last_poll: None,
+                poll_in_flight: false,
+            });
+
+            if needs_discover {
+                let _ = self.jobs.send(Job::Discover {
+                    generation: self.generation,
+                    source_idx: idx,
+                    config: cfg,
+                    timeout: self.cfg.discover_timeout,
+                });
+            } else {
+                self.sources[idx].subscribed = explicit;
+                sort_unique(&mut self.sources[idx].subscribed);
+                self.rebuild_subscribed();
+                if self.sources[idx].config.protocol == SourceProtocol::Seedlink {
+                    self.start_source_link(idx);
+                } else {
+                    self.sources[idx].phase = LinkPhase::Connected;
+                    self.sources[idx].detail.clear();
+                }
+                self.fetch_source_stations(idx);
+            }
+        }
+
+        self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+        self.emit_all_status();
     }
 
     fn load_mseed(&mut self, paths: Vec<PathBuf>, append: bool, fallback_stations: Vec<Station>) {
         if paths.is_empty() {
             return;
         }
-        self.stop_link();
-        self.client = None;
-        self.source = None;
+        self.stop_all_links();
+        self.sources.clear();
         self.offline_mode = true;
         self.store.set_offline(true);
         self.store.set_live(Vec::<Nslc>::new());
@@ -1619,16 +2486,18 @@ impl Actor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_history(
         &mut self,
         fdsn_url: Option<String>,
+        protocol: Option<SourceProtocol>,
+        filter: Option<String>,
         t0: Epoch,
         t1: Epoch,
         channels: Vec<Nslc>,
         fallback_stations: Vec<Station>,
     ) {
         const HISTORY_MAX_S: f64 = 6.0 * 3600.0;
-        const HISTORY_MARGIN_S: f64 = 30.0;
 
         if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
             self.emit(EngineEvent::HistoryState(HistoryView {
@@ -1653,27 +2522,18 @@ impl Actor {
             return;
         }
 
-        self.stop_link();
+        self.stop_all_links();
         self.offline_mode = true;
         self.store.set_offline(true);
         self.store.set_live(Vec::<Nslc>::new());
         self.abandon_job();
 
-        let base = fdsn_url
+        let protocol = protocol.unwrap_or(SourceProtocol::Fdsn);
+        let endpoint = fdsn_url
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| SourceConfig::taiwan().fdsn);
-        let client =
-            FdsnClient::new(&base).with_timeout(self.cfg.fdsn_timeout.max(Duration::from_secs(60)));
-        let list = if channels.is_empty() {
-            taiwan_fallback_streams()
-        } else {
-            channels
-        };
-        let reqs: Vec<DataRequest> = list
-            .iter()
-            .map(|n| DataRequest::from_nslc(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S))
-            .collect();
-        let station_query = station_query_for(&list);
+        let filter = filter.unwrap_or_default();
+        let timeout = self.cfg.fdsn_timeout.max(Duration::from_secs(60));
 
         self.history_seq = self.history_seq.wrapping_add(1);
         let seq = self.history_seq;
@@ -1689,11 +2549,13 @@ impl Actor {
             .jobs
             .send(Job::HistoryFetch {
                 seq,
-                client: Box::new(client),
+                protocol,
+                endpoint,
+                filter,
+                timeout,
                 t0,
                 t1,
-                reqs,
-                station_query,
+                channels,
                 fallback_stations,
             })
             .is_err()
@@ -1809,14 +2671,12 @@ impl Actor {
     }
 
     fn disconnect(&mut self) {
-        let name = self.source.as_ref().map(|s| s.name.clone());
-        self.stop_link();
+        let name = self.aggregate_source_name();
+        self.stop_all_links();
         self.generation = self.generation.wrapping_add(1);
+        self.sources.clear();
         self.subscribed.clear();
         self.store.set_live(Vec::<Nslc>::new());
-        self.resume.clear();
-        self.client = None;
-        self.source = None;
         self.stations_pending = false;
         self.monitor.reset_backfill();
         self.monitor.reset_schedule();
@@ -1826,52 +2686,86 @@ impl Actor {
             self.phase = LinkPhase::Disconnected;
             self.emit_status(&name, String::new());
         }
+        self.emit(EngineEvent::SourcesStatus(Vec::new()));
         self.pump_waiting();
         self.emit_monitor_view(true);
     }
 
     fn subscribe(&mut self, nslcs: Vec<Nslc>) {
+        let Some(first) = self.sources.first_mut() else {
+            return;
+        };
         let mut changed = false;
         for n in nslcs {
-            if !self.subscribed.contains(&n) {
-                self.subscribed.push(n);
+            if !first.subscribed.contains(&n) {
+                first.subscribed.push(n);
                 changed = true;
             }
         }
         if !changed {
             return;
         }
-        sort_unique(&mut self.subscribed);
-        self.store.set_live(self.subscribed.clone());
-        if self.source.is_some() && self.link.is_some() {
-            self.start_link();
+        sort_unique(&mut first.subscribed);
+        self.rebuild_subscribed();
+        if self.sources[0].config.protocol == SourceProtocol::Seedlink
+            && self.sources[0].link.is_some()
+        {
+            self.start_source_link(0);
         }
+        self.emit_all_status();
     }
 
     fn unsubscribe(&mut self, nslcs: &[Nslc]) {
-        let before = self.subscribed.len();
-        self.subscribed.retain(|n| !nslcs.contains(n));
-        if self.subscribed.len() == before {
+        if self.sources.is_empty() {
             return;
         }
-        self.store.set_live(self.subscribed.clone());
-        if self.source.is_none() {
+        let mut changed_indices = Vec::new();
+        for (idx, src) in self.sources.iter_mut().enumerate() {
+            let before = src.subscribed.len();
+            src.subscribed.retain(|n| !nslcs.contains(n));
+            if src.subscribed.len() != before {
+                changed_indices.push(idx);
+            }
+        }
+        if changed_indices.is_empty() {
             return;
         }
-        if self.subscribed.is_empty() {
-            self.stop_link();
-            self.phase = LinkPhase::Disconnected;
-            self.emit_status_current("unsubscribed");
-        } else if self.link.is_some() {
-            self.start_link();
+        self.rebuild_subscribed();
+        for idx in changed_indices {
+            if self.sources[idx].subscribed.is_empty() {
+                self.stop_source_link(idx);
+                self.sources[idx].phase = LinkPhase::Disconnected;
+                self.sources[idx].detail = "unsubscribed".into();
+            } else if self.sources[idx].config.protocol == SourceProtocol::Seedlink
+                && self.sources[idx].link.is_some()
+            {
+                self.start_source_link(idx);
+            }
         }
+        self.emit_all_status();
     }
 
     fn on_job(&mut self, job: JobOut) {
         match job {
             JobOut::Fetch { id, result } => self.on_fetch(id, result),
-            JobOut::Stations { generation, result } => self.on_stations(generation, result),
-            JobOut::Discover { generation, result } => self.on_discover(generation, result),
+            JobOut::Stations {
+                generation,
+                source_idx,
+                result,
+            } => self.on_stations(generation, source_idx, result),
+            JobOut::Discover {
+                generation,
+                source_idx,
+                streams,
+                stations,
+                warning,
+                error,
+            } => self.on_discover(generation, source_idx, streams, stations, warning, error),
+            JobOut::PollSource {
+                generation,
+                source_idx,
+                result,
+            } => self.on_poll_source(generation, source_idx, result),
             JobOut::Catalog { id, result } => self.on_catalog(id, result),
             JobOut::HistoryFetch {
                 seq,
@@ -1910,67 +2804,155 @@ impl Actor {
         self.pump_waiting();
     }
 
-    fn on_stations(&mut self, generation: u64, result: Result<Vec<Station>, String>) {
-        if generation != self.generation {
+    fn on_stations(
+        &mut self,
+        generation: u64,
+        source_idx: usize,
+        result: Result<Vec<Station>, String>,
+    ) {
+        if generation != self.generation || source_idx >= self.sources.len() {
             return;
         }
-        self.stations_pending = false;
+        self.sources[source_idx].stations_pending = false;
+        self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
         match result {
             Ok(stations) => {
-                self.stations = stations.clone();
-                let stations = watchable_stations(stations, &self.subscribed, self.clock.now());
-                self.emit(EngineEvent::StationsUpdated { stations });
+                self.sources[source_idx].stations = stations;
+                self.rebuild_stations();
                 self.refill_catalog_scope();
                 self.emit_monitor_circles(false);
                 if self.session.event().origin.is_some() {
                     self.emit_event();
                 }
             }
-            Err(err) => self.problem(format!("station metadata: {err}")),
+            Err(err) => {
+                let name = self.sources[source_idx].config.name.clone();
+                self.problem(format!("{name} station metadata: {err}"));
+            }
         }
         self.pump_waiting();
         self.pump_monitor();
     }
 
-    fn on_discover(&mut self, generation: u64, result: Result<Vec<StreamInfo>, String>) {
-        if generation != self.generation || self.source.is_none() {
+    fn on_discover(
+        &mut self,
+        generation: u64,
+        source_idx: usize,
+        mut streams: Vec<Nslc>,
+        stations: Vec<Station>,
+        warning: Option<String>,
+        error: Option<String>,
+    ) {
+        if generation != self.generation || source_idx >= self.sources.len() {
             return;
         }
-        let streams = match result {
-            Ok(list) => list
-                .iter()
-                .filter(|s| s.kind == 'D' || s.kind == '\0')
-                .map(StreamInfo::nslc)
-                .filter(is_taiwan_stream)
-                .collect(),
-            Err(err) => {
-                self.problem(format!(
-                    "INFO STREAMS failed ({err}); using the fallback station list"
-                ));
-                taiwan_fallback_streams()
-            }
-        };
-        self.subscribed = streams;
-        sort_unique(&mut self.subscribed);
-        if self.subscribed.is_empty() {
-            self.phase = LinkPhase::Error;
-            self.emit_status_current("discovery returned no Taiwan streams");
-            self.problem("discovery returned no Taiwan streams".into());
-            self.stations_pending = false;
+        if let Some(msg) = warning {
+            self.problem(msg);
+        }
+        if let Some(err) = error {
+            self.sources[source_idx].phase = LinkPhase::Error;
+            self.sources[source_idx].detail = err.clone();
+            self.sources[source_idx].stations_pending = false;
+            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+            self.problem(err);
+            self.emit_all_status();
             self.pump_waiting();
             return;
         }
-        self.start_link();
-        self.fetch_stations();
+        sort_unique(&mut streams);
+        self.sources[source_idx].subscribed = streams;
+        if !stations.is_empty() {
+            self.sources[source_idx].stations = stations;
+        }
+        self.rebuild_subscribed();
+        if self.sources[source_idx].subscribed.is_empty() {
+            self.sources[source_idx].phase = LinkPhase::Error;
+            self.sources[source_idx].detail = "discovery returned no streams".into();
+            self.sources[source_idx].stations_pending = false;
+            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+            self.emit_all_status();
+            self.pump_waiting();
+            return;
+        }
+        match self.sources[source_idx].config.protocol {
+            SourceProtocol::Seedlink => {
+                self.start_source_link(source_idx);
+            }
+            SourceProtocol::Fdsn | SourceProtocol::Winston | SourceProtocol::Earthworm => {
+                self.sources[source_idx].phase = LinkPhase::Connected;
+                self.sources[source_idx].detail.clear();
+                self.sources[source_idx].last_poll = None;
+            }
+        }
+        if self.sources[source_idx].stations.is_empty() {
+            self.fetch_source_stations(source_idx);
+        } else {
+            self.sources[source_idx].stations_pending = false;
+            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+            self.rebuild_stations();
+        }
+        self.emit_all_status();
         self.pump_waiting();
+        self.pump_monitor();
     }
 
-    /// Handles one SeedLink event; returns `true` when live STA/LTA triggered.
-    fn on_seedlink(&mut self, ev: SeedLinkEvent) -> bool {
+    fn on_poll_source(
+        &mut self,
+        generation: u64,
+        source_idx: usize,
+        result: Result<Vec<Trace>, String>,
+    ) {
+        if generation != self.generation || source_idx >= self.sources.len() {
+            return;
+        }
+        self.sources[source_idx].poll_in_flight = false;
+        match result {
+            Ok(traces) => {
+                if self.sources[source_idx].phase != LinkPhase::Connected {
+                    self.sources[source_idx].phase = LinkPhase::Connected;
+                    self.sources[source_idx].detail.clear();
+                    self.emit_all_status();
+                }
+                let now = self.clock.now();
+                let mut sta_triggered = false;
+                for trace in traces {
+                    let nslc = trace.nslc.clone();
+                    let t0 = trace.start;
+                    let t1 = trace.end_exclusive();
+                    self.viewports.note_samples(&nslc, t0, t1);
+                    self.helicorders.note_samples(&nslc, t0, t1);
+                    if self.monitor.observe_live(&trace) {
+                        sta_triggered = true;
+                    }
+                    self.store.insert_live(trace, now);
+                    self.dirty.insert(nslc);
+                    self.coverage_dirty = true;
+                    self.packets.push_back(now);
+                }
+                if sta_triggered {
+                    self.pump_monitor();
+                }
+            }
+            Err(err) => {
+                let name = self.sources[source_idx].config.name.clone();
+                self.sources[source_idx].phase = LinkPhase::Reconnecting;
+                self.sources[source_idx].detail = err.clone();
+                self.problem(format!("{name} poll failed: {err}"));
+                self.emit_all_status();
+            }
+        }
+    }
+
+    /// Handles one SeedLink event for `source_idx`; returns `true` when live STA/LTA triggered.
+    fn on_seedlink(&mut self, source_idx: usize, ev: SeedLinkEvent) -> bool {
+        if source_idx >= self.sources.len() {
+            return false;
+        }
         match ev {
             SeedLinkEvent::Connected { .. } => {
-                self.phase = LinkPhase::Connected;
-                self.emit_status_current(String::new());
+                self.sources[source_idx].phase = LinkPhase::Connected;
+                self.sources[source_idx].detail.clear();
+                self.emit_all_status();
                 false
             }
             SeedLinkEvent::Data(trace) => {
@@ -1988,25 +2970,26 @@ impl Actor {
                 triggered
             }
             SeedLinkEvent::Disconnected { reason } => {
-                self.phase = LinkPhase::Reconnecting;
-                self.emit_status_current(reason);
+                self.sources[source_idx].phase = LinkPhase::Reconnecting;
+                self.sources[source_idx].detail = reason;
+                self.emit_all_status();
                 false
             }
             SeedLinkEvent::Error(message) => {
-                let connection_failure = self
-                    .source
-                    .as_ref()
-                    .is_some_and(|s| message.starts_with(s.seedlink.as_str()))
-                    && self.phase != LinkPhase::Connected;
+                let host = self.sources[source_idx].config.effective_host();
+                let connection_failure = !host.is_empty()
+                    && message.starts_with(host.as_str())
+                    && self.sources[source_idx].phase != LinkPhase::Connected;
                 if connection_failure {
-                    self.phase = LinkPhase::Error;
-                    self.emit_status_current(message.clone());
+                    self.sources[source_idx].phase = LinkPhase::Error;
+                    self.sources[source_idx].detail = message.clone();
+                    self.emit_all_status();
                 }
                 self.problem(message);
                 false
             }
             SeedLinkEvent::Stopped => {
-                self.link_finished = true;
+                self.sources[source_idx].link_finished = true;
                 false
             }
         }
@@ -2043,35 +3026,47 @@ impl Actor {
     fn on_tick(&mut self) {
         let now = self.effective_now();
         self.refresh_viewports(now);
-        if let Some(client) = self.client.clone() {
+        if self.has_archive_client() {
             let reqs = self.store.next_requests(now, &self.cfg.limits);
             if !reqs.is_empty() {
                 self.coverage_dirty = true;
             }
             for req in reqs {
+                let Some(client) = self.client_for_nslcs(&req.nslcs) else {
+                    self.store.fetch_finished(req.id, Err(FetchError), now);
+                    continue;
+                };
                 self.requests_issued += 1;
                 self.max_request_end = Some(match self.max_request_end {
                     Some(end) => end.max(req.t1),
                     None => req.t1,
                 });
-                let data_reqs = req
-                    .nslcs
-                    .iter()
-                    .map(|n| DataRequest::from_nslc(n, req.t0, req.t1))
-                    .collect();
-                if self
-                    .jobs
-                    .send(Job::Fetch {
+                let job = match client {
+                    ArchiveClient::Fdsn(c) => Job::Fetch {
                         id: req.id,
-                        client: Box::new(client.clone()),
-                        reqs: data_reqs,
-                    })
-                    .is_err()
-                {
+                        client: Box::new(c),
+                        reqs: req
+                            .nslcs
+                            .iter()
+                            .map(|n| DataRequest::from_nslc(n, req.t0, req.t1))
+                            .collect(),
+                    },
+                    ArchiveClient::WaveServer(c) => Job::FetchWaveServer {
+                        id: req.id,
+                        client: c,
+                        nslcs: req.nslcs,
+                        t0: req.t0,
+                        t1: req.t1,
+                    },
+                };
+                if self.jobs.send(job).is_err() {
                     self.store.fetch_finished(req.id, Err(FetchError), now);
                     self.problem("archive workers have stopped".into());
                 }
             }
+        }
+        if !self.offline_mode {
+            self.poll_non_seedlink_sources(now);
         }
         let had_data = !self.dirty.is_empty();
         if had_data {
@@ -2158,32 +3153,170 @@ impl Actor {
         }));
     }
 
-    fn start_link(&mut self) {
-        self.stop_link();
-        let Some(src) = self.source.clone() else {
-            return;
-        };
-        if self.subscribed.is_empty() {
-            self.phase = LinkPhase::Error;
-            self.emit_status(&src.name, "no streams".into());
+    fn poll_non_seedlink_sources(&mut self, now: Epoch) {
+        let visible_nslcs: BTreeSet<Nslc> = self
+            .viewport_windows
+            .iter()
+            .map(|w| w.nslc.clone())
+            .collect();
+        for idx in 0..self.sources.len() {
+            let src = &self.sources[idx];
+            if src.config.protocol == SourceProtocol::Seedlink
+                || src.poll_in_flight
+                || src.subscribed.is_empty()
+                || src.phase == LinkPhase::Error
+            {
+                continue;
+            }
+            let interval = Duration::from_secs(src.config.poll_secs.clamp(3, 300));
+            if src.last_poll.is_some_and(|prev| prev.elapsed() < interval) {
+                continue;
+            }
+            let Some(client) = src.archive_client() else {
+                continue;
+            };
+            // Prioritize currently visible channels, then fill up to MAX_POLL_CHANNELS.
+            let mut nslcs: Vec<Nslc> = src
+                .subscribed
+                .iter()
+                .filter(|n| visible_nslcs.contains(*n))
+                .cloned()
+                .collect();
+            for n in &src.subscribed {
+                if nslcs.len() >= MAX_POLL_CHANNELS {
+                    break;
+                }
+                if !nslcs.contains(n) {
+                    nslcs.push(n.clone());
+                }
+            }
+            if nslcs.is_empty() {
+                continue;
+            }
+            let lookback = (src.config.poll_secs.clamp(3, 300) as f64 * 2.5).max(30.0);
+            let t0 = now - lookback;
+            let t1 = now;
+            if self
+                .jobs
+                .send(Job::PollSource {
+                    generation: self.generation,
+                    source_idx: idx,
+                    client,
+                    nslcs,
+                    t0,
+                    t1,
+                })
+                .is_ok()
+            {
+                self.sources[idx].poll_in_flight = true;
+                self.sources[idx].last_poll = Some(Instant::now());
+            }
+        }
+    }
+
+    fn has_archive_client(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|s| s.fdsn_client.is_some() || s.ws_client.is_some())
+    }
+
+    fn primary_fdsn_client(&self) -> Option<FdsnClient> {
+        self.sources.iter().find_map(|s| s.fdsn_client.clone())
+    }
+
+    fn client_for_nslcs(&self, nslcs: &[Nslc]) -> Option<ArchiveClient> {
+        if let Some(first) = nslcs.first()
+            && let Some(client) = self
+                .sources
+                .iter()
+                .find(|s| s.subscribed.contains(first))
+                .and_then(ActiveSource::archive_client)
+        {
+            return Some(client);
+        }
+        self.sources.iter().find_map(ActiveSource::archive_client)
+    }
+
+    fn rebuild_subscribed(&mut self) {
+        let mut all = Vec::new();
+        for src in &self.sources {
+            all.extend(src.subscribed.iter().cloned());
+        }
+        sort_unique(&mut all);
+        self.subscribed = all;
+        self.store.set_live(self.subscribed.clone());
+    }
+
+    fn rebuild_stations(&mut self) {
+        let mut by_id: std::collections::BTreeMap<StationId, Station> =
+            std::collections::BTreeMap::new();
+        for src in &self.sources {
+            for st in &src.stations {
+                by_id
+                    .entry(st.id.clone())
+                    .and_modify(|existing| {
+                        if existing.name.is_empty() || existing.name == existing.id.sta {
+                            existing.name = st.name.clone();
+                        }
+                        for ch in &st.channels {
+                            if !existing
+                                .channels
+                                .iter()
+                                .any(|c| c.loc == ch.loc && c.cha == ch.cha)
+                            {
+                                existing.channels.push(ch.clone());
+                            }
+                        }
+                    })
+                    .or_insert_with(|| st.clone());
+            }
+        }
+        let merged: Vec<Station> = by_id.into_values().collect();
+        self.stations = merged.clone();
+        let watchable = watchable_stations(merged, &self.subscribed, self.clock.now());
+        self.emit(EngineEvent::StationsUpdated {
+            stations: watchable,
+        });
+    }
+
+    fn start_source_link(&mut self, idx: usize) {
+        if idx >= self.sources.len() {
             return;
         }
-        self.store.set_live(self.subscribed.clone());
-        let mut cfg = SeedLinkConfig::new(&src.seedlink, group_streams(&self.subscribed));
-        cfg.resume = self.resume.clone();
+        self.stop_source_link(idx);
+        let src = &mut self.sources[idx];
+        if src.subscribed.is_empty() {
+            src.phase = LinkPhase::Error;
+            src.detail = "no streams".into();
+            self.emit_all_status();
+            return;
+        }
+        let host = src.config.effective_host();
+        if host.is_empty() {
+            src.phase = LinkPhase::Error;
+            src.detail = "empty SeedLink host".into();
+            self.emit_all_status();
+            return;
+        }
+        let mut cfg = SeedLinkConfig::new(&host, group_streams(&src.subscribed));
+        cfg.resume = src.resume.clone();
         cfg.keepalive = self.cfg.seedlink_keepalive;
         cfg.timeout = self.cfg.seedlink_timeout;
         cfg.connect_timeout = self.cfg.connect_timeout;
         cfg.reconnect_min = self.cfg.reconnect_min;
         cfg.reconnect_max = self.cfg.reconnect_max;
-        self.phase = LinkPhase::Connecting;
-        self.emit_status(&src.name, String::new());
-        self.link = Some(qn_net::seedlink::spawn(cfg));
+        src.phase = LinkPhase::Connecting;
+        src.detail.clear();
+        src.link = Some(qn_net::seedlink::spawn(cfg));
+        self.emit_all_status();
     }
 
-    fn stop_link(&mut self) {
-        self.link_finished = false;
-        let Some(handle) = self.link.take() else {
+    fn stop_source_link(&mut self, idx: usize) {
+        if idx >= self.sources.len() {
+            return;
+        }
+        self.sources[idx].link_finished = false;
+        let Some(handle) = self.sources[idx].link.take() else {
             return;
         };
         handle.stop();
@@ -2193,7 +3326,7 @@ impl Actor {
             match events.recv_timeout(Duration::from_millis(20)) {
                 Ok(ev) => {
                     let stopped = matches!(ev, SeedLinkEvent::Stopped);
-                    self.on_seedlink(ev);
+                    self.on_seedlink(idx, ev);
                     if stopped || handle.is_finished() {
                         break;
                     }
@@ -2204,64 +3337,144 @@ impl Actor {
             }
         }
         while let Ok(ev) = events.try_recv() {
-            self.on_seedlink(ev);
+            self.on_seedlink(idx, ev);
         }
         let seqs = handle.sequences();
         handle.join();
-        if !seqs.is_empty() {
-            self.resume = seqs;
+        if !seqs.is_empty() && idx < self.sources.len() {
+            self.sources[idx].resume = seqs;
         }
-        self.link_finished = false;
+        if idx < self.sources.len() {
+            self.sources[idx].link_finished = false;
+        }
     }
 
-    fn reap_link(&mut self) {
-        self.link_finished = false;
-        let Some(handle) = self.link.take() else {
+    fn stop_all_links(&mut self) {
+        for idx in 0..self.sources.len() {
+            self.stop_source_link(idx);
+        }
+    }
+
+    fn reap_source_link(&mut self, idx: usize) {
+        if idx >= self.sources.len() {
+            return;
+        }
+        self.sources[idx].link_finished = false;
+        let Some(handle) = self.sources[idx].link.take() else {
             return;
         };
         let events = handle.events.clone();
         while let Ok(ev) = events.try_recv() {
-            self.on_seedlink(ev);
+            self.on_seedlink(idx, ev);
         }
         let seqs = handle.sequences();
         handle.join();
-        if !seqs.is_empty() {
-            self.resume = seqs;
+        if !seqs.is_empty() && idx < self.sources.len() {
+            self.sources[idx].resume = seqs;
         }
-        self.link_finished = false;
+        if idx < self.sources.len() {
+            self.sources[idx].link_finished = false;
+        }
     }
 
-    fn fetch_stations(&mut self) {
-        self.stations_pending = false;
-        let Some(client) = self.client.clone() else {
+    fn fetch_source_stations(&mut self, idx: usize) {
+        if idx >= self.sources.len() {
+            return;
+        }
+        self.sources[idx].stations_pending = false;
+        let Some(client) = self.sources[idx].fdsn_client.clone() else {
+            // No FDSN metadata source: synthesize stations from bundled hints.
+            let sub = self.sources[idx].subscribed.clone();
+            let synth = build_offline_stations(&sub, &HashMap::new(), &[]);
+            if !synth.is_empty() {
+                self.sources[idx].stations = synth;
+                self.rebuild_stations();
+            }
+            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
             return;
         };
-        let Some(query) = station_query_for(&self.subscribed) else {
+        let Some(query) = station_query_for(&self.sources[idx].subscribed) else {
+            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
             return;
         };
+        self.sources[idx].stations_pending = true;
         self.stations_pending = true;
         if self
             .jobs
             .send(Job::Stations {
                 generation: self.generation,
+                source_idx: idx,
                 client: Box::new(client),
                 query,
             })
             .is_err()
         {
-            self.stations_pending = false;
+            self.sources[idx].stations_pending = false;
+            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
             self.problem("archive workers have stopped".into());
+        }
+    }
+
+    fn aggregate_source_name(&self) -> Option<String> {
+        match self.sources.as_slice() {
+            [] => None,
+            [one] => Some(one.config.name.clone()),
+            [first, rest @ ..] => Some(format!("{} +{}", first.config.name, rest.len())),
+        }
+    }
+
+    fn aggregate_phase(&self) -> (LinkPhase, String) {
+        if self.sources.is_empty() {
+            return (LinkPhase::Disconnected, String::new());
+        }
+        if self.sources.len() == 1 {
+            let s = &self.sources[0];
+            return (s.phase, s.detail.clone());
+        }
+        let connected = self
+            .sources
+            .iter()
+            .filter(|s| s.phase == LinkPhase::Connected)
+            .count();
+        let total = self.sources.len();
+        let phase = if connected > 0 {
+            LinkPhase::Connected
+        } else if self
+            .sources
+            .iter()
+            .any(|s| s.phase == LinkPhase::Connecting)
+        {
+            LinkPhase::Connecting
+        } else if self
+            .sources
+            .iter()
+            .any(|s| s.phase == LinkPhase::Reconnecting)
+        {
+            LinkPhase::Reconnecting
+        } else if self.sources.iter().any(|s| s.phase == LinkPhase::Error) {
+            LinkPhase::Error
+        } else {
+            LinkPhase::Disconnected
+        };
+        let detail = format!("{connected}/{total} sources connected");
+        (phase, detail)
+    }
+
+    fn emit_all_status(&mut self) {
+        let views: Vec<SourceStatusView> =
+            self.sources.iter().map(ActiveSource::status_view).collect();
+        self.emit(EngineEvent::SourcesStatus(views));
+        let (phase, detail) = self.aggregate_phase();
+        self.phase = phase;
+        if let Some(name) = self.aggregate_source_name() {
+            self.emit_status(&name, detail);
         }
     }
 
     fn inspect(&self) -> Inspect {
         Inspect {
             now: self.clock.now(),
-            source: self
-                .source
-                .as_ref()
-                .map(|s| s.name.clone())
-                .unwrap_or_default(),
+            source: self.aggregate_source_name().unwrap_or_default(),
             phase: self.phase,
             subscribed: self.subscribed.clone(),
             requests_issued: self.requests_issued,
@@ -2288,13 +3501,6 @@ impl Actor {
         };
         self.last_problem_at = Some(now);
         self.emit(EngineEvent::Problem { message: text });
-    }
-
-    fn emit_status_current(&mut self, detail: impl Into<String>) {
-        let Some(name) = self.source.as_ref().map(|s| s.name.clone()) else {
-            return;
-        };
-        self.emit_status(&name, detail.into());
     }
 
     fn emit_status(&mut self, source: &str, detail: String) {
@@ -3714,7 +4920,7 @@ impl Actor {
             instruments,
             (t0, t1, speed),
         );
-        let failed = match self.client.clone() {
+        let failed = match self.primary_fdsn_client() {
             None => Some("no source is connected".to_string()),
             Some(_) if replay.instruments.is_empty() => {
                 Some("the source has no 3-component monitor stations".to_string())
@@ -3791,7 +4997,7 @@ impl Actor {
         // very first cycle so startup does not waste its initial run on zero
         // stations and push the real first scan out by 30 s.
         if self.monitor.last_finish.is_none()
-            && (self.stations_pending || (self.source.is_some() && self.subscribed.is_empty()))
+            && (self.stations_pending || (!self.sources.is_empty() && self.subscribed.is_empty()))
         {
             return;
         }
@@ -3802,7 +5008,7 @@ impl Actor {
         if !self.monitor.backfilled
             && !self.monitor.backfilling
             && !instruments.is_empty()
-            && let Some(client) = self.client.clone()
+            && let Some(client) = self.primary_fdsn_client()
         {
             self.monitor.backfill_seq = self.monitor.backfill_seq.wrapping_add(1);
             let generation = self.monitor.backfill_seq;
@@ -4140,7 +5346,7 @@ impl Actor {
     }
 
     fn shutdown_threads(mut self, done_rx: Receiver<JobOut>) {
-        self.stop_link();
+        self.stop_all_links();
         if let Some(job) = self.active.take() {
             job.cancel.store(true, Ordering::SeqCst);
         }

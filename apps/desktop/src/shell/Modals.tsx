@@ -6,6 +6,7 @@ import {
   FolderOpenIcon,
   InfoIcon,
   PaletteIcon,
+  ServerIcon,
   SlidersHorizontalIcon,
 } from "lucide-react"
 
@@ -29,7 +30,7 @@ import {
   useSessionSelector,
   useWorkspace,
 } from "@/state/provider.tsx"
-import type { ConfirmAction } from "@/state/workspace.ts"
+import type { ConfirmAction, SettingsTab } from "@/state/workspace.ts"
 import type { AutoEventItem, EventCommand } from "@/engine/client.ts"
 import { dirtyNumbers } from "@/event/list.ts"
 import {
@@ -47,6 +48,7 @@ import {
 } from "@/wave/spectro.ts"
 import { cn } from "cn"
 import { MonitorSettingsSection } from "./MonitorSettings.tsx"
+import { SourcesSettingsSection } from "./SourcesSettings.tsx"
 
 const ZONES: TimeZone[] = ["utc", "taipei"]
 
@@ -58,7 +60,7 @@ export function Modals() {
   }
   switch (modal.kind) {
     case "settings":
-      return <SettingsModal />
+      return <SettingsModal initialTab={modal.tab} />
     case "shortcuts":
       return <ShortcutSheet />
     case "confirm":
@@ -130,21 +132,20 @@ function Label({ children }: { children: ReactNode }) {
   )
 }
 
-type SettingsTab = "general" | "display" | "monitor" | "time" | "about"
-
 const SETTINGS_TABS: {
   id: SettingsTab
   label: string
   icon: typeof SlidersHorizontalIcon
 }[] = [
   { id: "general", label: "settings.cat_general", icon: SlidersHorizontalIcon },
+  { id: "sources", label: "settings.cat_sources", icon: ServerIcon },
   { id: "display", label: "settings.cat_display", icon: PaletteIcon },
   { id: "monitor", label: "settings.cat_monitor", icon: ActivityIcon },
   { id: "time", label: "settings.cat_time", icon: ClockIcon },
   { id: "about", label: "settings.cat_about", icon: InfoIcon },
 ]
 
-function SettingsModal() {
+function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab }) {
   const { t, locale, setLocale } = useLocale()
   const { theme, setTheme } = useTheme()
   const { zone, setZone } = useTimeZone()
@@ -156,7 +157,7 @@ function SettingsModal() {
   const saved = useSessionSelector(savedEventsOf)
   const engine = useEngine()
   const updater = useAppUpdater()
-  const [tab, setTab] = useState<SettingsTab>("general")
+  const [tab, setTab] = useState<SettingsTab>(initialTab)
   const [logFolder, setLogFolder] = useState<string | null>(null)
   useEffect(() => {
     let active = true
@@ -287,6 +288,8 @@ function SettingsModal() {
                 {t("settings.log_rotation_hint")}
               </p>
             </>
+          ) : tab === "sources" ? (
+            <SourcesSettingsSection />
           ) : tab === "display" ? (
             <>
               <Label>{t("settings.spectro_palette")}</Label>

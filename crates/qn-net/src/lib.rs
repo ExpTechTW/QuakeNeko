@@ -30,10 +30,12 @@
 
 pub mod fdsn;
 pub mod seedlink;
+pub mod selector;
 mod slinfo;
 pub mod sntp;
 mod stationxml;
 mod text;
+pub mod waveserver;
 
 pub use fdsn::{
     Area, DataRequest, EARTHSCOPE_FDSN, EventQuery, EventSummary, FdsnClient, FdsnError, IRIS_FDSN,
@@ -43,6 +45,7 @@ pub use seedlink::{
     DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, IRIS_SEEDLINK, SeedLinkConfig, SeedLinkError,
     SeedLinkEvent, SeedLinkHandle, StreamRequest, list_stations, list_streams, spawn,
 };
+pub use selector::{StreamFilter, StreamPattern, glob_match};
 pub use slinfo::{StationInfo, StreamInfo, parse_info_stations, parse_info_streams};
 pub use sntp::{
     ClockStatus, DEFAULT_SAMPLES, DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, NetClock, NetClockHandle,
@@ -50,3 +53,7 @@ pub use sntp::{
 };
 pub use stationxml::parse_station_xml;
 pub use text::{parse_event_text, parse_station_text};
+pub use waveserver::{
+    DEFAULT_WAVESERVER_PORT, WaveMenuEntry, WaveServerClient, WaveServerError, parse_menu_scnl,
+    parse_tracebuf2_stream, parse_winston_metadata,
+};

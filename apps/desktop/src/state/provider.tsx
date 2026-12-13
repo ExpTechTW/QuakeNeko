@@ -1,5 +1,4 @@
 import {
-  createContext,
   useCallback,
   useContext,
   useEffect,
@@ -15,12 +14,12 @@ import type {
   EngineClient,
   EngineNotice,
   EventCommand,
-  MonitorSettings,
 } from "@/engine/client.ts"
 import { decodeFrame, type Frame } from "@/engine/frame.ts"
 import { applySavedNtpHost } from "@/engine/ntp.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { alertRouter } from "@/engine/session.ts"
+import { isDefaultSingleTaiwan, readSources } from "@/engine/sources.ts"
 import {
   configureCommand,
   readMonitorSettings,
@@ -34,6 +33,22 @@ import {
   writeLocale,
   type Locale,
 } from "@/i18n/index.ts"
+import {
+  EngineContext,
+  EventActionsContext,
+  FramesContext,
+  KeysContext,
+  LoadContext,
+  LocaleContext,
+  ModeContext,
+  MonitorContext,
+  NowContext,
+  SessionStoreContext,
+  StoreContext,
+  type EventActions,
+  type LocaleState,
+  type MonitorState,
+} from "./contexts.ts"
 import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
 import { versionLabel } from "./updater.ts"
@@ -134,31 +149,6 @@ export class SessionStore {
   }
 }
 
-interface LocaleState {
-  locale: Locale
-  setLocale: (locale: Locale) => void
-  t: (key: string) => string
-}
-
-interface EventActions {
-  /**
-   * Adds or selects an event. Nothing is discarded, so it never asks; once
-   * the engine has answered, the wave pane moves to the event (`useLoad`).
-   */
-  open: (action: OpenAction) => void
-  /**
-   * Removes an event or clears the workspace, asking first when that would
-   * lose unsaved edits (docs/DESIGN.md, "Confirm discard").
-   */
-  run: (action: ConfirmAction) => void
-  /** Runs a remove or clear now (the confirm dialog calls this). */
-  send: (action: ConfirmAction) => void
-  /** Sends any event command. */
-  command: (cmd: EventCommand) => void
-  /** Sends commands one after the other, each once the previous one is in. */
-  sequence: (cmds: EventCommand[]) => Promise<void>
-}
-
 /**
  * An open the engine has answered: `seq` counts them, `id` is the event it
  * made current. The event panel moves the wave pane to it once.
@@ -184,27 +174,6 @@ export function losesEdits(
     (item?.dirty ?? false) || (action.id === event.current_id && event.dirty)
   )
 }
-
-const EngineContext = createContext<EngineClient | null>(null)
-const SessionStoreContext = createContext<SessionStore | null>(null)
-const StoreContext = createContext<WorkspaceStore | null>(null)
-const FramesContext = createContext<FrameStore | null>(null)
-const KeysContext = createContext<KeyRegistry | null>(null)
-const LocaleContext = createContext<LocaleState | null>(null)
-const EventActionsContext = createContext<EventActions | null>(null)
-const NowContext = createContext<(() => number) | null>(null)
-const LoadContext = createContext<LoadSignal | null>(null)
-const ModeContext = createContext<AppMode>("live")
-
-interface MonitorState {
-  settings: MonitorSettings
-  /** Keeps, persists and sends (`monitor_configure`) new settings. */
-  setSettings: (settings: MonitorSettings) => void
-  /** Registers a `monitor_alert` handler; returns its removal. */
-  onAlert: (handler: (event: AutoEventItem) => void) => () => void
-}
-
-const MonitorContext = createContext<MonitorState | null>(null)
 
 function browserStorage(): KeyValueStore | null {
   try {
@@ -243,7 +212,8 @@ export function WorkspaceProvider({
           ...base,
           rows: [],
           top: { ...base.top, tab: "map", collapsed: false },
-          left: { ...base.left, tab: "map", collapsed: false },
+          left: { ...base.left, tab: "channels", collapsed: false },
+          eventPanel: { ...base.eventPanel, tab: "event", collapsed: false },
           ...initial,
         },
         null
@@ -463,6 +433,14 @@ export function WorkspaceProvider({
         if (cancelled || mode !== "live") {
           return
         }
+        const savedSources = readSources()
+        if (!isDefaultSingleTaiwan(savedSources)) {
+          void engine
+            .connectSources(savedSources)
+            .catch((error: unknown) =>
+              reportToEngine("error", `sources startup: ${String(error)}`)
+            )
+        }
         // DESIGN.md "Auto monitor", Contract: configure at startup, then
         // start when autostart is set. Once per engine.
         return startMonitorOnce(engine, monitorRef.current)
@@ -493,10 +471,22 @@ export function WorkspaceProvider({
     const command = (cmd: EventCommand) => {
       void engine.event(cmd).catch(() => undefined)
     }
-    const send = (action: ConfirmAction) => command(commandFor(action))
+    const send = (action: ConfirmAction) => {
+      const cur = sessions.getState().event
+      if (
+        action.kind === "clear_workspace" ||
+        (action.kind === "remove_event" && cur?.current_id === action.id)
+      ) {
+        store.actions.restoreSavedRows()
+      }
+      command(commandFor(action))
+    }
     return {
       open: (action) => {
         intent.current = action
+        if (action.kind === "new_event") {
+          store.actions.restoreSavedRows()
+        }
         command(commandFor(action))
       },
       send,

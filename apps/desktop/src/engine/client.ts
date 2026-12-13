@@ -1,6 +1,19 @@
 import { Channel, invoke } from "@tauri-apps/api/core"
 
 import type { Frame } from "./frame.ts"
+import type {
+  DataSourceConfig,
+  SourceProtocol,
+  SourceStatusView,
+  SourceTestResult,
+} from "./sources.ts"
+
+export type {
+  DataSourceConfig,
+  SourceProtocol,
+  SourceStatusView,
+  SourceTestResult,
+} from "./sources.ts"
 
 /** One NSLC, in the shape `ViewportSpec` deserializes. */
 export interface Nslc {
@@ -417,8 +430,10 @@ export type EngineNotice =
   | { type: "monitor_circles"; circles: MonitorCirclesView | null }
   /** Local waveform files were loaded in offline file mode. */
   | { type: "mseed_loaded"; mseed: MseedLoadedView }
-  /** Historical FDSN fetch state changed in History mode. */
+  /** Historical FDSN / WaveServer fetch state changed in History mode. */
   | { type: "history"; history: HistoryView }
+  /** Per-source live connection statuses across all configured sources. */
+  | { type: "sources"; sources: SourceStatusView[] }
 
 /**
  * The auto monitor's settings (docs/DESIGN.md, "Auto monitor"). The page
@@ -594,6 +609,8 @@ export interface EngineClient {
   setHelicorder(spec: HelicorderSpec): Promise<void>
   removeViewport(id: string): Promise<void>
   connect(): Promise<void>
+  connectSources(sources: DataSourceConfig[]): Promise<void>
+  testSource(source: DataSourceConfig): Promise<SourceTestResult>
   disconnect(): Promise<void>
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void>
   subscribeEvents(handler: (event: EngineNotice) => void): Promise<void>
@@ -608,7 +625,13 @@ export interface EngineClient {
   openLogDir(): Promise<void>
   openFileWindow(): Promise<void>
   openHistoryWindow(): Promise<void>
-  fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void>
+  fetchHistory(
+    t0: number,
+    t1: number,
+    opts?:
+      | string
+      | { fdsnUrl?: string; protocol?: SourceProtocol; filter?: string }
+  ): Promise<void>
   pickMseedFiles(append?: boolean): Promise<number>
   importMseedPaths(paths: string[], append?: boolean): Promise<number>
 }
@@ -629,6 +652,14 @@ export class TauriEngine implements EngineClient {
 
   connect(): Promise<void> {
     return invoke("connect")
+  }
+
+  connectSources(sources: DataSourceConfig[]): Promise<void> {
+    return invoke("connect_sources", { sources })
+  }
+
+  testSource(source: DataSourceConfig): Promise<SourceTestResult> {
+    return invoke("test_source", { source })
   }
 
   disconnect(): Promise<void> {
@@ -696,8 +727,21 @@ export class TauriEngine implements EngineClient {
     await invoke("open_history_window")
   }
 
-  fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void> {
-    return invoke("fetch_history", { t0, t1, fdsnUrl: fdsnUrl ?? null })
+  fetchHistory(
+    t0: number,
+    t1: number,
+    opts?:
+      | string
+      | { fdsnUrl?: string; protocol?: SourceProtocol; filter?: string }
+  ): Promise<void> {
+    const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
+    return invoke("fetch_history", {
+      t0,
+      t1,
+      fdsnUrl: resolved.fdsnUrl ?? null,
+      protocol: resolved.protocol ?? null,
+      filter: resolved.filter ?? null,
+    })
   }
 
   pickMseedFiles(append = false): Promise<number> {
@@ -723,7 +767,15 @@ export class MockEngine implements EngineClient {
   readonly mockLogDir = "/mock/QuakeNeko/logs"
   fileWindowsOpened = 0
   historyWindowsOpened = 0
-  readonly historyFetches: { t0: number; t1: number; fdsnUrl?: string }[] = []
+  readonly historyFetches: {
+    t0: number
+    t1: number
+    fdsnUrl?: string
+    protocol?: SourceProtocol
+    filter?: string
+  }[] = []
+  readonly connectedSources: DataSourceConfig[][] = []
+  readonly testedSources: DataSourceConfig[] = []
   readonly mseedImports: { paths: string[]; append: boolean }[] = []
   rejectNtp = false
   connected = false
@@ -824,9 +876,40 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
-  fetchHistory(t0: number, t1: number, fdsnUrl?: string): Promise<void> {
-    this.historyFetches.push({ t0, t1, fdsnUrl })
+  fetchHistory(
+    t0: number,
+    t1: number,
+    opts?:
+      | string
+      | { fdsnUrl?: string; protocol?: SourceProtocol; filter?: string }
+  ): Promise<void> {
+    const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
+    this.historyFetches.push({
+      t0,
+      t1,
+      fdsnUrl: resolved.fdsnUrl,
+      protocol: resolved.protocol,
+      filter: resolved.filter,
+    })
     return Promise.resolve()
+  }
+
+  connectSources(sources: DataSourceConfig[]): Promise<void> {
+    this.connectedSources.push(sources)
+    this.connected = sources.some((s) => s.enabled)
+    return Promise.resolve()
+  }
+
+  testSource(source: DataSourceConfig): Promise<SourceTestResult> {
+    this.testedSources.push(source)
+    return Promise.resolve({
+      ok: true,
+      protocol: source.protocol,
+      endpoint: source.endpoint,
+      channels: 8,
+      stations: 4,
+      detail: "mock ok",
+    })
   }
 
   pickMseedFiles(_append = false): Promise<number> {

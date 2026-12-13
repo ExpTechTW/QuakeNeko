@@ -5,6 +5,7 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import type { AutoEventItem, CatalogItem, SavedEvent } from "@/engine/client.ts"
 import { fixed, localStamp, magnitudeText } from "@/event/format.ts"
+import { eventFocusWindow, eventListRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   depthText,
@@ -23,6 +24,7 @@ import {
   useActions,
   useAppMode,
   useEngine,
+  useEngineNow,
   useEventActions,
   useLocale,
   useSessionSelector,
@@ -31,15 +33,129 @@ import {
 import { cn } from "cn"
 import { TONE_CLASS } from "./MonitorControl.tsx"
 
-/** 自動 (the auto monitor), 目錄 (USGS catalogue) and 已儲存 (the event folder). */
+/** 自動/本次偵測, 目錄 (USGS catalogue) and 已儲存 (the event folder). */
 export function EventsTab() {
   const mode = useAppMode()
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {mode === "live" ? <AutoSection /> : null}
+      {mode === "live" ? <AutoSection /> : <DetectedSection />}
       {mode === "live" || mode === "history" ? <CatalogSection /> : null}
       <SavedSection />
     </div>
+  )
+}
+
+/**
+ * Workspace earthquakes detected in the current History / File scan, so the
+ * 定位 tab shows all multi-event detections (#1, #2, …) alongside Catalog & Saved.
+ */
+function DetectedSection() {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  const actions = useActions()
+  const events = useEventActions()
+  const now = useEngineNow()
+  const event = useSessionSelector((state) => state.event)
+  const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
+  const locked = event?.pending != null
+  const rows = event
+    ? eventListRows(event).filter((row) => row.picks > 0 || row.time !== null)
+    : []
+
+  const bounds =
+    history?.state === "ready" && history.t0 !== null && history.t1 !== null
+      ? { t0: history.t0, t1: history.t1 }
+      : mseed && mseed.t0 !== null && mseed.t1 !== null
+        ? { t0: mseed.t0, t1: mseed.t1 }
+        : null
+
+  return (
+    <section data-section="detected" className="flex min-h-0 flex-[2] flex-col">
+      <SectionHeader title={t("events.detected")}>
+        {rows.length > 0 ? (
+          <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
+            {fill(t("events.multi_count"), { n: String(rows.length) })}
+          </span>
+        ) : null}
+      </SectionHeader>
+      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+        {rows.length === 0 ? (
+          <p className="flex h-full items-center justify-center px-3 text-center text-[11px] text-muted-foreground">
+            {t("events.detected_none")}
+          </p>
+        ) : (
+          rows.map((row) => {
+            const stamp = localStamp(row.time, offsetSeconds)
+            const coords =
+              row.lat !== null && row.lon !== null
+                ? `${Math.abs(row.lat).toFixed(2)}°${row.lat < 0 ? "S" : "N"} ${Math.abs(row.lon).toFixed(2)}°${row.lon < 0 ? "W" : "E"}`
+                : null
+            return (
+              <button
+                key={row.id}
+                type="button"
+                data-ui="control"
+                data-detected={row.id}
+                data-current={row.current ? "true" : "false"}
+                disabled={locked}
+                className={cn(
+                  "relative flex w-full min-w-0 flex-col gap-0.5 border-b py-1.5 pr-2 pl-2.5 text-left hover:bg-raised disabled:opacity-50",
+                  row.current && "bg-raised"
+                )}
+                onClick={() => {
+                  if (!row.current) {
+                    events.command({ type: "select_event", id: row.id })
+                  }
+                  const win = eventFocusWindow(row.time, bounds)
+                  if (win) {
+                    actions.setWindow(
+                      { kind: "fixed", t0: win.t0, t1: win.t1 },
+                      { push: true, now: now() }
+                    )
+                  }
+                  actions.setEventPanel({ tab: "event", collapsed: false })
+                }}
+              >
+                {row.current ? (
+                  <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
+                ) : null}
+                <span className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                  <span
+                    className={cn(
+                      "inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded-[2px] px-1 text-[10px] font-semibold",
+                      row.current
+                        ? "bg-accent text-accent-foreground"
+                        : "bg-raised text-muted-foreground"
+                    )}
+                  >
+                    {row.label}
+                  </span>
+                  <span className="inline-flex h-4 shrink-0 items-center rounded-[2px] bg-panel px-1 font-semibold">
+                    {row.magnitude}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                    {row.time === null ? "—" : stamp.slice(5)}
+                  </span>
+                  <span className="shrink-0 text-muted-foreground">
+                    {row.quality}
+                  </span>
+                </span>
+                <span className="flex min-w-0 items-center justify-between gap-2 pl-7 font-mono text-[10px] text-muted-foreground tabular-nums">
+                  <span className="min-w-0 truncate">
+                    {coords ? `${coords} · ` : ""}
+                    {row.depth}
+                  </span>
+                  <span className="shrink-0">
+                    {row.picks}/{row.stations}
+                  </span>
+                </span>
+              </button>
+            )
+          })
+        )}
+      </div>
+    </section>
   )
 }
 

@@ -397,16 +397,18 @@ describe("panels and transient state", () => {
     expect(a.closeModal(sheet).modal).toBeNull()
   })
 
-  it("showInHelicorder and showOnMap switch and expand the top pane", () => {
-    const collapsed = a.setTop(defaultWorkspace(), {
-      collapsed: true,
-      tab: "map",
-    })
+  it("showInHelicorder and showOnMap switch and expand their panels", () => {
+    const collapsed = a.setLeft(
+      a.setTop(defaultWorkspace(), {
+        collapsed: true,
+        tab: "map",
+      }),
+      { tab: "channels", collapsed: true }
+    )
     const heli = a.showInHelicorder(collapsed, "A.B..Z")
     expect(heli.top).toMatchObject({ tab: "helicorder", collapsed: false })
     expect(heli.heli).toMatchObject({ nslc: "A.B..Z", follow: false })
     const map = a.showOnMap(heli, { lat: 24, lon: 121 })
-    expect(map.top.tab).toBe("map")
     expect(map.left).toEqual({ tab: "map", collapsed: false })
     expect(map.mapFocus).toEqual({ lat: 24, lon: 121, seq: 1 })
     expect(a.showOnMap(map, { lat: 24, lon: 121 }).mapFocus?.seq).toBe(2)
@@ -414,6 +416,38 @@ describe("panels and transient state", () => {
       tab: "log",
       collapsed: false,
     })
+  })
+
+  it("saves user channels on event open, keeps them across event hops, and restores on exit", () => {
+    const storage = memoryStorage()
+    const base = defaultWorkspace()
+    const customRows = [
+      { nslc: "TW.NACB..BHZ", kind: "wave" as const },
+      { nslc: "TW.YULB..BHZ", kind: "spectrogram" as const },
+    ]
+    const store = new WorkspaceStore({ ...base, rows: customRows }, storage)
+    store.actions.setWindow({ kind: "fixed", t0: 100, t1: 300 }, { push: true })
+
+    // Opening Event A captures customRows once.
+    store.actions.enterEventRows(["TW.TATO.00.BHZ", "TW.YHNB..BHZ"])
+    expect(store.getState().rows.map((r) => r.nslc)).toEqual([
+      "TW.TATO.00.BHZ",
+      "TW.YHNB..BHZ",
+    ])
+    expect(store.getState().savedRows).toEqual(customRows)
+
+    // Hopping directly to Event B keeps the original customRows (not Event A's).
+    store.actions.enterEventRows(["TW.TWGB..BHZ"])
+    expect(store.getState().rows.map((r) => r.nslc)).toEqual(["TW.TWGB..BHZ"])
+    expect(store.getState().savedRows).toEqual(customRows)
+
+    // Persisted workspace still holds customRows instead of the temporary event rows.
+    expect(loadWorkspace(storage).rows).toEqual(customRows)
+
+    // Going back to live restores customRows with their exact per-row view kinds.
+    store.actions.goLive()
+    expect(store.getState().rows).toEqual(customRows)
+    expect(store.getState().savedRows).toBeNull()
   })
 
   it("open and confirm actions map to engine commands", () => {
@@ -589,6 +623,28 @@ describe("persistence", () => {
     expect(broken.prefs.spectroPalette).toBe("inferno")
     expect(broken.prefs.spectroDb).toEqual({ mode: "auto", min: 0, max: 100 })
     expect(broken.eventPanel.open.events).toBe(true)
+  })
+
+  it("persists left and right column tabs, and migrates legacy left.tab values", () => {
+    const storage = memoryStorage()
+    const store = new WorkspaceStore(loadWorkspace(storage), storage)
+    store.actions.setLeft({ tab: "channels", collapsed: false })
+    store.actions.setEventPanel({ tab: "event", collapsed: true })
+    const back = loadWorkspace(storage)
+    expect(back.left).toEqual({ tab: "channels", collapsed: false })
+    expect(back.eventPanel.tab).toBe("event")
+    expect(back.eventPanel.collapsed).toBe(true)
+
+    const legacyEvents = loadWorkspace(
+      memoryStorage({
+        [STORAGE_KEY]: JSON.stringify({
+          left: { tab: "events", collapsed: false },
+          eventPanel: { tab: "bogus", collapsed: false },
+        }),
+      })
+    )
+    expect(legacyEvents.left).toEqual({ tab: "map", collapsed: false })
+    expect(legacyEvents.eventPanel.tab).toBe("locate")
   })
 
   it("transient changes do not write", () => {

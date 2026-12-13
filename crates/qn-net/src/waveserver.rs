@@ -1,0 +1,524 @@
+//! Earthworm WaveServerV and Winston Wave Server (WWS) TCP client.
+//!
+//! Both Earthworm WaveServerV and USGS Winston Wave Server speak the same
+//! ASCII command + binary TraceBuf2 wire protocol (default port 16022):
+//! - `MENU: <id> SCNL\n` — lists available channels and their time bounds.
+//! - `GETSCNLRAW: <id> <sta> <cha> <net> <loc> <t0> <t1>\n` — fetches raw
+//!   TraceBuf2 packets decoded into [`qn_core::Trace`]s.
+//! - `GETCHANNELS: <id> METADATA\n` — Winston extension returning station
+//!   coordinates (`lat`, `lon`, `elev`).
+
+use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId, Trace};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+/// Default port for Earthworm WaveServerV / Winston Wave Server.
+pub const DEFAULT_WAVESERVER_PORT: u16 = 16022;
+
+/// Maximum TraceBuf2 payload accepted for one `GETSCNLRAW` reply (64 MiB).
+const MAX_RAW_BYTES: usize = 64 << 20;
+const TRACEBUF2_HEADER_LEN: usize = 64;
+
+/// Errors from WaveServerV / Winston clients.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum WaveServerError {
+    #[error("I/O error: {0}")]
+    Io(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    #[error("server flag {0}")]
+    ServerFlag(String),
+}
+
+/// One entry from a `MENU: <id> SCNL` reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaveMenuEntry {
+    pub pinno: i32,
+    pub nslc: Nslc,
+    pub start: Epoch,
+    pub end: Epoch,
+    pub datatype: String,
+}
+
+/// Blocking TCP client for Earthworm WaveServerV and Winston Wave Server.
+#[derive(Clone, Debug)]
+pub struct WaveServerClient {
+    addr: String,
+    timeout: Duration,
+}
+
+impl WaveServerClient {
+    /// Creates a client targeting `host:port` (appends `:16022` when port is omitted).
+    pub fn new(addr: impl Into<String>) -> Self {
+        let raw = addr.into();
+        let trimmed = raw
+            .trim()
+            .trim_start_matches("wws://")
+            .trim_start_matches("winston://")
+            .trim_start_matches("earthworm://")
+            .trim_start_matches("ew://");
+        let addr = if trimmed.contains(':') || trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{DEFAULT_WAVESERVER_PORT}")
+        };
+        Self {
+            addr,
+            timeout: Duration::from_secs(15),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    fn connect(&self) -> Result<TcpStream, WaveServerError> {
+        let addrs: Vec<_> = self
+            .addr
+            .to_socket_addrs()
+            .map_err(|e| WaveServerError::Io(format!("resolve {}: {e}", self.addr)))?
+            .collect();
+        let mut last_err = None;
+        for sock in addrs {
+            match TcpStream::connect_timeout(&sock, self.timeout) {
+                Ok(stream) => {
+                    let _ = stream.set_read_timeout(Some(self.timeout));
+                    let _ = stream.set_write_timeout(Some(self.timeout));
+                    return Ok(stream);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(WaveServerError::Io(format!(
+            "connect {}: {}",
+            self.addr,
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no addresses".into())
+        )))
+    }
+
+    /// Queries `MENU: 1 SCNL` and parses every available channel entry.
+    pub fn menu(&self) -> Result<Vec<WaveMenuEntry>, WaveServerError> {
+        let mut stream = self.connect()?;
+        stream
+            .write_all(b"MENU: 1 SCNL\n")
+            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        parse_menu_scnl(&line)
+    }
+
+    /// Queries Winston's `GETCHANNELS: 1 METADATA` extension for station coordinates.
+    /// Plain Earthworm WaveServerV servers do not implement this command, in which
+    /// case callers should treat errors gracefully as empty metadata.
+    pub fn winston_channels(&self) -> Result<Vec<Station>, WaveServerError> {
+        let mut stream = self.connect()?;
+        stream
+            .write_all(b"GETCHANNELS: 1 METADATA\n")
+            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        let mut reader = BufReader::new(stream);
+        let mut header = String::new();
+        reader
+            .read_line(&mut header)
+            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        let tokens: Vec<&str> = header.split_whitespace().collect();
+        let count: usize = tokens.get(1).and_then(|s| s.parse().ok()).ok_or_else(|| {
+            WaveServerError::Protocol(format!("unexpected GETCHANNELS reply: {}", header.trim()))
+        })?;
+        let mut lines = Vec::with_capacity(count.min(100_000));
+        for _ in 0..count.min(100_000) {
+            let mut row = String::new();
+            let n = reader
+                .read_line(&mut row)
+                .map_err(|e| WaveServerError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            lines.push(row);
+        }
+        Ok(parse_winston_metadata(&lines))
+    }
+
+    /// Fetches raw TraceBuf2 packets for `nslc` over `[t0, t1]` via `GETSCNLRAW`.
+    pub fn get_raw(
+        &self,
+        nslc: &Nslc,
+        t0: Epoch,
+        t1: Epoch,
+    ) -> Result<Vec<Trace>, WaveServerError> {
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return Ok(Vec::new());
+        }
+        let mut stream = self.connect()?;
+        let loc = if nslc.loc.is_empty() {
+            "--"
+        } else {
+            nslc.loc.as_str()
+        };
+        let cmd = format!(
+            "GETSCNLRAW: 1 {} {} {} {} {:.3} {:.3}\n",
+            nslc.sta, nslc.cha, nslc.net, loc, t0, t1
+        );
+        stream
+            .write_all(cmd.as_bytes())
+            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        let mut reader = BufReader::new(stream);
+        let mut header = String::new();
+        reader
+            .read_line(&mut header)
+            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        let tokens: Vec<&str> = header.split_whitespace().collect();
+        // Format: reqid pinno sta cha net loc flag [datatype start end nbytes]
+        if tokens.len() < 7 {
+            return Err(WaveServerError::Protocol(format!(
+                "short GETSCNLRAW reply: {}",
+                header.trim()
+            )));
+        }
+        let flag = tokens[6];
+        match flag {
+            "F" => {}
+            // Standard no-data / out-of-range flags: return empty without failing.
+            "FL" | "FR" | "FG" | "FN" | "FB" => return Ok(Vec::new()),
+            other => return Err(WaveServerError::ServerFlag(other.to_string())),
+        }
+        let nbytes: usize = tokens.get(10).and_then(|s| s.parse().ok()).ok_or_else(|| {
+            WaveServerError::Protocol(format!("missing byte count in: {}", header.trim()))
+        })?;
+        if nbytes == 0 {
+            return Ok(Vec::new());
+        }
+        if nbytes > MAX_RAW_BYTES {
+            return Err(WaveServerError::Protocol(format!(
+                "GETSCNLRAW reply too large ({nbytes} bytes)"
+            )));
+        }
+        let mut buf = vec![0u8; nbytes];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        parse_tracebuf2_stream(&buf)
+    }
+}
+
+/// Parses a `MENU: <id> SCNL` reply line.
+/// Format: `<req_id> <pinno> <sta> <cha> <net> <loc> <start> <end> <dtype> ...`
+pub fn parse_menu_scnl(line: &str) -> Result<Vec<WaveMenuEntry>, WaveServerError> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err(WaveServerError::Protocol("empty MENU reply".into()));
+    }
+    let mut out = Vec::new();
+    let mut i = 1; // skip request id
+    while i + 8 <= tokens.len() {
+        let Ok(pinno) = tokens[i].parse::<i32>() else {
+            break;
+        };
+        let sta = tokens[i + 1];
+        let cha = tokens[i + 2];
+        let net = tokens[i + 3];
+        let loc = if tokens[i + 4] == "--" {
+            ""
+        } else {
+            tokens[i + 4]
+        };
+        let start = tokens[i + 5].parse::<f64>().unwrap_or(0.0);
+        let end = tokens[i + 6].parse::<f64>().unwrap_or(0.0);
+        let datatype = tokens[i + 7].to_string();
+        if !net.is_empty() && !sta.is_empty() && !cha.is_empty() {
+            out.push(WaveMenuEntry {
+                pinno,
+                nslc: Nslc::new(net, sta, loc, cha),
+                start,
+                end,
+                datatype,
+            });
+        }
+        i += 8;
+    }
+    Ok(out)
+}
+
+/// Parses Winston `GETCHANNELS: <id> METADATA` rows into [`Station`] entries.
+/// Each row is colon-delimited:
+/// `sid:STA$CHA$NET[$LOC]:start:end:lon:lat:height:alias:unit:...`
+pub fn parse_winston_metadata(lines: &[String]) -> Vec<Station> {
+    let mut map: BTreeMap<StationId, Station> = BTreeMap::new();
+    for line in lines {
+        let fields: Vec<&str> = line.trim().split(':').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let code_parts: Vec<&str> = fields[1].split('$').collect();
+        let (sta, cha, net, loc) = match code_parts.as_slice() {
+            [sta, cha, net] => (*sta, *cha, *net, ""),
+            [sta, cha, net, loc] => (*sta, *cha, *net, if *loc == "--" { "" } else { *loc }),
+            _ => continue,
+        };
+        if net.is_empty() || sta.is_empty() || cha.is_empty() {
+            continue;
+        }
+        let lon = fields[4].parse::<f64>().unwrap_or(f64::NAN);
+        let lat = fields[5].parse::<f64>().unwrap_or(f64::NAN);
+        let elev = fields[6].parse::<f64>().unwrap_or(0.0);
+        if !(lat.is_finite()
+            && lon.is_finite()
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon))
+        {
+            continue;
+        }
+        let id = StationId::new(net, sta);
+        let entry = map.entry(id.clone()).or_insert_with(|| Station {
+            id,
+            name: sta.to_string(),
+            lat,
+            lon,
+            elev_m: if elev.is_finite() { elev } else { 0.0 },
+            channels: Vec::new(),
+        });
+        if !entry.channels.iter().any(|c| c.loc == loc && c.cha == cha) {
+            entry.channels.push(ChannelInfo {
+                loc: loc.to_string(),
+                cha: cha.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    map.into_values().collect()
+}
+
+/// Decodes a sequence of concatenated Earthworm TraceBuf2 packets into [`Trace`]s.
+pub fn parse_tracebuf2_stream(bytes: &[u8]) -> Result<Vec<Trace>, WaveServerError> {
+    let mut offset = 0usize;
+    let mut traces = Vec::new();
+    while offset + TRACEBUF2_HEADER_LEN <= bytes.len() {
+        let hdr = &bytes[offset..offset + TRACEBUF2_HEADER_LEN];
+        let dtype = read_cstr(&hdr[57..60]);
+        let (be, sample_bytes, kind) = match dtype.as_str() {
+            "s2" => (true, 2usize, SampleKind::I16),
+            "i2" => (false, 2usize, SampleKind::I16),
+            "s4" => (true, 4usize, SampleKind::I32),
+            "i4" => (false, 4usize, SampleKind::I32),
+            "t4" => (true, 4usize, SampleKind::F32),
+            "f4" => (false, 4usize, SampleKind::F32),
+            "t8" => (true, 8usize, SampleKind::F64),
+            "f8" => (false, 8usize, SampleKind::F64),
+            other => {
+                return Err(WaveServerError::Protocol(format!(
+                    "unsupported TraceBuf2 datatype '{other}'"
+                )));
+            }
+        };
+        let nsamp = read_i32(&hdr[4..8], be);
+        if nsamp < 0 {
+            return Err(WaveServerError::Protocol(format!(
+                "negative TraceBuf2 sample count: {nsamp}"
+            )));
+        }
+        let nsamp = nsamp as usize;
+        let payload_len = nsamp.saturating_mul(sample_bytes);
+        let end = offset + TRACEBUF2_HEADER_LEN + payload_len;
+        if end > bytes.len() {
+            break;
+        }
+        let start = read_f64(&hdr[8..16], be);
+        let rate = read_f64(&hdr[24..32], be);
+        let sta = read_cstr(&hdr[32..39]);
+        let net = read_cstr(&hdr[39..48]);
+        let cha = read_cstr(&hdr[48..52]);
+        let loc_raw = read_cstr(&hdr[52..55]);
+        let loc = if loc_raw == "--" {
+            ""
+        } else {
+            loc_raw.as_str()
+        };
+
+        let raw = &bytes[offset + TRACEBUF2_HEADER_LEN..end];
+        let mut data: Vec<f32> = Vec::with_capacity(nsamp);
+        for chunk in raw.chunks_exact(sample_bytes) {
+            let val = match kind {
+                SampleKind::I16 => read_i16(chunk, be) as f32,
+                SampleKind::I32 => read_i32(chunk, be) as f32,
+                SampleKind::F32 => read_f32(chunk, be),
+                SampleKind::F64 => read_f64(chunk, be) as f32,
+            };
+            data.push(val);
+        }
+        if !data.is_empty() && start.is_finite() && rate.is_finite() && rate > 0.0 {
+            traces.push(Trace {
+                nslc: Nslc::new(&net, &sta, loc, &cha),
+                start,
+                rate,
+                data,
+            });
+        }
+        offset = end;
+    }
+    Ok(traces)
+}
+
+#[derive(Clone, Copy)]
+enum SampleKind {
+    I16,
+    I32,
+    F32,
+    F64,
+}
+
+fn read_cstr(slice: &[u8]) -> String {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).trim().to_string()
+}
+
+fn read_i16(b: &[u8], be: bool) -> i16 {
+    let arr = [b[0], b[1]];
+    if be {
+        i16::from_be_bytes(arr)
+    } else {
+        i16::from_le_bytes(arr)
+    }
+}
+
+fn read_i32(b: &[u8], be: bool) -> i32 {
+    let arr = [b[0], b[1], b[2], b[3]];
+    if be {
+        i32::from_be_bytes(arr)
+    } else {
+        i32::from_le_bytes(arr)
+    }
+}
+
+fn read_f32(b: &[u8], be: bool) -> f32 {
+    let arr = [b[0], b[1], b[2], b[3]];
+    if be {
+        f32::from_be_bytes(arr)
+    } else {
+        f32::from_le_bytes(arr)
+    }
+}
+
+fn read_f64(b: &[u8], be: bool) -> f64 {
+    let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+    if be {
+        f64::from_be_bytes(arr)
+    } else {
+        f64::from_le_bytes(arr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn make_tracebuf2_i4(
+        net: &str,
+        sta: &str,
+        loc: &str,
+        cha: &str,
+        start: f64,
+        rate: f64,
+        samples: &[i32],
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; TRACEBUF2_HEADER_LEN + samples.len() * 4];
+        buf[4..8].copy_from_slice(&(samples.len() as i32).to_le_bytes());
+        buf[8..16].copy_from_slice(&start.to_le_bytes());
+        let end = start + (samples.len().saturating_sub(1) as f64) / rate;
+        buf[16..24].copy_from_slice(&end.to_le_bytes());
+        buf[24..32].copy_from_slice(&rate.to_le_bytes());
+        buf[32..32 + sta.len()].copy_from_slice(sta.as_bytes());
+        buf[39..39 + net.len()].copy_from_slice(net.as_bytes());
+        buf[48..48 + cha.len()].copy_from_slice(cha.as_bytes());
+        let loc_str = if loc.is_empty() { "--" } else { loc };
+        buf[52..52 + loc_str.len()].copy_from_slice(loc_str.as_bytes());
+        buf[55..57].copy_from_slice(b"20");
+        buf[57..59].copy_from_slice(b"i4");
+        for (i, &s) in samples.iter().enumerate() {
+            let off = TRACEBUF2_HEADER_LEN + i * 4;
+            buf[off..off + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parses_menu_and_winston_metadata() {
+        let entries = parse_menu_scnl("1 101 NACB BHZ TW -- 1700000000.0 1700003600.0 s4 102 TATO BHZ IU 00 1700000000.0 1700003600.0 i4\n").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].nslc, Nslc::new("TW", "NACB", "", "BHZ"));
+        assert_eq!(entries[1].nslc, Nslc::new("IU", "TATO", "00", "BHZ"));
+
+        let stations = parse_winston_metadata(&[
+            "1:NACB$BHZ$TW$--:1700000000:1700003600:121.59:24.17:150.0::counts\n".into(),
+            "2:NACB$BHN$TW$--:1700000000:1700003600:121.59:24.17:150.0::counts\n".into(),
+        ]);
+        assert_eq!(stations.len(), 1);
+        assert_eq!(stations[0].id, StationId::new("TW", "NACB"));
+        assert_eq!(stations[0].channels.len(), 2);
+    }
+
+    #[test]
+    fn round_trips_tcp_menu_and_getscnlraw() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let payload = make_tracebuf2_i4(
+            "TW",
+            "NACB",
+            "",
+            "BHZ",
+            1_700_000_100.0,
+            20.0,
+            &[10, -20, 30, 40],
+        );
+        let payload_clone = payload.clone();
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.starts_with("MENU:") {
+                    sock.write_all(b"1 101 NACB BHZ TW -- 1700000000.0 1700003600.0 i4\n")
+                        .unwrap();
+                } else if line.starts_with("GETSCNLRAW:") {
+                    let hdr = format!(
+                        "1 101 NACB BHZ TW -- F i4 1700000100.0 1700000100.15 {}\n",
+                        payload_clone.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).unwrap();
+                    sock.write_all(&payload_clone).unwrap();
+                }
+            }
+        });
+
+        let client = WaveServerClient::new(&addr).with_timeout(Duration::from_secs(5));
+        let menu = client.menu().unwrap();
+        assert_eq!(menu.len(), 1);
+        assert_eq!(menu[0].nslc, Nslc::new("TW", "NACB", "", "BHZ"));
+
+        let traces = client
+            .get_raw(
+                &Nslc::new("TW", "NACB", "", "BHZ"),
+                1_700_000_000.0,
+                1_700_000_200.0,
+            )
+            .unwrap();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].nslc, Nslc::new("TW", "NACB", "", "BHZ"));
+        assert_eq!(traces[0].data, vec![10.0f32, -20.0, 30.0, 40.0]);
+        server.join().unwrap();
+    }
+}

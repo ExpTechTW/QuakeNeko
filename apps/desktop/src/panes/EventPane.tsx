@@ -1,14 +1,16 @@
 import { useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 import {
-  ChevronLeftIcon,
+  ActivityIcon,
   ChevronRightIcon,
+  CrosshairIcon,
   EllipsisIcon,
-  FileTextIcon,
+  SparklesIcon,
 } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Spinner } from "@/components/ui/spinner.tsx"
 import {
   emptyEventView,
   type EventCommand,
@@ -20,6 +22,9 @@ import { fixed, localStamp } from "@/event/format.ts"
 import { LocateSection } from "@/event/LocateSection.tsx"
 import { MagnitudeSection } from "@/event/MagnitudeSection.tsx"
 import {
+  autoPickCommand,
+  disabledReason,
+  hasStationTerms,
   headerChip,
   messagePlace,
   runningSection,
@@ -29,17 +34,18 @@ import {
   type Translate,
 } from "@/event/panel.ts"
 import { PicksSection } from "@/event/PicksSection.tsx"
-import { useEventLoad } from "@/event/useEventLoad.ts"
 import { fill } from "@/i18n/index.ts"
 import { MENU_ITEM, MENU_POPUP, MENU_SEPARATOR } from "@/shell/menu.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
   useActions,
   useAppMode,
+  useEngineNow,
   useEventActions,
   useLocale,
   useSessionSelector,
   useWorkspace,
+  useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { cn } from "cn"
 
@@ -59,16 +65,15 @@ const WAITING: EventView = emptyEventView({
 })
 
 /**
- * The current event (docs/DESIGN.md, "Event panel"): 320 px, collapsible to
- * a 28 px strip. Also owns the event-load behaviour: a newly loaded event
- * replaces the wave rows and window once.
+ * The active event inspector (picking, locate, magnitude, CMT beachball),
+ * hosted inside RightColumn's 事件 tab.
+ *
+ * The primary workflow buttons live in a pinned, equal-width ActionDock at the
+ * top so their position and size never shift as pick or arrival tables grow.
  */
 export function EventPane() {
-  useEventLoad()
   const { t } = useLocale()
   const mode = useAppMode()
-  const actions = useActions()
-  const collapsed = useWorkspace((state) => state.eventPanel.collapsed)
   const open = useWorkspace((state) => state.eventPanel.open)
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)
@@ -89,33 +94,9 @@ export function EventPane() {
     events.command(cmd)
   }
 
-  if (collapsed) {
-    return (
-      <aside
-        data-event-panel
-        data-panel-collapsed="true"
-        className="flex w-7 shrink-0 flex-col items-center gap-0.5 border-l bg-panel py-1"
-      >
-        <Button
-          data-ui="control"
-          data-event-toggle
-          size="icon"
-          variant="ghost"
-          aria-label={t("eventpanel.expand")}
-          onClick={() => actions.setEventPanel({ collapsed: false })}
-        >
-          <ChevronLeftIcon />
-        </Button>
-        <span className="relative mt-1" title={t("eventpanel.title")}>
-          <FileTextIcon className="size-3.5 text-muted-foreground" />
-          {event?.dirty ? (
-            <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-accent" />
-          ) : null}
-        </span>
-      </aside>
-    )
-  }
-
+  const showAutoPick =
+    (mode === "file" && mseed !== null) ||
+    (mode === "history" && history?.state === "ready")
   const suggestion = suggestedAction(view)
   const message = view.message
   const place = message ? messagePlace(message.key, lastPlace) : null
@@ -123,13 +104,11 @@ export function EventPane() {
   const locked = view.pending !== null
 
   return (
-    <aside
-      data-event-panel
-      data-panel-collapsed="false"
-      className="flex w-80 shrink-0 flex-col overflow-hidden border-l bg-panel"
+    <div
+      data-panel="event"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-panel"
     >
-      <div className="flex h-[30px] shrink-0 items-center gap-1.5 border-b px-2">
-        <h2 className="shrink-0 font-medium">{t("eventpanel.title")}</h2>
+      <div className="flex h-7 shrink-0 items-center gap-1 border-b px-2">
         <StateChip event={event} t={t} />
         <div className="min-w-0 flex-1" />
         <EventMenu
@@ -137,17 +116,14 @@ export function EventPane() {
           t={t}
           onHeader={() => setLastPlace("header")}
         />
-        <Button
-          data-ui="control"
-          data-event-toggle
-          size="icon"
-          variant="ghost"
-          aria-label={t("eventpanel.collapse")}
-          onClick={() => actions.setEventPanel({ collapsed: true })}
-        >
-          <ChevronRightIcon />
-        </Button>
       </div>
+      <WorkflowActionDock
+        event={view}
+        t={t}
+        showAutoPick={showAutoPick}
+        suggestion={suggestion}
+        send={send}
+      />
       {view.reference ? <ReferenceLine event={view} t={t} /> : null}
       {messageAt("header") ? (
         <div className="shrink-0 border-b px-2 py-1">
@@ -170,11 +146,6 @@ export function EventPane() {
           event={view}
           t={t}
           open={open.picks}
-          primary={
-            ((mode === "file" && mseed !== null) ||
-              (mode === "history" && history?.state === "ready")) &&
-            suggestion === "autopick"
-          }
           message={messageAt("picks")}
           send={send}
         />
@@ -190,12 +161,198 @@ export function EventPane() {
           event={view}
           t={t}
           open={open.magnitude}
-          primary={suggestion === "magnitude"}
           message={messageAt("magnitude")}
           send={send}
         />
       </div>
-    </aside>
+    </div>
+  )
+}
+
+/**
+ * Fixed, aligned workflow action bar pinned above the scrollable sections:
+ * equal-width 32 px buttons for 自動挑選 (file/history) · 定位 · 計算規模.
+ */
+function WorkflowActionDock({
+  event,
+  t,
+  showAutoPick,
+  suggestion,
+  send,
+}: {
+  event: EventView
+  t: Translate
+  showAutoPick: boolean
+  suggestion: ReturnType<typeof suggestedAction>
+  send: (section: Section, cmd: EventCommand) => void
+}) {
+  const store = useWorkspaceStore()
+  const now = useEngineNow()
+  const waveRows = useWorkspace((state) => state.rows)
+  const waveWindow = useWorkspace((state) => state.window)
+  const prefs = useWorkspace((state) => state.prefs)
+  const locked = event.pending !== null
+  const activeRun = runningSection(event.pending)
+  const terms = hasStationTerms(prefs.model)
+
+  const auto = autoPickCommand(
+    { rows: waveRows, window: waveWindow },
+    prefs.method,
+    now()
+  )
+  const autoReason = disabledReason(
+    "picks",
+    event.pending,
+    event.prerequisites.autopick,
+    t,
+    "reason" in auto ? auto.reason : null
+  )
+  const autoDisabled =
+    locked || event.prerequisites.autopick !== null || "reason" in auto
+
+  const locateReason = disabledReason(
+    "locate",
+    event.pending,
+    event.prerequisites.locate,
+    t
+  )
+  const locateDisabled = locked || event.prerequisites.locate !== null
+
+  const magReason = disabledReason(
+    "magnitude",
+    event.pending,
+    event.prerequisites.magnitudes,
+    t
+  )
+  const magDisabled = locked || event.prerequisites.magnitudes !== null
+
+  const runAutoPick = () => {
+    const next = autoPickCommand(
+      store.getState(),
+      store.getState().prefs.method,
+      now()
+    )
+    if ("cmd" in next) {
+      send("picks", next.cmd)
+    }
+  }
+
+  const runLocate = () => {
+    send("locate", {
+      type: "locate",
+      model: prefs.model,
+      station_terms: terms && prefs.stationTerms,
+    })
+  }
+
+  const runMagnitude = () => {
+    send("magnitude", { type: "compute_magnitudes" })
+  }
+
+  const autoPrimary = showAutoPick && suggestion === "autopick"
+  const locatePrimary = suggestion === "locate"
+  const magPrimary = suggestion === "magnitude"
+
+  // Show the single most relevant prerequisite hint under the bar without jitter.
+  const hint =
+    !locked &&
+    (autoPrimary && autoDisabled
+      ? autoReason
+      : locateDisabled && !showAutoPick
+        ? locateReason
+        : locatePrimary && locateDisabled
+          ? locateReason
+          : magPrimary && magDisabled
+            ? magReason
+            : null)
+
+  return (
+    <div
+      data-workflow-dock
+      className="flex shrink-0 flex-col gap-1.5 border-b bg-panel px-2 py-2"
+    >
+      <div
+        className={cn(
+          "grid gap-1.5",
+          showAutoPick ? "grid-cols-3" : "grid-cols-2"
+        )}
+      >
+        {showAutoPick ? (
+          <Button
+            data-ui="control"
+            data-action="autopick"
+            data-primary={autoPrimary ? "" : undefined}
+            data-running={activeRun === "picks" ? "" : undefined}
+            size="sm"
+            variant={autoPrimary ? "default" : "outline"}
+            disabled={autoDisabled}
+            title={
+              autoDisabled && autoReason
+                ? autoReason
+                : fill(t("event.autopick_hint"), {
+                    rows: String(waveRows.length),
+                  })
+            }
+            className="h-8 w-full justify-center gap-1.5 px-2 text-[12px] font-medium"
+            onClick={runAutoPick}
+          >
+            {activeRun === "picks" ? (
+              <Spinner className="size-3.5 shrink-0" />
+            ) : (
+              <SparklesIcon className="size-3.5 shrink-0" />
+            )}
+            <span className="truncate">{t("inspector.run_auto")}</span>
+          </Button>
+        ) : null}
+        <Button
+          data-ui="control"
+          data-action="locate"
+          data-primary={locatePrimary ? "" : undefined}
+          data-running={activeRun === "locate" ? "" : undefined}
+          size="sm"
+          variant={locatePrimary ? "default" : "outline"}
+          disabled={locateDisabled}
+          title={locateDisabled && locateReason ? locateReason : undefined}
+          className="h-8 w-full justify-center gap-1.5 px-2 text-[12px] font-medium"
+          onClick={runLocate}
+        >
+          {activeRun === "locate" ? (
+            <Spinner className="size-3.5 shrink-0" />
+          ) : (
+            <CrosshairIcon className="size-3.5 shrink-0" />
+          )}
+          <span className="truncate">{t("inspector.run_locate")}</span>
+        </Button>
+        <Button
+          data-ui="control"
+          data-action="magnitude"
+          data-primary={magPrimary ? "" : undefined}
+          data-running={activeRun === "magnitude" ? "" : undefined}
+          size="sm"
+          variant={magPrimary ? "default" : "outline"}
+          disabled={magDisabled}
+          title={magDisabled && magReason ? magReason : undefined}
+          className="h-8 w-full justify-center gap-1.5 px-2 text-[12px] font-medium"
+          onClick={runMagnitude}
+        >
+          {activeRun === "magnitude" ? (
+            <Spinner className="size-3.5 shrink-0" />
+          ) : (
+            <ActivityIcon className="size-3.5 shrink-0" />
+          )}
+          <span className="truncate">{t("inspector.run_magnitude")}</span>
+        </Button>
+      </div>
+      {hint ? (
+        <p
+          data-ui="label"
+          data-workflow-hint
+          className="text-[11px] leading-tight break-words text-muted-foreground"
+        >
+          {hint}
+        </p>
+      ) : null}
+    </div>
   )
 }
 
@@ -339,7 +496,7 @@ function EventMenu({
               data-menu="open-saved"
               className={MENU_ITEM}
               onClick={() =>
-                actions.setLeft({ tab: "events", collapsed: false })
+                actions.setEventPanel({ tab: "locate", collapsed: false })
               }
             >
               {t("eventpanel.open_saved")}

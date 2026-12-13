@@ -6,6 +6,7 @@ import {
   type MseedLoadedView,
   type PickItem,
   type SavedEvent,
+  type SourceStatusView,
 } from "@/engine/client.ts"
 import {
   initialSession,
@@ -26,6 +27,7 @@ export type PageSession = SessionState & {
   savedEvents: SavedEventsView | null
   mseed: MseedLoadedView | null
   history: HistoryView | null
+  sources: SourceStatusView[]
   version: string
 }
 
@@ -36,6 +38,7 @@ export const initialPage: PageSession = {
   savedEvents: null,
   mseed: null,
   history: null,
+  sources: [],
   version: "",
 }
 
@@ -59,6 +62,9 @@ export function reducePage(
   }
   if (notice.type === "history") {
     return { ...base, history: notice.history }
+  }
+  if (notice.type === "sources") {
+    return { ...base, sources: notice.sources }
   }
   return base
 }
