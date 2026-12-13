@@ -4,7 +4,12 @@
 //! The actor is the only writer. A helicorder fetches one unpadded window and
 //! emits at most twice a second: when its spec, samples, or coverage change,
 //! or when the last line's index rolls. A clock tick by itself does not emit.
+//!
+//! With a display filter each line is filtered on its own, from a warm-up
+//! stretch before it, and its columns are cached until samples land in that
+//! line or its warm-up. New live samples only refilter the newest line.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
 
 use qn_core::{Epoch, Nslc, TraceBuffer};
@@ -16,7 +21,7 @@ use crate::frame::{
 use crate::pyramid::{Column, ColumnGrid, EnvelopeCache, MinMaxPyramid};
 use crate::store::{ChannelStore, VisibleWindow};
 use crate::time_axis::CivilTime;
-use crate::viewport::{DisplayOptions, ViewportId};
+use crate::viewport::{DisplayOptions, ViewportId, WaveFilter, apply_band, checked_band};
 
 /// At most two helicorder frames per second of engine time.
 const MIN_EMIT_DT: f64 = 0.5;
@@ -43,6 +48,18 @@ pub struct HelicorderSpec {
 pub(crate) struct Helicorders {
     slots: Vec<HelicorderSlot>,
     pending: Vec<(Nslc, Epoch, Epoch)>,
+    /// Lines for the log, taken by [`Helicorders::take_problems`].
+    problems: Vec<String>,
+}
+
+/// What the filtered line cache was computed for.
+#[derive(Clone, Debug, PartialEq)]
+struct FilterKey {
+    filter: WaveFilter,
+    nslc: Nslc,
+    line_s: f64,
+    cols: i64,
+    offset: i32,
 }
 
 struct HelicorderSlot {
@@ -55,6 +72,27 @@ struct HelicorderSlot {
     pending_emit: bool,
     last_emit: Option<Epoch>,
     last_line: Option<i64>,
+    /// Filtered columns per line index, valid for `filter_key`.
+    filtered: BTreeMap<i64, Vec<Column>>,
+    filter_key: Option<FilterKey>,
+    /// Filter problems already reported for the current filter.
+    filter_reported: BTreeSet<String>,
+}
+
+impl HelicorderSlot {
+    /// Drops cached filtered lines whose span or warm-up overlaps `ranges`.
+    fn invalidate_lines(&mut self, layout: &Layout, ranges: &[(Epoch, Epoch)]) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let pad = warmup_s(self.spec.display.filter);
+        self.filtered.retain(|line, _| {
+            let k = layout.k_of(*line);
+            let t0 = k as f64 * layout.dt - pad;
+            let t1 = (k + layout.cols) as f64 * layout.dt;
+            !ranges.iter().any(|(a, b)| *a < t1 && *b > t0)
+        });
+    }
 }
 
 struct Layout {
@@ -92,6 +130,7 @@ impl Helicorders {
             let same_channel = slot.spec.nslc == spec.nslc;
             let grid_changed = (slot.spec.line_s - spec.line_s).abs() > 1e-9
                 || column_count(slot.spec.px_width) != column_count(spec.px_width);
+            let filter_changed = slot.spec.display.filter != spec.display.filter;
             if !same_channel {
                 slot.pyramid = MinMaxPyramid::new();
                 slot.env = EnvelopeCache::new();
@@ -99,6 +138,10 @@ impl Helicorders {
             } else if grid_changed {
                 slot.env.invalidate();
                 slot.half = None;
+            }
+            if filter_changed {
+                slot.half = None;
+                slot.filter_reported.clear();
             }
             slot.spec = spec;
             slot.spec_dirty = true;
@@ -113,9 +156,17 @@ impl Helicorders {
                 pending_emit: false,
                 last_emit: None,
                 last_line: None,
+                filtered: BTreeMap::new(),
+                filter_key: None,
+                filter_reported: BTreeSet::new(),
             });
         }
         true
+    }
+
+    /// Problems found while drawing (an invalid filter), each reported once.
+    pub(crate) fn take_problems(&mut self) -> Vec<String> {
+        take(&mut self.problems)
     }
 
     pub(crate) fn remove(&mut self, id: &str) -> bool {
@@ -165,13 +216,20 @@ impl Helicorders {
         let pending = take(&mut self.pending);
         let mut out = Vec::new();
         for slot in &mut self.slots {
-            let data = pending.iter().any(|(nslc, _, _)| nslc == &slot.spec.nslc);
-            if data {
+            let ranges: Vec<(Epoch, Epoch)> = pending
+                .iter()
+                .filter(|(nslc, _, _)| nslc == &slot.spec.nslc)
+                .map(|(_, t0, t1)| (*t0, *t1))
+                .collect();
+            if !ranges.is_empty() {
                 slot.pending_emit = true;
             }
             let Some(layout) = layout(&slot.spec, now) else {
                 continue;
             };
+            if !ranges.is_empty() {
+                slot.invalidate_lines(&layout, &ranges);
+            }
             let line_changed = slot.last_line != Some(layout.l_last);
             let reason =
                 slot.spec_dirty || slot.pending_emit || slot.coverage_dirty || line_changed;
@@ -185,7 +243,7 @@ impl Helicorders {
             // `pending` only decides that a frame is due. The column cache
             // reads the pyramid's own log, so a range dropped by the throttle
             // is still redrawn with the next one.
-            out.push(render(slot, store, now, &layout));
+            out.push(render(slot, store, now, &layout, &mut self.problems));
             slot.spec_dirty = false;
             slot.pending_emit = false;
             slot.coverage_dirty = false;
@@ -251,7 +309,13 @@ fn emit_due(last: Option<Epoch>, now: Epoch) -> bool {
     }
 }
 
-fn render(slot: &mut HelicorderSlot, store: &ChannelStore, now: Epoch, layout: &Layout) -> Vec<u8> {
+fn render(
+    slot: &mut HelicorderSlot,
+    store: &ChannelStore,
+    now: Epoch,
+    layout: &Layout,
+    problems: &mut Vec<String>,
+) -> Vec<u8> {
     let nslc = slot.spec.nslc.clone();
     let id = slot.spec.id.clone();
     let axis = axis_px(&slot.spec);
@@ -261,14 +325,25 @@ fn render(slot: &mut HelicorderSlot, store: &ChannelStore, now: Epoch, layout: &
     let cols = layout.cols as usize;
     let k0 = layout.k_of(layout.l_first);
     let k1 = k0 + (n_lines * cols) as i64;
-    let raw = read_columns(
-        &mut slot.pyramid,
-        &mut slot.env,
-        buf,
-        ColumnGrid::new(layout.dt),
-        k0,
-        k1,
+    let band = checked_band(
+        slot.spec.display.filter,
+        buf.and_then(TraceBuffer::rate),
+        ("helicorder", &id),
+        &nslc,
+        &mut slot.filter_reported,
+        problems,
     );
+    let raw = match (band, buf) {
+        (Some(band), Some(buf)) => filtered_columns(slot, buf, layout, band),
+        _ => read_columns(
+            &mut slot.pyramid,
+            &mut slot.env,
+            buf,
+            ColumnGrid::new(layout.dt),
+            k0,
+            k1,
+        ),
+    };
 
     let mut prepared = Vec::with_capacity(n_lines);
     let mut epochs = Vec::with_capacity(n_lines);
@@ -373,6 +448,113 @@ fn read_columns(
     let mut out = cols.to_vec();
     if out.len() < n {
         out.resize(n, Column::EMPTY);
+    }
+    out
+}
+
+/// Seconds of samples filtered before a line so its start has settled:
+/// twenty periods of the low corner, between 30 s and 10 min.
+fn warmup_s(filter: WaveFilter) -> f64 {
+    let low = match filter {
+        WaveFilter::Highpass { low_hz } | WaveFilter::Bandpass { low_hz, .. } => low_hz,
+        WaveFilter::None | WaveFilter::Lowpass { .. } => return 30.0,
+    };
+    if low.is_finite() && low > 0.0 {
+        (20.0 / low).clamp(30.0, 600.0)
+    } else {
+        30.0
+    }
+}
+
+/// Filtered columns of every line, `lines × cols` long, from the cache where
+/// it is still valid.
+fn filtered_columns(
+    slot: &mut HelicorderSlot,
+    buf: &TraceBuffer,
+    layout: &Layout,
+    band: qn_dsp::butter::Band,
+) -> Vec<Column> {
+    let key = FilterKey {
+        filter: slot.spec.display.filter,
+        nslc: slot.spec.nslc.clone(),
+        line_s: layout.line_s,
+        cols: layout.cols,
+        offset: layout.offset,
+    };
+    if slot.filter_key.as_ref() != Some(&key) {
+        slot.filtered.clear();
+        slot.filter_key = Some(key);
+    }
+    slot.filtered
+        .retain(|line, _| (layout.l_first..=layout.l_last).contains(line));
+    let pad = warmup_s(slot.spec.display.filter);
+    let cols = layout.cols as usize;
+    let mut out = Vec::with_capacity((layout.l_last - layout.l_first + 1) as usize * cols);
+    for line in layout.l_first..=layout.l_last {
+        let columns = slot
+            .filtered
+            .entry(line)
+            .or_insert_with(|| filtered_line(buf, layout, line, band, pad));
+        out.extend_from_slice(columns);
+    }
+    out
+}
+
+/// One line's columns from samples filtered over `[line start − pad, line end)`.
+fn filtered_line(
+    buf: &TraceBuffer,
+    layout: &Layout,
+    line: i64,
+    band: qn_dsp::butter::Band,
+    pad: f64,
+) -> Vec<Column> {
+    let cols = layout.cols as usize;
+    let grid = ColumnGrid::new(layout.dt);
+    let k_line = layout.k_of(line);
+    let t0 = grid.start(k_line);
+    let t1 = grid.start(k_line + layout.cols);
+    let mut out = vec![Column::EMPTY; cols];
+    for run in crate::pyramid::line_runs(buf, t0 - pad, t1) {
+        if run.data.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
+            continue;
+        }
+        let mut data: Vec<f64> = run.data.iter().map(|v| f64::from(*v)).collect();
+        let mut last = 0.0;
+        for sample in &mut data {
+            if sample.is_finite() {
+                last = *sample;
+            } else {
+                *sample = last;
+            }
+        }
+        apply_band(&mut data, run.rate, band);
+        for (i, value) in data.iter().enumerate() {
+            let t = run.time_at(i);
+            if t < t0 || t >= t1 || !value.is_finite() {
+                continue;
+            }
+            let Ok(index) = usize::try_from(grid.column_of(t) - k_line) else {
+                continue;
+            };
+            let Some(column) = out.get_mut(index) else {
+                continue;
+            };
+            let v = *value as f32;
+            if column.count == 0 {
+                *column = Column {
+                    lo: v,
+                    hi: v,
+                    first: v,
+                    last: v,
+                    count: 1,
+                };
+            } else {
+                column.lo = column.lo.min(v);
+                column.hi = column.hi.max(v);
+                column.last = v;
+                column.count = column.count.saturating_add(1);
+            }
+        }
     }
     out
 }
@@ -967,5 +1149,139 @@ mod tests {
         let (meta, _) = poll(&mut fresh, &ChannelStore::new(), 310.0);
         let times: Vec<_> = meta.ticks.iter().map(|tick| tick.t).collect();
         assert_eq!(times, vec![0.0, 60.0, 120.0, 180.0, 240.0]);
+    }
+
+    /// A 0.05 Hz swing of ±100 with a 5 Hz ripple of ±1, 20 Hz, over `[t0, t1)`.
+    fn swing_with_ripple(store: &mut ChannelStore, t0: f64, t1: f64, now: f64) {
+        let rate = 20.0;
+        let n = ((t1 - t0) * rate) as usize;
+        let data: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = t0 + i as f64 / rate;
+                let tau = std::f64::consts::TAU;
+                (100.0 * (tau * 0.05 * t).sin() + (tau * 5.0 * t).sin()) as f32
+            })
+            .collect();
+        store.insert_live(Trace::new(nslc(), t0, rate, data), now);
+    }
+
+    fn filtered(mut spec: HelicorderSpec, filter: WaveFilter) -> HelicorderSpec {
+        spec.display.filter = filter;
+        spec
+    }
+
+    #[test]
+    fn the_filter_and_end_shape_the_lines() {
+        let now = 3_000.0;
+        let mut store = ChannelStore::new();
+        swing_with_ripple(&mut store, 0.0, now, now);
+        let end = Some(1_000.0);
+        let mut raw = Helicorders::default();
+        assert!(raw.set(spec(300.0, 3, 0, end, 300.0)));
+        let (raw_meta, _) = poll(&mut raw, &store, now);
+        let raw_heli = raw_meta.helicorder.unwrap();
+        assert!(raw_heli.half > 50.0, "raw half {}", raw_heli.half);
+        assert_eq!(raw_heli.lines, vec![300.0, 600.0, 900.0], "ends at `end`");
+        assert!(raw_heli.now_line.is_none());
+
+        let mut high = Helicorders::default();
+        let hp = WaveFilter::Highpass { low_hz: 1.0 };
+        assert!(high.set(filtered(spec(300.0, 3, 0, end, 300.0), hp)));
+        let (meta, samples) = poll(&mut high, &store, now);
+        let heli = meta.helicorder.unwrap();
+        assert_eq!(heli.lines, raw_heli.lines);
+        assert!(
+            heli.half > 0.5 && heli.half < 3.0,
+            "high-pass leaves the ripple: half {}",
+            heli.half
+        );
+        assert!(samples.iter().any(|v| v.is_finite()));
+        assert!(high.take_problems().is_empty());
+
+        // Moving `end` keeps the filter and redraws the other lines.
+        assert!(high.set(filtered(spec(300.0, 3, 0, Some(2_000.0), 300.0), hp)));
+        let (moved, _) = poll(&mut high, &store, now + 1.0);
+        let moved = moved.helicorder.unwrap();
+        assert_eq!(moved.lines, vec![1_200.0, 1_500.0, 1_800.0]);
+        assert!(moved.half < 3.0);
+    }
+
+    #[test]
+    fn a_filtered_line_is_cached_until_its_samples_change() {
+        let now = 1_000.0;
+        let mut store = ChannelStore::new();
+        swing_with_ripple(&mut store, 0.0, 950.0, now);
+        let mut h = Helicorders::default();
+        let hp = WaveFilter::Highpass { low_hz: 1.0 };
+        assert!(h.set(filtered(spec(300.0, 3, 0, None, 64.0), hp)));
+        let _ = poll(&mut h, &store, now);
+        assert_eq!(h.slots[0].filtered.len(), 3);
+        let lines: Vec<i64> = h.slots[0].filtered.keys().copied().collect();
+        assert_eq!(lines, vec![1, 2, 3]);
+        // A sample in the newest line drops only that line.
+        let t = 960.0;
+        store.insert_live(Trace::new(nslc(), t, 20.0, vec![0.0; 20]), now);
+        h.note_samples(&nslc(), t, t + 1.0);
+        let _ = poll(&mut h, &store, now + 1.0);
+        assert_eq!(
+            h.slots[0].filtered.len(),
+            3,
+            "the newest line is refiltered"
+        );
+        let at = layout(&h.slots[0].spec, now + 1.0).unwrap();
+        h.slots[0].invalidate_lines(&at, &[(901.0, 902.0)]);
+        let after: Vec<i64> = h.slots[0].filtered.keys().copied().collect();
+        assert_eq!(after, vec![1, 2], "line 3 starts at 900 s");
+        h.slots[0].spec_dirty = true;
+        let _ = poll(&mut h, &store, now + 2.0);
+        assert_eq!(h.slots[0].filtered.len(), 3);
+        // 880 s is in line 2 and in the 30 s warm-up before line 3.
+        h.slots[0].invalidate_lines(&at, &[(880.0, 881.0)]);
+        let after: Vec<i64> = h.slots[0].filtered.keys().copied().collect();
+        assert_eq!(after, vec![1]);
+        // Another filter starts a fresh cache.
+        let lowpass = WaveFilter::Lowpass { high_hz: 2.0 };
+        assert!(h.set(filtered(spec(300.0, 3, 0, None, 64.0), lowpass)));
+        let _ = poll(&mut h, &store, now + 3.0);
+        assert_eq!(
+            h.slots[0].filter_key.as_ref().map(|key| key.filter),
+            Some(lowpass)
+        );
+        assert_eq!(h.slots[0].filtered.len(), 3);
+    }
+
+    #[test]
+    fn an_invalid_helicorder_filter_draws_raw_and_is_reported_once() {
+        let now = 3_000.0;
+        let mut store = ChannelStore::new();
+        swing_with_ripple(&mut store, 0.0, now, now);
+        let mut raw = Helicorders::default();
+        assert!(raw.set(spec(300.0, 3, 0, Some(1_000.0), 300.0)));
+        let (_, raw_samples) = poll(&mut raw, &store, now);
+        let mut bad = Helicorders::default();
+        // Both corners are above the 10 Hz Nyquist frequency of the 20 Hz channel.
+        let filter = WaveFilter::Bandpass {
+            low_hz: 12.0,
+            high_hz: 18.0,
+        };
+        assert!(bad.set(filtered(spec(300.0, 3, 0, Some(1_000.0), 300.0), filter)));
+        let (_, samples) = poll(&mut bad, &store, now);
+        assert_eq!(samples.len(), raw_samples.len());
+        assert!(
+            samples
+                .iter()
+                .zip(&raw_samples)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        let problems = bad.take_problems();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("helicorder heli"),
+            "{}",
+            problems[0]
+        );
+        bad.slots[0].spec_dirty = true;
+        let _ = poll(&mut bad, &store, now + 1.0);
+        assert!(bad.take_problems().is_empty(), "reported once");
     }
 }

@@ -124,18 +124,26 @@ fn hold_db(prev: Option<(f32, f32)>, new_min: f32, new_max: f32) -> (f32, f32) {
     (new_min, new_max)
 }
 
-fn percentile(sorted: &[f32], p: f64) -> f32 {
-    if sorted.is_empty() {
+/// Exact linear-interpolated percentile via O(N) partial selection (bit-exact
+/// with sorting and indexing, without O(N log N) full sort).
+fn percentile_select(values: &mut [f32], p: f64) -> f32 {
+    if values.is_empty() {
         return f32::NAN;
     }
-    if sorted.len() == 1 {
-        return sorted[0];
+    if values.len() == 1 {
+        return values[0];
     }
-    let x = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let x = p.clamp(0.0, 1.0) * (values.len() - 1) as f64;
     let i = x.floor() as usize;
-    let j = (i + 1).min(sorted.len() - 1);
+    let j = (i + 1).min(values.len() - 1);
     let frac = (x - i as f64) as f32;
-    sorted[i] * (1.0 - frac) + sorted[j] * frac
+    let (_, &mut vi, right) = values.select_nth_unstable_by(i, f32::total_cmp);
+    let vj = if j == i {
+        vi
+    } else {
+        right.iter().copied().fold(f32::INFINITY, f32::min)
+    };
+    vi * (1.0 - frac) + vj * frac
 }
 
 /// Whether this row's spectrogram bytes go out with the frame.
@@ -171,13 +179,16 @@ pub(crate) struct SpectroCache {
     dt: f64,
     rate: f64,
     nfft: usize,
+    band: Option<qn_dsp::butter::Band>,
     k0: i64,
     k1: i64,
     values: Vec<f32>,
+    hann: Vec<f64>,
     generation: u64,
     sent_generation: u64,
     payload_at: Option<Epoch>,
     db: Option<(f32, f32)>,
+    db_key: Option<(i64, i64, u64)>,
     #[cfg(test)]
     recomputed_ks: Vec<i64>,
 }
@@ -188,25 +199,42 @@ impl SpectroCache {
             dt: 0.0,
             rate: 0.0,
             nfft: 0,
+            band: None,
             k0: 0,
             k1: 0,
             values: Vec::new(),
+            hann: Vec::new(),
             generation: 0,
             sent_generation: 0,
             payload_at: None,
             db: None,
+            db_key: None,
             #[cfg(test)]
             recomputed_ks: Vec::new(),
         }
     }
 
     /// Recomputes columns the view no longer covers, and columns touched by `ranges`.
+    #[cfg(test)]
     pub(crate) fn update(
         &mut self,
         buf: &TraceBuffer,
         view: TimeView,
         now: Epoch,
         ranges: &[(Epoch, Epoch)],
+    ) -> SpectroGrid {
+        self.update_filtered(buf, view, now, ranges, None)
+    }
+
+    /// Recomputes columns the view no longer covers, and columns touched by `ranges`,
+    /// optionally applying the display Butterworth `band` before the STFT.
+    pub(crate) fn update_filtered(
+        &mut self,
+        buf: &TraceBuffer,
+        view: TimeView,
+        now: Epoch,
+        ranges: &[(Epoch, Epoch)],
+        band: Option<qn_dsp::butter::Band>,
     ) -> SpectroGrid {
         let Some(rate) = buf.rate().filter(|rate| rate.is_finite() && *rate > 0.0) else {
             return self.blank();
@@ -221,7 +249,7 @@ impl SpectroCache {
         let pk0 = vk0.saturating_sub(pad);
         let pk1 = vk1.saturating_add(pad);
 
-        let (moved, mut todo) = self.retarget(pk0, pk1, dt, rate, nfft);
+        let (moved, mut todo) = self.retarget(vk0, vk1, pk0, pk1, dt, rate, nfft, band);
         if !ranges.is_empty() {
             todo.extend(columns_touching(self.k0, self.k1, dt, w, ranges));
             todo.sort_unstable();
@@ -298,22 +326,34 @@ impl SpectroCache {
         }
     }
 
-    /// Install `[pk0, pk1)`, copying columns that are already valid.
-    /// Returns whether the stored range or the FFT size changed, and the holes.
+    /// Install `[pk0, pk1)` whenever the visible range `[vk0, vk1)` steps outside
+    /// the cached range or the grid parameters change, copying already-valid columns.
+    #[allow(clippy::too_many_arguments)]
     fn retarget(
         &mut self,
+        vk0: i64,
+        vk1: i64,
         pk0: i64,
         pk1: i64,
         dt: f64,
         rate: f64,
         nfft: usize,
+        band: Option<qn_dsp::butter::Band>,
     ) -> (bool, Vec<i64>) {
         let bins = nfft / 2;
-        let same = self.nfft == nfft && self.dt == dt && (self.rate - rate).abs() <= 1e-9;
+        let band_changed = self.band != band;
+        let same =
+            self.nfft == nfft && self.dt == dt && (self.rate - rate).abs() <= 1e-9 && !band_changed;
         let held = (self.k1 - self.k0).max(0) as usize;
-        let inside = same && self.k0 <= pk0 && self.k1 >= pk1 && self.values.len() == held * bins;
+        // Hysteresis: keep the existing padded buffer while the visible span
+        // `[vk0, vk1)` remains inside `[self.k0, self.k1)`.
+        let inside = same && self.k0 <= vk0 && self.k1 >= vk1 && self.values.len() == held * bins;
         if inside {
             return (false, Vec::new());
+        }
+        if band_changed {
+            self.db = None;
+            self.db_key = None;
         }
         let cols = (pk1 - pk0).max(0) as usize;
         let mut next = vec![f32::NAN; cols * bins];
@@ -334,7 +374,11 @@ impl SpectroCache {
         self.k1 = pk1;
         self.dt = dt;
         self.rate = rate;
-        self.nfft = nfft;
+        self.band = band;
+        if self.nfft != nfft {
+            self.nfft = nfft;
+            self.hann = Window::Hann.coefficients(nfft, true);
+        }
         let holes = (pk0..pk1)
             .filter(|k| *k < copied_lo || *k >= copied_hi)
             .collect();
@@ -346,28 +390,77 @@ impl SpectroCache {
         if bins == 0 || self.dt <= 0.0 {
             return;
         }
-        let q0 = self.k0 as f64 * self.dt - w - 2.0 / self.rate;
+        if self.hann.len() != self.nfft {
+            self.hann = Window::Hann.coefficients(self.nfft, true);
+        }
+        let sos = self.band.and_then(|band| {
+            qn_dsp::butter::butter(crate::viewport::WAVE_FILTER_ORDER, band, self.rate).ok()
+        });
+        let settle = self.band.map_or(0.0, crate::viewport::filter_settle_s);
+        let q0 = self.k0 as f64 * self.dt - w - settle - 2.0 / self.rate;
         let q1 = self.k1 as f64 * self.dt + w + 2.0 / self.rate;
-        let runs = line_runs(buf, q0, q1);
-        let hann = Window::Hann.coefficients(self.nfft, true);
-        for &k in ks {
-            if k < self.k0 || k >= self.k1 {
-                continue;
+        let raw_runs = line_runs(buf, q0, q1);
+        if let Some(sos) = sos {
+            let mut filtered: Vec<(Epoch, f64, Vec<f32>)> = Vec::with_capacity(raw_runs.len());
+            for run in &raw_runs {
+                if !run.rate.is_finite()
+                    || (run.rate - self.rate).abs() > 1e-6 * self.rate.max(1.0)
+                    || run.data.is_empty()
+                {
+                    continue;
+                }
+                let mut data: Vec<f64> = run.data.iter().map(|&v| f64::from(v)).collect();
+                if data.iter().all(|v| v.is_finite()) {
+                    qn_dsp::filter::sosfilt_steady(&sos, &mut data);
+                }
+                filtered.push((
+                    run.start,
+                    run.rate,
+                    data.into_iter().map(|v| v as f32).collect(),
+                ));
             }
-            let col = column_db(&runs, k, self.dt, now, self.rate, self.nfft, &hann);
-            let dst = (k - self.k0) as usize * bins;
-            self.values[dst..dst + bins].copy_from_slice(&col);
+            let runs: Vec<LineRun<'_>> = filtered
+                .iter()
+                .map(|(start, rate, data)| LineRun {
+                    start: *start,
+                    rate: *rate,
+                    data: data.as_slice(),
+                })
+                .collect();
+            for &k in ks {
+                if k < self.k0 || k >= self.k1 {
+                    continue;
+                }
+                let col = column_db(&runs, k, self.dt, now, self.rate, self.nfft, &self.hann);
+                let dst = (k - self.k0) as usize * bins;
+                self.values[dst..dst + bins].copy_from_slice(&col);
+            }
+        } else {
+            for &k in ks {
+                if k < self.k0 || k >= self.k1 {
+                    continue;
+                }
+                let col = column_db(&raw_runs, k, self.dt, now, self.rate, self.nfft, &self.hann);
+                let dst = (k - self.k0) as usize * bins;
+                self.values[dst..dst + bins].copy_from_slice(&col);
+            }
         }
     }
 
     fn observe_db(&mut self, vk0: i64, vk1: i64) -> (f32, f32) {
+        let key = (vk0, vk1, self.generation);
+        if self.db_key == Some(key)
+            && let Some(held) = self.db
+        {
+            return held;
+        }
         let bins = if self.nfft == 0 { 0 } else { self.nfft / 2 };
-        let mut finite = Vec::new();
+        let k_lo = vk0.max(self.k0);
+        let k_hi = vk1.min(self.k1);
+        let est = (k_hi - k_lo).max(0) as usize * bins;
+        let mut finite = Vec::with_capacity(est);
         if bins > 0 {
-            for k in vk0..vk1 {
-                if k < self.k0 || k >= self.k1 {
-                    continue;
-                }
+            for k in k_lo..k_hi {
                 let i = (k - self.k0) as usize * bins;
                 finite.extend(
                     self.values[i..i + bins]
@@ -377,13 +470,11 @@ impl SpectroCache {
                 );
             }
         }
-        finite.sort_by(|a, b| a.total_cmp(b));
-        let held = hold_db(
-            self.db,
-            percentile(&finite, 0.05),
-            percentile(&finite, 0.995),
-        );
+        let p_lo = percentile_select(&mut finite, 0.05);
+        let p_hi = percentile_select(&mut finite, 0.995);
+        let held = hold_db(self.db, p_lo, p_hi);
         self.db = Some(held);
+        self.db_key = Some(key);
         held
     }
 }

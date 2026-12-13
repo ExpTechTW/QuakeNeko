@@ -8,7 +8,7 @@
 //! rows fetch the same window widened by 8 s on each side, still clamped to
 //! now. Spectra rows fetch the view itself. A particle-motion row fetches its
 //! Z, N and E components over the view, shortened to the newest 300 s. The
-//! wave filter applies only to wave rows.
+//! display filter applies to all row kinds.
 
 use qn_core::{Epoch, Nslc, TraceBuffer};
 use serde::{Deserialize, Serialize};
@@ -54,16 +54,180 @@ pub enum TimeWindow {
     Fixed { t0: Epoch, t1: Epoch },
 }
 
-/// Presets applied before a wave row is drawn. `None` keeps the raw samples.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Butterworth order of every display filter.
+pub const WAVE_FILTER_ORDER: usize = 4;
+
+/// The display filter applied before a row or a helicorder is drawn:
+/// Butterworth order 4, causal (`sosfilt` from a steady state), corners in Hz.
+/// `None` keeps the raw samples.
+///
+/// Serialized as `{"kind": "highpass", "low_hz": 1.0}` and so on. The bare
+/// strings older pages sent (`"none"`, `"highpass"`, `"bandpass"`) still read,
+/// as none, high-pass 1 Hz and band-pass 1–10 Hz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", try_from = "WaveFilterRepr")]
 pub enum WaveFilter {
     #[default]
     None,
-    /// 1 Hz high-pass, Butterworth order 4, causal.
-    Highpass,
-    /// 1–10 Hz band-pass, Butterworth order 4, causal.
-    Bandpass,
+    /// Passes above `low_hz`.
+    Highpass { low_hz: f64 },
+    /// Passes below `high_hz`.
+    Lowpass { high_hz: f64 },
+    /// Passes between `low_hz` and `high_hz`.
+    Bandpass { low_hz: f64, high_hz: f64 },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TaggedFilter {
+    None,
+    Highpass { low_hz: f64 },
+    Lowpass { high_hz: f64 },
+    Bandpass { low_hz: f64, high_hz: f64 },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WaveFilterRepr {
+    Tagged(TaggedFilter),
+    Legacy(String),
+}
+
+impl TryFrom<WaveFilterRepr> for WaveFilter {
+    type Error = String;
+
+    fn try_from(repr: WaveFilterRepr) -> Result<Self, Self::Error> {
+        Ok(match repr {
+            WaveFilterRepr::Tagged(TaggedFilter::None) => Self::None,
+            WaveFilterRepr::Tagged(TaggedFilter::Highpass { low_hz }) => Self::Highpass { low_hz },
+            WaveFilterRepr::Tagged(TaggedFilter::Lowpass { high_hz }) => Self::Lowpass { high_hz },
+            WaveFilterRepr::Tagged(TaggedFilter::Bandpass { low_hz, high_hz }) => {
+                Self::Bandpass { low_hz, high_hz }
+            }
+            WaveFilterRepr::Legacy(name) => match name.as_str() {
+                "none" => Self::None,
+                "highpass" => Self::Highpass { low_hz: 1.0 },
+                "bandpass" => Self::Bandpass {
+                    low_hz: 1.0,
+                    high_hz: 10.0,
+                },
+                other => return Err(format!("unknown wave filter {other:?}")),
+            },
+        })
+    }
+}
+
+impl WaveFilter {
+    /// The pass band for a channel sampled at `rate` Hz. `Ok(None)` draws raw
+    /// samples. Corners must be finite and above 0, and a band-pass needs
+    /// `low_hz < high_hz`. When a band-pass's upper corner reaches or exceeds
+    /// Nyquist (`low_hz < nyquist <= high_hz`, e.g. `1–10 Hz` on a 20 Hz
+    /// channel), it degrades cleanly to a `low_hz` high-pass filter; a
+    /// low-pass at or above Nyquist passes the whole band (`Ok(None)`).
+    pub fn band(&self, rate: f64) -> Result<Option<qn_dsp::butter::Band>, String> {
+        use qn_dsp::butter::Band;
+        let nyquist = (rate.is_finite() && rate > 0.0).then_some(rate / 2.0);
+        match *self {
+            Self::None => Ok(None),
+            Self::Highpass { low_hz } => {
+                if !(low_hz.is_finite() && low_hz > 0.0) {
+                    return Err(format!("{} needs corners above 0 Hz", self.label()));
+                }
+                if let Some(nyq) = nyquist
+                    && low_hz >= nyq
+                {
+                    return Err(format!(
+                        "{} is not below the {nyq} Hz Nyquist frequency of a {rate} Hz channel",
+                        self.label()
+                    ));
+                }
+                Ok(Some(Band::Highpass(low_hz)))
+            }
+            Self::Lowpass { high_hz } => {
+                if !(high_hz.is_finite() && high_hz > 0.0) {
+                    return Err(format!("{} needs corners above 0 Hz", self.label()));
+                }
+                if let Some(nyq) = nyquist
+                    && high_hz >= nyq
+                {
+                    return Ok(None);
+                }
+                Ok(Some(Band::Lowpass(high_hz)))
+            }
+            Self::Bandpass { low_hz, high_hz } => {
+                if !(low_hz.is_finite() && low_hz > 0.0 && high_hz.is_finite() && high_hz > 0.0) {
+                    return Err(format!("{} needs corners above 0 Hz", self.label()));
+                }
+                if low_hz >= high_hz {
+                    return Err(format!(
+                        "{} needs a low corner below the high corner",
+                        self.label()
+                    ));
+                }
+                if let Some(nyq) = nyquist {
+                    if low_hz >= nyq {
+                        return Err(format!(
+                            "{} is not below the {nyq} Hz Nyquist frequency of a {rate} Hz channel",
+                            self.label()
+                        ));
+                    }
+                    if high_hz >= nyq {
+                        return Ok(Some(Band::Highpass(low_hz)));
+                    }
+                }
+                Ok(Some(Band::Bandpass(low_hz, high_hz)))
+            }
+        }
+    }
+
+    /// Short English name for the log, such as `band-pass 1–10 Hz`.
+    pub fn label(&self) -> String {
+        match *self {
+            Self::None => "no filter".into(),
+            Self::Highpass { low_hz } => format!("high-pass {low_hz} Hz"),
+            Self::Lowpass { high_hz } => format!("low-pass {high_hz} Hz"),
+            Self::Bandpass { low_hz, high_hz } => format!("band-pass {low_hz}–{high_hz} Hz"),
+        }
+    }
+}
+
+/// Causal Butterworth settle prefix in seconds for a display band.
+pub(crate) fn filter_settle_s(band: qn_dsp::butter::Band) -> f64 {
+    use qn_dsp::butter::Band;
+    let f = match band {
+        Band::Highpass(lo) | Band::Bandpass(lo, _) | Band::Bandstop(lo, _) => lo,
+        Band::Lowpass(hi) => hi,
+    };
+    if f.is_finite() && f > 0.0 {
+        (10.0 / f).clamp(2.0, 20.0)
+    } else {
+        5.0
+    }
+}
+
+/// The band to draw `nslc` with, or `None` for raw samples. An invalid filter
+/// is drawn raw and reported once per `(filter, reason)` in `reported`.
+pub(crate) fn checked_band(
+    filter: WaveFilter,
+    rate: Option<f64>,
+    owner: (&str, &str),
+    nslc: &Nslc,
+    reported: &mut std::collections::BTreeSet<String>,
+    problems: &mut Vec<String>,
+) -> Option<qn_dsp::butter::Band> {
+    if filter == WaveFilter::None {
+        return None;
+    }
+    match filter.band(rate.unwrap_or(f64::NAN)) {
+        Ok(band) => band,
+        Err(why) => {
+            if reported.insert(why.clone()) {
+                let (kind, id) = owner;
+                problems.push(format!("{kind} {id}, {nslc}: {why}; drawn unfiltered"));
+            }
+            None
+        }
+    }
 }
 
 /// Options the frame renderer reads. Ticks use the UTC offset.
@@ -132,6 +296,7 @@ pub(crate) struct RowDraw {
     /// `(time, value)` when [`DrawMode::Polyline`].
     pub points: Vec<(f64, f32)>,
     /// Columns computed by this draw (0 when a scroll stays inside the margin).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub recomputed: usize,
     pub y_min: f64,
     pub y_max: f64,
@@ -166,12 +331,44 @@ pub(crate) struct TickMark {
     pub label: Option<String>,
 }
 
+/// Cached output of a display-filtered wave row, valid while the filter band,
+/// column spacing `dt`, buffer version, and visible range remain covered.
+#[derive(Debug)]
+struct FilteredCache {
+    band: qn_dsp::butter::Band,
+    version: u64,
+    dt: f64,
+    pk0: i64,
+    pk1: i64,
+    polyline: bool,
+    lo_hi: Vec<(i64, f32, f32)>,
+    points: Vec<(f64, f32)>,
+}
+
+impl FilteredCache {
+    fn covers(
+        &self,
+        band: qn_dsp::butter::Band,
+        version: u64,
+        dt: f64,
+        vk0: i64,
+        vk1: i64,
+    ) -> bool {
+        self.band == band
+            && self.version == version
+            && self.dt == dt
+            && self.pk0 <= vk0
+            && self.pk1 >= vk1
+    }
+}
+
 #[derive(Debug)]
 struct RowCache {
     nslc: Nslc,
     kind: RowKind,
     pyramid: MinMaxPyramid,
     env: EnvelopeCache,
+    filtered: Option<FilteredCache>,
     held: HeldRange,
     last_half: Option<f64>,
     spectro: SpectroCache,
@@ -185,6 +382,7 @@ impl RowCache {
             kind: row.kind,
             pyramid: MinMaxPyramid::new(),
             env: EnvelopeCache::new(),
+            filtered: None,
             held: HeldRange::default(),
             last_half: None,
             spectro: SpectroCache::new(),
@@ -203,6 +401,8 @@ struct Slot {
     emitted_view: Option<TimeView>,
     pending_emit: bool,
     easing: bool,
+    /// Filter problems already reported for the current filter.
+    filter_reported: std::collections::BTreeSet<String>,
 }
 
 /// The viewports the engine is tracking. The actor is the only writer.
@@ -213,6 +413,8 @@ pub(crate) struct Viewports {
     pending: Vec<(Nslc, Epoch, Epoch)>,
     coverage_pending: bool,
     event_pending: bool,
+    /// Lines for the log, taken by [`Viewports::take_problems`].
+    problems: Vec<String>,
 }
 
 impl Viewports {
@@ -249,7 +451,13 @@ impl Viewports {
             if filter_changed {
                 for row in &mut slot.rows {
                     row.env = EnvelopeCache::new();
+                    row.filtered = None;
+                    row.held = HeldRange::default();
+                    row.last_half = None;
+                    row.spectro = SpectroCache::new();
+                    row.xy = crate::xy::XyCache::new();
                 }
+                slot.filter_reported.clear();
             }
             slot.spec_dirty = true;
         } else {
@@ -263,9 +471,15 @@ impl Viewports {
                 emitted_view: None,
                 pending_emit: false,
                 easing: false,
+                filter_reported: std::collections::BTreeSet::new(),
             });
         }
         true
+    }
+
+    /// Problems found while drawing (an invalid filter), each reported once.
+    pub(crate) fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.problems)
     }
 
     pub(crate) fn remove(&mut self, id: &str) -> bool {
@@ -326,74 +540,102 @@ impl Viewports {
         }
     }
 
+    /// Builds one viewport slot's columns (or polyline points) from `store`.
+    fn draw_slot(
+        slot: &mut Slot,
+        problems: &mut Vec<String>,
+        store: &ChannelStore,
+        now: Epoch,
+        pending: &[(Nslc, Epoch, Epoch)],
+    ) -> Option<ViewportDraw> {
+        let view = resolve_window(slot.spec.window, now)?;
+        let raw = view.span() / f64::from(slot.spec.px_width);
+        let dt = stable_dt(raw, slot.dt);
+        slot.dt = Some(dt);
+        let grid = ColumnGrid::new(dt);
+        let (vk0, vk1) = view_columns(grid, view);
+        let (pk0, pk1) = padded_columns(vk0, vk1);
+        let geom = DrawGeom {
+            grid,
+            dt,
+            view,
+            now,
+            vk0,
+            vk1,
+            pk0,
+            pk1,
+        };
+        let filter = slot.spec.display.filter;
+        let mut rows = Vec::with_capacity(slot.rows.len());
+        for row in &mut slot.rows {
+            let ranges: Vec<(Epoch, Epoch)> = pending
+                .iter()
+                .filter(|(n, _, _)| row_watches(row.kind, &row.nslc, n))
+                .map(|(_, a, b)| (*a, *b))
+                .collect();
+            let samples_changed = !ranges.is_empty();
+            let buf = store.buffer(&row.nslc);
+            let band = checked_band(
+                filter,
+                buf.and_then(TraceBuffer::rate),
+                ("viewport", &slot.spec.id),
+                &row.nslc,
+                &mut slot.filter_reported,
+                problems,
+            );
+            rows.push(match row.kind {
+                RowKind::Wave => draw_row(row, buf, &geom, &ranges, band),
+                RowKind::Spectrogram => draw_spectro(row, buf, view, now, &ranges, band),
+                RowKind::Spectra => draw_spectra(row, buf, view, samples_changed, band),
+                RowKind::ParticleMotion => {
+                    let names =
+                        crate::xy::components(&row.nslc, |nslc| store.buffer(nslc).is_some());
+                    let bufs = [
+                        store.buffer(&names[0]),
+                        store.buffer(&names[1]),
+                        store.buffer(&names[2]),
+                    ];
+                    let pm_band = checked_band(
+                        filter,
+                        bufs[0].and_then(TraceBuffer::rate),
+                        ("viewport", &slot.spec.id),
+                        &row.nslc,
+                        &mut slot.filter_reported,
+                        problems,
+                    );
+                    draw_particle(row, &names, &bufs, view, samples_changed, pm_band)
+                }
+            });
+        }
+        let axis_px = slot.spec.display.axis_px_width;
+        let ticks = axis_ticks(
+            view,
+            if axis_px > 0.0 {
+                axis_px
+            } else {
+                slot.spec.px_width
+            },
+            slot.spec.display.utc_offset_secs,
+            now,
+        );
+        Some(ViewportDraw {
+            id: slot.spec.id.clone(),
+            view,
+            dt,
+            rows,
+            ticks,
+        })
+    }
+
     /// Builds each viewport's columns (or polyline points) from `store`.
+    #[cfg(test)]
     pub(crate) fn draw(&mut self, store: &ChannelStore, now: Epoch) -> Vec<ViewportDraw> {
         let pending = std::mem::take(&mut self.pending);
         let mut out = Vec::with_capacity(self.slots.len());
         for slot in &mut self.slots {
-            let Some(view) = resolve_window(slot.spec.window, now) else {
-                continue;
-            };
-            let raw = view.span() / f64::from(slot.spec.px_width);
-            let dt = stable_dt(raw, slot.dt);
-            slot.dt = Some(dt);
-            let grid = ColumnGrid::new(dt);
-            let (vk0, vk1) = view_columns(grid, view);
-            let (pk0, pk1) = padded_columns(vk0, vk1);
-            let geom = DrawGeom {
-                grid,
-                dt,
-                view,
-                now,
-                vk0,
-                vk1,
-                pk0,
-                pk1,
-            };
-            let filter = slot.spec.display.filter;
-            let mut rows = Vec::with_capacity(slot.rows.len());
-            for row in &mut slot.rows {
-                let ranges: Vec<(Epoch, Epoch)> = pending
-                    .iter()
-                    .filter(|(n, _, _)| row_watches(row.kind, &row.nslc, n))
-                    .map(|(_, a, b)| (*a, *b))
-                    .collect();
-                let samples_changed = !ranges.is_empty();
-                let buf = store.buffer(&row.nslc);
-                rows.push(match row.kind {
-                    RowKind::Wave => draw_row(row, buf, &geom, &ranges, filter),
-                    RowKind::Spectrogram => draw_spectro(row, buf, view, now, &ranges),
-                    RowKind::Spectra => draw_spectra(row, buf, view, samples_changed),
-                    RowKind::ParticleMotion => {
-                        let names =
-                            crate::xy::components(&row.nslc, |nslc| store.buffer(nslc).is_some());
-                        let bufs = [
-                            store.buffer(&names[0]),
-                            store.buffer(&names[1]),
-                            store.buffer(&names[2]),
-                        ];
-                        draw_particle(row, &names, &bufs, view, samples_changed)
-                    }
-                });
+            if let Some(drawn) = Self::draw_slot(slot, &mut self.problems, store, now, &pending) {
+                out.push(drawn);
             }
-            let axis_px = slot.spec.display.axis_px_width;
-            let ticks = axis_ticks(
-                view,
-                if axis_px > 0.0 {
-                    axis_px
-                } else {
-                    slot.spec.px_width
-                },
-                slot.spec.display.utc_offset_secs,
-                now,
-            );
-            out.push(ViewportDraw {
-                id: slot.spec.id.clone(),
-                view,
-                dt,
-                rows,
-                ticks,
-            });
         }
         out
     }
@@ -419,32 +661,30 @@ impl Viewports {
         if !now.is_finite() || self.slots.is_empty() {
             return Vec::new();
         }
-        let pending = self.pending.clone();
         let coverage = self.coverage_pending;
         let event = self.event_pending;
         let easing_only: Vec<Option<bool>> = self
             .slots
             .iter()
-            .map(|slot| slot_reason(slot, &pending, coverage, event, now))
+            .map(|slot| slot_reason(slot, &self.pending, coverage, event, now, store))
             .collect();
         if easing_only.iter().all(Option::is_none) {
             return Vec::new();
         }
-        let mut drawn = self.draw(store, now);
+        let pending = std::mem::take(&mut self.pending);
         self.coverage_pending = false;
         self.event_pending = false;
         let mut out = Vec::new();
         for (slot, reason) in self.slots.iter_mut().zip(easing_only) {
-            let Some(pos) = drawn.iter().position(|draw| draw.id == slot.spec.id) else {
-                continue;
-            };
-            let mut draw = drawn.swap_remove(pos);
-            let easing = draw.rows.iter().any(|row| row.easing);
-            let _recomputed: usize = draw.rows.iter().map(|row| row.recomputed).sum();
-            slot.easing = easing;
             let Some(easing_only) = reason else {
                 continue;
             };
+            let Some(mut draw) = Self::draw_slot(slot, &mut self.problems, store, now, &pending)
+            else {
+                continue;
+            };
+            let easing = draw.rows.iter().any(|row| row.easing);
+            slot.easing = easing;
             if !emit_due(slot, now, easing_only) {
                 if !easing_only || !easing {
                     slot.pending_emit = true;
@@ -484,6 +724,7 @@ fn slot_reason(
     coverage: bool,
     event: bool,
     now: Epoch,
+    store: &ChannelStore,
 ) -> Option<bool> {
     let view = resolve_window(slot.spec.window, now)?;
     let data = pending.iter().any(|(nslc, _, _)| {
@@ -502,7 +743,7 @@ fn slot_reason(
         || coverage
         || event
         || moved
-        || columns_missing(slot, view);
+        || columns_missing(slot, view, store);
     if hard {
         Some(false)
     } else if slot.easing || slot.rows.iter().any(|row| row.held.wants_ease(now)) {
@@ -512,17 +753,33 @@ fn slot_reason(
     }
 }
 
-fn columns_missing(slot: &Slot, view: TimeView) -> bool {
+fn columns_missing(slot: &Slot, view: TimeView, store: &ChannelStore) -> bool {
     let Some(dt) = slot.dt else {
         return true;
     };
     let grid = ColumnGrid::new(dt);
     let (k0, k1) = view_columns(grid, view);
-    // A spectrogram row keeps its own cache. Its unused wave envelope would
-    // otherwise look missing and the viewport would emit on every poll.
-    slot.rows
-        .iter()
-        .any(|row| row.kind == RowKind::Wave && !row.env.covers(grid, k0, k1))
+    let filter = slot.spec.display.filter;
+    // Spectrogram rows keep their own cache; filtered wave rows check their
+    // own `FilteredCache` so a fixed filtered viewport stays idle instead of
+    // refiltering on every tick.
+    slot.rows.iter().any(|row| {
+        if row.kind != RowKind::Wave {
+            return false;
+        }
+        let Some(buf) = store.buffer(&row.nslc) else {
+            return false;
+        };
+        if let Some(rate) = buf.rate()
+            && let Ok(Some(band)) = filter.band(rate)
+        {
+            return !row
+                .filtered
+                .as_ref()
+                .is_some_and(|c| c.covers(band, buf.version(), dt, k0, k1));
+        }
+        !row.env.covers(grid, k0, k1)
+    })
 }
 
 /// Decides which spectrogram rows attach their grid on this frame.
@@ -686,13 +943,13 @@ fn draw_row(
     buf: Option<&TraceBuffer>,
     geom: &DrawGeom,
     ranges: &[(Epoch, Epoch)],
-    filter: WaveFilter,
+    band: Option<qn_dsp::butter::Band>,
 ) -> RowDraw {
     let Some(buf) = buf else {
         return empty_row(&row.nslc, geom.dt, geom.pk0);
     };
-    if filter != WaveFilter::None {
-        return draw_filtered(row, buf, geom, filter);
+    if let Some(band) = band {
+        return draw_filtered(row, buf, geom, band);
     }
     let RowCache {
         nslc,
@@ -762,85 +1019,122 @@ struct SamplePoint {
     v: f64,
 }
 
-/// Causal Butterworth preset over the padded window, then columns from that series.
+/// Causal Butterworth filter over the padded window, cached across draws while
+/// the buffer version, band, spacing, and visible span stay covered.
 fn draw_filtered(
     row: &mut RowCache,
     buf: &TraceBuffer,
     geom: &DrawGeom,
-    filter: WaveFilter,
+    band: qn_dsp::butter::Band,
 ) -> RowDraw {
-    let window = pad_time(geom.view);
-    let points = filtered_points(buf, window.t0, window.t1, filter);
-    let rate = buf.rate().unwrap_or(1.0);
-    let polyline = geom.dt * rate < 1.0;
-    let mut lo_hi = Vec::new();
-    let mut recomputed = 0usize;
-    if !polyline {
-        lo_hi.reserve((geom.pk1 - geom.pk0).max(0) as usize);
-        // Points are in time order. A non-empty column also takes the sample
-        // just before its first point when that step is at most 1.5 samples.
-        // A wider step is a gap and stays open.
-        let max_step = 1.5 / rate;
-        let mut i = 0usize;
-        for k in geom.pk0..geom.pk1 {
-            let a = k as f64 * geom.dt;
-            let b = (k + 1) as f64 * geom.dt;
-            while i < points.len() && points[i].t < a {
-                i += 1;
-            }
-            let first = i;
-            let mut lo = f32::INFINITY;
-            let mut hi = f32::NEG_INFINITY;
-            while i < points.len() && points[i].t < b {
-                if points[i].v.is_finite() {
-                    let v = points[i].v as f32;
-                    lo = lo.min(v);
-                    hi = hi.max(v);
+    let version = buf.version();
+    let cache_hit = row
+        .filtered
+        .as_ref()
+        .is_some_and(|c| c.covers(band, version, geom.dt, geom.vk0, geom.vk1));
+    let recomputed = if cache_hit {
+        0
+    } else {
+        let window = pad_time(geom.view);
+        let points = filtered_points(buf, window.t0, window.t1, band);
+        let rate = buf.rate().unwrap_or(1.0);
+        let polyline = geom.dt * rate < 1.0;
+        let mut lo_hi = Vec::new();
+        if !polyline {
+            lo_hi.reserve((geom.pk1 - geom.pk0).max(0) as usize);
+            // Points are in time order. A non-empty column also takes the sample
+            // just before its first point when that step is at most 1.5 samples.
+            // A wider step is a gap and stays open.
+            let max_step = 1.5 / rate;
+            let mut i = 0usize;
+            for k in geom.pk0..geom.pk1 {
+                let a = k as f64 * geom.dt;
+                let b = (k + 1) as f64 * geom.dt;
+                while i < points.len() && points[i].t < a {
+                    i += 1;
                 }
-                i += 1;
-            }
-            if lo.is_finite() && first > 0 {
-                let prev = &points[first - 1];
-                if prev.v.is_finite() && points[first].t - prev.t <= max_step {
-                    let v = prev.v as f32;
-                    lo = lo.min(v);
-                    hi = hi.max(v);
+                let first = i;
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                while i < points.len() && points[i].t < b {
+                    if points[i].v.is_finite() {
+                        let v = points[i].v as f32;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                    i += 1;
                 }
-            }
-            if lo.is_finite() {
-                lo_hi.push((k, lo, hi));
-            } else {
-                lo_hi.push((k, f32::NAN, f32::NAN));
+                if lo.is_finite() && first > 0 {
+                    let prev = &points[first - 1];
+                    if prev.v.is_finite() && points[first].t - prev.t <= max_step {
+                        let v = prev.v as f32;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+                if lo.is_finite() {
+                    lo_hi.push((k, lo, hi));
+                } else {
+                    lo_hi.push((k, f32::NAN, f32::NAN));
+                }
             }
         }
-        recomputed = lo_hi.len();
-    }
-    let line: Vec<(f64, f32)> = if polyline {
-        points
-            .iter()
-            .filter(|point| point.v.is_finite())
-            .map(|point| (point.t, point.v as f32))
-            .collect()
-    } else {
-        Vec::new()
+        let line: Vec<(f64, f32)> = if polyline {
+            points
+                .iter()
+                .filter(|point| point.v.is_finite())
+                .map(|point| (point.t, point.v as f32))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let n = lo_hi.len();
+        row.filtered = Some(FilteredCache {
+            band,
+            version,
+            dt: geom.dt,
+            pk0: geom.pk0,
+            pk1: geom.pk1,
+            polyline,
+            lo_hi,
+            points: line,
+        });
+        n
     };
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    let mut sum = 0.0;
-    let mut count = 0usize;
-    for point in &points {
-        if point.t >= geom.view.t0 && point.t < geom.view.t1 && point.v.is_finite() {
-            let v = point.v as f32;
-            min = min.min(v);
-            max = max.max(v);
-            sum += point.v;
-            count += 1;
+    let cached = row.filtered.as_ref().expect("filtered cache populated");
+    let stats = if cached.polyline {
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for &(t, v) in &cached.points {
+            if t >= geom.view.t0 && t < geom.view.t1 && v.is_finite() {
+                min = min.min(v);
+                max = max.max(v);
+                sum += f64::from(v);
+                count += 1;
+            }
         }
-    }
-    let stats = if count == 0 {
-        None
+        (count > 0).then_some(RangeStats {
+            min,
+            max,
+            sum,
+            count,
+        })
     } else {
-        Some(RangeStats {
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for &(k, lo, hi) in &cached.lo_hi {
+            if k >= geom.vk0 && k < geom.vk1 && lo.is_finite() && hi.is_finite() {
+                min = min.min(lo);
+                max = max.max(hi);
+                sum += 0.5 * (f64::from(lo) + f64::from(hi));
+                count += 1;
+            }
+        }
+        (count > 0).then_some(RangeStats {
             min,
             max,
             sum,
@@ -848,18 +1142,22 @@ fn draw_filtered(
         })
     };
     let (y_min, y_max, easing) = held_scale(&mut row.held, &mut row.last_half, stats, geom.now);
-    let k0 = lo_hi.first().map(|(k, _, _)| *k).unwrap_or(geom.pk0);
+    let k0 = cached
+        .lo_hi
+        .first()
+        .map(|(k, _, _)| *k)
+        .unwrap_or(cached.pk0);
     RowDraw {
         nslc: row.nslc.clone(),
-        mode: if polyline {
+        mode: if cached.polyline {
             DrawMode::Polyline
         } else {
             DrawMode::Columns
         },
         dt: geom.dt,
         k0,
-        lo_hi,
-        points: line,
+        lo_hi: cached.lo_hi.clone(),
+        points: cached.points.clone(),
         recomputed,
         y_min,
         y_max,
@@ -873,9 +1171,10 @@ fn filtered_points(
     buf: &TraceBuffer,
     t0: Epoch,
     t1: Epoch,
-    filter: WaveFilter,
+    band: qn_dsp::butter::Band,
 ) -> Vec<SamplePoint> {
     let mut out = Vec::new();
+    let mut cached_sos: Option<(f64, Vec<qn_dsp::Sos>)> = None;
     for run in crate::pyramid::line_runs(buf, t0, t1) {
         if run.data.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
             continue;
@@ -889,7 +1188,19 @@ fn filtered_points(
                 *sample = last;
             }
         }
-        apply_wave_filter(&mut data, run.rate, filter);
+        let sos = match &cached_sos {
+            Some((r, s)) if (*r - run.rate).abs() <= 1e-9 => Some(s.as_slice()),
+            _ => {
+                cached_sos = qn_dsp::butter::butter(WAVE_FILTER_ORDER, band, run.rate)
+                    .ok()
+                    .map(|s| (run.rate, s));
+                cached_sos.as_ref().map(|(_, s)| s.as_slice())
+            }
+        };
+        if let Some(sos) = sos {
+            qn_dsp::filter::sosfilt_steady(sos, &mut data);
+        }
+        out.reserve(data.len());
         for (i, v) in data.iter().enumerate() {
             out.push(SamplePoint {
                 t: run.time_at(i),
@@ -900,13 +1211,10 @@ fn filtered_points(
     out
 }
 
-fn apply_wave_filter(samples: &mut [f64], rate: f64, filter: WaveFilter) {
-    let band = match filter {
-        WaveFilter::None => return,
-        WaveFilter::Highpass => qn_dsp::butter::Band::Highpass(1.0),
-        WaveFilter::Bandpass => qn_dsp::butter::Band::Bandpass(1.0, 10.0),
-    };
-    let Ok(sos) = qn_dsp::butter::butter(4, band, rate) else {
+/// Butterworth order 4 from a steady state, in place. A run whose rate cannot
+/// carry the band is left as it is.
+pub(crate) fn apply_band(samples: &mut [f64], rate: f64, band: qn_dsp::butter::Band) {
+    let Ok(sos) = qn_dsp::butter::butter(WAVE_FILTER_ORDER, band, rate) else {
         return;
     };
     qn_dsp::filter::sosfilt_steady(&sos, samples);
@@ -981,6 +1289,7 @@ fn draw_spectro(
     view: TimeView,
     now: Epoch,
     ranges: &[(Epoch, Epoch)],
+    band: Option<qn_dsp::butter::Band>,
 ) -> RowDraw {
     let Some(buf) = buf.filter(|buf| {
         buf.rate()
@@ -988,7 +1297,7 @@ fn draw_spectro(
     }) else {
         return empty_spectro(&row.nslc, view);
     };
-    let grid = row.spectro.update(buf, view, now, ranges);
+    let grid = row.spectro.update_filtered(buf, view, now, ranges, band);
     RowDraw {
         nslc: row.nslc.clone(),
         mode: DrawMode::Spectrogram,
@@ -1167,8 +1476,9 @@ fn draw_spectra(
     buf: Option<&TraceBuffer>,
     view: TimeView,
     samples_changed: bool,
+    band: Option<qn_dsp::butter::Band>,
 ) -> RowDraw {
-    let prepared = row.xy.spectra(buf, view, samples_changed);
+    let prepared = row.xy.spectra_filtered(buf, view, samples_changed, band);
     xy_row(&row.nslc, prepared)
 }
 
@@ -1178,8 +1488,11 @@ fn draw_particle(
     bufs: &[Option<&TraceBuffer>; 3],
     view: TimeView,
     samples_changed: bool,
+    band: Option<qn_dsp::butter::Band>,
 ) -> RowDraw {
-    let prepared = row.xy.particle(names, bufs, view, samples_changed);
+    let prepared = row
+        .xy
+        .particle_filtered(names, bufs, view, samples_changed, band);
     xy_row(&row.nslc, prepared)
 }
 
@@ -1276,6 +1589,215 @@ pub fn zoom_window(
 
 #[cfg(test)]
 mod tests {
+    const HP1: WaveFilter = WaveFilter::Highpass { low_hz: 1.0 };
+    const BP1_10: WaveFilter = WaveFilter::Bandpass {
+        low_hz: 1.0,
+        high_hz: 10.0,
+    };
+
+    /// The display filter before it took corners: the 1 Hz high-pass and the
+    /// 1–10 Hz band-pass presets, Butterworth order 4 from a steady state.
+    fn preset_points(
+        buf: &qn_core::TraceBuffer,
+        t0: f64,
+        t1: f64,
+        band: qn_dsp::butter::Band,
+    ) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for run in crate::pyramid::line_runs(buf, t0, t1) {
+            let mut data: Vec<f64> = run.data.iter().map(|v| f64::from(*v)).collect();
+            let mut last = 0.0;
+            for sample in &mut data {
+                if sample.is_finite() {
+                    last = *sample;
+                } else {
+                    *sample = last;
+                }
+            }
+            if let Ok(sos) = qn_dsp::butter::butter(4, band, run.rate) {
+                qn_dsp::filter::sosfilt_steady(&sos, &mut data);
+            }
+            for (i, v) in data.iter().enumerate() {
+                out.push((run.time_at(i), *v));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn presets_draw_exactly_as_before() {
+        let mut store = ChannelStore::new();
+        let rate = 40.0;
+        let data: Vec<f32> = (0..40 * 120)
+            .map(|i| {
+                let t = i as f64 / rate;
+                (3.0 + 50.0 * (0.2 * t).sin() + 4.0 * (2.0 * std::f64::consts::PI * 3.0 * t).sin())
+                    as f32
+            })
+            .collect();
+        put(&mut store, 0.0, rate, data);
+        let buf = store.buffer(&nslc("BHZ")).unwrap();
+        for (filter, band) in [
+            (HP1, qn_dsp::butter::Band::Highpass(1.0)),
+            (BP1_10, qn_dsp::butter::Band::Bandpass(1.0, 10.0)),
+        ] {
+            let got = filtered_series(buf, 20.0, 80.0, filter);
+            let pad = super::pad_time(crate::time_axis::TimeView::new(20.0, 80.0));
+            let want = preset_points(buf, pad.t0, pad.t1, band);
+            assert_eq!(got.len(), want.len());
+            assert!(!got.is_empty());
+            for (a, (t, v)) in got.iter().zip(&want) {
+                assert_eq!(a.t.to_bits(), t.to_bits());
+                assert_eq!(a.v.to_bits(), v.to_bits(), "{filter:?} at {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave_filter_json_is_kind_tagged_and_reads_the_old_strings() {
+        for (json, want) in [
+            (r#"{"kind":"none"}"#, WaveFilter::None),
+            (
+                r#"{"kind":"highpass","low_hz":2.0}"#,
+                WaveFilter::Highpass { low_hz: 2.0 },
+            ),
+            (
+                r#"{"kind":"lowpass","high_hz":5.0}"#,
+                WaveFilter::Lowpass { high_hz: 5.0 },
+            ),
+            (
+                r#"{"kind":"bandpass","low_hz":0.5,"high_hz":5.0}"#,
+                WaveFilter::Bandpass {
+                    low_hz: 0.5,
+                    high_hz: 5.0,
+                },
+            ),
+            (r#""none""#, WaveFilter::None),
+            (r#""highpass""#, HP1),
+            (r#""bandpass""#, BP1_10),
+        ] {
+            let got: WaveFilter = serde_json::from_str(json).unwrap();
+            assert_eq!(got, want, "{json}");
+        }
+        assert_eq!(
+            serde_json::to_string(&BP1_10).unwrap(),
+            r#"{"kind":"bandpass","low_hz":1.0,"high_hz":10.0}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&WaveFilter::None).unwrap(),
+            r#"{"kind":"none"}"#
+        );
+        assert!(serde_json::from_str::<WaveFilter>(r#""notch""#).is_err());
+        assert!(serde_json::from_str::<WaveFilter>(r#"{"kind":"highpass"}"#).is_err());
+    }
+
+    #[test]
+    fn corners_are_checked_against_the_channel_rate() {
+        use qn_dsp::butter::Band;
+        assert_eq!(WaveFilter::None.band(40.0), Ok(None));
+        assert_eq!(HP1.band(40.0), Ok(Some(Band::Highpass(1.0))));
+        assert_eq!(
+            WaveFilter::Lowpass { high_hz: 5.0 }.band(40.0),
+            Ok(Some(Band::Lowpass(5.0)))
+        );
+        assert_eq!(BP1_10.band(40.0), Ok(Some(Band::Bandpass(1.0, 10.0))));
+        assert_eq!(
+            BP1_10.band(20.0),
+            Ok(Some(Band::Highpass(1.0))),
+            "1–10 Hz at 20 Hz (Nyquist 10 Hz) degrades cleanly to 1 Hz high-pass"
+        );
+        assert_eq!(
+            WaveFilter::Lowpass { high_hz: 10.0 }.band(20.0),
+            Ok(None),
+            "low-pass at Nyquist passes full band"
+        );
+        assert!(
+            WaveFilter::Bandpass {
+                low_hz: 12.0,
+                high_hz: 18.0
+            }
+            .band(20.0)
+            .is_err(),
+            "low corner above Nyquist is still invalid"
+        );
+        assert!(WaveFilter::Highpass { low_hz: 0.0 }.band(40.0).is_err());
+        assert!(WaveFilter::Highpass { low_hz: -1.0 }.band(40.0).is_err());
+        assert!(
+            WaveFilter::Lowpass { high_hz: f64::NAN }
+                .band(40.0)
+                .is_err()
+        );
+        assert!(
+            WaveFilter::Bandpass {
+                low_hz: 5.0,
+                high_hz: 2.0
+            }
+            .band(40.0)
+            .is_err()
+        );
+        assert!(
+            WaveFilter::Bandpass {
+                low_hz: 2.0,
+                high_hz: 2.0
+            }
+            .band(40.0)
+            .is_err()
+        );
+        assert!(WaveFilter::Highpass { low_hz: 25.0 }.band(40.0).is_err());
+        assert_eq!(BP1_10.label(), "band-pass 1–10 Hz");
+    }
+
+    #[test]
+    fn an_invalid_filter_draws_raw_and_is_reported_once() {
+        let mut store = ChannelStore::new();
+        let rate = 40.0;
+        let data: Vec<f32> = (0..40 * 60)
+            .map(|i| (5.0 + (i as f64 * 0.37).sin()) as f32)
+            .collect();
+        put(&mut store, 0.0, rate, data);
+        let window = TimeWindow::Fixed { t0: 10.0, t1: 40.0 };
+        let mut plain = Viewports::default();
+        plain.set(one_row(window, 200.0));
+        let raw = plain.draw(&store, 10_000.0);
+        for bad in [
+            WaveFilter::Highpass { low_hz: -1.0 },
+            WaveFilter::Lowpass { high_hz: f64::NAN },
+            WaveFilter::Bandpass {
+                low_hz: 5.0,
+                high_hz: 2.0,
+            },
+            WaveFilter::Highpass { low_hz: 30.0 },
+        ] {
+            let mut ports = Viewports::default();
+            let mut spec = one_row(window, 200.0);
+            spec.display.filter = bad;
+            ports.set(spec.clone());
+            let first = ports.draw(&store, 10_000.0);
+            let _second = ports.draw(&store, 10_000.0);
+            assert_eq!(first[0].rows[0].mode, raw[0].rows[0].mode);
+            assert_eq!(first[0].rows[0].lo_hi.len(), raw[0].rows[0].lo_hi.len());
+            for (a, b) in first[0].rows[0].lo_hi.iter().zip(&raw[0].rows[0].lo_hi) {
+                assert_eq!(a.0, b.0);
+                assert!(eq_sample(a.1, b.1) && eq_sample(a.2, b.2), "{bad:?}");
+            }
+            let problems = ports.take_problems();
+            assert_eq!(problems.len(), 1, "{bad:?}: {problems:?}");
+            assert!(problems[0].contains("TW.NACB..BHZ"), "{}", problems[0]);
+            assert!(ports.take_problems().is_empty());
+            // A new filter may be reported again.
+            spec.display.filter = WaveFilter::Highpass { low_hz: 50.0 };
+            ports.set(spec);
+            ports.draw(&store, 10_000.0);
+            assert_eq!(ports.take_problems().len(), 1);
+        }
+        let mut good = Viewports::default();
+        let mut spec = one_row(window, 200.0);
+        spec.display.filter = HP1;
+        good.set(spec);
+        good.draw(&store, 10_000.0);
+        assert!(good.take_problems().is_empty());
+    }
+
     use super::*;
 
     fn nslc(cha: &str) -> Nslc {
@@ -1320,7 +1842,13 @@ mod tests {
             r#"{"id":"main","rows":[],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0,"filter":"bandpass"}}"#,
         )
         .expect("filter json");
-        assert_eq!(filtered.display.filter, WaveFilter::Bandpass);
+        assert_eq!(
+            filtered.display.filter,
+            WaveFilter::Bandpass {
+                low_hz: 1.0,
+                high_hz: 10.0
+            }
+        );
         let spectro: ViewportSpec = serde_json::from_str(
             r#"{"id":"main","rows":[{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHZ"},"kind":"spectrogram"}],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0}}"#,
         )
@@ -1347,12 +1875,12 @@ mod tests {
         let cached = ports.draw(&store, 10_000.0);
         assert_eq!(cached[0].rows[0].recomputed, 0);
 
-        spec.display.filter = WaveFilter::Highpass;
+        spec.display.filter = HP1;
         ports.set(spec.clone());
         let highpass = ports.draw(&store, 10_000.0);
         assert!(finite_near(&highpass[0].rows[0], 0.0));
 
-        spec.display.filter = WaveFilter::Bandpass;
+        spec.display.filter = BP1_10;
         ports.set(spec.clone());
         let bandpass = ports.draw(&store, 10_000.0);
         assert!(finite_near(&bandpass[0].rows[0], 0.0));
@@ -1391,7 +1919,11 @@ mod tests {
             pk0: k0,
             pk1: k1,
         };
-        super::draw_filtered(&mut row, buf, &geom, filter)
+        let band = filter
+            .band(buf.rate().unwrap_or(f64::NAN))
+            .unwrap()
+            .unwrap();
+        super::draw_filtered(&mut row, buf, &geom, band)
     }
 
     fn filtered_series(
@@ -1402,7 +1934,11 @@ mod tests {
     ) -> Vec<super::SamplePoint> {
         let view = crate::time_axis::TimeView::new(t0, t1);
         let pad = super::pad_time(view);
-        super::filtered_points(buf, pad.t0, pad.t1, filter)
+        let band = filter
+            .band(buf.rate().unwrap_or(f64::NAN))
+            .unwrap()
+            .unwrap();
+        super::filtered_points(buf, pad.t0, pad.t1, band)
     }
 
     /// Nested scan of the same rule the forward pass implements.
@@ -1485,7 +2021,7 @@ mod tests {
         let dt = 0.25;
         let (t0, t1) = (0.0, 70.0);
         let (k0, k1) = (-2, 283);
-        let filter = WaveFilter::Highpass;
+        let filter = HP1;
         let drawn = draw_filtered_row(&buf, dt, t0, t1, k0, k1, filter);
         assert_eq!(drawn.mode, DrawMode::Columns);
         let want = brute_filtered_columns(&filtered_series(&buf, t0, t1, filter), dt, k0, k1, rate);
@@ -1515,7 +2051,7 @@ mod tests {
         let dt = 2.0 / rate;
         let t1 = n as f64 / rate;
         let k1 = n as i64 / 2;
-        let filter = WaveFilter::Highpass;
+        let filter = HP1;
         let drawn = draw_filtered_row(&buf, dt, 0.0, t1, 0, k1, filter);
         assert_eq!(drawn.mode, DrawMode::Columns);
         let mut pairs = 0usize;
@@ -1580,7 +2116,7 @@ mod tests {
         let mut buf = qn_core::TraceBuffer::new(None);
         buf.insert(qn_core::Trace::new(nslc("BHZ"), 0.0, rate, left));
         buf.insert(qn_core::Trace::new(nslc("BHZ"), 4.0, rate, right));
-        let filter = WaveFilter::Highpass;
+        let filter = HP1;
         let k1 = (6.0 / dt) as i64 + 2;
         let drawn = draw_filtered_row(&buf, dt, 0.0, 6.0, 0, k1, filter);
         let col = |k: i64| {
@@ -2357,36 +2893,42 @@ mod tests {
     }
 
     #[test]
-    fn wave_filter_does_not_change_a_spectrogram() {
+    fn wave_filter_changes_spectrogram_and_attenuates_stopband() {
         let mut store = ChannelStore::new();
         let rate = 20.0;
+        // Mix a strong 0.3 Hz microseism with a 5 Hz signal.
         let data: Vec<f32> = (0..20 * 80)
             .map(|i| {
                 let t = i as f64 / rate;
-                (2.0 * std::f64::consts::PI * 5.0 * t).sin() as f32
+                (50.0 * (2.0 * std::f64::consts::PI * 0.3 * t).sin()
+                    + (2.0 * std::f64::consts::PI * 5.0 * t).sin()) as f32
             })
             .collect();
         put(&mut store, 0.0, rate, data);
-        let window = TimeWindow::Fixed { t0: 10.0, t1: 40.0 };
+        let window = TimeWindow::Fixed { t0: 20.0, t1: 50.0 };
         let overlay = crate::event::FrameOverlay::default();
         let mut plain = Viewports::default();
         plain.set(spectro_spec(window));
         let mut filtered = Viewports::default();
         let mut spec = spectro_spec(window);
-        spec.display.filter = WaveFilter::Highpass;
+        spec.display.filter = BP1_10;
         filtered.set(spec);
         let now = 1_000.0;
         let raw = plain.poll_frames(&store, now, &overlay);
         let high = filtered.poll_frames(&store, now, &overlay);
-        let (_, raw_samples) = crate::frame::decode_frame(&raw[0]).unwrap();
-        let (_, high_samples) = crate::frame::decode_frame(&high[0]).unwrap();
-        assert!(raw_samples.iter().any(|v| v.is_finite()));
+        let (raw_meta, raw_samples) = crate::frame::decode_frame(&raw[0]).unwrap();
+        let (high_meta, high_samples) = crate::frame::decode_frame(&high[0]).unwrap();
+        assert!(filtered.take_problems().is_empty());
         assert_eq!(raw_samples.len(), high_samples.len());
+        let bins = raw_meta.rows[0].grid.as_ref().unwrap().bins as usize;
+        assert_eq!(bins, high_meta.rows[0].grid.as_ref().unwrap().bins as usize);
+        // Bin 1 (~0.31 Hz) must be strongly attenuated by 1–10 Hz filter.
+        let mid_col = (raw_samples.len() / bins) / 2;
+        let low_raw = raw_samples[mid_col * bins + 1];
+        let low_filt = high_samples[mid_col * bins + 1];
         assert!(
-            raw_samples
-                .iter()
-                .zip(&high_samples)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
+            low_filt < low_raw - 20.0,
+            "low-freq microseism must drop by >20 dB: raw={low_raw}, filt={low_filt}"
         );
     }
 
@@ -2706,11 +3248,22 @@ mod tests {
     }
 
     #[test]
-    fn wave_filter_does_not_change_spectra_or_particle_motion() {
+    fn wave_filter_changes_spectra_and_particle_motion() {
         let mut store = ChannelStore::new();
-        put_cha(&mut store, "BHZ", 0.0, 20.0, sine_cha(1.0));
-        put_cha(&mut store, "BHN", 0.0, 20.0, sine_cha(0.4));
-        put_cha(&mut store, "BHE", 0.0, 20.0, sine_cha(0.8));
+        // Mix a strong 0.25 Hz microseism + 4 Hz wave.
+        let sig = |amp: f64| -> Vec<f32> {
+            (0..20 * 80)
+                .map(|i| {
+                    let t = i as f64 / 20.0;
+                    (amp * 40.0 * (2.0 * std::f64::consts::PI * 0.25 * t).sin()
+                        + amp * (2.0 * std::f64::consts::PI * 4.0 * t).sin())
+                        as f32
+                })
+                .collect()
+        };
+        put_cha(&mut store, "BHZ", 0.0, 20.0, sig(1.0));
+        put_cha(&mut store, "BHN", 0.0, 20.0, sig(0.4));
+        put_cha(&mut store, "BHE", 0.0, 20.0, sig(0.8));
         let rows = vec![
             RowSpec {
                 nslc: nslc("BHZ"),
@@ -2721,13 +3274,13 @@ mod tests {
                 kind: RowKind::ParticleMotion,
             },
         ];
-        let window = TimeWindow::Fixed { t0: 5.0, t1: 25.0 };
+        let window = TimeWindow::Fixed { t0: 25.0, t1: 55.0 };
         let overlay = crate::event::FrameOverlay::default();
         let mut plain = Viewports::default();
         plain.set(xy_spec(rows.clone(), window));
         let mut filtered = Viewports::default();
         let mut spec = xy_spec(rows, window);
-        spec.display.filter = WaveFilter::Highpass;
+        spec.display.filter = HP1;
         filtered.set(spec);
         let now = 1_000.0;
         let raw = plain.poll_frames(&store, now, &overlay);
@@ -2740,7 +3293,8 @@ mod tests {
             raw_samples
                 .iter()
                 .zip(&high_samples)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
+                .any(|(a, b)| (a - b).abs() > 1.0),
+            "display filter must update spectra and particle motion"
         );
     }
 }

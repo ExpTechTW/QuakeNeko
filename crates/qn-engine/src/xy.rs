@@ -72,6 +72,7 @@ pub(crate) struct XyCache {
     ready: bool,
     t0: f64,
     t1: f64,
+    band: Option<qn_dsp::butter::Band>,
     hold: Option<(f64, f64)>,
     meta: XyMeta,
     points: Vec<f32>,
@@ -83,26 +84,40 @@ impl XyCache {
             ready: false,
             t0: 0.0,
             t1: 0.0,
+            band: None,
             hold: None,
             meta: spectra_meta(None, &[], 0.0, 1.0),
             points: Vec::new(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn spectra(
         &mut self,
         buf: Option<&TraceBuffer>,
         view: TimeView,
         samples_changed: bool,
     ) -> XyPrepared {
-        if self.reuse(view.t0, view.t1, samples_changed) {
+        self.spectra_filtered(buf, view, samples_changed, None)
+    }
+
+    pub(crate) fn spectra_filtered(
+        &mut self,
+        buf: Option<&TraceBuffer>,
+        view: TimeView,
+        samples_changed: bool,
+        band: Option<qn_dsp::butter::Band>,
+    ) -> XyPrepared {
+        if self.reuse(view.t0, view.t1, samples_changed, band) {
             return self.prepared(false);
         }
-        let (meta, points, hold) = build_spectra(buf, view.t0, view.t1, self.hold);
-        self.remember(view.t0, view.t1, meta, points, hold);
+        let hold = if self.band == band { self.hold } else { None };
+        let (meta, points, hold) = build_spectra(buf, view.t0, view.t1, hold, band);
+        self.remember(view.t0, view.t1, band, meta, points, hold);
         self.prepared(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn particle(
         &mut self,
         names: &[Nslc; 3],
@@ -110,17 +125,34 @@ impl XyCache {
         view: TimeView,
         samples_changed: bool,
     ) -> XyPrepared {
+        self.particle_filtered(names, bufs, view, samples_changed, None)
+    }
+
+    pub(crate) fn particle_filtered(
+        &mut self,
+        names: &[Nslc; 3],
+        bufs: &[Option<&TraceBuffer>; 3],
+        view: TimeView,
+        samples_changed: bool,
+        band: Option<qn_dsp::butter::Band>,
+    ) -> XyPrepared {
         let window = particle_window(view);
-        if self.reuse(window.t0, window.t1, samples_changed) {
+        if self.reuse(window.t0, window.t1, samples_changed, band) {
             return self.prepared(false);
         }
-        let (meta, points) = build_particle(names, bufs, window.t0, window.t1);
-        self.remember(window.t0, window.t1, meta, points, self.hold);
+        let (meta, points) = build_particle(names, bufs, window.t0, window.t1, band);
+        self.remember(window.t0, window.t1, band, meta, points, self.hold);
         self.prepared(true)
     }
 
-    fn reuse(&self, t0: f64, t1: f64, samples_changed: bool) -> bool {
-        if samples_changed || !self.ready {
+    fn reuse(
+        &self,
+        t0: f64,
+        t1: f64,
+        samples_changed: bool,
+        band: Option<qn_dsp::butter::Band>,
+    ) -> bool {
+        if samples_changed || !self.ready || self.band != band {
             return false;
         }
         let same_span = ((t1 - t0) - (self.t1 - self.t0)).abs() <= 1e-4;
@@ -132,6 +164,7 @@ impl XyCache {
         &mut self,
         t0: f64,
         t1: f64,
+        band: Option<qn_dsp::butter::Band>,
         meta: XyMeta,
         points: Vec<f32>,
         hold: Option<(f64, f64)>,
@@ -139,6 +172,7 @@ impl XyCache {
         self.ready = true;
         self.t0 = t0;
         self.t1 = t1;
+        self.band = band;
         self.hold = hold;
         self.meta = meta;
         self.points = points;
@@ -158,11 +192,12 @@ fn build_spectra(
     t0: Epoch,
     t1: Epoch,
     hold: Option<(f64, f64)>,
+    band: Option<qn_dsp::butter::Band>,
 ) -> (XyMeta, Vec<f32>, Option<(f64, f64)>) {
     let Some(buf) = buf else {
         return blank_spectra(None, hold);
     };
-    let Some((rate, samples)) = longest_run(buf, t0, t1) else {
+    let Some((rate, samples)) = longest_run(buf, t0, t1, band) else {
         return blank_spectra(buf.rate(), hold);
     };
     let nfft = nfft_for_rate(rate);
@@ -219,9 +254,16 @@ fn blank_spectra(
     (spectra_meta(rate, &[], y_min, y_max), Vec::new(), hold)
 }
 
-fn longest_run(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Option<(f64, Vec<f64>)> {
-    let runs = line_runs(buf, t0, t1);
+fn longest_run(
+    buf: &TraceBuffer,
+    t0: Epoch,
+    t1: Epoch,
+    band: Option<qn_dsp::butter::Band>,
+) -> Option<(f64, Vec<f64>)> {
+    let settle = band.map_or(0.0, crate::viewport::filter_settle_s);
+    let runs = line_runs(buf, t0 - settle, t1);
     let mut best: Option<&crate::pyramid::LineRun<'_>> = None;
+    let mut best_in_window = 0usize;
     for run in &runs {
         if !(run.rate.is_finite() && run.rate > 0.0) {
             continue;
@@ -229,15 +271,28 @@ fn longest_run(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Option<(f64, Vec<f64>
         if run.data.iter().any(|sample| !sample.is_finite()) {
             continue;
         }
-        if best.is_none_or(|prev| run.data.len() > prev.data.len()) {
+        let skip = ((t0 - run.start) * run.rate).ceil().max(0.0) as usize;
+        let in_win = run.data.len().saturating_sub(skip);
+        if in_win > best_in_window {
+            best_in_window = in_win;
             best = Some(run);
         }
     }
     let run = best?;
-    Some((
-        run.rate,
-        run.data.iter().map(|sample| f64::from(*sample)).collect(),
-    ))
+    let mut samples: Vec<f64> = run.data.iter().map(|sample| f64::from(*sample)).collect();
+    if let Some(band) = band
+        && let Ok(sos) = qn_dsp::butter::butter(crate::viewport::WAVE_FILTER_ORDER, band, run.rate)
+    {
+        qn_dsp::filter::sosfilt_steady(&sos, &mut samples);
+    }
+    let skip = ((t0 - run.start) * run.rate)
+        .ceil()
+        .max(0.0)
+        .min(samples.len() as f64) as usize;
+    if skip > 0 {
+        samples.drain(0..skip);
+    }
+    Some((run.rate, samples))
 }
 
 fn hold_db(prev: Option<(f64, f64)>, new_min: f64, new_max: f64) -> (f64, f64) {
@@ -263,11 +318,12 @@ fn build_particle(
     bufs: &[Option<&TraceBuffer>; 3],
     t0: Epoch,
     t1: Epoch,
+    band: Option<qn_dsp::butter::Band>,
 ) -> (XyMeta, Vec<f32>) {
     let mut missing = Vec::new();
     let mut parts: [Option<(f64, Vec<Timed>)>; 3] = [None, None, None];
     for (i, name) in names.iter().enumerate() {
-        match bufs[i].and_then(|buf| samples_in(buf, t0, t1)) {
+        match bufs[i].and_then(|buf| samples_in(buf, t0, t1, band)) {
             Some(part) => parts[i] = Some(part),
             None => missing.push(name.to_string()),
         }
@@ -285,15 +341,28 @@ fn build_particle(
     demean(&mut north.1);
     demean(&mut east.1);
     let half = 0.5 / vertical.0;
-    let mut raw = Vec::new();
+    let tol = half + 1e-9;
+    let mut raw = Vec::with_capacity(vertical.1.len());
+    // Linear two-pointer alignment over sorted timestamps (O(N) vs O(N log N)).
+    let mut ni = 0usize;
+    let mut ei = 0usize;
+    fn advance<'a>(arr: &'a [Timed], idx: &mut usize, t: f64) -> Option<&'a Timed> {
+        if arr.is_empty() {
+            return None;
+        }
+        while *idx + 1 < arr.len() && (arr[*idx + 1].t - t).abs() <= (arr[*idx].t - t).abs() {
+            *idx += 1;
+        }
+        Some(&arr[*idx])
+    }
     for sample in &vertical.1 {
-        let Some(n) = nearest(&north.1, sample.t) else {
+        let Some(n) = advance(&north.1, &mut ni, sample.t) else {
             continue;
         };
-        let Some(e) = nearest(&east.1, sample.t) else {
+        let Some(e) = advance(&east.1, &mut ei, sample.t) else {
             continue;
         };
-        if (n.t - sample.t).abs() <= half + 1e-9 && (e.t - sample.t).abs() <= half + 1e-9 {
+        if (n.t - sample.t).abs() <= tol && (e.t - sample.t).abs() <= tol {
             raw.push((e.v as f32, n.v as f32));
         }
     }
@@ -302,17 +371,54 @@ fn build_particle(
     (meta, flatten(&kept))
 }
 
-fn samples_in(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Option<(f64, Vec<Timed>)> {
+fn samples_in(
+    buf: &TraceBuffer,
+    t0: Epoch,
+    t1: Epoch,
+    band: Option<qn_dsp::butter::Band>,
+) -> Option<(f64, Vec<Timed>)> {
+    let settle = band.map_or(0.0, crate::viewport::filter_settle_s);
+    let q0 = t0 - settle;
     let mut out = Vec::new();
     let mut rate = 0.0;
     for seg in buf.segments() {
-        if !(seg.rate.is_finite() && seg.rate > 0.0) {
+        if !(seg.rate.is_finite() && seg.rate > 0.0) || seg.data.is_empty() {
             continue;
         }
         if rate == 0.0 {
             rate = seg.rate;
         }
-        for (i, &value) in seg.data.iter().enumerate() {
+        if seg.end_exclusive() <= q0 || seg.start >= t1 {
+            continue;
+        }
+        let i0 = ((q0 - seg.start) * seg.rate).floor().max(0.0) as usize;
+        let i1 = (((t1 - seg.start) * seg.rate).ceil().max(0.0) as usize + 1).min(seg.data.len());
+        if i0 >= i1 {
+            continue;
+        }
+        if let Some(band) = band
+            && let Ok(sos) =
+                qn_dsp::butter::butter(crate::viewport::WAVE_FILTER_ORDER, band, seg.rate)
+        {
+            let mut vals: Vec<f64> = seg.data[i0..i1].iter().map(|&v| f64::from(v)).collect();
+            if vals.iter().all(|v| v.is_finite()) {
+                qn_dsp::filter::sosfilt_steady(&sos, &mut vals);
+            }
+            out.reserve(vals.len());
+            for (k, v) in vals.into_iter().enumerate() {
+                if !v.is_finite() {
+                    continue;
+                }
+                let t = seg.time_at(i0 + k);
+                if t >= t0 && t < t1 {
+                    out.push(Timed { t, v });
+                }
+            }
+            continue;
+        }
+        out.reserve(i1 - i0);
+        for i in i0..i1 {
+            let value = seg.data[i];
             if !value.is_finite() {
                 continue;
             }
@@ -339,27 +445,6 @@ fn demean(samples: &mut [Timed]) {
     let mean = samples.iter().map(|sample| sample.v).sum::<f64>() / samples.len() as f64;
     for sample in samples {
         sample.v -= mean;
-    }
-}
-
-fn nearest(samples: &[Timed], t: f64) -> Option<&Timed> {
-    if samples.is_empty() {
-        return None;
-    }
-    let i = samples.partition_point(|sample| sample.t < t);
-    let right = samples.get(i);
-    let left = i.checked_sub(1).map(|j| &samples[j]);
-    match (left, right) {
-        (Some(a), Some(b)) => {
-            if (t - a.t).abs() <= (t - b.t).abs() {
-                Some(a)
-            } else {
-                Some(b)
-            }
-        }
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
     }
 }
 
