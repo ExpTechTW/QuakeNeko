@@ -10,7 +10,9 @@ import {
 import { markSeen, readSeen, type AutoSeen } from "@/monitor/unread.ts"
 import {
   DEFAULT_SPECTRO_DB,
+  DEFAULT_SPECTRO_WINDOW_S,
   normalizeSpectroDb,
+  normalizeSpectroWindowS,
   SPECTRO_PALETTES,
   type SpectroDbRange,
   type SpectroPalette,
@@ -122,6 +124,10 @@ export interface Prefs {
   spectroDb: SpectroDbRange
   /** Per-channel (`NET.STA.LOC.CHA`) spectrogram dB overrides, persisted across restarts. */
   channelSpectroDb: Record<string, SpectroDbRange>
+  /** Global spectrogram STFT window length in seconds (default 2 s). */
+  spectroWindowS: number
+  /** Per-channel (`NET.STA.LOC.CHA`) spectrogram window length overrides (seconds). */
+  channelSpectroWindowS: Record<string, number>
   /** Default live waveform window span (seconds) used on startup. */
   startupSpanS: number
   /** Closing the main window hides it into the system tray instead of exiting. */
@@ -277,6 +283,8 @@ export function defaultWorkspace(): WorkspaceState {
       spectroPalette: "inferno",
       spectroDb: { ...DEFAULT_SPECTRO_DB },
       channelSpectroDb: {},
+      spectroWindowS: DEFAULT_SPECTRO_WINDOW_S,
+      channelSpectroWindowS: {},
       startupSpanS: DEFAULT_LIVE_SPAN_S,
       runInBackground: true,
       hardwareAcceleration: true,
@@ -1010,6 +1018,15 @@ function setPrefs(
           : nextDb,
     }
   }
+  if (nextPatch.spectroWindowS !== undefined) {
+    nextPatch = {
+      ...nextPatch,
+      spectroWindowS: normalizeSpectroWindowS(
+        nextPatch.spectroWindowS,
+        state.prefs.spectroWindowS
+      ),
+    }
+  }
   return withSlice(state, "prefs", merge(state.prefs, nextPatch))
 }
 
@@ -1059,6 +1076,52 @@ function clearChannelSpectroDb(state: WorkspaceState): WorkspaceState {
   return withSlice(state, "prefs", {
     ...state.prefs,
     channelSpectroDb: {},
+  })
+}
+
+function setChannelSpectroWindow(
+  state: WorkspaceState,
+  nslc: string,
+  seconds: number | null
+): WorkspaceState {
+  if (!nslc) {
+    return state
+  }
+  const currentMap = state.prefs.channelSpectroWindowS
+  if (seconds === null) {
+    if (!(nslc in currentMap)) {
+      return state
+    }
+    const nextMap = { ...currentMap }
+    delete nextMap[nslc]
+    return withSlice(state, "prefs", {
+      ...state.prefs,
+      channelSpectroWindowS: nextMap,
+    })
+  }
+  const nextVal = normalizeSpectroWindowS(
+    seconds,
+    currentMap[nslc] ?? state.prefs.spectroWindowS
+  )
+  if (currentMap[nslc] === nextVal) {
+    return state
+  }
+  return withSlice(state, "prefs", {
+    ...state.prefs,
+    channelSpectroWindowS: {
+      ...currentMap,
+      [nslc]: nextVal,
+    },
+  })
+}
+
+function clearChannelSpectroWindow(state: WorkspaceState): WorkspaceState {
+  if (Object.keys(state.prefs.channelSpectroWindowS).length === 0) {
+    return state
+  }
+  return withSlice(state, "prefs", {
+    ...state.prefs,
+    channelSpectroWindowS: {},
   })
 }
 
@@ -1186,6 +1249,8 @@ export const actions = {
   setPrefs,
   setChannelSpectroDb,
   clearChannelSpectroDb,
+  setChannelSpectroWindow,
+  clearChannelSpectroWindow,
   setCursor,
   setSelectedPick,
   setLogSeen,
@@ -1453,6 +1518,24 @@ function readChannelSpectroDb(
   return out
 }
 
+function readChannelSpectroWindowS(value: unknown): Record<string, number> {
+  if (!isRecord(value)) {
+    return {}
+  }
+  const out: Record<string, number> = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (
+      key.length > 0 &&
+      typeof entry === "number" &&
+      Number.isFinite(entry) &&
+      entry > 0
+    ) {
+      out[key] = normalizeSpectroWindowS(entry)
+    }
+  }
+  return out
+}
+
 function readPrefs(value: unknown, fallback: Prefs): Prefs {
   if (!isRecord(value)) {
     return fallback
@@ -1484,6 +1567,13 @@ function readPrefs(value: unknown, fallback: Prefs): Prefs {
     ),
     spectroDb,
     channelSpectroDb: readChannelSpectroDb(value.channelSpectroDb, spectroDb),
+    spectroWindowS: normalizeSpectroWindowS(
+      value.spectroWindowS,
+      fallback.spectroWindowS
+    ),
+    channelSpectroWindowS: readChannelSpectroWindowS(
+      value.channelSpectroWindowS
+    ),
     startupSpanS:
       typeof value.startupSpanS === "number" &&
       Number.isFinite(value.startupSpanS)

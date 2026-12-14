@@ -677,6 +677,30 @@ describe("automatic events", () => {
     store.actions.clearChannelSpectroDb()
     expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({})
   })
+
+  it("persists global and per-channel spectrogram window sizes (default 2s)", () => {
+    const storage = memoryStorage()
+    const store = new WorkspaceStore(loadWorkspace(storage), storage)
+    expect(store.getState().prefs.spectroWindowS).toBe(2)
+    expect(store.getState().prefs.channelSpectroWindowS).toEqual({})
+
+    store.actions.setPrefs({ spectroWindowS: 4 })
+    store.actions.setChannelSpectroWindow("IU.TATO.00.BHZ", 8)
+    store.actions.setChannelSpectroWindow("TW.KMNB..BHZ", 0.1) // clamps to 0.25
+    expect(loadWorkspace(storage).prefs.spectroWindowS).toBe(4)
+    expect(loadWorkspace(storage).prefs.channelSpectroWindowS).toEqual({
+      "IU.TATO.00.BHZ": 8,
+      "TW.KMNB..BHZ": 0.25,
+    })
+
+    store.actions.setChannelSpectroWindow("IU.TATO.00.BHZ", null)
+    expect(loadWorkspace(storage).prefs.channelSpectroWindowS).toEqual({
+      "TW.KMNB..BHZ": 0.25,
+    })
+
+    store.actions.clearChannelSpectroWindow()
+    expect(loadWorkspace(storage).prefs.channelSpectroWindowS).toEqual({})
+  })
 })
 
 describe("persistence", () => {

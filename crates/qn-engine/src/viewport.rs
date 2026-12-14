@@ -38,10 +38,29 @@ pub enum RowKind {
 }
 
 /// One row. Further view types hang off [`RowKind`] without changing the command.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RowSpec {
     pub nslc: Nslc,
     pub kind: RowKind,
+    /// Per-row spectrogram STFT window length in seconds (default 2.0 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectro_window_s: Option<f64>,
+}
+
+impl RowSpec {
+    /// Creates a row with default per-row display options.
+    pub fn new(nslc: Nslc, kind: RowKind) -> Self {
+        Self {
+            nslc,
+            kind,
+            spectro_window_s: None,
+        }
+    }
+
+    /// Resolved spectrogram window length (seconds), clamped to `[0.25, 64.0]`.
+    pub(crate) fn effective_spectro_window_s(&self) -> f64 {
+        crate::spectro::normalize_spectro_window_s(self.spectro_window_s)
+    }
 }
 
 /// The time span a viewport follows.
@@ -572,6 +591,7 @@ struct RowCache {
     filtered: Option<FilteredCache>,
     held: HeldRange,
     last_half: Option<f64>,
+    spectro_window_s: f64,
     spectro: SpectroCache,
     xy: crate::xy::XyCache,
 }
@@ -586,6 +606,7 @@ impl RowCache {
             filtered: None,
             held: HeldRange::default(),
             last_half: None,
+            spectro_window_s: row.effective_spectro_window_s(),
             spectro: SpectroCache::new(),
             xy: crate::xy::XyCache::new(),
         }
@@ -636,10 +657,13 @@ impl Viewports {
                 .rows
                 .iter()
                 .map(|row| {
-                    old.iter()
+                    let mut cache = old
+                        .iter()
                         .position(|c| c.nslc == row.nslc && c.kind == row.kind)
                         .map(|i| old.swap_remove(i))
-                        .unwrap_or_else(|| RowCache::new(row))
+                        .unwrap_or_else(|| RowCache::new(row));
+                    cache.spectro_window_s = row.effective_spectro_window_s();
+                    cache
                 })
                 .collect();
             slot.spec = spec;
@@ -705,7 +729,7 @@ impl Viewports {
                 continue;
             };
             for row in &slot.spec.rows {
-                let span = row_window(row.kind, view);
+                let span = row_window(row, view);
                 let push = |out: &mut Vec<VisibleWindow>, nslc: &Nslc, t0: Epoch, t1: Epoch| {
                     out.push(VisibleWindow {
                         viewer: slot.spec.id.clone(),
@@ -1530,7 +1554,9 @@ fn draw_spectro(
     }) else {
         return empty_spectro(&row.nslc, view);
     };
-    let grid = row.spectro.update_filtered(buf, view, now, ranges, band);
+    let grid = row
+        .spectro
+        .update_filtered(buf, view, now, ranges, band, row.spectro_window_s);
     RowDraw {
         nslc: row.nslc.clone(),
         mode: DrawMode::Spectrogram,
@@ -1692,13 +1718,16 @@ fn window_ok(window: TimeWindow) -> bool {
 /// A spectrogram row widens by 8 s on each side and is not padded again.
 /// Particle motion uses the newest 300 s of the view. The caller still clamps
 /// the end to now.
-fn row_window(kind: RowKind, view: TimeView) -> TimeView {
-    match kind {
+fn row_window(row: &RowSpec, view: TimeView) -> TimeView {
+    match row.kind {
         RowKind::Wave | RowKind::Spectra => view,
-        RowKind::Spectrogram => TimeView {
-            t0: view.t0 - 8.0,
-            t1: view.t1 + 8.0,
-        },
+        RowKind::Spectrogram => {
+            let pad = row.effective_spectro_window_s().max(8.0);
+            TimeView {
+                t0: view.t0 - pad,
+                t1: view.t1 + pad,
+            }
+        }
         RowKind::ParticleMotion => crate::xy::particle_window(view),
     }
 }
@@ -2073,10 +2102,12 @@ mod tests {
                 RowSpec {
                     nslc: nslc("BHZ"),
                     kind: RowKind::Wave,
+                    spectro_window_s: None,
                 },
                 RowSpec {
                     nslc: nslc("BHN"),
                     kind: RowKind::Wave,
+                    spectro_window_s: None,
                 },
             ],
             window,
@@ -2106,10 +2137,11 @@ mod tests {
         .expect("filter json");
         assert_eq!(filtered.display.filter, WaveFilter::bandpass(1.0, 10.0));
         let spectro: ViewportSpec = serde_json::from_str(
-            r#"{"id":"main","rows":[{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHZ"},"kind":"spectrogram"}],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0}}"#,
+            r#"{"id":"main","rows":[{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHZ"},"kind":"spectrogram","spectro_window_s":4.0}],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0}}"#,
         )
         .expect("spectrogram json");
         assert_eq!(spectro.rows[0].kind, RowKind::Spectrogram);
+        assert_eq!(spectro.rows[0].spectro_window_s, Some(4.0));
         let kinds: ViewportSpec = serde_json::from_str(
             r#"{"id":"main","rows":[{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHZ"},"kind":"spectra"},{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHN"},"kind":"particle_motion"}],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0}}"#,
         )
@@ -2164,6 +2196,7 @@ mod tests {
         let mut row = super::RowCache::new(&RowSpec {
             nslc: nslc("BHZ"),
             kind: RowKind::Wave,
+            spectro_window_s: None,
         });
         let geom = super::DrawGeom {
             grid: crate::pyramid::ColumnGrid::new(dt),
@@ -2556,6 +2589,7 @@ mod tests {
             rows: vec![RowSpec {
                 nslc: nslc("BHZ"),
                 kind: RowKind::Wave,
+                spectro_window_s: None,
             }],
             window,
             px_width: px,
@@ -2569,6 +2603,7 @@ mod tests {
             rows: vec![RowSpec {
                 nslc: nslc("BHZ"),
                 kind: RowKind::Spectrogram,
+                spectro_window_s: None,
             }],
             window,
             px_width: 200.0,
@@ -3066,6 +3101,7 @@ mod tests {
             rows.push(RowSpec {
                 nslc,
                 kind: RowKind::Wave,
+                spectro_window_s: None,
             });
         }
         let mut ports = Viewports::default();
@@ -3210,10 +3246,12 @@ mod tests {
                 RowSpec {
                     nslc: nslc("BHZ"),
                     kind: RowKind::Spectrogram,
+                    spectro_window_s: None,
                 },
                 RowSpec {
                     nslc: nslc("BHZ"),
                     kind: RowKind::Wave,
+                    spectro_window_s: None,
                 },
             ],
             window: TimeWindow::Fixed { t0, t1 },
@@ -3331,6 +3369,7 @@ mod tests {
             vec![RowSpec {
                 nslc: Nslc::new("IU", "TATO", "00", "BHN"),
                 kind: RowKind::ParticleMotion,
+                spectro_window_s: None,
             }],
             TimeWindow::Fixed {
                 t0: 0.0,
@@ -3355,6 +3394,7 @@ mod tests {
             vec![RowSpec {
                 nslc: nslc("BHZ"),
                 kind: RowKind::Spectra,
+                spectro_window_s: None,
             }],
             TimeWindow::Fixed {
                 t0: 100.0,
@@ -3370,6 +3410,7 @@ mod tests {
             vec![RowSpec {
                 nslc: nslc("BHZ"),
                 kind: RowKind::Spectra,
+                spectro_window_s: None,
             }],
             TimeWindow::Fixed {
                 t0: 100.0,
@@ -3397,18 +3438,22 @@ mod tests {
                 RowSpec {
                     nslc: nslc("BHZ"),
                     kind: RowKind::Wave,
+                    spectro_window_s: None,
                 },
                 RowSpec {
                     nslc: nslc("BHZ"),
                     kind: RowKind::Spectrogram,
+                    spectro_window_s: None,
                 },
                 RowSpec {
                     nslc: nslc("BHZ"),
                     kind: RowKind::Spectra,
+                    spectro_window_s: None,
                 },
                 RowSpec {
                     nslc: nslc("BHZ"),
                     kind: RowKind::ParticleMotion,
+                    spectro_window_s: None,
                 },
             ],
             TimeWindow::Fixed { t0, t1 },
@@ -3470,10 +3515,12 @@ mod tests {
             RowSpec {
                 nslc: nslc("BHZ"),
                 kind: RowKind::Spectra,
+                spectro_window_s: None,
             },
             RowSpec {
                 nslc: nslc("BHZ"),
                 kind: RowKind::ParticleMotion,
+                spectro_window_s: None,
             },
         ];
         let mut ports = Viewports::default();
@@ -3532,10 +3579,12 @@ mod tests {
             RowSpec {
                 nslc: nslc("BHZ"),
                 kind: RowKind::Spectra,
+                spectro_window_s: None,
             },
             RowSpec {
                 nslc: nslc("BHZ"),
                 kind: RowKind::ParticleMotion,
+                spectro_window_s: None,
             },
         ];
         let window = TimeWindow::Fixed { t0: 25.0, t1: 55.0 };
@@ -3588,10 +3637,12 @@ mod tests {
                 RowSpec {
                     nslc: nslc("BHZ"),
                     kind: RowKind::Wave,
+                    spectro_window_s: None,
                 },
                 RowSpec {
                     nslc: nslc("BHN"),
                     kind: RowKind::Wave,
+                    spectro_window_s: None,
                 },
             ],
             window: TimeWindow::Live { span_s: 120.0 },

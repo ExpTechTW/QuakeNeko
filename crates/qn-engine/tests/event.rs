@@ -1023,6 +1023,7 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
             .map(|nslc| RowSpec {
                 nslc,
                 kind: RowKind::Wave,
+                spectro_window_s: None,
             })
             .collect(),
         window: TimeWindow::Fixed {
@@ -1334,6 +1335,7 @@ fn live_row() -> ViewportSpec {
         rows: vec![RowSpec {
             nslc: Nslc::new("TW", "NACB", "", "BHZ"),
             kind: RowKind::Wave,
+            spectro_window_s: None,
         }],
         window: TimeWindow::Live { span_s: 60.0 },
         px_width: 400.0,

@@ -1,7 +1,9 @@
 //! Spectrogram columns for one viewport row.
 //!
-//! `nfft` is 128 at rates ≤ 25 Hz, 256 at ≤ 60 Hz, and 512 otherwise.
-//! `w = nfft / rate` and `bins = nfft / 2` (DC dropped), so bin `j` sits at
+//! By default each Hann window spans [`DEFAULT_SPECTRO_WINDOW_S`] (2.0 s) of
+//! samples (`nperseg = round(window_s * rate)`, clamped to `[8, 4096]`),
+//! zero-padded to `nfft = next_pow2(nperseg)` in `[32, 4096]`.
+//! `w = nperseg / rate` and `bins = nfft / 2` (DC dropped), so bin `j` sits at
 //! `(j + 1) · rate / nfft` and the top bin is Nyquist. `f_max = rate / 2`.
 //!
 //! Column `k` covers `[k·dt, (k+1)·dt)` on the absolute grid. `dt` is the
@@ -15,7 +17,34 @@ use crate::frame::FreqTick;
 use crate::pyramid::{LineRun, line_runs};
 use crate::time_axis::TimeView;
 
-/// How many samples go into one Hann window at `rate`.
+/// Default spectrogram STFT window duration in seconds.
+pub const DEFAULT_SPECTRO_WINDOW_S: f64 = 2.0;
+/// Minimum supported spectrogram STFT window duration in seconds.
+pub const MIN_SPECTRO_WINDOW_S: f64 = 0.25;
+/// Maximum supported spectrogram STFT window duration in seconds.
+pub const MAX_SPECTRO_WINDOW_S: f64 = 64.0;
+
+/// Sanitizes an optional spectrogram window duration to `[MIN_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S]`.
+pub(crate) fn normalize_spectro_window_s(window_s: Option<f64>) -> f64 {
+    match window_s {
+        Some(v) if v.is_finite() && v > 0.0 => v.clamp(MIN_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S),
+        _ => DEFAULT_SPECTRO_WINDOW_S,
+    }
+}
+
+/// Returns `(nperseg, nfft)` for a spectrogram at `rate` Hz with window duration `window_s` s.
+///
+/// `nperseg` matches the requested time duration (`round(window_s * rate)`,
+/// clamped to `[8, 4096]`), and `nfft` is the next power of two in `[32, 4096]`
+/// so `bins = nfft / 2` is always even and within WebGL2 texture limits.
+pub(crate) fn spectro_window_sizes(rate: f64, window_s: f64) -> (usize, usize) {
+    let w_s = normalize_spectro_window_s(Some(window_s));
+    let nperseg = (w_s * rate).round().clamp(8.0, 4096.0) as usize;
+    let nfft = nperseg.next_power_of_two().clamp(32, 4096);
+    (nperseg, nfft)
+}
+
+/// How many samples go into one Hann window at `rate` (used by spectra XY rows).
 pub(crate) fn nfft_for_rate(rate: f64) -> usize {
     if rate <= 25.0 {
         128
@@ -265,6 +294,7 @@ pub(crate) struct SpectroGrid {
 pub(crate) struct SpectroCache {
     dt: f64,
     rate: f64,
+    nperseg: usize,
     nfft: usize,
     band: Option<crate::viewport::DisplayBand>,
     k0: i64,
@@ -285,6 +315,7 @@ impl SpectroCache {
         Self {
             dt: 0.0,
             rate: 0.0,
+            nperseg: 0,
             nfft: 0,
             band: None,
             k0: 0,
@@ -310,11 +341,12 @@ impl SpectroCache {
         now: Epoch,
         ranges: &[(Epoch, Epoch)],
     ) -> SpectroGrid {
-        self.update_filtered(buf, view, now, ranges, None)
+        self.update_filtered(buf, view, now, ranges, None, DEFAULT_SPECTRO_WINDOW_S)
     }
 
     /// Recomputes columns the view no longer covers, and columns touched by `ranges`,
-    /// optionally applying the display Butterworth `band` before the STFT.
+    /// optionally applying the display Butterworth `band` before the STFT and using
+    /// `window_s` seconds per Hann window.
     pub(crate) fn update_filtered(
         &mut self,
         buf: &TraceBuffer,
@@ -322,13 +354,14 @@ impl SpectroCache {
         now: Epoch,
         ranges: &[(Epoch, Epoch)],
         band: Option<crate::viewport::DisplayBand>,
+        window_s: f64,
     ) -> SpectroGrid {
         let Some(rate) = buf.rate().filter(|rate| rate.is_finite() && *rate > 0.0) else {
             return self.blank();
         };
-        let nfft = nfft_for_rate(rate);
+        let (nperseg, nfft) = spectro_window_sizes(rate, window_s);
         let bins = nfft / 2;
-        let w = nfft as f64 / rate;
+        let w = nperseg as f64 / rate;
         let dt = spectro_dt(view.span(), w);
         let (vk0, vk1) = view_keys(dt, view.t0, view.t1);
         let width = (vk1 - vk0).max(1);
@@ -336,7 +369,7 @@ impl SpectroCache {
         let pk0 = vk0.saturating_sub(pad);
         let pk1 = vk1.saturating_add(pad);
 
-        let (moved, mut todo) = self.retarget(vk0, vk1, pk0, pk1, dt, rate, nfft, band);
+        let (moved, mut todo) = self.retarget(vk0, vk1, pk0, pk1, dt, rate, nperseg, nfft, band);
         if !ranges.is_empty() {
             todo.extend(columns_touching(self.k0, self.k1, dt, w, ranges));
             todo.sort_unstable();
@@ -430,13 +463,15 @@ impl SpectroCache {
         pk1: i64,
         dt: f64,
         rate: f64,
+        nperseg: usize,
         nfft: usize,
         band: Option<crate::viewport::DisplayBand>,
     ) -> (bool, Vec<i64>) {
         let bins = nfft / 2;
         let band_changed = self.band != band;
+        let window_changed = self.nperseg != nperseg || self.nfft != nfft;
         let same =
-            self.nfft == nfft && self.dt == dt && (self.rate - rate).abs() <= 1e-9 && !band_changed;
+            !window_changed && self.dt == dt && (self.rate - rate).abs() <= 1e-9 && !band_changed;
         let held = (self.k1 - self.k0).max(0) as usize;
         // Hysteresis: keep the existing padded buffer while the visible span
         // `[vk0, vk1)` remains inside `[self.k0, self.k1)`.
@@ -444,7 +479,7 @@ impl SpectroCache {
         if inside {
             return (false, Vec::new());
         }
-        if band_changed {
+        if band_changed || window_changed {
             self.db = None;
             self.db_key = None;
         }
@@ -468,9 +503,10 @@ impl SpectroCache {
         self.dt = dt;
         self.rate = rate;
         self.band = band;
-        if self.nfft != nfft {
-            self.nfft = nfft;
-            self.hann = Window::Hann.coefficients(nfft, true);
+        self.nfft = nfft;
+        if self.nperseg != nperseg || self.hann.len() != nperseg {
+            self.nperseg = nperseg;
+            self.hann = Window::Hann.coefficients(nperseg, true);
         }
         let holes = (pk0..pk1)
             .filter(|k| *k < copied_lo || *k >= copied_hi)
@@ -480,11 +516,11 @@ impl SpectroCache {
 
     fn fill(&mut self, ks: &[i64], buf: &TraceBuffer, now: Epoch, w: f64) {
         let bins = self.nfft / 2;
-        if bins == 0 || self.dt <= 0.0 {
+        if bins == 0 || self.nperseg == 0 || self.dt <= 0.0 {
             return;
         }
-        if self.hann.len() != self.nfft {
-            self.hann = Window::Hann.coefficients(self.nfft, true);
+        if self.hann.len() != self.nperseg {
+            self.hann = Window::Hann.coefficients(self.nperseg, true);
         }
         let sos = self.band.and_then(|display| {
             qn_dsp::butter::butter(display.order, display.band, self.rate)
@@ -529,6 +565,7 @@ impl SpectroCache {
                     self.dt,
                     now,
                     self.rate,
+                    self.nperseg,
                     self.nfft,
                     &self.hann,
                     &mut fft,
@@ -548,6 +585,7 @@ impl SpectroCache {
                     self.dt,
                     now,
                     self.rate,
+                    self.nperseg,
                     self.nfft,
                     &self.hann,
                     &mut fft,
@@ -646,6 +684,7 @@ fn fill_column_db_f32(
     dt: f64,
     now: Epoch,
     rate: f64,
+    nperseg: usize,
     nfft: usize,
     hann: &[f64],
     fft: &mut RfftScratch,
@@ -653,25 +692,25 @@ fn fill_column_db_f32(
     out: &mut [f32],
 ) {
     let start = k as f64 * dt;
-    if start >= now || out.is_empty() || rate <= 0.0 {
+    if start >= now || out.is_empty() || rate <= 0.0 || nperseg == 0 {
         out.fill(f32::NAN);
         return;
     }
-    let w = nfft as f64 / rate;
+    let w = nperseg as f64 / rate;
     let n = sub_window_count(dt, w);
     let step = dt / n as f64;
-    let inv_nfft = 1.0 / nfft as f64;
+    let inv_nperseg = 1.0 / nperseg as f64;
     acc.fill(0.0);
     let mut count = 0usize;
     for i in 0..n {
         let centre = start + (i as f64 + 0.5) * step;
         let Some(samples) = runs
             .iter()
-            .find_map(|run| window_slice(run.start, run.rate, run.data, centre, nfft, rate))
+            .find_map(|run| window_slice(run.start, run.rate, run.data, centre, nperseg, rate))
         else {
             continue;
         };
-        accumulate_power_f32(samples, hann, nfft, inv_nfft, fft, acc);
+        accumulate_power_f32(samples, hann, nfft, inv_nperseg, fft, acc);
         count += 1;
     }
     finalize_db(acc, count, out);
@@ -684,6 +723,7 @@ fn fill_column_db_f64(
     dt: f64,
     now: Epoch,
     rate: f64,
+    nperseg: usize,
     nfft: usize,
     hann: &[f64],
     fft: &mut RfftScratch,
@@ -691,24 +731,24 @@ fn fill_column_db_f64(
     out: &mut [f32],
 ) {
     let start = k as f64 * dt;
-    if start >= now || out.is_empty() || rate <= 0.0 {
+    if start >= now || out.is_empty() || rate <= 0.0 || nperseg == 0 {
         out.fill(f32::NAN);
         return;
     }
-    let w = nfft as f64 / rate;
+    let w = nperseg as f64 / rate;
     let n = sub_window_count(dt, w);
     let step = dt / n as f64;
-    let inv_nfft = 1.0 / nfft as f64;
+    let inv_nperseg = 1.0 / nperseg as f64;
     acc.fill(0.0);
     let mut count = 0usize;
     for i in 0..n {
         let centre = start + (i as f64 + 0.5) * step;
         let Some(samples) = runs.iter().find_map(|(r_start, r_rate, data)| {
-            window_slice_f64(*r_start, *r_rate, data.as_slice(), centre, nfft, rate)
+            window_slice_f64(*r_start, *r_rate, data.as_slice(), centre, nperseg, rate)
         }) else {
             continue;
         };
-        accumulate_power_f64(samples, hann, nfft, inv_nfft, fft, acc);
+        accumulate_power_f64(samples, hann, nfft, inv_nperseg, fft, acc);
         count += 1;
     }
     finalize_db(acc, count, out);
@@ -785,19 +825,21 @@ fn accumulate_power_f32(
     samples: &[f32],
     hann: &[f64],
     nfft: usize,
-    inv_nfft: f64,
+    inv_nperseg: f64,
     fft: &mut RfftScratch,
     acc: &mut [f64],
 ) {
+    let nperseg = samples.len();
     let mut mean = 0.0;
     for &sample in samples {
         mean += f64::from(sample);
     }
-    mean *= inv_nfft;
+    mean *= inv_nperseg;
     let input = fft.input_mut();
-    for i in 0..nfft {
+    for i in 0..nperseg {
         input[i] = (f64::from(samples[i]) - mean) * hann[i];
     }
+    input[nperseg..nfft].fill(0.0);
     let spec = fft.process();
     let bins = acc.len();
     for (sum, bin) in acc.iter_mut().zip(&spec[1..=bins]) {
@@ -809,19 +851,21 @@ fn accumulate_power_f64(
     samples: &[f64],
     hann: &[f64],
     nfft: usize,
-    inv_nfft: f64,
+    inv_nperseg: f64,
     fft: &mut RfftScratch,
     acc: &mut [f64],
 ) {
+    let nperseg = samples.len();
     let mut mean = 0.0;
     for &sample in samples {
         mean += sample;
     }
-    mean *= inv_nfft;
+    mean *= inv_nperseg;
     let input = fft.input_mut();
-    for i in 0..nfft {
+    for i in 0..nperseg {
         input[i] = (samples[i] - mean) * hann[i];
     }
+    input[nperseg..nfft].fill(0.0);
     let spec = fft.process();
     let bins = acc.len();
     for (sum, bin) in acc.iter_mut().zip(&spec[1..=bins]) {
@@ -911,7 +955,7 @@ mod tests {
     fn sine_peaks_within_one_bin_and_the_top_bin_is_nyquist() {
         for rate in [20.0, 40.0, 100.0] {
             let f0 = 5.0;
-            let nfft = nfft_for_rate(rate);
+            let (_, nfft) = spectro_window_sizes(rate, DEFAULT_SPECTRO_WINDOW_S);
             let df = rate / nfft as f64;
             let expect = ((f0 / df) - 1.0).round() as isize;
             let mut buf = TraceBuffer::new(Some(10_000.0));
@@ -1010,19 +1054,26 @@ mod tests {
         push(&mut buf, 50.0, 20.0, zeros(40.0, 20.0));
         let mut cache = SpectroCache::new();
         let grid = cache.update(&buf, TimeView { t0: 0.0, t1: 90.0 }, 70.0, &[]);
+        let k_at = |t: f64| (t / grid.dt).floor() as i64;
         let values = cache.values();
         assert!(
-            column(values, &grid, 40).iter().all(|v| v.is_nan()),
+            column(values, &grid, k_at(40.0)).iter().all(|v| v.is_nan()),
             "a window over the gap has no continuous run"
         );
-        assert!(column(values, &grid, 10).iter().all(|v| v.is_finite()));
         assert!(
-            column(values, &grid, 60).iter().all(|v| v.is_finite()),
+            column(values, &grid, k_at(10.0))
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        assert!(
+            column(values, &grid, k_at(60.0))
+                .iter()
+                .all(|v| v.is_finite()),
             "data continues past now, so this column is finite"
         );
         assert!(
-            column(values, &grid, 75).iter().all(|v| v.is_nan()),
-            "column 75 starts at 75, which is past now"
+            column(values, &grid, k_at(75.0)).iter().all(|v| v.is_nan()),
+            "column at 75 s starts past now (70 s)"
         );
     }
 
@@ -1035,14 +1086,17 @@ mod tests {
         let view = TimeView { t0: 0.0, t1: 100.0 };
         let now = 1_000.0;
         let first = cache.update(&buf, view, now, &[]);
-        let before = column(cache.values(), &first, 10).to_vec();
+        let k_at = |t: f64| (t / first.dt).floor() as i64;
+        let k_early = k_at(10.0);
+        let k_gap = k_at(55.0);
+        let before = column(cache.values(), &first, k_early).to_vec();
         assert!(
-            column(cache.values(), &first, 55)
+            column(cache.values(), &first, k_gap)
                 .iter()
                 .all(|v| v.is_nan())
         );
         push(&mut buf, 50.0, 20.0, zeros(20.0, 20.0));
-        let w = nfft_for_rate(20.0) as f64 / 20.0;
+        let w = spectro_window_sizes(20.0, DEFAULT_SPECTRO_WINDOW_S).0 as f64 / 20.0;
         let (a, b) = (50.0, 70.0);
         let second = cache.update(&buf, view, now, &[(a, b)]);
         let d0 = ((a - w) / second.dt).floor() as i64;
@@ -1051,11 +1105,11 @@ mod tests {
         let cache_k1 = second.k0 + cols as i64;
         let expected: Vec<i64> = (d0.max(second.k0)..d1.min(cache_k1)).collect();
         assert_eq!(cache.recomputed_ks(), expected.as_slice());
-        assert!(expected.contains(&55));
-        assert!(!expected.contains(&10));
-        assert!(same_bits(column(cache.values(), &second, 10), &before));
+        assert!(expected.contains(&k_gap));
+        assert!(!expected.contains(&k_early));
+        assert!(same_bits(column(cache.values(), &second, k_early), &before));
         assert!(
-            column(cache.values(), &second, 55)
+            column(cache.values(), &second, k_gap)
                 .iter()
                 .all(|v| v.is_finite())
         );
@@ -1146,5 +1200,23 @@ mod tests {
             .collect();
         assert_eq!(custom_ticks, ["2", "5", "8"]);
         assert_eq!(freq_ticks_range(0.0, 10.0), freq_ticks(10.0));
+    }
+
+    #[test]
+    fn custom_window_size_scales_frequency_resolution_and_recomputes() {
+        let rate = 20.0;
+        assert_eq!(spectro_window_sizes(rate, 2.0), (40, 64));
+        assert_eq!(spectro_window_sizes(rate, 8.0), (160, 256));
+        assert_eq!(spectro_window_sizes(250.0, 2.0), (500, 512));
+
+        let mut buf = TraceBuffer::new(Some(10_000.0));
+        push(&mut buf, -40.0, rate, sine(-40.0, rate, 120.0, 5.0, 1.0));
+        let mut cache = SpectroCache::new();
+        let view = TimeView { t0: 0.0, t1: 30.0 };
+        let g2 = cache.update_filtered(&buf, view, 10_000.0, &[], None, 2.0);
+        let g8 = cache.update_filtered(&buf, view, 10_000.0, &[], None, 8.0);
+        assert_eq!(g2.bins, 32);
+        assert_eq!(g8.bins, 128);
+        assert!(g8.recomputed > 0);
     }
 }

@@ -61,6 +61,10 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
   const rows = useWorkspace((state) => state.rows)
   const timeWindow = useWorkspace((state) => state.window)
   const filter = useWorkspace((state) => state.filter)
+  const spectroWindowS = useWorkspace((state) => state.prefs.spectroWindowS)
+  const channelSpectroWindowS = useWorkspace(
+    (state) => state.prefs.channelSpectroWindowS
+  )
   const frames = useFrameStore()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
@@ -75,11 +79,24 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
 
   const specRows = useMemo<RowSpec[]>(
     () =>
-      rows.flatMap((row) => {
+      rows.flatMap<RowSpec>((row) => {
         const nslc = toNslc(row.nslc)
-        return nslc ? [{ nslc, kind: row.kind }] : []
+        if (!nslc) {
+          return []
+        }
+        if (row.kind === "spectrogram") {
+          return [
+            {
+              nslc,
+              kind: row.kind,
+              spectro_window_s:
+                channelSpectroWindowS[row.nslc] ?? spectroWindowS,
+            },
+          ]
+        }
+        return [{ nslc, kind: row.kind }]
       }),
-    [rows]
+    [channelSpectroWindowS, rows, spectroWindowS]
   )
 
   useEffect(() => {

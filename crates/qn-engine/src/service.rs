@@ -5380,6 +5380,7 @@ impl Actor {
                     .map(|nslc| RowSpec {
                         nslc: nslc.clone(),
                         kind: RowKind::Wave,
+                        spectro_window_s: None,
                     })
                     .collect(),
                 window: TimeWindow::Fixed {

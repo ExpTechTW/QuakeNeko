@@ -49,6 +49,7 @@ pub use monitor::{
 pub use qn_pipeline::realtime::EventStatus;
 pub use qn_report::Theme as ReportTheme;
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
+pub use spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO_WINDOW_S};
 pub use viewport::{
     DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportId, ViewportSpec, WAVE_FILTER_ORDER,
     WaveFilter, clamp_to_now, pan_window, resolve_window, zoom_window,

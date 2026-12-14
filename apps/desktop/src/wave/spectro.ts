@@ -65,6 +65,36 @@ export const DEFAULT_SPECTRO_DB: SpectroDbRange = {
   max: 100,
 }
 
+/** Default spectrogram STFT window duration (seconds). */
+export const DEFAULT_SPECTRO_WINDOW_S = 2
+export const MIN_SPECTRO_WINDOW_S = 0.25
+export const MAX_SPECTRO_WINDOW_S = 64
+export const SPECTRO_WINDOW_PRESETS = [0.5, 1, 2, 4, 8, 16] as const
+
+/** Clamps and rounds a spectrogram window duration (seconds) to 2 decimals. */
+export function normalizeSpectroWindowS(
+  value: unknown,
+  fallback: number = DEFAULT_SPECTRO_WINDOW_S
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return fallback
+  }
+  const clamped = Math.max(
+    MIN_SPECTRO_WINDOW_S,
+    Math.min(MAX_SPECTRO_WINDOW_S, value)
+  )
+  return Math.round(clamped * 100) / 100
+}
+
+/** Compact display label for a window duration, e.g. `0.5s`, `2s`, `16s`. */
+export function formatSpectroWindowS(seconds: number): string {
+  const clean = normalizeSpectroWindowS(seconds)
+  const text = Number.isInteger(clean)
+    ? String(clean)
+    : String(Number(clean.toFixed(2)))
+  return `${text}s`
+}
+
 /** Clamps and validates a `SpectroDbRange`; falls back to `fallback` if invalid. */
 export function normalizeSpectroDb(
   value: Partial<SpectroDbRange> | null | undefined,

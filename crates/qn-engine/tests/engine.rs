@@ -662,6 +662,7 @@ fn viewport_window_tracks_the_clock_and_clamps() {
         rows: vec![RowSpec {
             nslc: n,
             kind: RowKind::Wave,
+            spectro_window_s: None,
         }],
         window: TimeWindow::Live { span_s: 100.0 },
         px_width: 800.0,
@@ -701,6 +702,7 @@ fn set_viewport_pushes_one_frame() {
         rows: vec![RowSpec {
             nslc: Nslc::new("TW", "NACB", "", "BHZ"),
             kind: RowKind::Wave,
+            spectro_window_s: None,
         }],
         window: TimeWindow::Live { span_s: 60.0 },
         px_width: 400.0,
@@ -874,6 +876,7 @@ fn spectrogram_viewport_fills_from_mock_fdsn() {
         rows: vec![RowSpec {
             nslc: nslc.clone(),
             kind: RowKind::Spectrogram,
+            spectro_window_s: None,
         }],
         window: TimeWindow::Fixed { t0, t1 },
         px_width: 400.0,
@@ -911,7 +914,8 @@ fn spectrogram_viewport_fills_from_mock_fdsn() {
     let (meta, _) = decode_frame(&bytes).unwrap();
     let grid = meta.rows[0].grid.as_ref().unwrap();
     assert!((grid.f_max - 10.0).abs() < 1e-6);
-    assert_eq!(grid.bins, 64);
+    // The default 2 s window at 20 Hz is 40 samples, zero-padded to 64: 32 bins.
+    assert_eq!(grid.bins, 32);
     eng.shutdown();
 }
 
@@ -965,10 +969,12 @@ fn spectra_and_particle_rows_fill_from_mock_fdsn() {
             RowSpec {
                 nslc: vertical.clone(),
                 kind: RowKind::Spectra,
+                spectro_window_s: None,
             },
             RowSpec {
                 nslc: vertical,
                 kind: RowKind::ParticleMotion,
+                spectro_window_s: None,
             },
         ],
         window: TimeWindow::Fixed { t0, t1 },

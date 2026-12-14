@@ -50,6 +50,8 @@ export type RowKind = "wave" | "spectrogram" | "spectra" | "particle_motion"
 export interface RowSpec {
   nslc: Nslc
   kind: RowKind
+  /** Per-row spectrogram STFT window length in seconds (default 2 s). */
+  spectro_window_s?: number
 }
 
 export type TimeWindow =

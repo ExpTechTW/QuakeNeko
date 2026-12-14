@@ -9,7 +9,7 @@ import {
   type Ref,
 } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
-import { ChevronRightIcon } from "lucide-react"
+import { ChevronRightIcon, SlidersHorizontalIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type {
@@ -78,12 +78,13 @@ import {
   visibleRange,
 } from "./rows.ts"
 import {
+  formatSpectroWindowS,
   freqTickPlaces,
   rememberSpectro,
   spectroCell,
   type SpectroCopy,
 } from "./spectro.ts"
-import { ChannelSpectroLegend } from "./SpectroDbControl.tsx"
+import { ChannelSettingsPopover } from "./SpectroDbControl.tsx"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import { axisTickMarks, xyFromPointer, xyPlotRect } from "./xy.ts"
 
@@ -300,6 +301,10 @@ export function WaveStage({
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
   const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
   const channelSpectroDb = useWorkspace((state) => state.prefs.channelSpectroDb)
+  const spectroWindowS = useWorkspace((state) => state.prefs.spectroWindowS)
+  const channelSpectroWindowS = useWorkspace(
+    (state) => state.prefs.channelSpectroWindowS
+  )
   const stations = useSessionSelector((state) => state.stations)
   const event = useSessionSelector((state) => state.event)
   const stationById = useMemo(() => {
@@ -989,7 +994,7 @@ export function WaveStage({
     if (
       down.target instanceof Element &&
       down.target.closest(
-        "[data-channel-spectro-db], [data-channel-spectro-db-menu]"
+        "[data-channel-spectro-db], [data-channel-spectro-db-menu], [data-channel-settings-menu]"
       ) !== null
     ) {
       return
@@ -1258,7 +1263,11 @@ export function WaveStage({
                   const caption = captions[index]?.label ?? null
                   const read = reads[index] ?? null
                   const failed = read?.state === "failed"
-                  const hasLegend = row.mode === "spectrogram"
+                  const rowKind: RowKind = kindOf.get(row.label) ?? "wave"
+                  const customWinS =
+                    row.mode === "spectrogram"
+                      ? channelSpectroWindowS[row.label]
+                      : undefined
                   const coords = stationCoords(
                     stationById.get(stationOf(row.label))
                   )
@@ -1344,6 +1353,15 @@ export function WaveStage({
                             className="truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground"
                           >
                             <span>{meta}</span>
+                            {customWinS !== undefined ? (
+                              <span
+                                data-row-spectro-window
+                                className="text-accent/90"
+                              >
+                                {" · "}
+                                {formatSpectroWindowS(customWinS)}
+                              </span>
+                            ) : null}
                             {caption ? (
                               <span
                                 data-row-caption={caption}
@@ -1360,33 +1378,37 @@ export function WaveStage({
                           </span>
                         </div>
                       </div>
-                      {hasLegend ? (
-                        <ChannelSpectroLegend
-                          nslc={row.label}
-                          label={rowLabel(row.label)}
-                          autoMin={row.grid?.dbMin ?? Number.NaN}
-                          autoMax={row.grid?.dbMax ?? Number.NaN}
-                          palette={spectroPalette}
-                          globalRange={spectroDb}
-                          customRange={channelSpectroDb[row.label]}
-                          open={dbPopoverRow === row.label}
-                          onOpenChange={(nextOpen) => {
-                            if (
-                              !nextOpen &&
-                              performance.now() < dbPopoverGuardUntilRef.current
-                            ) {
-                              return
-                            }
-                            setDbPopoverRow((cur) =>
-                              nextOpen
-                                ? row.label
-                                : cur === row.label
-                                  ? null
-                                  : cur
-                            )
-                          }}
-                        />
-                      ) : null}
+                      <ChannelSettingsPopover
+                        nslc={row.label}
+                        label={rowLabel(row.label)}
+                        kind={rowKind}
+                        rowCount={storeRows.length}
+                        rate={row.rate}
+                        autoMin={row.grid?.dbMin ?? Number.NaN}
+                        autoMax={row.grid?.dbMax ?? Number.NaN}
+                        palette={spectroPalette}
+                        globalRange={spectroDb}
+                        customRange={channelSpectroDb[row.label]}
+                        globalWindowS={spectroWindowS}
+                        customWindowS={channelSpectroWindowS[row.label]}
+                        coords={coords}
+                        open={dbPopoverRow === row.label}
+                        onOpenChange={(nextOpen) => {
+                          if (
+                            !nextOpen &&
+                            performance.now() < dbPopoverGuardUntilRef.current
+                          ) {
+                            return
+                          }
+                          setDbPopoverRow((cur) =>
+                            nextOpen
+                              ? row.label
+                              : cur === row.label
+                                ? null
+                                : cur
+                          )
+                        }}
+                      />
                     </div>
                   )
                 })}
@@ -1644,6 +1666,22 @@ export function WaveStage({
                   <div className={cn(LABEL, "font-mono")}>
                     {rowLabel(menu.nslc)}
                   </div>
+                  <ContextMenu.Item
+                    data-menu="channel-settings"
+                    className={ITEM}
+                    onClick={() => {
+                      pendingDbPopoverRef.current = menu.nslc
+                    }}
+                  >
+                    <SlidersHorizontalIcon className="size-3 text-muted-foreground" />
+                    <span>{t("wave.channel_settings_menu")}</span>
+                    {channelSpectroDb[menu.nslc] !== undefined ||
+                    channelSpectroWindowS[menu.nslc] !== undefined ? (
+                      <span className="ml-auto rounded-[2px] border border-accent/40 bg-accent/15 px-1 py-px text-[9px] font-medium text-accent">
+                        {t("wave.channel_settings_customized")}
+                      </span>
+                    ) : null}
+                  </ContextMenu.Item>
                   <ContextMenu.SubmenuRoot>
                     <ContextMenu.SubmenuTrigger
                       data-menu="view"
@@ -1696,26 +1734,6 @@ export function WaveStage({
                       onClick={() => actions.setAllKind(menuKind)}
                     >
                       {t("wave.view_apply_all")}
-                    </ContextMenu.Item>
-                  ) : null}
-                  {menuKind === "spectrogram" ? (
-                    <ContextMenu.Item
-                      data-menu="spectro-db"
-                      className={ITEM}
-                      onClick={() => {
-                        pendingDbPopoverRef.current = menu.nslc
-                      }}
-                    >
-                      <span>{t("wave.spectro_db_channel_menu")}</span>
-                      {channelSpectroDb[menu.nslc] ? (
-                        <span className="ml-auto rounded-[2px] border border-accent/40 bg-accent/15 px-1 py-px text-[9px] font-medium text-accent">
-                          {t("wave.spectro_db_solo_badge")}
-                        </span>
-                      ) : (
-                        <span className="ml-auto text-[10px] text-dim">
-                          {t("wave.spectro_db_channel_global")}
-                        </span>
-                      )}
                     </ContextMenu.Item>
                   ) : null}
                   <ContextMenu.Separator className={SEPARATOR} />

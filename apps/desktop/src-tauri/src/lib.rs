@@ -891,6 +891,7 @@ fn taiwan_rows() -> Vec<RowSpec> {
         .map(|nslc| RowSpec {
             nslc,
             kind: RowKind::Wave,
+            spectro_window_s: None,
         })
         .collect()
 }
@@ -1113,10 +1114,12 @@ fn arm_record(app: &tauri::App) {
                     RowSpec {
                         nslc: nslc.clone(),
                         kind: RowKind::Spectrogram,
+                        spectro_window_s: None,
                     },
                     RowSpec {
                         nslc: nslc.clone(),
                         kind: RowKind::Wave,
+                        spectro_window_s: None,
                     },
                 ],
                 window: TimeWindow::Fixed {
@@ -1139,10 +1142,12 @@ fn arm_record(app: &tauri::App) {
                     RowSpec {
                         nslc: nslc.clone(),
                         kind: RowKind::Spectra,
+                        spectro_window_s: None,
                     },
                     RowSpec {
                         nslc: nslc.clone(),
                         kind: RowKind::ParticleMotion,
+                        spectro_window_s: None,
                     },
                 ],
                 window: TimeWindow::Fixed {
