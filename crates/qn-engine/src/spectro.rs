@@ -1,6 +1,6 @@
 //! Spectrogram columns for one viewport row.
 //!
-//! By default each Hann window spans [`DEFAULT_SPECTRO_WINDOW_S`] (2.0 s) of
+//! By default each Hann window spans [`DEFAULT_SPECTRO_WINDOW_S`] (5.0 s) of
 //! samples (`nperseg = round(window_s * rate)`, clamped to `[8, 4096]`),
 //! zero-padded to `nfft = next_pow2(nperseg)` in `[32, 4096]`.
 //! `w = nperseg / rate` and `bins = nfft / 2` (DC dropped), so bin `j` sits at
@@ -28,7 +28,7 @@ use crate::pyramid::{Coverage, StitchedRun, stitched_runs};
 use crate::time_axis::TimeView;
 
 /// Default spectrogram STFT window duration in seconds.
-pub const DEFAULT_SPECTRO_WINDOW_S: f64 = 2.0;
+pub const DEFAULT_SPECTRO_WINDOW_S: f64 = 5.0;
 /// Minimum supported spectrogram STFT window duration in seconds.
 pub const MIN_SPECTRO_WINDOW_S: f64 = 0.25;
 /// Maximum supported spectrogram STFT window duration in seconds.
@@ -1255,9 +1255,9 @@ mod tests {
             .collect();
         let mut buf = TraceBuffer::new(None);
         push(&mut buf, 0.0, rate, data.clone());
-        // The default 2 s window is 100 samples zero-padded to 128; 256 samples
+        // The default 5 s window is 250 samples zero-padded to 256; 256 samples
         // need no padding.
-        for (window_s, nperseg, nfft) in [(DEFAULT_SPECTRO_WINDOW_S, 100, 128), (W256, 256, 256)] {
+        for (window_s, nperseg, nfft) in [(DEFAULT_SPECTRO_WINDOW_S, 250, 256), (W256, 256, 256)] {
             assert_eq!(spectro_window_sizes(rate, window_s), (nperseg, nfft));
             let mut cache = SpectroCache::new();
             let view = TimeView { t0: 0.0, t1: 20.0 };

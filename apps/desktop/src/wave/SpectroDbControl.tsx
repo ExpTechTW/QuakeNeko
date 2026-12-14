@@ -24,6 +24,7 @@ import { cn } from "cn"
 import { rowLabel } from "./interact.ts"
 import { POPUP, POSITIONER } from "./menu.ts"
 import {
+  DEFAULT_SPECTRO_WINDOW_S,
   formatSpectroWindowS,
   MAX_SPECTRO_WINDOW_S,
   MIN_SPECTRO_WINDOW_S,
@@ -1386,7 +1387,8 @@ export function SpectroDbControl() {
       })
     : t("wave.spectro_db_button_auto")
   const winLabel = formatSpectroWindowS(spectroWindowS)
-  const hasCustomGlobal = isManual || spectroWindowS !== 2
+  const hasCustomGlobal =
+    isManual || spectroWindowS !== DEFAULT_SPECTRO_WINDOW_S
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>

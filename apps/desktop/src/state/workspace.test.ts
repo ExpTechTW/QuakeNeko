@@ -678,10 +678,10 @@ describe("automatic events", () => {
     expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({})
   })
 
-  it("persists global and per-channel spectrogram window sizes (default 2s)", () => {
+  it("persists global and per-channel spectrogram window sizes (default 5s)", () => {
     const storage = memoryStorage()
     const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    expect(store.getState().prefs.spectroWindowS).toBe(2)
+    expect(store.getState().prefs.spectroWindowS).toBe(5)
     expect(store.getState().prefs.channelSpectroWindowS).toEqual({})
 
     store.actions.setPrefs({ spectroWindowS: 4 })

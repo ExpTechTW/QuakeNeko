@@ -631,7 +631,7 @@
   "wave.spectro_db_solo_empty": "No spectrogram channels are currently shown.",
   "wave.spectro_db_solo_hint": "Per-channel settings override Global (window size & dB) and display a badge beside the channel.",
   "wave.spectro_db_solo_manual": "Solo Manual",
-  "wave.spectro_db_tip": "Adjust spectrogram STFT window length (default 2s) and dB color scale, globally or per channel",
+  "wave.spectro_db_tip": "Adjust spectrogram STFT window length (default 5s) and dB color scale, globally or per channel",
   "wave.spectro_window": "Window size",
   "wave.sort_distance": "Epicentral distance",
   "wave.sort_need_origin": "Needs a location or a catalogue reference",

@@ -914,8 +914,8 @@ fn spectrogram_viewport_fills_from_mock_fdsn() {
     let (meta, _) = decode_frame(&bytes).unwrap();
     let grid = meta.rows[0].grid.as_ref().unwrap();
     assert!((grid.f_max - 10.0).abs() < 1e-6);
-    // The default 2 s window at 20 Hz is 40 samples, zero-padded to 64: 32 bins.
-    assert_eq!(grid.bins, 32);
+    // The default 5 s window at 20 Hz is 100 samples, zero-padded to 128: 64 bins.
+    assert_eq!(grid.bins, 64);
     eng.shutdown();
 }
 

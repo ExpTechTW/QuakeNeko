@@ -67,10 +67,10 @@ export const DEFAULT_SPECTRO_DB: SpectroDbRange = {
 }
 
 /** Default spectrogram STFT window duration (seconds). */
-export const DEFAULT_SPECTRO_WINDOW_S = 2
+export const DEFAULT_SPECTRO_WINDOW_S = 5
 export const MIN_SPECTRO_WINDOW_S = 0.25
 export const MAX_SPECTRO_WINDOW_S = 64
-export const SPECTRO_WINDOW_PRESETS = [0.5, 1, 2, 4, 8, 16] as const
+export const SPECTRO_WINDOW_PRESETS = [0.5, 1, 2, 5, 10, 20] as const
 
 /** Clamps and rounds a spectrogram window duration (seconds) to 2 decimals. */
 export function normalizeSpectroWindowS(
