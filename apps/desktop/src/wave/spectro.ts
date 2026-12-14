@@ -23,6 +23,42 @@ export interface SpectroDbRange {
 export const SPECTRO_DB_MIN_LIMIT = -240
 export const SPECTRO_DB_MAX_LIMIT = 240
 
+/**
+ * Finite sentinel written into WebGL2 `R32F` spectrogram textures in place of
+ * `NaN` / non-finite cells. On Windows (WebView2 / Chromium ANGLE -> D3D11 ->
+ * FXC), GLSL `isnan()` is frequently optimized away under relaxed floating-point
+ * rules and OpenGL ES 3.0 does not guarantee NaN preservation in textures,
+ * causing missing cells to saturate to `t = 0` (dark blue in Swarm/Jet).
+ * `-16384` (`-2^14`) is exact in both FP32 and FP16 and far below any valid
+ * seismic PSD floor (`>= -200 dB`).
+ */
+export const SPECTRO_MISSING_SENTINEL = -16384
+/** Any texel `<= SPECTRO_MISSING_CUTOFF` is treated as missing data in GLSL. */
+export const SPECTRO_MISSING_CUTOFF = -8192
+
+/**
+ * Copies `samples` into a GPU-upload buffer with every non-finite value
+ * replaced by `SPECTRO_MISSING_SENTINEL`, without mutating `samples` (so CPU
+ * crosshair readouts still see `NaN` as missing). Reuses `scratch` when large
+ * enough to avoid per-frame allocations.
+ */
+export function sanitizeSpectroForGpu(
+  samples: Float32Array,
+  scratch?: Float32Array<ArrayBuffer>
+): { upload: Float32Array<ArrayBuffer>; scratch: Float32Array<ArrayBuffer> } {
+  const len = samples.length
+  const buf: Float32Array<ArrayBuffer> =
+    scratch && scratch.length >= len ? scratch : new Float32Array(len)
+  for (let i = 0; i < len; i += 1) {
+    const v = samples[i]!
+    // `v > SPECTRO_MISSING_CUTOFF && v < 1e10` rejects NaN, +/-Infinity, and
+    // any out-of-range sentinel in one branch without calling Number.isFinite.
+    buf[i] =
+      v > SPECTRO_MISSING_CUTOFF && v < 1e10 ? v : SPECTRO_MISSING_SENTINEL
+  }
+  return { upload: buf.length === len ? buf : buf.subarray(0, len), scratch: buf }
+}
+
 export const DEFAULT_SPECTRO_DB: SpectroDbRange = {
   mode: "auto",
   min: 0,

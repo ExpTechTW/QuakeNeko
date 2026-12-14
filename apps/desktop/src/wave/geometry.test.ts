@@ -85,3 +85,28 @@ it("counts the same coverage instances it uploads, with xy rows present", () => 
   expect(coverageInstances(frame)).toBe(2)
   expect(coverageFloats(frame).length / 4).toBe(coverageInstances(frame))
 })
+
+it("coalesces fragmented spectrogram coverage gaps into one smooth quad", () => {
+  const frame = {
+    t0: 0,
+    t1: 600,
+    rows: [
+      {
+        mode: "spectrogram",
+        coverage: [
+          { state: "unknown", t0: 10, t1: 11 },
+          { state: "held", t0: 11, t1: 12 },
+          { state: "unknown", t0: 12, t1: 13 },
+          { state: "held", t0: 13, t1: 14 },
+          { state: "unknown", t0: 14, t1: 15 },
+          // Distant gap (> 8s held between them) stays separate.
+          { state: "held", t0: 15, t1: 40 },
+          { state: "unknown", t0: 40, t1: 45 },
+        ],
+      },
+    ],
+  } as unknown as Parameters<typeof coverageFloats>[0]
+  const floats = Array.from(coverageFloats(frame))
+  expect(coverageInstances(frame)).toBe(2)
+  expect(floats).toEqual([10, 15, 0, 0, 40, 45, 0, 0])
+})

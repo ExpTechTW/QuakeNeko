@@ -1,6 +1,8 @@
 import type { Frame, Row } from "@/engine/frame.ts"
 import {
   resolveSpectroDb,
+  sanitizeSpectroForGpu,
+  SPECTRO_MISSING_CUTOFF,
   spectroPaletteIndex,
   type SpectroDbRange,
   type SpectroPalette,
@@ -50,8 +52,11 @@ uniform float uTop;
 uniform float uPixelY;
 uniform float uPixelX;
 uniform float uSkipNaN;
+bool isNonFinite(float v) {
+  return (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u;
+}
 void main() {
-  if (uSkipNaN > 0.5 && (isnan(aLoHi.x) || isnan(aLoHi.y))) {
+  if (uSkipNaN > 0.5 && (isNonFinite(aLoHi.x) || isNonFinite(aLoHi.y))) {
     gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
     return;
   }
@@ -89,6 +94,8 @@ void main() {
 // Polynomial fits for matplotlib (Inferno/Viridis/Magma/Plasma), Google Turbo, and Grayscale.
 const SPECTRO_FS = `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 uniform sampler2D uGrid;
 uniform float uColAtLeft;
 uniform float uColPerPx;
@@ -183,12 +190,20 @@ vec3 colormap(float t) {
   return inferno(t);
 }
 
+const float MISSING_CUTOFF = ${SPECTRO_MISSING_CUTOFF.toFixed(1)};
+
+bool isMissing(float value) {
+  uint bits = floatBitsToUint(value);
+  bool nonFinite = (bits & 0x7f800000u) == 0x7f800000u;
+  return nonFinite || value <= MISSING_CUTOFF;
+}
+
 void take(int col, int bin, float weight, inout float acc, inout float weightSum) {
   if (weight <= 0.0 || col < 0 || bin < 0 || col >= int(uCols) || bin >= int(uBins)) {
     return;
   }
   float value = texelFetch(uGrid, ivec2(bin, col), 0).r;
-  if (isnan(value)) {
+  if (isMissing(value)) {
     return;
   }
   acc += value * weight;
@@ -209,8 +224,7 @@ void main() {
   take(x0, y0 + 1, (1.0 - tx) * ty, acc, weightSum);
   take(x0 + 1, y0 + 1, tx * ty, acc, weightSum);
   if (weightSum <= 0.0) {
-    fragColor = vec4(0.0);
-    return;
+    discard;
   }
   float span = max(uDbMax - uDbMin, 1e-6);
   float t = clamp((acc / weightSum - uDbMin) / span, 0.0, 1.0);
@@ -241,6 +255,9 @@ uniform float uYMin;
 uniform float uYMax;
 uniform float uXLog;
 uniform vec4 uPlot;
+bool isNonFinite(float v) {
+  return (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u;
+}
 void main() {
   float xv = aSample.x;
   float x0 = uXMin;
@@ -256,7 +273,7 @@ void main() {
   }
   float xSpan = x1 - x0;
   float ySpan = uYMax - uYMin;
-  if (!(abs(xSpan) > 1e-20) || !(abs(ySpan) > 1e-20) || isnan(xv) || isnan(aSample.y)) {
+  if (!(abs(xSpan) > 1e-20) || !(abs(ySpan) > 1e-20) || isNonFinite(xv) || isNonFinite(aSample.y)) {
     gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
     return;
   }
@@ -440,6 +457,7 @@ export class GlPlot {
   private readonly solid: WebGLProgram
   private readonly spectro: WebGLProgram
   private readonly spectros: (SpectroSlot | null)[] = []
+  private spectroScratch = new Float32Array(0)
   private readonly quad: WebGLVertexArrayObject
   private readonly columnVao: WebGLVertexArrayObject
   private readonly lineVao: WebGLVertexArrayObject
@@ -857,6 +875,9 @@ export class GlPlot {
   ): void {
     const gl = this.gl
     const existing = this.spectros[index] ?? null
+    const sanitized = sanitizeSpectroForGpu(samples, this.spectroScratch)
+    this.spectroScratch = sanitized.scratch
+    const gpuSamples = sanitized.upload
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
     if (
@@ -875,7 +896,7 @@ export class GlPlot {
         grid.cols,
         gl.RED,
         gl.FLOAT,
-        samples
+        gpuSamples
       )
       gl.bindTexture(gl.TEXTURE_2D, null)
       existing.k0 = grid.k0
@@ -912,7 +933,7 @@ export class GlPlot {
       0,
       gl.RED,
       gl.FLOAT,
-      samples
+      gpuSamples
     )
     gl.bindTexture(gl.TEXTURE_2D, null)
     const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax

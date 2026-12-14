@@ -127,40 +127,60 @@ export function hasLoadingCoverage(frame: Frame | null): boolean {
  * Coverage quads in seconds relative to `frame.t0`, so the buffer stays put
  * while the view scrolls. Each quad is `rel0, rel1, kind, row`.
  * Held and awaiting spans draw nothing.
+ *
+ * Fragmented same-kind spans separated by tiny held islands (e.g. intermittent
+ * 1 s packets that cannot form a 5-6 s spectrogram FFT window) are coalesced
+ * into one smooth quad so gaps never alias into a vertical barcode. On
+ * spectrogram rows `drawSpectro` paints opaquely on top of any valid pixels, so
+ * coalescing across short bridges never obscures real spectrogram data.
  */
+const SPECTRO_COVERAGE_BRIDGE_S = 8.0
+
+function rowCoverageBridgeS(frame: Frame, mode: string): number {
+  if (mode === "spectrogram") {
+    return SPECTRO_COVERAGE_BRIDGE_S
+  }
+  const span = Number.isFinite(frame.t1 - frame.t0) ? frame.t1 - frame.t0 : 0
+  return span > 0 ? Math.min(0.5, span / 400) : 0
+}
+
 /** Instances in {@link coverageFloats}. The two must count the same rows. */
 export function coverageInstances(frame: Frame): number {
-  let count = 0
-  for (const row of frame.rows) {
-    if (row.mode === "xy") {
-      continue
-    }
-    for (const span of row.coverage) {
-      if (span.state !== "held" && span.state !== "awaiting") {
-        count += 1
-      }
-    }
-  }
-  return count
+  return coverageFloats(frame).length / 4
 }
 
 export function coverageFloats(frame: Frame): Float32Array {
   const values: number[] = []
   for (let index = 0; index < frame.rows.length; index += 1) {
-    if (frame.rows[index].mode === "xy") {
+    const row = frame.rows[index]
+    if (row.mode === "xy") {
       continue
     }
-    for (const span of frame.rows[index].coverage) {
+    const bridgeS = rowCoverageBridgeS(frame, row.mode)
+    let curStart = 0
+    let curEnd = 0
+    let curKind = -1
+    const flush = () => {
+      if (curKind >= 0) {
+        values.push(curStart - frame.t0, curEnd - frame.t0, curKind, index)
+        curKind = -1
+      }
+    }
+    for (const span of row.coverage) {
       if (span.state === "held" || span.state === "awaiting") {
         continue
       }
-      values.push(
-        span.t0 - frame.t0,
-        span.t1 - frame.t0,
-        coverageKind(span.state),
-        index
-      )
+      const kind = coverageKind(span.state)
+      if (curKind === kind && span.t0 - curEnd <= bridgeS + 1e-6) {
+        curEnd = Math.max(curEnd, span.t1)
+      } else {
+        flush()
+        curStart = span.t0
+        curEnd = span.t1
+        curKind = kind
+      }
     }
+    flush()
   }
   return new Float32Array(values)
 }

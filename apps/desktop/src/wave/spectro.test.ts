@@ -7,6 +7,9 @@ import {
   normalizeSpectroDb,
   rememberSpectro,
   resolveSpectroDb,
+  sanitizeSpectroForGpu,
+  SPECTRO_MISSING_CUTOFF,
+  SPECTRO_MISSING_SENTINEL,
   SPECTRO_PALETTES,
   spectroCell,
   spectroGradient,
@@ -197,4 +200,33 @@ it("resolves and normalizes spectrogram dB ranges safely", () => {
     min: 0,
     max: 100,
   })
+})
+
+it("replaces non-finite spectrogram cells with a finite GPU sentinel without mutating source", () => {
+  const src = Float32Array.from([
+    -200,
+    0,
+    125.5,
+    Number.NaN,
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    SPECTRO_MISSING_CUTOFF,
+  ])
+  const first = sanitizeSpectroForGpu(src)
+  expect(Array.from(first.upload)).toEqual([
+    -200,
+    0,
+    125.5,
+    SPECTRO_MISSING_SENTINEL,
+    SPECTRO_MISSING_SENTINEL,
+    SPECTRO_MISSING_SENTINEL,
+    SPECTRO_MISSING_SENTINEL,
+  ])
+  expect(Number.isNaN(src[3])).toBe(true)
+
+  // Reuses scratch buffer when uploading a smaller grid.
+  const smaller = Float32Array.from([42, Number.NaN])
+  const second = sanitizeSpectroForGpu(smaller, first.scratch)
+  expect(second.scratch).toBe(first.scratch)
+  expect(Array.from(second.upload)).toEqual([42, SPECTRO_MISSING_SENTINEL])
 })

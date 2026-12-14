@@ -102,6 +102,12 @@ pub struct FetchRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchError;
 
+/// Maximum held-data bridge between two short holes to coalesce them into one
+/// archive request. Covers intermittent 1-2 s live packet drops that would
+/// otherwise fall below `min_hole_secs` individually yet break spectrogram FFT
+/// windows across an entire outage.
+const CLUSTER_BRIDGE_SECS: f64 = 8.0;
+
 #[derive(Clone, Copy, Debug)]
 struct Iv {
     t0: f64,
@@ -830,6 +836,7 @@ impl ChannelStore {
             return Vec::new();
         };
         let mut blocked = Vec::new();
+        let mut non_held_blocked = Vec::new();
         if let Some(ch) = self.channels.get(nslc) {
             blocked.extend(held_intervals(&ch.buffer));
             for entry in &ch.ledger {
@@ -837,6 +844,7 @@ impl ChannelStore {
                     && let Some(iv) = entry.iv()
                 {
                     blocked.push(iv);
+                    non_held_blocked.push(iv);
                 }
             }
         }
@@ -845,6 +853,7 @@ impl ChannelStore {
                 && let Some(iv) = Iv::new(req.t0, req.t1)
             {
                 blocked.push(iv);
+                non_held_blocked.push(iv);
             }
         }
         let mut holes = subtract_all(vec![span], &blocked);
@@ -853,6 +862,7 @@ impl ChannelStore {
                 t0: now - limits.live_grace_secs,
                 t1: now,
             };
+            non_held_blocked.push(grace);
             holes = holes
                 .into_iter()
                 .flat_map(|hole| {
@@ -864,8 +874,7 @@ impl ChannelStore {
                 })
                 .collect();
         }
-        holes.retain(|hole| hole.len() + EPS >= limits.min_hole_secs);
-        holes
+        coalesce_hole_clusters(holes, &non_held_blocked, limits.min_hole_secs)
     }
 
     fn protected_intervals(&self, nslc: &Nslc, now: Epoch) -> Vec<Iv> {
@@ -903,6 +912,43 @@ impl ChannelStore {
         }
         ch.buffer = rebuilt;
     }
+}
+
+fn coalesce_hole_clusters(holes: Vec<Iv>, non_held_blocked: &[Iv], min_hole_secs: f64) -> Vec<Iv> {
+    if holes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cluster_start = holes[0].t0;
+    let mut cluster_end = holes[0].t1;
+    let mut cluster_missing = holes[0].len();
+    for hole in holes.into_iter().skip(1) {
+        let gap = hole.t0 - cluster_end;
+        let bridge_blocked = non_held_blocked
+            .iter()
+            .any(|b| b.t0 < hole.t0 - EPS && b.t1 > cluster_end + EPS);
+        if gap <= CLUSTER_BRIDGE_SECS + EPS && !bridge_blocked {
+            cluster_end = hole.t1;
+            cluster_missing += hole.len();
+        } else {
+            if cluster_missing + EPS >= min_hole_secs {
+                out.push(Iv {
+                    t0: cluster_start,
+                    t1: cluster_end,
+                });
+            }
+            cluster_start = hole.t0;
+            cluster_end = hole.t1;
+            cluster_missing = hole.len();
+        }
+    }
+    if cluster_missing + EPS >= min_hole_secs {
+        out.push(Iv {
+            t0: cluster_start,
+            t1: cluster_end,
+        });
+    }
+    out
 }
 
 fn query_end(t0: Epoch, t1: Epoch, now: Epoch) -> Option<f64> {
@@ -1645,6 +1691,30 @@ mod tests {
                 .iter()
                 .any(|s| s.state == Coverage::Unknown && s.t1 - s.t0 < 2.0)
         );
+    }
+
+    #[test]
+    fn clustered_short_holes_are_coalesced_and_requested() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 1_000.0;
+        // Simulate intermittent 1s packets with 1s gaps over 20s (each hole < 2s
+        // min_hole_secs individually, but 10s missing in aggregate).
+        for i in 0..10 {
+            let t0 = (i * 2) as f64;
+            store.insert_live(ones(z.clone(), t0, t0 + 1.0), now);
+        }
+        store.insert_live(ones(z.clone(), 20.0, 30.0), now);
+        store.set_visible(vec![window("wave", z.clone(), 0.0, 30.0)]);
+        let reqs = store.next_requests(now, &FetchLimits::default());
+        assert_eq!(reqs.len(), 1);
+        assert!((reqs[0].t0 - 1.0).abs() < 1e-6);
+        assert!((reqs[0].t1 - 20.0).abs() < 1e-6);
+
+        // If the archive returns empty, each missing hole is marked Empty and
+        // not re-requested on the next scheduler tick.
+        store.apply_fetch_reply(reqs[0].id, Vec::new(), now);
+        assert!(store.next_requests(now, &FetchLimits::default()).is_empty());
     }
 
     #[test]
