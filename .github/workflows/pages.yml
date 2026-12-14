@@ -1,0 +1,56 @@
+name: Pages
+
+# Serves the snapshot update channel on GitHub Pages: the newest published
+# snapshot's latest.json at
+# https://exptechtw.github.io/QuakeNeko/updater/snapshot.json, which snapshot
+# builds poll (apps/desktop/src-tauri/src/updater.rs, `SNAPSHOT_MANIFEST`).
+# release.yml runs this after each snapshot it publishes.
+# Enable Pages once in repo Settings → Pages → Source = "GitHub Actions".
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time; a newer run cancels an in-flight one.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add the snapshot update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 30 \
+            --json tagName,isPrerelease \
+            -q '[.[] | select(.isPrerelease and (.tagName | test("^[0-9]{2}w[0-9]+[a-z]+$")))][0].tagName // ""')"
+          if [ -z "$tag" ]; then
+            echo "::error::no published snapshot to serve"
+            exit 1
+          fi
+          mkdir -p site/updater
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p latest.json -O site/updater/snapshot.json
+          python3 -c 'import json, sys; json.load(open(sys.argv[1]))["platforms"]' site/updater/snapshot.json
+          echo "snapshot channel -> $tag"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

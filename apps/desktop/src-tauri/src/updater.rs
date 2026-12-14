@@ -27,11 +27,11 @@ const CHECK_EVERY: Duration = Duration::from_secs(600);
 /// Keeps offline startups snappy while preserving the staged file for later.
 const LAUNCH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Snapshot update manifest maintained by `release.yml` on the orphan `updater`
-/// branch. Stable releases (`v26.1`, …) use `tauri.conf.json`'s `releases/latest`
-/// endpoint, which GitHub never points at a pre-release.
-const SNAPSHOT_MANIFEST: &str =
-    "https://raw.githubusercontent.com/ExpTechTW/QuakeNeko/updater/snapshot.json";
+/// Snapshot update manifest: the newest snapshot's `latest.json`, served on
+/// GitHub Pages by `pages.yml` after `release.yml` publishes a snapshot. Stable
+/// releases (`v26.1`, …) use `tauri.conf.json`'s `releases/latest` endpoint,
+/// which GitHub never points at a pre-release.
+const SNAPSHOT_MANIFEST: &str = "https://exptechtw.github.io/QuakeNeko/updater/snapshot.json";
 
 /// One check/download at a time so periodic timers and manual checks never race.
 #[derive(Default)]
