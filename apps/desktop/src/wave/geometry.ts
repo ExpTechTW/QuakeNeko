@@ -199,6 +199,19 @@ export function columnPlacement(
   }
 }
 
+/**
+ * `left` moved to the nearest whole device pixel of a plot `devicePx` wide.
+ * Cached columns then keep one subpixel phase and translate rigidly while
+ * scrolling, instead of changing width by a pixel from frame to frame.
+ */
+export function snapLeft(left: number, span: number, devicePx: number): number {
+  if (!(span > 0) || !(devicePx > 0) || !Number.isFinite(left)) {
+    return left
+  }
+  const px = span / devicePx
+  return Math.round(left / px) * px
+}
+
 /** Clip-space map for times stored relative to `frameT0`. */
 export function relativePlacement(
   frameT0: number,

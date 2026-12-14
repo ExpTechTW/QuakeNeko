@@ -14,8 +14,10 @@ import {
   spectroCell,
   spectroGradient,
   spectroPaletteIndex,
+  spectroSourceRows,
   type SpectroCopy,
 } from "./spectro.ts"
+import { evalSpectroColormap } from "./renderer.ts"
 
 function grid(values: number[]): SpectroCopy {
   return {
@@ -229,4 +231,51 @@ it("replaces non-finite spectrogram cells with a finite GPU sentinel without mut
   const second = sanitizeSpectroForGpu(smaller, first.scratch)
   expect(second.scratch).toBe(first.scratch)
   expect(Array.from(second.upload)).toEqual([42, SPECTRO_MISSING_SENTINEL])
+})
+
+it("crops the canvas2d image so each bin sits where the shader and readout put it", () => {
+  const bins = 8
+  const full = spectroSourceRows(bins, 0, 1)
+  expect(full).toEqual({ sy: 0.5, sh: bins })
+  // Bin j is centered at (j + 1)·df: image row bins-1-j, at its middle, and
+  // the readout names the same bin there.
+  const copy: SpectroCopy = {
+    k0: 0,
+    dt: 1,
+    cols: 1,
+    bins,
+    fMax: 40,
+    values: Float32Array.from({ length: bins }, (_, j) => j),
+  }
+  for (const [yMin, yMax] of [
+    [0, 1],
+    [0.25, 0.75],
+  ] as const) {
+    const { sy, sh } = spectroSourceRows(bins, yMin, yMax)
+    for (let j = 0; j < bins; j += 1) {
+      const f = (j + 1) / bins
+      if (f < yMin || f > yMax) {
+        continue
+      }
+      const imageY = sy + ((yMax - f) / (yMax - yMin)) * sh
+      expect(imageY).toBeCloseTo(bins - 1 - j + 0.5, 9)
+    }
+  }
+  for (let j = 0; j < bins; j += 1) {
+    expect(spectroCell(copy, 0.5, (j + 1) / bins).db).toBe(j)
+  }
+})
+
+it("samples the legend gradient from the colormap the cells use", () => {
+  const hex = (t: number) =>
+    "#" +
+    evalSpectroColormap("inferno", t)
+      .map((v) => Math.round(v * 255).toString(16).padStart(2, "0"))
+      .join("")
+  const right = spectroGradient("inferno", "to right")
+  expect(right.startsWith(`linear-gradient(to right, ${hex(0)},`)).toBe(true)
+  expect(right.endsWith(`, ${hex(1)})`)).toBe(true)
+  expect(right).toContain(hex(0.5))
+  const down = spectroGradient("inferno", "to bottom")
+  expect(down.startsWith(`linear-gradient(to bottom, ${hex(1)},`)).toBe(true)
 })

@@ -11,6 +11,7 @@ import {
   coverageFloats,
   coverageInstances,
   liveEdges,
+  snapLeft,
   type BufferDevice,
   type BufferHandle,
 } from "./geometry.ts"
@@ -109,4 +110,23 @@ it("coalesces fragmented spectrogram coverage gaps into one smooth quad", () => 
   const floats = Array.from(coverageFloats(frame))
   expect(coverageInstances(frame)).toBe(2)
   expect(floats).toEqual([10, 15, 0, 0, 40, 45, 0, 0])
+})
+
+it("snaps the left edge to whole device pixels so columns scroll rigidly", () => {
+  const span = 100
+  const devicePx = 1000 // 0.1 s per device pixel
+  expect(snapLeft(10.04, span, devicePx)).toBeCloseTo(10.0, 12)
+  expect(snapLeft(10.06, span, devicePx)).toBeCloseTo(10.1, 12)
+  expect(snapLeft(10.04, 0, devicePx)).toBe(10.04)
+  expect(snapLeft(10.04, span, 0)).toBe(10.04)
+  // Column k keeps the same subpixel phase at every scroll position.
+  const dt = 0.37
+  const phase = (left: number) => {
+    const x = (5 * dt - snapLeft(left, span, devicePx)) / (span / devicePx)
+    return x - Math.floor(x)
+  }
+  const first = phase(0.013)
+  for (const left of [0.21, 0.5, 3.333, 17.08]) {
+    expect(phase(left)).toBeCloseTo(first, 6)
+  }
 })

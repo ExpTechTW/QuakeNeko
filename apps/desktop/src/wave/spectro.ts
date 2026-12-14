@@ -1,4 +1,5 @@
 import type { Row } from "@/engine/frame.ts"
+import { evalSpectroColormap } from "./renderer.ts"
 
 /** Available spectrogram colormaps (shared by WebGL shader, dB legend, and Settings). */
 export const SPECTRO_PALETTES = [
@@ -148,35 +149,45 @@ export function spectroPaletteIndex(palette: SpectroPalette): number {
   return idx >= 0 ? idx : 0
 }
 
-const PALETTE_STOPS: Record<SpectroPalette, readonly string[]> = {
-  inferno: ["#000004", "#57106e", "#bc3754", "#f98e09", "#fcffa4"],
-  // Classic Swarm / spectrogram-js Jet (exact piecewise stops at 12.5% increments).
-  swarm: [
-    "#000080",
-    "#0000ff",
-    "#0080ff",
-    "#00ffff",
-    "#80ff80",
-    "#ffff00",
-    "#ff8000",
-    "#ff0000",
-    "#800000",
-  ],
-  viridis: ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"],
-  magma: ["#000004", "#51127c", "#b73779", "#fc8961", "#fcfdbf"],
-  plasma: ["#0d0887", "#7e03a8", "#cc4778", "#f89540", "#f0f921"],
-  turbo: ["#30123b", "#4662d7", "#1ae4b6", "#faba39", "#7a0403"],
-  grayscale: ["#0a0a0c", "#404044", "#808084", "#c0c0c4", "#f5f5f7"],
-}
-
 /** CSS `linear-gradient` from low→high (`to right`) or high→low (`to bottom`). */
 export function spectroGradient(
   palette: SpectroPalette,
   direction: "to bottom" | "to right" = "to bottom"
 ): string {
-  const stops = PALETTE_STOPS[palette] ?? PALETTE_STOPS.inferno
-  const ordered = direction === "to bottom" ? [...stops].reverse() : stops
+  // Sampled from the colormap the plot itself uses, so the legend shows the
+  // same colors as the cells (17 stops follow the polynomial maps closely).
+  const stops = Array.from({ length: GRADIENT_STOPS }, (_, i) =>
+    hexColor(evalSpectroColormap(palette, i / (GRADIENT_STOPS - 1)))
+  )
+  const ordered = direction === "to bottom" ? stops.reverse() : stops
   return `linear-gradient(${direction}, ${ordered.join(", ")})`
+}
+
+const GRADIENT_STOPS = 17
+
+function hexColor([r, g, b]: [number, number, number]): string {
+  const byte = (v: number) =>
+    Math.round(Math.min(1, Math.max(0, v)) * 255)
+      .toString(16)
+      .padStart(2, "0")
+  return `#${byte(r)}${byte(g)}${byte(b)}`
+}
+
+/**
+ * Source rows of the bottom-bin-first spectrogram image (image row 0 is the
+ * top bin) that show `[yMin, yMax]` of Nyquist. DC is dropped, so bin j is
+ * centered at (j + 1)·df with df = fNyq / bins and spans half a bin either
+ * side: the same placement as the WebGL shader and `spectroCell`.
+ */
+export function spectroSourceRows(
+  bins: number,
+  yMin: number,
+  yMax: number
+): { sy: number; sh: number } {
+  return {
+    sy: (1 - yMax) * bins + 0.5,
+    sh: Math.max(1e-6, (yMax - yMin) * bins),
+  }
 }
 
 /** Last spectrogram payload kept for the crosshair. Later frames may withhold it. */

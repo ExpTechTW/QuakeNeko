@@ -3,6 +3,7 @@ import {
   WaveResources,
   columnPlacement,
   relativePlacement,
+  snapLeft,
   type BufferDevice,
   type BufferHandle,
 } from "./geometry.ts"
@@ -198,7 +199,6 @@ export class GlPlot implements PlotRenderer {
     uTop: WebGLUniformLocation
     uPixelY: WebGLUniformLocation
     uPixelX: WebGLUniformLocation
-    uSkipNaN: WebGLUniformLocation
     uColor: WebGLUniformLocation
   }
   private readonly uSegments: {
@@ -294,7 +294,6 @@ export class GlPlot implements PlotRenderer {
       uTop: uniform(gl, this.columns, "uTop"),
       uPixelY: uniform(gl, this.columns, "uPixelY"),
       uPixelX: uniform(gl, this.columns, "uPixelX"),
-      uSkipNaN: uniform(gl, this.columns, "uSkipNaN"),
       uColor: uniform(gl, this.columns, "uColor"),
     }
     this.uSegments = {
@@ -541,7 +540,7 @@ export class GlPlot implements PlotRenderer {
         span > 0 ? span : heli.lineS,
         pixelY,
         color,
-        { yMin: -half, yMax: half, skipNaN: true }
+        { yMin: -half, yMax: half }
       )
     }
     return true
@@ -771,7 +770,9 @@ export class GlPlot implements PlotRenderer {
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D, slot.texture)
     gl.uniform1i(this.uSpectro.uGrid, 0)
-    gl.uniform1f(this.uSpectro.uColAtLeft, (left - origin) / slot.dt - 0.5)
+    // Snapped like the waveform columns, so both scroll in step.
+    const colLeft = snapLeft(left, span, width)
+    gl.uniform1f(this.uSpectro.uColAtLeft, (colLeft - origin) / slot.dt - 0.5)
     gl.uniform1f(this.uSpectro.uColPerPx, span / slot.dt / width)
     gl.uniform1f(this.uSpectro.uCols, slot.cols)
     gl.uniform1f(this.uSpectro.uBins, slot.bins)
@@ -928,7 +929,7 @@ export class GlPlot implements PlotRenderer {
     span: number,
     pixelY: number,
     color: number[],
-    range?: { yMin: number; yMax: number; skipNaN: boolean },
+    range?: { yMin: number; yMax: number },
     placed?: RowBand,
     palette: SpectroPalette = "inferno",
     spectroDb?: SpectroDbRange
@@ -999,11 +1000,7 @@ export class GlPlot implements PlotRenderer {
     }
     // Snap column scrolling to integer device pixels so every column keeps a
     // constant subpixel phase and translates rigidly without moiré shimmering.
-    const colLeft =
-      !range && span > 0 && this.canvas.width > 0
-        ? Math.round((left * this.canvas.width) / span) *
-          (span / this.canvas.width)
-        : left
+    const colLeft = range ? left : snapLeft(left, span, this.canvas.width)
     const place = columnPlacement(frame.k0, frame.dt, colLeft, span)
     gl.bindVertexArray(this.columnVao)
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
@@ -1019,7 +1016,6 @@ export class GlPlot implements PlotRenderer {
     gl.uniform1f(this.uColumns.uTop, top)
     gl.uniform1f(this.uColumns.uPixelY, pixelY)
     gl.uniform1f(this.uColumns.uPixelX, 2 / Math.max(this.canvas.width, 1))
-    gl.uniform1f(this.uColumns.uSkipNaN, range?.skipNaN ? 1 : 0)
     gl.uniform4f(this.uColumns.uColor, color[0], color[1], color[2], color[3])
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, row.count)
   }

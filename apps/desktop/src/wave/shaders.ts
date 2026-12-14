@@ -44,10 +44,12 @@ uniform float uBottom;
 uniform float uTop;
 uniform float uPixelY;
 uniform float uPixelX;
-uniform float uSkipNaN;
 ${NON_FINITE_GLSL}
 void main() {
-  if (uSkipNaN > 0.5 && (isNonFinite(aLoHi.x) || isNonFinite(aLoHi.y))) {
+  // Empty columns are NaN lo/hi. Feeding those to gl_Position draws spikes on
+  // ANGLE/D3D11. Every column path (waveform and helicorder) skips non-finite
+  // extents, matching the canvas2d fallback.
+  if (isNonFinite(aLoHi.x) || isNonFinite(aLoHi.y)) {
     gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
     return;
   }
@@ -188,36 +190,30 @@ bool isMissing(float value) {
   return isNonFinite(value) || value <= MISSING_CUTOFF;
 }
 
-void take(int col, int bin, float weight, inout float acc, inout float weightSum) {
-  if (weight <= 0.0 || col < 0 || bin < 0 || col >= int(uCols) || bin >= int(uBins)) {
-    return;
+void main() {
+  // Time: uColAtLeft already has -0.5, so column k (window [k·dt, (k+1)·dt))
+  // has its center on texel k. Do not subtract another 0.5 here.
+  // Frequency: DC is dropped, so engine bin j is centered at (j+1)·df with
+  // df = fNyq/bins. vY is 0 at the bottom of the row and 1 at the top;
+  // mix(uYMin, uYMax, vY) is hz/fNyq. Times uBins that is hz/df, and
+  // subtracting 1 makes binF equal j exactly at that center (same as
+  // spectroCell's round(hz/df)-1). floor(binF+0.5) is nearest-bin; GLSL
+  // round() ties are implementation-defined, this matches Math.round for
+  // hz >= 0. One texelFetch, then discard gaps — bilinear was staining
+  // missing cells with their neighbors (ObsPy imshow nearest).
+  float colF = uColAtLeft + gl_FragCoord.x * uColPerPx;
+  float binF = mix(uYMin, uYMax, vY) * uBins - 1.0;
+  int col = int(floor(colF + 0.5));
+  int bin = int(floor(binF + 0.5));
+  if (col < 0 || bin < 0 || col >= int(uCols) || bin >= int(uBins)) {
+    discard;
   }
   float value = texelFetch(uGrid, ivec2(bin, col), 0).r;
   if (isMissing(value)) {
-    return;
-  }
-  acc += value * weight;
-  weightSum += weight;
-}
-
-void main() {
-  float colF = uColAtLeft + gl_FragCoord.x * uColPerPx;
-  float binF = mix(uYMin, uYMax, vY) * uBins - 0.5;
-  int x0 = int(floor(colF));
-  int y0 = int(floor(binF));
-  float tx = colF - float(x0);
-  float ty = binF - float(y0);
-  float acc = 0.0;
-  float weightSum = 0.0;
-  take(x0, y0, (1.0 - tx) * (1.0 - ty), acc, weightSum);
-  take(x0 + 1, y0, tx * (1.0 - ty), acc, weightSum);
-  take(x0, y0 + 1, (1.0 - tx) * ty, acc, weightSum);
-  take(x0 + 1, y0 + 1, tx * ty, acc, weightSum);
-  if (weightSum <= 0.0) {
     discard;
   }
   float span = max(uDbMax - uDbMin, 1e-6);
-  float t = clamp((acc / weightSum - uDbMin) / span, 0.0, 1.0);
+  float t = clamp((value - uDbMin) / span, 0.0, 1.0);
   fragColor = vec4(colormap(t), 1.0);
 }`
 

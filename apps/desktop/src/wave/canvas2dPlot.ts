@@ -1,5 +1,5 @@
 import type { Frame, Row } from "@/engine/frame.ts"
-import { coverageFloats } from "./geometry.ts"
+import { coverageFloats, snapLeft } from "./geometry.ts"
 import {
   plotInk,
   rgbaToCss,
@@ -9,6 +9,7 @@ import {
 } from "./renderer.ts"
 import {
   resolveSpectroDb,
+  spectroSourceRows,
   type SpectroDbRange,
   type SpectroPalette,
 } from "./spectro.ts"
@@ -280,7 +281,7 @@ export class Canvas2dPlot implements PlotRenderer {
         rowCss,
         traceCss,
         borderCss,
-        { yMin: -half, yMax: half, skipNaN: true }
+        { yMin: -half, yMax: half }
       )
     }
     return true
@@ -356,7 +357,7 @@ export class Canvas2dPlot implements PlotRenderer {
     rowCss: number,
     traceCss: string,
     borderCss: string,
-    range?: { yMin: number; yMax: number; skipNaN: boolean },
+    range?: { yMin: number; yMax: number },
     palette: SpectroPalette = "inferno",
     spectroDb?: SpectroDbRange
   ): void {
@@ -409,6 +410,7 @@ export class Canvas2dPlot implements PlotRenderer {
     }
 
     // Columns (min/max envelope per pixel column).
+    const colLeft = range ? left : snapLeft(left, span, cssW * this.dpr)
     const colW = (frame.dt / span) * cssW
     const drawW = Math.max(colW, 1 / Math.max(this.dpr, 1))
     const minH = Math.max(1.15 / Math.max(this.dpr, 1), 0.75)
@@ -416,13 +418,10 @@ export class Canvas2dPlot implements PlotRenderer {
     for (let i = 0; i < row.count; i += 1) {
       const lo = row.samples[i * 2]!
       const hi = row.samples[i * 2 + 1]!
-      if (range?.skipNaN && (!Number.isFinite(lo) || !Number.isFinite(hi))) {
-        continue
-      }
       if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
         continue
       }
-      const x = (((frame.k0 + i) * frame.dt - left) / span) * cssW
+      const x = (((frame.k0 + i) * frame.dt - colLeft) / span) * cssW
       if (x + drawW < 0 || x > cssW) {
         continue
       }
@@ -460,12 +459,13 @@ export class Canvas2dPlot implements PlotRenderer {
     }
     const origin = slot.k0 * slot.dt
     const gridW = (slot.cols * slot.dt / span) * cssW
-    const dx = ((origin - left) / span) * cssW
-    // Source crop for filtered frequency band `[yMin, yMax]` (top bin is y=0 in canvas).
-    const sy = Math.max(0, (1 - slot.yMax) * slot.bins)
-    const sh = Math.max(1e-6, (slot.yMax - slot.yMin) * slot.bins)
+    const dx = ((origin - snapLeft(left, span, cssW * this.dpr)) / span) * cssW
+    // Source crop for the displayed band; bins sit half a bin above k·df.
+    const { sy, sh } = spectroSourceRows(slot.bins, slot.yMin, slot.yMax)
     const ctx = this.ctx
-    ctx.imageSmoothingEnabled = true
+    // Nearest cells, like the WebGL path and ObsPy's imshow: smoothing would
+    // blur bins together and fade the edges of missing cells.
+    ctx.imageSmoothingEnabled = false
     ctx.drawImage(
       slot.canvas,
       0,
