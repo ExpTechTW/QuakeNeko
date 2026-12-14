@@ -455,6 +455,21 @@ describe("panels and transient state", () => {
     })
   })
 
+  it("focusMap updates mapFocus without switching the left pane tab", () => {
+    const channels = a.setLeft(defaultWorkspace(), {
+      tab: "channels",
+      collapsed: false,
+    })
+    const focused = a.focusMap(channels, { lat: 24.5, lon: 121.3 })
+    expect(focused.left).toEqual({ tab: "channels", collapsed: false })
+    expect(focused.mapFocus).toEqual({ lat: 24.5, lon: 121.3, seq: 1 })
+    expect(a.focusMap(focused, { lat: Number.NaN, lon: 121.3 })).toBe(focused)
+    expect(a.focusMap(focused, null)).toBe(focused)
+    const reset = a.resetMapFocus(focused)
+    expect(reset.left).toEqual({ tab: "channels", collapsed: false })
+    expect(reset.mapFocus).toEqual({ reset: true, seq: 2 })
+  })
+
   it("saves user channels on event open, keeps them across event hops, and restores on exit", () => {
     const storage = memoryStorage()
     const base = defaultWorkspace()
@@ -604,6 +619,27 @@ describe("automatic events", () => {
       max: 100,
     })
     expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({
+      "IU.TATO.00.BHZ": { mode: "manual", min: 40, max: 110 },
+      "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
+    })
+
+    // Switching global mode between Auto and Manual preserves per-channel overrides
+    store.actions.setPrefs({
+      spectroDb: { mode: "manual", min: 20, max: 90 },
+    })
+    expect(store.getState().prefs.spectroDb).toEqual({
+      mode: "manual",
+      min: 20,
+      max: 90,
+    })
+    expect(store.getState().prefs.channelSpectroDb).toEqual({
+      "IU.TATO.00.BHZ": { mode: "manual", min: 40, max: 110 },
+      "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
+    })
+    store.actions.setPrefs({
+      spectroDb: { mode: "auto", min: 20, max: 90 },
+    })
+    expect(store.getState().prefs.channelSpectroDb).toEqual({
       "IU.TATO.00.BHZ": { mode: "manual", min: 40, max: 110 },
       "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
     })

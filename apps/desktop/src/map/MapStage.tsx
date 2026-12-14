@@ -761,16 +761,43 @@ export function MapStage({
   const focusSeq = focus?.seq ?? 0
   const focusRef = useRef(focus)
   focusRef.current = focus
+  const visibleRef = useRef(visible)
+  visibleRef.current = visible
+  const defaultFocusRef = useRef<{ bounds: Bounds | null; maxZoom: number }>({
+    bounds: null,
+    maxZoom: STATIONS_FIT_MAX_ZOOM,
+  })
+  defaultFocusRef.current = eventBounds
+    ? { bounds: eventBounds, maxZoom: EVENT_FIT_MAX_ZOOM }
+    : latestAutoBounds
+      ? { bounds: latestAutoBounds, maxZoom: EVENT_FIT_MAX_ZOOM }
+      : { bounds: allStations, maxZoom: STATIONS_FIT_MAX_ZOOM }
   useEffect(() => {
     const map = mapRef.current
     const wanted = focusRef.current
     if (!map || !wanted || focusSeq === 0) {
       return
     }
+    if ("reset" in wanted) {
+      const target = defaultFocusRef.current
+      if (!target.bounds) {
+        return
+      }
+      if (visibleRef.current) {
+        fitRef.current(target.bounds, target.maxZoom)
+      } else {
+        map.fitBounds(target.bounds, {
+          padding: FIT_PADDING,
+          maxZoom: target.maxZoom,
+          duration: 0,
+        })
+      }
+      return
+    }
     map.flyTo({
       center: [wanted.lon, wanted.lat],
       zoom: Math.min(EVENT_FIT_MAX_ZOOM, Math.max(map.getZoom(), 6.8)),
-      duration: reducedMotion() ? 0 : 600,
+      duration: !visibleRef.current || reducedMotion() ? 0 : 600,
     })
   }, [focusSeq, mapInstance])
 

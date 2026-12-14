@@ -215,8 +215,17 @@ export function WaveCanvas({
   }, [needsLoop])
 
   useEffect(() => {
-    paintRef.current()
-  }, [frame, paintKey, spectroPalette, spectroDb, channelSpectroDb])
+    // When the rAF loop is active it already reads the latest refs on the next
+    // vsync; otherwise coalesce on-demand repaints onto one rAF callback so
+    // WebGL never paints mid-commit out of sync with the compositor.
+    if (needsLoop) {
+      return undefined
+    }
+    const raf = requestAnimationFrame(() => {
+      paintRef.current()
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [needsLoop, frame, paintKey, spectroPalette, spectroDb, channelSpectroDb])
 
   return (
     <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />

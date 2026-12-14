@@ -66,7 +66,7 @@ import {
   placeText,
 } from "@/monitor/format.ts"
 import { formatSpan } from "@/wave/span.ts"
-import { SpectroDbEditor } from "@/wave/SpectroDbControl.tsx"
+import { LiveSpectroDbEditor } from "@/wave/SpectroDbControl.tsx"
 import {
   SPECTRO_PALETTES,
   spectroGradient,
@@ -181,7 +181,6 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
   const { zone, setZone } = useTimeZone()
   const actions = useActions()
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
-  const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
   const startupSpanS = useWorkspace((state) => state.prefs.startupSpanS)
   const runInBackground = useWorkspace((state) => state.prefs.runInBackground)
   const hardwareAcceleration = useWorkspace(
@@ -489,12 +488,7 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
                   {t("wave.spectro_db_tip")}
                 </p>
                 <div className="mt-2">
-                  <SpectroDbEditor
-                    value={spectroDb}
-                    palette={spectroPalette}
-                    autoRange={null}
-                    onChange={(next) => actions.setPrefs({ spectroDb: next })}
-                  />
+                  <LiveSpectroDbEditor />
                 </div>
               </div>
             </>

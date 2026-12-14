@@ -9,10 +9,15 @@ import {
   type Ref,
 } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
-import { ChevronRightIcon, XIcon } from "lucide-react"
+import { ChevronRightIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
-import type { MonitorPickItem, RowKind, TimeWindow } from "@/engine/client.ts"
+import type {
+  MonitorPickItem,
+  RowKind,
+  Station,
+  TimeWindow,
+} from "@/engine/client.ts"
 import type { Frame, Row, XyAxes } from "@/engine/frame.ts"
 import { clockMs, signed } from "@/event/format.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
@@ -24,7 +29,6 @@ import {
   useEventActions,
   useLocale,
   useSessionSelector,
-  useSessionStore,
   useWaveFrame,
   useWorkspace,
   useWorkspaceStore,
@@ -89,7 +93,7 @@ type ContextMenuEvent = Parameters<
 
 /** Window changes from one wheel burst closer together than this are one history entry. */
 const GESTURE_MS = 400
-const LABEL_PX = 128
+const LABEL_PX = 112
 const NO_MARKS: WaveMark[] = []
 const NO_AUTO_PICKS: MonitorPickItem[] = []
 
@@ -231,6 +235,21 @@ function rateText(rate: number): string {
   return Number.isInteger(rate) ? String(rate) : rate.toFixed(1)
 }
 
+function stationCoords(
+  station: Station | undefined
+): { lat: number; lon: number } | null {
+  if (
+    !station ||
+    typeof station.lat !== "number" ||
+    typeof station.lon !== "number" ||
+    !Number.isFinite(station.lat) ||
+    !Number.isFinite(station.lon)
+  ) {
+    return null
+  }
+  return { lat: station.lat, lon: station.lon }
+}
+
 /** The drawn time range: a live window ends at the frame's now plus the time since it arrived. */
 function edgesOf(
   window: TimeWindow,
@@ -276,14 +295,20 @@ export function WaveStage({
   const storeRows = useWorkspace((state) => state.rows)
   const selection = useWorkspace((state) => state.selection)
   const armed = useWorkspace((state) => state.armed)
-  const hoveredRow = useWorkspace((state) => state.cursor?.nslc ?? null)
   const selectedPick = useWorkspace((state) => state.selectedPick)
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
   const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
   const channelSpectroDb = useWorkspace((state) => state.prefs.channelSpectroDb)
-  const sessions = useSessionStore()
+  const stations = useSessionSelector((state) => state.stations)
   const event = useSessionSelector((state) => state.event)
+  const stationById = useMemo(() => {
+    const map = new Map<string, Station>()
+    for (const station of stations) {
+      map.set(`${station.id.net}.${station.id.sta}`, station)
+    }
+    return map
+  }, [stations])
   const monitorScan = useSessionSelector((state) => state.monitorScan)
   const monitorPicks = useSessionSelector((state) => state.monitorPicks)
   const monitorLastCycle = useSessionSelector(
@@ -315,6 +340,7 @@ export function WaveStage({
   } | null>(null)
   const [panning, setPanning] = useState(false)
   const [menu, setMenu] = useState<MenuTarget | null>(null)
+  const [dbPopoverRow, setDbPopoverRow] = useState<string | null>(null)
   const [, setTick] = useState(0)
   const gesture = useRef<Gesture | null>(null)
   // The pick under the pointer: drawn highlighted, and the pick keys act on it.
@@ -889,7 +915,7 @@ export function WaveStage({
         if (done.moved && done.time !== done.from) {
           picks.move(done.id, done.time)
         } else {
-          actions.select(done.rowNslc, done.mode)
+          clickRow(done.rowNslc, done.mode)
         }
         return
       case "pan": {
@@ -903,7 +929,26 @@ export function WaveStage({
     }
   }
 
+  function clickRow(nslc: string, mode: SelectMode) {
+    if (mode === "only") {
+      const current = store.getState().selection
+      if (current.length === 1 && current[0] === nslc) {
+        actions.clearSelection()
+        actions.resetMapFocus()
+        return
+      }
+      actions.select(nslc, mode)
+      const coords = stationCoords(stationById.get(stationOf(nslc)))
+      if (coords) {
+        actions.focusMap(coords)
+      }
+      return
+    }
+    actions.select(nslc, mode)
+  }
+
   function onContextMenu(open: ContextMenuEvent) {
+    setDbPopoverRow(null)
     const loc = locate(open.clientX, open.clientY)
     const inPlot =
       open.target instanceof Element &&
@@ -983,7 +1028,10 @@ export function WaveStage({
       scanScope
     )
     if (read && monitorScanning) {
-      return { ...read, spinner: false }
+      // Background auto-monitor scans run every few seconds; dimming the full
+      // row on each cycle flashes every spectrogram dark -> bright. Keep only
+      // the subtle live read-head line without row-wide dim overlays.
+      return { ...read, dims: [], spinner: false }
     }
     return read
   })
@@ -1048,12 +1096,7 @@ export function WaveStage({
   const menuKind: RowKind =
     (menuNslc ? kindOf.get(menuNslc) : undefined) ?? "wave"
   const menuStation = menuNslc
-    ? sessions
-        .getState()
-        .stations.find(
-          (station) =>
-            `${station.id.net}.${station.id.sta}` === stationOf(menuNslc)
-        )
+    ? stationById.get(stationOf(menuNslc))
     : undefined
 
   return (
@@ -1087,7 +1130,6 @@ export function WaveStage({
               >
                 {frame?.rows.map((row, index) => {
                   const isSelected = chosen.has(row.label)
-                  const showMeta = isSelected || hoveredRow === row.label
                   const parts = rowParts(row.label)
                   const timeRow =
                     row.mode === "columns" || row.mode === "polyline"
@@ -1098,14 +1140,11 @@ export function WaveStage({
                   const caption = captions[index]?.label ?? null
                   const read = reads[index] ?? null
                   const failed = read?.state === "failed"
-                  const hasLegend =
-                    row.mode === "spectrogram" &&
-                    row.grid !== null &&
-                    row.grid !== undefined &&
-                    ((Number.isFinite(row.grid.dbMin) &&
-                      Number.isFinite(row.grid.dbMax)) ||
-                      (channelSpectroDb[row.label] ?? spectroDb).mode ===
-                        "manual")
+                  const hasLegend = row.mode === "spectrogram"
+                  const coords = stationCoords(
+                    stationById.get(stationOf(row.label))
+                  )
+                  const hasLocation = coords !== null
                   return (
                     <div
                       key={`${index}-${row.label}`}
@@ -1118,12 +1157,12 @@ export function WaveStage({
                         failed && read.error ? read.error : t("wave.label_tip")
                       }
                       className={cn(
-                        "group absolute inset-x-0 flex cursor-default items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1.5 pl-2 select-none",
+                        "group absolute inset-x-0 flex cursor-default items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1 pl-1.5 select-none",
                         isSelected ? "bg-raised" : "hover:bg-raised/40"
                       )}
                       style={{ top: index * rowPx, height: rowPx }}
                       onClick={(click) =>
-                        actions.select(row.label, selectMode(click))
+                        clickRow(row.label, selectMode(click))
                       }
                       onDoubleClick={() => actions.showInHelicorder(row.label)}
                     >
@@ -1133,80 +1172,78 @@ export function WaveStage({
                           className="absolute inset-y-0 left-0 w-[2px] bg-accent"
                         />
                       ) : null}
-                      <div className="relative flex min-w-0 flex-1 flex-col justify-center group-hover:pr-4">
-                        <span className="flex min-w-0 items-baseline gap-1 whitespace-nowrap">
-                          <span
-                            data-row-station
-                            className={cn(
-                              "shrink-0 font-mono",
-                              failed ? "text-danger" : "text-foreground"
-                            )}
-                          >
-                            {parts.station}
-                          </span>
-                          {parts.channel ? (
-                            <span
-                              data-row-channel
-                              className="truncate font-mono text-dim"
-                            >
-                              {parts.channel}
-                            </span>
-                          ) : null}
-                          {read?.spinner ? (
-                            <Spinner className="size-2.5 self-center text-muted-foreground" />
-                          ) : null}
-                        </span>
+                      <div className="relative flex min-w-0 flex-1 items-center gap-1.5">
                         <span
-                          data-row-meta
+                          data-row-location={hasLocation ? "known" : "unknown"}
+                          aria-hidden="true"
                           className={cn(
-                            "truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground",
-                            !caption && !showMeta && "hidden group-hover:block"
+                            "h-6 w-[2px] shrink-0 rounded-full",
+                            hasLocation ? "bg-live" : "bg-accent"
                           )}
-                        >
-                          {caption ? (
+                        />
+                        <div className="flex min-w-0 flex-1 flex-col justify-center">
+                          <span className="flex min-w-0 items-center gap-1 whitespace-nowrap">
                             <span
-                              data-row-caption={caption}
-                              className={
-                                caption === "failed" ? "text-danger" : undefined
-                              }
+                              data-row-station
+                              className={cn(
+                                "shrink-0 font-mono",
+                                failed ? "text-danger" : "text-foreground"
+                              )}
                             >
-                              {captionText(caption)}
+                              {parts.station}
                             </span>
-                          ) : null}
-                          <span
-                            className={
-                              showMeta ? undefined : "hidden group-hover:inline"
-                            }
-                          >
-                            {caption ? " · " : ""}
-                            {meta}
+                            {parts.channel ? (
+                              <span
+                                data-row-channel
+                                className="truncate font-mono text-dim"
+                              >
+                                {parts.channel}
+                              </span>
+                            ) : null}
+                            {read?.spinner ? (
+                              <Spinner className="size-2.5 self-center text-muted-foreground" />
+                            ) : null}
                           </span>
-                        </span>
-                        <button
-                          type="button"
-                          data-ui="control"
-                          data-row-remove
-                          aria-label={t("wave.remove_row")}
-                          title={t("wave.remove_row")}
-                          className="absolute top-1/2 right-0 hidden size-4 -translate-y-1/2 items-center justify-center rounded-[2px] text-muted-foreground group-hover:flex hover:bg-panel hover:text-foreground"
-                          onClick={(click) => {
-                            click.stopPropagation()
-                            actions.removeRows([row.label])
-                          }}
-                          onDoubleClick={(click) => click.stopPropagation()}
-                        >
-                          <XIcon className="size-3" />
-                        </button>
+                          <span
+                            data-row-meta
+                            className="truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground"
+                          >
+                            <span>{meta}</span>
+                            {caption ? (
+                              <span
+                                data-row-caption={caption}
+                                className={
+                                  caption === "failed"
+                                    ? "text-danger"
+                                    : undefined
+                                }
+                              >
+                                {" · "}
+                                {captionText(caption)}
+                              </span>
+                            ) : null}
+                          </span>
+                        </div>
                       </div>
-                      {hasLegend && row.grid ? (
+                      {hasLegend ? (
                         <ChannelSpectroLegend
                           nslc={row.label}
                           label={rowLabel(row.label)}
-                          autoMin={row.grid.dbMin}
-                          autoMax={row.grid.dbMax}
+                          autoMin={row.grid?.dbMin ?? Number.NaN}
+                          autoMax={row.grid?.dbMax ?? Number.NaN}
                           palette={spectroPalette}
                           globalRange={spectroDb}
                           customRange={channelSpectroDb[row.label]}
+                          open={dbPopoverRow === row.label}
+                          onOpenChange={(nextOpen) =>
+                            setDbPopoverRow((cur) =>
+                              nextOpen
+                                ? row.label
+                                : cur === row.label
+                                  ? null
+                                  : cur
+                            )
+                          }
                         />
                       ) : null}
                     </div>
@@ -1491,6 +1528,27 @@ export function WaveStage({
                       {t("wave.view_apply_all")}
                     </ContextMenu.Item>
                   ) : null}
+                  {menuKind === "spectrogram" ? (
+                    <ContextMenu.Item
+                      data-menu="spectro-db"
+                      className={ITEM}
+                      onClick={() => {
+                        const target = menu.nslc
+                        requestAnimationFrame(() => setDbPopoverRow(target))
+                      }}
+                    >
+                      <span>{t("wave.spectro_db_channel_menu")}</span>
+                      {channelSpectroDb[menu.nslc] ? (
+                        <span className="ml-auto rounded-[2px] border border-accent/40 bg-accent/15 px-1 py-px text-[9px] font-medium text-accent">
+                          {t("wave.spectro_db_solo_badge")}
+                        </span>
+                      ) : (
+                        <span className="ml-auto text-[10px] text-dim">
+                          {t("wave.spectro_db_channel_global")}
+                        </span>
+                      )}
+                    </ContextMenu.Item>
+                  ) : null}
                   <ContextMenu.Separator className={SEPARATOR} />
                   {manualMode ? (
                     (["P", "S"] as const).map((phase) => (
@@ -1564,14 +1622,7 @@ export function WaveStage({
                   <ContextMenu.Item
                     data-menu="map"
                     className={ITEM}
-                    onClick={() =>
-                      actions.showOnMap(
-                        typeof menuStation?.lat === "number" &&
-                          typeof menuStation.lon === "number"
-                          ? { lat: menuStation.lat, lon: menuStation.lon }
-                          : null
-                      )
-                    }
+                    onClick={() => actions.showOnMap(stationCoords(menuStation))}
                   >
                     {t("wave.show_map")}
                   </ContextMenu.Item>

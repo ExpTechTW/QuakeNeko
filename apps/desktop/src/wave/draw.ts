@@ -414,6 +414,7 @@ function uniform(
 }
 
 interface SpectroSlot {
+  label: string
   texture: WebGLTexture
   /** Column index and width the texture was uploaded with. */
   k0: number
@@ -510,7 +511,8 @@ export class GlPlot {
       stencil: false,
       premultipliedAlpha: true,
       powerPreference: hardwareAcceleration ? "high-performance" : "low-power",
-      desynchronized: hardwareAcceleration && window.__QN_READBACK !== true,
+      // Never use `desynchronized: true`: single-buffered front-buffer draws
+      // flash/tear across rows whenever `gl.clear` + `texSubImage2D` run.
       // The screenshot harness reads the bitmap back. The default discards it.
       preserveDrawingBuffer: window.__QN_READBACK === true,
     })
@@ -814,17 +816,22 @@ export class GlPlot {
         this.dropSpectro(index)
         continue
       }
+      if (this.spectros[index] && this.spectros[index]?.label !== row.label) {
+        this.dropSpectro(index)
+      }
       const grid = row.grid
       if (!grid) {
         continue
       }
       const slot = this.spectros[index]
-      if (slot) {
+      if (slot && grid.cols > 0 && grid.bins > 0 && grid.fMax > 0) {
         const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
         slot.yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
         slot.yMax = nyq > 0 ? Math.min(1, Math.max(slot.yMin, grid.fMax / nyq)) : 1
-        slot.dbMin = grid.dbMin
-        slot.dbMax = grid.dbMax
+        if (Number.isFinite(grid.dbMin) && Number.isFinite(grid.dbMax)) {
+          slot.dbMin = grid.dbMin
+          slot.dbMax = grid.dbMax
+        }
       }
       if (
         !grid.hasPayload ||
@@ -838,12 +845,13 @@ export class GlPlot {
       if (row.samples.length < count) {
         continue
       }
-      this.uploadSpectro(index, row.samples.subarray(0, count), grid)
+      this.uploadSpectro(index, row.label, row.samples.subarray(0, count), grid)
     }
   }
 
   private uploadSpectro(
     index: number,
+    label: string,
     samples: Float32Array,
     grid: NonNullable<Row["grid"]>
   ): void {
@@ -853,6 +861,7 @@ export class GlPlot {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
     if (
       existing &&
+      existing.label === label &&
       existing.cols === grid.cols &&
       existing.bins === grid.bins
     ) {
@@ -910,6 +919,7 @@ export class GlPlot {
     const yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
     const yMax = nyq > 0 ? Math.min(1, Math.max(yMin, grid.fMax / nyq)) : 1
     this.spectros[index] = {
+      label,
       texture,
       k0: grid.k0,
       dt: grid.dt,
@@ -944,7 +954,6 @@ export class GlPlot {
     const top = place.top
     const bottom = place.bottom
     const origin = slot.k0 * slot.dt
-    gl.disable(gl.SCISSOR_TEST)
     gl.bindVertexArray(this.quad)
     gl.useProgram(this.spectro)
     gl.activeTexture(gl.TEXTURE0)

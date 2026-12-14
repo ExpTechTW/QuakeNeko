@@ -175,8 +175,11 @@ export interface WorkspaceState {
   /** (P) Each automatic event's revision when the 事件 tab last showed it. */
   autoSeen: AutoSeen
   modal: Modal
-  /** A one-shot "fly here" request for the map; `seq` makes repeats distinct. */
-  mapFocus: { lat: number; lon: number; seq: number } | null
+  /** A one-shot "fly here" or "return to default/latest" request for the map; `seq` makes repeats distinct. */
+  mapFocus:
+    | { lat: number; lon: number; seq: number }
+    | { reset: true; seq: number }
+    | null
 }
 
 export const STORAGE_KEY = "qn.workspace.v2"
@@ -1100,19 +1103,35 @@ function showInHelicorder(state: WorkspaceState, nslc: string): WorkspaceState {
   })
 }
 
+/** Flies the map camera to a point without changing which left tab is open. */
+function focusMap(
+  state: WorkspaceState,
+  at: { lat: number; lon: number } | null
+): WorkspaceState {
+  if (!at || !Number.isFinite(at.lat) || !Number.isFinite(at.lon)) {
+    return state
+  }
+  return {
+    ...state,
+    mapFocus: { lat: at.lat, lon: at.lon, seq: (state.mapFocus?.seq ?? 0) + 1 },
+  }
+}
+
+/** Returns the map camera to the active event / latest earthquake / all stations. */
+function resetMapFocus(state: WorkspaceState): WorkspaceState {
+  return {
+    ...state,
+    mapFocus: { reset: true, seq: (state.mapFocus?.seq ?? 0) + 1 },
+  }
+}
+
 /** Switches to and expands the left-column map tab, optionally flying to a point. */
 function showOnMap(
   state: WorkspaceState,
   at: { lat: number; lon: number } | null = null
 ): WorkspaceState {
   const shown = setLeft(state, { tab: "map", collapsed: false })
-  if (!at || !Number.isFinite(at.lat) || !Number.isFinite(at.lon)) {
-    return shown
-  }
-  return {
-    ...shown,
-    mapFocus: { lat: at.lat, lon: at.lon, seq: (state.mapFocus?.seq ?? 0) + 1 },
-  }
+  return focusMap(shown, at)
 }
 
 function openLog(state: WorkspaceState): WorkspaceState {
@@ -1160,6 +1179,8 @@ export const actions = {
   openModal,
   closeModal,
   showInHelicorder,
+  focusMap,
+  resetMapFocus,
   showOnMap,
   openLog,
 }
