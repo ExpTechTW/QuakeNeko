@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::frame::{
     FrameMeta, HelicorderMeta, RowMeta, SpanMeta, TickMeta, coverage_name, encode_frame,
 };
-use crate::pyramid::{Column, ColumnGrid, EnvelopeCache, MinMaxPyramid};
+use crate::pyramid::{Column, ColumnGrid, Dirty, EnvelopeCache, MinMaxPyramid};
 use crate::store::{ChannelStore, VisibleWindow};
 use crate::time_axis::CivilTime;
 use crate::viewport::{
@@ -77,6 +77,10 @@ struct HelicorderSlot {
     /// Filtered columns per line index, valid for `filter_key`.
     filtered: BTreeMap<i64, Vec<Column>>,
     filter_key: Option<FilterKey>,
+    /// Pyramid generation the filtered lines were last checked against, so
+    /// samples removed from the buffer (a clear, the retention trim, an
+    /// eviction) also drop the lines that showed them.
+    filter_generation: u64,
     /// Filter problems already reported for the current filter.
     filter_reported: BTreeSet<String>,
 }
@@ -160,6 +164,7 @@ impl Helicorders {
                 last_line: None,
                 filtered: BTreeMap::new(),
                 filter_key: None,
+                filter_generation: 0,
                 filter_reported: BTreeSet::new(),
             });
         }
@@ -488,6 +493,15 @@ fn filtered_columns(
         slot.filtered.clear();
         slot.filter_key = Some(key);
     }
+    // Inserts are dropped through `invalidate_lines`; removals only show in
+    // the buffer itself.
+    slot.pyramid.sync(buf);
+    match slot.pyramid.removed_since(slot.filter_generation) {
+        Dirty::Clean => {}
+        Dirty::All => slot.filtered.clear(),
+        Dirty::Ranges(removed) => slot.invalidate_lines(layout, &removed),
+    }
+    slot.filter_generation = slot.pyramid.generation();
     slot.filtered
         .retain(|line, _| (layout.l_first..=layout.l_last).contains(line));
     let pad = warmup_s(slot.spec.display.filter);
@@ -518,12 +532,15 @@ fn filtered_line(
     let t1 = grid.start(k_line + layout.cols);
     let tail = if band.zero_phase { pad } else { 0.0 };
     let mut out = vec![Column::EMPTY; cols];
-    for run in crate::pyramid::line_runs(buf, t0 - pad, t1 + tail) {
-        if run.data.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
+    // The filter runs through each stitched run (clock-tear seams included) and
+    // restarts after a real gap; every sample keeps its own segment's time.
+    for run in crate::pyramid::stitched_runs(buf, t0 - pad, t1 + tail) {
+        if run.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
             continue;
         }
-        let mut data: Vec<f64> = run.data.iter().map(|v| f64::from(*v)).collect();
-        let mut last = 0.0;
+        let mut data: Vec<f64> = run.values().map(f64::from).collect();
+        let missing: Vec<bool> = data.iter().map(|v| !v.is_finite()).collect();
+        let mut last = data.iter().copied().find(|v| v.is_finite()).unwrap_or(0.0);
         for sample in &mut data {
             if sample.is_finite() {
                 last = *sample;
@@ -532,31 +549,42 @@ fn filtered_line(
             }
         }
         apply_band(&mut data, run.rate, band);
-        for (i, value) in data.iter().enumerate() {
-            let t = run.time_at(i);
-            if t < t0 || t >= t1 || !value.is_finite() {
-                continue;
-            }
-            let Ok(index) = usize::try_from(grid.column_of(t) - k_line) else {
-                continue;
-            };
-            let Some(column) = out.get_mut(index) else {
-                continue;
-            };
-            let v = *value as f32;
-            if column.count == 0 {
-                *column = Column {
-                    lo: v,
-                    hi: v,
-                    first: v,
-                    last: v,
-                    count: 1,
-                };
-            } else {
-                column.lo = column.lo.min(v);
-                column.hi = column.hi.max(v);
-                column.last = v;
-                column.count = column.count.saturating_add(1);
+        // As in the pyramid's columns, a column's first sample also folds the
+        // sample just before it into `lo`/`hi`, so neighbouring columns meet.
+        let mut prev: Option<f32> = None;
+        let mut i = 0usize;
+        for piece in &run.pieces {
+            for j in 0..piece.data.len() {
+                let t = piece.time_at(j);
+                let (value, gone) = (data[i], missing[i]);
+                i += 1;
+                if gone || !value.is_finite() {
+                    prev = None;
+                    continue;
+                }
+                let v = value as f32;
+                let column = (t >= t0 && t < t1)
+                    .then(|| usize::try_from(grid.column_of(t) - k_line).ok())
+                    .flatten()
+                    .and_then(|index| out.get_mut(index));
+                if let Some(column) = column {
+                    if column.count == 0 {
+                        let (lo, hi) = prev.map_or((v, v), |p| (v.min(p), v.max(p)));
+                        *column = Column {
+                            lo,
+                            hi,
+                            first: v,
+                            last: v,
+                            count: 1,
+                        };
+                    } else {
+                        column.lo = column.lo.min(v);
+                        column.hi = column.hi.max(v);
+                        column.last = v;
+                        column.count = column.count.saturating_add(1);
+                    }
+                }
+                prev = Some(v);
             }
         }
     }
@@ -1252,6 +1280,28 @@ mod tests {
             Some(lowpass)
         );
         assert_eq!(h.slots[0].filtered.len(), 3);
+    }
+
+    #[test]
+    fn filtered_lines_forget_samples_the_buffer_dropped() {
+        let now = 1_000.0;
+        let mut store = ChannelStore::new();
+        swing_with_ripple(&mut store, 0.0, 950.0, now);
+        let mut h = Helicorders::default();
+        assert!(h.set(filtered(
+            spec(300.0, 3, 0, None, 64.0),
+            WaveFilter::highpass(1.0)
+        )));
+        let _ = poll(&mut h, &store, now);
+        assert!(h.slots[0].filtered[&1].iter().any(|c| !c.is_empty()));
+        // The store is cleared and refilled with the newest line only.
+        store.clear();
+        swing_with_ripple(&mut store, 900.0, 950.0, now);
+        h.note_samples(&nslc(), 900.0, 950.0);
+        let _ = poll(&mut h, &store, now + 1.0);
+        assert!(h.slots[0].filtered[&1].iter().all(Column::is_empty));
+        assert!(h.slots[0].filtered[&2].iter().all(Column::is_empty));
+        assert!(h.slots[0].filtered[&3].iter().any(|c| !c.is_empty()));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use qn_dsp::spectrum::{PsdAverage, PsdScaling, WelchConfig, welch};
 use qn_dsp::window::Window;
 
 use crate::frame::{AxisTick, XyMeta};
-use crate::pyramid::line_runs;
+use crate::pyramid::{StitchedRun, stitched_runs};
 use crate::spectro::nfft_for_rate;
 use crate::time_axis::TimeView;
 
@@ -254,6 +254,9 @@ fn blank_spectra(
     (spectra_meta(rate, &[], y_min, y_max), Vec::new(), hold)
 }
 
+/// The longest gap-free run in the window, display-filtered and cut to
+/// `[t0, t1)`. Runs are stitched across clock tears (see
+/// [`crate::pyramid::STITCH_TOLERANCE_SAMPLES`]).
 fn longest_run(
     buf: &TraceBuffer,
     t0: Epoch,
@@ -262,51 +265,44 @@ fn longest_run(
 ) -> Option<(f64, Vec<f64>)> {
     let settle = band.map_or(0.0, |d| crate::viewport::filter_settle_s(d.band));
     let tail = band.map_or(0.0, crate::viewport::DisplayBand::tail_settle_s);
-    let runs = line_runs(buf, t0 - settle, t1 + tail);
-    let mut best: Option<&crate::pyramid::LineRun<'_>> = None;
-    let mut best_in_window = 0usize;
+    let runs = stitched_runs(buf, t0 - settle, t1 + tail);
+    let mut best: Option<(&StitchedRun<'_>, usize, usize)> = None;
     for run in &runs {
         if !(run.rate.is_finite() && run.rate > 0.0) {
             continue;
         }
-        if run.data.iter().any(|sample| !sample.is_finite()) {
+        if run.values().any(|sample| !sample.is_finite()) {
             continue;
         }
-        let skip = ((t0 - run.start) * run.rate).ceil().max(0.0) as usize;
-        let end_i = ((t1 - run.start) * run.rate)
-            .ceil()
-            .max(0.0)
-            .min(run.data.len() as f64) as usize;
-        let in_win = end_i.saturating_sub(skip);
-        if in_win > best_in_window {
-            best_in_window = in_win;
-            best = Some(run);
+        let (skip, end) = (first_index_at(run, t0), first_index_at(run, t1));
+        if end.saturating_sub(skip) > best.map_or(0, |(_, a, b)| b - a) {
+            best = Some((run, skip, end));
         }
     }
-    let run = best?;
-    let mut samples: Vec<f64> = run.data.iter().map(|sample| f64::from(*sample)).collect();
+    let (run, skip, end) = best?;
+    let mut samples: Vec<f64> = run.values().map(f64::from).collect();
     if let Some(display) = band {
         display.apply(&mut samples, run.rate);
     }
-    let skip = ((t0 - run.start) * run.rate)
-        .ceil()
-        .max(0.0)
-        .min(samples.len() as f64) as usize;
-    let keep_end = if tail > 0.0 {
-        ((t1 - run.start) * run.rate)
-            .ceil()
-            .max(skip as f64)
-            .min(samples.len() as f64) as usize
-    } else {
-        samples.len()
-    };
-    if keep_end < samples.len() {
-        samples.truncate(keep_end);
+    if tail > 0.0 {
+        samples.truncate(end);
     }
-    if skip > 0 {
-        samples.drain(0..skip);
-    }
+    samples.drain(0..skip.min(samples.len()));
     Some((run.rate, samples))
+}
+
+/// The first sample of `run` at or after `t`.
+fn first_index_at(run: &StitchedRun<'_>, t: Epoch) -> usize {
+    let (mut lo, mut hi) = (0, run.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run.time_at(mid) < t {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 fn hold_db(prev: Option<(f64, f64)>, new_min: f64, new_max: f64) -> (f64, f64) {
@@ -385,6 +381,8 @@ fn build_particle(
     (meta, flatten(&kept))
 }
 
+/// Samples in `[t0, t1)` with their own times, display-filtered over each
+/// stitched run so a clock tear does not restart the filter.
 fn samples_in(
     buf: &TraceBuffer,
     t0: Epoch,
@@ -393,64 +391,34 @@ fn samples_in(
 ) -> Option<(f64, Vec<Timed>)> {
     let settle = band.map_or(0.0, |d| crate::viewport::filter_settle_s(d.band));
     let tail = band.map_or(0.0, crate::viewport::DisplayBand::tail_settle_s);
-    let q0 = t0 - settle;
-    let q1 = t1 + tail;
+    let runs = stitched_runs(buf, t0 - settle, t1 + tail);
+    let rate = runs
+        .iter()
+        .map(|run| run.rate)
+        .find(|rate| rate.is_finite() && *rate > 0.0)?;
     let mut out = Vec::new();
-    let mut rate = 0.0;
-    for seg in buf.segments() {
-        if !(seg.rate.is_finite() && seg.rate > 0.0) || seg.data.is_empty() {
+    for run in &runs {
+        if !(run.rate.is_finite() && run.rate > 0.0) {
             continue;
         }
-        if rate == 0.0 {
-            rate = seg.rate;
-        }
-        if seg.end_exclusive() <= q0 || seg.start >= q1 {
-            continue;
-        }
-        let i0 = ((q0 - seg.start) * seg.rate).floor().max(0.0) as usize;
-        let i1 = (((q1 - seg.start) * seg.rate).ceil().max(0.0) as usize + 1).min(seg.data.len());
-        if i0 >= i1 {
-            continue;
-        }
+        let mut vals: Vec<f64> = run.values().map(f64::from).collect();
         if let Some(display) = band
-            && let Ok(sos) = qn_dsp::butter::butter(display.order, display.band, seg.rate)
+            && let Ok(sos) = qn_dsp::butter::butter(display.order, display.band, run.rate)
         {
-            let mut vals: Vec<f64> = seg.data[i0..i1].iter().map(|&v| f64::from(v)).collect();
-            if vals.iter().all(|v| v.is_finite()) {
-                display.apply_sos(&sos, &mut vals);
-            }
-            out.reserve(vals.len());
-            for (k, v) in vals.into_iter().enumerate() {
-                if !v.is_finite() {
-                    continue;
-                }
-                let t = seg.time_at(i0 + k);
-                if t >= t0 && t < t1 {
-                    out.push(Timed { t, v });
-                }
-            }
-            continue;
+            display.apply_sos_finite(&sos, &mut vals);
         }
-        out.reserve(i1 - i0);
-        for i in i0..i1 {
-            let value = seg.data[i];
-            if !value.is_finite() {
-                continue;
-            }
-            let t = seg.time_at(i);
-            if t >= t0 && t < t1 {
+        let (a, b) = (first_index_at(run, t0), first_index_at(run, t1));
+        out.reserve(b.saturating_sub(a));
+        for (i, &v) in vals.iter().enumerate().take(b).skip(a) {
+            if v.is_finite() {
                 out.push(Timed {
-                    t,
-                    v: f64::from(value),
+                    t: run.time_at(i),
+                    v,
                 });
             }
         }
     }
-    if out.is_empty() || !(rate.is_finite() && rate > 0.0) {
-        None
-    } else {
-        Some((rate, out))
-    }
+    (!out.is_empty()).then_some((rate, out))
 }
 
 fn demean(samples: &mut [Timed]) {
@@ -928,6 +896,48 @@ mod tests {
         assert!(got.meta.x_max < 2.0, "axis {}", got.meta.x_max);
         let last = f64::from(*got.points.last().unwrap());
         assert!(last > 0.4, "last point {last}");
+    }
+
+    /// `seconds` of a 20 Hz sine, split at `split` s into two segments the
+    /// second of which starts `tear` samples late.
+    fn torn_sine(seconds: f64, split: f64, tear: f64) -> TraceBuffer {
+        let rate = 20.0;
+        let n = (rate * seconds) as usize;
+        let cut = (rate * split) as usize;
+        let data: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * 1.5 * i as f64 / rate).sin() as f32)
+            .collect();
+        let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+        let mut buf = TraceBuffer::new(None);
+        buf.insert(Trace::new(nslc.clone(), 0.0, rate, data[..cut].to_vec()));
+        let late = (cut as f64 + tear) / rate;
+        buf.insert(Trace::new(nslc, late, rate, data[cut..].to_vec()));
+        buf
+    }
+
+    #[test]
+    fn spectra_and_particle_samples_run_through_a_clock_tear() {
+        let torn = torn_sine(60.0, 30.0, 0.55);
+        let whole = torn_sine(60.0, 30.0, 0.0);
+        assert_eq!(torn.segments().len(), 2);
+        let band = crate::viewport::DisplayBand {
+            band: qn_dsp::butter::Band::Highpass(0.5),
+            order: 4,
+            zero_phase: false,
+        };
+        let (_, a) = longest_run(&torn, 0.0, 60.0, Some(band)).unwrap();
+        let (_, b) = longest_run(&whole, 0.0, 60.0, Some(band)).unwrap();
+        assert_eq!(a.len(), 1_200, "one run across the tear");
+        assert_eq!(a, b);
+        let (_, a) = samples_in(&torn, 0.0, 60.0, Some(band)).unwrap();
+        let (_, b) = samples_in(&whole, 0.0, 60.0, Some(band)).unwrap();
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.v, y.v, "the filter does not restart at the tear");
+        }
+        // Each sample keeps its own segment's time.
+        assert!((a[600].t - (30.0 + 0.55 / 20.0)).abs() < 1e-9);
+        assert!((b[600].t - 30.0).abs() < 1e-9);
     }
 
     #[test]

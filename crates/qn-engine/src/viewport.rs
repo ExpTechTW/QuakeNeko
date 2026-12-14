@@ -118,6 +118,24 @@ impl DisplayBand {
         }
     }
 
+    /// Like [`DisplayBand::apply_sos`], but each finite run is filtered on
+    /// its own and non-finite samples stay as they are.
+    pub(crate) fn apply_sos_finite(self, sos: &[qn_dsp::Sos], samples: &mut [f64]) {
+        let mut i = 0;
+        while i < samples.len() {
+            if !samples[i].is_finite() {
+                i += 1;
+                continue;
+            }
+            let j = samples[i..]
+                .iter()
+                .position(|v| !v.is_finite())
+                .map_or(samples.len(), |p| i + p);
+            self.apply_sos(sos, &mut samples[i..j]);
+            i = j;
+        }
+    }
+
     /// Right-side settle padding (seconds) needed for zero-phase backward pass.
     pub(crate) fn tail_settle_s(self) -> f64 {
         if self.zero_phase {
@@ -1298,10 +1316,9 @@ fn draw_filtered(
         let mut lo_hi = Vec::new();
         if !polyline {
             lo_hi.reserve((geom.pk1 - geom.pk0).max(0) as usize);
-            // Points are in time order. A non-empty column also takes the sample
-            // just before its first point when that step is at most 1.5 samples.
-            // A wider step is a gap and stays open.
-            let max_step = 1.5 / rate;
+            // Points are in time order. A non-empty column also takes the point
+            // just before its first one, so neighbouring columns meet, unless that
+            // is a pen-up point (a gap between runs, or a missing sample).
             let mut i = 0usize;
             for k in geom.pk0..geom.pk1 {
                 let a = k as f64 * geom.dt;
@@ -1322,7 +1339,7 @@ fn draw_filtered(
                 }
                 if lo.is_finite() && first > 0 {
                     let prev = &points[first - 1];
-                    if prev.v.is_finite() && points[first].t - prev.t <= max_step {
+                    if prev.v.is_finite() {
                         let v = prev.v as f32;
                         lo = lo.min(v);
                         hi = hi.max(v);
@@ -1336,11 +1353,15 @@ fn draw_filtered(
             }
         }
         let line: Vec<(f64, f32)> = if polyline {
-            points
-                .iter()
-                .filter(|point| point.v.is_finite())
-                .map(|point| (point.t, point.v as f32))
-                .collect()
+            let mut line = Vec::with_capacity(points.len());
+            for point in &points {
+                if point.v.is_finite() {
+                    line.push((point.t, point.v as f32));
+                } else {
+                    push_pen_up(&mut line, point.t);
+                }
+            }
+            line
         } else {
             Vec::new()
         };
@@ -1423,6 +1444,10 @@ fn draw_filtered(
     }
 }
 
+/// The display-filtered samples over `[t0, t1]`, in time order. The filter
+/// runs continuously through each stitched run (clock-tear seams included)
+/// and restarts after a real gap. A `NaN` point separates runs and stands in
+/// for a non-finite input sample (held at the last value for the filter).
 fn filtered_points(
     buf: &TraceBuffer,
     t0: Epoch,
@@ -1431,14 +1456,15 @@ fn filtered_points(
 ) -> Vec<SamplePoint> {
     let settle = filter_settle_s(display.band);
     let tail = display.tail_settle_s();
-    let mut out = Vec::new();
+    let mut out: Vec<SamplePoint> = Vec::new();
     let mut cached_sos: Option<(f64, Vec<qn_dsp::Sos>)> = None;
-    for run in crate::pyramid::line_runs(buf, t0 - settle, t1 + tail) {
-        if run.data.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
+    for run in crate::pyramid::stitched_runs(buf, t0 - settle, t1 + tail) {
+        if run.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
             continue;
         }
-        let mut data: Vec<f64> = run.data.iter().map(|v| f64::from(*v)).collect();
-        let mut last = 0.0;
+        let mut data: Vec<f64> = run.values().map(f64::from).collect();
+        let missing: Vec<bool> = data.iter().map(|v| !v.is_finite()).collect();
+        let mut last = data.iter().copied().find(|v| v.is_finite()).unwrap_or(0.0);
         for sample in &mut data {
             if sample.is_finite() {
                 last = *sample;
@@ -1460,11 +1486,26 @@ fn filtered_points(
         }
         let keep_from = t0 - 1.5 / run.rate;
         let keep_to = t1 + 1.5 / run.rate;
-        out.reserve(data.len());
-        for (i, v) in data.iter().enumerate() {
-            let t = run.time_at(i);
-            if t >= keep_from && (!display.zero_phase || t <= keep_to) {
-                out.push(SamplePoint { t, v: *v });
+        out.reserve(data.len() + 1);
+        let mut i = 0usize;
+        for piece in &run.pieces {
+            for j in 0..piece.data.len() {
+                let t = piece.time_at(j);
+                if t >= keep_from && (!display.zero_phase || t <= keep_to) {
+                    if let Some(prev) = out.last()
+                        && prev.v.is_finite()
+                        && prev.t < run.start()
+                    {
+                        // Strictly between the runs, out of the column `t` starts.
+                        out.push(SamplePoint {
+                            t: 0.5 * (prev.t + run.start()),
+                            v: f64::NAN,
+                        });
+                    }
+                    let v = if missing[i] { f64::NAN } else { data[i] };
+                    out.push(SamplePoint { t, v });
+                }
+                i += 1;
             }
         }
     }
@@ -1655,16 +1696,37 @@ fn spectro_payload(
     ("spectrogram", count, pairs, Some(grid))
 }
 
+/// Polyline samples over `window`. A clock-tear seam stays joined (see
+/// [`crate::pyramid::STITCH_TOLERANCE_SAMPLES`]); a real gap or a non-finite
+/// sample becomes one `NaN` value, where the shaders and the canvas fallback
+/// lift the pen instead of drawing a straight line across the gap.
 fn polyline_points(buf: &TraceBuffer, window: TimeView) -> Vec<(f64, f32)> {
-    crate::pyramid::line_runs(buf, window.t0, window.t1)
-        .into_iter()
-        .flat_map(|run| {
-            (0..run.data.len()).filter_map(move |i| {
-                let v = run.data[i];
-                v.is_finite().then_some((run.time_at(i), v))
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for run in crate::pyramid::stitched_runs(buf, window.t0, window.t1) {
+        push_pen_up(&mut out, run.start());
+        for piece in &run.pieces {
+            for (i, &v) in piece.data.iter().enumerate() {
+                let t = piece.time_at(i);
+                if v.is_finite() {
+                    out.push((t, v));
+                } else {
+                    push_pen_up(&mut out, t);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Appends a pen-up point (`NaN` value) between the last point and `t`,
+/// unless the line is empty or already up. Placing it strictly between the
+/// two keeps it out of the column that `t` starts.
+fn push_pen_up(out: &mut Vec<(f64, f32)>, t: f64) {
+    if let Some(&(last, v)) = out.last()
+        && v.is_finite()
+    {
+        out.push((0.5 * (last + t), f32::NAN));
+    }
 }
 
 /// Snaps `dt` onto a geometric ladder so neighbouring pixel widths share a grid.
@@ -2431,6 +2493,92 @@ mod tests {
             "gap columns should stay apart: {edge:?} {across:?}"
         );
         assert!(col(100).1.is_nan(), "columns inside the gap stay empty");
+    }
+
+    /// 50 Hz, a 2 Hz sine of `amp`, and the same samples with the second
+    /// minute stamped 11 ms late (a clock tear: the samples continue, only the
+    /// timestamp jumps).
+    fn torn_and_whole_sine(amp: f64) -> (qn_core::TraceBuffer, qn_core::TraceBuffer) {
+        let rate = 50.0;
+        let s = |i0: usize, n: usize| -> Vec<f32> {
+            (i0..i0 + n)
+                .map(|i| (amp * (std::f64::consts::TAU * 2.0 * i as f64 / rate).sin()) as f32)
+                .collect()
+        };
+        let mut torn = qn_core::TraceBuffer::new(None);
+        torn.insert(qn_core::Trace::new(nslc("BHZ"), 0.0, rate, s(0, 3000)));
+        torn.insert(qn_core::Trace::new(
+            nslc("BHZ"),
+            60.011,
+            rate,
+            s(3000, 3000),
+        ));
+        assert_eq!(torn.segments().len(), 2, "the buffer splits at the tear");
+        let mut whole = qn_core::TraceBuffer::new(None);
+        whole.insert(qn_core::Trace::new(nslc("BHZ"), 0.0, rate, s(0, 6000)));
+        (torn, whole)
+    }
+
+    #[test]
+    fn polylines_lift_the_pen_at_gaps_and_missing_samples_but_not_at_clock_tears() {
+        let (torn, _) = torn_and_whole_sine(1000.0);
+        let window = crate::time_axis::TimeView::new(59.0, 61.0);
+        let pts = super::polyline_points(&torn, window);
+        assert!(
+            pts.iter().all(|(_, v)| v.is_finite()),
+            "a tear stays joined"
+        );
+        assert!(
+            pts.iter().any(|&(t, _)| (t - 60.011).abs() < 1e-9),
+            "samples keep their own segment's time"
+        );
+
+        let mut gap = qn_core::TraceBuffer::new(None);
+        gap.insert(qn_core::Trace::new(nslc("BHZ"), 0.0, 10.0, vec![1.0; 20]));
+        gap.insert(qn_core::Trace::new(
+            nslc("BHZ"),
+            5.0,
+            10.0,
+            vec![2.0, f32::NAN, f32::NAN, 3.0, 4.0],
+        ));
+        let pts = super::polyline_points(&gap, crate::time_axis::TimeView::new(0.0, 6.0));
+        let ups: Vec<f64> = pts
+            .iter()
+            .filter(|(_, v)| v.is_nan())
+            .map(|&(t, _)| t)
+            .collect();
+        assert_eq!(ups.len(), 2, "one pen-up per gap: {pts:?}");
+        assert!(ups[0] > 1.9 && ups[0] < 5.0, "{}", ups[0]);
+        assert!(ups[1] > 5.0 && ups[1] < 5.1, "{}", ups[1]);
+        assert_eq!(pts.iter().filter(|(_, v)| v.is_finite()).count(), 23);
+        assert!(pts.first().is_some_and(|(_, v)| v.is_finite()));
+    }
+
+    #[test]
+    fn the_display_filter_runs_through_a_clock_tear() {
+        let (torn, whole) = torn_and_whole_sine(1000.0);
+        let a = filtered_series(&torn, 55.0, 65.0, HP1);
+        let b = filtered_series(&whole, 55.0, 65.0, HP1);
+        assert!(a.iter().all(|p| p.v.is_finite()), "no pen-up at a tear");
+        // The filter sees the same sample sequence, so the values match one for
+        // one; a filter restarted at the seam would ring for seconds after it.
+        let mut compared = 0;
+        for (p, q) in a.iter().zip(&b) {
+            if q.t >= 55.0 && q.t <= 65.0 {
+                assert!((p.v - q.v).abs() < 1.0, "t {}: {} vs {}", q.t, p.v, q.v);
+                compared += 1;
+            }
+        }
+        assert!(compared >= 500, "{compared}");
+        // Envelope columns meet across the seam.
+        let dt = 0.1;
+        let (k0, k1) = ((55.0 / dt) as i64, (65.0 / dt) as i64);
+        let drawn = draw_filtered_row(&torn, dt, 55.0, 65.0, k0, k1, HP1);
+        for pair in drawn.lo_hi.windows(2) {
+            let ((ka, alo, ahi), (_, blo, bhi)) = (pair[0], pair[1]);
+            assert!(alo.is_finite() && blo.is_finite(), "column {ka}");
+            assert!(ranges_touch(alo, ahi, blo, bhi), "columns {ka}, {}", ka + 1);
+        }
     }
 
     fn finite_near(row: &RowDraw, value: f32) -> bool {

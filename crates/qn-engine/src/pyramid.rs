@@ -19,8 +19,9 @@
 //! tolerance). `first`, `last`, and `count` use only those samples. `lo` and
 //! `hi` also include the immediately previous sample of the same segment when
 //! it is finite and the column is non-empty, so neighbouring columns meet.
-//! A gap is a segment boundary, so that sample is never taken from another
-//! segment. Envelopes are exact — identical to a brute-force scan.
+//! Across a real gap that sample is never taken from another segment; across
+//! a clock-tear seam ([`STITCH_TOLERANCE_SAMPLES`]) it is the previous
+//! segment's last sample. Envelopes are exact — identical to a brute-force scan.
 
 use qn_core::{Epoch, Trace, TraceBuffer};
 use std::collections::VecDeque;
@@ -200,6 +201,16 @@ impl LineRun<'_> {
     }
 }
 
+/// The sample range `[a, b)` of `seg` covering `[t0, t1]`, extended by one
+/// sample on either side when available.
+fn run_bounds(seg: &Trace, t0: Epoch, t1: Epoch) -> (usize, usize) {
+    let x0 = ((t0 - seg.start) * seg.rate + IDX_EPS).floor();
+    let x1 = ((t1 - seg.start) * seg.rate - IDX_EPS).ceil();
+    let a = x0.clamp(0.0, seg.len() as f64) as usize;
+    let b = (x1 + 1.0).clamp(0.0, seg.len() as f64) as usize;
+    (a, b)
+}
+
 /// The parts of `buf` covering `[t0, t1]`, each extended by one sample on
 /// either side (when available) so lines reach the window edges.
 pub fn line_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<LineRun<'_>> {
@@ -211,10 +222,7 @@ pub fn line_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<LineRun<'_>> {
         if seg.is_empty() {
             continue;
         }
-        let x0 = ((t0 - seg.start) * seg.rate + IDX_EPS).floor();
-        let x1 = ((t1 - seg.start) * seg.rate - IDX_EPS).ceil();
-        let a = x0.clamp(0.0, seg.len() as f64) as usize;
-        let b = (x1 + 1.0).clamp(0.0, seg.len() as f64) as usize;
+        let (a, b) = run_bounds(seg, t0, t1);
         if a < b {
             out.push(LineRun {
                 start: seg.time_at(a),
@@ -224,6 +232,205 @@ pub fn line_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<LineRun<'_>> {
         }
     }
     out
+}
+
+/// Adjacent segments whose seam is under this many sample intervals form one
+/// continuous run for processing (filters, FFT windows, column envelopes).
+///
+/// [`TraceBuffer`] starts a new segment when a packet's own start time is more
+/// than half a sample off the segment's count-based end. A digitiser whose
+/// clock is a few tens of ppm off steps its timestamps by about 1 ms every few
+/// tens of seconds, so a long stream splits every few minutes with seams of
+/// about half a sample: a clock tear, not missing data. Real-time processors
+/// treat such tears as continuous. SeisComP's `WaveformProcessor` keeps its
+/// filter running across gaps under its gap threshold (at least two sample
+/// intervals), and libmseed joins records within half a sample of the previous
+/// record's own end. One sample interval still tells a tear from a missing
+/// sample. Every piece keeps its own start time, so no timing error builds up.
+pub const STITCH_TOLERANCE_SAMPLES: f64 = 1.0;
+
+/// Consecutive [`LineRun`]s joined across clock-tear seams (see
+/// [`STITCH_TOLERANCE_SAMPLES`]). Processing treats the samples as one
+/// continuous series, indexed `0..len()`; each sample keeps the time of its
+/// own piece.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StitchedRun<'a> {
+    pub rate: f64,
+    /// The joined pieces in time order, none empty.
+    pub pieces: Vec<LineRun<'a>>,
+    /// Index of each piece's first sample within the run.
+    offsets: Vec<usize>,
+    len: usize,
+}
+
+impl<'a> StitchedRun<'a> {
+    fn new(first: LineRun<'a>) -> Self {
+        Self {
+            rate: first.rate,
+            len: first.data.len(),
+            offsets: vec![0],
+            pieces: vec![first],
+        }
+    }
+
+    fn push(&mut self, piece: LineRun<'a>) {
+        self.offsets.push(self.len);
+        self.len += piece.data.len();
+        self.pieces.push(piece);
+    }
+
+    /// Whether `piece` continues this run: same rate, seam under the tolerance.
+    fn continues_with(&self, piece: &LineRun<'_>) -> bool {
+        same_rate(self.rate, piece.rate)
+            && ((piece.start - self.end_exclusive()) * self.rate).abs() < STITCH_TOLERANCE_SAMPLES
+    }
+
+    /// Total samples.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Time of the first sample.
+    pub fn start(&self) -> Epoch {
+        self.pieces.first().map_or(f64::NAN, |p| p.start)
+    }
+
+    /// One sample interval after the last sample, on the last piece's grid.
+    pub fn end_exclusive(&self) -> Epoch {
+        self.pieces
+            .last()
+            .map_or(f64::NAN, |p| p.start + p.data.len() as f64 / p.rate)
+    }
+
+    /// `(piece, index within it)` of run sample `i < len()`.
+    fn locate(&self, i: usize) -> (usize, usize) {
+        let p = self.offsets.partition_point(|&o| o <= i).saturating_sub(1);
+        (p, i - self.offsets[p])
+    }
+
+    /// Time of run sample `i`, from its own piece (the last piece's grid past
+    /// the end).
+    pub fn time_at(&self, i: usize) -> Epoch {
+        let (Some(last), Some(&off)) = (self.pieces.last(), self.offsets.last()) else {
+            return f64::NAN;
+        };
+        if i >= self.len {
+            return last.start + (i - off) as f64 / last.rate;
+        }
+        let (p, j) = self.locate(i);
+        let piece = &self.pieces[p];
+        piece.start + j as f64 / piece.rate
+    }
+
+    /// Run sample `i`, `NaN` past the end.
+    pub fn value(&self, i: usize) -> f32 {
+        if i >= self.len {
+            return f32::NAN;
+        }
+        let (p, j) = self.locate(i);
+        self.pieces[p].data[j]
+    }
+
+    /// All samples in order.
+    pub fn values(&self) -> impl Iterator<Item = f32> + '_ {
+        self.pieces.iter().flat_map(|p| p.data.iter().copied())
+    }
+
+    /// The run index nearest to `t`, rounded on the grid of the piece holding
+    /// `t` (a piece holds times from half a sample before its first sample).
+    /// `None` before the run or for a non-finite `t`; may be `len()` or more
+    /// past the end.
+    pub fn index_near(&self, t: Epoch) -> Option<usize> {
+        if !t.is_finite() || self.pieces.is_empty() {
+            return None;
+        }
+        let half = 0.5 / self.rate;
+        let p = self.pieces.partition_point(|piece| piece.start - half <= t);
+        let p = p.checked_sub(1)?;
+        let local = ((t - self.pieces[p].start) * self.rate).round();
+        if !(local >= 0.0 && local.is_finite()) {
+            return None;
+        }
+        Some(self.offsets[p].saturating_add(local as usize))
+    }
+
+    /// Copies `out.len()` samples from run index `i0` as `f64`. `false` when
+    /// that reaches past the end or a sample is not finite.
+    pub fn copy_f64(&self, i0: usize, out: &mut [f64]) -> bool {
+        let Some(i1) = i0.checked_add(out.len()) else {
+            return false;
+        };
+        if i1 > self.len {
+            return false;
+        }
+        if out.is_empty() {
+            return true;
+        }
+        let (mut p, mut j) = self.locate(i0);
+        let mut k = 0;
+        while k < out.len() {
+            let data = self.pieces[p].data;
+            let take = (data.len() - j).min(out.len() - k);
+            for (dst, &v) in out[k..k + take].iter_mut().zip(&data[j..j + take]) {
+                if !v.is_finite() {
+                    return false;
+                }
+                *dst = f64::from(v);
+            }
+            k += take;
+            p += 1;
+            j = 0;
+        }
+        true
+    }
+}
+
+/// [`line_runs`] joined into [`StitchedRun`]s across clock-tear seams. A run
+/// continues only from a piece that reaches the end of its segment into a
+/// piece that starts at the beginning of the next one.
+pub fn stitched_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<StitchedRun<'_>> {
+    let mut out: Vec<StitchedRun<'_>> = Vec::new();
+    if !(t0.is_finite() && t1.is_finite()) || t1 < t0 {
+        return out;
+    }
+    let mut open = false;
+    for seg in buf.segments() {
+        if seg.is_empty() {
+            continue;
+        }
+        let (a, b) = run_bounds(seg, t0, t1);
+        if a >= b {
+            open = false;
+            continue;
+        }
+        let piece = LineRun {
+            start: seg.time_at(a),
+            rate: seg.rate,
+            data: &seg.data[a..b],
+        };
+        match out.last_mut() {
+            Some(run) if open && a == 0 && run.continues_with(&piece) => run.push(piece),
+            _ => out.push(StitchedRun::new(piece)),
+        }
+        open = b == seg.len();
+    }
+    out
+}
+
+/// Whether `next` continues `prev` across a clock-tear seam: same rate, seam
+/// under [`STITCH_TOLERANCE_SAMPLES`].
+fn seam_joins(prev: &Trace, next: &Trace) -> bool {
+    !prev.is_empty()
+        && same_rate(prev.rate, next.rate)
+        && ((next.start - prev.end_exclusive()) * prev.rate).abs() < STITCH_TOLERANCE_SAMPLES
+}
+
+fn same_rate(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-6 * a.abs().max(1.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -542,7 +749,16 @@ pub struct MinMaxPyramid {
     meta: Vec<SegMeta>,
     version: Option<u64>,
     generation: u64,
-    log: VecDeque<(u64, Vec<(Epoch, Epoch)>)>,
+    log: VecDeque<LogEntry>,
+}
+
+/// One sync in the change log: everything that changed, and the subset
+/// where samples were removed.
+#[derive(Clone, Debug)]
+struct LogEntry {
+    generation: u64,
+    dirty: Vec<(Epoch, Epoch)>,
+    removed: Vec<(Epoch, Epoch)>,
 }
 
 impl Default for MinMaxPyramid {
@@ -665,15 +881,25 @@ impl MinMaxPyramid {
                 dirty.push((m.start - margin, m.end_exclusive() + margin));
             }
         }
+        let removed = removed_coverage(&old_meta, &self.meta);
         self.version = Some(buf.version());
         self.generation += 1;
         let rebuilt = reused == 0 && !old_meta.is_empty() || self.generation == 1;
         let outcome = if rebuilt {
-            self.log
-                .push_back((self.generation, vec![(f64::NEG_INFINITY, f64::INFINITY)]));
+            // A rebuild (e.g. a fill that moves the first segment's start)
+            // does not mean the old samples are gone: `removed` stays exact.
+            self.log.push_back(LogEntry {
+                generation: self.generation,
+                dirty: vec![(f64::NEG_INFINITY, f64::INFINITY)],
+                removed,
+            });
             SyncOutcome::Rebuilt
         } else {
-            self.log.push_back((self.generation, dirty.clone()));
+            self.log.push_back(LogEntry {
+                generation: self.generation,
+                dirty: dirty.clone(),
+                removed,
+            });
             SyncOutcome::Updated { dirty }
         };
         while self.log.len() > LOG_CAP {
@@ -684,6 +910,17 @@ impl MinMaxPyramid {
 
     /// The time ranges that changed after generation `since`.
     pub fn dirty_since(&self, since: u64) -> Dirty {
+        self.log_since(since, |e| &e.dirty)
+    }
+
+    /// The time ranges where samples were removed after generation `since`
+    /// (a clear, a replaced buffer, the retention trim, a dropped segment).
+    /// A subset of [`MinMaxPyramid::dirty_since`].
+    pub fn removed_since(&self, since: u64) -> Dirty {
+        self.log_since(since, |e| &e.removed)
+    }
+
+    fn log_since(&self, since: u64, pick: impl Fn(&LogEntry) -> &[(Epoch, Epoch)]) -> Dirty {
         if since == self.generation {
             return Dirty::Clean;
         }
@@ -691,19 +928,22 @@ impl MinMaxPyramid {
             return Dirty::All;
         }
         match self.log.front() {
-            Some((g, _)) if *g <= since + 1 => {}
+            Some(e) if e.generation <= since + 1 => {}
             _ => return Dirty::All,
         }
         let mut ranges = Vec::new();
-        for (g, r) in &self.log {
-            if *g > since {
-                for &(a, b) in r {
+        for e in &self.log {
+            if e.generation > since {
+                for &(a, b) in pick(e) {
                     if a == f64::NEG_INFINITY && b == f64::INFINITY {
                         return Dirty::All;
                     }
                     ranges.push((a, b));
                 }
             }
+        }
+        if ranges.is_empty() {
+            return Dirty::Clean;
         }
         Dirty::Ranges(ranges)
     }
@@ -766,10 +1006,18 @@ impl<'a> PyramidView<'a> {
             return;
         }
         let k_end = k0.saturating_add(out.len() as i64);
-        for (seg, sp) in self.buf.segments().iter().zip(&self.pyr.segs) {
+        let segs = self.buf.segments();
+        for (si, (seg, sp)) in segs.iter().zip(&self.pyr.segs).enumerate() {
             if seg.is_empty() {
                 continue;
             }
+            // Across a clock-tear seam the previous segment's last sample is the
+            // sample just before this one (see STITCH_TOLERANCE_SAMPLES).
+            let seam_prev = si
+                .checked_sub(1)
+                .map(|p| &segs[p])
+                .filter(|p| seam_joins(p, seg))
+                .and_then(|p| p.data.last().copied());
             let ka = grid.column_of(seg.start).saturating_sub(1).max(k0);
             let kb = grid.column_of(seg.end()).saturating_add(1).min(k_end - 1);
             if ka > kb {
@@ -781,15 +1029,18 @@ impl<'a> PyramidView<'a> {
                 if ib > ia {
                     let mut acc = Acc::EMPTY;
                     sp.query(&seg.data, ia, ib, &mut acc);
-                    // The sample just before this column sits in the same segment.
-                    // Fold it into lo/hi only, so a steep slope still touches the
-                    // previous column. first/last/count stay on [ia, ib).
-                    if ia > 0 {
-                        let prev = seg.data[ia - 1];
-                        if prev.is_finite() {
-                            acc.lo = acc.lo.min(prev);
-                            acc.hi = acc.hi.max(prev);
-                        }
+                    // Fold the sample just before this column (same segment, or
+                    // across a clock-tear seam) into lo/hi only, so a steep slope
+                    // still touches the previous column. first/last/count stay on
+                    // [ia, ib).
+                    let prev = if ia > 0 {
+                        Some(seg.data[ia - 1])
+                    } else {
+                        seam_prev
+                    };
+                    if let Some(prev) = prev.filter(|v| v.is_finite()) {
+                        acc.lo = acc.lo.min(prev);
+                        acc.hi = acc.hi.max(prev);
                     }
                     out[(k - k0) as usize].absorb(&acc, seg.data[ia], seg.data[ib - 1], ib - ia);
                 }
@@ -871,6 +1122,53 @@ pub fn value_at(buf: &TraceBuffer, t: Epoch) -> Option<f32> {
     buf.segments()
         .iter()
         .find_map(|s| s.value_at(t).filter(|v| v.is_finite()))
+}
+
+/// The segment layout a cache last saw, to tell which samples a buffer has
+/// dropped since (a clear, the retention trim, an eviction).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Coverage(Vec<SegMeta>);
+
+impl Coverage {
+    /// Records `buf`'s layout and returns the time ranges it no longer covers.
+    pub(crate) fn update(&mut self, buf: &TraceBuffer) -> Vec<(Epoch, Epoch)> {
+        let segs = buf.segments();
+        if self.0.len() == segs.len() && self.0.iter().zip(segs).all(|(m, s)| *m == SegMeta::of(s))
+        {
+            return Vec::new();
+        }
+        let next: Vec<SegMeta> = segs.iter().map(SegMeta::of).collect();
+        let removed = removed_coverage(&self.0, &next);
+        self.0 = next;
+        removed
+    }
+}
+
+/// The time the `old` segments covered that the `new` ones no longer do.
+/// Slivers shorter than half a sample are rounding, not removed samples.
+fn removed_coverage(old: &[SegMeta], new: &[SegMeta]) -> Vec<(Epoch, Epoch)> {
+    let mut out = Vec::new();
+    for o in old {
+        let (b, min_width) = (o.end_exclusive(), 0.5 / o.rate);
+        let mut from = o.start;
+        for n in new {
+            let (s, e) = (n.start, n.end_exclusive());
+            if from >= b {
+                break;
+            }
+            if e <= from || s >= b {
+                continue;
+            }
+            if s - from >= min_width {
+                out.push((from, s));
+            }
+            from = from.max(e);
+        }
+        if b - from >= min_width {
+            out.push((from, b));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -957,9 +1255,11 @@ impl EnvelopeCache {
     }
 
     /// Like [`EnvelopeCache::columns`], but only `ranges` invalidate cached
-    /// columns. The pyramid log is ignored, so a rebuilt segment does not
-    /// throw away columns the insert did not touch. Each range also drops the
-    /// following column, which reads the previous column's last sample.
+    /// columns that still hold data. The pyramid log is consulted only where
+    /// data was removed (a clear, a replacement, the retention trim), so a
+    /// rebuilt segment does not throw away columns the insert did not touch.
+    /// Each range also drops the following column, which reads the previous
+    /// column's last sample.
     pub fn columns_overlapping(
         &mut self,
         view: &PyramidView<'_>,
@@ -991,7 +1291,20 @@ impl EnvelopeCache {
             self.pyr_id = pyr.id();
             self.grid = Some(grid);
         } else if let Some(ranges) = ranges {
-            invalidate_overlapping(&mut self.valid, self.k0, grid, ranges);
+            // The caller's ranges cover the inserted samples. The log still
+            // matters where data went away (a clear, a replacement, the
+            // retention trim): those columns must not keep their old values.
+            match pyr.removed_since(self.generation) {
+                Dirty::All => {
+                    self.cols.clear();
+                    self.valid.clear();
+                }
+                Dirty::Ranges(removed) => {
+                    invalidate_overlapping(&mut self.valid, self.k0, grid, ranges);
+                    invalidate_overlapping(&mut self.valid, self.k0, grid, &removed);
+                }
+                Dirty::Clean => invalidate_overlapping(&mut self.valid, self.k0, grid, ranges),
+            }
         } else {
             match pyr.dirty_since(self.generation) {
                 Dirty::Clean => {}
@@ -1076,14 +1389,24 @@ mod tests {
         let mut out = vec![Column::EMPTY; n];
         for (i, c) in out.iter_mut().enumerate() {
             let k = k0 + i as i64;
-            for seg in buf.segments() {
+            for (si, seg) in buf.segments().iter().enumerate() {
                 let (a, b) = grid.sample_range(seg, k);
-                if b > a && a > 0 {
-                    let prev = seg.data[a - 1];
-                    if prev.is_finite() {
-                        c.lo = if c.lo.is_nan() { prev } else { c.lo.min(prev) };
-                        c.hi = if c.hi.is_nan() { prev } else { c.hi.max(prev) };
-                    }
+                let seam_prev = si
+                    .checked_sub(1)
+                    .map(|p| &buf.segments()[p])
+                    .filter(|p| seam_joins(p, seg))
+                    .and_then(|p| p.data.last().copied());
+                let prev = if a > 0 {
+                    Some(seg.data[a - 1])
+                } else {
+                    seam_prev
+                };
+                if b > a
+                    && let Some(prev) = prev
+                    && prev.is_finite()
+                {
+                    c.lo = if c.lo.is_nan() { prev } else { c.lo.min(prev) };
+                    c.hi = if c.hi.is_nan() { prev } else { c.hi.max(prev) };
                 }
                 for &v in &seg.data[a..b] {
                     if c.count == 0 {
@@ -1281,6 +1604,51 @@ mod tests {
         assert_eq!(got[3].first, 1.0);
         assert!(got[4].same(&fresh[4]));
         assert_eq!(got[4].hi, 1.0);
+    }
+
+    #[test]
+    fn overlapping_refresh_forgets_cleared_and_trimmed_data() {
+        let grid = ColumnGrid::new(1.0);
+        let mut buf = TraceBuffer::new(None);
+        buf.insert(trace(0.0, 10.0, vec![5.0; 100])); // columns 0..10
+        let mut pyr = MinMaxPyramid::new();
+        pyr.sync(&buf);
+        let mut cache = EnvelopeCache::new();
+        cache.columns(&pyr.view(&buf).unwrap(), grid, 0, 10);
+        assert_eq!(cache.last_computed(), 10);
+
+        // Replaced: only the new samples are passed as ranges, yet every
+        // column that showed the old data must be recomputed.
+        buf.clear();
+        buf.insert(trace(8.0, 10.0, vec![1.0; 20]));
+        pyr.sync(&buf);
+        let got = cache
+            .columns_overlapping(&pyr.view(&buf).unwrap(), grid, 0, 10, &[(8.0, 10.0)])
+            .to_vec();
+        assert!(got[..8].iter().all(Column::is_empty), "{:?}", &got[..8]);
+        assert_columns_eq(&got, &brute_columns(&buf, grid, 0, 10), "after clear");
+
+        // Trimmed: retention drops the front while an append arrives.
+        let mut buf = TraceBuffer::new(Some(10.0));
+        buf.insert(trace(0.0, 10.0, vec![5.0; 100]));
+        let mut pyr = MinMaxPyramid::new();
+        pyr.sync(&buf);
+        let mut cache = EnvelopeCache::new();
+        cache.columns(&pyr.view(&buf).unwrap(), grid, 0, 20);
+        buf.insert(trace(10.0, 10.0, vec![2.0; 20]));
+        buf.insert(trace(12.0, 10.0, vec![2.0; 20]));
+        assert!(buf.start().unwrap() > 0.0, "the front was trimmed");
+        pyr.sync(&buf);
+        let got = cache
+            .columns_overlapping(
+                &pyr.view(&buf).unwrap(),
+                grid,
+                0,
+                20,
+                &[(10.0, 12.0), (12.0, 14.0)],
+            )
+            .to_vec();
+        assert_columns_eq(&got, &brute_columns(&buf, grid, 0, 20), "after trim");
     }
 
     #[test]
@@ -1558,6 +1926,97 @@ mod tests {
         assert_eq!(runs[0].data, &[50.0]);
         let runs = line_runs(&buf, 5.0, 5.2);
         assert_eq!(runs[0].data, &[50.0, 51.0, 52.0]);
+    }
+
+    #[test]
+    fn stitched_runs_join_clock_tears_and_keep_piece_times() {
+        let mut buf = TraceBuffer::new(None);
+        // 10 Hz. A +0.55-sample clock tear, then a one-sample gap.
+        buf.insert(trace(0.0, 10.0, (0..100).map(|i| i as f32).collect()));
+        buf.insert(trace(10.055, 10.0, (100..200).map(|i| i as f32).collect()));
+        buf.insert(trace(20.155, 10.0, (200..300).map(|i| i as f32).collect()));
+        assert_eq!(buf.segments().len(), 3, "the buffer keeps all three apart");
+
+        let runs = stitched_runs(&buf, 0.0, 40.0);
+        assert_eq!(runs.len(), 2, "the tear joins, the missing sample does not");
+        let run = &runs[0];
+        assert_eq!((run.len(), run.pieces.len()), (200, 2));
+        assert!((run.time_at(99) - 9.9).abs() < 1e-9);
+        assert!((run.time_at(100) - 10.055).abs() < 1e-9, "own piece time");
+        assert!((run.time_at(200) - 20.055).abs() < 1e-9, "past the end");
+        assert!((run.end_exclusive() - 20.055).abs() < 1e-9);
+        assert_eq!(run.value(100), 100.0);
+        assert!(run.value(200).is_nan());
+        assert_eq!(run.values().count(), 200);
+        assert_eq!(run.index_near(5.0), Some(50));
+        assert_eq!(run.index_near(10.0), Some(100), "inside the tear");
+        assert_eq!(run.index_near(10.055), Some(100));
+        assert_eq!(run.index_near(10.16), Some(101));
+        assert_eq!(run.index_near(-0.1), None);
+        assert_eq!(run.index_near(f64::NAN), None);
+        let mut out = [0.0; 10];
+        assert!(run.copy_f64(95, &mut out));
+        assert_eq!(out.to_vec(), (95..105).map(f64::from).collect::<Vec<_>>());
+        assert!(!run.copy_f64(195, &mut out), "past the end");
+        assert_eq!(runs[1].len(), 100);
+
+        // A window that cuts a segment short, or starts inside one, does not join.
+        let runs = stitched_runs(&buf, 0.0, 5.0);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].pieces.len(), 1);
+        let runs = stitched_runs(&buf, 15.0, 40.0);
+        assert_eq!(runs[0].pieces.len(), 1);
+        assert!(stitched_runs(&buf, 30.0, 25.0).is_empty());
+        assert!(stitched_runs(&buf, f64::NAN, 25.0).is_empty());
+    }
+
+    #[test]
+    fn columns_meet_across_a_clock_tear_but_not_across_a_gap() {
+        for (start2, joined) in [(1.055, true), (1.1, false)] {
+            let mut buf = TraceBuffer::new(None);
+            buf.insert(trace(
+                0.0,
+                10.0,
+                (0..10).map(|i| i as f32 * 100.0).collect(),
+            ));
+            buf.insert(trace(start2, 10.0, vec![5000.0, 5100.0]));
+            assert_eq!(buf.segments().len(), 2);
+            let pyr = MinMaxPyramid::build(&buf);
+            let v = pyr.view(&buf).unwrap();
+            let grid = ColumnGrid::new(0.1);
+            let k = grid.column_of(start2);
+            let mut out = [Column::EMPTY; 1];
+            v.columns(grid, k, &mut out);
+            assert_eq!(out[0].lo == 900.0, joined, "{start2}: {:?}", out[0]);
+            assert_eq!((out[0].first, out[0].count), (5000.0, 1));
+            assert_eq!(brute_columns(&buf, grid, k, 1)[0].lo, out[0].lo);
+        }
+    }
+
+    #[test]
+    fn stitched_run_seam_rules() {
+        let data = [0.0_f32; 10];
+        let run = StitchedRun::new(LineRun {
+            start: 0.0,
+            rate: 10.0,
+            data: &data,
+        });
+        let piece = |start: f64, rate: f64| LineRun {
+            start,
+            rate,
+            data: &data[..1],
+        };
+        assert!(run.continues_with(&piece(1.055, 10.0)), "late tear");
+        assert!(run.continues_with(&piece(0.945, 10.0)), "early tear");
+        assert!(!run.continues_with(&piece(1.1, 10.0)), "one missing sample");
+        assert!(!run.continues_with(&piece(1.0, 20.0)), "other rate");
+        // A non-finite sample stops a copy.
+        let mut buf = TraceBuffer::new(None);
+        buf.insert(trace(0.0, 1.0, vec![1.0, f32::NAN, 3.0]));
+        let runs = stitched_runs(&buf, 0.0, 3.0);
+        let mut out = [0.0; 2];
+        assert!(!runs[0].copy_f64(0, &mut out));
+        assert!(runs[0].copy_f64(2, &mut out[..1]));
     }
 
     #[test]
