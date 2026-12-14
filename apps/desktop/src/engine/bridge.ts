@@ -3,8 +3,11 @@ import type {
   EngineClient,
   EngineNotice,
   EventCommand,
+  GlobalStationBoundsQuery,
+  GlobalStationEntry,
   HelicorderSpec,
   HistoryFetchOptions,
+  HistoryRegionProbeParams,
   HistorySourceCatalog,
   HistorySourceOption,
   MonitorCommand,
@@ -252,6 +255,44 @@ export class BridgeEngine implements EngineClient {
   ): Promise<HistorySourceCatalog[]> {
     const value = await this.request("list_history_stations", { sources })
     return Array.isArray(value) ? (value as HistorySourceCatalog[]) : []
+  }
+
+  async probeHistoryRegion(
+    params: HistoryRegionProbeParams
+  ): Promise<HistorySourceCatalog[]> {
+    const value = await this.request("probe_history_region", {
+      sources: params.sources,
+      minLat: params.minLat,
+      maxLat: params.maxLat,
+      minLon: params.minLon,
+      maxLon: params.maxLon,
+      t0: params.t0,
+      t1: params.t1,
+    })
+    return Array.isArray(value) ? (value as HistorySourceCatalog[]) : []
+  }
+
+  async searchGlobalStations(
+    query: string,
+    limit = 40
+  ): Promise<GlobalStationEntry[]> {
+    const value = await this.request("search_global_stations", { query, limit })
+    return Array.isArray(value) ? (value as GlobalStationEntry[]) : []
+  }
+
+  async queryGlobalStationsInBounds(
+    params: GlobalStationBoundsQuery
+  ): Promise<GlobalStationEntry[]> {
+    const value = await this.request("query_global_stations_in_bounds", {
+      minLat: params.minLat,
+      maxLat: params.maxLat,
+      minLon: params.minLon,
+      maxLon: params.maxLon,
+      includeRetired: params.includeRetired ?? false,
+      query: params.query ?? "",
+      limit: params.limit ?? 600,
+    })
+    return Array.isArray(value) ? (value as GlobalStationEntry[]) : []
   }
 
   fetchHistory(

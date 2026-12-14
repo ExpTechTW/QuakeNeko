@@ -8,7 +8,7 @@
 //! or the frames. Every "now" comes from the [`EngineClock`] passed to
 //! [`Engine::spawn`] — [`qn_net::NetClock`] in the app, [`ManualClock`] in tests.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -577,6 +577,327 @@ pub fn list_history_stations(
     })
 }
 
+fn pick_probe_channel(st: &Station) -> Option<&ChannelInfo> {
+    const PREF: [&str; 4] = ["BHZ", "HHZ", "SHZ", "EHZ"];
+    for want in PREF {
+        if let Some(ch) = st.channels.iter().find(|c| c.cha == want) {
+            return Some(ch);
+        }
+    }
+    st.channels
+        .iter()
+        .find(|c| c.cha.ends_with('Z'))
+        .or_else(|| st.channels.first())
+}
+
+fn lon_in_range(lon: f64, min_lon: f64, max_lon: f64, full_world: bool) -> bool {
+    if full_world {
+        return true;
+    }
+    if min_lon <= max_lon {
+        lon >= min_lon && lon <= max_lon
+    } else {
+        lon >= min_lon || lon <= max_lon
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_one_history_source(
+    src: &HistorySourceQuery,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    t0: Epoch,
+    t1: Epoch,
+    timeout: Duration,
+) -> HistorySourceCatalog {
+    const MAX_PROBE_CANDIDATES: usize = 60;
+    const PROBE_CHUNK: usize = 20;
+
+    let endpoint = src.endpoint.trim();
+    if endpoint.is_empty() {
+        return HistorySourceCatalog {
+            id: src.id.clone(),
+            stations: Vec::new(),
+            error: Some("empty endpoint".into()),
+        };
+    }
+
+    let lo_lat = min_lat.min(max_lat).clamp(-90.0, 90.0);
+    let hi_lat = min_lat.max(max_lat).clamp(-90.0, 90.0);
+    let full_world = (max_lon - min_lon).abs() >= 359.5;
+    let mid_lat = 0.5 * (lo_lat + hi_lat);
+    let mid_lon = if full_world {
+        0.0
+    } else if min_lon <= max_lon {
+        0.5 * (min_lon + max_lon)
+    } else {
+        let span = (180.0 - min_lon) + (max_lon + 180.0);
+        let m = min_lon + 0.5 * span;
+        if m > 180.0 { m - 360.0 } else { m }
+    };
+    let mid_t = 0.5 * (t0 + t1);
+
+    match src.protocol {
+        SourceProtocol::Winston | SourceProtocol::Earthworm => {
+            let client = WaveServerClient::new(endpoint).with_timeout(timeout);
+            let Ok(entries) = client.menu() else {
+                return HistorySourceCatalog {
+                    id: src.id.clone(),
+                    stations: Vec::new(),
+                    error: Some("menu query failed".into()),
+                };
+            };
+            let mut by_id: HashMap<StationId, Station> = HashMap::new();
+            if src.protocol == SourceProtocol::Winston
+                && let Ok(meta) = client.winston_channels()
+            {
+                for st in meta {
+                    by_id.insert(st.id.clone(), st);
+                }
+            }
+            let mut active: HashMap<StationId, Station> = HashMap::new();
+            for entry in entries {
+                if entry.end < t0 || entry.start > t1 {
+                    continue;
+                }
+                if !is_broadband_or_short(&entry.nslc.cha) {
+                    continue;
+                }
+                let sid = entry.nslc.station_id();
+                let st = active.entry(sid.clone()).or_insert_with(|| {
+                    if let Some(meta) = by_id.get(&sid) {
+                        Station {
+                            id: sid.clone(),
+                            lat: meta.lat,
+                            lon: meta.lon,
+                            elev_m: meta.elev_m,
+                            name: meta.name.clone(),
+                            channels: Vec::new(),
+                        }
+                    } else if let Some(g) = qn_net::lookup_global_station(&sid) {
+                        g.to_station()
+                    } else {
+                        Station {
+                            id: sid.clone(),
+                            lat: f64::NAN,
+                            lon: f64::NAN,
+                            elev_m: 0.0,
+                            name: String::new(),
+                            channels: Vec::new(),
+                        }
+                    }
+                });
+                if !st
+                    .channels
+                    .iter()
+                    .any(|c| c.loc == entry.nslc.loc && c.cha == entry.nslc.cha)
+                {
+                    st.channels.push(ChannelInfo {
+                        loc: entry.nslc.loc,
+                        cha: entry.nslc.cha,
+                        rate: 0.0,
+                        ..ChannelInfo::default()
+                    });
+                }
+            }
+            let mut stations: Vec<Station> = active
+                .into_values()
+                .filter(|st| {
+                    st.lat.is_finite()
+                        && st.lon.is_finite()
+                        && st.lat >= lo_lat
+                        && st.lat <= hi_lat
+                        && lon_in_range(st.lon, min_lon, max_lon, full_world)
+                })
+                .collect();
+            stations.sort_by(|a, b| a.id.net.cmp(&b.id.net).then(a.id.sta.cmp(&b.id.sta)));
+            HistorySourceCatalog {
+                id: src.id.clone(),
+                stations,
+                error: None,
+            }
+        }
+        SourceProtocol::Fdsn | SourceProtocol::Seedlink => {
+            if let Err(err) = validate_http_base_url(endpoint) {
+                return HistorySourceCatalog {
+                    id: src.id.clone(),
+                    stations: Vec::new(),
+                    error: Some(err),
+                };
+            }
+            let client = FdsnClient::new(endpoint).with_timeout(timeout);
+            let rects: Vec<(f64, f64)> = if full_world {
+                vec![(-180.0, 180.0)]
+            } else if min_lon <= max_lon {
+                vec![(min_lon, max_lon)]
+            } else {
+                vec![(min_lon, 180.0), (-180.0, max_lon)]
+            };
+
+            let mut raw = Vec::new();
+            let mut last_err: Option<String> = None;
+            for (r_min_lon, r_max_lon) in rects {
+                let mut q = StationQuery {
+                    channel: Some("BH?,HH?,SH?,EH?".into()),
+                    start: Some(t0),
+                    end: Some(t1),
+                    area: Some(Area::Rect {
+                        min_lat: lo_lat,
+                        max_lat: hi_lat,
+                        min_lon: r_min_lon,
+                        max_lon: r_max_lon,
+                    }),
+                    include_restricted: Some(false),
+                    ..StationQuery::default()
+                };
+                let res = match client.stations(&q) {
+                    Err(qn_net::FdsnError::Http {
+                        status: 400 | 410, ..
+                    }) => {
+                        q.include_restricted = None;
+                        client.stations(&q)
+                    }
+                    other => other,
+                };
+                match res {
+                    Ok(found) => raw.extend(found),
+                    Err(err) => last_err = Some(err.to_string()),
+                }
+            }
+
+            let mut candidates: Vec<Station> = keep_latest_station_epochs(raw, mid_t)
+                .into_iter()
+                .filter(|st| {
+                    st.lat.is_finite()
+                        && st.lon.is_finite()
+                        && !st.channels.is_empty()
+                        && st.lat >= lo_lat
+                        && st.lat <= hi_lat
+                        && lon_in_range(st.lon, min_lon, max_lon, full_world)
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                return HistorySourceCatalog {
+                    id: src.id.clone(),
+                    stations: Vec::new(),
+                    error: last_err,
+                };
+            }
+
+            // Keep candidates closest to the map centre so wide views stay fast.
+            let cos_lat = mid_lat.to_radians().cos().abs().max(0.1);
+            candidates.sort_by(|a, b| {
+                let da = (a.lat - mid_lat).hypot((a.lon - mid_lon) * cos_lat);
+                let db = (b.lat - mid_lat).hypot((b.lon - mid_lon) * cos_lat);
+                da.total_cmp(&db)
+            });
+            candidates.truncate(MAX_PROBE_CANDIDATES);
+
+            // Ground-truth 2-second dataselect POST probe: only stations that
+            // actually return waveform samples inside `[t0, t1]` are kept.
+            let probe_t0 = t0 + ((t1 - t0) * 0.25).min(60.0);
+            let probe_t1 = (probe_t0 + 2.0).min(t1).max(probe_t0 + 1.0);
+            let reqs: Vec<DataRequest> = candidates
+                .iter()
+                .filter_map(|st| {
+                    let ch = pick_probe_channel(st)?;
+                    let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
+                    Some(DataRequest::from_nslc(&nslc, probe_t0, probe_t1))
+                })
+                .collect();
+
+            let verified_ids: HashSet<StationId> = std::thread::scope(|scope| {
+                let handles: Vec<_> = reqs
+                    .chunks(PROBE_CHUNK)
+                    .map(|chunk| {
+                        let c = client.clone();
+                        scope.spawn(move || {
+                            let mut ok = HashSet::new();
+                            if let Ok(traces) = c.dataselect(chunk) {
+                                for tr in traces {
+                                    if !tr.data.is_empty() {
+                                        ok.insert(tr.nslc.station_id());
+                                    }
+                                }
+                            }
+                            ok
+                        })
+                    })
+                    .collect();
+                let mut merged = HashSet::new();
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        merged.extend(part);
+                    }
+                }
+                merged
+            });
+
+            let mut verified: Vec<Station> = candidates
+                .into_iter()
+                .filter(|st| verified_ids.contains(&st.id))
+                .collect();
+            verified.sort_by(|a, b| a.id.net.cmp(&b.id.net).then(a.id.sta.cmp(&b.id.sta)));
+            HistorySourceCatalog {
+                id: src.id.clone(),
+                stations: verified,
+                error: None,
+            }
+        }
+    }
+}
+
+/// Probes all configured history sources concurrently for stations inside
+/// `[min_lat, max_lat]` × `[min_lon, max_lon]` that actually have waveform data
+/// during `[t0, t1]` (verified via a lightweight 2 s bulk `dataselect` POST).
+#[allow(clippy::too_many_arguments)]
+pub fn probe_history_region(
+    sources: &[HistorySourceQuery],
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    t0: Epoch,
+    t1: Epoch,
+    timeout: Duration,
+) -> Vec<HistorySourceCatalog> {
+    if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+        return sources
+            .iter()
+            .map(|s| HistorySourceCatalog {
+                id: s.id.clone(),
+                stations: Vec::new(),
+                error: Some("invalid time range".into()),
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .iter()
+            .map(|src| {
+                scope.spawn(move || {
+                    probe_one_history_source(
+                        src, min_lat, max_lat, min_lon, max_lon, t0, t1, timeout,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| HistorySourceCatalog {
+                    id: String::new(),
+                    stations: Vec::new(),
+                    error: Some("region probe panicked".into()),
+                })
+            })
+            .collect()
+    })
+}
+
 fn fetch_one_history_target(
     target: &HistoryFetchTarget,
     timeout: Duration,
@@ -647,7 +968,57 @@ fn fetch_one_history_target(
             let client = FdsnClient::new(endpoint).with_timeout(timeout);
             let mut stations = Vec::new();
             let list = if !target.channels.is_empty() {
-                target.channels.clone()
+                let mut concrete = Vec::new();
+                let mut wildcards: Vec<StationId> = Vec::new();
+                for n in &target.channels {
+                    if n.cha == "*" || n.cha.contains('*') || n.cha.contains('?') {
+                        let sid = n.station_id();
+                        if !wildcards.contains(&sid) {
+                            wildcards.push(sid);
+                        }
+                    } else {
+                        concrete.push(n.clone());
+                    }
+                }
+                if !wildcards.is_empty() {
+                    let mut nets: Vec<String> = wildcards.iter().map(|s| s.net.clone()).collect();
+                    nets.sort();
+                    nets.dedup();
+                    let mut stas: Vec<String> = wildcards.iter().map(|s| s.sta.clone()).collect();
+                    stas.sort();
+                    stas.dedup();
+                    let q_window = StationQuery {
+                        network: Some(nets.join(",")),
+                        station: Some(stas.join(",")),
+                        channel: Some("BH?,HH?,SH?,EH?".into()),
+                        start: Some(t0 - HISTORY_MARGIN_S),
+                        end: Some(t1 + HISTORY_MARGIN_S),
+                        ..StationQuery::default()
+                    };
+                    let mut found = client.stations(&q_window).unwrap_or_default();
+                    if found.is_empty() {
+                        let q_any = StationQuery {
+                            network: Some(nets.join(",")),
+                            station: Some(stas.join(",")),
+                            channel: Some("BH?,HH?,SH?,EH?".into()),
+                            ..StationQuery::default()
+                        };
+                        found = client.stations(&q_any).unwrap_or_default();
+                    }
+                    let mid = 0.5 * (t0 + t1);
+                    let active = keep_latest_station_epochs(found, mid);
+                    for st in &active {
+                        if !wildcards.contains(&st.id) {
+                            continue;
+                        }
+                        for ch in &st.channels {
+                            concrete.push(Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha));
+                        }
+                    }
+                    stations.extend(active);
+                }
+                sort_unique(&mut concrete);
+                concrete
             } else {
                 let mut discovered = Vec::new();
                 let now = now_unix_secs() as f64;
@@ -1181,6 +1552,8 @@ pub enum EngineCommand {
     /// single active source (by source `id`), clearing its ETag cache without
     /// disconnecting any SeedLink streams.
     RefreshSourceFdsn(String),
+    /// Re-apply baseline coordinates/names once the local global station catalog finishes loading.
+    ApplyGlobalCatalog,
     Disconnect,
     /// Add channels to the subscription and restart SeedLink, resuming sequences.
     Subscribe(Vec<Nslc>),
@@ -3170,6 +3543,7 @@ impl Actor {
             EngineCommand::ConnectSources(list) => self.connect_sources(list, false),
             EngineCommand::ReconnectSources(list) => self.connect_sources(list, true),
             EngineCommand::RefreshSourceFdsn(id) => self.refresh_source_fdsn(&id),
+            EngineCommand::ApplyGlobalCatalog => self.rebuild_stations(),
             EngineCommand::Disconnect => self.disconnect(),
             EngineCommand::Subscribe(nslcs) => self.subscribe(nslcs),
             EngineCommand::Unsubscribe(nslcs) => self.unsubscribe(&nslcs),
@@ -4812,7 +5186,25 @@ impl Actor {
                     .or_insert_with(|| st.clone());
             }
         }
-        let merged: Vec<Station> = by_id.into_values().collect();
+        let mut merged: Vec<Station> = by_id.into_values().collect();
+        // Lowest-priority baseline: fill missing coords/names from the local
+        // global station catalog without ever overriding configured FDSN data.
+        for st in &mut merged {
+            let needs_coords = !st.lat.is_finite() || !st.lon.is_finite();
+            let needs_name = st.name.is_empty() || st.name == st.id.sta;
+            if (needs_coords || needs_name)
+                && let Some(entry) = qn_net::lookup_global_station(&st.id)
+            {
+                if needs_coords {
+                    st.lat = entry.lat;
+                    st.lon = entry.lon;
+                    st.elev_m = entry.elev_m;
+                }
+                if needs_name && !entry.name.is_empty() {
+                    st.name = entry.name;
+                }
+            }
+        }
         self.stations = merged.clone();
         self.auto_queue_tables();
         let watchable = watchable_stations(merged, &self.subscribed, now);
@@ -7987,9 +8379,11 @@ fn build_offline_stations(
     for nslc in channels {
         let sid = nslc.station_id();
         let entry = by_sta.entry(sid.clone()).or_insert_with(|| {
+            let global_hit = qn_net::lookup_global_station(&sid).map(|e| e.to_station());
             let matched = hints
                 .iter()
                 .find(|s| s.id == sid && s.lat.is_finite() && s.lon.is_finite())
+                .or(global_hit.as_ref())
                 .or_else(|| gdms_raw.iter().find(|s| s.id == sid))
                 .or_else(|| gdms_tw.iter().find(|s| s.id == sid))
                 .or_else(|| gdms_raw.iter().find(|s| s.id.sta == sid.sta))
@@ -8659,5 +9053,44 @@ mod tests {
         assert_eq!(view.protocol, SourceProtocol::Fdsn);
         assert_eq!(view.endpoint, "https://service.earthscope.org");
         assert!(view.detail.is_empty());
+    }
+
+    #[test]
+    fn global_catalog_fills_missing_coords_and_fdsn_overrides_it() {
+        let cat = qn_net::GlobalStationCatalog::parse_tsv(
+            "JP\tJMJ\t24.7900\t125.2800\t40.0\tMiyakojima\t0\t2013\n\
+             TW\tNACB\t24.0000\t121.0000\t10.0\tGlobalOld\t1\t\n",
+        );
+        qn_net::set_global_catalog(std::sync::Arc::new(cat));
+
+        let fdsn_hint = vec![Station {
+            id: StationId::new("TW", "NACB"),
+            lat: 24.173,
+            lon: 121.595,
+            elev_m: 130.0,
+            name: "FdsnFresh".into(),
+            channels: Vec::new(),
+        }];
+        let nslcs = vec![
+            Nslc::new("JP", "JMJ", "", "BHZ"),
+            Nslc::new("TW", "NACB", "", "BHZ"),
+        ];
+        let rates = HashMap::from([(nslcs[0].clone(), 20.0), (nslcs[1].clone(), 20.0)]);
+        let stations = build_offline_stations(&nslcs, &rates, &fdsn_hint);
+        let jmj = stations
+            .iter()
+            .find(|s| s.id == StationId::new("JP", "JMJ"))
+            .expect("JP.JMJ present");
+        assert!((jmj.lat - 24.79).abs() < 1e-6);
+        assert!((jmj.lon - 125.28).abs() < 1e-6);
+        assert_eq!(jmj.name, "Miyakojima");
+
+        let nacb = stations
+            .iter()
+            .find(|s| s.id == StationId::new("TW", "NACB"))
+            .expect("TW.NACB present");
+        assert!((nacb.lat - 24.173).abs() < 1e-6);
+        assert!((nacb.lon - 121.595).abs() < 1e-6);
+        assert_eq!(nacb.name, "FdsnFresh");
     }
 }

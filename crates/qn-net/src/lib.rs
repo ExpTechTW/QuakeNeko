@@ -29,6 +29,7 @@
 //! ```
 
 pub mod fdsn;
+pub mod global_stations;
 pub mod seedlink;
 pub mod selector;
 mod slinfo;
@@ -40,6 +41,11 @@ pub mod waveserver;
 pub use fdsn::{
     Area, DataRequest, EARTHSCOPE_FDSN, EventQuery, EventSummary, FdsnClient, FdsnError, IRIS_FDSN,
     Level, OrderBy, StationQuery, USER_AGENT, USGS_FDSN, dataselect_body, encode_query_value,
+};
+pub use global_stations::{
+    GLOBAL_STATIONS_FILENAME, GLOBAL_STATIONS_URL, GlobalStationCatalog, GlobalStationEntry,
+    global_catalog, lookup_global_station, query_global_stations_in_bounds, search_global_stations,
+    set_global_catalog, spawn_global_catalog_loader,
 };
 pub use seedlink::{
     DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, IRIS_SEEDLINK, SeedLinkConfig, SeedLinkConn,

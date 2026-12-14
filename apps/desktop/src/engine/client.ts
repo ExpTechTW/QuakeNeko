@@ -23,6 +23,18 @@ export interface HistorySourceCatalog {
   error: string | null
 }
 
+/** One deduplicated station entry in the one-time local global catalog. */
+export interface GlobalStationEntry {
+  net: string
+  sta: string
+  lat: number
+  lon: number
+  elev_m: number
+  name: string
+  active: boolean
+  end_year: number | null
+}
+
 export interface HistoryFetchTarget {
   protocol: SourceProtocol
   endpoint: string
@@ -35,6 +47,26 @@ export interface HistoryFetchOptions {
   protocol?: SourceProtocol
   filter?: string
   targets?: HistoryFetchTarget[]
+}
+
+export interface HistoryRegionProbeParams {
+  sources: HistorySourceOption[]
+  minLat: number
+  maxLat: number
+  minLon: number
+  maxLon: number
+  t0: number
+  t1: number
+}
+
+export interface GlobalStationBoundsQuery {
+  minLat: number
+  maxLat: number
+  minLon: number
+  maxLon: number
+  includeRetired?: boolean
+  query?: string
+  limit?: number
 }
 
 /** One NSLC, in the shape `ViewportSpec` deserializes. */
@@ -680,6 +712,16 @@ export interface EngineClient {
   listHistoryStations(
     sources: HistorySourceOption[]
   ): Promise<HistorySourceCatalog[]>
+  probeHistoryRegion(
+    params: HistoryRegionProbeParams
+  ): Promise<HistorySourceCatalog[]>
+  searchGlobalStations(
+    query: string,
+    limit?: number
+  ): Promise<GlobalStationEntry[]>
+  queryGlobalStationsInBounds(
+    params: GlobalStationBoundsQuery
+  ): Promise<GlobalStationEntry[]>
   fetchHistory(
     t0: number,
     t1: number,
@@ -835,6 +877,44 @@ export class TauriEngine implements EngineClient {
     sources: HistorySourceOption[]
   ): Promise<HistorySourceCatalog[]> {
     return invoke<HistorySourceCatalog[]>("list_history_stations", { sources })
+  }
+
+  async probeHistoryRegion(
+    params: HistoryRegionProbeParams
+  ): Promise<HistorySourceCatalog[]> {
+    return invoke<HistorySourceCatalog[]>("probe_history_region", {
+      sources: params.sources,
+      minLat: params.minLat,
+      maxLat: params.maxLat,
+      minLon: params.minLon,
+      maxLon: params.maxLon,
+      t0: params.t0,
+      t1: params.t1,
+    })
+  }
+
+  searchGlobalStations(
+    query: string,
+    limit = 40
+  ): Promise<GlobalStationEntry[]> {
+    return invoke<GlobalStationEntry[]>("search_global_stations", {
+      query,
+      limit,
+    })
+  }
+
+  queryGlobalStationsInBounds(
+    params: GlobalStationBoundsQuery
+  ): Promise<GlobalStationEntry[]> {
+    return invoke<GlobalStationEntry[]>("query_global_stations_in_bounds", {
+      minLat: params.minLat,
+      maxLat: params.maxLat,
+      minLon: params.minLon,
+      maxLon: params.maxLon,
+      includeRetired: params.includeRetired ?? false,
+      query: params.query ?? "",
+      limit: params.limit ?? 600,
+    })
   }
 
   fetchHistory(
@@ -1025,6 +1105,65 @@ export class MockEngine implements EngineClient {
   ): Promise<HistorySourceCatalog[]> {
     return Promise.resolve(
       sources.map((s) => ({ id: s.id, stations: [], error: null }))
+    )
+  }
+
+  probeHistoryRegion(
+    params: HistoryRegionProbeParams
+  ): Promise<HistorySourceCatalog[]> {
+    return Promise.resolve(
+      params.sources.map((s) => ({ id: s.id, stations: [], error: null }))
+    )
+  }
+
+  globalStations: GlobalStationEntry[] = []
+
+  searchGlobalStations(
+    query: string,
+    limit = 40
+  ): Promise<GlobalStationEntry[]> {
+    const q = query.trim().toLowerCase()
+    if (q === "") {
+      return Promise.resolve([])
+    }
+    return Promise.resolve(
+      this.globalStations
+        .filter((e) =>
+          `${e.net}.${e.sta} ${e.name}`.toLowerCase().includes(q)
+        )
+        .slice(0, limit)
+    )
+  }
+
+  queryGlobalStationsInBounds(
+    params: GlobalStationBoundsQuery
+  ): Promise<GlobalStationEntry[]> {
+    const q = (params.query ?? "").trim().toLowerCase()
+    const loLat = Math.min(params.minLat, params.maxLat)
+    const hiLat = Math.max(params.minLat, params.maxLat)
+    const cap = params.limit ?? 600
+    return Promise.resolve(
+      this.globalStations
+        .filter((e) => {
+          if (!params.includeRetired && !e.active) {
+            return false
+          }
+          if (e.lat < loLat || e.lat > hiLat) {
+            return false
+          }
+          if (params.minLon <= params.maxLon) {
+            if (e.lon < params.minLon || e.lon > params.maxLon) {
+              return false
+            }
+          } else if (e.lon < params.minLon && e.lon > params.maxLon) {
+            return false
+          }
+          if (q !== "") {
+            return `${e.net}.${e.sta} ${e.name}`.toLowerCase().includes(q)
+          }
+          return true
+        })
+        .slice(0, cap)
     )
   }
 
@@ -1336,11 +1475,14 @@ export class MockEngine implements EngineClient {
     if (!target) {
       return this.render(ws, noSuchEvent(id))
     }
+    const wasLast = ws.events.length === 1
     ws.picks = keepPicks
       ? ws.picks.map((pick) =>
           pick.event_id === id ? { ...pick, event_id: null } : pick
         )
-      : ws.picks.filter((pick) => pick.event_id !== id)
+      : wasLast
+        ? []
+        : ws.picks.filter((pick) => pick.event_id !== id)
     ws.events = ws.events.filter((item) => item.id !== id)
     this.details.delete(id)
     if (id !== ws.currentId) {

@@ -61,8 +61,8 @@ pub use service::{
     EngineConfig, EngineEvent, EngineHandle, EngineStopped, HistoryFetchTarget,
     HistorySourceCatalog, HistorySourceQuery, HistoryView, Inspect, LinkPhase, LinkStats,
     ManualClock, MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, SourceProtocol, SourceStatusView,
-    SourceTestResult, is_taiwan_stream, list_history_stations, taiwan_bhz, taiwan_fallback_streams,
-    test_source_connection,
+    SourceTestResult, is_taiwan_stream, list_history_stations, probe_history_region, taiwan_bhz,
+    taiwan_fallback_streams, test_source_connection,
 };
 pub use store::{
     ChannelStore, Coverage, CoverageSpan, FetchError, FetchLimits, FetchRequest, ViewerId,

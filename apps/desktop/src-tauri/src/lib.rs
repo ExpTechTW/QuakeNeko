@@ -15,8 +15,9 @@ use qn_engine::{
     EngineEvent, EngineHandle, ExportFormat, HelicorderSpec, HistoryFetchTarget,
     HistorySourceCatalog, HistorySourceQuery, LinkPhase, MonitorSettings, PickMethod, RowKind,
     RowSpec, SourceConfig, SourceProtocol, SourceTestResult, TimeWindow, ViewportSpec,
-    decode_frame, list_history_stations as engine_list_history_stations, taiwan_bhz,
-    test_source_connection, validate_replay,
+    decode_frame, list_history_stations as engine_list_history_stations,
+    probe_history_region as engine_probe_history_region, taiwan_bhz, test_source_connection,
+    validate_replay,
 };
 use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, FALLBACK_NTP, NetClock, NetClockHandle};
 use serde::Deserialize;
@@ -2421,6 +2422,67 @@ async fn list_history_stations(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+async fn probe_history_region(
+    sources: Vec<HistorySourceQuery>,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    t0: f64,
+    t1: f64,
+) -> Result<Vec<HistorySourceCatalog>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        engine_probe_history_region(
+            &sources,
+            min_lat,
+            max_lat,
+            min_lon,
+            max_lon,
+            t0,
+            t1,
+            Duration::from_secs(20),
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn search_global_stations(
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<qn_net::GlobalStationEntry>, String> {
+    let cap = limit.unwrap_or(60).clamp(1, 200);
+    tauri::async_runtime::spawn_blocking(move || qn_net::search_global_stations(&query, cap))
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn query_global_stations_in_bounds(
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    include_retired: Option<bool>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<qn_net::GlobalStationEntry>, String> {
+    let cap = limit.unwrap_or(600).clamp(1, 1500);
+    let retired = include_retired.unwrap_or(false);
+    let q = query.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        qn_net::query_global_stations_in_bounds(
+            min_lat, max_lat, min_lon, max_lon, retired, &q, cap,
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn fetch_history(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
@@ -2811,6 +2873,25 @@ pub fn run() {
                     .map_err(std::io::Error::other)?,
             );
             spawn_forwarder(&live);
+            if mode == Mode::Normal
+                && let Some(cache_dir) = data_dir.clone()
+            {
+                let live_for_cat = Arc::clone(&live);
+                let local_seed = [
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../../data")
+                        .join(qn_net::GLOBAL_STATIONS_FILENAME),
+                    std::path::PathBuf::from("data").join(qn_net::GLOBAL_STATIONS_FILENAME),
+                    std::path::PathBuf::from("../../data").join(qn_net::GLOBAL_STATIONS_FILENAME),
+                    std::path::PathBuf::from("../../../data")
+                        .join(qn_net::GLOBAL_STATIONS_FILENAME),
+                ]
+                .into_iter()
+                .find(|p| p.is_file());
+                qn_net::spawn_global_catalog_loader(cache_dir, local_seed, move |_| {
+                    let _ = live_for_cat.send(EngineCommand::ApplyGlobalCatalog);
+                });
+            }
             app.manage(Arc::new(ShellHub::new(live, data_dir, events_dir)));
             app.manage(audio::AudioEngine::new());
             let win_state = window_state::WindowStateStore::new(app.handle(), mode == Mode::Normal);
@@ -2950,6 +3031,9 @@ pub fn run() {
             open_file_window,
             open_history_window,
             list_history_stations,
+            probe_history_region,
+            search_global_stations,
+            query_global_stations_in_bounds,
             fetch_history,
             pick_mseed_files,
             import_mseed_paths,

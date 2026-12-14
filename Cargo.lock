@@ -5096,6 +5096,7 @@ dependencies = [
  "approx",
  "chrono",
  "crossbeam-channel",
+ "flate2",
  "log",
  "num-complex",
  "qn-core",

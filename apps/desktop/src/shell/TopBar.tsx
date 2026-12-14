@@ -10,6 +10,8 @@ import {
   FileUpIcon,
   FolderOpenIcon,
   HistoryIcon,
+  ListIcon,
+  MapIcon,
   RadioIcon,
   RefreshCwIcon,
   ScrollTextIcon,
@@ -22,6 +24,7 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
+  GlobalStationEntry,
   HistoryFetchTarget,
   HistorySourceCatalog,
   Station,
@@ -49,13 +52,13 @@ import {
 } from "@/state/provider.tsx"
 import { unreadCount } from "@/state/readout.ts"
 import {
-  dateTimeLocalToEpoch,
   dateTimePartsToEpoch,
-  epochToDateTimeLocal,
   epochToDateTimeParts,
 } from "@/state/timeparse.ts"
 import { useAppUpdater, versionLabel } from "@/state/updater.ts"
 import { cn } from "cn"
+import { HistoryStationMap } from "./HistoryStationMap.tsx"
+import { HISTORY_SPANS, HistoryTimePicker } from "./HistoryTimePicker.tsx"
 import { MENU_ITEM, MENU_POPUP, MENU_POSITIONER } from "./menu.ts"
 import { MonitorControl } from "./MonitorControl.tsx"
 
@@ -794,14 +797,6 @@ function TimePickerField() {
   )
 }
 
-const HISTORY_SPANS = [
-  { secs: 300, key: "history.span_5m" },
-  { secs: 600, key: "history.span_10m" },
-  { secs: 1800, key: "history.span_30m" },
-  { secs: 3600, key: "history.span_1h" },
-  { secs: 7200, key: "history.span_2h" },
-] as const
-
 interface InjectedWindowParams {
   mode?: string | null
   tab?: string | null
@@ -994,18 +989,39 @@ function buildHistoryTargets(
   const claimedChannels = new Set<string>()
   for (const src of sources) {
     const cat = catalogs.get(src.id)
-    if (!cat) {
-      continue
-    }
     const channels: string[] = []
-    for (const st of cat.stations) {
-      if (!selected.has(historyStationKey(src.id, st))) {
-        continue
+    const inCatalog = new Set<string>()
+    if (cat) {
+      for (const st of cat.stations) {
+        const code = stationCodeOf(st)
+        inCatalog.add(code)
+        if (!selected.has(historyStationKey(src.id, st))) {
+          continue
+        }
+        for (const nslc of stationChannelNslcs(st)) {
+          if (!claimedChannels.has(nslc)) {
+            claimedChannels.add(nslc)
+            channels.push(nslc)
+          }
+        }
       }
-      for (const nslc of stationChannelNslcs(st)) {
-        if (!claimedChannels.has(nslc)) {
-          claimedChannels.add(nslc)
-          channels.push(nslc)
+    }
+    // Wildcard global-catalog station picks (`NET.STA.*.*`) are resolved by the
+    // backend against FDSN station metadata for the requested `[t0, t1]` span.
+    if (src.protocol === "fdsn") {
+      const prefix = `${src.id}|`
+      for (const key of selected) {
+        if (!key.startsWith(prefix)) {
+          continue
+        }
+        const code = key.slice(prefix.length)
+        if (inCatalog.has(code) || !code.includes(".")) {
+          continue
+        }
+        const wildcard = `${code}.*.*`
+        if (!claimedChannels.has(wildcard)) {
+          claimedChannels.add(wildcard)
+          channels.push(wildcard)
         }
       }
     }
@@ -1022,9 +1038,9 @@ function buildHistoryTargets(
 }
 
 /**
- * History-mode query bar (3-step workflow):
- * 1. Pick desired stations (across multiple FDSN / WaveServer sources)
- * 2. Pick start time & duration
+ * History-mode query bar (3-step time-first workflow):
+ * 1. Pick start time & duration (`HistoryTimePicker`)
+ * 2. Pick stations verified to have data in `[t0, t1]` (Map or List)
  * 3. Click Fetch
  */
 function HistoryQueryBar({
@@ -1042,16 +1058,28 @@ function HistoryQueryBar({
   const [historySources, setHistorySources] = useState<HistorySourceOption[]>(
     () => historySourcesOf(readSources())
   )
-  const [catalogs, setCatalogs] = useState<Map<string, HistorySourceCatalog>>(
-    () => new Map()
-  )
-  const [catalogLoading, setCatalogLoading] = useState(false)
+  const [availableCatalogs, setAvailableCatalogs] = useState<
+    Map<string, HistorySourceCatalog>
+  >(() => new Map())
+  const [listProbing, setListProbing] = useState(false)
+  const [probeRefreshToken, setProbeRefreshToken] = useState(0)
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerMode, setPickerMode] = useState<"list" | "map">(() => {
+    try {
+      return localStorage.getItem("qn.history.pickerMode.v2") === "list"
+        ? "list"
+        : "map"
+    } catch {
+      return "map"
+    }
+  })
   const [search, setSearch] = useState("")
+  const [searchJumpTargets, setSearchJumpTargets] = useState<
+    GlobalStationEntry[]
+  >([])
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
     () => new Set(readHistorySelection() ?? [])
   )
-  const hasSavedSelectionRef = useRef(readHistorySelection() !== null)
   const [spanS, setSpanS] = useState<number>(() => {
     if (initialT0 !== null && initialT1 !== null) {
       const diff = Math.round(initialT1 - initialT0)
@@ -1062,95 +1090,144 @@ function HistoryQueryBar({
     }
     return 600
   })
-  const [startValue, setStartValue] = useState<string>(() =>
-    epochToDateTimeLocal(
-      initialT0 !== null ? initialT0 : Math.floor(now()) - 690,
-      offsetSeconds
-    )
+  const [startEpoch, setStartEpoch] = useState<number>(() =>
+    initialT0 !== null
+      ? Math.floor(initialT0)
+      : Math.floor((now() - 900) / 10) * 10
   )
   const loading = history?.state === "loading"
   const autoFetched = useRef(false)
-  const catalogsLoadedRef = useRef(false)
 
-  const loadCatalogs = useCallback(
-    async (srcList: HistorySourceOption[]) => {
-      if (srcList.length === 0) {
-        setCatalogs(new Map())
-        catalogsLoadedRef.current = true
-        return
+  const clock = Math.floor(now())
+  const validStart = Number.isFinite(startEpoch) && startEpoch < clock
+  const queryTimeRange = validStart
+    ? {
+        t0: startEpoch,
+        t1: Math.min(clock, startEpoch + spanS),
       }
-      setCatalogLoading(true)
-      try {
-        const list = await engine.listHistoryStations(srcList)
-        const nextMap = new Map<string, HistorySourceCatalog>()
-        for (const item of list) {
-          nextMap.set(item.id, item)
-        }
-        setCatalogs(nextMap)
-        catalogsLoadedRef.current = true
+    : null
+  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
 
-        // Keep only still-valid saved selections; if the user has never picked
-        // before (or all saved keys disappeared), select every station from the
-        // first source that returned stations so Fetch works out of the box.
-        const validKeys = new Set<string>()
-        for (const src of srcList) {
-          const cat = nextMap.get(src.id)
-          if (!cat) {
-            continue
-          }
-          for (const st of cat.stations) {
-            validKeys.add(historyStationKey(src.id, st))
-          }
-        }
-        setSelectedKeys((prev) => {
-          const kept = [...prev].filter((k) => validKeys.has(k))
-          if (kept.length > 0 || hasSavedSelectionRef.current) {
-            return new Set(kept)
-          }
-          const initialKeys: string[] = []
-          const seenStas = new Set<string>()
-          for (const src of srcList) {
-            const cat = nextMap.get(src.id)
-            if (!cat) {
-              continue
-            }
-            for (const st of cat.stations) {
-              const code = stationCodeOf(st)
-              if (!seenStas.has(code)) {
-                seenStas.add(code)
-                initialKeys.push(historyStationKey(src.id, st))
-              }
-            }
-          }
-          return new Set(initialKeys)
-        })
-      } catch {
-        catalogsLoadedRef.current = true
-      } finally {
-        setCatalogLoading(false)
-      }
-    },
-    [engine]
-  )
-
+  // Clear previously probed availability whenever the time window changes.
   useEffect(() => {
-    void loadCatalogs(historySources)
-  }, [historySources, loadCatalogs])
+    setAvailableCatalogs(new Map())
+  }, [startEpoch, spanS])
 
-  // If opened from Auto mode with a specific [t0, t1] window, wait until
-  // station catalogs finish loading and fetch once using the selected targets.
+  // Global station search powers the map's "fly to station" jump chip.
+  useEffect(() => {
+    const trimmed = search.trim()
+    if (!pickerOpen || trimmed.length < 2) {
+      setSearchJumpTargets([])
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void engine
+        .searchGlobalStations(trimmed, 12)
+        .then((list) => {
+          if (!cancelled) {
+            setSearchJumpTargets(list)
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSearchJumpTargets([])
+          }
+        })
+    }, 120)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [engine, pickerOpen, search])
+
+  const mergeProbedResults = useCallback((results: HistorySourceCatalog[]) => {
+    setAvailableCatalogs((prev) => {
+      const next = new Map(prev)
+      for (const item of results) {
+        if (item.stations.length === 0) {
+          continue
+        }
+        const existing = next.get(item.id)
+        const byCode = new Map<string, Station>()
+        for (const st of existing?.stations ?? []) {
+          byCode.set(stationCodeOf(st), st)
+        }
+        for (const st of item.stations) {
+          byCode.set(stationCodeOf(st), st)
+        }
+        const list = [...byCode.values()].sort((a, b) =>
+          stationCodeOf(a).localeCompare(stationCodeOf(b))
+        )
+        next.set(item.id, {
+          id: item.id,
+          stations: list,
+          error: null,
+        })
+      }
+      return next
+    })
+  }, [])
+
+  // If the user opens the picker directly in List mode with no probed results
+  // yet for this time window, probe the default Taiwan + Ryukyu region once.
   useEffect(() => {
     if (
-      autoFetched.current ||
-      initialT0 === null ||
-      initialT1 === null ||
-      catalogLoading ||
-      !catalogsLoadedRef.current
+      !pickerOpen ||
+      pickerMode !== "list" ||
+      !queryTimeRange ||
+      availableCatalogs.size > 0 ||
+      historySources.length === 0
     ) {
       return
     }
+    let cancelled = false
+    setListProbing(true)
+    void engine
+      .probeHistoryRegion({
+        sources: historySources,
+        minLat: 19.0,
+        maxLat: 27.5,
+        minLon: 118.0,
+        maxLon: 126.2,
+        t0: queryTimeRange.t0,
+        t1: queryTimeRange.t1,
+      })
+      .then((results) => {
+        if (!cancelled) {
+          mergeProbedResults(results)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) {
+          setListProbing(false)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    availableCatalogs.size,
+    engine,
+    historySources,
+    mergeProbedResults,
+    pickerMode,
+    pickerOpen,
+    queryTimeRange,
+  ])
+
+  // Auto-fetch once when opened from Auto mode with a specific [t0, t1] window.
+  useEffect(() => {
+    if (autoFetched.current || initialT0 === null || initialT1 === null) {
+      return
+    }
     autoFetched.current = true
-    const targets = buildHistoryTargets(historySources, catalogs, selectedKeys)
+    const targets = buildHistoryTargets(
+      historySources,
+      availableCatalogs,
+      selectedKeys
+    )
     if (targets.length > 0) {
       void engine.fetchHistory(initialT0, initialT1, { targets }).catch(() => {})
     } else if (historySources.length > 0) {
@@ -1166,8 +1243,7 @@ function HistoryQueryBar({
         .catch(() => {})
     }
   }, [
-    catalogLoading,
-    catalogs,
+    availableCatalogs,
     engine,
     historySources,
     initialT0,
@@ -1177,7 +1253,7 @@ function HistoryQueryBar({
 
   useEffect(() => {
     if (history?.t0 !== null && history?.t0 !== undefined) {
-      setStartValue(epochToDateTimeLocal(history.t0, offsetSeconds))
+      setStartEpoch(Math.floor(history.t0))
       if (history.t1 !== null && history.t1 > history.t0) {
         const diff = Math.round(history.t1 - history.t0)
         if (HISTORY_SPANS.some((s) => s.secs === diff)) {
@@ -1185,10 +1261,9 @@ function HistoryQueryBar({
         }
       }
     }
-  }, [history?.t0, history?.t1, offsetSeconds])
+  }, [history?.t0, history?.t1])
 
   function updateSelection(next: Set<string>) {
-    hasSavedSelectionRef.current = true
     setSelectedKeys(next)
     writeHistorySelection([...next])
   }
@@ -1199,6 +1274,17 @@ function HistoryQueryBar({
       next.delete(key)
     } else {
       next.add(key)
+    }
+    updateSelection(next)
+  }
+
+  function batchSelectKeys(keys: string[]) {
+    if (keys.length === 0) {
+      return
+    }
+    const next = new Set(selectedKeys)
+    for (const k of keys) {
+      next.add(k)
     }
     updateSelection(next)
   }
@@ -1217,10 +1303,10 @@ function HistoryQueryBar({
     updateSelection(next)
   }
 
-  function selectAllStations() {
-    const next = new Set<string>()
+  function selectAllAvailable() {
+    const next = new Set(selectedKeys)
     for (const src of historySources) {
-      const cat = catalogs.get(src.id)
+      const cat = availableCatalogs.get(src.id)
       if (!cat) {
         continue
       }
@@ -1235,34 +1321,36 @@ function HistoryQueryBar({
     updateSelection(new Set())
   }
 
-  const targets = buildHistoryTargets(historySources, catalogs, selectedKeys)
+  function switchPickerMode(next: "list" | "map") {
+    setPickerMode(next)
+    try {
+      localStorage.setItem("qn.history.pickerMode.v2", next)
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  const targets = buildHistoryTargets(
+    historySources,
+    availableCatalogs,
+    selectedKeys
+  )
   const selectedStationCount = selectedKeys.size
   const selectedSourceCount = targets.length
-  const totalAvailableStations = historySources.reduce(
-    (sum, src) => sum + (catalogs.get(src.id)?.stations.length ?? 0),
-    0
-  )
-
-  const clock = Math.floor(now())
-  const parsedStart = dateTimeLocalToEpoch(startValue, offsetSeconds)
-  const invalidStart = parsedStart === null || parsedStart >= clock
-  const maxStart = epochToDateTimeLocal(clock, offsetSeconds)
-  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
 
   function submit() {
     const nowS = Math.floor(now())
-    const parsed = dateTimeLocalToEpoch(startValue, offsetSeconds)
-    if (parsed === null || !Number.isFinite(parsed) || parsed >= nowS) {
+    if (!Number.isFinite(startEpoch) || startEpoch >= nowS) {
       return
     }
-    const t0 = parsed
+    const t0 = startEpoch
     const t1 = Math.min(nowS, t0 + spanS)
     if (t1 <= t0) {
       return
     }
     const chosenTargets = buildHistoryTargets(
       historySources,
-      catalogs,
+      availableCatalogs,
       selectedKeys
     )
     if (chosenTargets.length === 0) {
@@ -1278,6 +1366,15 @@ function HistoryQueryBar({
 
   return (
     <div className="flex min-w-0 items-center gap-1.5">
+      <HistoryTimePicker
+        startEpoch={startEpoch}
+        spanS={spanS}
+        nowS={clock}
+        offsetSeconds={offsetSeconds}
+        tzLabel={tzLabel}
+        onChangeStart={setStartEpoch}
+        onChangeSpan={setSpanS}
+      />
       <Popover.Root
         open={pickerOpen}
         onOpenChange={(open) => {
@@ -1303,19 +1400,17 @@ function HistoryQueryBar({
               : "border-accent/60 text-accent"
           )}
         >
-          {catalogLoading ? (
+          {listProbing ? (
             <Spinner className="size-3 text-muted-foreground" />
           ) : (
             <RadioIcon className="size-3 text-muted-foreground" />
           )}
           <span className="font-mono text-[11px]">
-            {catalogLoading && totalAvailableStations === 0
-              ? t("history.stations_loading")
-              : selectedStationCount > 0
-                ? fill(t("history.stations_btn"), {
-                    n: String(selectedStationCount),
-                  })
-                : t("history.stations_none")}
+            {selectedStationCount > 0
+              ? fill(t("history.stations_btn"), {
+                  n: String(selectedStationCount),
+                })
+              : t("history.stations_none")}
           </span>
           <ChevronDownIcon className="size-3 text-muted-foreground" />
         </Popover.Trigger>
@@ -1327,9 +1422,51 @@ function HistoryQueryBar({
           >
             <Popover.Popup
               data-history-stations-popover
-              className="flex max-h-[70vh] w-[26rem] flex-col rounded-[4px] border bg-panel p-2.5 text-foreground shadow-lg outline-none"
+              data-picker-mode={pickerMode}
+              className={cn(
+                "flex max-h-[82vh] flex-col rounded-[4px] border bg-panel p-2.5 text-foreground shadow-lg outline-none transition-[width] duration-150",
+                pickerMode === "map" ? "w-[min(44rem,92vw)]" : "w-[26rem]"
+              )}
             >
               <div className="flex items-center gap-1.5">
+                <div
+                  role="group"
+                  aria-label={t("history.picker_mode")}
+                  className="inline-flex h-7 shrink-0 items-center rounded-[3px] border border-input bg-background p-0.5"
+                >
+                  <button
+                    type="button"
+                    data-ui="control"
+                    data-history-picker-mode="map"
+                    aria-pressed={pickerMode === "map"}
+                    onClick={() => switchPickerMode("map")}
+                    className={cn(
+                      "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                      pickerMode === "map"
+                        ? "bg-accent/20 font-medium text-accent shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    <MapIcon className="size-3" />
+                    <span>{t("history.picker_map")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-ui="control"
+                    data-history-picker-mode="list"
+                    aria-pressed={pickerMode === "list"}
+                    onClick={() => switchPickerMode("list")}
+                    className={cn(
+                      "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                      pickerMode === "list"
+                        ? "bg-raised font-medium text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    <ListIcon className="size-3" />
+                    <span>{t("history.picker_list")}</span>
+                  </button>
+                </div>
                 <input
                   type="text"
                   data-ui="control"
@@ -1343,29 +1480,32 @@ function HistoryQueryBar({
                   data-ui="control"
                   size="icon-xs"
                   variant="outline"
-                  disabled={catalogLoading}
+                  disabled={listProbing}
                   title={t("history.stations_refresh")}
                   onClick={() => {
                     const latest = historySourcesOf(readSources())
                     setHistorySources(latest)
-                    void loadCatalogs(latest)
+                    setAvailableCatalogs(new Map())
+                    setProbeRefreshToken((n) => n + 1)
                   }}
                 >
-                  {catalogLoading ? (
+                  {listProbing ? (
                     <Spinner className="size-3" />
                   ) : (
                     <RefreshCwIcon className="size-3" />
                   )}
                 </Button>
-                <Button
-                  data-ui="control"
-                  size="xs"
-                  variant="ghost"
-                  className="h-7 px-1.5 text-[11px]"
-                  onClick={selectAllStations}
-                >
-                  {t("history.stations_select_all")}
-                </Button>
+                {pickerMode === "list" ? (
+                  <Button
+                    data-ui="control"
+                    size="xs"
+                    variant="ghost"
+                    className="h-7 px-1.5 text-[11px]"
+                    onClick={selectAllAvailable}
+                  >
+                    {t("history.stations_select_all")}
+                  </Button>
+                ) : null}
                 <Button
                   data-ui="control"
                   size="xs"
@@ -1377,111 +1517,126 @@ function HistoryQueryBar({
                 </Button>
               </div>
 
-              <div className="mt-2 flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
-                {historySources.map((src) => {
-                  const cat = catalogs.get(src.id)
-                  const allStations = cat?.stations ?? []
-                  const filtered =
-                    query === ""
-                      ? allStations
-                      : allStations.filter((st) => {
-                          const hay = `${src.name} ${st.id.net}.${st.id.sta} ${st.name} ${st.channels.map((c) => c.cha).join(" ")}`.toLowerCase()
-                          return hay.includes(query)
-                        })
-                  const chosenInSource = allStations.filter((st) =>
-                    selectedKeys.has(historyStationKey(src.id, st))
-                  ).length
-                  const allInSourceChosen =
-                    allStations.length > 0 &&
-                    chosenInSource === allStations.length
-
-                  return (
-                    <div
-                      key={src.id}
-                      data-history-source-group={src.id}
-                      className="flex flex-col gap-1"
-                    >
-                      <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-1">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate text-[11px] font-medium text-foreground">
-                            {src.name}
-                          </span>
-                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                            {chosenInSource}/{allStations.length}
-                          </span>
-                        </div>
-                        {allStations.length > 0 ? (
-                          <button
-                            type="button"
-                            data-ui="control"
-                            className="shrink-0 cursor-pointer text-[10px] text-accent hover:underline"
-                            onClick={() => toggleSourceAll(src.id, allStations)}
-                          >
-                            {allInSourceChosen
-                              ? t("history.stations_clear")
-                              : t("history.stations_select_all")}
-                          </button>
-                        ) : null}
-                      </div>
-
-                      {cat?.error ? (
-                        <p className="px-1 text-[10px] text-danger">
-                          {cat.error}
-                        </p>
-                      ) : !cat && catalogLoading ? (
-                        <div className="flex items-center gap-1.5 px-1 py-1 text-[11px] text-muted-foreground">
-                          <Spinner className="size-3" />
-                          <span>{t("history.stations_loading")}</span>
-                        </div>
-                      ) : filtered.length === 0 ? (
-                        <p className="px-1 text-[10px] text-dim">
-                          {t("history.stations_empty")}
-                        </p>
-                      ) : (
-                        <div className="grid grid-cols-2 gap-1">
-                          {filtered.map((st) => {
-                            const key = historyStationKey(src.id, st)
-                            const checked = selectedKeys.has(key)
-                            return (
-                              <label
-                                key={key}
-                                data-history-station-item={key}
-                                className={cn(
-                                  "flex cursor-pointer items-center gap-1.5 rounded-[3px] border px-1.5 py-1 text-[11px] transition-colors",
-                                  checked
-                                    ? "border-accent/50 bg-accent/10 text-foreground"
-                                    : "border-border/50 bg-raised/30 text-muted-foreground hover:bg-raised/60 hover:text-foreground"
-                                )}
-                              >
-                                <input
-                                  type="checkbox"
-                                  data-ui="control"
-                                  checked={checked}
-                                  onChange={() => toggleStation(key)}
-                                  className="size-3 shrink-0 accent-[var(--accent)]"
-                                />
-                                <span className="min-w-0 flex-1 truncate">
-                                  <span className="font-mono font-medium text-foreground">
-                                    {stationCodeOf(st)}
-                                  </span>
-                                  {st.name ? (
-                                    <span className="ml-1 text-[10px] text-muted-foreground">
-                                      {st.name}
-                                    </span>
-                                  ) : null}
-                                </span>
-                                <span className="shrink-0 font-mono text-[9px] text-dim">
-                                  {st.channels.length}
-                                </span>
-                              </label>
-                            )
-                          })}
-                        </div>
-                      )}
+              {pickerMode === "map" ? (
+                <HistoryStationMap
+                  historySources={historySources}
+                  availableCatalogs={availableCatalogs}
+                  timeRange={queryTimeRange}
+                  selectedKeys={selectedKeys}
+                  search={search}
+                  searchJumpTargets={searchJumpTargets}
+                  probeRefreshToken={probeRefreshToken}
+                  onToggleStation={toggleStation}
+                  onBatchSelect={batchSelectKeys}
+                  onProbedRegion={mergeProbedResults}
+                />
+              ) : (
+                <div className="mt-2 flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
+                  {listProbing && availableCatalogs.size === 0 ? (
+                    <div className="flex items-center gap-1.5 px-1 py-2 text-[11px] text-muted-foreground">
+                      <Spinner className="size-3" />
+                      <span>{t("history.map_scanning")}</span>
                     </div>
-                  )
-                })}
-              </div>
+                  ) : (
+                    historySources.map((src) => {
+                      const cat = availableCatalogs.get(src.id)
+                      const allStations = cat?.stations ?? []
+                      const filtered =
+                        query === ""
+                          ? allStations
+                          : allStations.filter((st) => {
+                              const hay = `${src.name} ${st.id.net}.${st.id.sta} ${st.name} ${st.channels.map((c) => c.cha).join(" ")}`.toLowerCase()
+                              return hay.includes(query)
+                            })
+                      const chosenInSource = allStations.filter((st) =>
+                        selectedKeys.has(historyStationKey(src.id, st))
+                      ).length
+                      const allInSourceChosen =
+                        allStations.length > 0 &&
+                        chosenInSource === allStations.length
+
+                      return (
+                        <div
+                          key={src.id}
+                          data-history-source-group={src.id}
+                          className="flex flex-col gap-1"
+                        >
+                          <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-1">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate text-[11px] font-medium text-foreground">
+                                {src.name}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                {chosenInSource}/{allStations.length}
+                              </span>
+                            </div>
+                            {allStations.length > 0 ? (
+                              <button
+                                type="button"
+                                data-ui="control"
+                                className="shrink-0 cursor-pointer text-[10px] text-accent hover:underline"
+                                onClick={() =>
+                                  toggleSourceAll(src.id, allStations)
+                                }
+                              >
+                                {allInSourceChosen
+                                  ? t("history.stations_clear")
+                                  : t("history.stations_select_all")}
+                              </button>
+                            ) : null}
+                          </div>
+
+                          {filtered.length === 0 ? (
+                            <p className="px-1 text-[10px] text-dim">
+                              {t("history.stations_empty")}
+                            </p>
+                          ) : (
+                            <div className="grid grid-cols-2 gap-1">
+                              {filtered.map((st) => {
+                                const key = historyStationKey(src.id, st)
+                                const checked = selectedKeys.has(key)
+                                return (
+                                  <label
+                                    key={key}
+                                    data-history-station-item={key}
+                                    className={cn(
+                                      "flex cursor-pointer items-center gap-1.5 rounded-[3px] border px-1.5 py-1 text-[11px] transition-colors",
+                                      checked
+                                        ? "border-accent/50 bg-accent/10 text-foreground"
+                                        : "border-border/50 bg-raised/30 text-muted-foreground hover:bg-raised/60 hover:text-foreground"
+                                    )}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      data-ui="control"
+                                      checked={checked}
+                                      onChange={() => toggleStation(key)}
+                                      className="size-3 shrink-0 accent-[var(--accent)]"
+                                    />
+                                    <span className="min-w-0 flex-1 truncate">
+                                      <span className="font-mono font-medium text-foreground">
+                                        {stationCodeOf(st)}
+                                      </span>
+                                      {st.name ? (
+                                        <span className="ml-1 text-[10px] text-muted-foreground">
+                                          {st.name}
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[9px] text-dim">
+                                      {st.channels.length}
+                                    </span>
+                                  </label>
+                                )
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+              )}
 
               <div className="mt-2 flex items-center justify-between gap-2 border-t pt-2">
                 <span className="text-[10px] text-muted-foreground">
@@ -1503,48 +1658,12 @@ function HistoryQueryBar({
           </Popover.Positioner>
         </Popover.Portal>
       </Popover.Root>
-      <input
-        type="datetime-local"
-        step={1}
-        data-ui="control"
-        data-history-start
-        aria-label={t("history.start_time")}
-        aria-invalid={invalidStart}
-        title={`${t("history.start_time")} (${tzLabel})`}
-        value={startValue}
-        max={maxStart}
-        className={cn(
-          "h-[26px] rounded-[3px] border bg-background px-1.5 font-mono text-[11px] text-foreground outline-none focus-visible:border-accent",
-          invalidStart ? "border-danger" : "border-input"
-        )}
-        onChange={(ev) => setStartValue(ev.target.value)}
-        onKeyDown={(ev) => {
-          if (ev.key === "Enter") {
-            ev.preventDefault()
-            submit()
-          }
-        }}
-      />
-      <select
-        data-ui="control"
-        data-history-span
-        aria-label={t("history.duration")}
-        value={spanS}
-        onChange={(ev) => setSpanS(Number(ev.target.value))}
-        className="h-[26px] rounded-[3px] border border-input bg-panel px-2 text-[12px] text-foreground outline-none focus-visible:border-accent"
-      >
-        {HISTORY_SPANS.map((opt) => (
-          <option key={opt.secs} value={opt.secs}>
-            {t(opt.key)}
-          </option>
-        ))}
-      </select>
       <Button
         data-ui="control"
         data-history-fetch
         size="sm"
         variant={history?.state === "ready" ? "outline" : "default"}
-        disabled={loading || invalidStart || selectedStationCount === 0}
+        disabled={loading || !validStart || selectedStationCount === 0}
         className="h-[26px] shrink-0 gap-1.5 px-2.5 text-[12px] font-medium"
         onClick={submit}
       >

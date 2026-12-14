@@ -12,6 +12,7 @@ qn-mseed.workspace = true
 thiserror.workspace = true
 log.workspace = true
 ureq.workspace = true
+flate2.workspace = true
 quick-xml.workspace = true
 crossbeam-channel.workspace = true
 chrono.workspace = true

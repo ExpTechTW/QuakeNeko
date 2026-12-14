@@ -321,6 +321,51 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
                 qn_engine::list_history_stations(&sources, std::time::Duration::from_secs(20));
             serde_json::to_value(list).map_err(|err| err.to_string())
         }
+        "probe_history_region" => {
+            let sources: Vec<qn_engine::HistorySourceQuery> = argument(args, "sources")?;
+            let min_lat: f64 = argument(args, "minLat")?;
+            let max_lat: f64 = argument(args, "maxLat")?;
+            let min_lon: f64 = argument(args, "minLon")?;
+            let max_lon: f64 = argument(args, "maxLon")?;
+            let t0: f64 = argument(args, "t0")?;
+            let t1: f64 = argument(args, "t1")?;
+            let list = qn_engine::probe_history_region(
+                &sources,
+                min_lat,
+                max_lat,
+                min_lon,
+                max_lon,
+                t0,
+                t1,
+                std::time::Duration::from_secs(20),
+            );
+            serde_json::to_value(list).map_err(|err| err.to_string())
+        }
+        "search_global_stations" => {
+            let query: String = argument(args, "query")?;
+            let limit: Option<usize> = optional(args, "limit")?;
+            let list = qn_net::search_global_stations(&query, limit.unwrap_or(60).clamp(1, 200));
+            serde_json::to_value(list).map_err(|err| err.to_string())
+        }
+        "query_global_stations_in_bounds" => {
+            let min_lat: f64 = argument(args, "minLat")?;
+            let max_lat: f64 = argument(args, "maxLat")?;
+            let min_lon: f64 = argument(args, "minLon")?;
+            let max_lon: f64 = argument(args, "maxLon")?;
+            let include_retired: bool = optional(args, "includeRetired")?.unwrap_or(false);
+            let query: String = optional(args, "query")?.unwrap_or_default();
+            let limit: usize = optional(args, "limit")?.unwrap_or(600).clamp(1, 1500);
+            let list = qn_net::query_global_stations_in_bounds(
+                min_lat,
+                max_lat,
+                min_lon,
+                max_lon,
+                include_retired,
+                &query,
+                limit,
+            );
+            serde_json::to_value(list).map_err(|err| err.to_string())
+        }
         "fetch_history" => {
             let t0: f64 = argument(args, "t0")?;
             let t1: f64 = argument(args, "t1")?;
