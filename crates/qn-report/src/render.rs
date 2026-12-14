@@ -428,6 +428,20 @@ fn draw_basemap(pixmap: &mut Pixmap, map: &Basemap, view: &MapViewport, pal: &Pa
         }
     }
 
+    // 1b. Subtle coastline outline on global/East Asia land polygons.
+    if let Some(path) = build_border_path(&map.land, view) {
+        let mut paint = Paint::default();
+        paint.set_color(pal.county_border);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: 0.9,
+            line_join: LineJoin::Round,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
     // 2. Town boundaries (skipping tile clip seams)
     if let Some(path) = build_border_path(&map.towns, view) {
         let mut paint = Paint::default();

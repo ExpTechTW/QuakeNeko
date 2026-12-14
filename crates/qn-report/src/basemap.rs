@@ -384,5 +384,16 @@ mod tests {
             offshore.contains("海"),
             "expected offshore label: {offshore}"
         );
+        // Global land layer covers Japan / Hachijojima as well as East Asia.
+        let (hj_x, hj_y) = lonlat_to_world(139.81, 33.11);
+        let has_japan = map.land.iter().any(|ring| {
+            ring.iter().any(|p| {
+                (f64::from(p[0]) - hj_x).abs() < 800.0 && (f64::from(p[1]) - hj_y).abs() < 800.0
+            })
+        });
+        assert!(
+            has_japan,
+            "embedded basemap should include Hachijojima / Japan"
+        );
     }
 }
