@@ -311,10 +311,77 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
         "open_manual_window" => {
             Err("open_manual_window is only available in the desktop app".into())
         }
-        "open_manual_window" => {
-            Err("open_manual_window is only available in the desktop app".into())
-        }
         "open_file_window" => Err("open_file_window is only available in the desktop app".into()),
+        "open_history_window" => {
+            Err("open_history_window is only available in the desktop app".into())
+        }
+        "list_history_stations" => {
+            let sources: Vec<qn_engine::HistorySourceQuery> = argument(args, "sources")?;
+            let list =
+                qn_engine::list_history_stations(&sources, std::time::Duration::from_secs(20));
+            serde_json::to_value(list).map_err(|err| err.to_string())
+        }
+        "fetch_history" => {
+            let t0: f64 = argument(args, "t0")?;
+            let t1: f64 = argument(args, "t1")?;
+            let fdsn_url = args
+                .get("fdsnUrl")
+                .or_else(|| args.get("fdsn_url"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let protocol: Option<qn_engine::SourceProtocol> = args
+                .get("protocol")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|err| err.to_string())?;
+            let filter = args
+                .get("filter")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut targets: Vec<qn_engine::HistoryFetchTarget> = Vec::new();
+            if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+                for item in arr {
+                    let protocol: qn_engine::SourceProtocol = item
+                        .get("protocol")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|err| err.to_string())?
+                        .unwrap_or(qn_engine::SourceProtocol::Fdsn);
+                    let endpoint = item
+                        .get("endpoint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let filter = item
+                        .get("filter")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let mut channels = Vec::new();
+                    if let Some(chs) = item.get("channels").and_then(Value::as_array) {
+                        for c in chs {
+                            if let Some(raw) = c.as_str()
+                                && let Some(n) = qn_core::Nslc::parse(raw)
+                            {
+                                channels.push(n);
+                            }
+                        }
+                    }
+                    targets.push(qn_engine::HistoryFetchTarget {
+                        protocol,
+                        endpoint,
+                        filter,
+                        channels,
+                    });
+                }
+            }
+            let fallback = shell.stations_snapshot();
+            shell.fetch_history(fdsn_url, protocol, filter, t0, t1, targets, fallback)?;
+            Ok(Value::Null)
+        }
         "pick_mseed_files" => Err("pick_mseed_files is only available in the desktop app".into()),
         "import_mseed_paths" => {
             let paths: Vec<String> = argument(args, "paths")?;

@@ -740,7 +740,10 @@ export function SourcesSettingsSection() {
             {src.filter ? ` · ${src.filter}` : ""}
           </p>
           {live?.phase === "error" && live.detail ? (
-            <p className="mt-0.5 truncate text-[10px] text-danger">
+            <p
+              title={live.detail}
+              className="mt-0.5 truncate text-[10px] text-danger"
+            >
               {live.detail}
             </p>
           ) : null}

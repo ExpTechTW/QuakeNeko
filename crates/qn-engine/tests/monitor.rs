@@ -1661,6 +1661,7 @@ fn history_fetch_pulls_fdsn_waveforms_and_runs_autopick() {
         t1,
         channels: channels.clone(),
         fallback_stations: Vec::new(),
+        targets: Vec::new(),
     })
     .unwrap();
 

@@ -2050,3 +2050,112 @@ ET|TAO1|00|EHZ|24.9293|121.3168|81|0|0|-90|||||250|2026-12-14T01:55:16|\n",
 
     eng.shutdown();
 }
+
+#[test]
+fn history_lists_and_fetches_across_multiple_sources() {
+    let tao1 = Nslc::new("ET", "TAO1", "00", "SHZ");
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let now = 1_797_219_000.0_f64;
+    let t0 = now - 600.0;
+    let t1 = now - 300.0;
+
+    let tao_mseed = common::encode_traces(&[Trace::new(tao1.clone(), t0, 20.0, vec![5.0; 100])]);
+    let nacb_mseed = common::encode_traces(&[Trace::new(nacb.clone(), t0, 20.0, vec![7.0; 100])]);
+
+    let fdsn_a = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+ET|TAO1|00|SHZ|24.9293|121.3168|81|0|0|-90|AnyShake||||250|2026-12-14T01:55:16|\n",
+            )
+        } else {
+            HttpReply::bytes(200, "application/vnd.fdsn.mseed", tao_mseed.clone())
+        }
+    }));
+    let fdsn_b = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|Old|1.0E9|0.02|m/s|20.0|1998-01-01T00:00:00|2002-01-01T00:00:00\n\
+TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|Current|2.0E9|0.02|m/s|20.0|2020-01-01T00:00:00|\n",
+            )
+        } else {
+            HttpReply::bytes(200, "application/vnd.fdsn.mseed", nacb_mseed.clone())
+        }
+    }));
+
+    // 1. Discover stations concurrently across both sources (deduping retired epoch on TW.NACB).
+    let cats = qn_engine::list_history_stations(
+        &[
+            qn_engine::HistorySourceQuery {
+                id: "exptech".into(),
+                protocol: SourceProtocol::Fdsn,
+                endpoint: fdsn_a.url.clone(),
+                filter: String::new(),
+            },
+            qn_engine::HistorySourceQuery {
+                id: "earthscope".into(),
+                protocol: SourceProtocol::Fdsn,
+                endpoint: fdsn_b.url.clone(),
+                filter: "TW.*.*.BH?".into(),
+            },
+        ],
+        Duration::from_secs(5),
+    );
+    assert_eq!(cats.len(), 2);
+    assert_eq!(cats[0].stations.len(), 1);
+    assert_eq!(cats[0].stations[0].id, tao1.station_id());
+    assert_eq!(cats[1].stations.len(), 1);
+    assert_eq!(cats[1].stations[0].id, nacb.station_id());
+    assert_eq!(
+        cats[1].stations[0].channels.len(),
+        1,
+        "retired epoch should be deduplicated"
+    );
+
+    // 2. Fetch selected channels from BOTH sources in one FetchHistory command.
+    let eng = Engine::spawn(test_config(), clock(now));
+    eng.send(EngineCommand::FetchHistory {
+        fdsn_url: None,
+        protocol: None,
+        filter: None,
+        t0,
+        t1,
+        channels: Vec::new(),
+        targets: vec![
+            qn_engine::HistoryFetchTarget {
+                protocol: SourceProtocol::Fdsn,
+                endpoint: fdsn_a.url.clone(),
+                filter: String::new(),
+                channels: vec![tao1.clone()],
+            },
+            qn_engine::HistoryFetchTarget {
+                protocol: SourceProtocol::Fdsn,
+                endpoint: fdsn_b.url.clone(),
+                filter: String::new(),
+                channels: vec![nacb.clone()],
+            },
+        ],
+        fallback_stations: Vec::new(),
+    })
+    .unwrap();
+
+    let mut ready_channels = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::HistoryState(view)) =
+            eng.events().recv_timeout(Duration::from_millis(50))
+            && view.state == "ready"
+        {
+            ready_channels = view.channels;
+            break;
+        }
+    }
+    assert!(
+        ready_channels.contains(&tao1) && ready_channels.contains(&nacb),
+        "expected both multi-source channels in history ready state, got {ready_channels:?}"
+    );
+    eng.shutdown();
+}

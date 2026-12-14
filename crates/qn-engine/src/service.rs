@@ -321,6 +321,456 @@ pub struct SourceTestResult {
     pub detail: String,
 }
 
+/// Source descriptor used to discover queryable stations in History mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistorySourceQuery {
+    pub id: String,
+    #[serde(default)]
+    pub protocol: SourceProtocol,
+    pub endpoint: String,
+    #[serde(default)]
+    pub filter: String,
+}
+
+/// Discovered stations for one configured history source.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HistorySourceCatalog {
+    pub id: String,
+    pub stations: Vec<Station>,
+    pub error: Option<String>,
+}
+
+/// One source and its selected channels for a multi-source historical fetch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryFetchTarget {
+    #[serde(default)]
+    pub protocol: SourceProtocol,
+    pub endpoint: String,
+    #[serde(default)]
+    pub filter: String,
+    #[serde(default)]
+    pub channels: Vec<Nslc>,
+}
+
+fn keep_latest_station_epochs(mut stations: Vec<Station>, now: Epoch) -> Vec<Station> {
+    for st in &mut stations {
+        let mut by_key: BTreeMap<(String, String), ChannelInfo> = BTreeMap::new();
+        for ch in st.channels.drain(..) {
+            let key = (ch.loc.clone(), ch.cha.clone());
+            let ch_active = ch.active_at(now);
+            match by_key.get(&key) {
+                Some(prev) => {
+                    let prev_active = prev.active_at(now);
+                    let better = (ch_active && !prev_active)
+                        || (ch_active == prev_active && ch.start >= prev.start);
+                    if better {
+                        by_key.insert(key, ch);
+                    }
+                }
+                None => {
+                    by_key.insert(key, ch);
+                }
+            }
+        }
+        st.channels = by_key.into_values().collect();
+    }
+    stations.retain(|st| !st.channels.is_empty());
+    stations.sort_by(|a, b| a.id.cmp(&b.id));
+    stations
+}
+
+fn is_global_fdsn_archive(endpoint: &str) -> bool {
+    let lower = endpoint.to_ascii_lowercase();
+    const GLOBAL_HOSTS: &[&str] = &[
+        "earthscope.org",
+        "iris.edu",
+        "gfz-potsdam.de",
+        "gfz.de",
+        "ethz.ch",
+        "resif.fr",
+        "ingv.it",
+    ];
+    GLOBAL_HOSTS.iter().any(|h| lower.contains(h))
+}
+
+fn taiwan_broadband_station_query(now: Epoch) -> StationQuery {
+    StationQuery {
+        channel: Some("BH?,HH?".into()),
+        start: Some(now - 365.0 * 86_400.0),
+        area: Some(Area::Rect {
+            min_lat: 19.0,
+            max_lat: 27.0,
+            min_lon: 118.0,
+            max_lon: 125.0,
+        }),
+        ..StationQuery::default()
+    }
+}
+
+fn history_fdsn_queries(endpoint: &str, sf: &StreamFilter, now: Epoch) -> Vec<StationQuery> {
+    if !sf.is_empty() {
+        sf.to_station_queries()
+    } else if is_global_fdsn_archive(endpoint) {
+        vec![taiwan_broadband_station_query(now)]
+    } else {
+        vec![StationQuery::default()]
+    }
+}
+
+fn discover_one_history_source(
+    src: &HistorySourceQuery,
+    timeout: Duration,
+    now: Epoch,
+) -> HistorySourceCatalog {
+    let endpoint = src.endpoint.trim();
+    if endpoint.is_empty() {
+        return HistorySourceCatalog {
+            id: src.id.clone(),
+            stations: Vec::new(),
+            error: Some("empty endpoint".into()),
+        };
+    }
+    let sf = StreamFilter::parse(&src.filter);
+    match src.protocol {
+        SourceProtocol::Winston | SourceProtocol::Earthworm => {
+            let client = WaveServerClient::new(endpoint).with_timeout(timeout);
+            match client.menu() {
+                Ok(entries) => {
+                    let mut nslcs: Vec<Nslc> = entries
+                        .into_iter()
+                        .map(|e| e.nslc)
+                        .filter(|n| {
+                            if !sf.is_empty() {
+                                sf.matches(n)
+                            } else {
+                                is_broadband_or_short(&n.cha)
+                            }
+                        })
+                        .collect();
+                    sort_unique(&mut nslcs);
+                    let hints = if src.protocol == SourceProtocol::Winston {
+                        client.winston_channels().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let stations = build_offline_stations(&nslcs, &HashMap::new(), &hints);
+                    HistorySourceCatalog {
+                        id: src.id.clone(),
+                        stations: keep_latest_station_epochs(stations, now),
+                        error: None,
+                    }
+                }
+                Err(err) => HistorySourceCatalog {
+                    id: src.id.clone(),
+                    stations: Vec::new(),
+                    error: Some(err.to_string()),
+                },
+            }
+        }
+        SourceProtocol::Fdsn | SourceProtocol::Seedlink => {
+            if let Err(err) = validate_http_base_url(endpoint) {
+                return HistorySourceCatalog {
+                    id: src.id.clone(),
+                    stations: Vec::new(),
+                    error: Some(err),
+                };
+            }
+            let client = FdsnClient::new(endpoint).with_timeout(timeout);
+            let mut by_id: BTreeMap<StationId, Station> = BTreeMap::new();
+            let mut last_err: Option<String> = None;
+            let queries = history_fdsn_queries(endpoint, &sf, now);
+            let mut batch: Vec<Result<Vec<Station>, qn_net::FdsnError>> = if queries.len() > 1 {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = queries
+                        .iter()
+                        .map(|q| scope.spawn(|| client.stations(q)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(qn_net::FdsnError::InvalidQuery("query panicked".into()))
+                            })
+                        })
+                        .collect()
+                })
+            } else {
+                queries.iter().map(|q| client.stations(q)).collect()
+            };
+            // If an unfiltered query against an unknown large FDSN hub timed out
+            // or exceeded the metadata cap, fall back to Taiwan-area broadband.
+            if sf.is_empty()
+                && !is_global_fdsn_archive(endpoint)
+                && batch.iter().all(Result::is_err)
+                && let Ok(fallback) = client.stations(&taiwan_broadband_station_query(now))
+            {
+                batch = vec![Ok(fallback)];
+            }
+            for res in batch {
+                match res {
+                    Ok(found) => {
+                        for mut st in found {
+                            if !sf.is_empty() {
+                                let id = st.id.clone();
+                                st.channels.retain(|ch| {
+                                    sf.matches(&Nslc::new(&id.net, &id.sta, &ch.loc, &ch.cha))
+                                });
+                            }
+                            if st.channels.is_empty() {
+                                continue;
+                            }
+                            by_id
+                                .entry(st.id.clone())
+                                .and_modify(|existing| {
+                                    if (!existing.lat.is_finite() || !existing.lon.is_finite())
+                                        && st.lat.is_finite()
+                                        && st.lon.is_finite()
+                                    {
+                                        existing.lat = st.lat;
+                                        existing.lon = st.lon;
+                                        existing.elev_m = st.elev_m;
+                                    }
+                                    if existing.name.is_empty() {
+                                        existing.name = st.name.clone();
+                                    }
+                                    existing.channels.extend(st.channels.clone());
+                                })
+                                .or_insert(st);
+                        }
+                    }
+                    Err(err) => last_err = Some(err.to_string()),
+                }
+            }
+            let stations = keep_latest_station_epochs(by_id.into_values().collect(), now);
+            let error = if stations.is_empty() { last_err } else { None };
+            HistorySourceCatalog {
+                id: src.id.clone(),
+                stations,
+                error,
+            }
+        }
+    }
+}
+
+/// Discovers available stations concurrently across all configured history
+/// sources so the History mode picker can select stations from multiple sources.
+pub fn list_history_stations(
+    sources: &[HistorySourceQuery],
+    timeout: Duration,
+) -> Vec<HistorySourceCatalog> {
+    let now = now_unix_secs() as f64;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .iter()
+            .map(|src| scope.spawn(move || discover_one_history_source(src, timeout, now)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| HistorySourceCatalog {
+                    id: String::new(),
+                    stations: Vec::new(),
+                    error: Some("station discovery panicked".into()),
+                })
+            })
+            .collect()
+    })
+}
+
+fn fetch_one_history_target(
+    target: &HistoryFetchTarget,
+    timeout: Duration,
+    t0: Epoch,
+    t1: Epoch,
+) -> (Result<Vec<Trace>, String>, Vec<Station>) {
+    const HISTORY_MARGIN_S: f64 = 30.0;
+    const FDSN_DATASELECT_CHUNK: usize = 6;
+
+    let endpoint = target.endpoint.trim();
+    if endpoint.is_empty() {
+        return (Err("empty history source endpoint".into()), Vec::new());
+    }
+    let sf = StreamFilter::parse(&target.filter);
+    match target.protocol {
+        SourceProtocol::Winston | SourceProtocol::Earthworm => {
+            let client = WaveServerClient::new(endpoint).with_timeout(timeout);
+            let list = if !target.channels.is_empty() {
+                target.channels.clone()
+            } else {
+                match client.menu() {
+                    Ok(entries) => {
+                        let mut found: Vec<Nslc> = entries
+                            .into_iter()
+                            .map(|e| e.nslc)
+                            .filter(|n| {
+                                if !sf.is_empty() {
+                                    sf.matches(n)
+                                } else {
+                                    is_broadband_or_short(&n.cha)
+                                }
+                            })
+                            .collect();
+                        sort_unique(&mut found);
+                        found.truncate(60);
+                        found
+                    }
+                    Err(_) => sf.exact_nslcs(),
+                }
+            };
+            let mut all = Vec::new();
+            let mut last_err = None;
+            for n in &list {
+                match client.get_raw(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S) {
+                    Ok(mut traces) => all.append(&mut traces),
+                    Err(err) => last_err = Some(err.to_string()),
+                }
+            }
+            let traces = if all.is_empty() {
+                match last_err {
+                    Some(err) => Err(err),
+                    None => Ok(all),
+                }
+            } else {
+                Ok(all)
+            };
+            let stations = if target.protocol == SourceProtocol::Winston {
+                client.winston_channels().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (traces, stations)
+        }
+        SourceProtocol::Fdsn | SourceProtocol::Seedlink => {
+            if let Err(err) = validate_http_base_url(endpoint) {
+                return (Err(err), Vec::new());
+            }
+            let client = FdsnClient::new(endpoint).with_timeout(timeout);
+            let mut stations = Vec::new();
+            let list = if !target.channels.is_empty() {
+                target.channels.clone()
+            } else {
+                let mut discovered = Vec::new();
+                let now = now_unix_secs() as f64;
+                let queries = history_fdsn_queries(endpoint, &sf, now);
+                for q in queries {
+                    if let Ok(found) = client.stations(&q) {
+                        let active = keep_latest_station_epochs(found, now);
+                        for st in &active {
+                            for ch in &st.channels {
+                                let n = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
+                                if sf.is_empty() || sf.matches(&n) {
+                                    discovered.push(n);
+                                }
+                            }
+                        }
+                        stations.extend(active);
+                    }
+                }
+                if discovered.is_empty() {
+                    discovered = if !sf.is_empty() {
+                        sf.exact_nslcs()
+                    } else {
+                        taiwan_fallback_streams()
+                    };
+                }
+                sort_unique(&mut discovered);
+                discovered.truncate(120);
+                discovered
+            };
+            let reqs: Vec<DataRequest> = list
+                .iter()
+                .map(|n| DataRequest::from_nslc(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S))
+                .collect();
+            let mut all_traces = Vec::new();
+            let mut last_err = None;
+            for chunk in reqs.chunks(FDSN_DATASELECT_CHUNK) {
+                match client.dataselect(chunk) {
+                    Ok(mut traces) => all_traces.append(&mut traces),
+                    Err(err) => last_err = Some(err.to_string()),
+                }
+            }
+            let traces = if all_traces.is_empty() {
+                match last_err {
+                    Some(err) => Err(err),
+                    None => Ok(all_traces),
+                }
+            } else {
+                Ok(all_traces)
+            };
+            if stations.is_empty()
+                && let Some(q) = station_query_for(&list)
+            {
+                let now = now_unix_secs() as f64;
+                stations = keep_latest_station_epochs(client.stations(&q).unwrap_or_default(), now);
+            }
+            (traces, stations)
+        }
+    }
+}
+
+fn fetch_history_targets(
+    targets: &[HistoryFetchTarget],
+    timeout: Duration,
+    t0: Epoch,
+    t1: Epoch,
+) -> (Result<Vec<Trace>, String>, Vec<Station>) {
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|target| scope.spawn(move || fetch_one_history_target(target, timeout, t0, t1)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| (Err("history fetch panicked".into()), Vec::new()))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut all_traces = Vec::new();
+    let mut stations_by_id: BTreeMap<StationId, Station> = BTreeMap::new();
+    let mut errors = Vec::new();
+    for (res, stas) in results {
+        match res {
+            Ok(mut list) => all_traces.append(&mut list),
+            Err(err) => errors.push(err),
+        }
+        for st in stas {
+            stations_by_id
+                .entry(st.id.clone())
+                .and_modify(|existing| {
+                    if (!existing.lat.is_finite() || !existing.lon.is_finite())
+                        && st.lat.is_finite()
+                        && st.lon.is_finite()
+                    {
+                        existing.lat = st.lat;
+                        existing.lon = st.lon;
+                        existing.elev_m = st.elev_m;
+                    }
+                    if existing.name.is_empty() {
+                        existing.name = st.name.clone();
+                    }
+                    for ch in &st.channels {
+                        if !existing
+                            .channels
+                            .iter()
+                            .any(|c| c.loc == ch.loc && c.cha == ch.cha)
+                        {
+                            existing.channels.push(ch.clone());
+                        }
+                    }
+                })
+                .or_insert(st);
+        }
+    }
+    let traces = if all_traces.is_empty() && !errors.is_empty() {
+        Err(errors.join("; "))
+    } else {
+        Ok(all_traces)
+    };
+    (traces, stations_by_id.into_values().collect())
+}
+
 fn validate_http_base_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -891,8 +1341,8 @@ pub enum EngineCommand {
         append: bool,
         fallback_stations: Vec<Station>,
     },
-    /// Fetch historical 3-C waveforms from an FDSN / Winston / Earthworm server
-    /// for `[t0, t1]` (up to 6 hours) in History mode, without opening a live stream.
+    /// Fetch historical 3-C waveforms from one or more FDSN / Winston /
+    /// Earthworm sources for `[t0, t1]` (up to 6 hours) in History mode.
     FetchHistory {
         fdsn_url: Option<String>,
         protocol: Option<SourceProtocol>,
@@ -900,6 +1350,7 @@ pub enum EngineCommand {
         t0: Epoch,
         t1: Epoch,
         channels: Vec<Nslc>,
+        targets: Vec<HistoryFetchTarget>,
         fallback_stations: Vec<Station>,
     },
     Shutdown,
@@ -1466,13 +1917,10 @@ enum Job {
     },
     HistoryFetch {
         seq: u64,
-        protocol: SourceProtocol,
-        endpoint: String,
-        filter: String,
+        targets: Vec<HistoryFetchTarget>,
         timeout: Duration,
         t0: Epoch,
         t1: Epoch,
-        channels: Vec<Nslc>,
         fallback_stations: Vec<Station>,
     },
 }
@@ -2211,129 +2659,20 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
             },
             Job::HistoryFetch {
                 seq,
-                protocol,
-                endpoint,
-                filter,
+                targets,
                 timeout,
                 t0,
                 t1,
-                channels,
                 fallback_stations,
             } => {
-                const HISTORY_MARGIN_S: f64 = 30.0;
-                match protocol {
-                    SourceProtocol::Winston | SourceProtocol::Earthworm => {
-                        let client = WaveServerClient::new(&endpoint).with_timeout(timeout);
-                        let sf = StreamFilter::parse(&filter);
-                        let list = if !channels.is_empty() {
-                            channels
-                        } else {
-                            match client.menu() {
-                                Ok(entries) => {
-                                    let mut found: Vec<Nslc> = entries
-                                        .into_iter()
-                                        .map(|e| e.nslc)
-                                        .filter(|n| {
-                                            if !sf.is_empty() {
-                                                sf.matches(n)
-                                            } else {
-                                                is_broadband_or_short(&n.cha)
-                                            }
-                                        })
-                                        .collect();
-                                    sort_unique(&mut found);
-                                    found.truncate(60);
-                                    found
-                                }
-                                Err(_) => sf.exact_nslcs(),
-                            }
-                        };
-                        let mut all = Vec::new();
-                        let mut last_err = None;
-                        for n in &list {
-                            match client.get_raw(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S) {
-                                Ok(mut traces) => all.append(&mut traces),
-                                Err(err) => last_err = Some(err.to_string()),
-                            }
-                        }
-                        let traces = if all.is_empty() {
-                            match last_err {
-                                Some(err) => Err(err),
-                                None => Ok(all),
-                            }
-                        } else {
-                            Ok(all)
-                        };
-                        let stations = if protocol == SourceProtocol::Winston {
-                            client.winston_channels().unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        JobOut::HistoryFetch {
-                            seq,
-                            t0,
-                            t1,
-                            traces,
-                            stations,
-                            fallback_stations,
-                        }
-                    }
-                    SourceProtocol::Fdsn | SourceProtocol::Seedlink => {
-                        let client = FdsnClient::new(&endpoint).with_timeout(timeout);
-                        let sf = StreamFilter::parse(&filter);
-                        let mut stations = Vec::new();
-                        let list = if !channels.is_empty() {
-                            channels
-                        } else if !sf.is_empty() {
-                            let mut discovered = Vec::new();
-                            for q in sf.to_station_queries() {
-                                if let Ok(mut found) = client.stations(&q) {
-                                    for st in &found {
-                                        for ch in &st.channels {
-                                            let n =
-                                                Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
-                                            if sf.matches(&n) {
-                                                discovered.push(n);
-                                            }
-                                        }
-                                    }
-                                    stations.append(&mut found);
-                                }
-                            }
-                            if discovered.is_empty() {
-                                discovered = sf.exact_nslcs();
-                            }
-                            sort_unique(&mut discovered);
-                            discovered.truncate(60);
-                            discovered
-                        } else {
-                            taiwan_fallback_streams()
-                        };
-                        let reqs: Vec<DataRequest> = list
-                            .iter()
-                            .map(|n| {
-                                DataRequest::from_nslc(
-                                    n,
-                                    t0 - HISTORY_MARGIN_S,
-                                    t1 + HISTORY_MARGIN_S,
-                                )
-                            })
-                            .collect();
-                        let traces = client.dataselect(&reqs).map_err(|err| err.to_string());
-                        if stations.is_empty()
-                            && let Some(q) = station_query_for(&list)
-                        {
-                            stations = client.stations(&q).unwrap_or_default();
-                        }
-                        JobOut::HistoryFetch {
-                            seq,
-                            t0,
-                            t1,
-                            traces,
-                            stations,
-                            fallback_stations,
-                        }
-                    }
+                let (traces, stations) = fetch_history_targets(&targets, timeout, t0, t1);
+                JobOut::HistoryFetch {
+                    seq,
+                    t0,
+                    t1,
+                    traces,
+                    stations,
+                    fallback_stations,
                 }
             }
         };
@@ -2954,6 +3293,7 @@ impl Actor {
                 t0,
                 t1,
                 channels,
+                targets,
                 fallback_stations,
             } => self.fetch_history(
                 fdsn_url,
@@ -2962,6 +3302,7 @@ impl Actor {
                 t0,
                 t1,
                 channels,
+                targets,
                 fallback_stations,
             ),
             EngineCommand::Shutdown => self.quit = true,
@@ -3434,6 +3775,7 @@ impl Actor {
         t0: Epoch,
         t1: Epoch,
         channels: Vec<Nslc>,
+        targets: Vec<HistoryFetchTarget>,
         fallback_stations: Vec<Station>,
     ) {
         const HISTORY_MAX_S: f64 = 6.0 * 3600.0;
@@ -3467,11 +3809,21 @@ impl Actor {
         self.store.set_live(Vec::<Nslc>::new());
         self.abandon_job();
 
-        let protocol = protocol.unwrap_or(SourceProtocol::Fdsn);
-        let endpoint = fdsn_url
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| SourceConfig::taiwan().fdsn);
-        let filter = filter.unwrap_or_default();
+        let resolved_targets = if !targets.is_empty() {
+            targets
+        } else {
+            let protocol = protocol.unwrap_or(SourceProtocol::Fdsn);
+            let endpoint = fdsn_url
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| SourceConfig::taiwan().fdsn);
+            let filter = filter.unwrap_or_default();
+            vec![HistoryFetchTarget {
+                protocol,
+                endpoint,
+                filter,
+                channels,
+            }]
+        };
         let timeout = self.cfg.fdsn_timeout.max(Duration::from_secs(60));
 
         self.history_seq = self.history_seq.wrapping_add(1);
@@ -3488,13 +3840,10 @@ impl Actor {
             .jobs
             .send(Job::HistoryFetch {
                 seq,
-                protocol,
-                endpoint,
-                filter,
+                targets: resolved_targets,
                 timeout,
                 t0,
                 t1,
-                channels,
                 fallback_stations,
             })
             .is_err()

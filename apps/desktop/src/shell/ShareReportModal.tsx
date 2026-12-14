@@ -243,7 +243,7 @@ export function ShareReportModal({ waitAutoId }: { waitAutoId?: string }) {
                 data-ui="control"
                 className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-raised hover:text-foreground"
               >
-                {t("modal.close")}
+                {t("action.close")}
               </Dialog.Close>
             </div>
           </div>

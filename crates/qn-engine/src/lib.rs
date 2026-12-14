@@ -57,9 +57,10 @@ pub use workspace::{SAME_PICK_S, Workspace, WsEvent, WsPick};
 
 pub use service::{
     CatalogItem, CatalogView, ChannelLatency, DataSourceConfig, Engine, EngineClock, EngineCommand,
-    EngineConfig, EngineEvent, EngineHandle, EngineStopped, HistoryView, Inspect, LinkPhase,
-    LinkStats, ManualClock, MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, SourceProtocol,
-    SourceStatusView, SourceTestResult, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
+    EngineConfig, EngineEvent, EngineHandle, EngineStopped, HistoryFetchTarget,
+    HistorySourceCatalog, HistorySourceQuery, HistoryView, Inspect, LinkPhase, LinkStats,
+    ManualClock, MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, SourceProtocol, SourceStatusView,
+    SourceTestResult, is_taiwan_stream, list_history_stations, taiwan_bhz, taiwan_fallback_streams,
     test_source_connection,
 };
 pub use store::{

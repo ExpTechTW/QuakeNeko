@@ -3,6 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core"
 import type { Frame } from "./frame.ts"
 import type {
   DataSourceConfig,
+  HistorySourceOption,
   SourceProtocol,
   SourceStatusView,
   SourceTestResult,
@@ -10,10 +11,31 @@ import type {
 
 export type {
   DataSourceConfig,
+  HistorySourceOption,
   SourceProtocol,
   SourceStatusView,
   SourceTestResult,
 } from "./sources.ts"
+
+export interface HistorySourceCatalog {
+  id: string
+  stations: Station[]
+  error: string | null
+}
+
+export interface HistoryFetchTarget {
+  protocol: SourceProtocol
+  endpoint: string
+  filter?: string
+  channels: string[]
+}
+
+export interface HistoryFetchOptions {
+  fdsnUrl?: string
+  protocol?: SourceProtocol
+  filter?: string
+  targets?: HistoryFetchTarget[]
+}
 
 /** One NSLC, in the shape `ViewportSpec` deserializes. */
 export interface Nslc {
@@ -653,12 +675,13 @@ export interface EngineClient {
   }): Promise<void>
   openFileWindow(): Promise<void>
   openHistoryWindow(): Promise<void>
+  listHistoryStations(
+    sources: HistorySourceOption[]
+  ): Promise<HistorySourceCatalog[]>
   fetchHistory(
     t0: number,
     t1: number,
-    opts?:
-      | string
-      | { fdsnUrl?: string; protocol?: SourceProtocol; filter?: string }
+    opts?: string | HistoryFetchOptions
   ): Promise<void>
   pickMseedFiles(append?: boolean): Promise<number>
   importMseedPaths(paths: string[], append?: boolean): Promise<number>
@@ -806,12 +829,16 @@ export class TauriEngine implements EngineClient {
     await invoke("open_history_window")
   }
 
+  async listHistoryStations(
+    sources: HistorySourceOption[]
+  ): Promise<HistorySourceCatalog[]> {
+    return invoke<HistorySourceCatalog[]>("list_history_stations", { sources })
+  }
+
   fetchHistory(
     t0: number,
     t1: number,
-    opts?:
-      | string
-      | { fdsnUrl?: string; protocol?: SourceProtocol; filter?: string }
+    opts?: string | HistoryFetchOptions
   ): Promise<void> {
     const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
     return invoke("fetch_history", {
@@ -820,6 +847,7 @@ export class TauriEngine implements EngineClient {
       fdsnUrl: resolved.fdsnUrl ?? null,
       protocol: resolved.protocol ?? null,
       filter: resolved.filter ?? null,
+      targets: resolved.targets ?? null,
     })
   }
 
@@ -990,12 +1018,18 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
+  listHistoryStations(
+    sources: HistorySourceOption[]
+  ): Promise<HistorySourceCatalog[]> {
+    return Promise.resolve(
+      sources.map((s) => ({ id: s.id, stations: [], error: null }))
+    )
+  }
+
   fetchHistory(
     t0: number,
     t1: number,
-    opts?:
-      | string
-      | { fdsnUrl?: string; protocol?: SourceProtocol; filter?: string }
+    opts?: string | HistoryFetchOptions
   ): Promise<void> {
     const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
     this.historyFetches.push({

@@ -4,9 +4,11 @@ import type {
   EngineNotice,
   EventCommand,
   HelicorderSpec,
+  HistoryFetchOptions,
+  HistorySourceCatalog,
+  HistorySourceOption,
   MonitorCommand,
   ReportTheme,
-  SourceProtocol,
   SourceTestResult,
   ViewportSpec,
 } from "./client.ts"
@@ -245,12 +247,17 @@ export class BridgeEngine implements EngineClient {
     return this.call("open_history_window", {})
   }
 
+  async listHistoryStations(
+    sources: HistorySourceOption[]
+  ): Promise<HistorySourceCatalog[]> {
+    const value = await this.request("list_history_stations", { sources })
+    return Array.isArray(value) ? (value as HistorySourceCatalog[]) : []
+  }
+
   fetchHistory(
     t0: number,
     t1: number,
-    opts?:
-      | string
-      | { fdsnUrl?: string; protocol?: SourceProtocol; filter?: string }
+    opts?: string | HistoryFetchOptions
   ): Promise<void> {
     const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
     return this.call("fetch_history", {
@@ -259,6 +266,7 @@ export class BridgeEngine implements EngineClient {
       fdsnUrl: resolved.fdsnUrl ?? null,
       protocol: resolved.protocol ?? null,
       filter: resolved.filter ?? null,
+      targets: resolved.targets ?? null,
     })
   }
 

@@ -12,9 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
     DataSourceConfig, DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig,
-    EngineEvent, EngineHandle, ExportFormat, HelicorderSpec, LinkPhase, MonitorSettings,
-    PickMethod, RowKind, RowSpec, SourceConfig, SourceProtocol, SourceTestResult, TimeWindow,
-    ViewportSpec, decode_frame, taiwan_bhz, test_source_connection, validate_replay,
+    EngineEvent, EngineHandle, ExportFormat, HelicorderSpec, HistoryFetchTarget,
+    HistorySourceCatalog, HistorySourceQuery, LinkPhase, MonitorSettings, PickMethod, RowKind,
+    RowSpec, SourceConfig, SourceProtocol, SourceTestResult, TimeWindow, ViewportSpec,
+    decode_frame, list_history_stations as engine_list_history_stations, taiwan_bhz,
+    test_source_connection, validate_replay,
 };
 use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, FALLBACK_NTP, NetClock, NetClockHandle};
 use serde::Deserialize;
@@ -645,6 +647,7 @@ impl Shell {
         Ok(count)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fetch_history(
         &self,
         fdsn_url: Option<String>,
@@ -652,6 +655,7 @@ impl Shell {
         filter: Option<String>,
         t0: f64,
         t1: f64,
+        targets: Vec<HistoryFetchTarget>,
         fallback_stations: Vec<qn_core::Station>,
     ) -> Result<(), String> {
         self.send(EngineCommand::FetchHistory {
@@ -661,6 +665,7 @@ impl Shell {
             t0,
             t1,
             channels: Vec::new(),
+            targets,
             fallback_stations,
         })
     }
@@ -1922,6 +1927,7 @@ impl ShellHub {
         shell.load_mseed(paths, append, fallback)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_history(
         &self,
         label: &str,
@@ -1930,10 +1936,11 @@ impl ShellHub {
         filter: Option<String>,
         t0: f64,
         t1: f64,
+        targets: Vec<HistoryFetchTarget>,
     ) -> Result<(), String> {
         let shell = self.shell_for(label)?;
         let fallback = self.live.stations_snapshot();
-        shell.fetch_history(fdsn_url, protocol, filter, t0, t1, fallback)
+        shell.fetch_history(fdsn_url, protocol, filter, t0, t1, targets, fallback)
     }
 
     fn shutdown_all(&self) {
@@ -2362,7 +2369,53 @@ async fn open_history_window(
     open_manual_window(app, hub, Some("history".into()), None, None).await
 }
 
+#[derive(Deserialize)]
+struct HistoryTargetInput {
+    #[serde(default)]
+    protocol: SourceProtocol,
+    endpoint: String,
+    #[serde(default)]
+    filter: String,
+    #[serde(default)]
+    channels: Vec<String>,
+}
+
+fn parse_history_targets(
+    raw: Option<Vec<HistoryTargetInput>>,
+) -> Result<Vec<HistoryFetchTarget>, String> {
+    let Some(list) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let mut parsed = Vec::with_capacity(item.channels.len());
+        for ch in item.channels {
+            let n = Nslc::parse(&ch).ok_or_else(|| format!("invalid channel NSLC '{ch}'"))?;
+            parsed.push(n);
+        }
+        out.push(HistoryFetchTarget {
+            protocol: item.protocol,
+            endpoint: item.endpoint,
+            filter: item.filter,
+            channels: parsed,
+        });
+    }
+    Ok(out)
+}
+
 #[tauri::command]
+async fn list_history_stations(
+    sources: Vec<HistorySourceQuery>,
+) -> Result<Vec<HistorySourceCatalog>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        engine_list_history_stations(&sources, Duration::from_secs(20))
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn fetch_history(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
@@ -2371,8 +2424,18 @@ fn fetch_history(
     fdsn_url: Option<String>,
     protocol: Option<SourceProtocol>,
     filter: Option<String>,
+    targets: Option<Vec<HistoryTargetInput>>,
 ) -> Result<(), String> {
-    hub.fetch_history(window.label(), fdsn_url, protocol, filter, t0, t1)
+    let parsed_targets = parse_history_targets(targets)?;
+    hub.fetch_history(
+        window.label(),
+        fdsn_url,
+        protocol,
+        filter,
+        t0,
+        t1,
+        parsed_targets,
+    )
 }
 
 #[tauri::command]
@@ -2864,6 +2927,7 @@ pub fn run() {
             open_manual_window,
             open_file_window,
             open_history_window,
+            list_history_stations,
             fetch_history,
             pick_mseed_files,
             import_mseed_paths,
