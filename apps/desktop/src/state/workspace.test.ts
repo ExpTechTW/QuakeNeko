@@ -169,6 +169,29 @@ describe("rows", () => {
     expect(a.moveRow(moved, "X.X..Z", 1)).toBe(moved)
   })
 
+  it("reorderRow places a row at any target index and clamps out-of-bounds", () => {
+    let state = withRows("A.A..Z", "A.B..Z", "A.C..Z", "A.D..Z")
+    state = a.select(state, "A.A..Z", "only")
+    state = a.select(state, "A.D..Z", "toggle")
+    const down = a.reorderRow(state, "A.A..Z", 2)
+    expect(down.rows.map((r) => r.nslc)).toEqual([
+      "A.B..Z",
+      "A.C..Z",
+      "A.A..Z",
+      "A.D..Z",
+    ])
+    expect(down.selection).toEqual(["A.A..Z", "A.D..Z"])
+    const top = a.reorderRow(down, "A.D..Z", -5)
+    expect(top.rows.map((r) => r.nslc)).toEqual([
+      "A.D..Z",
+      "A.B..Z",
+      "A.C..Z",
+      "A.A..Z",
+    ])
+    expect(top.selection).toEqual(["A.D..Z", "A.A..Z"])
+    expect(a.reorderRow(top, "A.D..Z", 0)).toBe(top)
+  })
+
   it("setKind changes only the named rows", () => {
     const state = withRows("A.B..Z", "A.C..Z")
     const next = a.setKind(state, ["A.C..Z"], "spectra")

@@ -341,6 +341,18 @@ export function WaveStage({
   const [panning, setPanning] = useState(false)
   const [menu, setMenu] = useState<MenuTarget | null>(null)
   const [dbPopoverRow, setDbPopoverRow] = useState<string | null>(null)
+  const pendingDbPopoverRef = useRef<string | null>(null)
+  const dbPopoverGuardUntilRef = useRef(0)
+  const [rowDrag, setRowDrag] = useState<{
+    nslc: string
+    fromIndex: number
+    targetIndex: number
+    active: boolean
+    startY: number
+  } | null>(null)
+  const rowDragRef = useRef(rowDrag)
+  rowDragRef.current = rowDrag
+  const suppressRowClickRef = useRef(false)
   const [, setTick] = useState(0)
   const gesture = useRef<Gesture | null>(null)
   // The pick under the pointer: drawn highlighted, and the pick keys act on it.
@@ -929,7 +941,16 @@ export function WaveStage({
     }
   }
 
+  function openDbPopoverFor(nslc: string) {
+    dbPopoverGuardUntilRef.current = performance.now() + 180
+    setDbPopoverRow(nslc)
+  }
+
   function clickRow(nslc: string, mode: SelectMode) {
+    if (suppressRowClickRef.current) {
+      suppressRowClickRef.current = false
+      return
+    }
     if (mode === "only") {
       const current = store.getState().selection
       if (current.length === 1 && current[0] === nslc) {
@@ -947,7 +968,99 @@ export function WaveStage({
     actions.select(nslc, mode)
   }
 
+  function rowIndexAtClientY(clientY: number, rowCount: number): number {
+    const scroller = scrollerRef.current
+    if (!scroller || rowCount <= 0) {
+      return 0
+    }
+    const rect = scroller.getBoundingClientRect()
+    const relY = clientY - rect.top + scroller.scrollTop
+    return Math.max(0, Math.min(rowCount - 1, Math.floor(relY / rowPx)))
+  }
+
+  function onRowPointerDown(
+    down: ReactPointerEvent<HTMLDivElement>,
+    nslc: string,
+    index: number
+  ) {
+    if (down.button !== 0 || storeRows.length <= 1) {
+      return
+    }
+    if (
+      down.target instanceof Element &&
+      down.target.closest(
+        "[data-channel-spectro-db], [data-channel-spectro-db-menu]"
+      ) !== null
+    ) {
+      return
+    }
+    down.currentTarget.setPointerCapture(down.pointerId)
+    const next = {
+      nslc,
+      fromIndex: index,
+      targetIndex: index,
+      active: false,
+      startY: down.clientY,
+    }
+    rowDragRef.current = next
+    setRowDrag(next)
+  }
+
+  function onRowPointerMove(move: ReactPointerEvent<HTMLDivElement>) {
+    const cur = rowDragRef.current
+    if (!cur) {
+      return
+    }
+    const active = cur.active || Math.abs(move.clientY - cur.startY) >= 5
+    if (!active) {
+      return
+    }
+    const scroller = scrollerRef.current
+    if (scroller) {
+      const rect = scroller.getBoundingClientRect()
+      const edge = 36
+      if (move.clientY < rect.top + edge) {
+        scroller.scrollTop = Math.max(0, scroller.scrollTop - 12)
+      } else if (move.clientY > rect.bottom - edge) {
+        scroller.scrollTop += 12
+      }
+    }
+    const count = frame?.rows.length ?? storeRows.length
+    const targetIndex = rowIndexAtClientY(move.clientY, count)
+    if (cur.active && cur.targetIndex === targetIndex) {
+      return
+    }
+    const next = { ...cur, active: true, targetIndex }
+    rowDragRef.current = next
+    setRowDrag(next)
+  }
+
+  function finishRowDrag(
+    end: ReactPointerEvent<HTMLDivElement>,
+    commit: boolean
+  ) {
+    const cur = rowDragRef.current
+    if (!cur) {
+      return
+    }
+    if (end.currentTarget.hasPointerCapture(end.pointerId)) {
+      end.currentTarget.releasePointerCapture(end.pointerId)
+    }
+    rowDragRef.current = null
+    setRowDrag(null)
+    if (cur.active) {
+      suppressRowClickRef.current = true
+      setTimeout(() => {
+        suppressRowClickRef.current = false
+      }, 0)
+      if (commit && cur.targetIndex !== cur.fromIndex) {
+        actions.reorderRow(cur.nslc, cur.targetIndex)
+      }
+    }
+  }
+
   function onContextMenu(open: ContextMenuEvent) {
+    pendingDbPopoverRef.current = null
     setDbPopoverRow(null)
     const loc = locate(open.clientX, open.clientY)
     const inPlot =
@@ -1105,6 +1218,11 @@ export function WaveStage({
         onOpenChange={(open) => {
           if (!open) {
             releaseMenuPick()
+            const target = pendingDbPopoverRef.current
+            if (target) {
+              pendingDbPopoverRef.current = null
+              setTimeout(() => openDbPopoverFor(target), 0)
+            }
           }
         }}
       >
@@ -1145,22 +1263,39 @@ export function WaveStage({
                     stationById.get(stationOf(row.label))
                   )
                   const hasLocation = coords !== null
+                  const isDraggingThis =
+                    rowDrag?.active === true && rowDrag.nslc === row.label
                   return (
                     <div
-                      key={`${index}-${row.label}`}
+                      key={row.label}
                       role="button"
                       tabIndex={-1}
                       data-ui="control"
                       data-row={row.label}
                       data-selected={isSelected ? "true" : "false"}
+                      data-dragging={isDraggingThis ? "true" : undefined}
                       title={
                         failed && read.error ? read.error : t("wave.label_tip")
                       }
                       className={cn(
-                        "group absolute inset-x-0 flex cursor-default items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1 pl-1.5 select-none",
-                        isSelected ? "bg-raised" : "hover:bg-raised/40"
+                        "group absolute inset-x-0 flex items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1 pl-1.5 select-none",
+                        isDraggingThis
+                          ? "z-20 cursor-grabbing bg-raised/95 ring-1 ring-accent/70"
+                          : storeRows.length > 1
+                            ? isSelected
+                              ? "cursor-grab bg-raised"
+                              : "cursor-grab hover:bg-raised/40"
+                            : isSelected
+                              ? "cursor-default bg-raised"
+                              : "cursor-default hover:bg-raised/40"
                       )}
                       style={{ top: index * rowPx, height: rowPx }}
+                      onPointerDown={(down) =>
+                        onRowPointerDown(down, row.label, index)
+                      }
+                      onPointerMove={onRowPointerMove}
+                      onPointerUp={(up) => finishRowDrag(up, true)}
+                      onPointerCancel={(cancel) => finishRowDrag(cancel, false)}
                       onClick={(click) =>
                         clickRow(row.label, selectMode(click))
                       }
@@ -1235,7 +1370,13 @@ export function WaveStage({
                           globalRange={spectroDb}
                           customRange={channelSpectroDb[row.label]}
                           open={dbPopoverRow === row.label}
-                          onOpenChange={(nextOpen) =>
+                          onOpenChange={(nextOpen) => {
+                            if (
+                              !nextOpen &&
+                              performance.now() < dbPopoverGuardUntilRef.current
+                            ) {
+                              return
+                            }
                             setDbPopoverRow((cur) =>
                               nextOpen
                                 ? row.label
@@ -1243,12 +1384,27 @@ export function WaveStage({
                                   ? null
                                   : cur
                             )
-                          }
+                          }}
                         />
                       ) : null}
                     </div>
                   )
                 })}
+                {rowDrag?.active && rowDrag.targetIndex !== rowDrag.fromIndex ? (
+                  <div
+                    data-row-drop-line
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 z-30 h-[2px] bg-accent shadow-[0_0_6px_var(--accent)]"
+                    style={{
+                      top:
+                        (rowDrag.targetIndex > rowDrag.fromIndex
+                          ? rowDrag.targetIndex + 1
+                          : rowDrag.targetIndex) *
+                          rowPx -
+                        1,
+                    }}
+                  />
+                ) : null}
               </div>
               <div
                 ref={plotRef}
@@ -1296,6 +1452,20 @@ export function WaveStage({
                     onWidth={onWidth}
                   />
                 </div>
+                {rowDrag?.active && rowDrag.targetIndex !== rowDrag.fromIndex ? (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 z-30 h-[2px] bg-accent/80 shadow-[0_0_6px_var(--accent)]"
+                    style={{
+                      top:
+                        (rowDrag.targetIndex > rowDrag.fromIndex
+                          ? rowDrag.targetIndex + 1
+                          : rowDrag.targetIndex) *
+                          rowPx -
+                        1,
+                    }}
+                  />
+                ) : null}
                 {reads
                   .slice(range.first, range.last + 1)
                   .map((read, offset) => {
@@ -1533,8 +1703,7 @@ export function WaveStage({
                       data-menu="spectro-db"
                       className={ITEM}
                       onClick={() => {
-                        const target = menu.nslc
-                        requestAnimationFrame(() => setDbPopoverRow(target))
+                        pendingDbPopoverRef.current = menu.nslc
                       }}
                     >
                       <span>{t("wave.spectro_db_channel_menu")}</span>

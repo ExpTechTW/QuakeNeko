@@ -553,7 +553,20 @@ function moveRow(
   if (from < 0) {
     return state
   }
-  const to = Math.min(state.rows.length - 1, Math.max(0, from + delta))
+  return reorderRow(state, nslc, from + delta)
+}
+
+/** Moves a row directly to `targetIndex` (clamped to `[0, rows.length - 1]`). */
+function reorderRow(
+  state: WorkspaceState,
+  nslc: string,
+  targetIndex: number
+): WorkspaceState {
+  const from = state.rows.findIndex((row) => row.nslc === nslc)
+  if (from < 0) {
+    return state
+  }
+  const to = Math.min(state.rows.length - 1, Math.max(0, targetIndex))
   if (to === from) {
     return state
   }
@@ -1143,6 +1156,7 @@ export const actions = {
   removeRows,
   toggleRows,
   moveRow,
+  reorderRow,
   setKind,
   setAllKind,
   enterEventRows,
