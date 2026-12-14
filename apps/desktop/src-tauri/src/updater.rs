@@ -119,7 +119,12 @@ async fn check_and_stage(
         .await;
     let update = match checked {
         Ok(update) => update,
-        Err(tauri_plugin_updater::Error::ReleaseNotFound) => None,
+        // Every endpoint answered, none with a manifest: nothing has been
+        // published on this channel yet. Not an error to show anyone.
+        Err(tauri_plugin_updater::Error::ReleaseNotFound) => {
+            log::debug!("updater: nothing published on this channel yet");
+            None
+        }
         Err(e) => {
             log::warn!("updater: check failed: {e}");
             return Err(e.to_string());
