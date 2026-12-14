@@ -7,7 +7,9 @@
 use crate::{stationxml, text};
 use qn_core::time::format_fdsn;
 use qn_core::{Epoch, Nslc, Station, Trace};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// EarthScope (formerly IRIS DMC) web services — the default.
@@ -25,6 +27,37 @@ const DATA_LIMIT: u64 = 2 << 30;
 const META_LIMIT: u64 = 200 << 20;
 /// Longest server message kept in [`FdsnError::Http`].
 const MAX_MESSAGE: usize = 2000;
+/// Maximum cached ETag entries kept per [`FdsnClient`] instance.
+const ETAG_CACHE_CAP: usize = 256;
+/// Maximum response body size cached for `If-None-Match` / `304 Not Modified`.
+const ETAG_MAX_BODY: usize = 16 << 20;
+
+#[derive(Default, Debug)]
+struct EtagCache {
+    entries: HashMap<String, (String, Vec<u8>)>,
+    order: VecDeque<String>,
+}
+
+impl EtagCache {
+    fn get(&self, key: &str) -> Option<(String, Vec<u8>)> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, etag: String, body: Vec<u8>) {
+        if etag.is_empty() || body.len() > ETAG_MAX_BODY {
+            return;
+        }
+        if !self.entries.contains_key(&key) {
+            if self.order.len() >= ETAG_CACHE_CAP
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, (etag, body));
+    }
+}
 
 /// Errors from the FDSN clients and parsers.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -357,6 +390,7 @@ pub struct FdsnClient {
     base: String,
     timeout: Duration,
     agent: ureq::Agent,
+    etags: Arc<Mutex<EtagCache>>,
 }
 
 fn make_agent(timeout: Duration) -> ureq::Agent {
@@ -376,6 +410,7 @@ impl FdsnClient {
             base: base_url.trim().trim_end_matches('/').to_string(),
             timeout,
             agent: make_agent(timeout),
+            etags: Arc::new(Mutex::new(EtagCache::default())),
         }
     }
 
@@ -386,6 +421,14 @@ impl FdsnClient {
             timeout,
             ..self
         }
+    }
+
+    /// Clears all cached `ETag` entries so subsequent requests fetch fresh
+    /// payloads instead of reusing `304 Not Modified` responses.
+    pub fn clear_etag_cache(&self) {
+        let mut cache = self.etags.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.clear();
+        cache.order.clear();
     }
 
     /// The base URL, without a trailing slash.
@@ -488,12 +531,31 @@ impl FdsnClient {
                 )));
             }
         }
-        let resp = self
+        let url = self.dataselect_url();
+        let body = dataselect_body(reqs);
+        let cache_key = format!("POST:{url}\n{body}");
+        let cached = self
+            .etags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key);
+        let mut req = self
             .agent
-            .post(&self.dataselect_url())
-            .header("Content-Type", "text/plain")
-            .send(dataselect_body(reqs));
-        Ok(finish(resp, DATA_LIMIT)?.unwrap_or_default())
+            .post(&url)
+            .header("Accept-Encoding", "gzip")
+            .header("Content-Type", "text/plain");
+        if let Some((ref etag, _)) = cached {
+            req = req.header("If-None-Match", etag);
+        }
+        let resp = req.send(&body);
+        Ok(finish(
+            resp,
+            DATA_LIMIT,
+            &self.etags,
+            cache_key,
+            cached.map(|(_, b)| b),
+        )?
+        .unwrap_or_default())
     }
 
     /// Waveforms for a bulk request, decoded and merged per stream.
@@ -514,17 +576,58 @@ impl FdsnClient {
 
     fn get(&self, url: &str, limit: u64) -> Result<Option<Vec<u8>>, FdsnError> {
         log::debug!("GET {url}");
-        finish(self.agent.get(url).call(), limit)
+        let cache_key = format!("GET:{url}");
+        let cached = self
+            .etags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key);
+        let mut req = self.agent.get(url).header("Accept-Encoding", "gzip");
+        if let Some((ref etag, _)) = cached {
+            req = req.header("If-None-Match", etag);
+        }
+        finish(
+            req.call(),
+            limit,
+            &self.etags,
+            cache_key,
+            cached.map(|(_, b)| b),
+        )
     }
 }
 
 /// Status handling shared by GET and POST: `None` means "no data".
+/// Always records response `ETag` headers and resolves `304 Not Modified`
+/// from the client's ETag cache.
 fn finish(
     resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     limit: u64,
+    etags: &Mutex<EtagCache>,
+    cache_key: String,
+    cached_body: Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>, FdsnError> {
     let mut resp = resp.map_err(|e| FdsnError::Transport(e.to_string()))?;
     let status = resp.status().as_u16();
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if status == 304 {
+        if let Some(body) = cached_body {
+            if let Some(new_etag) = etag {
+                etags.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    cache_key,
+                    new_etag,
+                    body.clone(),
+                );
+            }
+            return Ok(Some(body));
+        }
+        return Ok(None);
+    }
     let body = resp
         .body_mut()
         .with_config()
@@ -532,7 +635,17 @@ fn finish(
         .read_to_vec()
         .map_err(|e| FdsnError::Transport(e.to_string()));
     match status {
-        200 => body.map(Some),
+        200 => {
+            let bytes = body?;
+            if let Some(tag) = etag {
+                etags.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    cache_key,
+                    tag,
+                    bytes.clone(),
+                );
+            }
+            Ok(Some(bytes))
+        }
         204 | 404 => Ok(None),
         _ => {
             let text = decode_text(body.unwrap_or_default());

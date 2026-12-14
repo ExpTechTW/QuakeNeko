@@ -91,11 +91,29 @@ impl TileLoader for DirLoader {
 
 /// Tiles over HTTP with an optional on-disk cache (fresh for [`CACHE_FRESH`];
 /// a stale copy is used when the network fails). Empty answers (404/204) are
-/// cached as empty files.
+/// cached as empty files. Every request sends `Accept-Encoding: gzip` and
+/// revalidates cached tiles with `If-None-Match` when an `ETag` is present.
 pub struct HttpLoader {
     agent: ureq::Agent,
     cache_dir: Option<PathBuf>,
+    mem_etags: Mutex<HashMap<String, (String, Vec<u8>)>>,
     attempts: u32,
+}
+
+enum TileResponse {
+    Body {
+        bytes: Option<Vec<u8>>,
+        etag: Option<String>,
+    },
+    NotModified {
+        etag: Option<String>,
+    },
+}
+
+fn etag_sidecar(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".etag");
+    PathBuf::from(os)
 }
 
 impl HttpLoader {
@@ -110,31 +128,49 @@ impl HttpLoader {
         Self {
             agent,
             cache_dir,
+            mem_etags: Mutex::new(HashMap::new()),
             attempts: 3,
         }
     }
 
-    fn get(&self, url: &str) -> Result<Option<Vec<u8>>, FetchError> {
-        let mut resp = self
-            .agent
-            .get(url)
+    fn get(&self, url: &str, if_none_match: Option<&str>) -> Result<TileResponse, FetchError> {
+        let mut req = self.agent.get(url).header("Accept-Encoding", "gzip");
+        if let Some(tag) = if_none_match {
+            req = req.header("If-None-Match", tag);
+        }
+        let mut resp = req
             .call()
             .map_err(|e| FetchError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         match status {
             200 => resp
                 .body_mut()
                 .with_config()
                 .limit(MAX_BODY)
                 .read_to_vec()
-                .map(|b| (!b.is_empty()).then_some(b))
+                .map(|b| TileResponse::Body {
+                    bytes: (!b.is_empty()).then_some(b),
+                    etag,
+                })
                 .map_err(|e| FetchError::Transport(e.to_string())),
-            204 | 404 => Ok(None),
+            304 => Ok(TileResponse::NotModified { etag }),
+            204 | 404 => Ok(TileResponse::Body { bytes: None, etag }),
             code => Err(FetchError::Http(code)),
         }
     }
 
-    fn get_with_retry(&self, url: &str) -> Result<Option<Vec<u8>>, FetchError> {
+    fn get_with_retry(
+        &self,
+        url: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<TileResponse, FetchError> {
         let mut delay = Duration::from_millis(400);
         let mut last = FetchError::Transport("no attempt".into());
         for attempt in 0..self.attempts.max(1) {
@@ -142,7 +178,7 @@ impl HttpLoader {
                 std::thread::sleep(delay);
                 delay *= 2;
             }
-            match self.get(url) {
+            match self.get(url, if_none_match) {
                 Ok(v) => return Ok(v),
                 Err(e) if e.transient() => last = e,
                 Err(e) => return Err(e),
@@ -165,8 +201,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 impl TileLoader for HttpLoader {
     fn load(&self, source: Source, id: TileId) -> Result<Option<Vec<u8>>, FetchError> {
+        let url = source.url(id);
         let cached = self.cache_dir.as_ref().map(|d| tile_path(d, source, id));
         let mut stale = None;
+        let mut saved_etag = None;
         if let Some(path) = &cached
             && let Ok(meta) = std::fs::metadata(path)
         {
@@ -180,14 +218,45 @@ impl TileLoader for HttpLoader {
                     return Ok((!bytes.is_empty()).then_some(bytes));
                 }
                 stale = Some(bytes);
+                saved_etag = std::fs::read_to_string(etag_sidecar(path))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
             }
+        } else if cached.is_none()
+            && let Some((tag, bytes)) = self.mem_etags.lock().get(&url).cloned()
+        {
+            saved_etag = Some(tag);
+            stale = Some(bytes);
         }
-        match self.get_with_retry(&source.url(id)) {
-            Ok(body) => {
-                if let Some(path) = &cached
-                    && let Err(e) = write_atomic(path, body.as_deref().unwrap_or(&[]))
+        match self.get_with_retry(&url, saved_etag.as_deref()) {
+            Ok(TileResponse::NotModified { etag }) => {
+                if let Some(path) = &cached {
+                    if let Some(bytes) = &stale {
+                        let _ = write_atomic(path, bytes);
+                    }
+                    if let Some(tag) = etag {
+                        let _ = write_atomic(&etag_sidecar(path), tag.as_bytes());
+                    }
+                } else if let Some(tag) = etag
+                    && let Some(bytes) = &stale
                 {
-                    log::debug!("map cache write {} failed: {e}", path.display());
+                    self.mem_etags.lock().insert(url, (tag, bytes.clone()));
+                }
+                Ok(stale.and_then(|b| (!b.is_empty()).then_some(b)))
+            }
+            Ok(TileResponse::Body { bytes: body, etag }) => {
+                if let Some(path) = &cached {
+                    if let Err(e) = write_atomic(path, body.as_deref().unwrap_or(&[])) {
+                        log::debug!("map cache write {} failed: {e}", path.display());
+                    }
+                    if let Some(tag) = etag {
+                        let _ = write_atomic(&etag_sidecar(path), tag.as_bytes());
+                    }
+                } else if let Some(tag) = etag
+                    && let Some(bytes) = &body
+                {
+                    self.mem_etags.lock().insert(url, (tag, bytes.clone()));
                 }
                 Ok(body)
             }

@@ -67,10 +67,16 @@ impl Grouper {
         let key = (net.to_string(), sta.to_string());
         let i = match self.index.get(&key) {
             Some(&i) => {
-                if start > self.latest[i] {
-                    let s = &mut self.stations[i];
+                let s = &mut self.stations[i];
+                let existing_finite = s.lat.is_finite() && s.lon.is_finite();
+                let incoming_finite = coords.0.is_finite() && coords.1.is_finite();
+                if (start > self.latest[i] && (incoming_finite || !existing_finite))
+                    || (!existing_finite && incoming_finite)
+                {
                     (s.lat, s.lon, s.elev_m) = coords;
-                    self.latest[i] = start;
+                    if start > self.latest[i] {
+                        self.latest[i] = start;
+                    }
                 }
                 i
             }
@@ -103,8 +109,8 @@ pub fn parse_station_text(text: &str) -> Result<Vec<Station>, FdsnError> {
         match f.len() {
             17 => {
                 let coords = (
-                    num(line, "latitude", f[4])?,
-                    num(line, "longitude", f[5])?,
+                    opt_num(line, "latitude", f[4])?.unwrap_or(f64::NAN),
+                    opt_num(line, "longitude", f[5])?.unwrap_or(f64::NAN),
                     opt_num(line, "elevation", f[6])?.unwrap_or(0.0),
                 );
                 let start = opt_time(line, "start time", f[15])?;
@@ -135,8 +141,8 @@ pub fn parse_station_text(text: &str) -> Result<Vec<Station>, FdsnError> {
             }
             8 => {
                 let coords = (
-                    num(line, "latitude", f[2])?,
-                    num(line, "longitude", f[3])?,
+                    opt_num(line, "latitude", f[2])?.unwrap_or(f64::NAN),
+                    opt_num(line, "longitude", f[3])?.unwrap_or(f64::NAN),
                     opt_num(line, "elevation", f[4])?.unwrap_or(0.0),
                 );
                 let start = opt_time(line, "start time", f[6])?;
@@ -230,6 +236,19 @@ mod tests {
         );
         assert_eq!(n.units, ResponseUnits::Velocity);
         assert_eq!(n.end, qn_core::time::parse("2010-01-01T00:00:00"));
+    }
+
+    #[test]
+    fn channel_rows_allow_empty_coordinates_without_dropping_located_stations() {
+        let t = "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+                 IU|GUMO|00|BHZ|||||||||||40|2026-12-14T02:34:26.494500|\n\
+                 XX|TAO1|00|EHZ|24.9293|121.3168|81|0|0|-90|||||250|2026-12-14T02:34:28.392000|\n";
+        let s = parse_station_text(t).unwrap();
+        assert_eq!(s.len(), 2);
+        assert!(s[0].lat.is_nan() && s[0].lon.is_nan());
+        assert_eq!(s[1].id.to_string(), "XX.TAO1");
+        assert_eq!((s[1].lat, s[1].lon, s[1].elev_m), (24.9293, 121.3168, 81.0));
+        assert_eq!(s[1].channels[0].rate, 250.0);
     }
 
     #[test]

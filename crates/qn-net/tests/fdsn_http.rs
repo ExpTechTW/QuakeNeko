@@ -365,6 +365,83 @@ fn invalid_queries_are_not_sent() {
     }
 }
 
+#[test]
+fn sends_gzip_and_revalidates_etag_with_304() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let body = fixture("fdsn/station_channel.txt");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_body = body.clone();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let head = String::from_utf8_lossy(&raw).to_string();
+            seen.push(head);
+            if idx == 0 {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nETag: \"stations-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.write_all(&server_body).unwrap();
+            } else {
+                let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"stations-v1\"\r\nConnection: close\r\n\r\n";
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            stream.flush().unwrap();
+        }
+        seen
+    });
+
+    let client = FdsnClient::new(&format!("http://{addr}"));
+    let q = StationQuery {
+        network: Some("TW".into()),
+        ..Default::default()
+    };
+    let first = client.stations(&q).unwrap();
+    let second = client.stations(&q).unwrap();
+    assert_eq!(first, second);
+    assert!(!first.is_empty());
+
+    let heads = server.join().unwrap();
+    assert!(
+        heads[0]
+            .to_ascii_lowercase()
+            .contains("accept-encoding: gzip"),
+        "missing Accept-Encoding: gzip in first request:\n{}",
+        heads[0]
+    );
+    assert!(
+        heads[1]
+            .to_ascii_lowercase()
+            .contains("accept-encoding: gzip"),
+        "missing Accept-Encoding: gzip in second request:\n{}",
+        heads[1]
+    );
+    assert!(
+        heads[1]
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"stations-v1\""),
+        "missing If-None-Match in second request:\n{}",
+        heads[1]
+    );
+}
+
 /// Live smoke tests; need the network.
 #[test]
 #[ignore = "needs network access to service.earthscope.org and earthquake.usgs.gov"]

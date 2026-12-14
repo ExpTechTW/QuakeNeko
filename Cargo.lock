@@ -5230,6 +5230,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "env_logger",
+ "flate2",
  "log",
  "minisign-verify 0.2.5",
  "objc2 0.6.5",
