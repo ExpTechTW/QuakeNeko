@@ -83,7 +83,7 @@ export function WaveCanvas({
     const ensure = (): GlPlot | null => {
       const existing = plotRef.current
       if (existing) {
-        if (existing instanceof GlPlot) {
+        if (Object.getPrototypeOf(existing) === GlPlot.prototype) {
           return existing
         }
         // Recreate after Vite HMR replaces `GlPlot` in `draw.ts`.
