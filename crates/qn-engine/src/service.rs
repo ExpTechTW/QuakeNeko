@@ -395,13 +395,13 @@ fn is_global_fdsn_archive(endpoint: &str) -> bool {
 
 fn taiwan_broadband_station_query(now: Epoch) -> StationQuery {
     StationQuery {
-        channel: Some("BH?,HH?".into()),
+        channel: Some("BH?,HH?,SH?".into()),
         start: Some(now - 365.0 * 86_400.0),
         area: Some(Area::Rect {
             min_lat: 19.0,
-            max_lat: 27.0,
+            max_lat: 27.5,
             min_lon: 118.0,
-            max_lon: 125.0,
+            max_lon: 126.0,
         }),
         ..StationQuery::default()
     }
