@@ -1,0 +1,5 @@
+# Single source of truth for QuakeNeko's toolchain versions across local
+# development and GitHub Actions CI (`jdx/mise-action`).
+[tools]
+bun = "1.4.5"
+rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }

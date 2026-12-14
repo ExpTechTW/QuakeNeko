@@ -11,44 +11,47 @@
 #   tool/check/ci.sh --rust-test    # cargo test (exact CI crate selection)
 set -euo pipefail
 
-# Always honor the repository's rust-toolchain.toml rather than an ambient shell override.
-unset RUSTUP_TOOLCHAIN
-
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
+# Run toolchain binaries through `mise exec --` so local runs and GitHub Actions
+# always use the exact `bun` and `rust` versions pinned in `mise.toml`, even if
+# an ambient shell overrides `RUSTUP_TOOLCHAIN` or caches an older `PATH`.
+run_tool() {
+  if command -v mise >/dev/null 2>&1; then
+    mise exec -- "$@"
+  else
+    unset RUSTUP_TOOLCHAIN
+    "$@"
+  fi
+}
+
 run_frontend() {
+  echo "==> [frontend] bun $(run_tool bun --version)"
   echo "==> [frontend] lint, typecheck (tsc -b), test & build"
   (
     cd "$root/apps/desktop"
-    if command -v bun >/dev/null 2>&1; then
-      bun run lint
-      bun run typecheck
-      bun run test
-      bun run build
-    else
-      ./node_modules/.bin/oxlint
-      ./node_modules/.bin/tsc -b --pretty false
-      ./node_modules/.bin/vitest run
-      ./node_modules/.bin/tsc -b && ./node_modules/.bin/vite build
-    fi
+    run_tool bun run lint
+    run_tool bun run typecheck
+    run_tool bun run test
+    run_tool bun run build
   )
 }
 
 run_rust_fmt() {
-  echo "==> [rust] $(rustc --version)"
+  echo "==> [rust] $(run_tool rustc --version)"
   echo "==> [rust] cargo fmt --all -- --check"
-  cargo fmt --all -- --check
+  run_tool cargo fmt --all -- --check
 }
 
 run_rust_clippy() {
   echo "==> [rust] cargo clippy --workspace --all-targets -- -D warnings"
-  cargo clippy --workspace --all-targets -- -D warnings
+  run_tool cargo clippy --workspace --all-targets -- -D warnings
 }
 
 run_rust_test() {
   echo "==> [rust] cargo test --workspace (CI suite)"
-  cargo test --workspace --exclude qn-map --exclude qn-waveview --exclude quakeneko
+  run_tool cargo test --workspace --exclude qn-map --exclude qn-waveview --exclude quakeneko
 }
 
 mode="${1:-all}"
