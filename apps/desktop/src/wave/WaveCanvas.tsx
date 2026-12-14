@@ -2,15 +2,23 @@ import { useEffect, useRef, type RefObject } from "react"
 
 import type { Frame } from "@/engine/frame.ts"
 import { useWorkspace } from "@/state/provider.tsx"
-import { GlPlot, type RowLayout } from "./draw.ts"
+import {
+  Canvas2dPlot,
+  createPlot,
+  GlPlot,
+  type PlotRenderer,
+  type RowLayout,
+} from "./draw.ts"
 import { hasLoadingCoverage } from "./geometry.ts"
 import type { SpectroDbRange, SpectroPalette } from "./spectro.ts"
 
 /**
- * Shared demand-driven WebGL canvas for both the wave plot and the helicorder.
- * Only runs a continuous `requestAnimationFrame` loop while `animate` is true
- * (live scroll) or while a coverage span is actively loading; otherwise paints
- * on demand when `frame`, `paintKey`, size, scroll, or theme changes.
+ * Shared demand-driven plot canvas (WebGL2 with automatic Canvas 2D fallback)
+ * for both the wave plot and the helicorder. Only runs a continuous
+ * `requestAnimationFrame` loop while `animate` is true (live scroll) or while
+ * a coverage span is actively loading; otherwise paints on demand when
+ * `frame`, `paintKey`, size, DPR, scroll, or theme changes. Also recovers
+ * cleanly from WebGL context loss (Windows GPU reset / sleep-wake / RDP).
  */
 export function WaveCanvas({
   mode = "wave",
@@ -30,7 +38,7 @@ export function WaveCanvas({
   mode?: "wave" | "helicorder"
   frame: Frame | null
   edgesRef?: RefObject<{ left: number; span: number }>
-  /** Optional live edge getter evaluated on every WebGL paint (e.g. 60 FPS live scroll). */
+  /** Optional live edge getter evaluated on every paint (e.g. 60 FPS live scroll). */
   getEdges?: () => { left: number; span: number }
   layoutRef?: RefObject<RowLayout | null>
   scrollRef?: RefObject<HTMLElement | null>
@@ -52,7 +60,7 @@ export function WaveCanvas({
     (state) => state.prefs.hardwareAcceleration
   )
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const plotRef = useRef<GlPlot | null>(null)
+  const plotRef = useRef<PlotRenderer | null>(null)
   const frameRef = useRef(frame)
   const modeRef = useRef(mode)
   const paletteRef = useRef(spectroPalette)
@@ -63,6 +71,7 @@ export function WaveCanvas({
   const onWidthRef = useRef(onWidth)
   const reportedRef = useRef<Frame | null>(null)
   const syncedRef = useRef<Frame | null>(null)
+  const contextLostRef = useRef(false)
   const widthRef = useRef(0)
   const cssRef = useRef(0)
   const paintRef = useRef<() => void>(() => {})
@@ -80,13 +89,18 @@ export function WaveCanvas({
     if (!canvas) {
       return undefined
     }
-    const ensure = (): GlPlot | null => {
+    contextLostRef.current = false
+    const ensure = (): PlotRenderer | null => {
+      if (contextLostRef.current) {
+        return null
+      }
       const existing = plotRef.current
       if (existing) {
-        if (Object.getPrototypeOf(existing) === GlPlot.prototype) {
+        const proto = Object.getPrototypeOf(existing)
+        if (proto === GlPlot.prototype || proto === Canvas2dPlot.prototype) {
           return existing
         }
-        // Recreate after Vite HMR replaces `GlPlot` in `draw.ts`.
+        // Recreate after Vite HMR replaces a renderer class.
         existing.dispose()
         plotRef.current = null
         syncedRef.current = null
@@ -96,14 +110,14 @@ export function WaveCanvas({
         return null
       }
       try {
-        const plot = new GlPlot(canvas, hardwareAcceleration)
+        const plot = createPlot(canvas, hardwareAcceleration)
         plotRef.current = plot
         return plot
       } catch {
         return null
       }
     }
-    const measure = (drawing: GlPlot | null) => {
+    const measure = (drawing: PlotRenderer | null) => {
       const { deviceWidth, cssWidth } = drawing
         ? drawing.resize()
         : {
@@ -172,6 +186,44 @@ export function WaveCanvas({
       }
     }
     paintRef.current = () => paint(false)
+
+    // Recover gracefully from WebGL2 context loss (Windows GPU TDR, sleep/wake,
+    // monitor dock/undock, or RDP reconnect).
+    const onContextLost = (event: Event) => {
+      event.preventDefault()
+      contextLostRef.current = true
+      plotRef.current?.dispose()
+      plotRef.current = null
+      syncedRef.current = null
+    }
+    const onContextRestored = () => {
+      contextLostRef.current = false
+      syncedRef.current = null
+      paint(true)
+    }
+    canvas.addEventListener("webglcontextlost", onContextLost)
+    canvas.addEventListener("webglcontextrestored", onContextRestored)
+
+    // Track DPR changes when moving the window between monitors with different
+    // scaling factors (e.g. 100% external display <-> 150%/200% laptop screen).
+    let dprQuery: MediaQueryList | null = null
+    const armDprListener = () => {
+      if (dprQuery) {
+        dprQuery.removeEventListener("change", onDprChange)
+      }
+      if (typeof window.matchMedia !== "function") {
+        return
+      }
+      const dpr = window.devicePixelRatio || 1
+      dprQuery = window.matchMedia(`(resolution: ${dpr}dppx)`)
+      dprQuery.addEventListener("change", onDprChange)
+    }
+    const onDprChange = () => {
+      armDprListener()
+      paint(true)
+    }
+    armDprListener()
+
     const observer = new ResizeObserver(() => {
       paint(true)
     })
@@ -188,6 +240,9 @@ export function WaveCanvas({
     scroller?.addEventListener("scroll", onScroll, { passive: true })
     paint(true)
     return () => {
+      canvas.removeEventListener("webglcontextlost", onContextLost)
+      canvas.removeEventListener("webglcontextrestored", onContextRestored)
+      dprQuery?.removeEventListener("change", onDprChange)
       observer.disconnect()
       themeObserver.disconnect()
       scroller?.removeEventListener("scroll", onScroll)
@@ -195,6 +250,7 @@ export function WaveCanvas({
       plotRef.current?.dispose()
       plotRef.current = null
       syncedRef.current = null
+      contextLostRef.current = false
       widthRef.current = 0
       cssRef.current = 0
     }
