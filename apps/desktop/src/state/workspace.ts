@@ -63,6 +63,7 @@ export type SettingsTab =
   | "display"
   | "monitor"
   | "time"
+  | "shortcuts"
   | "about"
 
 export type Modal =
@@ -119,8 +120,14 @@ export interface Prefs {
   pickDisplay: PickDisplay
   spectroPalette: SpectroPalette
   spectroDb: SpectroDbRange
+  /** Per-channel (`NET.STA.LOC.CHA`) spectrogram dB overrides, persisted across restarts. */
+  channelSpectroDb: Record<string, SpectroDbRange>
   /** Default live waveform window span (seconds) used on startup. */
   startupSpanS: number
+  /** Closing the main window hides it into the system tray instead of exiting. */
+  runInBackground: boolean
+  /** Use GPU hardware acceleration for WebView, WebGL2 waveforms, and MapLibre. Default true. */
+  hardwareAcceleration: boolean
 }
 
 export interface Cursor {
@@ -266,7 +273,10 @@ export function defaultWorkspace(): WorkspaceState {
       pickDisplay: "all",
       spectroPalette: "inferno",
       spectroDb: { ...DEFAULT_SPECTRO_DB },
+      channelSpectroDb: {},
       startupSpanS: DEFAULT_LIVE_SPAN_S,
+      runInBackground: true,
+      hardwareAcceleration: true,
     },
     cursor: null,
     selectedPick: null,
@@ -323,9 +333,16 @@ export function sameFilter(a: WaveFilter, b: WaveFilter): boolean {
   if (a.kind !== b.kind) {
     return false
   }
+  if (a.kind === "none" || b.kind === "none") {
+    return a.kind === b.kind
+  }
+  if (
+    (a.order ?? 4) !== (b.order ?? 4) ||
+    Boolean(a.zero_phase) !== Boolean(b.zero_phase)
+  ) {
+    return false
+  }
   switch (a.kind) {
-    case "none":
-      return true
     case "highpass":
       return b.kind === "highpass" && a.low_hz === b.low_hz
     case "lowpass":
@@ -980,6 +997,55 @@ function setPrefs(
   return withSlice(state, "prefs", merge(state.prefs, nextPatch))
 }
 
+function setChannelSpectroDb(
+  state: WorkspaceState,
+  nslc: string,
+  range: SpectroDbRange | null
+): WorkspaceState {
+  if (!nslc) {
+    return state
+  }
+  const currentMap = state.prefs.channelSpectroDb
+  if (range === null) {
+    if (!(nslc in currentMap)) {
+      return state
+    }
+    const nextMap = { ...currentMap }
+    delete nextMap[nslc]
+    return withSlice(state, "prefs", {
+      ...state.prefs,
+      channelSpectroDb: nextMap,
+    })
+  }
+  const cur = currentMap[nslc]
+  const nextDb = normalizeSpectroDb(range, cur ?? state.prefs.spectroDb)
+  if (
+    cur &&
+    cur.mode === nextDb.mode &&
+    cur.min === nextDb.min &&
+    cur.max === nextDb.max
+  ) {
+    return state
+  }
+  return withSlice(state, "prefs", {
+    ...state.prefs,
+    channelSpectroDb: {
+      ...currentMap,
+      [nslc]: nextDb,
+    },
+  })
+}
+
+function clearChannelSpectroDb(state: WorkspaceState): WorkspaceState {
+  if (Object.keys(state.prefs.channelSpectroDb).length === 0) {
+    return state
+  }
+  return withSlice(state, "prefs", {
+    ...state.prefs,
+    channelSpectroDb: {},
+  })
+}
+
 function setCursor(
   state: WorkspaceState,
   cursor: Cursor | null
@@ -1085,6 +1151,8 @@ export const actions = {
   setHeli,
   setMap,
   setPrefs,
+  setChannelSpectroDb,
+  clearChannelSpectroDb,
   setCursor,
   setSelectedPick,
   setLogSeen,
@@ -1188,6 +1256,26 @@ function readRows(value: unknown): WaveRow[] | null {
   return rows
 }
 
+function filterExtras(value: Record<string, unknown>): {
+  order?: number
+  zero_phase?: boolean
+} {
+  const extras: { order?: number; zero_phase?: boolean } = {}
+  if (
+    typeof value.order === "number" &&
+    Number.isInteger(value.order) &&
+    value.order >= 1 &&
+    value.order <= 12 &&
+    value.order !== 4
+  ) {
+    extras.order = value.order
+  }
+  if (value.zero_phase === true) {
+    extras.zero_phase = true
+  }
+  return extras
+}
+
 export function readFilter(value: unknown): WaveFilter | null {
   if (!isRecord(value)) {
     return null
@@ -1197,17 +1285,22 @@ export function readFilter(value: unknown): WaveFilter | null {
       return NO_FILTER
     case "highpass":
       return isHz(value.low_hz)
-        ? { kind: "highpass", low_hz: value.low_hz }
+        ? { kind: "highpass", low_hz: value.low_hz, ...filterExtras(value) }
         : null
     case "lowpass":
       return isHz(value.high_hz)
-        ? { kind: "lowpass", high_hz: value.high_hz }
+        ? { kind: "lowpass", high_hz: value.high_hz, ...filterExtras(value) }
         : null
     case "bandpass":
       return isHz(value.low_hz) &&
         isHz(value.high_hz) &&
         value.low_hz < value.high_hz
-        ? { kind: "bandpass", low_hz: value.low_hz, high_hz: value.high_hz }
+        ? {
+            kind: "bandpass",
+            low_hz: value.low_hz,
+            high_hz: value.high_hz,
+            ...filterExtras(value),
+          }
         : null
     default:
       return null
@@ -1309,10 +1402,32 @@ function readMap(value: unknown, fallback: MapState): MapState {
   }
 }
 
+function readChannelSpectroDb(
+  value: unknown,
+  fallback: SpectroDbRange
+): Record<string, SpectroDbRange> {
+  if (!isRecord(value)) {
+    return {}
+  }
+  const out: Record<string, SpectroDbRange> = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (key.length > 0 && isRecord(entry)) {
+      out[key] = normalizeSpectroDb(entry as Partial<SpectroDbRange>, fallback)
+    }
+  }
+  return out
+}
+
 function readPrefs(value: unknown, fallback: Prefs): Prefs {
   if (!isRecord(value)) {
     return fallback
   }
+  const spectroDb = normalizeSpectroDb(
+    isRecord(value.spectroDb)
+      ? (value.spectroDb as Partial<SpectroDbRange>)
+      : undefined,
+    fallback.spectroDb
+  )
   return {
     method:
       typeof value.method === "string" && value.method !== ""
@@ -1332,17 +1447,18 @@ function readPrefs(value: unknown, fallback: Prefs): Prefs {
       SPECTRO_PALETTES,
       fallback.spectroPalette
     ),
-    spectroDb: normalizeSpectroDb(
-      isRecord(value.spectroDb)
-        ? (value.spectroDb as Partial<SpectroDbRange>)
-        : undefined,
-      fallback.spectroDb
-    ),
+    spectroDb,
+    channelSpectroDb: readChannelSpectroDb(value.channelSpectroDb, spectroDb),
     startupSpanS:
       typeof value.startupSpanS === "number" &&
       Number.isFinite(value.startupSpanS)
         ? clampSpan(value.startupSpanS)
         : fallback.startupSpanS,
+    runInBackground: readBool(value.runInBackground, fallback.runInBackground),
+    hardwareAcceleration: readBool(
+      value.hardwareAcceleration,
+      fallback.hardwareAcceleration
+    ),
   }
 }
 

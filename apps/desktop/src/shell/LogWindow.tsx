@@ -1,0 +1,550 @@
+import { useEffect, useMemo, useRef, useState } from "react"
+import { invoke } from "@tauri-apps/api/core"
+import { listen } from "@tauri-apps/api/event"
+import {
+  ArrowDownToLineIcon,
+  CheckIcon,
+  CopyIcon,
+  FolderOpenIcon,
+  ScrollTextIcon,
+  SearchIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react"
+
+import { NekoLogo } from "@/components/NekoLogo.tsx"
+import { Button } from "@/components/ui/button.tsx"
+import { readLocale, translate } from "@/i18n/index.ts"
+import { cn } from "cn"
+
+export type LogLevel = "error" | "warn" | "info" | "debug" | "trace"
+type FilterLevel = "all" | "error" | "warn" | "info" | "debug"
+
+export interface LogEntry {
+  seq: number
+  time: string
+  level: string
+  target: string
+  message: string
+}
+
+const MAX_CLIENT_ENTRIES = 2500
+
+const LEVEL_STYLES: Record<
+  LogLevel,
+  {
+    short: string
+    badge: string
+    row: string
+    message: string
+    pillActive: string
+    dot: string
+  }
+> = {
+  error: {
+    short: "ERR",
+    badge:
+      "border-red-500/40 bg-red-500/15 text-red-500 dark:text-red-400 font-semibold",
+    row: "border-l-2 border-l-red-500 bg-red-500/[0.06] hover:bg-red-500/[0.11]",
+    message: "text-red-600 dark:text-red-200",
+    pillActive:
+      "border-red-500/50 bg-red-500/15 text-red-500 dark:text-red-300",
+    dot: "bg-red-500",
+  },
+  warn: {
+    short: "WRN",
+    badge:
+      "border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-300 font-semibold",
+    row: "border-l-2 border-l-amber-400 bg-amber-500/[0.05] hover:bg-amber-500/[0.10]",
+    message: "text-amber-700 dark:text-amber-100",
+    pillActive:
+      "border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-300",
+    dot: "bg-amber-400",
+  },
+  info: {
+    short: "INF",
+    badge:
+      "border-sky-500/35 bg-sky-500/12 text-sky-600 dark:text-sky-300 font-medium",
+    row: "border-l-2 border-l-transparent hover:bg-raised/70",
+    message: "text-foreground/95",
+    pillActive:
+      "border-sky-500/50 bg-sky-500/15 text-sky-600 dark:text-sky-300",
+    dot: "bg-sky-400",
+  },
+  debug: {
+    short: "DBG",
+    badge:
+      "border-violet-500/35 bg-violet-500/12 text-violet-600 dark:text-violet-300",
+    row: "border-l-2 border-l-transparent hover:bg-raised/60",
+    message: "text-muted-foreground",
+    pillActive:
+      "border-violet-500/50 bg-violet-500/15 text-violet-600 dark:text-violet-300",
+    dot: "bg-violet-400",
+  },
+  trace: {
+    short: "TRC",
+    badge: "border-border bg-raised text-dim",
+    row: "border-l-2 border-l-transparent hover:bg-raised/50",
+    message: "text-dim",
+    pillActive: "border-border bg-raised text-foreground",
+    dot: "bg-dim",
+  },
+}
+
+function normalizeLevel(level: string): LogLevel {
+  switch (level.toLowerCase()) {
+    case "error":
+      return "error"
+    case "warn":
+    case "warning":
+      return "warn"
+    case "debug":
+      return "debug"
+    case "trace":
+      return "trace"
+    default:
+      return "info"
+  }
+}
+
+function shortTarget(target: string): string {
+  const parts = target.split("::")
+  if (parts.length <= 2) {
+    return target
+  }
+  return `${parts[0]}::${parts[parts.length - 1]}`
+}
+
+function formatLine(entry: LogEntry): string {
+  return `${entry.time} [${entry.level.toUpperCase()}] [${entry.target}] ${entry.message}`
+}
+
+/**
+ * Standalone, live-streaming, level-colored Log Window (`index.html?mode=log`).
+ * Receives initial snapshot via `log_entries` and live entries via `"log-entry"`.
+ */
+export function LogWindow() {
+  const locale = readLocale()
+  const t = (key: string) => translate(locale, key)
+  const [entries, setEntries] = useState<LogEntry[]>([])
+  const [filter, setFilter] = useState<FilterLevel>("all")
+  const [query, setQuery] = useState("")
+  const [autoScroll, setAutoScroll] = useState(true)
+  const [copiedAll, setCopiedAll] = useState(false)
+  const [copiedSeq, setCopiedSeq] = useState<number | null>(null)
+  const [logPath, setLogPath] = useState<string | null>(null)
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const copyTimer = useRef(0)
+
+  useEffect(() => {
+    document.documentElement.lang = locale
+    document.title = `QuakeNeko — ${t("log.header")}`
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().setTitle(`QuakeNeko — ${t("log.header")}`)
+      )
+      .catch(() => undefined)
+    return () => window.clearTimeout(copyTimer.current)
+  }, [locale])
+
+  useEffect(() => {
+    let active = true
+    void invoke<LogEntry[]>("log_entries")
+      .then((initial) => {
+        if (active && Array.isArray(initial)) {
+          setEntries(initial)
+        }
+      })
+      .catch(() => undefined)
+    void invoke<string | null>("log_dir")
+      .then((dir) => {
+        if (active && dir) {
+          setLogPath(dir)
+        }
+      })
+      .catch(() => undefined)
+
+    let unlisten: (() => void) | null = null
+    void listen<LogEntry>("log-entry", (event) => {
+      if (!active || !event.payload) {
+        return
+      }
+      setEntries((prev) => {
+        if (prev.length > 0 && prev[prev.length - 1]?.seq === event.payload.seq) {
+          return prev
+        }
+        const next = [...prev, event.payload]
+        return next.length > MAX_CLIENT_ENTRIES
+          ? next.slice(next.length - MAX_CLIENT_ENTRIES)
+          : next
+      })
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn
+        } else {
+          fn()
+        }
+      })
+      .catch(() => undefined)
+
+    return () => {
+      active = false
+      unlisten?.()
+    }
+  }, [])
+
+  const counts = useMemo(() => {
+    let error = 0
+    let warn = 0
+    let info = 0
+    let debug = 0
+    for (const item of entries) {
+      const lvl = normalizeLevel(item.level)
+      if (lvl === "error") {
+        error += 1
+      } else if (lvl === "warn") {
+        warn += 1
+      } else if (lvl === "info") {
+        info += 1
+      } else {
+        debug += 1
+      }
+    }
+    return { all: entries.length, error, warn, info, debug }
+  }, [entries])
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return entries.filter((item) => {
+      const lvl = normalizeLevel(item.level)
+      if (filter === "error" && lvl !== "error") {
+        return false
+      }
+      if (filter === "warn" && lvl !== "warn") {
+        return false
+      }
+      if (filter === "info" && lvl !== "info") {
+        return false
+      }
+      if (filter === "debug" && lvl !== "debug" && lvl !== "trace") {
+        return false
+      }
+      if (q.length > 0) {
+        return (
+          item.message.toLowerCase().includes(q) ||
+          item.target.toLowerCase().includes(q) ||
+          item.time.toLowerCase().includes(q)
+        )
+      }
+      return true
+    })
+  }, [entries, filter, query])
+
+  useEffect(() => {
+    if (!autoScroll) {
+      return
+    }
+    const el = scrollerRef.current
+    if (el) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [autoScroll, filtered.length])
+
+  const copyFiltered = () => {
+    if (!navigator.clipboard || filtered.length === 0) {
+      return
+    }
+    const text = filtered.map(formatLine).join("\n")
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedAll(true)
+        window.clearTimeout(copyTimer.current)
+        copyTimer.current = window.setTimeout(() => setCopiedAll(false), 1500)
+      })
+      .catch(() => undefined)
+  }
+
+  const copyOne = (entry: LogEntry) => {
+    if (!navigator.clipboard) {
+      return
+    }
+    void navigator.clipboard
+      .writeText(formatLine(entry))
+      .then(() => {
+        setCopiedSeq(entry.seq)
+        window.clearTimeout(copyTimer.current)
+        copyTimer.current = window.setTimeout(() => setCopiedSeq(null), 1200)
+      })
+      .catch(() => undefined)
+  }
+
+  const handleClear = () => {
+    setEntries([])
+    void invoke("log_clear").catch(() => undefined)
+  }
+
+  const filterPills: {
+    id: FilterLevel
+    label: string
+    count: number
+    dot?: string
+    activeClass: string
+  }[] = [
+    {
+      id: "all",
+      label: t("log.all"),
+      count: counts.all,
+      activeClass: "border-accent/50 bg-accent/15 text-foreground",
+    },
+    {
+      id: "error",
+      label: "ERROR",
+      count: counts.error,
+      dot: LEVEL_STYLES.error.dot,
+      activeClass: LEVEL_STYLES.error.pillActive,
+    },
+    {
+      id: "warn",
+      label: "WARN",
+      count: counts.warn,
+      dot: LEVEL_STYLES.warn.dot,
+      activeClass: LEVEL_STYLES.warn.pillActive,
+    },
+    {
+      id: "info",
+      label: "INFO",
+      count: counts.info,
+      dot: LEVEL_STYLES.info.dot,
+      activeClass: LEVEL_STYLES.info.pillActive,
+    },
+    {
+      id: "debug",
+      label: "DEBUG",
+      count: counts.debug,
+      dot: LEVEL_STYLES.debug.dot,
+      activeClass: LEVEL_STYLES.debug.pillActive,
+    },
+  ]
+
+  return (
+    <div
+      data-log-window
+      className="flex h-svh flex-col overflow-hidden bg-background text-[12px] text-foreground"
+    >
+      {/* Top toolbar */}
+      <header className="flex flex-wrap items-center gap-2 border-b bg-panel px-3 py-2">
+        <div className="flex shrink-0 items-center gap-1.5 pr-1">
+          <NekoLogo className="size-4 shrink-0 text-foreground" />
+          <span className="font-medium text-foreground">{t("log.header")}</span>
+          <span className="rounded-[3px] bg-raised px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+            {filtered.length}/{entries.length}
+          </span>
+        </div>
+
+        {/* Level filter pills */}
+        <div className="flex flex-wrap items-center gap-1">
+          {filterPills.map((pill) => {
+            const active = filter === pill.id
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                data-ui="control"
+                data-log-filter={pill.id}
+                aria-pressed={active}
+                className={cn(
+                  "inline-flex h-6 items-center gap-1.5 rounded-[4px] border px-2 font-mono text-[11px] transition-colors",
+                  active
+                    ? pill.activeClass
+                    : "border-transparent bg-raised/60 text-muted-foreground hover:bg-raised hover:text-foreground"
+                )}
+                onClick={() => setFilter(pill.id)}
+              >
+                {pill.dot ? (
+                  <span
+                    className={cn("size-1.5 shrink-0 rounded-full", pill.dot)}
+                  />
+                ) : null}
+                <span>{pill.label}</span>
+                <span className="text-[10px] opacity-80 tabular-nums">
+                  {pill.count}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+
+        <div className="min-w-2 flex-1" />
+
+        {/* Search box */}
+        <div className="relative w-52 shrink-0">
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <input
+            type="text"
+            value={query}
+            placeholder={t("log.search")}
+            onChange={(ev) => setQuery(ev.target.value)}
+            className="h-6 w-full rounded-[4px] border border-input bg-background pr-6 pl-7 text-[11px] text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-accent"
+          />
+          {query ? (
+            <button
+              type="button"
+              className="absolute top-1/2 right-1.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              onClick={() => setQuery("")}
+            >
+              <XIcon className="size-3" />
+            </button>
+          ) : null}
+        </div>
+
+        {/* Actions */}
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
+            data-ui="control"
+            size="xs"
+            variant={autoScroll ? "secondary" : "ghost"}
+            aria-pressed={autoScroll}
+            title={t("log.autoscroll")}
+            className="h-6 gap-1 px-2 text-[11px]"
+            onClick={() => setAutoScroll((v) => !v)}
+          >
+            <ArrowDownToLineIcon className="size-3" />
+            <span className="hidden sm:inline">{t("log.autoscroll")}</span>
+          </Button>
+          <Button
+            data-ui="control"
+            size="xs"
+            variant="ghost"
+            disabled={filtered.length === 0}
+            title={copiedAll ? t("log.copied") : t("log.copy")}
+            className="h-6 gap-1 px-2 text-[11px]"
+            onClick={copyFiltered}
+          >
+            {copiedAll ? (
+              <CheckIcon className="size-3 text-ok" />
+            ) : (
+              <CopyIcon className="size-3" />
+            )}
+            <span className="hidden sm:inline">
+              {copiedAll ? t("log.copied") : t("log.copy")}
+            </span>
+          </Button>
+          <Button
+            data-ui="control"
+            size="xs"
+            variant="ghost"
+            disabled={entries.length === 0}
+            title={t("log.clear")}
+            className="h-6 gap-1 px-2 text-[11px]"
+            onClick={handleClear}
+          >
+            <Trash2Icon className="size-3" />
+            <span className="hidden sm:inline">{t("log.clear")}</span>
+          </Button>
+          <Button
+            data-ui="control"
+            size="xs"
+            variant="outline"
+            title={logPath ? `${t("log.open_folder")}\n${logPath}` : t("log.open_folder")}
+            className="h-6 gap-1 px-2 text-[11px]"
+            onClick={() => {
+              void invoke("open_log_dir").catch(() => undefined)
+            }}
+          >
+            <FolderOpenIcon className="size-3" />
+            <span className="hidden sm:inline">{t("log.open_folder")}</span>
+          </Button>
+        </div>
+      </header>
+
+      {/* Log stream */}
+      {filtered.length === 0 ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
+          <ScrollTextIcon className="size-7 opacity-40" />
+          <p className="text-[12px]">{t("log.empty")}</p>
+        </div>
+      ) : (
+        <div
+          ref={scrollerRef}
+          data-scroll
+          className="min-h-0 flex-1 overflow-y-auto font-mono text-[11.5px] leading-relaxed tabular-nums select-text"
+          onScroll={(ev) => {
+            const el = ev.currentTarget
+            const nearBottom =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 28
+            if (!nearBottom && autoScroll) {
+              setAutoScroll(false)
+            } else if (nearBottom && !autoScroll) {
+              setAutoScroll(true)
+            }
+          }}
+        >
+          {filtered.map((entry) => {
+            const lvl = normalizeLevel(entry.level)
+            const style = LEVEL_STYLES[lvl]
+            return (
+              <div
+                key={entry.seq}
+                data-log-entry={lvl}
+                className={cn(
+                  "group flex items-start gap-2 border-b border-border/35 px-3 py-1 transition-colors",
+                  style.row
+                )}
+              >
+                <span className="w-[82px] shrink-0 text-[11px] text-dim">
+                  {entry.time}
+                </span>
+                <span
+                  className={cn(
+                    "mt-[2px] inline-flex h-[16px] w-[36px] shrink-0 items-center justify-center rounded-[3px] border text-[9.5px] leading-none tracking-wide",
+                    style.badge
+                  )}
+                >
+                  {style.short}
+                </span>
+                <span
+                  title={entry.target}
+                  className="mt-[1px] max-w-[168px] shrink-0 truncate rounded-[3px] bg-raised/80 px-1.5 text-[10.5px] text-muted-foreground"
+                >
+                  {shortTarget(entry.target)}
+                </span>
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 break-words whitespace-pre-wrap",
+                    style.message
+                  )}
+                >
+                  {entry.message}
+                </span>
+                <button
+                  type="button"
+                  data-ui="control"
+                  title={copiedSeq === entry.seq ? t("log.copied") : t("log.copy")}
+                  className="invisible mt-[1px] inline-flex size-5 shrink-0 items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground"
+                  onClick={() => copyOne(entry)}
+                >
+                  {copiedSeq === entry.seq ? (
+                    <CheckIcon className="size-3 text-ok" />
+                  ) : (
+                    <CopyIcon className="size-3" />
+                  )}
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Subtle footer showing active log folder path */}
+      {logPath ? (
+        <footer className="flex h-6 shrink-0 items-center justify-between border-t bg-panel px-3 font-mono text-[10.5px] text-dim">
+          <span className="truncate" title={logPath}>
+            {logPath}
+          </span>
+        </footer>
+      ) : null}
+    </div>
+  )
+}

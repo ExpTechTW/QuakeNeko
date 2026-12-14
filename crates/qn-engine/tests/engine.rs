@@ -43,8 +43,10 @@ fn test_config() -> EngineConfig {
         catalog_url: Some("http://127.0.0.1:1".into()),
         events_dir: None,
         offline: false,
+        auto_build_tables3d: false,
         job_delay: Duration::ZERO,
         step_delay: Duration::ZERO,
+        ..EngineConfig::default()
     }
 }
 
@@ -1071,6 +1073,138 @@ fn connect_sources_streams_multiple_seedlinks_concurrently() {
     let snap = eng.inspect().unwrap();
     assert_eq!(snap.source, "SourceA +1");
     assert_eq!(snap.phase, LinkPhase::Connected);
+    eng.shutdown();
+}
+
+#[test]
+fn same_host_seedlink_sources_multiplex_over_one_connection() {
+    let now = 1_700_000_200.0;
+    let a = Nslc::new("TW", "NACB", "", "BHZ");
+    let b = Nslc::new("TW", "YULB", "", "BHZ");
+    let trace_a = trace_covering(&a, now - 10.0, now - 8.0, 20.0);
+    let trace_b = trace_covering(&b, now - 10.0, now - 8.0, 20.0);
+    let info_xml = r#"<?xml version="1.0"?>
+<seedlink>
+  <station name="NACB" network="TW"><stream location="" seedname="BHZ" type="D"/></station>
+  <station name="YULB" network="TW"><stream location="" seedname="BHZ" type="D"/></station>
+</seedlink>"#
+        .to_string();
+    let sl = MockSeedlink::spawn(
+        Some(Ok(info_xml)),
+        sl_packets(&common::encode_traces(&[trace_a, trace_b]), 1),
+    );
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    let events = eng.events();
+
+    eng.send(EngineCommand::ConnectSources(vec![
+        DataSourceConfig {
+            id: "sl-1".into(),
+            name: "SameHostA".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl.addr.clone(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: "TW.NACB..BHZ".into(),
+            poll_secs: 10,
+            streams: Vec::new(),
+        },
+        DataSourceConfig {
+            id: "sl-2".into(),
+            name: "SameHostB".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl.addr.clone(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: "TW.YULB..BHZ".into(),
+            poll_secs: 10,
+            streams: Vec::new(),
+        },
+    ]))
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            eng.samples(&a).unwrap_or(0) > 0 && eng.samples(&b).unwrap_or(0) > 0
+        }),
+        "expected packets for both sources over one multiplexed connection"
+    );
+    let both_connected = recv_matching(&events, Duration::from_secs(5), |ev| {
+        matches!(ev, EngineEvent::SourcesStatus(list)
+            if list.len() == 2 && list.iter().all(|s| s.phase == "connected"))
+    });
+    assert!(both_connected.is_some(), "expected both sources connected");
+
+    let sessions = sl.sessions();
+    // Single TCP connection total: INFO STREAMS + STATION NACB + STATION YULB + END!
+    assert_eq!(
+        sessions.len(),
+        1,
+        "two sources on the same host must share ONE TCP session (got {sessions:?})"
+    );
+    let cmds = &sessions[0];
+    assert_eq!(
+        cmds.iter().filter(|c| c.as_str() == "INFO STREAMS").count(),
+        1,
+        "must issue INFO STREAMS at most once for shared host: {cmds:?}"
+    );
+    assert!(cmds.iter().any(|c| c == "STATION NACB TW"), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c == "STATION YULB TW"), "{cmds:?}");
+    eng.shutdown();
+}
+
+#[test]
+fn rapid_subscribe_changes_coalesce_into_single_reconnect() {
+    let now = 1_700_000_200.0;
+    let n1 = Nslc::new("TW", "NACB", "", "BHZ");
+    let n2 = Nslc::new("TW", "YULB", "", "BHZ");
+    let n3 = Nslc::new("TW", "SSLB", "", "BHZ");
+    let n4 = Nslc::new("TW", "TPUB", "", "BHZ");
+    let trace = trace_covering(&n1, now - 10.0, now - 8.0, 20.0);
+    let sl = MockSeedlink::spawn(None, sl_packets(&common::encode_traces(&[trace]), 1));
+    let http = quiet_http();
+
+    let mut cfg = test_config();
+    cfg.subscribe_debounce = Duration::from_millis(200);
+    let eng = Engine::spawn(cfg, clock(now));
+    eng.send(EngineCommand::Connect(source(
+        "sl",
+        &sl.addr,
+        &http.url,
+        vec![n1.clone()],
+    )))
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        eng.samples(&n1).unwrap_or(0) > 0
+    }));
+    assert_eq!(sl.sessions().len(), 1);
+
+    // Three rapid Subscribe commands within the debounce window must coalesce into ONE reconnect.
+    eng.send(EngineCommand::Subscribe(vec![n2.clone()]))
+        .unwrap();
+    eng.send(EngineCommand::Subscribe(vec![n3.clone()]))
+        .unwrap();
+    eng.send(EngineCommand::Subscribe(vec![n4.clone()]))
+        .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || sl.sessions().len() >= 2),
+        "expected debounced reconnect"
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    let sessions = sl.sessions();
+    assert_eq!(
+        sessions.len(),
+        2,
+        "rapid subscribes should coalesce into 1 reconnect (got {} sessions: {sessions:?})",
+        sessions.len()
+    );
+    let second = &sessions[1];
+    assert!(second.iter().any(|c| c == "STATION YULB TW"), "{second:?}");
+    assert!(second.iter().any(|c| c == "STATION SSLB TW"), "{second:?}");
+    assert!(second.iter().any(|c| c == "STATION TPUB TW"), "{second:?}");
     eng.shutdown();
 }
 

@@ -402,3 +402,22 @@ it("decodes an xy row beside a wave row", () => {
   expect(bare.rows[1]?.xy?.xTicks).toEqual([])
   expect(bare.rows[1]?.xy?.missing).toEqual([])
 })
+
+it("decodes JSON byte-array and shared-buffer payloads from IPC fallbacks", () => {
+  const buffer = alignedFixture()
+  const byteArray = Array.from(new Uint8Array(buffer))
+  const fromArray = decodeFrame(byteArray)
+  expect(fromArray.viewport).toBe("main")
+  expect(Array.from(fromArray.rows[0]?.samples ?? [])).toEqual([1, 2.5, -3, 4])
+
+  if (typeof SharedArrayBuffer !== "undefined") {
+    const shared = new SharedArrayBuffer(buffer.byteLength)
+    const view = new Uint8Array(shared)
+    view.set(new Uint8Array(buffer))
+    const fromShared = decodeFrame(view)
+    expect(fromShared.viewport).toBe("main")
+    expect(Array.from(fromShared.rows[0]?.samples ?? [])).toEqual([
+      1, 2.5, -3, 4,
+    ])
+  }
+})

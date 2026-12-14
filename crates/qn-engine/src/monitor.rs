@@ -70,6 +70,10 @@ const REPLAY_MAX_S: f64 = 6.0 * 3600.0;
 /// A replay stops at the latest this many steps after `t1 + window_s`.
 const REPLAY_TAIL_STEPS: f64 = 4.0;
 
+const fn default_true() -> bool {
+    true
+}
+
 /// The monitor's settings, as the page sends them in `monitor_configure`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MonitorSettings {
@@ -83,9 +87,12 @@ pub struct MonitorSettings {
     pub window_s: f64,
     /// Alert threshold (ML, else the preferred magnitude). Default 3.0.
     pub notify_magnitude: f64,
-    /// Play a sound with the alert (the page's). Default false.
+    /// Play a sound with the alert (the page's). Default true.
     pub sound: bool,
-    /// Start the monitor when the app starts (the page's). Default false.
+    /// Bring the main window to the front when an automatic location arrives. Default true.
+    #[serde(default = "default_true")]
+    pub popup: bool,
+    /// Start the monitor when the app starts (the page's). Default true.
     pub autostart: bool,
     /// `NET.STA` codes to leave out.
     pub exclude: Vec<String>,
@@ -98,7 +105,8 @@ impl Default for MonitorSettings {
             window_s: 300.0,
             notify_magnitude: 3.0,
             sound: true,
-            autostart: false,
+            popup: true,
+            autostart: true,
             exclude: Vec::new(),
         }
     }
@@ -1968,7 +1976,7 @@ mod tests {
             (s.step_s, s.window_s, s.notify_magnitude),
             (30.0, 300.0, 3.0)
         );
-        assert!(s.sound && !s.autostart && s.exclude.is_empty());
+        assert!(s.sound && s.autostart && s.exclude.is_empty());
         assert!(s.validate().is_ok());
         for bad in [
             MonitorSettings {

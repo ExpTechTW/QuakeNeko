@@ -16,9 +16,12 @@
         "title": "QuakeNeko",
         "width": 1280,
         "height": 800,
+        "minWidth": 320,
+        "minHeight": 220,
         "visible": false,
         "resizable": true,
-        "fullscreen": false
+        "fullscreen": false,
+        "backgroundThrottling": "disabled"
       }
     ],
     "security": {

@@ -21,7 +21,9 @@ use crate::frame::{
 use crate::pyramid::{Column, ColumnGrid, EnvelopeCache, MinMaxPyramid};
 use crate::store::{ChannelStore, VisibleWindow};
 use crate::time_axis::CivilTime;
-use crate::viewport::{DisplayOptions, ViewportId, WaveFilter, apply_band, checked_band};
+use crate::viewport::{
+    DisplayBand, DisplayOptions, ViewportId, WaveFilter, apply_band, checked_band,
+};
 
 /// At most two helicorder frames per second of engine time.
 const MIN_EMIT_DT: f64 = 0.5;
@@ -328,6 +330,7 @@ fn render(
     let band = checked_band(
         slot.spec.display.filter,
         buf.and_then(TraceBuffer::rate),
+        slot.spec.end.is_some(),
         ("helicorder", &id),
         &nslc,
         &mut slot.filter_reported,
@@ -456,7 +459,7 @@ fn read_columns(
 /// twenty periods of the low corner, between 30 s and 10 min.
 fn warmup_s(filter: WaveFilter) -> f64 {
     let low = match filter {
-        WaveFilter::Highpass { low_hz } | WaveFilter::Bandpass { low_hz, .. } => low_hz,
+        WaveFilter::Highpass { low_hz, .. } | WaveFilter::Bandpass { low_hz, .. } => low_hz,
         WaveFilter::None | WaveFilter::Lowpass { .. } => return 30.0,
     };
     if low.is_finite() && low > 0.0 {
@@ -472,7 +475,7 @@ fn filtered_columns(
     slot: &mut HelicorderSlot,
     buf: &TraceBuffer,
     layout: &Layout,
-    band: qn_dsp::butter::Band,
+    band: DisplayBand,
 ) -> Vec<Column> {
     let key = FilterKey {
         filter: slot.spec.display.filter,
@@ -505,7 +508,7 @@ fn filtered_line(
     buf: &TraceBuffer,
     layout: &Layout,
     line: i64,
-    band: qn_dsp::butter::Band,
+    band: DisplayBand,
     pad: f64,
 ) -> Vec<Column> {
     let cols = layout.cols as usize;
@@ -513,8 +516,9 @@ fn filtered_line(
     let k_line = layout.k_of(line);
     let t0 = grid.start(k_line);
     let t1 = grid.start(k_line + layout.cols);
+    let tail = if band.zero_phase { pad } else { 0.0 };
     let mut out = vec![Column::EMPTY; cols];
-    for run in crate::pyramid::line_runs(buf, t0 - pad, t1) {
+    for run in crate::pyramid::line_runs(buf, t0 - pad, t1 + tail) {
         if run.data.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
             continue;
         }
@@ -1185,7 +1189,7 @@ mod tests {
         assert!(raw_heli.now_line.is_none());
 
         let mut high = Helicorders::default();
-        let hp = WaveFilter::Highpass { low_hz: 1.0 };
+        let hp = WaveFilter::highpass(1.0);
         assert!(high.set(filtered(spec(300.0, 3, 0, end, 300.0), hp)));
         let (meta, samples) = poll(&mut high, &store, now);
         let heli = meta.helicorder.unwrap();
@@ -1212,7 +1216,7 @@ mod tests {
         let mut store = ChannelStore::new();
         swing_with_ripple(&mut store, 0.0, 950.0, now);
         let mut h = Helicorders::default();
-        let hp = WaveFilter::Highpass { low_hz: 1.0 };
+        let hp = WaveFilter::highpass(1.0);
         assert!(h.set(filtered(spec(300.0, 3, 0, None, 64.0), hp)));
         let _ = poll(&mut h, &store, now);
         assert_eq!(h.slots[0].filtered.len(), 3);
@@ -1240,7 +1244,7 @@ mod tests {
         let after: Vec<i64> = h.slots[0].filtered.keys().copied().collect();
         assert_eq!(after, vec![1]);
         // Another filter starts a fresh cache.
-        let lowpass = WaveFilter::Lowpass { high_hz: 2.0 };
+        let lowpass = WaveFilter::lowpass(2.0);
         assert!(h.set(filtered(spec(300.0, 3, 0, None, 64.0), lowpass)));
         let _ = poll(&mut h, &store, now + 3.0);
         assert_eq!(
@@ -1260,10 +1264,7 @@ mod tests {
         let (_, raw_samples) = poll(&mut raw, &store, now);
         let mut bad = Helicorders::default();
         // Both corners are above the 10 Hz Nyquist frequency of the 20 Hz channel.
-        let filter = WaveFilter::Bandpass {
-            low_hz: 12.0,
-            high_hz: 18.0,
-        };
+        let filter = WaveFilter::bandpass(12.0, 18.0);
         assert!(bad.set(filtered(spec(300.0, 3, 0, Some(1_000.0), 300.0), filter)));
         let (_, samples) = poll(&mut bad, &store, now);
         assert_eq!(samples.len(), raw_samples.len());

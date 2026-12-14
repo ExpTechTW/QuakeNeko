@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest"
 
-import { isNowInput, parseTimeInput } from "./timeparse.ts"
+import {
+  dateTimeLocalToEpoch,
+  dateTimePartsToEpoch,
+  epochToDateTimeLocal,
+  epochToDateTimeParts,
+  isNowInput,
+  parseTimeInput,
+} from "./timeparse.ts"
 
 // 2026-11-10 03:43:20 UTC
 const T = 1_794_282_200
@@ -65,5 +72,39 @@ describe("parseTimeInput", () => {
   it("isNowInput", () => {
     expect(isNowInput(" Now")).toBe(true)
     expect(isNowInput("-0s")).toBe(false)
+  })
+})
+
+describe("picker date/time helpers", () => {
+  it("round-trips epoch and date/time parts in UTC and Taipei", () => {
+    expect(epochToDateTimeParts(T, 0)).toEqual({
+      date: "2026-11-10",
+      time: "03:43:20",
+    })
+    expect(epochToDateTimeParts(T, TAIPEI)).toEqual({
+      date: "2026-11-10",
+      time: "11:43:20",
+    })
+    expect(dateTimePartsToEpoch("2026-11-10", "03:43:20", 0)).toBe(T)
+    expect(dateTimePartsToEpoch("2026-11-10", "11:43:20", TAIPEI)).toBe(T)
+    expect(dateTimePartsToEpoch("2026-11-10", "03:43", 0)).toBe(T - 20)
+  })
+
+  it("round-trips datetime-local strings", () => {
+    expect(epochToDateTimeLocal(T, 0)).toBe("2026-11-10T03:43:20")
+    expect(epochToDateTimeLocal(T, TAIPEI)).toBe("2026-11-10T11:43:20")
+    expect(dateTimeLocalToEpoch("2026-11-10T03:43:20", 0)).toBe(T)
+    expect(dateTimeLocalToEpoch("2026-11-10T11:43:20", TAIPEI)).toBe(T)
+    expect(dateTimeLocalToEpoch("2026-11-10T03:43", 0)).toBe(T - 20)
+  })
+
+  it("rejects invalid or empty picker strings", () => {
+    expect(epochToDateTimeParts(Number.NaN, 0)).toBeNull()
+    expect(epochToDateTimeLocal(Number.POSITIVE_INFINITY, 0)).toBe("")
+    expect(dateTimePartsToEpoch("", "12:00:00", 0)).toBeNull()
+    expect(dateTimePartsToEpoch("2026-02-29", "12:00:00", 0)).toBeNull()
+    expect(dateTimePartsToEpoch("2026-11-10", "25:00:00", 0)).toBeNull()
+    expect(dateTimeLocalToEpoch("", 0)).toBeNull()
+    expect(dateTimeLocalToEpoch("2026-11-10 12:00:00", 0)).toBeNull()
   })
 })

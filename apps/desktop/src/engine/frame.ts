@@ -178,7 +178,9 @@ const MAGIC = "QNFR"
 const VERSION = 1
 const TEXT_DECODER = new TextDecoder()
 
-function asBytes(input: ArrayBuffer | Uint8Array): {
+export type FrameInput = ArrayBuffer | Uint8Array | number[]
+
+function asBytes(input: FrameInput): {
   buffer: ArrayBuffer
   offset: number
   length: number
@@ -186,14 +188,33 @@ function asBytes(input: ArrayBuffer | Uint8Array): {
   if (input instanceof ArrayBuffer) {
     return { buffer: input, offset: 0, length: input.byteLength }
   }
-  if (!(input.buffer instanceof ArrayBuffer)) {
-    throw new Error("frame buffer is shared")
+  if (ArrayBuffer.isView(input)) {
+    if (input.buffer instanceof ArrayBuffer) {
+      return {
+        buffer: input.buffer,
+        offset: input.byteOffset,
+        length: input.byteLength,
+      }
+    }
+    const copy = new Uint8Array(input.byteLength)
+    copy.set(new Uint8Array(input.buffer, input.byteOffset, input.byteLength))
+    return { buffer: copy.buffer, offset: 0, length: copy.byteLength }
   }
-  return {
-    buffer: input.buffer,
-    offset: input.byteOffset,
-    length: input.byteLength,
+  if (Array.isArray(input)) {
+    const copy = Uint8Array.from(input)
+    return { buffer: copy.buffer, offset: 0, length: copy.byteLength }
   }
+  if (
+    typeof input === "object" &&
+    input !== null &&
+    typeof (input as ArrayBufferLike).byteLength === "number"
+  ) {
+    const copy = new Uint8Array(input as ArrayBufferLike).slice()
+    return { buffer: copy.buffer, offset: 0, length: copy.byteLength }
+  }
+  throw new Error(
+    `unexpected frame payload (${input === null ? "null" : typeof input})`
+  )
 }
 
 function readMeta(bytes: Uint8Array): { meta: MetaJson; payload: number } {
@@ -224,8 +245,8 @@ function readMeta(bytes: Uint8Array): { meta: MetaJson; payload: number } {
   return { meta, payload }
 }
 
-/** Parse a version-1 frame. Sample arrays view the source buffer. */
-export function decodeFrame(input: ArrayBuffer | Uint8Array): Frame {
+/** Parse a version-1 frame. Sample arrays view the source buffer when possible. */
+export function decodeFrame(input: FrameInput): Frame {
   const source = asBytes(input)
   if (source.offset % 4 !== 0) {
     throw new Error("frame is not 4-byte aligned")

@@ -16,19 +16,25 @@ use qn_engine::{
     PickMethod, RowKind, RowSpec, SourceConfig, SourceProtocol, SourceTestResult, TimeWindow,
     ViewportSpec, decode_frame, taiwan_bhz, test_source_connection, validate_replay,
 };
-use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, NetClock, NetClockHandle};
+use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, FALLBACK_NTP, NetClock, NetClockHandle};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 mod audio;
+mod awake;
 #[cfg(feature = "bridge")]
 mod bridge;
+mod gpu;
 mod logging;
 mod nap;
 mod updater;
 mod version;
+mod window;
+mod window_state;
 
 /// Smoke mode gives the page this long to draw a frame.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,10 +55,9 @@ enum Mode {
     Record,
     /// Run the 2026-11-08 event through the real shell, then exit.
     Eventcheck,
-    /// Offline MiniSEED / multi-format file-analysis window (independent of the live stream).
-    File,
-    /// On-demand historical FDSN query & analysis window (independent of the live stream).
-    History,
+    /// Unified manual analysis window (historical FDSN queries + local file imports,
+    /// independent of the live automatic-monitoring stream).
+    Manual,
 }
 
 struct Shell {
@@ -434,14 +439,17 @@ impl Shell {
         events_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
         let (clock_handle, clock) = match mode {
-            Mode::Smoke | Mode::File | Mode::History => {
+            Mode::Smoke | Mode::Manual => {
                 let clock: Arc<dyn EngineClock> = NetClock::system();
                 (None, clock)
             }
             Mode::Normal | Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck => {
                 let ntp = bridge_override("QN_NTP_SERVER");
-                let handle =
-                    NetClock::spawn(ntp.as_deref().unwrap_or(EXPTECH_NTP), DEFAULT_SYNC_INTERVAL);
+                let handle = NetClock::spawn_with_fallbacks(
+                    ntp.as_deref().unwrap_or(EXPTECH_NTP),
+                    [FALLBACK_NTP.to_string()],
+                    DEFAULT_SYNC_INTERVAL,
+                );
                 let clock: Arc<dyn EngineClock> = handle.clock.clone();
                 (Some(handle), clock)
             }
@@ -449,22 +457,25 @@ impl Shell {
         let mut config = EngineConfig {
             data_dir,
             events_dir: events_dir.clone(),
-            offline: matches!(mode, Mode::File | Mode::History),
+            offline: mode == Mode::Manual,
+            auto_build_tables3d: !matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck),
             ..EngineConfig::default()
         };
-        if matches!(
-            mode,
-            Mode::Smoke | Mode::Record | Mode::Eventcheck | Mode::File
-        ) {
-            // Smoke/File stay offline. Record and eventcheck read waveforms from
-            // EarthScope and do not call the USGS catalogue. History keeps USGS catalogue enabled.
+        if matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck) {
+            // Smoke stays offline. Record and eventcheck read waveforms from
+            // EarthScope and do not call the USGS catalogue. Manual keeps USGS catalogue enabled.
             config.catalog_url = Some("http://127.0.0.1:1".into());
         }
         if let Some(url) = bridge_override("QN_CATALOG_URL") {
             config.catalog_url = Some(url);
         }
         let engine = Engine::spawn(config, clock);
-        if !matches!(mode, Mode::Smoke | Mode::File | Mode::History) {
+        // Headless CLI modes have no frontend to supply saved source configs,
+        // so connect the default Taiwan feed immediately. In `Mode::Normal`
+        // (desktop UI), the frontend calls `connect_sources` once on mount
+        // with the user's persisted sources, avoiding a duplicate SeedLink
+        // connection / `INFO STREAMS` round-trip at startup.
+        if matches!(mode, Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck) {
             engine
                 .send(EngineCommand::Connect(SourceConfig::taiwan()))
                 .map_err(|err| err.to_string())?;
@@ -554,6 +565,15 @@ impl Shell {
         let dir = events_dir.join("auto");
         std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
         open_in_file_manager(&dir)
+    }
+
+    pub(crate) fn open_saved_events_dir(&self) -> Result<(), String> {
+        let Some(events_dir) = &self.events_dir else {
+            return Err("saved events directory is not configured".into());
+        };
+        std::fs::create_dir_all(events_dir)
+            .map_err(|err| format!("{}: {err}", events_dir.display()))?;
+        open_in_file_manager(events_dir)
     }
 
     pub(crate) fn render_report_png(
@@ -1836,24 +1856,11 @@ impl ShellHub {
             .ok_or_else(|| format!("unknown window {label}"))
     }
 
-    fn create_file_shell(&self) -> Result<(String, Arc<Shell>), String> {
+    fn create_manual_shell(&self) -> Result<(String, Arc<Shell>), String> {
         let seq = self.next_file.fetch_add(1, Ordering::SeqCst);
-        let label = format!("file-{seq}");
+        let label = format!("manual-{seq}");
         let shell = Arc::new(Shell::start(
-            Mode::File,
-            self.data_dir.clone(),
-            self.events_dir.clone(),
-        )?);
-        spawn_forwarder(&shell);
-        lock(&self.files).insert(label.clone(), Arc::clone(&shell));
-        Ok((label, shell))
-    }
-
-    fn create_history_shell(&self) -> Result<(String, Arc<Shell>), String> {
-        let seq = self.next_file.fetch_add(1, Ordering::SeqCst);
-        let label = format!("history-{seq}");
-        let shell = Arc::new(Shell::start(
-            Mode::History,
+            Mode::Manual,
             self.data_dir.clone(),
             self.events_dir.clone(),
         )?);
@@ -2145,6 +2152,14 @@ fn open_auto_events_dir(
 }
 
 #[tauri::command]
+fn open_saved_events_dir(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.open_saved_events_dir()
+}
+
+#[tauri::command]
 async fn render_report_png(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
@@ -2207,20 +2222,79 @@ fn open_log_dir() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_file_window(
+fn log_entries() -> Vec<logging::LogEntry> {
+    logging::recent_entries()
+}
+
+#[tauri::command]
+fn log_clear() {
+    logging::clear_recent();
+}
+
+#[tauri::command]
+async fn open_log_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("log") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let url = WebviewUrl::App("index.html".into());
+    let init_script = format!(
+        "window.__QN_WINDOW_PARAMS__ = {};",
+        json!({ "mode": "log" })
+    );
+    let title = format!(
+        "QuakeNeko • {} — Log",
+        version::label(env!("CARGO_PKG_VERSION"))
+    );
+    WebviewWindowBuilder::new(&app, "log", url)
+        .title(&title)
+        .inner_size(940.0, 560.0)
+        .min_inner_size(480.0, 320.0)
+        .resizable(true)
+        .background_color(tauri::window::Color(10, 12, 14, 255))
+        .initialization_script(&init_script)
+        .build()
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_manual_window(
     app: tauri::AppHandle,
     hub: tauri::State<'_, Arc<ShellHub>>,
+    tab: Option<String>,
+    t0: Option<f64>,
+    t1: Option<f64>,
 ) -> Result<String, String> {
-    let (label, _) = hub.create_file_shell()?;
-    let url = WebviewUrl::App("index.html?mode=file".into());
+    let (label, _) = hub.create_manual_shell()?;
+    let tab_val = tab.filter(|t| t == "file" || t == "history");
+    let valid_range = match (t0, t1) {
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() && b > a => Some((a, b)),
+        _ => None,
+    };
+    let init_payload = json!({
+        "mode": "manual",
+        "tab": tab_val,
+        "t0": valid_range.map(|(a, _)| a),
+        "t1": valid_range.map(|(_, b)| b),
+    });
+    let init_script = format!("window.__QN_WINDOW_PARAMS__ = {init_payload};");
+    // Use plain `index.html` without a query string so Windows WebView2 / embedded
+    // asset resolution never treats `?mode=...` as part of the filename.
+    let url = WebviewUrl::App("index.html".into());
     let title = format!(
-        "QuakeNeko • {} — File",
+        "QuakeNeko • {} — Manual",
         version::label(env!("CARGO_PKG_VERSION"))
     );
     let win = WebviewWindowBuilder::new(&app, &label, url)
         .title(&title)
         .inner_size(1200.0, 780.0)
+        .min_inner_size(320.0, 220.0)
         .resizable(true)
+        .background_color(tauri::window::Color(10, 12, 14, 255))
+        .initialization_script(&init_script)
         .build()
         .map_err(|err| {
             hub.remove_file_shell(&label);
@@ -2237,33 +2311,19 @@ fn open_file_window(
 }
 
 #[tauri::command]
-fn open_history_window(
+async fn open_file_window(
     app: tauri::AppHandle,
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<String, String> {
-    let (label, _) = hub.create_history_shell()?;
-    let url = WebviewUrl::App("index.html?mode=history".into());
-    let title = format!(
-        "QuakeNeko • {} — History",
-        version::label(env!("CARGO_PKG_VERSION"))
-    );
-    let win = WebviewWindowBuilder::new(&app, &label, url)
-        .title(&title)
-        .inner_size(1200.0, 780.0)
-        .resizable(true)
-        .build()
-        .map_err(|err| {
-            hub.remove_file_shell(&label);
-            err.to_string()
-        })?;
-    let hub_ref = Arc::clone(hub.inner());
-    let close_label = label.clone();
-    win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
-            hub_ref.remove_file_shell(&close_label);
-        }
-    });
-    Ok(label)
+    open_manual_window(app, hub, Some("file".into()), None, None).await
+}
+
+#[tauri::command]
+async fn open_history_window(
+    app: tauri::AppHandle,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<String, String> {
+    open_manual_window(app, hub, Some("history".into()), None, None).await
 }
 
 #[tauri::command]
@@ -2487,6 +2547,9 @@ fn frame_drawn(app: tauri::AppHandle, window: tauri::Window, hub: tauri::State<'
 
 fn shutdown_shell(app: &tauri::AppHandle) {
     log::info!("QuakeNeko shutting down");
+    if let Some(store) = app.try_state::<window_state::WindowStateStore>() {
+        store.flush_now();
+    }
     if let Some(hub) = app.try_state::<Arc<ShellHub>>() {
         hub.shutdown_all();
     }
@@ -2501,7 +2564,7 @@ fn resolve_log_dir(app: &tauri::App, mode: Mode) -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     match mode {
-        Mode::Normal | Mode::File | Mode::History => app.path().app_log_dir().ok().or_else(|| {
+        Mode::Normal | Mode::Manual => app.path().app_log_dir().ok().or_else(|| {
             app.path()
                 .document_dir()
                 .ok()
@@ -2520,7 +2583,7 @@ fn events_dir(app: &tauri::App, mode: Mode) -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     match mode {
-        Mode::Normal | Mode::File | Mode::History => app
+        Mode::Normal | Mode::Manual => app
             .path()
             .document_dir()
             .ok()
@@ -2562,8 +2625,22 @@ pub fn run() {
     }
 
     let mode = mode_from_env();
-    tauri::Builder::default()
+    let (gpu_path, gpu_active) = gpu::init_startup(mode == Mode::Normal);
+    if mode == Mode::Normal {
+        awake::keep_awake();
+    }
+    let mut builder = tauri::Builder::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if mode == Mode::Normal {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            log::info!("single-instance: second launch detected, focusing main window");
+            window::focus_main(app);
+        }));
+    }
+    builder
         .manage(updater::UpdaterState::default())
+        .manage(gpu::GpuState::new(gpu_path, gpu_active))
+        .manage(window::BackgroundState::new(mode == Mode::Normal))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
@@ -2574,6 +2651,7 @@ pub fn run() {
                         let _ = env_logger::try_init();
                     }
                 } else {
+                    logging::attach_app(app.handle().clone());
                     log::info!(
                         "QuakeNeko {} starting (mode={:?}, log_dir={}, os={}/{})",
                         version::label(env!("CARGO_PKG_VERSION")),
@@ -2582,6 +2660,8 @@ pub fn run() {
                         std::env::consts::OS,
                         std::env::consts::ARCH
                     );
+                    awake::log_state();
+                    gpu::log_state();
                 }
             } else if std::env::var_os("RUST_LOG").is_some() {
                 let _ = env_logger::try_init();
@@ -2598,9 +2678,63 @@ pub fn run() {
             spawn_forwarder(&live);
             app.manage(Arc::new(ShellHub::new(live, data_dir, events_dir)));
             app.manage(audio::AudioEngine::new());
+            let win_state = window_state::WindowStateStore::new(app.handle(), mode == Mode::Normal);
+            let app_title = format!("QuakeNeko • {}", version::label(env!("CARGO_PKG_VERSION")));
             if let Some(main_win) = app.get_webview_window("main") {
-                let title = format!("QuakeNeko • {}", version::label(env!("CARGO_PKG_VERSION")));
-                let _ = main_win.set_title(&title);
+                let _ = main_win.set_title(&app_title);
+                win_state.restore(&main_win);
+            }
+            app.manage(win_state);
+            if mode == Mode::Normal {
+                let header = MenuItem::with_id(app, "version", &app_title, false, None::<&str>)?;
+                let sep = PredefinedMenuItem::separator(app)?;
+                let show = MenuItem::with_id(app, "show", "顯示視窗", true, None::<&str>)?;
+                let restart = MenuItem::with_id(app, "restart", "重新啟動", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "結束程式", true, None::<&str>)?;
+                let tray_menu =
+                    Menu::with_items(app, &[&header, &sep, &show, &restart, &quit_item])?;
+                let mut builder = TrayIconBuilder::new()
+                    .tooltip(&app_title)
+                    .menu(&tray_menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "show" => {
+                            log::info!("tray: show main window");
+                            window::focus_main(app);
+                        }
+                        "restart" => {
+                            log::info!("tray: restart");
+                            app.restart();
+                        }
+                        "quit" => {
+                            log::info!("tray: quit");
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                            && let Some(w) = tray.app_handle().get_webview_window("main")
+                        {
+                            if w.is_visible().unwrap_or(false) {
+                                log::info!("tray: hide main window");
+                                window::hide_main(tray.app_handle());
+                            } else {
+                                log::info!("tray: focus main window");
+                                window::focus_main(tray.app_handle());
+                            }
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    builder = builder.icon(icon);
+                }
+                if let Err(err) = builder.build(app) {
+                    log::warn!("tray: failed to build system tray icon: {err}");
+                }
             }
             updater::start(app.handle(), mode == Mode::Normal);
             match mode {
@@ -2608,9 +2742,27 @@ pub fn run() {
                 Mode::Realcheck(seconds) => arm_realcheck(app, seconds),
                 Mode::Record => arm_record(app),
                 Mode::Eventcheck => arm_eventcheck(app),
-                Mode::Normal | Mode::File | Mode::History => {}
+                Mode::Normal | Mode::Manual => {}
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            let app = window.app_handle();
+            if let Some(store) = app.try_state::<window_state::WindowStateStore>()
+                && let Some(win) = app.get_webview_window(window.label())
+            {
+                store.on_event(&win, event);
+            }
+            if window.label() == "main"
+                && let WindowEvent::CloseRequested { api, .. } = event
+                && app
+                    .try_state::<window::BackgroundState>()
+                    .is_some_and(|bg| bg.is_enabled())
+            {
+                log::info!("window: main closed -> hiding to tray (background monitoring)");
+                api.prevent_close();
+                window::hide_main(app);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             engine_info,
@@ -2631,23 +2783,40 @@ pub fn run() {
             monitor_command,
             play_alert_sound,
             open_auto_events_dir,
+            open_saved_events_dir,
             render_report_png,
             save_report_png,
             log_dir,
             open_log_dir,
+            log_entries,
+            log_clear,
+            open_log_window,
+            open_manual_window,
             open_file_window,
             open_history_window,
             fetch_history,
             pick_mseed_files,
             import_mseed_paths,
+            window::window_focus,
+            window::window_hide,
+            window::window_request_attention,
+            window::set_background_run,
+            gpu::get_hardware_acceleration,
+            gpu::set_hardware_acceleration,
+            gpu::restart_app,
             updater::update_pending,
             updater::update_check,
             updater::update_restart
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app, event| {
-            if matches!(event, RunEvent::Exit) {
+        .run(|app, event| match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                log::info!("app: Dock reopen -> focusing main window");
+                window::focus_main(app);
+            }
+            RunEvent::Exit => {
                 // Leaving must never wait on the network: network threads may sit in a
                 // blocking read for a long time, so the process ends regardless.
                 thread::spawn(|| {
@@ -2656,6 +2825,7 @@ pub fn run() {
                 });
                 shutdown_shell(app);
             }
+            _ => {}
         });
 }
 
@@ -3023,6 +3193,7 @@ mod tests {
                 window_s: 300.0,
                 notify_magnitude: 2.5,
                 sound: true,
+                popup: true,
                 autostart: false,
                 exclude: vec!["TW.KMNB".into()],
             }))
@@ -3372,13 +3543,13 @@ mod tests {
                     "id": "e1", "number": 1, "time": 100.0, "lat": null, "lon": null,
                     "depth_km": null, "magnitude": null, "quality": null, "n_picks": 1,
                     "n_stations": 1, "located": false, "origin_stale": false, "dirty": true,
-                    "edited": true, "reference": null, "auto_id": null, "path": null,
+                    "edited": true, "unreliable": false, "reference": null, "auto_id": null, "path": null,
                 },
                 {
                     "id": second, "number": 2, "time": null, "lat": null, "lon": null,
                     "depth_km": null, "magnitude": null, "quality": null, "n_picks": 0,
                     "n_stations": 0, "located": false, "origin_stale": false, "dirty": false,
-                    "edited": false, "reference": null, "auto_id": null, "path": null,
+                    "edited": false, "unreliable": false, "reference": null, "auto_id": null, "path": null,
                 },
             ])
         );
@@ -3602,21 +3773,21 @@ mod tests {
         let live = Arc::new(Shell::start(Mode::Smoke, None, None).expect("live starts"));
         let hub = ShellHub::new(live, None, None);
         assert!(Arc::ptr_eq(&hub.shell_for("main").unwrap(), &hub.live));
-        assert!(hub.shell_for("file-99").is_err());
+        assert!(hub.shell_for("manual-99").is_err());
 
-        let (label1, file1) = hub.create_file_shell().expect("file 1 starts");
-        let (label2, file2) = hub.create_file_shell().expect("file 2 starts");
-        assert_eq!(label1, "file-1");
-        assert_eq!(label2, "file-2");
-        assert!(Arc::ptr_eq(&hub.shell_for("file-1").unwrap(), &file1));
-        assert!(Arc::ptr_eq(&hub.shell_for("file-2").unwrap(), &file2));
+        let (label1, file1) = hub.create_manual_shell().expect("manual 1 starts");
+        let (label2, file2) = hub.create_manual_shell().expect("manual 2 starts");
+        assert_eq!(label1, "manual-1");
+        assert_eq!(label2, "manual-2");
+        assert!(Arc::ptr_eq(&hub.shell_for("manual-1").unwrap(), &file1));
+        assert!(Arc::ptr_eq(&hub.shell_for("manual-2").unwrap(), &file2));
         assert!(!Arc::ptr_eq(&file1, &hub.live));
         assert!(!Arc::ptr_eq(&file1, &file2));
 
-        // Closing one file window leaves main and other file windows untouched.
-        hub.remove_file_shell("file-1");
-        assert!(hub.shell_for("file-1").is_err());
-        assert!(hub.shell_for("file-2").is_ok());
+        // Closing one manual window leaves main and other manual windows untouched.
+        hub.remove_file_shell("manual-1");
+        assert!(hub.shell_for("manual-1").is_err());
+        assert!(hub.shell_for("manual-2").is_ok());
         assert!(hub.shell_for("main").is_ok());
 
         hub.shutdown_all();

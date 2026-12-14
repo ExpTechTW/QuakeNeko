@@ -9,6 +9,7 @@ import { localStamp } from "@/event/format.ts"
 import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
+import { getKeybindingOverrides } from "@/state/keybindings.ts"
 import {
   useActions,
   useAppMode,
@@ -47,7 +48,7 @@ function useDebounced<T>(value: T, delay: number): T {
  * rows. Sends the engine viewport with the store's real window and handles
  * the wave pane's keys.
  */
-export function WavePane() {
+export function WavePane({ compact = false }: { compact?: boolean }) {
   const engine = useEngine()
   const mode = useAppMode()
   const store = useWorkspaceStore()
@@ -110,7 +111,7 @@ export function WavePane() {
   }, [engine])
 
   usePaneKeys("wave", (key) => {
-    const action = waveKeyAction(key)
+    const action = waveKeyAction(key, getKeybindingOverrides())
     if (!action) {
       return false
     }
@@ -146,6 +147,9 @@ export function WavePane() {
         actions.toggleFilter()
         return true
       case "place": {
+        if (mode !== "manual") {
+          return false
+        }
         const cursor = state.cursor
         if (!cursor?.nslc || !Number.isFinite(cursor.t)) {
           return false
@@ -165,6 +169,9 @@ export function WavePane() {
       case "associate":
       case "unassociate":
       case "nudge": {
+        if (mode !== "manual") {
+          return false
+        }
         // The pick under the pointer, else the selected one (docs/DESIGN.md,
         // "Workspace": keys act on the selected or hovered pick).
         const current = eventRef.current
@@ -220,45 +227,24 @@ export function WavePane() {
 
   return (
     <PaneFrame pane="wave" className="flex-1">
-      <WaveToolbar />
-      <JobBar
-        event={event}
-        locale={locale}
-        onCancel={() => {
-          void engine.event({ type: "cancel_job" }).catch(() => undefined)
-        }}
-      />
-      {event && locatedEventRows(event).length > 1 ? (
-        <MultiEventStrip event={event} />
-      ) : null}
-      {mode === "file" && mseed === null ? (
-        <div
-          data-file-empty
-          className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
-        >
-          <p className="text-[13px] font-medium text-foreground">
-            {t("file.empty_title")}
-          </p>
-          <p className="max-w-md text-[11px] text-muted-foreground">
-            {t("file.empty_hint")}
-          </p>
-          <Button
-            data-ui="control"
-            data-file-empty-import
-            size="sm"
-            variant="default"
-            className="mt-1 gap-1.5"
-            onClick={() => {
-              void engine.pickMseedFiles(false).catch(() => undefined)
+      {!compact ? (
+        <>
+          <WaveToolbar />
+          <JobBar
+            event={event}
+            locale={locale}
+            onCancel={() => {
+              void engine.event({ type: "cancel_job" }).catch(() => undefined)
             }}
-          >
-            <FileUpIcon className="size-3.5" />
-            {t("file.import")}
-          </Button>
-        </div>
-      ) : mode === "history" && history?.state !== "ready" ? (
+          />
+          {event && locatedEventRows(event).length > 1 ? (
+            <MultiEventStrip event={event} />
+          ) : null}
+        </>
+      ) : null}
+      {mode === "manual" && mseed === null && history?.state !== "ready" ? (
         <div
-          data-history-empty
+          data-manual-empty
           className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center"
         >
           {history?.state === "loading" ? (
@@ -272,10 +258,10 @@ export function WavePane() {
             <>
               <HistoryIcon className="size-6 text-muted-foreground" />
               <p className="text-[13px] font-medium text-foreground">
-                {t("history.empty_title")}
+                {t("mode.manual_empty_title")}
               </p>
               <p className="max-w-md text-[11px] text-muted-foreground">
-                {t("history.empty_hint")}
+                {t("mode.manual_empty_hint")}
               </p>
               {history?.state === "error" && history.error ? (
                 <p className="max-w-md text-[11px] text-danger">
@@ -305,6 +291,19 @@ export function WavePane() {
                     {t(preset.key)}
                   </Button>
                 ))}
+                <Button
+                  data-ui="control"
+                  data-file-empty-import
+                  size="sm"
+                  variant="default"
+                  className="h-7 gap-1.5 px-3 text-[12px]"
+                  onClick={() => {
+                    void engine.pickMseedFiles(false).catch(() => undefined)
+                  }}
+                >
+                  <FileUpIcon className="size-3.5" />
+                  {t("file.import")}
+                </Button>
               </div>
             </>
           )}

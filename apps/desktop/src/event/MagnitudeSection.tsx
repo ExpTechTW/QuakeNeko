@@ -1,43 +1,34 @@
-import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
-import { useActions } from "@/state/provider.tsx"
+import type { EventView } from "@/engine/client.ts"
 import { cn } from "cn"
 import { Beachball } from "./Beachball.tsx"
-import { MessageLine, PanelSection, StaleBanner } from "./controls.tsx"
+import { StaleBanner } from "./controls.tsx"
 import { fixed, preferredMagnitude } from "./format.ts"
-import {
-  magnitudeSummary,
-  staleBanners,
-  type Section,
-  type Translate,
-} from "./panel.ts"
+import { staleBanners, type Translate } from "./panel.ts"
 
-/** 3 規模: magnitude results (type, value, ±, stations) and CMT beachball. */
-export function MagnitudeSection({
+/**
+ * Magnitudes table (ML, Mw, Md, mb…) + CMT focal mechanism beachball card,
+ * rendered inside the Overview sub-tab when computed.
+ */
+export function MagnitudeCard({
   event,
   t,
-  open,
-  message,
 }: {
   event: EventView
   t: Translate
-  open: boolean
-  message: MessageView | null
-  send: (section: Section, cmd: EventCommand) => void
 }) {
-  const actions = useActions()
   const stale = staleBanners(event).magnitudes
   const preferred = preferredMagnitude(event.magnitudes)
+  const hasContent = event.magnitudes.length > 0 || event.cmt !== null
+
+  if (!hasContent && !stale) {
+    return null
+  }
 
   return (
-    <PanelSection
-      id="magnitude"
-      index={3}
-      title={t("inspector.step_magnitude")}
-      open={open}
-      summary={open ? null : magnitudeSummary(event.magnitudes)}
-      onToggle={() => actions.setEventPanel({ open: { magnitude: !open } })}
-    >
-      <MessageLine message={message} t={t} />
+    <section className="flex flex-col gap-2 rounded-[5px] border bg-panel p-2.5">
+      <h3 className="text-[11px] font-medium text-muted-foreground">
+        {t("inspector.step_magnitude")}
+      </h3>
       {stale ? (
         <StaleBanner data="magnitudes" text={t("event.magnitudes_stale")} />
       ) : null}
@@ -45,18 +36,18 @@ export function MagnitudeSection({
         <table
           data-magnitudes
           className={cn(
-            "w-full table-fixed border-collapse font-mono tabular-nums",
+            "w-full table-fixed border-collapse font-mono text-[11px] tabular-nums",
             stale && "opacity-60"
           )}
         >
           <colgroup>
             <col />
-            <col className="w-[56px]" />
-            <col className="w-[56px]" />
-            <col className="w-[56px]" />
+            <col className="w-[54px]" />
+            <col className="w-[54px]" />
+            <col className="w-[46px]" />
           </colgroup>
           <thead>
-            <tr className="h-5 font-sans text-[11px] text-muted-foreground">
+            <tr className="h-5 border-b font-sans text-[10px] text-muted-foreground">
               <th className="truncate text-left font-normal">
                 {t("event.col_type")}
               </th>
@@ -70,27 +61,32 @@ export function MagnitudeSection({
             </tr>
           </thead>
           <tbody>
-            {event.magnitudes.map((magnitude, index) => (
-              <tr
-                key={`${magnitude.mag_type}-${index}`}
-                data-magnitude={magnitude.mag_type}
-                className={cn(
-                  "h-5",
-                  preferred?.mag_type === magnitude.mag_type &&
-                    preferred.value === magnitude.value &&
-                    "font-semibold"
-                )}
-              >
-                <td className="truncate">{magnitude.mag_type}</td>
-                <td className="truncate text-right">
-                  {fixed(magnitude.value, 2)}
-                </td>
-                <td className="truncate text-right">
-                  {fixed(magnitude.uncertainty, 2)}
-                </td>
-                <td className="truncate text-right">{magnitude.n_used}</td>
-              </tr>
-            ))}
+            {event.magnitudes.map((magnitude, index) => {
+              const isPreferred =
+                preferred?.mag_type === magnitude.mag_type &&
+                preferred.value === magnitude.value
+              return (
+                <tr
+                  key={`${magnitude.mag_type}-${index}`}
+                  data-magnitude={magnitude.mag_type}
+                  className={cn(
+                    "h-6 border-b border-border/30 last:border-b-0",
+                    isPreferred && "font-semibold text-foreground"
+                  )}
+                >
+                  <td className="truncate">{magnitude.mag_type}</td>
+                  <td className="truncate text-right">
+                    {fixed(magnitude.value, 2)}
+                  </td>
+                  <td className="truncate text-right text-muted-foreground">
+                    {fixed(magnitude.uncertainty, 2)}
+                  </td>
+                  <td className="truncate text-right text-muted-foreground">
+                    {magnitude.n_used}
+                  </td>
+                </tr>
+              )
+            })}
           </tbody>
         </table>
       ) : null}
@@ -98,7 +94,7 @@ export function MagnitudeSection({
         <div
           data-cmt-card
           className={cn(
-            "mt-2 flex items-center gap-2.5 rounded-[3px] border bg-raised/50 p-2",
+            "flex items-center gap-2.5 rounded-[4px] border bg-raised/50 p-2",
             stale && "opacity-60"
           )}
         >
@@ -119,8 +115,12 @@ export function MagnitudeSection({
               </span>
             </div>
             <div className="mt-0.5 text-[10px] text-muted-foreground">
-              VR {event.cmt.vr !== null ? `${Math.round(event.cmt.vr * 100)}%` : "—"} · DC{" "}
-              {Math.round(event.cmt.dc * 100)}% · {event.cmt.depth_km.toFixed(0)} km
+              VR{" "}
+              {event.cmt.vr !== null
+                ? `${Math.round(event.cmt.vr * 100)}%`
+                : "—"}{" "}
+              · DC {Math.round(event.cmt.dc * 100)}% ·{" "}
+              {event.cmt.depth_km.toFixed(0)} km
             </div>
             <div className="mt-1 text-[10px] text-foreground/90">
               NP1 {Math.round(event.cmt.plane1.strike)}° /{" "}
@@ -139,6 +139,6 @@ export function MagnitudeSection({
           </div>
         </div>
       ) : null}
-    </PanelSection>
+    </section>
   )
 }

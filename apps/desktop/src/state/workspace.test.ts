@@ -589,6 +589,35 @@ describe("automatic events", () => {
     )
     expect(broken.autoSeen).toEqual({})
   })
+
+  it("persists per-channel spectrogram dB ranges and supports reset", () => {
+    const storage = memoryStorage()
+    const store = new WorkspaceStore(loadWorkspace(storage), storage)
+    store.actions.setChannelSpectroDb("IU.TATO.00.BHZ", {
+      mode: "manual",
+      min: 40,
+      max: 110,
+    })
+    store.actions.setChannelSpectroDb("TW.KMNB..BHZ", {
+      mode: "auto",
+      min: 0,
+      max: 100,
+    })
+    expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({
+      "IU.TATO.00.BHZ": { mode: "manual", min: 40, max: 110 },
+      "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
+    })
+
+    // Clearing one channel removes only that override
+    store.actions.setChannelSpectroDb("IU.TATO.00.BHZ", null)
+    expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({
+      "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
+    })
+
+    // Clearing all channel overrides empties the map
+    store.actions.clearChannelSpectroDb()
+    expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({})
+  })
 })
 
 describe("persistence", () => {

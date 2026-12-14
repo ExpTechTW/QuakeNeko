@@ -257,6 +257,10 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             shell.open_auto_events_dir()?;
             Ok(Value::Null)
         }
+        "open_saved_events_dir" => {
+            shell.open_saved_events_dir()?;
+            Ok(Value::Null)
+        }
         "render_report_png" => {
             use base64::Engine as _;
             let theme: String = args
@@ -281,6 +285,13 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
         "open_log_dir" => {
             crate::open_log_dir()?;
             Ok(Value::Null)
+        }
+        "open_log_window" => Err("open_log_window is only available in the desktop app".into()),
+        "open_manual_window" => {
+            Err("open_manual_window is only available in the desktop app".into())
+        }
+        "open_manual_window" => {
+            Err("open_manual_window is only available in the desktop app".into())
         }
         "open_file_window" => Err("open_file_window is only available in the desktop app".into()),
         "pick_mseed_files" => Err("pick_mseed_files is only available in the desktop app".into()),

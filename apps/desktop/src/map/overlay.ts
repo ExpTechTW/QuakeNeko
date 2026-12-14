@@ -614,35 +614,61 @@ export function focusBounds(focus: EventFocus): Bounds {
   )
 }
 
-/** What the automatic fit has seen: the loaded catalogue id and whether an origin existed. */
+/** What the automatic fit has seen: the active event key, catalogue id, and whether an origin existed. */
 export interface FitMemo {
+  eventKey: string | null
   catalogId: string | null
   located: boolean
 }
 
-export const FIT_START: FitMemo = { catalogId: null, located: false }
+export const FIT_START: FitMemo = {
+  eventKey: null,
+  catalogId: null,
+  located: false,
+}
+
+export type FitEvent = EventPlaces & {
+  current_id?: string | null
+  auto_id?: string | null
+  path?: string | null
+}
 
 /**
- * Fits once when a catalogue event is loaded (a new `catalog_id`) or when an
- * origin first appears. A relocation, a pick edit or an unchanged event does
- * not fit again.
+ * Decides when the map should auto-focus:
+ * - `fit`: when switching to another event, loading a catalogue earthquake, or
+ *   when an origin first appears on the current event. Relocating or editing
+ *   picks on the same event does not refit.
+ * - `exited`: when leaving a located/catalogue event back to an empty event so
+ *   the map can focus back to the latest automatic event.
  */
 export function fitTrigger(
   memo: FitMemo,
-  event: EventPlaces | null
-): { memo: FitMemo; fit: boolean } {
+  event: FitEvent | null
+): { memo: FitMemo; fit: boolean; exited: boolean } {
   const catalogId = event?.reference?.catalog_id ?? null
   const origin = event?.origin
   const located = Boolean(origin && finite(origin.lat) && finite(origin.lon))
-  const next: FitMemo = { catalogId, located }
+  const hasFocus = eventFocus(event ?? null) !== null
+  const eventKey = hasFocus
+    ? (event?.auto_id ??
+      event?.path ??
+      catalogId ??
+      event?.current_id ??
+      null)
+    : null
+  const next: FitMemo = { eventKey, catalogId, located }
+  const switched = eventKey !== null && eventKey !== memo.eventKey
   const loaded = catalogId !== null && catalogId !== memo.catalogId
   const appeared = located && !memo.located
+  const exited = (memo.located || memo.catalogId !== null) && !hasFocus
+  const unchanged =
+    next.eventKey === memo.eventKey &&
+    next.catalogId === memo.catalogId &&
+    next.located === memo.located
   return {
-    memo:
-      next.catalogId === memo.catalogId && next.located === memo.located
-        ? memo
-        : next,
-    fit: (loaded || appeared) && eventFocus(event ?? null) !== null,
+    memo: unchanged ? memo : next,
+    fit: (switched || loaded || appeared) && hasFocus,
+    exited,
   }
 }
 

@@ -8,7 +8,7 @@
 //! smallest power of two, in seconds, that is at least `max(span / 1024, w / 8)`.
 
 use qn_core::{Epoch, TraceBuffer};
-use qn_dsp::spectrum::rfft;
+use qn_dsp::spectrum::RfftScratch;
 use qn_dsp::window::Window;
 
 use crate::frame::FreqTick;
@@ -266,7 +266,7 @@ pub(crate) struct SpectroCache {
     dt: f64,
     rate: f64,
     nfft: usize,
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<crate::viewport::DisplayBand>,
     k0: i64,
     k1: i64,
     values: Vec<f32>,
@@ -321,7 +321,7 @@ impl SpectroCache {
         view: TimeView,
         now: Epoch,
         ranges: &[(Epoch, Epoch)],
-        band: Option<qn_dsp::butter::Band>,
+        band: Option<crate::viewport::DisplayBand>,
     ) -> SpectroGrid {
         let Some(rate) = buf.rate().filter(|rate| rate.is_finite() && *rate > 0.0) else {
             return self.blank();
@@ -354,7 +354,7 @@ impl SpectroCache {
         }
         let recomputed = todo.len();
         let nyq = rate / 2.0;
-        let (f_min, f_max) = display_freq_range(rate, band);
+        let (f_min, f_max) = display_freq_range(rate, band.map(|b| b.band));
         let (db_min, db_max) = self.observe_db(vk0, vk1, f_min, f_max);
         SpectroGrid {
             k0: self.k0,
@@ -431,7 +431,7 @@ impl SpectroCache {
         dt: f64,
         rate: f64,
         nfft: usize,
-        band: Option<qn_dsp::butter::Band>,
+        band: Option<crate::viewport::DisplayBand>,
     ) -> (bool, Vec<i64>) {
         let bins = nfft / 2;
         let band_changed = self.band != band;
@@ -486,15 +486,25 @@ impl SpectroCache {
         if self.hann.len() != self.nfft {
             self.hann = Window::Hann.coefficients(self.nfft, true);
         }
-        let sos = self.band.and_then(|band| {
-            qn_dsp::butter::butter(crate::viewport::WAVE_FILTER_ORDER, band, self.rate).ok()
+        let sos = self.band.and_then(|display| {
+            qn_dsp::butter::butter(display.order, display.band, self.rate)
+                .ok()
+                .map(|s| (display, s))
         });
-        let settle = self.band.map_or(0.0, crate::viewport::filter_settle_s);
+        let settle = self.band.map_or(0.0, |display| {
+            crate::viewport::filter_settle_s(display.band)
+        });
+        let tail = self
+            .band
+            .map_or(0.0, crate::viewport::DisplayBand::tail_settle_s);
         let q0 = self.k0 as f64 * self.dt - w - settle - 2.0 / self.rate;
-        let q1 = self.k1 as f64 * self.dt + w + 2.0 / self.rate;
+        let q1 = self.k1 as f64 * self.dt + w + tail + 2.0 / self.rate;
         let raw_runs = line_runs(buf, q0, q1);
-        if let Some(sos) = sos {
-            let mut filtered: Vec<(Epoch, f64, Vec<f32>)> = Vec::with_capacity(raw_runs.len());
+        let mut fft = RfftScratch::new(self.nfft);
+        let mut acc = vec![0.0_f64; bins];
+        if let Some((display, sos)) = sos {
+            // Keep filtered runs in f64 directly (avoids f64 -> f32 -> f64 conversion).
+            let mut filtered: Vec<(Epoch, f64, Vec<f64>)> = Vec::with_capacity(raw_runs.len());
             for run in &raw_runs {
                 if !run.rate.is_finite()
                     || (run.rate - self.rate).abs() > 1e-6 * self.rate.max(1.0)
@@ -504,38 +514,46 @@ impl SpectroCache {
                 }
                 let mut data: Vec<f64> = run.data.iter().map(|&v| f64::from(v)).collect();
                 if data.iter().all(|v| v.is_finite()) {
-                    qn_dsp::filter::sosfilt_steady(&sos, &mut data);
+                    display.apply_sos(&sos, &mut data);
                 }
-                filtered.push((
-                    run.start,
-                    run.rate,
-                    data.into_iter().map(|v| v as f32).collect(),
-                ));
+                filtered.push((run.start, run.rate, data));
             }
-            let runs: Vec<LineRun<'_>> = filtered
-                .iter()
-                .map(|(start, rate, data)| LineRun {
-                    start: *start,
-                    rate: *rate,
-                    data: data.as_slice(),
-                })
-                .collect();
             for &k in ks {
                 if k < self.k0 || k >= self.k1 {
                     continue;
                 }
-                let col = column_db(&runs, k, self.dt, now, self.rate, self.nfft, &self.hann);
                 let dst = (k - self.k0) as usize * bins;
-                self.values[dst..dst + bins].copy_from_slice(&col);
+                fill_column_db_f64(
+                    &filtered,
+                    k,
+                    self.dt,
+                    now,
+                    self.rate,
+                    self.nfft,
+                    &self.hann,
+                    &mut fft,
+                    &mut acc,
+                    &mut self.values[dst..dst + bins],
+                );
             }
         } else {
             for &k in ks {
                 if k < self.k0 || k >= self.k1 {
                     continue;
                 }
-                let col = column_db(&raw_runs, k, self.dt, now, self.rate, self.nfft, &self.hann);
                 let dst = (k - self.k0) as usize * bins;
-                self.values[dst..dst + bins].copy_from_slice(&col);
+                fill_column_db_f32(
+                    &raw_runs,
+                    k,
+                    self.dt,
+                    now,
+                    self.rate,
+                    self.nfft,
+                    &self.hann,
+                    &mut fft,
+                    &mut acc,
+                    &mut self.values[dst..dst + bins],
+                );
             }
         }
     }
@@ -609,7 +627,20 @@ fn columns_touching(k0: i64, k1: i64, dt: f64, w: f64, ranges: &[(f64, f64)]) ->
     out
 }
 
-fn column_db(
+const TEN_OVER_LN10: f64 = 10.0 / std::f64::consts::LN_10;
+
+fn sub_window_count(dt: f64, w: f64) -> usize {
+    let n_float = (dt / w).ceil();
+    if n_float.is_finite() {
+        n_float.clamp(1.0, 8.0) as usize
+    } else {
+        1
+    }
+    .max(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_column_db_f32(
     runs: &[LineRun<'_>],
     k: i64,
     dt: f64,
@@ -617,88 +648,185 @@ fn column_db(
     rate: f64,
     nfft: usize,
     hann: &[f64],
-) -> Vec<f32> {
-    let bins = nfft / 2;
+    fft: &mut RfftScratch,
+    acc: &mut [f64],
+    out: &mut [f32],
+) {
     let start = k as f64 * dt;
-    if start >= now || bins == 0 || rate <= 0.0 {
-        return vec![f32::NAN; bins];
+    if start >= now || out.is_empty() || rate <= 0.0 {
+        out.fill(f32::NAN);
+        return;
     }
     let w = nfft as f64 / rate;
-    let n_float = (dt / w).ceil();
-    let n = if n_float.is_finite() {
-        n_float.clamp(1.0, 8.0) as usize
-    } else {
-        1
-    }
-    .max(1);
-    let mut acc = vec![0.0; bins];
+    let n = sub_window_count(dt, w);
+    let step = dt / n as f64;
+    let inv_nfft = 1.0 / nfft as f64;
+    acc.fill(0.0);
     let mut count = 0usize;
     for i in 0..n {
-        let centre = start + (i as f64 + 0.5) * dt / n as f64;
+        let centre = start + (i as f64 + 0.5) * step;
         let Some(samples) = runs
             .iter()
-            .find_map(|run| window_samples(run, centre, nfft, rate))
+            .find_map(|run| window_slice(run.start, run.rate, run.data, centre, nfft, rate))
         else {
             continue;
         };
-        let power = power_bins(samples, hann, nfft);
-        for (sum, p) in acc.iter_mut().zip(power) {
-            *sum += p;
-        }
+        accumulate_power_f32(samples, hann, nfft, inv_nfft, fft, acc);
         count += 1;
     }
-    if count == 0 {
-        return vec![f32::NAN; bins];
-    }
-    let scale = count as f64;
-    acc.into_iter()
-        .map(|p| (10.0 * (p / scale + 1e-20).log10()) as f32)
-        .collect()
+    finalize_db(acc, count, out);
 }
 
-fn window_samples<'a>(run: &LineRun<'a>, centre: f64, nfft: usize, rate: f64) -> Option<&'a [f32]> {
-    if !run.rate.is_finite() || (run.rate - rate).abs() > 1e-6 * rate.max(1.0) {
+#[allow(clippy::too_many_arguments)]
+fn fill_column_db_f64(
+    runs: &[(Epoch, f64, Vec<f64>)],
+    k: i64,
+    dt: f64,
+    now: Epoch,
+    rate: f64,
+    nfft: usize,
+    hann: &[f64],
+    fft: &mut RfftScratch,
+    acc: &mut [f64],
+    out: &mut [f32],
+) {
+    let start = k as f64 * dt;
+    if start >= now || out.is_empty() || rate <= 0.0 {
+        out.fill(f32::NAN);
+        return;
+    }
+    let w = nfft as f64 / rate;
+    let n = sub_window_count(dt, w);
+    let step = dt / n as f64;
+    let inv_nfft = 1.0 / nfft as f64;
+    acc.fill(0.0);
+    let mut count = 0usize;
+    for i in 0..n {
+        let centre = start + (i as f64 + 0.5) * step;
+        let Some(samples) = runs.iter().find_map(|(r_start, r_rate, data)| {
+            window_slice_f64(*r_start, *r_rate, data.as_slice(), centre, nfft, rate)
+        }) else {
+            continue;
+        };
+        accumulate_power_f64(samples, hann, nfft, inv_nfft, fft, acc);
+        count += 1;
+    }
+    finalize_db(acc, count, out);
+}
+
+#[inline]
+fn finalize_db(acc: &[f64], count: usize, out: &mut [f32]) {
+    if count == 0 {
+        out.fill(f32::NAN);
+        return;
+    }
+    let inv_count = 1.0 / count as f64;
+    for (dst, &p) in out.iter_mut().zip(acc.iter()) {
+        // 10 * log10(x) == (10 / ln(10)) * ln(x)
+        *dst = ((p * inv_count + 1e-20).ln() * TEN_OVER_LN10) as f32;
+    }
+}
+
+fn window_index(
+    run_start: Epoch,
+    run_rate: f64,
+    len: usize,
+    centre: f64,
+    nfft: usize,
+    rate: f64,
+) -> Option<(usize, usize)> {
+    if !run_rate.is_finite() || (run_rate - rate).abs() > 1e-6 * rate.max(1.0) {
         return None;
     }
     let w = nfft as f64 / rate;
     let t0 = centre - 0.5 * w;
     let t1 = centre + 0.5 * w;
-    let run_end = run.start + run.data.len() as f64 / run.rate;
+    let run_end = run_start + len as f64 / run_rate;
     let half = 0.5 / rate;
-    if t0 < run.start - half || t1 > run_end + half {
+    if t0 < run_start - half || t1 > run_end + half {
         return None;
     }
-    let idx = ((t0 - run.start) * rate).round();
+    let idx = ((t0 - run_start) * rate).round();
     if !idx.is_finite() || idx < 0.0 {
         return None;
     }
     let i0 = idx as usize;
     let i1 = i0.checked_add(nfft)?;
-    if i1 > run.data.len() {
-        return None;
-    }
-    let slice = &run.data[i0..i1];
+    (i1 <= len).then_some((i0, i1))
+}
+
+fn window_slice(
+    run_start: Epoch,
+    run_rate: f64,
+    data: &[f32],
+    centre: f64,
+    nfft: usize,
+    rate: f64,
+) -> Option<&[f32]> {
+    let (i0, i1) = window_index(run_start, run_rate, data.len(), centre, nfft, rate)?;
+    let slice = &data[i0..i1];
     slice.iter().all(|v| v.is_finite()).then_some(slice)
 }
 
-fn power_bins(samples: &[f32], hann: &[f64], nfft: usize) -> Vec<f64> {
+fn window_slice_f64(
+    run_start: Epoch,
+    run_rate: f64,
+    data: &[f64],
+    centre: f64,
+    nfft: usize,
+    rate: f64,
+) -> Option<&[f64]> {
+    let (i0, i1) = window_index(run_start, run_rate, data.len(), centre, nfft, rate)?;
+    let slice = &data[i0..i1];
+    slice.iter().all(|v| v.is_finite()).then_some(slice)
+}
+
+fn accumulate_power_f32(
+    samples: &[f32],
+    hann: &[f64],
+    nfft: usize,
+    inv_nfft: f64,
+    fft: &mut RfftScratch,
+    acc: &mut [f64],
+) {
     let mut mean = 0.0;
     for &sample in samples {
         mean += f64::from(sample);
     }
-    mean /= nfft as f64;
-    let mut windowed = vec![0.0; nfft];
+    mean *= inv_nfft;
+    let input = fft.input_mut();
     for i in 0..nfft {
-        windowed[i] = (f64::from(samples[i]) - mean) * hann[i];
+        input[i] = (f64::from(samples[i]) - mean) * hann[i];
     }
-    let spec = rfft(&windowed, nfft);
-    let bins = nfft / 2;
-    let mut power = vec![0.0; bins];
-    for j in 0..bins {
-        let bin = spec[j + 1];
-        power[j] = bin.re * bin.re + bin.im * bin.im;
+    let spec = fft.process();
+    let bins = acc.len();
+    for (sum, bin) in acc.iter_mut().zip(&spec[1..=bins]) {
+        *sum += bin.re * bin.re + bin.im * bin.im;
     }
-    power
+}
+
+fn accumulate_power_f64(
+    samples: &[f64],
+    hann: &[f64],
+    nfft: usize,
+    inv_nfft: f64,
+    fft: &mut RfftScratch,
+    acc: &mut [f64],
+) {
+    let mut mean = 0.0;
+    for &sample in samples {
+        mean += sample;
+    }
+    mean *= inv_nfft;
+    let input = fft.input_mut();
+    for i in 0..nfft {
+        input[i] = (samples[i] - mean) * hann[i];
+    }
+    let spec = fft.process();
+    let bins = acc.len();
+    for (sum, bin) in acc.iter_mut().zip(&spec[1..=bins]) {
+        *sum += bin.re * bin.re + bin.im * bin.im;
+    }
 }
 
 #[cfg(test)]

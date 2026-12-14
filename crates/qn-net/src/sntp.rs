@@ -43,6 +43,9 @@ use std::time::{Duration, Instant};
 /// about a millisecond on a healthy path.
 pub const EXPTECH_NTP: &str = "time.exptech.com.tw";
 
+/// Fallback NTP server used when the primary server is unreachable.
+pub const FALLBACK_NTP: &str = "time.apple.com";
+
 /// Default gap between background synchronisations.
 pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
@@ -712,7 +715,23 @@ impl NetClock {
     /// use stays until that sync succeeds. The thread stops when the handle is
     /// dropped or [`NetClockHandle::stop`] is called.
     pub fn spawn(server: impl Into<String>, interval: Duration) -> NetClockHandle {
+        Self::spawn_with_fallbacks(server, std::iter::empty::<String>(), interval)
+    }
+
+    /// Like [`Self::spawn`], trying each server in `fallbacks` in order whenever
+    /// the primary server fails on a cycle. The primary server is always tried
+    /// first on every cycle.
+    pub fn spawn_with_fallbacks(
+        server: impl Into<String>,
+        fallbacks: impl IntoIterator<Item = String>,
+        interval: Duration,
+    ) -> NetClockHandle {
         let server = server.into();
+        let fallbacks: Vec<String> = fallbacks
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         let interval = if interval.is_zero() {
             DEFAULT_SYNC_INTERVAL
         } else {
@@ -724,7 +743,7 @@ impl NetClock {
         let worker_stop = Arc::clone(&stop);
         let join = std::thread::Builder::new()
             .name("qn-sntp".to_string())
-            .spawn(move || worker(worker_clock, interval, worker_stop))
+            .spawn(move || worker(worker_clock, fallbacks, interval, worker_stop))
             .expect("spawn sntp thread");
         NetClockHandle {
             clock,
@@ -785,6 +804,58 @@ impl NetClock {
         timeout: Duration,
     ) -> Result<SntpResult, SntpError> {
         self.sync_stopping(server, samples, timeout, None)
+    }
+
+    /// Like [`Self::sync_once`], trying `fallbacks` in order if `server` fails.
+    pub fn sync_once_with_fallbacks(
+        &self,
+        server: &str,
+        fallbacks: &[&str],
+        samples: usize,
+        timeout: Duration,
+    ) -> Result<SntpResult, SntpError> {
+        self.sync_with_fallbacks_stopping(server, fallbacks, samples, timeout, None)
+    }
+
+    fn sync_with_fallbacks_stopping(
+        &self,
+        server: &str,
+        fallbacks: &[&str],
+        samples: usize,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> Result<SntpResult, SntpError> {
+        let mut now = qn_core::time::now;
+        let first_err = match collect(server, samples, timeout, &mut now, stop) {
+            Ok(result) => {
+                self.install(&result);
+                return Ok(result);
+            }
+            Err(SntpError::Stopped) => return Err(SntpError::Stopped),
+            Err(e) => e,
+        };
+        let mut last_err = first_err;
+        for &fb in fallbacks {
+            if fb.is_empty() || fb.eq_ignore_ascii_case(server) {
+                continue;
+            }
+            if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                return Err(SntpError::Stopped);
+            }
+            log::warn!("sntp: {server} failed ({last_err}); trying fallback {fb}");
+            match collect(fb, samples, timeout, &mut now, stop) {
+                Ok(result) => {
+                    self.install(&result);
+                    return Ok(result);
+                }
+                Err(SntpError::Stopped) => return Err(SntpError::Stopped),
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        self.note_error(&last_err);
+        Err(last_err)
     }
 
     fn sync_stopping(
@@ -921,8 +992,9 @@ fn pause_for(clock: &NetClock, total: Duration, stop: &AtomicBool, seen: u64) ->
     }
 }
 
-fn worker(clock: Arc<NetClock>, interval: Duration, stop: Arc<AtomicBool>) {
+fn worker(clock: Arc<NetClock>, fallbacks: Vec<String>, interval: Duration, stop: Arc<AtomicBool>) {
     let mut backoff = BACKOFF_MIN;
+    let fb_refs: Vec<&str> = fallbacks.iter().map(String::as_str).collect();
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -931,7 +1003,13 @@ fn worker(clock: Arc<NetClock>, interval: Duration, stop: Arc<AtomicBool>) {
             let st = lock(&clock.state);
             (st.server.clone(), st.generation)
         };
-        match clock.sync_stopping(&server, DEFAULT_SAMPLES, BACKGROUND_TIMEOUT, Some(&stop)) {
+        match clock.sync_with_fallbacks_stopping(
+            &server,
+            &fb_refs,
+            DEFAULT_SAMPLES,
+            BACKGROUND_TIMEOUT,
+            Some(&stop),
+        ) {
             Ok(_) => {
                 backoff = BACKOFF_MIN;
                 if !pause_for(&clock, interval, &stop, generation) {
@@ -1284,5 +1362,50 @@ mod tests {
             after > before,
             "now froze at {before} instead of keeping the last offset"
         );
+    }
+
+    #[test]
+    fn fallback_server_answers_when_primary_fails() {
+        const INTERVAL: Duration = Duration::from_secs(60);
+        let bad = Mini::spawn(|_| Some(vec![0u8; 48]));
+        let backup = Mini::spawn(|req| Some(reply_ahead(req, 16)));
+        let handle = NetClock::spawn_with_fallbacks(
+            bad.addr.to_string(),
+            [backup.addr.to_string()],
+            INTERVAL,
+        );
+        assert!(
+            until(Duration::from_secs(5), || {
+                let st = handle.clock.status();
+                st.synced && backup.hits() >= DEFAULT_SAMPLES && (st.offset_s - 8.0).abs() < 0.5
+            }),
+            "fallback sync did not settle: {:?}",
+            handle.clock.status()
+        );
+        let st = handle.clock.status();
+        assert!(st.synced);
+        assert!(st.error.is_none());
+        assert_eq!(st.server, bad.addr.to_string());
+        assert!(bad.hits() >= 1);
+    }
+
+    #[test]
+    fn fallback_server_is_not_queried_when_primary_succeeds() {
+        const INTERVAL: Duration = Duration::from_secs(60);
+        let primary = Mini::spawn(|req| Some(valid_reply(req)));
+        let backup = Mini::spawn(|req| Some(valid_reply(req)));
+        let handle = NetClock::spawn_with_fallbacks(
+            primary.addr.to_string(),
+            [backup.addr.to_string()],
+            INTERVAL,
+        );
+        assert!(
+            until(Duration::from_secs(5), || {
+                handle.clock.status().synced && primary.hits() >= DEFAULT_SAMPLES
+            }),
+            "primary sync did not finish: {:?}",
+            handle.clock.status()
+        );
+        assert_eq!(backup.hits(), 0);
     }
 }

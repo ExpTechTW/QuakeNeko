@@ -72,7 +72,7 @@ pub(crate) struct XyCache {
     ready: bool,
     t0: f64,
     t1: f64,
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<crate::viewport::DisplayBand>,
     hold: Option<(f64, f64)>,
     meta: XyMeta,
     points: Vec<f32>,
@@ -106,7 +106,7 @@ impl XyCache {
         buf: Option<&TraceBuffer>,
         view: TimeView,
         samples_changed: bool,
-        band: Option<qn_dsp::butter::Band>,
+        band: Option<crate::viewport::DisplayBand>,
     ) -> XyPrepared {
         if self.reuse(view.t0, view.t1, samples_changed, band) {
             return self.prepared(false);
@@ -134,7 +134,7 @@ impl XyCache {
         bufs: &[Option<&TraceBuffer>; 3],
         view: TimeView,
         samples_changed: bool,
-        band: Option<qn_dsp::butter::Band>,
+        band: Option<crate::viewport::DisplayBand>,
     ) -> XyPrepared {
         let window = particle_window(view);
         if self.reuse(window.t0, window.t1, samples_changed, band) {
@@ -150,7 +150,7 @@ impl XyCache {
         t0: f64,
         t1: f64,
         samples_changed: bool,
-        band: Option<qn_dsp::butter::Band>,
+        band: Option<crate::viewport::DisplayBand>,
     ) -> bool {
         if samples_changed || !self.ready || self.band != band {
             return false;
@@ -164,7 +164,7 @@ impl XyCache {
         &mut self,
         t0: f64,
         t1: f64,
-        band: Option<qn_dsp::butter::Band>,
+        band: Option<crate::viewport::DisplayBand>,
         meta: XyMeta,
         points: Vec<f32>,
         hold: Option<(f64, f64)>,
@@ -192,7 +192,7 @@ fn build_spectra(
     t0: Epoch,
     t1: Epoch,
     hold: Option<(f64, f64)>,
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<crate::viewport::DisplayBand>,
 ) -> (XyMeta, Vec<f32>, Option<(f64, f64)>) {
     let Some(buf) = buf else {
         return blank_spectra(None, hold);
@@ -258,10 +258,11 @@ fn longest_run(
     buf: &TraceBuffer,
     t0: Epoch,
     t1: Epoch,
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<crate::viewport::DisplayBand>,
 ) -> Option<(f64, Vec<f64>)> {
-    let settle = band.map_or(0.0, crate::viewport::filter_settle_s);
-    let runs = line_runs(buf, t0 - settle, t1);
+    let settle = band.map_or(0.0, |d| crate::viewport::filter_settle_s(d.band));
+    let tail = band.map_or(0.0, crate::viewport::DisplayBand::tail_settle_s);
+    let runs = line_runs(buf, t0 - settle, t1 + tail);
     let mut best: Option<&crate::pyramid::LineRun<'_>> = None;
     let mut best_in_window = 0usize;
     for run in &runs {
@@ -272,7 +273,11 @@ fn longest_run(
             continue;
         }
         let skip = ((t0 - run.start) * run.rate).ceil().max(0.0) as usize;
-        let in_win = run.data.len().saturating_sub(skip);
+        let end_i = ((t1 - run.start) * run.rate)
+            .ceil()
+            .max(0.0)
+            .min(run.data.len() as f64) as usize;
+        let in_win = end_i.saturating_sub(skip);
         if in_win > best_in_window {
             best_in_window = in_win;
             best = Some(run);
@@ -280,15 +285,24 @@ fn longest_run(
     }
     let run = best?;
     let mut samples: Vec<f64> = run.data.iter().map(|sample| f64::from(*sample)).collect();
-    if let Some(band) = band
-        && let Ok(sos) = qn_dsp::butter::butter(crate::viewport::WAVE_FILTER_ORDER, band, run.rate)
-    {
-        qn_dsp::filter::sosfilt_steady(&sos, &mut samples);
+    if let Some(display) = band {
+        display.apply(&mut samples, run.rate);
     }
     let skip = ((t0 - run.start) * run.rate)
         .ceil()
         .max(0.0)
         .min(samples.len() as f64) as usize;
+    let keep_end = if tail > 0.0 {
+        ((t1 - run.start) * run.rate)
+            .ceil()
+            .max(skip as f64)
+            .min(samples.len() as f64) as usize
+    } else {
+        samples.len()
+    };
+    if keep_end < samples.len() {
+        samples.truncate(keep_end);
+    }
     if skip > 0 {
         samples.drain(0..skip);
     }
@@ -318,7 +332,7 @@ fn build_particle(
     bufs: &[Option<&TraceBuffer>; 3],
     t0: Epoch,
     t1: Epoch,
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<crate::viewport::DisplayBand>,
 ) -> (XyMeta, Vec<f32>) {
     let mut missing = Vec::new();
     let mut parts: [Option<(f64, Vec<Timed>)>; 3] = [None, None, None];
@@ -375,10 +389,12 @@ fn samples_in(
     buf: &TraceBuffer,
     t0: Epoch,
     t1: Epoch,
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<crate::viewport::DisplayBand>,
 ) -> Option<(f64, Vec<Timed>)> {
-    let settle = band.map_or(0.0, crate::viewport::filter_settle_s);
+    let settle = band.map_or(0.0, |d| crate::viewport::filter_settle_s(d.band));
+    let tail = band.map_or(0.0, crate::viewport::DisplayBand::tail_settle_s);
     let q0 = t0 - settle;
+    let q1 = t1 + tail;
     let mut out = Vec::new();
     let mut rate = 0.0;
     for seg in buf.segments() {
@@ -388,21 +404,20 @@ fn samples_in(
         if rate == 0.0 {
             rate = seg.rate;
         }
-        if seg.end_exclusive() <= q0 || seg.start >= t1 {
+        if seg.end_exclusive() <= q0 || seg.start >= q1 {
             continue;
         }
         let i0 = ((q0 - seg.start) * seg.rate).floor().max(0.0) as usize;
-        let i1 = (((t1 - seg.start) * seg.rate).ceil().max(0.0) as usize + 1).min(seg.data.len());
+        let i1 = (((q1 - seg.start) * seg.rate).ceil().max(0.0) as usize + 1).min(seg.data.len());
         if i0 >= i1 {
             continue;
         }
-        if let Some(band) = band
-            && let Ok(sos) =
-                qn_dsp::butter::butter(crate::viewport::WAVE_FILTER_ORDER, band, seg.rate)
+        if let Some(display) = band
+            && let Ok(sos) = qn_dsp::butter::butter(display.order, display.band, seg.rate)
         {
             let mut vals: Vec<f64> = seg.data[i0..i1].iter().map(|&v| f64::from(v)).collect();
             if vals.iter().all(|v| v.is_finite()) {
-                qn_dsp::filter::sosfilt_steady(&sos, &mut vals);
+                display.apply_sos(&sos, &mut vals);
             }
             out.reserve(vals.len());
             for (k, v) in vals.into_iter().enumerate() {

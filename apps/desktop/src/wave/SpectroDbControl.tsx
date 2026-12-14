@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { Popover } from "@base-ui/react/popover"
-import { ChevronDownIcon } from "lucide-react"
+import { ChevronDownIcon, RotateCcwIcon } from "lucide-react"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
@@ -15,6 +15,7 @@ import {
 import { cn } from "cn"
 import { POPUP, POSITIONER } from "./menu.ts"
 import {
+  resolveSpectroDb,
   SPECTRO_DB_MAX_LIMIT,
   SPECTRO_DB_MIN_LIMIT,
   spectroGradient,
@@ -68,6 +69,9 @@ export function SpectroDbEditor({
   onChange: (next: SpectroDbRange) => void
 }) {
   const { t } = useLocale()
+  const baseId = useId()
+  const minId = `${baseId}-min`
+  const maxId = `${baseId}-max`
   const isManual = value.mode === "manual"
   const effectiveMin = isManual ? value.min : (autoRange?.min ?? value.min)
   const effectiveMax = isManual ? value.max : (autoRange?.max ?? value.max)
@@ -184,7 +188,7 @@ export function SpectroDbEditor({
 
       <div className="grid grid-cols-[auto_1fr_4.5rem] items-center gap-x-2 gap-y-1.5">
         <label
-          htmlFor="qn-spectro-db-min"
+          htmlFor={minId}
           className="text-[11px] text-muted-foreground"
         >
           {t("wave.spectro_db_min")}
@@ -205,7 +209,7 @@ export function SpectroDbEditor({
           className="h-1.5 w-full cursor-pointer accent-accent"
         />
         <Input
-          id="qn-spectro-db-min"
+          id={minId}
           type="number"
           data-spectro-db-input="min"
           min={SPECTRO_DB_MIN_LIMIT}
@@ -230,7 +234,7 @@ export function SpectroDbEditor({
         />
 
         <label
-          htmlFor="qn-spectro-db-max"
+          htmlFor={maxId}
           className="text-[11px] text-muted-foreground"
         >
           {t("wave.spectro_db_max")}
@@ -251,7 +255,7 @@ export function SpectroDbEditor({
           className="h-1.5 w-full cursor-pointer accent-accent"
         />
         <Input
-          id="qn-spectro-db-max"
+          id={maxId}
           type="number"
           data-spectro-db-input="max"
           min={SPECTRO_DB_MIN_LIMIT + 1}
@@ -281,19 +285,171 @@ export function SpectroDbEditor({
 
 /** Mounted only while the popover is open so live frame ticks never re-render WaveToolbar. */
 function SpectroDbPopoverBody() {
+  const { t } = useLocale()
   const actions = useActions()
   const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
+  const channelSpectroDb = useWorkspace((state) => state.prefs.channelSpectroDb)
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
   const { frame } = useWaveFrame()
   const autoRange = autoRangeOf(frame)
+  const customCount = Object.keys(channelSpectroDb).length
 
   return (
-    <SpectroDbEditor
-      value={spectroDb}
-      palette={spectroPalette}
-      autoRange={autoRange}
-      onChange={(next) => actions.setPrefs({ spectroDb: next })}
-    />
+    <div className="flex flex-col gap-2">
+      <SpectroDbEditor
+        value={spectroDb}
+        palette={spectroPalette}
+        autoRange={autoRange}
+        onChange={(next) => actions.setPrefs({ spectroDb: next })}
+      />
+      {customCount > 0 ? (
+        <div className="flex items-center justify-between gap-2 border-t pt-2 text-[11px] text-muted-foreground">
+          <span>
+            {fill(t("wave.spectro_db_custom_count"), {
+              n: String(customCount),
+            })}
+          </span>
+          <Button
+            data-ui="control"
+            data-spectro-db-reset-all
+            size="xs"
+            variant="ghost"
+            className="h-5 gap-1 px-1.5 text-[10px]"
+            onClick={() => actions.clearChannelSpectroDb()}
+          >
+            <RotateCcwIcon className="size-2.5" />
+            <span>{t("wave.spectro_db_reset_channels")}</span>
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * Compact vertical spectrogram legend rendered inside the left channel gutter
+ * (so it never covers the newest data on the right). Clicking opens a
+ * per-channel dB range editor persisted per NSLC.
+ */
+export function ChannelSpectroLegend({
+  nslc,
+  label,
+  autoMin,
+  autoMax,
+  palette,
+  globalRange,
+  customRange,
+}: {
+  nslc: string
+  label: string
+  autoMin: number
+  autoMax: number
+  palette: SpectroPalette
+  globalRange: SpectroDbRange
+  customRange?: SpectroDbRange
+}) {
+  const { t } = useLocale()
+  const actions = useActions()
+  const [open, setOpen] = useState(false)
+  const effective = customRange ?? globalRange
+  const { dbMin, dbMax } = resolveSpectroDb(autoMin, autoMax, effective)
+  const isCustom = customRange !== undefined
+  const rowAutoRange =
+    Number.isFinite(autoMin) && Number.isFinite(autoMax) && autoMax > autoMin
+      ? { min: Math.floor(autoMin), max: Math.ceil(autoMax) }
+      : null
+
+  return (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger
+        data-ui="control"
+        data-spectro-scale
+        data-channel-spectro-db={nslc}
+        data-custom={isCustom ? "true" : "false"}
+        aria-label={fill(t("wave.spectro_db_channel_tip"), { channel: label })}
+        title={fill(t("wave.spectro_db_channel_tip"), { channel: label })}
+        onClick={(ev) => ev.stopPropagation()}
+        onDoubleClick={(ev) => ev.stopPropagation()}
+        className={cn(
+          "my-[3px] flex h-[calc(100%-6px)] shrink-0 items-stretch gap-1 rounded-[2px] px-0.5 py-0.5 transition-colors outline-none hover:bg-panel/80 focus-visible:ring-1 focus-visible:ring-accent",
+          isCustom ? "bg-accent/10" : null
+        )}
+      >
+        <span
+          className={cn(
+            "flex flex-col justify-between text-right font-mono text-[9px] leading-none tabular-nums",
+            isCustom ? "text-accent" : "text-muted-foreground"
+          )}
+        >
+          <span>{Math.round(dbMax)}</span>
+          <span>{Math.round(dbMin)}</span>
+        </span>
+        <span
+          aria-hidden
+          className="w-1.5 rounded-[1px] border border-white/20"
+          style={{
+            backgroundImage: spectroGradient(palette, "to bottom"),
+          }}
+        />
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner
+          side="right"
+          align="center"
+          sideOffset={6}
+          className={POSITIONER}
+        >
+          <Popover.Popup
+            className={cn(POPUP, "w-72 p-2.5")}
+            data-channel-spectro-db-menu={nslc}
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between gap-2 border-b pb-1.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate font-mono text-[11px] font-medium text-foreground">
+                  {label}
+                </span>
+                <span
+                  className={cn(
+                    "shrink-0 rounded-[2px] border px-1 py-px text-[9px]",
+                    isCustom
+                      ? "border-accent/40 bg-accent/10 text-accent"
+                      : "border-border text-muted-foreground"
+                  )}
+                >
+                  {t(
+                    isCustom
+                      ? "wave.spectro_db_channel_custom"
+                      : "wave.spectro_db_channel_global"
+                  )}
+                </span>
+              </div>
+              {isCustom ? (
+                <Button
+                  data-ui="control"
+                  data-channel-spectro-db-reset
+                  size="xs"
+                  variant="ghost"
+                  className="h-5 shrink-0 gap-1 px-1.5 text-[10px]"
+                  onClick={() => actions.setChannelSpectroDb(nslc, null)}
+                >
+                  <RotateCcwIcon className="size-2.5" />
+                  <span>{t("wave.spectro_db_follow_global")}</span>
+                </Button>
+              ) : null}
+            </div>
+            {open ? (
+              <SpectroDbEditor
+                value={effective}
+                palette={palette}
+                autoRange={rowAutoRange}
+                onChange={(next) => actions.setChannelSpectroDb(nslc, next)}
+              />
+            ) : null}
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   )
 }
 

@@ -1,15 +1,14 @@
 import { useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 import {
-  ActivityIcon,
+  ChevronLeftIcon,
   ChevronRightIcon,
   CrosshairIcon,
   EllipsisIcon,
-  Share2Icon,
+  SlidersHorizontalIcon,
   SparklesIcon,
 } from "lucide-react"
 
-import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import {
@@ -18,29 +17,32 @@ import {
   type EventView,
 } from "@/engine/client.ts"
 import { MessageLine } from "@/event/controls.tsx"
-import { EventsSection } from "@/event/EventsSection.tsx"
-import { fixed, localStamp } from "@/event/format.ts"
-import { LocateSection } from "@/event/LocateSection.tsx"
-import { MagnitudeSection } from "@/event/MagnitudeSection.tsx"
+import { EventsTabView } from "@/event/EventsSection.tsx"
+import { eventFocusWindow, eventListRows, unassociatedRows } from "@/event/list.ts"
+import {
+  ArrivalTableView,
+  LocateDetailsCard,
+  OriginHeroCard,
+} from "@/event/LocateSection.tsx"
+import { MagnitudeCard } from "@/event/MagnitudeSection.tsx"
 import {
   autoPickCommand,
   disabledReason,
   hasStationTerms,
   headerChip,
-  messagePlace,
   runningSection,
   suggestedAction,
-  type MessagePlace,
   type Section,
   type Translate,
 } from "@/event/panel.ts"
-import { PicksSection } from "@/event/PicksSection.tsx"
+import { PicksTabView } from "@/event/PicksSection.tsx"
 import { fill } from "@/i18n/index.ts"
 import { MENU_ITEM, MENU_POPUP, MENU_SEPARATOR } from "@/shell/menu.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
   useActions,
   useAppMode,
+  useEngine,
   useEngineNow,
   useEventActions,
   useLocale,
@@ -56,7 +58,9 @@ const EXPORTS = [
   { format: "json", label: "JSON" },
 ] as const
 
-/** Stands in until the engine's first event notice, so the sections are always there. */
+type SubTab = "overview" | "picks" | "arrivals" | "events"
+
+/** Stands in until the engine's first event notice, so the panel is always ready. */
 const WAITING: EventView = emptyEventView({
   prerequisites: {
     locate: { key: "event.need_picks", args: { picks: "0", stations: "0" } },
@@ -66,130 +70,339 @@ const WAITING: EventView = emptyEventView({
 })
 
 /**
- * The active event inspector (picking, locate, magnitude, CMT beachball),
- * hosted inside RightColumn's 事件 tab.
- *
- * The primary workflow buttons live in a pinned, equal-width ActionDock at the
- * top so their position and size never shift as pick or arrival tables grow.
+ * Clean, calm, high-density event inspector inside RightColumn's 事件 tab:
+ *   1. Single-line status bar (StateChip + inline multi-event switcher + menu)
+ *   2. Pinned OriginHeroCard when located (magnitude, quality, quick share/map/copy, KPIs)
+ *   3. Equal-width workflow action dock (自動挑選 · 定位 · 計算規模)
+ *   4. Focused sub-tabs (概覽 · 挑選 · 到時 · 清單) so every table gets full height
  */
 export function EventPane() {
   const { t } = useLocale()
   const mode = useAppMode()
+  const isManual = mode === "manual"
+  const engine = useEngine()
   const actions = useActions()
-  const open = useWorkspace((state) => state.eventPanel.open)
   const events = useEventActions()
+  const now = useEngineNow()
+  const store = useWorkspaceStore()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
   const view = event ?? WAITING
 
-  // The section of the last action or job: where a message that does not
-  // name its section (an error, a cancel) is shown.
-  const [lastPlace, setLastPlace] = useState<MessagePlace>("picks")
-  const running = runningSection(view.pending)
-  if (running !== null && running !== lastPlace) {
-    setLastPlace(running)
+  const hasOrigin = view.origin !== null
+  const eventRows = eventListRows(view)
+  const looseCount = Math.max(view.unassociated, unassociatedRows(view).length)
+  const showEventsTab = isManual && (eventRows.length > 1 || looseCount > 0)
+
+  const openInManual = () => {
+    const originTime = view.origin?.time
+    if (originTime !== null && originTime !== undefined && Number.isFinite(originTime)) {
+      void engine
+        .openManualWindow({
+          tab: "history",
+          t0: originTime - 60,
+          t1: originTime + 240,
+        })
+        .catch(() => undefined)
+      return
+    }
+    const win = store.getState().window
+    if (win.kind === "fixed") {
+      void engine
+        .openManualWindow({ tab: "history", t0: win.t0, t1: win.t1 })
+        .catch(() => undefined)
+      return
+    }
+    const t1 = Math.floor(now())
+    const t0 = t1 - Math.min(Math.max(win.span_s, 300), 3600)
+    void engine
+      .openManualWindow({ tab: "history", t0, t1 })
+      .catch(() => undefined)
   }
 
-  const send = (section: Section, cmd: EventCommand) => {
-    setLastPlace(section)
+  // Auto mode without an opened event: guide users cleanly to Manual mode.
+  if (!isManual && !hasOrigin && view.picks.length === 0) {
+    return (
+      <div
+        data-panel="event"
+        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-hidden bg-panel px-5 text-center"
+      >
+        <SlidersHorizontalIcon className="size-6 text-muted-foreground" />
+        <p className="text-[13px] font-medium text-foreground">
+          {t("mode.auto_only_title")}
+        </p>
+        <p className="max-w-[260px] text-[11px] leading-relaxed text-muted-foreground">
+          {t("mode.auto_only_hint")}
+        </p>
+        <Button
+          data-ui="control"
+          data-guide-manual
+          size="sm"
+          variant="default"
+          className="mt-1 gap-1.5"
+          onClick={openInManual}
+        >
+          <SlidersHorizontalIcon className="size-3.5" />
+          {t("mode.open_manual")}
+        </Button>
+      </div>
+    )
+  }
+
+  // Auto-select Overview when opening or finishing a location, and Picks when blank.
+  const contextKey = `${view.current_id}:${hasOrigin ? "1" : "0"}`
+  const [tabState, setTabState] = useState<{ key: string; tab: SubTab }>(() => ({
+    key: contextKey,
+    tab: hasOrigin ? "overview" : "picks",
+  }))
+
+  let activeTab: SubTab =
+    tabState.key === contextKey
+      ? tabState.tab
+      : hasOrigin
+        ? "overview"
+        : "picks"
+  if (activeTab === "arrivals" && !hasOrigin) {
+    activeTab = "picks"
+  }
+  if (activeTab === "events" && !showEventsTab) {
+    activeTab = hasOrigin ? "overview" : "picks"
+  }
+
+  const selectTab = (tab: SubTab) => setTabState({ key: contextKey, tab })
+
+  const send = (_section: Section, cmd: EventCommand) => {
     events.command(cmd)
   }
 
   const showAutoPick =
-    (mode === "file" && mseed !== null) ||
-    (mode === "history" && history?.state === "ready")
+    isManual && (mseed !== null || history?.state === "ready")
   const suggestion = suggestedAction(view)
-  const message = view.message
-  const place = message ? messagePlace(message.key, lastPlace) : null
-  const messageAt = (at: MessagePlace) => (place === at ? message : null)
   const locked = view.pending !== null
+
+  const bounds =
+    history?.state === "ready" && history.t0 !== null && history.t1 !== null
+      ? { t0: history.t0, t1: history.t1 }
+      : mseed && mseed.t0 !== null && mseed.t1 !== null
+        ? { t0: mseed.t0, t1: mseed.t1 }
+        : null
+
+  const currentIdx = eventRows.findIndex((r) => r.current)
+  const stepEvent = (delta: number) => {
+    if (locked || eventRows.length <= 1) {
+      return
+    }
+    const base = currentIdx < 0 ? 0 : currentIdx
+    const next = eventRows[(base + delta + eventRows.length) % eventRows.length]
+    if (!next) {
+      return
+    }
+    if (!next.current) {
+      send("events", { type: "select_event", id: next.id })
+    }
+    const win = eventFocusWindow(next.time, bounds)
+    if (win) {
+      actions.enterEventWindow(
+        { kind: "fixed", t0: win.t0, t1: win.t1 },
+        { push: true, now: now() }
+      )
+    }
+  }
+
+  const tabs: { id: SubTab; label: string; count?: number }[] = [
+    { id: "overview", label: t("eventpanel.tab_overview") },
+    {
+      id: "picks",
+      label: t("eventpanel.tab_picks"),
+      count: view.picks.length,
+    },
+    ...(hasOrigin
+      ? [
+          {
+            id: "arrivals" as const,
+            label: t("eventpanel.tab_arrivals"),
+            count: view.origin?.arrivals.length ?? 0,
+          },
+        ]
+      : []),
+    ...(showEventsTab
+      ? [
+          {
+            id: "events" as const,
+            label: t("eventpanel.tab_events"),
+            count: eventRows.length,
+          },
+        ]
+      : []),
+  ]
 
   return (
     <div
       data-panel="event"
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-panel"
     >
-      <div className="flex h-7 shrink-0 items-center gap-1 border-b px-2">
+      {/* Compact single-line status bar */}
+      <div className="flex h-7 shrink-0 items-center gap-1.5 border-b px-2">
         <StateChip event={event} t={t} />
+        {isManual && eventRows.length > 1 ? (
+          <div className="flex shrink-0 items-center rounded-[3px] border bg-raised/60 font-mono text-[10px] tabular-nums">
+            <button
+              type="button"
+              data-ui="control"
+              disabled={locked}
+              aria-label={t("events.prev_event")}
+              title={t("events.prev_event")}
+              className="inline-flex h-[18px] w-4 items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-40"
+              onClick={() => stepEvent(-1)}
+            >
+              <ChevronLeftIcon className="size-3" />
+            </button>
+            <button
+              type="button"
+              data-ui="control"
+              className="px-1 text-foreground hover:text-accent"
+              title={t("events.list")}
+              onClick={() => selectTab("events")}
+            >
+              #{Math.max(1, currentIdx + 1)}/{eventRows.length}
+            </button>
+            <button
+              type="button"
+              data-ui="control"
+              disabled={locked}
+              aria-label={t("events.next_event")}
+              title={t("events.next_event")}
+              className="inline-flex h-[18px] w-4 items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-40"
+              onClick={() => stepEvent(1)}
+            >
+              <ChevronRightIcon className="size-3" />
+            </button>
+          </div>
+        ) : null}
         <div className="min-w-0 flex-1" />
-        <Button
-          data-ui="control"
-          data-event-share
-          size="xs"
-          variant="ghost"
-          className="h-5 gap-1 px-1.5 text-[11px]"
-          disabled={view.origin === null}
-          title={
-            view.origin === null ? t("share.locate_first") : t("share.button")
-          }
-          onClick={() => actions.openModal({ kind: "share_report" })}
-        >
-          <Share2Icon className="size-3" />
-          <span>{t("share.button_short")}</span>
-        </Button>
         <EventMenu
           locked={locked}
-          hasOrigin={view.origin !== null}
+          hasOrigin={hasOrigin}
+          isManual={isManual}
+          onOpenManual={openInManual}
           t={t}
-          onHeader={() => setLastPlace("header")}
         />
       </div>
-      <WorkflowActionDock
-        event={view}
-        t={t}
-        showAutoPick={showAutoPick}
-        suggestion={suggestion}
-        send={send}
-      />
-      {view.reference ? <ReferenceLine event={view} t={t} /> : null}
-      {messageAt("header") ? (
-        <div className="shrink-0 border-b px-2 py-1">
-          <MessageLine message={messageAt("header")} t={t} />
+
+      {/* Pinned earthquake hero summary when located */}
+      {hasOrigin ? (
+        <OriginHeroCard
+          event={view}
+          t={t}
+          primary={suggestion === "locate"}
+          readOnly={!isManual}
+          send={send}
+        />
+      ) : null}
+
+      {/* Manual mode: workflow action dock; Auto mode: guide to Manual mode */}
+      {isManual ? (
+        <WorkflowActionDock
+          event={view}
+          t={t}
+          showAutoPick={showAutoPick}
+          suggestion={suggestion}
+          send={send}
+        />
+      ) : (
+        <div className="shrink-0 border-b bg-panel px-2 py-2">
+          <Button
+            data-ui="control"
+            data-reanalyze-manual
+            size="sm"
+            variant="outline"
+            className="h-7 w-full justify-center gap-1.5 text-[11px] font-medium"
+            onClick={openInManual}
+          >
+            <SlidersHorizontalIcon className="size-3 shrink-0" />
+            <span className="truncate">{t("mode.analyze_in_manual")}</span>
+          </Button>
+        </div>
+      )}
+
+      {/* Unified feedback / error banner so messages are never lost across tabs */}
+      {view.message ? (
+        <div className="shrink-0 border-b bg-raised/35 px-2.5 py-1.5">
+          <MessageLine message={view.message} t={t} />
         </div>
       ) : null}
+
+      {/* Clean segmented sub-tabs */}
       <div
-        data-event-sections
-        data-scroll
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+        role="tablist"
+        className="flex h-8 shrink-0 items-stretch gap-1 border-b px-2"
       >
-        <EventsSection
-          event={view}
-          t={t}
-          open={open.events}
-          message={messageAt("events")}
-          send={send}
-        />
-        <PicksSection
-          event={view}
-          t={t}
-          open={open.picks}
-          message={messageAt("picks")}
-          send={send}
-        />
-        <LocateSection
-          event={view}
-          t={t}
-          open={open.locate}
-          primary={suggestion === "locate"}
-          message={messageAt("locate")}
-          send={send}
-        />
-        <MagnitudeSection
-          event={view}
-          t={t}
-          open={open.magnitude}
-          message={messageAt("magnitude")}
-          send={send}
-        />
+        {tabs.map((item) => {
+          const active = activeTab === item.id
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-ui="control"
+              data-event-subtab={item.id}
+              className={cn(
+                "relative flex items-center gap-1 border-b-2 px-1.5 text-[11px] font-medium transition-colors",
+                active
+                  ? "border-accent text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+              onClick={() => selectTab(item.id)}
+            >
+              <span>{item.label}</span>
+              {item.count !== undefined ? (
+                <span
+                  className={cn(
+                    "inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 font-mono text-[10px] leading-none tabular-nums",
+                    active
+                      ? "bg-accent/15 text-accent"
+                      : "bg-raised text-muted-foreground"
+                  )}
+                >
+                  {item.count}
+                </span>
+              ) : null}
+            </button>
+          )
+        })}
       </div>
+
+      {/* Focused sub-tab content gets full remaining height */}
+      {activeTab === "overview" ? (
+        <div
+          data-event-overview
+          data-scroll
+          className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"
+        >
+          <MagnitudeCard event={view} t={t} />
+          <LocateDetailsCard
+            event={view}
+            t={t}
+            showSolver={isManual}
+            send={send}
+          />
+        </div>
+      ) : activeTab === "picks" ? (
+        <PicksTabView event={view} t={t} send={send} />
+      ) : activeTab === "arrivals" ? (
+        <ArrivalTableView event={view} t={t} />
+      ) : (
+        <EventsTabView event={view} t={t} send={send} />
+      )}
     </div>
   )
 }
 
 /**
- * Fixed, aligned workflow action bar pinned above the scrollable sections:
- * equal-width 32 px buttons for 自動挑選 (file/history) · 定位 · 計算規模.
+ * Fixed, aligned workflow action bar: equal-width 28 px buttons for
+ * 自動挑選 (file/history) · 定位 (computes hypocenter, magnitudes & CMT).
  */
 function WorkflowActionDock({
   event,
@@ -236,14 +449,6 @@ function WorkflowActionDock({
   )
   const locateDisabled = locked || event.prerequisites.locate !== null
 
-  const magReason = disabledReason(
-    "magnitude",
-    event.pending,
-    event.prerequisites.magnitudes,
-    t
-  )
-  const magDisabled = locked || event.prerequisites.magnitudes !== null
-
   const runAutoPick = () => {
     const next = autoPickCommand(
       store.getState(),
@@ -263,26 +468,20 @@ function WorkflowActionDock({
     })
   }
 
-  const runMagnitude = () => {
-    send("magnitude", { type: "compute_magnitudes" })
-  }
-
   const autoPrimary = showAutoPick && suggestion === "autopick"
-  const locatePrimary = suggestion === "locate"
-  const magPrimary = suggestion === "magnitude"
+  const locatePrimary =
+    suggestion === "locate" || suggestion === "magnitude"
+  const locating = activeRun === "locate" || activeRun === "magnitude"
 
-  // Show the single most relevant prerequisite hint under the bar without jitter.
   const hint =
     !locked &&
     (autoPrimary && autoDisabled
       ? autoReason
-      : locateDisabled && !showAutoPick
+      : locateDisabled && !showAutoPick && event.origin === null
         ? locateReason
         : locatePrimary && locateDisabled
           ? locateReason
-          : magPrimary && magDisabled
-            ? magReason
-            : null)
+          : null)
 
   return (
     <div
@@ -292,7 +491,7 @@ function WorkflowActionDock({
       <div
         className={cn(
           "grid gap-1.5",
-          showAutoPick ? "grid-cols-3" : "grid-cols-2"
+          showAutoPick ? "grid-cols-2" : "grid-cols-1"
         )}
       >
         {showAutoPick ? (
@@ -311,13 +510,13 @@ function WorkflowActionDock({
                     rows: String(waveRows.length),
                   })
             }
-            className="h-8 w-full justify-center gap-1.5 px-2 text-[12px] font-medium"
+            className="h-7 w-full justify-center gap-1.5 px-2 text-[11px] font-medium"
             onClick={runAutoPick}
           >
             {activeRun === "picks" ? (
-              <Spinner className="size-3.5 shrink-0" />
+              <Spinner className="size-3 shrink-0" />
             ) : (
-              <SparklesIcon className="size-3.5 shrink-0" />
+              <SparklesIcon className="size-3 shrink-0" />
             )}
             <span className="truncate">{t("inspector.run_auto")}</span>
           </Button>
@@ -326,39 +525,20 @@ function WorkflowActionDock({
           data-ui="control"
           data-action="locate"
           data-primary={locatePrimary ? "" : undefined}
-          data-running={activeRun === "locate" ? "" : undefined}
+          data-running={locating ? "" : undefined}
           size="sm"
           variant={locatePrimary ? "default" : "outline"}
           disabled={locateDisabled}
           title={locateDisabled && locateReason ? locateReason : undefined}
-          className="h-8 w-full justify-center gap-1.5 px-2 text-[12px] font-medium"
+          className="h-7 w-full justify-center gap-1.5 px-2 text-[11px] font-medium"
           onClick={runLocate}
         >
-          {activeRun === "locate" ? (
-            <Spinner className="size-3.5 shrink-0" />
+          {locating ? (
+            <Spinner className="size-3 shrink-0" />
           ) : (
-            <CrosshairIcon className="size-3.5 shrink-0" />
+            <CrosshairIcon className="size-3 shrink-0" />
           )}
           <span className="truncate">{t("inspector.run_locate")}</span>
-        </Button>
-        <Button
-          data-ui="control"
-          data-action="magnitude"
-          data-primary={magPrimary ? "" : undefined}
-          data-running={activeRun === "magnitude" ? "" : undefined}
-          size="sm"
-          variant={magPrimary ? "default" : "outline"}
-          disabled={magDisabled}
-          title={magDisabled && magReason ? magReason : undefined}
-          className="h-8 w-full justify-center gap-1.5 px-2 text-[12px] font-medium"
-          onClick={runMagnitude}
-        >
-          {activeRun === "magnitude" ? (
-            <Spinner className="size-3.5 shrink-0" />
-          ) : (
-            <ActivityIcon className="size-3.5 shrink-0" />
-          )}
-          <span className="truncate">{t("inspector.run_magnitude")}</span>
         </Button>
       </div>
       {hint ? (
@@ -427,13 +607,15 @@ function StateChip({ event, t }: { event: EventView | null; t: Translate }) {
 function EventMenu({
   locked,
   hasOrigin,
+  isManual,
+  onOpenManual,
   t,
-  onHeader,
 }: {
   locked: boolean
   hasOrigin: boolean
+  isManual: boolean
+  onOpenManual: () => void
   t: Translate
-  onHeader: () => void
 }) {
   const actions = useActions()
   const events = useEventActions()
@@ -453,27 +635,30 @@ function EventMenu({
       <Menu.Portal>
         <Menu.Positioner className="z-50" align="end" sideOffset={4}>
           <Menu.Popup data-event-menu-popup className={MENU_POPUP}>
-            {/* A new event cancels a running job, so it stays enabled. */}
-            <Menu.Item
-              data-menu="new"
-              className={MENU_ITEM}
-              onClick={() => {
-                onHeader()
-                events.open({ kind: "new_event" })
-              }}
-            >
-              <span className="flex-1">{t("eventpanel.new")}</span>
-              <span className="pl-4 font-mono text-dim">{mod}N</span>
-            </Menu.Item>
+            {isManual ? (
+              <Menu.Item
+                data-menu="new"
+                className={MENU_ITEM}
+                onClick={() => events.open({ kind: "new_event" })}
+              >
+                <span className="flex-1">{t("eventpanel.new")}</span>
+                <span className="pl-4 font-mono text-dim">{mod}N</span>
+              </Menu.Item>
+            ) : (
+              <Menu.Item
+                data-menu="open-manual"
+                className={MENU_ITEM}
+                onClick={onOpenManual}
+              >
+                <span className="flex-1">{t("mode.analyze_in_manual")}</span>
+              </Menu.Item>
+            )}
             <Menu.Item
               data-menu="save"
               className={MENU_ITEM}
               disabled={locked}
               title={busy}
-              onClick={() => {
-                onHeader()
-                events.command({ type: "save_event" })
-              }}
+              onClick={() => events.command({ type: "save_event" })}
             >
               <span className="flex-1">{t("eventpanel.save")}</span>
               <span className="pl-4 font-mono text-dim">{mod}S</span>
@@ -496,13 +681,12 @@ function EventMenu({
                         key={item.format}
                         data-export={item.format}
                         className={MENU_ITEM}
-                        onClick={() => {
-                          onHeader()
+                        onClick={() =>
                           events.command({
                             type: "export_event",
                             format: item.format,
                           })
-                        }}
+                        }
                       >
                         {item.label}
                       </Menu.Item>
@@ -511,6 +695,19 @@ function EventMenu({
                 </Menu.Positioner>
               </Menu.Portal>
             </Menu.SubmenuRoot>
+            {isManual ? (
+              <Menu.Item
+                data-menu="recompute-magnitude"
+                className={MENU_ITEM}
+                disabled={locked || !hasOrigin}
+                title={
+                  busy ?? (!hasOrigin ? t("event.locate_first") : undefined)
+                }
+                onClick={() => events.command({ type: "compute_magnitudes" })}
+              >
+                <span className="flex-1">{t("inspector.run_magnitude")}</span>
+              </Menu.Item>
+            ) : null}
             <Menu.Item
               data-menu="share-image"
               className={MENU_ITEM}
@@ -530,42 +727,20 @@ function EventMenu({
             >
               {t("eventpanel.open_saved")}
             </Menu.Item>
+            {isManual ? (
+              <Menu.Item
+                data-menu="clear-workspace"
+                className={cn(MENU_ITEM, "text-danger")}
+                disabled={locked}
+                title={busy}
+                onClick={() => events.run({ kind: "clear_workspace" })}
+              >
+                {t("events.clear")}
+              </Menu.Item>
+            ) : null}
           </Menu.Popup>
         </Menu.Positioner>
       </Menu.Portal>
     </Menu.Root>
-  )
-}
-
-/** `目錄參考 M4.6 · 03:43:24 · 13 km SSE of Hualien · 深 14 km`. */
-function ReferenceLine({ event, t }: { event: EventView; t: Translate }) {
-  const { offsetSeconds } = useTimeZone()
-  const reference = event.reference
-  if (!reference) {
-    return null
-  }
-  const magnitude =
-    reference.magnitude === null || !Number.isFinite(reference.magnitude)
-      ? "M—"
-      : `M${reference.magnitude.toFixed(1)}`
-  const parts = [
-    magnitude,
-    localStamp(reference.time, offsetSeconds).slice(11),
-    reference.place,
-  ]
-  if (reference.depth_km !== null && Number.isFinite(reference.depth_km)) {
-    parts.push(
-      fill(t("eventpanel.depth"), { km: fixed(reference.depth_km, 0) })
-    )
-  }
-  const text = `${t("eventpanel.reference")} ${parts.join(" · ")}`
-  return (
-    <p
-      data-reference={reference.catalog_id}
-      title={text}
-      className="shrink-0 truncate border-b px-2 py-1 text-[11px] text-muted-foreground"
-    >
-      {text}
-    </p>
   )
 }

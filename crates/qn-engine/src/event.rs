@@ -1223,6 +1223,28 @@ impl EventSession {
         self.touch();
     }
 
+    /// Applies a new location together with any magnitudes/CMT computed in the
+    /// same locate pass. If no magnitudes could be computed (e.g. no waveforms
+    /// available), preserves any prior stale flag and never clobbers `fallback_1d`.
+    pub fn set_origin_and_magnitudes_for(
+        &mut self,
+        target: &str,
+        origin: Origin,
+        arrivals: Vec<(String, ArrivalMark)>,
+        fallback_1d: bool,
+        magnitudes: Vec<Magnitude>,
+        cmt: Option<CmtSolution>,
+    ) {
+        self.set_origin_for(target, origin, arrivals, fallback_1d);
+        if (!magnitudes.is_empty() || cmt.is_some())
+            && let Some(event) = self.ws.event_mut(target)
+        {
+            event.magnitudes = magnitudes;
+            event.cmt = cmt;
+            event.magnitudes_stale = false;
+        }
+    }
+
     /// [`Self::set_origin_for`] the current event.
     pub fn set_origin(
         &mut self,
@@ -3083,5 +3105,41 @@ mod tests {
             1,
             "repeated new_event on blank events must never pile up #2 #3 #4 #5"
         );
+    }
+
+    #[test]
+    fn set_origin_and_magnitudes_for_applies_both_atomically() {
+        let mut session = EventSession::default();
+        let target = session.current_id().to_string();
+        let mut origin = Origin::default();
+        origin.hypo.lat = 23.8;
+        origin.hypo.lon = 121.5;
+        origin.hypo.depth_km = 12.0;
+        let mag = Magnitude {
+            mag_type: qn_core::MagType::ML,
+            value: 3.4,
+            uncertainty: 0.12,
+            station_magnitudes: Vec::new(),
+        };
+        session.set_origin_and_magnitudes_for(
+            &target,
+            origin.clone(),
+            Vec::new(),
+            false,
+            vec![mag],
+            None,
+        );
+        let view = session.view();
+        assert!(view.origin.is_some());
+        assert_eq!(view.magnitudes.len(), 1);
+        assert_eq!(view.magnitudes[0].mag_type, "ML");
+        assert!(!view.magnitudes_stale);
+
+        // Relocating without traces preserves stale flag on prior magnitudes and keeps fallback_1d.
+        session.set_origin_and_magnitudes_for(&target, origin, Vec::new(), true, Vec::new(), None);
+        let after = session.view();
+        assert!(after.fallback_1d);
+        assert!(after.magnitudes_stale);
+        assert_eq!(after.magnitudes.len(), 1);
     }
 }

@@ -37,6 +37,7 @@ const CUSTOM: MonitorSettings = {
   window_s: 300,
   notify_magnitude: 3.5,
   sound: true,
+  popup: true,
   autostart: true,
   exclude: ["TW.NACB", "IU.TATO"],
 }
@@ -163,6 +164,7 @@ describe("persistence", () => {
       window_s: 300,
       notify_magnitude: 2.5,
       sound: true,
+      popup: true,
       autostart: true,
       exclude: ["TW.KMNB"],
     })
@@ -246,6 +248,7 @@ describe("persistence", () => {
       sameMonitorSettings(CUSTOM, { ...CUSTOM, exclude: [...CUSTOM.exclude] })
     ).toBe(true)
     expect(sameMonitorSettings(CUSTOM, { ...CUSTOM, sound: false })).toBe(false)
+    expect(sameMonitorSettings(CUSTOM, { ...CUSTOM, popup: false })).toBe(false)
     expect(
       sameMonitorSettings(CUSTOM, { ...CUSTOM, exclude: ["TW.NACB"] })
     ).toBe(false)
@@ -264,6 +267,12 @@ describe("commands", () => {
     ])
     expect(
       startupCommands(DEFAULT_MONITOR_SETTINGS).map((cmd) => cmd.type)
+    ).toEqual(["monitor_configure", "monitor_start"])
+    expect(
+      startupCommands({
+        ...DEFAULT_MONITOR_SETTINGS,
+        autostart: false,
+      }).map((cmd) => cmd.type)
     ).toEqual(["monitor_configure"])
   })
 

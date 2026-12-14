@@ -4,7 +4,7 @@ import { XIcon } from "lucide-react"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type { AutoEventItem } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
-import { deliverAlert, playTone } from "@/monitor/alert.ts"
+import { deliverAlert, focusMainWindow, playTone } from "@/monitor/alert.ts"
 import { alertBody, alertTitle } from "@/monitor/format.ts"
 import {
   useEventActions,
@@ -40,30 +40,43 @@ export function MonitorAlerts() {
   const [toasts, setToasts] = useState<Toast[]>([])
   const seenIds = useRef<Set<string> | null>(null)
   const alertedIds = useRef<Set<string>>(new Set())
+  const poppedIds = useRef<Set<string>>(new Set())
 
-  // Play a softer chime when a brand-new live auto-location arrives below the
-  // full notification threshold (startup-restored events never chime).
+  // Play a softer chime and optionally pop up the main window when a brand-new
+  // live auto-location arrives (startup-restored and replay events never trigger).
   useEffect(() => {
     if (monitor === null) {
       return
     }
     if (seenIds.current === null) {
       seenIds.current = new Set(autoEvents.map((item) => item.id))
+      for (const item of autoEvents) {
+        poppedIds.current.add(item.id)
+      }
       return
     }
     if (monitor.replay) {
       for (const item of autoEvents) {
         seenIds.current.add(item.id)
+        poppedIds.current.add(item.id)
       }
       return
     }
     let hasNewBelowThreshold = false
+    let shouldPopup = false
     for (const item of autoEvents) {
       if (seenIds.current.has(item.id)) {
         continue
       }
       seenIds.current.add(item.id)
-      if (item.status === "withdrawn" || alertedIds.current.has(item.id)) {
+      if (item.status === "withdrawn") {
+        continue
+      }
+      if (!poppedIds.current.has(item.id)) {
+        poppedIds.current.add(item.id)
+        shouldPopup = true
+      }
+      if (alertedIds.current.has(item.id)) {
         continue
       }
       const mag = item.magnitude?.value
@@ -78,13 +91,26 @@ export function MonitorAlerts() {
     if (hasNewBelowThreshold && settings.sound) {
       playTone("detected")
     }
-  }, [autoEvents, monitor, settings.notify_magnitude, settings.sound])
+    if (shouldPopup && settings.popup) {
+      focusMainWindow(false)
+    }
+  }, [
+    autoEvents,
+    monitor,
+    settings.notify_magnitude,
+    settings.popup,
+    settings.sound,
+  ])
 
   useMonitorAlerts((item: AutoEventItem) => {
     alertedIds.current.add(item.id)
     seenIds.current?.add(item.id)
     if (settings.sound) {
       playTone("alert")
+    }
+    if (settings.popup && !poppedIds.current.has(item.id)) {
+      poppedIds.current.add(item.id)
+      focusMainWindow(true)
     }
     const text = (key: string, args: Record<string, string>) =>
       fill(t(key), args)

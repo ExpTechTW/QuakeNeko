@@ -365,12 +365,39 @@ it("fits once when a catalogue event loads or an origin first appears", () => {
   })
   expect(step.fit).toBe(true)
 
-  // A new event clears the memo: the next origin fits again.
+  // A new event clears the memo and flags exited so the map can focus the latest auto event.
   step = fitTrigger(step.memo, empty)
   expect(step.fit).toBe(false)
+  expect(step.exited).toBe(true)
   expect(step.memo).toEqual(FIT_START)
-  step = fitTrigger(step.memo, { ...empty, origin: located() })
+  step = fitTrigger(step.memo, { ...empty, current_id: "e1", origin: located() })
   expect(step.fit).toBe(true)
+  expect(step.exited).toBe(false)
+
+  // Switching directly between two located auto/workspace events refits the map.
+  step = fitTrigger(step.memo, {
+    ...empty,
+    current_id: "e2",
+    auto_id: "auto-2",
+    origin: located({ lat: 22.8, lon: 121.1 }),
+  })
+  expect(step.fit).toBe(true)
+  expect(step.exited).toBe(false)
+
+  // Relocating the same auto event does not refit.
+  step = fitTrigger(step.memo, {
+    ...empty,
+    current_id: "e2",
+    auto_id: "auto-2",
+    origin: located({ lat: 22.82, lon: 121.12 }),
+  })
+  expect(step.fit).toBe(false)
+  expect(step.exited).toBe(false)
+
+  // Exiting back to an empty event signals `exited: true`.
+  step = fitTrigger(step.memo, empty)
+  expect(step.fit).toBe(false)
+  expect(step.exited).toBe(true)
 })
 
 it("draws a five-pointed star with the first tip up", () => {

@@ -54,36 +54,137 @@ pub enum TimeWindow {
     Fixed { t0: Epoch, t1: Epoch },
 }
 
-/// Butterworth order of every display filter.
+/// Default Butterworth order of display filters.
 pub const WAVE_FILTER_ORDER: usize = 4;
+/// Minimum allowed custom Butterworth order.
+pub const WAVE_FILTER_MIN_ORDER: usize = 1;
+/// Maximum allowed custom Butterworth order.
+pub const WAVE_FILTER_MAX_ORDER: usize = 20;
+
+const fn default_filter_order() -> usize {
+    WAVE_FILTER_ORDER
+}
+
+fn is_default_order(order: &usize) -> bool {
+    *order == WAVE_FILTER_ORDER
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Resolved display filter parameters ready for `qn_dsp::butter`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DisplayBand {
+    pub band: qn_dsp::butter::Band,
+    pub order: usize,
+    pub zero_phase: bool,
+}
+
+impl DisplayBand {
+    /// Applies this Butterworth filter in place to `samples` sampled at `rate`.
+    pub(crate) fn apply(self, samples: &mut [f64], rate: f64) {
+        let Ok(sos) = qn_dsp::butter::butter(self.order, self.band, rate) else {
+            return;
+        };
+        self.apply_sos(&sos, samples);
+    }
+
+    /// Applies pre-designed second-order sections in place (causal or zero-phase).
+    pub(crate) fn apply_sos(self, sos: &[qn_dsp::Sos], samples: &mut [f64]) {
+        if self.zero_phase {
+            qn_dsp::filter::sosfiltfilt_steady(sos, samples);
+        } else {
+            qn_dsp::filter::sosfilt_steady(sos, samples);
+        }
+    }
+
+    /// Right-side settle padding (seconds) needed for zero-phase backward pass.
+    pub(crate) fn tail_settle_s(self) -> f64 {
+        if self.zero_phase {
+            filter_settle_s(self.band)
+        } else {
+            0.0
+        }
+    }
+}
 
 /// The display filter applied before a row or a helicorder is drawn:
-/// Butterworth order 4, causal (`sosfilt` from a steady state), corners in Hz.
-/// `None` keeps the raw samples.
+/// Butterworth of configurable order (default 4), causal (`sosfilt_steady`) or
+/// zero-phase (`sosfiltfilt_steady`, available on static/historical windows),
+/// corners in Hz. `None` keeps the raw samples.
 ///
-/// Serialized as `{"kind": "highpass", "low_hz": 1.0}` and so on. The bare
-/// strings older pages sent (`"none"`, `"highpass"`, `"bandpass"`) still read,
-/// as none, high-pass 1 Hz and band-pass 1–10 Hz.
+/// Serialized as `{"kind": "highpass", "low_hz": 1.0}` (with optional `"order"`
+/// and `"zero_phase"` when non-default). The bare strings older pages sent
+/// (`"none"`, `"highpass"`, `"bandpass"`) still read as none, high-pass 1 Hz
+/// and band-pass 1–10 Hz.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", try_from = "WaveFilterRepr")]
 pub enum WaveFilter {
     #[default]
     None,
     /// Passes above `low_hz`.
-    Highpass { low_hz: f64 },
+    Highpass {
+        low_hz: f64,
+        #[serde(
+            default = "default_filter_order",
+            skip_serializing_if = "is_default_order"
+        )]
+        order: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        zero_phase: bool,
+    },
     /// Passes below `high_hz`.
-    Lowpass { high_hz: f64 },
+    Lowpass {
+        high_hz: f64,
+        #[serde(
+            default = "default_filter_order",
+            skip_serializing_if = "is_default_order"
+        )]
+        order: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        zero_phase: bool,
+    },
     /// Passes between `low_hz` and `high_hz`.
-    Bandpass { low_hz: f64, high_hz: f64 },
+    Bandpass {
+        low_hz: f64,
+        high_hz: f64,
+        #[serde(
+            default = "default_filter_order",
+            skip_serializing_if = "is_default_order"
+        )]
+        order: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        zero_phase: bool,
+    },
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum TaggedFilter {
     None,
-    Highpass { low_hz: f64 },
-    Lowpass { high_hz: f64 },
-    Bandpass { low_hz: f64, high_hz: f64 },
+    Highpass {
+        low_hz: f64,
+        #[serde(default = "default_filter_order")]
+        order: usize,
+        #[serde(default)]
+        zero_phase: bool,
+    },
+    Lowpass {
+        high_hz: f64,
+        #[serde(default = "default_filter_order")]
+        order: usize,
+        #[serde(default)]
+        zero_phase: bool,
+    },
+    Bandpass {
+        low_hz: f64,
+        high_hz: f64,
+        #[serde(default = "default_filter_order")]
+        order: usize,
+        #[serde(default)]
+        zero_phase: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -99,18 +200,39 @@ impl TryFrom<WaveFilterRepr> for WaveFilter {
     fn try_from(repr: WaveFilterRepr) -> Result<Self, Self::Error> {
         Ok(match repr {
             WaveFilterRepr::Tagged(TaggedFilter::None) => Self::None,
-            WaveFilterRepr::Tagged(TaggedFilter::Highpass { low_hz }) => Self::Highpass { low_hz },
-            WaveFilterRepr::Tagged(TaggedFilter::Lowpass { high_hz }) => Self::Lowpass { high_hz },
-            WaveFilterRepr::Tagged(TaggedFilter::Bandpass { low_hz, high_hz }) => {
-                Self::Bandpass { low_hz, high_hz }
-            }
+            WaveFilterRepr::Tagged(TaggedFilter::Highpass {
+                low_hz,
+                order,
+                zero_phase,
+            }) => Self::Highpass {
+                low_hz,
+                order,
+                zero_phase,
+            },
+            WaveFilterRepr::Tagged(TaggedFilter::Lowpass {
+                high_hz,
+                order,
+                zero_phase,
+            }) => Self::Lowpass {
+                high_hz,
+                order,
+                zero_phase,
+            },
+            WaveFilterRepr::Tagged(TaggedFilter::Bandpass {
+                low_hz,
+                high_hz,
+                order,
+                zero_phase,
+            }) => Self::Bandpass {
+                low_hz,
+                high_hz,
+                order,
+                zero_phase,
+            },
             WaveFilterRepr::Legacy(name) => match name.as_str() {
                 "none" => Self::None,
-                "highpass" => Self::Highpass { low_hz: 1.0 },
-                "bandpass" => Self::Bandpass {
-                    low_hz: 1.0,
-                    high_hz: 10.0,
-                },
+                "highpass" => Self::highpass(1.0),
+                "bandpass" => Self::bandpass(1.0, 10.0),
                 other => return Err(format!("unknown wave filter {other:?}")),
             },
         })
@@ -118,18 +240,75 @@ impl TryFrom<WaveFilterRepr> for WaveFilter {
 }
 
 impl WaveFilter {
+    /// Default order-4 causal high-pass filter.
+    pub const fn highpass(low_hz: f64) -> Self {
+        Self::Highpass {
+            low_hz,
+            order: WAVE_FILTER_ORDER,
+            zero_phase: false,
+        }
+    }
+
+    /// Default order-4 causal low-pass filter.
+    pub const fn lowpass(high_hz: f64) -> Self {
+        Self::Lowpass {
+            high_hz,
+            order: WAVE_FILTER_ORDER,
+            zero_phase: false,
+        }
+    }
+
+    /// Default order-4 causal band-pass filter.
+    pub const fn bandpass(low_hz: f64, high_hz: f64) -> Self {
+        Self::Bandpass {
+            low_hz,
+            high_hz,
+            order: WAVE_FILTER_ORDER,
+            zero_phase: false,
+        }
+    }
+
+    /// Configured Butterworth order (4 for `None`).
+    pub const fn order(&self) -> usize {
+        match *self {
+            Self::None => WAVE_FILTER_ORDER,
+            Self::Highpass { order, .. }
+            | Self::Lowpass { order, .. }
+            | Self::Bandpass { order, .. } => order,
+        }
+    }
+
+    /// Whether zero-phase (forward–backward) filtering was requested.
+    pub const fn zero_phase(&self) -> bool {
+        match *self {
+            Self::None => false,
+            Self::Highpass { zero_phase, .. }
+            | Self::Lowpass { zero_phase, .. }
+            | Self::Bandpass { zero_phase, .. } => zero_phase,
+        }
+    }
+
     /// The pass band for a channel sampled at `rate` Hz. `Ok(None)` draws raw
-    /// samples. Corners must be finite and above 0, and a band-pass needs
-    /// `low_hz < high_hz`. When a band-pass's upper corner reaches or exceeds
-    /// Nyquist (`low_hz < nyquist <= high_hz`, e.g. `1–10 Hz` on a 20 Hz
-    /// channel), it degrades cleanly to a `low_hz` high-pass filter; a
-    /// low-pass at or above Nyquist passes the whole band (`Ok(None)`).
+    /// samples. Corners must be finite and above 0, order in `1..=20`, and a
+    /// band-pass needs `low_hz < high_hz`. When a band-pass's upper corner
+    /// reaches or exceeds Nyquist (`low_hz < nyquist <= high_hz`, e.g. `1–10 Hz`
+    /// on a 20 Hz channel), it degrades cleanly to a `low_hz` high-pass filter;
+    /// a low-pass at or above Nyquist passes the whole band (`Ok(None)`).
     pub fn band(&self, rate: f64) -> Result<Option<qn_dsp::butter::Band>, String> {
         use qn_dsp::butter::Band;
         let nyquist = (rate.is_finite() && rate > 0.0).then_some(rate / 2.0);
+        if *self != Self::None {
+            let ord = self.order();
+            if !(WAVE_FILTER_MIN_ORDER..=WAVE_FILTER_MAX_ORDER).contains(&ord) {
+                return Err(format!(
+                    "{} needs order in {WAVE_FILTER_MIN_ORDER}–{WAVE_FILTER_MAX_ORDER}",
+                    self.label()
+                ));
+            }
+        }
         match *self {
             Self::None => Ok(None),
-            Self::Highpass { low_hz } => {
+            Self::Highpass { low_hz, .. } => {
                 if !(low_hz.is_finite() && low_hz > 0.0) {
                     return Err(format!("{} needs corners above 0 Hz", self.label()));
                 }
@@ -143,7 +322,7 @@ impl WaveFilter {
                 }
                 Ok(Some(Band::Highpass(low_hz)))
             }
-            Self::Lowpass { high_hz } => {
+            Self::Lowpass { high_hz, .. } => {
                 if !(high_hz.is_finite() && high_hz > 0.0) {
                     return Err(format!("{} needs corners above 0 Hz", self.label()));
                 }
@@ -154,7 +333,9 @@ impl WaveFilter {
                 }
                 Ok(Some(Band::Lowpass(high_hz)))
             }
-            Self::Bandpass { low_hz, high_hz } => {
+            Self::Bandpass {
+                low_hz, high_hz, ..
+            } => {
                 if !(low_hz.is_finite() && low_hz > 0.0 && high_hz.is_finite() && high_hz > 0.0) {
                     return Err(format!("{} needs corners above 0 Hz", self.label()));
                 }
@@ -180,13 +361,37 @@ impl WaveFilter {
         }
     }
 
+    /// Resolves this filter into a [`DisplayBand`] for `rate` Hz. Zero-phase is
+    /// only honoured when `allow_zero_phase` is true (fixed/historical windows).
+    pub(crate) fn display_band(
+        &self,
+        rate: f64,
+        allow_zero_phase: bool,
+    ) -> Result<Option<DisplayBand>, String> {
+        Ok(self.band(rate)?.map(|band| DisplayBand {
+            band,
+            order: self.order(),
+            zero_phase: allow_zero_phase && self.zero_phase(),
+        }))
+    }
+
     /// Short English name for the log, such as `band-pass 1–10 Hz`.
     pub fn label(&self) -> String {
-        match *self {
-            Self::None => "no filter".into(),
-            Self::Highpass { low_hz } => format!("high-pass {low_hz} Hz"),
-            Self::Lowpass { high_hz } => format!("low-pass {high_hz} Hz"),
-            Self::Bandpass { low_hz, high_hz } => format!("band-pass {low_hz}–{high_hz} Hz"),
+        let base = match *self {
+            Self::None => return "no filter".into(),
+            Self::Highpass { low_hz, .. } => format!("high-pass {low_hz} Hz"),
+            Self::Lowpass { high_hz, .. } => format!("low-pass {high_hz} Hz"),
+            Self::Bandpass {
+                low_hz, high_hz, ..
+            } => format!("band-pass {low_hz}–{high_hz} Hz"),
+        };
+        let ord = self.order();
+        let zp = self.zero_phase();
+        match (ord != WAVE_FILTER_ORDER, zp) {
+            (false, false) => base,
+            (true, false) => format!("{base} (order {ord})"),
+            (false, true) => format!("{base} (zero-phase)"),
+            (true, true) => format!("{base} (order {ord}, zero-phase)"),
         }
     }
 }
@@ -210,15 +415,16 @@ pub(crate) fn filter_settle_s(band: qn_dsp::butter::Band) -> f64 {
 pub(crate) fn checked_band(
     filter: WaveFilter,
     rate: Option<f64>,
+    allow_zero_phase: bool,
     owner: (&str, &str),
     nslc: &Nslc,
     reported: &mut std::collections::BTreeSet<String>,
     problems: &mut Vec<String>,
-) -> Option<qn_dsp::butter::Band> {
+) -> Option<DisplayBand> {
     if filter == WaveFilter::None {
         return None;
     }
-    match filter.band(rate.unwrap_or(f64::NAN)) {
+    match filter.display_band(rate.unwrap_or(f64::NAN), allow_zero_phase) {
         Ok(band) => band,
         Err(why) => {
             if reported.insert(why.clone()) {
@@ -337,7 +543,7 @@ pub(crate) struct TickMark {
 /// column spacing `dt`, buffer version, and visible range remain covered.
 #[derive(Debug)]
 struct FilteredCache {
-    band: qn_dsp::butter::Band,
+    band: DisplayBand,
     version: u64,
     dt: f64,
     pk0: i64,
@@ -348,14 +554,7 @@ struct FilteredCache {
 }
 
 impl FilteredCache {
-    fn covers(
-        &self,
-        band: qn_dsp::butter::Band,
-        version: u64,
-        dt: f64,
-        vk0: i64,
-        vk1: i64,
-    ) -> bool {
+    fn covers(&self, band: DisplayBand, version: u64, dt: f64, vk0: i64, vk1: i64) -> bool {
         self.band == band
             && self.version == version
             && self.dt == dt
@@ -568,6 +767,7 @@ impl Viewports {
             pk1,
         };
         let filter = slot.spec.display.filter;
+        let allow_zero_phase = matches!(slot.spec.window, TimeWindow::Fixed { .. });
         let mut rows = Vec::with_capacity(slot.rows.len());
         for row in &mut slot.rows {
             let ranges: Vec<(Epoch, Epoch)> = pending
@@ -580,6 +780,7 @@ impl Viewports {
             let band = checked_band(
                 filter,
                 buf.and_then(TraceBuffer::rate),
+                allow_zero_phase,
                 ("viewport", &slot.spec.id),
                 &row.nslc,
                 &mut slot.filter_reported,
@@ -600,6 +801,7 @@ impl Viewports {
                     let pm_band = checked_band(
                         filter,
                         bufs[0].and_then(TraceBuffer::rate),
+                        allow_zero_phase,
                         ("viewport", &slot.spec.id),
                         &row.nslc,
                         &mut slot.filter_reported,
@@ -762,6 +964,7 @@ fn columns_missing(slot: &Slot, view: TimeView, store: &ChannelStore) -> bool {
     let grid = ColumnGrid::new(dt);
     let (k0, k1) = view_columns(grid, view);
     let filter = slot.spec.display.filter;
+    let allow_zero_phase = matches!(slot.spec.window, TimeWindow::Fixed { .. });
     // Spectrogram rows keep their own cache; filtered wave rows check their
     // own `FilteredCache` so a fixed filtered viewport stays idle instead of
     // refiltering on every tick.
@@ -773,7 +976,7 @@ fn columns_missing(slot: &Slot, view: TimeView, store: &ChannelStore) -> bool {
             return false;
         };
         if let Some(rate) = buf.rate()
-            && let Ok(Some(band)) = filter.band(rate)
+            && let Ok(Some(band)) = filter.display_band(rate, allow_zero_phase)
         {
             return !row
                 .filtered
@@ -972,7 +1175,7 @@ fn draw_row(
     buf: Option<&TraceBuffer>,
     geom: &DrawGeom,
     ranges: &[(Epoch, Epoch)],
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<DisplayBand>,
 ) -> RowDraw {
     let Some(buf) = buf else {
         return empty_row(&row.nslc, geom.dt, geom.pk0);
@@ -1048,13 +1251,13 @@ struct SamplePoint {
     v: f64,
 }
 
-/// Causal Butterworth filter over the padded window, cached across draws while
+/// Butterworth filter over the padded window, cached across draws while
 /// the buffer version, band, spacing, and visible span stay covered.
 fn draw_filtered(
     row: &mut RowCache,
     buf: &TraceBuffer,
     geom: &DrawGeom,
-    band: qn_dsp::butter::Band,
+    band: DisplayBand,
 ) -> RowDraw {
     let version = buf.version();
     let cache_hit = row
@@ -1200,12 +1403,13 @@ fn filtered_points(
     buf: &TraceBuffer,
     t0: Epoch,
     t1: Epoch,
-    band: qn_dsp::butter::Band,
+    display: DisplayBand,
 ) -> Vec<SamplePoint> {
-    let settle = filter_settle_s(band);
+    let settle = filter_settle_s(display.band);
+    let tail = display.tail_settle_s();
     let mut out = Vec::new();
     let mut cached_sos: Option<(f64, Vec<qn_dsp::Sos>)> = None;
-    for run in crate::pyramid::line_runs(buf, t0 - settle, t1) {
+    for run in crate::pyramid::line_runs(buf, t0 - settle, t1 + tail) {
         if run.data.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
             continue;
         }
@@ -1221,20 +1425,21 @@ fn filtered_points(
         let sos = match &cached_sos {
             Some((r, s)) if (*r - run.rate).abs() <= 1e-9 => Some(s.as_slice()),
             _ => {
-                cached_sos = qn_dsp::butter::butter(WAVE_FILTER_ORDER, band, run.rate)
+                cached_sos = qn_dsp::butter::butter(display.order, display.band, run.rate)
                     .ok()
                     .map(|s| (run.rate, s));
                 cached_sos.as_ref().map(|(_, s)| s.as_slice())
             }
         };
         if let Some(sos) = sos {
-            qn_dsp::filter::sosfilt_steady(sos, &mut data);
+            display.apply_sos(sos, &mut data);
         }
         let keep_from = t0 - 1.5 / run.rate;
+        let keep_to = t1 + 1.5 / run.rate;
         out.reserve(data.len());
         for (i, v) in data.iter().enumerate() {
             let t = run.time_at(i);
-            if t >= keep_from {
+            if t >= keep_from && (!display.zero_phase || t <= keep_to) {
                 out.push(SamplePoint { t, v: *v });
             }
         }
@@ -1242,13 +1447,10 @@ fn filtered_points(
     out
 }
 
-/// Butterworth order 4 from a steady state, in place. A run whose rate cannot
-/// carry the band is left as it is.
-pub(crate) fn apply_band(samples: &mut [f64], rate: f64, band: qn_dsp::butter::Band) {
-    let Ok(sos) = qn_dsp::butter::butter(WAVE_FILTER_ORDER, band, rate) else {
-        return;
-    };
-    qn_dsp::filter::sosfilt_steady(&sos, samples);
+/// Applies `display` in place. A run whose rate cannot carry the band is left
+/// as it is.
+pub(crate) fn apply_band(samples: &mut [f64], rate: f64, display: DisplayBand) {
+    display.apply(samples, rate);
 }
 
 fn held_scale(
@@ -1320,7 +1522,7 @@ fn draw_spectro(
     view: TimeView,
     now: Epoch,
     ranges: &[(Epoch, Epoch)],
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<DisplayBand>,
 ) -> RowDraw {
     let Some(buf) = buf.filter(|buf| {
         buf.rate()
@@ -1513,7 +1715,7 @@ fn draw_spectra(
     buf: Option<&TraceBuffer>,
     view: TimeView,
     samples_changed: bool,
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<DisplayBand>,
 ) -> RowDraw {
     let prepared = row.xy.spectra_filtered(buf, view, samples_changed, band);
     xy_row(&row.nslc, prepared)
@@ -1525,7 +1727,7 @@ fn draw_particle(
     bufs: &[Option<&TraceBuffer>; 3],
     view: TimeView,
     samples_changed: bool,
-    band: Option<qn_dsp::butter::Band>,
+    band: Option<DisplayBand>,
 ) -> RowDraw {
     let prepared = row
         .xy
@@ -1626,11 +1828,8 @@ pub fn zoom_window(
 
 #[cfg(test)]
 mod tests {
-    const HP1: WaveFilter = WaveFilter::Highpass { low_hz: 1.0 };
-    const BP1_10: WaveFilter = WaveFilter::Bandpass {
-        low_hz: 1.0,
-        high_hz: 10.0,
-    };
+    const HP1: WaveFilter = WaveFilter::highpass(1.0);
+    const BP1_10: WaveFilter = WaveFilter::bandpass(1.0, 10.0);
 
     /// The display filter before it took corners: the 1 Hz high-pass and the
     /// 1–10 Hz band-pass presets, Butterworth order 4 from a steady state.
@@ -1696,17 +1895,23 @@ mod tests {
             (r#"{"kind":"none"}"#, WaveFilter::None),
             (
                 r#"{"kind":"highpass","low_hz":2.0}"#,
-                WaveFilter::Highpass { low_hz: 2.0 },
+                WaveFilter::highpass(2.0),
             ),
             (
                 r#"{"kind":"lowpass","high_hz":5.0}"#,
-                WaveFilter::Lowpass { high_hz: 5.0 },
+                WaveFilter::lowpass(5.0),
             ),
             (
                 r#"{"kind":"bandpass","low_hz":0.5,"high_hz":5.0}"#,
+                WaveFilter::bandpass(0.5, 5.0),
+            ),
+            (
+                r#"{"kind":"bandpass","low_hz":1.0,"high_hz":10.0,"order":2,"zero_phase":true}"#,
                 WaveFilter::Bandpass {
-                    low_hz: 0.5,
-                    high_hz: 5.0,
+                    low_hz: 1.0,
+                    high_hz: 10.0,
+                    order: 2,
+                    zero_phase: true,
                 },
             ),
             (r#""none""#, WaveFilter::None),
@@ -1719,6 +1924,15 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&BP1_10).unwrap(),
             r#"{"kind":"bandpass","low_hz":1.0,"high_hz":10.0}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&WaveFilter::Highpass {
+                low_hz: 0.5,
+                order: 6,
+                zero_phase: true,
+            })
+            .unwrap(),
+            r#"{"kind":"highpass","low_hz":0.5,"order":6,"zero_phase":true}"#
         );
         assert_eq!(
             serde_json::to_string(&WaveFilter::None).unwrap(),
@@ -1734,7 +1948,7 @@ mod tests {
         assert_eq!(WaveFilter::None.band(40.0), Ok(None));
         assert_eq!(HP1.band(40.0), Ok(Some(Band::Highpass(1.0))));
         assert_eq!(
-            WaveFilter::Lowpass { high_hz: 5.0 }.band(40.0),
+            WaveFilter::lowpass(5.0).band(40.0),
             Ok(Some(Band::Lowpass(5.0)))
         );
         assert_eq!(BP1_10.band(40.0), Ok(Some(Band::Bandpass(1.0, 10.0))));
@@ -1744,44 +1958,58 @@ mod tests {
             "1–10 Hz at 20 Hz (Nyquist 10 Hz) degrades cleanly to 1 Hz high-pass"
         );
         assert_eq!(
-            WaveFilter::Lowpass { high_hz: 10.0 }.band(20.0),
+            WaveFilter::lowpass(10.0).band(20.0),
             Ok(None),
             "low-pass at Nyquist passes full band"
         );
         assert!(
-            WaveFilter::Bandpass {
-                low_hz: 12.0,
-                high_hz: 18.0
-            }
-            .band(20.0)
-            .is_err(),
+            WaveFilter::bandpass(12.0, 18.0).band(20.0).is_err(),
             "low corner above Nyquist is still invalid"
         );
-        assert!(WaveFilter::Highpass { low_hz: 0.0 }.band(40.0).is_err());
-        assert!(WaveFilter::Highpass { low_hz: -1.0 }.band(40.0).is_err());
+        assert!(WaveFilter::highpass(0.0).band(40.0).is_err());
+        assert!(WaveFilter::highpass(-1.0).band(40.0).is_err());
+        assert!(WaveFilter::lowpass(f64::NAN).band(40.0).is_err());
+        assert!(WaveFilter::bandpass(5.0, 2.0).band(40.0).is_err());
+        assert!(WaveFilter::bandpass(2.0, 2.0).band(40.0).is_err());
+        assert!(WaveFilter::highpass(25.0).band(40.0).is_err());
         assert!(
-            WaveFilter::Lowpass { high_hz: f64::NAN }
-                .band(40.0)
-                .is_err()
-        );
-        assert!(
-            WaveFilter::Bandpass {
-                low_hz: 5.0,
-                high_hz: 2.0
+            WaveFilter::Highpass {
+                low_hz: 1.0,
+                order: 0,
+                zero_phase: false,
             }
             .band(40.0)
             .is_err()
         );
         assert!(
-            WaveFilter::Bandpass {
-                low_hz: 2.0,
-                high_hz: 2.0
+            WaveFilter::Highpass {
+                low_hz: 1.0,
+                order: 20,
+                zero_phase: false,
+            }
+            .band(40.0)
+            .is_ok()
+        );
+        assert!(
+            WaveFilter::Highpass {
+                low_hz: 1.0,
+                order: 21,
+                zero_phase: false,
             }
             .band(40.0)
             .is_err()
         );
-        assert!(WaveFilter::Highpass { low_hz: 25.0 }.band(40.0).is_err());
         assert_eq!(BP1_10.label(), "band-pass 1–10 Hz");
+        // Live window forces zero_phase = false, static fixed window keeps zero_phase = true.
+        let zp = WaveFilter::Bandpass {
+            low_hz: 1.0,
+            high_hz: 10.0,
+            order: 2,
+            zero_phase: true,
+        };
+        assert!(!zp.display_band(40.0, false).unwrap().unwrap().zero_phase);
+        assert!(zp.display_band(40.0, true).unwrap().unwrap().zero_phase);
+        assert_eq!(zp.display_band(40.0, true).unwrap().unwrap().order, 2);
     }
 
     #[test]
@@ -1797,13 +2025,10 @@ mod tests {
         plain.set(one_row(window, 200.0));
         let raw = plain.draw(&store, 10_000.0);
         for bad in [
-            WaveFilter::Highpass { low_hz: -1.0 },
-            WaveFilter::Lowpass { high_hz: f64::NAN },
-            WaveFilter::Bandpass {
-                low_hz: 5.0,
-                high_hz: 2.0,
-            },
-            WaveFilter::Highpass { low_hz: 30.0 },
+            WaveFilter::highpass(-1.0),
+            WaveFilter::lowpass(f64::NAN),
+            WaveFilter::bandpass(5.0, 2.0),
+            WaveFilter::highpass(30.0),
         ] {
             let mut ports = Viewports::default();
             let mut spec = one_row(window, 200.0);
@@ -1822,7 +2047,7 @@ mod tests {
             assert!(problems[0].contains("TW.NACB..BHZ"), "{}", problems[0]);
             assert!(ports.take_problems().is_empty());
             // A new filter may be reported again.
-            spec.display.filter = WaveFilter::Highpass { low_hz: 50.0 };
+            spec.display.filter = WaveFilter::highpass(50.0);
             ports.set(spec);
             ports.draw(&store, 10_000.0);
             assert_eq!(ports.take_problems().len(), 1);
@@ -1879,13 +2104,7 @@ mod tests {
             r#"{"id":"main","rows":[],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0,"filter":"bandpass"}}"#,
         )
         .expect("filter json");
-        assert_eq!(
-            filtered.display.filter,
-            WaveFilter::Bandpass {
-                low_hz: 1.0,
-                high_hz: 10.0
-            }
-        );
+        assert_eq!(filtered.display.filter, WaveFilter::bandpass(1.0, 10.0));
         let spectro: ViewportSpec = serde_json::from_str(
             r#"{"id":"main","rows":[{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"BHZ"},"kind":"spectrogram"}],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0}}"#,
         )
@@ -1957,7 +2176,7 @@ mod tests {
             pk1: k1,
         };
         let band = filter
-            .band(buf.rate().unwrap_or(f64::NAN))
+            .display_band(buf.rate().unwrap_or(f64::NAN), true)
             .unwrap()
             .unwrap();
         super::draw_filtered(&mut row, buf, &geom, band)
@@ -1972,7 +2191,7 @@ mod tests {
         let view = crate::time_axis::TimeView::new(t0, t1);
         let pad = super::pad_time(view);
         let band = filter
-            .band(buf.rate().unwrap_or(f64::NAN))
+            .display_band(buf.rate().unwrap_or(f64::NAN), true)
             .unwrap()
             .unwrap();
         super::filtered_points(buf, pad.t0, pad.t1, band)

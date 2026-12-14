@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import {
+  ChevronDownIcon,
+  ChevronRightIcon,
   FolderOpenIcon,
   RefreshCwIcon,
   Share2Icon,
@@ -44,7 +46,7 @@ export function EventsTab() {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {mode === "live" ? <AutoSection /> : <DetectedSection />}
-      {mode === "live" || mode === "history" ? <CatalogSection /> : null}
+      <CatalogSection />
       <SavedSection />
     </div>
   )
@@ -164,16 +166,43 @@ function DetectedSection() {
 
 function SectionHeader({
   title,
+  open,
+  onToggle,
   children,
 }: {
   title: string
+  open?: boolean
+  onToggle?: () => void
   children?: ReactNode
 }) {
+  const collapsible = onToggle !== undefined
   return (
-    <div className="flex h-6 shrink-0 items-center gap-1 border-b px-2">
-      <h3 className="shrink-0 text-[11px] font-medium text-muted-foreground">
-        {title}
-      </h3>
+    <div
+      className={cn(
+        "flex h-6 shrink-0 items-center gap-1 px-2",
+        open !== false && "border-b"
+      )}
+    >
+      {collapsible ? (
+        <button
+          type="button"
+          data-ui="control"
+          aria-expanded={open}
+          onClick={onToggle}
+          className="-ml-1 flex shrink-0 items-center gap-0.5 rounded-[2px] px-1 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-raised hover:text-foreground"
+        >
+          {open ? (
+            <ChevronDownIcon className="size-3 shrink-0" />
+          ) : (
+            <ChevronRightIcon className="size-3 shrink-0" />
+          )}
+          <span>{title}</span>
+        </button>
+      ) : (
+        <h3 className="shrink-0 text-[11px] font-medium text-muted-foreground">
+          {title}
+        </h3>
+      )}
       {children}
     </div>
   )
@@ -439,10 +468,12 @@ function CatalogSection() {
   )
   const events = useEventActions()
   const { offsetSeconds } = useTimeZone()
+  const [open, setOpen] = useState(false)
   const loading = catalog?.state === "loading"
   const failed = catalog?.message != null
+  const count = catalog?.items.length ?? 0
   const status =
-    loading && (catalog?.items.length ?? 0) === 0
+    loading && count === 0
       ? t("catalog.loading")
       : catalog?.message
         ? fill(t(catalog.message.key), catalog.message.args)
@@ -455,15 +486,28 @@ function CatalogSection() {
   return (
     <section
       data-section="catalog"
-      className="flex min-h-0 flex-[3] flex-col border-t"
+      data-open={open ? "true" : "false"}
+      className={cn(
+        "flex flex-col border-t",
+        open ? "min-h-0 flex-[2]" : "shrink-0"
+      )}
     >
-      <SectionHeader title={t("events.catalog")}>
+      <SectionHeader
+        title={t("events.catalog")}
+        open={open}
+        onToggle={() => setOpen((v) => !v)}
+      >
         <span
           className="min-w-0 flex-1 truncate text-[11px] text-dim"
           title={t("catalog.source")}
         >
           {t("catalog.source")}
         </span>
+        {count > 0 ? (
+          <span className="shrink-0 rounded-[2px] bg-raised px-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+            {count}
+          </span>
+        ) : null}
         <Button
           data-ui="control"
           data-catalog-refresh
@@ -477,53 +521,57 @@ function CatalogSection() {
           <RefreshCwIcon className={cn(loading && "animate-spin")} />
         </Button>
       </SectionHeader>
-      <div className="flex shrink-0 items-start gap-1 px-2 py-1">
-        <p
-          data-ui="label"
-          data-catalog-status
-          className={cn(
-            "min-w-0 flex-1 text-[11px] break-words",
-            failed ? "text-danger" : "text-muted-foreground"
-          )}
-        >
-          {status}
-        </p>
-        {failed ? (
-          <Button
-            data-ui="control"
-            data-catalog-retry
-            size="xs"
-            variant="outline"
-            onClick={refresh}
-          >
-            {t("catalog.retry")}
-          </Button>
-        ) : null}
-      </div>
-      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
-        {catalog?.state === "ready" && catalog.items.length === 0 ? (
-          <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
-            {t("catalog.none")}
-          </p>
-        ) : (
-          catalog?.items.map((item) => (
-            <CatalogRow
-              key={item.id}
-              item={item}
-              loaded={loadedCatalogId === item.id}
-              onOpen={() => {
-                if (mode === "history") {
-                  void engine
-                    .fetchHistory(item.time - 60, item.time + 240)
-                    .catch(() => undefined)
-                } else {
-                  events.open({ kind: "load_catalog_event", id: item.id })
-                }
-              }}
-            />
-          ))
-        )}
-      </div>
+      {open ? (
+        <>
+          <div className="flex shrink-0 items-start gap-1 px-2 py-1">
+            <p
+              data-ui="label"
+              data-catalog-status
+              className={cn(
+                "min-w-0 flex-1 text-[11px] break-words",
+                failed ? "text-danger" : "text-muted-foreground"
+              )}
+            >
+              {status}
+            </p>
+            {failed ? (
+              <Button
+                data-ui="control"
+                data-catalog-retry
+                size="xs"
+                variant="outline"
+                onClick={refresh}
+              >
+                {t("catalog.retry")}
+              </Button>
+            ) : null}
+          </div>
+          <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+            {catalog?.state === "ready" && count === 0 ? (
+              <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
+                {t("catalog.none")}
+              </p>
+            ) : (
+              catalog?.items.map((item) => (
+                <CatalogRow
+                  key={item.id}
+                  item={item}
+                  loaded={loadedCatalogId === item.id}
+                  onOpen={() => {
+                    if (mode === "manual") {
+                      void engine
+                        .fetchHistory(item.time - 60, item.time + 240)
+                        .catch(() => undefined)
+                    } else {
+                      events.open({ kind: "load_catalog_event", id: item.id })
+                    }
+                  }}
+                />
+              ))
+            )}
+          </div>
+        </>
+      ) : null}
     </section>
   )
 }
@@ -587,6 +635,8 @@ function SavedSection() {
   const engine = useEngine()
   const events = useEventActions()
   const asked = useRef(false)
+  const [open, setOpen] = useState(false)
+  const count = saved?.items.length ?? 0
 
   // The engine sends the list at startup; ask once if it has not arrived.
   useEffect(() => {
@@ -600,9 +650,17 @@ function SavedSection() {
   return (
     <section
       data-section="saved"
-      className="flex min-h-0 flex-[2] flex-col border-t"
+      data-open={open ? "true" : "false"}
+      className={cn(
+        "flex flex-col border-t",
+        open ? "min-h-0 flex-[2]" : "shrink-0"
+      )}
     >
-      <SectionHeader title={t("events.saved")}>
+      <SectionHeader
+        title={t("events.saved")}
+        open={open}
+        onToggle={() => setOpen((v) => !v)}
+      >
         <span
           data-saved-dir
           className="min-w-0 flex-1 truncate text-left text-[11px] text-dim"
@@ -611,6 +669,24 @@ function SavedSection() {
         >
           <bdi>{saved?.dir ?? ""}</bdi>
         </span>
+        {count > 0 ? (
+          <span className="shrink-0 rounded-[2px] bg-raised px-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+            {count}
+          </span>
+        ) : null}
+        <Button
+          data-ui="control"
+          data-saved-open-dir
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("monitor.open_folder")}
+          title={t("monitor.open_folder")}
+          onClick={() => {
+            void engine.openSavedEventsDir().catch(() => undefined)
+          }}
+        >
+          <FolderOpenIcon className="size-3.5" />
+        </Button>
         <Button
           data-ui="control"
           size="icon-xs"
@@ -622,24 +698,26 @@ function SavedSection() {
           <RefreshCwIcon />
         </Button>
       </SectionHeader>
-      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
-        {!saved || saved.items.length === 0 ? (
-          <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
-            {saved ? t("events.saved_none") : t("events.saved_loading")}
-          </p>
-        ) : (
-          saved.items.map((item) => (
-            <SavedRow
-              key={item.path}
-              item={item}
-              current={eventPath != null && item.path.endsWith(eventPath)}
-              onOpen={() =>
-                events.open({ kind: "open_event", path: item.path })
-              }
-            />
-          ))
-        )}
-      </div>
+      {open ? (
+        <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+          {!saved || count === 0 ? (
+            <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
+              {saved ? t("events.saved_none") : t("events.saved_loading")}
+            </p>
+          ) : (
+            saved.items.map((item) => (
+              <SavedRow
+                key={item.path}
+                item={item}
+                current={eventPath != null && item.path.endsWith(eventPath)}
+                onOpen={() =>
+                  events.open({ kind: "open_event", path: item.path })
+                }
+              />
+            ))
+          )}
+        </div>
+      ) : null}
     </section>
   )
 }

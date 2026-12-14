@@ -1,6 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react"
 
 import type { Frame } from "@/engine/frame.ts"
+import { useWorkspace } from "@/state/provider.tsx"
 import { GlPlot, type RowLayout } from "./draw.ts"
 import { hasLoadingCoverage } from "./geometry.ts"
 import type { SpectroDbRange, SpectroPalette } from "./spectro.ts"
@@ -22,6 +23,7 @@ export function WaveCanvas({
   paintKey,
   spectroPalette = "inferno",
   spectroDb,
+  channelSpectroDb,
   onDrawn,
   onWidth,
 }: {
@@ -40,16 +42,22 @@ export function WaveCanvas({
   spectroPalette?: SpectroPalette
   /** Optional manual dB scale override for spectrograms. */
   spectroDb?: SpectroDbRange
+  /** Optional per-channel dB scale overrides keyed by NSLC label. */
+  channelSpectroDb?: Record<string, SpectroDbRange>
   onDrawn: (frame: Frame) => void
   /** Plot width in device pixels and in CSS pixels, measured together. */
   onWidth: (devicePx: number, cssPx: number) => void
 }) {
+  const hardwareAcceleration = useWorkspace(
+    (state) => state.prefs.hardwareAcceleration
+  )
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const plotRef = useRef<GlPlot | null>(null)
   const frameRef = useRef(frame)
   const modeRef = useRef(mode)
   const paletteRef = useRef(spectroPalette)
   const spectroDbRef = useRef(spectroDb)
+  const channelSpectroDbRef = useRef(channelSpectroDb)
   const getEdgesRef = useRef(getEdges)
   const onDrawnRef = useRef(onDrawn)
   const onWidthRef = useRef(onWidth)
@@ -62,6 +70,7 @@ export function WaveCanvas({
   modeRef.current = mode
   paletteRef.current = spectroPalette
   spectroDbRef.current = spectroDb
+  channelSpectroDbRef.current = channelSpectroDb
   getEdgesRef.current = getEdges
   onDrawnRef.current = onDrawn
   onWidthRef.current = onWidth
@@ -74,14 +83,20 @@ export function WaveCanvas({
     const ensure = (): GlPlot | null => {
       const existing = plotRef.current
       if (existing) {
-        return existing
+        if (existing instanceof GlPlot) {
+          return existing
+        }
+        // Recreate after Vite HMR replaces `GlPlot` in `draw.ts`.
+        existing.dispose()
+        plotRef.current = null
+        syncedRef.current = null
       }
       // A zero-size canvas has no drawing buffer. Wait until layout, then try again.
       if (canvas.clientWidth < 1 || canvas.clientHeight < 1) {
         return null
       }
       try {
-        const plot = new GlPlot(canvas)
+        const plot = new GlPlot(canvas, hardwareAcceleration)
         plotRef.current = plot
         return plot
       } catch {
@@ -147,7 +162,8 @@ export function WaveCanvas({
           performance.now(),
           layout,
           paletteRef.current,
-          spectroDbRef.current
+          spectroDbRef.current,
+          channelSpectroDbRef.current
         )
       }
       if (drew && reportedRef.current !== current) {
@@ -182,7 +198,7 @@ export function WaveCanvas({
       widthRef.current = 0
       cssRef.current = 0
     }
-  }, [edgesRef, layoutRef, scrollRef])
+  }, [edgesRef, hardwareAcceleration, layoutRef, scrollRef])
 
   const needsLoop = animate || hasLoadingCoverage(frame)
   useEffect(() => {
@@ -200,7 +216,7 @@ export function WaveCanvas({
 
   useEffect(() => {
     paintRef.current()
-  }, [frame, paintKey, spectroPalette, spectroDb])
+  }, [frame, paintKey, spectroPalette, spectroDb, channelSpectroDb])
 
   return (
     <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />

@@ -16,10 +16,10 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// EarthScope's public real-time server (RingServer; speaks SeedLink 3.1 and 4).
 pub const EARTHSCOPE_SEEDLINK: &str = "rtserve.earthscope.org:18000";
@@ -203,8 +203,34 @@ impl Drop for SeedLinkHandle {
     }
 }
 
+/// An already-open SeedLink TCP connection in command mode (for example right
+/// after `INFO STREAMS` finishes), ready to be reused directly for
+/// `STATION`/`SELECT`/`DATA`/`END` without opening a second TCP connection.
+pub struct SeedLinkConn {
+    conn: Conn,
+    hello_done: bool,
+}
+
+impl std::fmt::Debug for SeedLinkConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeedLinkConn")
+            .field("hello_done", &self.hello_done)
+            .finish()
+    }
+}
+
 /// Starts a client on a new thread.
 pub fn spawn(config: SeedLinkConfig) -> SeedLinkHandle {
+    spawn_with_conn(config, None)
+}
+
+/// Starts a client on a new thread, optionally reusing an already-open
+/// [`SeedLinkConn`] (e.g. from [`list_streams_keep_conn`]) for the first
+/// session so discovery and streaming share one TCP connection.
+pub fn spawn_with_conn(
+    config: SeedLinkConfig,
+    initial_conn: Option<SeedLinkConn>,
+) -> SeedLinkHandle {
     let (ev_tx, ev_rx) = unbounded();
     let (stop_tx, stop_rx) = bounded(1);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -219,7 +245,7 @@ pub fn spawn(config: SeedLinkConfig) -> SeedLinkHandle {
     };
     let thread = std::thread::Builder::new()
         .name("seedlink".into())
-        .spawn(move || worker.run())
+        .spawn(move || worker.run(initial_conn))
         .ok();
     let handle = SeedLinkHandle {
         events: ev_rx,
@@ -418,6 +444,30 @@ fn reply_ok(conn: &mut Conn, deadline: Instant, stop: &AtomicBool) -> Result<boo
     }
 }
 
+/// Adds upward pseudo-random jitter (`0%..=35%`) to `backoff`, clamped to
+/// `[min, max]`, so concurrent or repeated reconnects do not hammer a
+/// rate-limited SeedLink server in lockstep.
+fn jittered_backoff(backoff: Duration, min: Duration, max: Duration) -> Duration {
+    let lo = min;
+    let hi = max.max(min);
+    let base = backoff.clamp(lo, hi);
+    if lo >= hi || base.is_zero() {
+        return base;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    let mut x = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let frac = (x & 0xFFFF) as f64 / 65535.0;
+    let extra = base.mul_f64(0.35 * frac);
+    base.saturating_add(extra).min(hi)
+}
+
 #[derive(Default)]
 struct SessionState {
     connected: bool,
@@ -463,11 +513,11 @@ impl Worker {
             .copied()
     }
 
-    fn run(self) {
+    fn run(self, mut initial_conn: Option<SeedLinkConn>) {
         let mut backoff = self.cfg.reconnect_min;
         while !self.stopped() {
             let mut st = SessionState::default();
-            let Err(halt) = self.session(&mut st);
+            let Err(halt) = self.session(&mut st, &mut initial_conn);
             let e = match halt {
                 Halt::Stop => break,
                 Halt::Fail(e) => e,
@@ -482,11 +532,12 @@ impl Worker {
             if st.got_data {
                 backoff = self.cfg.reconnect_min;
             }
+            let delay = jittered_backoff(backoff, self.cfg.reconnect_min, self.cfg.reconnect_max);
             log::info!(
-                "SeedLink {}: {e}; reconnecting in {backoff:?}",
+                "SeedLink {}: {e}; reconnecting in {delay:?}",
                 self.cfg.server
             );
-            if self.wait(backoff) {
+            if self.wait(delay) {
                 break;
             }
             backoff = backoff
@@ -497,10 +548,31 @@ impl Worker {
         self.emit(SeedLinkEvent::Stopped);
     }
 
-    fn session(&self, st: &mut SessionState) -> Result<Infallible, Halt> {
+    fn session(
+        &self,
+        st: &mut SessionState,
+        initial_conn: &mut Option<SeedLinkConn>,
+    ) -> Result<Infallible, Halt> {
         let cfg = &self.cfg;
+        if let Some(mut pre) = initial_conn.take() {
+            let result = self.converse(&mut pre.conn, st, !pre.hello_done);
+            if matches!(result, Err(Halt::Stop)) {
+                pre.conn.close();
+                return result;
+            }
+            let _ = pre.conn.stream.shutdown(Shutdown::Both);
+            if st.connected {
+                return result;
+            }
+            // Some servers close the TCP socket after INFO STREAMS; transparently
+            // fall through to a fresh connection on the first attempt.
+            log::debug!(
+                "SeedLink {}: reused INFO connection closed before END; opening fresh socket",
+                cfg.server
+            );
+        }
         let mut conn = Conn::connect(&cfg.server, cfg.connect_timeout)?;
-        let result = self.converse(&mut conn, st);
+        let result = self.converse(&mut conn, st, true);
         if matches!(result, Err(Halt::Stop)) {
             conn.close();
         } else {
@@ -509,13 +581,20 @@ impl Worker {
         result
     }
 
-    fn converse(&self, conn: &mut Conn, st: &mut SessionState) -> Result<Infallible, Halt> {
+    fn converse(
+        &self,
+        conn: &mut Conn,
+        st: &mut SessionState,
+        send_hello: bool,
+    ) -> Result<Infallible, Halt> {
         let cfg = &self.cfg;
         let deadline = || after(cfg.timeout);
-        conn.send("HELLO")?;
-        let software = conn.read_line(deadline(), &self.stop)?;
-        let organization = conn.read_line(deadline(), &self.stop)?;
-        log::info!("SeedLink {}: {software} / {organization}", cfg.server);
+        if send_hello {
+            conn.send("HELLO")?;
+            let software = conn.read_line(deadline(), &self.stop)?;
+            let organization = conn.read_line(deadline(), &self.stop)?;
+            log::info!("SeedLink {}: {software} / {organization}", cfg.server);
+        }
 
         let mut accepted = 0usize;
         for req in &cfg.streams {
@@ -605,24 +684,36 @@ impl Worker {
     }
 }
 
-/// Runs `INFO <level>` and returns the concatenated XML text.
-fn info_text(server: &str, level: &str, timeout: Duration) -> Result<String, SeedLinkError> {
+/// Runs `INFO <level>` and returns the concatenated XML text together with
+/// the open connection (still in command mode when `keep_open` is `true`).
+fn info_text_conn(
+    server: &str,
+    level: &str,
+    timeout: Duration,
+    stop: &AtomicBool,
+    keep_open: bool,
+) -> Result<(String, Option<SeedLinkConn>), SeedLinkError> {
     let deadline = after(timeout);
-    let never = AtomicBool::new(false);
     let flat = |h: Halt| match h {
         Halt::Fail(e) => e,
         Halt::Stop => SeedLinkError::Io("stopped".into()),
     };
     let mut conn = Conn::connect(server, timeout)?;
     conn.send("HELLO")?;
-    conn.read_line(deadline, &never).map_err(flat)?;
-    conn.read_line(deadline, &never).map_err(flat)?;
+    let software = conn.read_line(deadline, stop).map_err(flat)?;
+    let organization = conn.read_line(deadline, stop).map_err(flat)?;
+    log::info!("SeedLink {server}: {software} / {organization}");
     conn.send(&format!("INFO {level}"))?;
     let mut text = String::new();
     loop {
+        if stop.load(Ordering::SeqCst) {
+            conn.close();
+            return Err(SeedLinkError::Io("stopped".into()));
+        }
         if conn.buf.first() == Some(&b'E') {
             // A text reply such as `ERROR` instead of INFO packets.
             if let Some(line) = conn.take_line() {
+                conn.close();
                 return Err(SeedLinkError::Rejected(line));
             }
         } else if let Some((kind, record)) = conn.next_packet()? {
@@ -638,24 +729,54 @@ fn info_text(server: &str, level: &str, timeout: Duration) -> Result<String, See
             continue;
         }
         if Instant::now() >= deadline {
+            conn.close();
             return Err(SeedLinkError::Timeout);
         }
         conn.fill()?;
     }
-    conn.close();
-    Ok(text)
+    if keep_open {
+        Ok((
+            text,
+            Some(SeedLinkConn {
+                conn,
+                hello_done: true,
+            }),
+        ))
+    } else {
+        conn.close();
+        Ok((text, None))
+    }
 }
 
 /// Lists the stations a server offers (`INFO STATIONS`). `timeout` bounds
 /// the whole exchange.
 pub fn list_stations(server: &str, timeout: Duration) -> Result<Vec<StationInfo>, SeedLinkError> {
-    parse_info_stations(&info_text(server, "STATIONS", timeout)?)
+    let never = AtomicBool::new(false);
+    let (text, _) = info_text_conn(server, "STATIONS", timeout, &never, false)?;
+    parse_info_stations(&text)
 }
 
 /// Lists every stream a server offers (`INFO STREAMS`; several MB from
 /// large servers). `timeout` bounds the whole exchange.
 pub fn list_streams(server: &str, timeout: Duration) -> Result<Vec<StreamInfo>, SeedLinkError> {
-    parse_info_streams(&info_text(server, "STREAMS", timeout)?)
+    let never = AtomicBool::new(false);
+    let (text, _) = info_text_conn(server, "STREAMS", timeout, &never, false)?;
+    parse_info_streams(&text)
+}
+
+/// Lists every stream a server offers (`INFO STREAMS`) and returns the open
+/// [`SeedLinkConn`] in command mode so the caller can immediately pass it to
+/// [`spawn_with_conn`] without opening a second TCP connection. Checks `stop`
+/// between reads so stale discovery jobs abort promptly.
+pub fn list_streams_keep_conn(
+    server: &str,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(Vec<StreamInfo>, SeedLinkConn), SeedLinkError> {
+    let (text, conn) = info_text_conn(server, "STREAMS", timeout, stop, true)?;
+    let streams = parse_info_streams(&text)?;
+    let conn = conn.ok_or_else(|| SeedLinkError::Io("connection closed".into()))?;
+    Ok((streams, conn))
 }
 
 #[cfg(test)]
@@ -736,5 +857,34 @@ mod tests {
         assert_eq!(c.take_line().as_deref(), Some("OK"));
         assert_eq!(c.take_line().as_deref(), Some("ERROR"));
         assert_eq!(c.take_line(), None);
+    }
+
+    #[test]
+    fn reconnect_backoff_jitter_bounds() {
+        let min = Duration::from_secs(1);
+        let max = Duration::from_secs(60);
+        let base = Duration::from_secs(4);
+        let mut saw_distinct = false;
+        let first = jittered_backoff(base, min, max);
+        for _ in 0..32 {
+            let d = jittered_backoff(base, min, max);
+            assert!(d >= base && d <= base.mul_f64(1.36) && d <= max, "{d:?}");
+            if d != first {
+                saw_distinct = true;
+            }
+        }
+        assert!(saw_distinct, "jitter should spread reconnect delays");
+        assert_eq!(
+            jittered_backoff(
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                Duration::from_millis(500)
+            ),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            jittered_backoff(Duration::from_secs(60), min, max),
+            Duration::from_secs(60)
+        );
     }
 }

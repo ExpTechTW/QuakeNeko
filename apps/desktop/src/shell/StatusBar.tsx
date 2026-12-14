@@ -9,6 +9,7 @@ import { clockMs, sMinusP } from "@/state/readout.ts"
 import {
   useActions,
   useAppMode,
+  useEngine,
   useLocale,
   useSessionSelector,
   useSessionStore,
@@ -29,6 +30,7 @@ import { cn } from "cn"
 export function StatusBar() {
   const { t } = useLocale()
   const mode = useAppMode()
+  const engine = useEngine()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
@@ -64,7 +66,10 @@ export function StatusBar() {
           data-problems
           title={t("status.problems_tip")}
           className="flex shrink-0 items-center gap-1 rounded-[3px] px-1 text-danger hover:bg-raised"
-          onClick={() => actions.openLog()}
+          onClick={() => {
+            actions.setLogSeen(problems)
+            void engine.openLogWindow().catch(() => undefined)
+          }}
         >
           <TriangleAlertIcon className="size-3" />
           {problems}
@@ -79,7 +84,14 @@ export function StatusBar() {
             {latency}
           </span>
         </>
-      ) : mode === "history" ? (
+      ) : mseed ? (
+        <span data-ui="label" className="shrink-0">
+          {fill(t("file.loaded_summary"), {
+            files: String(mseed.files.length),
+            channels: String(mseed.channels.length),
+          })}
+        </span>
+      ) : (
         <span data-ui="label" className="shrink-0">
           {history?.state === "loading"
             ? t("history.loading")
@@ -88,15 +100,6 @@ export function StatusBar() {
                   channels: String(history.channels.length),
                 })
               : t("history.none_loaded")}
-        </span>
-      ) : (
-        <span data-ui="label" className="shrink-0">
-          {mseed
-            ? fill(t("file.loaded_summary"), {
-                files: String(mseed.files.length),
-                channels: String(mseed.channels.length),
-              })
-            : t("file.none_loaded")}
         </span>
       )}
       <Clocks />

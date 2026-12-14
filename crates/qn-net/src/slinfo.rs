@@ -19,7 +19,7 @@ pub struct StationInfo {
 }
 
 /// One stream from `INFO STREAMS`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StreamInfo {
     pub net: String,
     pub sta: String,

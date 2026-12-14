@@ -67,3 +67,60 @@ export function playTone(kind: "alert" | "detected" = "alert"): void {
   }
   void invoke("play_alert_sound", { kind }).catch(() => undefined)
 }
+
+/** Brings the main window to the foreground (unminimize + show + focus) and requests attention. */
+export function focusMainWindow(critical = false): void {
+  if (!isTauri()) {
+    return
+  }
+  void invoke("window_focus").catch(() => undefined)
+  void invoke("window_request_attention", { critical }).catch(() => undefined)
+}
+
+/** Syncs the background-running (close-to-tray) preference to the Tauri shell. */
+export function syncBackgroundRun(enabled: boolean): void {
+  if (!isTauri()) {
+    return
+  }
+  void invoke("set_background_run", { enabled }).catch(() => undefined)
+}
+
+export interface HardwareAccelerationStatus {
+  enabled: boolean
+  active: boolean
+  restart_required: boolean
+}
+
+export async function getHardwareAcceleration(): Promise<HardwareAccelerationStatus | null> {
+  if (!isTauri()) {
+    return null
+  }
+  try {
+    return await invoke<HardwareAccelerationStatus>("get_hardware_acceleration")
+  } catch {
+    return null
+  }
+}
+
+export async function setHardwareAcceleration(
+  enabled: boolean
+): Promise<HardwareAccelerationStatus | null> {
+  if (!isTauri()) {
+    return null
+  }
+  try {
+    return await invoke<HardwareAccelerationStatus>(
+      "set_hardware_acceleration",
+      { enabled }
+    )
+  } catch {
+    return null
+  }
+}
+
+export function restartApp(): void {
+  if (!isTauri()) {
+    return
+  }
+  void invoke("restart_app").catch(() => undefined)
+}

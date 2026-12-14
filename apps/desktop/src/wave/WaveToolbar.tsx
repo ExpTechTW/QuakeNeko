@@ -160,7 +160,7 @@ export function WaveToolbar() {
       role="toolbar"
       aria-label={t("wave.toolbar")}
       data-wave-toolbar
-      className="flex h-[30px] shrink-0 items-center gap-0.5 overflow-hidden border-b bg-panel pr-2 pl-2.5"
+      className="flex min-h-[30px] shrink-0 flex-wrap items-center gap-x-0.5 gap-y-1 border-b bg-panel py-1 pr-2 pl-2.5"
     >
       <Button
         data-ui="control"
@@ -288,8 +288,7 @@ export function WaveToolbar() {
             {t("waves.back_to_live")}
           </Button>
         )
-      ) : mode === "history" &&
-        history?.state === "ready" &&
+      ) : history?.state === "ready" &&
         history.t0 !== null &&
         history.t1 !== null ? (
         <Button
@@ -406,29 +405,31 @@ export function WaveToolbar() {
       <WaveFilterControl />
       {hasSpectro ? <SpectroDbControl /> : null}
       <Separator />
-      <Why reason={locked ? t("events.busy") : null}>
-        <div className="flex shrink-0 items-center gap-0.5">
-          {(["P", "S"] as const).map((phase) => (
-            <Button
-              key={phase}
-              data-ui="control"
-              data-pick-tool={phase}
-              size="xs"
-              variant="ghost"
-              className={cn(
-                "w-6 px-0 font-mono",
-                phase === "P" ? "text-phase-p" : "text-phase-s"
-              )}
-              aria-pressed={armed === phase}
-              title={locked ? undefined : withKey(t("waves.arm_tip"), phase)}
-              disabled={locked}
-              onClick={() => actions.setArmed(armed === phase ? null : phase)}
-            >
-              {phase}
-            </Button>
-          ))}
-        </div>
-      </Why>
+      {mode === "manual" ? (
+        <Why reason={locked ? t("events.busy") : null}>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {(["P", "S"] as const).map((phase) => (
+              <Button
+                key={phase}
+                data-ui="control"
+                data-pick-tool={phase}
+                size="xs"
+                variant="ghost"
+                className={cn(
+                  "w-6 px-0 font-mono",
+                  phase === "P" ? "text-phase-p" : "text-phase-s"
+                )}
+                aria-pressed={armed === phase}
+                title={locked ? undefined : withKey(t("waves.arm_tip"), phase)}
+                disabled={locked}
+                onClick={() => actions.setArmed(armed === phase ? null : phase)}
+              >
+                {phase}
+              </Button>
+            ))}
+          </div>
+        </Why>
+      ) : null}
       <Menu.Root>
         <Menu.Trigger
           data-ui="control"
@@ -553,10 +554,13 @@ export function WaveToolbar() {
 /** The wave pane's filter: the shared control bound to the workspace filter. */
 function WaveFilterControl() {
   const actions = useActions()
+  const mode = useAppMode()
   const filter = useWorkspace((state) => state.filter)
+  const windowKind = useWorkspace((state) => state.window.kind)
   return (
     <FilterControl
       filter={filter}
+      allowZeroPhase={mode === "manual" || windowKind === "fixed"}
       onFilter={(next) => actions.setFilter(next)}
     />
   )

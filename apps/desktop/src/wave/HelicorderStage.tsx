@@ -8,6 +8,7 @@ import { HELICORDER_ID, type Station } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
 import { MENU_ITEM, MENU_LABEL, MENU_POPUP } from "@/shell/menu.ts"
+import { getKeybindingOverrides, matchesBinding } from "@/state/keybindings.ts"
 import {
   useActions,
   useEngine,
@@ -201,22 +202,20 @@ export function HelicorderStage({
   }
 
   usePaneKeys("top", (key) => {
-    if (key.metaKey || key.ctrlKey || key.altKey || key.shiftKey) {
-      return false
+    const overrides = getKeybindingOverrides()
+    if (matchesBinding("heli.scroll_left", key, overrides)) {
+      scroll(-1)
+      return true
     }
-    switch (key.key) {
-      case "ArrowLeft":
-        scroll(-1)
-        return true
-      case "ArrowRight":
-        scroll(1)
-        return true
-      case "End":
-        actions.setHeli({ end: null })
-        return true
-      default:
-        return false
+    if (matchesBinding("heli.scroll_right", key, overrides)) {
+      scroll(1)
+      return true
     }
+    if (matchesBinding("heli.now", key, overrides)) {
+      actions.setHeli({ end: null })
+      return true
+    }
+    return false
   })
 
   const layout = frame?.helicorder
@@ -427,6 +426,7 @@ export function HelicorderStage({
         <FilterControl
           scope="heli"
           filter={heli.filter}
+          allowZeroPhase={heli.end !== null}
           onFilter={(filter) => actions.setHeli({ filter })}
         />
         <div className="min-w-0 flex-1" />

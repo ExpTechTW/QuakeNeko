@@ -7,6 +7,7 @@ import { ThemeProvider } from "@/components/theme-provider.tsx"
 import { TimeZoneProvider } from "@/components/timezone-provider.tsx"
 import { TauriEngine } from "@/engine/client.ts"
 import { installErrorReporting, reportToEngine } from "@/engine/report.ts"
+import { LogWindow } from "@/shell/LogWindow.tsx"
 import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
 
 installErrorReporting()
@@ -56,26 +57,49 @@ class ErrorBoundary extends Component<
   }
 }
 
-const modeParam = new URLSearchParams(window.location.search).get("mode")
-const mode: AppMode =
-  modeParam === "file"
-    ? "file"
-    : modeParam === "history"
-      ? "history"
+interface WindowParams {
+  mode?: string | null
+  tab?: string | null
+  t0?: number | null
+  t1?: number | null
+}
+
+const injectedParams = (
+  window as Window & { __QN_WINDOW_PARAMS__?: WindowParams }
+).__QN_WINDOW_PARAMS__
+const modeParam =
+  injectedParams?.mode ??
+  new URLSearchParams(window.location.search).get("mode")
+
+if (modeParam === "log") {
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <ThemeProvider defaultTheme="dark">
+          <LogWindow />
+        </ThemeProvider>
+      </ErrorBoundary>
+    </StrictMode>
+  )
+} else {
+  const mode: AppMode =
+    modeParam === "manual" || modeParam === "file" || modeParam === "history"
+      ? "manual"
       : "live"
 
-const engine = new TauriEngine()
+  const engine = new TauriEngine()
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <ErrorBoundary>
-      <ThemeProvider defaultTheme="dark">
-        <TimeZoneProvider>
-          <WorkspaceProvider engine={engine} mode={mode}>
-            <App />
-          </WorkspaceProvider>
-        </TimeZoneProvider>
-      </ThemeProvider>
-    </ErrorBoundary>
-  </StrictMode>
-)
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <ThemeProvider defaultTheme="dark">
+          <TimeZoneProvider>
+            <WorkspaceProvider engine={engine} mode={mode}>
+              <App />
+            </WorkspaceProvider>
+          </TimeZoneProvider>
+        </ThemeProvider>
+      </ErrorBoundary>
+    </StrictMode>
+  )
+}

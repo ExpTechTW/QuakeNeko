@@ -5,23 +5,84 @@
 //! date rolls over or when the active file reaches [`RotationPolicy::max_file_bytes`].
 //! Old rotated files are pruned by age (`max_days`) and total file count (`max_files`).
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDate};
 use log::{Level, Log, Metadata, Record};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
 
 const FILE_PREFIX: &str = "quakeneko-";
 const FILE_SUFFIX: &str = ".log";
 const DEFAULT_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,tao=warn,wry=warn";
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const BUF_CAPACITY: usize = 8 * 1024;
+const RING_CAPACITY: usize = 2000;
 
 /// Active log directory once initialized for this process.
 static ACTIVE_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// App handle used to stream live log entries to the dedicated `log` window when open.
+static LOG_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+/// Bounded in-memory ring buffer backing the live Log Window.
+static LOG_RING: OnceLock<Mutex<VecDeque<LogEntry>>> = OnceLock::new();
+static LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// One structured log line shown in the standalone Log Window.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct LogEntry {
+    pub seq: u64,
+    pub time: String,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+}
+
+fn ring() -> &'static Mutex<VecDeque<LogEntry>> {
+    LOG_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(256)))
+}
+
+/// Registers the Tauri app handle so live log entries stream to the `log` window while open.
+pub(crate) fn attach_app(app: AppHandle) {
+    let _ = LOG_APP_HANDLE.set(app);
+}
+
+/// Returns a snapshot of recent log entries from the in-memory ring buffer.
+pub(crate) fn recent_entries() -> Vec<LogEntry> {
+    ring()
+        .lock()
+        .map(|buf| buf.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Clears the in-memory ring buffer (on-disk rotating log files remain untouched).
+pub(crate) fn clear_recent() {
+    if let Ok(mut buf) = ring().lock() {
+        buf.clear();
+    }
+}
+
+fn push_ring_entry(now: DateTime<Local>, level: Level, target: &str, message: &str) -> LogEntry {
+    let entry = LogEntry {
+        seq: LOG_SEQ.fetch_add(1, Ordering::Relaxed),
+        time: now.format("%H:%M:%S%.3f").to_string(),
+        level: level.as_str().to_ascii_lowercase(),
+        target: target.to_string(),
+        message: message.to_string(),
+    };
+    if let Ok(mut buf) = ring().lock() {
+        if buf.len() >= RING_CAPACITY {
+            buf.pop_front();
+        }
+        buf.push_back(entry.clone());
+    }
+    entry
+}
 
 /// Rotation and retention limits for [`RotatingFileLogger`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,11 +339,12 @@ impl Log for RotatingFileLogger {
         }
         let now = Local::now();
         let message = format!("{}", record.args());
+        let entry = push_ring_entry(now, record.level(), record.target(), &message);
         if self.echo_stderr {
             let _ = writeln!(
                 io::stderr(),
                 "{} [{:<5}] [{}] {}",
-                now.format("%H:%M:%S%.3f"),
+                entry.time,
                 record.level().as_str(),
                 record.target(),
                 message
@@ -290,6 +352,11 @@ impl Log for RotatingFileLogger {
         }
         if let Ok(mut state) = self.state.lock() {
             let _ = state.write_entry(now, record.level(), record.target(), &message);
+        }
+        if let Some(app) = LOG_APP_HANDLE.get()
+            && let Some(win) = app.get_webview_window("log")
+        {
+            let _ = win.emit("log-entry", &entry);
         }
     }
 

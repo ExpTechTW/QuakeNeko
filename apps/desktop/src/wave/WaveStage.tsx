@@ -18,6 +18,7 @@ import { clockMs, signed } from "@/event/format.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import {
   useActions,
+  useAppMode,
   useEngine,
   useEngineNow,
   useEventActions,
@@ -75,13 +76,10 @@ import {
 import {
   freqTickPlaces,
   rememberSpectro,
-  resolveSpectroDb,
   spectroCell,
-  spectroGradient,
   type SpectroCopy,
-  type SpectroDbRange,
-  type SpectroPalette,
 } from "./spectro.ts"
+import { ChannelSpectroLegend } from "./SpectroDbControl.tsx"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import { axisTickMarks, xyFromPointer, xyPlotRect } from "./xy.ts"
 
@@ -91,7 +89,7 @@ type ContextMenuEvent = Parameters<
 
 /** Window changes from one wheel burst closer together than this are one history entry. */
 const GESTURE_MS = 400
-const LABEL_PX = 112
+const LABEL_PX = 128
 const NO_MARKS: WaveMark[] = []
 const NO_AUTO_PICKS: MonitorPickItem[] = []
 
@@ -265,6 +263,8 @@ export function WaveStage({
 }) {
   const { t, locale } = useLocale()
   const { offsetSeconds } = useTimeZone()
+  const mode = useAppMode()
+  const manualMode = mode === "manual"
   const engine = useEngine()
   const actions = useActions()
   const store = useWorkspaceStore()
@@ -281,6 +281,7 @@ export function WaveStage({
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
   const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
+  const channelSpectroDb = useWorkspace((state) => state.prefs.channelSpectroDb)
   const sessions = useSessionStore()
   const event = useSessionSelector((state) => state.event)
   const monitorScan = useSessionSelector((state) => state.monitorScan)
@@ -678,13 +679,14 @@ export function WaveStage({
       nslc: row.label,
     })
     const state = store.getState()
+    const armedPhase = manualMode ? state.armed : null
     const dragging = gesture.current?.kind === "pick"
-    const pick = !state.armed && !dragging ? hitPick(loc) : null
+    const pick = !armedPhase && !dragging ? hitPick(loc) : null
     if (!dragging) {
       setHoveredPick(pick?.id ?? null)
     }
     setWaveReadout(readoutOf(loc))
-    if (state.armed !== null || pick !== null) {
+    if (armedPhase !== null || pick !== null) {
       setHover({
         x: loc.x,
         y: loc.y,
@@ -755,7 +757,7 @@ export function WaveStage({
       return
     }
     const state = store.getState()
-    if (state.armed) {
+    if (manualMode && state.armed) {
       if (loc.timeAxis && !locked) {
         picks.place(loc.row.label, state.armed, loc.time)
       }
@@ -764,8 +766,8 @@ export function WaveStage({
     down.preventDefault()
     target.setPointerCapture(down.pointerId)
     const pick = hitPick(loc)
-    if (pick && locked) {
-      // A running job refuses edits, but a pick can still be selected.
+    if (pick && (!manualMode || locked)) {
+      // Auto mode or a running job refuses pick edits, but a pick can still be selected.
       actions.setSelectedPick(pick.id)
     } else if (pick) {
       gesture.current = {
@@ -912,7 +914,7 @@ export function WaveStage({
       return
     }
     const row = loc.row
-    if (inPlot && loc.timeAxis && !store.getState().armed) {
+    if (manualMode && inPlot && loc.timeAxis && !store.getState().armed) {
       const pick = hitPick(loc)
       if (pick) {
         menuPick.current = pick.id
@@ -989,7 +991,7 @@ export function WaveStage({
     ? "pan"
     : !hover
       ? "idle"
-      : armed
+      : manualMode && armed
         ? hover.timeAxis && !locked
           ? "armed"
           : "blocked"
@@ -1011,6 +1013,10 @@ export function WaveStage({
     const items = row.coverage.flatMap((span) => {
       const caption = coverageCaption(span.state)
       if (!caption) {
+        return []
+      }
+      // On spectrograms, the diagonal hatch pattern alone indicates loading.
+      if (row.mode === "spectrogram" && caption === "loading") {
         return []
       }
       const left = ((span.t0 - edges.left) / edges.span) * 100
@@ -1092,6 +1098,14 @@ export function WaveStage({
                   const caption = captions[index]?.label ?? null
                   const read = reads[index] ?? null
                   const failed = read?.state === "failed"
+                  const hasLegend =
+                    row.mode === "spectrogram" &&
+                    row.grid !== null &&
+                    row.grid !== undefined &&
+                    ((Number.isFinite(row.grid.dbMin) &&
+                      Number.isFinite(row.grid.dbMax)) ||
+                      (channelSpectroDb[row.label] ?? spectroDb).mode ===
+                        "manual")
                   return (
                     <div
                       key={`${index}-${row.label}`}
@@ -1104,7 +1118,7 @@ export function WaveStage({
                         failed && read.error ? read.error : t("wave.label_tip")
                       }
                       className={cn(
-                        "group absolute inset-x-0 flex cursor-default flex-col justify-center overflow-hidden border-b border-border/60 pr-2 pl-2 select-none group-hover:pr-5",
+                        "group absolute inset-x-0 flex cursor-default items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1.5 pl-2 select-none",
                         isSelected ? "bg-raised" : "hover:bg-raised/40"
                       )}
                       style={{ top: index * rowPx, height: rowPx }}
@@ -1119,69 +1133,82 @@ export function WaveStage({
                           className="absolute inset-y-0 left-0 w-[2px] bg-accent"
                         />
                       ) : null}
-                      <span className="flex min-w-0 items-baseline gap-1 whitespace-nowrap">
+                      <div className="relative flex min-w-0 flex-1 flex-col justify-center group-hover:pr-4">
+                        <span className="flex min-w-0 items-baseline gap-1 whitespace-nowrap">
+                          <span
+                            data-row-station
+                            className={cn(
+                              "shrink-0 font-mono",
+                              failed ? "text-danger" : "text-foreground"
+                            )}
+                          >
+                            {parts.station}
+                          </span>
+                          {parts.channel ? (
+                            <span
+                              data-row-channel
+                              className="truncate font-mono text-dim"
+                            >
+                              {parts.channel}
+                            </span>
+                          ) : null}
+                          {read?.spinner ? (
+                            <Spinner className="size-2.5 self-center text-muted-foreground" />
+                          ) : null}
+                        </span>
                         <span
-                          data-row-station
+                          data-row-meta
                           className={cn(
-                            "shrink-0 font-mono",
-                            failed ? "text-danger" : "text-foreground"
+                            "truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground",
+                            !caption && !showMeta && "hidden group-hover:block"
                           )}
                         >
-                          {parts.station}
-                        </span>
-                        {parts.channel ? (
+                          {caption ? (
+                            <span
+                              data-row-caption={caption}
+                              className={
+                                caption === "failed" ? "text-danger" : undefined
+                              }
+                            >
+                              {captionText(caption)}
+                            </span>
+                          ) : null}
                           <span
-                            data-row-channel
-                            className="truncate font-mono text-dim"
-                          >
-                            {parts.channel}
-                          </span>
-                        ) : null}
-                        {read?.spinner ? (
-                          <Spinner className="size-2.5 self-center text-muted-foreground" />
-                        ) : null}
-                      </span>
-                      <span
-                        data-row-meta
-                        className={cn(
-                          "truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground",
-                          !caption && !showMeta && "hidden group-hover:block"
-                        )}
-                      >
-                        {caption ? (
-                          <span
-                            data-row-caption={caption}
                             className={
-                              caption === "failed" ? "text-danger" : undefined
+                              showMeta ? undefined : "hidden group-hover:inline"
                             }
                           >
-                            {captionText(caption)}
+                            {caption ? " · " : ""}
+                            {meta}
                           </span>
-                        ) : null}
-                        <span
-                          className={
-                            showMeta ? undefined : "hidden group-hover:inline"
-                          }
-                        >
-                          {caption ? " · " : ""}
-                          {meta}
                         </span>
-                      </span>
-                      <button
-                        type="button"
-                        data-ui="control"
-                        data-row-remove
-                        aria-label={t("wave.remove_row")}
-                        title={t("wave.remove_row")}
-                        className="absolute top-1/2 right-1 hidden size-4 -translate-y-1/2 items-center justify-center rounded-[2px] text-muted-foreground group-hover:flex hover:bg-panel hover:text-foreground"
-                        onClick={(click) => {
-                          click.stopPropagation()
-                          actions.removeRows([row.label])
-                        }}
-                        onDoubleClick={(click) => click.stopPropagation()}
-                      >
-                        <XIcon className="size-3" />
-                      </button>
+                        <button
+                          type="button"
+                          data-ui="control"
+                          data-row-remove
+                          aria-label={t("wave.remove_row")}
+                          title={t("wave.remove_row")}
+                          className="absolute top-1/2 right-0 hidden size-4 -translate-y-1/2 items-center justify-center rounded-[2px] text-muted-foreground group-hover:flex hover:bg-panel hover:text-foreground"
+                          onClick={(click) => {
+                            click.stopPropagation()
+                            actions.removeRows([row.label])
+                          }}
+                          onDoubleClick={(click) => click.stopPropagation()}
+                        >
+                          <XIcon className="size-3" />
+                        </button>
+                      </div>
+                      {hasLegend && row.grid ? (
+                        <ChannelSpectroLegend
+                          nslc={row.label}
+                          label={rowLabel(row.label)}
+                          autoMin={row.grid.dbMin}
+                          autoMax={row.grid.dbMax}
+                          palette={spectroPalette}
+                          globalRange={spectroDb}
+                          customRange={channelSpectroDb[row.label]}
+                        />
+                      ) : null}
                     </div>
                   )
                 })}
@@ -1225,6 +1252,7 @@ export function WaveStage({
                     paintKey={`${edges.left}:${edges.span}`}
                     spectroPalette={spectroPalette}
                     spectroDb={spectroDb}
+                    channelSpectroDb={channelSpectroDb}
                     onDrawn={(drawn) => {
                       void engine.frameDrawn(drawn)
                     }}
@@ -1286,8 +1314,6 @@ export function WaveStage({
                             preview={preview}
                             stale={stale}
                             locale={locale}
-                            spectroPalette={spectroPalette}
-                            spectroDb={spectroDb}
                           />
                         )
                       })
@@ -1466,22 +1492,48 @@ export function WaveStage({
                     </ContextMenu.Item>
                   ) : null}
                   <ContextMenu.Separator className={SEPARATOR} />
-                  {(["P", "S"] as const).map((phase) => (
-                    <ContextMenu.Item
-                      key={phase}
-                      data-menu={`place-${phase}`}
-                      className={ITEM}
-                      disabled={menu.time === null || !menu.timeAxis || locked}
-                      title={locked ? t("events.busy") : undefined}
-                      onClick={() => {
-                        if (menu.time !== null) {
-                          picks.place(menu.nslc, phase, menu.time)
+                  {manualMode ? (
+                    (["P", "S"] as const).map((phase) => (
+                      <ContextMenu.Item
+                        key={phase}
+                        data-menu={`place-${phase}`}
+                        className={ITEM}
+                        disabled={
+                          menu.time === null || !menu.timeAxis || locked
                         }
+                        title={locked ? t("events.busy") : undefined}
+                        onClick={() => {
+                          if (menu.time !== null) {
+                            picks.place(menu.nslc, phase, menu.time)
+                          }
+                        }}
+                      >
+                        {t(phase === "P" ? "wave.place_p" : "wave.place_s")}
+                      </ContextMenu.Item>
+                    ))
+                  ) : (
+                    <ContextMenu.Item
+                      data-menu="open-manual-window"
+                      className={ITEM}
+                      onClick={() => {
+                        const t0 = edgesRef.current.left
+                        const span = Math.min(
+                          Math.max(edgesRef.current.span, 300),
+                          7200
+                        )
+                        const t1 = t0 + span
+                        void engine
+                          .openManualWindow({
+                            tab: "history",
+                            t0: Number.isFinite(t0) ? t0 : undefined,
+                            t1: Number.isFinite(t1) ? t1 : undefined,
+                          })
+                          .catch(() => undefined)
                       }}
                     >
-                      {t(phase === "P" ? "wave.place_p" : "wave.place_s")}
+                      {t("mode.analyze_window_manual")}
                     </ContextMenu.Item>
-                  ))}
+                  )}
                   <ContextMenu.Separator className={SEPARATOR} />
                   <ContextMenu.Item
                     data-menu="up"
@@ -1685,8 +1737,6 @@ function RowOverlay({
   preview,
   stale,
   locale,
-  spectroPalette,
-  spectroDb,
 }: {
   row: Row
   index: number
@@ -1710,8 +1760,6 @@ function RowOverlay({
   preview: { id: string; time: number } | null
   stale: boolean
   locale: Locale
-  spectroPalette: SpectroPalette
-  spectroDb: SpectroDbRange
 }) {
   if (row.mode === "xy") {
     return (
@@ -1764,69 +1812,28 @@ function RowOverlay({
           {captionText(item.caption)}
         </div>
       ))}
-      {row.mode === "spectrogram" && row.grid ? (
-        <>
-          {freqTickPlaces(
+      {row.mode === "spectrogram" && row.grid
+        ? freqTickPlaces(
             row.grid.freqTicks,
             row.grid.fMax,
             rowPx,
             12,
             row.grid.fMin
-          ).map(
-            (place) => (
-              <span
-                key={`f-${place.text}`}
-                data-ui="label"
-                data-freq
-                className="pointer-events-none absolute left-1 z-[5] rounded-sm bg-black/55 px-0.5 font-mono text-[10px] leading-[12px] whitespace-nowrap text-white"
-                style={{
-                  top: top + place.top * rowPx,
-                  transform: "translateY(-50%)",
-                }}
-              >
-                {place.text}
-              </span>
-            )
-          )}
-          {rowPx >= 48 &&
-          Number.isFinite(row.grid.dbMin) &&
-          Number.isFinite(row.grid.dbMax)
-            ? (() => {
-                const { dbMin, dbMax } = resolveSpectroDb(
-                  row.grid.dbMin,
-                  row.grid.dbMax,
-                  spectroDb
-                )
-                return (
-                  <div
-                    data-spectro-scale
-                    aria-hidden
-                    className="pointer-events-none absolute right-1 z-[5] flex items-stretch gap-1 py-1"
-                    style={band}
-                  >
-                    <div className="flex flex-col justify-between text-right font-mono text-[9px] leading-none text-white">
-                      <span className="rounded-sm bg-black/55 px-0.5">
-                        {Math.round(dbMax)} dB
-                      </span>
-                      <span className="rounded-sm bg-black/55 px-0.5">
-                        {Math.round(dbMin)}
-                      </span>
-                    </div>
-                    <span
-                      className="w-1.5 rounded-[1px] border border-white/25"
-                      style={{
-                        backgroundImage: spectroGradient(
-                          spectroPalette,
-                          "to bottom"
-                        ),
-                      }}
-                    />
-                  </div>
-                )
-              })()
-            : null}
-        </>
-      ) : null}
+          ).map((place) => (
+            <span
+              key={`f-${place.text}`}
+              data-ui="label"
+              data-freq
+              className="pointer-events-none absolute left-1 z-[5] rounded-sm bg-black/55 px-0.5 font-mono text-[10px] leading-[12px] whitespace-nowrap text-white"
+              style={{
+                top: top + place.top * rowPx,
+                transform: "translateY(-50%)",
+              }}
+            >
+              {place.text}
+            </span>
+          ))
+        : null}
       {visibleAutoPicks.map(({ pick, leftPercent }) => {
         const color = phaseColor(pick.phase)
         const associated = pick.auto_id !== null

@@ -1,3 +1,5 @@
+import type { KeybindingOverrides } from "./keybindings.ts"
+import { matchesBinding } from "./keybindings.ts"
 import type { PaneId } from "./workspace.ts"
 
 /**
@@ -64,35 +66,37 @@ export function hasMod(event: KeyLike): boolean {
   return event.metaKey || event.ctrlKey
 }
 
+const GLOBAL_BINDING_MAP: readonly [
+  | "global.undo"
+  | "global.redo"
+  | "global.save"
+  | "global.new"
+  | "global.goto"
+  | "global.settings"
+  | "global.shortcuts",
+  GlobalKey,
+][] = [
+  ["global.undo", "undo"],
+  ["global.redo", "redo"],
+  ["global.save", "save"],
+  ["global.new", "new"],
+  ["global.goto", "goto"],
+  ["global.settings", "settings"],
+  ["global.shortcuts", "shortcuts"],
+]
+
 /** The global binding a key event means, or null when a pane may have it. */
-export function globalKeyOf(event: KeyLike): GlobalKey | null {
+export function globalKeyOf(
+  event: KeyLike,
+  overrides: KeybindingOverrides = {}
+): GlobalKey | null {
   if (event.key === "Escape") {
     return "escape"
   }
-  if (hasMod(event) && !event.altKey) {
-    const key = event.key.toLowerCase()
-    if (key === "z") {
-      return event.shiftKey ? "redo" : "undo"
+  for (const [id, action] of GLOBAL_BINDING_MAP) {
+    if (matchesBinding(id, event, overrides)) {
+      return action
     }
-    if (key === "y" && !event.shiftKey) {
-      return "redo"
-    }
-    if (key === "s" && !event.shiftKey) {
-      return "save"
-    }
-    if (key === "n" && !event.shiftKey) {
-      return "new"
-    }
-    if (key === "g" && !event.shiftKey) {
-      return "goto"
-    }
-    if (key === "," && !event.shiftKey) {
-      return "settings"
-    }
-    return null
-  }
-  if (event.key === "?" && !event.altKey) {
-    return "shortcuts"
   }
   return null
 }
@@ -162,13 +166,16 @@ export function isMac(): boolean {
   )
 }
 
-/** Key caps for display: `Mod` becomes ⌘ or Ctrl, `Shift` ⇧ on macOS. */
+/** Key caps for display: `Mod` becomes ⌘ or Ctrl, `Shift` ⇧ and `Alt` ⌥ on macOS. */
 export function keyCap(cap: string, mac: boolean): string {
   if (cap === "Mod") {
     return mac ? "⌘" : "Ctrl"
   }
   if (cap === "Shift") {
     return mac ? "⇧" : "Shift"
+  }
+  if (cap === "Alt") {
+    return mac ? "⌥" : "Alt"
   }
   return cap
 }

@@ -14,7 +14,7 @@ import {
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
-import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
+import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   MENU_ITEM,
@@ -32,7 +32,6 @@ import {
 } from "@/state/provider.tsx"
 import { probabilityText } from "@/wave/marks.ts"
 import { cn } from "cn"
-import { MessageLine, PanelSection } from "./controls.tsx"
 import { clockMs, localStamp } from "./format.ts"
 import {
   eventFocusWindow,
@@ -54,22 +53,16 @@ const CHIP_TEXT: Record<EventChip, string> = {
 }
 
 /**
- * 0 事件清單 (docs/DESIGN.md, "Workspace", Display): every workspace event,
- * the current one with the accent bar; a click selects one. `+` adds an empty
- * event, `⋯` clears the workspace, a row's menu removes it (asking first when
- * that loses unsaved edits). The last line unfolds the unassociated picks.
+ * Full-height workspace event list + unassociated picks tray, shown in the
+ * 清單 sub-tab when multiple events or unassociated picks exist.
  */
-export function EventsSection({
+export function EventsTabView({
   event,
   t,
-  open,
-  message,
   send,
 }: {
   event: EventView
   t: Translate
-  open: boolean
-  message: MessageView | null
   send: (section: Section, cmd: EventCommand) => void
 }) {
   const actions = useActions()
@@ -77,11 +70,8 @@ export function EventsSection({
   const now = useEngineNow()
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
-  const [unfolded, setUnfolded] = useState(false)
   const locked = event.pending !== null
   const rows = eventListRows(event)
-  const loose = unassociatedRows(event)
-  const count = Math.max(event.unassociated, loose.length)
   const mod = keyCap("Mod", isMac())
 
   const bounds =
@@ -120,94 +110,87 @@ export function EventsSection({
     }
   }
 
-  const tools = (
-    <>
-      {rows.length > 1 ? (
-        <>
-          <Button
-            data-ui="control"
-            data-action="prev-event"
-            size="icon-xs"
-            variant="ghost"
-            disabled={locked}
-            aria-label={t("events.prev_event")}
-            title={t("events.prev_event")}
-            onClick={() => stepEvent(-1)}
-          >
-            <ChevronLeftIcon />
-          </Button>
-          <Button
-            data-ui="control"
-            data-action="next-event"
-            size="icon-xs"
-            variant="ghost"
-            disabled={locked}
-            aria-label={t("events.next_event")}
-            title={t("events.next_event")}
-            onClick={() => stepEvent(1)}
-          >
-            <ChevronRightIcon />
-          </Button>
-        </>
-      ) : null}
-      <Button
-        data-ui="control"
-        data-action="new-event"
-        size="icon-xs"
-        variant="ghost"
-        aria-label={t("eventpanel.new")}
-        title={`${t("eventpanel.new")}  ${mod}N`}
-        onClick={() => {
-          send("events", { type: "new_event" })
-        }}
-      >
-        <PlusIcon />
-      </Button>
-      <Menu.Root>
-        <Menu.Trigger
-          data-ui="control"
-          data-events-menu
-          aria-label={t("events.menu")}
-          title={t("events.menu")}
-          className="inline-flex size-[22px] items-center justify-center rounded-[3px] hover:bg-raised data-popup-open:bg-raised"
-        >
-          <EllipsisIcon className="size-3.5" />
-        </Menu.Trigger>
-        <Menu.Portal>
-          <Menu.Positioner
-            className={MENU_POSITIONER}
-            align="end"
-            sideOffset={4}
-          >
-            <Menu.Popup data-events-menu-popup className={MENU_POPUP}>
-              <Menu.Item
-                data-menu="clear-workspace"
-                className={cn(MENU_ITEM, "text-danger")}
-                onClick={() => events.run({ kind: "clear_workspace" })}
-              >
-                {t("events.clear")}
-              </Menu.Item>
-            </Menu.Popup>
-          </Menu.Positioner>
-        </Menu.Portal>
-      </Menu.Root>
-    </>
-  )
-
   return (
-    <PanelSection
-      id="events"
-      index={0}
-      title={t("events.list")}
-      open={open}
-      summary={fill(t("events.list_summary"), { events: String(rows.length) })}
-      tools={tools}
-      onToggle={() => actions.setEventPanel({ open: { events: !open } })}
-    >
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex h-7 shrink-0 items-center justify-between border-b px-2">
+        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+          {fill(t("events.list_summary"), { events: String(rows.length) })}
+        </span>
+        <div className="flex items-center gap-0.5">
+          {rows.length > 1 ? (
+            <>
+              <Button
+                data-ui="control"
+                data-action="prev-event"
+                size="icon-xs"
+                variant="ghost"
+                disabled={locked}
+                aria-label={t("events.prev_event")}
+                title={t("events.prev_event")}
+                onClick={() => stepEvent(-1)}
+              >
+                <ChevronLeftIcon />
+              </Button>
+              <Button
+                data-ui="control"
+                data-action="next-event"
+                size="icon-xs"
+                variant="ghost"
+                disabled={locked}
+                aria-label={t("events.next_event")}
+                title={t("events.next_event")}
+                onClick={() => stepEvent(1)}
+              >
+                <ChevronRightIcon />
+              </Button>
+            </>
+          ) : null}
+          <Button
+            data-ui="control"
+            data-action="new-event"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={t("eventpanel.new")}
+            title={`${t("eventpanel.new")}  ${mod}N`}
+            onClick={() => send("events", { type: "new_event" })}
+          >
+            <PlusIcon />
+          </Button>
+          <Menu.Root>
+            <Menu.Trigger
+              data-ui="control"
+              data-events-menu
+              aria-label={t("events.menu")}
+              title={t("events.menu")}
+              className="inline-flex size-[22px] items-center justify-center rounded-[3px] hover:bg-raised data-popup-open:bg-raised"
+            >
+              <EllipsisIcon className="size-3.5" />
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner
+                className={MENU_POSITIONER}
+                align="end"
+                sideOffset={4}
+              >
+                <Menu.Popup data-events-menu-popup className={MENU_POPUP}>
+                  <Menu.Item
+                    data-menu="clear-workspace"
+                    className={cn(MENU_ITEM, "text-danger")}
+                    onClick={() => events.run({ kind: "clear_workspace" })}
+                  >
+                    {t("events.clear")}
+                  </Menu.Item>
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        </div>
+      </div>
+
       <div
         data-event-list
         data-scroll
-        className="-mx-2 max-h-[240px] min-w-0 divide-y overflow-y-auto border-b"
+        className="min-h-0 flex-1 divide-y overflow-y-auto"
       >
         {rows.map((row) => (
           <EventRow
@@ -236,13 +219,46 @@ export function EventsSection({
           />
         ))}
       </div>
-      <div className="-mx-2 flex h-6 min-w-0 items-center pr-1">
+
+      <UnassociatedTray event={event} t={t} send={send} />
+    </div>
+  )
+}
+
+/**
+ * Collapsible tray of unassociated picks; hidden completely when count is 0
+ * so single-event views stay uncluttered.
+ */
+export function UnassociatedTray({
+  event,
+  t,
+  send,
+  defaultOpen = false,
+}: {
+  event: EventView
+  t: Translate
+  send: (section: Section, cmd: EventCommand) => void
+  defaultOpen?: boolean
+}) {
+  const events = useEventActions()
+  const [unfolded, setUnfolded] = useState(defaultOpen)
+  const locked = event.pending !== null
+  const loose = unassociatedRows(event)
+  const count = Math.max(event.unassociated, loose.length)
+
+  if (count === 0) {
+    return null
+  }
+
+  return (
+    <div className="flex shrink-0 flex-col border-t bg-panel">
+      <div className="flex h-7 min-w-0 items-center pr-1">
         <button
           type="button"
           data-ui="control"
           data-unassociated-toggle
           aria-expanded={unfolded}
-          className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-muted-foreground hover:bg-raised hover:text-foreground"
+          className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-[11px] text-muted-foreground hover:bg-raised hover:text-foreground"
           onClick={() => setUnfolded(!unfolded)}
         >
           {unfolded ? (
@@ -282,8 +298,7 @@ export function EventsSection({
           onDelete={(id) => send("events", { type: "delete_pick", id })}
         />
       ) : null}
-      <MessageLine message={message} t={t} />
-    </PanelSection>
+    </div>
   )
 }
 
@@ -320,7 +335,6 @@ function EventRow({
     picks: String(row.picks),
     stations: String(row.stations),
   })
-  // While a job runs the engine refuses switching and removing events.
   const items = (Item: typeof Menu.Item | typeof ContextMenu.Item) => (
     <>
       {locked ? (
@@ -361,7 +375,6 @@ function EventRow({
           row.current ? "bg-raised" : "hover:bg-raised/60"
         )}
         onClick={(click) => {
-          // Clicks in the row menu's popup bubble here through the portal.
           if (!locked && click.currentTarget.contains(click.target as Node)) {
             onSelect()
           }
@@ -397,10 +410,7 @@ function EventRow({
           >
             {row.magnitude}
           </span>
-          <span
-            data-event-time
-            className="shrink-0 text-foreground/90"
-          >
+          <span data-event-time className="shrink-0 text-foreground/90">
             {row.time === null ? "—" : stamp.slice(11)}
           </span>
           <span
@@ -538,7 +548,7 @@ function UnassociatedTable({
       <p
         data-ui="label"
         data-unassociated-empty
-        className="px-2 py-1 text-center text-[11px] text-muted-foreground"
+        className="px-2 py-2 text-center text-[11px] text-muted-foreground"
       >
         {t("events.unassociated_none")}
       </p>
@@ -548,20 +558,19 @@ function UnassociatedTable({
     <div
       data-unassociated-table
       data-scroll
-      className="max-h-[192px] min-w-0 overflow-y-auto"
+      className="max-h-[192px] min-w-0 overflow-y-auto border-t px-1"
     >
       <table className="w-full table-fixed border-collapse">
         <colgroup>
           <col />
           <col className="w-[18px]" />
-          {/* Time as wide as in 挑選: `HH:MM:SS.sss` in full. */}
           <col className="w-[100px]" />
           <col className="w-[54px]" />
           <col className="w-[34px]" />
           <col className="w-[38px]" />
         </colgroup>
         <thead className="sticky top-0 z-10 bg-panel">
-          <tr className="h-5 text-[11px] text-muted-foreground">
+          <tr className="h-5 border-b text-[10px] text-muted-foreground">
             <th className="truncate px-1 text-left font-normal">
               {t("event.col_station")}
             </th>
@@ -590,7 +599,7 @@ function UnassociatedTable({
                 data-active={active ? "true" : "false"}
                 title={row.nslc}
                 className={cn(
-                  "group h-6 cursor-default font-mono text-[11px] tabular-nums hover:bg-raised",
+                  "group h-6 cursor-default border-b border-border/30 font-mono text-[11px] tabular-nums hover:bg-raised",
                   active && "bg-raised shadow-[inset_2px_0_0_var(--accent)]"
                 )}
                 onClick={() => focus(row)}
@@ -601,6 +610,7 @@ function UnassociatedTable({
                 </td>
                 <td
                   className={cn(
+                    "font-semibold",
                     row.phase === "P"
                       ? "text-phase-p"
                       : row.phase === "S"

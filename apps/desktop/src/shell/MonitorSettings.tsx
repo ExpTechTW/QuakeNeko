@@ -186,6 +186,15 @@ export function MonitorSettingsSection({
           {t("settings.monitor_sound_test")}
         </Button>
       </div>
+      <Check
+        id="popup"
+        checked={settings.popup}
+        label={t("settings.monitor_popup")}
+        onChange={(popup) => setSettings({ ...settings, popup })}
+      />
+      <p className="pl-5 text-[10px] text-muted-foreground">
+        {t("settings.monitor_popup_tip")}
+      </p>
       <button
         type="button"
         data-ui="control"

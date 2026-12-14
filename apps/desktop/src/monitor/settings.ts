@@ -10,7 +10,8 @@ import {
  * monitor", Contract): one `localStorage` entry, read back field by field so
  * one broken value does not reset the rest.
  */
-export const MONITOR_SETTINGS_KEY = "qn.monitor.v3"
+export const MONITOR_SETTINGS_KEY = "qn.monitor.v4"
+const LEGACY_V3_KEY = "qn.monitor.v3"
 const LEGACY_V2_KEY = "qn.monitor.v2"
 const LEGACY_MONITOR_SETTINGS_KEY = "qn.monitor.v1"
 const LEGACY_DEFAULT_STEP_S = 15
@@ -181,6 +182,7 @@ export function sanitizeMonitorSettings(raw: unknown): MonitorSettings {
       base.notify_magnitude
     ),
     sound: typeof raw.sound === "boolean" ? raw.sound : base.sound,
+    popup: typeof raw.popup === "boolean" ? raw.popup : base.popup,
     autostart:
       typeof raw.autostart === "boolean" ? raw.autostart : base.autostart,
     exclude: exclude && "value" in exclude ? exclude.value : [...base.exclude],
@@ -197,12 +199,14 @@ export function readMonitorSettings(
     if (text !== null) {
       raw = JSON.parse(text) as unknown
     } else {
-      const legacyV2 = storage?.getItem(LEGACY_V2_KEY) ?? null
+      const legacyV3 = storage?.getItem(LEGACY_V3_KEY) ?? null
+      const legacyV2 =
+        legacyV3 === null ? (storage?.getItem(LEGACY_V2_KEY) ?? null) : null
       const legacyV1 =
-        legacyV2 === null
+        legacyV3 === null && legacyV2 === null
           ? (storage?.getItem(LEGACY_MONITOR_SETTINGS_KEY) ?? null)
           : null
-      const legacy = legacyV2 ?? legacyV1
+      const legacy = legacyV3 ?? legacyV2 ?? legacyV1
       if (legacy !== null) {
         const parsed = JSON.parse(legacy) as unknown
         if (isRecord(parsed)) {
@@ -216,6 +220,9 @@ export function readMonitorSettings(
               migrated.window_s === LEGACY_V2_DEFAULT_WINDOW_S)
           ) {
             migrated.window_s = DEFAULT_MONITOR_SETTINGS.window_s
+          }
+          if (migrated.autostart === false) {
+            migrated.autostart = true
           }
           const sanitized = sanitizeMonitorSettings(migrated)
           writeMonitorSettings(sanitized, storage)
@@ -252,6 +259,7 @@ export function sameMonitorSettings(
     a.window_s === b.window_s &&
     a.notify_magnitude === b.notify_magnitude &&
     a.sound === b.sound &&
+    a.popup === b.popup &&
     a.autostart === b.autostart &&
     a.exclude.length === b.exclude.length &&
     a.exclude.every((code, index) => code === b.exclude[index])
@@ -266,6 +274,7 @@ export function configureCommand(settings: MonitorSettings): MonitorCommand {
     window_s: settings.window_s,
     notify_magnitude: settings.notify_magnitude,
     sound: settings.sound,
+    popup: settings.popup,
     autostart: settings.autostart,
     exclude: [...settings.exclude],
   }

@@ -165,6 +165,10 @@ export class BridgeEngine implements EngineClient {
     return this.call("open_auto_events_dir", {})
   }
 
+  openSavedEventsDir(): Promise<void> {
+    return this.call("open_saved_events_dir", {})
+  }
+
   async renderReportPng(
     theme: ReportTheme,
     tzOffsetSecs: number
@@ -196,6 +200,22 @@ export class BridgeEngine implements EngineClient {
 
   openLogDir(): Promise<void> {
     return this.call("open_log_dir", {})
+  }
+
+  openLogWindow(): Promise<void> {
+    return this.call("open_log_window", {})
+  }
+
+  openManualWindow(opts?: {
+    tab?: "history" | "file"
+    t0?: number
+    t1?: number
+  }): Promise<void> {
+    return this.call("open_manual_window", {
+      tab: opts?.tab ?? null,
+      t0: opts?.t0 ?? null,
+      t1: opts?.t1 ?? null,
+    })
   }
 
   openFileWindow(): Promise<void> {

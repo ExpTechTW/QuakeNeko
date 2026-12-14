@@ -501,7 +501,7 @@ export class GlPlot {
     uTop: WebGLUniformLocation
   }
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, hardwareAcceleration = true) {
     this.canvas = canvas
     const gl = canvas.getContext("webgl2", {
       alpha: true,
@@ -509,6 +509,8 @@ export class GlPlot {
       depth: false,
       stencil: false,
       premultipliedAlpha: true,
+      powerPreference: hardwareAcceleration ? "high-performance" : "low-power",
+      desynchronized: hardwareAcceleration && window.__QN_READBACK !== true,
       // The screenshot harness reads the bitmap back. The default discards it.
       preserveDrawingBuffer: window.__QN_READBACK === true,
     })
@@ -632,7 +634,8 @@ export class GlPlot {
     phaseMs: number,
     layout?: RowLayout,
     palette: SpectroPalette = "inferno",
-    spectroDb?: SpectroDbRange
+    spectroDb?: SpectroDbRange,
+    channelSpectroDb?: Record<string, SpectroDbRange>
   ): boolean {
     const gl = this.gl
     const width = this.canvas.width
@@ -652,16 +655,20 @@ export class GlPlot {
 
     gl.viewport(0, 0, width, height)
     gl.disable(gl.DEPTH_TEST)
+    gl.disable(gl.SCISSOR_TEST)
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
     gl.clearColor(0, 0, 0, 0)
     gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.enable(gl.SCISSOR_TEST)
 
+    // Draw coverage stripes (loading hatch / gaps / errors) across the full
+    // viewport BEFORE enabling per-row scissor; otherwise the previous frame's
+    // final row scissor rect clips away coverage on every row above the bottom.
     this.drawCoverage(place.origin, place.scale, phaseMs / 1000, {
       band: (rowCss / cssH) * 2,
       top0: clipY(-scrollCss),
     })
+    gl.enable(gl.SCISSOR_TEST)
     for (let index = 0; index < rows; index += 1) {
       const topCss = index * rowCss - scrollCss
       if (topCss >= cssH || topCss + rowCss <= 0) {
@@ -675,9 +682,10 @@ export class GlPlot {
         continue
       }
       gl.scissor(0, y0, width, y1 - y0)
+      const row = frame.rows[index]
       this.drawRow(
         frame,
-        frame.rows[index],
+        row,
         index,
         left,
         span,
@@ -691,7 +699,7 @@ export class GlPlot {
           rowCss,
         },
         palette,
-        spectroDb
+        channelSpectroDb?.[row.label] ?? spectroDb
       )
     }
     gl.disable(gl.SCISSOR_TEST)

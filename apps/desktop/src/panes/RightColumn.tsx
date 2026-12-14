@@ -3,13 +3,11 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   FileTextIcon,
-  Share2Icon,
   XIcon,
   ZapIcon,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
-import { useEventLoad } from "@/event/useEventLoad.ts"
 import { unreadAutoCount } from "@/monitor/unread.ts"
 import { EventsTab } from "@/shell/EventsTab.tsx"
 import {
@@ -39,8 +37,6 @@ const RIGHT_MAX_PX = 720
  * edge and a 28 px collapsed icon rail.
  */
 export function RightColumn() {
-  // Always mounted so opening an event from 定位 loads its channels & window.
-  useEventLoad()
   const { t } = useLocale()
   const mode = useAppMode()
   const actions = useActions()
@@ -59,8 +55,22 @@ export function RightColumn() {
   const widthDragRef = useRef<{ startX: number; startW: number } | null>(null)
 
   const dirty = event?.dirty ?? false
+  const hasOpenedEvent =
+    event !== null &&
+    (event.origin !== null ||
+      event.picks.length > 0 ||
+      event.auto_id !== null ||
+      event.reference !== null ||
+      event.path !== null)
+  const showEventTab = mode === "manual" || hasOpenedEvent
+  const visibleTabs = showEventTab
+    ? TABS
+    : TABS.filter((item) => item.id === "locate")
+  const activeTab: RightTab = showEventTab ? tab : "locate"
   const autoUnread =
-    collapsed || tab !== "locate" ? unreadAutoCount(autoEvents, autoSeen) : 0
+    collapsed || activeTab !== "locate"
+      ? unreadAutoCount(autoEvents, autoSeen)
+      : 0
 
   const canExitEvent =
     hasSavedEvent ||
@@ -95,7 +105,7 @@ export function RightColumn() {
         >
           <ChevronLeftIcon />
         </Button>
-        {TABS.map(({ id, label, Icon }) => (
+        {visibleTabs.map(({ id, label, Icon }) => (
           <Button
             key={id}
             data-ui="control"
@@ -172,14 +182,14 @@ export function RightColumn() {
 
       {/* Same-level tab bar: 定位 · 事件 */}
       <div className="flex h-[30px] shrink-0 items-center gap-0.5 border-b px-1">
-        {TABS.map(({ id, label }) => (
+        {visibleTabs.map(({ id, label }) => (
           <Button
             key={id}
             data-ui="control"
             data-right-tab={id}
             size="xs"
-            variant={tab === id ? "secondary" : "ghost"}
-            aria-pressed={tab === id}
+            variant={activeTab === id ? "secondary" : "ghost"}
+            aria-pressed={activeTab === id}
             onClick={() => actions.setEventPanel({ tab: id, collapsed: false })}
           >
             {t(label)}
@@ -197,20 +207,6 @@ export function RightColumn() {
           </Button>
         ))}
         <div className="min-w-0 flex-1" />
-        {event?.origin ? (
-          <Button
-            data-ui="control"
-            data-right-share
-            size="xs"
-            variant="ghost"
-            className="h-5 gap-0.5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-            title={t("share.button")}
-            onClick={() => actions.openModal({ kind: "share_report" })}
-          >
-            <Share2Icon className="size-3" />
-            <span>{t("share.button_short")}</span>
-          </Button>
-        ) : null}
         {canExitEvent ? (
           <Button
             data-ui="control"
@@ -237,7 +233,7 @@ export function RightColumn() {
         </Button>
       </div>
 
-      {tab === "locate" ? (
+      {activeTab === "locate" ? (
         <div data-panel="locate" className="flex min-h-0 flex-1 flex-col">
           <EventsTab />
         </div>

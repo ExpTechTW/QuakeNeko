@@ -273,8 +273,9 @@ impl Core {
         self.net_handle.take();
         if self.config.time.network_time && self.options.sync_clock {
             let mins = self.config.time.sync_interval_min.clamp(1, 24 * 60);
-            let handle = qn_net::NetClock::spawn(
+            let handle = qn_net::NetClock::spawn_with_fallbacks(
                 self.config.time.server.clone(),
+                [qn_net::FALLBACK_NTP.to_string()],
                 Duration::from_secs(u64::from(mins) * 60),
             );
             self.net_clock = Arc::clone(&handle.clock);
@@ -299,7 +300,12 @@ impl Core {
         let _ = std::thread::Builder::new()
             .name("qn-sntp-once".into())
             .spawn(move || {
-                let _ = clock.sync_once(&server, qn_net::DEFAULT_SAMPLES, Duration::from_secs(3));
+                let _ = clock.sync_once_with_fallbacks(
+                    &server,
+                    &[qn_net::FALLBACK_NTP],
+                    qn_net::DEFAULT_SAMPLES,
+                    Duration::from_secs(3),
+                );
             });
     }
 

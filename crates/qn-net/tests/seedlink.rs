@@ -637,6 +637,46 @@ fn real_info_packets_decode_to_xml_text() {
     assert!(text.contains("<station name=\""));
 }
 
+#[test]
+fn list_streams_keep_conn_reuses_single_tcp_socket_for_streaming() {
+    use std::sync::atomic::AtomicBool;
+    let xml = fixture_str("seedlink/info_streams.xml");
+    let pk = anmo_packets();
+    let expected = expected_trace(&pk[0]);
+    let (l, addr) = sl_listener();
+    let server = std::thread::spawn(move || {
+        // Server accepts ONLY ONE TCP connection for both INFO STREAMS and DATA!
+        let mut c = sl_accept(&l);
+        c.hello();
+        c.expect("INFO STREAMS");
+        let recs =
+            qn_mseed::write_text(&Nslc::new("XX", "INFO", "", "INF"), 1.7e9, &xml, 512, 1).unwrap();
+        let n = recs.len() / 512;
+        for (i, r) in recs.chunks(512).enumerate() {
+            c.send(&info_packet(i + 1 < n, r));
+        }
+        // Same socket continues directly into STATION/SELECT/DATA/END (no second HELLO).
+        c.expect_reply("STATION ANMO IU", "OK");
+        c.expect_reply("SELECT 00BHZ", "OK");
+        c.expect_reply("DATA", "OK");
+        c.expect("END");
+        c.send(&pk[0]);
+        c.wait_bye();
+    });
+
+    let cancel = AtomicBool::new(false);
+    let (streams, conn) =
+        qn_net::list_streams_keep_conn(&addr, Duration::from_secs(5), &cancel).unwrap();
+    assert!(!streams.is_empty());
+
+    let h = qn_net::spawn_with_conn(cfg(&addr, vec![anmo()]), Some(conn));
+    let evs = until(&h, |e| matches!(e, SeedLinkEvent::Data(_)));
+    assert!(matches!(evs[0], SeedLinkEvent::Connected { .. }));
+    assert_eq!(traces(&evs), vec![expected]);
+    stop_and_expect_stopped(h);
+    server.join().unwrap();
+}
+
 /// Live smoke test; needs the network.
 #[test]
 #[ignore = "needs network access to rtserve.earthscope.org"]

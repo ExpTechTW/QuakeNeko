@@ -19,7 +19,7 @@ import { decodeFrame, type Frame } from "@/engine/frame.ts"
 import { applySavedNtpHost } from "@/engine/ntp.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { alertRouter } from "@/engine/session.ts"
-import { isDefaultSingleTaiwan, readSources } from "@/engine/sources.ts"
+import { readSources, type DataSourceConfig } from "@/engine/sources.ts"
 import {
   configureCommand,
   readMonitorSettings,
@@ -68,7 +68,7 @@ import {
   type WorkspaceState,
 } from "./workspace.ts"
 
-export type AppMode = "live" | "file" | "history"
+export type AppMode = "live" | "manual"
 
 export {
   savedEventsOf,
@@ -176,6 +176,23 @@ export function losesEdits(
   )
 }
 
+const startedSources = new WeakSet<EngineClient>()
+
+/** Connects the persisted source list once per engine instance on startup. */
+function connectSourcesOnce(
+  engine: EngineClient,
+  sources: DataSourceConfig[]
+): Promise<void> {
+  if (startedSources.has(engine)) {
+    return Promise.resolve()
+  }
+  startedSources.add(engine)
+  return engine.connectSources(sources).catch((error: unknown) => {
+    startedSources.delete(engine)
+    throw error
+  })
+}
+
 function browserStorage(): KeyValueStore | null {
   try {
     return localStorage
@@ -206,7 +223,7 @@ export function WorkspaceProvider({
   children: ReactNode
 }) {
   const [store] = useState(() => {
-    if (mode === "file" || mode === "history") {
+    if (mode === "manual") {
       const base = defaultWorkspace()
       return new WorkspaceStore(
         {
@@ -270,11 +287,7 @@ export function WorkspaceProvider({
         const label = version ? versionLabel(version) : ""
         const base = label ? `QuakeNeko • ${label}` : "QuakeNeko"
         const suffix =
-          mode === "file"
-            ? ` — ${translate(locale, "mode.file")}`
-            : mode === "history"
-              ? ` — ${translate(locale, "mode.history")}`
-              : ""
+          mode === "manual" ? ` — ${translate(locale, "mode.manual")}` : ""
         const title = `${base}${suffix}`
         document.title = title
         void import("@tauri-apps/api/window")
@@ -284,9 +297,9 @@ export function WorkspaceProvider({
       .catch(() => undefined)
   }, [engine, locale, mode, sessions])
 
-  // File mode: accept drag-and-drop of seismic waveform files directly onto the window.
+  // Manual mode: accept drag-and-drop of seismic waveform files directly onto the window.
   useEffect(() => {
-    if (mode !== "file") {
+    if (mode !== "manual") {
       return undefined
     }
     let active = true
@@ -437,13 +450,9 @@ export function WorkspaceProvider({
           return
         }
         const savedSources = readSources()
-        if (!isDefaultSingleTaiwan(savedSources)) {
-          void engine
-            .connectSources(savedSources)
-            .catch((error: unknown) =>
-              reportToEngine("error", `sources startup: ${String(error)}`)
-            )
-        }
+        void connectSourcesOnce(engine, savedSources).catch((error: unknown) =>
+          reportToEngine("error", `sources startup: ${String(error)}`)
+        )
         // DESIGN.md "Auto monitor", Contract: configure at startup, then
         // start when autostart is set. Once per engine.
         return startMonitorOnce(engine, monitorRef.current)

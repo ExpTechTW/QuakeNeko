@@ -1,0 +1,74 @@
+<svg viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222732" />
+      <stop offset="55%" stop-color="#14171E" />
+      <stop offset="100%" stop-color="#0D0F14" />
+    </linearGradient>
+    <radialGradient id="glow" cx="512" cy="540" r="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5A524" stop-opacity="0.22" />
+      <stop offset="60%" stop-color="#F5A524" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#F5A524" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24" />
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45" />
+    </linearGradient>
+    <linearGradient id="pulse" x1="250" y1="640" x2="774" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="50%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  </defs>
+
+  <!-- macOS-proportioned squircle tile -->
+  <rect x="96" y="96" width="832" height="832" rx="192" fill="url(#bg)" />
+  <rect x="96" y="96" width="832" height="832" rx="192" fill="url(#glow)" />
+  <rect x="102" y="102" width="820" height="820" rx="186" stroke="url(#rim)" stroke-width="10" />
+
+  <!-- Subtle seismic arrival rings -->
+  <circle cx="512" cy="548" r="248" stroke="#F5A524" stroke-opacity="0.11" stroke-width="6" />
+  <circle cx="512" cy="548" r="326" stroke="#F5A524" stroke-opacity="0.06" stroke-width="5" stroke-dasharray="18 14" />
+
+  <!-- QuakeNeko brand mark scaled cleanly onto the tile -->
+  <g transform="translate(152 156) scale(22.5)">
+    <!-- Cat head with pointed ears -->
+    <path
+      d="M5.5 14.2V6.2C5.5 5.3 6.5 4.8 7.2 5.4L12.1 9.4C13.3 9.0 14.6 8.8 16 8.8C17.4 8.8 18.7 9.0 19.9 9.4L24.8 5.4C25.5 4.8 26.5 5.3 26.5 6.2V14.2C27.5 15.8 28 17.5 28 19.3C28 24.4 22.8 27.8 16 27.8C9.2 27.8 4 24.4 4 19.3C4 17.5 4.5 15.8 5.5 14.2Z"
+      fill="#F3F4F6"
+      fill-opacity="0.10"
+      stroke="#F3F4F6"
+      stroke-width="1.35"
+      stroke-linejoin="round"
+    />
+    <!-- Inner ears -->
+    <path
+      d="M7.9 11.4V8.6L10.3 10.6"
+      stroke="#F5A524"
+      stroke-width="1.25"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M24.1 11.4V8.6L21.7 10.6"
+      stroke="#F5A524"
+      stroke-width="1.25"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Eyes -->
+    <circle cx="11.7" cy="14.9" r="1.35" fill="#F9FAFB" />
+    <circle cx="20.3" cy="14.9" r="1.35" fill="#F9FAFB" />
+    <!-- Tiny nose -->
+    <path d="M14.9 17.2H17.1L16 18.45Z" fill="#F5A524" />
+    <!-- Seismic P/S waveform pulse across lower face -->
+    <path
+      d="M5.8 22.6H10.9L12.5 20.6L14.4 24.8L16.2 20.0L18.0 24.4L19.5 21.8L21.0 22.6H26.2"
+      stroke="url(#pulse)"
+      stroke-width="1.35"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+</svg>

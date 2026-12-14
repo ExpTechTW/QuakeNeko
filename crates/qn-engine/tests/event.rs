@@ -41,8 +41,10 @@ fn test_config() -> EngineConfig {
         catalog_url: Some("http://127.0.0.1:1".into()),
         events_dir: None,
         offline: false,
+        auto_build_tables3d: false,
         job_delay: Duration::ZERO,
         step_delay: Duration::ZERO,
+        ..EngineConfig::default()
     }
 }
 

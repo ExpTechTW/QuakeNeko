@@ -1,33 +1,83 @@
+import { useEffect, useRef } from "react"
+
+import { useEventLoad } from "@/event/useEventLoad.ts"
+import { syncBackgroundRun } from "@/monitor/alert.ts"
+import { monitorActive } from "@/monitor/format.ts"
 import { RightColumn } from "@/panes/RightColumn.tsx"
 import { WavePane } from "@/panes/WavePane.tsx"
+import { monitorLayoutPatch, useCompactViewport } from "@/shell/layout.ts"
 import { LeftPanel } from "@/shell/LeftPanel.tsx"
 import { Modals } from "@/shell/Modals.tsx"
 import { MonitorAlerts } from "@/shell/MonitorAlerts.tsx"
 import { StatusBar } from "@/shell/StatusBar.tsx"
 import { TopBar } from "@/shell/TopBar.tsx"
 import { GlobalKeys } from "@/state/GlobalKeys.tsx"
-import { useAppMode } from "@/state/provider.tsx"
+import {
+  useActions,
+  useAppMode,
+  useSessionSelector,
+  useWorkspace,
+} from "@/state/provider.tsx"
 
 /**
  * 3-column layout: LeftPanel (頻道 · 地圖 · 紀錄), Centre (WavePane),
- * RightColumn (定位 · 事件).
+ * RightColumn (定位 · 事件). When the window shrinks below the threshold
+ * needed for side panels, collapses into a clean full-window waveform monitor.
  */
 export function App() {
+  useEventLoad()
   const mode = useAppMode()
+  const actions = useActions()
+  const compact = useCompactViewport()
+  const runInBackground = useWorkspace((state) => state.prefs.runInBackground)
+  const monitorState = useSessionSelector(
+    (state) => state.monitor?.state ?? null
+  )
+  const prevMonitorActive = useRef<boolean | null>(null)
+
+  useEffect(() => {
+    if (mode === "live") {
+      syncBackgroundRun(runInBackground)
+    }
+  }, [mode, runInBackground])
+
+  useEffect(() => {
+    if (mode !== "live" || monitorState === null) {
+      return
+    }
+    const active = monitorActive(monitorState)
+    if (prevMonitorActive.current === active) {
+      return
+    }
+    prevMonitorActive.current = active
+    const patch = monitorLayoutPatch(active)
+    actions.setLeft(patch.left)
+    actions.setEventPanel(patch.eventPanel)
+  }, [actions, mode, monitorState])
+
   return (
     <div
       data-app-mode={mode}
+      data-compact={compact ? "true" : "false"}
       className="flex h-svh flex-col overflow-hidden bg-background text-[12px] text-foreground"
     >
-      <TopBar />
-      <div className="flex min-h-0 flex-1">
-        <LeftPanel />
+      {compact ? (
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <WavePane />
+          <WavePane compact />
         </main>
-        <RightColumn />
-      </div>
-      <StatusBar />
+      ) : (
+        <>
+          <TopBar />
+          <div className="flex min-h-0 flex-1">
+            <LeftPanel />
+            <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+              <WavePane />
+            </main>
+            <RightColumn />
+          </div>
+          <StatusBar />
+        </>
+      )}
       <Modals />
       {mode === "live" ? <MonitorAlerts /> : null}
       <GlobalKeys />

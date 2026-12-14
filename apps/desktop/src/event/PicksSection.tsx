@@ -2,7 +2,7 @@ import { Redo2Icon, Undo2Icon, XIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
-import type { EventCommand, EventView, MessageView } from "@/engine/client.ts"
+import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
@@ -15,7 +15,8 @@ import {
 } from "@/state/provider.tsx"
 import { probabilityText } from "@/wave/marks.ts"
 import { cn } from "cn"
-import { ChoiceMenu, MessageLine, PanelSection } from "./controls.tsx"
+import { ChoiceMenu } from "./controls.tsx"
+import { UnassociatedTray } from "./EventsSection.tsx"
 import { clockMs, signed } from "./format.ts"
 import {
   isManual,
@@ -32,27 +33,23 @@ import {
   type Translate,
 } from "./panel.ts"
 
-/** 1 挑選: the pick table, undo/redo, and auto-pick method selector. */
-export function PicksSection({
+/** Full-height Picks sub-tab: pick table, undo/redo, method selector, and unassociated tray. */
+export function PicksTabView({
   event,
   t,
-  open,
-  message,
   send,
 }: {
   event: EventView
   t: Translate
-  open: boolean
-  message: MessageView | null
   send: (section: Section, cmd: EventCommand) => void
 }) {
   const actions = useActions()
   const mode = useAppMode()
+  const readOnly = mode !== "manual"
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
   const showAutoPick =
-    (mode === "file" && mseed !== null) ||
-    (mode === "history" && history?.state === "ready")
+    mode === "manual" && (mseed !== null || history?.state === "ready")
   const method = useWorkspace((state) => state.prefs.method)
   const selectedPick = useWorkspace((state) => state.selectedPick)
   const locked = event.pending !== null
@@ -82,71 +79,92 @@ export function PicksSection({
     }
   }
 
-  const tools = (
-    <>
-      <Button
-        data-ui="control"
-        data-action="undo"
-        size="icon-xs"
-        variant="ghost"
-        disabled={locked}
-        aria-label={t("keys.undo")}
-        title={locked ? t("event.busy") : `${t("keys.undo")}  ${mod}Z`}
-        onClick={() => send("picks", { type: "undo" })}
-      >
-        <Undo2Icon />
-      </Button>
-      <Button
-        data-ui="control"
-        data-action="redo"
-        size="icon-xs"
-        variant="ghost"
-        disabled={locked}
-        aria-label={t("keys.redo")}
-        title={locked ? t("event.busy") : `${t("keys.redo")}  ${shift}${mod}Z`}
-        onClick={() => send("picks", { type: "redo" })}
-      >
-        <Redo2Icon />
-      </Button>
-    </>
-  )
-
   return (
-    <PanelSection
-      id="picks"
-      index={1}
-      title={t("inspector.step_pick")}
-      open={open}
-      summary={pickSummary(event.picks, t)}
-      tools={tools}
-      onToggle={() => actions.setEventPanel({ open: { picks: !open } })}
-    >
+    <div className="flex min-h-0 flex-1 flex-col">
+      {/* Compact toolbar */}
+      <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b px-2">
+        <span className="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+          {pickSummary(event.picks, t)}
+        </span>
+        {!readOnly ? (
+          <div className="flex shrink-0 items-center gap-1">
+            {showAutoPick ? (
+              <ChoiceMenu
+                data="method"
+                value={method}
+                choices={METHODS}
+                disabled={locked}
+                title={t("inspector.auto_method")}
+                onChange={(value) => actions.setPrefs({ method: value })}
+              />
+            ) : null}
+            <Button
+              data-ui="control"
+              data-action="undo"
+              size="icon-xs"
+              variant="ghost"
+              disabled={locked}
+              aria-label={t("keys.undo")}
+              title={locked ? t("event.busy") : `${t("keys.undo")}  ${mod}Z`}
+              onClick={() => send("picks", { type: "undo" })}
+            >
+              <Undo2Icon />
+            </Button>
+            <Button
+              data-ui="control"
+              data-action="redo"
+              size="icon-xs"
+              variant="ghost"
+              disabled={locked}
+              aria-label={t("keys.redo")}
+              title={
+                locked ? t("event.busy") : `${t("keys.redo")}  ${shift}${mod}Z`
+              }
+              onClick={() => send("picks", { type: "redo" })}
+            >
+              <Redo2Icon />
+            </Button>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Main pick list or clean getting-started card */}
       {rows.length === 0 ? (
-        <p
-          data-ui="label"
-          data-picks-empty
-          className="px-2 py-3 text-center break-words text-muted-foreground"
-        >
-          {t(showAutoPick ? "event.empty_picks" : "event.empty_picks_manual")}
-        </p>
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-4 py-6 text-center">
+          <div className="flex items-center gap-2">
+            <kbd className="inline-flex h-6 min-w-6 items-center justify-center rounded-[4px] border border-phase-p/40 bg-phase-p/10 px-1.5 font-mono text-[11px] font-semibold text-phase-p">
+              P
+            </kbd>
+            <kbd className="inline-flex h-6 min-w-6 items-center justify-center rounded-[4px] border border-phase-s/40 bg-phase-s/10 px-1.5 font-mono text-[11px] font-semibold text-phase-s">
+              S
+            </kbd>
+          </div>
+          <p
+            data-ui="label"
+            data-picks-empty
+            className="max-w-[240px] text-[11px] leading-relaxed break-words text-muted-foreground"
+          >
+            {t(showAutoPick ? "event.empty_picks" : "event.empty_picks_manual")}
+          </p>
+        </div>
       ) : (
         <div
           data-pick-table
           data-scroll
-          className="max-h-[264px] min-w-0 overflow-y-auto"
+          className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1"
         >
           <table className="w-full table-fixed border-collapse">
             <colgroup>
               <col />
               <col className="w-[18px]" />
-              <col className="w-[100px]" />
+              <col className="w-[96px]" />
               <col className="w-[24px]" />
               <col className="w-[24px]" />
               <col className="w-[46px]" />
               <col className="w-[20px]" />
             </colgroup>
             <thead className="sticky top-0 z-10 bg-panel">
-              <tr className="h-5 text-[11px] text-muted-foreground">
+              <tr className="h-6 border-b text-[10px] text-muted-foreground">
                 <th className="truncate px-1 text-left font-normal">
                   {t("event.col_station")}
                 </th>
@@ -175,6 +193,7 @@ export function PicksSection({
                   row={row}
                   t={t}
                   locked={locked}
+                  readOnly={readOnly}
                   stale={event.origin_stale}
                   active={selectedPick === row.id}
                   onFocus={() => focus(row)}
@@ -185,23 +204,16 @@ export function PicksSection({
           </table>
         </div>
       )}
-      {showAutoPick ? (
-        <div className="flex min-w-0 items-center justify-between gap-2 pt-0.5">
-          <span className="shrink-0 text-[11px] text-muted-foreground">
-            {t("inspector.auto_method")}
-          </span>
-          <ChoiceMenu
-            data="method"
-            value={method}
-            choices={METHODS}
-            disabled={locked}
-            title={t("inspector.auto_method")}
-            onChange={(value) => actions.setPrefs({ method: value })}
-          />
-        </div>
+
+      {!readOnly ? (
+        <UnassociatedTray
+          event={event}
+          t={t}
+          send={send}
+          defaultOpen={rows.length === 0}
+        />
       ) : null}
-      <MessageLine message={message} t={t} />
-    </PanelSection>
+    </div>
   )
 }
 
@@ -209,6 +221,7 @@ function PickTableRow({
   row,
   t,
   locked,
+  readOnly,
   stale,
   active,
   onFocus,
@@ -217,14 +230,14 @@ function PickTableRow({
   row: PickRow
   t: Translate
   locked: boolean
+  readOnly: boolean
   stale: boolean
   active: boolean
   onFocus: () => void
   onEdit: (cmd: "polarity" | "weight" | "delete") => void
 }) {
   const { offsetSeconds } = useTimeZone()
-  const editable = !locked && isPhase(row.phase)
-  // While a job runs the engine refuses pick edits: say why.
+  const editable = !readOnly && !locked && isPhase(row.phase)
   const busy = locked ? t("events.busy") : null
   const glyph = polarityGlyph(row.polarity)
   const automatic = !isManual(row)
@@ -235,7 +248,7 @@ function PickTableRow({
       data-phase={row.phase}
       data-active={active ? "true" : "false"}
       className={cn(
-        "group h-6 cursor-default font-mono tabular-nums hover:bg-raised",
+        "group h-6 cursor-default border-b border-border/30 font-mono text-[11px] tabular-nums hover:bg-raised",
         active && "bg-raised shadow-[inset_2px_0_0_var(--accent)]"
       )}
       title={
@@ -251,6 +264,7 @@ function PickTableRow({
       </td>
       <td
         className={cn(
+          "font-semibold",
           row.phase === "P" && "text-phase-p",
           row.phase === "S" && "text-phase-s"
         )}
@@ -259,41 +273,56 @@ function PickTableRow({
       </td>
       <td className="truncate px-1">{clockMs(row.time, offsetSeconds)}</td>
       <td className="text-center">
-        <button
-          type="button"
-          data-ui="control"
-          data-polarity={row.polarity}
-          disabled={!editable}
-          title={busy ?? fill(t("event.polarity_cycle"), { value: glyph })}
-          className={cn(
-            "inline-flex h-[18px] w-[20px] items-center justify-center rounded-[3px] border border-transparent hover:border-border disabled:opacity-50",
-            row.polarity === "unknown" ? "text-dim" : "text-foreground"
-          )}
-          onClick={(click) => {
-            click.stopPropagation()
-            onEdit("polarity")
-          }}
-        >
-          {glyph}
-        </button>
+        {readOnly ? (
+          <span
+            className={
+              row.polarity === "unknown" ? "text-dim" : "text-foreground"
+            }
+          >
+            {glyph}
+          </span>
+        ) : (
+          <button
+            type="button"
+            data-ui="control"
+            data-polarity={row.polarity}
+            disabled={!editable}
+            title={busy ?? fill(t("event.polarity_cycle"), { value: glyph })}
+            className={cn(
+              "inline-flex h-[18px] w-[20px] items-center justify-center rounded-[3px] border border-transparent hover:border-border disabled:opacity-50",
+              row.polarity === "unknown" ? "text-dim" : "text-foreground"
+            )}
+            onClick={(click) => {
+              click.stopPropagation()
+              onEdit("polarity")
+            }}
+          >
+            {glyph}
+          </button>
+        )}
       </td>
       <td className="text-center">
-        <button
-          type="button"
-          data-ui="control"
-          data-weight={row.weight}
-          disabled={!editable}
-          title={
-            busy ?? fill(t("event.weight_cycle"), { value: String(row.weight) })
-          }
-          className="inline-flex h-[18px] w-[20px] items-center justify-center rounded-[3px] border border-transparent hover:border-border disabled:opacity-50"
-          onClick={(click) => {
-            click.stopPropagation()
-            onEdit("weight")
-          }}
-        >
-          {row.weight}
-        </button>
+        {readOnly ? (
+          <span>{row.weight}</span>
+        ) : (
+          <button
+            type="button"
+            data-ui="control"
+            data-weight={row.weight}
+            disabled={!editable}
+            title={
+              busy ??
+              fill(t("event.weight_cycle"), { value: String(row.weight) })
+            }
+            className="inline-flex h-[18px] w-[20px] items-center justify-center rounded-[3px] border border-transparent hover:border-border disabled:opacity-50"
+            onClick={(click) => {
+              click.stopPropagation()
+              onEdit("weight")
+            }}
+          >
+            {row.weight}
+          </button>
+        )}
       </td>
       <td
         className={cn(
@@ -304,21 +333,23 @@ function PickTableRow({
         {signed(row.residual, 2)}
       </td>
       <td className="text-center">
-        <button
-          type="button"
-          data-ui="control"
-          data-pick-delete
-          disabled={!editable}
-          aria-label={t("inspector.pick_delete")}
-          title={busy ?? t("inspector.pick_delete")}
-          className="invisible inline-flex size-[18px] items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:text-danger focus-visible:visible disabled:opacity-50"
-          onClick={(click) => {
-            click.stopPropagation()
-            onEdit("delete")
-          }}
-        >
-          <XIcon className="size-3" />
-        </button>
+        {!readOnly ? (
+          <button
+            type="button"
+            data-ui="control"
+            data-pick-delete
+            disabled={!editable}
+            aria-label={t("inspector.pick_delete")}
+            title={busy ?? t("inspector.pick_delete")}
+            className="invisible inline-flex size-[18px] items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:text-danger focus-visible:visible disabled:opacity-50"
+            onClick={(click) => {
+              click.stopPropagation()
+              onEdit("delete")
+            }}
+          >
+            <XIcon className="size-3" />
+          </button>
+        ) : null}
       </td>
     </tr>
   )

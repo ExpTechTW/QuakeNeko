@@ -68,8 +68,10 @@ fn catalog_config(url: &str) -> EngineConfig {
         catalog_url: Some(url.to_string()),
         events_dir: None,
         offline: false,
+        auto_build_tables3d: false,
         job_delay: Duration::ZERO,
         step_delay: Duration::ZERO,
+        ..EngineConfig::default()
     }
 }
 

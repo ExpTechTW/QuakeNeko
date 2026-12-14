@@ -1,56 +1,72 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Menu } from "@base-ui/react/menu"
+import { Popover } from "@base-ui/react/popover"
 import {
   ArrowUpCircleIcon,
+  CalendarClockIcon,
   ChevronDownIcon,
   DownloadIcon,
   FilePlus2Icon,
   FileUpIcon,
   FolderOpenIcon,
   HistoryIcon,
-  KeyboardIcon,
-  SearchIcon,
+  ScrollTextIcon,
   SettingsIcon,
+  SlidersHorizontalIcon,
 } from "lucide-react"
 
 import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
-import { Input } from "@/components/ui/input.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import {
   historySourcesOf,
   protocolLabel,
   readSources,
 } from "@/engine/sources.ts"
-import { localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
-import { isMac, keyCap } from "@/state/keys.ts"
+import { monitorActive } from "@/monitor/format.ts"
+import { formatBinding, useKeybindings } from "@/state/keybindings.ts"
+import { isMac } from "@/state/keys.ts"
 import {
   useActions,
   useAppMode,
   useEngine,
   useEngineNow,
-  useEventActions,
   useKeyRegistry,
   useLocale,
   useSessionSelector,
+  useWorkspace,
 } from "@/state/provider.tsx"
-import { isNowInput, parseTimeInput } from "@/state/timeparse.ts"
+import { unreadCount } from "@/state/readout.ts"
+import {
+  dateTimeLocalToEpoch,
+  dateTimePartsToEpoch,
+  epochToDateTimeLocal,
+  epochToDateTimeParts,
+} from "@/state/timeparse.ts"
 import { useAppUpdater, versionLabel } from "@/state/updater.ts"
 import { cn } from "cn"
 import { MENU_ITEM, MENU_POPUP, MENU_POSITIONER } from "./menu.ts"
 import { MonitorControl } from "./MonitorControl.tsx"
 
-/** Wordmark, mode controls, time field, shortcuts and Settings. */
+/** Wordmark, mode controls, manual time picker, log and Settings. */
 export function TopBar() {
   const { t } = useLocale()
   const actions = useActions()
   const mode = useAppMode()
   const engine = useEngine()
-  const mseed = useSessionSelector((state) => state.mseed)
   const version = useSessionSelector((state) => state.version)
+  const monitorState = useSessionSelector(
+    (state) => state.monitor?.state ?? null
+  )
+  const autoRunning = mode === "live" && monitorActive(monitorState)
+  const problems = useSessionSelector((state) => state.problems.length)
+  const logSeen = useWorkspace((state) => state.logSeen)
+  const unreadLogs = unreadCount(problems, logSeen)
   const { stagedVersion, restartToUpdate } = useAppUpdater()
+  const keybindings = useKeybindings()
+  const settingsShortcut = formatBinding("global.settings", isMac(), keybindings)
   const ver = version ? versionLabel(version) : ""
   return (
     <header className="flex h-9 shrink-0 items-center gap-3 border-b bg-panel px-2">
@@ -71,24 +87,44 @@ export function TopBar() {
         </span>
         <span
           data-ui="label"
-          data-mode-badge={mode}
+          data-mode-badge={
+            mode === "manual" ? "manual" : autoRunning ? "auto" : "live"
+          }
           className={cn(
             "inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 text-[10px] font-medium whitespace-nowrap",
-            mode === "live"
-              ? "border-live/40 bg-live/10 text-live"
-              : mode === "history"
-                ? "border-phase-p/40 bg-phase-p/10 text-phase-p"
-                : "border-accent/40 bg-accent/10 text-accent"
+            mode === "manual"
+              ? "border-accent/40 bg-accent/10 text-accent"
+              : autoRunning
+                ? "border-live/40 bg-live/10 text-live"
+                : "border-sky-500/40 bg-sky-500/10 text-sky-400"
           )}
         >
           {t(
-            mode === "live"
-              ? "mode.live"
-              : mode === "history"
-                ? "mode.history"
-                : "mode.file"
+            mode === "manual"
+              ? "mode.manual"
+              : autoRunning
+                ? "mode.live"
+                : "waves.live"
           )}
         </span>
+        {stagedVersion ? (
+          <Button
+            data-ui="control"
+            data-restart-update
+            size="xs"
+            variant="default"
+            className="shrink-0 gap-1"
+            title={fill(t("update.ready_tip"), {
+              version: versionLabel(stagedVersion),
+            })}
+            onClick={restartToUpdate}
+          >
+            <ArrowUpCircleIcon className="size-3" />
+            {fill(t("update.restart_button"), {
+              version: versionLabel(stagedVersion),
+            })}
+          </Button>
+        ) : null}
       </div>
       {mode === "live" ? (
         <>
@@ -96,113 +132,45 @@ export function TopBar() {
           <MonitorControl />
           <Button
             data-ui="control"
-            data-open-file-window
+            data-open-manual-window
             size="xs"
-            variant="outline"
+            variant="default"
             className="shrink-0 gap-1"
-            title={t("mode.open_file_tip")}
+            title={t("mode.open_manual_tip")}
             onClick={() => {
-              void engine.openFileWindow().catch(() => undefined)
+              void engine.openManualWindow().catch(() => undefined)
             }}
           >
-            <FolderOpenIcon className="size-3" />
-            {t("mode.open_file")}
-          </Button>
-          <Button
-            data-ui="control"
-            data-open-history-window
-            size="xs"
-            variant="outline"
-            className="shrink-0 gap-1"
-            title={t("mode.open_history_tip")}
-            onClick={() => {
-              void engine.openHistoryWindow().catch(() => undefined)
-            }}
-          >
-            <HistoryIcon className="size-3" />
-            {t("mode.open_history")}
+            <SlidersHorizontalIcon className="size-3" />
+            {t("mode.open_manual")}
           </Button>
         </>
-      ) : mode === "history" ? (
-        <HistoryQueryBar />
       ) : (
-        <>
-          <Button
-            data-ui="control"
-            data-import-mseed
-            size="xs"
-            variant={mseed ? "outline" : "default"}
-            className="shrink-0 gap-1"
-            title={t("file.import_tip")}
-            onClick={() => {
-              void engine.pickMseedFiles(false).catch(() => undefined)
-            }}
-          >
-            <FileUpIcon className="size-3" />
-            {t("file.import")}
-          </Button>
-          {mseed ? (
-            <>
-              <Button
-                data-ui="control"
-                data-append-mseed
-                size="xs"
-                variant="ghost"
-                className="shrink-0 gap-1"
-                title={t("file.append_tip")}
-                onClick={() => {
-                  void engine.pickMseedFiles(true).catch(() => undefined)
-                }}
-              >
-                <FilePlus2Icon className="size-3" />
-                {t("file.append")}
-              </Button>
-              <span
-                data-ui="label"
-                data-mseed-summary
-                className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
-                title={mseed.files.join(", ")}
-              >
-                {fill(t("file.loaded_summary"), {
-                  files: String(mseed.files.length),
-                  channels: String(mseed.channels.length),
-                })}
-              </span>
-            </>
-          ) : null}
-        </>
+        <ManualSourceBar />
       )}
       <div className="min-w-0 flex-1" />
-      {stagedVersion ? (
-        <Button
-          data-ui="control"
-          data-restart-update
-          size="xs"
-          variant="default"
-          className="shrink-0 gap-1"
-          title={fill(t("update.ready_tip"), {
-            version: versionLabel(stagedVersion),
-          })}
-          onClick={restartToUpdate}
-        >
-          <ArrowUpCircleIcon className="size-3" />
-          {fill(t("update.restart_button"), {
-            version: versionLabel(stagedVersion),
-          })}
-        </Button>
-      ) : null}
-      <TimeField />
+      {mode === "manual" ? <TimePickerField /> : null}
       <div className="flex shrink-0 items-center gap-0.5">
         <Button
           data-ui="control"
-          data-open="shortcuts"
+          data-open="log"
           size="icon"
           variant="ghost"
-          aria-label={t("top.shortcuts")}
-          title={`${t("top.shortcuts")} (?)`}
-          onClick={() => actions.openModal({ kind: "shortcuts" })}
+          className="relative"
+          aria-label={t("panel.log")}
+          title={t("log.header")}
+          onClick={() => {
+            actions.setLogSeen(problems)
+            void engine.openLogWindow().catch(() => undefined)
+          }}
         >
-          <KeyboardIcon className="size-3.5" />
+          <ScrollTextIcon className="size-3.5" />
+          {unreadLogs > 0 ? (
+            <span
+              data-log-unread
+              className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-danger"
+            />
+          ) : null}
         </Button>
         <Button
           data-ui="control"
@@ -210,7 +178,11 @@ export function TopBar() {
           size="icon"
           variant="ghost"
           aria-label={t("action.settings")}
-          title={`${t("action.settings")} (${keyCap("Mod", isMac())},)`}
+          title={
+            settingsShortcut
+              ? `${t("action.settings")} (${settingsShortcut})`
+              : t("action.settings")
+          }
           onClick={() => actions.openModal({ kind: "settings" })}
         >
           <SettingsIcon className="size-3.5" />
@@ -256,7 +228,7 @@ function SourceControl() {
               : failed
                 ? "bg-danger"
                 : up
-                  ? "bg-accent"
+                  ? "animate-pulse bg-accent"
                   : "bg-dim"
           )}
         />
@@ -354,86 +326,295 @@ function SourceControl() {
   )
 }
 
-/** `⌘G`: type a time, Enter moves the wave pane there (display zone). */
-function TimeField() {
+/** `⌘G` (Manual mode): foolproof date & time picker popover to jump the wave window. */
+function TimePickerField() {
   const { t } = useLocale()
   const actions = useActions()
-  const events = useEventActions()
   const now = useEngineNow()
   const keys = useKeyRegistry()
-  const { offsetSeconds } = useTimeZone()
-  const [text, setText] = useState("")
-  const [invalid, setInvalid] = useState(false)
-  const inputRef = useRef<HTMLInputElement>(null)
+  const { zone, offsetSeconds } = useTimeZone()
+  const waveWindow = useWorkspace((state) => state.window)
+  const mseed = useSessionSelector((state) => state.mseed)
+  const history = useSessionSelector((state) => state.history)
+  const [open, setOpen] = useState(false)
+  const [date, setDate] = useState("")
+  const [time, setTime] = useState("")
+  const timeRef = useRef<HTMLInputElement>(null)
   const mac = isMac()
+  const keybindings = useKeybindings()
+  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
+
+  const loadedRange =
+    mseed && Number.isFinite(mseed.t0) && Number.isFinite(mseed.t1) && mseed.t1 > mseed.t0
+      ? { t0: mseed.t0, t1: mseed.t1 }
+      : history?.state === "ready" &&
+          history.t0 !== null &&
+          history.t1 !== null &&
+          history.t1 > history.t0
+        ? { t0: history.t0, t1: history.t1 }
+        : null
+
+  const seedFromCurrent = useCallback(() => {
+    const clock = now()
+    let target =
+      waveWindow.kind === "fixed"
+        ? (waveWindow.t0 + waveWindow.t1) / 2
+        : loadedRange
+          ? (loadedRange.t0 + loadedRange.t1) / 2
+          : clock
+    if (loadedRange) {
+      target = Math.min(Math.max(target, loadedRange.t0), loadedRange.t1)
+    } else if (target > clock) {
+      target = clock
+    }
+    const parts = epochToDateTimeParts(target, offsetSeconds)
+    if (parts) {
+      setDate(parts.date)
+      setTime(parts.time)
+    }
+  }, [loadedRange, now, offsetSeconds, waveWindow])
+
+  const openPicker = useCallback(() => {
+    seedFromCurrent()
+    setOpen(true)
+    requestAnimationFrame(() => {
+      timeRef.current?.focus()
+    })
+  }, [seedFromCurrent])
 
   useEffect(() => {
-    keys.setTimeField(() => {
-      inputRef.current?.focus()
-      inputRef.current?.select()
-    })
+    keys.setTimeField(openPicker)
     return () => keys.setTimeField(null)
-  }, [keys])
+  }, [keys, openPicker])
 
-  function submit() {
-    if (text.trim() === "") {
-      return
-    }
-    if (isNowInput(text)) {
-      events.returnToLive()
-      setInvalid(false)
-      inputRef.current?.blur()
-      return
-    }
-    const clock = now()
-    const centre = parseTimeInput(text, clock, offsetSeconds)
-    if (centre === null) {
-      setInvalid(true)
-      return
-    }
-    setInvalid(false)
-    actions.goTo(centre, clock)
-    inputRef.current?.blur()
+  const clock = Math.floor(now())
+  const pickedEpoch = dateTimePartsToEpoch(date, time, offsetSeconds)
+  const minParts = loadedRange
+    ? epochToDateTimeParts(loadedRange.t0, offsetSeconds)
+    : null
+  const maxParts = loadedRange
+    ? epochToDateTimeParts(loadedRange.t1, offsetSeconds)
+    : epochToDateTimeParts(clock, offsetSeconds)
+
+  const outOfRange =
+    loadedRange !== null &&
+    pickedEpoch !== null &&
+    (pickedEpoch < Math.floor(loadedRange.t0) ||
+      pickedEpoch > Math.ceil(loadedRange.t1))
+  const inFuture =
+    loadedRange === null && pickedEpoch !== null && pickedEpoch > clock
+  const canSubmit = pickedEpoch !== null && !outOfRange && !inFuture
+
+  function jumpTo(epoch: number) {
+    actions.goTo(epoch, now())
+    setOpen(false)
   }
 
+  function submit() {
+    if (!canSubmit || pickedEpoch === null) {
+      return
+    }
+    jumpTo(pickedEpoch)
+  }
+
+  function snapToBounds() {
+    if (!loadedRange || pickedEpoch === null) {
+      return
+    }
+    const clamped = Math.min(
+      Math.max(pickedEpoch, loadedRange.t0),
+      loadedRange.t1
+    )
+    const parts = epochToDateTimeParts(clamped, offsetSeconds)
+    if (parts) {
+      setDate(parts.date)
+      setTime(parts.time)
+    }
+  }
+
+  const shortcutHint = formatBinding("global.goto", mac, keybindings)
+
   return (
-    <div className="relative shrink-0">
-      <SearchIcon className="pointer-events-none absolute top-1/2 left-1.5 size-3 -translate-y-1/2 text-muted-foreground" />
-      <input
-        ref={inputRef}
+    <Popover.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (next) {
+          seedFromCurrent()
+        }
+        setOpen(next)
+      }}
+    >
+      <Popover.Trigger
         data-ui="control"
         data-time-field
         aria-label={t("top.goto")}
-        aria-invalid={invalid}
-        placeholder={`${t("top.goto")} (${keyCap("Mod", mac)}${mac ? "" : "+"}G)`}
-        value={text}
-        className={cn(
-          "h-[22px] w-56 rounded-[3px] border bg-transparent pr-2 pl-6 font-mono text-[12px] outline-none placeholder:font-sans placeholder:text-muted-foreground focus-visible:border-accent",
-          invalid ? "border-danger focus-visible:border-danger" : "border-input"
-        )}
-        onChange={(change) => {
-          setText(change.target.value)
-          setInvalid(false)
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") {
-            event.preventDefault()
-            submit()
-          }
-        }}
-        onBlur={() => setInvalid(false)}
-      />
-      {invalid ? (
-        <p
-          data-ui="label"
-          data-time-error
-          role="alert"
-          className="absolute top-full right-0 z-50 mt-1 w-72 rounded-[3px] border bg-raised px-2 py-1 text-[11px] text-danger shadow-[0_4px_12px_rgb(0_0_0/0.3)]"
+        title={`${t("top.goto")} (${shortcutHint})`}
+        className="inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[3px] border border-input bg-transparent px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-raised focus-visible:border-accent focus-visible:outline-none"
+      >
+        <CalendarClockIcon className="size-3.5 text-muted-foreground" />
+        <span>{t("top.goto")}</span>
+        <span className="font-mono text-[10px] text-muted-foreground">
+          {shortcutHint}
+        </span>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner
+          className="z-50"
+          align="end"
+          sideOffset={4}
         >
-          {t("top.goto_invalid")}
-        </p>
-      ) : null}
-    </div>
+          <Popover.Popup
+            data-overlay="popover"
+            data-time-picker
+            className="w-72 rounded-[3px] border bg-panel p-2.5 text-[12px] text-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)] outline-none"
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-foreground">
+                {t("top.goto")}
+              </span>
+              <span className="rounded-[2px] border bg-raised px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                {tzLabel}
+              </span>
+            </div>
+            {loadedRange && minParts && maxParts ? (
+              <div className="mb-2.5 rounded-[2px] border bg-raised/50 px-2 py-1.5">
+                <p className="text-[10px] text-muted-foreground">
+                  {t("top.goto_range")}
+                </p>
+                <p className="mt-0.5 font-mono text-[10px] text-foreground">
+                  {minParts.date === maxParts.date
+                    ? `${minParts.date} ${minParts.time} – ${maxParts.time}`
+                    : `${minParts.date} ${minParts.time} – ${maxParts.date} ${maxParts.time}`}
+                </p>
+                <div className="mt-1.5 flex items-center gap-1">
+                  <Button
+                    data-ui="control"
+                    data-time-jump="start"
+                    size="xs"
+                    variant="ghost"
+                    className="h-5 flex-1 text-[10px]"
+                    onClick={() => jumpTo(loadedRange.t0)}
+                  >
+                    {t("top.goto_start")}
+                  </Button>
+                  <Button
+                    data-ui="control"
+                    data-time-jump="mid"
+                    size="xs"
+                    variant="ghost"
+                    className="h-5 flex-1 text-[10px]"
+                    onClick={() =>
+                      jumpTo((loadedRange.t0 + loadedRange.t1) / 2)
+                    }
+                  >
+                    {t("top.goto_mid")}
+                  </Button>
+                  <Button
+                    data-ui="control"
+                    data-time-jump="end"
+                    size="xs"
+                    variant="ghost"
+                    className="h-5 flex-1 text-[10px]"
+                    onClick={() => jumpTo(loadedRange.t1)}
+                  >
+                    {t("top.goto_end")}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] text-muted-foreground">
+                  {t("top.goto_date")}
+                </span>
+                <input
+                  type="date"
+                  data-ui="control"
+                  data-time-date
+                  value={date}
+                  min={minParts?.date}
+                  max={maxParts?.date}
+                  className="h-[26px] w-full rounded-[3px] border border-input bg-background px-1.5 font-mono text-[11px] text-foreground outline-none focus-visible:border-accent"
+                  onChange={(ev) => setDate(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter") {
+                      ev.preventDefault()
+                      submit()
+                    }
+                  }}
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] text-muted-foreground">
+                  {t("top.goto_time")}
+                </span>
+                <input
+                  ref={timeRef}
+                  type="time"
+                  step={1}
+                  data-ui="control"
+                  data-time-clock
+                  value={time}
+                  className="h-[26px] w-full rounded-[3px] border border-input bg-background px-1.5 font-mono text-[11px] text-foreground outline-none focus-visible:border-accent"
+                  onChange={(ev) => setTime(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter") {
+                      ev.preventDefault()
+                      submit()
+                    }
+                  }}
+                />
+              </label>
+            </div>
+            {outOfRange ? (
+              <div
+                role="alert"
+                data-time-error
+                className="mt-2 flex items-center justify-between gap-2 rounded-[2px] border border-warn/40 bg-warn/10 px-2 py-1 text-[10px] text-warn"
+              >
+                <span>{t("top.goto_out_of_range")}</span>
+                <button
+                  type="button"
+                  data-ui="control"
+                  className="shrink-0 font-medium underline underline-offset-2 hover:text-foreground"
+                  onClick={snapToBounds}
+                >
+                  {t("top.goto_snap")}
+                </button>
+              </div>
+            ) : inFuture ? (
+              <p
+                role="alert"
+                data-time-error
+                className="mt-2 rounded-[2px] border border-warn/40 bg-warn/10 px-2 py-1 text-[10px] text-warn"
+              >
+                {t("top.goto_future")}
+              </p>
+            ) : null}
+            <div className="mt-2.5 flex items-center justify-end gap-1.5">
+              <Button
+                data-ui="control"
+                size="xs"
+                variant="ghost"
+                onClick={() => setOpen(false)}
+              >
+                {t("confirm.cancel")}
+              </Button>
+              <Button
+                data-ui="control"
+                data-time-submit
+                size="xs"
+                variant="default"
+                disabled={!canSubmit}
+                onClick={submit}
+              >
+                {t("top.goto_apply")}
+              </Button>
+            </div>
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   )
 }
 
@@ -445,15 +626,160 @@ const HISTORY_SPANS = [
   { secs: 7200, key: "history.span_2h" },
 ] as const
 
-function formatLocalInput(epoch: number, offsetSeconds: number): string {
-  const stamp = localStamp(epoch, offsetSeconds)
-  return stamp === "\u2014" ? "" : stamp
+interface InjectedWindowParams {
+  mode?: string | null
+  tab?: string | null
+  t0?: number | null
+  t1?: number | null
+}
+
+function readInitialManualParams(): {
+  tab: "history" | "file"
+  t0: number | null
+  t1: number | null
+} {
+  if (typeof window === "undefined") {
+    return { tab: "history", t0: null, t1: null }
+  }
+  const injected = (
+    window as Window & { __QN_WINDOW_PARAMS__?: InjectedWindowParams }
+  ).__QN_WINDOW_PARAMS__
+  const params = new URLSearchParams(window.location.search)
+  const modeParam = injected?.mode ?? params.get("mode")
+  const tabParam = injected?.tab ?? params.get("tab")
+  const tab: "history" | "file" =
+    tabParam === "file" || modeParam === "file" ? "file" : "history"
+  const rawT0 =
+    typeof injected?.t0 === "number" ? injected.t0 : Number(params.get("t0"))
+  const rawT1 =
+    typeof injected?.t1 === "number" ? injected.t1 : Number(params.get("t1"))
+  const validRange =
+    Number.isFinite(rawT0) && Number.isFinite(rawT1) && rawT1 > rawT0
+  return {
+    tab,
+    t0: validRange ? rawT0 : null,
+    t1: validRange ? rawT1 : null,
+  }
+}
+
+/** Unified Manual mode top bar: toggle between 歷史查詢 (FDSN/WaveServer) and 匯入檔案 (MiniSEED/SAC/TXT). */
+function ManualSourceBar() {
+  const { t } = useLocale()
+  const engine = useEngine()
+  const mseed = useSessionSelector((state) => state.mseed)
+  const [initial] = useState(readInitialManualParams)
+  const [sourceTab, setSourceTab] = useState<"history" | "file">(initial.tab)
+
+  useEffect(() => {
+    if (mseed !== null) {
+      setSourceTab("file")
+    }
+  }, [mseed])
+
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      <div
+        role="tablist"
+        className="flex shrink-0 items-center rounded-[3px] border bg-raised/60 p-px"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sourceTab === "history"}
+          data-ui="control"
+          data-manual-source="history"
+          className={cn(
+            "inline-flex h-5 items-center gap-1 rounded-[2px] px-2 text-[11px] font-medium transition-colors",
+            sourceTab === "history"
+              ? "bg-panel text-foreground shadow-xs"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+          onClick={() => setSourceTab("history")}
+        >
+          <HistoryIcon className="size-3" />
+          <span>{t("mode.history")}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={sourceTab === "file"}
+          data-ui="control"
+          data-manual-source="file"
+          className={cn(
+            "inline-flex h-5 items-center gap-1 rounded-[2px] px-2 text-[11px] font-medium transition-colors",
+            sourceTab === "file"
+              ? "bg-panel text-foreground shadow-xs"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+          onClick={() => setSourceTab("file")}
+        >
+          <FolderOpenIcon className="size-3" />
+          <span>{t("mode.file")}</span>
+        </button>
+      </div>
+      {sourceTab === "history" ? (
+        <HistoryQueryBar initialT0={initial.t0} initialT1={initial.t1} />
+      ) : (
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Button
+            data-ui="control"
+            data-import-mseed
+            size="xs"
+            variant={mseed ? "outline" : "default"}
+            className="shrink-0 gap-1"
+            title={t("file.import_tip")}
+            onClick={() => {
+              void engine.pickMseedFiles(false).catch(() => undefined)
+            }}
+          >
+            <FileUpIcon className="size-3" />
+            {t("file.import")}
+          </Button>
+          {mseed ? (
+            <>
+              <Button
+                data-ui="control"
+                data-append-mseed
+                size="xs"
+                variant="ghost"
+                className="shrink-0 gap-1"
+                title={t("file.append_tip")}
+                onClick={() => {
+                  void engine.pickMseedFiles(true).catch(() => undefined)
+                }}
+              >
+                <FilePlus2Icon className="size-3" />
+                {t("file.append")}
+              </Button>
+              <span
+                data-ui="label"
+                data-mseed-summary
+                className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
+                title={mseed.files.join(", ")}
+              >
+                {fill(t("file.loaded_summary"), {
+                  files: String(mseed.files.length),
+                  channels: String(mseed.channels.length),
+                })}
+              </span>
+            </>
+          ) : null}
+        </div>
+      )}
+    </div>
+  )
 }
 
 /** History-mode query bar: source + start time + duration -> fetch 3-C waveforms from FDSN / WaveServer. */
-function HistoryQueryBar() {
+function HistoryQueryBar({
+  initialT0,
+  initialT1,
+}: {
+  initialT0: number | null
+  initialT1: number | null
+}) {
   const { t } = useLocale()
-  const { offsetSeconds } = useTimeZone()
+  const { zone, offsetSeconds } = useTimeZone()
   const engine = useEngine()
   const now = useEngineNow()
   const history = useSessionSelector((state) => state.history)
@@ -463,16 +789,48 @@ function HistoryQueryBar() {
   )
   const selectedSource =
     historySources.find((s) => s.id === sourceId) ?? historySources[0]
-  const [spanS, setSpanS] = useState<number>(600)
-  const [startText, setStartText] = useState<string>(() =>
-    formatLocalInput(Math.floor(now()) - 690, offsetSeconds)
+  const [spanS, setSpanS] = useState<number>(() => {
+    if (initialT0 !== null && initialT1 !== null) {
+      const diff = Math.round(initialT1 - initialT0)
+      const nearest = HISTORY_SPANS.find((s) => s.secs >= diff)
+      return nearest ? nearest.secs : HISTORY_SPANS[HISTORY_SPANS.length - 1].secs
+    }
+    return 600
+  })
+  const [startValue, setStartValue] = useState<string>(() =>
+    epochToDateTimeLocal(
+      initialT0 !== null ? initialT0 : Math.floor(now()) - 690,
+      offsetSeconds
+    )
   )
-  const [invalid, setInvalid] = useState(false)
   const loading = history?.state === "loading"
+  const autoFetched = useRef(false)
+
+  // If opened from Auto mode with a specific [t0, t1] window, fetch it automatically once.
+  useEffect(() => {
+    if (autoFetched.current || initialT0 === null || initialT1 === null) {
+      return
+    }
+    autoFetched.current = true
+    void engine
+      .fetchHistory(initialT0, initialT1, {
+        fdsnUrl: selectedSource?.endpoint,
+        protocol: selectedSource?.protocol,
+        filter: selectedSource?.filter || undefined,
+      })
+      .catch(() => undefined)
+  }, [
+    engine,
+    initialT0,
+    initialT1,
+    selectedSource?.endpoint,
+    selectedSource?.filter,
+    selectedSource?.protocol,
+  ])
 
   useEffect(() => {
     if (history?.t0 !== null && history?.t0 !== undefined) {
-      setStartText(formatLocalInput(history.t0, offsetSeconds))
+      setStartValue(epochToDateTimeLocal(history.t0, offsetSeconds))
       if (history.t1 !== null && history.t1 > history.t0) {
         const diff = Math.round(history.t1 - history.t0)
         if (HISTORY_SPANS.some((s) => s.secs === diff)) {
@@ -482,18 +840,21 @@ function HistoryQueryBar() {
     }
   }, [history?.t0, history?.t1, offsetSeconds])
 
+  const clock = Math.floor(now())
+  const parsedStart = dateTimeLocalToEpoch(startValue, offsetSeconds)
+  const invalidStart = parsedStart === null || parsedStart >= clock
+  const maxStart = epochToDateTimeLocal(clock, offsetSeconds)
+  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
+
   function submit() {
-    const clock = Math.floor(now())
-    const parsed = parseTimeInput(startText, clock, offsetSeconds)
-    if (parsed === null || !Number.isFinite(parsed)) {
-      setInvalid(true)
+    const nowS = Math.floor(now())
+    const parsed = dateTimeLocalToEpoch(startValue, offsetSeconds)
+    if (parsed === null || !Number.isFinite(parsed) || parsed >= nowS) {
       return
     }
-    setInvalid(false)
     const t0 = parsed
-    const t1 = Math.min(clock, t0 + spanS)
+    const t1 = Math.min(nowS, t0 + spanS)
     if (t1 <= t0) {
-      setInvalid(true)
       return
     }
     void engine
@@ -523,21 +884,21 @@ function HistoryQueryBar() {
           ))}
         </select>
       ) : null}
-      <Input
+      <input
+        type="datetime-local"
+        step={1}
         data-ui="control"
         data-history-start
         aria-label={t("history.start_time")}
-        aria-invalid={invalid}
-        value={startText}
-        placeholder="YYYY-MM-DD HH:MM:SS"
+        aria-invalid={invalidStart}
+        title={`${t("history.start_time")} (${tzLabel})`}
+        value={startValue}
+        max={maxStart}
         className={cn(
-          "h-[26px] w-44 font-mono text-[12px]",
-          invalid && "border-danger"
+          "h-[26px] rounded-[3px] border bg-background px-1.5 font-mono text-[11px] text-foreground outline-none focus-visible:border-accent",
+          invalidStart ? "border-danger" : "border-input"
         )}
-        onChange={(ev) => {
-          setStartText(ev.target.value)
-          setInvalid(false)
-        }}
+        onChange={(ev) => setStartValue(ev.target.value)}
         onKeyDown={(ev) => {
           if (ev.key === "Enter") {
             ev.preventDefault()
@@ -564,7 +925,7 @@ function HistoryQueryBar() {
         data-history-fetch
         size="sm"
         variant={history?.state === "ready" ? "outline" : "default"}
-        disabled={loading}
+        disabled={loading || invalidStart}
         className="h-[26px] shrink-0 gap-1.5 px-2.5 text-[12px] font-medium"
         onClick={submit}
       >

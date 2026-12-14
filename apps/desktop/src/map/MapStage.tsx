@@ -41,6 +41,7 @@ import {
   eventFocus,
   FIT_START,
   fitTrigger,
+  FOCUS_MIN_KM,
   focusBounds,
   shownStations,
   starPoints,
@@ -79,10 +80,10 @@ const HIT_LAYERS = [
 const WORKSPACE_LAYERS = new Set(["workspace-current", "workspace"])
 /** The 24 h window of automatic events moves in whole minutes, not every stats tick. */
 const AUTO_CLOCK_STEP_S = 60
-const FIT_PADDING = 32
-const STATIONS_FIT_MAX_ZOOM = 8.0
-/** Cap event-mode map zoom so epicentre, nearby stations, and coastline stay visible together. */
-const EVENT_FIT_MAX_ZOOM = 7.2
+const FIT_PADDING = 28
+const STATIONS_FIT_MAX_ZOOM = 6.8
+/** Cap event-mode map auto-fit zoom at 6.8 around the epicentre. */
+const EVENT_FIT_MAX_ZOOM = 6.8
 
 declare global {
   interface Window {
@@ -330,6 +331,11 @@ export function MapStage({
   const settings = useWorkspace((state) => state.map)
   const rows = useWorkspace((state) => state.rows)
   const focus = useWorkspace((state) => state.mapFocus)
+  const hardwareAcceleration = useWorkspace(
+    (state) => state.prefs.hardwareAcceleration
+  )
+  const hardwareAccelRef = useRef(hardwareAcceleration)
+  hardwareAccelRef.current = hardwareAcceleration
   const locked = event?.pending != null
   const [hover, setHover] = useState<{ x: number; y: number; hit: Hit } | null>(
     null
@@ -495,7 +501,7 @@ export function MapStage({
     const map = new MaplibreMap({
       container,
       style: styleRef.current,
-      center: [120.9, 23.7],
+      center: [121.0, 23.65],
       zoom: 6.5,
       attributionControl: false,
       maplibreLogo: false,
@@ -505,7 +511,11 @@ export function MapStage({
       fadeDuration: 0,
       localIdeographFontFamily:
         '-apple-system, "PingFang TC", "Noto Sans TC", sans-serif',
-      canvasContextAttributes: { powerPreference: "default" },
+      canvasContextAttributes: {
+        powerPreference: hardwareAccelRef.current
+          ? "high-performance"
+          : "low-power",
+      },
     })
     map.touchZoomRotate.disableRotation()
     mapRef.current = map
@@ -666,23 +676,87 @@ export function MapStage({
     })
   }
 
-  // Fit once when an origin first appears or a catalogue event is loaded. A
-  // hidden map has no size, so the fit waits until it is shown.
+  const eventBounds = useMemo<Bounds | null>(
+    () => (target ? focusBounds(target) : null),
+    [target]
+  )
+
+  const allStations = useMemo(() => stationBounds(stations), [stations])
+  const latestAutoBounds = useMemo<Bounds | null>(() => {
+    const latest =
+      autoItems.find(
+        (item) =>
+          item.status !== "withdrawn" &&
+          Number.isFinite(item.origin.lat) &&
+          Number.isFinite(item.origin.lon)
+      ) ??
+      autoItems.find(
+        (item) =>
+          Number.isFinite(item.origin.lat) && Number.isFinite(item.origin.lon)
+      )
+    if (!latest) {
+      return null
+    }
+    return focusBounds({
+      lat: latest.origin.lat,
+      lon: latest.origin.lon,
+      radiusKm: FOCUS_MIN_KM,
+    })
+  }, [autoItems])
+
+  // Fit whenever switching to another event, loading a catalogue event, or
+  // when an origin first appears; on exiting an event, focus back to the
+  // latest automatic event (or all stations when none exist). A hidden map
+  // waits until it is visible.
   const fitMemo = useRef(FIT_START)
-  const pendingFit = useRef(false)
+  const pendingFit = useRef<"none" | "event" | "latest">("none")
   const fitRef = useRef(fit)
   fitRef.current = fit
+  const eventId = event?.current_id ?? null
+  const autoId = event?.auto_id ?? null
+  const eventPath = event?.path ?? null
   useEffect(() => {
-    const step = fitTrigger(fitMemo.current, { origin, reference })
+    const step = fitTrigger(fitMemo.current, {
+      origin,
+      reference,
+      current_id: eventId,
+      auto_id: autoId,
+      path: eventPath,
+    })
     fitMemo.current = step.memo
     if (step.fit) {
-      pendingFit.current = true
+      pendingFit.current = "event"
+    } else if (step.exited) {
+      pendingFit.current = "latest"
     }
-    if (pendingFit.current && visible && mapInstance && target) {
-      pendingFit.current = false
-      fitRef.current(focusBounds(target), EVENT_FIT_MAX_ZOOM)
+    if (!visible || !mapInstance) {
+      return
     }
-  }, [origin, reference, target, visible, mapInstance])
+    if (pendingFit.current === "event" && eventBounds) {
+      pendingFit.current = "none"
+      fitRef.current(eventBounds, EVENT_FIT_MAX_ZOOM)
+    } else if (pendingFit.current === "latest") {
+      const targetBounds = latestAutoBounds ?? allStations
+      if (targetBounds) {
+        pendingFit.current = "none"
+        fitRef.current(
+          targetBounds,
+          latestAutoBounds ? EVENT_FIT_MAX_ZOOM : STATIONS_FIT_MAX_ZOOM
+        )
+      }
+    }
+  }, [
+    origin,
+    reference,
+    eventId,
+    autoId,
+    eventPath,
+    eventBounds,
+    latestAutoBounds,
+    allStations,
+    visible,
+    mapInstance,
+  ])
 
   const focusSeq = focus?.seq ?? 0
   const focusRef = useRef(focus)
@@ -700,7 +774,6 @@ export function MapStage({
     })
   }, [focusSeq, mapInstance])
 
-  const allStations = useMemo(() => stationBounds(stations), [stations])
   const hoverStation =
     hover?.hit.kind === "station" ? byCode.get(hover.hit.code) : undefined
   const hoverQuake =
@@ -760,9 +833,7 @@ export function MapStage({
             size="xs"
             variant="ghost"
             disabled={!target}
-            onClick={() =>
-              fit(target ? focusBounds(target) : null, EVENT_FIT_MAX_ZOOM)
-            }
+            onClick={() => fit(eventBounds, EVENT_FIT_MAX_ZOOM)}
           >
             {t("map.fit_event")}
           </Button>

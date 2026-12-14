@@ -20,8 +20,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{UpdaterBuilder, UpdaterExt};
 
-/// How often to check for updates in the background.
-const CHECK_EVERY: Duration = Duration::from_secs(300);
+/// How often to check for updates in the background (600 s = 10 min).
+const CHECK_EVERY: Duration = Duration::from_secs(600);
 
 /// Maximum wait at launch to confirm a staged package is still the latest.
 /// Keeps offline startups snappy while preserving the staged file for later.

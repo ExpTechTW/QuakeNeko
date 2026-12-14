@@ -40,9 +40,15 @@ export type TimeWindow =
  */
 export type WaveFilter =
   | { kind: "none" }
-  | { kind: "highpass"; low_hz: number }
-  | { kind: "lowpass"; high_hz: number }
-  | { kind: "bandpass"; low_hz: number; high_hz: number }
+  | { kind: "highpass"; low_hz: number; order?: number; zero_phase?: boolean }
+  | { kind: "lowpass"; high_hz: number; order?: number; zero_phase?: boolean }
+  | {
+      kind: "bandpass"
+      low_hz: number
+      high_hz: number
+      order?: number
+      zero_phase?: boolean
+    }
 
 export interface ViewportSpec {
   id: string
@@ -447,9 +453,11 @@ export interface MonitorSettings {
   window_s: number
   /** Alert threshold (ML, else the event's preferred magnitude). Default 3.0. */
   notify_magnitude: number
-  /** Play a sound with the alert. Default false. */
+  /** Play a sound with the alert. Default true. */
   sound: boolean
-  /** Start the monitor when the app starts. Default false. */
+  /** Bring the main window to the front when an automatic location arrives. Default true. */
+  popup: boolean
+  /** Start the monitor when the app starts. Default true. */
   autostart: boolean
   /** `NET.STA` codes to leave out. */
   exclude: string[]
@@ -460,7 +468,8 @@ export const DEFAULT_MONITOR_SETTINGS: MonitorSettings = {
   window_s: 300,
   notify_magnitude: 3,
   sound: true,
-  autostart: false,
+  popup: true,
+  autostart: true,
   exclude: [],
 }
 
@@ -624,6 +633,7 @@ export interface EngineClient {
   setNtpServer(host: string): Promise<void>
   monitor(cmd: MonitorCommand): Promise<void>
   openAutoEventsDir(): Promise<void>
+  openSavedEventsDir(): Promise<void>
   renderReportPng(theme: ReportTheme, tzOffsetSecs: number): Promise<string>
   saveReportPng(
     theme: ReportTheme,
@@ -632,6 +642,12 @@ export interface EngineClient {
   ): Promise<string | null>
   logDir(): Promise<string | null>
   openLogDir(): Promise<void>
+  openLogWindow(): Promise<void>
+  openManualWindow(opts?: {
+    tab?: "history" | "file"
+    t0?: number
+    t1?: number
+  }): Promise<void>
   openFileWindow(): Promise<void>
   openHistoryWindow(): Promise<void>
   fetchHistory(
@@ -720,6 +736,10 @@ export class TauriEngine implements EngineClient {
     return invoke("open_auto_events_dir")
   }
 
+  openSavedEventsDir(): Promise<void> {
+    return invoke("open_saved_events_dir")
+  }
+
   renderReportPng(theme: ReportTheme, tzOffsetSecs: number): Promise<string> {
     return invoke("render_report_png", { theme, tzOffsetSecs })
   }
@@ -742,6 +762,22 @@ export class TauriEngine implements EngineClient {
 
   openLogDir(): Promise<void> {
     return invoke("open_log_dir")
+  }
+
+  async openLogWindow(): Promise<void> {
+    await invoke("open_log_window")
+  }
+
+  async openManualWindow(opts?: {
+    tab?: "history" | "file"
+    t0?: number
+    t1?: number
+  }): Promise<void> {
+    await invoke("open_manual_window", {
+      tab: opts?.tab ?? null,
+      t0: opts?.t0 ?? null,
+      t1: opts?.t1 ?? null,
+    })
   }
 
   async openFileWindow(): Promise<void> {
@@ -788,6 +824,7 @@ export class MockEngine implements EngineClient {
   readonly ntpServers: string[] = []
   readonly monitorCommands: MonitorCommand[] = []
   autoEventsDirOpened = 0
+  savedEventsDirOpened = 0
   logDirOpened = 0
   readonly mockLogDir = "/mock/QuakeNeko/logs"
   fileWindowsOpened = 0
@@ -882,6 +919,11 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
+  openSavedEventsDir(): Promise<void> {
+    this.savedEventsDirOpened += 1
+    return Promise.resolve()
+  }
+
   renderReportPng(_theme: ReportTheme, _tzOffsetSecs: number): Promise<string> {
     // 1x1 transparent PNG base64 placeholder for unit tests.
     return Promise.resolve(
@@ -903,6 +945,20 @@ export class MockEngine implements EngineClient {
 
   openLogDir(): Promise<void> {
     this.logDirOpened += 1
+    return Promise.resolve()
+  }
+
+  openLogWindow(): Promise<void> {
+    this.logDirOpened += 1
+    return Promise.resolve()
+  }
+
+  openManualWindow(_opts?: {
+    tab?: "history" | "file"
+    t0?: number
+    t1?: number
+  }): Promise<void> {
+    this.historyWindowsOpened += 1
     return Promise.resolve()
   }
 

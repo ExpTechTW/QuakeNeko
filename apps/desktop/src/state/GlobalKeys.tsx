@@ -1,7 +1,9 @@
 import { useEffect } from "react"
 
+import { getKeybindingOverrides } from "./keybindings.ts"
 import { globalKeyOf, isTypingTarget } from "./keys.ts"
 import {
+  useAppMode,
   useEngine,
   useEventActions,
   useKeyRegistry,
@@ -20,6 +22,7 @@ function menuOpen(): boolean {
  * armed pick) → clear the row and pick selection.
  */
 export function GlobalKeys() {
+  const mode = useAppMode()
   const engine = useEngine()
   const store = useWorkspaceStore()
   const keys = useKeyRegistry()
@@ -39,7 +42,7 @@ export function GlobalKeys() {
       }
       const state = store.getState()
       const { actions } = store
-      const global = globalKeyOf(event)
+      const global = globalKeyOf(event, getKeybindingOverrides())
       if (state.modal) {
         if (global === "escape") {
           actions.closeModal()
@@ -53,6 +56,9 @@ export function GlobalKeys() {
       switch (global) {
         case "undo":
         case "redo":
+          if (mode !== "manual") {
+            return
+          }
           event.preventDefault()
           if (!locked) {
             void engine.event({ type: global }).catch(() => undefined)
@@ -65,11 +71,17 @@ export function GlobalKeys() {
           }
           return
         case "new":
+          if (mode !== "manual") {
+            return
+          }
           // A new event cancels a running job (the engine's rule).
           event.preventDefault()
           events.open({ kind: "new_event" })
           return
         case "goto":
+          if (mode !== "manual") {
+            return
+          }
           event.preventDefault()
           keys.focusTimeField()
           return
@@ -79,7 +91,7 @@ export function GlobalKeys() {
           return
         case "shortcuts":
           event.preventDefault()
-          actions.openModal({ kind: "shortcuts" })
+          actions.openModal({ kind: "settings", tab: "shortcuts" })
           return
         case "escape":
           if (keys.dispatch(state.activePane, event)) {
@@ -102,7 +114,7 @@ export function GlobalKeys() {
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [engine, events, keys, sessions, store])
+  }, [engine, events, keys, mode, sessions, store])
 
   return null
 }

@@ -355,13 +355,13 @@ impl MapViewport {
         let span_x = (max_x - min_x).max(half_x * 1.45);
         let span_y = (max_y - min_y).max(half_y * 1.45);
 
-        // Minimum framing span ~1.5° latitude so Taiwan counties/coastlines are readable.
-        let (_, y_n) = lonlat_to_world(input.lon, (input.lat + 0.75).min(82.0));
-        let (_, y_s) = lonlat_to_world(input.lon, (input.lat - 0.75).max(-82.0));
+        // Minimum framing span ~2.2° latitude so Taiwan counties/coastlines keep clean margin.
+        let (_, y_n) = lonlat_to_world(input.lon, (input.lat + 1.1).min(82.0));
+        let (_, y_s) = lonlat_to_world(input.lon, (input.lat - 1.1).max(-82.0));
         let min_span = (y_s - y_n).abs();
 
-        let padded_w = (span_x.max(min_span) * 1.38).max(min_span);
-        let padded_h = (span_y.max(min_span) * 1.34).max(min_span);
+        let padded_w = (span_x.max(min_span) * 1.52).max(min_span);
+        let padded_h = (span_y.max(min_span) * 1.48).max(min_span);
 
         let avail_w = f64::from(MAP_W) - 110.0;
         let avail_h = f64::from(HEIGHT) - 150.0;
