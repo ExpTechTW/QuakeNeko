@@ -11,6 +11,9 @@
 #   tool/check/ci.sh --rust-test    # cargo test (exact CI crate selection)
 set -euo pipefail
 
+# Always honor the repository's rust-toolchain.toml rather than an ambient shell override.
+unset RUSTUP_TOOLCHAIN
+
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
@@ -33,6 +36,7 @@ run_frontend() {
 }
 
 run_rust_fmt() {
+  echo "==> [rust] $(rustc --version)"
   echo "==> [rust] cargo fmt --all -- --check"
   cargo fmt --all -- --check
 }

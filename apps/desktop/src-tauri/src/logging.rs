@@ -599,10 +599,8 @@ fn parse_log_filename(path: &Path) -> Option<ParsedLogFile> {
     let rest = name.strip_prefix(FILE_PREFIX)?;
     let (body, compressed) = if let Some(b) = rest.strip_suffix(GZ_SUFFIX) {
         (b, true)
-    } else if let Some(b) = rest.strip_suffix(FILE_SUFFIX) {
-        (b, false)
     } else {
-        return None;
+        (rest.strip_suffix(FILE_SUFFIX)?, false)
     };
     if let Some((date_str, part_str)) = body.split_once('.') {
         let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
