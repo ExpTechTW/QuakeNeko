@@ -1,6 +1,8 @@
 import type { ReactNode } from "react"
 import { Menu } from "@base-ui/react/menu"
+import { Popover } from "@base-ui/react/popover"
 import {
+  ArrowUpDownIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -35,8 +37,13 @@ import { windowSpan } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { CHECK, ITEM, LABEL, POPUP, POSITIONER } from "./menu.ts"
 import {
+  clampRowHeightPx,
   commonKind,
   epicentreOf,
+  ROW_HEIGHT_PRESETS,
+  ROW_MAX_PX,
+  ROW_MIN_PX,
+  ROW_STEP_PX,
   sameOrder,
   sortRows,
   VIEW_KINDS,
@@ -596,7 +603,167 @@ export function WaveToolbar() {
         </Menu.Portal>
       </Menu.Root>
       <Separator />
+      <RowHeightControl />
+      <Separator />
       <ChannelPresetMenu variant="ghost" align="start" testId="toolbar" />
+    </div>
+  )
+}
+
+/** Compact channel row height control (`- | Auto / Npx | +` + presets/slider popover). */
+function RowHeightControl() {
+  const { t } = useLocale()
+  const actions = useActions()
+  const rowHeightPx = useWorkspace((state) => state.prefs.rowHeightPx)
+  const rowCount = useWorkspace((state) => state.rows.length)
+
+  function currentEffectivePx(): number {
+    if (rowHeightPx !== null) {
+      return rowHeightPx
+    }
+    const stageEl =
+      typeof document !== "undefined"
+        ? document.querySelector<HTMLElement>("[data-wave-rows]")
+        : null
+    const viewH = stageEl?.clientHeight ?? 0
+    if (viewH > 0 && rowCount > 0) {
+      return clampRowHeightPx(Math.max(ROW_MIN_PX, viewH / rowCount))
+    }
+    return 96
+  }
+
+  function nudge(delta: number) {
+    const base = currentEffectivePx()
+    const snapped = Math.round(base / ROW_STEP_PX) * ROW_STEP_PX
+    const next = clampRowHeightPx(snapped + delta)
+    actions.setPrefs({ rowHeightPx: next })
+  }
+
+  const sliderValue = rowHeightPx ?? currentEffectivePx()
+
+  return (
+    <div
+      data-row-height-control
+      className="inline-flex h-[22px] shrink-0 items-center rounded-[3px] border border-border/70 bg-background/40"
+    >
+      <button
+        type="button"
+        data-ui="control"
+        data-row-height-dec
+        disabled={rowHeightPx !== null && rowHeightPx <= ROW_MIN_PX}
+        title={t("wave.row_height_decrease")}
+        aria-label={t("wave.row_height_decrease")}
+        onClick={() => nudge(-ROW_STEP_PX)}
+        className="inline-flex h-full w-5 items-center justify-center text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:opacity-35"
+      >
+        <MinusIcon className="size-3" />
+      </button>
+      <Popover.Root>
+        <Popover.Trigger
+          data-ui="control"
+          data-row-height-trigger
+          title={t("wave.row_height_tip")}
+          className={cn(
+            "inline-flex h-full items-center gap-1 border-x border-border/70 px-1.5 font-mono text-[11px] transition-colors hover:bg-raised",
+            rowHeightPx !== null
+              ? "text-accent"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <ArrowUpDownIcon className="size-3 shrink-0" />
+          <span>
+            {rowHeightPx !== null ? `${rowHeightPx}px` : t("wave.row_height_auto")}
+          </span>
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Positioner
+            align="start"
+            sideOffset={4}
+            className={POSITIONER}
+          >
+            <Popover.Popup
+              data-row-height-popover
+              className={cn(POPUP, "w-60 p-2.5")}
+            >
+              <div className="flex items-center justify-between gap-2 pb-2">
+                <span className="text-[11px] font-medium text-foreground">
+                  {t("wave.row_height")}
+                </span>
+                <button
+                  type="button"
+                  data-ui="control"
+                  data-row-height-auto
+                  title={t("wave.row_height_auto_tip")}
+                  onClick={() => actions.setPrefs({ rowHeightPx: null })}
+                  className={cn(
+                    "rounded-[2px] border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                    rowHeightPx === null
+                      ? "border-accent bg-accent/15 text-accent"
+                      : "border-border text-muted-foreground hover:bg-raised hover:text-foreground"
+                  )}
+                >
+                  {t("wave.row_height_auto")}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 py-1">
+                <input
+                  type="range"
+                  data-row-height-slider
+                  min={ROW_MIN_PX}
+                  max={ROW_MAX_PX}
+                  step={4}
+                  value={sliderValue}
+                  onChange={(ev) =>
+                    actions.setPrefs({
+                      rowHeightPx: clampRowHeightPx(Number(ev.target.value)),
+                    })
+                  }
+                  className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
+                />
+                <span className="w-11 shrink-0 text-right font-mono text-[11px] text-foreground">
+                  {rowHeightPx !== null ? `${rowHeightPx}px` : t("wave.row_height_auto")}
+                </span>
+              </div>
+
+              <div className="mt-2 flex flex-wrap gap-1 border-t border-border/60 pt-2">
+                {ROW_HEIGHT_PRESETS.map((px) => {
+                  const active = rowHeightPx === px
+                  return (
+                    <button
+                      key={px}
+                      type="button"
+                      data-ui="control"
+                      data-row-height-preset={px}
+                      onClick={() => actions.setPrefs({ rowHeightPx: px })}
+                      className={cn(
+                        "rounded-[2px] border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
+                        active
+                          ? "border-accent bg-accent/15 text-accent"
+                          : "border-border/80 text-muted-foreground hover:bg-raised hover:text-foreground"
+                      )}
+                    >
+                      {px}
+                    </button>
+                  )
+                })}
+              </div>
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
+      </Popover.Root>
+      <button
+        type="button"
+        data-ui="control"
+        data-row-height-inc
+        disabled={rowHeightPx !== null && rowHeightPx >= ROW_MAX_PX}
+        title={t("wave.row_height_increase")}
+        aria-label={t("wave.row_height_increase")}
+        onClick={() => nudge(ROW_STEP_PX)}
+        className="inline-flex h-full w-5 items-center justify-center text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:opacity-35"
+      >
+        <PlusIcon className="size-3" />
+      </button>
     </div>
   )
 }

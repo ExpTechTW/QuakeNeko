@@ -135,6 +135,8 @@ export interface Prefs {
   spectroWindowS: number
   /** Per-channel (`NET.STA.LOC.CHA`) spectrogram window length overrides (seconds). */
   channelSpectroWindowS: Record<string, number>
+  /** Fixed channel row height in CSS px (`null` = auto-fit to viewport). */
+  rowHeightPx: number | null
   /** Default live waveform window span (seconds) used on startup. */
   startupSpanS: number
   /** Closing the main window hides it into the system tray instead of exiting. */
@@ -293,6 +295,7 @@ export function defaultWorkspace(): WorkspaceState {
       channelSpectroDb: {},
       spectroWindowS: DEFAULT_SPECTRO_WINDOW_S,
       channelSpectroWindowS: {},
+      rowHeightPx: null,
       startupSpanS: DEFAULT_LIVE_SPAN_S,
       runInBackground: true,
       hardwareAcceleration: true,
@@ -1004,6 +1007,15 @@ function setPrefs(
   patch: Partial<Prefs>
 ): WorkspaceState {
   let nextPatch = patch
+  if (patch.rowHeightPx !== undefined) {
+    const normalized =
+      patch.rowHeightPx === null
+        ? null
+        : Number.isFinite(patch.rowHeightPx)
+          ? Math.round(Math.min(360, Math.max(48, patch.rowHeightPx)))
+          : state.prefs.rowHeightPx
+    nextPatch = { ...nextPatch, rowHeightPx: normalized }
+  }
   if (patch.startupSpanS !== undefined) {
     const clamped = Number.isFinite(patch.startupSpanS)
       ? clampSpan(patch.startupSpanS)
@@ -1583,6 +1595,13 @@ function readPrefs(value: unknown, fallback: Prefs): Prefs {
     channelSpectroWindowS: readChannelSpectroWindowS(
       value.channelSpectroWindowS
     ),
+    rowHeightPx:
+      value.rowHeightPx === null
+        ? null
+        : typeof value.rowHeightPx === "number" &&
+            Number.isFinite(value.rowHeightPx)
+          ? Math.round(Math.min(360, Math.max(48, value.rowHeightPx)))
+          : fallback.rowHeightPx,
     startupSpanS:
       typeof value.startupSpanS === "number" &&
       Number.isFinite(value.startupSpanS)

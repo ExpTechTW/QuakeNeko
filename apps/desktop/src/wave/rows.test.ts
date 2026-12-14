@@ -46,6 +46,34 @@ it("shares the height between rows until a row would be under 48 px", () => {
   expect(rowLayout(4, 0).contentPx).toBe(0)
 })
 
+it("applies fixed channel row heights with clamping and scrolling", () => {
+  expect(rowLayout(4, 500, { fixedPx: 160 })).toEqual({
+    rowPx: 160,
+    contentPx: 640,
+    scrolls: true,
+  })
+  expect(rowLayout(2, 500, { fixedPx: 120 })).toEqual({
+    rowPx: 120,
+    contentPx: 240,
+    scrolls: false,
+  })
+  expect(rowLayout(3, 500, { fixedPx: 20 })).toEqual({
+    rowPx: 48,
+    contentPx: 144,
+    scrolls: false,
+  })
+  expect(rowLayout(3, 500, { fixedPx: 999 })).toEqual({
+    rowPx: 360,
+    contentPx: 1080,
+    scrolls: true,
+  })
+  expect(rowLayout(8, 520, { fixedPx: null })).toEqual({
+    rowPx: 65,
+    contentPx: 520,
+    scrolls: false,
+  })
+})
+
 it("finds the row under a height and the rows in view", () => {
   expect(rowAtY(0, 48, 3)).toBe(0)
   expect(rowAtY(47.9, 48, 3)).toBe(0)

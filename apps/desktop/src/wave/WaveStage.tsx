@@ -71,6 +71,7 @@ import {
   type WaveMark,
 } from "./marks.ts"
 import {
+  clampRowHeightPx,
   labelCaption,
   rowAtY,
   rowLayout,
@@ -305,6 +306,7 @@ export function WaveStage({
   const channelSpectroWindowS = useWorkspace(
     (state) => state.prefs.channelSpectroWindowS
   )
+  const rowHeightPx = useWorkspace((state) => state.prefs.rowHeightPx)
   const stations = useSessionSelector((state) => state.stations)
   const event = useSessionSelector((state) => state.event)
   const stationById = useMemo(() => {
@@ -358,6 +360,13 @@ export function WaveStage({
   const rowDragRef = useRef(rowDrag)
   rowDragRef.current = rowDrag
   const suppressRowClickRef = useRef(false)
+  const rowResizeRef = useRef<{
+    pointerId: number
+    startY: number
+    startRowPx: number
+    startScrollTop: number
+    rowIndex: number
+  } | null>(null)
   const [, setTick] = useState(0)
   const gesture = useRef<Gesture | null>(null)
   // The pick under the pointer: drawn highlighted, and the pick keys act on it.
@@ -431,10 +440,21 @@ export function WaveStage({
   })
 
   const count = frame?.rows.length ?? 0
-  const layout = rowLayout(count, viewportPx)
+  const layout = rowLayout(count, viewportPx, { fixedPx: rowHeightPx })
   const layoutRef = useRef<CanvasLayout | null>(null)
   layoutRef.current = { rowPx: layout.rowPx, scrollPx: scrollTop }
   const range = visibleRange(scrollTop, viewportPx, layout.rowPx, count)
+  useLayoutEffect(() => {
+    const el = scrollerRef.current
+    if (!el) {
+      return
+    }
+    const maxScroll = Math.max(0, layout.contentPx - viewportPx)
+    if (el.scrollTop > maxScroll) {
+      el.scrollTop = maxScroll
+      setScrollTop(maxScroll)
+    }
+  }, [layout.contentPx, viewportPx])
   const marks = useMemo(
     () => marksByStation(waveMarks(event, pickDisplay)),
     [event, pickDisplay]
@@ -1433,6 +1453,68 @@ export function WaveStage({
                           )
                         }}
                       />
+                      <div
+                        data-ui="control"
+                        data-row-resize-handle
+                        title={t("wave.row_height_resize_tip")}
+                        className="absolute inset-x-0 bottom-0 z-20 h-[5px] cursor-ns-resize transition-colors hover:bg-accent/55"
+                        onPointerDown={(ev) => {
+                          if (ev.button !== 0) {
+                            return
+                          }
+                          ev.stopPropagation()
+                          ev.preventDefault()
+                          ev.currentTarget.setPointerCapture(ev.pointerId)
+                          rowResizeRef.current = {
+                            pointerId: ev.pointerId,
+                            startY: ev.clientY,
+                            startRowPx: rowPx,
+                            startScrollTop: scrollerRef.current?.scrollTop ?? 0,
+                            rowIndex: index,
+                          }
+                        }}
+                        onPointerMove={(ev) => {
+                          const drag = rowResizeRef.current
+                          if (!drag || drag.pointerId !== ev.pointerId) {
+                            return
+                          }
+                          ev.stopPropagation()
+                          const nextPx = clampRowHeightPx(
+                            drag.startRowPx + (ev.clientY - drag.startY)
+                          )
+                          actions.setPrefs({ rowHeightPx: nextPx })
+                          const scroller = scrollerRef.current
+                          if (scroller && drag.rowIndex > 0) {
+                            const nextScroll = Math.max(
+                              0,
+                              drag.startScrollTop +
+                                drag.rowIndex * (nextPx - drag.startRowPx)
+                            )
+                            scroller.scrollTop = nextScroll
+                            setScrollTop(nextScroll)
+                          }
+                        }}
+                        onPointerUp={(ev) => {
+                          if (rowResizeRef.current?.pointerId === ev.pointerId) {
+                            ev.stopPropagation()
+                            rowResizeRef.current = null
+                            if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+                              ev.currentTarget.releasePointerCapture(ev.pointerId)
+                            }
+                          }
+                        }}
+                        onPointerCancel={(ev) => {
+                          if (rowResizeRef.current?.pointerId === ev.pointerId) {
+                            ev.stopPropagation()
+                            rowResizeRef.current = null
+                          }
+                        }}
+                        onClick={(ev) => ev.stopPropagation()}
+                        onDoubleClick={(ev) => {
+                          ev.stopPropagation()
+                          actions.setPrefs({ rowHeightPx: null })
+                        }}
+                      />
                     </div>
                   )
                 })}
@@ -1488,7 +1570,7 @@ export function WaveStage({
                     layoutRef={layoutRef}
                     scrollRef={scrollerRef}
                     animate={live}
-                    paintKey={`${edges.left}:${edges.span}`}
+                    paintKey={`${edges.left}:${edges.span}:${rowPx}`}
                     spectroPalette={spectroPalette}
                     spectroDb={spectroDb}
                     channelSpectroDb={channelSpectroDb}

@@ -27,6 +27,19 @@ export const VIEW_KINDS: {
 
 /** Rows share the pane's height but never get shorter than this. */
 export const ROW_MIN_PX = 48
+/** Upper bound for user-selected fixed channel row height. */
+export const ROW_MAX_PX = 360
+/** Step size when nudging row height with `-` / `+`. */
+export const ROW_STEP_PX = 16
+/** Quick height presets shown in the row-height popover. */
+export const ROW_HEIGHT_PRESETS = [48, 64, 96, 128, 180, 240, 320] as const
+
+export function clampRowHeightPx(px: number): number {
+  if (!Number.isFinite(px)) {
+    return ROW_MIN_PX
+  }
+  return Math.round(Math.min(ROW_MAX_PX, Math.max(ROW_MIN_PX, px)))
+}
 
 export interface RowLayout {
   /** Height of one row in CSS pixels. */
@@ -36,17 +49,38 @@ export interface RowLayout {
   scrolls: boolean
 }
 
+export interface RowLayoutOptions {
+  minPx?: number
+  /** When non-null, every row uses this fixed height (clamped to `[ROW_MIN_PX, ROW_MAX_PX]`). */
+  fixedPx?: number | null
+}
+
 /**
- * Rows split the viewport evenly. Below `minPx` a row keeps `minPx` and the
- * rows scroll (docs/DESIGN.md, wave pane rows).
+ * Rows split the viewport evenly unless a fixed height (`fixedPx`) is set.
+ * Below `minPx` (or when `fixedPx * count > viewportPx`) the pane scrolls.
  */
 export function rowLayout(
   count: number,
   viewportPx: number,
-  minPx = ROW_MIN_PX
+  minPxOrOpts: number | RowLayoutOptions = ROW_MIN_PX
 ): RowLayout {
+  const minPx =
+    typeof minPxOrOpts === "number"
+      ? minPxOrOpts
+      : (minPxOrOpts.minPx ?? ROW_MIN_PX)
+  const fixedPx =
+    typeof minPxOrOpts === "number" ? null : (minPxOrOpts.fixedPx ?? null)
+  const fallbackPx =
+    fixedPx !== null && Number.isFinite(fixedPx)
+      ? clampRowHeightPx(fixedPx)
+      : minPx
   if (count <= 0 || !(viewportPx > 0)) {
-    return { rowPx: minPx, contentPx: 0, scrolls: false }
+    return { rowPx: fallbackPx, contentPx: 0, scrolls: false }
+  }
+  if (fixedPx !== null && Number.isFinite(fixedPx)) {
+    const rowPx = clampRowHeightPx(fixedPx)
+    const contentPx = rowPx * count
+    return { rowPx, contentPx, scrolls: contentPx > viewportPx }
   }
   const share = viewportPx / count
   if (share >= minPx) {
