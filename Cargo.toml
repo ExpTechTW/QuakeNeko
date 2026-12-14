@@ -67,10 +67,41 @@ fontdb = "0.23"
 egui_kittest = "0.37"
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 
-[profile.dev.package."*"]
-opt-level = 3
+# Optimize only numerical / ML / rendering hot crates in dev & test so
+# PhaseNet inference and 3-D ray tracing stay fast without spending minutes
+# compiling 500+ UI, proc-macro, and OS-binding dependencies at -O3.
+[profile.dev.package.tract-core]
+opt-level = 2
+[profile.dev.package.tract-data]
+opt-level = 2
+[profile.dev.package.tract-hir]
+opt-level = 2
+[profile.dev.package.tract-linalg]
+opt-level = 2
+[profile.dev.package.tract-onnx]
+opt-level = 2
+[profile.dev.package.tract-onnx-opl]
+opt-level = 2
+[profile.dev.package.nalgebra]
+opt-level = 2
+[profile.dev.package.ndarray]
+opt-level = 2
+[profile.dev.package.rustfft]
+opt-level = 2
+[profile.dev.package.realfft]
+opt-level = 2
+[profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.qn-dsp]
+opt-level = 2
+[profile.dev.package.qn-velocity]
+opt-level = 2
+[profile.dev.package.qn-locate]
+opt-level = 2
+[profile.dev.package.qn-picker]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

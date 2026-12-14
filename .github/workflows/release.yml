@@ -145,6 +145,11 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     env:
+      # Snapshots skip thin LTO and widen codegen-units so macOS/Windows builds
+      # finish in ~3-4 min instead of ~13 min; tagged releases (`v*`) keep full
+      # thin LTO + codegen-units=4 from Cargo.toml.
+      CARGO_PROFILE_RELEASE_LTO: ${{ needs.version.outputs.is_release == 'true' && 'thin' || 'off' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.version.outputs.is_release == 'true' && '4' || '16' }}
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
@@ -189,7 +194,7 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          shared-key: release-${{ matrix.target }}-lld
+          shared-key: release-${{ matrix.target }}-${{ needs.version.outputs.is_release == 'true' && 'lto' || 'snap' }}
           cache-on-failure: true
           save-if: true
 

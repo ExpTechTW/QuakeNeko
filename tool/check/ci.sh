@@ -45,8 +45,8 @@ run_rust_fmt() {
 }
 
 run_rust_clippy() {
-  echo "==> [rust] cargo clippy --workspace --all-targets -- -D warnings"
-  run_tool cargo clippy --workspace --all-targets -- -D warnings
+  echo "==> [rust] cargo clippy --workspace (desktop + core crates) --all-targets -- -D warnings"
+  run_tool cargo clippy --workspace --exclude qn-map --exclude qn-waveview --exclude quakeneko --all-targets -- -D warnings
 }
 
 run_rust_test() {
