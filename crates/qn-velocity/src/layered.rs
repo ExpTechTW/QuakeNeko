@@ -53,6 +53,9 @@ pub struct LayeredModel {
     top: Vec<f64>,
     vp: Vec<f64>,
     vs: Vec<f64>,
+    /// Precomputed `1 / vp²` and `1 / vs²` (squared slowness) to avoid divisions in `travel`.
+    inv_vp2: Vec<f64>,
+    inv_vs2: Vec<f64>,
 }
 
 /// A first arrival and its partial derivatives.
@@ -71,17 +74,33 @@ pub struct Arrival {
 }
 
 impl LayeredModel {
-    /// A model from its layers, top first; the first must start at 0 km, tops
-    /// must increase, and every layer needs `0 < vs < vp`.
-    pub fn new(name: impl Into<String>, layers: Vec<Layer>) -> Result<Self, VelocityError> {
+    fn from_parts(
+        name: String,
+        top: Vec<f64>,
+        vp: Vec<f64>,
+        vs: Vec<f64>,
+    ) -> Result<Self, VelocityError> {
+        let inv_vp2 = vp.iter().map(|&v| 1.0 / (v * v)).collect();
+        let inv_vs2 = vs.iter().map(|&v| 1.0 / (v * v)).collect();
         let m = Self {
-            name: name.into(),
-            top: layers.iter().map(|l| l.top_km).collect(),
-            vp: layers.iter().map(|l| l.vp).collect(),
-            vs: layers.iter().map(|l| l.vs).collect(),
+            name,
+            top,
+            vp,
+            vs,
+            inv_vp2,
+            inv_vs2,
         };
         m.validate()?;
         Ok(m)
+    }
+
+    /// A model from its layers, top first; the first must start at 0 km, tops
+    /// must increase, and every layer needs `0 < vs < vp`.
+    pub fn new(name: impl Into<String>, layers: Vec<Layer>) -> Result<Self, VelocityError> {
+        let top = layers.iter().map(|l| l.top_km).collect();
+        let vp = layers.iter().map(|l| l.vp).collect();
+        let vs = layers.iter().map(|l| l.vs).collect();
+        Self::from_parts(name.into(), top, vp, vs)
     }
 
     /// Parses the `.vel` format: one layer per line, `top_km vp [vs]`, with
@@ -127,9 +146,7 @@ impl LayeredModel {
                 vs[i] = vp[i] / ratio;
             }
         }
-        let m = Self { name, top, vp, vs };
-        m.validate()?;
-        Ok(m)
+        Self::from_parts(name, top, vp, vs)
     }
 
     /// Reads a `.vel` file (see [`from_vel_str`](Self::from_vel_str)); the
@@ -173,9 +190,7 @@ impl LayeredModel {
             vp.push(v);
             vs.push(v / vpvs);
         }
-        let m = Self { name, top, vp, vs };
-        m.validate()?;
-        Ok(m)
+        Self::from_parts(name, top, vp, vs)
     }
 
     /// Reads a Swarm crustal model file (see [`from_swarm_str`](Self::from_swarm_str)).
@@ -243,10 +258,10 @@ impl LayeredModel {
         Ok(())
     }
 
-    fn velocities(&self, phase: Phase) -> &[f64] {
+    fn velocities(&self, phase: Phase) -> (&[f64], &[f64]) {
         match phase {
-            Phase::P => &self.vp,
-            Phase::S => &self.vs,
+            Phase::P => (&self.vp, &self.inv_vp2),
+            Phase::S => (&self.vs, &self.inv_vs2),
         }
     }
 
@@ -256,7 +271,7 @@ impl LayeredModel {
     /// away: its elevation is clamped to 1 m above the second layer's top.
     /// NaN inputs give NaN times or a vertical ray, as in Go.
     pub fn travel(&self, phase: Phase, dist_km: f64, depth_km: f64, elev_km: f64) -> Arrival {
-        let v = self.velocities(phase);
+        let (v, inv_v2) = self.velocities(phase);
         let dist = dist_km;
         let n = v.len();
         let mut elev = elev_km;
@@ -299,13 +314,18 @@ impl LayeredModel {
                 continue;
             }
             let p = 1.0 / vm;
+            let p2 = p * p;
             let (mut t, mut x) = (dist * p, 0.0);
-            for (i, &vi) in v[..mm].iter().enumerate() {
+            let mut eta_k = 0.0;
+            for (i, &iv2) in inv_v2[..mm].iter().enumerate() {
                 // Up-going leg (full layer) plus down-going leg from source.
                 // Since η = sqrt(1/vi² - p²) = sqrt(1 - p²·vi²)/vi,
                 // p·vi / sqrt(1 - p²·vi²) == p / η (1 sqrt instead of 3).
                 let thick = top(i + 1) - top(i);
-                let eta = (1.0 / (vi * vi) - p * p).sqrt();
+                let eta = (iv2 - p2).sqrt();
+                if i == k {
+                    eta_k = eta;
+                }
                 let leg = if i >= k {
                     thick + if i == k { top(k + 1) - zs } else { thick }
                 } else {
@@ -318,7 +338,7 @@ impl LayeredModel {
                 best = Arrival {
                     time: t,
                     dtdd: p,
-                    dtdz: -(1.0 / (v[k] * v[k]) - p * p).sqrt(),
+                    dtdz: -eta_k,
                     head: true,
                     takeoff_deg: gomath::min(p * v[k], 1.0).asin().to_degrees(),
                 };
@@ -413,10 +433,16 @@ fn direct(v: &[f64], h: &[f64], dist: f64) -> Arrival {
     let x = |p: f64| -> (f64, f64) {
         let (mut x, mut dx) = (0.0, 0.0);
         for (i, &vi) in v.iter().enumerate() {
+            let hi = h[i];
+            if hi == 0.0 {
+                continue;
+            }
             let s = p * vi;
-            let c = (1.0 - s * s).sqrt();
-            x += h[i] * s / c;
-            dx += h[i] * vi / (c * c * c);
+            // 1 / c³ == (1 / c) · (1 / c)²: 1 division per layer instead of 2.
+            let inv_c = 1.0 / (1.0 - s * s).sqrt();
+            let h_inv_c = hi * inv_c;
+            x += h_inv_c * s;
+            dx += h_inv_c * vi * (inv_c * inv_c);
         }
         (x, dx)
     };

@@ -198,7 +198,7 @@ impl TravelTimeModel for ArcModel {
 /// The model under the station terms.
 enum Base {
     Layered(ArcModel),
-    ThreeD(Model3D<LayeredModel>),
+    ThreeD(Model3D<ArcModel>),
 }
 
 impl TravelTimeModel for Base {
@@ -463,7 +463,7 @@ impl ModelRegistry {
             Some(t) => Base::ThreeD(Model3D::new(
                 BundledModel::TwPsH14_3D.name(),
                 t.clone(),
-                (*layered).clone(),
+                ArcModel(layered.clone()),
             )),
             None => Base::Layered(ArcModel(layered.clone())),
         };

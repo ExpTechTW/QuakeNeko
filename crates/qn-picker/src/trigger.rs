@@ -109,19 +109,28 @@ pub fn classic_sta_lta(x: &[f64], nsta: usize, nlta: usize) -> Result<Vec<f64>> 
     }
     let mut out = vec![0.0; x.len()];
     let (mut sta, mut lta) = (0.0, 0.0);
+    let inv_nsta = 1.0 / nsta as f64;
+    let ratio_scale = nlta as f64 * inv_nsta;
+    let min_lta = f64::MIN_POSITIVE * nlta as f64;
     for i in 0..x.len() {
         let sq = x[i] * x[i];
         sta += sq;
         lta += sq;
         if i >= nsta {
-            sta -= x[i - nsta] * x[i - nsta];
+            let old = x[i - nsta];
+            sta -= old * old;
         }
         if i >= nlta {
-            lta -= x[i - nlta] * x[i - nlta];
+            let old = x[i - nlta];
+            lta -= old * old;
         }
         if i + 1 >= nlta {
-            let l = (lta / nlta as f64).max(f64::MIN_POSITIVE);
-            out[i] = (sta / nsta as f64) / l;
+            // (sta / nsta) / (lta / nlta) == (sta * (nlta / nsta)) / lta: 1 div instead of 3.
+            out[i] = if lta > min_lta {
+                (sta * ratio_scale) / lta
+            } else {
+                (sta * inv_nsta) / f64::MIN_POSITIVE
+            };
         }
     }
     Ok(out)
@@ -175,7 +184,11 @@ pub fn aic_simple(x: &[f64]) -> Vec<f64> {
         let d = v - mu;
         (s + d, q + d * d)
     });
-    let var = |s: f64, q: f64, m: f64| (q / m - (s / m) * (s / m)).max(0.0);
+    // q/m - (s/m)^2 == (q - s*s*inv_m) * inv_m: 1 division instead of 2.
+    let var = |s: f64, q: f64, m: f64| {
+        let inv_m = 1.0 / m;
+        ((q - s * s * inv_m) * inv_m).max(0.0)
+    };
     let mut out = vec![0.0; n];
     for k in 1..n {
         let d = x[k - 1] - mu;

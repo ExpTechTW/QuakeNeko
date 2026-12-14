@@ -547,6 +547,8 @@ impl AssocGrid {
         let max_s_score: f64 = sc.touch.iter().map(|&s| sc.bs[s]).sum();
         let tol_p = cfg.tol_p;
         let tol_s = cfg.tol_s;
+        let half_inv_tol_p = 0.5 / tol_p;
+        let half_inv_tol_s = 0.5 / tol_s;
         let max_tt = cfg.max_tt;
         for &ni_u32 in &self.reachable[seed.sta] {
             let ni = ni_u32 as usize;
@@ -569,7 +571,7 @@ impl AssocGrid {
                     sc.bs[fp.sta] = 0.0;
                     sc.touch.push(fp.sta);
                 }
-                let v = fp.prob * (1.0 - 0.5 * r / tol_p);
+                let v = fp.prob * (1.0 - r * half_inv_tol_p);
                 sc.bp[fp.sta] = go_max(sc.bp[fp.sta], v);
             }
             if b_score >= 0.0 {
@@ -591,7 +593,7 @@ impl AssocGrid {
                     sc.bs[fp.sta] = 0.0;
                     sc.touch.push(fp.sta);
                 }
-                let v = fp.prob * (1.0 - 0.5 * r / tol_s);
+                let v = fp.prob * (1.0 - r * half_inv_tol_s);
                 sc.bs[fp.sta] = go_max(sc.bs[fp.sta], v);
             }
             let (mut score, mut np, mut ns) = (0.0, 0, 0);

@@ -92,6 +92,16 @@ struct Axis {
     p: f64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct AxisStep {
+    delta1: f64,
+    delta2: f64,
+    inv_h1: f64,
+    w0: f64,
+    w1: f64,
+    w2: f64,
+}
+
 struct Marcher<'a> {
     g: &'a MarchGrid,
     s: &'a [f32],  // slowness per node, s/km
@@ -104,6 +114,61 @@ struct Marcher<'a> {
     sz: f64,
     s0: f64,
     nxy: usize,
+    /// Precomputed finite-difference weights for uniform horizontal spacing `h`
+    /// and non-uniform vertical levels `z` (eliminates all inner-loop divisions).
+    step_xm: AxisStep,
+    step_xp: AxisStep,
+    z_dn: Vec<AxisStep>,
+    z_up: Vec<AxisStep>,
+}
+
+fn build_z_steps(z: &[f64]) -> (Vec<AxisStep>, Vec<AxisStep>) {
+    let nz = z.len();
+    let mut dn = vec![AxisStep::default(); nz];
+    let mut up = vec![AxisStep::default(); nz];
+    for k in 0..nz {
+        if k > 0 {
+            let h1 = (z[k] - z[k - 1]).abs();
+            let mut st = AxisStep {
+                delta1: -h1,
+                delta2: 0.0,
+                inv_h1: 1.0 / h1,
+                w0: 0.0,
+                w1: 0.0,
+                w2: 0.0,
+            };
+            if k > 1 {
+                let h2 = (z[k - 1] - z[k - 2]).abs();
+                let h12 = h1 + h2;
+                st.delta2 = -h12;
+                st.w0 = (2.0 * h1 + h2) / (h1 * h12);
+                st.w1 = h12 / (h1 * h2);
+                st.w2 = h1 / (h2 * h12);
+            }
+            dn[k] = st;
+        }
+        if k + 1 < nz {
+            let h1 = (z[k + 1] - z[k]).abs();
+            let mut st = AxisStep {
+                delta1: h1,
+                delta2: 0.0,
+                inv_h1: 1.0 / h1,
+                w0: 0.0,
+                w1: 0.0,
+                w2: 0.0,
+            };
+            if k + 2 < nz {
+                let h2 = (z[k + 2] - z[k + 1]).abs();
+                let h12 = h1 + h2;
+                st.delta2 = h12;
+                st.w0 = (2.0 * h1 + h2) / (h1 * h12);
+                st.w1 = h12 / (h1 * h2);
+                st.w2 = h1 / (h2 * h12);
+            }
+            up[k] = st;
+        }
+    }
+    (dn, up)
 }
 
 /// Solves the factored eikonal equation |∇T| = s for first-arrival times
@@ -151,6 +216,26 @@ pub fn march(
         sk += 1;
     }
     let src = g.index(si, sj, sk);
+    let inv_h = 1.0 / g.h;
+    // Uniform spacing h1 == h2 == h reduces the 2nd-order weights exactly:
+    // w0 = 3/(2h), w1 = 2/h, w2 = 1/(2h).
+    let step_xm = AxisStep {
+        delta1: -g.h,
+        delta2: -2.0 * g.h,
+        inv_h1: inv_h,
+        w0: 1.5 * inv_h,
+        w1: 2.0 * inv_h,
+        w2: 0.5 * inv_h,
+    };
+    let step_xp = AxisStep {
+        delta1: g.h,
+        delta2: 2.0 * g.h,
+        inv_h1: inv_h,
+        w0: 1.5 * inv_h,
+        w1: 2.0 * inv_h,
+        w2: 0.5 * inv_h,
+    };
+    let (z_dn, z_up) = build_z_steps(&g.z);
     let mut m = Marcher {
         g,
         s: slow,
@@ -163,6 +248,10 @@ pub fn march(
         sz: g.z[sk],
         s0: f64::from(slow[src]),
         nxy: g.nx * g.ny,
+        step_xm,
+        step_xp,
+        z_dn,
+        z_up,
     };
     m.tau[src] = 1.0;
     m.st[src] = ACCEPTED;
@@ -253,48 +342,39 @@ impl Marcher<'_> {
         }
     }
 
-    /// One side of an axis: the neighbour one step away (`n1`, spacing `h1`)
-    /// and, two steps away, `n2` (`h2` beyond `n1`); `u` is the axis's
-    /// direction toward them.
+    /// One side of an axis: the neighbour one step away (`n1`) and two steps
+    /// away (`n2`), using precomputed finite-difference weights `st` and the
+    /// exact squared-distance identity `|d + δ·e_a|² = r² + δ·(2·d_a + δ)`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn side(
         &self,
-        d: [f64; 3],
+        r2: f64,
+        da: f64,
         p: f64,
         sig: f64,
         n1: Option<usize>,
         n2: Option<usize>,
-        h1: f64,
-        h2: f64,
-        u: [f64; 3],
+        st: AxisStep,
     ) -> Option<Axis> {
         let n1 = n1.filter(|&n| self.st[n] == ACCEPTED)?;
-        let nb_t0 = |ddx: f64, ddy: f64, ddz: f64| {
-            self.s0
-                * ((d[0] + ddx) * (d[0] + ddx)
-                    + (d[1] + ddy) * (d[1] + ddy)
-                    + (d[2] + ddz) * (d[2] + ddz))
-                    .sqrt()
-        };
         let tau1 = f64::from(self.tau[n1]);
-        let t1 = nb_t0(u[0] * h1, u[1] * h1, u[2] * h1) * tau1;
+        let r1 = (r2 + st.delta1 * (2.0 * da + st.delta1)).max(0.0).sqrt();
+        let t1 = self.s0 * r1 * tau1;
         let mut a = Axis {
             tn: t1,
             sig,
-            c0: 1.0 / h1,
-            cn: tau1 / h1,
+            c0: st.inv_h1,
+            cn: tau1 * st.inv_h1,
             p,
         };
         if let Some(n2) = n2.filter(|&n| self.st[n] == ACCEPTED) {
             let tau2 = f64::from(self.tau[n2]);
-            let t2 = nb_t0(u[0] * (h1 + h2), u[1] * (h1 + h2), u[2] * (h1 + h2)) * tau2;
+            let r2_nb = (r2 + st.delta2 * (2.0 * da + st.delta2)).max(0.0).sqrt();
+            let t2 = self.s0 * r2_nb * tau2;
             if t2 <= t1 {
-                let w0 = (2.0 * h1 + h2) / (h1 * (h1 + h2));
-                let w1 = (h1 + h2) / (h1 * h2);
-                let w2 = h1 / (h2 * (h1 + h2));
-                a.c0 = w0;
-                a.cn = w1 * tau1 - w2 * tau2;
+                a.c0 = st.w0;
+                a.cn = st.w1 * tau1 - st.w2 * tau2;
             }
         }
         Some(a)
@@ -306,13 +386,14 @@ impl Marcher<'_> {
         let g = self.g;
         let (x, y, z) = (g.x0 + i as f64 * g.h, g.y0 + j as f64 * g.h, g.z[k]);
         let (dx, dy, dz) = (x - self.sx, y - self.sy, z - self.sz);
-        let r = (dx * dx + dy * dy + dz * dz).sqrt();
+        let r2 = dx * dx + dy * dy + dz * dz;
+        let r = r2.sqrt();
         if r < 1e-12 {
             return (1.0, self.s0 * r);
         }
         let t0 = self.s0 * r;
-        let p = [self.s0 * dx / r, self.s0 * dy / r, self.s0 * dz / r];
-        let d = [dx, dy, dz];
+        let s0_over_r = self.s0 / r;
+        let p = [dx * s0_over_r, dy * s0_over_r, dz * s0_over_r];
         let idx = g.index(i, j, k);
         let mut ax = [Axis::default(); 3];
         let mut na = 0;
@@ -332,82 +413,66 @@ impl Marcher<'_> {
             }
             (None, None) => {}
         };
-        let h = g.h;
         let (nx, ny, nz, nxy) = (g.nx, g.ny, g.z.len(), self.nxy);
         let at = |ok: bool, n: usize| ok.then_some(n);
         consider(
             self.side(
-                d,
+                r2,
+                dx,
                 p[0],
                 1.0,
                 at(i > 0, idx.wrapping_sub(1)),
                 at(i > 1, idx.wrapping_sub(2)),
-                h,
-                h,
-                [-1.0, 0.0, 0.0],
+                self.step_xm,
             ),
             self.side(
-                d,
+                r2,
+                dx,
                 p[0],
                 -1.0,
                 at(i + 1 < nx, idx + 1),
                 at(i + 2 < nx, idx + 2),
-                h,
-                h,
-                [1.0, 0.0, 0.0],
+                self.step_xp,
             ),
         );
         consider(
             self.side(
-                d,
+                r2,
+                dy,
                 p[1],
                 1.0,
                 at(j > 0, idx.wrapping_sub(nx)),
                 at(j > 1, idx.wrapping_sub(2 * nx)),
-                h,
-                h,
-                [0.0, -1.0, 0.0],
+                self.step_xm,
             ),
             self.side(
-                d,
+                r2,
+                dy,
                 p[1],
                 -1.0,
                 at(j + 1 < ny, idx + nx),
                 at(j + 2 < ny, idx + 2 * nx),
-                h,
-                h,
-                [0.0, 1.0, 0.0],
+                self.step_xp,
             ),
         );
-        let ki = k as isize;
-        let hz = |a: isize, b: isize| {
-            let n = nz as isize;
-            if a < 0 || b < 0 || a >= n || b >= n {
-                1.0
-            } else {
-                (g.z[b as usize] - g.z[a as usize]).abs()
-            }
-        };
         consider(
             self.side(
-                d,
+                r2,
+                dz,
                 p[2],
                 1.0,
                 at(k > 0, idx.wrapping_sub(nxy)),
                 at(k > 1, idx.wrapping_sub(2 * nxy)),
-                hz(ki - 1, ki),
-                hz(ki - 2, ki - 1),
-                [0.0, 0.0, -1.0],
+                self.z_dn[k],
             ),
             self.side(
-                d,
+                r2,
+                dz,
                 p[2],
                 -1.0,
                 at(k + 1 < nz, idx + nxy),
                 at(k + 2 < nz, idx + 2 * nxy),
-                hz(ki, ki + 1),
-                hz(ki + 1, ki + 2),
-                [0.0, 0.0, 1.0],
+                self.z_up[k],
             ),
         );
         if na == 0 {
@@ -424,17 +489,17 @@ impl Marcher<'_> {
         let s = f64::from(self.s[idx]);
         let mut aa = [0.0; 3];
         let mut bb = [0.0; 3];
+        let (mut aa_sum, mut b_sum, mut c_sum) = (0.0, 0.0, -s * s);
         for q in 0..na {
-            aa[q] = ax[q].sig * t0 * ax[q].c0 + ax[q].p;
-            bb[q] = ax[q].sig * t0 * ax[q].cn;
+            let a = ax[q].sig * t0 * ax[q].c0 + ax[q].p;
+            let b = ax[q].sig * t0 * ax[q].cn;
+            aa[q] = a;
+            bb[q] = b;
+            aa_sum += a * a;
+            b_sum += a * b;
+            c_sum += b * b;
         }
         for used in (1..=na).rev() {
-            let (mut aa_sum, mut b_sum, mut c_sum) = (0.0, 0.0, -s * s);
-            for q in 0..used {
-                aa_sum += aa[q] * aa[q];
-                b_sum += aa[q] * bb[q];
-                c_sum += bb[q] * bb[q];
-            }
             let disc = b_sum * b_sum - aa_sum * c_sum;
             if disc >= 0.0 && aa_sum > 0.0 {
                 let tau = (b_sum + disc.sqrt()) / aa_sum;
@@ -445,6 +510,10 @@ impl Marcher<'_> {
                     return (tau, t);
                 }
             }
+            let drop = used - 1;
+            aa_sum -= aa[drop] * aa[drop];
+            b_sum -= aa[drop] * bb[drop];
+            c_sum -= bb[drop] * bb[drop];
         }
         (f64::INFINITY, f64::INFINITY)
     }

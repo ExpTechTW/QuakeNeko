@@ -883,11 +883,13 @@ fn solve_centroid(
     let mut dd = 0.0;
     let mut nsta = 0usize;
 
+    let inv_dt = 1.0 / f.store.deltat;
+
     for (k, input) in ins.iter().enumerate() {
         let (dist, az, back_az) = distance_azimuth(lat, lon, input.lat, input.lon);
         let (from, n) = fit_window(input, f.store.deltat);
         let ss = shifts.map_or(0.0, |s| s[k]);
-        let i0 = ((from - shift - ss) / f.store.deltat).round() as i32;
+        let i0 = ((from - shift - ss) * inv_dt).round() as i32;
         let Some(basis) = f.basis(id, dist * 1000.0, az, back_az, i0, n) else {
             continue;
         };
@@ -897,11 +899,15 @@ fn solve_centroid(
             (dist / 100.0).max(0.2)
         };
         let w2 = w * w;
-        let j0_isize = ((from + SPAN_BEFORE) / f.store.deltat).round() as isize;
+        let j0_isize = ((from + SPAN_BEFORE) * inv_dt).round() as isize;
         if j0_isize < 0 {
             continue;
         }
         let j0 = j0_isize as usize;
+        // Factor station weight w² out of the O(3·n·15) inner loop by linearity.
+        let mut s_dd = 0.0;
+        let mut s_bb = [0.0f64; 5];
+        let mut s_a = [[0.0f64; 5]; 5];
         let mut used_comp = false;
         for c in 0..3 {
             let Some(obs) = &input.comp[c] else {
@@ -911,19 +917,33 @@ fn solve_centroid(
                 continue;
             }
             used_comp = true;
+            let obs_slice = &obs[j0..j0 + n];
+            let g0 = &basis[0][c][..n];
+            let g1 = &basis[1][c][..n];
+            let g2 = &basis[2][c][..n];
+            let g3 = &basis[3][c][..n];
+            let g4 = &basis[4][c][..n];
             for i in 0..n {
-                let d = obs[j0 + i];
-                dd += w2 * d * d;
+                let d = obs_slice[i];
+                let g = [g0[i], g1[i], g2[i], g3[i], g4[i]];
+                s_dd += d * d;
                 for p in 0..5 {
-                    let gp = basis[p][c][i];
-                    bb[p] += w2 * gp * d;
+                    let gp = g[p];
+                    s_bb[p] += gp * d;
                     for q in p..5 {
-                        a[p][q] += w2 * gp * basis[q][c][i];
+                        s_a[p][q] += gp * g[q];
                     }
                 }
             }
         }
         if used_comp {
+            dd += w2 * s_dd;
+            for p in 0..5 {
+                bb[p] += w2 * s_bb[p];
+                for q in p..5 {
+                    a[p][q] += w2 * s_a[p][q];
+                }
+            }
             nsta += 1;
         }
     }
@@ -939,12 +959,15 @@ fn solve_centroid(
     let Some(m) = solve5(a, bb) else {
         return ([0.0; 5], f64::NAN, nsta);
     };
+    // Symmetric quadratic form: Σ_{p,q} m_p A_{pq} m_q = Σ_p m_p (A_{pp} m_p + 2 Σ_{q>p} A_{pq} m_q).
     let mut res = dd;
     for p in 0..5 {
-        res -= 2.0 * m[p] * bb[p];
-        for q in 0..5 {
-            res += m[p] * a[p][q] * m[q];
+        let mp = m[p];
+        let mut cross = 0.0;
+        for q in (p + 1)..5 {
+            cross += a[p][q] * m[q];
         }
+        res += mp * (a[p][p] * mp + 2.0 * (cross - bb[p]));
     }
     (m, 1.0 - res / dd, nsta)
 }

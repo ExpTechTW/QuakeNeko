@@ -28,6 +28,55 @@ pub fn next_pow2(n: usize) -> usize {
     n.max(1).next_power_of_two()
 }
 
+/// Reusable workspace for repeated real-to-complex FFTs of the same `nfft`.
+/// Avoids per-call TLS planner lookups and heap allocations in hot STFT loops.
+pub struct RfftScratch {
+    nfft: usize,
+    plan: Arc<dyn RealToComplex<f64>>,
+    input: Vec<f64>,
+    output: Vec<Complex64>,
+    scratch: Vec<Complex64>,
+}
+
+impl RfftScratch {
+    pub fn new(nfft: usize) -> Self {
+        let n = nfft.max(1);
+        let plan = plan_forward(n);
+        let output = plan.make_output_vec();
+        let scratch = plan.make_scratch_vec();
+        Self {
+            nfft,
+            plan,
+            input: vec![0.0; n],
+            output,
+            scratch,
+        }
+    }
+
+    pub fn nfft(&self) -> usize {
+        self.nfft
+    }
+
+    /// Mutable input buffer of length `nfft`. Fill it, then call [`process`].
+    #[inline]
+    pub fn input_mut(&mut self) -> &mut [f64] {
+        &mut self.input[..self.nfft]
+    }
+
+    /// Runs the forward real FFT on the current input buffer and returns the
+    /// one-sided spectrum (`nfft / 2 + 1` bins).
+    #[inline]
+    pub fn process(&mut self) -> &[Complex64] {
+        if self.nfft == 0 {
+            return &[];
+        }
+        let _ =
+            self.plan
+                .process_with_scratch(&mut self.input, &mut self.output, &mut self.scratch);
+        &self.output
+    }
+}
+
 /// The one-sided DFT of `x` zero-padded (or truncated) to `nfft` points:
 /// `nfft/2 + 1` bins, unnormalised, as `numpy.fft.rfft(x, nfft)`. `nfft == 0`
 /// gives an empty spectrum.
@@ -84,17 +133,33 @@ pub fn irfft(spec: &[Complex64], nfft: usize) -> Vec<f64> {
 pub fn amplitude_spectrum(x: &[f64], fs: f64) -> (Vec<f64>, f64) {
     let n = x.len();
     let m = next_pow2(n);
-    let mut y = x.to_vec();
-    crate::detrend::detrend_linear(&mut y);
+    let plan = plan_forward(m);
+    let mut y = vec![0.0; m];
+    y[..n].copy_from_slice(x);
+    crate::detrend::detrend_linear(&mut y[..n]);
     if n > 1 {
-        let pi = std::f64::consts::PI;
-        for (i, v) in y.iter_mut().enumerate() {
-            let w = 0.5 * (1.0 - (2.0 * pi * i as f64 / (n - 1) as f64).cos());
-            *v *= w * 2.0;
+        // Algebraic identity: 0.5 * (1 - cos(θ)) * 2 == 1 - cos(θ), and the
+        // symmetric Hann window satisfies w[n - 1 - i] == w[i], halving cos calls.
+        let step = 2.0 * std::f64::consts::PI / (n - 1) as f64;
+        let half = n / 2;
+        for i in 0..half {
+            let w = 1.0 - (step * i as f64).cos();
+            y[i] *= w;
+            y[n - 1 - i] *= w;
+        }
+        if n % 2 == 1 {
+            // Midpoint θ = π => 1 - cos(π) = 2.0.
+            y[half] *= 2.0;
         }
     }
-    let spec = rfft(&y, m);
-    (spec.iter().map(|c| c.norm() / fs).collect(), fs / m as f64)
+    let mut spec = plan.make_output_vec();
+    let mut scratch = plan.make_scratch_vec();
+    let _ = plan.process_with_scratch(&mut y, &mut spec, &mut scratch);
+    let inv_fs = 1.0 / fs;
+    (
+        spec.iter().map(|c| c.norm() * inv_fs).collect(),
+        fs / m as f64,
+    )
 }
 
 /// How [`welch`] scales the power.

@@ -174,13 +174,17 @@ mod tests {
         let cfg = MagnitudeConfig {
             mw: None,
             mpd: None,
+            md: None,
             ..MagnitudeConfig::default()
         };
         let mags = compute_magnitudes(&e, &stations, &traces, None, &[], &cfg);
-        assert_eq!(mags.len(), 1, "{mags:?}");
-        assert_eq!(mags[0].mag_type, MagType::ML);
-        assert!(mags[0].value.is_finite());
-        assert_eq!(mags[0].n_used(), 3);
+        let ml = mags
+            .iter()
+            .find(|m| m.mag_type == MagType::ML)
+            .expect("ML computed");
+        assert!(ml.value.is_finite());
+        assert_eq!(ml.n_used(), 3);
+        assert!(mags.iter().any(|m| m.mag_type == MagType::MlStar));
         let rep = magnitude_report(&e, &stations, &traces, None, &[], &cfg);
         assert_eq!(rep.ml.as_ref().unwrap().n, 3);
         assert!(

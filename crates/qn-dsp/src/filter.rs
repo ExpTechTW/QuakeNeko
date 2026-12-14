@@ -90,9 +90,19 @@ pub fn sosfilt_steady(sos: &[Sos], x: &mut [f64]) {
 /// no padding.
 pub fn sosfiltfilt_steady(sos: &[Sos], x: &mut [f64]) {
     sosfilt_steady(sos, x);
-    x.reverse();
-    sosfilt_steady(sos, x);
-    x.reverse();
+    let Some(&last) = x.last() else { return };
+    let mut in0 = last;
+    for s in sos {
+        let (b0, b1, b2, a1, a2) = (s.b[0], s.b[1], s.b[2], s.a[1], s.a[2]);
+        let g = (b0 + b1 + b2) / (1.0 + a1 + a2);
+        let mut z = [0.0; 2];
+        z[1] = (b2 - a2 * g) * in0;
+        z[0] = (b1 - a1 * g) * in0 + z[1];
+        in0 *= g;
+        for v in x.iter_mut().rev() {
+            *v = section_step(s, &mut z, *v);
+        }
+    }
 }
 
 /// scipy's default `sosfiltfilt` padding length for `sos`:
@@ -133,13 +143,20 @@ pub fn sosfiltfilt_padlen(sos: &[Sos], x: &mut [f64], padlen: usize) -> Result<(
     ext.extend_from_slice(x);
     ext.extend((1..=padlen).map(|i| 2.0 * x[n - 1] - x[n - 1 - i]));
     let zi = sosfilt_zi(sos);
-    let start = |x0: f64| -> Vec<[f64; 2]> { zi.iter().map(|z| [z[0] * x0, z[1] * x0]).collect() };
-    let mut z = start(ext[0]);
-    sosfilt_with_state(sos, &mut ext, &mut z);
-    ext.reverse();
-    let mut z = start(ext[0]);
-    sosfilt_with_state(sos, &mut ext, &mut z);
-    ext.reverse();
+    let x0 = ext[0];
+    for (s, zk) in sos.iter().zip(&zi) {
+        let mut z = [zk[0] * x0, zk[1] * x0];
+        for v in &mut ext {
+            *v = section_step(s, &mut z, *v);
+        }
+    }
+    let xn = ext[ext.len() - 1];
+    for (s, zk) in sos.iter().zip(&zi) {
+        let mut z = [zk[0] * xn, zk[1] * xn];
+        for v in ext.iter_mut().rev() {
+            *v = section_step(s, &mut z, *v);
+        }
+    }
     x.copy_from_slice(&ext[padlen..padlen + n]);
     Ok(())
 }
@@ -253,8 +270,29 @@ impl SosFilter {
 
     /// Filters a packet in place, continuing from the previous one.
     pub fn process(&mut self, x: &mut [f64]) {
-        for v in x.iter_mut() {
-            *v = self.process_sample(*v);
+        let mut i = 0;
+        while i < x.len() {
+            if !x[i].is_finite() {
+                self.reset();
+                x[i] = f64::NAN;
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < x.len() && x[i].is_finite() {
+                i += 1;
+            }
+            if !self.primed {
+                if self.steady_start {
+                    let first = x[start];
+                    for (s, z) in self.state.iter_mut().zip(&self.zi) {
+                        *s = [z[0] * first, z[1] * first];
+                    }
+                }
+                self.primed = true;
+            }
+            sosfilt_with_state(&self.sos, &mut x[start..i], &mut self.state);
         }
     }
 }
