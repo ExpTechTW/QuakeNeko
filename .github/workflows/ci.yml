@@ -162,21 +162,16 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Frontend lint, typecheck, test & build
-        working-directory: apps/desktop
-        run: |
-          bun run lint
-          bun run typecheck
-          bun run test
-          bun run build
+        run: bash tool/check/ci.sh --frontend
 
       - name: Rust format check
-        run: cargo fmt --all -- --check
+        run: bash tool/check/ci.sh --rust-fmt
 
       - name: Rust clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: bash tool/check/ci.sh --rust-clippy
 
       - name: Rust unit and integration tests
-        run: cargo test --workspace --exclude qn-map --exclude qn-waveview --exclude quakeneko
+        run: bash tool/check/ci.sh --rust-test
 
   # Compile the desktop app on every target/arch we ship (see release.yml).
   # Runs on every PR, and on main pushes that do not publish a snapshot.

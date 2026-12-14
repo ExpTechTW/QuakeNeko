@@ -145,22 +145,27 @@ tool/release/version.sh --write   # 寫入 Cargo.toml / package.json / tauri.con
 
 ## 驗證
 
+本地與 CI 共用同一支檢查腳本 `tool/check/ci.sh`（`.githooks/pre-push` 會在推之前自動執行）：
+
+```sh
+tool/check/ci.sh           # 完整 CI 檢查（前端 lint/typecheck/test/build + Rust fmt/clippy/test）
+tool/check/ci.sh --fast    # 快速編譯與格式檢查（略過 Rust 測試）
+```
+
+如需分開執行：
+
 ### Rust
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+tool/check/ci.sh --rust-fmt
+tool/check/ci.sh --rust-clippy
+tool/check/ci.sh --rust-test
 ```
 
 ### Desktop 前端
 
 ```sh
-cd apps/desktop
-bun run lint
-bun run typecheck
-bun run test
-bun run build
+tool/check/ci.sh --frontend
 ```
 
 ---
