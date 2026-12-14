@@ -33,6 +33,13 @@ const LAUNCH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// which GitHub never points at a pre-release.
 const SNAPSHOT_MANIFEST: &str = "https://exptechtw.github.io/QuakeNeko/updater/snapshot.json";
 
+/// Left by [`mark_restart_hidden`] when the app restarts with the main window
+/// hidden in the tray, so the restarted app stays in the tray too. Honoured only
+/// this long, lest a crash before it is cleared hide the window from a later,
+/// ordinary launch.
+const HIDDEN_MARKER: &str = "restart-hidden";
+const HIDDEN_MARKER_TTL: Duration = Duration::from_secs(120);
+
 /// One check/download at a time so periodic timers and manual checks never race.
 #[derive(Default)]
 pub struct UpdaterState(Mutex<()>);
@@ -265,18 +272,13 @@ fn snapshot_key(version: &str) -> Option<(&str, LabelKey<'_>)> {
     Some((train, (year, week, letters.len(), letters)))
 }
 
-fn reveal_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-}
-
-/// Starts the OTA lifecycle: applies any staged package before showing the main
-/// window, reveals the window, then checks periodically in the background.
-pub fn start(app: &AppHandle, enabled: bool) {
+/// Starts the OTA lifecycle: applies any staged package, then calls `reveal` to
+/// show (or keep hidden) the main window, then checks periodically in the
+/// background. `reveal` runs only once a staged update has been dealt with, so
+/// an install never happens under a window someone is looking at.
+pub fn start(app: &AppHandle, enabled: bool, reveal: impl FnOnce(&AppHandle) + Send + 'static) {
     if !enabled || cfg!(debug_assertions) {
-        reveal_main(app);
+        reveal(app);
         return;
     }
     let app = app.clone();
@@ -284,7 +286,7 @@ pub fn start(app: &AppHandle, enabled: bool) {
         if let Err(e) = apply_staged(&app).await {
             log::warn!("updater: deferred staged update to next launch: {e}");
         }
-        reveal_main(&app);
+        reveal(&app);
         loop {
             if let Err(e) = check_and_stage(&app, |_, _| {}).await {
                 log::debug!("updater: background check did not complete: {e}");
@@ -316,14 +318,81 @@ pub async fn update_check(
 #[tauri::command]
 pub fn update_restart(app: AppHandle) {
     log::info!("updater: restarting to install staged update");
+    mark_restart_hidden(&app);
     crate::shutdown_shell(&app);
     app.restart();
+}
+
+fn hidden_marker(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|dir| dir.join(HIDDEN_MARKER))
+}
+
+/// Call just before restarting: when the main window is hidden in the tray, a
+/// marker makes the restarted app stay in the tray. It stays until
+/// [`clear_restart_hidden`], so the second restart — installing a staged update
+/// at launch — keeps the window hidden as well.
+pub fn mark_restart_hidden(app: &AppHandle) {
+    let hidden = app
+        .get_webview_window("main")
+        .is_some_and(|w| !w.is_visible().unwrap_or(true));
+    if !hidden {
+        return;
+    }
+    let Some(path) = hidden_marker(app) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::write(&path, "") {
+        Ok(()) => log::info!("updater: main window is in the tray; the restart stays there"),
+        Err(e) => log::warn!("updater: could not leave the hidden-restart marker: {e}"),
+    }
+}
+
+/// Whether this launch is a restart taken with the main window in the tray.
+pub fn restart_hidden(app: &AppHandle) -> bool {
+    hidden_marker(app).is_some_and(|path| marker_fresh(&path, HIDDEN_MARKER_TTL))
+}
+
+pub fn clear_restart_hidden(app: &AppHandle) {
+    if let Some(path) = hidden_marker(app) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `path` exists and was written less than `ttl` ago.
+fn marker_fresh(path: &Path, ttl: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < ttl)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cmp::Ordering::{Greater, Less};
+
+    #[test]
+    fn a_hidden_restart_marker_counts_only_while_fresh() {
+        let dir = std::env::temp_dir().join(format!("qn-updater-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(HIDDEN_MARKER);
+        let _ = std::fs::remove_file(&path);
+        assert!(!marker_fresh(&path, HIDDEN_MARKER_TTL), "no marker");
+        std::fs::write(&path, "").unwrap();
+        assert!(marker_fresh(&path, HIDDEN_MARKER_TTL));
+        assert!(
+            !marker_fresh(&path, Duration::ZERO),
+            "a stale marker is ignored"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn later(a: &str, b: &str) -> bool {
         snapshot_order(a, b) == Some(Greater) && snapshot_order(b, a) == Some(Less)

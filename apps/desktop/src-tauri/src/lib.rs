@@ -2820,6 +2820,8 @@ pub fn run() {
                 win_state.restore(&main_win);
             }
             app.manage(win_state);
+            // A window can only start hidden when there is a tray to bring it back.
+            let mut tray_ready = false;
             if mode == Mode::Normal {
                 let header = MenuItem::with_id(app, "version", &app_title, false, None::<&str>)?;
                 let sep = PredefinedMenuItem::separator(app)?;
@@ -2839,6 +2841,7 @@ pub fn run() {
                         }
                         "restart" => {
                             log::info!("tray: restart");
+                            updater::mark_restart_hidden(app);
                             app.restart();
                         }
                         "quit" => {
@@ -2867,11 +2870,25 @@ pub fn run() {
                 if let Some(icon) = app.default_window_icon().cloned() {
                     builder = builder.icon(icon);
                 }
-                if let Err(err) = builder.build(app) {
-                    log::warn!("tray: failed to build system tray icon: {err}");
+                match builder.build(app) {
+                    Ok(_) => tray_ready = true,
+                    Err(err) => log::warn!("tray: failed to build system tray icon: {err}"),
                 }
             }
-            updater::start(app.handle(), mode == Mode::Normal);
+            // A restart taken with the window in the tray (tray menu, or an
+            // update) comes back in the tray, through the install at launch too.
+            let start_hidden = tray_ready && updater::restart_hidden(app.handle());
+            let reveal = move |app: &tauri::AppHandle| {
+                updater::clear_restart_hidden(app);
+                if start_hidden {
+                    log::info!("window: restarted from the tray -> staying hidden");
+                    window::hide_main(app);
+                } else if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+            };
+            updater::start(app.handle(), mode == Mode::Normal, reveal);
             match mode {
                 Mode::Smoke => arm_smoke_timeout(app),
                 Mode::Realcheck(seconds) => arm_realcheck(app, seconds),
