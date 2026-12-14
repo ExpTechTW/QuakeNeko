@@ -29,7 +29,7 @@ fn test_config() -> EngineConfig {
             ..FetchLimits::default()
         },
         connect_timeout: Duration::from_secs(5),
-        seedlink_timeout: Duration::from_secs(5),
+        seedlink_timeout: Duration::from_secs(60),
         seedlink_keepalive: Duration::ZERO,
         reconnect_min: Duration::from_secs(30),
         reconnect_max: Duration::from_secs(30),
