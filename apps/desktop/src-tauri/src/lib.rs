@@ -683,6 +683,18 @@ impl Shell {
         open_in_file_manager(events_dir)
     }
 
+    pub(crate) fn analyze_channel(
+        &self,
+        nslc: String,
+        t0: Option<f64>,
+        t1: Option<f64>,
+        calibration: qn_engine::CalibrationMode,
+    ) -> Result<qn_engine::ChannelAnalysisReport, String> {
+        let parsed =
+            qn_core::Nslc::parse(&nslc).ok_or_else(|| format!("invalid channel code {nslc:?}"))?;
+        self.engine.analyze_channel(parsed, t0, t1, calibration)
+    }
+
     pub(crate) fn render_report_png(
         &self,
         theme: &str,
@@ -1986,23 +1998,56 @@ struct ShellHub {
     /// Maps each standalone helicorder window label (`helicorder-<n>`) to its
     /// backing owner window label (`main` or `manual-<m>`).
     heli_parents: Mutex<HashMap<String, String>>,
+    /// Cache directory (FDSN / global catalog caches).
     data_dir: Option<PathBuf>,
+    /// Persistent app data directory storing `responses.db`.
+    app_data_dir: Option<PathBuf>,
     events_dir: Option<PathBuf>,
     next_file: AtomicU64,
     next_heli: AtomicU64,
+    next_analysis: AtomicU64,
 }
 
 impl ShellHub {
-    fn new(live: Arc<Shell>, data_dir: Option<PathBuf>, events_dir: Option<PathBuf>) -> Self {
+    fn new(
+        live: Arc<Shell>,
+        data_dir: Option<PathBuf>,
+        app_data_dir: Option<PathBuf>,
+        events_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             live,
             files: Mutex::new(HashMap::new()),
             heli_parents: Mutex::new(HashMap::new()),
             data_dir,
+            app_data_dir,
             events_dir,
             next_file: AtomicU64::new(1),
             next_heli: AtomicU64::new(1),
+            next_analysis: AtomicU64::new(1),
         }
+    }
+
+    fn responses_storage_dir(&self) -> Result<PathBuf, String> {
+        self.app_data_dir
+            .clone()
+            .or_else(|| self.data_dir.clone())
+            .or_else(|| self.events_dir.clone())
+            .ok_or_else(|| "responses storage directory is not configured".to_string())
+    }
+
+    fn responses_db_path(&self) -> Result<PathBuf, String> {
+        self.responses_storage_dir()
+            .map(|d| d.join(qn_engine::RESPONSES_DB_FILENAME))
+    }
+
+    fn register_analysis(&self, caller_label: &str) -> Result<(String, String), String> {
+        let owner = self.owner_for(caller_label);
+        let _ = self.shell_for(&owner)?;
+        let seq = self.next_analysis.fetch_add(1, Ordering::SeqCst);
+        let label = format!("analysis-{seq}");
+        lock(&self.heli_parents).insert(label.clone(), owner.clone());
+        Ok((label, owner))
     }
 
     fn owner_for(&self, label: &str) -> String {
@@ -2414,6 +2459,39 @@ async fn save_report_png(
 }
 
 #[tauri::command]
+async fn save_png_bytes(
+    app: tauri::AppHandle,
+    png_base64: String,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(png_base64.trim())
+        .map_err(|err| format!("invalid png base64: {err}"))?;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("payload is not a valid PNG image".into());
+    }
+    let file_name = default_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "quakeneko-analysis.png".into());
+    let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+    app.run_on_main_thread(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Save Analysis Image")
+            .add_filter("PNG Image", &["png"])
+            .set_file_name(&file_name)
+            .save_file();
+        let _ = tx.send(picked);
+    })
+    .map_err(|err| err.to_string())?;
+    let Some(path) = rx.recv().map_err(|err| err.to_string())? else {
+        return Ok(None);
+    };
+    std::fs::write(&path, &png).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[tauri::command]
 fn log_dir() -> Option<String> {
     logging::active_dir().map(|dir| dir.display().to_string())
 }
@@ -2568,6 +2646,194 @@ async fn open_helicorder_window(
         }
     });
     Ok(heli_label)
+}
+
+#[tauri::command]
+async fn open_analysis_window(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    nslc: String,
+    t0: Option<f64>,
+    t1: Option<f64>,
+) -> Result<String, String> {
+    let nslc_clean = nslc.trim().to_string();
+    if nslc_clean.is_empty() {
+        return Err("channel NSLC is required".into());
+    }
+    let (label, owner) = hub.register_analysis(window.label())?;
+    let source_kind = if owner == "main" { "live" } else { "manual" };
+    let init_payload = json!({
+        "mode": "analysis",
+        "nslc": nslc_clean,
+        "t0": t0,
+        "t1": t1,
+        "source": source_kind,
+    });
+    let init_script = format!("window.__QN_WINDOW_PARAMS__ = {init_payload};");
+    let url = WebviewUrl::App("index.html".into());
+    let title = format!(
+        "QuakeNeko • {} — {} Analysis",
+        version::label(env!("CARGO_PKG_VERSION")),
+        nslc_clean
+    );
+    let win = WebviewWindowBuilder::new(&app, &label, url)
+        .title(&title)
+        .inner_size(1280.0, 860.0)
+        .min_inner_size(760.0, 520.0)
+        .resizable(true)
+        .background_color(tauri::window::Color(10, 12, 14, 255))
+        .initialization_script(&init_script)
+        .build()
+        .map_err(|err| {
+            hub.unregister_helicorder(&label);
+            err.to_string()
+        })?;
+    let hub_ref = Arc::clone(hub.inner());
+    let close_label = label.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            hub_ref.unregister_helicorder(&close_label);
+        }
+    });
+    Ok(label)
+}
+
+#[tauri::command]
+async fn analyze_channel(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    nslc: String,
+    t0: Option<f64>,
+    t1: Option<f64>,
+    calibration: Option<String>,
+) -> Result<qn_engine::ChannelAnalysisReport, String> {
+    let shell = hub.shell_for(window.label())?;
+    let mode = match calibration.as_deref().unwrap_or("auto") {
+        "gdms" => qn_engine::CalibrationMode::Gdms,
+        _ => qn_engine::CalibrationMode::Auto,
+    };
+    tauri::async_runtime::spawn_blocking(move || shell.analyze_channel(nslc, t0, t1, mode))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+fn open_responses_dir(hub: tauri::State<'_, Arc<ShellHub>>) -> Result<(), String> {
+    let dir = hub.responses_storage_dir()?;
+    std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    open_in_file_manager(&dir)
+}
+
+#[tauri::command]
+fn get_responses_summary(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    let mut summary = qn_engine::responses_summary();
+    if summary.db_path.is_empty()
+        && let Ok(db_path) = hub.responses_db_path()
+    {
+        if let Ok(init_summary) = qn_engine::init_responses_db(&db_path) {
+            return Ok(init_summary);
+        }
+        summary.db_path = db_path.display().to_string();
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn import_response_files(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    paths: Vec<String>,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    let db_path = hub.responses_db_path()?;
+    let srcs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    tauri::async_runtime::spawn_blocking(move || qn_engine::import_response_paths(&db_path, &srcs))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn pick_and_import_response_files(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
+    let db_path = hub.responses_db_path()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Import Response Files (RESP / SeisComP XML / StationXML)")
+            .pick_files();
+        let Some(paths) = picked else {
+            return Ok(None);
+        };
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        qn_engine::import_response_paths(&db_path, &paths).map(Some)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn pick_and_import_response_folders(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
+    let db_path = hub.responses_db_path()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Import Response Folders (RESP / SeisComP XML / StationXML)")
+            .pick_folders();
+        let Some(paths) = picked else {
+            return Ok(None);
+        };
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        qn_engine::import_response_paths(&db_path, &paths).map(Some)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn query_responses(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    filter: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<qn_engine::ResponseEpochEntry>, String> {
+    let db_path = hub.responses_db_path()?;
+    let q = filter.unwrap_or_default();
+    let cap = limit.unwrap_or(100);
+    tauri::async_runtime::spawn_blocking(move || {
+        if qn_engine::responses_summary().db_path.is_empty() {
+            let _ = qn_engine::init_responses_db(&db_path);
+        }
+        qn_engine::query_responses(&q, cap)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn delete_response_epoch(
+    net: String,
+    sta: String,
+    loc: String,
+    cha: String,
+    start_ms: i64,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        qn_engine::delete_response_epoch(&net, &sta, &loc, &cha, start_ms)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn clear_responses() -> Result<qn_engine::ResponseInventorySummary, String> {
+    tauri::async_runtime::spawn_blocking(qn_engine::clear_responses)
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -3108,6 +3374,7 @@ pub fn run() {
                 qn_engine::assets::register_resource_dir(res_dir);
             }
             let data_dir = app.path().app_cache_dir().ok();
+            let app_data_dir = app.path().app_data_dir().ok();
             let events_dir = events_dir(app, mode);
             let live = Arc::new(
                 Shell::start(mode, data_dir.clone(), events_dir.clone())
@@ -3133,7 +3400,34 @@ pub fn run() {
                     let _ = live_for_cat.send(EngineCommand::ApplyGlobalCatalog);
                 });
             }
-            app.manage(Arc::new(ShellHub::new(live, data_dir, events_dir)));
+            let resp_dir = app_data_dir.as_ref().or(data_dir.as_ref());
+            if let Some(dir) = resp_dir {
+                let db_path = dir.join(qn_engine::RESPONSES_DB_FILENAME);
+                // One-time migration if a responses.db was created in the cache dir earlier.
+                if !db_path.exists()
+                    && let Some(cache_dir) = data_dir.as_ref()
+                    && cache_dir != dir
+                {
+                    let legacy = cache_dir.join(qn_engine::RESPONSES_DB_FILENAME);
+                    if legacy.is_file() {
+                        let _ = std::fs::create_dir_all(dir);
+                        let _ = std::fs::rename(&legacy, &db_path)
+                            .or_else(|_| std::fs::copy(&legacy, &db_path).map(|_| ()));
+                    }
+                }
+                if let Err(err) = qn_engine::init_responses_db(&db_path) {
+                    log::warn!(
+                        "responses: failed to open sqlite store {}: {err}",
+                        db_path.display()
+                    );
+                }
+            }
+            app.manage(Arc::new(ShellHub::new(
+                live,
+                data_dir,
+                app_data_dir,
+                events_dir,
+            )));
             app.manage(audio::AudioEngine::new());
             let win_state = window_state::WindowStateStore::new(app.handle(), mode == Mode::Normal);
             let app_title = format!("QuakeNeko • {}", version::label(env!("CARGO_PKG_VERSION")));
@@ -3265,12 +3559,23 @@ pub fn run() {
             open_saved_events_dir,
             render_report_png,
             save_report_png,
+            save_png_bytes,
             log_dir,
             open_log_dir,
             log_entries,
             log_clear,
             open_log_window,
             open_helicorder_window,
+            open_analysis_window,
+            analyze_channel,
+            open_responses_dir,
+            get_responses_summary,
+            import_response_files,
+            pick_and_import_response_files,
+            pick_and_import_response_folders,
+            query_responses,
+            delete_response_epoch,
+            clear_responses,
             open_manual_window,
             open_file_window,
             open_history_window,
@@ -4258,7 +4563,7 @@ mod tests {
     #[test]
     fn shell_hub_isolates_live_and_file_windows() {
         let live = Arc::new(Shell::start(Mode::Smoke, None, None).expect("live starts"));
-        let hub = ShellHub::new(live, None, None);
+        let hub = ShellHub::new(live, None, None, None);
         assert!(Arc::ptr_eq(&hub.shell_for("main").unwrap(), &hub.live));
         assert!(hub.shell_for("manual-99").is_err());
 

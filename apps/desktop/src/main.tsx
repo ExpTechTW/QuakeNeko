@@ -7,6 +7,7 @@ import { ThemeProvider } from "@/components/theme-provider.tsx"
 import { TimeZoneProvider } from "@/components/timezone-provider.tsx"
 import { TauriEngine } from "@/engine/client.ts"
 import { installErrorReporting, reportToEngine } from "@/engine/report.ts"
+import { AnalysisWindow } from "@/shell/AnalysisWindow.tsx"
 import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
 import { LogWindow } from "@/shell/LogWindow.tsx"
 import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
@@ -81,6 +82,30 @@ if (modeParam === "log") {
       <ErrorBoundary>
         <ThemeProvider defaultTheme="dark">
           <LogWindow />
+        </ThemeProvider>
+      </ErrorBoundary>
+    </StrictMode>
+  )
+} else if (modeParam === "analysis") {
+  const engine = new TauriEngine()
+  const targetNslc = injectedParams?.nslc ?? ""
+  const initialT0 =
+    typeof injectedParams?.t0 === "number" ? injectedParams.t0 : null
+  const initialT1 =
+    typeof injectedParams?.t1 === "number" ? injectedParams.t1 : null
+
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <ThemeProvider defaultTheme="dark">
+          <TimeZoneProvider>
+            <AnalysisWindow
+              engine={engine}
+              nslc={targetNslc}
+              initialT0={initialT0}
+              initialT1={initialT1}
+            />
+          </TimeZoneProvider>
         </ThemeProvider>
       </ErrorBoundary>
     </StrictMode>

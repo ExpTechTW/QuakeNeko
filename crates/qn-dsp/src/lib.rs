@@ -21,8 +21,10 @@ pub mod butter;
 pub mod calculus;
 pub mod detrend;
 pub mod error;
+pub mod evalresp;
 pub mod filter;
 pub mod gdms;
+pub mod intensity;
 pub mod resample;
 pub mod response;
 pub mod spectrum;
@@ -34,12 +36,23 @@ pub use butter::{Band, Sos, Zpk, butter, butter_zpk, sos_response, zpk2sos};
 pub use calculus::{cumulative_sum, cumulative_trapezoid, differentiate};
 pub use detrend::{Detrend, demean, detrend, detrend_linear};
 pub use error::{DspError, Result};
+pub use evalresp::{
+    DEFAULT_PRE_FILT, DEFAULT_TAPER_FRACTION, DEFAULT_TAPER_MAX_S, DEFAULT_WATER_LEVEL_DB,
+    FirSymmetry, MIN_DECONV_DURATION_S, RespDecimation, RespEpoch, RespFilter, RespFir, RespPaz,
+    RespStage, clamp_pre_filt, eval_response, remove_response_epoch,
+};
 pub use filter::{
     SosFilter, default_padlen, for_each_finite_run, sosfilt, sosfilt_gappy, sosfilt_steady,
     sosfilt_with_state, sosfilt_zi, sosfiltfilt, sosfiltfilt_gappy, sosfiltfilt_padlen,
     sosfiltfilt_steady,
 };
 pub use gdms::ML_BAND_50HZ;
+pub use intensity::{
+    AxisPeaks, CWA_PGA_BOUNDS, CWA_PGV_BOUNDS, CsisAnalysis, CwaAnalysis, EngineeringMetrics,
+    FourierData, GroundMotionAnalysis, INTENSITY_LEVELS, JMA_LOWER_BOUNDS, JmaAnalysis,
+    LpgmAnalysis, MmiAnalysis, NiedAnalysis, PlotSeries, ResponseSpectraData, ScalarSeries,
+    TierDuration, analyze_ground_motion, cwa_class, cwa_intensity, jma_class, lpgm_class,
+};
 pub use resample::{decimate, decimate2, halfband_taps, resample};
 pub use response::{
     GroundMotion, RemoveResponseOptions, convert_motion, cos_band, invert_spectrum_water_level,

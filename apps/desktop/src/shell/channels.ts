@@ -117,6 +117,232 @@ export function allVerticalsOf(stations: readonly Station[]): string[] {
   return out
 }
 
+/** Primary three components (first instrument) per station. */
+export function allPrimaryThreeOf(stations: readonly Station[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const station of stations) {
+    for (const nslc of threeComponentsOf(station)) {
+      if (!seen.has(nslc)) {
+        seen.add(nslc)
+        out.push(nslc)
+      }
+    }
+  }
+  return out
+}
+
+/** All horizontal (`N`, `E`, `1`, `2`, ...) components across stations. */
+export function allHorizontalsOf(stations: readonly Station[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const station of stations) {
+    for (const instrument of instrumentsOf(station)) {
+      for (const item of instrument.components) {
+        if (item.code.toUpperCase() === "Z") {
+          continue
+        }
+        if (!seen.has(item.nslc)) {
+          seen.add(item.nslc)
+          out.push(item.nslc)
+        }
+      }
+    }
+  }
+  return out
+}
+
+/** Velocity channels (2nd channel code `H`, e.g. `BH?`, `HH?`, `SH?`, `EH?`). */
+export function allVelocityOf(stations: readonly Station[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const station of stations) {
+    for (const instrument of instrumentsOf(station)) {
+      if (instrument.band[1]?.toUpperCase() !== "H") {
+        continue
+      }
+      for (const item of instrument.components) {
+        if (!seen.has(item.nslc)) {
+          seen.add(item.nslc)
+          out.push(item.nslc)
+        }
+      }
+    }
+  }
+  return out
+}
+
+/** Accelerometer / strong-motion channels (2nd channel code `N` or `L`, e.g. `EN?`, `HN?`, `HL?`). */
+export function allAccelOf(stations: readonly Station[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const station of stations) {
+    for (const instrument of instrumentsOf(station)) {
+      const kind = instrument.band[1]?.toUpperCase()
+      if (kind !== "N" && kind !== "L") {
+        continue
+      }
+      for (const item of instrument.components) {
+        if (!seen.has(item.nslc)) {
+          seen.add(item.nslc)
+          out.push(item.nslc)
+        }
+      }
+    }
+  }
+  return out
+}
+
+export type ChannelComponentFilter = "all" | "z" | "horizontal"
+export type ChannelSensorFilter = "all" | "velocity" | "accel"
+export type ChannelBandFilter = "all" | "broadband" | "high" | "short"
+
+export interface ChannelFilterSpec {
+  component: ChannelComponentFilter
+  sensor: ChannelSensorFilter
+  band: ChannelBandFilter
+  primaryOnly: boolean
+}
+
+export const DEFAULT_CHANNEL_FILTER: ChannelFilterSpec = {
+  component: "all",
+  sensor: "all",
+  band: "all",
+  primaryOnly: false,
+}
+
+function bandCategoryOf(band: string): Exclude<ChannelBandFilter, "all"> | null {
+  const b = band[0]?.toUpperCase()
+  if (b === "B") {
+    return "broadband"
+  }
+  if (b === "H") {
+    return "high"
+  }
+  if (b === "S" || b === "E") {
+    return "short"
+  }
+  return null
+}
+
+function sensorCategoryOf(band: string): Exclude<ChannelSensorFilter, "all"> | null {
+  const s = band[1]?.toUpperCase()
+  if (s === "H") {
+    return "velocity"
+  }
+  if (s === "N" || s === "L") {
+    return "accel"
+  }
+  return null
+}
+
+/**
+ * Selects channels matching a composable combination of component (Z / horizontal),
+ * sensor type (velocity / accelerometer), frequency band (B / H / S-E), and
+ * optional single-instrument-per-station mode.
+ */
+export function selectChannels(
+  stations: readonly Station[],
+  spec: ChannelFilterSpec
+): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const station of stations) {
+    const instruments = instrumentsOf(station)
+    let pickedForStation = false
+    for (const instrument of instruments) {
+      if (spec.primaryOnly && pickedForStation) {
+        break
+      }
+      if (spec.sensor !== "all" && sensorCategoryOf(instrument.band) !== spec.sensor) {
+        continue
+      }
+      if (spec.band !== "all" && bandCategoryOf(instrument.band) !== spec.band) {
+        continue
+      }
+      let addedFromInstrument = false
+      for (const item of instrument.components) {
+        const isZ = item.code.toUpperCase() === "Z"
+        if (spec.component === "z" && !isZ) {
+          continue
+        }
+        if (spec.component === "horizontal" && isZ) {
+          continue
+        }
+        if (!seen.has(item.nslc)) {
+          seen.add(item.nslc)
+          out.push(item.nslc)
+          addedFromInstrument = true
+        }
+      }
+      if (addedFromInstrument) {
+        pickedForStation = true
+      }
+    }
+  }
+  return out
+}
+
+/** Distinct sensor categories actually present across `stations`. */
+export function availableSensorsOf(
+  stations: readonly Station[]
+): Exclude<ChannelSensorFilter, "all">[] {
+  const found = new Set<Exclude<ChannelSensorFilter, "all">>()
+  for (const station of stations) {
+    for (const instrument of instrumentsOf(station)) {
+      const cat = sensorCategoryOf(instrument.band)
+      if (cat) {
+        found.add(cat)
+      }
+    }
+  }
+  return (["velocity", "accel"] as const).filter((cat) => found.has(cat))
+}
+
+/** Distinct band categories actually present across `stations`. */
+export function availableBandsOf(
+  stations: readonly Station[]
+): Exclude<ChannelBandFilter, "all">[] {
+  const found = new Set<Exclude<ChannelBandFilter, "all">>()
+  for (const station of stations) {
+    for (const instrument of instrumentsOf(station)) {
+      const cat = bandCategoryOf(instrument.band)
+      if (cat) {
+        found.add(cat)
+      }
+    }
+  }
+  return (["broadband", "high", "short"] as const).filter((cat) =>
+    found.has(cat)
+  )
+}
+
+/** Stations that currently have at least one channel displayed in `rows`. */
+export function shownStationsOf(
+  rows: readonly WaveRow[],
+  stations: readonly Station[]
+): Station[] {
+  if (rows.length === 0) {
+    return []
+  }
+  const shown = new Set(rows.map((row) => row.nslc))
+  return stations.filter((station) =>
+    channelsOf(station).some((nslc) => shown.has(nslc))
+  )
+}
+
+/** True when `rows` displays the exact same channel set as `target`. */
+export function sameChannelSet(
+  rows: readonly WaveRow[],
+  target: readonly string[]
+): boolean {
+  if (rows.length !== target.length) {
+    return false
+  }
+  const shown = new Set(rows.map((row) => row.nslc))
+  return target.every((nslc) => shown.has(nslc))
+}
+
 /** True when every available station channel is currently displayed in `rows`. */
 export function allChannelsShown(
   rows: readonly WaveRow[],

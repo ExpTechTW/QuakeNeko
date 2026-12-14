@@ -75,6 +75,7 @@ import {
 import { cn } from "cn"
 import { MonitorSettingsSection } from "./MonitorSettings.tsx"
 import { ShareReportModal } from "./ShareReportModal.tsx"
+import { ResponsesSettingsSection } from "./ResponsesSettings.tsx"
 import { SourcesSettingsSection } from "./SourcesSettings.tsx"
 
 const ZONES: TimeZone[] = ["utc", "taipei"]
@@ -400,6 +401,7 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
               <p className="mt-1 text-[11px] text-muted-foreground">
                 {t("settings.log_rotation_hint")}
               </p>
+              <ResponsesSettingsSection />
             </>
           ) : tab === "sources" ? (
             <SourcesSettingsSection />

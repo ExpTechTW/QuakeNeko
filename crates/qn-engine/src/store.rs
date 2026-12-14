@@ -355,6 +355,12 @@ impl ChannelStore {
         self.attempts.clear();
     }
 
+    /// Removes a single channel's buffered samples and retry state.
+    pub fn remove(&mut self, nslc: &Nslc) {
+        self.channels.remove(nslc);
+        self.attempts.retain(|(n, _, _), _| n != nslc);
+    }
+
     /// Clears archive fetch ledgers (`Requested`, `Empty`, `Failed`), in-flight
     /// tracking, and retry backoff counters while preserving buffered waveforms.
     /// Called when reconnecting or changing data sources so previously empty or
@@ -392,6 +398,28 @@ impl ChannelStore {
 
     pub fn buffer(&self, nslc: &Nslc) -> Option<&TraceBuffer> {
         self.channels.get(nslc).map(|ch| &ch.buffer)
+    }
+
+    /// All channels that currently hold at least one sample in memory.
+    pub fn buffered_channels(&self) -> Vec<Nslc> {
+        self.channels
+            .iter()
+            .filter(|(_, ch)| !ch.buffer.is_empty())
+            .map(|(nslc, _)| nslc.clone())
+            .collect()
+    }
+
+    /// Earliest start and exclusive end currently buffered for `nslc`.
+    pub fn buffer_span(&self, nslc: &Nslc) -> Option<(Epoch, Epoch)> {
+        let buf = self.buffer(nslc)?;
+        Some((buf.start()?, buf.end()?))
+    }
+
+    /// Extracts all buffered trace segments of `nslc` overlapping `[t0, t1]`.
+    pub fn extract(&self, nslc: &Nslc, t0: Epoch, t1: Epoch) -> Vec<Trace> {
+        self.buffer(nslc)
+            .map(|buf| buf.extract(t0, t1))
+            .unwrap_or_default()
     }
 
     /// `f32` samples currently held, across every channel.

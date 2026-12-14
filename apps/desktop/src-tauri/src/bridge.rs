@@ -307,7 +307,9 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
                 base64::engine::general_purpose::STANDARD.encode(png),
             ))
         }
-        "save_report_png" => Err("save_report_png is only available in the desktop app".into()),
+        "save_report_png" | "save_png_bytes" => {
+            Err("PNG save dialog is only available in the desktop app".into())
+        }
         "log_dir" => Ok(crate::logging::active_dir()
             .map(|dir| Value::String(dir.display().to_string()))
             .unwrap_or(Value::Null)),
@@ -318,6 +320,48 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
         "open_log_window" => Err("open_log_window is only available in the desktop app".into()),
         "open_helicorder_window" => {
             Err("open_helicorder_window is only available in the desktop app".into())
+        }
+        "open_analysis_window" => {
+            Err("open_analysis_window is only available in the desktop app".into())
+        }
+        "analyze_channel" => {
+            let nslc: String = argument(args, "nslc")?;
+            let t0: Option<f64> = optional(args, "t0")?;
+            let t1: Option<f64> = optional(args, "t1")?;
+            let cal: Option<String> = optional(args, "calibration")?;
+            let mode = match cal.as_deref().unwrap_or("auto") {
+                "gdms" => qn_engine::CalibrationMode::Gdms,
+                _ => qn_engine::CalibrationMode::Auto,
+            };
+            let report = shell.analyze_channel(nslc, t0, t1, mode)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "open_responses_dir" => Ok(Value::Null),
+        "get_responses_summary" => {
+            serde_json::to_value(qn_engine::responses_summary()).map_err(|e| e.to_string())
+        }
+        "import_response_files" => {
+            serde_json::to_value(qn_engine::responses_summary()).map_err(|e| e.to_string())
+        }
+        "pick_and_import_response_files" | "pick_and_import_response_folders" => Ok(Value::Null),
+        "query_responses" => {
+            let filter: String = optional::<String>(args, "filter")?.unwrap_or_default();
+            let limit: usize = optional::<usize>(args, "limit")?.unwrap_or(100);
+            let rows = qn_engine::query_responses(&filter, limit)?;
+            serde_json::to_value(rows).map_err(|e| e.to_string())
+        }
+        "delete_response_epoch" => {
+            let net: String = argument(args, "net")?;
+            let sta: String = argument(args, "sta")?;
+            let loc: String = argument(args, "loc")?;
+            let cha: String = argument(args, "cha")?;
+            let start_ms: i64 = argument(args, "startMs")?;
+            let summary = qn_engine::delete_response_epoch(&net, &sta, &loc, &cha, start_ms)?;
+            serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        "clear_responses" => {
+            let summary = qn_engine::clear_responses()?;
+            serde_json::to_value(summary).map_err(|e| e.to_string())
         }
         "open_manual_window" => {
             Err("open_manual_window is only available in the desktop app".into())

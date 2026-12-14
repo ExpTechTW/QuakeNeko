@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 import { Popover } from "@base-ui/react/popover"
 import {
-  ActivityIcon,
   ArrowUpCircleIcon,
   CalendarClockIcon,
   ChevronDownIcon,
@@ -50,7 +49,6 @@ import {
   useLocale,
   useSessionSelector,
   useWorkspace,
-  useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { unreadCount } from "@/state/readout.ts"
 import {
@@ -68,7 +66,6 @@ import { MonitorControl } from "./MonitorControl.tsx"
 export function TopBar() {
   const { t } = useLocale()
   const actions = useActions()
-  const store = useWorkspaceStore()
   const mode = useAppMode()
   const engine = useEngine()
   const version = useSessionSelector((state) => state.version)
@@ -166,21 +163,6 @@ export function TopBar() {
       <div className="min-w-0 flex-1" />
       {mode === "manual" ? <TimePickerField /> : null}
       <div className="flex shrink-0 items-center gap-0.5">
-        <Button
-          data-ui="control"
-          data-open="helicorder"
-          size="icon"
-          variant="ghost"
-          aria-label={t("panel.helicorder")}
-          title={t("heli.open_window_tip")}
-          onClick={() => {
-            const ws = store.getState()
-            const target = ws.selection[0] ?? ws.rows[0]?.nslc ?? ws.heli.nslc ?? undefined
-            void engine.openHelicorderWindow(target).catch(() => undefined)
-          }}
-        >
-          <ActivityIcon className="size-3.5" />
-        </Button>
         <Button
           data-ui="control"
           data-open="log"
@@ -924,27 +906,13 @@ function ManualSourceBar() {
         <HistoryQueryBar initialT0={initial.t0} initialT1={initial.t1} />
       ) : (
         <div className="flex min-w-0 items-center gap-1.5">
-          <Button
-            data-ui="control"
-            data-import-mseed
-            size="xs"
-            variant={mseed ? "outline" : "default"}
-            className="shrink-0 gap-1"
-            title={t("file.import_tip")}
-            onClick={() => {
-              void engine.pickMseedFiles(false).catch(() => undefined)
-            }}
-          >
-            <FileUpIcon className="size-3" />
-            {t("file.import")}
-          </Button>
           {mseed ? (
             <>
               <Button
                 data-ui="control"
                 data-append-mseed
                 size="xs"
-                variant="ghost"
+                variant="outline"
                 className="shrink-0 gap-1"
                 title={t("file.append_tip")}
                 onClick={() => {
@@ -953,6 +921,20 @@ function ManualSourceBar() {
               >
                 <FilePlus2Icon className="size-3" />
                 {t("file.append")}
+              </Button>
+              <Button
+                data-ui="control"
+                data-import-mseed
+                size="xs"
+                variant="ghost"
+                className="shrink-0 gap-1 text-muted-foreground hover:text-foreground"
+                title={t("file.replace_tip")}
+                onClick={() => {
+                  void engine.pickMseedFiles(false).catch(() => undefined)
+                }}
+              >
+                <FileUpIcon className="size-3" />
+                {t("file.replace")}
               </Button>
               <span
                 data-ui="label"
@@ -966,7 +948,22 @@ function ManualSourceBar() {
                 })}
               </span>
             </>
-          ) : null}
+          ) : (
+            <Button
+              data-ui="control"
+              data-import-mseed
+              size="xs"
+              variant="default"
+              className="shrink-0 gap-1"
+              title={t("file.import_tip")}
+              onClick={() => {
+                void engine.pickMseedFiles(false).catch(() => undefined)
+              }}
+            >
+              <FileUpIcon className="size-3" />
+              {t("file.import")}
+            </Button>
+          )}
         </div>
       )}
     </div>

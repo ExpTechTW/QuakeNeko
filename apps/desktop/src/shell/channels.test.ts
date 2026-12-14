@@ -2,13 +2,23 @@ import { expect, it } from "vitest"
 
 import type { SourceStatusView, Station } from "@/engine/client.ts"
 import {
+  allAccelOf,
   allChannelsOf,
   allChannelsShown,
+  allHorizontalsOf,
+  allPrimaryThreeOf,
+  allVelocityOf,
   allVerticalsOf,
+  availableBandsOf,
+  availableSensorsOf,
   channelsOf,
+  DEFAULT_CHANNEL_FILTER,
   filterStations,
   instrumentsOf,
   networksOf,
+  sameChannelSet,
+  selectChannels,
+  shownStationsOf,
   sourcesOf,
   threeComponentsOf,
   verticalsOf,
@@ -113,6 +123,39 @@ it("collects all channels, all verticals, and detects full channel display", () 
     "IU.TATO.00.BHZ",
   ])
   expect(allVerticalsOf(stations)).toEqual(["TW.NACB..BHZ", "IU.TATO.00.BHZ"])
+  expect(allPrimaryThreeOf(stations)).toEqual([
+    "TW.NACB..BHZ",
+    "TW.NACB..BHN",
+    "TW.NACB..BHE",
+    "IU.TATO.10.LH2",
+  ])
+  expect(allHorizontalsOf(stations)).toEqual([
+    "TW.NACB..BHN",
+    "TW.NACB..BHE",
+    "TW.NACB..HH1",
+    "IU.TATO.10.LH2",
+  ])
+  expect(allVelocityOf(stations)).toEqual(all)
+  expect(
+    allAccelOf([
+      {
+        id: { net: "ET", sta: "KHH1" },
+        name: "Kaohsiung",
+        channels: [
+          { loc: "", cha: "SHZ" },
+          { loc: "", cha: "ENZ" },
+          { loc: "", cha: "ENN" },
+        ],
+      },
+    ])
+  ).toEqual(["ET.KHH1..ENZ", "ET.KHH1..ENN"])
+  expect(
+    shownStationsOf([{ nslc: "TW.NACB..BHZ", kind: "wave" }], stations)
+  ).toEqual([nacb])
+  expect(sameChannelSet([], [])).toBe(true)
+  expect(
+    sameChannelSet([{ nslc: "TW.NACB..BHZ", kind: "wave" }], ["TW.NACB..BHZ"])
+  ).toBe(true)
   expect(
     allChannelsShown(
       allVerticalsOf(stations).map((nslc) => ({ nslc, kind: "wave" })),
@@ -126,6 +169,65 @@ it("collects all channels, all verticals, and detects full channel display", () 
     )
   ).toBe(true)
   expect(allChannelsShown([], [])).toBe(false)
+})
+
+it("composes component, sensor, band, and primary-only channel filters", () => {
+  const khh1: Station = {
+    id: { net: "ET", sta: "KHH1" },
+    name: "Kaohsiung",
+    channels: [
+      { loc: "", cha: "SHZ" },
+      { loc: "", cha: "SHN" },
+      { loc: "", cha: "SHE" },
+      { loc: "", cha: "ENZ" },
+      { loc: "", cha: "ENN" },
+      { loc: "", cha: "ENE" },
+    ],
+  }
+  const mixed = [nacb, khh1]
+  expect(availableSensorsOf(mixed)).toEqual(["velocity", "accel"])
+  expect(availableBandsOf(mixed)).toEqual(["broadband", "high", "short"])
+
+  expect(
+    selectChannels(mixed, {
+      ...DEFAULT_CHANNEL_FILTER,
+      component: "z",
+      sensor: "velocity",
+    })
+  ).toEqual(["TW.NACB..BHZ", "TW.NACB..HHZ", "ET.KHH1..SHZ"])
+
+  expect(
+    selectChannels(mixed, {
+      ...DEFAULT_CHANNEL_FILTER,
+      component: "z",
+      sensor: "velocity",
+      primaryOnly: true,
+    })
+  ).toEqual(["TW.NACB..BHZ", "ET.KHH1..SHZ"])
+
+  expect(
+    selectChannels(mixed, {
+      ...DEFAULT_CHANNEL_FILTER,
+      component: "z",
+      sensor: "accel",
+    })
+  ).toEqual(["ET.KHH1..ENZ"])
+
+  expect(
+    selectChannels(mixed, {
+      ...DEFAULT_CHANNEL_FILTER,
+      component: "horizontal",
+      sensor: "accel",
+    })
+  ).toEqual(["ET.KHH1..ENN", "ET.KHH1..ENE"])
+
+  expect(
+    selectChannels(mixed, {
+      ...DEFAULT_CHANNEL_FILTER,
+      component: "z",
+      band: "broadband",
+    })
+  ).toEqual(["TW.NACB..BHZ"])
 })
 
 it("groups stations by top-level source and scopes each source to its streams", () => {

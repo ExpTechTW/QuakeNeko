@@ -5,11 +5,13 @@
 
 pub mod assets;
 mod auto;
+pub mod channel_analysis;
 mod event;
 mod frame;
 mod helicorder;
 mod monitor;
 pub mod pyramid;
+pub mod responses;
 mod saved;
 pub mod scale;
 mod service;
@@ -24,6 +26,10 @@ mod xy;
 pub use auto::{
     ABSORB_LEAD_S, AutoContext, AutoWindow, DUPLICATE_PICK_S, REFERENCE_DEPTH_KM, arrival_marks,
     grid_config, integrate,
+};
+pub use channel_analysis::{
+    CalibrationMode, ChannelAnalysisReport, ComponentCalibrationInfo, GDMS_COUNTS_PER_GAL,
+    analyze_channel_from_store,
 };
 pub use event::{
     AutoOutcome, AutoSummary, ChannelFill, CmtView, EditResult, EventMagnitude, EventSession,
@@ -48,6 +54,13 @@ pub use monitor::{
 /// An automatic event's status, as [`AutoEventItem::status`] carries it.
 pub use qn_pipeline::realtime::EventStatus;
 pub use qn_report::Theme as ReportTheme;
+pub use responses::{
+    RESPONSES_DB_FILENAME, ResponseEpochEntry, ResponseEpochSpan, ResponseImportStats,
+    ResponseInventorySummary, ResponseLookup, ResponseStore, clear_responses,
+    delete_response_epoch, import_response_paths, init_responses_db, lookup_response,
+    parse_seed_resp, parse_seiscomp_xml, parse_stationxml_responses, query_responses,
+    responses_summary,
+};
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
 pub use spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO_WINDOW_S};
 pub use viewport::{

@@ -57,6 +57,23 @@ export function reducePage(
   if (notice.type === "saved_events" && base === state) {
     return { ...base, savedEvents: { dir: notice.dir, items: notice.items } }
   }
+  if (notice.type === "stations" && state.mseed !== null) {
+    const remaining = notice.stations.flatMap((st) =>
+      st.channels.map((ch) => ({
+        net: st.id.net,
+        sta: st.id.sta,
+        loc: ch.loc,
+        cha: ch.cha,
+      }))
+    )
+    return {
+      ...base,
+      mseed:
+        remaining.length === 0
+          ? null
+          : { ...state.mseed, channels: remaining },
+    }
+  }
   if (notice.type === "mseed_loaded") {
     return { ...base, mseed: notice.mseed }
   }

@@ -1,5 +1,7 @@
 import type {
   AvailableServerStation,
+  CalibrationMode,
+  ChannelAnalysisReport,
   DataSourceConfig,
   EngineClient,
   EngineNotice,
@@ -13,6 +15,8 @@ import type {
   HistorySourceOption,
   MonitorCommand,
   ReportTheme,
+  ResponseEpochEntry,
+  ResponseInventorySummary,
   SourceTestResult,
   ViewportSpec,
 } from "./client.ts"
@@ -227,6 +231,17 @@ export class BridgeEngine implements EngineClient {
     return typeof value === "string" ? value : null
   }
 
+  async savePngBytes(
+    pngBase64: string,
+    defaultName?: string
+  ): Promise<string | null> {
+    const value = await this.request("save_png_bytes", {
+      pngBase64,
+      defaultName: defaultName ?? null,
+    })
+    return typeof value === "string" ? value : null
+  }
+
   async logDir(): Promise<string | null> {
     const value = await this.request("log_dir", {})
     return typeof value === "string" ? value : null
@@ -242,6 +257,87 @@ export class BridgeEngine implements EngineClient {
 
   openHelicorderWindow(nslc?: string): Promise<void> {
     return this.call("open_helicorder_window", { nslc: nslc ?? null })
+  }
+
+  openAnalysisWindow(
+    nslc: string,
+    t0?: number,
+    t1?: number
+  ): Promise<void> {
+    return this.call("open_analysis_window", {
+      nslc,
+      t0: t0 ?? null,
+      t1: t1 ?? null,
+    })
+  }
+
+  async analyzeChannel(
+    nslc: string,
+    opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
+  ): Promise<ChannelAnalysisReport> {
+    const value = await this.request("analyze_channel", {
+      nslc,
+      t0: opts?.t0 ?? null,
+      t1: opts?.t1 ?? null,
+      calibration: opts?.calibration ?? "auto",
+    })
+    return value as ChannelAnalysisReport
+  }
+
+  openResponsesDir(): Promise<void> {
+    return this.call("open_responses_dir", {})
+  }
+
+  async getResponsesSummary(): Promise<ResponseInventorySummary> {
+    const value = await this.request("get_responses_summary", {})
+    return value as ResponseInventorySummary
+  }
+
+  async importResponseFiles(
+    paths: string[]
+  ): Promise<ResponseInventorySummary> {
+    const value = await this.request("import_response_files", { paths })
+    return value as ResponseInventorySummary
+  }
+
+  async pickAndImportResponseFiles(): Promise<ResponseInventorySummary | null> {
+    const value = await this.request("pick_and_import_response_files", {})
+    return (value as ResponseInventorySummary | null) ?? null
+  }
+
+  async pickAndImportResponseFolders(): Promise<ResponseInventorySummary | null> {
+    const value = await this.request("pick_and_import_response_folders", {})
+    return (value as ResponseInventorySummary | null) ?? null
+  }
+
+  async queryResponses(
+    filter = "",
+    limit = 100
+  ): Promise<ResponseEpochEntry[]> {
+    const value = await this.request("query_responses", { filter, limit })
+    return value as ResponseEpochEntry[]
+  }
+
+  async deleteResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary> {
+    const value = await this.request("delete_response_epoch", {
+      net,
+      sta,
+      loc,
+      cha,
+      startMs,
+    })
+    return value as ResponseInventorySummary
+  }
+
+  async clearResponses(): Promise<ResponseInventorySummary> {
+    const value = await this.request("clear_responses", {})
+    return value as ResponseInventorySummary
   }
 
   openManualWindow(opts?: {

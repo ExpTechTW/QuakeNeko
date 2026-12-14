@@ -7,13 +7,15 @@
 //! - SAC Alpha ASCII (`.sac`, `.saca`, `.asc`)
 //! - SEG-Y (IBM & IEEE float, int16/int32/int8) & Seismic Unix (`.sgy`, `.segy`, `.su`)
 //! - ObsPy / IRIS ASCII `SLIST` & `TSPAIR` (`TIMESERIES ...` headers)
+//! - JMA Strong-Motion CSV (`data.jma.go.jp`, UTF-8 / Shift_JIS / EUC-JP, 1990s–present variants)
+//! - NIED K-NET / KiK-net CSV (`#K-NET CSV`, 3-C & 6-C)
 //! - CWA / GDMS / TSMIP ASCII text (key-value headers + 1-C or 3-C tables)
 //! - Generic CSV / TSV / whitespace-delimited numeric ASCII (`.csv`, `.tsv`, `.txt`)
 
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use qn_core::{Epoch, Nslc, Station, Trace};
+use qn_core::{ChannelInfo, Epoch, Nslc, Paz, ResponseUnits, Station, Trace};
 
 /// Result of decoding one local waveform file.
 #[derive(Clone, Debug)]
@@ -71,15 +73,21 @@ pub fn read_waveform_file(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, 
         return Ok(loaded);
     }
 
-    // 4. Text-based seismic formats (ObsPy SLIST/TSPAIR, SAC Alpha, CWA/GDMS TXT, CSV/TSV/ASCII).
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        if let Some(loaded) = try_read_obspy_ascii(path, text) {
+    // 4. Text-based seismic formats (JMA CSV, NIED CSV, ObsPy SLIST/TSPAIR, SAC Alpha, CWA/GDMS TXT, CSV/TSV/ASCII).
+    if let Some(text) = decode_text_bytes(bytes) {
+        if let Some(loaded) = try_read_jma_csv(path, &text) {
             return Ok(loaded);
         }
-        if let Some(loaded) = try_read_sac_alpha(path, text) {
+        if let Some(loaded) = try_read_nied_csv(path, &text) {
             return Ok(loaded);
         }
-        if let Some(loaded) = try_read_structured_text(path, text) {
+        if let Some(loaded) = try_read_obspy_ascii(path, &text) {
+            return Ok(loaded);
+        }
+        if let Some(loaded) = try_read_sac_alpha(path, &text) {
+            return Ok(loaded);
+        }
+        if let Some(loaded) = try_read_structured_text(path, &text) {
             return Ok(loaded);
         }
     }
@@ -812,6 +820,775 @@ fn try_read_obspy_ascii(path: &Path, text: &str) -> Option<LoadedWaveforms> {
 }
 
 // ---------------------------------------------------------------------------
+// Text Encoding Decoder (UTF-8 / UTF-16 / Shift_JIS / EUC-JP)
+// ---------------------------------------------------------------------------
+
+/// Decodes raw file bytes as text, handling UTF-8 (with/without BOM),
+/// UTF-16 LE/BE, Shift_JIS / CP932 (standard for JMA kyoshin CSV files),
+/// and EUC-JP. Returns `None` for binary files containing NUL bytes.
+fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // UTF-8 BOM
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).ok().map(str::to_string);
+    }
+    // UTF-16 LE / BE BOM
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return Some(cow.into_owned());
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return Some(cow.into_owned());
+    }
+    // Reject obvious binary payloads (MiniSEED, SAC, SEG-Y, SU, etc.) that contain NUL bytes.
+    let probe_len = bytes.len().min(4096);
+    if bytes[..probe_len].contains(&0) {
+        return None;
+    }
+    // Strict UTF-8 first.
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Some(s.to_string());
+    }
+    // Fallback for Japanese strong-motion CSV archives: Shift_JIS / CP932 vs EUC-JP.
+    let (sjis, _, sjis_had_err) = encoding_rs::SHIFT_JIS.decode(bytes);
+    if !sjis_had_err {
+        return Some(sjis.into_owned());
+    }
+    let (euc, _, euc_had_err) = encoding_rs::EUC_JP.decode(bytes);
+    if !euc_had_err {
+        return Some(euc.into_owned());
+    }
+    let sjis_rep = sjis.chars().filter(|&c| c == '\u{FFFD}').count();
+    let euc_rep = euc.chars().filter(|&c| c == '\u{FFFD}').count();
+    if sjis_rep <= euc_rep {
+        Some(sjis.into_owned())
+    } else {
+        Some(euc.into_owned())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-calibrated Acceleration Channel Metadata (1 count = 1 gal = 0.01 m/s^2)
+// ---------------------------------------------------------------------------
+
+/// Builds a `ChannelInfo` carrying a flat unity-gal acceleration response
+/// (`sensitivity = 100.0 counts / (m/s²)`, i.e. `1.0 count = 1.0 gal`) so
+/// pre-calibrated strong-motion CSV files (JMA / NIED) analyze directly
+/// without requiring external RESP files.
+fn precalibrated_gal_channel(
+    loc: &str,
+    cha: &str,
+    rate: f64,
+    azimuth: f64,
+    dip: f64,
+) -> ChannelInfo {
+    ChannelInfo {
+        loc: loc.to_string(),
+        cha: cha.to_string(),
+        rate,
+        azimuth,
+        dip,
+        depth_m: 0.0,
+        start: None,
+        end: None,
+        sensitivity: Some(100.0),
+        sensitivity_freq: Some(1.0),
+        units: ResponseUnits::Acceleration,
+        paz: Some(Paz {
+            zeros: Vec::new(),
+            poles: Vec::new(),
+            normalization: 1.0,
+            normalization_freq: 1.0,
+            sensitivity: 100.0,
+            sensitivity_freq: 1.0,
+            input_units: ResponseUnits::Acceleration,
+            hertz: false,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JMA Strong-Motion CSV (`data.jma.go.jp/eqev/data/kyoshin/jishin/index.html`)
+// ---------------------------------------------------------------------------
+
+const JST_OFFSET_S: f64 = 9.0 * 3600.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JmaCol {
+    Time,
+    Ns,
+    Ew,
+    Ud,
+}
+
+fn normalize_jma_line(raw: &str) -> String {
+    let mut s = String::with_capacity(raw.len());
+    for ch in raw.trim_start_matches('\u{feff}').chars() {
+        let mapped = match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            _ => ch,
+        };
+        s.push(mapped);
+    }
+    // Strip Excel/export trailing comma padding (e.g. `LAT.= 37.2871,,,,,,,`).
+    let trimmed = s.trim().trim_end_matches(',').trim();
+    // Unwrap a single outer CSV quote if the entire header line was quoted.
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && !trimmed[1..trimmed.len() - 1].contains('"')
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_jma_component_token(raw: &str) -> Option<JmaCol> {
+    let clean = raw
+        .trim()
+        .trim_matches('"')
+        .to_ascii_uppercase()
+        .replace([' ', '-', '_', '(', ')'], "");
+    match clean.as_str() {
+        "NS" | "N" | "NORTH" | "HNN" | "HLN" | "N-S" | "南北" | "南北成分" => {
+            Some(JmaCol::Ns)
+        }
+        "EW" | "E" | "EAST" | "HNE" | "HLE" | "E-W" | "東西" | "東西成分" => Some(JmaCol::Ew),
+        "UD" | "UP" | "U" | "Z" | "V" | "VERT" | "VERTICAL" | "HNZ" | "HLZ" | "U-D" | "上下"
+        | "上下成分" => Some(JmaCol::Ud),
+        "TIME" | "T" | "SEC" | "S" | "SECONDS" | "RELATIVETIME" | "RELATIVETIMES" | "時刻"
+        | "時間" | "経過時間" | "経過時間S" => Some(JmaCol::Time),
+        _ => {
+            if clean.starts_with("NS") || clean.starts_with("南北") {
+                Some(JmaCol::Ns)
+            } else if clean.starts_with("EW") || clean.starts_with("東西") {
+                Some(JmaCol::Ew)
+            } else if clean.starts_with("UD")
+                || clean.starts_with("UP")
+                || clean.starts_with("上下")
+            {
+                Some(JmaCol::Ud)
+            } else if clean.starts_with("TIME") || clean.starts_with("RELATIVETIME") {
+                Some(JmaCol::Time)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parse_jma_component_header(line: &str) -> Option<Vec<JmaCol>> {
+    let tokens = split_row(line);
+    if tokens.is_empty() || tokens.len() > 8 {
+        return None;
+    }
+    let mut cols = Vec::with_capacity(tokens.len());
+    let mut has_axis = false;
+    for tok in &tokens {
+        let col = parse_jma_component_token(tok)?;
+        if matches!(col, JmaCol::Ns | JmaCol::Ew | JmaCol::Ud) {
+            has_axis = true;
+        }
+        cols.push(col);
+    }
+    has_axis.then_some(cols)
+}
+
+fn parse_jma_unit_to_gal(raw: &str) -> f64 {
+    let u = raw.to_ascii_lowercase().replace([' ', '\t'], "");
+    if u.contains("mgal") || u.contains("0.001gal") || u.contains("10^-3gal") {
+        0.001
+    } else if u.contains("gal")
+        || u.contains("cm/s")
+        || u.contains("cm/sec")
+        || u.contains("10^-2m/s")
+        || u.contains("10**-2m/s")
+    {
+        1.0
+    } else if u.contains("mm/s") || u.contains("mm/sec") {
+        0.1
+    } else if u.contains("m/s") || u.contains("m/sec") {
+        100.0
+    } else if u == "g" || u.starts_with("g(") {
+        980.665
+    } else {
+        1.0
+    }
+}
+
+fn parse_jma_coord(raw: &str, is_lat: bool) -> Option<f64> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let sign = if upper.contains('S') || upper.contains('W') {
+        -1.0
+    } else {
+        1.0
+    };
+    // DMS format like `35°41'20"` or `35 41 20.5`
+    if upper.contains('°') || upper.contains('\'') || upper.contains('度') {
+        let nums: Vec<f64> = raw
+            .split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.parse::<f64>().ok())
+            .collect();
+        if nums.len() >= 2 {
+            let deg = nums[0].abs();
+            let min = nums[1].abs();
+            let sec = nums.get(2).copied().unwrap_or(0.0).abs();
+            let val =
+                sign * (deg + min / 60.0 + sec / 3600.0) * if nums[0] < 0.0 { -1.0 } else { 1.0 };
+            let limit = if is_lat { 90.0 } else { 180.0 };
+            return (val.is_finite() && val.abs() <= limit).then_some(val);
+        }
+    }
+    let val = first_number(raw)? * sign;
+    let limit = if is_lat { 90.0 } else { 180.0 };
+    (val.is_finite() && val.abs() <= limit).then_some(val)
+}
+
+fn parse_jma_sampling_rate(raw: &str) -> Option<f64> {
+    let lower = raw.to_ascii_lowercase();
+    let num = first_number(&lower)?;
+    if !(num.is_finite() && num > 0.0) {
+        return None;
+    }
+    if lower.contains("ms") && !lower.contains("hz") {
+        // Sample interval in milliseconds (e.g. `10ms` -> 100 Hz)
+        Some(1000.0 / num)
+    } else if (lower.contains("sec") || lower.ends_with('s')) && !lower.contains("hz") && num < 1.0
+    {
+        // Sample interval in seconds (e.g. `0.01s` -> 100 Hz)
+        Some(1.0 / num)
+    } else {
+        Some(num)
+    }
+}
+
+/// Parses JMA timestamps in JST (`UTC+9`, or UTC if explicitly suffixed with `UTC`/`Z`):
+/// - `2021 02 13 23 08 00` / `2021 02 13 23 08 00.50`
+/// - `95 01 17 05 46 30` (2-digit year from 1990s JMA archives)
+/// - `2021/02/13 23:08:00` / `2021-02-13 23:08:00.00`
+/// - `2021,02,13,23,08,00` / `2021年02月13日 23時08分00秒`
+fn parse_jma_timestamp(raw: &str) -> Option<Epoch> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let is_utc = upper.contains("UTC") || upper.contains("GMT") || upper.ends_with('Z');
+    let tokens: Vec<&str> = raw
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 6 {
+        return None;
+    }
+    let y_raw: i32 = tokens[0].parse().ok()?;
+    let year = if y_raw < 100 {
+        if y_raw >= 70 {
+            1900 + y_raw
+        } else {
+            2000 + y_raw
+        }
+    } else {
+        y_raw
+    };
+    let month: u32 = tokens[1].parse().ok()?;
+    let day: u32 = tokens[2].parse().ok()?;
+    let hour: u32 = tokens[3].parse().ok()?;
+    let minute: u32 = tokens[4].parse().ok()?;
+    let sec_f: f64 = tokens[5].parse().ok()?;
+    if !sec_f.is_finite() || sec_f < 0.0 || sec_f >= 61.0 {
+        return None;
+    }
+    let sec_whole = (sec_f.floor() as u32).min(59);
+    let frac_s = sec_f - sec_whole as f64;
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let time = NaiveTime::from_hms_opt(hour, minute, sec_whole)?;
+    let ndt = NaiveDateTime::new(date, time);
+    let base_utc = Utc.from_utc_datetime(&ndt).timestamp() as f64 + frac_s;
+    Some(if is_utc {
+        base_utc
+    } else {
+        base_utc - JST_OFFSET_S
+    })
+}
+
+fn parse_jma_site_field(raw: &str) -> (Option<String>, Option<String>, Option<f64>, Option<f64>) {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    let first = parts
+        .first()
+        .copied()
+        .unwrap_or("")
+        .trim_matches('"')
+        .trim();
+    // Split ASCII alphanumeric code prefix (e.g. `54032 登米市登米町`, `93025能登町宇出津`, `9CF神戸海洋気象台`).
+    let code_end = first
+        .char_indices()
+        .find(|&(_, c)| !c.is_ascii_alphanumeric())
+        .map_or(first.len(), |(i, _)| i);
+    let code = first[..code_end].trim();
+    let name = first[code_end..].trim();
+    let site_code = (!code.is_empty()).then(|| code.to_ascii_uppercase());
+    let site_name = (!name.is_empty()).then(|| name.to_string());
+    let mesh_lat = parts.get(1).and_then(|s| parse_jma_coord(s, true));
+    let mesh_lon = parts.get(2).and_then(|s| parse_jma_coord(s, false));
+    (site_code, site_name, mesh_lat, mesh_lon)
+}
+
+fn looks_like_jma_csv(lines: &[String]) -> bool {
+    let mut has_site = false;
+    let mut has_jma_key = false;
+    let mut has_comp = false;
+    for line in lines.iter().take(28) {
+        if line.is_empty() {
+            continue;
+        }
+        let is_hash_comment = line.starts_with('#') || line.starts_with('%');
+        let clean = line.trim_start_matches(['#', '%']).trim();
+        let has_eq = clean.contains('=');
+        if let Some((k, _)) = split_kv(clean) {
+            let kn = k.to_ascii_uppercase().replace([' ', '.', '_', '-'], "");
+            // Explicit SEED `Network:` headers belong to CWA/GDMS/ObsPy structured text, not JMA CSV.
+            if kn == "NETWORK" || kn == "NET" {
+                return false;
+            }
+            match kn.as_str() {
+                "SITECODE" | "観測点コード" | "観測点" if !is_hash_comment || has_eq => {
+                    has_site = true;
+                }
+                "STATIONCODE" if !is_hash_comment && has_eq => {
+                    has_site = true;
+                }
+                "INITIALTIME"
+                | "SAMPLINGRATE"
+                | "SAMPLINGFREQUENCY"
+                | "UNIT"
+                | "サンプリング周波数"
+                | "開始時刻"
+                    if !is_hash_comment || has_eq =>
+                {
+                    has_jma_key = true;
+                }
+                "LAT" | "LON" | "LATITUDE" | "LONGITUDE" | "緯度" | "経度"
+                    if !is_hash_comment && has_eq =>
+                {
+                    has_jma_key = true;
+                }
+                _ => {}
+            }
+        } else if parse_jma_component_header(clean).is_some() {
+            has_comp = true;
+        }
+    }
+    has_site && (has_jma_key || has_comp)
+}
+
+fn try_read_jma_csv(path: &Path, text: &str) -> Option<LoadedWaveforms> {
+    let lines: Vec<String> = text.lines().map(normalize_jma_line).collect();
+    if !looks_like_jma_csv(&lines) {
+        return None;
+    }
+
+    let fallback = infer_nslc_from_path(path);
+    let mut site_code: Option<String> = None;
+    let mut site_name: Option<String> = None;
+    let mut lat: Option<f64> = None;
+    let mut lon: Option<f64> = None;
+    let mut mesh_lat: Option<f64> = None;
+    let mut mesh_lon: Option<f64> = None;
+    let mut elev_m: f64 = 0.0;
+    let mut sample_rate: Option<f64> = None;
+    let mut unit_to_gal: f64 = 1.0;
+    let mut start_epoch: Option<Epoch> = None;
+    let mut origin_epoch: Option<Epoch> = None;
+    let mut col_map: Option<Vec<JmaCol>> = None;
+
+    let mut data_start_idx = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let clean = line.trim_start_matches(['#', '%']).trim();
+        if let Some(cols) = parse_jma_component_header(clean) {
+            col_map = Some(cols);
+            data_start_idx = idx + 1;
+            break;
+        }
+        if let Some((k, v)) = split_kv(clean) {
+            let kn = k.to_ascii_uppercase().replace([' ', '.', '_', '-'], "");
+            let val = v.trim();
+            match kn.as_str() {
+                "SITECODE" | "STATIONCODE" | "SITE" | "OBSERVATIONSITE" | "観測点コード" => {
+                    let (c, n, ml, mo) = parse_jma_site_field(val);
+                    if c.is_some() {
+                        site_code = c;
+                    }
+                    if n.is_some() {
+                        site_name = n;
+                    }
+                    if ml.is_some() {
+                        mesh_lat = ml;
+                    }
+                    if mo.is_some() {
+                        mesh_lon = mo;
+                    }
+                }
+                "SITENAME" | "STATIONNAME" | "観測点名" | "観測点" => {
+                    if !val.is_empty() {
+                        site_name = Some(val.to_string());
+                    }
+                }
+                "LAT" | "LATITUDE" | "STATIONLAT" | "緯度" => {
+                    if let Some(v) = parse_jma_coord(val, true) {
+                        lat = Some(v);
+                    }
+                }
+                "LON" | "LONG" | "LONGITUDE" | "STATIONLON" | "経度" => {
+                    if let Some(v) = parse_jma_coord(val, false) {
+                        lon = Some(v);
+                    }
+                }
+                "ELEV" | "ELEVATION" | "HEIGHT" | "ALTITUDE" | "標高" => {
+                    if let Some(v) = first_number(val) {
+                        elev_m = v;
+                    }
+                }
+                "SAMPLINGRATE"
+                | "SAMPLINGFREQUENCY"
+                | "SAMPLING"
+                | "SAMPLERATE"
+                | "FREQ"
+                | "FREQUENCY"
+                | "サンプリング周波数"
+                | "サンプリング" => {
+                    if let Some(sr) = parse_jma_sampling_rate(val) {
+                        sample_rate = Some(sr);
+                    }
+                }
+                "UNIT" | "UNITS" | "単位" => {
+                    unit_to_gal = parse_jma_unit_to_gal(val);
+                }
+                "INITIALTIME" | "STARTTIME" | "RECORDTIME" | "開始時刻" | "初期時刻" => {
+                    if let Some(ep) = parse_jma_timestamp(val) {
+                        start_epoch = Some(ep);
+                    }
+                }
+                "ORIGINTIME" | "発震時" | "発生時刻" => {
+                    if let Some(ep) = parse_jma_timestamp(val) {
+                        origin_epoch = Some(ep);
+                    }
+                }
+                _ => {}
+            }
+            data_start_idx = idx + 1;
+            continue;
+        }
+        // If we hit a pure numeric row before seeing an explicit `NS,EW,UD` line, start data here.
+        let toks = split_row(clean);
+        if toks.len() >= 3 && toks.iter().all(|t| t.parse::<f64>().is_ok()) {
+            col_map = Some(if toks.len() == 4 {
+                vec![JmaCol::Time, JmaCol::Ns, JmaCol::Ew, JmaCol::Ud]
+            } else {
+                vec![JmaCol::Ns, JmaCol::Ew, JmaCol::Ud]
+            });
+            data_start_idx = idx;
+            break;
+        }
+        data_start_idx = idx + 1;
+    }
+
+    let cols = col_map?;
+    let mut times: Vec<f64> = Vec::new();
+    let mut ns: Vec<f32> = Vec::new();
+    let mut ew: Vec<f32> = Vec::new();
+    let mut ud: Vec<f32> = Vec::new();
+
+    for line in &lines[data_start_idx..] {
+        if line.is_empty() {
+            continue;
+        }
+        let toks = split_row(line);
+        if toks.len() < cols.len() {
+            continue;
+        }
+        let mut row_time: Option<f64> = None;
+        let mut row_ns: Option<f32> = None;
+        let mut row_ew: Option<f32> = None;
+        let mut row_ud: Option<f32> = None;
+        let mut ok = true;
+
+        for (&col, &tok) in cols.iter().zip(toks.iter()) {
+            match col {
+                JmaCol::Time => {
+                    if let Ok(v) = tok.parse::<f64>() {
+                        row_time = Some(v);
+                    } else if let Some(ep) = parse_jma_timestamp(tok) {
+                        row_time = Some(ep);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                JmaCol::Ns | JmaCol::Ew | JmaCol::Ud => {
+                    let Ok(v) = tok.parse::<f64>() else {
+                        ok = false;
+                        break;
+                    };
+                    if !v.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    let gal = (v * unit_to_gal) as f32;
+                    match col {
+                        JmaCol::Ns => row_ns = Some(gal),
+                        JmaCol::Ew => row_ew = Some(gal),
+                        JmaCol::Ud => row_ud = Some(gal),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if let Some(t) = row_time {
+            times.push(t);
+        }
+        if let Some(v) = row_ns {
+            ns.push(v);
+        }
+        if let Some(v) = row_ew {
+            ew.push(v);
+        }
+        if let Some(v) = row_ud {
+            ud.push(v);
+        }
+    }
+
+    if ns.is_empty() && ew.is_empty() && ud.is_empty() {
+        return None;
+    }
+
+    // Derive sample rate from time column if header didn't specify one.
+    if sample_rate.is_none() && times.len() >= 2 {
+        let mut dts: Vec<f64> = times
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .collect();
+        if !dts.is_empty() {
+            dts.sort_by(f64::total_cmp);
+            let med = dts[dts.len() / 2];
+            if med > 0.0 {
+                sample_rate = Some((1.0 / med).round().max(1.0));
+            }
+        }
+    }
+    let rate = sample_rate.unwrap_or(100.0);
+    let base_start = start_epoch.or(origin_epoch).unwrap_or(0.0);
+    let start = match times.first().copied() {
+        Some(t0) if t0 > 1e8 => t0,
+        Some(t0) => base_start + t0,
+        None => base_start,
+    };
+
+    let sta = site_code
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.sta.clone());
+    let net = "JP";
+    let loc = "";
+
+    let mut traces = Vec::with_capacity(3);
+    let mut channels = Vec::with_capacity(3);
+    if !ns.is_empty() {
+        traces.push(Trace::new(
+            Nslc::new(net, &sta, loc, "HNN"),
+            start,
+            rate,
+            ns,
+        ));
+        channels.push(precalibrated_gal_channel(loc, "HNN", rate, 0.0, 0.0));
+    }
+    if !ew.is_empty() {
+        traces.push(Trace::new(
+            Nslc::new(net, &sta, loc, "HNE"),
+            start,
+            rate,
+            ew,
+        ));
+        channels.push(precalibrated_gal_channel(loc, "HNE", rate, 90.0, 0.0));
+    }
+    if !ud.is_empty() {
+        traces.push(Trace::new(
+            Nslc::new(net, &sta, loc, "HNZ"),
+            start,
+            rate,
+            ud,
+        ));
+        channels.push(precalibrated_gal_channel(loc, "HNZ", rate, 0.0, -90.0));
+    }
+
+    let st_lat = lat.or(mesh_lat).unwrap_or(f64::NAN);
+    let st_lon = lon.or(mesh_lon).unwrap_or(f64::NAN);
+    let mut station = Station::new(net, &sta, st_lat, st_lon, elev_m);
+    if let Some(name) = site_name {
+        station.name = name;
+    }
+    station.channels = channels;
+
+    Some(LoadedWaveforms {
+        format: "JMA CSV",
+        traces,
+        stations: vec![station],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// NIED K-NET / KiK-net Official CSV (`#K-NET CSV`)
+// ---------------------------------------------------------------------------
+
+fn try_read_nied_csv(path: &Path, text: &str) -> Option<LoadedWaveforms> {
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    let first = lines.first()?.trim();
+    if first != "#K-NET CSV" {
+        return None;
+    }
+    let fallback = infer_nslc_from_path(path);
+    fn strip_hash(s: &str) -> &str {
+        s.trim().trim_start_matches('#').trim()
+    }
+
+    let mut sta = fallback.sta;
+    let mut lat = f64::NAN;
+    let mut lon = f64::NAN;
+    let mut elev_m = 0.0;
+    let mut rate = 100.0;
+    let mut header_cols: Vec<String> = Vec::new();
+    let mut data_start = 0usize;
+
+    let mut i = 1usize;
+    while i < lines.len() {
+        let cur = strip_hash(lines[i]);
+        if cur.starts_with("Code,Latitude,Longitude") && i + 1 < lines.len() {
+            let vals: Vec<&str> = strip_hash(lines[i + 1]).split(',').map(str::trim).collect();
+            if let Some(code) = vals.first().filter(|s| !s.is_empty()) {
+                sta = code.to_ascii_uppercase();
+            }
+            if let Some(v) = vals.get(1).and_then(|s| s.parse::<f64>().ok()) {
+                lat = v;
+            }
+            if let Some(v) = vals.get(2).and_then(|s| s.parse::<f64>().ok()) {
+                lon = v;
+            }
+            if let Some(v) = vals.last().and_then(|s| s.parse::<f64>().ok()) {
+                elev_m = v;
+            }
+            i += 2;
+            continue;
+        }
+        if cur.eq_ignore_ascii_case("SamplingFrequency(Hz)") && i + 1 < lines.len() {
+            if let Some(v) = first_number(strip_hash(lines[i + 1]))
+                && v > 0.0
+            {
+                rate = v;
+            }
+            i += 2;
+            continue;
+        }
+        if cur.starts_with("Time,RelativeTime") {
+            header_cols = cur.split(',').map(|s| s.trim().to_string()).collect();
+            data_start = i + 1;
+            break;
+        }
+        i += 1;
+    }
+
+    if data_start == 0 || header_cols.len() < 5 {
+        return None;
+    }
+    let n_ch = header_cols.len() - 2; // 3 for K-NET, 6 for KiK-net
+    if n_ch != 3 && n_ch != 6 {
+        return None;
+    }
+
+    let mut start: Option<Epoch> = None;
+    let mut bufs: Vec<Vec<f32>> = vec![Vec::new(); n_ch];
+    for line in &lines[data_start..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() < n_ch + 2 {
+            continue;
+        }
+        if start.is_none() {
+            start = parse_jma_timestamp(parts[0]);
+        }
+        let mut parsed_row = Vec::with_capacity(n_ch);
+        let mut ok = true;
+        for tok in &parts[2..2 + n_ch] {
+            match tok.parse::<f32>() {
+                Ok(v) if v.is_finite() => parsed_row.push(v),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for (buf, v) in bufs.iter_mut().zip(parsed_row) {
+                buf.push(v);
+            }
+        }
+    }
+    if bufs[0].is_empty() {
+        return None;
+    }
+
+    let start_ep = start.unwrap_or(0.0);
+    let net = "JP";
+    let mut traces = Vec::with_capacity(n_ch);
+    let mut channels = Vec::with_capacity(n_ch);
+    let specs: &[(&str, &str, f64, f64)] = if n_ch == 3 {
+        &[
+            ("", "HNN", 0.0, 0.0),
+            ("", "HNE", 90.0, 0.0),
+            ("", "HNZ", 0.0, -90.0),
+        ]
+    } else {
+        // KiK-net: first 3 = borehole ("00"), last 3 = surface ("10")
+        &[
+            ("00", "HNN", 0.0, 0.0),
+            ("00", "HNE", 90.0, 0.0),
+            ("00", "HNZ", 0.0, -90.0),
+            ("10", "HNN", 0.0, 0.0),
+            ("10", "HNE", 90.0, 0.0),
+            ("10", "HNZ", 0.0, -90.0),
+        ]
+    };
+    for ((loc, cha, az, dip), data) in specs.iter().zip(bufs) {
+        traces.push(Trace::new(
+            Nslc::new(net, &sta, loc, cha),
+            start_ep,
+            rate,
+            data,
+        ));
+        channels.push(precalibrated_gal_channel(loc, cha, rate, *az, *dip));
+    }
+
+    let mut station = Station::new(net, &sta, lat, lon, elev_m);
+    station.channels = channels;
+
+    Some(LoadedWaveforms {
+        format: "NIED CSV",
+        traces,
+        stations: vec![station],
+    })
+}
+
+// ---------------------------------------------------------------------------
 // CWA / GDMS / TSMIP TXT & Generic CSV / TSV / Numeric ASCII
 // ---------------------------------------------------------------------------
 
@@ -1421,5 +2198,143 @@ timestamp,TW.KMNB..BHZ
         assert_eq!(loaded.traces[0].nslc, Nslc::new("TW", "KMNB", "", "BHZ"));
         assert!((loaded.traces[0].rate - 20.0).abs() < 1e-3);
         assert_eq!(loaded.traces[0].data, vec![10.5, -20.5, 30.5]);
+    }
+
+    #[test]
+    fn reads_jma_csv_shift_jis_trailing_commas_and_precalibrated_paz() {
+        let utf8_doc = "\
+SITE CODE= 54032 登米市登米町,38.65,141.27,,,,
+ LAT.=   38.6580,,,,,,
+ LON.=  141.2761,,,,,,
+ SAMPLING RATE= 100Hz,,,,,,
+ UNIT  = gal(cm/s/s),,,,,,
+INITIAL TIME = 2021 02 13 23 08 00,,,,,,
+NS,EW,UD,,,,
+0.002,-0.003,0.004,,,,
+1.250,-2.500,0.750,,,,
+-0.500,0.250,-0.125,,,,
+";
+        let (sjis_bytes, _, had_err) = encoding_rs::SHIFT_JIS.encode(utf8_doc);
+        assert!(!had_err, "fixture encodes cleanly as Shift_JIS");
+        // Ensure fixture really is non-UTF-8 Shift_JIS bytes.
+        assert!(std::str::from_utf8(&sjis_bytes).is_err());
+
+        let loaded = read_waveform_file(Path::new("acc20210213000154032.csv"), &sjis_bytes)
+            .expect("jma csv");
+        assert_eq!(loaded.format, "JMA CSV");
+        assert_eq!(loaded.traces.len(), 3);
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("JP", "54032", "", "HNN"));
+        assert_eq!(loaded.traces[1].nslc, Nslc::new("JP", "54032", "", "HNE"));
+        assert_eq!(loaded.traces[2].nslc, Nslc::new("JP", "54032", "", "HNZ"));
+        assert!((loaded.traces[0].rate - 100.0).abs() < 1e-6);
+        // 2021-02-13 23:08:00 JST == 2021-02-13 14:08:00 UTC
+        let expected_utc = Utc
+            .with_ymd_and_hms(2021, 2, 13, 14, 8, 0)
+            .unwrap()
+            .timestamp() as f64;
+        assert!((loaded.traces[0].start - expected_utc).abs() < 1e-6);
+        assert_eq!(loaded.traces[0].data, vec![0.002, 1.25, -0.5]);
+        assert_eq!(loaded.traces[1].data, vec![-0.003, -2.5, 0.25]);
+        assert_eq!(loaded.traces[2].data, vec![0.004, 0.75, -0.125]);
+
+        assert_eq!(loaded.stations.len(), 1);
+        let st = &loaded.stations[0];
+        assert_eq!(st.name, "登米市登米町");
+        assert!((st.lat - 38.6580).abs() < 1e-6);
+        assert!((st.lon - 141.2761).abs() < 1e-6);
+        assert_eq!(st.channels.len(), 3);
+        assert!(st.channels.iter().all(|c| c.paz.is_some()));
+    }
+
+    #[test]
+    fn reads_jma_csv_1995_two_digit_year_3char_code_and_reordered_columns() {
+        let doc = "\
+SITE CODE= 9CF神戸海洋気象台
+LAT.= 34.6883
+LON.= 135.1800
+SAMPLING RATE= 50Hz
+UNIT = gal
+INITIAL TIME = 95 01 17 05 46 30
+EW,UD,NS
+10.0,20.0,30.0
+40.0,50.0,60.0
+";
+        let loaded = read_waveform_file(Path::new("kobe95.csv"), doc.as_bytes()).expect("1995 jma");
+        assert_eq!(loaded.format, "JMA CSV");
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("JP", "9CF", "", "HNN"));
+        assert_eq!(loaded.traces[0].data, vec![30.0, 60.0]);
+        assert_eq!(loaded.traces[1].nslc, Nslc::new("JP", "9CF", "", "HNE"));
+        assert_eq!(loaded.traces[1].data, vec![10.0, 40.0]);
+        assert_eq!(loaded.traces[2].nslc, Nslc::new("JP", "9CF", "", "HNZ"));
+        assert_eq!(loaded.traces[2].data, vec![20.0, 50.0]);
+        assert!((loaded.traces[0].rate - 50.0).abs() < 1e-6);
+        // 1995-01-17 05:46:30 JST == 1995-01-16 20:46:30 UTC
+        let expected_utc = Utc
+            .with_ymd_and_hms(1995, 1, 16, 20, 46, 30)
+            .unwrap()
+            .timestamp() as f64;
+        assert!((loaded.traces[0].start - expected_utc).abs() < 1e-6);
+        assert_eq!(loaded.stations[0].name, "神戸海洋気象台");
+    }
+
+    #[test]
+    fn reads_jma_csv_variant_unit_scaling_time_col_and_extra_headers() {
+        let doc = "\
+\"SITE CODE＝ 93025 能登町宇出津\"
+DATUM= WGS84
+LATITUDE= 37.3022
+LONGITUDE= 137.1489
+ELEV.= 15.0 m
+UNIT= m/s^2
+START TIME= 2024/01/01 16:10:09.50
+MAX. ACC.= 8.12 m/s^2
+TIME,N-S,E-W,U-D
+0.00,0.10,-0.20,0.05
+0.01,0.30,-0.40,0.15
+0.02,0.50,-0.60,0.25
+";
+        let loaded =
+            read_waveform_file(Path::new("noto2024.csv"), doc.as_bytes()).expect("noto jma");
+        assert_eq!(loaded.format, "JMA CSV");
+        // Sample rate inferred from TIME column (dt = 0.01 s -> 100 Hz)
+        assert!((loaded.traces[0].rate - 100.0).abs() < 1e-6);
+        // Unit m/s^2 converted to gal (* 100)
+        assert!((loaded.traces[0].data[0] - 10.0).abs() < 1e-4);
+        assert!((loaded.traces[1].data[1] - (-40.0)).abs() < 1e-4);
+        assert!((loaded.traces[2].data[2] - 25.0).abs() < 1e-4);
+        assert_eq!(loaded.stations[0].name, "能登町宇出津");
+    }
+
+    #[test]
+    fn reads_nied_knet_and_kiknet_csv() {
+        let knet = "\
+#K-NET CSV
+#Event
+#OriginTime,Latitude,Longitude,Depth(km),Magnitude
+#2026/07/28 16:27:00,32.70,130.70,10,5.5
+#Station
+#Code,Latitude,Longitude,Height(m)
+#KMM006,32.79,130.74,23
+#Record
+#SamplingFrequency(Hz)
+#100
+#DurationTime(s)
+#30
+#Offset
+#NS,EW,UD
+#0.0,0.0,0.0
+#Time,RelativeTime(s),NS(gal),EW(gal),UD(gal)
+2026/07/28 16:27:03.00,0.00,1.5,-2.5,0.5
+2026/07/28 16:27:03.01,0.01,3.0,-4.0,1.0
+";
+        let loaded =
+            read_waveform_file(Path::new("KMM006.csv"), knet.as_bytes()).expect("nied knet");
+        assert_eq!(loaded.format, "NIED CSV");
+        assert_eq!(loaded.traces.len(), 3);
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("JP", "KMM006", "", "HNN"));
+        assert_eq!(loaded.traces[0].data, vec![1.5, 3.0]);
+        assert_eq!(loaded.stations.len(), 1);
+        assert!((loaded.stations[0].lat - 32.79).abs() < 1e-6);
+        assert!(loaded.stations[0].channels.iter().all(|c| c.paz.is_some()));
     }
 }

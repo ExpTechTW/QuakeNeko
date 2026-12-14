@@ -672,6 +672,201 @@ export interface DrawReport {
  * The only door to the engine. The page and the canvas talk to this,
  * never to Tauri directly.
  */
+export type CalibrationMode = "auto" | "gdms"
+
+export interface ResponseImportStats {
+  files_scanned: number
+  added: number
+  replaced: number
+  errors: string[]
+}
+
+export interface ResponseInventorySummary {
+  db_path: string
+  station_count: number
+  channel_count: number
+  epoch_count: number
+  formats: string[]
+  last_import: ResponseImportStats | null
+}
+
+export interface ResponseEpochEntry {
+  net: string
+  sta: string
+  loc: string
+  cha: string
+  start_ms: number
+  start: number
+  end: number | null
+  format: string
+  source_file: string
+  stage_count: number
+  sensitivity: number | null
+  input_units: string
+}
+
+export interface ResponseEpochSpan {
+  start: number
+  end: number | null
+  source_file: string
+  format: string
+}
+
+export interface ComponentCalibrationInfo {
+  axis: string
+  nslc: string
+  status: string
+  calibrated: boolean
+  source_file: string
+  format: string
+  input_units: string
+  sensitivity: number | null
+  stage_count: number
+  epoch_start: number | null
+  epoch_end: number | null
+  pre_filt: [number, number, number, number]
+  water_level_db: number
+  available_epochs: ResponseEpochSpan[]
+  note: string
+}
+
+export interface AxisPeaks {
+  ew: number
+  ns: number
+  ud: number
+}
+
+export interface TierDuration {
+  level: string
+  cwa_s: number
+  jma_s: number
+}
+
+export interface GroundMotionAnalysis {
+  sample_rate: number
+  duration_s: number
+  sample_count: number
+  triaxial: boolean
+  cwa: {
+    intensity: number
+    class_label: string
+    pga_gal: number
+    pgv_cm_s: number
+    pgd_cm: number
+    pga_time_s: number
+    pgv_time_s: number
+    pgd_time_s: number
+    max_acc: AxisPeaks
+    max_vel: AxisPeaks
+    max_disp: AxisPeaks
+    uses_pgv: boolean
+  }
+  jma: {
+    intensity: number
+    class_label: string
+    feature_acc_gal: number
+    pga_gal: number
+    pgv_cm_s: number
+    pgd_cm: number
+    max_acc: AxisPeaks
+    max_vel: AxisPeaks
+    max_disp: AxisPeaks
+  }
+  lpgm: {
+    max_sva_cm_s: number
+    class_level: number
+    periods_s: number[]
+    sva_cm_s: number[]
+    sva_by_band: number[]
+    class_by_band: number[]
+  }
+  csis: {
+    available: boolean
+    intensity: number
+    level: number
+    roman: string
+    pga_m_s2: number
+    pgv_m_s: number
+    max_acc_m_s2: AxisPeaks
+    max_vel_m_s: AxisPeaks
+  }
+  nied: {
+    pga_gal: number
+    pgv_cm_s: number
+    max_acc: AxisPeaks
+    max_vel: AxisPeaks
+  }
+  mmi: {
+    intensity: number
+    level: number
+    roman: string
+    from_pga: number
+    from_pgv: number
+  }
+  durations: TierDuration[]
+  engineering: {
+    arias_total_m_s: number
+    arias_axis_m_s: AxisPeaks
+    cav_cm_s: number
+    cav_g_s: number
+    cav_axis_cm_s: AxisPeaks
+    d_5_95_s: number
+    t_5_s: number
+    t_75_s: number
+    t_95_s: number
+    d_5_75_s: number
+    bracketed_5gal_s: number
+    bracketed_005g_s: number
+    rms_acc_gal: number
+    dominant_freq_hz: AxisPeaks
+    hvsr_f0_hz: number | null
+    hvsr_a0: number | null
+  }
+  acc_plot: { t_s: number[]; ns: number[]; ew: number[]; ud: number[] }
+  vel_plot: { t_s: number[]; ns: number[]; ew: number[]; ud: number[] }
+  disp_plot: { t_s: number[]; ns: number[]; ew: number[]; ud: number[] }
+  pga_plot: { t_s: number[]; values: number[] }
+  pgv_plot: { t_s: number[]; values: number[] }
+  jma_rt_plot: { t_s: number[]; values: number[] }
+  husid_plot: { t_s: number[]; values: number[] }
+  fourier: {
+    freq_hz: number[]
+    ns: number[]
+    ew: number[]
+    ud: number[]
+    hvsr: number[]
+  }
+  response_spectra: {
+    periods_s: number[]
+    sv_ns: number[]
+    sv_ew: number[]
+    sv_ud: number[]
+    sv_h: number[]
+    sa_ns_gal: number[]
+    sa_ew_gal: number[]
+    sa_ud_gal: number[]
+    sa_h_gal: number[]
+  }
+}
+
+export interface ChannelAnalysisReport {
+  requested_nslc: string
+  net: string
+  sta: string
+  loc: string
+  band: string
+  station_name: string
+  lat: number | null
+  lon: number | null
+  start_epoch: number
+  end_epoch: number
+  calibration_mode: CalibrationMode
+  calibrated: boolean
+  warnings: string[]
+  components: ComponentCalibrationInfo[]
+  analysis: GroundMotionAnalysis | null
+}
+
 export type ReportTheme = "dark" | "light"
 
 /** One station advertised by connected SeedLink servers (`INFO STREAMS`). */
@@ -714,10 +909,33 @@ export interface EngineClient {
     tzOffsetSecs: number,
     defaultName?: string
   ): Promise<string | null>
+  savePngBytes(
+    pngBase64: string,
+    defaultName?: string
+  ): Promise<string | null>
   logDir(): Promise<string | null>
   openLogDir(): Promise<void>
   openLogWindow(): Promise<void>
   openHelicorderWindow(nslc?: string): Promise<void>
+  openAnalysisWindow(nslc: string, t0?: number, t1?: number): Promise<void>
+  analyzeChannel(
+    nslc: string,
+    opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
+  ): Promise<ChannelAnalysisReport>
+  openResponsesDir(): Promise<void>
+  getResponsesSummary(): Promise<ResponseInventorySummary>
+  importResponseFiles(paths: string[]): Promise<ResponseInventorySummary>
+  pickAndImportResponseFiles(): Promise<ResponseInventorySummary | null>
+  pickAndImportResponseFolders(): Promise<ResponseInventorySummary | null>
+  queryResponses(filter?: string, limit?: number): Promise<ResponseEpochEntry[]>
+  deleteResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary>
+  clearResponses(): Promise<ResponseInventorySummary>
   openManualWindow(opts?: {
     tab?: "history" | "file"
     t0?: number
@@ -865,6 +1083,16 @@ export class TauriEngine implements EngineClient {
     })
   }
 
+  savePngBytes(
+    pngBase64: string,
+    defaultName?: string
+  ): Promise<string | null> {
+    return invoke("save_png_bytes", {
+      pngBase64,
+      defaultName: defaultName ?? null,
+    })
+  }
+
   logDir(): Promise<string | null> {
     return invoke("log_dir")
   }
@@ -879,6 +1107,77 @@ export class TauriEngine implements EngineClient {
 
   async openHelicorderWindow(nslc?: string): Promise<void> {
     await invoke("open_helicorder_window", { nslc: nslc ?? null })
+  }
+
+  async openAnalysisWindow(
+    nslc: string,
+    t0?: number,
+    t1?: number
+  ): Promise<void> {
+    await invoke("open_analysis_window", {
+      nslc,
+      t0: t0 ?? null,
+      t1: t1 ?? null,
+    })
+  }
+
+  analyzeChannel(
+    nslc: string,
+    opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
+  ): Promise<ChannelAnalysisReport> {
+    return invoke("analyze_channel", {
+      nslc,
+      t0: opts?.t0 ?? null,
+      t1: opts?.t1 ?? null,
+      calibration: opts?.calibration ?? "auto",
+    })
+  }
+
+  openResponsesDir(): Promise<void> {
+    return invoke("open_responses_dir")
+  }
+
+  getResponsesSummary(): Promise<ResponseInventorySummary> {
+    return invoke("get_responses_summary")
+  }
+
+  importResponseFiles(paths: string[]): Promise<ResponseInventorySummary> {
+    return invoke("import_response_files", { paths })
+  }
+
+  pickAndImportResponseFiles(): Promise<ResponseInventorySummary | null> {
+    return invoke("pick_and_import_response_files")
+  }
+
+  pickAndImportResponseFolders(): Promise<ResponseInventorySummary | null> {
+    return invoke("pick_and_import_response_folders")
+  }
+
+  queryResponses(
+    filter = "",
+    limit = 100
+  ): Promise<ResponseEpochEntry[]> {
+    return invoke("query_responses", { filter, limit })
+  }
+
+  deleteResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary> {
+    return invoke("delete_response_epoch", {
+      net,
+      sta,
+      loc,
+      cha,
+      startMs,
+    })
+  }
+
+  clearResponses(): Promise<ResponseInventorySummary> {
+    return invoke("clear_responses")
   }
 
   async openManualWindow(opts?: {
@@ -1095,6 +1394,13 @@ export class MockEngine implements EngineClient {
     return Promise.resolve(defaultName ?? "quakeneko-report.png")
   }
 
+  savePngBytes(
+    _pngBase64: string,
+    defaultName?: string
+  ): Promise<string | null> {
+    return Promise.resolve(defaultName ?? "quakeneko-analysis.png")
+  }
+
   logDir(): Promise<string | null> {
     return Promise.resolve(this.mockLogDir)
   }
@@ -1111,6 +1417,69 @@ export class MockEngine implements EngineClient {
 
   openHelicorderWindow(_nslc?: string): Promise<void> {
     return Promise.resolve()
+  }
+
+  openAnalysisWindow(
+    _nslc: string,
+    _t0?: number,
+    _t1?: number
+  ): Promise<void> {
+    return Promise.resolve()
+  }
+
+  analyzeChannel(
+    _nslc: string,
+    _opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
+  ): Promise<ChannelAnalysisReport> {
+    return Promise.reject(new Error("analyzeChannel not available in fake engine"))
+  }
+
+  openResponsesDir(): Promise<void> {
+    return Promise.resolve()
+  }
+
+  getResponsesSummary(): Promise<ResponseInventorySummary> {
+    return Promise.resolve({
+      db_path: "",
+      station_count: 0,
+      channel_count: 0,
+      epoch_count: 0,
+      formats: [],
+      last_import: null,
+    })
+  }
+
+  importResponseFiles(_paths: string[]): Promise<ResponseInventorySummary> {
+    return this.getResponsesSummary()
+  }
+
+  pickAndImportResponseFiles(): Promise<ResponseInventorySummary | null> {
+    return Promise.resolve(null)
+  }
+
+  pickAndImportResponseFolders(): Promise<ResponseInventorySummary | null> {
+    return Promise.resolve(null)
+  }
+
+  queryResponses(
+    _filter?: string,
+    _limit?: number
+  ): Promise<ResponseEpochEntry[]> {
+    return Promise.resolve([])
+  }
+
+  deleteResponseEpoch(
+    _net: string,
+    _sta: string,
+    _loc: string,
+    _cha: string,
+    _startMs: number
+  ): Promise<ResponseInventorySummary> {
+    return this.getResponsesSummary()
+  }
+
+  clearResponses(): Promise<ResponseInventorySummary> {
+    return this.getResponsesSummary()
   }
 
   openManualWindow(_opts?: {

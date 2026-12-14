@@ -1201,7 +1201,9 @@ export function ChannelSettingsPopover({
             className={cn(POPUP, "w-80 p-3")}
             data-channel-settings-menu={nslc}
             data-channel-spectro-db-menu={nslc}
+            onPointerDown={(ev) => ev.stopPropagation()}
             onClick={(ev) => ev.stopPropagation()}
+            onDoubleClick={(ev) => ev.stopPropagation()}
           >
             {/* Header */}
             <div className="flex items-start justify-between gap-2 border-b pb-2">

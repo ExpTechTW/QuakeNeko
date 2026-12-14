@@ -1,6 +1,7 @@
 import { ContextMenu } from "@base-ui/react/context-menu"
 
 import type { Station } from "@/engine/client.ts"
+import { fill } from "@/i18n/index.ts"
 import {
   useActions,
   useEngine,
@@ -10,35 +11,92 @@ import {
 } from "@/state/provider.tsx"
 import {
   channelsOf,
+  instrumentsOf,
   stationId,
   threeComponentsOf,
   verticalsOf,
+  type Instrument,
 } from "./channels.ts"
 import { MENU_ITEM, MENU_LABEL, MENU_SEPARATOR } from "./menu.ts"
 
+export interface StationMenuTarget {
+  station: Station
+  instrument?: Instrument
+  channel?: string
+}
+
+function preferredNslcOf(inst: Instrument): string | undefined {
+  return (
+    inst.components.find((c) => c.code === "Z")?.nslc ?? inst.components[0]?.nslc
+  )
+}
+
 /**
- * The station menu (DESIGN.md: 加入垂直分量, 加入三分量, 全部移除, 在連續記錄圖顯示,
- * 在地圖上顯示). The Channels tree uses it; the map reuses it.
+ * Context menu for a station, an instrument group (e.g. `00 EH` vs `00 EN`),
+ * or an individual component chip. The Channels tree and Map share it.
  */
-export function StationMenuItems({ station }: { station: Station }) {
+export function StationMenuItems({
+  station,
+  instrument,
+  channel,
+}: StationMenuTarget) {
   const { t } = useLocale()
   const actions = useActions()
   const engine = useEngine()
   const rows = useWorkspace((state) => state.rows)
   const isLive = useSessionSelector((state) => state.sources.length > 0)
-  const verticals = verticalsOf(station)
-  const three = threeComponentsOf(station)
-  const all = channelsOf(station)
+  const allInstruments = instrumentsOf(station)
+
+  // Scope add/remove-row actions to the right-clicked instrument when present.
+  const instNslcs = instrument
+    ? instrument.components.map((c) => c.nslc)
+    : null
+  const instVertical = instrument
+    ? instrument.components.filter((c) => c.code === "Z").map((c) => c.nslc)
+    : null
+
+  const verticals = instVertical ?? verticalsOf(station)
+  const three = instNslcs ?? threeComponentsOf(station)
+  const scopedAll = instNslcs ?? channelsOf(station)
+  const stationAll = channelsOf(station)
   const shown = rows
-    .filter((row) => all.includes(row.nslc))
+    .filter((row) => scopedAll.includes(row.nslc))
+    .map((row) => row.nslc)
+  const stationShown = rows
+    .filter((row) => stationAll.includes(row.nslc))
     .map((row) => row.nslc)
   const located =
     typeof station.lat === "number" && typeof station.lon === "number"
+
+  const targetAnalysisNslc =
+    channel ??
+    (instrument ? preferredNslcOf(instrument) : undefined) ??
+    verticals[0] ??
+    stationAll[0]
+
+  const multiInstrumentAtStation = !instrument && allInstruments.length > 1
+
+  const removeFromWorkspace = (nslcs: string[], shownToDrop: string[]) => {
+    void engine
+      .unsubscribeChannels(nslcs)
+      .then(() => {
+        if (shownToDrop.length > 0) {
+          actions.removeRows(shownToDrop)
+        }
+      })
+      .catch(() => undefined)
+  }
+
   return (
     <>
       <div className={MENU_LABEL}>
-        <span className="font-mono">{stationId(station)}</span>
-        {station.name ? ` ${station.name}` : ""}
+        <span className="font-mono">
+          {channel ??
+            (instrument
+              ? `${stationId(station)} · ${instrument.label}`
+              : stationId(station))}
+        </span>
+        {!channel && !instrument && station.name ? ` ${station.name}` : ""}
       </div>
       <ContextMenu.Item
         data-menu="add-vertical"
@@ -65,14 +123,52 @@ export function StationMenuItems({ station }: { station: Station }) {
         {t("station.remove_all")}
       </ContextMenu.Item>
       <ContextMenu.Separator className={MENU_SEPARATOR} />
+      {multiInstrumentAtStation ? (
+        allInstruments.map((inst) => {
+          const nslc = preferredNslcOf(inst)
+          return (
+            <ContextMenu.Item
+              key={`${inst.loc}.${inst.band}`}
+              data-menu={`analysis-${inst.loc}-${inst.band}`}
+              className={MENU_ITEM}
+              disabled={!nslc}
+              onClick={() => {
+                if (nslc) {
+                  void engine.openAnalysisWindow(nslc).catch(() => undefined)
+                }
+              }}
+            >
+              {fill(t("station.open_analysis_band"), { band: inst.label })}
+            </ContextMenu.Item>
+          )
+        })
+      ) : (
+        <ContextMenu.Item
+          data-menu="analysis"
+          className={MENU_ITEM}
+          disabled={!targetAnalysisNslc}
+          onClick={() => {
+            if (targetAnalysisNslc) {
+              void engine
+                .openAnalysisWindow(targetAnalysisNslc)
+                .catch(() => undefined)
+            }
+          }}
+        >
+          {instrument
+            ? fill(t("station.open_analysis_band"), { band: instrument.label })
+            : t("wave.open_analysis")}
+        </ContextMenu.Item>
+      )}
       <ContextMenu.Item
         data-menu="helicorder"
         className={MENU_ITEM}
-        disabled={all.length === 0}
+        disabled={!targetAnalysisNslc}
         onClick={() => {
-          const nslc = verticals[0] ?? all[0]
-          if (nslc) {
-            void engine.openHelicorderWindow(nslc).catch(() => undefined)
+          if (targetAnalysisNslc) {
+            void engine
+              .openHelicorderWindow(targetAnalysisNslc)
+              .catch(() => undefined)
           }
         }}
       >
@@ -89,24 +185,29 @@ export function StationMenuItems({ station }: { station: Station }) {
       >
         {t("station.show_map")}
       </ContextMenu.Item>
-      {isLive && all.length > 0 ? (
+      {stationAll.length > 0 ? (
         <>
           <ContextMenu.Separator className={MENU_SEPARATOR} />
+          {instrument && instNslcs && allInstruments.length > 1 ? (
+            <ContextMenu.Item
+              data-menu="remove-instrument"
+              className={MENU_ITEM}
+              onClick={() => removeFromWorkspace(instNslcs, shown)}
+            >
+              {fill(
+                isLive
+                  ? t("station.unsubscribe_band")
+                  : t("station.remove_imported_band"),
+                { band: instrument.label }
+              )}
+            </ContextMenu.Item>
+          ) : null}
           <ContextMenu.Item
             data-menu="unsubscribe"
             className={MENU_ITEM}
-            onClick={() => {
-              void engine
-                .unsubscribeChannels(all)
-                .then(() => {
-                  if (shown.length > 0) {
-                    actions.removeRows(shown)
-                  }
-                })
-                .catch(() => undefined)
-            }}
+            onClick={() => removeFromWorkspace(stationAll, stationShown)}
           >
-            {t("station.unsubscribe")}
+            {isLive ? t("station.unsubscribe") : t("station.remove_imported")}
           </ContextMenu.Item>
         </>
       ) : null}

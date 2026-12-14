@@ -2103,6 +2103,29 @@ impl EngineHandle {
             .map_err(|_| "available stations query timed out".to_string())
     }
 
+    /// Runs comprehensive ground-motion & multi-country intensity analysis on
+    /// `nslc` (plus its sibling 3-component channels when buffered in memory).
+    pub fn analyze_channel(
+        &self,
+        nslc: Nslc,
+        t0: Option<Epoch>,
+        t1: Option<Epoch>,
+        calibration: crate::channel_analysis::CalibrationMode,
+    ) -> Result<crate::channel_analysis::ChannelAnalysisReport, String> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(Msg::AnalyzeChannel {
+                nslc,
+                t0,
+                t1,
+                calibration,
+                reply,
+            })
+            .map_err(|_| "engine has stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "channel analysis timed out".to_string())?
+    }
+
     pub fn shutdown(&self) {
         let (ack, _rx) = bounded(1);
         let _ = self.tx.send(Msg::Cmd(EngineCommand::Shutdown, ack));
@@ -2272,6 +2295,13 @@ enum Msg {
     },
     ListAvailableStations {
         reply: Sender<Vec<AvailableServerStation>>,
+    },
+    AnalyzeChannel {
+        nslc: Nslc,
+        t0: Option<Epoch>,
+        t1: Option<Epoch>,
+        calibration: crate::channel_analysis::CalibrationMode,
+        reply: Sender<Result<crate::channel_analysis::ChannelAnalysisReport, String>>,
     },
 }
 
@@ -3611,6 +3641,23 @@ impl Actor {
             Msg::ListAvailableStations { reply } => {
                 let _ = reply.send(self.list_available_stations());
             }
+            Msg::AnalyzeChannel {
+                nslc,
+                t0,
+                t1,
+                calibration,
+                reply,
+            } => {
+                let res = crate::channel_analysis::analyze_channel_from_store(
+                    &self.store,
+                    &self.stations,
+                    &nslc,
+                    t0,
+                    t1,
+                    calibration,
+                );
+                let _ = reply.send(res);
+            }
         }
     }
 
@@ -4651,7 +4698,38 @@ impl Actor {
     }
 
     fn unsubscribe(&mut self, nslcs: &[Nslc]) {
+        if nslcs.is_empty() {
+            return;
+        }
         if self.sources.is_empty() {
+            if !self.offline_mode {
+                return;
+            }
+            let before = self.subscribed.len();
+            self.subscribed.retain(|n| !nslcs.contains(n));
+            if self.subscribed.len() == before {
+                return;
+            }
+            for n in nslcs {
+                self.store.remove(n);
+            }
+            for st in &mut self.stations {
+                st.channels.retain(|ch| {
+                    let n = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
+                    !nslcs.contains(&n)
+                });
+            }
+            self.stations.retain(|st| !st.channels.is_empty());
+            if self.subscribed.is_empty() {
+                self.offline_files.clear();
+                self.offline_span = None;
+                self.offline_traces = 0;
+            }
+            self.coverage_dirty = true;
+            self.emit(EngineEvent::StationsUpdated {
+                stations: self.stations.clone(),
+            });
+            self.emit_frames();
             return;
         }
         let mut changed_indices = Vec::new();
@@ -8701,12 +8779,20 @@ fn build_offline_stations(
             .iter()
             .any(|c| c.loc == nslc.loc && c.cha == nslc.cha)
         {
-            entry.channels.push(ChannelInfo {
-                loc: nslc.loc.clone(),
-                cha: nslc.cha.clone(),
-                rate,
-                ..ChannelInfo::default()
-            });
+            let hinted_ch = hints
+                .iter()
+                .filter(|s| s.id == sid)
+                .flat_map(|s| s.channels.iter())
+                .find(|c| c.loc == nslc.loc && c.cha == nslc.cha)
+                .cloned();
+            entry
+                .channels
+                .push(hinted_ch.unwrap_or_else(|| ChannelInfo {
+                    loc: nslc.loc.clone(),
+                    cha: nslc.cha.clone(),
+                    rate,
+                    ..ChannelInfo::default()
+                }));
         }
     }
     by_sta.into_values().collect()

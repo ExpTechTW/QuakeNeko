@@ -1,0 +1,1483 @@
+//! Multi-country seismic intensity and strong-motion engineering analysis.
+//!
+//! Implements:
+//! - Taiwan CWA 2020 seismic intensity (causal 10 Hz LPF / 0.075 Hz HPF,
+//!   official PGA/PGV lookup table, continuous reference intensity, per-tier durations)
+//! - Japan JMA seismic intensity (FFT `FL·FH·FF` filter, 0.3 s cumulative
+//!   threshold, realtime intensity curve, official JMA displacement recurrence)
+//! - Japan JMA Long-Period Ground Motion (LPGM, classes 0–4 across 1.6–7.8 s)
+//! - China CSIS (GB/T 17742-2020 strict minimum-phase 0.1–10 Hz bandpass)
+//! - Japan NIED (unfiltered PGA + zero-phase Butterworth HPF PGV)
+//! - USGS Modified Mercalli Intensity (Worden et al. 2012)
+//! - Fourier Amplitude Spectrum (0.4 Hz Parzen smoothing), Response Spectra
+//!   (`Sv` & `Sa`, h = 5%, Nigam-Jennings SDOF), HVSR (Nakamura H/V ratio),
+//!   Arias Intensity, Husid cumulative energy curve, `D_5-95` / `D_5-75`, CAV,
+//!   and bracketed durations.
+
+use std::f64::consts::PI;
+
+use num_complex::Complex64;
+use serde::Serialize;
+
+use crate::butter::{Band, Sos, butter};
+use crate::calculus::cumulative_trapezoid;
+use crate::detrend::demean;
+use crate::filter::{sosfilt, sosfiltfilt};
+use crate::spectrum::{irfft, rfft};
+
+/// Standard gravity in `cm/s²` (`gal`).
+const G_GAL: f64 = 980.665;
+
+/// Intensity class labels shared by CWA and JMA (`0`..`7`).
+pub const INTENSITY_LEVELS: [&str; 10] = ["0", "1", "2", "3", "4", "5-", "5+", "6-", "6+", "7"];
+
+/// CWA 2020 PGA lower bounds (gal) for classes `1`..`7`.
+pub const CWA_PGA_BOUNDS: [f64; 9] = [0.8, 2.5, 8.0, 25.0, 80.0, 140.0, 250.0, 440.0, 800.0];
+/// CWA 2020 PGV lower bounds (cm/s) for classes `1`..`7`.
+pub const CWA_PGV_BOUNDS: [f64; 9] = [0.2, 0.7, 1.9, 5.7, 15.0, 30.0, 50.0, 80.0, 140.0];
+/// JMA continuous intensity lower bounds for classes `0`..`7`.
+pub const JMA_LOWER_BOUNDS: [f64; 10] = [0.0, 0.5, 1.5, 2.5, 3.5, 4.5, 5.0, 5.5, 6.0, 6.5];
+
+/// LPGM 32-period index ranges for 1s..7s period bands.
+const LPGM_BANDS: [(usize, usize); 7] = [
+    (0, 2),
+    (2, 7),
+    (7, 12),
+    (12, 17),
+    (17, 22),
+    (22, 27),
+    (27, 32),
+];
+
+/// Peak absolute value per axis (`EW`, `NS`, `UD`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct AxisPeaks {
+    pub ew: f64,
+    pub ns: f64,
+    pub ud: f64,
+}
+
+/// Duration (seconds) spent at or above each intensity level (`0`..`7`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TierDuration {
+    pub level: String,
+    pub cwa_s: f64,
+    pub jma_s: f64,
+}
+
+/// Taiwan CWA 2020 analysis result.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CwaAnalysis {
+    pub intensity: f64,
+    pub class_label: String,
+    pub pga_gal: f64,
+    pub pgv_cm_s: f64,
+    pub pgd_cm: f64,
+    pub pga_time_s: f64,
+    pub pgv_time_s: f64,
+    pub pgd_time_s: f64,
+    pub max_acc: AxisPeaks,
+    pub max_vel: AxisPeaks,
+    pub max_disp: AxisPeaks,
+    /// True when PGA >= 80 gal (tier determined by PGV table).
+    pub uses_pgv: bool,
+}
+
+/// Japan JMA analysis result.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct JmaAnalysis {
+    pub intensity: f64,
+    pub class_label: String,
+    pub feature_acc_gal: f64,
+    pub pga_gal: f64,
+    pub pgv_cm_s: f64,
+    pub pgd_cm: f64,
+    pub max_acc: AxisPeaks,
+    pub max_vel: AxisPeaks,
+    pub max_disp: AxisPeaks,
+}
+
+/// Japan JMA Long-Period Ground Motion (LPGM, 1.6–7.8 s) result.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LpgmAnalysis {
+    pub max_sva_cm_s: f64,
+    pub class_level: u8,
+    pub periods_s: Vec<f64>,
+    pub sva_cm_s: Vec<f64>,
+    /// Maximum `Sva` (cm/s) for 1s, 2s, ..., 7s period bands.
+    pub sva_by_band: [f64; 7],
+    /// LPGM class (`0`..`4`) for 1s, 2s, ..., 7s period bands.
+    pub class_by_band: [u8; 7],
+}
+
+/// China CSIS (GB/T 17742-2020) result.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CsisAnalysis {
+    pub available: bool,
+    pub intensity: f64,
+    pub level: u8,
+    pub roman: String,
+    pub pga_m_s2: f64,
+    pub pgv_m_s: f64,
+    pub max_acc_m_s2: AxisPeaks,
+    pub max_vel_m_s: AxisPeaks,
+}
+
+/// Japan NIED (K-NET / KiK-net) result.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NiedAnalysis {
+    pub pga_gal: f64,
+    pub pgv_cm_s: f64,
+    pub max_acc: AxisPeaks,
+    pub max_vel: AxisPeaks,
+}
+
+/// USGS Modified Mercalli Intensity (Worden et al. 2012) result.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MmiAnalysis {
+    pub intensity: f64,
+    pub level: u8,
+    pub roman: String,
+    pub from_pga: f64,
+    pub from_pgv: f64,
+}
+
+/// Engineering ground-motion intensity & duration parameters.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EngineeringMetrics {
+    /// Arias Intensity `I_a` (m/s) per axis and total 3D sum.
+    pub arias_total_m_s: f64,
+    pub arias_axis_m_s: AxisPeaks,
+    /// Cumulative Absolute Velocity `CAV` (cm/s) for 3D vector and per axis.
+    pub cav_cm_s: f64,
+    pub cav_g_s: f64,
+    pub cav_axis_cm_s: AxisPeaks,
+    /// Trifunac-Brady significant duration `D_5-95` (s) and start/end offsets.
+    pub d_5_95_s: f64,
+    pub t_5_s: f64,
+    pub t_75_s: f64,
+    pub t_95_s: f64,
+    /// Significant duration `D_5-75` (s).
+    pub d_5_75_s: f64,
+    /// Bracketed duration (s) where vector acceleration >= 5 gal and >= 0.05g.
+    pub bracketed_5gal_s: f64,
+    pub bracketed_005g_s: f64,
+    /// RMS acceleration (gal) across `D_5-95`.
+    pub rms_acc_gal: f64,
+    /// Dominant Fourier frequency (Hz) per axis.
+    pub dominant_freq_hz: AxisPeaks,
+    /// HVSR site resonance frequency `f0` (Hz) and peak H/V ratio `A0`.
+    pub hvsr_f0_hz: Option<f64>,
+    pub hvsr_a0: Option<f64>,
+}
+
+/// Compact downsampled time series for fast canvas plotting.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlotSeries {
+    pub t_s: Vec<f64>,
+    pub ns: Vec<f64>,
+    pub ew: Vec<f64>,
+    pub ud: Vec<f64>,
+}
+
+/// Compact single-curve time series for PGA / PGV / JMA realtime / Husid plots.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ScalarSeries {
+    pub t_s: Vec<f64>,
+    pub values: Vec<f64>,
+}
+
+/// Fourier amplitude spectrum (0.4 Hz Parzen smoothed) + HVSR.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FourierData {
+    pub freq_hz: Vec<f64>,
+    pub ns: Vec<f64>,
+    pub ew: Vec<f64>,
+    pub ud: Vec<f64>,
+    pub hvsr: Vec<f64>,
+}
+
+/// Response spectra (`h = 5%`, `0.05`–`20 s`) for relative velocity `Sv` & pseudo-acceleration `Sa`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ResponseSpectraData {
+    pub periods_s: Vec<f64>,
+    pub sv_ns: Vec<f64>,
+    pub sv_ew: Vec<f64>,
+    pub sv_ud: Vec<f64>,
+    pub sv_h: Vec<f64>,
+    pub sa_ns_gal: Vec<f64>,
+    pub sa_ew_gal: Vec<f64>,
+    pub sa_ud_gal: Vec<f64>,
+    pub sa_h_gal: Vec<f64>,
+}
+
+/// Complete scientific analysis payload computed from calibrated acceleration (`gal`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GroundMotionAnalysis {
+    pub sample_rate: f64,
+    pub duration_s: f64,
+    pub sample_count: usize,
+    pub triaxial: bool,
+    pub cwa: CwaAnalysis,
+    pub jma: JmaAnalysis,
+    pub lpgm: LpgmAnalysis,
+    pub csis: CsisAnalysis,
+    pub nied: NiedAnalysis,
+    pub mmi: MmiAnalysis,
+    pub durations: Vec<TierDuration>,
+    pub engineering: EngineeringMetrics,
+    pub acc_plot: PlotSeries,
+    pub vel_plot: PlotSeries,
+    pub disp_plot: PlotSeries,
+    pub pga_plot: ScalarSeries,
+    pub pgv_plot: ScalarSeries,
+    pub jma_rt_plot: ScalarSeries,
+    pub husid_plot: ScalarSeries,
+    pub fourier: FourierData,
+    pub response_spectra: ResponseSpectraData,
+}
+
+fn cwa_table_index(value: f64, bounds: &[f64; 9]) -> usize {
+    let mut idx = 0;
+    for &b in bounds {
+        if value >= b {
+            idx += 1;
+        }
+    }
+    idx
+}
+
+/// Official Taiwan CWA 2020 seismic intensity class (`0`..`7`).
+pub fn cwa_class(pga_gal: f64, pgv_cm_s: f64) -> &'static str {
+    if pga_gal <= 0.0 || !pga_gal.is_finite() {
+        return INTENSITY_LEVELS[0];
+    }
+    let i_pga = cwa_table_index(pga_gal, &CWA_PGA_BOUNDS);
+    if i_pga < 5 {
+        return INTENSITY_LEVELS[i_pga];
+    }
+    let i_pgv = if pgv_cm_s > 0.0 {
+        cwa_table_index(pgv_cm_s, &CWA_PGV_BOUNDS)
+    } else {
+        0
+    };
+    INTENSITY_LEVELS[i_pgv.max(4)]
+}
+
+/// Taiwan CWA continuous reference intensity (matching `intensity-converter-web`).
+pub fn cwa_intensity(pga_gal: f64, pgv_cm_s: f64) -> f64 {
+    if pga_gal <= 0.0 || !pga_gal.is_finite() {
+        return 0.0;
+    }
+    if cwa_table_index(pga_gal, &CWA_PGA_BOUNDS) >= 5 {
+        if pgv_cm_s > 0.0 {
+            let i_pgv = 2.14 * pgv_cm_s.log10() + 1.89;
+            return if i_pgv >= 4.5 { i_pgv } else { 4.4 };
+        }
+        return 4.4;
+    }
+    (2.0 * pga_gal.log10() + 0.7).max(0.0)
+}
+
+/// JMA intensity class (round to 2 decimals, floor to 1 decimal, then classify).
+pub fn jma_class(intensity: f64) -> &'static str {
+    let rounded = (intensity * 100.0).round() / 100.0;
+    let floored = (rounded * 10.0).floor() / 10.0;
+    for k in (1..JMA_LOWER_BOUNDS.len()).rev() {
+        if floored >= JMA_LOWER_BOUNDS[k] {
+            return INTENSITY_LEVELS[k];
+        }
+    }
+    INTENSITY_LEVELS[0]
+}
+
+/// JMA LPGM class (`0`..`4`) from absolute velocity response `Sva` (cm/s).
+pub fn lpgm_class(sva_cm_s: f64) -> u8 {
+    if sva_cm_s < 5.0 {
+        0
+    } else if sva_cm_s < 15.0 {
+        1
+    } else if sva_cm_s < 50.0 {
+        2
+    } else if sva_cm_s < 100.0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn roman_numeral(level: u8) -> &'static str {
+    match level {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        5 => "V",
+        6 => "VI",
+        7 => "VII",
+        8 => "VIII",
+        9 => "IX",
+        10 => "X",
+        11 => "XI",
+        _ => "XII",
+    }
+}
+
+fn track_peaks(e: &[f64], n: &[f64], z: &[f64]) -> (AxisPeaks, f64, usize) {
+    let len = e.len().min(n.len()).min(z.len());
+    let mut max_e = 0.0_f64;
+    let mut max_n = 0.0_f64;
+    let mut max_z = 0.0_f64;
+    let mut max_vec = 0.0_f64;
+    let mut peak_idx = 0usize;
+    for i in 0..len {
+        max_e = max_e.max(e[i].abs());
+        max_n = max_n.max(n[i].abs());
+        max_z = max_z.max(z[i].abs());
+        let v = (e[i] * e[i] + n[i] * n[i] + z[i] * z[i]).sqrt();
+        if v > max_vec {
+            max_vec = v;
+            peak_idx = i;
+        }
+    }
+    (
+        AxisPeaks {
+            ew: max_e,
+            ns: max_n,
+            ud: max_z,
+        },
+        max_vec,
+        peak_idx,
+    )
+}
+
+fn vector_mag(n: &[f64], e: &[f64], z: &[f64]) -> Vec<f64> {
+    let len = n.len().min(e.len()).min(z.len());
+    (0..len)
+        .map(|i| (n[i] * n[i] + e[i] * e[i] + z[i] * z[i]).sqrt())
+        .collect()
+}
+
+/// JMA FFT frequency-domain filter (`FL · FH · FF`) returning 3D vector magnitude.
+fn jma_filter_fft(n: &[f64], e: &[f64], z: &[f64], fs: f64) -> Vec<f64> {
+    let len = n.len().min(e.len()).min(z.len());
+    if len == 0 {
+        return Vec::new();
+    }
+    let n_freq = len / 2 + 1;
+    let df = fs / len as f64;
+    let mut filt = vec![0.0; n_freq];
+    for (k, slot) in filt.iter_mut().enumerate().skip(1) {
+        let f = k as f64 * df;
+        let f2 = f / 0.5;
+        let fl = (1.0 - (-(f2 * f2 * f2)).exp()).max(0.0).sqrt();
+        let y = f / 10.0;
+        let y2 = y * y;
+        let y4 = y2 * y2;
+        let y6 = y4 * y2;
+        let y8 = y4 * y4;
+        let y10 = y8 * y2;
+        let y12 = y6 * y6;
+        let fh_denom_sq = 1.0
+            + 0.694 * y2
+            + 0.241 * y4
+            + 0.0557 * y6
+            + 0.009664 * y8
+            + 0.00134 * y10
+            + 0.000155 * y12;
+        let fh = 1.0 / fh_denom_sq.sqrt();
+        let ff = (1.0 / f).sqrt();
+        *slot = fl * fh * ff;
+    }
+
+    let apply = |x: &[f64]| -> Vec<f64> {
+        let mut spec = rfft(&x[..len], len);
+        for (c, &w) in spec.iter_mut().zip(filt.iter()) {
+            *c *= w;
+        }
+        irfft(&spec, len)
+    };
+    let fn_ = apply(n);
+    let fe = apply(e);
+    let fz = apply(z);
+    vector_mag(&fn_, &fe, &fz)
+}
+
+fn kth_largest(data: &mut [f64], k: usize) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let k = k.clamp(1, data.len());
+    let idx = data.len() - k;
+    let (_, val, _) = data.select_nth_unstable_by(idx, f64::total_cmp);
+    *val
+}
+
+/// JMA official mechanical strong-motion displacement filter (T0 = 6 s, h = 0.55).
+fn jma_displacement_filter(x: &[f64], dt: f64) -> Vec<f64> {
+    let pi_dt = PI * dt;
+    let pi_dt2 = pi_dt * pi_dt;
+    let denom = 5.0 * pi_dt2 + 33.0 * pi_dt + 180.0;
+    let d0 = (45.0 * dt * dt) / denom;
+    let c1 = (10.0 * (pi_dt2 - 36.0)) / denom;
+    let c2 = (5.0 * pi_dt2 - 33.0 * pi_dt + 180.0) / denom;
+
+    let mut out = vec![0.0; x.len()];
+    let (mut a1, mut a2) = (0.0, 0.0);
+    let (mut d1, mut d2) = (0.0, 0.0);
+    for (i, &a0) in x.iter().enumerate() {
+        let d = d0 * (a0 + 2.0 * a1 + a2) - (c1 * d1 + c2 * d2);
+        out[i] = d;
+        a2 = a1;
+        a1 = a0;
+        d2 = d1;
+        d1 = d;
+    }
+    out
+}
+
+/// NIED / JMA high-pass Butterworth order matching `buttord(0.1, 0.05, 0.1, 10.0, fs)`.
+fn nied_highpass_sos(fs: f64) -> Vec<Sos> {
+    let wp = (PI * 0.1 / fs).tan();
+    let ws = (PI * 0.05 / fs).tan();
+    let ratio = wp / ws; // highpass omega ratio
+    let gpass_term = 10.0_f64.powf(0.01) - 1.0;
+    let gstop_term = 9.0; // 10^(10 dB / 10) - 1
+    let order = ((gstop_term / gpass_term).ln() / (2.0 * ratio.ln())).ceil() as usize;
+    let order = order.clamp(2, 8);
+    let wn_warped = wp / gpass_term.powf(1.0 / (2.0 * order as f64));
+    let wn = ((fs / PI) * wn_warped.atan()).clamp(0.01, 0.45 * fs);
+    butter(order, Band::Highpass(wn), fs).unwrap_or_default()
+}
+
+/// GB/T 17742-2020 A.5 strict minimum-phase 0.1–10 Hz bandpass filter.
+fn design_csis_bandpass(fs: f64) -> Option<Vec<Sos>> {
+    if fs <= 20.0 {
+        return None;
+    }
+    let order = 4usize;
+    let edge_db = 0.45;
+    let atten_ratio = (10.0_f64.powf(edge_db / 10.0) - 1.0).powf(1.0 / (2.0 * order as f64));
+    let hp_warped = (PI * 0.1 / fs).tan() * atten_ratio;
+    let lp_warped = (PI * 10.0 / fs).tan() / atten_ratio;
+    let hp_fc = (fs / PI) * hp_warped.atan();
+    let lp_fc = (fs / PI) * lp_warped.atan();
+    let mut sos = butter(order, Band::Highpass(hp_fc), fs).ok()?;
+    let lp = butter(order, Band::Lowpass(lp_fc), fs).ok()?;
+    sos.extend(lp);
+
+    // Normalize passband gain at 1 Hz.
+    let mag_1hz = sos_mag_at(&sos, 1.0, fs);
+    if mag_1hz.is_finite() && mag_1hz > 0.0 && !sos.is_empty() {
+        let g = 1.0 / mag_1hz;
+        sos[0].b[0] *= g;
+        sos[0].b[1] *= g;
+        sos[0].b[2] *= g;
+    }
+    Some(sos)
+}
+
+fn sos_mag_at(sections: &[Sos], freq_hz: f64, fs: f64) -> f64 {
+    let w = 2.0 * PI * freq_hz / fs;
+    let z = Complex64::new(w.cos(), -w.sin());
+    let z2 = z * z;
+    let mut acc = Complex64::new(1.0, 0.0);
+    for s in sections {
+        let num = Complex64::new(s.b[0], 0.0) + s.b[1] * z + s.b[2] * z2;
+        let den = Complex64::new(s.a[0], 0.0) + s.a[1] * z + s.a[2] * z2;
+        acc *= num / den;
+    }
+    acc.norm()
+}
+
+/// Nigam-Jennings exact piecewise-linear SDOF filter (relative velocity & displacement).
+struct Sdof {
+    a1: f64,
+    a2: f64,
+    bv: [f64; 3],
+    bd: [f64; 3],
+}
+
+impl Sdof {
+    fn new(period: f64, dt: f64, damping: f64) -> Self {
+        let b = damping;
+        let root = (1.0 - b * b).sqrt();
+        let w = 2.0 * PI / period;
+        let (sw, cw) = (w * root * dt).sin_cos();
+        let exp = (-b * w * dt).exp();
+        let bs = b / root;
+        let ws = w * root;
+        let w2 = w * w;
+        let w3 = w2 * w;
+        let t1 = (2.0 * b * b - 1.0) / (w2 * dt) + b / w;
+        let t2 = (2.0 * b) / (w3 * dt) + 1.0 / w2;
+
+        let a00 = exp * (bs * sw + cw);
+        let a01 = sw * exp / ws;
+        let a10 = -sw * exp * w / root;
+        let a11 = exp * (cw - bs * sw);
+        let b00 = exp * (t1 * sw / ws + t2 * cw) - 2.0 * b / (w3 * dt);
+        let b01 = -exp * ((2.0 * b * b - 1.0) / (w2 * dt) * sw / ws + 2.0 * b / (w3 * dt) * cw)
+            + 2.0 * b / (w3 * dt)
+            - 1.0 / w2;
+        let b10 = exp * (t1 * (cw - b * sw / root) - t2 * (ws * sw + b * w * cw)) + 1.0 / (w2 * dt);
+        let b11 = -exp
+            * ((2.0 * b * b - 1.0) / (w2 * dt) * (cw - b * sw / root)
+                - 2.0 * b / (w3 * dt) * (ws * sw + b * w * cw))
+            - 1.0 / (w2 * dt);
+
+        Self {
+            a1: -2.0 * exp * cw,
+            a2: exp * exp,
+            bv: [b11, b10 - a00 * b11 + a10 * b01, a10 * b00 - a00 * b10],
+            bd: [b01, b00 - a11 * b01 + a01 * b11, a01 * b10 - a11 * b00],
+        }
+    }
+
+    fn velocity(&self, x: &[f64]) -> Vec<f64> {
+        lfilter_2(self.bv, self.a1, self.a2, x)
+    }
+
+    fn displacement(&self, x: &[f64]) -> Vec<f64> {
+        lfilter_2(self.bd, self.a1, self.a2, x)
+    }
+}
+
+fn lfilter_2(b: [f64; 3], a1: f64, a2: f64, x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; x.len()];
+    let (mut z0, mut z1) = (0.0, 0.0);
+    for (i, &xi) in x.iter().enumerate() {
+        let y = b[0] * xi + z0;
+        z0 = b[1] * xi - a1 * y + z1;
+        z1 = b[2] * xi - a2 * y;
+        out[i] = y;
+    }
+    out
+}
+
+/// Parzen spectral smoothing (Ohsaki SWIN, bandwidth in Hz).
+fn parzen_smooth(freq: &[f64], spec: &[f64], bandwidth_hz: f64) -> Vec<f64> {
+    let n = freq.len().min(spec.len());
+    let mut out = spec[..n].to_vec();
+    if n < 3 {
+        return out;
+    }
+    let df = freq[1] - freq[0];
+    if df <= 0.0 {
+        return out;
+    }
+    let u = 280.0 / (151.0 * bandwidth_hz);
+    let half = (2.0 / u / df) as usize;
+    if half < 1 || 2 * half + 1 > n {
+        return out;
+    }
+    let mut w = vec![0.0; 2 * half + 1];
+    let mut sum = 0.0;
+    for (i, slot) in w.iter_mut().enumerate() {
+        let x = u * PI * (i as isize - half as isize) as f64 * df / 2.0;
+        let s = if x.abs() > 1e-8 { x.sin() / x } else { 1.0 };
+        let v = 0.75 * u * s * s * s * s;
+        *slot = v;
+        sum += v;
+    }
+    if sum > 0.0 {
+        for slot in &mut w {
+            *slot /= sum;
+        }
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        let lo = i.saturating_sub(half);
+        let hi = (i + half).min(n - 1);
+        let mut v = 0.0;
+        let mut norm = 0.0;
+        for j in lo..=hi {
+            let wj = w[j + half - i];
+            v += spec[j] * wj;
+            norm += wj;
+        }
+        *slot = if norm > 0.0 { v / norm } else { spec[i] };
+    }
+    out
+}
+
+fn logspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
+    if n <= 1 {
+        return vec![lo];
+    }
+    let a = lo.log10();
+    let b = hi.log10();
+    (0..n)
+        .map(|i| 10.0_f64.powf(a + (b - a) * i as f64 / (n - 1) as f64))
+        .collect()
+}
+
+/// Min-max envelope downsampling so plots stay sharp (< ~1600 pts) without losing peaks.
+fn downsample_triaxial(ns: &[f64], ew: &[f64], ud: &[f64], fs: f64, max_pts: usize) -> PlotSeries {
+    let n = ns.len().min(ew.len()).min(ud.len());
+    if n <= max_pts || max_pts < 4 {
+        return PlotSeries {
+            t_s: (0..n).map(|i| i as f64 / fs).collect(),
+            ns: ns[..n].to_vec(),
+            ew: ew[..n].to_vec(),
+            ud: ud[..n].to_vec(),
+        };
+    }
+    let buckets = max_pts / 2;
+    let mut t_s = Vec::with_capacity(buckets * 2);
+    let mut o_ns = Vec::with_capacity(buckets * 2);
+    let mut o_ew = Vec::with_capacity(buckets * 2);
+    let mut o_ud = Vec::with_capacity(buckets * 2);
+    for b in 0..buckets {
+        let i0 = b * n / buckets;
+        let i1 = ((b + 1) * n / buckets).max(i0 + 1).min(n);
+        let (mut min_ns, mut max_ns) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_ew, mut max_ew) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_ud, mut max_ud) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in i0..i1 {
+            min_ns = min_ns.min(ns[i]);
+            max_ns = max_ns.max(ns[i]);
+            min_ew = min_ew.min(ew[i]);
+            max_ew = max_ew.max(ew[i]);
+            min_ud = min_ud.min(ud[i]);
+            max_ud = max_ud.max(ud[i]);
+        }
+        let t0 = i0 as f64 / fs;
+        let t1 = (i1 - 1) as f64 / fs;
+        t_s.push(t0);
+        o_ns.push(min_ns);
+        o_ew.push(min_ew);
+        o_ud.push(min_ud);
+        t_s.push(t1);
+        o_ns.push(max_ns);
+        o_ew.push(max_ew);
+        o_ud.push(max_ud);
+    }
+    PlotSeries {
+        t_s,
+        ns: o_ns,
+        ew: o_ew,
+        ud: o_ud,
+    }
+}
+
+fn downsample_scalar_max(x: &[f64], fs: f64, max_pts: usize) -> ScalarSeries {
+    let n = x.len();
+    if n <= max_pts || max_pts < 2 {
+        return ScalarSeries {
+            t_s: (0..n).map(|i| i as f64 / fs).collect(),
+            values: x.to_vec(),
+        };
+    }
+    let mut t_s = Vec::with_capacity(max_pts);
+    let mut values = Vec::with_capacity(max_pts);
+    for b in 0..max_pts {
+        let i0 = b * n / max_pts;
+        let i1 = ((b + 1) * n / max_pts).max(i0 + 1).min(n);
+        let mut peak = x[i0];
+        let mut peak_i = i0;
+        for (i, &v) in x.iter().enumerate().take(i1).skip(i0) {
+            if v > peak {
+                peak = v;
+                peak_i = i;
+            }
+        }
+        t_s.push(peak_i as f64 / fs);
+        values.push(peak);
+    }
+    ScalarSeries { t_s, values }
+}
+
+/// Worden et al. (2012) reversible PGA/PGV-to-MMI equations (`pga` in gal, `pgv` in cm/s).
+fn analyze_mmi(pga_gal: f64, pgv_cm_s: f64) -> MmiAnalysis {
+    let from_pga = if pga_gal > 0.0 {
+        let log_a = pga_gal.log10();
+        if log_a <= 1.57 {
+            1.78 + 1.55 * log_a
+        } else {
+            -1.60 + 3.70 * log_a
+        }
+    } else {
+        1.0
+    };
+    let from_pgv = if pgv_cm_s > 0.0 {
+        let log_v = pgv_cm_s.log10();
+        if log_v <= 0.53 {
+            3.78 + 1.47 * log_v
+        } else {
+            2.89 + 3.16 * log_v
+        }
+    } else {
+        1.0
+    };
+    // Blend smoothly: PGA dominates below MMI 5, PGV dominates above MMI 5.
+    let raw = if from_pga < 4.5 {
+        from_pga
+    } else if from_pgv > 5.5 {
+        from_pgv
+    } else {
+        0.5 * (from_pga + from_pgv)
+    };
+    let intensity = raw.clamp(1.0, 10.0);
+    let level = intensity.round().clamp(1.0, 10.0) as u8;
+    MmiAnalysis {
+        intensity,
+        level,
+        roman: roman_numeral(level).to_string(),
+        from_pga: from_pga.clamp(1.0, 10.0),
+        from_pgv: from_pgv.clamp(1.0, 10.0),
+    }
+}
+
+/// Runs the complete multi-country intensity & engineering ground-motion suite
+/// on baseline-corrected acceleration arrays in **`gal` (`cm/s²`)**.
+///
+/// For single-component channels, pass zeros for the missing axes and set
+/// `triaxial = false`.
+pub fn analyze_ground_motion(
+    ns_gal: &[f64],
+    ew_gal: &[f64],
+    ud_gal: &[f64],
+    sample_rate: f64,
+    triaxial: bool,
+) -> GroundMotionAnalysis {
+    let n = ns_gal.len().min(ew_gal.len()).min(ud_gal.len());
+    let dt = 1.0 / sample_rate;
+    let duration_s = n as f64 * dt;
+
+    let mut raw_n = ns_gal[..n].to_vec();
+    let mut raw_e = ew_gal[..n].to_vec();
+    let mut raw_z = ud_gal[..n].to_vec();
+    demean(&mut raw_n);
+    demean(&mut raw_e);
+    demean(&mut raw_z);
+
+    // 1. CWA causal path (10 Hz LPF when fs > 20 Hz + 0.075 Hz HPF drift removal).
+    let lpf = if sample_rate > 20.5 {
+        butter(4, Band::Lowpass(10.0), sample_rate).ok()
+    } else {
+        None
+    };
+    let drift = butter(4, Band::Highpass(0.075), sample_rate).ok();
+
+    let mut acc_n = raw_n.clone();
+    let mut acc_e = raw_e.clone();
+    let mut acc_z = raw_z.clone();
+    if let Some(sos) = &lpf {
+        sosfilt(sos, &mut acc_n);
+        sosfilt(sos, &mut acc_e);
+        sosfilt(sos, &mut acc_z);
+    }
+
+    let mut vel_n = cumulative_trapezoid(&raw_n, dt);
+    let mut vel_e = cumulative_trapezoid(&raw_e, dt);
+    let mut vel_z = cumulative_trapezoid(&raw_z, dt);
+    if let Some(sos) = &drift {
+        sosfilt(sos, &mut vel_n);
+        sosfilt(sos, &mut vel_e);
+        sosfilt(sos, &mut vel_z);
+    }
+
+    let mut disp_n = cumulative_trapezoid(&vel_n, dt);
+    let mut disp_e = cumulative_trapezoid(&vel_e, dt);
+    let mut disp_z = cumulative_trapezoid(&vel_z, dt);
+    if let Some(sos) = &drift {
+        sosfilt(sos, &mut disp_n);
+        sosfilt(sos, &mut disp_e);
+        sosfilt(sos, &mut disp_z);
+    }
+
+    let acc_vec = vector_mag(&acc_n, &acc_e, &acc_z);
+    let vel_vec = vector_mag(&vel_n, &vel_e, &vel_z);
+
+    let (cwa_max_acc, cwa_pga, pga_idx) = track_peaks(&acc_e, &acc_n, &acc_z);
+    let (cwa_max_vel, cwa_pgv, pgv_idx) = track_peaks(&vel_e, &vel_n, &vel_z);
+    let (cwa_max_disp, cwa_pgd, pgd_idx) = track_peaks(&disp_e, &disp_n, &disp_z);
+
+    let cwa = CwaAnalysis {
+        intensity: cwa_intensity(cwa_pga, cwa_pgv),
+        class_label: cwa_class(cwa_pga, cwa_pgv).to_string(),
+        pga_gal: cwa_pga,
+        pgv_cm_s: cwa_pgv,
+        pgd_cm: cwa_pgd,
+        pga_time_s: pga_idx as f64 * dt,
+        pgv_time_s: pgv_idx as f64 * dt,
+        pgd_time_s: pgd_idx as f64 * dt,
+        max_acc: cwa_max_acc,
+        max_vel: cwa_max_vel,
+        max_disp: cwa_max_disp,
+        uses_pgv: cwa_pga >= 80.0,
+    };
+
+    // 2. NIED / JMA raw PGA + zero-phase HPF PGV.
+    let (raw_max_acc, raw_pga, _) = track_peaks(&raw_e, &raw_n, &raw_z);
+    let hp_sos = nied_highpass_sos(sample_rate);
+    let hp_integrate = |src: &[f64]| -> Vec<f64> {
+        let mut tmp = src.to_vec();
+        if !hp_sos.is_empty() {
+            let _ = sosfiltfilt(&hp_sos, &mut tmp);
+        }
+        cumulative_trapezoid(&tmp, dt)
+    };
+    let nied_vn = hp_integrate(&raw_n);
+    let nied_ve = hp_integrate(&raw_e);
+    let nied_vz = hp_integrate(&raw_z);
+    let (nied_max_vel, nied_pgv, _) = track_peaks(&nied_ve, &nied_vn, &nied_vz);
+
+    let nied = NiedAnalysis {
+        pga_gal: raw_pga,
+        pgv_cm_s: nied_pgv,
+        max_acc: raw_max_acc,
+        max_vel: nied_max_vel,
+    };
+
+    // 3. JMA seismic intensity & realtime intensity curve & official displacement.
+    let jma_vec = jma_filter_fft(&raw_n, &raw_e, &raw_z, sample_rate);
+    let hold_samples = (0.3 * sample_rate - 1e-9).ceil().max(1.0) as usize;
+    let feature_acc = if jma_vec.len() >= hold_samples {
+        let mut copy = jma_vec.clone();
+        kth_largest(&mut copy, hold_samples)
+    } else {
+        jma_vec.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    let jma_inten = if feature_acc.is_finite() && feature_acc > 0.0 {
+        ((2.0 * feature_acc.log10() + 0.94) * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+    .max(0.0);
+
+    let jma_dn = jma_displacement_filter(&raw_n, dt);
+    let jma_de = jma_displacement_filter(&raw_e, dt);
+    let jma_dz = jma_displacement_filter(&raw_z, dt);
+    let (jma_max_disp, jma_pgd, _) = track_peaks(&jma_de, &jma_dn, &jma_dz);
+
+    let jma = JmaAnalysis {
+        intensity: jma_inten,
+        class_label: jma_class(jma_inten).to_string(),
+        feature_acc_gal: if feature_acc.is_finite() {
+            feature_acc
+        } else {
+            0.0
+        },
+        pga_gal: raw_pga,
+        pgv_cm_s: nied_pgv,
+        pgd_cm: jma_pgd,
+        max_acc: raw_max_acc,
+        max_vel: nied_max_vel,
+        max_disp: jma_max_disp,
+    };
+
+    // JMA realtime intensity curve (60 s sliding window, step adapted so <= 400 pts).
+    let win_samples = (60.0 * sample_rate).round().max(1.0) as usize;
+    let step_samples = ((0.2 * sample_rate).round().max(1.0) as usize)
+        .max(n / 400)
+        .max(1);
+    let mut rt_t = Vec::new();
+    let mut rt_v = Vec::new();
+    let mut scratch = Vec::with_capacity(win_samples.min(n));
+    let mut idx = 0usize;
+    while idx < n {
+        let lo = idx.saturating_sub(win_samples - 1);
+        scratch.clear();
+        scratch.extend_from_slice(&jma_vec[lo..=idx]);
+        let a = if scratch.len() >= hold_samples {
+            kth_largest(&mut scratch, hold_samples)
+        } else {
+            scratch.iter().copied().fold(0.0_f64, f64::max)
+        };
+        let iv = if a > 0.0 {
+            (2.0 * a.log10() + 0.94).max(0.0)
+        } else {
+            0.0
+        };
+        rt_t.push(idx as f64 * dt);
+        rt_v.push(iv);
+        idx += step_samples;
+    }
+    let jma_rt_plot = ScalarSeries {
+        t_s: rt_t,
+        values: rt_v,
+    };
+
+    // 4. Per-tier durations (CWA & JMA).
+    let durations: Vec<TierDuration> = INTENSITY_LEVELS
+        .iter()
+        .enumerate()
+        .map(|(k, &lvl)| {
+            if k == 0 {
+                return TierDuration {
+                    level: lvl.to_string(),
+                    cwa_s: duration_s,
+                    jma_s: duration_s,
+                };
+            }
+            let cwa_cnt = if k <= 4 {
+                let b = CWA_PGA_BOUNDS[k - 1];
+                acc_vec.iter().filter(|&&v| v >= b).count()
+            } else {
+                let b = CWA_PGV_BOUNDS[k - 1];
+                vel_vec.iter().filter(|&&v| v >= b).count()
+            };
+            let jma_a = 10.0_f64.powf((JMA_LOWER_BOUNDS[k] - 0.94) / 2.0);
+            let jma_cnt = jma_vec.iter().filter(|&&v| v >= jma_a).count();
+            TierDuration {
+                level: lvl.to_string(),
+                cwa_s: cwa_cnt as f64 * dt,
+                jma_s: jma_cnt as f64 * dt,
+            }
+        })
+        .collect();
+
+    // 5. JMA Long-Period Ground Motion (LPGM, 1.6–7.8 s, 32 periods).
+    let lpgm = compute_lpgm(&raw_n, &raw_e, sample_rate);
+
+    // 6. China CSIS (GB/T 17742-2020).
+    let csis = compute_csis(&raw_n, &raw_e, &raw_z, sample_rate);
+
+    // 7. USGS MMI (Worden et al. 2012).
+    let mmi = analyze_mmi(raw_pga, nied_pgv);
+
+    // 8. Wideband acceleration (0.05 Hz 2nd-order HPF) for FAS, HVSR, and Response Spectra.
+    let wb_sos = butter(2, Band::Highpass(0.05), sample_rate).ok();
+    let wideband = |src: &[f64]| -> Vec<f64> {
+        let mut x = src.to_vec();
+        demean(&mut x);
+        if let Some(sos) = &wb_sos {
+            sosfilt(sos, &mut x);
+        }
+        x
+    };
+    let wide_n = wideband(&raw_n);
+    let wide_e = wideband(&raw_e);
+    let wide_z = wideband(&raw_z);
+
+    // Fourier Amplitude Spectrum (0.4 Hz Parzen smoothing) + HVSR.
+    let (fourier, dominant_freq_hz, hvsr_f0_hz, hvsr_a0) =
+        compute_fourier_and_hvsr(&wide_n, &wide_e, &wide_z, sample_rate, triaxial);
+
+    // Relative Velocity & Pseudo-Acceleration Response Spectra (h = 5%, 0.05–20 s).
+    let response_spectra = compute_response_spectra(&wide_n, &wide_e, &wide_z, sample_rate);
+
+    // 9. Engineering metrics (Arias Intensity, Husid, D_5-95, D_5-75, CAV, Bracketed).
+    let (engineering, husid_plot) = compute_engineering(
+        &raw_n,
+        &raw_e,
+        &raw_z,
+        sample_rate,
+        dominant_freq_hz,
+        hvsr_f0_hz,
+        hvsr_a0,
+    );
+
+    GroundMotionAnalysis {
+        sample_rate,
+        duration_s,
+        sample_count: n,
+        triaxial,
+        cwa,
+        jma,
+        lpgm,
+        csis,
+        nied,
+        mmi,
+        durations,
+        engineering,
+        acc_plot: downsample_triaxial(&acc_n, &acc_e, &acc_z, sample_rate, 1600),
+        vel_plot: downsample_triaxial(&vel_n, &vel_e, &vel_z, sample_rate, 1600),
+        disp_plot: downsample_triaxial(&disp_n, &disp_e, &disp_z, sample_rate, 1600),
+        pga_plot: downsample_scalar_max(&acc_vec, sample_rate, 1200),
+        pgv_plot: downsample_scalar_max(&vel_vec, sample_rate, 1200),
+        jma_rt_plot,
+        husid_plot,
+        fourier,
+        response_spectra,
+    }
+}
+
+fn compute_lpgm(raw_n: &[f64], raw_e: &[f64], fs: f64) -> LpgmAnalysis {
+    let dt = 1.0 / fs;
+    let n = raw_n.len().min(raw_e.len());
+    let hp = butter(2, Band::Highpass(0.05), fs).ok();
+    let mut hn: Vec<f64> = raw_n[..n]
+        .iter()
+        .map(|&v| v - raw_n.first().copied().unwrap_or(0.0))
+        .collect();
+    let mut he: Vec<f64> = raw_e[..n]
+        .iter()
+        .map(|&v| v - raw_e.first().copied().unwrap_or(0.0))
+        .collect();
+    if let Some(sos) = &hp {
+        sosfilt(sos, &mut hn);
+        sosfilt(sos, &mut he);
+    }
+    let mut vn = cumulative_trapezoid(&hn, dt);
+    let mut ve = cumulative_trapezoid(&he, dt);
+    let off_n = hn.first().copied().unwrap_or(0.0) * dt * 0.5;
+    let off_e = he.first().copied().unwrap_or(0.0) * dt * 0.5;
+    for v in &mut vn {
+        *v += off_n;
+    }
+    for v in &mut ve {
+        *v += off_e;
+    }
+
+    let mut periods_s = Vec::with_capacity(32);
+    let mut sva_cm_s = Vec::with_capacity(32);
+    for k in 0..32 {
+        let period = 1.6 + (k as f64 * (7.8 - 1.6)) / 31.0;
+        periods_s.push(period);
+        let sdof = Sdof::new(period, dt, 0.05);
+        let xn = sdof.velocity(&hn);
+        let xe = sdof.velocity(&he);
+        let mut peak = 0.0_f64;
+        for i in 0..n {
+            let a = xn[i] + vn[i];
+            let b = xe[i] + ve[i];
+            peak = peak.max(a * a + b * b);
+        }
+        sva_cm_s.push(peak.sqrt());
+    }
+    let max_sva_cm_s = sva_cm_s.iter().copied().fold(0.0_f64, f64::max);
+    let mut sva_by_band = [0.0; 7];
+    let mut class_by_band = [0u8; 7];
+    let mut class_level = 0u8;
+    for (i, &(s, e)) in LPGM_BANDS.iter().enumerate() {
+        let band_max = sva_cm_s[s..e].iter().copied().fold(0.0_f64, f64::max);
+        sva_by_band[i] = band_max;
+        class_by_band[i] = lpgm_class(band_max);
+        class_level = class_level.max(class_by_band[i]);
+    }
+    LpgmAnalysis {
+        max_sva_cm_s,
+        class_level,
+        periods_s,
+        sva_cm_s,
+        sva_by_band,
+        class_by_band,
+    }
+}
+
+fn compute_csis(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], fs: f64) -> CsisAnalysis {
+    let Some(bp) = design_csis_bandpass(fs) else {
+        return CsisAnalysis {
+            available: false,
+            intensity: 1.0,
+            level: 1,
+            roman: "I".to_string(),
+            pga_m_s2: 0.0,
+            pgv_m_s: 0.0,
+            max_acc_m_s2: AxisPeaks::default(),
+            max_vel_m_s: AxisPeaks::default(),
+        };
+    };
+    let dt = 1.0 / fs;
+    let mut an = raw_n.to_vec();
+    let mut ae = raw_e.to_vec();
+    let mut az = raw_z.to_vec();
+    sosfilt(&bp, &mut an);
+    sosfilt(&bp, &mut ae);
+    sosfilt(&bp, &mut az);
+
+    let mut vn = cumulative_trapezoid(raw_n, dt);
+    let mut ve = cumulative_trapezoid(raw_e, dt);
+    let mut vz = cumulative_trapezoid(raw_z, dt);
+    sosfilt(&bp, &mut vn);
+    sosfilt(&bp, &mut ve);
+    sosfilt(&bp, &mut vz);
+
+    let (max_a, pga_gal, _) = track_peaks(&ae, &an, &az);
+    let (max_v, pgv_cm_s, _) = track_peaks(&ve, &vn, &vz);
+    let pga = pga_gal / 100.0;
+    let pgv = pgv_cm_s / 100.0;
+    let i_a = if pga > 0.0 {
+        3.17 * pga.log10() + 6.59
+    } else {
+        f64::NEG_INFINITY
+    };
+    let i_v = if pgv > 0.0 {
+        3.0 * pgv.log10() + 9.77
+    } else {
+        f64::NEG_INFINITY
+    };
+    let calc = if i_a >= 6.0 && i_v >= 6.0 {
+        i_v
+    } else {
+        0.5 * (i_a + i_v)
+    };
+    let intensity = calc.clamp(1.0, 12.0);
+    let level = (intensity + 0.5).floor().clamp(1.0, 12.0) as u8;
+    CsisAnalysis {
+        available: true,
+        intensity,
+        level,
+        roman: roman_numeral(level).to_string(),
+        pga_m_s2: pga,
+        pgv_m_s: pgv,
+        max_acc_m_s2: AxisPeaks {
+            ew: max_a.ew / 100.0,
+            ns: max_a.ns / 100.0,
+            ud: max_a.ud / 100.0,
+        },
+        max_vel_m_s: AxisPeaks {
+            ew: max_v.ew / 100.0,
+            ns: max_v.ns / 100.0,
+            ud: max_v.ud / 100.0,
+        },
+    }
+}
+
+fn compute_fourier_and_hvsr(
+    wide_n: &[f64],
+    wide_e: &[f64],
+    wide_z: &[f64],
+    fs: f64,
+    triaxial: bool,
+) -> (FourierData, AxisPeaks, Option<f64>, Option<f64>) {
+    let n = wide_n.len().min(wide_e.len()).min(wide_z.len());
+    if n < 8 {
+        return (
+            FourierData {
+                freq_hz: Vec::new(),
+                ns: Vec::new(),
+                ew: Vec::new(),
+                ud: Vec::new(),
+                hvsr: Vec::new(),
+            },
+            AxisPeaks::default(),
+            None,
+            None,
+        );
+    }
+    let dt = 1.0 / fs;
+    let fas = |x: &[f64]| -> (Vec<f64>, Vec<f64>) {
+        let spec = rfft(x, x.len());
+        let df = fs / x.len() as f64;
+        let freqs: Vec<f64> = (0..spec.len()).map(|k| k as f64 * df).collect();
+        let amps: Vec<f64> = spec.iter().map(|c| c.norm() * dt).collect();
+        let smoothed = parzen_smooth(&freqs, &amps, 0.4);
+        (freqs, smoothed)
+    };
+    let (freqs, sn) = fas(&wide_n[..n]);
+    let (_, se) = fas(&wide_e[..n]);
+    let (_, sz) = fas(&wide_z[..n]);
+
+    let f_min = 0.1_f64;
+    let f_max = (0.8 * fs * 0.5).min(40.0).max(f_min * 2.0);
+
+    let dom_freq = |s: &[f64]| -> f64 {
+        let mut best_f = 0.0;
+        let mut best_a = 0.0;
+        for (&f, &a) in freqs.iter().zip(s.iter()).skip(1) {
+            if f >= f_min && f <= f_max && a > best_a {
+                best_a = a;
+                best_f = f;
+            }
+        }
+        best_f
+    };
+    let dominant = AxisPeaks {
+        ew: dom_freq(&se),
+        ns: dom_freq(&sn),
+        ud: dom_freq(&sz),
+    };
+
+    // Resample onto 240 log-spaced frequency points in [f_min, f_max] for crisp log-log plotting.
+    let grid = logspace(f_min, f_max, 240);
+    let interp = |y: &[f64], f: f64| -> f64 {
+        let df = freqs[1] - freqs[0];
+        if df <= 0.0 {
+            return 0.0;
+        }
+        let pos = (f / df).clamp(0.0, (y.len() - 1) as f64);
+        let i0 = pos.floor() as usize;
+        let i1 = (i0 + 1).min(y.len() - 1);
+        let frac = pos - i0 as f64;
+        y[i0] * (1.0 - frac) + y[i1] * frac
+    };
+    let mut o_n = Vec::with_capacity(grid.len());
+    let mut o_e = Vec::with_capacity(grid.len());
+    let mut o_z = Vec::with_capacity(grid.len());
+    let mut o_hv = Vec::with_capacity(grid.len());
+    let mut hvsr_f0 = None;
+    let mut hvsr_a0 = 0.0_f64;
+    for &f in &grid {
+        let vn = interp(&sn, f);
+        let ve = interp(&se, f);
+        let vz = interp(&sz, f);
+        o_n.push(vn);
+        o_e.push(ve);
+        o_z.push(vz);
+        let hv = if triaxial && vz > 1e-12 {
+            ((vn * vn + ve * ve) * 0.5).sqrt() / vz
+        } else {
+            0.0
+        };
+        if triaxial && (0.2..=20.0).contains(&f) && hv > hvsr_a0 {
+            hvsr_a0 = hv;
+            hvsr_f0 = Some(f);
+        }
+        o_hv.push(hv);
+    }
+
+    (
+        FourierData {
+            freq_hz: grid,
+            ns: o_n,
+            ew: o_e,
+            ud: o_z,
+            hvsr: o_hv,
+        },
+        dominant,
+        hvsr_f0,
+        hvsr_f0.map(|_| hvsr_a0),
+    )
+}
+
+fn compute_response_spectra(
+    wide_n: &[f64],
+    wide_e: &[f64],
+    wide_z: &[f64],
+    fs: f64,
+) -> ResponseSpectraData {
+    let dt = 1.0 / fs;
+    let periods_s = logspace(0.05, 20.0, 96);
+    let mut sv_ns = Vec::with_capacity(periods_s.len());
+    let mut sv_ew = Vec::with_capacity(periods_s.len());
+    let mut sv_ud = Vec::with_capacity(periods_s.len());
+    let mut sv_h = Vec::with_capacity(periods_s.len());
+    let mut sa_ns_gal = Vec::with_capacity(periods_s.len());
+    let mut sa_ew_gal = Vec::with_capacity(periods_s.len());
+    let mut sa_ud_gal = Vec::with_capacity(periods_s.len());
+    let mut sa_h_gal = Vec::with_capacity(periods_s.len());
+
+    let n = wide_n.len().min(wide_e.len()).min(wide_z.len());
+    for &period in &periods_s {
+        let sdof = Sdof::new(period, dt, 0.05);
+        let vn = sdof.velocity(&wide_n[..n]);
+        let ve = sdof.velocity(&wide_e[..n]);
+        let vz = sdof.velocity(&wide_z[..n]);
+        let dn = sdof.displacement(&wide_n[..n]);
+        let de = sdof.displacement(&wide_e[..n]);
+        let dz = sdof.displacement(&wide_z[..n]);
+
+        let mut pn = 0.0_f64;
+        let mut pe = 0.0_f64;
+        let mut pz = 0.0_f64;
+        let mut ph = 0.0_f64;
+        let mut sdn = 0.0_f64;
+        let mut sde = 0.0_f64;
+        let mut sdz = 0.0_f64;
+        let mut sdh = 0.0_f64;
+        for i in 0..n {
+            pn = pn.max(vn[i].abs());
+            pe = pe.max(ve[i].abs());
+            pz = pz.max(vz[i].abs());
+            ph = ph.max(vn[i].hypot(ve[i]));
+            sdn = sdn.max(dn[i].abs());
+            sde = sde.max(de[i].abs());
+            sdz = sdz.max(dz[i].abs());
+            sdh = sdh.max(dn[i].hypot(de[i]));
+        }
+        let w = 2.0 * PI / period;
+        let w2 = w * w;
+        sv_ns.push(pn);
+        sv_ew.push(pe);
+        sv_ud.push(pz);
+        sv_h.push(ph);
+        // Pseudo-acceleration PSa = ω² · Sd (in gal).
+        sa_ns_gal.push(w2 * sdn);
+        sa_ew_gal.push(w2 * sde);
+        sa_ud_gal.push(w2 * sdz);
+        sa_h_gal.push(w2 * sdh);
+    }
+
+    ResponseSpectraData {
+        periods_s,
+        sv_ns,
+        sv_ew,
+        sv_ud,
+        sv_h,
+        sa_ns_gal,
+        sa_ew_gal,
+        sa_ud_gal,
+        sa_h_gal,
+    }
+}
+
+fn compute_engineering(
+    raw_n: &[f64],
+    raw_e: &[f64],
+    raw_z: &[f64],
+    fs: f64,
+    dominant_freq_hz: AxisPeaks,
+    hvsr_f0_hz: Option<f64>,
+    hvsr_a0: Option<f64>,
+) -> (EngineeringMetrics, ScalarSeries) {
+    let n = raw_n.len().min(raw_e.len()).min(raw_z.len());
+    let dt = 1.0 / fs;
+    // Arias Intensity I_a = (π / (2 g)) ∫ a(t)² dt  (with a in m/s², g = 9.80665 m/s² -> m/s).
+    let factor = PI / (2.0 * 9.80665) * dt / 10_000.0; // (gal / 100)² = gal² / 1e4
+    let mut cum_e = vec![0.0; n];
+    let (mut ia_n, mut ia_e, mut ia_z) = (0.0, 0.0, 0.0);
+    let (mut cav_n, mut cav_e, mut cav_z, mut cav_3d) = (0.0, 0.0, 0.0, 0.0);
+    let (mut first_5, mut last_5) = (None, None);
+    let (mut first_005g, mut last_005g) = (None, None);
+    let thresh_005g = 0.05 * G_GAL;
+
+    for i in 0..n {
+        let an = raw_n[i];
+        let ae = raw_e[i];
+        let az = raw_z[i];
+        ia_n += an * an * factor;
+        ia_e += ae * ae * factor;
+        ia_z += az * az * factor;
+        cum_e[i] = ia_n + ia_e + ia_z;
+
+        cav_n += an.abs() * dt;
+        cav_e += ae.abs() * dt;
+        cav_z += az.abs() * dt;
+        let vec = (an * an + ae * ae + az * az).sqrt();
+        cav_3d += vec * dt;
+
+        if vec >= 5.0 {
+            if first_5.is_none() {
+                first_5 = Some(i);
+            }
+            last_5 = Some(i);
+        }
+        if vec >= thresh_005g {
+            if first_005g.is_none() {
+                first_005g = Some(i);
+            }
+            last_005g = Some(i);
+        }
+    }
+
+    let total_ia = cum_e.last().copied().unwrap_or(0.0);
+    let mut husid_pct = vec![0.0; n];
+    let (mut t5, mut t75, mut t95) = (0.0, 0.0, 0.0);
+    let (mut found5, mut found75, mut found95) = (false, false, false);
+    if total_ia > 0.0 {
+        for i in 0..n {
+            let p = (cum_e[i] / total_ia) * 100.0;
+            husid_pct[i] = p;
+            if !found5 && p >= 5.0 {
+                t5 = i as f64 * dt;
+                found5 = true;
+            }
+            if !found75 && p >= 75.0 {
+                t75 = i as f64 * dt;
+                found75 = true;
+            }
+            if !found95 && p >= 95.0 {
+                t95 = i as f64 * dt;
+                found95 = true;
+            }
+        }
+    }
+    let d_5_95_s = (t95 - t5).max(0.0);
+    let d_5_75_s = (t75 - t5).max(0.0);
+
+    let i5 = (t5 * fs).round() as usize;
+    let i95 = ((t95 * fs).round() as usize).min(n.saturating_sub(1));
+    let rms_acc_gal = if i95 > i5 {
+        let mut sq = 0.0;
+        for i in i5..=i95 {
+            sq += raw_n[i] * raw_n[i] + raw_e[i] * raw_e[i] + raw_z[i] * raw_z[i];
+        }
+        (sq / (i95 - i5 + 1) as f64).sqrt()
+    } else {
+        0.0
+    };
+
+    let bracketed_5gal_s = match (first_5, last_5) {
+        (Some(a), Some(b)) if b > a => (b - a) as f64 * dt,
+        _ => 0.0,
+    };
+    let bracketed_005g_s = match (first_005g, last_005g) {
+        (Some(a), Some(b)) if b > a => (b - a) as f64 * dt,
+        _ => 0.0,
+    };
+
+    let husid_plot = downsample_scalar_max(&husid_pct, fs, 600);
+    (
+        EngineeringMetrics {
+            arias_total_m_s: total_ia,
+            arias_axis_m_s: AxisPeaks {
+                ew: ia_e,
+                ns: ia_n,
+                ud: ia_z,
+            },
+            cav_cm_s: cav_3d,
+            cav_g_s: cav_3d / G_GAL,
+            cav_axis_cm_s: AxisPeaks {
+                ew: cav_e,
+                ns: cav_n,
+                ud: cav_z,
+            },
+            d_5_95_s,
+            t_5_s: t5,
+            t_75_s: t75,
+            t_95_s: t95,
+            d_5_75_s,
+            bracketed_5gal_s,
+            bracketed_005g_s,
+            rms_acc_gal,
+            dominant_freq_hz,
+            hvsr_f0_hz,
+            hvsr_a0,
+        },
+        husid_plot,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cwa_and_jma_classification_tables_match_official_boundaries() {
+        assert_eq!(cwa_class(0.5, 0.0), "0");
+        assert_eq!(cwa_class(0.8, 0.0), "1");
+        assert_eq!(cwa_class(25.0, 2.0), "4");
+        assert_eq!(cwa_class(100.0, 10.0), "4"); // PGA >= 80 but PGV < 15 -> 4
+        assert_eq!(cwa_class(100.0, 15.0), "5-");
+        assert_eq!(cwa_class(100.0, 30.0), "5+");
+        assert_eq!(cwa_class(100.0, 50.0), "6-");
+        assert_eq!(cwa_class(100.0, 80.0), "6+");
+        assert_eq!(cwa_class(100.0, 140.0), "7");
+
+        assert_eq!(jma_class(0.44), "0");
+        assert_eq!(jma_class(0.50), "1");
+        assert_eq!(jma_class(4.496), "5-");
+        assert_eq!(jma_class(5.49), "5+");
+        assert_eq!(jma_class(6.50), "7");
+    }
+
+    #[test]
+    fn synthetic_strong_motion_produces_consistent_multi_country_intensities() {
+        let fs = 100.0;
+        let n = 100 * 30;
+        let mut ns = vec![0.0; n];
+        let mut ew = vec![0.0; n];
+        let mut ud = vec![0.0; n];
+        // 5-second burst of 2 Hz 100 gal sine wave.
+        for i in 1000..1500 {
+            let t = (i - 1000) as f64 / fs;
+            let env = (PI * t / 5.0).sin();
+            ns[i] = 100.0 * env * (2.0 * PI * 2.0 * t).sin();
+            ew[i] = 60.0 * env * (2.0 * PI * 2.0 * t).cos();
+            ud[i] = 40.0 * env * (2.0 * PI * 3.0 * t).sin();
+        }
+        let res = analyze_ground_motion(&ns, &ew, &ud, fs, true);
+        assert!(res.cwa.pga_gal > 80.0 && res.cwa.pga_gal < 130.0);
+        assert!(res.jma.intensity > 3.5 && res.jma.intensity < 5.5);
+        assert!(res.csis.available && res.csis.level >= 5);
+        assert!(res.mmi.level >= 5);
+        assert!(res.engineering.arias_total_m_s > 0.0);
+        assert!(res.engineering.d_5_95_s > 1.0 && res.engineering.d_5_95_s < 6.0);
+        assert!((res.engineering.dominant_freq_hz.ns - 2.0).abs() < 0.5);
+        assert_eq!(res.response_spectra.periods_s.len(), 96);
+        assert_eq!(res.lpgm.periods_s.len(), 32);
+    }
+}

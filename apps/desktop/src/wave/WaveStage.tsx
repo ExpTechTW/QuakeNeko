@@ -1305,10 +1305,30 @@ export function WaveStage({
                       onPointerMove={onRowPointerMove}
                       onPointerUp={(up) => finishRowDrag(up, true)}
                       onPointerCancel={(cancel) => finishRowDrag(cancel, false)}
-                      onClick={(click) =>
+                      onClick={(click) => {
+                        if (
+                          click.target instanceof Node &&
+                          !click.currentTarget.contains(click.target)
+                        ) {
+                          return
+                        }
                         clickRow(row.label, selectMode(click))
-                      }
-                      onDoubleClick={() => {
+                      }}
+                      onDoubleClick={(ev) => {
+                        if (
+                          ev.target instanceof Node &&
+                          !ev.currentTarget.contains(ev.target)
+                        ) {
+                          return
+                        }
+                        if (
+                          ev.target instanceof Element &&
+                          ev.target.closest(
+                            'button, input, select, textarea, [data-ui="control"]'
+                          )
+                        ) {
+                          return
+                        }
                         void engine
                           .openHelicorderWindow(row.label)
                           .catch(() => undefined)
@@ -1803,6 +1823,21 @@ export function WaveStage({
                     {t("wave.move_down")}
                   </ContextMenu.Item>
                   <ContextMenu.Separator className={SEPARATOR} />
+                  <ContextMenu.Item
+                    data-menu="analysis"
+                    className={ITEM}
+                    onClick={() => {
+                      void engine
+                        .openAnalysisWindow(
+                          menu.nslc,
+                          frame?.t0,
+                          frame?.t1
+                        )
+                        .catch(() => undefined)
+                    }}
+                  >
+                    {t("wave.open_analysis")}
+                  </ContextMenu.Item>
                   <ContextMenu.Item
                     data-menu="helicorder"
                     className={ITEM}

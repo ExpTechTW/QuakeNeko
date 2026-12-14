@@ -5,7 +5,6 @@ import { ChevronDownIcon, ChevronRightIcon, GlobeIcon, PlusIcon } from "lucide-r
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import type { Station } from "@/engine/client.ts"
-import { replaceRows } from "@/event/load.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   useActions,
@@ -13,13 +12,10 @@ import {
   useLocale,
   useSessionSelector,
   useWorkspace,
-  useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { cn } from "cn"
+import { ChannelPresetMenu } from "./ChannelPresetMenu.tsx"
 import {
-  allChannelsOf,
-  allChannelsShown,
-  allVerticalsOf,
   channelsOf,
   filterStations,
   instrumentsOf,
@@ -30,7 +26,7 @@ import {
 } from "./channels.ts"
 import { MENU_POPUP, MENU_POSITIONER } from "./menu.ts"
 import { ServerStationsModal } from "./ServerStationsModal.tsx"
-import { StationMenuItems } from "./StationMenu.tsx"
+import { StationMenuItems, type StationMenuTarget } from "./StationMenu.tsx"
 
 /**
  * Network → station → instrument tree. A component chip toggles that channel
@@ -40,7 +36,6 @@ export function ChannelsTab() {
   const { t } = useLocale()
   const actions = useActions()
   const engine = useEngine()
-  const store = useWorkspaceStore()
   const stations = useSessionSelector((state) => state.stations)
   const sources = useSessionSelector((state) => state.sources)
   const rows = useWorkspace((state) => state.rows)
@@ -56,21 +51,12 @@ export function ChannelsTab() {
     }
     return max
   }, [sources])
-  const allChannels = useMemo(() => allChannelsOf(stations), [stations])
-  const allVerticals = useMemo(() => allVerticalsOf(stations), [stations])
-  const allShown = useMemo(
-    () => allChannelsShown(rows, stations),
-    [rows, stations]
-  )
-  const canToggleAll =
-    allChannels.length > 0 &&
-    (!allShown || allVerticals.length < allChannels.length)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [closedSources, setClosedSources] = useState<Set<string>>(
     () => new Set()
   )
   const [closedNets, setClosedNets] = useState<Set<string>>(() => new Set())
-  const [menuStation, setMenuStation] = useState<Station | null>(null)
+  const [menuTarget, setMenuTarget] = useState<StationMenuTarget | null>(null)
   const shown = useMemo(() => new Set(rows.map((row) => row.nslc)), [rows])
   const matches = useMemo(
     () => filterStations(stations, query),
@@ -237,35 +223,7 @@ export function ChannelsTab() {
           placeholder={t("sources.search_hint")}
           onChange={(change) => setQuery(change.target.value)}
         />
-        <Button
-          data-ui="control"
-          data-channels-toggle-all
-          size="xs"
-          variant={allShown ? "secondary" : "outline"}
-          aria-pressed={allShown}
-          disabled={!canToggleAll}
-          title={
-            allChannels.length === 0
-              ? t("wave.all_channels_empty")
-              : allShown
-                ? t("wave.all_channels_off_tip")
-                : t("wave.all_channels_on_tip")
-          }
-          onClick={() => {
-            if (allChannels.length === 0) {
-              return
-            }
-            const target =
-              allShown &&
-              allVerticals.length > 0 &&
-              allVerticals.length < allChannels.length
-                ? allVerticals
-                : allChannels
-            store.update((state) => replaceRows(state, target))
-          }}
-        >
-          {allShown ? t("wave.all_channels_only_z") : t("wave.all_channels")}
-        </Button>
+        <ChannelPresetMenu variant="outline" align="end" testId="sidebar" />
       </div>
       {availableStationCount > 0 ? (
         <div className="shrink-0 border-b border-border/60 px-1.5 pb-1.5">
@@ -295,19 +253,27 @@ export function ChannelsTab() {
           data-scroll
           className="min-h-0 flex-1 overflow-y-auto"
           onContextMenu={(event) => {
-            const target =
-              event.target instanceof Element
-                ? event.target.closest<HTMLElement>("[data-station]")
-                : null
-            const station = target
-              ? byId.get(target.dataset.station ?? "")
+            const el = event.target instanceof Element ? event.target : null
+            const stationEl = el?.closest<HTMLElement>("[data-station]") ?? null
+            const station = stationEl
+              ? byId.get(stationEl.dataset.station ?? "")
               : undefined
             if (!station) {
               event.preventDefault()
               event.preventBaseUIHandler()
               return
             }
-            setMenuStation(station)
+            const instEl = el?.closest<HTMLElement>("[data-instrument]") ?? null
+            const chEl = el?.closest<HTMLElement>("[data-channel]") ?? null
+            const instKey = instEl?.dataset.instrument ?? null
+            const instrument = instKey
+              ? instrumentsOf(station).find(
+                  (inst) =>
+                    `${stationId(station)}.${inst.loc}.${inst.band}` === instKey
+                )
+              : undefined
+            const channel = chEl?.dataset.channel ?? undefined
+            setMenuTarget({ station, instrument, channel })
           }}
         >
           {!hasVisibleStations && serverGroups.length === 0 ? (
@@ -552,7 +518,13 @@ export function ChannelsTab() {
         <ContextMenu.Portal>
           <ContextMenu.Positioner className={MENU_POSITIONER}>
             <ContextMenu.Popup data-station-menu className={MENU_POPUP}>
-              {menuStation ? <StationMenuItems station={menuStation} /> : null}
+              {menuTarget ? (
+                <StationMenuItems
+                  station={menuTarget.station}
+                  instrument={menuTarget.instrument}
+                  channel={menuTarget.channel}
+                />
+              ) : null}
             </ContextMenu.Popup>
           </ContextMenu.Positioner>
         </ContextMenu.Portal>

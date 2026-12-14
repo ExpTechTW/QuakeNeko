@@ -12,7 +12,6 @@ import {
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import { replaceRows } from "@/event/load.ts"
 import {
   autoPickCommand,
   disabledReason,
@@ -20,11 +19,7 @@ import {
   suggestedAction,
 } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
-import {
-  allChannelsOf,
-  allChannelsShown,
-  allVerticalsOf,
-} from "@/shell/channels.ts"
+import { ChannelPresetMenu } from "@/shell/ChannelPresetMenu.tsx"
 import {
   useActions,
   useAppMode,
@@ -89,7 +84,6 @@ export function WaveToolbar() {
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
   const pickMethod = useWorkspace((state) => state.prefs.method)
   const sessions = useSessionStore()
-  const stations = useSessionSelector((state) => state.stations)
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
@@ -103,12 +97,6 @@ export function WaveToolbar() {
     ? selection
     : rows.map((row) => row.nslc)
   const kind = commonKind(rows, viewTargets)
-  const allChannels = allChannelsOf(stations)
-  const allVerticals = allVerticalsOf(stations)
-  const allShown = allChannelsShown(rows, stations)
-  const canToggleAllChannels =
-    allChannels.length > 0 &&
-    (!allShown || allVerticals.length < allChannels.length)
   const epicentre = epicentreOf(event)
   const withKey = (label: string, key: string) =>
     fill(t("wave.with_key"), { label, key })
@@ -148,20 +136,7 @@ export function WaveToolbar() {
     })
   }
 
-  function toggleAllChannels() {
-    if (allChannels.length === 0) {
-      return
-    }
-    const target =
-      allShown && allVerticals.length > 0 && allVerticals.length < allChannels.length
-        ? allVerticals
-        : allChannels
-    store.update((state) => replaceRows(state, target))
-  }
-
   const viewReason = rows.length === 0 ? t("wave.view_need_rows") : null
-  const allChannelsReason =
-    allChannels.length === 0 ? t("wave.all_channels_empty") : null
   const preset = presetIndex(span)
   const showAutoPick =
     mode === "manual" && (mseed !== null || history?.state === "ready")
@@ -621,25 +596,7 @@ export function WaveToolbar() {
         </Menu.Portal>
       </Menu.Root>
       <Separator />
-      <Why reason={allChannelsReason}>
-        <Button
-          data-ui="control"
-          data-all-channels
-          size="xs"
-          variant={allShown ? "secondary" : "ghost"}
-          aria-pressed={allShown}
-          disabled={!canToggleAllChannels}
-          title={
-            allChannelsReason ??
-            (allShown
-              ? t("wave.all_channels_off_tip")
-              : t("wave.all_channels_on_tip"))
-          }
-          onClick={toggleAllChannels}
-        >
-          {allShown ? t("wave.all_channels_only_z") : t("wave.all_channels")}
-        </Button>
-      </Why>
+      <ChannelPresetMenu variant="ghost" align="start" testId="toolbar" />
     </div>
   )
 }
