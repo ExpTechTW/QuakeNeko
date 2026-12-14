@@ -1308,7 +1308,11 @@ export function WaveStage({
                       onClick={(click) =>
                         clickRow(row.label, selectMode(click))
                       }
-                      onDoubleClick={() => actions.showInHelicorder(row.label)}
+                      onDoubleClick={() => {
+                        void engine
+                          .openHelicorderWindow(row.label)
+                          .catch(() => undefined)
+                      }}
                     >
                       {isSelected ? (
                         <span
@@ -1802,7 +1806,11 @@ export function WaveStage({
                   <ContextMenu.Item
                     data-menu="helicorder"
                     className={ITEM}
-                    onClick={() => actions.showInHelicorder(menu.nslc)}
+                    onClick={() => {
+                      void engine
+                        .openHelicorderWindow(menu.nslc)
+                        .catch(() => undefined)
+                    }}
                   >
                     {t("wave.show_helicorder")}
                   </ContextMenu.Item>
@@ -2526,7 +2534,7 @@ function xyReadout(
   return `${translate(locale, xy.xLabel)} ${xText}  ${translate(locale, xy.yLabel)} ${yText}`
 }
 
-function XyChrome({
+export function XyChrome({
   row,
   index,
   rowTop,

@@ -2240,12 +2240,7 @@ enum ArchiveClient {
 enum Job {
     Fetch {
         id: u64,
-        client: Box<FdsnClient>,
-        reqs: Vec<DataRequest>,
-    },
-    FetchWaveServer {
-        id: u64,
-        client: WaveServerClient,
+        clients: Vec<ArchiveClient>,
         nslcs: Vec<Nslc>,
         t0: Epoch,
         t1: Epoch,
@@ -2904,30 +2899,67 @@ fn discover_source_streams(
 fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
     while let Ok(job) = rx.recv() {
         let out = match job {
-            Job::Fetch { id, client, reqs } => JobOut::Fetch {
+            Job::Fetch {
                 id,
-                result: client.dataselect(&reqs).map_err(|e| e.to_string()),
-            },
-            Job::FetchWaveServer {
-                id,
-                client,
+                clients,
                 nslcs,
                 t0,
                 t1,
             } => {
                 let mut all = Vec::new();
+                let mut remaining = nslcs;
                 let mut last_err = None;
-                for nslc in &nslcs {
-                    match client.get_raw(nslc, t0, t1) {
-                        Ok(mut traces) => all.append(&mut traces),
-                        Err(err) => last_err = Some(err.to_string()),
+                let mut any_ok = false;
+                for client in clients {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let res = match client {
+                        ArchiveClient::Fdsn(c) => {
+                            let reqs: Vec<DataRequest> = remaining
+                                .iter()
+                                .map(|n| DataRequest::from_nslc(n, t0, t1))
+                                .collect();
+                            c.dataselect(&reqs).map_err(|e| e.to_string())
+                        }
+                        ArchiveClient::WaveServer(c) => {
+                            let mut got = Vec::new();
+                            let mut ws_err = None;
+                            for nslc in &remaining {
+                                match c.get_raw(nslc, t0, t1) {
+                                    Ok(mut traces) => got.append(&mut traces),
+                                    Err(err) => ws_err = Some(err.to_string()),
+                                }
+                            }
+                            if got.is_empty() {
+                                match ws_err {
+                                    Some(err) => Err(err),
+                                    None => Ok(got),
+                                }
+                            } else {
+                                Ok(got)
+                            }
+                        }
+                    };
+                    match res {
+                        Ok(mut traces) => {
+                            any_ok = true;
+                            if !traces.is_empty() {
+                                let received: BTreeSet<Nslc> =
+                                    traces.iter().map(|t| t.nslc.clone()).collect();
+                                remaining.retain(|n| !received.contains(n));
+                                all.append(&mut traces);
+                            }
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
                     }
                 }
-                let result = if all.is_empty() {
-                    match last_err {
-                        Some(err) => Err(err),
-                        None => Ok(all),
-                    }
+                let result = if !all.is_empty() || any_ok {
+                    Ok(all)
+                } else if let Some(err) = last_err {
+                    Err(err)
                 } else {
                     Ok(all)
                 };
@@ -4184,6 +4216,17 @@ impl Actor {
             }));
             return;
         }
+        if !targets.is_empty() && targets.iter().all(|target| target.channels.is_empty()) {
+            self.emit(EngineEvent::HistoryState(HistoryView {
+                state: "error".into(),
+                t0: Some(t0),
+                t1: Some(t1),
+                channels: Vec::new(),
+                traces: 0,
+                error: Some("no stations selected".into()),
+            }));
+            return;
+        }
 
         self.stop_all_links();
         self.offline_mode = true;
@@ -4900,32 +4943,22 @@ impl Actor {
                 self.coverage_dirty = true;
             }
             for req in reqs {
-                let Some(client) = self.client_for_nslcs(&req.nslcs) else {
+                let clients = self.clients_for_nslcs(&req.nslcs);
+                if clients.is_empty() {
                     self.store.fetch_finished(req.id, Err(FetchError), now);
                     continue;
-                };
+                }
                 self.requests_issued += 1;
                 self.max_request_end = Some(match self.max_request_end {
                     Some(end) => end.max(req.t1),
                     None => req.t1,
                 });
-                let job = match client {
-                    ArchiveClient::Fdsn(c) => Job::Fetch {
-                        id: req.id,
-                        client: Box::new(c),
-                        reqs: req
-                            .nslcs
-                            .iter()
-                            .map(|n| DataRequest::from_nslc(n, req.t0, req.t1))
-                            .collect(),
-                    },
-                    ArchiveClient::WaveServer(c) => Job::FetchWaveServer {
-                        id: req.id,
-                        client: c,
-                        nslcs: req.nslcs,
-                        t0: req.t0,
-                        t1: req.t1,
-                    },
+                let job = Job::Fetch {
+                    id: req.id,
+                    clients,
+                    nslcs: req.nslcs,
+                    t0: req.t0,
+                    t1: req.t1,
                 };
                 if self.jobs.send(job).is_err() {
                     self.store.fetch_finished(req.id, Err(FetchError), now);
@@ -4978,6 +5011,7 @@ impl Actor {
     fn emit_frames(&mut self) {
         if self.coverage_dirty {
             self.viewports.note_coverage();
+            self.helicorders.note_coverage();
             self.coverage_dirty = false;
             self.emit(EngineEvent::CoverageChanged);
         }
@@ -5092,29 +5126,58 @@ impl Actor {
         self.sources.iter().find_map(|s| s.fdsn_client.clone())
     }
 
-    fn client_for_nslcs(&self, nslcs: &[Nslc]) -> Option<ArchiveClient> {
-        if let Some(first) = nslcs.first() {
-            let sid = first.station_id();
-            if let Some(client) = self.sources.iter().find_map(|s| {
-                let client = s.archive_client()?;
-                let fdsn_only =
-                    s.config.protocol == SourceProtocol::Seedlink && !s.config.seedlink_enabled();
-                let matches = if fdsn_only {
+    /// Ordered archive clients to query for `nslcs`: matching sources in priority
+    /// order first, followed by remaining configured archive sources as fallback
+    /// (deduped by endpoint) so stations like `TW.KMNB` transparently backfill
+    /// from secondary FDSN archives (e.g. EarthScope) when the primary relay only
+    /// retains a short rolling window.
+    fn clients_for_nslcs(&self, nslcs: &[Nslc]) -> Vec<ArchiveClient> {
+        let mut matched: Vec<(String, ArchiveClient)> = Vec::new();
+        let mut fallback: Vec<(String, ArchiveClient)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for s in &self.sources {
+            let Some(client) = s.archive_client() else {
+                continue;
+            };
+            let endpoint_key = match &client {
+                ArchiveClient::Fdsn(_) => format!("fdsn:{}", s.config.fdsn.trim()),
+                ArchiveClient::WaveServer(_) => format!(
+                    "ws:{}",
+                    if s.config.endpoint.trim().is_empty() {
+                        s.config.fdsn.trim()
+                    } else {
+                        s.config.endpoint.trim()
+                    }
+                ),
+            };
+            let fdsn_only =
+                s.config.protocol == SourceProtocol::Seedlink && !s.config.seedlink_enabled();
+            let is_match = nslcs.iter().any(|nslc| {
+                let sid = nslc.station_id();
+                if fdsn_only {
                     if !s.stations_pending && !s.stations.is_empty() {
                         s.stations.iter().any(|st| st.id == sid)
                     } else {
                         let filter = StreamFilter::parse(&s.config.filter);
-                        filter.is_empty() || filter.matches(first)
+                        filter.is_empty() || filter.matches(nslc)
                     }
                 } else {
-                    s.subscribed.contains(first) || s.stations.iter().any(|st| st.id == sid)
-                };
-                matches.then_some(client)
-            }) {
-                return Some(client);
+                    s.subscribed.contains(nslc) || s.stations.iter().any(|st| st.id == sid)
+                }
+            });
+            if is_match {
+                matched.push((endpoint_key, client));
+            } else {
+                fallback.push((endpoint_key, client));
             }
         }
-        self.sources.iter().find_map(ActiveSource::archive_client)
+        let mut out = Vec::with_capacity(matched.len() + fallback.len());
+        for (key, client) in matched.into_iter().chain(fallback) {
+            if seen.insert(key) {
+                out.push(client);
+            }
+        }
+        out
     }
 
     fn rebuild_subscribed(&mut self) {

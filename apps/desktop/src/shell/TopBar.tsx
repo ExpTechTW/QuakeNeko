@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 import { Popover } from "@base-ui/react/popover"
 import {
+  ActivityIcon,
   ArrowUpCircleIcon,
   CalendarClockIcon,
   ChevronDownIcon,
@@ -49,6 +50,7 @@ import {
   useLocale,
   useSessionSelector,
   useWorkspace,
+  useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { unreadCount } from "@/state/readout.ts"
 import {
@@ -66,6 +68,7 @@ import { MonitorControl } from "./MonitorControl.tsx"
 export function TopBar() {
   const { t } = useLocale()
   const actions = useActions()
+  const store = useWorkspaceStore()
   const mode = useAppMode()
   const engine = useEngine()
   const version = useSessionSelector((state) => state.version)
@@ -163,6 +166,21 @@ export function TopBar() {
       <div className="min-w-0 flex-1" />
       {mode === "manual" ? <TimePickerField /> : null}
       <div className="flex shrink-0 items-center gap-0.5">
+        <Button
+          data-ui="control"
+          data-open="helicorder"
+          size="icon"
+          variant="ghost"
+          aria-label={t("panel.helicorder")}
+          title={t("heli.open_window_tip")}
+          onClick={() => {
+            const ws = store.getState()
+            const target = ws.selection[0] ?? ws.rows[0]?.nslc ?? ws.heli.nslc ?? undefined
+            void engine.openHelicorderWindow(target).catch(() => undefined)
+          }}
+        >
+          <ActivityIcon className="size-3.5" />
+        </Button>
         <Button
           data-ui="control"
           data-open="log"
@@ -1113,6 +1131,32 @@ function HistoryQueryBar({
     setAvailableCatalogs(new Map())
   }, [startEpoch, spanS])
 
+  // Allow catalog rows in manual mode to populate the time window and open station selection.
+  useEffect(() => {
+    const onPickTime = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ t0?: number; t1?: number }>).detail
+      if (
+        !detail ||
+        typeof detail.t0 !== "number" ||
+        typeof detail.t1 !== "number" ||
+        !Number.isFinite(detail.t0) ||
+        !Number.isFinite(detail.t1) ||
+        detail.t1 <= detail.t0
+      ) {
+        return
+      }
+      setStartEpoch(Math.floor(detail.t0))
+      const diff = Math.round(detail.t1 - detail.t0)
+      const nearest = HISTORY_SPANS.find((s) => s.secs >= diff)
+      setSpanS(
+        nearest ? nearest.secs : HISTORY_SPANS[HISTORY_SPANS.length - 1].secs
+      )
+      setPickerOpen(true)
+    }
+    window.addEventListener("qn:history-pick-time", onPickTime)
+    return () => window.removeEventListener("qn:history-pick-time", onPickTime)
+  }, [])
+
   // Global station search powers the map's "fly to station" jump chip.
   useEffect(() => {
     const trimmed = search.trim()
@@ -1217,30 +1261,24 @@ function HistoryQueryBar({
     queryTimeRange,
   ])
 
-  // Auto-fetch once when opened from Auto mode with a specific [t0, t1] window.
+  // Auto-fetch once when opened from Auto/Helicorder mode with a specific [t0, t1] window,
+  // but ONLY if at least one station is selected; otherwise open the station picker first.
   useEffect(() => {
     if (autoFetched.current || initialT0 === null || initialT1 === null) {
       return
     }
     autoFetched.current = true
-    const targets = buildHistoryTargets(
+    const chosenTargets = buildHistoryTargets(
       historySources,
       availableCatalogs,
       selectedKeys
     )
-    if (targets.length > 0) {
-      void engine.fetchHistory(initialT0, initialT1, { targets }).catch(() => {})
-    } else if (historySources.length > 0) {
+    if (selectedKeys.size > 0 && chosenTargets.length > 0) {
       void engine
-        .fetchHistory(initialT0, initialT1, {
-          targets: historySources.map((s) => ({
-            protocol: s.protocol,
-            endpoint: s.endpoint,
-            filter: s.filter,
-            channels: [],
-          })),
-        })
+        .fetchHistory(initialT0, initialT1, { targets: chosenTargets })
         .catch(() => {})
+    } else {
+      setPickerOpen(true)
     }
   }, [
     availableCatalogs,
@@ -1353,7 +1391,7 @@ function HistoryQueryBar({
       availableCatalogs,
       selectedKeys
     )
-    if (chosenTargets.length === 0) {
+    if (selectedKeys.size === 0 || chosenTargets.length === 0) {
       setPickerOpen(true)
       return
     }
@@ -1663,7 +1701,14 @@ function HistoryQueryBar({
         data-history-fetch
         size="sm"
         variant={history?.state === "ready" ? "outline" : "default"}
-        disabled={loading || !validStart || selectedStationCount === 0}
+        disabled={
+          loading || !validStart || selectedStationCount === 0 || targets.length === 0
+        }
+        title={
+          selectedStationCount === 0 || targets.length === 0
+            ? t("history.stations_none")
+            : undefined
+        }
         className="h-[26px] shrink-0 gap-1.5 px-2.5 text-[12px] font-medium"
         onClick={submit}
       >

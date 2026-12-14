@@ -30,7 +30,10 @@ import {
 } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { FilterControl } from "./FilterControl.tsx"
+import { VIEW_KINDS } from "./rows.ts"
+import { SpectroDbControl } from "./SpectroDbControl.tsx"
 import { WaveCanvas } from "./WaveCanvas.tsx"
+import { XyChrome } from "./WaveStage.tsx"
 import {
   bandSegments,
   channelText,
@@ -86,19 +89,26 @@ function useTicker(active: boolean, ms: number): void {
 export function HelicorderStage({
   toolbarStart = null,
   toolbarEnd = null,
+  standalone = false,
+  viewportId = HELICORDER_ID,
 }: {
   /** The top pane's tab switch, drawn at the toolbar's left. */
   toolbarStart?: ReactNode
   /** The top pane's collapse control, drawn at the toolbar's right. */
   toolbarEnd?: ReactNode
+  /** True when mounted in the dedicated Helicorder window (no paired WavePane). */
+  standalone?: boolean
+  /** Unique engine viewport ID (supports multiple Helicorder windows simultaneously). */
+  viewportId?: string
 }) {
-  const { t } = useLocale()
+  const { t, locale } = useLocale()
   const engine = useEngine()
   const store = useWorkspaceStore()
   const actions = useActions()
   const now = useEngineNow()
   const { offsetSeconds } = useTimeZone()
   const heli = useWorkspace((state) => state.heli)
+  const prefs = useWorkspace((state) => state.prefs)
   const rows = useWorkspace((state) => state.rows)
   const selection = useWorkspace((state) => state.selection)
   const waveWindow = useWorkspace((state) => state.window)
@@ -117,9 +127,20 @@ export function HelicorderStage({
   } | null>(null)
   const channelKey = heliChannel(heli, selection, rows)
   const lineMinutes = heli.line_s / 60
+  const isXy = heli.kind === "spectra" || heli.kind === "particle_motion"
+  const isSpectro = heli.kind === "spectrogram"
+  const effectiveSpectroDb =
+    (channelKey ? prefs.channelSpectroDb[channelKey] : undefined) ??
+    prefs.spectroDb
+  const effectiveSpectroWindowS =
+    (channelKey ? prefs.channelSpectroWindowS[channelKey] : undefined) ??
+    prefs.spectroWindowS
+  const spectroPaintKey = isSpectro
+    ? `${prefs.spectroPalette}|${effectiveSpectroDb.mode}|${effectiveSpectroDb.min}|${effectiveSpectroDb.max}`
+    : heli.kind
 
   // While following, remember the followed row so turning follow off keeps it.
-  const followed = heli.follow ? selection[0] : undefined
+  const followed = !standalone && heli.follow ? selection[0] : undefined
   useEffect(() => {
     if (followed !== undefined && followed !== heli.nslc) {
       actions.setHeli({ nslc: followed })
@@ -134,7 +155,7 @@ export function HelicorderStage({
     const id = window.setTimeout(() => {
       void engine
         .setHelicorder({
-          id: HELICORDER_ID,
+          id: viewportId,
           nslc,
           line_s: heli.line_s,
           lines: lineCount(heli.span_h, lineMinutes),
@@ -145,28 +166,34 @@ export function HelicorderStage({
             filter: heli.filter,
             axis_px_width: width.css,
           },
+          kind: heli.kind,
+          spectro_window_s:
+            heli.kind === "spectrogram" ? effectiveSpectroWindowS : undefined,
         })
         .catch(() => undefined)
     }, 80)
     return () => window.clearTimeout(id)
   }, [
     channelKey,
+    effectiveSpectroWindowS,
     engine,
     heli.end,
     heli.filter,
+    heli.kind,
     heli.line_s,
     heli.span_h,
     lineMinutes,
     offsetSeconds,
+    viewportId,
     width.css,
     width.device,
   ])
 
   useEffect(() => {
     return () => {
-      void engine.removeViewport(HELICORDER_ID).catch(() => undefined)
+      void engine.removeViewport(viewportId).catch(() => undefined)
     }
-  }, [engine])
+  }, [engine, viewportId])
 
   useEffect(() => {
     const node = plotRef.current
@@ -324,8 +351,9 @@ export function HelicorderStage({
   }
 
   const clock = now()
+  const showBand = !standalone || waveWindow.kind === "fixed"
   const edges = windowEdges(waveWindow, clock)
-  const band = bandSegments(lines, lineS, edges.t0, edges.t1)
+  const band = showBand ? bandSegments(lines, lineS, edges.t0, edges.t1) : []
   const ticks = [
     { kind: "reference", mark: markAt(lines, lineS, event?.reference?.time) },
     { kind: "origin", mark: markAt(lines, lineS, event?.origin?.time) },
@@ -353,22 +381,24 @@ export function HelicorderStage({
           rows={rows.map((row) => row.nslc)}
           onPick={(nslc) => actions.setHeli({ nslc, follow: false })}
         />
-        <label
-          data-ui="control"
-          title={t("heli.follow_tip")}
-          className="flex h-[22px] shrink-0 items-center gap-1 px-1 whitespace-nowrap text-muted-foreground"
-        >
-          <input
-            type="checkbox"
-            data-heli-follow
-            className="size-3 accent-[var(--accent)]"
-            checked={heli.follow}
-            onChange={(change) =>
-              actions.setHeli({ follow: change.target.checked })
-            }
-          />
-          {t("heli.follow")}
-        </label>
+        {!standalone ? (
+          <label
+            data-ui="control"
+            title={t("heli.follow_tip")}
+            className="flex h-[22px] shrink-0 items-center gap-1 px-1 whitespace-nowrap text-muted-foreground"
+          >
+            <input
+              type="checkbox"
+              data-heli-follow
+              className="size-3 accent-[var(--accent)]"
+              checked={heli.follow}
+              onChange={(change) =>
+                actions.setHeli({ follow: change.target.checked })
+              }
+            />
+            {t("heli.follow")}
+          </label>
+        ) : null}
         <ChoiceMenu
           data="line"
           label={t("heli.line_length")}
@@ -429,6 +459,37 @@ export function HelicorderStage({
           allowZeroPhase={heli.end !== null}
           onFilter={(filter) => actions.setHeli({ filter })}
         />
+        <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+        <div
+          role="group"
+          aria-label={t("wave.view")}
+          data-heli-kinds
+          className="flex shrink-0 items-center rounded-[3px] border p-px"
+        >
+          {VIEW_KINDS.map((item) => {
+            const active = heli.kind === item.kind
+            return (
+              <Button
+                key={item.kind}
+                data-ui="control"
+                data-heli-kind={item.kind}
+                size="xs"
+                variant="ghost"
+                className={cn(
+                  "h-5 w-6 px-0 font-mono",
+                  active && "bg-accent/15 text-accent"
+                )}
+                aria-label={t(item.label)}
+                aria-pressed={active}
+                title={t(item.label)}
+                onClick={() => actions.setHeli({ kind: item.kind })}
+              >
+                {item.letter}
+              </Button>
+            )
+          })}
+        </div>
+        {isSpectro ? <SpectroDbControl /> : null}
         <div className="min-w-0 flex-1" />
         {toolbarEnd}
       </div>
@@ -440,37 +501,42 @@ export function HelicorderStage({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1">
-          <div className="relative w-[72px] shrink-0 border-r">
-            {frame && plotHeight > 0
-              ? frame.rows.map((row, index) => {
-                  if (index % step !== 0) {
-                    return null
-                  }
-                  const centre = ((index + 0.5) / rowCount) * plotHeight
-                  const top = Math.max(
-                    0,
-                    Math.min(plotHeight - LABEL_PX, centre - LABEL_PX / 2)
-                  )
-                  return (
-                    <span
-                      key={`${index}-${row.label}`}
-                      data-ui="label"
-                      className="absolute left-0 max-w-full truncate px-0.5 font-mono text-[10px] leading-[10px] text-muted-foreground tabular-nums"
-                      style={{ top }}
-                    >
-                      {row.label}
-                    </span>
-                  )
-                })
-              : null}
-          </div>
+          {!isXy ? (
+            <div className="relative w-[84px] shrink-0 border-r">
+              {frame && plotHeight > 0
+                ? frame.rows.map((row, index) => {
+                    if (index % step !== 0) {
+                      return null
+                    }
+                    const centre = ((index + 0.5) / rowCount) * plotHeight
+                    const top = Math.max(
+                      0,
+                      Math.min(plotHeight - LABEL_PX, centre - LABEL_PX / 2)
+                    )
+                    return (
+                      <span
+                        key={`${index}-${row.label}`}
+                        data-ui="label"
+                        className="absolute left-0 max-w-full truncate px-0.5 font-mono text-[10px] leading-[10px] text-muted-foreground tabular-nums"
+                        style={{ top }}
+                      >
+                        {row.label}
+                      </span>
+                    )
+                  })
+                : null}
+            </div>
+          ) : null}
           <div className="flex min-w-0 flex-1 flex-col">
             <div
               ref={plotRef}
               data-plot
-              className="relative min-h-0 flex-1 cursor-crosshair touch-none"
+              className={cn(
+                "relative min-h-0 flex-1 touch-none",
+                isXy ? "cursor-default" : "cursor-crosshair"
+              )}
               onPointerDown={(down) => {
-                if (down.button !== 0) {
+                if (isXy || down.button !== 0) {
                   return
                 }
                 const time = timeAt(down.clientX, down.clientY)
@@ -478,6 +544,12 @@ export function HelicorderStage({
                   return
                 }
                 down.preventDefault()
+                if (standalone) {
+                  const t0 = time - 60
+                  const t1 = time + 240
+                  actions.setWindow({ kind: "fixed", t0, t1 })
+                  return
+                }
                 down.currentTarget.setPointerCapture(down.pointerId)
                 dragRef.current = {
                   pointer: down.pointerId,
@@ -487,7 +559,25 @@ export function HelicorderStage({
                 }
                 actions.goTo(time, now(), WAVE_ANCHOR)
               }}
+              onDoubleClick={(click) => {
+                if (isXy || !standalone) {
+                  return
+                }
+                const time = timeAt(click.clientX, click.clientY)
+                if (time === null) {
+                  return
+                }
+                const t0 = time - 60
+                const t1 = time + 240
+                actions.setWindow({ kind: "fixed", t0, t1 })
+                void engine
+                  .openManualWindow({ tab: "history", t0, t1 })
+                  .catch(() => undefined)
+              }}
               onPointerMove={(move) => {
+                if (isXy) {
+                  return
+                }
                 const time = timeAt(move.clientX, move.clientY)
                 if (time === null) {
                   return
@@ -508,6 +598,9 @@ export function HelicorderStage({
               <WaveCanvas
                 mode="helicorder"
                 frame={frame}
+                paintKey={spectroPaintKey}
+                spectroPalette={prefs.spectroPalette}
+                spectroDb={effectiveSpectroDb}
                 onDrawn={(drawn) => {
                   void engine.frameDrawn(drawn).catch(() => undefined)
                 }}
@@ -519,40 +612,54 @@ export function HelicorderStage({
                   )
                 }}
               />
-              {band.map((segment) => (
-                <div
-                  key={segment.line}
-                  data-heli-band={segment.line}
-                  aria-hidden
-                  className="pointer-events-none absolute z-10 min-w-[2px] border-x border-accent/70 bg-accent/20"
-                  style={{
-                    left: `${segment.x0 * 100}%`,
-                    width: `${(segment.x1 - segment.x0) * 100}%`,
-                    top: `${segment.line * rowPct}%`,
-                    height: `${rowPct}%`,
-                  }}
+              {isXy && frame?.rows[0] ? (
+                <XyChrome
+                  row={frame.rows[0]}
+                  index={0}
+                  rowTop={0}
+                  rowH={plotHeight}
+                  plotWidth={width.css}
+                  locale={locale}
                 />
-              ))}
-              {ticks.map((tick) => (
-                <div
-                  key={tick.kind}
-                  data-heli-tick={tick.kind}
-                  aria-hidden
-                  className={cn(
-                    "pointer-events-none absolute z-10 w-[3px] -translate-x-1/2",
-                    tick.kind === "origin"
-                      ? "bg-accent"
-                      : "border border-accent bg-transparent"
-                  )}
-                  style={{
-                    left: `${tick.x * 100}%`,
-                    top: `${tick.line * rowPct}%`,
-                    height: `${rowPct}%`,
-                    minHeight: 6,
-                  }}
-                />
-              ))}
-              {frame && confirmedGap(frame) ? (
+              ) : null}
+              {!isXy
+                ? band.map((segment) => (
+                    <div
+                      key={segment.line}
+                      data-heli-band={segment.line}
+                      aria-hidden
+                      className="pointer-events-none absolute z-10 min-w-[2px] border-x border-accent/70 bg-accent/20"
+                      style={{
+                        left: `${segment.x0 * 100}%`,
+                        width: `${(segment.x1 - segment.x0) * 100}%`,
+                        top: `${segment.line * rowPct}%`,
+                        height: `${rowPct}%`,
+                      }}
+                    />
+                  ))
+                : null}
+              {!isXy
+                ? ticks.map((tick) => (
+                    <div
+                      key={tick.kind}
+                      data-heli-tick={tick.kind}
+                      aria-hidden
+                      className={cn(
+                        "pointer-events-none absolute z-10 w-[3px] -translate-x-1/2",
+                        tick.kind === "origin"
+                          ? "bg-accent"
+                          : "border border-accent bg-transparent"
+                      )}
+                      style={{
+                        left: `${tick.x * 100}%`,
+                        top: `${tick.line * rowPct}%`,
+                        height: `${rowPct}%`,
+                        minHeight: 6,
+                      }}
+                    />
+                  ))
+                : null}
+              {!isXy && frame && confirmedGap(frame) ? (
                 <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-6">
                   <p
                     data-ui="label"
@@ -565,7 +672,8 @@ export function HelicorderStage({
                   </p>
                 </div>
               ) : null}
-              {offset !== null &&
+              {!isXy &&
+              offset !== null &&
               layout &&
               showNow &&
               layout.nowLine !== null ? (
@@ -581,38 +689,40 @@ export function HelicorderStage({
                 />
               ) : null}
             </div>
-            <div className="relative h-[20px] shrink-0">
-              {layout && layout.lineS > 0
-                ? frame?.ticks.map((tick) => {
-                    const at = (tick.t / layout.lineS) * 100
-                    if (at < 0 || at > 100) {
-                      return null
-                    }
-                    return (
-                      <div
-                        key={`${tick.t}-${tick.major ? "m" : "n"}`}
-                        className={cn(
-                          "absolute top-0 h-full border-l",
-                          tick.major
-                            ? "border-foreground/30"
-                            : "border-foreground/10"
-                        )}
-                        style={{ left: `${at}%` }}
-                      >
-                        {tick.label && at <= 97 ? (
-                          <span
-                            data-ui="label"
-                            data-tick
-                            className="absolute top-0 left-1 font-mono text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
-                          >
-                            {tick.label}
-                          </span>
-                        ) : null}
-                      </div>
-                    )
-                  })
-                : null}
-            </div>
+            {!isXy ? (
+              <div className="relative h-[20px] shrink-0">
+                {layout && layout.lineS > 0
+                  ? frame?.ticks.map((tick) => {
+                      const at = (tick.t / layout.lineS) * 100
+                      if (at < 0 || at > 100) {
+                        return null
+                      }
+                      return (
+                        <div
+                          key={`${tick.t}-${tick.major ? "m" : "n"}`}
+                          className={cn(
+                            "absolute top-0 h-full border-l",
+                            tick.major
+                              ? "border-foreground/30"
+                              : "border-foreground/10"
+                          )}
+                          style={{ left: `${at}%` }}
+                        >
+                          {tick.label && at <= 97 ? (
+                            <span
+                              data-ui="label"
+                              data-tick
+                              className="absolute top-0 left-1 font-mono text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
+                            >
+                              {tick.label}
+                            </span>
+                          ) : null}
+                        </div>
+                      )
+                    })
+                  : null}
+              </div>
+            ) : null}
           </div>
         </div>
       )}

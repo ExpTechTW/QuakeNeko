@@ -154,7 +154,12 @@ export function WaveCanvas({
         if (!current.helicorder) {
           return
         }
-        drew = drawing.drawHelicorder(current, performance.now())
+        drew = drawing.drawHelicorder(
+          current,
+          performance.now(),
+          paletteRef.current,
+          spectroDbRef.current
+        )
       } else {
         const edges = getEdgesRef.current
           ? getEdgesRef.current()
@@ -256,19 +261,26 @@ export function WaveCanvas({
     }
   }, [edgesRef, hardwareAcceleration, layoutRef, scrollRef])
 
-  const needsLoop = animate || hasLoadingCoverage(frame)
+  const loadingOnly = !animate && hasLoadingCoverage(frame)
+  const needsLoop = animate || loadingOnly
   useEffect(() => {
     if (!needsLoop) {
       return undefined
     }
     let raf = 0
-    const loop = () => {
-      paintRef.current()
+    let lastPaint = 0
+    const loop = (ts: number) => {
+      // Full 60 FPS for smooth live wave scrolling; 20 FPS for subtle loading
+      // hatch animation so multi-line spectrogram backfills stay responsive.
+      if (!loadingOnly || ts - lastPaint >= 50) {
+        lastPaint = ts
+        paintRef.current()
+      }
       raf = requestAnimationFrame(loop)
     }
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [needsLoop])
+  }, [loadingOnly, needsLoop])
 
   useEffect(() => {
     // When the rAF loop is active it already reads the latest refs on the next

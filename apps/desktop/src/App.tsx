@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react"
 
+import { useAutoLocate } from "@/event/useAutoLocate.ts"
 import { useEventLoad } from "@/event/useEventLoad.ts"
 import { syncBackgroundRun } from "@/monitor/alert.ts"
 import { monitorActive } from "@/monitor/format.ts"
@@ -26,6 +27,7 @@ import {
  */
 export function App() {
   useEventLoad()
+  useAutoLocate()
   const mode = useAppMode()
   const actions = useActions()
   const compact = useCompactViewport()
@@ -33,7 +35,25 @@ export function App() {
   const monitorState = useSessionSelector(
     (state) => state.monitor?.state ?? null
   )
+  const manualHasEvent = useSessionSelector((state) => {
+    const ev = state.event
+    return (
+      ev !== null &&
+      (ev.picks.length > 0 || ev.origin !== null || ev.pending !== null)
+    )
+  })
   const prevMonitorActive = useRef<boolean | null>(null)
+  const prevManualHasEvent = useRef(false)
+
+  useEffect(() => {
+    if (mode !== "manual") {
+      return
+    }
+    if (manualHasEvent && !prevManualHasEvent.current) {
+      actions.setEventPanel({ tab: "event", collapsed: false })
+    }
+    prevManualHasEvent.current = manualHasEvent
+  }, [actions, manualHasEvent, mode])
 
   useEffect(() => {
     if (mode === "live") {

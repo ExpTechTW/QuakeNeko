@@ -1,7 +1,12 @@
 import { ContextMenu } from "@base-ui/react/context-menu"
 
 import type { Station } from "@/engine/client.ts"
-import { useActions, useLocale, useWorkspace } from "@/state/provider.tsx"
+import {
+  useActions,
+  useEngine,
+  useLocale,
+  useWorkspace,
+} from "@/state/provider.tsx"
 import {
   channelsOf,
   stationId,
@@ -17,6 +22,7 @@ import { MENU_ITEM, MENU_LABEL, MENU_SEPARATOR } from "./menu.ts"
 export function StationMenuItems({ station }: { station: Station }) {
   const { t } = useLocale()
   const actions = useActions()
+  const engine = useEngine()
   const rows = useWorkspace((state) => state.rows)
   const verticals = verticalsOf(station)
   const three = threeComponentsOf(station)
@@ -64,7 +70,7 @@ export function StationMenuItems({ station }: { station: Station }) {
         onClick={() => {
           const nslc = verticals[0] ?? all[0]
           if (nslc) {
-            actions.showInHelicorder(nslc)
+            void engine.openHelicorderWindow(nslc).catch(() => undefined)
           }
         }}
       >

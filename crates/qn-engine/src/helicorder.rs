@@ -16,14 +16,18 @@ use qn_core::{Epoch, Nslc, TraceBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::{
-    FrameMeta, HelicorderMeta, RowMeta, SpanMeta, TickMeta, coverage_name, encode_frame,
+    FrameMeta, GridMeta, HelicorderMeta, RowMeta, SpanMeta, TickMeta, coverage_name, encode_frame,
 };
 use crate::pyramid::{Column, ColumnGrid, Dirty, EnvelopeCache, MinMaxPyramid};
-use crate::store::{ChannelStore, VisibleWindow};
-use crate::time_axis::CivilTime;
-use crate::viewport::{
-    DisplayBand, DisplayOptions, ViewportId, WaveFilter, apply_band, checked_band,
+use crate::spectro::{
+    SpectroCache, next_pow2_seconds, normalize_spectro_window_s, spectro_window_sizes,
 };
+use crate::store::{ChannelStore, VisibleWindow};
+use crate::time_axis::{CivilTime, TimeView};
+use crate::viewport::{
+    DisplayBand, DisplayOptions, RowKind, ViewportId, WaveFilter, apply_band, checked_band,
+};
+use crate::xy::{self, XyCache};
 
 /// At most two helicorder frames per second of engine time.
 const MIN_EMIT_DT: f64 = 0.5;
@@ -44,6 +48,12 @@ pub struct HelicorderSpec {
     pub end: Option<Epoch>,
     pub px_width: f32,
     pub display: DisplayOptions,
+    /// Display mode (`wave`, `spectrogram`, `spectra`, `particle_motion`).
+    #[serde(default)]
+    pub kind: RowKind,
+    /// Optional STFT window duration in seconds when `kind == RowKind::Spectrogram`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectro_window_s: Option<f64>,
 }
 
 #[derive(Default)]
@@ -83,6 +93,15 @@ struct HelicorderSlot {
     filter_generation: u64,
     /// Filter problems already reported for the current filter.
     filter_reported: BTreeSet<String>,
+    /// Incremental spectrogram cache covering the full helicorder span.
+    spectro: SpectroCache,
+    /// Line indices whose spectrogram textures have already been sent to the frontend.
+    spectro_sent_lines: BTreeSet<i64>,
+    /// Sample ranges accumulated for this slot since its last emitted frame
+    /// (preserved across the 0.5 s emit throttle so archive chunks are never dropped).
+    pending_ranges: Vec<(Epoch, Epoch)>,
+    /// Spectra / particle-motion cache for XY helicorder views.
+    xy: XyCache,
 }
 
 impl HelicorderSlot {
@@ -134,20 +153,35 @@ impl Helicorders {
         }
         if let Some(slot) = self.slots.iter_mut().find(|s| s.spec.id == spec.id) {
             let same_channel = slot.spec.nslc == spec.nslc;
+            let same_kind = slot.spec.kind == spec.kind;
             let grid_changed = (slot.spec.line_s - spec.line_s).abs() > 1e-9
                 || column_count(slot.spec.px_width) != column_count(spec.px_width);
             let filter_changed = slot.spec.display.filter != spec.display.filter;
             if !same_channel {
                 slot.pyramid = MinMaxPyramid::new();
                 slot.env = EnvelopeCache::new();
+                slot.spectro = SpectroCache::new();
+                slot.spectro_sent_lines.clear();
+                slot.pending_ranges.clear();
+                slot.xy = XyCache::new();
                 slot.half = None;
-            } else if grid_changed {
-                slot.env.invalidate();
-                slot.half = None;
+            } else {
+                if grid_changed {
+                    slot.env.invalidate();
+                    slot.spectro_sent_lines.clear();
+                    slot.half = None;
+                }
+                if !same_kind {
+                    slot.spectro = SpectroCache::new();
+                    slot.spectro_sent_lines.clear();
+                    slot.pending_ranges.clear();
+                    slot.xy = XyCache::new();
+                }
             }
-            if filter_changed {
+            if filter_changed || slot.spec.spectro_window_s != spec.spectro_window_s {
                 slot.half = None;
                 slot.filter_reported.clear();
+                slot.spectro_sent_lines.clear();
             }
             slot.spec = spec;
             slot.spec_dirty = true;
@@ -166,6 +200,10 @@ impl Helicorders {
                 filter_key: None,
                 filter_generation: 0,
                 filter_reported: BTreeSet::new(),
+                spectro: SpectroCache::new(),
+                spectro_sent_lines: BTreeSet::new(),
+                pending_ranges: Vec::new(),
+                xy: XyCache::new(),
             });
         }
         true
@@ -198,6 +236,19 @@ impl Helicorders {
                     t0,
                     t1,
                 });
+                if slot.spec.kind == RowKind::ParticleMotion {
+                    let pv = xy::particle_window(TimeView { t0, t1 });
+                    for cand in xy::candidates(&slot.spec.nslc) {
+                        if cand != slot.spec.nslc {
+                            out.push(VisibleWindow {
+                                viewer: slot.spec.id.clone(),
+                                nslc: cand,
+                                t0: pv.t0,
+                                t1: pv.t1,
+                            });
+                        }
+                    }
+                }
             }
         }
         out
@@ -223,20 +274,23 @@ impl Helicorders {
         let pending = take(&mut self.pending);
         let mut out = Vec::new();
         for slot in &mut self.slots {
-            let ranges: Vec<(Epoch, Epoch)> = pending
+            let new_ranges: Vec<(Epoch, Epoch)> = pending
                 .iter()
-                .filter(|(nslc, _, _)| nslc == &slot.spec.nslc)
+                .filter(|(nslc, _, _)| match slot.spec.kind {
+                    RowKind::ParticleMotion => {
+                        xy::candidates(&slot.spec.nslc).iter().any(|c| c == nslc)
+                    }
+                    _ => nslc == &slot.spec.nslc,
+                })
                 .map(|(_, t0, t1)| (*t0, *t1))
                 .collect();
-            if !ranges.is_empty() {
+            if !new_ranges.is_empty() {
+                slot.pending_ranges.extend(new_ranges);
                 slot.pending_emit = true;
             }
             let Some(layout) = layout(&slot.spec, now) else {
                 continue;
             };
-            if !ranges.is_empty() {
-                slot.invalidate_lines(&layout, &ranges);
-            }
             let line_changed = slot.last_line != Some(layout.l_last);
             let reason =
                 slot.spec_dirty || slot.pending_emit || slot.coverage_dirty || line_changed;
@@ -247,10 +301,18 @@ impl Helicorders {
                 slot.pending_emit = true;
                 continue;
             }
-            // `pending` only decides that a frame is due. The column cache
-            // reads the pyramid's own log, so a range dropped by the throttle
-            // is still redrawn with the next one.
-            out.push(render(slot, store, now, &layout, &mut self.problems));
+            let ranges = take(&mut slot.pending_ranges);
+            if !ranges.is_empty() {
+                slot.invalidate_lines(&layout, &ranges);
+            }
+            out.push(render(
+                slot,
+                store,
+                now,
+                &layout,
+                &ranges,
+                &mut self.problems,
+            ));
             slot.spec_dirty = false;
             slot.pending_emit = false;
             slot.coverage_dirty = false;
@@ -321,6 +383,7 @@ fn render(
     store: &ChannelStore,
     now: Epoch,
     layout: &Layout,
+    ranges: &[(Epoch, Epoch)],
     problems: &mut Vec<String>,
 ) -> Vec<u8> {
     let nslc = slot.spec.nslc.clone();
@@ -329,9 +392,6 @@ fn render(
     let buf = store.buffer(&nslc);
     let rate = buf.and_then(TraceBuffer::rate).unwrap_or(0.0);
     let n_lines = (layout.l_last - layout.l_first + 1) as usize;
-    let cols = layout.cols as usize;
-    let k0 = layout.k_of(layout.l_first);
-    let k1 = k0 + (n_lines * cols) as i64;
     let band = checked_band(
         slot.spec.display.filter,
         buf.and_then(TraceBuffer::rate),
@@ -341,6 +401,20 @@ fn render(
         &mut slot.filter_reported,
         problems,
     );
+
+    match slot.spec.kind {
+        RowKind::Spectrogram => {
+            return render_spectrogram(slot, store, now, layout, ranges, band, rate, axis);
+        }
+        RowKind::Spectra | RowKind::ParticleMotion => {
+            return render_xy(slot, store, now, layout, ranges, band, rate);
+        }
+        RowKind::Wave => {}
+    }
+
+    let cols = layout.cols as usize;
+    let k0 = layout.k_of(layout.l_first);
+    let k1 = k0 + (n_lines * cols) as i64;
     let raw = match (band, buf) {
         (Some(band), Some(buf)) => filtered_columns(slot, buf, layout, band),
         _ => read_columns(
@@ -434,6 +508,237 @@ fn render(
         }),
     };
     encode_frame(&meta, &samples).expect("helicorder payload matches the row counts")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_spectrogram(
+    slot: &mut HelicorderSlot,
+    store: &ChannelStore,
+    now: Epoch,
+    layout: &Layout,
+    ranges: &[(Epoch, Epoch)],
+    band: Option<DisplayBand>,
+    rate: f64,
+    axis: f32,
+) -> Vec<u8> {
+    /// Target horizontal columns per helicorder line (same density as WavePane).
+    const HELI_SPECTRO_COLS_PER_LINE: f64 = 1024.0;
+    /// Cap total spectrogram floats across all helicorder lines (~8 MiB max even on 24h @ 100 Hz).
+    const HELI_SPECTRO_MAX_FLOATS: f64 = 2_000_000.0;
+
+    let nslc = slot.spec.nslc.clone();
+    let id = slot.spec.id.clone();
+    let n_lines = (layout.l_last - layout.l_first + 1) as usize;
+    let epochs: Vec<Epoch> = (0..n_lines)
+        .map(|i| layout.t_of(layout.l_first + i as i64))
+        .collect();
+    let t_first = epochs.first().copied().unwrap_or(now - layout.line_s);
+    let t_last = epochs.last().copied().unwrap_or(now);
+    let t_end = now.min(t_last + layout.line_s).max(t_first + 1.0);
+    let window_s = normalize_spectro_window_s(slot.spec.spectro_window_s);
+
+    let line_rolled = slot.last_line != Some(layout.l_last);
+    if slot.spec_dirty || line_rolled {
+        slot.spectro_sent_lines.clear();
+    }
+
+    let grid_opt = store.buffer(&nslc).map(|buf| {
+        let dt_override = buf.rate().filter(|r| r.is_finite() && *r > 0.0).map(|r| {
+            let (nperseg, nfft) = spectro_window_sizes(r, window_s);
+            let bins = (nfft / 2).max(1);
+            let w = nperseg as f64 / r;
+            let total_span = (t_end - t_first).max(layout.line_s);
+            let from_line = layout.line_s / HELI_SPECTRO_COLS_PER_LINE;
+            let from_budget = (total_span * bins as f64) / HELI_SPECTRO_MAX_FLOATS;
+            next_pow2_seconds(from_line.max(from_budget).max(w / 8.0))
+        });
+        slot.spectro.update_with_dt(
+            buf,
+            TimeView {
+                t0: t_first,
+                t1: t_end,
+            },
+            now,
+            ranges,
+            band,
+            window_s,
+            dt_override,
+        )
+    });
+
+    let mut samples = Vec::new();
+    let mut rows = Vec::with_capacity(n_lines);
+    let all_values = slot.spectro.values();
+    let pad_s = window_s.max(layout.dt);
+    for (i, &t_line) in epochs.iter().enumerate() {
+        let line_idx = layout.l_first + i as i64;
+        let t_line_end = t_line + layout.line_s;
+        let touched = ranges
+            .iter()
+            .any(|(a, b)| *a < t_line_end + pad_s && *b > t_line - pad_s);
+        let want_payload =
+            !slot.spectro_sent_lines.contains(&line_idx) || touched || slot.spec_dirty;
+        let (line_count, grid_meta) = if let Some(grid) = grid_opt.as_ref()
+            && grid.cols > 0
+            && grid.bins > 0
+            && grid.dt > 0.0
+        {
+            let bins = grid.bins as usize;
+            let total_cols = grid.cols as i64;
+            let c_start = ((t_line / grid.dt).floor() as i64 - grid.k0).clamp(0, total_cols);
+            let c_end = ((t_line_end / grid.dt).ceil() as i64 - grid.k0).clamp(c_start, total_cols);
+            let start_idx = (c_start as usize).saturating_mul(bins);
+            let end_idx = (c_end as usize).saturating_mul(bins).min(all_values.len());
+            let actual_cols = if bins > 0 && end_idx > start_idx {
+                (end_idx - start_idx) / bins
+            } else {
+                0
+            };
+            let n_floats = actual_cols.saturating_mul(bins);
+            let aligned = actual_cols > 0 && n_floats.is_multiple_of(2);
+            let send = want_payload && aligned;
+            if send {
+                samples.extend_from_slice(&all_values[start_idx..start_idx + n_floats]);
+                slot.spectro_sent_lines.insert(line_idx);
+            }
+            (
+                if send { n_floats / 2 } else { 0 },
+                GridMeta {
+                    k0: grid.k0 + c_start,
+                    dt: grid.dt,
+                    cols: if aligned { actual_cols as u32 } else { 0 },
+                    bins: grid.bins,
+                    f_min: grid.f_min,
+                    f_max: grid.f_max,
+                    f_nyq: (grid.f_nyq > grid.f_max + 1e-9).then_some(grid.f_nyq),
+                    db_min: grid.db_min,
+                    db_max: grid.db_max,
+                    freq_ticks: grid.freq_ticks.clone(),
+                    has_payload: send,
+                },
+            )
+        } else {
+            (
+                0,
+                GridMeta {
+                    k0: 0,
+                    dt: 1.0,
+                    cols: 0,
+                    bins: 0,
+                    f_min: 0.0,
+                    f_max: 0.0,
+                    f_nyq: None,
+                    db_min: 0.0,
+                    db_max: 0.0,
+                    freq_ticks: Vec::new(),
+                    has_payload: false,
+                },
+            )
+        };
+        rows.push(RowMeta {
+            label: line_label(t_line, layout.offset, i == 0),
+            rate,
+            y_min: 0.0,
+            y_max: 0.0,
+            latency_s: None,
+            mode: "spectrogram".to_string(),
+            count: line_count,
+            coverage: line_coverage(store, &nslc, t_line, layout.line_s, now),
+            picks: Vec::new(),
+            arrivals: Vec::new(),
+            grid: Some(grid_meta),
+            xy: None,
+        });
+    }
+
+    let follows = layout.follows_now;
+    let meta = FrameMeta {
+        viewport: id,
+        now,
+        t0: 0.0,
+        t1: layout.line_s,
+        dt: layout.dt,
+        k0: 0,
+        rows,
+        ticks: minute_ticks(layout.line_s, axis),
+        helicorder: Some(HelicorderMeta {
+            line_s: layout.line_s,
+            lines: epochs,
+            now_line: follows.then_some(n_lines.saturating_sub(1)),
+            now_offset_s: follows.then_some(now - t_last),
+            half: 1.0,
+        }),
+    };
+    encode_frame(&meta, &samples).expect("helicorder spectrogram payload matches the row counts")
+}
+
+fn render_xy(
+    slot: &mut HelicorderSlot,
+    store: &ChannelStore,
+    now: Epoch,
+    layout: &Layout,
+    ranges: &[(Epoch, Epoch)],
+    band: Option<DisplayBand>,
+    rate: f64,
+) -> Vec<u8> {
+    let nslc = slot.spec.nslc.clone();
+    let id = slot.spec.id.clone();
+    let t_first = layout.t_of(layout.l_first);
+    let t_last = layout.t_of(layout.l_last);
+    let t_end = now.min(t_last + layout.line_s).max(t_first + 1.0);
+    let view = TimeView {
+        t0: t_first,
+        t1: t_end,
+    };
+    let samples_changed = !ranges.is_empty() || slot.spec_dirty;
+    let prepared = match slot.spec.kind {
+        RowKind::ParticleMotion => {
+            let names = xy::components(&nslc, |n| store.buffer(n).is_some());
+            let bufs = [
+                store.buffer(&names[0]),
+                store.buffer(&names[1]),
+                store.buffer(&names[2]),
+            ];
+            slot.xy
+                .particle_filtered(&names, &bufs, view, samples_changed, band)
+        }
+        _ => slot
+            .xy
+            .spectra_filtered(store.buffer(&nslc), view, samples_changed, band),
+    };
+    let count = prepared.points.len() / 2;
+    let rows = vec![RowMeta {
+        label: nslc.to_string(),
+        rate,
+        y_min: prepared.meta.y_min,
+        y_max: prepared.meta.y_max,
+        latency_s: None,
+        mode: "xy".to_string(),
+        count,
+        coverage: Vec::new(),
+        picks: Vec::new(),
+        arrivals: Vec::new(),
+        grid: None,
+        xy: Some(prepared.meta),
+    }];
+    let meta = FrameMeta {
+        viewport: id,
+        now,
+        t0: 0.0,
+        t1: layout.line_s,
+        dt: layout.dt,
+        k0: 0,
+        rows,
+        ticks: Vec::new(),
+        helicorder: Some(HelicorderMeta {
+            line_s: layout.line_s,
+            lines: vec![t_first],
+            now_line: None,
+            now_offset_s: None,
+            half: 1.0,
+        }),
+    };
+    encode_frame(&meta, &prepared.points).expect("helicorder xy payload matches the row counts")
 }
 
 fn read_columns(
@@ -775,6 +1080,8 @@ mod tests {
                 utc_offset_secs: offset,
                 ..DisplayOptions::default()
             },
+            kind: RowKind::Wave,
+            spectro_window_s: None,
         }
     }
 
@@ -1334,5 +1641,79 @@ mod tests {
         bad.slots[0].spec_dirty = true;
         let _ = poll(&mut bad, &store, now + 1.0);
         assert!(bad.take_problems().is_empty(), "reported once");
+    }
+
+    #[test]
+    fn spectrogram_and_spectra_helicorders_encode_valid_frames() {
+        let now = 3_600.0;
+        let mut store = ChannelStore::new();
+        swing_with_ripple(&mut store, 0.0, now, now);
+
+        let mut h = Helicorders::default();
+        let mut s = spec(600.0, 4, 0, Some(now), 600.0);
+        s.kind = RowKind::Spectrogram;
+        s.spectro_window_s = Some(5.0);
+        assert!(h.set(s));
+        let (meta, samples) = poll(&mut h, &store, now);
+        assert_eq!(meta.rows.len(), 4);
+        assert!(meta.rows.iter().all(|r| r.mode == "spectrogram"));
+        assert!(
+            meta.rows
+                .iter()
+                .all(|r| r.grid.as_ref().is_some_and(|g| g.has_payload))
+        );
+        // Line-based resolution (600 s / 1024 -> 1 s) instead of coarse full-span dt.
+        let dt0 = meta.rows[0].grid.as_ref().unwrap().dt;
+        assert!(dt0 <= 2.0, "expected crisp line-level dt, got {dt0}");
+        let db0 = meta.rows[0].grid.as_ref().unwrap().db_min;
+        assert!(
+            meta.rows
+                .iter()
+                .all(|r| r.grid.as_ref().unwrap().db_min == db0)
+        );
+        assert!(!samples.is_empty());
+
+        let mut xy_spec = spec(600.0, 4, 0, Some(now), 600.0);
+        xy_spec.kind = RowKind::Spectra;
+        assert!(h.set(xy_spec));
+        let (xy_meta, xy_samples) = poll(&mut h, &store, now + 1.0);
+        assert_eq!(xy_meta.rows.len(), 1);
+        assert_eq!(xy_meta.rows[0].mode, "xy");
+        assert!(xy_meta.rows[0].xy.is_some());
+        assert!(!xy_samples.is_empty());
+    }
+
+    #[test]
+    fn throttled_archive_chunk_is_not_lost_on_spectrogram_helicorder() {
+        let now = 3_600.0;
+        let mut store = ChannelStore::new();
+        // Start with only the newest line populated; earlier lines are empty.
+        swing_with_ripple(&mut store, 3_000.0, 3_600.0, now);
+
+        let mut h = Helicorders::default();
+        let mut s = spec(600.0, 4, 0, Some(now), 600.0);
+        s.kind = RowKind::Spectrogram;
+        assert!(h.set(s));
+        let (first_meta, _) = poll(&mut h, &store, now);
+        assert_eq!(first_meta.rows.len(), 4);
+
+        // An archive chunk lands on line 1 (1800..2400) inside the 0.5 s emit throttle.
+        swing_with_ripple(&mut store, 1_800.0, 2_400.0, now + 0.1);
+        h.note_samples(&nslc(), 1_800.0, 2_400.0);
+        assert!(h.poll_frames(&store, now + 0.1).is_empty());
+
+        // Once the throttle elapses, line 1 must be recomputed and sent with finite values.
+        let (next_meta, next_samples) = poll(&mut h, &store, now + 0.6);
+        assert!(
+            next_meta.rows[1]
+                .grid
+                .as_ref()
+                .is_some_and(|g| g.has_payload),
+            "throttled archive chunk on line 1 must emit payload"
+        );
+        assert!(
+            next_samples.iter().any(|v| v.is_finite()),
+            "line 1 must contain finite spectrogram values, not black NaNs"
+        );
     }
 }

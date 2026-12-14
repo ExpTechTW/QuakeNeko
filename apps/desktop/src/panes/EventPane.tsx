@@ -3,10 +3,8 @@ import { Menu } from "@base-ui/react/menu"
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
-  CrosshairIcon,
   EllipsisIcon,
   SlidersHorizontalIcon,
-  SparklesIcon,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
@@ -26,17 +24,13 @@ import {
 } from "@/event/LocateSection.tsx"
 import { MagnitudeCard } from "@/event/MagnitudeSection.tsx"
 import {
-  autoPickCommand,
   disabledReason,
-  hasStationTerms,
   headerChip,
   runningSection,
-  suggestedAction,
   type Section,
   type Translate,
 } from "@/event/panel.ts"
 import { PicksTabView } from "@/event/PicksSection.tsx"
-import { fill } from "@/i18n/index.ts"
 import { MENU_ITEM, MENU_POPUP, MENU_SEPARATOR } from "@/shell/menu.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
@@ -47,7 +41,6 @@ import {
   useEventActions,
   useLocale,
   useSessionSelector,
-  useWorkspace,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { cn } from "cn"
@@ -176,10 +169,17 @@ export function EventPane() {
     events.command(cmd)
   }
 
-  const showAutoPick =
-    isManual && (mseed !== null || history?.state === "ready")
-  const suggestion = suggestedAction(view)
+  const activeRun = runningSection(view.pending)
+  const locating = activeRun === "locate" || activeRun === "magnitude"
   const locked = view.pending !== null
+  const locateHint =
+    isManual &&
+    !locked &&
+    !hasOrigin &&
+    view.picks.length > 0 &&
+    view.prerequisites.locate !== null
+      ? disabledReason("locate", view.pending, view.prerequisites.locate, t)
+      : null
 
   const bounds =
     history?.state === "ready" && history.t0 !== null && history.t1 !== null
@@ -293,24 +293,27 @@ export function EventPane() {
 
       {/* Pinned earthquake hero summary when located */}
       {hasOrigin ? (
-        <OriginHeroCard
-          event={view}
-          t={t}
-          primary={suggestion === "locate"}
-          readOnly={!isManual}
-          send={send}
-        />
+        <OriginHeroCard event={view} t={t} readOnly={!isManual} />
       ) : null}
 
-      {/* Manual mode: workflow action dock; Auto mode: guide to Manual mode */}
+      {/* Manual mode: event-driven auto-locate status; Auto mode: guide to Manual mode */}
       {isManual ? (
-        <WorkflowActionDock
-          event={view}
-          t={t}
-          showAutoPick={showAutoPick}
-          suggestion={suggestion}
-          send={send}
-        />
+        locating ? (
+          <div
+            data-auto-locate-status
+            className="flex shrink-0 items-center gap-1.5 border-b bg-accent/10 px-2.5 py-1.5 text-[11px] text-accent"
+          >
+            <Spinner className="size-3 shrink-0" />
+            <span>{t("event.auto_locating")}</span>
+          </div>
+        ) : locateHint ? (
+          <div
+            data-workflow-hint
+            className="shrink-0 border-b bg-panel px-2.5 py-1.5 text-[11px] leading-tight text-muted-foreground"
+          >
+            {locateHint}
+          </div>
+        ) : null
       ) : (
         <div className="shrink-0 border-b bg-panel px-2 py-2">
           <Button
@@ -397,160 +400,6 @@ export function EventPane() {
       ) : (
         <EventsTabView event={view} t={t} send={send} />
       )}
-    </div>
-  )
-}
-
-/**
- * Fixed, aligned workflow action bar: equal-width 28 px buttons for
- * 自動挑選 (file/history) · 定位 (computes hypocenter, magnitudes & CMT).
- */
-function WorkflowActionDock({
-  event,
-  t,
-  showAutoPick,
-  suggestion,
-  send,
-}: {
-  event: EventView
-  t: Translate
-  showAutoPick: boolean
-  suggestion: ReturnType<typeof suggestedAction>
-  send: (section: Section, cmd: EventCommand) => void
-}) {
-  const store = useWorkspaceStore()
-  const now = useEngineNow()
-  const waveRows = useWorkspace((state) => state.rows)
-  const waveWindow = useWorkspace((state) => state.window)
-  const prefs = useWorkspace((state) => state.prefs)
-  const locked = event.pending !== null
-  const activeRun = runningSection(event.pending)
-  const terms = hasStationTerms(prefs.model)
-
-  const auto = autoPickCommand(
-    { rows: waveRows, window: waveWindow },
-    prefs.method,
-    now()
-  )
-  const autoReason = disabledReason(
-    "picks",
-    event.pending,
-    event.prerequisites.autopick,
-    t,
-    "reason" in auto ? auto.reason : null
-  )
-  const autoDisabled =
-    locked || event.prerequisites.autopick !== null || "reason" in auto
-
-  const locateReason = disabledReason(
-    "locate",
-    event.pending,
-    event.prerequisites.locate,
-    t
-  )
-  const locateDisabled = locked || event.prerequisites.locate !== null
-
-  const runAutoPick = () => {
-    const next = autoPickCommand(
-      store.getState(),
-      store.getState().prefs.method,
-      now()
-    )
-    if ("cmd" in next) {
-      send("picks", next.cmd)
-    }
-  }
-
-  const runLocate = () => {
-    send("locate", {
-      type: "locate",
-      model: prefs.model,
-      station_terms: terms && prefs.stationTerms,
-    })
-  }
-
-  const autoPrimary = showAutoPick && suggestion === "autopick"
-  const locatePrimary =
-    suggestion === "locate" || suggestion === "magnitude"
-  const locating = activeRun === "locate" || activeRun === "magnitude"
-
-  const hint =
-    !locked &&
-    (autoPrimary && autoDisabled
-      ? autoReason
-      : locateDisabled && !showAutoPick && event.origin === null
-        ? locateReason
-        : locatePrimary && locateDisabled
-          ? locateReason
-          : null)
-
-  return (
-    <div
-      data-workflow-dock
-      className="flex shrink-0 flex-col gap-1.5 border-b bg-panel px-2 py-2"
-    >
-      <div
-        className={cn(
-          "grid gap-1.5",
-          showAutoPick ? "grid-cols-2" : "grid-cols-1"
-        )}
-      >
-        {showAutoPick ? (
-          <Button
-            data-ui="control"
-            data-action="autopick"
-            data-primary={autoPrimary ? "" : undefined}
-            data-running={activeRun === "picks" ? "" : undefined}
-            size="sm"
-            variant={autoPrimary ? "default" : "outline"}
-            disabled={autoDisabled}
-            title={
-              autoDisabled && autoReason
-                ? autoReason
-                : fill(t("event.autopick_hint"), {
-                    rows: String(waveRows.length),
-                  })
-            }
-            className="h-7 w-full justify-center gap-1.5 px-2 text-[11px] font-medium"
-            onClick={runAutoPick}
-          >
-            {activeRun === "picks" ? (
-              <Spinner className="size-3 shrink-0" />
-            ) : (
-              <SparklesIcon className="size-3 shrink-0" />
-            )}
-            <span className="truncate">{t("inspector.run_auto")}</span>
-          </Button>
-        ) : null}
-        <Button
-          data-ui="control"
-          data-action="locate"
-          data-primary={locatePrimary ? "" : undefined}
-          data-running={locating ? "" : undefined}
-          size="sm"
-          variant={locatePrimary ? "default" : "outline"}
-          disabled={locateDisabled}
-          title={locateDisabled && locateReason ? locateReason : undefined}
-          className="h-7 w-full justify-center gap-1.5 px-2 text-[11px] font-medium"
-          onClick={runLocate}
-        >
-          {locating ? (
-            <Spinner className="size-3 shrink-0" />
-          ) : (
-            <CrosshairIcon className="size-3 shrink-0" />
-          )}
-          <span className="truncate">{t("inspector.run_locate")}</span>
-        </Button>
-      </div>
-      {hint ? (
-        <p
-          data-ui="label"
-          data-workflow-hint
-          className="text-[11px] leading-tight break-words text-muted-foreground"
-        >
-          {hint}
-        </p>
-      ) : null}
     </div>
   )
 }

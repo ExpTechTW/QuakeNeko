@@ -286,28 +286,6 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                 </p>
               ) : null}
               <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-                {[
-                  { secs: 300, key: "history.quick_5m" },
-                  { secs: 600, key: "history.quick_10m" },
-                  { secs: 1800, key: "history.quick_30m" },
-                  { secs: 3600, key: "history.quick_1h" },
-                ].map((preset) => (
-                  <Button
-                    key={preset.secs}
-                    data-ui="control"
-                    data-history-quick={preset.secs}
-                    size="sm"
-                    variant="outline"
-                    className="h-7 px-3 text-[12px]"
-                    onClick={() => {
-                      const t1 = Math.floor(now()) - 90
-                      const t0 = t1 - preset.secs
-                      void engine.fetchHistory(t0, t1).catch(() => undefined)
-                    }}
-                  >
-                    {t(preset.key)}
-                  </Button>
-                ))}
                 <Button
                   data-ui="control"
                   data-file-empty-import

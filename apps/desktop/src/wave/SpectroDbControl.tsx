@@ -16,6 +16,8 @@ import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   useActions,
+  useEngine,
+  useHeliFrame,
   useLocale,
   useWaveFrame,
   useWorkspace,
@@ -671,7 +673,9 @@ function SpectroSettingsManager() {
     (state) => state.prefs.channelSpectroWindowS
   )
   const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
-  const { frame } = useWaveFrame()
+  const { frame: waveFrame } = useWaveFrame()
+  const { frame: heliFrame } = useHeliFrame()
+  const frame = waveFrame ?? heliFrame
 
   const [view, setView] = useState<"global" | "solo">("global")
   const [selectedNslc, setSelectedNslc] = useState<string | null>(null)
@@ -1121,6 +1125,7 @@ export function ChannelSettingsPopover({
 }) {
   const { t } = useLocale()
   const actions = useActions()
+  const engine = useEngine()
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
   const open = controlledOpen ?? uncontrolledOpen
   const setOpen = controlledOnOpenChange ?? setUncontrolledOpen
@@ -1315,7 +1320,9 @@ export function ChannelSettingsPopover({
                     className="h-6 gap-1 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
                     onClick={() => {
                       setOpen(false)
-                      actions.showInHelicorder(nslc)
+                      void engine
+                        .openHelicorderWindow(nslc)
+                        .catch(() => undefined)
                     }}
                   >
                     <ActivityIcon className="size-3 shrink-0" />

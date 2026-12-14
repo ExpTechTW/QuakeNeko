@@ -230,6 +230,10 @@ export class BridgeEngine implements EngineClient {
     return this.call("open_log_window", {})
   }
 
+  openHelicorderWindow(nslc?: string): Promise<void> {
+    return this.call("open_helicorder_window", { nslc: nslc ?? null })
+  }
+
   openManualWindow(opts?: {
     tab?: "history" | "file"
     t0?: number

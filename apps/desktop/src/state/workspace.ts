@@ -73,6 +73,11 @@ export type Modal =
   | { kind: "settings"; tab?: SettingsTab }
   | { kind: "shortcuts" }
   | { kind: "confirm"; then: ConfirmAction }
+  | {
+      kind: "confirm_autopick"
+      manualCount: number
+      cmd: EventCommand
+    }
   | { kind: "delete_auto"; event: AutoEventItem }
   | { kind: "share_report"; waitAutoId?: string }
 
@@ -102,6 +107,8 @@ export interface HeliState {
   /** Null follows now. Not persisted. */
   end: number | null
   filter: WaveFilter
+  /** Display kind (`wave`, `spectrogram`, `spectra`, `particle_motion`). */
+  kind: RowKind
 }
 
 export interface MapState {
@@ -268,6 +275,7 @@ export function defaultWorkspace(): WorkspaceState {
       span_h: 12,
       end: null,
       filter: NO_FILTER,
+      kind: "wave",
     },
     map: {
       base: "standard",
@@ -1483,6 +1491,7 @@ function readHeli(value: unknown, fallback: HeliState): HeliState {
       : fallback.span_h,
     end: null,
     filter: readFilter(value.filter) ?? fallback.filter,
+    kind: readOneOf(value.kind, ROW_KINDS, fallback.kind),
   }
 }
 
@@ -1630,6 +1639,7 @@ function persistedOf(state: WorkspaceState, liveSpan: number): Persisted {
     line_s: state.heli.line_s,
     span_h: state.heli.span_h,
     filter: state.heli.filter,
+    kind: state.heli.kind,
   }
   return {
     // Persist the user's pre-event channels when temporarily inspecting an event.

@@ -231,7 +231,12 @@ export class Canvas2dPlot implements PlotRenderer {
     return true
   }
 
-  drawHelicorder(frame: Frame, phaseMs: number): boolean {
+  drawHelicorder(
+    frame: Frame,
+    phaseMs: number,
+    palette: SpectroPalette = "inferno",
+    spectroDb?: SpectroDbRange
+  ): boolean {
     const heli = frame.helicorder
     const width = this.canvas.width
     const height = this.canvas.height
@@ -245,11 +250,13 @@ export class Canvas2dPlot implements PlotRenderer {
     const dprY = height / cssH
     const span = frame.t1 - frame.t0
     const left = frame.t0
-    const rowCss = cssH / frame.rows.length
+    const rows = frame.rows.length
+    const rowCss = cssH / rows
     const half = heli.half > 0 ? heli.half : 1
     const ink = plotInk()
     const traceCss = rgbaToCss(ink.trace)
     const borderCss = rgbaToCss(ink.border)
+    const hasSpectro = frame.rows[0]?.mode === "spectrogram"
 
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, width, height)
@@ -265,24 +272,45 @@ export class Canvas2dPlot implements PlotRenderer {
       0
     )
 
-    for (let index = 0; index < frame.rows.length; index += 1) {
+    for (let index = 0; index < rows; index += 1) {
       const row = frame.rows[index]
       if (!row) {
         continue
+      }
+      const rowLeft =
+        row.mode === "spectrogram" ? (heli.lines[index] ?? left) : left
+      if (row.mode === "spectrogram") {
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(0, index * rowCss, cssW, rowCss)
+        ctx.clip()
       }
       this.drawRow(
         frame,
         row,
         index,
-        left,
+        rowLeft,
         span > 0 ? span : heli.lineS,
         cssW,
         index * rowCss,
         rowCss,
         traceCss,
         borderCss,
-        { yMin: -half, yMax: half }
+        { yMin: -half, yMax: half },
+        palette,
+        spectroDb
       )
+      if (row.mode === "spectrogram") {
+        ctx.restore()
+      }
+    }
+    if (hasSpectro && rows >= 2) {
+      ctx.fillStyle = borderCss
+      const sepH = 1 / Math.max(dprY, 1)
+      for (let index = 1; index < rows; index += 1) {
+        const y = index * rowCss
+        ctx.fillRect(0, y - sepH / 2, cssW, sepH)
+      }
     }
     return true
   }

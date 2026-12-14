@@ -35,7 +35,12 @@ export interface PlotRenderer {
     spectroDb?: SpectroDbRange,
     channelSpectroDb?: Record<string, SpectroDbRange>
   ): boolean
-  drawHelicorder(frame: Frame, phaseMs: number): boolean
+  drawHelicorder(
+    frame: Frame,
+    phaseMs: number,
+    palette?: SpectroPalette,
+    spectroDb?: SpectroDbRange
+  ): boolean
   dispose(): void
 }
 

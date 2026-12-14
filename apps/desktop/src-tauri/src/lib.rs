@@ -66,11 +66,12 @@ enum Mode {
 struct Shell {
     engine: EngineHandle,
     clock: Mutex<Option<NetClockHandle>>,
-    frames: Mutex<Option<Channel<InvokeResponseBody>>>,
-    notices: Mutex<Option<Channel<Value>>>,
+    frames: Mutex<HashMap<String, Channel<InvokeResponseBody>>>,
+    notices: Mutex<HashMap<String, Channel<Value>>>,
     /// Frames and notices for one bridge client. `None` in the windowed app.
     output: Mutex<Option<OutputSink>>,
     last_frame: Mutex<Vec<u8>>,
+    last_heli_frames: Mutex<HashMap<String, Vec<u8>>>,
     frames_by_id: Mutex<HashMap<String, Vec<u8>>>,
     last_notice: Mutex<Option<Value>>,
     /// Latest `type: event` notice. Other notices overwrite [`Self::last_notice`].
@@ -311,37 +312,72 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
 /// The engine's own viewport for fetching the event's scope. Nothing draws it,
 /// so its frames stay out of the page and of the frame counts.
 const ANALYZE_VIEWPORT: &str = qn_engine::SCOPE_VIEWPORT;
+const HELICORDER_VIEWPORT: &str = "helicorder";
+
+fn is_helicorder_window(label: &str) -> bool {
+    label == HELICORDER_VIEWPORT || label.starts_with("helicorder-")
+}
 
 fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
+    let viewport = qn_engine::frame_viewport_id(&bytes);
+    let is_heli = viewport.as_deref().is_some_and(is_helicorder_window);
     if count {
-        if let Some(viewport) = qn_engine::frame_viewport_id(&bytes) {
-            let internal = viewport == ANALYZE_VIEWPORT;
+        if let Some(vp) = viewport.as_deref() {
+            let internal = vp == ANALYZE_VIEWPORT;
             if shell.mode != Mode::Normal || cfg!(test) {
-                lock(&shell.frames_by_id).insert(viewport, bytes.clone());
+                lock(&shell.frames_by_id).insert(vp.to_string(), bytes.clone());
             }
             if internal {
                 return;
             }
         }
-        *lock(&shell.last_frame) = bytes.clone();
+        if is_heli {
+            if let Some(vp) = viewport.as_deref() {
+                lock(&shell.last_heli_frames).insert(vp.to_string(), bytes.clone());
+            }
+        } else {
+            *lock(&shell.last_frame) = bytes.clone();
+        }
         shell.received.fetch_add(1, Ordering::Relaxed);
     }
-    let channel = lock(&shell.frames).clone();
+    let targets: Vec<(String, Channel<InvokeResponseBody>)> = lock(&shell.frames)
+        .iter()
+        .filter(|(label, _)| {
+            if is_heli {
+                viewport.as_deref() == Some(label.as_str())
+            } else {
+                !is_helicorder_window(label)
+            }
+        })
+        .map(|(label, ch)| (label.clone(), ch.clone()))
+        .collect();
     let output = lock(&shell.output).clone();
     // Move the bytes when only one destination is set, so the windowed app
     // does not copy a frame it is about to hand to the webview.
-    match (channel, output) {
-        (Some(channel), Some(output)) => {
-            let _sent = channel.send(InvokeResponseBody::Raw(bytes.clone()));
-            let _sent = output.tx.send(OutputItem::Frame(bytes));
+    if targets.len() == 1 && output.is_none() {
+        let (label, channel) = &targets[0];
+        if channel.send(InvokeResponseBody::Raw(bytes)).is_err() {
+            lock(&shell.frames).remove(label);
         }
-        (Some(channel), None) => {
-            let _sent = channel.send(InvokeResponseBody::Raw(bytes));
+        return;
+    }
+    let mut dead = Vec::new();
+    for (label, channel) in targets {
+        if channel
+            .send(InvokeResponseBody::Raw(bytes.clone()))
+            .is_err()
+        {
+            dead.push(label);
         }
-        (None, Some(output)) => {
-            let _sent = output.tx.send(OutputItem::Frame(bytes));
+    }
+    if !dead.is_empty() {
+        let mut map = lock(&shell.frames);
+        for label in dead {
+            map.remove(&label);
         }
-        (None, None) => {}
+    }
+    if let Some(output) = output {
+        let _sent = output.tx.send(OutputItem::Frame(bytes));
     }
 }
 
@@ -366,20 +402,32 @@ fn publish_notice(shell: &Shell, notice: Value) {
     if notice.get("type").and_then(Value::as_str) != Some("monitor_alert") {
         *lock(&shell.last_notice) = Some(notice.clone());
     }
-    let channel = lock(&shell.notices).clone();
+    let targets: Vec<(String, Channel<Value>)> = lock(&shell.notices)
+        .iter()
+        .map(|(label, ch)| (label.clone(), ch.clone()))
+        .collect();
     let output = lock(&shell.output).clone();
-    match (channel, output) {
-        (Some(channel), Some(output)) => {
-            let _sent = channel.send(notice.clone());
-            let _sent = output.tx.send(OutputItem::Notice(notice));
+    if targets.len() == 1 && output.is_none() {
+        let (label, channel) = &targets[0];
+        if channel.send(notice).is_err() {
+            lock(&shell.notices).remove(label);
         }
-        (Some(channel), None) => {
-            let _sent = channel.send(notice);
+        return;
+    }
+    let mut dead = Vec::new();
+    for (label, channel) in targets {
+        if channel.send(notice.clone()).is_err() {
+            dead.push(label);
         }
-        (None, Some(output)) => {
-            let _sent = output.tx.send(OutputItem::Notice(notice));
+    }
+    if !dead.is_empty() {
+        let mut map = lock(&shell.notices);
+        for label in dead {
+            map.remove(&label);
         }
-        (None, None) => {}
+    }
+    if let Some(output) = output {
+        let _sent = output.tx.send(OutputItem::Notice(notice));
     }
 }
 
@@ -486,10 +534,11 @@ impl Shell {
         let shell = Self {
             engine,
             clock: Mutex::new(clock_handle),
-            frames: Mutex::new(None),
-            notices: Mutex::new(None),
+            frames: Mutex::new(HashMap::new()),
+            notices: Mutex::new(HashMap::new()),
             output: Mutex::new(None),
             last_frame: Mutex::new(Vec::new()),
+            last_heli_frames: Mutex::new(HashMap::new()),
             frames_by_id: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
             event_notice: Mutex::new(None),
@@ -707,13 +756,33 @@ impl Shell {
         }
     }
 
-    fn subscribe_frames(&self, channel: Channel<InvokeResponseBody>) -> Result<(), String> {
-        *lock(&self.frames) = Some(channel);
-        self.replay_frames();
+    fn subscribe_frames(
+        &self,
+        label: &str,
+        channel: Channel<InvokeResponseBody>,
+    ) -> Result<(), String> {
+        lock(&self.frames).insert(label.to_string(), channel.clone());
+        if self.mode == Mode::Smoke {
+            decode_frame(SMOKE_FRAME).expect("smoke fixture decodes");
+            publish_frame(self, SMOKE_FRAME.to_vec(), true);
+            return Ok(());
+        }
+        let pending = if is_helicorder_window(label) {
+            lock(&self.last_heli_frames)
+                .get(label)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            lock(&self.last_frame).clone()
+        };
+        if !pending.is_empty() {
+            let _sent = channel.send(InvokeResponseBody::Raw(pending));
+        }
         Ok(())
     }
 
     /// Same replay `subscribe_frames` runs after the channel is stored.
+    #[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
     pub(crate) fn replay_frames(&self) {
         if self.mode == Mode::Smoke {
             decode_frame(SMOKE_FRAME).expect("smoke fixture decodes");
@@ -724,13 +793,29 @@ impl Shell {
         if !pending.is_empty() {
             publish_frame(self, pending, false);
         }
+        let pending_helis: Vec<Vec<u8>> = lock(&self.last_heli_frames).values().cloned().collect();
+        for bytes in pending_helis {
+            if !bytes.is_empty() {
+                publish_frame(self, bytes, false);
+            }
+        }
     }
 
-    fn subscribe_events(&self, channel: Channel<Value>) -> Result<(), String> {
-        *lock(&self.notices) = Some(channel);
-        replay_retained(self);
-        replay_last_notice(self);
+    fn subscribe_events(&self, label: &str, channel: Channel<Value>) -> Result<(), String> {
+        lock(&self.notices).insert(label.to_string(), channel.clone());
+        for notice in retained_notices(self) {
+            let _sent = channel.send(notice);
+        }
+        if let Some(last) = lock(&self.last_notice).clone() {
+            let _sent = channel.send(last);
+        }
         Ok(())
+    }
+
+    fn unsubscribe_window(&self, label: &str) {
+        lock(&self.frames).remove(label);
+        lock(&self.notices).remove(label);
+        lock(&self.last_heli_frames).remove(label);
     }
 
     #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
@@ -1102,6 +1187,8 @@ fn arm_record(app: &tauri::App) {
                 end: None,
                 px_width: 1_200.0,
                 display,
+                kind: RowKind::Wave,
+                spectro_window_s: None,
             };
             failed = shell
                 .engine
@@ -1877,9 +1964,13 @@ fn frontend_log(level: String, message: String) {
 struct ShellHub {
     live: Arc<Shell>,
     files: Mutex<HashMap<String, Arc<Shell>>>,
+    /// Maps each standalone helicorder window label (`helicorder-<n>`) to its
+    /// backing owner window label (`main` or `manual-<m>`).
+    heli_parents: Mutex<HashMap<String, String>>,
     data_dir: Option<PathBuf>,
     events_dir: Option<PathBuf>,
     next_file: AtomicU64,
+    next_heli: AtomicU64,
 }
 
 impl ShellHub {
@@ -1887,15 +1978,62 @@ impl ShellHub {
         Self {
             live,
             files: Mutex::new(HashMap::new()),
+            heli_parents: Mutex::new(HashMap::new()),
             data_dir,
             events_dir,
             next_file: AtomicU64::new(1),
+            next_heli: AtomicU64::new(1),
         }
     }
 
-    fn shell_for(&self, label: &str) -> Result<Arc<Shell>, String> {
+    fn owner_for(&self, label: &str) -> String {
         if label == "main" {
+            return "main".to_string();
+        }
+        if let Some(parent) = lock(&self.heli_parents).get(label).cloned() {
+            return parent;
+        }
+        label.to_string()
+    }
+
+    fn register_helicorder(&self, caller_label: &str) -> Result<(String, String), String> {
+        let owner = self.owner_for(caller_label);
+        let _ = self.shell_for(&owner)?;
+        let seq = self.next_heli.fetch_add(1, Ordering::SeqCst);
+        let heli_label = format!("{HELICORDER_VIEWPORT}-{seq}");
+        lock(&self.heli_parents).insert(heli_label.clone(), owner.clone());
+        Ok((heli_label, owner))
+    }
+
+    fn unregister_helicorder(&self, label: &str) {
+        lock(&self.heli_parents).remove(label);
+    }
+
+    fn take_child_helicorders(&self, owner: &str) -> Vec<String> {
+        let mut map = lock(&self.heli_parents);
+        let children: Vec<String> = map
+            .iter()
+            .filter(|(_, v)| v.as_str() == owner)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for child in &children {
+            map.remove(child);
+        }
+        children
+    }
+
+    fn shell_for(&self, label: &str) -> Result<Arc<Shell>, String> {
+        if label == "main" || label == HELICORDER_VIEWPORT {
             return Ok(Arc::clone(&self.live));
+        }
+        if let Some(parent) = lock(&self.heli_parents).get(label).cloned() {
+            if parent == "main" {
+                return Ok(Arc::clone(&self.live));
+            }
+            return lock(&self.files)
+                .get(&parent)
+                .cloned()
+                .ok_or_else(|| format!("unknown window {label}"));
         }
         lock(&self.files)
             .get(label)
@@ -2351,12 +2489,66 @@ async fn open_manual_window(
         })?;
     let hub_ref = Arc::clone(hub.inner());
     let close_label = label.clone();
+    let app_for_close = app.clone();
     win.on_window_event(move |event| {
         if matches!(event, WindowEvent::Destroyed) {
+            for heli_child in hub_ref.take_child_helicorders(&close_label) {
+                if let Some(child) = app_for_close.get_webview_window(&heli_child) {
+                    let _ = child.close();
+                }
+            }
             hub_ref.remove_file_shell(&close_label);
         }
     });
     Ok(label)
+}
+
+#[tauri::command]
+async fn open_helicorder_window(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    nslc: Option<String>,
+) -> Result<String, String> {
+    let (heli_label, owner) = hub.register_helicorder(window.label())?;
+    let nslc_clean = nslc.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let source_kind = if owner == "main" { "live" } else { "manual" };
+    let init_payload = json!({
+        "mode": "helicorder",
+        "nslc": nslc_clean,
+        "source": source_kind,
+        "viewportId": heli_label,
+    });
+    let init_script = format!("window.__QN_WINDOW_PARAMS__ = {init_payload};");
+    let url = WebviewUrl::App("index.html".into());
+    let title = format!(
+        "QuakeNeko • {} — Helicorder",
+        version::label(env!("CARGO_PKG_VERSION"))
+    );
+    let win = WebviewWindowBuilder::new(&app, &heli_label, url)
+        .title(&title)
+        .inner_size(1120.0, 680.0)
+        .min_inner_size(600.0, 380.0)
+        .resizable(true)
+        .background_color(tauri::window::Color(10, 12, 14, 255))
+        .initialization_script(&init_script)
+        .build()
+        .map_err(|err| {
+            hub.unregister_helicorder(&heli_label);
+            err.to_string()
+        })?;
+    let hub_ref = Arc::clone(hub.inner());
+    let close_label = heli_label.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            if let Ok(shell) = hub_ref.shell_for(&close_label) {
+                shell.unsubscribe_window(&close_label);
+                let _ = shell.remove_viewport(close_label.clone());
+            }
+            hub_ref.unregister_helicorder(&close_label);
+        }
+    });
+    Ok(heli_label)
 }
 
 #[tauri::command]
@@ -2675,7 +2867,8 @@ fn subscribe_frames(
     hub: tauri::State<'_, Arc<ShellHub>>,
     channel: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
-    hub.shell_for(window.label())?.subscribe_frames(channel)
+    hub.shell_for(window.label())?
+        .subscribe_frames(window.label(), channel)
 }
 
 #[tauri::command]
@@ -2684,23 +2877,12 @@ fn subscribe_events(
     hub: tauri::State<'_, Arc<ShellHub>>,
     channel: Channel<Value>,
 ) -> Result<(), String> {
-    hub.shell_for(window.label())?.subscribe_events(channel)
+    hub.shell_for(window.label())?
+        .subscribe_events(window.label(), channel)
 }
 
-/// Sends the latest notice again for a page that just subscribed. The lock must be
-/// released first: `publish_notice` takes the same one, and a guard created in an
-/// `if let` scrutinee would live for the whole block.
-fn replay_last_notice(shell: &Shell) {
-    let last = lock(&shell.last_notice).clone();
-    if let Some(notice) = last {
-        publish_notice(shell, notice);
-    }
-}
-
-/// The engine starts before the page subscribes, so what it has already
-/// announced is repeated to a client that has just attached.
-fn replay_retained(shell: &Shell) {
-    let retained = [
+fn retained_notices(shell: &Shell) -> Vec<Value> {
+    [
         lock(&shell.status_notice).clone(),
         lock(&shell.sources_notice).clone(),
         lock(&shell.stations_notice).clone(),
@@ -2714,8 +2896,28 @@ fn replay_retained(shell: &Shell) {
         lock(&shell.history_notice).clone(),
         lock(&shell.problem_notice).clone(),
         lock(&shell.event_notice).clone(),
-    ];
-    for notice in retained.into_iter().flatten() {
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Sends the latest notice again for a page that just subscribed. The lock must be
+/// released first: `publish_notice` takes the same one, and a guard created in an
+/// `if let` scrutinee would live for the whole block.
+#[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
+fn replay_last_notice(shell: &Shell) {
+    let last = lock(&shell.last_notice).clone();
+    if let Some(notice) = last {
+        publish_notice(shell, notice);
+    }
+}
+
+/// The engine starts before the page subscribes, so what it has already
+/// announced is repeated to a client that has just attached.
+#[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
+fn replay_retained(shell: &Shell) {
+    for notice in retained_notices(shell) {
         publish_notice(shell, notice);
     }
 }
@@ -3027,6 +3229,7 @@ pub fn run() {
             log_entries,
             log_clear,
             open_log_window,
+            open_helicorder_window,
             open_manual_window,
             open_file_window,
             open_history_window,
@@ -3156,10 +3359,11 @@ mod tests {
         Shell {
             engine,
             clock: Mutex::new(handle),
-            frames: Mutex::new(None),
-            notices: Mutex::new(None),
+            frames: Mutex::new(HashMap::new()),
+            notices: Mutex::new(HashMap::new()),
             output: Mutex::new(None),
             last_frame: Mutex::new(Vec::new()),
+            last_heli_frames: Mutex::new(HashMap::new()),
             frames_by_id: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
             event_notice: Mutex::new(None),
@@ -3822,6 +4026,8 @@ mod tests {
                     utc_offset_secs: 28_800,
                     ..DisplayOptions::default()
                 },
+                kind: RowKind::Wave,
+                spectro_window_s: None,
             }
         );
         assert!(matches!(

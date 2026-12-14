@@ -308,6 +308,9 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             Ok(Value::Null)
         }
         "open_log_window" => Err("open_log_window is only available in the desktop app".into()),
+        "open_helicorder_window" => {
+            Err("open_helicorder_window is only available in the desktop app".into())
+        }
         "open_manual_window" => {
             Err("open_manual_window is only available in the desktop app".into())
         }
@@ -459,6 +462,18 @@ fn argument<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> 
         return Err(format!("missing {name}"));
     };
     serde_json::from_value(value.clone()).map_err(|err| err.to_string())
+}
+
+fn optional<T: DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>, String> {
+    let Some(value) = args.get(name) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|err| err.to_string())
 }
 
 fn reply_ok(id: u64, value: Value) -> String {

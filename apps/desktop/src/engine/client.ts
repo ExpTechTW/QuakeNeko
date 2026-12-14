@@ -131,6 +131,8 @@ export interface HelicorderSpec {
     filter?: WaveFilter
     axis_px_width?: number
   }
+  kind?: RowKind
+  spectro_window_s?: number
 }
 
 export const HELICORDER_ID = "helicorder"
@@ -702,6 +704,7 @@ export interface EngineClient {
   logDir(): Promise<string | null>
   openLogDir(): Promise<void>
   openLogWindow(): Promise<void>
+  openHelicorderWindow(nslc?: string): Promise<void>
   openManualWindow(opts?: {
     tab?: "history" | "file"
     t0?: number
@@ -851,6 +854,10 @@ export class TauriEngine implements EngineClient {
 
   async openLogWindow(): Promise<void> {
     await invoke("open_log_window")
+  }
+
+  async openHelicorderWindow(nslc?: string): Promise<void> {
+    await invoke("open_helicorder_window", { nslc: nslc ?? null })
   }
 
   async openManualWindow(opts?: {
@@ -1078,6 +1085,10 @@ export class MockEngine implements EngineClient {
 
   openLogWindow(): Promise<void> {
     this.logDirOpened += 1
+    return Promise.resolve()
+  }
+
+  openHelicorderWindow(_nslc?: string): Promise<void> {
     return Promise.resolve()
   }
 

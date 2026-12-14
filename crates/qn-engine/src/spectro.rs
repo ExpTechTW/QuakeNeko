@@ -110,7 +110,7 @@ pub(crate) fn stable_spectro_dt(span: f64, w: f64, previous: Option<f64>) -> f64
     }
 }
 
-fn next_pow2_seconds(min: f64) -> f64 {
+pub(crate) fn next_pow2_seconds(min: f64) -> f64 {
     let exp = min.log2().ceil() as i32;
     let mut dt = 2.0_f64.powi(exp);
     let half = dt * 0.5;
@@ -400,21 +400,47 @@ impl SpectroCache {
         band: Option<crate::viewport::DisplayBand>,
         window_s: f64,
     ) -> SpectroGrid {
+        self.update_with_dt(buf, view, now, ranges, band, window_s, None)
+    }
+
+    /// Like [`Self::update_filtered`], with an optional explicit column width `dt_override`
+    /// (used by multi-line spectrogram helicorders so resolution tracks one line rather than
+    /// the entire 6–24 hour span).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_with_dt(
+        &mut self,
+        buf: &TraceBuffer,
+        view: TimeView,
+        now: Epoch,
+        ranges: &[(Epoch, Epoch)],
+        band: Option<crate::viewport::DisplayBand>,
+        window_s: f64,
+        dt_override: Option<f64>,
+    ) -> SpectroGrid {
         let Some(rate) = buf.rate().filter(|rate| rate.is_finite() && *rate > 0.0) else {
             return self.blank();
         };
         let (nperseg, nfft) = spectro_window_sizes(rate, window_s);
         let bins = nfft / 2;
         let w = nperseg as f64 / rate;
-        let previous = (self.nperseg == nperseg
-            && self.nfft == nfft
-            && (self.rate - rate).abs() <= 1e-9
-            && self.dt > 0.0)
-            .then_some(self.dt);
-        let dt = stable_spectro_dt(view.span(), w, previous);
+        let dt = match dt_override.filter(|d| d.is_finite() && *d > 0.0) {
+            Some(forced) => forced,
+            None => {
+                let previous = (self.nperseg == nperseg
+                    && self.nfft == nfft
+                    && (self.rate - rate).abs() <= 1e-9
+                    && self.dt > 0.0)
+                    .then_some(self.dt);
+                stable_spectro_dt(view.span(), w, previous)
+            }
+        };
         let (vk0, vk1) = view_keys(dt, view.t0, view.t1);
         let width = (vk1 - vk0).max(1);
-        let pad = width / 4;
+        let pad = if dt_override.is_some() {
+            (width / 16).min(64)
+        } else {
+            width / 4
+        };
         let pk0 = vk0.saturating_sub(pad);
         let pk1 = vk1.saturating_add(pad);
 
@@ -591,41 +617,62 @@ impl SpectroCache {
         let tail = self
             .band
             .map_or(0.0, crate::viewport::DisplayBand::tail_settle_s);
-        // Only the stretch the requested columns read (plus filter settling), so
-        // a live packet costs O(packet), not O(cached span).
-        let q0 = kmin as f64 * self.dt - w - settle - 2.0 / self.rate;
-        let q1 = (kmax + 1) as f64 * self.dt + w + tail + 2.0 / self.rate;
-        let rate = self.rate;
-        let series: Vec<Series<'_>> = stitched_runs(buf, q0, q1)
-            .into_iter()
-            .filter(|run| (run.rate - rate).abs() <= 1e-6 * rate.max(1.0) && !run.is_empty())
-            .map(|run| {
-                let filtered = sos
-                    .as_ref()
-                    .map(|(display, sos)| filter_run(&run, *display, sos));
-                Series { run, filtered }
-            })
-            .collect();
         let bin_scale = psd_bin_scale(&self.hann, self.rate, bins);
         let fft = self.fft.get(self.nfft);
         let mut acc = vec![0.0_f64; bins];
-        for &k in ks {
-            if k < self.k0 || k >= self.k1 {
-                continue;
+        let rate = self.rate;
+
+        // Partition sorted column keys into nearby clusters so simultaneous
+        // historical backfill (e.g. 14:00) and live tail updates (e.g. 18:35)
+        // never stitch or filter hours of untouched waveform in between.
+        let mut sorted: Vec<i64> = ks
+            .iter()
+            .copied()
+            .filter(|&k| k >= self.k0 && k < self.k1)
+            .collect();
+        if sorted.is_empty() {
+            return;
+        }
+        sorted.sort_unstable();
+        sorted.dedup();
+
+        let mut start = 0usize;
+        while start < sorted.len() {
+            let mut end = start + 1;
+            while end < sorted.len() && sorted[end] - sorted[end - 1] <= 32 {
+                end += 1;
             }
-            let dst = (k - self.k0) as usize * bins;
-            fill_column_db(
-                &series,
-                k,
-                self.dt,
-                now,
-                self.rate,
-                &self.hann,
-                &bin_scale,
-                fft,
-                &mut acc,
-                &mut self.values[dst..dst + bins],
-            );
+            let cluster = &sorted[start..end];
+            let cmin = cluster[0];
+            let cmax = cluster[cluster.len() - 1];
+            let q0 = cmin as f64 * self.dt - w - settle - 2.0 / rate;
+            let q1 = (cmax + 1) as f64 * self.dt + w + tail + 2.0 / rate;
+            let series: Vec<Series<'_>> = stitched_runs(buf, q0, q1)
+                .into_iter()
+                .filter(|run| (run.rate - rate).abs() <= 1e-6 * rate.max(1.0) && !run.is_empty())
+                .map(|run| {
+                    let filtered = sos
+                        .as_ref()
+                        .map(|(display, sos)| filter_run(&run, *display, sos));
+                    Series { run, filtered }
+                })
+                .collect();
+            for &k in cluster {
+                let dst = (k - self.k0) as usize * bins;
+                fill_column_db(
+                    &series,
+                    k,
+                    self.dt,
+                    now,
+                    rate,
+                    &self.hann,
+                    &bin_scale,
+                    fft,
+                    &mut acc,
+                    &mut self.values[dst..dst + bins],
+                );
+            }
+            start = end;
         }
     }
 
@@ -651,10 +698,19 @@ impl SpectroCache {
         };
         let k_lo = vk0.max(self.k0);
         let k_hi = vk1.min(self.k1);
+        let n_cols = (k_hi - k_lo).max(0) as usize;
+        // Stride wide multi-line helicorder grids (>1024 cols) to ~512 uniform
+        // columns so percentile selection stays sub-millisecond on 2 Hz ticks.
+        let step = if n_cols > 1024 {
+            (n_cols / 512).max(1)
+        } else {
+            1
+        };
         let mut finite = std::mem::take(&mut self.db_scratch);
         finite.clear();
         if b1 > b0 {
-            for k in k_lo..k_hi {
+            let mut k = k_lo;
+            while k < k_hi {
                 let i = (k - self.k0) as usize * bins;
                 finite.extend(
                     self.values[i + b0..i + b1]
@@ -662,6 +718,7 @@ impl SpectroCache {
                         .copied()
                         .filter(|v| v.is_finite()),
                 );
+                k += step as i64;
             }
         }
         let p_lo = percentile_select(&mut finite, 0.05);

@@ -486,10 +486,15 @@ export class GlPlot implements PlotRenderer {
   }
 
   /**
-   * One line per row, sharing `helicorder.half`. Traces may cross into
-   * neighbouring lines, so this path does not scissor.
+   * One line per row, sharing `helicorder.half` for waves, or a shared dB
+   * color scale for stacked spectrograms, or one full-height XY plot.
    */
-  drawHelicorder(frame: Frame, phaseMs: number): boolean {
+  drawHelicorder(
+    frame: Frame,
+    phaseMs: number,
+    palette: SpectroPalette = "inferno",
+    spectroDb?: SpectroDbRange
+  ): boolean {
     const heli = frame.helicorder
     const gl = this.gl
     const width = this.canvas.width
@@ -508,6 +513,8 @@ export class GlPlot implements PlotRenderer {
     const pixelY = 2 / height
     const color = plotInk().trace
     const half = heli.half > 0 ? heli.half : 1
+    const rows = frame.rows.length
+    const hasSpectro = frame.rows[0]?.mode === "spectrogram"
 
     gl.viewport(0, 0, width, height)
     gl.disable(gl.DEPTH_TEST)
@@ -524,24 +531,43 @@ export class GlPlot implements PlotRenderer {
 
     const place = relativePlacement(frame.t0, left, span > 0 ? span : 1)
     this.drawCoverage(place.origin, place.scale, phaseMs / 1000, {
-      band: 2 / frame.rows.length,
+      band: 2 / rows,
       top0: 1,
     })
-    for (let index = 0; index < frame.rows.length; index += 1) {
+    for (let index = 0; index < rows; index += 1) {
       const row = frame.rows[index]
       if (!row) {
         continue
       }
+      if (row.mode === "spectrogram") {
+        const yTopPx = Math.floor((index * height) / rows)
+        const yBotPx = Math.ceil(((index + 1) * height) / rows)
+        const scissorY = Math.max(0, height - yBotPx)
+        const scissorH = Math.max(1, yBotPx - yTopPx)
+        gl.enable(gl.SCISSOR_TEST)
+        gl.scissor(0, scissorY, width, scissorH)
+      } else {
+        gl.disable(gl.SCISSOR_TEST)
+      }
+      const rowLeft =
+        row.mode === "spectrogram" ? (heli.lines[index] ?? left) : left
       this.drawRow(
         frame,
         row,
         index,
-        left,
+        rowLeft,
         span > 0 ? span : heli.lineS,
         pixelY,
         color,
-        { yMin: -half, yMax: half }
+        { yMin: -half, yMax: half },
+        undefined,
+        palette,
+        spectroDb
       )
+    }
+    gl.disable(gl.SCISSOR_TEST)
+    if (hasSpectro && rows >= 2) {
+      this.drawSeparators(rows, pixelY, (index) => 1 - (index * 2) / rows)
     }
     return true
   }

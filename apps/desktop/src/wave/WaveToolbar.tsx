@@ -6,11 +6,19 @@ import {
   ChevronRightIcon,
   MinusIcon,
   PlusIcon,
+  SparklesIcon,
   Undo2Icon,
 } from "lucide-react"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { Spinner } from "@/components/ui/spinner.tsx"
 import { replaceRows } from "@/event/load.ts"
+import {
+  autoPickCommand,
+  disabledReason,
+  runningSection,
+  suggestedAction,
+} from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   allChannelsOf,
@@ -79,6 +87,7 @@ export function WaveToolbar() {
   const rows = useWorkspace((state) => state.rows)
   const selection = useWorkspace((state) => state.selection)
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
+  const pickMethod = useWorkspace((state) => state.prefs.method)
   const sessions = useSessionStore()
   const stations = useSessionSelector((state) => state.stations)
   const event = useSessionSelector((state) => state.event)
@@ -154,6 +163,28 @@ export function WaveToolbar() {
   const allChannelsReason =
     allChannels.length === 0 ? t("wave.all_channels_empty") : null
   const preset = presetIndex(span)
+  const showAutoPick =
+    mode === "manual" && (mseed !== null || history?.state === "ready")
+  const activeRun = runningSection(event?.pending ?? null)
+  const locating = activeRun === "locate" || activeRun === "magnitude"
+  const autoCmd = showAutoPick
+    ? autoPickCommand({ rows, window: timeWindow }, pickMethod, now())
+    : null
+  const autoReason = showAutoPick
+    ? disabledReason(
+        "picks",
+        event?.pending ?? null,
+        event?.prerequisites.autopick ?? null,
+        t,
+        autoCmd && "reason" in autoCmd ? autoCmd.reason : null
+      )
+    : null
+  const autoDisabled =
+    locked ||
+    (event?.prerequisites.autopick ?? null) !== null ||
+    (autoCmd !== null && "reason" in autoCmd)
+  const autoPrimary =
+    showAutoPick && (event === null || suggestedAction(event) === "autopick")
 
   return (
     <div
@@ -429,6 +460,68 @@ export function WaveToolbar() {
             ))}
           </div>
         </Why>
+      ) : null}
+      {showAutoPick ? (
+        <Why reason={autoDisabled ? autoReason : null}>
+          <Button
+            data-ui="control"
+            data-action="autopick"
+            data-primary={autoPrimary ? "" : undefined}
+            data-running={activeRun === "picks" ? "" : undefined}
+            size="xs"
+            variant={autoPrimary ? "default" : "outline"}
+            disabled={autoDisabled}
+            title={
+              autoDisabled
+                ? undefined
+                : fill(t("event.autopick_hint"), { rows: String(rows.length) })
+            }
+            className="ml-0.5 gap-1 px-2 text-[11px] font-medium"
+            onClick={() => {
+              const current = store.getState()
+              const next = autoPickCommand(
+                current,
+                current.prefs.method,
+                now()
+              )
+              if (!("cmd" in next)) {
+                return
+              }
+              const ev = sessions.getState().event
+              const isManualPick = (p: { source: string; method: string }) =>
+                p.source === "Manual" || p.method === "manual"
+              const manualCount =
+                (ev?.picks.filter(isManualPick).length ?? 0) +
+                (ev?.other_picks.filter(isManualPick).length ?? 0)
+              if (manualCount > 0) {
+                actions.openModal({
+                  kind: "confirm_autopick",
+                  manualCount,
+                  cmd: next.cmd,
+                })
+                return
+              }
+              events.command(next.cmd)
+            }}
+          >
+            {activeRun === "picks" ? (
+              <Spinner className="size-3 shrink-0" />
+            ) : (
+              <SparklesIcon className="size-3 shrink-0" />
+            )}
+            <span>{t("inspector.run_auto")}</span>
+          </Button>
+        </Why>
+      ) : null}
+      {mode === "manual" && locating ? (
+        <span
+          data-ui="label"
+          data-auto-locating
+          className="ml-1 inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[3px] border border-accent/40 bg-accent/10 px-1.5 text-[11px] text-accent"
+        >
+          <Spinner className="size-3 shrink-0" />
+          <span>{t("event.auto_locating")}</span>
+        </span>
       ) : null}
       <Menu.Root>
         <Menu.Trigger

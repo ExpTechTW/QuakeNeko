@@ -92,6 +92,10 @@ export function Modals() {
       return <SettingsModal initialTab="shortcuts" />
     case "confirm":
       return <ConfirmDiscard then={modal.then} />
+    case "confirm_autopick":
+      return (
+        <ConfirmAutoPick manualCount={modal.manualCount} cmd={modal.cmd} />
+      )
     case "delete_auto":
       return <ConfirmDeleteAuto event={modal.event} />
     case "share_report":
@@ -1106,6 +1110,51 @@ function ConfirmDeleteAuto({ event }: { event: AutoEventItem }) {
           onClick={confirm}
         >
           {t("monitor.delete_confirm")}
+        </Button>
+      </div>
+    </ModalShell>
+  )
+}
+
+function ConfirmAutoPick({
+  manualCount,
+  cmd,
+}: {
+  manualCount: number
+  cmd: EventCommand
+}) {
+  const { t } = useLocale()
+  const actions = useActions()
+  const events = useEventActions()
+
+  const confirm = () => {
+    actions.closeModal()
+    void events.sequence([{ type: "clear_workspace" }, cmd])
+  }
+
+  return (
+    <ModalShell kind="confirm_autopick" title={t("confirm.autopick_title")}>
+      <p data-confirm-text className="leading-relaxed text-muted-foreground">
+        {fill(t("confirm.autopick_body"), { n: String(manualCount) })}
+      </p>
+      <div className="mt-4 flex items-center justify-end gap-1.5">
+        <Button
+          data-ui="control"
+          data-confirm="cancel"
+          size="xs"
+          variant="ghost"
+          onClick={() => actions.closeModal()}
+        >
+          {t("confirm.cancel")}
+        </Button>
+        <Button
+          data-ui="control"
+          data-confirm="autopick"
+          size="xs"
+          variant="destructive"
+          onClick={confirm}
+        >
+          {t("confirm.autopick_confirm")}
         </Button>
       </div>
     </ModalShell>

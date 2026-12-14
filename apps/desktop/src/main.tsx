@@ -7,6 +7,7 @@ import { ThemeProvider } from "@/components/theme-provider.tsx"
 import { TimeZoneProvider } from "@/components/timezone-provider.tsx"
 import { TauriEngine } from "@/engine/client.ts"
 import { installErrorReporting, reportToEngine } from "@/engine/report.ts"
+import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
 import { LogWindow } from "@/shell/LogWindow.tsx"
 import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
 
@@ -62,6 +63,9 @@ interface WindowParams {
   tab?: string | null
   t0?: number | null
   t1?: number | null
+  nslc?: string | null
+  source?: string | null
+  viewportId?: string | null
 }
 
 const injectedParams = (
@@ -77,6 +81,29 @@ if (modeParam === "log") {
       <ErrorBoundary>
         <ThemeProvider defaultTheme="dark">
           <LogWindow />
+        </ThemeProvider>
+      </ErrorBoundary>
+    </StrictMode>
+  )
+} else if (modeParam === "helicorder") {
+  const engine = new TauriEngine()
+  const initialNslc = injectedParams?.nslc ?? null
+  const sourceMode = injectedParams?.source === "manual" ? "manual" : "live"
+  const viewportId = injectedParams?.viewportId ?? undefined
+
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <ThemeProvider defaultTheme="dark">
+          <TimeZoneProvider>
+            <WorkspaceProvider engine={engine} mode="helicorder">
+              <HelicorderWindow
+                initialNslc={initialNslc}
+                sourceMode={sourceMode}
+                viewportId={viewportId}
+              />
+            </WorkspaceProvider>
+          </TimeZoneProvider>
         </ThemeProvider>
       </ErrorBoundary>
     </StrictMode>

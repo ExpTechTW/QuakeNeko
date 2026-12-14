@@ -794,6 +794,8 @@ fn set_helicorder_fetches_the_span_and_fills_frames() {
         end: None,
         px_width: 64.0,
         display: DisplayOptions::default(),
+        kind: RowKind::Wave,
+        spectro_window_s: None,
     }))
     .unwrap();
     assert!(

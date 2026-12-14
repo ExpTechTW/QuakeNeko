@@ -72,7 +72,7 @@ import {
   type WorkspaceState,
 } from "./workspace.ts"
 
-export type AppMode = "live" | "manual"
+export type AppMode = "live" | "manual" | "helicorder"
 
 export {
   savedEventsOf,
@@ -234,14 +234,32 @@ export function WorkspaceProvider({
           ...base,
           rows: [],
           top: { ...base.top, tab: "map", collapsed: false },
-          left: { ...base.left, tab: "channels", collapsed: false },
-          eventPanel: { ...base.eventPanel, tab: "event", collapsed: false },
+          left: { ...base.left, tab: "channels", collapsed: true },
+          eventPanel: { ...base.eventPanel, tab: "event", collapsed: true },
           ...initial,
         },
         null
       )
     }
     const storage = browserStorage()
+    if (mode === "helicorder") {
+      const saved = loadWorkspace(storage)
+      const base = defaultWorkspace()
+      return new WorkspaceStore(
+        {
+          ...base,
+          rows: [],
+          prefs: saved.prefs,
+          heli: {
+            ...saved.heli,
+            follow: false,
+            ...initial?.heli,
+          },
+          ...initial,
+        },
+        null
+      )
+    }
     return new WorkspaceStore(
       { ...loadWorkspace(storage), ...initial },
       storage
@@ -291,7 +309,11 @@ export function WorkspaceProvider({
         const label = version ? versionLabel(version) : ""
         const base = label ? `QuakeNeko • ${label}` : "QuakeNeko"
         const suffix =
-          mode === "manual" ? ` — ${translate(locale, "mode.manual")}` : ""
+          mode === "manual"
+            ? ` — ${translate(locale, "mode.manual")}`
+            : mode === "helicorder"
+              ? ` — ${translate(locale, "panel.helicorder")}`
+              : ""
         const title = `${base}${suffix}`
         document.title = title
         void import("@tauri-apps/api/window")
@@ -365,7 +387,7 @@ export function WorkspaceProvider({
             ? { ...reduced, clockAt: performance.now() }
             : reduced
         })
-        if (notice.type === "mseed_loaded") {
+        if (mode !== "helicorder" && notice.type === "mseed_loaded") {
           const { channels, t0, t1 } = notice.mseed
           const verticals = channels.filter((c) =>
             c.cha.toUpperCase().endsWith("Z")
@@ -380,6 +402,7 @@ export function WorkspaceProvider({
               rows,
               selection: rows.length > 0 ? [rows[0].nslc] : [],
               anchor: rows[0]?.nslc ?? null,
+              left: { ...state.left, collapsed: false },
               window:
                 Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0
                   ? { kind: "fixed", t0, t1 }
@@ -388,6 +411,7 @@ export function WorkspaceProvider({
             }
           })
         } else if (
+          mode !== "helicorder" &&
           notice.type === "history" &&
           notice.history.state === "ready"
         ) {
@@ -405,6 +429,7 @@ export function WorkspaceProvider({
               rows,
               selection: rows.length > 0 ? [rows[0].nslc] : [],
               anchor: rows[0]?.nslc ?? null,
+              left: { ...state.left, collapsed: false },
               window:
                 t0 !== null &&
                 t1 !== null &&
@@ -483,6 +508,10 @@ export function WorkspaceProvider({
     const wave = frames.wave
     if (wave.frame) {
       return wave.frame.now + (performance.now() - wave.arrivedAt) / 1000
+    }
+    const heli = frames.heli
+    if (heli.frame) {
+      return heli.frame.now + (performance.now() - heli.arrivedAt) / 1000
     }
     return Number.NaN
   }, [frames, sessions])

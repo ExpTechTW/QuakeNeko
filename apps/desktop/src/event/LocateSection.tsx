@@ -9,7 +9,7 @@ import { fill } from "@/i18n/index.ts"
 import { useActions, useWorkspace } from "@/state/provider.tsx"
 import { stationOf } from "@/state/workspace.ts"
 import { cn } from "cn"
-import { ActionButton, ChoiceMenu, StaleBanner } from "./controls.tsx"
+import { ChoiceMenu, StaleBanner } from "./controls.tsx"
 import {
   clockMs,
   fixed,
@@ -21,7 +21,6 @@ import {
 } from "./format.ts"
 import {
   arrivalRows,
-  disabledReason,
   hasStationTerms,
   modelLabel,
   MODELS,
@@ -71,19 +70,14 @@ function qualityBadgeClass(quality: string | null): string {
 export function OriginHeroCard({
   event,
   t,
-  primary,
   readOnly = false,
-  send,
 }: {
   event: EventView
   t: Translate
-  primary: boolean
   readOnly?: boolean
-  send: (section: Section, cmd: EventCommand) => void
 }) {
   const { offsetSeconds } = useTimeZone()
   const actions = useActions()
-  const prefs = useWorkspace((state) => state.prefs)
   const [copied, setCopied] = useState(false)
   const copyTimer = useRef(0)
   useEffect(() => () => window.clearTimeout(copyTimer.current), [])
@@ -93,15 +87,7 @@ export function OriginHeroCard({
     return null
   }
   const stale = staleBanners(event).origin
-  const locked = event.pending !== null
-  const terms = hasStationTerms(prefs.model)
-  const reason = disabledReason(
-    "locate",
-    event.pending,
-    event.prerequisites.locate,
-    t
-  )
-  const locateDisabled = locked || event.prerequisites.locate !== null
+  const canAutoRelocate = event.prerequisites.locate === null
   const mag = preferredMagnitude(event.magnitudes)
   const canMap = Number.isFinite(origin.lat) && Number.isFinite(origin.lon)
   const qualityLabel = qualityText(origin)
@@ -274,20 +260,12 @@ export function OriginHeroCard({
 
       {stale && !readOnly ? (
         <StaleBanner data="origin" text={t("event.origin_stale")}>
-          <ActionButton
-            data="relocate"
-            label={t("event.relocate")}
-            primary={primary}
-            disabled={locateDisabled}
-            reason={reason}
-            onClick={() =>
-              send("locate", {
-                type: "locate",
-                model: prefs.model,
-                station_terms: terms && prefs.stationTerms,
-              })
-            }
-          />
+          {canAutoRelocate ? (
+            <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-accent">
+              <Spinner className="size-2.5 shrink-0" />
+              <span>{t("event.auto_relocate_pending")}</span>
+            </span>
+          ) : null}
         </StaleBanner>
       ) : null}
 
