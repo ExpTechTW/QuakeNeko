@@ -200,6 +200,14 @@ impl HeldRange {
             self.shrink_since = None;
             return (self.center, self.half);
         }
+        // Keep the held span but pan just enough that the target range stays on
+        // the panel: a baseline step or a polarity flip at the same amplitude would
+        // otherwise leave the trace off screen (indefinitely inside the 2 % band,
+        // or until the shrink hold expires).
+        if center - half < self.center - self.half || center + half > self.center + self.half {
+            let slack = self.half - half;
+            self.center = self.center.clamp(center - slack, center + slack);
+        }
         if half < self.half * SHRINK_RATIO {
             match self.shrink_since {
                 None => self.shrink_since = Some(now),
@@ -487,5 +495,27 @@ mod tests {
         }
         steady.reset();
         assert_eq!(steady.update(2.0, 4.0, 50.0), (2.0, 4.0));
+    }
+
+    #[test]
+    fn held_range_pans_to_keep_a_shifted_target_on_screen() {
+        // Same amplitude, baseline stepped up: the span holds, the centre pans.
+        let mut h = HeldRange::default();
+        h.update(0.0, 100.0, 0.0);
+        let (c, half) = h.update(150.0, 99.0, 0.1);
+        assert_eq!(half, 100.0);
+        assert!(c - half <= 150.0 - 99.0 && c + half >= 150.0 + 99.0, "{c}");
+        assert_eq!(c, 149.0, "pans by the minimum");
+        // A much smaller target that moved out of view during the shrink hold
+        // is brought back on screen at once, before the hold expires.
+        let mut q = HeldRange::default();
+        q.update(0.0, 100.0, 0.0);
+        let (c, half) = q.update(500.0, 10.0, 1.0);
+        assert_eq!(half, 100.0, "still held");
+        assert!(c - half <= 490.0 && c + half >= 510.0, "{c}");
+        // A target already inside the held range does not move it.
+        let mut s = HeldRange::default();
+        s.update(0.0, 100.0, 0.0);
+        assert_eq!(s.update(20.0, 50.0, 0.1), (0.0, 100.0));
     }
 }
