@@ -709,13 +709,35 @@ export function SourcesSettingsSection() {
                 {t("sources.builtin")}
               </span>
             ) : null}
-            {live && live.channels > 0 ? (
-              <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
-                {fill(t("sources.channel_count"), {
-                  n: String(live.channels),
-                })}
-              </span>
-            ) : null}
+            {live && live.channels > 0 ? (() => {
+              const subStations = new Set(
+                (live.streams ?? []).map((s) => {
+                  const [net = "", sta = ""] = s.split(".")
+                  return `${net}.${sta}`
+                })
+              ).size
+              const avail = live.available_stations ?? 0
+              const label =
+                subStations > 0 && avail > subStations
+                  ? fill(t("sources.subscribed_of_total"), {
+                      stations: String(subStations),
+                      total: String(avail),
+                      channels: String(live.channels),
+                    })
+                  : subStations > 0
+                    ? fill(t("sources.subscribed_summary"), {
+                        stations: String(subStations),
+                        channels: String(live.channels),
+                      })
+                    : fill(t("sources.channel_count"), {
+                        n: String(live.channels),
+                      })
+              return (
+                <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
+                  {label}
+                </span>
+              )
+            })() : null}
           </div>
           <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
             {src.use_seedlink || src.protocol !== "seedlink"

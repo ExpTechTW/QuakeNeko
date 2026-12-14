@@ -615,6 +615,12 @@ impl Shell {
             .map(|list| list.into_iter().map(|n| n.to_string()).collect())
     }
 
+    pub(crate) fn list_available_stations(
+        &self,
+    ) -> Result<Vec<qn_engine::AvailableServerStation>, String> {
+        self.engine.list_available_stations()
+    }
+
     pub(crate) fn subscribe_channels(&self, nslcs: Vec<String>) -> Result<(), String> {
         let mut parsed = Vec::with_capacity(nslcs.len());
         for raw in nslcs {
@@ -626,6 +632,19 @@ impl Shell {
             return Ok(());
         }
         self.send(EngineCommand::Subscribe(parsed))
+    }
+
+    pub(crate) fn unsubscribe_channels(&self, nslcs: Vec<String>) -> Result<(), String> {
+        let mut parsed = Vec::with_capacity(nslcs.len());
+        for raw in nslcs {
+            let nslc = qn_core::Nslc::parse(&raw)
+                .ok_or_else(|| format!("invalid channel code {raw:?}"))?;
+            parsed.push(nslc);
+        }
+        if parsed.is_empty() {
+            return Ok(());
+        }
+        self.send(EngineCommand::Unsubscribe(parsed))
     }
 
     fn disconnect(&self) -> Result<(), String> {
@@ -2830,12 +2849,32 @@ fn search_available_streams(
 }
 
 #[tauri::command]
+async fn list_available_stations(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<Vec<qn_engine::AvailableServerStation>, String> {
+    let shell = hub.shell_for(window.label())?;
+    tauri::async_runtime::spawn_blocking(move || shell.list_available_stations())
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 fn subscribe_channels(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
     nslcs: Vec<String>,
 ) -> Result<(), String> {
     hub.shell_for(window.label())?.subscribe_channels(nslcs)
+}
+
+#[tauri::command]
+fn unsubscribe_channels(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    nslcs: Vec<String>,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.unsubscribe_channels(nslcs)
 }
 
 #[tauri::command]
@@ -3211,7 +3250,9 @@ pub fn run() {
             connect_sources,
             refresh_source_fdsn,
             search_available_streams,
+            list_available_stations,
             subscribe_channels,
+            unsubscribe_channels,
             test_source,
             disconnect,
             set_ntp_server,

@@ -1,4 +1,5 @@
 import type {
+  AvailableServerStation,
   DataSourceConfig,
   EngineClient,
   EngineNotice,
@@ -122,8 +123,17 @@ export class BridgeEngine implements EngineClient {
     return Array.isArray(value) ? (value as string[]) : []
   }
 
+  async listAvailableStations(): Promise<AvailableServerStation[]> {
+    const value = await this.request("list_available_stations", {})
+    return Array.isArray(value) ? (value as AvailableServerStation[]) : []
+  }
+
   subscribeChannels(nslcs: string[]): Promise<void> {
     return this.call("subscribe_channels", { nslcs })
+  }
+
+  unsubscribeChannels(nslcs: string[]): Promise<void> {
+    return this.call("unsubscribe_channels", { nslcs })
   }
 
   async testSource(source: DataSourceConfig): Promise<SourceTestResult> {

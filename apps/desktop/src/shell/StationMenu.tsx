@@ -5,6 +5,7 @@ import {
   useActions,
   useEngine,
   useLocale,
+  useSessionSelector,
   useWorkspace,
 } from "@/state/provider.tsx"
 import {
@@ -24,6 +25,7 @@ export function StationMenuItems({ station }: { station: Station }) {
   const actions = useActions()
   const engine = useEngine()
   const rows = useWorkspace((state) => state.rows)
+  const isLive = useSessionSelector((state) => state.sources.length > 0)
   const verticals = verticalsOf(station)
   const three = threeComponentsOf(station)
   const all = channelsOf(station)
@@ -87,6 +89,27 @@ export function StationMenuItems({ station }: { station: Station }) {
       >
         {t("station.show_map")}
       </ContextMenu.Item>
+      {isLive && all.length > 0 ? (
+        <>
+          <ContextMenu.Separator className={MENU_SEPARATOR} />
+          <ContextMenu.Item
+            data-menu="unsubscribe"
+            className={MENU_ITEM}
+            onClick={() => {
+              void engine
+                .unsubscribeChannels(all)
+                .then(() => {
+                  if (shown.length > 0) {
+                    actions.removeRows(shown)
+                  }
+                })
+                .catch(() => undefined)
+            }}
+          >
+            {t("station.unsubscribe")}
+          </ContextMenu.Item>
+        </>
+      ) : null}
     </>
   )
 }

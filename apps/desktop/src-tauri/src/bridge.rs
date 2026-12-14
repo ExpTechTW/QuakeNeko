@@ -250,8 +250,16 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             let matches = shell.search_available_streams(query, limit)?;
             serde_json::to_value(matches).map_err(|e| e.to_string())
         }
+        "list_available_stations" => {
+            let list = shell.list_available_stations()?;
+            serde_json::to_value(list).map_err(|e| e.to_string())
+        }
         "subscribe_channels" => {
             shell.subscribe_channels(argument(args, "nslcs")?)?;
+            Ok(Value::Null)
+        }
+        "unsubscribe_channels" => {
+            shell.unsubscribe_channels(argument(args, "nslcs")?)?;
             Ok(Value::Null)
         }
         "test_source" => {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
-import { ChevronDownIcon, ChevronRightIcon, PlusIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronRightIcon, GlobeIcon, PlusIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
@@ -29,6 +29,7 @@ import {
   verticalsOf,
 } from "./channels.ts"
 import { MENU_POPUP, MENU_POSITIONER } from "./menu.ts"
+import { ServerStationsModal } from "./ServerStationsModal.tsx"
 import { StationMenuItems } from "./StationMenu.tsx"
 
 /**
@@ -45,6 +46,16 @@ export function ChannelsTab() {
   const rows = useWorkspace((state) => state.rows)
   const [query, setQuery] = useState("")
   const [serverStreams, setServerStreams] = useState<string[]>([])
+  const [browserOpen, setBrowserOpen] = useState(false)
+  const availableStationCount = useMemo(() => {
+    let max = 0
+    for (const src of sources) {
+      if ((src.available_stations ?? 0) > max) {
+        max = src.available_stations ?? 0
+      }
+    }
+    return max
+  }, [sources])
   const allChannels = useMemo(() => allChannelsOf(stations), [stations])
   const allVerticals = useMemo(() => allVerticalsOf(stations), [stations])
   const allShown = useMemo(
@@ -256,6 +267,29 @@ export function ChannelsTab() {
           {allShown ? t("wave.all_channels_only_z") : t("wave.all_channels")}
         </Button>
       </div>
+      {availableStationCount > 0 ? (
+        <div className="shrink-0 border-b border-border/60 px-1.5 pb-1.5">
+          <Button
+            type="button"
+            data-ui="control"
+            data-browse-server-stations
+            size="xs"
+            variant="outline"
+            className="h-6 w-full justify-between gap-1.5 px-2 text-[11px]"
+            onClick={() => setBrowserOpen(true)}
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+              <GlobeIcon className="size-3 shrink-0 text-accent" />
+              <span className="truncate">{t("sources.browse_global")}</span>
+            </span>
+            <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+              {fill(t("channels.station_count"), {
+                n: String(availableStationCount),
+              })}
+            </span>
+          </Button>
+        </div>
+      ) : null}
       <ContextMenu.Root>
         <ContextMenu.Trigger
           data-scroll
@@ -523,6 +557,7 @@ export function ChannelsTab() {
           </ContextMenu.Positioner>
         </ContextMenu.Portal>
       </ContextMenu.Root>
+      <ServerStationsModal open={browserOpen} onOpenChange={setBrowserOpen} />
     </div>
   )
 }

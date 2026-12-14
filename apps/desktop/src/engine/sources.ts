@@ -45,6 +45,8 @@ export interface SourceStatusView {
   channels: number
   /** Subscribed NSLC stream keys (`NET.STA.LOC.CHA`) provided by this source. */
   streams?: string[]
+  /** Total unique stations advertised by this source's SeedLink server (`INFO STREAMS`). */
+  available_stations?: number
 }
 
 export interface SourceTestResult {
@@ -90,7 +92,8 @@ export const DEFAULT_EXPTECH_SOURCE: DataSourceConfig = {
   endpoint: "seedlink.exptech.dev:18000",
   fdsn: "https://fdsn.exptech.dev",
   discover_taiwan: false,
-  filter: "",
+  filter:
+    "ET.*.*.*, TW.*.*.BH?, IU.TATO.00.BH?, IU.MAJO.00.BH?, IU.GUMO.00.BH?, IU.INCN.00.BH?",
   poll_secs: 10,
   use_seedlink: true,
   use_fdsn: true,

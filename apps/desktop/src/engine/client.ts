@@ -674,6 +674,17 @@ export interface DrawReport {
  */
 export type ReportTheme = "dark" | "light"
 
+/** One station advertised by connected SeedLink servers (`INFO STREAMS`). */
+export interface AvailableServerStation {
+  net: string
+  sta: string
+  name: string
+  lat: number | null
+  lon: number | null
+  channels: string[]
+  subscribed: boolean
+}
+
 export interface EngineClient {
   setViewport(spec: ViewportSpec): Promise<void>
   setHelicorder(spec: HelicorderSpec): Promise<void>
@@ -682,7 +693,9 @@ export interface EngineClient {
   connectSources(sources: DataSourceConfig[], refresh?: boolean): Promise<void>
   refreshSourceFdsn(id: string): Promise<void>
   searchAvailableStreams(query: string, limit?: number): Promise<string[]>
+  listAvailableStations(): Promise<AvailableServerStation[]>
   subscribeChannels(nslcs: string[]): Promise<void>
+  unsubscribeChannels(nslcs: string[]): Promise<void>
   testSource(source: DataSourceConfig): Promise<SourceTestResult>
   disconnect(): Promise<void>
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void>
@@ -767,8 +780,16 @@ export class TauriEngine implements EngineClient {
     return invoke("search_available_streams", { query, limit })
   }
 
+  listAvailableStations(): Promise<AvailableServerStation[]> {
+    return invoke("list_available_stations")
+  }
+
   subscribeChannels(nslcs: string[]): Promise<void> {
     return invoke("subscribe_channels", { nslcs })
+  }
+
+  unsubscribeChannels(nslcs: string[]): Promise<void> {
+    return invoke("unsubscribe_channels", { nslcs })
   }
 
   testSource(source: DataSourceConfig): Promise<SourceTestResult> {
@@ -1211,7 +1232,15 @@ export class MockEngine implements EngineClient {
     return Promise.resolve([])
   }
 
+  listAvailableStations(): Promise<AvailableServerStation[]> {
+    return Promise.resolve([])
+  }
+
   subscribeChannels(_nslcs: string[]): Promise<void> {
+    return Promise.resolve()
+  }
+
+  unsubscribeChannels(_nslcs: string[]): Promise<void> {
     return Promise.resolve()
   }
 

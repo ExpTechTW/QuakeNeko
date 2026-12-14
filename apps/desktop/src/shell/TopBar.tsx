@@ -359,12 +359,26 @@ function SourceControl() {
                 {menuRows.map((row) => {
                   const active = isRowActive(row.live)
                   const rowPhase = row.live?.phase ?? "disconnected"
+                  const subStations =
+                    row.live?.streams && row.live.streams.length > 0
+                      ? new Set(
+                          row.live.streams.map((s) => {
+                            const [net = "", sta = ""] = s.split(".")
+                            return `${net}.${sta}`
+                          })
+                        ).size
+                      : 0
                   const statusLabel =
                     active && row.live
                       ? row.live.channels > 0
-                        ? fill(t("sources.channel_count"), {
-                            n: String(row.live.channels),
-                          })
+                        ? subStations > 0
+                          ? fill(t("sources.subscribed_summary"), {
+                              stations: String(subStations),
+                              channels: String(row.live.channels),
+                            })
+                          : fill(t("sources.channel_count"), {
+                              n: String(row.live.channels),
+                            })
                         : rowPhase === "connecting"
                           ? t("source.connecting")
                           : rowPhase === "reconnecting"
