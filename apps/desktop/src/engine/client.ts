@@ -621,7 +621,10 @@ export interface EngineClient {
   setHelicorder(spec: HelicorderSpec): Promise<void>
   removeViewport(id: string): Promise<void>
   connect(): Promise<void>
-  connectSources(sources: DataSourceConfig[]): Promise<void>
+  connectSources(sources: DataSourceConfig[], refresh?: boolean): Promise<void>
+  refreshSourceFdsn(id: string): Promise<void>
+  searchAvailableStreams(query: string, limit?: number): Promise<string[]>
+  subscribeChannels(nslcs: string[]): Promise<void>
   testSource(source: DataSourceConfig): Promise<SourceTestResult>
   disconnect(): Promise<void>
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void>
@@ -679,8 +682,23 @@ export class TauriEngine implements EngineClient {
     return invoke("connect")
   }
 
-  connectSources(sources: DataSourceConfig[]): Promise<void> {
-    return invoke("connect_sources", { sources })
+  connectSources(
+    sources: DataSourceConfig[],
+    refresh = false
+  ): Promise<void> {
+    return invoke("connect_sources", { sources, refresh })
+  }
+
+  refreshSourceFdsn(id: string): Promise<void> {
+    return invoke("refresh_source_fdsn", { id })
+  }
+
+  searchAvailableStreams(query: string, limit = 60): Promise<string[]> {
+    return invoke("search_available_streams", { query, limit })
+  }
+
+  subscribeChannels(nslcs: string[]): Promise<void> {
+    return invoke("subscribe_channels", { nslcs })
   }
 
   testSource(source: DataSourceConfig): Promise<SourceTestResult> {
@@ -990,9 +1008,24 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
-  connectSources(sources: DataSourceConfig[]): Promise<void> {
+  connectSources(
+    sources: DataSourceConfig[],
+    _refresh = false
+  ): Promise<void> {
     this.connectedSources.push(sources)
     this.connected = sources.some((s) => s.enabled)
+    return Promise.resolve()
+  }
+
+  refreshSourceFdsn(_id: string): Promise<void> {
+    return Promise.resolve()
+  }
+
+  searchAvailableStreams(_query: string, _limit = 60): Promise<string[]> {
+    return Promise.resolve([])
+  }
+
+  subscribeChannels(_nslcs: string[]): Promise<void> {
     return Promise.resolve()
   }
 

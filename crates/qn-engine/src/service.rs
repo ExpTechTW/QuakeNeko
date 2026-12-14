@@ -167,6 +167,12 @@ pub struct DataSourceConfig {
     /// Live poll interval in seconds for FDSN / Winston / Earthworm sources.
     #[serde(default = "default_poll_secs")]
     pub poll_secs: u64,
+    /// Whether to use the SeedLink real-time stream on a SeedLink source.
+    #[serde(default = "default_true")]
+    pub use_seedlink: bool,
+    /// Whether to use the paired FDSN endpoint for station metadata and archive backfill.
+    #[serde(default = "default_true")]
+    pub use_fdsn: bool,
     /// Explicit initial stream subscription (used when neither discovery nor filter is set).
     #[serde(default)]
     pub streams: Vec<Nslc>,
@@ -185,13 +191,14 @@ impl DataSourceConfig {
             discover_taiwan: true,
             filter: "TW.*.*.BH?, IU.TATO.00.BH?".into(),
             poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
             streams: Vec::new(),
         }
     }
 
-    /// Effective FDSN base URL (either the primary endpoint for FDSN protocol,
-    /// or the optional paired FDSN URL for SeedLink/Winston/Earthworm).
-    pub fn effective_fdsn(&self) -> Option<&str> {
+    /// Configured FDSN base URL ignoring the `use_fdsn` toggle (for probing/editing).
+    pub fn configured_fdsn(&self) -> Option<&str> {
         let raw = match self.protocol {
             SourceProtocol::Fdsn => {
                 if !self.endpoint.trim().is_empty() {
@@ -203,6 +210,34 @@ impl DataSourceConfig {
             _ => self.fdsn.trim(),
         };
         (!raw.is_empty()).then_some(raw)
+    }
+
+    /// True when this SeedLink source should open a live SeedLink connection.
+    /// Guarantees an enabled SeedLink source with no paired FDSN (or both flags
+    /// off) still runs SeedLink instead of becoming a no-op.
+    pub fn seedlink_enabled(&self) -> bool {
+        if self.protocol != SourceProtocol::Seedlink {
+            return false;
+        }
+        self.use_seedlink || self.fdsn.trim().is_empty() || !self.use_fdsn
+    }
+
+    /// True when this source should use FDSN for metadata and archive backfill.
+    pub fn fdsn_enabled(&self) -> bool {
+        match self.protocol {
+            SourceProtocol::Fdsn => self.configured_fdsn().is_some(),
+            SourceProtocol::Seedlink => self.use_fdsn && !self.fdsn.trim().is_empty(),
+            SourceProtocol::Winston | SourceProtocol::Earthworm => {
+                self.use_fdsn && !self.fdsn.trim().is_empty()
+            }
+        }
+    }
+
+    /// Effective FDSN base URL when FDSN is active on this source.
+    pub fn effective_fdsn(&self) -> Option<&str> {
+        self.fdsn_enabled()
+            .then(|| self.configured_fdsn())
+            .flatten()
     }
 
     /// Effective TCP `host:port` endpoint for SeedLink / Winston / Earthworm.
@@ -254,6 +289,8 @@ impl From<SourceConfig> for DataSourceConfig {
             discover_taiwan: src.discover_taiwan,
             filter: String::new(),
             poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
             streams: src.streams,
         }
     }
@@ -269,6 +306,8 @@ pub struct SourceStatusView {
     pub phase: String,
     pub detail: String,
     pub channels: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<String>,
 }
 
 /// Result of a one-shot connection test for any supported protocol.
@@ -282,12 +321,90 @@ pub struct SourceTestResult {
     pub detail: String,
 }
 
-/// Tests reachability of a [`DataSourceConfig`] and counts matching streams/stations.
+fn validate_http_base_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| {
+            format!("invalid FDSN URL '{trimmed}' (must start with http:// or https://)")
+        })?;
+    if rest.is_empty() || rest.starts_with('/') || rest.chars().any(char::is_whitespace) {
+        return Err(format!("invalid FDSN URL '{trimmed}'"));
+    }
+    Ok(())
+}
+
+fn probe_paired_fdsn(
+    url: &str,
+    sample_streams: &[Nslc],
+    timeout: Duration,
+) -> Result<usize, String> {
+    validate_http_base_url(url)?;
+    let client = FdsnClient::new(url).with_timeout(timeout);
+    let query =
+        station_query_for(&sample_streams[..sample_streams.len().min(12)]).unwrap_or_else(|| {
+            StationQuery {
+                network: Some("TW".into()),
+                channel: Some("BH?".into()),
+                ..Default::default()
+            }
+        });
+    client
+        .stations(&query)
+        .map(|stations| stations.len())
+        .map_err(|err| format!("FDSN ({url}): {err}"))
+}
+
+/// Tests reachability of a [`DataSourceConfig`] (both primary stream endpoint
+/// and optional paired FDSN URL) and counts matching streams/stations.
 pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> SourceTestResult {
     let filter = StreamFilter::parse(&src.filter);
     match src.protocol {
         SourceProtocol::Seedlink => {
             let host = src.effective_host();
+            if let Some(url) = src.configured_fdsn()
+                && let Err(err) = validate_http_base_url(url)
+            {
+                return SourceTestResult {
+                    ok: false,
+                    protocol: src.protocol,
+                    endpoint: host,
+                    channels: 0,
+                    stations: 0,
+                    detail: err,
+                };
+            }
+            if !src.seedlink_enabled() {
+                let Some(url) = src.effective_fdsn() else {
+                    return SourceTestResult {
+                        ok: false,
+                        protocol: src.protocol,
+                        endpoint: host,
+                        channels: 0,
+                        stations: 0,
+                        detail: "FDSN URL is empty".into(),
+                    };
+                };
+                return match probe_paired_fdsn(url, &[], timeout) {
+                    Ok(n) => SourceTestResult {
+                        ok: true,
+                        protocol: src.protocol,
+                        endpoint: url.to_string(),
+                        channels: 0,
+                        stations: n,
+                        detail: format!("FDSN OK ({n} stations)"),
+                    },
+                    Err(err) => SourceTestResult {
+                        ok: false,
+                        protocol: src.protocol,
+                        endpoint: url.to_string(),
+                        channels: 0,
+                        stations: 0,
+                        detail: err,
+                    },
+                };
+            }
             if host.is_empty() {
                 return SourceTestResult {
                     ok: false,
@@ -316,6 +433,23 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                         .collect();
                     let stations: BTreeSet<StationId> =
                         matched.iter().map(Nslc::station_id).collect();
+                    let fdsn_note = if let Some(url) = src.configured_fdsn() {
+                        match probe_paired_fdsn(url, &matched, timeout) {
+                            Ok(n) => format!(" · FDSN OK ({n} stations)"),
+                            Err(err) => {
+                                return SourceTestResult {
+                                    ok: false,
+                                    protocol: src.protocol,
+                                    endpoint: host,
+                                    channels: matched.len(),
+                                    stations: stations.len(),
+                                    detail: err,
+                                };
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
                     SourceTestResult {
                         ok: true,
                         protocol: src.protocol,
@@ -323,7 +457,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                         channels: matched.len(),
                         stations: stations.len(),
                         detail: format!(
-                            "SeedLink OK ({} matched / {} total streams)",
+                            "SeedLink OK ({} matched / {} total streams){fdsn_note}",
                             matched.len(),
                             list.len()
                         ),
@@ -350,6 +484,16 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                     detail: "empty FDSN base URL".into(),
                 };
             };
+            if let Err(err) = validate_http_base_url(url) {
+                return SourceTestResult {
+                    ok: false,
+                    protocol: src.protocol,
+                    endpoint: url.to_string(),
+                    channels: 0,
+                    stations: 0,
+                    detail: err,
+                };
+            }
             let client = FdsnClient::new(url).with_timeout(timeout);
             let queries = if filter.is_empty() {
                 vec![StationQuery {
@@ -402,6 +546,18 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                     detail: "empty WaveServer host".into(),
                 };
             }
+            if let Some(url) = src.effective_fdsn()
+                && let Err(err) = validate_http_base_url(url)
+            {
+                return SourceTestResult {
+                    ok: false,
+                    protocol: src.protocol,
+                    endpoint: host,
+                    channels: 0,
+                    stations: 0,
+                    detail: err,
+                };
+            }
             let client = WaveServerClient::new(&host).with_timeout(timeout);
             match client.menu() {
                 Ok(entries) => {
@@ -412,6 +568,23 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                         .collect();
                     let stations: BTreeSet<StationId> =
                         matched.iter().map(Nslc::station_id).collect();
+                    let fdsn_note = if let Some(url) = src.effective_fdsn() {
+                        match probe_paired_fdsn(url, &matched, timeout) {
+                            Ok(n) => format!(" · FDSN OK ({n} stations)"),
+                            Err(err) => {
+                                return SourceTestResult {
+                                    ok: false,
+                                    protocol: src.protocol,
+                                    endpoint: host,
+                                    channels: matched.len(),
+                                    stations: stations.len(),
+                                    detail: err,
+                                };
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
                     SourceTestResult {
                         ok: true,
                         protocol: src.protocol,
@@ -419,7 +592,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                         channels: matched.len(),
                         stations: stations.len(),
                         detail: format!(
-                            "{} OK ({} matched / {} total channels)",
+                            "{} OK ({} matched / {} total channels){fdsn_note}",
                             if src.protocol == SourceProtocol::Winston {
                                 "Winston"
                             } else {
@@ -528,7 +701,7 @@ impl Default for EngineConfig {
             reconnect_min: Duration::from_secs(1),
             reconnect_max: Duration::from_secs(60),
             fdsn_timeout: Duration::from_secs(60),
-            discover_timeout: Duration::from_secs(90),
+            discover_timeout: Duration::from_secs(25),
             subscribe_debounce: Duration::from_millis(500),
             info_cache_ttl: Duration::from_secs(6 * 3600),
             problem_interval: Duration::from_secs(1),
@@ -550,6 +723,14 @@ pub enum EngineCommand {
     Connect(SourceConfig),
     /// Connect one or more data sources concurrently (SeedLink, FDSN, Winston, Earthworm).
     ConnectSources(Vec<DataSourceConfig>),
+    /// Reconnect one or more data sources concurrently, bypassing any cached
+    /// SeedLink `INFO STREAMS` catalog so newly added or renamed streams are
+    /// discovered immediately.
+    ReconnectSources(Vec<DataSourceConfig>),
+    /// Force-refresh FDSN station metadata and archive fetch ledgers for a
+    /// single active source (by source `id`), clearing its ETag cache without
+    /// disconnecting any SeedLink streams.
+    RefreshSourceFdsn(String),
     Disconnect,
     /// Add channels to the subscription and restart SeedLink, resuming sequences.
     Subscribe(Vec<Nslc>),
@@ -1049,6 +1230,25 @@ impl EngineHandle {
             .map_err(|_| "report rendering timed out".to_string())?
     }
 
+    /// Searches all discovered (not yet subscribed) streams from connected
+    /// SeedLink servers by station, network, channel, or full NSLC substring.
+    pub fn search_available_streams(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<Nslc>, String> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(Msg::SearchStreams {
+                query,
+                limit,
+                reply,
+            })
+            .map_err(|_| "engine has stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "stream search timed out".to_string())
+    }
+
     pub fn shutdown(&self) {
         let (ack, _rx) = bounded(1);
         let _ = self.tx.send(Msg::Cmd(EngineCommand::Shutdown, ack));
@@ -1085,14 +1285,17 @@ fn station_query_for(channels: &[Nslc]) -> Option<StationQuery> {
     }
     let mut nets: Vec<String> = channels.iter().map(|n| n.net.clone()).collect();
     let mut stas: Vec<String> = channels.iter().map(|n| n.sta.clone()).collect();
+    let mut chas: Vec<String> = channels.iter().map(|n| n.cha.clone()).collect();
     nets.sort();
     nets.dedup();
     stas.sort();
     stas.dedup();
+    chas.sort();
+    chas.dedup();
     Some(StationQuery {
         network: Some(nets.join(",")),
         station: Some(stas.join(",")),
-        channel: Some("BH?".into()),
+        channel: (chas.len() <= 32).then(|| chas.join(",")),
         ..StationQuery::default()
     })
 }
@@ -1183,6 +1386,11 @@ enum Msg {
         tz_offset_secs: i32,
         version: String,
         reply: Sender<Result<Vec<u8>, String>>,
+    },
+    SearchStreams {
+        query: String,
+        limit: usize,
+        reply: Sender<Vec<Nslc>>,
     },
 }
 
@@ -1366,6 +1574,7 @@ enum JobOut {
         generation: u64,
         host_key: String,
         results: Vec<DiscoverHostItem>,
+        all_streams: Vec<Nslc>,
         reused_conn: Option<SeedLinkConn>,
     },
     PollSource {
@@ -1404,6 +1613,29 @@ fn normalize_host_key(host: &str) -> String {
     host.trim().to_ascii_lowercase()
 }
 
+fn same_stream_config(a: &DataSourceConfig, b: &DataSourceConfig) -> bool {
+    if a.protocol != b.protocol
+        || a.seedlink_enabled() != b.seedlink_enabled()
+        || a.discover_taiwan != b.discover_taiwan
+        || a.filter.trim() != b.filter.trim()
+        || a.streams != b.streams
+        || a.poll_secs != b.poll_secs
+    {
+        return false;
+    }
+    match a.protocol {
+        SourceProtocol::Fdsn => a.effective_fdsn() == b.effective_fdsn(),
+        SourceProtocol::Seedlink if !a.seedlink_enabled() => true,
+        SourceProtocol::Seedlink | SourceProtocol::Winston | SourceProtocol::Earthworm => {
+            normalize_host_key(&a.effective_host()) == normalize_host_key(&b.effective_host())
+        }
+    }
+}
+
+fn same_fdsn_config(a: &DataSourceConfig, b: &DataSourceConfig) -> bool {
+    a.fdsn_enabled() == b.fdsn_enabled() && a.effective_fdsn() == b.effective_fdsn()
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim();
     let name = if let Some(rest) = bare.strip_prefix('[') {
@@ -1437,6 +1669,13 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Small SeedLink servers (<= 500 streams) respond to `INFO STREAMS` in
+/// milliseconds on the same reused TCP socket, so cap their startup cache
+/// lifetime to 5 minutes to pick up renamed/new stations promptly while keeping
+/// the full TTL for huge global rings like EarthScope.
+const SMALL_SEEDLINK_CACHE_MAX_STREAMS: usize = 500;
+const SMALL_SEEDLINK_CACHE_MAX_SECS: u64 = 5 * 60;
+
 fn read_seedlink_cache(cache_dir: &Path, host: &str, ttl: Duration) -> Option<Vec<StreamInfo>> {
     if ttl.is_zero() || is_loopback_host(host) {
         return None;
@@ -1447,8 +1686,13 @@ fn read_seedlink_cache(cache_dir: &Path, host: &str, ttl: Duration) -> Option<Ve
     if cached.streams.is_empty() {
         return None;
     }
+    let effective_ttl = if cached.streams.len() <= SMALL_SEEDLINK_CACHE_MAX_STREAMS {
+        ttl.as_secs().min(SMALL_SEEDLINK_CACHE_MAX_SECS)
+    } else {
+        ttl.as_secs()
+    };
     let age = now_unix_secs().saturating_sub(cached.fetched_at_unix);
-    if age > ttl.as_secs() {
+    if age > effective_ttl {
         return None;
     }
     Some(cached.streams)
@@ -1515,6 +1759,16 @@ fn filter_seedlink_streams(
     }
 }
 
+fn data_nslcs_from_info(list: &[StreamInfo]) -> Vec<Nslc> {
+    let mut out: Vec<Nslc> = list
+        .iter()
+        .filter(|s| s.kind == 'D' || s.kind == '\0')
+        .map(StreamInfo::nslc)
+        .collect();
+    sort_unique(&mut out);
+    out
+}
+
 fn discover_seedlink_host(
     host: &str,
     sources: &[(usize, DataSourceConfig)],
@@ -1522,7 +1776,7 @@ fn discover_seedlink_host(
     cache_dir: Option<&Path>,
     cache_ttl: Duration,
     cancel: &AtomicBool,
-) -> (Vec<DiscoverHostItem>, Option<SeedLinkConn>) {
+) -> (Vec<DiscoverHostItem>, Vec<Nslc>, Option<SeedLinkConn>) {
     if host.is_empty() {
         let items = sources
             .iter()
@@ -1533,7 +1787,7 @@ fn discover_seedlink_host(
                 error: Some("empty SeedLink host".into()),
             })
             .collect();
-        return (items, None);
+        return (items, Vec::new(), None);
     }
 
     if let Some(dir) = cache_dir
@@ -1543,6 +1797,7 @@ fn discover_seedlink_host(
             "seedlink: using cached INFO STREAMS for {host} ({} streams)",
             cached.len()
         );
+        let all_streams = data_nslcs_from_info(&cached);
         let items = sources
             .iter()
             .map(|(idx, cfg)| {
@@ -1555,7 +1810,7 @@ fn discover_seedlink_host(
                 }
             })
             .collect();
-        return (items, None);
+        return (items, all_streams, None);
     }
 
     match qn_net::list_streams_keep_conn(host, timeout, cancel) {
@@ -1563,6 +1818,7 @@ fn discover_seedlink_host(
             if let Some(dir) = cache_dir {
                 write_seedlink_cache(dir, host, &list);
             }
+            let all_streams = data_nslcs_from_info(&list);
             let items = sources
                 .iter()
                 .map(|(idx, cfg)| {
@@ -1575,9 +1831,31 @@ fn discover_seedlink_host(
                     }
                 })
                 .collect();
-            (items, Some(conn))
+            (items, all_streams, Some(conn))
         }
         Err(err) => {
+            if let Some(dir) = cache_dir
+                && let Some(stale) =
+                    read_seedlink_cache(dir, host, Duration::from_secs(u64::MAX / 2))
+            {
+                let all_streams = data_nslcs_from_info(&stale);
+                let items = sources
+                    .iter()
+                    .map(|(idx, cfg)| {
+                        let (streams, error) = filter_seedlink_streams(&stale, cfg);
+                        DiscoverHostItem {
+                            source_idx: *idx,
+                            streams,
+                            warning: Some(format!(
+                                "{}: INFO STREAMS failed ({err}); using cached stream list",
+                                cfg.name
+                            )),
+                            error,
+                        }
+                    })
+                    .collect();
+                return (items, all_streams, None);
+            }
             let items = sources
                 .iter()
                 .map(|(idx, cfg)| {
@@ -1613,7 +1891,7 @@ fn discover_seedlink_host(
                     }
                 })
                 .collect();
-            (items, None)
+            (items, Vec::new(), None)
         }
     }
 }
@@ -1870,7 +2148,7 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                 cache_ttl,
                 cancel,
             } => {
-                let (results, reused_conn) = discover_seedlink_host(
+                let (results, all_streams, reused_conn) = discover_seedlink_host(
                     &host,
                     &sources,
                     timeout,
@@ -1882,6 +2160,7 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                     generation,
                     host_key,
                     results,
+                    all_streams,
                     reused_conn,
                 }
             }
@@ -2165,6 +2444,7 @@ impl ActiveSource {
             phase: link_phase_str(self.phase).to_string(),
             detail: self.detail.clone(),
             channels: self.subscribed.len(),
+            streams: self.subscribed.iter().map(ToString::to_string).collect(),
         }
     }
 
@@ -2209,6 +2489,9 @@ struct Actor {
     discover_cancel: Arc<AtomicBool>,
     generation: u64,
     subscribed: Vec<Nslc>,
+    /// Full catalog of data streams discovered via `INFO STREAMS` across
+    /// connected SeedLink servers, searchable on demand without subscribing all.
+    available_streams: Vec<Nslc>,
     phase: LinkPhase,
     dirty: BTreeSet<Nslc>,
     coverage_dirty: bool,
@@ -2225,6 +2508,12 @@ struct Actor {
     viewport_windows: Vec<VisibleWindow>,
     session: EventSession,
     stations: Vec<Station>,
+    /// Session-wide memory of stations that returned finite coordinates, used as
+    /// fallback when switching to a relay source whose FDSN omits lat/lon.
+    known_stations: HashMap<StationId, Station>,
+    /// `(source_idx, station_id)` pairs already queried for FDSN metadata in the
+    /// current generation, preventing duplicate cross-source enrichment requests.
+    coords_enriched: BTreeSet<(usize, StationId)>,
     stations_pending: bool,
     registry: ModelRegistry,
     /// Present once [`EngineCommand::BuildTables3d`] has opened a table cache.
@@ -2282,6 +2571,7 @@ impl Actor {
             discover_cancel: Arc::new(AtomicBool::new(false)),
             generation: 0,
             subscribed: Vec::new(),
+            available_streams: Vec::new(),
             phase: LinkPhase::Disconnected,
             dirty: BTreeSet::new(),
             coverage_dirty: false,
@@ -2296,6 +2586,8 @@ impl Actor {
             viewport_windows: Vec::new(),
             session: EventSession::default(),
             stations: Vec::new(),
+            known_stations: HashMap::new(),
+            coords_enriched: BTreeSet::new(),
             stations_pending: false,
             registry: ModelRegistry::new(velocity),
             tables: None,
@@ -2474,13 +2766,63 @@ impl Actor {
             } => {
                 let _ = reply.send(self.render_report_png(theme, tz_offset_secs, version));
             }
+            Msg::SearchStreams {
+                query,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(self.search_available_streams(&query, limit));
+            }
         }
+    }
+
+    fn search_available_streams(&self, query: &str, limit: usize) -> Vec<Nslc> {
+        let needle = query.trim().to_ascii_uppercase();
+        if needle.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let max_items = limit.min(200);
+        let mut ranked: Vec<(u8, &Nslc)> = Vec::new();
+        for nslc in &self.available_streams {
+            if self.subscribed.binary_search(nslc).is_ok() {
+                continue;
+            }
+            let sta = nslc.sta.to_ascii_uppercase();
+            let net = nslc.net.to_ascii_uppercase();
+            let cha = nslc.cha.to_ascii_uppercase();
+            let loc = nslc.loc.to_ascii_uppercase();
+            let rank = if sta == needle {
+                0
+            } else if sta.starts_with(&needle) {
+                1
+            } else if format!("{net}.{sta}").starts_with(&needle)
+                || format!("{net}.{sta}.{loc}.{cha}").starts_with(&needle)
+            {
+                2
+            } else if sta.contains(&needle)
+                || net == needle
+                || format!("{net}.{sta}.{loc}.{cha}").contains(&needle)
+            {
+                3
+            } else {
+                continue;
+            };
+            ranked.push((rank, nslc));
+        }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        ranked
+            .into_iter()
+            .take(max_items)
+            .map(|(_, n)| n.clone())
+            .collect()
     }
 
     fn on_command(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::Connect(src) => self.connect_sources(vec![src.into()]),
-            EngineCommand::ConnectSources(list) => self.connect_sources(list),
+            EngineCommand::Connect(src) => self.connect_sources(vec![src.into()], false),
+            EngineCommand::ConnectSources(list) => self.connect_sources(list, false),
+            EngineCommand::ReconnectSources(list) => self.connect_sources(list, true),
+            EngineCommand::RefreshSourceFdsn(id) => self.refresh_source_fdsn(&id),
             EngineCommand::Disconnect => self.disconnect(),
             EngineCommand::Subscribe(nslcs) => self.subscribe(nslcs),
             EngineCommand::Unsubscribe(nslcs) => self.unsubscribe(&nslcs),
@@ -2631,49 +2973,134 @@ impl Actor {
         self.discover_cancel = Arc::new(AtomicBool::new(false));
     }
 
-    fn connect_sources(&mut self, list: Vec<DataSourceConfig>) {
-        let old_name = self.aggregate_source_name();
-        self.reset_discover_cancel();
-        self.stop_all_links();
-        if let Some(name) = old_name {
-            self.phase = LinkPhase::Disconnected;
-            self.emit_status(&name, String::new());
-        }
-        self.generation = self.generation.wrapping_add(1);
-        self.sources.clear();
-        self.host_links.clear();
-        self.subscribed.clear();
-        self.stations.clear();
-        self.stations_pending = false;
-        self.monitor.reset_backfill();
-        self.monitor.reset_schedule();
-        self.monitor.sta.reset();
-        self.store.set_live(Vec::<Nslc>::new());
+    fn connect_sources(&mut self, list: Vec<DataSourceConfig>, force_refresh: bool) {
+        let enabled: Vec<DataSourceConfig> = list
+            .into_iter()
+            .filter(|s| s.enabled)
+            .enumerate()
+            .map(|(idx, mut cfg)| {
+                if cfg.id.trim().is_empty() {
+                    cfg.id = format!("src-{idx}");
+                }
+                if cfg.poll_secs == 0 {
+                    cfg.poll_secs = 10;
+                }
+                cfg
+            })
+            .collect();
 
-        let enabled: Vec<DataSourceConfig> = list.into_iter().filter(|s| s.enabled).collect();
         if enabled.is_empty() {
+            let old_name = self.aggregate_source_name();
+            self.reset_discover_cancel();
+            self.stop_all_links();
+            if let Some(name) = old_name {
+                self.phase = LinkPhase::Disconnected;
+                self.emit_status(&name, String::new());
+            }
+            self.remember_known_stations();
+            self.generation = self.generation.wrapping_add(1);
+            self.sources.clear();
+            self.host_links.clear();
+            self.subscribed.clear();
+            self.available_streams.clear();
+            self.stations.clear();
+            self.coords_enriched.clear();
+            self.stations_pending = false;
+            self.monitor.reset_backfill();
+            self.monitor.reset_schedule();
+            self.monitor.sta.reset();
+            self.store.reset_fetch_ledger();
+            self.store.set_live(Vec::<Nslc>::new());
+            self.coverage_dirty = true;
             self.phase = LinkPhase::Disconnected;
+            self.emit(EngineEvent::StationsUpdated {
+                stations: Vec::new(),
+            });
             self.emit_all_status();
             return;
         }
 
+        // If the user explicitly triggered a refresh with zero config/order
+        // changes and all current sources are healthy, run a full refresh so
+        // manual "Apply & Connect" can still force rediscovery when desired.
+        let identical_and_healthy = enabled.len() == self.sources.len()
+            && self.sources.iter().zip(enabled.iter()).all(|(cur, next)| {
+                cur.config.id == next.id
+                    && same_stream_config(&cur.config, next)
+                    && same_fdsn_config(&cur.config, next)
+                    && !cur.discover_pending
+                    && !matches!(cur.phase, LinkPhase::Error | LinkPhase::Disconnected)
+            });
+        let full_reset = self.sources.is_empty() || (identical_and_healthy && force_refresh);
+
+        self.remember_known_stations();
+        let prev_subscribed = self.subscribed.clone();
+        self.reset_discover_cancel();
+        self.generation = self.generation.wrapping_add(1);
+        self.coords_enriched.clear();
+
+        let mut old_by_id: HashMap<String, ActiveSource> = if full_reset {
+            let old_name = self.aggregate_source_name();
+            self.stop_all_links();
+            if let Some(name) = old_name {
+                self.phase = LinkPhase::Disconnected;
+                self.emit_status(&name, String::new());
+            }
+            self.sources.clear();
+            self.host_links.clear();
+            self.available_streams.clear();
+            HashMap::new()
+        } else {
+            self.sources
+                .drain(..)
+                .map(|src| (src.config.id.clone(), src))
+                .collect()
+        };
+
         // Group SeedLink discovery requests by normalized `host:port` so multiple
-        // sources targeting the same server issue only one `INFO STREAMS` query
-        // (or zero on a 6-hour disk cache hit) and share a single TCP socket.
+        // new/changed sources targeting the same server issue only one
+        // `INFO STREAMS` query and share a single TCP socket.
         let mut sl_discover_groups: BTreeMap<String, (String, Vec<(usize, DataSourceConfig)>)> =
             BTreeMap::new();
         let mut sl_ready_hosts: Vec<String> = Vec::new();
+        let mut desired_hosts: BTreeSet<String> = BTreeSet::new();
+        let mut fetch_stations_for: Vec<usize> = Vec::new();
 
-        for (idx, mut cfg) in enabled.into_iter().enumerate() {
-            if cfg.id.trim().is_empty() {
-                cfg.id = format!("src-{idx}");
+        for (idx, cfg) in enabled.into_iter().enumerate() {
+            if let Some(mut prev) = old_by_id.remove(&cfg.id)
+                && same_stream_config(&prev.config, &cfg)
+                && !prev.discover_pending
+                && !matches!(prev.phase, LinkPhase::Error | LinkPhase::Disconnected)
+            {
+                let old_cfg = prev.config.clone();
+                prev.config = cfg.clone();
+                prev.poll_in_flight = false;
+
+                if !same_fdsn_config(&old_cfg, &cfg) {
+                    prev.fdsn_client = self.build_fdsn_client(&cfg);
+                    prev.stations.clear();
+                    prev.stations_pending = prev.fdsn_client.is_some();
+                    fetch_stations_for.push(idx);
+                } else if prev.stations_pending {
+                    fetch_stations_for.push(idx);
+                }
+
+                if cfg.seedlink_enabled() {
+                    let host = cfg.effective_host();
+                    if !host.is_empty() {
+                        let host_key = normalize_host_key(&host);
+                        desired_hosts.insert(host_key.clone());
+                        self.ensure_host_link(&host_key, &host);
+                        if !sl_ready_hosts.contains(&host_key) {
+                            sl_ready_hosts.push(host_key);
+                        }
+                    }
+                }
+                self.sources.push(prev);
+                continue;
             }
-            if cfg.poll_secs == 0 {
-                cfg.poll_secs = 10;
-            }
-            let fdsn_client = cfg
-                .effective_fdsn()
-                .map(|url| FdsnClient::new(url).with_timeout(self.cfg.fdsn_timeout));
+
+            let fdsn_client = self.build_fdsn_client(&cfg);
             let ws_client = matches!(
                 cfg.protocol,
                 SourceProtocol::Winston | SourceProtocol::Earthworm
@@ -2685,20 +3112,33 @@ impl Actor {
             })
             .flatten();
 
-            let needs_discover = match cfg.protocol {
-                SourceProtocol::Seedlink => {
-                    cfg.discover_taiwan || !cfg.filter.trim().is_empty() || cfg.streams.is_empty()
-                }
-                SourceProtocol::Fdsn | SourceProtocol::Winston | SourceProtocol::Earthworm => {
-                    cfg.streams.is_empty()
+            let fdsn_only = cfg.protocol == SourceProtocol::Seedlink && !cfg.seedlink_enabled();
+            let needs_discover = if fdsn_only {
+                false
+            } else {
+                match cfg.protocol {
+                    SourceProtocol::Seedlink => {
+                        cfg.discover_taiwan
+                            || !cfg.filter.trim().is_empty()
+                            || cfg.streams.is_empty()
+                    }
+                    SourceProtocol::Fdsn | SourceProtocol::Winston | SourceProtocol::Earthworm => {
+                        cfg.streams.is_empty()
+                    }
                 }
             };
 
             let explicit = cfg.streams.clone();
             self.sources.push(ActiveSource {
                 config: cfg.clone(),
-                phase: LinkPhase::Connecting,
-                detail: if needs_discover {
+                phase: if fdsn_only {
+                    LinkPhase::Connected
+                } else {
+                    LinkPhase::Connecting
+                },
+                detail: if fdsn_only {
+                    "FDSN".into()
+                } else if needs_discover {
                     "discovering streams".into()
                 } else {
                     String::new()
@@ -2708,12 +3148,16 @@ impl Actor {
                 fdsn_client,
                 ws_client,
                 stations: Vec::new(),
-                stations_pending: needs_discover,
+                stations_pending: needs_discover || fdsn_only,
                 last_poll: None,
                 poll_in_flight: false,
             });
 
-            if cfg.protocol == SourceProtocol::Seedlink {
+            if fdsn_only {
+                // FDSN-only source: participates in station metadata & archive
+                // backfill in priority order without opening a SeedLink socket.
+                continue;
+            } else if cfg.protocol == SourceProtocol::Seedlink {
                 let host = cfg.effective_host();
                 if host.is_empty() {
                     self.sources[idx].discover_pending = false;
@@ -2723,6 +3167,7 @@ impl Actor {
                     continue;
                 }
                 let host_key = normalize_host_key(&host);
+                desired_hosts.insert(host_key.clone());
                 self.ensure_host_link(&host_key, &host);
                 if needs_discover {
                     sl_discover_groups
@@ -2736,7 +3181,7 @@ impl Actor {
                     if !sl_ready_hosts.contains(&host_key) {
                         sl_ready_hosts.push(host_key);
                     }
-                    self.fetch_source_stations(idx);
+                    fetch_stations_for.push(idx);
                 }
             } else if needs_discover {
                 let _ = self.jobs.send(Job::Discover {
@@ -2750,12 +3195,37 @@ impl Actor {
                 sort_unique(&mut self.sources[idx].subscribed);
                 self.sources[idx].phase = LinkPhase::Connected;
                 self.sources[idx].detail.clear();
-                self.fetch_source_stations(idx);
+                fetch_stations_for.push(idx);
             }
         }
 
-        self.rebuild_subscribed();
+        // Stop and remove SeedLink host sockets that are no longer referenced by
+        // any enabled SeedLink source, while leaving unchanged hosts connected.
+        let obsolete_hosts: Vec<String> = self
+            .host_links
+            .keys()
+            .filter(|k| !desired_hosts.contains(*k))
+            .cloned()
+            .collect();
+        for host_key in obsolete_hosts {
+            self.stop_host_link(&host_key);
+            self.host_links.remove(&host_key);
+        }
 
+        self.rebuild_subscribed();
+        if self.subscribed != prev_subscribed {
+            self.monitor.reset_backfill();
+            self.monitor.reset_schedule();
+            self.monitor.sta.reset();
+        }
+        self.store.reset_fetch_ledger();
+        self.coverage_dirty = true;
+
+        let cache_ttl = if force_refresh {
+            Duration::ZERO
+        } else {
+            self.cfg.info_cache_ttl
+        };
         for (host_key, (host, group)) in sl_discover_groups {
             let _ = self.jobs.send(Job::DiscoverSeedlinkHost {
                 generation: self.generation,
@@ -2764,7 +3234,7 @@ impl Actor {
                 sources: group,
                 timeout: self.cfg.discover_timeout,
                 cache_dir: self.cfg.data_dir.clone(),
-                cache_ttl: self.cfg.info_cache_ttl,
+                cache_ttl,
                 cancel: Arc::clone(&self.discover_cancel),
             });
         }
@@ -2773,8 +3243,65 @@ impl Actor {
             self.sync_host_link(&host_key, false);
         }
 
+        for idx in fetch_stations_for {
+            if self.sources[idx].config.protocol == SourceProtocol::Seedlink
+                && !self.sources[idx].config.seedlink_enabled()
+            {
+                continue;
+            }
+            self.fetch_source_stations(idx);
+        }
+
+        if !self.sources.iter().any(|s| s.discover_pending) {
+            self.fetch_fdsn_only_stations();
+        }
+
+        self.rebuild_stations();
+        self.enrich_missing_station_coords();
         self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
         self.emit_all_status();
+    }
+
+    fn build_fdsn_client(&mut self, cfg: &DataSourceConfig) -> Option<FdsnClient> {
+        match cfg.effective_fdsn() {
+            Some(url) => match validate_http_base_url(url) {
+                Ok(()) => Some(FdsnClient::new(url).with_timeout(self.cfg.fdsn_timeout)),
+                Err(err) => {
+                    self.problem(format!("{}: {err}", cfg.name));
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
+    /// Force-refreshes FDSN metadata and resets the archive fetch ledger for a
+    /// single active source without interrupting any SeedLink TCP connection.
+    fn refresh_source_fdsn(&mut self, id: &str) {
+        let Some(idx) = self.sources.iter().position(|s| s.config.id == id) else {
+            return;
+        };
+        let Some(client) = self.sources[idx].fdsn_client.clone() else {
+            return;
+        };
+        client.clear_etag_cache();
+        for st in &self.sources[idx].stations {
+            self.known_stations.remove(&st.id);
+        }
+        self.sources[idx].stations.clear();
+        self.coords_enriched.retain(|(src_idx, _)| *src_idx != idx);
+        self.store.reset_fetch_ledger();
+        self.coverage_dirty = true;
+
+        let fdsn_only = self.sources[idx].config.protocol == SourceProtocol::Seedlink
+            && !self.sources[idx].config.seedlink_enabled();
+        if fdsn_only {
+            self.sources[idx].stations_pending = true;
+            self.fetch_fdsn_only_stations();
+        } else {
+            self.fetch_source_stations(idx);
+        }
+        self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
     }
 
     fn load_mseed(&mut self, paths: Vec<PathBuf>, append: bool, fallback_stations: Vec<Station>) {
@@ -3085,16 +3612,26 @@ impl Actor {
 
     fn disconnect(&mut self) {
         let name = self.aggregate_source_name();
+        self.reset_discover_cancel();
         self.stop_all_links();
+        self.remember_known_stations();
         self.generation = self.generation.wrapping_add(1);
         self.sources.clear();
         self.subscribed.clear();
+        self.available_streams.clear();
+        self.stations.clear();
+        self.coords_enriched.clear();
+        self.store.reset_fetch_ledger();
         self.store.set_live(Vec::<Nslc>::new());
+        self.coverage_dirty = true;
         self.stations_pending = false;
         self.monitor.reset_backfill();
         self.monitor.reset_schedule();
         self.monitor.sta.reset();
         self.emit(EngineEvent::MonitorScan(None));
+        self.emit(EngineEvent::StationsUpdated {
+            stations: Vec::new(),
+        });
         if let Some(name) = name {
             self.phase = LinkPhase::Disconnected;
             self.emit_status(&name, String::new());
@@ -3105,24 +3642,36 @@ impl Actor {
     }
 
     fn subscribe(&mut self, nslcs: Vec<Nslc>) {
-        let Some(first) = self.sources.first_mut() else {
+        let Some(target_idx) = self
+            .sources
+            .iter()
+            .position(|s| s.config.protocol == SourceProtocol::Seedlink)
+            .or_else(|| (!self.sources.is_empty()).then_some(0))
+        else {
             return;
         };
-        let mut changed = false;
+        let mut added = Vec::new();
         for n in nslcs {
-            if !first.subscribed.contains(&n) {
-                first.subscribed.push(n);
-                changed = true;
+            if !self.sources[target_idx].subscribed.contains(&n) {
+                self.sources[target_idx].subscribed.push(n.clone());
+                added.push(n);
             }
         }
-        if !changed {
+        if added.is_empty() {
             return;
         }
-        sort_unique(&mut first.subscribed);
-        let host_key = (first.config.protocol == SourceProtocol::Seedlink)
-            .then(|| normalize_host_key(&first.config.effective_host()))
+        sort_unique(&mut self.sources[target_idx].subscribed);
+        let host_key = (self.sources[target_idx].config.protocol == SourceProtocol::Seedlink)
+            .then(|| normalize_host_key(&self.sources[target_idx].config.effective_host()))
             .filter(|k| !k.is_empty());
         self.rebuild_subscribed();
+        // Ensure newly subscribed stations/channels appear immediately in the
+        // channel tree while StationXML metadata loads asynchronously.
+        let synth = build_offline_stations(&added, &HashMap::new(), &[]);
+        if !synth.is_empty() {
+            self.sources[target_idx].stations.extend(synth);
+            self.rebuild_stations();
+        }
         if let Some(key) = host_key
             && self
                 .host_links
@@ -3131,6 +3680,7 @@ impl Actor {
         {
             self.schedule_host_restart(&key);
         }
+        self.fetch_source_stations(target_idx);
         self.emit_all_status();
     }
 
@@ -3197,8 +3747,15 @@ impl Actor {
                 generation,
                 host_key,
                 results,
+                all_streams,
                 reused_conn,
-            } => self.on_discover_seedlink_host(generation, host_key, results, reused_conn),
+            } => self.on_discover_seedlink_host(
+                generation,
+                host_key,
+                results,
+                all_streams,
+                reused_conn,
+            ),
             JobOut::PollSource {
                 generation,
                 source_idx,
@@ -3255,8 +3812,27 @@ impl Actor {
         self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
         match result {
             Ok(stations) => {
-                self.sources[source_idx].stations = stations;
+                for st in &stations {
+                    if st.lat.is_finite() && st.lon.is_finite() {
+                        self.known_stations.insert(st.id.clone(), st.clone());
+                    }
+                }
+                let sub = self.sources[source_idx].subscribed.clone();
+                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                // Merge new FDSN results with any previously fetched metadata on
+                // this source so an enrichment query and the source's own query
+                // accumulate rather than overwriting one another.
+                let mut combined = stations;
+                let prev = std::mem::take(&mut self.sources[source_idx].stations);
+                for old in prev {
+                    if !combined.iter().any(|s| s.id == old.id) {
+                        combined.push(old);
+                    }
+                }
+                self.sources[source_idx].stations =
+                    merge_subscribed_stations(combined, &sub, &known);
                 self.rebuild_stations();
+                self.enrich_missing_station_coords();
                 self.refill_catalog_scope();
                 self.emit_monitor_circles(false);
                 if self.session.event().origin.is_some() {
@@ -3266,6 +3842,15 @@ impl Actor {
             Err(err) => {
                 let name = self.sources[source_idx].config.name.clone();
                 self.problem(format!("{name} station metadata: {err}"));
+                let sub = self.sources[source_idx].subscribed.clone();
+                let cur = std::mem::take(&mut self.sources[source_idx].stations);
+                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                let merged = merge_subscribed_stations(cur, &sub, &known);
+                if !merged.is_empty() {
+                    self.sources[source_idx].stations = merged;
+                    self.rebuild_stations();
+                }
+                self.enrich_missing_station_coords();
             }
         }
         self.pump_waiting();
@@ -3333,6 +3918,9 @@ impl Actor {
             self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
             self.rebuild_stations();
         }
+        if !self.sources.iter().any(|s| s.discover_pending) {
+            self.fetch_fdsn_only_stations();
+        }
         self.emit_all_status();
         self.pump_waiting();
         self.pump_monitor();
@@ -3343,11 +3931,16 @@ impl Actor {
         generation: u64,
         host_key: String,
         results: Vec<DiscoverHostItem>,
+        all_streams: Vec<Nslc>,
         reused_conn: Option<SeedLinkConn>,
     ) {
         if generation != self.generation {
             drop(reused_conn);
             return;
+        }
+        if !all_streams.is_empty() {
+            self.available_streams.extend(all_streams);
+            sort_unique(&mut self.available_streams);
         }
         let mut fetch_stations = Vec::new();
         for item in results {
@@ -3393,6 +3986,9 @@ impl Actor {
                 self.sources[idx].stations_pending = false;
             }
         }
+        if !self.sources.iter().any(|s| s.discover_pending) {
+            self.fetch_fdsn_only_stations();
+        }
         self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
         self.emit_all_status();
         self.pump_waiting();
@@ -3420,14 +4016,19 @@ impl Actor {
                 let mut sta_triggered = false;
                 for trace in traces {
                     let nslc = trace.nslc.clone();
-                    let t0 = trace.start;
-                    let t1 = trace.end_exclusive();
-                    self.viewports.note_samples(&nslc, t0, t1);
-                    self.helicorders.note_samples(&nslc, t0, t1);
-                    if self.monitor.observe_live(&trace) {
-                        sta_triggered = true;
+                    let accepted = self.store.insert_live(trace, now);
+                    if accepted.is_empty() {
+                        continue;
                     }
-                    self.store.insert_live(trace, now);
+                    for piece in &accepted {
+                        let t0 = piece.start;
+                        let t1 = piece.end_exclusive();
+                        self.viewports.note_samples(&nslc, t0, t1);
+                        self.helicorders.note_samples(&nslc, t0, t1);
+                        if self.monitor.observe_live(piece) {
+                            sta_triggered = true;
+                        }
+                    }
                     self.dirty.insert(nslc);
                     self.coverage_dirty = true;
                     self.packets.push_back(now);
@@ -3466,13 +4067,21 @@ impl Actor {
             }
             SeedLinkEvent::Data(trace) => {
                 let nslc = trace.nslc.clone();
-                let t0 = trace.start;
-                let t1 = trace.end_exclusive();
                 let now = self.clock.now();
-                self.viewports.note_samples(&nslc, t0, t1);
-                self.helicorders.note_samples(&nslc, t0, t1);
-                let triggered = self.monitor.observe_live(&trace);
-                self.store.insert_live(trace, now);
+                let accepted = self.store.insert_live(trace, now);
+                if accepted.is_empty() {
+                    return false;
+                }
+                let mut triggered = false;
+                for piece in &accepted {
+                    let t0 = piece.start;
+                    let t1 = piece.end_exclusive();
+                    self.viewports.note_samples(&nslc, t0, t1);
+                    self.helicorders.note_samples(&nslc, t0, t1);
+                    if self.monitor.observe_live(piece) {
+                        triggered = true;
+                    }
+                }
                 self.dirty.insert(nslc);
                 self.coverage_dirty = true;
                 self.packets.push_back(now);
@@ -3753,14 +4362,26 @@ impl Actor {
     }
 
     fn client_for_nslcs(&self, nslcs: &[Nslc]) -> Option<ArchiveClient> {
-        if let Some(first) = nslcs.first()
-            && let Some(client) = self
-                .sources
-                .iter()
-                .find(|s| s.subscribed.contains(first))
-                .and_then(ActiveSource::archive_client)
-        {
-            return Some(client);
+        if let Some(first) = nslcs.first() {
+            let sid = first.station_id();
+            if let Some(client) = self.sources.iter().find_map(|s| {
+                let client = s.archive_client()?;
+                let fdsn_only =
+                    s.config.protocol == SourceProtocol::Seedlink && !s.config.seedlink_enabled();
+                let matches = if fdsn_only {
+                    if !s.stations_pending && !s.stations.is_empty() {
+                        s.stations.iter().any(|st| st.id == sid)
+                    } else {
+                        let filter = StreamFilter::parse(&s.config.filter);
+                        filter.is_empty() || filter.matches(first)
+                    }
+                } else {
+                    s.subscribed.contains(first) || s.stations.iter().any(|st| st.id == sid)
+                };
+                matches.then_some(client)
+            }) {
+                return Some(client);
+            }
         }
         self.sources.iter().find_map(ActiveSource::archive_client)
     }
@@ -3775,7 +4396,16 @@ impl Actor {
         self.store.set_live(self.subscribed.clone());
     }
 
+    fn remember_known_stations(&mut self) {
+        for st in &self.stations {
+            if st.lat.is_finite() && st.lon.is_finite() {
+                self.known_stations.insert(st.id.clone(), st.clone());
+            }
+        }
+    }
+
     fn rebuild_stations(&mut self) {
+        let now = self.clock.now();
         let mut by_id: std::collections::BTreeMap<StationId, Station> =
             std::collections::BTreeMap::new();
         for src in &self.sources {
@@ -3783,15 +4413,41 @@ impl Actor {
                 by_id
                     .entry(st.id.clone())
                     .and_modify(|existing| {
+                        if (!existing.lat.is_finite() || !existing.lon.is_finite())
+                            && st.lat.is_finite()
+                            && st.lon.is_finite()
+                        {
+                            existing.lat = st.lat;
+                            existing.lon = st.lon;
+                            existing.elev_m = st.elev_m;
+                        }
                         if existing.name.is_empty() || existing.name == existing.id.sta {
                             existing.name = st.name.clone();
                         }
                         for ch in &st.channels {
-                            if !existing
+                            if !ch.active_at(now) {
+                                // Never let a retired historical FDSN epoch overwrite
+                                // an active channel epoch (which would cause
+                                // `watchable_stations` to drop the station).
+                                if !existing.channels.iter().any(|c| {
+                                    c.loc == ch.loc
+                                        && c.cha == ch.cha
+                                        && c.start == ch.start
+                                        && c.end == ch.end
+                                }) {
+                                    existing.channels.push(ch.clone());
+                                }
+                                continue;
+                            }
+                            if let Some(prev) = existing
                                 .channels
-                                .iter()
-                                .any(|c| c.loc == ch.loc && c.cha == ch.cha)
+                                .iter_mut()
+                                .find(|c| c.loc == ch.loc && c.cha == ch.cha && c.active_at(now))
                             {
+                                if prev.sensitivity.is_none() && ch.sensitivity.is_some() {
+                                    *prev = ch.clone();
+                                }
+                            } else {
                                 existing.channels.push(ch.clone());
                             }
                         }
@@ -3802,10 +4458,69 @@ impl Actor {
         let merged: Vec<Station> = by_id.into_values().collect();
         self.stations = merged.clone();
         self.auto_queue_tables();
-        let watchable = watchable_stations(merged, &self.subscribed, self.clock.now());
+        let watchable = watchable_stations(merged, &self.subscribed, now);
         self.emit(EngineEvent::StationsUpdated {
             stations: watchable,
         });
+    }
+
+    /// Queries enabled FDSN sources (in priority order) for any subscribed
+    /// stations that still lack finite coordinates — even if those stations
+    /// came from a different source (e.g. `IU.GUMO`/`TW.*` relayed by ExpTech
+    /// without coordinates, enriched immediately from EarthScope FDSN without
+    /// waiting for EarthScope's SeedLink discovery).
+    fn enrich_missing_station_coords(&mut self) {
+        let missing: Vec<Nslc> = self
+            .subscribed
+            .iter()
+            .filter(|n| {
+                let sid = n.station_id();
+                !self
+                    .stations
+                    .iter()
+                    .any(|st| st.id == sid && st.lat.is_finite() && st.lon.is_finite())
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        for idx in 0..self.sources.len() {
+            let Some(client) = self.sources[idx].fdsn_client.clone() else {
+                continue;
+            };
+            let to_query: Vec<Nslc> = missing
+                .iter()
+                .filter(|n| !self.coords_enriched.contains(&(idx, n.station_id())))
+                .cloned()
+                .collect();
+            if to_query.is_empty() {
+                continue;
+            }
+            let Some(query) = station_query_for(&to_query) else {
+                continue;
+            };
+            for n in &to_query {
+                self.coords_enriched.insert((idx, n.station_id()));
+            }
+            self.sources[idx].stations_pending = true;
+            self.stations_pending = true;
+            if self
+                .jobs
+                .send(Job::Stations {
+                    generation: self.generation,
+                    source_idx: idx,
+                    client: Box::new(client),
+                    query,
+                })
+                .is_err()
+            {
+                self.sources[idx].stations_pending = false;
+                self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+                self.problem("archive workers have stopped".into());
+                break;
+            }
+        }
     }
 
     fn ensure_host_link(&mut self, host_key: &str, host: &str) {
@@ -3828,6 +4543,7 @@ impl Actor {
             .enumerate()
             .filter_map(|(i, s)| {
                 (s.config.protocol == SourceProtocol::Seedlink
+                    && s.config.seedlink_enabled()
                     && normalize_host_key(&s.config.effective_host()) == host_key)
                     .then_some(i)
             })
@@ -4014,26 +4730,97 @@ impl Actor {
         }
     }
 
+    fn fetch_fdsn_only_stations(&mut self) {
+        let targets: Vec<usize> = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                (s.config.protocol == SourceProtocol::Seedlink
+                    && !s.config.seedlink_enabled()
+                    && s.fdsn_client.is_some()
+                    && (s.stations_pending || s.stations.is_empty()))
+                .then_some(idx)
+            })
+            .collect();
+        for idx in targets {
+            let Some(client) = self.sources[idx].fdsn_client.clone() else {
+                self.sources[idx].stations_pending = false;
+                continue;
+            };
+            let query = if !self.subscribed.is_empty() {
+                station_query_for(&self.subscribed)
+            } else {
+                let filter = StreamFilter::parse(&self.sources[idx].config.filter);
+                if !filter.is_empty() {
+                    let exact = filter.exact_nslcs();
+                    if !exact.is_empty() {
+                        station_query_for(&exact)
+                    } else if self.sources[idx].config.discover_taiwan {
+                        station_query_for(&taiwan_fallback_streams())
+                    } else {
+                        Some(StationQuery::default())
+                    }
+                } else if self.sources[idx].config.discover_taiwan {
+                    station_query_for(&taiwan_fallback_streams())
+                } else {
+                    None
+                }
+            };
+            let Some(query) = query else {
+                self.sources[idx].stations_pending = false;
+                continue;
+            };
+            self.sources[idx].stations_pending = true;
+            self.stations_pending = true;
+            if self
+                .jobs
+                .send(Job::Stations {
+                    generation: self.generation,
+                    source_idx: idx,
+                    client: Box::new(client),
+                    query,
+                })
+                .is_err()
+            {
+                self.sources[idx].stations_pending = false;
+                self.problem("archive workers have stopped".into());
+            }
+        }
+        self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+    }
+
     fn fetch_source_stations(&mut self, idx: usize) {
         if idx >= self.sources.len() {
             return;
         }
         self.sources[idx].stations_pending = false;
+        let sub = self.sources[idx].subscribed.clone();
         let Some(client) = self.sources[idx].fdsn_client.clone() else {
-            // No FDSN metadata source: synthesize stations from bundled hints.
-            let sub = self.sources[idx].subscribed.clone();
-            let synth = build_offline_stations(&sub, &HashMap::new(), &[]);
-            if !synth.is_empty() {
-                self.sources[idx].stations = synth;
+            if !sub.is_empty() {
+                let cur = std::mem::take(&mut self.sources[idx].stations);
+                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
                 self.rebuild_stations();
             }
             self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+            self.enrich_missing_station_coords();
             return;
         };
-        let Some(query) = station_query_for(&self.sources[idx].subscribed) else {
+        let Some(query) = station_query_for(&sub) else {
+            if !sub.is_empty() {
+                let cur = std::mem::take(&mut self.sources[idx].stations);
+                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
+                self.rebuild_stations();
+            }
             self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+            self.enrich_missing_station_coords();
             return;
         };
+        for n in &sub {
+            self.coords_enriched.insert((idx, n.station_id()));
+        }
         self.sources[idx].stations_pending = true;
         self.stations_pending = true;
         if self
@@ -4047,6 +4834,12 @@ impl Actor {
             .is_err()
         {
             self.sources[idx].stations_pending = false;
+            if !sub.is_empty() {
+                let cur = std::mem::take(&mut self.sources[idx].stations);
+                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
+                self.rebuild_stations();
+            }
             self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
             self.problem("archive workers have stopped".into());
         }
@@ -6838,10 +7631,11 @@ fn build_offline_stations(
         let entry = by_sta.entry(sid.clone()).or_insert_with(|| {
             let matched = hints
                 .iter()
-                .find(|s| s.id == sid)
+                .find(|s| s.id == sid && s.lat.is_finite() && s.lon.is_finite())
                 .or_else(|| gdms_raw.iter().find(|s| s.id == sid))
                 .or_else(|| gdms_tw.iter().find(|s| s.id == sid))
-                .or_else(|| gdms_raw.iter().find(|s| s.id.sta == sid.sta));
+                .or_else(|| gdms_raw.iter().find(|s| s.id.sta == sid.sta))
+                .or_else(|| hints.iter().find(|s| s.id == sid));
             match matched {
                 Some(s) => Station {
                     id: sid.clone(),
@@ -6876,6 +7670,52 @@ fn build_offline_stations(
         }
     }
     by_sta.into_values().collect()
+}
+
+/// Merges FDSN/known station metadata with every subscribed stream so channels
+/// from custom/private SeedLink sources remain visible in the channel tree even
+/// when FDSN fails or omits those stations, while rich FDSN metadata always wins.
+fn merge_subscribed_stations(
+    fetched: Vec<Station>,
+    subscribed: &[Nslc],
+    fallback_hints: &[Station],
+) -> Vec<Station> {
+    let mut by_id: std::collections::BTreeMap<StationId, Station> =
+        std::collections::BTreeMap::new();
+    for st in &fetched {
+        by_id.insert(st.id.clone(), st.clone());
+    }
+    let mut hints = fetched;
+    hints.extend(fallback_hints.iter().cloned());
+    let synth = build_offline_stations(subscribed, &HashMap::new(), &hints);
+    for st in synth {
+        by_id
+            .entry(st.id.clone())
+            .and_modify(|existing| {
+                if (!existing.lat.is_finite() || !existing.lon.is_finite())
+                    && st.lat.is_finite()
+                    && st.lon.is_finite()
+                {
+                    existing.lat = st.lat;
+                    existing.lon = st.lon;
+                    existing.elev_m = st.elev_m;
+                }
+                if existing.name.is_empty() {
+                    existing.name = st.name.clone();
+                }
+                for ch in &st.channels {
+                    if !existing
+                        .channels
+                        .iter()
+                        .any(|c| c.loc == ch.loc && c.cha == ch.cha)
+                    {
+                        existing.channels.push(ch.clone());
+                    }
+                }
+            })
+            .or_insert(st);
+    }
+    by_id.into_values().collect()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -7378,6 +8218,53 @@ mod tests {
             read_seedlink_cache(&dir, "127.0.0.1:18000", Duration::from_secs(3600)),
             None
         );
+        // Small server caches expire after SMALL_SEEDLINK_CACHE_MAX_SECS even
+        // when the configured TTL is 6 hours.
+        let stale_path = seedlink_cache_path(&dir, "seedlink.exptech.dev:18000");
+        let stale_payload = SeedlinkInfoCacheFile {
+            fetched_at_unix: now_unix_secs().saturating_sub(SMALL_SEEDLINK_CACHE_MAX_SECS + 60),
+            streams: sample,
+        };
+        std::fs::write(&stale_path, serde_json::to_vec(&stale_payload).unwrap()).unwrap();
+        assert_eq!(
+            read_seedlink_cache(
+                &dir,
+                "seedlink.exptech.dev:18000",
+                Duration::from_secs(6 * 3600)
+            ),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_subscribed_stations_uses_known_coords_when_fdsn_omits_lat_lon() {
+        let fetched = vec![Station {
+            id: StationId::new("TW", "NACB"),
+            lat: f64::NAN,
+            lon: f64::NAN,
+            elev_m: 0.0,
+            name: String::new(),
+            channels: vec![ChannelInfo {
+                loc: String::new(),
+                cha: "BHZ".into(),
+                rate: 20.0,
+                ..ChannelInfo::default()
+            }],
+        }];
+        let fallback = vec![Station {
+            id: StationId::new("TW", "NACB"),
+            lat: 24.173,
+            lon: 121.595,
+            elev_m: 130.0,
+            name: "Nanao".into(),
+            channels: Vec::new(),
+        }];
+        let sub = vec![Nslc::new("TW", "NACB", "", "BHZ")];
+        let merged = merge_subscribed_stations(fetched, &sub, &fallback);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].lat - 24.173).abs() < 1e-6);
+        assert!((merged[0].lon - 121.595).abs() < 1e-6);
+        assert_eq!(merged[0].name, "Nanao");
     }
 }

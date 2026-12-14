@@ -98,8 +98,27 @@ export class BridgeEngine implements EngineClient {
     return this.call("connect", {})
   }
 
-  connectSources(sources: DataSourceConfig[]): Promise<void> {
-    return this.call("connect_sources", { sources })
+  connectSources(
+    sources: DataSourceConfig[],
+    refresh = false
+  ): Promise<void> {
+    return this.call("connect_sources", { sources, refresh })
+  }
+
+  refreshSourceFdsn(id: string): Promise<void> {
+    return this.call("refresh_source_fdsn", { id })
+  }
+
+  async searchAvailableStreams(query: string, limit = 60): Promise<string[]> {
+    const value = await this.request("search_available_streams", {
+      query,
+      limit,
+    })
+    return Array.isArray(value) ? (value as string[]) : []
+  }
+
+  subscribeChannels(nslcs: string[]): Promise<void> {
+    return this.call("subscribe_channels", { nslcs })
   }
 
   async testSource(source: DataSourceConfig): Promise<SourceTestResult> {

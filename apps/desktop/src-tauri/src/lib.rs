@@ -536,8 +536,44 @@ impl Shell {
         self.send(EngineCommand::Connect(SourceConfig::taiwan()))
     }
 
-    pub(crate) fn connect_sources(&self, sources: Vec<DataSourceConfig>) -> Result<(), String> {
-        self.send(EngineCommand::ConnectSources(sources))
+    pub(crate) fn connect_sources(
+        &self,
+        sources: Vec<DataSourceConfig>,
+        refresh: bool,
+    ) -> Result<(), String> {
+        let cmd = if refresh {
+            EngineCommand::ReconnectSources(sources)
+        } else {
+            EngineCommand::ConnectSources(sources)
+        };
+        self.send(cmd)
+    }
+
+    pub(crate) fn refresh_source_fdsn(&self, id: String) -> Result<(), String> {
+        self.send(EngineCommand::RefreshSourceFdsn(id))
+    }
+
+    pub(crate) fn search_available_streams(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<String>, String> {
+        self.engine
+            .search_available_streams(query, limit)
+            .map(|list| list.into_iter().map(|n| n.to_string()).collect())
+    }
+
+    pub(crate) fn subscribe_channels(&self, nslcs: Vec<String>) -> Result<(), String> {
+        let mut parsed = Vec::with_capacity(nslcs.len());
+        for raw in nslcs {
+            let nslc = qn_core::Nslc::parse(&raw)
+                .ok_or_else(|| format!("invalid channel code {raw:?}"))?;
+            parsed.push(nslc);
+        }
+        if parsed.is_empty() {
+            return Ok(());
+        }
+        self.send(EngineCommand::Subscribe(parsed))
     }
 
     fn disconnect(&self) -> Result<(), String> {
@@ -2445,8 +2481,39 @@ fn connect_sources(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
     sources: Vec<DataSourceConfig>,
+    refresh: Option<bool>,
 ) -> Result<(), String> {
-    hub.shell_for(window.label())?.connect_sources(sources)
+    hub.shell_for(window.label())?
+        .connect_sources(sources, refresh.unwrap_or(false))
+}
+
+#[tauri::command]
+fn refresh_source_fdsn(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    id: String,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.refresh_source_fdsn(id)
+}
+
+#[tauri::command]
+fn search_available_streams(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<String>, String> {
+    hub.shell_for(window.label())?
+        .search_available_streams(query, limit.unwrap_or(60))
+}
+
+#[tauri::command]
+fn subscribe_channels(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    nslcs: Vec<String>,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.subscribe_channels(nslcs)
 }
 
 #[tauri::command]
@@ -2774,6 +2841,9 @@ pub fn run() {
             remove_viewport,
             connect,
             connect_sources,
+            refresh_source_fdsn,
+            search_available_streams,
+            subscribe_channels,
             test_source,
             disconnect,
             set_ntp_server,

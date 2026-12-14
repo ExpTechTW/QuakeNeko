@@ -1039,6 +1039,8 @@ fn connect_sources_streams_multiple_seedlinks_concurrently() {
             discover_taiwan: false,
             filter: String::new(),
             poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
             streams: vec![a.clone()],
         },
         DataSourceConfig {
@@ -1051,6 +1053,8 @@ fn connect_sources_streams_multiple_seedlinks_concurrently() {
             discover_taiwan: false,
             filter: String::new(),
             poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
             streams: vec![b.clone()],
         },
     ]))
@@ -1108,6 +1112,8 @@ fn same_host_seedlink_sources_multiplex_over_one_connection() {
             discover_taiwan: false,
             filter: "TW.NACB..BHZ".into(),
             poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
             streams: Vec::new(),
         },
         DataSourceConfig {
@@ -1120,6 +1126,8 @@ fn same_host_seedlink_sources_multiplex_over_one_connection() {
             discover_taiwan: false,
             filter: "TW.YULB..BHZ".into(),
             poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
             streams: Vec::new(),
         },
     ]))
@@ -1205,6 +1213,74 @@ fn rapid_subscribe_changes_coalesce_into_single_reconnect() {
     assert!(second.iter().any(|c| c == "STATION YULB TW"), "{second:?}");
     assert!(second.iter().any(|c| c == "STATION SSLB TW"), "{second:?}");
     assert!(second.iter().any(|c| c == "STATION TPUB TW"), "{second:?}");
+    eng.shutdown();
+}
+
+#[test]
+fn search_available_streams_finds_unsubscribed_server_station_and_subscribes() {
+    let now = 1_700_000_200.0;
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let majo_z = Nslc::new("IU", "MAJO", "00", "BHZ");
+    let trace = trace_covering(&nacb, now - 10.0, now - 8.0, 20.0);
+    let info_xml = r#"<?xml version="1.0"?>
+<seedlink>
+  <station name="NACB" network="TW"><stream location="" seedname="BHZ" type="D"/></station>
+  <station name="MAJO" network="IU">
+    <stream location="00" seedname="BH1" type="D"/>
+    <stream location="00" seedname="BHZ" type="D"/>
+  </station>
+</seedlink>"#
+        .to_string();
+    let sl = MockSeedlink::spawn(
+        Some(Ok(info_xml)),
+        sl_packets(&common::encode_traces(&[trace]), 1),
+    );
+    let mut cfg = test_config();
+    cfg.subscribe_debounce = Duration::from_millis(50);
+    let eng = Engine::spawn(cfg, clock(now));
+    eng.send(EngineCommand::ConnectSources(vec![DataSourceConfig {
+        id: "sl".into(),
+        name: "EarthScope".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        endpoint: sl.addr.clone(),
+        fdsn: String::new(),
+        discover_taiwan: true,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: true,
+        streams: Vec::new(),
+    }]))
+    .unwrap();
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        eng.samples(&nacb).unwrap_or(0) > 0
+    }));
+
+    let found = eng.search_available_streams("majo".into(), 20).unwrap();
+    assert_eq!(
+        found,
+        vec![Nslc::new("IU", "MAJO", "00", "BH1"), majo_z.clone()]
+    );
+    // Already-subscribed TW.NACB..BHZ is excluded from unsubscribed server matches.
+    assert!(
+        eng.search_available_streams("NACB".into(), 20)
+            .unwrap()
+            .is_empty()
+    );
+
+    eng.send(EngineCommand::Subscribe(vec![majo_z.clone()]))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sl.sessions()
+                .get(1)
+                .is_some_and(|cmds| cmds.iter().any(|c| c == "STATION MAJO IU"))
+        }),
+        "expected debounced reconnect subscribing IU.MAJO: {:?}",
+        sl.sessions()
+    );
     eng.shutdown();
 }
 
@@ -1351,5 +1427,626 @@ fn live_earthscope_last_three_hours() {
         }
     }
     assert!(with_archive > 0, "no channel had archived data");
+    eng.shutdown();
+}
+
+#[test]
+fn custom_seedlink_channels_remain_visible_when_fdsn_fails_or_omits_them() {
+    let now = 1_700_000_300.0;
+    let custom_z = Nslc::new("AS", "TAO1", "00", "EHZ");
+    let custom_n = Nslc::new("AS", "TAO1", "00", "EHN");
+    let sl = MockSeedlink::spawn(None, Vec::new());
+
+    // Paired FDSN endpoint returns HTTP 500 (or is malformed/unreachable):
+    // subscribed SeedLink streams must still appear in `StationsUpdated`.
+    let bad_http = MockHttp::spawn(Arc::new(|_| {
+        HttpReply::text(500, "station metadata unavailable")
+    }));
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    let events = eng.events();
+
+    eng.send(EngineCommand::ConnectSources(vec![DataSourceConfig {
+        id: "exptech".into(),
+        name: "ExpTech Studio".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        endpoint: sl.addr.clone(),
+        fdsn: bad_http.url.clone(),
+        discover_taiwan: false,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: true,
+        streams: vec![custom_z.clone(), custom_n.clone()],
+    }]))
+    .unwrap();
+
+    let got = recv_matching(&events, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            EngineEvent::StationsUpdated { stations }
+                if stations.iter().any(|st| {
+                    st.id.net == "AS"
+                        && st.id.sta == "TAO1"
+                        && st.channels.iter().any(|c| c.loc == "00" && c.cha == "EHZ")
+                        && st.channels.iter().any(|c| c.loc == "00" && c.cha == "EHN")
+                })
+        )
+    });
+    assert!(
+        got.is_some(),
+        "custom SeedLink channels vanished when paired FDSN metadata failed"
+    );
+
+    // Wait for the failing FDSN response to settle and verify the channels are NOT wiped out.
+    let _ = recv_matching(
+        &events,
+        Duration::from_secs(3),
+        |ev| matches!(ev, EngineEvent::Problem { message } if message.contains("station metadata")),
+    );
+    let after = recv_matching(&events, Duration::from_millis(500), |ev| {
+        matches!(ev, EngineEvent::StationsUpdated { .. })
+    });
+    if let Some(EngineEvent::StationsUpdated { stations }) = after {
+        assert!(
+            stations
+                .iter()
+                .any(|st| st.id.net == "AS" && st.id.sta == "TAO1" && st.channels.len() == 2),
+            "channels disappeared after FDSN failure: {stations:?}"
+        );
+    }
+
+    eng.shutdown();
+}
+
+#[test]
+fn test_source_connection_rejects_invalid_or_failing_paired_fdsn() {
+    let info_xml = Some(Ok("<seedlink><station name=\"TAO1\" network=\"XX\">\
+         <stream location=\"00\" seedname=\"EHZ\" type=\"D\"/>\
+         </station></seedlink>"
+        .to_string()));
+    let sl = MockSeedlink::spawn(info_xml, Vec::new());
+    let bad_url = qn_engine::test_source_connection(
+        &DataSourceConfig {
+            id: "bad-url".into(),
+            name: "Bad URL".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl.addr.clone(),
+            fdsn: "https:fdsn.exptech.dev".into(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
+            streams: Vec::new(),
+        },
+        Duration::from_secs(3),
+    );
+    assert!(!bad_url.ok, "malformed paired FDSN URL must fail probe");
+    assert!(
+        bad_url.detail.contains("http:// or https://"),
+        "{bad_url:?}"
+    );
+
+    let bad_http = MockHttp::spawn(Arc::new(|_| HttpReply::text(500, "down")));
+    let bad_server = qn_engine::test_source_connection(
+        &DataSourceConfig {
+            id: "bad-fdsn".into(),
+            name: "Bad FDSN".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl.addr.clone(),
+            fdsn: bad_http.url.clone(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
+            streams: Vec::new(),
+        },
+        Duration::from_secs(3),
+    );
+    assert!(
+        !bad_server.ok,
+        "unreachable/500 paired FDSN must fail probe"
+    );
+    assert!(bad_server.detail.contains("FDSN"), "{bad_server:?}");
+}
+
+#[test]
+fn dual_sources_same_station_first_arrival_wins_and_fails_over() {
+    let now = 1_700_000_400.0_f64;
+    let tato = Nslc::new("IU", "TATO", "00", "BHZ");
+    let rate = 20.0_f64;
+    let t0 = now - 10.0;
+    let t1 = now - 6.0;
+    let t2 = now - 2.0;
+
+    // Fast source delivers [t0..t1) with amplitude 10.0, then stops (simulating drop/lag).
+    let n_half = ((t1 - t0) * rate).round() as usize;
+    let fast_trace = Trace::new(tato.clone(), t0, rate, vec![10.0; n_half]);
+
+    // Backup source delivers overlapping [t0..t1) with amplitude 99.0 (duplicate -> dropped)
+    // AND failover segment [t1..t2) with amplitude 20.0 (uncovered -> accepted).
+    let backup_dup = Trace::new(tato.clone(), t0, rate, vec![99.0; n_half]);
+    let backup_new = Trace::new(tato.clone(), t1, rate, vec![20.0; n_half]);
+
+    let sl_fast = MockSeedlink::spawn(None, sl_packets(&common::encode_traces(&[fast_trace]), 1));
+    let sl_backup = MockSeedlink::spawn(
+        None,
+        sl_packets(&common::encode_traces(&[backup_dup, backup_new]), 1),
+    );
+
+    let eng = Engine::spawn(test_config(), clock(now));
+
+    // Start fast source first so its [t0..t1) arrives first, then verify both sources can run together.
+    eng.send(EngineCommand::ConnectSources(vec![DataSourceConfig {
+        id: "fast".into(),
+        name: "FastSource".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        endpoint: sl_fast.addr.clone(),
+        fdsn: String::new(),
+        discover_taiwan: false,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: true,
+        streams: vec![tato.clone()],
+    }]))
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            eng.coverage(&tato, t0, t1)
+                .is_ok_and(|spans| spans.iter().any(|s| s.state == Coverage::Held))
+        }),
+        "fast source did not deliver [t0..t1)"
+    );
+
+    // Connect both sources simultaneously on the same station.
+    eng.send(EngineCommand::ConnectSources(vec![
+        DataSourceConfig {
+            id: "fast".into(),
+            name: "FastSource".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl_fast.addr.clone(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
+            streams: vec![tato.clone()],
+        },
+        DataSourceConfig {
+            id: "backup".into(),
+            name: "BackupSource".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl_backup.addr.clone(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
+            streams: vec![tato.clone()],
+        },
+    ]))
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            eng.coverage(&tato, t0, t2).is_ok_and(|spans| {
+                spans
+                    .iter()
+                    .filter(|s| s.state == Coverage::Held)
+                    .map(|s| s.t1 - s.t0)
+                    .sum::<f64>()
+                    >= (t2 - t0) - 0.5
+            })
+        }),
+        "backup source did not seamlessly fill failover range [t1..t2)"
+    );
+
+    eng.shutdown();
+}
+
+#[test]
+fn fdsn_only_source_supplies_coords_without_seedlink_and_respects_priority_order() {
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let now = 1_700_000_000.0_f64;
+
+    let trace = Trace::new(nacb.clone(), now - 5.0, 20.0, vec![1.0; 20]);
+    let sl_stream = MockSeedlink::spawn(None, sl_packets(&common::encode_traces(&[trace]), 1));
+    let sl_unused = MockSeedlink::spawn(None, Vec::new());
+
+    let fdsn_primary = MockHttp::spawn(Arc::new(|req| {
+        if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\nTW|NACB||BHZ|24.1730|121.5950|130|0|0|-90|Primary||||20|2000-01-01T00:00:00|\n",
+            )
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+    let fdsn_secondary = MockHttp::spawn(Arc::new(|req| {
+        if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\nTW|NACB||BHZ|24.9999|121.9999|10|0|0|-90|Secondary||||20|2000-01-01T00:00:00|\n",
+            )
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    // Source 0: FDSN-only (use_seedlink=false, use_fdsn=true) ranked #1.
+    // Source 1: SeedLink+FDSN ranked #2.
+    eng.send(EngineCommand::ReconnectSources(vec![
+        DataSourceConfig {
+            id: "fdsn-only-1".into(),
+            name: "PrimaryFdsn".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl_unused.addr.clone(),
+            fdsn: fdsn_primary.url.clone(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: false,
+            use_fdsn: true,
+            streams: Vec::new(),
+        },
+        DataSourceConfig {
+            id: "stream-2".into(),
+            name: "StreamAndFdsn".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl_stream.addr.clone(),
+            fdsn: fdsn_secondary.url.clone(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
+            streams: vec![nacb.clone()],
+        },
+    ]))
+    .unwrap();
+
+    let mut matched_primary = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::StationsUpdated { stations }) =
+            eng.events().recv_timeout(Duration::from_millis(50))
+            && let Some(st) = stations.iter().find(|s| s.id == nacb.station_id())
+            && (st.lat - 24.1730).abs() < 1e-4
+        {
+            matched_primary = true;
+            break;
+        }
+    }
+    assert!(
+        matched_primary,
+        "FDSN-only #1 source should win station coordinates over #2 source"
+    );
+    assert!(
+        sl_unused.sessions().is_empty(),
+        "FDSN-only source must never open a SeedLink connection"
+    );
+
+    eng.shutdown();
+}
+
+#[test]
+fn cross_source_fdsn_enriches_missing_coords_without_retired_epoch_clobber() {
+    let tao1 = Nslc::new("ET", "TAO1", "00", "EHZ");
+    let tato = Nslc::new("IU", "TATO", "00", "BHZ");
+    let gumo = Nslc::new("IU", "GUMO", "00", "BHZ");
+    let now = 1_797_219_000.0_f64; // 2026-12-14
+
+    let sl_exptech = MockSeedlink::spawn(
+        None,
+        sl_packets(
+            &common::encode_traces(&[
+                Trace::new(tao1.clone(), now - 5.0, 20.0, vec![1.0; 20]),
+                Trace::new(tato.clone(), now - 5.0, 20.0, vec![1.0; 20]),
+                Trace::new(gumo.clone(), now - 5.0, 20.0, vec![1.0; 20]),
+            ]),
+            1,
+        ),
+    );
+    let sl_earthscope = MockSeedlink::spawn(None, Vec::new());
+
+    // Source #1 (ExpTech): ET.TAO1 has coords; relayed IU.TATO & IU.GUMO omit lat/lon & sensitivity.
+    let fdsn_exptech = MockHttp::spawn(Arc::new(|req| {
+        if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+ET|TAO1|00|EHZ|24.9293|121.3168|81|0|0|-90|||||250|2026-12-14T01:55:16|\n\
+IU|GUMO|00|BHZ|||||||||||40|2026-12-14T02:40:21|\n\
+IU|TATO|00|BHZ|||||||||||40|2026-12-14T02:40:21|\n",
+            )
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+
+    // Source #2 (EarthScope): returns BOTH a retired 1998-2002 epoch FIRST and an active epoch
+    // for IU.TATO, plus IU.GUMO (not in EarthScope's own SeedLink stream list).
+    let fdsn_earthscope = MockHttp::spawn(Arc::new(|req| {
+        if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+IU|TATO|00|BHZ|24.9735|121.4971|70.0|90.0|0.0|-90.0|Old|1.00821E9|0.02|m/s|20.0|1998-11-09T03:00:00|2002-03-28T02:00:00\n\
+IU|TATO|00|BHZ|24.9735|121.4971|75.0|85.0|0.0|-90.0|Current|1.98475E9|0.02|m/s|40.0|2025-08-05T10:00:00|\n\
+IU|GUMO|00|BHZ|13.5893|144.8684|14.0|0.0|0.0|-90.0|Guam|1.5E9|0.02|m/s|40.0|2020-01-01T00:00:00|\n",
+            )
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    eng.send(EngineCommand::ReconnectSources(vec![
+        DataSourceConfig {
+            id: "exptech-studio".into(),
+            name: "ExpTech Studio".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl_exptech.addr.clone(),
+            fdsn: fdsn_exptech.url.clone(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
+            streams: vec![tao1.clone(), tato.clone(), gumo.clone()],
+        },
+        DataSourceConfig {
+            id: "earthscope-tw".into(),
+            name: "EarthScope".into(),
+            protocol: SourceProtocol::Seedlink,
+            enabled: true,
+            endpoint: sl_earthscope.addr.clone(),
+            fdsn: fdsn_earthscope.url.clone(),
+            discover_taiwan: false,
+            filter: "TW.*.*.BH?, IU.TATO.00.BH?".into(),
+            poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: true,
+            streams: vec![tato.clone()],
+        },
+    ]))
+    .unwrap();
+
+    let mut all_three_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::StationsUpdated { stations }) =
+            eng.events().recv_timeout(Duration::from_millis(50))
+        {
+            let has_tao1 = stations
+                .iter()
+                .any(|s| s.id == tao1.station_id() && (s.lat - 24.9293).abs() < 1e-3);
+            let has_tato = stations
+                .iter()
+                .any(|s| s.id == tato.station_id() && (s.lat - 24.9735).abs() < 1e-3);
+            let has_gumo = stations
+                .iter()
+                .any(|s| s.id == gumo.station_id() && (s.lat - 13.5893).abs() < 1e-3);
+            if has_tao1 && has_tato && has_gumo {
+                all_three_ok = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        all_three_ok,
+        "StationsUpdated must contain ET.TAO1, IU.TATO (not clobbered by retired 1998-2002 epoch), and IU.GUMO (enriched from EarthScope FDSN)"
+    );
+
+    eng.shutdown();
+}
+
+#[test]
+fn reconnect_sources_preserves_unchanged_seedlink_connections() {
+    let a = Nslc::new("TW", "NACB", "", "BHZ");
+    let b = Nslc::new("TW", "YULB", "", "BHZ");
+    let now = 1_700_000_600.0_f64;
+
+    let sl_a = MockSeedlink::spawn_streaming();
+    let sl_b = MockSeedlink::spawn_streaming();
+    sl_a.feed(sl_packets(
+        &common::encode_traces(&[Trace::new(a.clone(), now - 5.0, 20.0, vec![1.0; 20])]),
+        1,
+    ));
+    sl_b.feed(sl_packets(
+        &common::encode_traces(&[Trace::new(b.clone(), now - 5.0, 20.0, vec![2.0; 20])]),
+        1,
+    ));
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    let src_a = DataSourceConfig {
+        id: "src-a".into(),
+        name: "SourceA".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        endpoint: sl_a.addr.clone(),
+        fdsn: String::new(),
+        discover_taiwan: false,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: false,
+        streams: vec![a.clone()],
+    };
+    let src_b = DataSourceConfig {
+        id: "src-b".into(),
+        name: "SourceB".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        endpoint: sl_b.addr.clone(),
+        fdsn: String::new(),
+        discover_taiwan: false,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: false,
+        streams: vec![b.clone()],
+    };
+
+    // 1. Connect SourceA only and wait for live packet.
+    eng.send(EngineCommand::ReconnectSources(vec![src_a.clone()]))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        eng.coverage(&a, now - 6.0, now - 3.0)
+            .is_ok_and(|spans| spans.iter().any(|s| s.state == Coverage::Held))
+    }));
+    assert_eq!(sl_a.sessions().len(), 1);
+
+    // 2. Add SourceB via ReconnectSources: SourceA MUST NOT disconnect or reconnect.
+    eng.send(EngineCommand::ReconnectSources(vec![
+        src_a.clone(),
+        src_b.clone(),
+    ]))
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        eng.coverage(&b, now - 6.0, now - 3.0)
+            .is_ok_and(|spans| spans.iter().any(|s| s.state == Coverage::Held))
+    }));
+    assert_eq!(
+        sl_a.sessions().len(),
+        1,
+        "unchanged SourceA must keep its existing SeedLink TCP session when SourceB is added"
+    );
+    assert_eq!(sl_b.sessions().len(), 1);
+
+    // 3. Reorder [SourceB, SourceA]: NEITHER source disconnects or reconnects.
+    eng.send(EngineCommand::ReconnectSources(vec![
+        src_b.clone(),
+        src_a.clone(),
+    ]))
+    .unwrap();
+    // Wait briefly for actor to process command.
+    let _ = eng.inspect();
+    assert_eq!(
+        sl_a.sessions().len(),
+        1,
+        "reordering must not reconnect SourceA"
+    );
+    assert_eq!(
+        sl_b.sessions().len(),
+        1,
+        "reordering must not reconnect SourceB"
+    );
+
+    // 4. Disable SourceB: SourceA still stays on its original TCP session.
+    eng.send(EngineCommand::ReconnectSources(vec![src_a.clone()]))
+        .unwrap();
+    let _ = eng.inspect();
+    assert_eq!(
+        sl_a.sessions().len(),
+        1,
+        "disabling SourceB must not reconnect SourceA"
+    );
+
+    eng.shutdown();
+}
+
+#[test]
+fn refresh_source_fdsn_updates_station_metadata_without_reconnecting_seedlink() {
+    let tao1 = Nslc::new("ET", "TAO1", "00", "EHZ");
+    let now = 1_797_219_000.0_f64;
+
+    let sl = MockSeedlink::spawn_streaming();
+    sl.feed(sl_packets(
+        &common::encode_traces(&[Trace::new(tao1.clone(), now - 5.0, 20.0, vec![1.0; 20])]),
+        1,
+    ));
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let fdsn = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("/fdsnws/station/") {
+            let n = calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // First fetch: missing coordinates.
+                HttpReply::text(
+                    200,
+                    "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+ET|TAO1|00|EHZ|||||||||||250|2026-12-14T01:55:16|\n",
+                )
+            } else {
+                // Second fetch (after RefreshSourceFdsn): coordinates now present.
+                HttpReply::text(
+                    200,
+                    "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+ET|TAO1|00|EHZ|24.9293|121.3168|81|0|0|-90|||||250|2026-12-14T01:55:16|\n",
+                )
+            }
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    eng.send(EngineCommand::ConnectSources(vec![DataSourceConfig {
+        id: "exptech-studio".into(),
+        name: "ExpTech Studio".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        endpoint: sl.addr.clone(),
+        fdsn: fdsn.url.clone(),
+        discover_taiwan: false,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: true,
+        streams: vec![tao1.clone()],
+    }]))
+    .unwrap();
+
+    // Wait for initial SeedLink packet and initial FDSN query.
+    assert!(wait_until(Duration::from_secs(5), || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 1 && sl.sessions().len() == 1
+    }));
+
+    // Force-refresh FDSN for just this source.
+    eng.send(EngineCommand::RefreshSourceFdsn("exptech-studio".into()))
+        .unwrap();
+
+    let mut refreshed_coords = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::StationsUpdated { stations }) =
+            eng.events().recv_timeout(Duration::from_millis(50))
+            && stations
+                .iter()
+                .any(|s| s.id == tao1.station_id() && (s.lat - 24.9293).abs() < 1e-3)
+        {
+            refreshed_coords = true;
+            break;
+        }
+    }
+    assert!(
+        refreshed_coords,
+        "RefreshSourceFdsn must fetch updated coordinates for the target source"
+    );
+    assert_eq!(
+        sl.sessions().len(),
+        1,
+        "RefreshSourceFdsn must not disconnect or reconnect SeedLink"
+    );
+
     eng.shutdown();
 }

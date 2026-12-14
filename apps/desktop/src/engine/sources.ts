@@ -17,6 +17,8 @@ export interface DataSourceConfig {
   name: string
   protocol: SourceProtocol
   enabled: boolean
+  /** Whether to connect this source automatically when the app starts. */
+  auto_connect: boolean
   /** `host:port` for SeedLink / Winston / Earthworm, or base URL for FDSN. */
   endpoint: string
   /** Optional paired FDSN base URL for StationXML metadata & archive backfill. */
@@ -27,6 +29,10 @@ export interface DataSourceConfig {
   filter: string
   /** Live poll interval in seconds for FDSN / Winston / Earthworm sources. */
   poll_secs: number
+  /** Whether to stream real-time waveforms via SeedLink (when protocol is seedlink). */
+  use_seedlink: boolean
+  /** Whether to query paired FDSN for station metadata & archive backfill. */
+  use_fdsn: boolean
 }
 
 export interface SourceStatusView {
@@ -37,6 +43,8 @@ export interface SourceStatusView {
   phase: "connecting" | "connected" | "reconnecting" | "error" | "disconnected"
   detail: string
   channels: number
+  /** Subscribed NSLC stream keys (`NET.STA.LOC.CHA`) provided by this source. */
+  streams?: string[]
 }
 
 export interface SourceTestResult {
@@ -63,24 +71,51 @@ export const DEFAULT_TAIWAN_SOURCE: DataSourceConfig = {
   name: "EarthScope",
   protocol: "seedlink",
   enabled: true,
+  auto_connect: true,
   endpoint: "rtserve.earthscope.org:18000",
   fdsn: "https://service.earthscope.org",
   discover_taiwan: true,
   filter: "TW.*.*.BH?, IU.TATO.00.BH?",
   poll_secs: 10,
+  use_seedlink: true,
+  use_fdsn: true,
 }
 
-export const SOURCE_PRESETS: readonly Omit<DataSourceConfig, "id" | "enabled">[] =
-  [
-    {
-      name: "EarthScope (Taiwan)",
-      protocol: "seedlink",
-      endpoint: "rtserve.earthscope.org:18000",
-      fdsn: "https://service.earthscope.org",
-      discover_taiwan: true,
-      filter: "TW.*.*.BH?, IU.TATO.00.BH?",
-      poll_secs: 10,
-    },
+export const DEFAULT_EXPTECH_SOURCE: DataSourceConfig = {
+  id: "exptech-studio",
+  name: "ExpTech Studio",
+  protocol: "seedlink",
+  enabled: true,
+  auto_connect: true,
+  endpoint: "seedlink.exptech.dev:18000",
+  fdsn: "https://fdsn.exptech.dev",
+  discover_taiwan: false,
+  filter: "",
+  poll_secs: 10,
+  use_seedlink: true,
+  use_fdsn: true,
+}
+
+export const DEFAULT_SOURCES: readonly DataSourceConfig[] = [
+  DEFAULT_TAIWAN_SOURCE,
+  DEFAULT_EXPTECH_SOURCE,
+]
+
+const BUILTIN_SOURCE_IDS = new Set(DEFAULT_SOURCES.map((source) => source.id))
+
+/** Built-in default sources (EarthScope, ExpTech Studio) can be disabled but not deleted. */
+export function isBuiltinSource(source: Pick<DataSourceConfig, "id">): boolean {
+  return BUILTIN_SOURCE_IDS.has(source.id)
+}
+
+export function defaultSources(): DataSourceConfig[] {
+  return DEFAULT_SOURCES.map((source) => ({ ...source }))
+}
+
+export const SOURCE_PRESETS: readonly Omit<
+  DataSourceConfig,
+  "id" | "enabled" | "auto_connect" | "use_seedlink" | "use_fdsn"
+>[] = [
     {
       name: "GEOFON (GFZ)",
       protocol: "seedlink",
@@ -198,33 +233,184 @@ export function normalizeSource(
     typeof raw.poll_secs === "number" && Number.isFinite(raw.poll_secs)
       ? Math.round(raw.poll_secs)
       : 10
+  let useSeedlink =
+    typeof raw.use_seedlink === "boolean"
+      ? raw.use_seedlink
+      : protocol === "seedlink"
+  let useFdsn =
+    typeof raw.use_fdsn === "boolean"
+      ? raw.use_fdsn
+      : protocol === "fdsn" || fdsn !== ""
+  if (protocol === "seedlink") {
+    if (fdsn === "") {
+      useSeedlink = true
+      useFdsn = false
+    } else if (!useSeedlink && !useFdsn) {
+      // Enabled SeedLink+FDSN source can never have both transports off;
+      // disabling the whole source is handled by `enabled: false`.
+      useSeedlink = true
+    }
+  } else if (protocol === "fdsn") {
+    useSeedlink = false
+    useFdsn = true
+  } else {
+    useSeedlink = false
+    if (fdsn === "") {
+      useFdsn = false
+    }
+  }
   return {
     id,
     name,
     protocol,
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
+    auto_connect:
+      typeof raw.auto_connect === "boolean" ? raw.auto_connect : true,
     endpoint,
     fdsn,
     discover_taiwan: Boolean(raw.discover_taiwan),
     filter,
     poll_secs: Math.min(300, Math.max(3, pollRaw)),
+    use_seedlink: useSeedlink,
+    use_fdsn: useFdsn,
   }
+}
+
+/** True when a source has both SeedLink and a paired FDSN URL that can be toggled independently. */
+export function hasDualTransports(
+  source: Pick<DataSourceConfig, "protocol" | "fdsn">
+): boolean {
+  return source.protocol === "seedlink" && source.fdsn.trim() !== ""
+}
+
+/**
+ * Toggles SeedLink or FDSN on a dual-transport source without ever leaving both
+ * off: turning off the last active transport flips to the other one.
+ */
+export function toggleSourceTransport(
+  source: DataSourceConfig,
+  target: "seedlink" | "fdsn"
+): DataSourceConfig {
+  if (!hasDualTransports(source)) {
+    return source
+  }
+  if (target === "seedlink") {
+    if (source.use_seedlink) {
+      return source.use_fdsn
+        ? { ...source, use_seedlink: false }
+        : { ...source, use_seedlink: false, use_fdsn: true }
+    }
+    return { ...source, use_seedlink: true }
+  }
+  if (source.use_fdsn) {
+    return source.use_seedlink
+      ? { ...source, use_fdsn: false }
+      : { ...source, use_seedlink: true, use_fdsn: false }
+  }
+  return { ...source, use_fdsn: true }
+}
+
+/**
+ * Reorders `fromId` to the position of `toId` within the enabled subset,
+ * preserving the relative positions of disabled sources.
+ */
+export function reorderEnabledSources(
+  sources: readonly DataSourceConfig[],
+  fromId: string,
+  toId: string
+): DataSourceConfig[] {
+  if (fromId === toId) {
+    return [...sources]
+  }
+  const enabled = sources.filter((s) => s.enabled)
+  const fromIdx = enabled.findIndex((s) => s.id === fromId)
+  const toIdx = enabled.findIndex((s) => s.id === toId)
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) {
+    return [...sources]
+  }
+  const moved = enabled[fromIdx]!
+  const nextEnabled = [...enabled]
+  nextEnabled.splice(fromIdx, 1)
+  nextEnabled.splice(toIdx, 0, moved)
+  let cursor = 0
+  return sources.map((s) => (s.enabled ? nextEnabled[cursor++]! : s))
+}
+
+/**
+ * Canonical signature of the active (enabled) sources and their priority order.
+ * Changes to disabled sources or startup-only `auto_connect` flags do not alter
+ * this signature, so they never falsely prompt "Apply & Reconnect".
+ */
+export function activeSourcesSignature(
+  sources: readonly DataSourceConfig[]
+): string {
+  return JSON.stringify(
+    sources
+      .filter((s) => s.enabled)
+      .map((s) => ({
+        id: s.id,
+        protocol: s.protocol,
+        endpoint: s.endpoint,
+        fdsn: s.fdsn,
+        discover_taiwan: s.discover_taiwan,
+        filter: s.filter,
+        poll_secs: s.poll_secs,
+        use_seedlink: s.use_seedlink,
+        use_fdsn: s.use_fdsn,
+      }))
+  )
+}
+
+/** Returns only sources that are both enabled and marked for startup auto-connect. */
+export function startupSourcesOf(
+  sources: readonly DataSourceConfig[]
+): DataSourceConfig[] {
+  return sources.filter((source) => source.enabled && source.auto_connect)
+}
+
+/**
+ * Guarantees both built-in default sources exist in the list (adopting an
+ * existing manually-added entry with the same SeedLink endpoint so upgrades
+ * never create duplicates).
+ */
+export function ensureBuiltinSources(
+  list: DataSourceConfig[]
+): DataSourceConfig[] {
+  const out = list.map((item) => ({ ...item }))
+  for (const builtin of DEFAULT_SOURCES) {
+    if (out.some((item) => item.id === builtin.id)) {
+      continue
+    }
+    const targetEndpoint = builtin.endpoint.toLowerCase()
+    const matchIndex = out.findIndex(
+      (item) =>
+        !BUILTIN_SOURCE_IDS.has(item.id) &&
+        item.protocol === builtin.protocol &&
+        item.endpoint.toLowerCase() === targetEndpoint
+    )
+    if (matchIndex >= 0) {
+      out[matchIndex] = { ...out[matchIndex], id: builtin.id }
+    } else {
+      out.push({ ...builtin })
+    }
+  }
+  return out
 }
 
 export function readSources(
   storage: Pick<Storage, "getItem"> | null = defaultStorage()
 ): DataSourceConfig[] {
   if (!storage) {
-    return [{ ...DEFAULT_TAIWAN_SOURCE }]
+    return defaultSources()
   }
   try {
     const text = storage.getItem(SOURCES_STORAGE_KEY)
     if (!text) {
-      return [{ ...DEFAULT_TAIWAN_SOURCE }]
+      return defaultSources()
     }
     const parsed: unknown = JSON.parse(text)
     if (!Array.isArray(parsed)) {
-      return [{ ...DEFAULT_TAIWAN_SOURCE }]
+      return defaultSources()
     }
     const seen = new Set<string>()
     const out: DataSourceConfig[] = []
@@ -246,9 +432,9 @@ export function readSources(
       seen.add(norm.id)
       out.push(norm)
     }
-    return out.length > 0 ? out : [{ ...DEFAULT_TAIWAN_SOURCE }]
+    return out.length > 0 ? ensureBuiltinSources(out) : defaultSources()
   } catch {
-    return [{ ...DEFAULT_TAIWAN_SOURCE }]
+    return defaultSources()
   }
 }
 

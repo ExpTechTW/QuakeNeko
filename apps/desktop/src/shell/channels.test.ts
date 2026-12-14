@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 
-import type { Station } from "@/engine/client.ts"
+import type { SourceStatusView, Station } from "@/engine/client.ts"
 import {
   allChannelsOf,
   allChannelsShown,
@@ -9,6 +9,7 @@ import {
   filterStations,
   instrumentsOf,
   networksOf,
+  sourcesOf,
   threeComponentsOf,
   verticalsOf,
 } from "./channels.ts"
@@ -125,4 +126,60 @@ it("collects all channels, all verticals, and detects full channel display", () 
     )
   ).toBe(true)
   expect(allChannelsShown([], [])).toBe(false)
+})
+
+it("groups stations by top-level source and scopes each source to its streams", () => {
+  const nacbScoped: Station = {
+    id: { net: "TW", sta: "NACB" },
+    name: "Nanao",
+    channels: [
+      { loc: "", cha: "BHZ" },
+      { loc: "", cha: "BHN" },
+    ],
+  }
+  const tao1: Station = {
+    id: { net: "XX", sta: "TAO1" },
+    name: "Taoyuan",
+    lat: 24.9293,
+    lon: 121.3168,
+    channels: [{ loc: "00", cha: "EHZ" }],
+  }
+  const sources: SourceStatusView[] = [
+    {
+      id: "earthscope-tw",
+      name: "EarthScope",
+      protocol: "seedlink",
+      endpoint: "rtserve.earthscope.org:18000",
+      phase: "connected",
+      detail: "",
+      channels: 2,
+      streams: ["TW.NACB..BHZ", "IU.TATO.00.BHZ"],
+    },
+    {
+      id: "exptech-studio",
+      name: "ExpTech Studio",
+      protocol: "seedlink",
+      endpoint: "seedlink.exptech.dev:18000",
+      phase: "connected",
+      detail: "",
+      channels: 3,
+      streams: ["TW.NACB..BHN", "IU.TATO.10.LH2", "XX.TAO1.00.EHZ"],
+    },
+  ]
+  const grouped = sourcesOf([nacbScoped, tato, tao1], sources)
+  expect(grouped.map((g) => g.name)).toEqual(["EarthScope", "ExpTech Studio"])
+  expect(
+    grouped[0]?.stations.map((s) => [s.id.sta, s.channels.map((c) => c.cha)])
+  ).toEqual([
+    ["NACB", ["BHZ"]],
+    ["TATO", ["BHZ"]],
+  ])
+  expect(
+    grouped[1]?.stations.map((s) => [s.id.sta, s.channels.map((c) => c.cha)])
+  ).toEqual([
+    ["NACB", ["BHN"]],
+    ["TATO", ["LH2"]],
+    ["TAO1", ["EHZ"]],
+  ])
+  expect(sourcesOf([nacb, tato], [])).toEqual([])
 })

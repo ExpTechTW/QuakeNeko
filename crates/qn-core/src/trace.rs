@@ -200,8 +200,15 @@ impl TraceBuffer {
     /// Inserts a segment, dropping any of its samples already covered, then
     /// merging contiguous segments and enforcing `max_duration`.
     pub fn insert(&mut self, tr: Trace) {
+        let _ = self.insert_dedup(tr);
+    }
+
+    /// First-arrival-wins insert: drops any samples already covered within half
+    /// a sample and returns only the newly-accepted uncovered pieces (empty when
+    /// the incoming trace was completely duplicate).
+    pub fn insert_dedup(&mut self, tr: Trace) -> Vec<Trace> {
         if tr.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 || !tr.start.is_finite() {
-            return;
+            return Vec::new();
         }
         // Fast path for the common streaming case: appending a contiguous
         // packet directly to the end of the newest segment without cloning or
@@ -212,12 +219,25 @@ impl TraceBuffer {
             last.data.extend_from_slice(&tr.data);
             self.trim();
             self.version += 1;
-            return;
+            return vec![tr];
+        }
+        // Fast path for redundant multi-source duplicates: incoming packet is
+        // already fully covered by the newest contiguous segment -> O(1) drop.
+        if let Some(last) = self.segments.last()
+            && (tr.rate - last.rate).abs() <= 1e-6 * last.rate.max(1.0)
+        {
+            let half = 0.5 / last.rate;
+            if tr.start >= last.start - half
+                && tr.time_at(tr.len() - 1) < last.end_exclusive() - half
+            {
+                return Vec::new();
+            }
         }
         let pieces = self.uncovered_pieces(&tr);
         if pieces.is_empty() {
-            return;
+            return Vec::new();
         }
+        let accepted = pieces.clone();
         for p in pieces {
             let pos = self.segments.partition_point(|s| s.start < p.start);
             self.segments.insert(pos, p);
@@ -225,6 +245,7 @@ impl TraceBuffer {
         self.coalesce();
         self.trim();
         self.version += 1;
+        accepted
     }
 
     /// Removes all data.
@@ -594,5 +615,30 @@ mod tests {
         assert!(b.version() > v);
         assert_eq!(b.start(), None);
         assert_eq!(b.end(), None);
+    }
+
+    #[test]
+    fn insert_dedup_keeps_first_arrival_and_returns_only_uncovered_pieces() {
+        let mut b = TraceBuffer::new(None);
+        // Faster source arrives first for [0..4) with values 10.0.
+        let a = b.insert_dedup(tr(0.0, 1.0, &[10.0, 10.0, 10.0, 10.0]));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].data, vec![10.0, 10.0, 10.0, 10.0]);
+        let v1 = b.version();
+
+        // Slower redundant source delivers exact duplicate [0..4) with different values -> O(1) drop.
+        let dup = b.insert_dedup(tr(0.0, 1.0, &[99.0, 99.0, 99.0, 99.0]));
+        assert!(dup.is_empty());
+        assert_eq!(b.version(), v1, "duplicate must not bump buffer version");
+
+        // Backup source delivers overlapping [2..6): [2..4) dropped, [4..6) accepted seamlessly.
+        let failover = b.insert_dedup(tr(2.0, 1.0, &[88.0, 88.0, 20.0, 20.0]));
+        assert_eq!(failover.len(), 1);
+        assert_abs_diff_eq!(failover[0].start, 4.0);
+        assert_eq!(failover[0].data, vec![20.0, 20.0]);
+        assert_eq!(
+            b.segments()[0].data,
+            vec![10.0, 10.0, 10.0, 10.0, 20.0, 20.0]
+        );
     }
 }

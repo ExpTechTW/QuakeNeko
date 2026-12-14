@@ -19,7 +19,11 @@ import { decodeFrame, type Frame } from "@/engine/frame.ts"
 import { applySavedNtpHost } from "@/engine/ntp.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { alertRouter } from "@/engine/session.ts"
-import { readSources, type DataSourceConfig } from "@/engine/sources.ts"
+import {
+  readSources,
+  startupSourcesOf,
+  type DataSourceConfig,
+} from "@/engine/sources.ts"
 import {
   configureCommand,
   readMonitorSettings,
@@ -450,9 +454,13 @@ export function WorkspaceProvider({
           return
         }
         const savedSources = readSources()
-        void connectSourcesOnce(engine, savedSources).catch((error: unknown) =>
-          reportToEngine("error", `sources startup: ${String(error)}`)
-        )
+        const startupSources = startupSourcesOf(savedSources)
+        if (startupSources.length > 0) {
+          void connectSourcesOnce(engine, startupSources).catch(
+            (error: unknown) =>
+              reportToEngine("error", `sources startup: ${String(error)}`)
+          )
+        }
         // DESIGN.md "Auto monitor", Contract: configure at startup, then
         // start when autostart is set. Once per engine.
         return startMonitorOnce(engine, monitorRef.current)

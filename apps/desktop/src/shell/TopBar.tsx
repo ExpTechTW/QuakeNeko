@@ -23,6 +23,7 @@ import {
   historySourcesOf,
   protocolLabel,
   readSources,
+  type DataSourceConfig,
 } from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
 import { monitorActive } from "@/monitor/format.ts"
@@ -192,7 +193,7 @@ export function TopBar() {
   )
 }
 
-/** LED, source name(s) and link state; the menu lists every active source and opens source settings. */
+/** LED, source name(s) and link state; the menu controls each enabled source individually and opens source settings. */
 function SourceControl() {
   const { t } = useLocale()
   const actions = useActions()
@@ -201,6 +202,9 @@ function SourceControl() {
   const detail = useSessionSelector((state) => state.detail)
   const sources = useSessionSelector((state) => state.sources)
   const engine = useEngine()
+  const [configured, setConfigured] = useState<DataSourceConfig[]>(() =>
+    readSources()
+  )
   const up =
     phase === "connected" || phase === "connecting" || phase === "reconnecting"
   const failed = phase === "error"
@@ -210,8 +214,65 @@ function SourceControl() {
       : t(`source.${phase}`) === `source.${phase}`
         ? phase
         : t(`source.${phase}`)
+
+  const liveById = new Map(sources.map((s) => [s.id, s]))
+  const enabledConfigured = configured.filter((s) => s.enabled)
+  const configuredIds = new Set(enabledConfigured.map((s) => s.id))
+  const menuRows = [
+    ...enabledConfigured.map((cfg) => ({
+      id: cfg.id,
+      name: cfg.name,
+      protocol: cfg.protocol,
+      cfg,
+      live: liveById.get(cfg.id),
+    })),
+    ...sources
+      .filter((s) => !configuredIds.has(s.id))
+      .map((live) => ({
+        id: live.id,
+        name: live.name,
+        protocol: live.protocol,
+        cfg: null as DataSourceConfig | null,
+        live,
+      })),
+  ]
+
+  function isRowActive(live?: (typeof sources)[number]): boolean {
+    return live !== undefined && live.phase !== "disconnected"
+  }
+
+  function toggleOneSource(id: string, connect: boolean) {
+    const latest = readSources()
+    setConfigured(latest)
+    const activeIds = new Set(
+      sources.filter((s) => s.phase !== "disconnected").map((s) => s.id)
+    )
+    if (connect) {
+      activeIds.add(id)
+    } else {
+      activeIds.delete(id)
+    }
+    const next = latest.filter((s) => s.enabled && activeIds.has(s.id))
+    if (next.length === 0) {
+      void engine.disconnect().catch(() => undefined)
+    } else {
+      void engine.connectSources(next, false).catch(() => undefined)
+    }
+  }
+
+  const hasActive = menuRows.some((row) => isRowActive(row.live))
+  const hasDisconnected = enabledConfigured.some(
+    (cfg) => !isRowActive(liveById.get(cfg.id))
+  )
+
   return (
-    <Menu.Root>
+    <Menu.Root
+      onOpenChange={(open) => {
+        if (open) {
+          setConfigured(readSources())
+        }
+      }}
+    >
       <Menu.Trigger
         data-ui="control"
         data-source-control
@@ -252,39 +313,71 @@ function SourceControl() {
           align="start"
           sideOffset={4}
         >
-          <Menu.Popup className={cn(MENU_POPUP, "min-w-64 max-w-96")}>
-            {sources.length > 0 ? (
+          <Menu.Popup className={cn(MENU_POPUP, "min-w-72 max-w-[26rem]")}>
+            {menuRows.length > 0 ? (
               <div className="flex flex-col gap-1 px-2 py-1">
-                {sources.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center gap-1.5 text-[11px]"
-                  >
-                    <span
-                      className={cn(
-                        "size-1.5 shrink-0 rounded-full",
-                        item.phase === "connected"
-                          ? "bg-live"
-                          : item.phase === "error"
-                            ? "bg-danger"
-                            : item.phase === "disconnected"
-                              ? "bg-dim"
-                              : "bg-accent"
-                      )}
-                    />
-                    <span className="truncate font-medium">{item.name}</span>
-                    <span className="rounded-[2px] border px-1 font-mono text-[9px] text-muted-foreground">
-                      {protocolLabel(item.protocol)}
-                    </span>
-                    <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
-                      {item.channels > 0
-                        ? fill(t("sources.channel_count"), {
-                            n: String(item.channels),
-                          })
-                        : item.detail || item.phase}
-                    </span>
-                  </div>
-                ))}
+                {menuRows.map((row) => {
+                  const active = isRowActive(row.live)
+                  const rowPhase = row.live?.phase ?? "disconnected"
+                  return (
+                    <div
+                      key={row.id}
+                      data-topbar-source={row.id}
+                      className="flex items-center gap-1.5 text-[11px]"
+                    >
+                      <span
+                        className={cn(
+                          "size-1.5 shrink-0 rounded-full",
+                          rowPhase === "connected"
+                            ? "bg-live"
+                            : rowPhase === "error"
+                              ? "bg-danger"
+                              : rowPhase === "disconnected"
+                                ? "bg-dim"
+                                : "bg-accent"
+                        )}
+                      />
+                      <span
+                        className={cn(
+                          "truncate font-medium",
+                          !active && "text-muted-foreground"
+                        )}
+                      >
+                        {row.name}
+                      </span>
+                      <span className="shrink-0 rounded-[2px] border px-1 font-mono text-[9px] text-muted-foreground">
+                        {protocolLabel(row.protocol)}
+                      </span>
+                      <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
+                        {active && row.live
+                          ? row.live.channels > 0
+                            ? fill(t("sources.channel_count"), {
+                                n: String(row.live.channels),
+                              })
+                            : row.live.detail || row.live.phase
+                          : t("source.disconnected")}
+                      </span>
+                      {row.cfg || active ? (
+                        <button
+                          type="button"
+                          data-ui="control"
+                          data-topbar-source-action={row.id}
+                          onClick={() => toggleOneSource(row.id, !active)}
+                          className={cn(
+                            "shrink-0 cursor-pointer rounded-[2px] border px-1.5 py-0.5 text-[10px] leading-none transition-colors",
+                            active
+                              ? "border-border/80 text-muted-foreground hover:border-danger/60 hover:bg-danger/10 hover:text-danger"
+                              : "border-live/50 bg-live/10 text-live hover:bg-live/20"
+                          )}
+                        >
+                          {active
+                            ? t("sources.disconnect_one")
+                            : t("action.connect")}
+                        </button>
+                      ) : null}
+                    </div>
+                  )
+                })}
               </div>
             ) : (
               <div className="px-2 py-1 text-[11px] break-words text-muted-foreground">
@@ -292,24 +385,52 @@ function SourceControl() {
               </div>
             )}
             <Menu.Separator className="my-1 h-px bg-border" />
-            <Menu.Item
-              data-menu={up ? "disconnect" : "connect"}
-              className={MENU_ITEM}
-              onClick={() => {
-                if (up) {
+            {hasDisconnected ? (
+              <Menu.Item
+                data-menu="connect"
+                className={MENU_ITEM}
+                onClick={() => {
+                  const latest = readSources()
+                  setConfigured(latest)
+                  const enabled = latest.filter((s) => s.enabled)
+                  if (enabled.length > 0) {
+                    void engine
+                      .connectSources(enabled, false)
+                      .catch(() => undefined)
+                  } else {
+                    actions.openModal({ kind: "settings", tab: "sources" })
+                  }
+                }}
+              >
+                {menuRows.length > 1
+                  ? t("sources.connect_all")
+                  : t("action.connect")}
+              </Menu.Item>
+            ) : null}
+            {hasActive ? (
+              <Menu.Item
+                data-menu="disconnect"
+                className={MENU_ITEM}
+                onClick={() => {
                   void engine.disconnect().catch(() => undefined)
-                } else {
-                  const configured = readSources()
-                  const hasEnabled = configured.some((s) => s.enabled)
-                  void (hasEnabled
-                    ? engine.connectSources(configured)
-                    : engine.connect()
-                  ).catch(() => undefined)
+                }}
+              >
+                {menuRows.length > 1
+                  ? t("sources.disconnect_all")
+                  : t("action.disconnect")}
+              </Menu.Item>
+            ) : null}
+            {!hasActive && !hasDisconnected ? (
+              <Menu.Item
+                data-menu="connect"
+                className={MENU_ITEM}
+                onClick={() =>
+                  actions.openModal({ kind: "settings", tab: "sources" })
                 }
-              }}
-            >
-              {up ? t("action.disconnect") : t("action.connect")}
-            </Menu.Item>
+              >
+                {t("action.connect")}
+              </Menu.Item>
+            ) : null}
             <Menu.Item
               data-menu="manage-sources"
               className={MENU_ITEM}

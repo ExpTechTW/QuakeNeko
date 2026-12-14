@@ -230,7 +230,28 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             Ok(Value::Null)
         }
         "connect_sources" => {
-            shell.connect_sources(argument(args, "sources")?)?;
+            let refresh = args
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            shell.connect_sources(argument(args, "sources")?, refresh)?;
+            Ok(Value::Null)
+        }
+        "refresh_source_fdsn" => {
+            shell.refresh_source_fdsn(argument(args, "id")?)?;
+            Ok(Value::Null)
+        }
+        "search_available_streams" => {
+            let query: String = argument(args, "query")?;
+            let limit: usize = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(60, |v| v as usize);
+            let matches = shell.search_available_streams(query, limit)?;
+            serde_json::to_value(matches).map_err(|e| e.to_string())
+        }
+        "subscribe_channels" => {
+            shell.subscribe_channels(argument(args, "nslcs")?)?;
             Ok(Value::Null)
         }
         "test_source" => {

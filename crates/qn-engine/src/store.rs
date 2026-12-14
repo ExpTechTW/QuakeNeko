@@ -349,6 +349,18 @@ impl ChannelStore {
         self.attempts.clear();
     }
 
+    /// Clears archive fetch ledgers (`Requested`, `Empty`, `Failed`), in-flight
+    /// tracking, and retry backoff counters while preserving buffered waveforms.
+    /// Called when reconnecting or changing data sources so previously empty or
+    /// failed ranges are retried against the new source configuration.
+    pub fn reset_fetch_ledger(&mut self) {
+        for ch in self.channels.values_mut() {
+            ch.ledger.clear();
+        }
+        self.inflight.clear();
+        self.attempts.clear();
+    }
+
     /// Protects `[now - secs, now]` on live channels from [`Self::evict`],
     /// so the auto monitor's horizontal components are not evicted while
     /// out of every visible viewport.
@@ -388,9 +400,11 @@ impl ChannelStore {
         self.inflight.len()
     }
 
-    pub fn insert_live(&mut self, trace: Trace, now: Epoch) {
+    /// Inserts a live trace with first-arrival-wins deduplication and returns
+    /// only the newly-accepted uncovered trace pieces (empty if fully duplicate).
+    pub fn insert_live(&mut self, trace: Trace, now: Epoch) -> Vec<Trace> {
         let _ = now;
-        self.ingest(trace);
+        self.ingest_dedup(trace)
     }
 
     pub fn set_visible(&mut self, windows: Vec<VisibleWindow>) {
@@ -716,20 +730,27 @@ impl ChannelStore {
     }
 
     fn ingest(&mut self, trace: Trace) {
+        let _ = self.ingest_dedup(trace);
+    }
+
+    fn ingest_dedup(&mut self, trace: Trace) -> Vec<Trace> {
         if trace.data.is_empty()
             || !trace.rate.is_finite()
             || trace.rate <= 0.0
             || !trace.start.is_finite()
         {
-            return;
+            return Vec::new();
         }
         let nslc = trace.nslc.clone();
         let Some(iv) = Iv::new(trace.start, trace.end_exclusive()) else {
-            return;
+            return Vec::new();
         };
         let ch = self.channel_mut(&nslc);
-        ch.buffer.insert(trace);
-        ch.clear_overlap(iv);
+        let accepted = ch.buffer.insert_dedup(trace);
+        if !accepted.is_empty() {
+            ch.clear_overlap(iv);
+        }
+        accepted
     }
 
     fn channel_mut(&mut self, nslc: &Nslc) -> &mut Channel {
@@ -1730,6 +1751,34 @@ mod tests {
             buf.extract(now - 3_500.0, now - 3_401.0).is_empty(),
             "after monitor stops, off-viewport horizontal data can be evicted"
         );
+    }
+
+    #[test]
+    fn reset_fetch_ledger_clears_failed_and_empty_but_keeps_waveforms() {
+        let mut store = ChannelStore::new();
+        let ch = Nslc::new("ET", "TAO1", "00", "EHZ");
+        let now = 1_000.0;
+        store.set_visible(vec![VisibleWindow {
+            viewer: "wave".into(),
+            nslc: ch.clone(),
+            t0: 800.0,
+            t1: 900.0,
+        }]);
+        store.insert_live(ones(ch.clone(), 860.0, 900.0), now);
+        let req = single(&mut store, now);
+        store.fetch_finished(req.id, Err(FetchError), now);
+        // Backoff blocks immediate retry.
+        assert!(
+            store
+                .next_requests(now + 1.0, &FetchLimits::default())
+                .is_empty()
+        );
+        // Resetting the fetch ledger (e.g. on reconnect) unblocks the gap immediately
+        // while keeping buffered live waveforms.
+        store.reset_fetch_ledger();
+        let retry = store.next_requests(now + 1.0, &FetchLimits::default());
+        assert_eq!(retry.len(), 1);
+        assert!(!store.buffer(&ch).unwrap().extract(860.0, 900.0).is_empty());
     }
 
     fn single(store: &mut ChannelStore, now: f64) -> FetchRequest {
