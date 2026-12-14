@@ -109,6 +109,7 @@
   "events.chip_stale": "古い",
   "events.chip_unlocated": "未決定",
   "events.clear": "ワークスペースを空にする",
+  "events.delete_unassociated": "未関連付け検測をすべて削除",
   "events.col_method": "手法",
   "events.col_probability": "確率",
   "events.detected": "検出結果",

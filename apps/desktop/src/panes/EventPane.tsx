@@ -282,6 +282,7 @@ export function EventPane() {
         ) : null}
         <div className="min-w-0 flex-1" />
         <EventMenu
+          currentEventId={event?.current_id ?? null}
           locked={locked}
           hasOrigin={hasOrigin}
           isManual={isManual}
@@ -605,12 +606,14 @@ function StateChip({ event, t }: { event: EventView | null; t: Translate }) {
 }
 
 function EventMenu({
+  currentEventId,
   locked,
   hasOrigin,
   isManual,
   onOpenManual,
   t,
 }: {
+  currentEventId: string | null
   locked: boolean
   hasOrigin: boolean
   isManual: boolean
@@ -727,16 +730,54 @@ function EventMenu({
             >
               {t("eventpanel.open_saved")}
             </Menu.Item>
+            {isManual && currentEventId ? (
+              <>
+                <Menu.Separator className={MENU_SEPARATOR} />
+                <Menu.Item
+                  data-menu="remove-keep"
+                  className={MENU_ITEM}
+                  disabled={locked}
+                  title={busy}
+                  onClick={() =>
+                    events.run({
+                      kind: "remove_event",
+                      id: currentEventId,
+                      keep_picks: true,
+                    })
+                  }
+                >
+                  {t("events.remove_keep")}
+                </Menu.Item>
+                <Menu.Item
+                  data-menu="remove-all"
+                  className={cn(MENU_ITEM, "text-danger")}
+                  disabled={locked}
+                  title={busy}
+                  onClick={() =>
+                    events.run({
+                      kind: "remove_event",
+                      id: currentEventId,
+                      keep_picks: false,
+                    })
+                  }
+                >
+                  {t("events.remove_all")}
+                </Menu.Item>
+              </>
+            ) : null}
             {isManual ? (
-              <Menu.Item
-                data-menu="clear-workspace"
-                className={cn(MENU_ITEM, "text-danger")}
-                disabled={locked}
-                title={busy}
-                onClick={() => events.run({ kind: "clear_workspace" })}
-              >
-                {t("events.clear")}
-              </Menu.Item>
+              <>
+                <Menu.Separator className={MENU_SEPARATOR} />
+                <Menu.Item
+                  data-menu="clear-workspace"
+                  className={cn(MENU_ITEM, "text-danger")}
+                  disabled={locked}
+                  title={busy}
+                  onClick={() => events.run({ kind: "clear_workspace" })}
+                >
+                  {t("events.clear")}
+                </Menu.Item>
+              </>
             ) : null}
           </Menu.Popup>
         </Menu.Positioner>

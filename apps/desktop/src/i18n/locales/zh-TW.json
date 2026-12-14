@@ -109,6 +109,7 @@
   "events.chip_stale": "過期",
   "events.chip_unlocated": "未定位",
   "events.clear": "清空工作區",
+  "events.delete_unassociated": "刪除全部未關聯挑選",
   "events.col_method": "方法",
   "events.col_probability": "機率",
   "events.detected": "本次偵測",

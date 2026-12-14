@@ -461,12 +461,17 @@ impl Workspace {
                 .or_else(|| at.checked_sub(1).and_then(|k| order.get(k)))
                 .cloned()
         });
+        let was_last = self.events.len() == 1;
         if keep_picks {
             for pick in &mut self.picks {
                 if pick.event_id.as_deref() == Some(id) {
                     pick.event_id = None;
                 }
             }
+        } else if was_last {
+            // Removing the only event together with its picks also clears any
+            // leftover unassociated picks (e.g. extra auto-picks from the same window).
+            self.picks.clear();
         } else {
             self.picks.retain(|p| p.event_id.as_deref() != Some(id));
         }

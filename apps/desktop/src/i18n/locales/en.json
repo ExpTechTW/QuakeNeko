@@ -109,6 +109,7 @@
   "events.chip_stale": "Stale",
   "events.chip_unlocated": "Not located",
   "events.clear": "Clear workspace",
+  "events.delete_unassociated": "Delete all unassociated picks",
   "events.col_method": "Method",
   "events.col_probability": "Prob.",
   "events.detected": "Detected",

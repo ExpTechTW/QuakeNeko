@@ -9,6 +9,7 @@ import {
   EllipsisIcon,
   MapPinIcon,
   PlusIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react"
 
@@ -288,6 +289,24 @@ export function UnassociatedTray({
             {t("events.associate_all")}
           </Button>
         ) : null}
+        {loose.length > 0 ? (
+          <Button
+            data-ui="control"
+            data-clear-unassociated
+            size="xs"
+            variant="ghost"
+            disabled={locked}
+            title={locked ? t("events.busy") : t("events.delete_unassociated")}
+            className="h-5 shrink-0 px-1.5 text-[11px] text-muted-foreground hover:text-danger"
+            onClick={() => {
+              void events.sequence(
+                loose.map((row) => ({ type: "delete_pick", id: row.id }))
+              )
+            }}
+          >
+            <Trash2Icon className="size-3" />
+          </Button>
+        ) : null}
       </div>
       {unfolded ? (
         <UnassociatedTable
@@ -457,6 +476,21 @@ function EventRow({
                 <MapPinIcon className="size-3" />
               </button>
             ) : null}
+            <button
+              type="button"
+              data-ui="control"
+              data-event-remove
+              disabled={locked}
+              aria-label={t("events.remove_all")}
+              title={locked ? t("events.busy") : t("events.remove_all")}
+              className="inline-flex size-[18px] shrink-0 cursor-pointer items-center justify-center rounded-[3px] text-muted-foreground/70 transition-colors hover:bg-danger/15 hover:text-danger disabled:opacity-40"
+              onClick={(click) => {
+                click.stopPropagation()
+                onRemove(false)
+              }}
+            >
+              <Trash2Icon className="size-3" />
+            </button>
             <Menu.Root>
               <Menu.Trigger
                 data-ui="control"
