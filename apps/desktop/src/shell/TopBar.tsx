@@ -230,7 +230,13 @@ function SourceControl() {
     ...enabledConfigured.map((cfg) => ({
       id: cfg.id,
       name: cfg.name,
-      protocol: cfg.protocol,
+      protocol:
+        cfg.protocol === "seedlink" &&
+        !cfg.use_seedlink &&
+        cfg.use_fdsn &&
+        cfg.fdsn.trim() !== ""
+          ? ("fdsn" as const)
+          : cfg.protocol,
       cfg,
       live: liveById.get(cfg.id),
     })),

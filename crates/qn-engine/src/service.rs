@@ -2771,14 +2771,22 @@ struct HostSeedLink {
 
 impl ActiveSource {
     fn status_view(&self) -> SourceStatusView {
-        let endpoint = match self.config.protocol {
-            SourceProtocol::Fdsn => self.config.effective_fdsn().unwrap_or("").to_string(),
-            _ => self.config.effective_host(),
+        let fdsn_only =
+            self.config.protocol == SourceProtocol::Seedlink && !self.config.seedlink_enabled();
+        let protocol = if fdsn_only {
+            SourceProtocol::Fdsn
+        } else {
+            self.config.protocol
+        };
+        let endpoint = if fdsn_only || self.config.protocol == SourceProtocol::Fdsn {
+            self.config.effective_fdsn().unwrap_or("").to_string()
+        } else {
+            self.config.effective_host()
         };
         SourceStatusView {
             id: self.config.id.clone(),
             name: self.config.name.clone(),
-            protocol: self.config.protocol,
+            protocol,
             endpoint,
             phase: link_phase_str(self.phase).to_string(),
             detail: self.detail.clone(),
@@ -3478,7 +3486,7 @@ impl Actor {
                     LinkPhase::Connecting
                 },
                 detail: if fdsn_only {
-                    "FDSN".into()
+                    String::new()
                 } else if needs_discover {
                     "discovering streams".into()
                 } else {
@@ -8615,5 +8623,40 @@ mod tests {
         assert!((merged[0].lat - 24.173).abs() < 1e-6);
         assert!((merged[0].lon - 121.595).abs() < 1e-6);
         assert_eq!(merged[0].name, "Nanao");
+    }
+
+    #[test]
+    fn fdsn_only_seedlink_source_reports_fdsn_protocol_without_duplicate_detail() {
+        let cfg = DataSourceConfig {
+            id: "earthscope".into(),
+            name: "EarthScope".into(),
+            enabled: true,
+            protocol: SourceProtocol::Seedlink,
+            endpoint: "rtserve.earthscope.org:18000".into(),
+            fdsn: "https://service.earthscope.org".into(),
+            filter: String::new(),
+            use_seedlink: false,
+            use_fdsn: true,
+            discover_taiwan: false,
+            poll_secs: 60,
+            streams: Vec::new(),
+        };
+        let active = ActiveSource {
+            config: cfg,
+            phase: LinkPhase::Connected,
+            detail: String::new(),
+            subscribed: Vec::new(),
+            discover_pending: false,
+            fdsn_client: None,
+            ws_client: None,
+            stations: Vec::new(),
+            stations_pending: false,
+            last_poll: None,
+            poll_in_flight: false,
+        };
+        let view = active.status_view();
+        assert_eq!(view.protocol, SourceProtocol::Fdsn);
+        assert_eq!(view.endpoint, "https://service.earthscope.org");
+        assert!(view.detail.is_empty());
     }
 }

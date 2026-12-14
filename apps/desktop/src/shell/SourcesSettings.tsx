@@ -1,6 +1,7 @@
 import { useRef, useState } from "react"
 import {
   CheckCircle2Icon,
+  CheckIcon,
   GripVerticalIcon,
   MinusIcon,
   PencilIcon,
@@ -384,6 +385,36 @@ export function SourcesSettingsSection() {
           </label>
         ) : null}
 
+        {hasDualTransports(editing) ? (
+          <div className="flex flex-col gap-1.5 rounded-[3px] border border-border/70 bg-panel/60 px-2.5 py-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <TransportToggleButton
+                label="SeedLink"
+                checked={editing.use_seedlink}
+                tone="live"
+                testAttr="data-edit-seedlink-toggle"
+                onClick={() => {
+                  setTestResult(null)
+                  setEditing(toggleSourceTransport(editing, "seedlink"))
+                }}
+              />
+              <TransportToggleButton
+                label="FDSN"
+                checked={editing.use_fdsn}
+                tone="accent"
+                testAttr="data-edit-fdsn-toggle"
+                onClick={() => {
+                  setTestResult(null)
+                  setEditing(toggleSourceTransport(editing, "fdsn"))
+                }}
+              />
+            </div>
+            <span className="text-[10px] text-dim">
+              {t("sources.transport_hint")}
+            </span>
+          </div>
+        ) : null}
+
         <label className="flex flex-col gap-1">
           <span className="text-[11px] text-muted-foreground">
             {t("sources.filter")}
@@ -665,58 +696,11 @@ export function SourcesSettingsSection() {
               title={live?.detail || live?.phase || ""}
             />
             <span className="truncate font-medium">{src.name}</span>
-            {dual ? (
-              <div
-                className="inline-flex shrink-0 items-center overflow-hidden rounded-[2px] border border-border/80 bg-panel"
-                title={t("sources.transport_hint")}
-              >
-                <button
-                  type="button"
-                  data-ui="control"
-                  data-source-seedlink-toggle={src.id}
-                  aria-pressed={src.use_seedlink}
-                  onClick={() => {
-                    const next = sources.map((s) =>
-                      s.id === src.id ? toggleSourceTransport(s, "seedlink") : s
-                    )
-                    updateList(next)
-                  }}
-                  className={cn(
-                    "cursor-pointer px-1.5 py-0.5 font-mono text-[10px] leading-none transition-colors",
-                    src.use_seedlink
-                      ? "bg-live/15 text-live"
-                      : "text-dim line-through hover:text-muted-foreground"
-                  )}
-                >
-                  SeedLink
-                </button>
-                <span className="h-3 w-px bg-border/70" aria-hidden="true" />
-                <button
-                  type="button"
-                  data-ui="control"
-                  data-source-fdsn-toggle={src.id}
-                  aria-pressed={src.use_fdsn}
-                  onClick={() => {
-                    const next = sources.map((s) =>
-                      s.id === src.id ? toggleSourceTransport(s, "fdsn") : s
-                    )
-                    updateList(next)
-                  }}
-                  className={cn(
-                    "cursor-pointer px-1.5 py-0.5 font-mono text-[10px] leading-none transition-colors",
-                    src.use_fdsn
-                      ? "bg-accent/15 text-accent"
-                      : "text-dim line-through hover:text-muted-foreground"
-                  )}
-                >
-                  FDSN
-                </button>
-              </div>
-            ) : (
+            {!dual ? (
               <span className="inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 font-mono text-[10px] text-muted-foreground">
                 {protocolLabel(src.protocol)}
               </span>
-            )}
+            ) : null}
             {isBuiltinSource(src) ? (
               <span
                 data-source-builtin={src.id}
@@ -739,6 +723,39 @@ export function SourcesSettingsSection() {
               : src.fdsn}
             {src.filter ? ` · ${src.filter}` : ""}
           </p>
+          {dual ? (
+            <div
+              className="mt-1.5 flex flex-wrap items-center gap-1.5"
+              title={t("sources.transport_hint")}
+            >
+              <TransportToggleButton
+                label="SeedLink"
+                checked={src.use_seedlink}
+                tone="live"
+                dataSourceId={src.id}
+                dataAttrName="seedlink"
+                onClick={() => {
+                  const next = sources.map((s) =>
+                    s.id === src.id ? toggleSourceTransport(s, "seedlink") : s
+                  )
+                  updateList(next)
+                }}
+              />
+              <TransportToggleButton
+                label="FDSN"
+                checked={src.use_fdsn}
+                tone="accent"
+                dataSourceId={src.id}
+                dataAttrName="fdsn"
+                onClick={() => {
+                  const next = sources.map((s) =>
+                    s.id === src.id ? toggleSourceTransport(s, "fdsn") : s
+                  )
+                  updateList(next)
+                }}
+              />
+            </div>
+          ) : null}
           {live?.phase === "error" && live.detail ? (
             <p
               title={live.detail}
@@ -1014,5 +1031,66 @@ export function SourcesSettingsSection() {
         </Button>
       </div>
     </div>
+  )
+}
+
+function TransportToggleButton({
+  label,
+  checked,
+  tone,
+  dataSourceId,
+  dataAttrName,
+  testAttr,
+  onClick,
+}: {
+  label: string
+  checked: boolean
+  tone: "live" | "accent"
+  dataSourceId?: string
+  dataAttrName?: "seedlink" | "fdsn"
+  testAttr?: string
+  onClick: () => void
+}) {
+  const extraProps: Record<string, string | boolean> = {}
+  if (dataSourceId && dataAttrName === "seedlink") {
+    extraProps["data-source-seedlink-toggle"] = dataSourceId
+  } else if (dataSourceId && dataAttrName === "fdsn") {
+    extraProps["data-source-fdsn-toggle"] = dataSourceId
+  }
+  if (testAttr) {
+    extraProps[testAttr] = true
+  }
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      data-ui="control"
+      {...extraProps}
+      onClick={onClick}
+      className={cn(
+        "inline-flex cursor-pointer items-center gap-1.5 rounded-[3px] border px-2 py-0.5 font-mono text-[10px] leading-none transition-colors active:scale-[0.98]",
+        checked
+          ? tone === "live"
+            ? "border-live/50 bg-live/12 text-foreground hover:border-live/80 hover:bg-live/20"
+            : "border-accent/50 bg-accent/12 text-foreground hover:border-accent/80 hover:bg-accent/20"
+          : "border-border bg-panel text-muted-foreground hover:border-foreground/40 hover:bg-raised hover:text-foreground"
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "flex size-3 shrink-0 items-center justify-center rounded-[2px] border transition-colors",
+          checked
+            ? tone === "live"
+              ? "border-live bg-live text-background"
+              : "border-accent bg-accent text-accent-foreground"
+            : "border-muted-foreground/60 bg-background/60"
+        )}
+      >
+        {checked ? <CheckIcon className="size-2.5 stroke-[3]" /> : null}
+      </span>
+      <span className={cn(!checked && "line-through opacity-75")}>{label}</span>
+    </button>
   )
 }
