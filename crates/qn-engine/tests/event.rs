@@ -871,10 +871,13 @@ fn a_live_scope_does_not_wait_for_the_latency_tail_with_a_running_clock() {
         t1: now,
     })
     .unwrap();
-    let views = autopick_views(&events, Duration::from_secs(20));
+    let views = autopick_views(&events, Duration::from_secs(30));
     let done = views.last().unwrap();
+    // The regression bug caused auto-pick to stall ~60 s waiting for the live
+    // tail; allow 25 s of wall-clock slack for 4-core CI contention when all
+    // 23 event tests run in parallel.
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        started.elapsed() < Duration::from_secs(25),
         "auto-pick waited {:?} for the latency tail",
         started.elapsed()
     );

@@ -96,11 +96,15 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.qn-dsp]
 opt-level = 2
+[profile.dev.package.qn-mseed]
+opt-level = 2
 [profile.dev.package.qn-velocity]
 opt-level = 2
 [profile.dev.package.qn-locate]
 opt-level = 2
 [profile.dev.package.qn-picker]
+opt-level = 2
+[profile.dev.package.qn-pipeline]
 opt-level = 2
 
 [profile.release]
