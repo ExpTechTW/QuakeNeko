@@ -6,6 +6,10 @@
 //! - OBS window capture and background/minimized playback work reliably;
 //! - system default output device switches (e.g. headphones plugged/unplugged)
 //!   reopen the stream automatically.
+//!
+//! The output opens on the first sound and closes after [`IDLE_CLOSE`] with
+//! nothing played, so CoreAudio does not keep mixing silence for an app that
+//! chimes a few times a day. The next sound opens it again.
 
 use std::error::Error as _;
 use std::num::NonZero;
@@ -23,6 +27,8 @@ use rodio::{
 const SAMPLE_RATE: u32 = 48_000;
 const REOPEN_GAP: Duration = Duration::from_millis(500);
 const RETRY_GAP: Duration = Duration::from_secs(1);
+/// How long the output stays open after the last sound (or open) before it closes.
+const IDLE_CLOSE: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundKind {
@@ -69,6 +75,42 @@ impl AudioEngine {
     }
 }
 
+/// Opens the default output device. The app's is [`Rodio`]; tests count opens.
+trait Device {
+    type Output: Playback;
+    /// `generation` tags the stream's errors, so a loss reported by an old
+    /// stream is ignored.
+    fn open(&mut self, generation: u64) -> Result<Self::Output, String>;
+}
+
+/// An open output. Dropping it closes the device.
+trait Playback {
+    fn play(&mut self, kind: SoundKind);
+    /// Whether a sound is still playing.
+    fn busy(&mut self) -> bool;
+}
+
+/// The system default output through `rodio`.
+struct Rodio {
+    lost: Weak<Sender<AudioCommand>>,
+}
+
+impl Device for Rodio {
+    type Output = Output;
+
+    fn open(&mut self, generation: u64) -> Result<Output, String> {
+        let stream = open_default_output(generation, self.lost.clone())?;
+        let config = stream.config();
+        log::info!(
+            "audio: opened default output ({} Hz, {} ch)",
+            config.sample_rate(),
+            config.channel_count()
+        );
+        let mixer = stream.mixer().clone();
+        Ok(Output::new(mixer, stream))
+    }
+}
+
 struct Output {
     players: Vec<Player>,
     mixer: Mixer,
@@ -84,7 +126,9 @@ impl Output {
             _stream: stream,
         }
     }
+}
 
+impl Playback for Output {
     fn play(&mut self, kind: SoundKind) {
         self.players.retain(|p| !p.empty());
         let player = Player::connect_new(&self.mixer);
@@ -97,69 +141,86 @@ impl Output {
         player.append(source);
         self.players.push(player);
     }
+
+    fn busy(&mut self) -> bool {
+        self.players.retain(|p| !p.empty());
+        !self.players.is_empty()
+    }
 }
 
-struct AudioWorker {
-    output: Option<Output>,
+/// The audio thread's state. Every method takes the time it runs at, so
+/// tests drive it without waiting.
+struct AudioWorker<D: Device> {
+    device: D,
+    output: Option<D::Output>,
     pending: Option<SoundKind>,
     generation: u64,
     last_open: Option<Instant>,
+    /// When the last open failed. Another try waits [`RETRY_GAP`].
+    failed_at: Option<Instant>,
     reopen_at: Option<Instant>,
-    lost: Weak<Sender<AudioCommand>>,
+    /// When the open output closes unless another sound plays first.
+    close_at: Option<Instant>,
 }
 
-impl AudioWorker {
-    fn new(lost: Weak<Sender<AudioCommand>>) -> Self {
+impl<D: Device> AudioWorker<D> {
+    fn new(device: D) -> Self {
         Self {
+            device,
             output: None,
             pending: None,
             generation: 0,
             last_open: None,
+            failed_at: None,
             reopen_at: None,
-            lost,
+            close_at: None,
         }
     }
 
-    fn open(&mut self) -> bool {
+    fn open(&mut self, now: Instant) -> bool {
         self.generation += 1;
-        self.last_open = Some(Instant::now());
+        self.last_open = Some(now);
         self.reopen_at = None;
-        match open_default_output(self.generation, self.lost.clone()) {
-            Ok(stream) => {
-                let config = stream.config();
-                log::info!(
-                    "audio: opened default output ({} Hz, {} ch)",
-                    config.sample_rate(),
-                    config.channel_count()
-                );
-                let mixer = stream.mixer().clone();
-                self.output = Some(Output::new(mixer, stream));
-                if let Some(kind) = self.pending.take()
-                    && let Some(out) = self.output.as_mut()
-                {
-                    out.play(kind);
+        match self.device.open(self.generation) {
+            Ok(output) => {
+                self.output = Some(output);
+                self.failed_at = None;
+                // A reopen after a lost device keeps the idle time it had.
+                self.close_at.get_or_insert(now + IDLE_CLOSE);
+                if let Some(kind) = self.pending.take() {
+                    self.play_now(kind, now);
                 }
                 true
             }
             Err(err) => {
                 log::warn!("audio: failed to open default output: {err}");
                 self.pending = None;
+                self.failed_at = Some(now);
                 false
             }
         }
     }
 
-    fn handle(&mut self, cmd: AudioCommand) {
+    fn play_now(&mut self, kind: SoundKind, now: Instant) {
+        if let Some(out) = self.output.as_mut() {
+            out.play(kind);
+            self.close_at = Some(now + IDLE_CLOSE);
+        }
+    }
+
+    fn handle(&mut self, cmd: AudioCommand, now: Instant) {
         match cmd {
             AudioCommand::Play(kind) => {
                 if self.output.is_none() && self.reopen_at.is_none() {
-                    let can_retry = self.last_open.is_none_or(|at| at.elapsed() >= RETRY_GAP);
-                    if !can_retry || !self.open() {
+                    let can_retry = self
+                        .failed_at
+                        .is_none_or(|at| now.saturating_duration_since(at) >= RETRY_GAP);
+                    if !can_retry || !self.open(now) {
                         return;
                     }
                 }
-                if let Some(out) = self.output.as_mut() {
-                    out.play(kind);
+                if self.output.is_some() {
+                    self.play_now(kind, now);
                 } else {
                     self.pending = Some(kind);
                 }
@@ -170,26 +231,54 @@ impl AudioWorker {
                 }
                 log::warn!("audio: output lost ({error}); reopening default device");
                 self.output = None;
-                let now = Instant::now();
                 self.reopen_at = Some(self.last_open.map_or(now, |at| (at + REOPEN_GAP).max(now)));
             }
         }
     }
 
-    fn reopen_if_due(&mut self) {
+    /// Reopens a lost output that is due, and closes one idle for [`IDLE_CLOSE`].
+    fn poll(&mut self, now: Instant) {
         if let Some(at) = self.reopen_at
-            && Instant::now() >= at
+            && now >= at
         {
-            self.open();
+            // A device that went away after its idle time is not worth
+            // reopening; the next sound opens one.
+            if self.pending.is_some() || self.close_at.is_some_and(|close| now < close) {
+                self.open(now);
+            } else {
+                self.reopen_at = None;
+                self.close_at = None;
+            }
+        }
+        if let Some(at) = self.close_at
+            && now >= at
+            && let Some(out) = self.output.as_mut()
+        {
+            if out.busy() {
+                self.close_at = Some(now + IDLE_CLOSE);
+            } else {
+                self.output = None;
+                self.close_at = None;
+                log::info!("audio: closed idle output");
+            }
+        }
+    }
+
+    /// The next time [`Self::poll`] has work: a reopen, or closing the open output.
+    fn deadline(&self) -> Option<Instant> {
+        let close = self.close_at.filter(|_| self.output.is_some());
+        match (self.reopen_at, close) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 }
 
 fn run_audio_thread(rx: Receiver<AudioCommand>, lost: Weak<Sender<AudioCommand>>) {
-    let mut worker = AudioWorker::new(lost);
+    let mut worker = AudioWorker::new(Rodio { lost });
     // Lazily open on first play so headless/test startup never touches audio hardware unnecessarily.
     loop {
-        let cmd = match worker.reopen_at {
+        let cmd = match worker.deadline() {
             Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -200,10 +289,11 @@ fn run_audio_thread(rx: Receiver<AudioCommand>, lost: Weak<Sender<AudioCommand>>
                 Err(_) => return,
             },
         };
+        let now = Instant::now();
         if let Some(cmd) = cmd {
-            worker.handle(cmd);
+            worker.handle(cmd, now);
         }
-        worker.reopen_if_due();
+        worker.poll(now);
     }
 }
 
@@ -285,6 +375,188 @@ fn synthesize_chime(kind: SoundKind) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct DeviceLog {
+        opens: usize,
+        closes: usize,
+        plays: Vec<SoundKind>,
+        busy: bool,
+        fail: bool,
+    }
+
+    /// A device that records what the worker does with it.
+    struct FakeDevice(Arc<Mutex<DeviceLog>>);
+
+    struct FakeOutput(Arc<Mutex<DeviceLog>>);
+
+    impl Device for FakeDevice {
+        type Output = FakeOutput;
+
+        fn open(&mut self, _generation: u64) -> Result<FakeOutput, String> {
+            let mut log = self.0.lock().unwrap();
+            log.opens += 1;
+            if log.fail {
+                return Err("no device".into());
+            }
+            Ok(FakeOutput(Arc::clone(&self.0)))
+        }
+    }
+
+    impl Playback for FakeOutput {
+        fn play(&mut self, kind: SoundKind) {
+            self.0.lock().unwrap().plays.push(kind);
+        }
+
+        fn busy(&mut self) -> bool {
+            self.0.lock().unwrap().busy
+        }
+    }
+
+    impl Drop for FakeOutput {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().closes += 1;
+        }
+    }
+
+    fn worker() -> (AudioWorker<FakeDevice>, Arc<Mutex<DeviceLog>>) {
+        let log = Arc::new(Mutex::new(DeviceLog::default()));
+        (AudioWorker::new(FakeDevice(Arc::clone(&log))), log)
+    }
+
+    fn counts(log: &Mutex<DeviceLog>) -> (usize, usize, usize) {
+        let log = log.lock().unwrap();
+        (log.opens, log.closes, log.plays.len())
+    }
+
+    #[test]
+    fn the_output_closes_after_idle_and_reopens_on_play() {
+        let (mut worker, log) = worker();
+        let t0 = Instant::now();
+        assert_eq!(worker.deadline(), None, "nothing is open before a sound");
+        worker.handle(AudioCommand::Play(SoundKind::Alert), t0);
+        assert_eq!(
+            counts(&log),
+            (1, 0, 1),
+            "the first sound opens and plays at once"
+        );
+        assert_eq!(worker.deadline(), Some(t0 + IDLE_CLOSE));
+
+        worker.poll(t0 + IDLE_CLOSE - Duration::from_millis(1));
+        assert_eq!(
+            counts(&log),
+            (1, 0, 1),
+            "still open just before the idle time"
+        );
+        worker.poll(t0 + IDLE_CLOSE);
+        assert_eq!(counts(&log), (1, 1, 1), "closed after the idle time");
+        assert_eq!(
+            worker.deadline(),
+            None,
+            "a closed output waits for the next sound"
+        );
+
+        let later = t0 + IDLE_CLOSE + Duration::from_millis(10);
+        worker.handle(AudioCommand::Play(SoundKind::Detected), later);
+        assert_eq!(
+            counts(&log),
+            (2, 1, 2),
+            "the next sound reopens and plays at once"
+        );
+        assert_eq!(
+            log.lock().unwrap().plays,
+            vec![SoundKind::Alert, SoundKind::Detected]
+        );
+        assert_eq!(worker.deadline(), Some(later + IDLE_CLOSE));
+    }
+
+    #[test]
+    fn each_sound_restarts_the_idle_time() {
+        let (mut worker, log) = worker();
+        let t0 = Instant::now();
+        worker.handle(AudioCommand::Play(SoundKind::Alert), t0);
+        let second = t0 + Duration::from_secs(30);
+        worker.handle(AudioCommand::Play(SoundKind::Detected), second);
+        worker.poll(t0 + IDLE_CLOSE);
+        assert_eq!(
+            counts(&log),
+            (1, 0, 2),
+            "one open for both sounds, still open"
+        );
+        worker.poll(second + IDLE_CLOSE);
+        assert_eq!(counts(&log), (1, 1, 2));
+    }
+
+    #[test]
+    fn a_sound_still_playing_keeps_the_output_open() {
+        let (mut worker, log) = worker();
+        let t0 = Instant::now();
+        worker.handle(AudioCommand::Play(SoundKind::Alert), t0);
+        log.lock().unwrap().busy = true;
+        worker.poll(t0 + IDLE_CLOSE);
+        assert_eq!(counts(&log), (1, 0, 1));
+        log.lock().unwrap().busy = false;
+        worker.poll(t0 + IDLE_CLOSE + IDLE_CLOSE);
+        assert_eq!(counts(&log), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_lost_output_reopens_only_while_it_is_in_use() {
+        let (mut worker, log) = worker();
+        let t0 = Instant::now();
+        worker.handle(AudioCommand::Play(SoundKind::Alert), t0);
+        let lost = t0 + Duration::from_millis(100);
+        worker.handle(
+            AudioCommand::OutputLost {
+                generation: 1,
+                error: "unplugged".into(),
+            },
+            lost,
+        );
+        assert_eq!(counts(&log), (1, 1, 1));
+        worker.poll(lost);
+        assert_eq!(counts(&log), (1, 1, 1), "reopening waits out the gap");
+        assert_eq!(worker.deadline(), Some(t0 + REOPEN_GAP));
+        worker.poll(t0 + REOPEN_GAP);
+        assert_eq!(
+            counts(&log),
+            (2, 1, 1),
+            "reopened on the new default device"
+        );
+        worker.poll(t0 + IDLE_CLOSE);
+        assert_eq!(counts(&log), (2, 2, 1), "and closed at the same idle time");
+
+        // Lost again near the end of the idle time: not reopened.
+        worker.handle(AudioCommand::Play(SoundKind::Alert), t0 + IDLE_CLOSE);
+        let late = t0 + IDLE_CLOSE + IDLE_CLOSE - Duration::from_millis(100);
+        worker.handle(
+            AudioCommand::OutputLost {
+                generation: 3,
+                error: "unplugged".into(),
+            },
+            late,
+        );
+        worker.poll(late + REOPEN_GAP);
+        assert_eq!(counts(&log), (3, 3, 2));
+        assert_eq!(worker.deadline(), None);
+    }
+
+    #[test]
+    fn a_failed_open_waits_before_trying_again() {
+        let (mut worker, log) = worker();
+        log.lock().unwrap().fail = true;
+        let t0 = Instant::now();
+        worker.handle(AudioCommand::Play(SoundKind::Alert), t0);
+        worker.handle(
+            AudioCommand::Play(SoundKind::Alert),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(counts(&log), (1, 0, 0));
+        log.lock().unwrap().fail = false;
+        worker.handle(AudioCommand::Play(SoundKind::Alert), t0 + RETRY_GAP);
+        assert_eq!(counts(&log), (2, 0, 1));
+    }
 
     #[test]
     fn synthesized_chimes_are_non_empty_and_bounded() {

@@ -416,23 +416,9 @@ impl Actor {
                 let now = self.clock.now();
                 let mut sta_triggered = false;
                 for trace in traces {
-                    let nslc = trace.nslc.clone();
-                    let accepted = self.store.insert_live(trace, now);
-                    if accepted.is_empty() {
-                        continue;
+                    if self.ingest_live(trace, now) {
+                        sta_triggered = true;
                     }
-                    for piece in &accepted {
-                        let t0 = piece.start;
-                        let t1 = piece.end_exclusive();
-                        self.viewports.note_samples(&nslc, t0, t1);
-                        self.helicorders.note_samples(&nslc, t0, t1);
-                        if self.monitor.observe_live(piece, now) {
-                            sta_triggered = true;
-                        }
-                    }
-                    self.dirty.insert(nslc);
-                    self.coverage_dirty = true;
-                    self.packets.push_back(now);
                 }
                 if sta_triggered {
                     self.pump_monitor();

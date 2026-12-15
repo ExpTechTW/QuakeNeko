@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
-use qn_core::Nslc;
+use qn_core::{Epoch, Nslc, Trace};
 use qn_net::{SeedLinkConfig, SeedLinkEvent};
 
 use crate::sources::{SourceProtocol, normalize_host_key};
@@ -33,26 +33,8 @@ impl Actor {
                 false
             }
             SeedLinkEvent::Data(trace) => {
-                let nslc = trace.nslc.clone();
                 let now = self.clock.now();
-                let accepted = self.store.insert_live(trace, now);
-                if accepted.is_empty() {
-                    return false;
-                }
-                let mut triggered = false;
-                for piece in &accepted {
-                    let t0 = piece.start;
-                    let t1 = piece.end_exclusive();
-                    self.viewports.note_samples(&nslc, t0, t1);
-                    self.helicorders.note_samples(&nslc, t0, t1);
-                    if self.monitor.observe_live(piece, now) {
-                        triggered = true;
-                    }
-                }
-                self.dirty.insert(nslc);
-                self.coverage_dirty = true;
-                self.packets.push_back(now);
-                triggered
+                self.ingest_live(trace, now)
             }
             SeedLinkEvent::Disconnected { reason } => {
                 for idx in indices {
@@ -97,6 +79,36 @@ impl Actor {
                 false
             }
         }
+    }
+
+    /// Stores one live trace and notes the samples it added for the
+    /// viewports, the helicorders and the monitor. Returns `true` when live
+    /// STA/LTA triggered.
+    ///
+    /// The packet does not mark every viewport's coverage: each viewport
+    /// compares the samples and coverage it last drew, so a packet for another
+    /// channel or another time sends no frame. Helicorders still redraw on
+    /// any packet, as they did.
+    pub(super) fn ingest_live(&mut self, trace: Trace, now: Epoch) -> bool {
+        let nslc = trace.nslc.clone();
+        let accepted = self.store.insert_live(trace, now);
+        if accepted.is_empty() {
+            return false;
+        }
+        let mut triggered = false;
+        for piece in &accepted {
+            let t0 = piece.start;
+            let t1 = piece.end_exclusive();
+            self.viewports.note_samples(&nslc, t0, t1);
+            self.helicorders.note_samples(&nslc, t0, t1);
+            if self.monitor.observe_live(piece, now) {
+                triggered = true;
+            }
+        }
+        self.dirty.insert(nslc);
+        self.helicorders.note_coverage();
+        self.packets.push_back(now);
+        triggered
     }
 
     pub(super) fn ensure_host_link(&mut self, host_key: &str, host: &str) {

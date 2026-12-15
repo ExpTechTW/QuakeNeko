@@ -279,10 +279,31 @@ pub fn encode_frame(meta: &FrameMeta, samples: &[f32]) -> Result<Vec<u8>, FrameE
     out.extend_from_slice(&(json.len() as u32).to_le_bytes());
     out.extend_from_slice(&json);
     out.extend(std::iter::repeat_n(0, pad));
-    for sample in samples {
-        out.extend_from_slice(&sample.to_le_bytes());
-    }
+    put_samples(&mut out, samples);
     Ok(out)
+}
+
+/// Appends the samples as the payload stores them: little-endian `f32`, in one copy.
+#[cfg(target_endian = "little")]
+fn put_samples(out: &mut Vec<u8>, samples: &[f32]) {
+    // SAFETY: an `f32` has no padding and every byte of it is initialised, a
+    // `u8` has no alignment requirement and accepts any value, and the slice
+    // covers exactly the `size_of_val(samples)` bytes `samples` owns for the
+    // same lifetime. On a little-endian target these bytes are what
+    // `f32::to_le_bytes` writes for each sample.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            samples.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(samples),
+        )
+    };
+    out.extend_from_slice(bytes);
+}
+
+/// Appends the samples as the payload stores them: little-endian `f32`.
+#[cfg(not(target_endian = "little"))]
+fn put_samples(out: &mut Vec<u8>, samples: &[f32]) {
+    out.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
 }
 
 /// Read only the `viewport` field from a version-1 frame header without
@@ -414,6 +435,28 @@ mod tests {
             "/tests/fixtures/frame_v1.bin"
         ));
         assert_eq!(bytes.as_slice(), stored.as_slice());
+    }
+
+    #[test]
+    fn payload_is_each_sample_little_endian() {
+        let (mut meta, _) = canonical();
+        let samples = vec![
+            f32::NAN,
+            f32::from_bits(0x7fc0_1234),
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE / 8.0,
+            f32::MAX,
+            -1.5e-7,
+        ];
+        meta.rows[0].count = samples.len() / 2;
+        let bytes = encode_frame(&meta, &samples).unwrap();
+        let expected: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(&bytes[bytes.len() - expected.len()..], expected.as_slice());
+        let (_, back) = decode_frame(&bytes).unwrap();
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&back), bits(&samples));
     }
 
     #[test]

@@ -10,18 +10,38 @@
 //! Z, N and E components over the view, shortened to the newest 300 s. The
 //! display filter applies to all row kinds.
 
-use qn_core::{Epoch, Nslc, TraceBuffer};
+use std::hash::{Hash, Hasher};
+
+use qn_core::{Epoch, Nslc, Trace, TraceBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::FreqTick;
 use crate::pyramid::{ColumnGrid, EnvelopeCache, MinMaxPyramid, RangeStats};
 use crate::scale::{AmplitudeScale, AmplitudeTransform, HeldRange, ScaleInputs};
 use crate::spectro::{PayloadChoice, SpectroCache};
-use crate::store::{ChannelStore, VisibleWindow};
+use crate::store::{ChannelStore, CoverageSpan, VisibleWindow};
 use crate::time_axis::{DisplayTz, TickConfig, TimeView, ViewLimits, time_ticks};
 
 /// Relative step of the column-width ladder (one 48th of an octave, about 1.5%).
 const DT_LADDER: f64 = std::f64::consts::LN_2 / 48.0;
+
+/// Seconds added on each side of the samples a row read, on top of two columns
+/// and two samples, before new or removed samples are compared with them. It
+/// covers the half-sample tolerance of inserts, the column after an insert that
+/// [`EnvelopeCache`] also refreshes, and the 1 s drift a spectra or
+/// particle-motion row reuses its last result across.
+const DEPS_MARGIN_S: f64 = 2.0;
+
+/// How often an idle viewport compares its rows' coverage with the last frame
+/// when no packet arrived for them. Coverage also changes with time alone (a
+/// recent empty answer stops showing as loading), which needs no finer step.
+const COVERAGE_RECHECK_S: f64 = 1.0;
+
+/// Smallest right margin of a live frame, in seconds. See [`live_right_margin_s`].
+const LIVE_MARGIN_MIN_S: f64 = 2.0;
+
+/// Right margin of a live frame as a share of the span. See [`live_right_margin_s`].
+const LIVE_MARGIN_SHARE: f64 = 0.05;
 
 /// Viewport identifier. The same string is the [`VisibleWindow::viewer`].
 pub type ViewportId = String;
@@ -549,6 +569,9 @@ pub(crate) struct RowDraw {
     pub easing: bool,
     pub spectro: Option<SpectroDraw>,
     pub xy: Option<XyDraw>,
+    /// Time range of the samples this draw read (the display filter's settle
+    /// time is added by the caller).
+    pub deps: (Epoch, Epoch),
 }
 
 /// Spectra or particle-motion polyline for one row.
@@ -585,6 +608,8 @@ struct FilteredCache {
     dt: f64,
     pk0: i64,
     pk1: i64,
+    /// The time window the samples were filtered over, before the settle time.
+    window: TimeView,
     polyline: bool,
     lo_hi: Vec<(i64, f32, f32)>,
     points: Vec<(f64, f32)>,
@@ -612,6 +637,18 @@ struct RowCache {
     spectro_window_s: f64,
     spectro: SpectroCache,
     xy: crate::xy::XyCache,
+    /// What the last draw read. `None` until the row is drawn.
+    deps: Option<RowDeps>,
+}
+
+/// The samples a row's last draw read: `[t0, t1]` of the buffers it watches.
+/// New or removed samples outside that range leave its frame as it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowDeps {
+    t0: Epoch,
+    t1: Epoch,
+    /// [`samples_key`] over `[t0, t1]` at that draw.
+    key: u64,
 }
 
 impl RowCache {
@@ -627,6 +664,7 @@ impl RowCache {
             spectro_window_s: row.effective_spectro_window_s(),
             spectro: SpectroCache::new(),
             xy: crate::xy::XyCache::new(),
+            deps: None,
         }
     }
 }
@@ -643,6 +681,10 @@ struct Slot {
     easing: bool,
     /// Filter problems already reported for the current filter.
     filter_reported: std::collections::BTreeSet<String>,
+    /// Coverage of each row in the last frame sent, in row order.
+    emitted_coverage: Vec<Vec<CoverageSpan>>,
+    /// When `emitted_coverage` was last compared with the store's.
+    coverage_checked: Option<Epoch>,
 }
 
 /// The viewports the engine is tracking. The actor is the only writer.
@@ -715,6 +757,8 @@ impl Viewports {
                 pending_emit: false,
                 easing: false,
                 filter_reported: std::collections::BTreeSet::new(),
+                emitted_coverage: Vec::new(),
+                coverage_checked: None,
             });
         }
         true
@@ -797,11 +841,12 @@ impl Viewports {
         slot.dt = Some(dt);
         let grid = ColumnGrid::new(dt);
         let (vk0, vk1) = view_columns(grid, view);
-        let (pk0, pk1) = padded_columns(vk0, vk1);
+        let (pad, pk0, pk1) = padding(slot.spec.window, view, dt, vk0, vk1);
         let geom = DrawGeom {
             grid,
             dt,
             view,
+            pad,
             now,
             vk0,
             vk1,
@@ -828,10 +873,10 @@ impl Viewports {
                 &mut slot.filter_reported,
                 problems,
             );
-            rows.push(match row.kind {
-                RowKind::Wave => draw_row(row, buf, &geom, &ranges, band),
-                RowKind::Spectrogram => draw_spectro(row, buf, view, now, &ranges, band),
-                RowKind::Spectra => draw_spectra(row, buf, view, samples_changed, band),
+            let (drawn, used_band) = match row.kind {
+                RowKind::Wave => (draw_row(row, buf, &geom, &ranges, band), band),
+                RowKind::Spectrogram => (draw_spectro(row, buf, view, now, &ranges, band), band),
+                RowKind::Spectra => (draw_spectra(row, buf, view, samples_changed, band), band),
                 RowKind::ParticleMotion => {
                     let names =
                         crate::xy::components(&row.nslc, |nslc| store.buffer(nslc).is_some());
@@ -849,9 +894,14 @@ impl Viewports {
                         &mut slot.filter_reported,
                         problems,
                     );
-                    draw_particle(row, &names, &bufs, view, samples_changed, pm_band)
+                    (
+                        draw_particle(row, &names, &bufs, view, samples_changed, pm_band),
+                        pm_band,
+                    )
                 }
-            });
+            };
+            row.deps = Some(row_deps(row, &drawn, buf, used_band, store));
+            rows.push(drawn);
         }
         let axis_px = slot.spec.display.axis_px_width;
         let ticks = axis_ticks(
@@ -904,17 +954,26 @@ impl Viewports {
         now: Epoch,
         overlay: &crate::event::FrameOverlay,
     ) -> Vec<Vec<u8>> {
-        if !now.is_finite() || self.slots.is_empty() {
+        if !now.is_finite() {
+            return Vec::new();
+        }
+        if self.slots.is_empty() {
+            // No cache to refresh, and a new viewport draws from scratch.
+            self.pending.clear();
             return Vec::new();
         }
         let coverage = self.coverage_pending;
         let event = self.event_pending;
+        let pending = &self.pending;
         let easing_only: Vec<Option<bool>> = self
             .slots
-            .iter()
-            .map(|slot| slot_reason(slot, &self.pending, coverage, event, now, store))
+            .iter_mut()
+            .map(|slot| slot_reason(slot, pending, coverage, event, now, store))
             .collect();
         if easing_only.iter().all(Option::is_none) {
+            // Every slot checked these ranges against the samples it last
+            // read and none of them overlap, so no cache needs them later.
+            self.pending.clear();
             return Vec::new();
         }
         let pending = std::mem::take(&mut self.pending);
@@ -938,11 +997,14 @@ impl Viewports {
                 continue;
             }
             let defer_payload = assign_payloads(slot, &mut draw, now);
-            let bytes = encode_draw(&draw, store, now, overlay);
+            let coverage = draw_coverage(&draw, store, now);
+            let bytes = encode_draw(&draw, &coverage, store, now, overlay);
             slot.last_emit = Some(now);
             slot.pending_emit = defer_payload;
             slot.spec_dirty = false;
             slot.emitted_view = Some(draw.view);
+            slot.emitted_coverage = coverage;
+            slot.coverage_checked = Some(now);
             out.push(bytes);
         }
         out
@@ -964,8 +1026,14 @@ fn window_jumped(slot: &Slot, next: TimeWindow) -> bool {
 const FRAME_MIN_DT: f64 = 1.0 / 30.0;
 const EASE_MIN_DT: f64 = 0.25;
 
+/// Why `slot` needs a frame: `Some(false)` for a change on screen, `Some(true)`
+/// when only the auto-scale is easing, `None` when its last frame still holds.
+///
+/// A row's samples count as changed only inside the range its last draw read
+/// (see [`RowDeps`]), and its coverage only inside the view, so packets for
+/// other times or other channels leave an idle window alone.
 fn slot_reason(
-    slot: &Slot,
+    slot: &mut Slot,
     pending: &[(Nslc, Epoch, Epoch)],
     coverage: bool,
     event: bool,
@@ -973,23 +1041,18 @@ fn slot_reason(
     store: &ChannelStore,
 ) -> Option<bool> {
     let view = resolve_window(slot.spec.window, now)?;
-    let data = pending.iter().any(|(nslc, _, _)| {
-        slot.spec
-            .rows
-            .iter()
-            .any(|row| row_watches(row.kind, &row.nslc, nslc))
-    });
     let moved = match slot.emitted_view {
         None => true,
         Some(prev) => (prev.t0 - view.t0).abs() > 1e-6 || (prev.t1 - view.t1).abs() > 1e-6,
     };
     let hard = slot.spec_dirty
         || slot.pending_emit
-        || data
         || coverage
         || event
         || moved
-        || columns_missing(slot, view, store);
+        || samples_changed(slot, pending, store)
+        || columns_missing(slot, view, store)
+        || (coverage_due(slot, pending, now) && coverage_changed(slot, view, now, store));
     if hard {
         Some(false)
     } else if slot.easing || slot.rows.iter().any(|row| row.held.wants_ease(now)) {
@@ -997,6 +1060,156 @@ fn slot_reason(
     } else {
         None
     }
+}
+
+/// Whether any row's samples changed inside the range its last draw read:
+/// a noted insert overlaps it, or its [`samples_key`] moved (a removal, or a
+/// buffer that appeared). A filtered row whose buffer changed only elsewhere
+/// keeps its cached columns: its version is moved up to the buffer's.
+fn samples_changed(
+    slot: &mut Slot,
+    pending: &[(Nslc, Epoch, Epoch)],
+    store: &ChannelStore,
+) -> bool {
+    let mut changed = false;
+    for row in &mut slot.rows {
+        let Some(deps) = row.deps else {
+            changed = true;
+            continue;
+        };
+        let noted = pending.iter().any(|(nslc, a, b)| {
+            row_watches(row.kind, &row.nslc, nslc) && *a <= deps.t1 && *b >= deps.t0
+        });
+        if noted || samples_key(store, row.kind, &row.nslc, deps.t0, deps.t1) != deps.key {
+            changed = true;
+            continue;
+        }
+        if let (Some(cache), Some(buf)) = (row.filtered.as_mut(), store.buffer(&row.nslc)) {
+            cache.version = buf.version();
+        }
+    }
+    changed
+}
+
+/// Whether to compare coverage on this check: a packet arrived for one of the
+/// slot's rows (it may end a tail or a gap), or [`COVERAGE_RECHECK_S`] passed.
+/// Archive answers and visibility changes mark coverage for every viewport.
+fn coverage_due(slot: &Slot, pending: &[(Nslc, Epoch, Epoch)], now: Epoch) -> bool {
+    let timed = slot
+        .coverage_checked
+        .is_none_or(|at| now < at || now - at >= COVERAGE_RECHECK_S);
+    timed
+        || pending.iter().any(|(nslc, _, _)| {
+            slot.rows
+                .iter()
+                .any(|row| row_watches(row.kind, &row.nslc, nslc))
+        })
+}
+
+/// Whether a row's coverage over the view differs from the last frame's. The
+/// archive ledger and time itself change it (a near-now empty answer turns
+/// from loading to empty), not only samples.
+fn coverage_changed(slot: &mut Slot, view: TimeView, now: Epoch, store: &ChannelStore) -> bool {
+    slot.coverage_checked = Some(now);
+    slot.emitted_coverage.len() != slot.rows.len()
+        || slot
+            .rows
+            .iter()
+            .zip(&slot.emitted_coverage)
+            .any(|(row, sent)| store.coverage(&row.nslc, view.t0, view.t1, now) != *sent)
+}
+
+/// Each row's coverage over the drawn view, as the frame carries it.
+fn draw_coverage(draw: &ViewportDraw, store: &ChannelStore, now: Epoch) -> Vec<Vec<CoverageSpan>> {
+    draw.rows
+        .iter()
+        .map(|row| store.coverage(&row.nslc, draw.view.t0, draw.view.t1, now))
+        .collect()
+}
+
+/// What `row`'s draw read, widened by [`DEPS_MARGIN_S`], two columns, two
+/// samples and the display filter's settle time on both sides.
+fn row_deps(
+    row: &RowCache,
+    drawn: &RowDraw,
+    buf: Option<&TraceBuffer>,
+    band: Option<DisplayBand>,
+    store: &ChannelStore,
+) -> RowDeps {
+    let rate = buf
+        .and_then(TraceBuffer::rate)
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .unwrap_or(1.0);
+    let settle = band.map_or(0.0, |band| filter_settle_s(band.band));
+    let column = if drawn.dt.is_finite() {
+        drawn.dt.max(0.0)
+    } else {
+        0.0
+    };
+    let widen = DEPS_MARGIN_S + 2.0 * column + (2.0 / rate).min(60.0) + settle;
+    let (t0, t1) = (drawn.deps.0 - widen, drawn.deps.1 + widen);
+    RowDeps {
+        t0,
+        t1,
+        key: samples_key(store, row.kind, &row.nslc, t0, t1),
+    }
+}
+
+/// Fingerprint of what the buffers `kind` and `nslc` read hold over `[t0, t1]`
+/// (a particle-motion row reads every component it may use).
+fn samples_key(store: &ChannelStore, kind: RowKind, nslc: &Nslc, t0: Epoch, t1: Epoch) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match kind {
+        RowKind::ParticleMotion => {
+            for name in crate::xy::candidates(nslc) {
+                hash_samples(store.buffer(&name), t0, t1, &mut hasher);
+            }
+        }
+        _ => hash_samples(store.buffer(nslc), t0, t1, &mut hasher),
+    }
+    hasher.finish()
+}
+
+/// Feeds `hasher` whether `buf` exists, its newest rate (a frame reports it),
+/// and for each segment overlapping `[t0, t1]` its rate, the time of its first
+/// sample in range (to the microsecond) and how many samples fall in range.
+/// Samples are never rewritten in place: an insert only fills empty time and
+/// a removal drops samples, so the same fingerprint means the same samples.
+fn hash_samples(buf: Option<&TraceBuffer>, t0: Epoch, t1: Epoch, hasher: &mut impl Hasher) {
+    let Some(buf) = buf else {
+        0u8.hash(hasher);
+        return;
+    };
+    1u8.hash(hasher);
+    buf.rate().map(f64::to_bits).hash(hasher);
+    let segments = buf.segments();
+    let first = segments.partition_point(|seg| seg.end_exclusive() < t0);
+    for seg in &segments[first..] {
+        if seg.start > t1 {
+            break;
+        }
+        let Some((i0, i1)) = samples_within(seg, t0, t1) else {
+            continue;
+        };
+        seg.rate.to_bits().hash(hasher);
+        ((seg.time_at(i0) * 1e6).round() as i64).hash(hasher);
+        (i1 - i0).hash(hasher);
+    }
+}
+
+/// Indices `i0..i1` of the samples of `seg` at times within `[t0, t1]`, or
+/// `None` when there are none.
+fn samples_within(seg: &Trace, t0: Epoch, t1: Epoch) -> Option<(usize, usize)> {
+    if seg.is_empty() || !(seg.rate.is_finite() && seg.rate > 0.0) {
+        return None;
+    }
+    let len = seg.len() as f64;
+    let a = ((t0 - seg.start) * seg.rate).ceil().clamp(0.0, len);
+    let b = (((t1 - seg.start) * seg.rate).floor() + 1.0).clamp(0.0, len);
+    if !(a.is_finite() && b.is_finite()) || b <= a {
+        return None;
+    }
+    Some((a as usize, b as usize))
 }
 
 fn columns_missing(slot: &Slot, view: TimeView, store: &ChannelStore) -> bool {
@@ -1017,8 +1230,11 @@ fn columns_missing(slot: &Slot, view: TimeView, store: &ChannelStore) -> bool {
         let Some(buf) = store.buffer(&row.nslc) else {
             return false;
         };
-        if let Some(rate) = buf.rate()
-            && let Ok(Some(band)) = filter.display_band(rate, allow_zero_phase)
+        // The band the draw used: `checked_band` reads a buffer with no
+        // samples, and so no rate, as NaN Hz.
+        if filter != WaveFilter::None
+            && let Ok(Some(band)) =
+                filter.display_band(buf.rate().unwrap_or(f64::NAN), allow_zero_phase)
         {
             return !row
                 .filtered
@@ -1071,6 +1287,7 @@ fn emit_due(slot: &Slot, now: Epoch, easing_only: bool) -> bool {
 
 fn encode_draw(
     draw: &ViewportDraw,
+    coverage: &[Vec<CoverageSpan>],
     store: &ChannelStore,
     now: Epoch,
     overlay: &crate::event::FrameOverlay,
@@ -1092,11 +1309,13 @@ fn encode_draw(
         .unwrap_or(0);
     let mut samples = Vec::new();
     let mut rows = Vec::with_capacity(draw.rows.len());
-    for row in &draw.rows {
+    for (index, row) in draw.rows.iter().enumerate() {
         let buf = store.buffer(&row.nslc);
-        let coverage = store
-            .coverage(&row.nslc, draw.view.t0, draw.view.t1, now)
-            .into_iter()
+        let coverage = coverage
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
             .map(|span| crate::frame::SpanMeta {
                 state: crate::frame::coverage_name(span.state).to_string(),
                 t0: span.t0,
@@ -1205,6 +1424,8 @@ struct DrawGeom {
     grid: ColumnGrid,
     dt: f64,
     view: TimeView,
+    /// The time drawn around the view: [`padding`].
+    pad: TimeView,
     now: Epoch,
     vk0: i64,
     vk1: i64,
@@ -1220,7 +1441,7 @@ fn draw_row(
     band: Option<DisplayBand>,
 ) -> RowDraw {
     let Some(buf) = buf else {
-        return empty_row(&row.nslc, geom.dt, geom.pk0);
+        return empty_row(&row.nslc, geom.dt, geom.pk0, geom.pad);
     };
     if let Some(band) = band {
         return draw_filtered(row, buf, geom, band);
@@ -1243,7 +1464,7 @@ fn draw_row(
     };
     let (lo_hi, recomputed) = {
         let Some(pyramid_view) = pyramid.view(buf) else {
-            return empty_row(nslc, geom.dt, geom.pk0);
+            return empty_row(nslc, geom.dt, geom.pk0, geom.pad);
         };
         let lo_hi = {
             let cols = if ranges.is_empty() {
@@ -1264,10 +1485,14 @@ fn draw_row(
     let (y_min, y_max, easing) = held_scale(held, last_half, stats, geom.now);
     let k0 = lo_hi.first().map(|(k, _, _)| *k).unwrap_or(query.0);
     let points = if polyline {
-        polyline_points(buf, pad_time(geom.view))
+        polyline_points(buf, geom.pad)
     } else {
         Vec::new()
     };
+    let deps = (
+        geom.pad.t0.min(geom.grid.start(query.0)),
+        geom.pad.t1.max(geom.grid.start(query.1)),
+    );
     RowDraw {
         nslc: nslc.clone(),
         mode: if polyline {
@@ -1285,6 +1510,7 @@ fn draw_row(
         easing,
         spectro: None,
         xy: None,
+        deps,
     }
 }
 
@@ -1309,7 +1535,7 @@ fn draw_filtered(
     let recomputed = if cache_hit {
         0
     } else {
-        let window = pad_time(geom.view);
+        let window = geom.pad;
         let points = filtered_points(buf, window.t0, window.t1, band);
         let rate = buf.rate().unwrap_or(1.0);
         let polyline = geom.dt * rate < 1.0;
@@ -1372,6 +1598,7 @@ fn draw_filtered(
             dt: geom.dt,
             pk0: geom.pk0,
             pk1: geom.pk1,
+            window,
             polyline,
             lo_hi,
             points: line,
@@ -1424,6 +1651,19 @@ fn draw_filtered(
         .first()
         .map(|(k, _, _)| *k)
         .unwrap_or(cached.pk0);
+    let grid = ColumnGrid::new(cached.dt);
+    let deps = (
+        cached
+            .window
+            .t0
+            .min(grid.start(cached.pk0))
+            .min(geom.pad.t0),
+        cached
+            .window
+            .t1
+            .max(grid.start(cached.pk1))
+            .max(geom.pad.t1),
+    );
     RowDraw {
         nslc: row.nslc.clone(),
         mode: if cached.polyline {
@@ -1441,6 +1681,7 @@ fn draw_filtered(
         easing,
         spectro: None,
         xy: None,
+        deps,
     }
 }
 
@@ -1564,7 +1805,7 @@ fn axis_ticks(view: TimeView, px_width: f32, utc_offset_secs: i32, now: Epoch) -
         .collect()
 }
 
-fn empty_row(nslc: &Nslc, dt: f64, k0: i64) -> RowDraw {
+fn empty_row(nslc: &Nslc, dt: f64, k0: i64, pad: TimeView) -> RowDraw {
     RowDraw {
         nslc: nslc.clone(),
         mode: DrawMode::Columns,
@@ -1578,6 +1819,7 @@ fn empty_row(nslc: &Nslc, dt: f64, k0: i64) -> RowDraw {
         easing: false,
         spectro: None,
         xy: None,
+        deps: (pad.t0, pad.t1),
     }
 }
 
@@ -1589,15 +1831,22 @@ fn draw_spectro(
     ranges: &[(Epoch, Epoch)],
     band: Option<DisplayBand>,
 ) -> RowDraw {
+    let reach = spectro_reach_s(row.spectro_window_s);
     let Some(buf) = buf.filter(|buf| {
         buf.rate()
             .is_some_and(|rate| rate.is_finite() && rate > 0.0)
     }) else {
-        return empty_spectro(&row.nslc, view);
+        return empty_spectro(&row.nslc, view, reach);
     };
     let grid = row
         .spectro
         .update_filtered(buf, view, now, ranges, band, row.spectro_window_s);
+    let (mut a, mut b) = (view.t0, view.t1);
+    if grid.dt.is_finite() && grid.dt > 0.0 {
+        a = a.min(grid.k0 as f64 * grid.dt);
+        b = b.max((grid.k0 + i64::from(grid.cols)) as f64 * grid.dt);
+    }
+    let deps = (a - reach, b + reach);
     RowDraw {
         nslc: row.nslc.clone(),
         mode: DrawMode::Spectrogram,
@@ -1624,10 +1873,18 @@ fn draw_spectro(
             has_payload: false,
         }),
         xy: None,
+        deps,
     }
 }
 
-fn empty_spectro(nslc: &Nslc, view: TimeView) -> RowDraw {
+/// Seconds a spectrogram column's FFT window may reach past the column, and
+/// more: the cache recomputes columns whose window touches new samples.
+fn spectro_reach_s(window_s: f64) -> f64 {
+    let window = if window_s.is_finite() { window_s } else { 0.0 };
+    4.0 * window.max(8.0)
+}
+
+fn empty_spectro(nslc: &Nslc, view: TimeView, reach: f64) -> RowDraw {
     let dt = crate::spectro::spectro_dt(view.span(), 0.0);
     RowDraw {
         nslc: nslc.clone(),
@@ -1655,6 +1912,7 @@ fn empty_spectro(nslc: &Nslc, view: TimeView) -> RowDraw {
             has_payload: false,
         }),
         xy: None,
+        deps: (view.t0 - reach, view.t1 + reach),
     }
 }
 
@@ -1751,10 +2009,44 @@ fn view_columns(grid: ColumnGrid, view: TimeView) -> (i64, i64) {
     (k0, k1)
 }
 
-/// One extra screen of columns on each side of the view.
-fn padded_columns(k0: i64, k1: i64) -> (i64, i64) {
-    let n = (k1 - k0).max(1);
-    (k0.saturating_sub(n), k1.saturating_add(n))
+/// The columns `[pk0, pk1)` and the time drawn around a view whose columns
+/// are `[vk0, vk1)`: one extra screen on each side, except right of a live
+/// view. That side is the future, where the page only scrolls into the time
+/// that passes before the next frame, so it gets [`live_right_margin_s`].
+fn padding(
+    window: TimeWindow,
+    view: TimeView,
+    dt: f64,
+    vk0: i64,
+    vk1: i64,
+) -> (TimeView, i64, i64) {
+    let n = (vk1 - vk0).max(1);
+    let pk0 = vk0.saturating_sub(n);
+    let mut pad = pad_time(view);
+    let right = match window {
+        TimeWindow::Live { .. } => {
+            let margin = live_right_margin_s(view.span());
+            pad.t1 = view.t1 + margin;
+            let cols = (margin / dt).ceil();
+            if cols.is_finite() && cols >= 1.0 {
+                (cols as i64).min(n)
+            } else {
+                1
+            }
+        }
+        TimeWindow::Fixed { .. } => n,
+    };
+    (pad, pk0, vk1.saturating_add(right))
+}
+
+/// Seconds of columns kept right of a live view's `now`: 5% of the span and
+/// at least 2 s, never more than the span. Frames come every tick (200 ms),
+/// so the page scrolls far less than this before the next one replaces it.
+fn live_right_margin_s(span: f64) -> f64 {
+    if !(span.is_finite() && span > 0.0) {
+        return LIVE_MARGIN_MIN_S;
+    }
+    (LIVE_MARGIN_SHARE * span).max(LIVE_MARGIN_MIN_S).min(span)
 }
 
 fn pad_time(view: TimeView) -> TimeView {
@@ -1809,7 +2101,7 @@ fn draw_spectra(
     band: Option<DisplayBand>,
 ) -> RowDraw {
     let prepared = row.xy.spectra_filtered(buf, view, samples_changed, band);
-    xy_row(&row.nslc, prepared)
+    xy_row(&row.nslc, prepared, view)
 }
 
 fn draw_particle(
@@ -1823,10 +2115,12 @@ fn draw_particle(
     let prepared = row
         .xy
         .particle_filtered(names, bufs, view, samples_changed, band);
-    xy_row(&row.nslc, prepared)
+    xy_row(&row.nslc, prepared, view)
 }
 
-fn xy_row(nslc: &Nslc, prepared: crate::xy::XyPrepared) -> RowDraw {
+/// `view` is what the row reads: spectra use all of it, particle motion its
+/// newest part.
+fn xy_row(nslc: &Nslc, prepared: crate::xy::XyPrepared, view: TimeView) -> RowDraw {
     RowDraw {
         nslc: nslc.clone(),
         mode: DrawMode::Xy,
@@ -1843,6 +2137,7 @@ fn xy_row(nslc: &Nslc, prepared: crate::xy::XyPrepared) -> RowDraw {
             meta: prepared.meta,
             points: prepared.points,
         }),
+        deps: (view.t0, view.t1),
     }
 }
 
@@ -2264,6 +2559,7 @@ mod tests {
             grid: crate::pyramid::ColumnGrid::new(dt),
             dt,
             view,
+            pad: super::pad_time(view),
             now: 10_000.0,
             vk0: k0,
             vk1: k1,
@@ -3229,6 +3525,344 @@ mod tests {
         );
     }
 
+    const BP1_10_ZERO_PHASE: WaveFilter = WaveFilter::Bandpass {
+        low_hz: 1.0,
+        high_hz: 10.0,
+        order: WAVE_FILTER_ORDER,
+        zero_phase: true,
+    };
+
+    fn no_overlay() -> crate::event::FrameOverlay {
+        crate::event::FrameOverlay::default()
+    }
+
+    fn noise(seed: u64, n: usize) -> Vec<f32> {
+        let mut rng = Rng(seed);
+        (0..n).map(|_| (rng.f() * 2.0 - 1.0) as f32).collect()
+    }
+
+    /// One fixed wave row over `[0, 50]` (frame columns about `[-51, 101]`)
+    /// with 20 Hz samples over `[0, 100)`, after its first frame. Returns the
+    /// clock reading for the next poll.
+    fn idle_fixed_row(filter: WaveFilter) -> (ChannelStore, Viewports, f64) {
+        let mut store = ChannelStore::new();
+        put(&mut store, 0.0, 20.0, noise(5, 2_000));
+        let mut spec = one_row(TimeWindow::Fixed { t0: 0.0, t1: 50.0 }, 100.0);
+        spec.display.filter = filter;
+        let mut ports = Viewports::default();
+        ports.set(spec);
+        let now = 10_000.0;
+        assert_eq!(ports.poll_frames(&store, now, &no_overlay()).len(), 1);
+        assert!(
+            ports
+                .poll_frames(&store, now + 0.2, &no_overlay())
+                .is_empty(),
+            "{filter:?}: idle"
+        );
+        (store, ports, now + 0.4)
+    }
+
+    #[test]
+    fn packets_outside_a_fixed_window_send_no_frame() {
+        for filter in [WaveFilter::None, BP1_10, BP1_10_ZERO_PHASE] {
+            let (mut store, mut ports, mut now) = idle_fixed_row(filter);
+            // Live packets keep coming on the row's own channel, long after
+            // the window, its margin and the filter's settle time.
+            for i in 0..5 {
+                let start = 5_000.0 + 2.0 * f64::from(i);
+                put(&mut store, start, 20.0, vec![3.0; 40]);
+                ports.note_samples(&nslc("BHZ"), start, start + 2.0);
+                assert!(
+                    ports.poll_frames(&store, now, &no_overlay()).is_empty(),
+                    "{filter:?}: packet at {start}"
+                );
+                now += 0.2;
+            }
+            // A packet on a channel no row shows.
+            store.insert_live(
+                qn_core::Trace::new(nslc("BHE"), 20.0, 20.0, vec![1.0; 40]),
+                10_000.0,
+            );
+            ports.note_samples(&nslc("BHE"), 20.0, 22.0);
+            assert!(
+                ports.poll_frames(&store, now, &no_overlay()).is_empty(),
+                "{filter:?}: another channel"
+            );
+            // Samples the store already holds change nothing and are not noted.
+            put(&mut store, 10.0, 20.0, vec![9.0; 40]);
+            assert!(
+                ports
+                    .poll_frames(&store, now + 0.2, &no_overlay())
+                    .is_empty(),
+                "{filter:?}: a repeated packet"
+            );
+            // The idle row still answers a real change at once.
+            ports.note_event();
+            assert_eq!(
+                ports.poll_frames(&store, now + 0.4, &no_overlay()).len(),
+                1,
+                "{filter:?}: picks changed"
+            );
+        }
+    }
+
+    #[test]
+    fn samples_inside_a_fixed_window_send_a_frame() {
+        for filter in [WaveFilter::None, BP1_10, BP1_10_ZERO_PHASE] {
+            // A hole over [20, 30) inside the window [0, 50].
+            let mut store = ChannelStore::new();
+            put(&mut store, 0.0, 20.0, noise(1, 400));
+            put(&mut store, 30.0, 20.0, noise(2, 1_400));
+            let mut spec = one_row(TimeWindow::Fixed { t0: 0.0, t1: 50.0 }, 100.0);
+            spec.display.filter = filter;
+            let mut ports = Viewports::default();
+            ports.set(spec);
+            let now = 10_000.0;
+            let first = ports.poll_frames(&store, now, &no_overlay());
+            assert_eq!(first.len(), 1);
+            let (meta, _) = crate::frame::decode_frame(&first[0]).unwrap();
+            assert!(
+                meta.rows[0].coverage.iter().any(|s| s.state != "held"),
+                "{filter:?}: the hole shows"
+            );
+            assert!(
+                ports
+                    .poll_frames(&store, now + 0.2, &no_overlay())
+                    .is_empty()
+            );
+
+            // An archive reply fills the hole.
+            put(&mut store, 20.0, 20.0, noise(3, 200));
+            ports.note_samples(&nslc("BHZ"), 20.0, 30.0);
+            let filled = ports.poll_frames(&store, now + 0.4, &no_overlay());
+            assert_eq!(filled.len(), 1, "{filter:?}");
+            let (meta, samples) = crate::frame::decode_frame(&filled[0]).unwrap();
+            assert!(
+                meta.rows[0].coverage.iter().all(|s| s.state == "held"),
+                "{filter:?}: {:?}",
+                meta.rows[0].coverage
+            );
+            let k = ((25.0 / meta.dt).floor() as i64 - meta.k0) as usize;
+            assert!(samples[2 * k].is_finite(), "{filter:?}: column at 25 s");
+        }
+    }
+
+    #[test]
+    fn samples_inside_the_zero_phase_settle_time_send_a_frame() {
+        // Samples over [0, 105); the frame's columns end near 101 s.
+        let mut store = ChannelStore::new();
+        put(&mut store, 0.0, 20.0, noise(8, 2_100));
+        let mut spec = one_row(TimeWindow::Fixed { t0: 0.0, t1: 50.0 }, 100.0);
+        spec.display.filter = BP1_10_ZERO_PHASE;
+        let mut ports = Viewports::default();
+        ports.set(spec);
+        let now = 10_000.0;
+        let first = ports.poll_frames(&store, now, &no_overlay());
+        let (meta, before) = crate::frame::decode_frame(&first[0]).unwrap();
+        let end = (meta.k0 + meta.rows[0].count as i64) as f64 * meta.dt;
+        assert!(end < 104.0, "columns end at {end}");
+
+        // More samples at [105, 108): past every column, but the backward
+        // pass of the zero-phase filter now starts from 108 s.
+        put(&mut store, 105.0, 20.0, noise(9, 60));
+        ports.note_samples(&nslc("BHZ"), 105.0, 108.0);
+        let next = ports.poll_frames(&store, now + 0.2, &no_overlay());
+        assert_eq!(next.len(), 1, "a change inside the settle time is sent");
+        let (meta2, after) = crate::frame::decode_frame(&next[0]).unwrap();
+        assert_eq!(meta2.k0, meta.k0);
+        assert!(
+            before.iter().zip(&after).any(|(a, b)| !eq_sample(*a, *b)),
+            "the filtered columns moved"
+        );
+
+        // The same packet leaves an unfiltered row alone: it is past its columns.
+        let (mut store, mut ports, now) = idle_fixed_row(WaveFilter::None);
+        put(&mut store, 110.0, 20.0, noise(9, 60));
+        ports.note_samples(&nslc("BHZ"), 110.0, 113.0);
+        assert!(ports.poll_frames(&store, now, &no_overlay()).is_empty());
+    }
+
+    #[test]
+    fn samples_removed_from_a_fixed_frame_send_a_frame() {
+        let (mut store, mut ports, now) = idle_fixed_row(WaveFilter::None);
+        // Only the view itself is protected, so eviction takes the samples
+        // the right margin's columns showed. Nothing is noted for a removal.
+        store.set_visible(vec![VisibleWindow {
+            viewer: "main".into(),
+            nslc: nslc("BHZ"),
+            t0: 0.0,
+            t1: 50.0,
+        }]);
+        store.evict(0, now);
+        let end = store
+            .buffer(&nslc("BHZ"))
+            .and_then(TraceBuffer::end)
+            .unwrap();
+        assert!(end < 51.0, "samples end at {end}");
+        let frames = ports.poll_frames(&store, now, &no_overlay());
+        assert_eq!(frames.len(), 1);
+        let (meta, samples) = crate::frame::decode_frame(&frames[0]).unwrap();
+        let k = ((75.0 / meta.dt).floor() as i64 - meta.k0) as usize;
+        assert!(
+            samples[2 * k].is_nan(),
+            "the margin column at 75 s is empty"
+        );
+        assert!(
+            ports
+                .poll_frames(&store, now + 0.2, &no_overlay())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_row_with_no_samples_stays_idle_in_a_filtered_fixed_window() {
+        let now = 100_000.0;
+        let (t0, t1) = (now - 1_800.0, now - 1_200.0);
+        let mut store = ChannelStore::new();
+        store.set_visible(vec![VisibleWindow {
+            viewer: "main".into(),
+            nslc: nslc("BHZ"),
+            t0,
+            t1,
+        }]);
+        for request in store.next_requests(now, &crate::store::FetchLimits::default()) {
+            store.apply_fetch_reply(request.id, Vec::new(), now);
+        }
+        let buf = store
+            .buffer(&nslc("BHZ"))
+            .expect("the archive answer made a buffer");
+        assert!(buf.segments().is_empty() && buf.rate().is_none());
+        for filter in [WaveFilter::None, BP1_10, BP1_10_ZERO_PHASE] {
+            let mut spec = one_row(TimeWindow::Fixed { t0, t1 }, 100.0);
+            spec.display.filter = filter;
+            let mut ports = Viewports::default();
+            ports.set(spec);
+            assert_eq!(ports.poll_frames(&store, now, &no_overlay()).len(), 1);
+            for tick in 1..5 {
+                assert!(
+                    ports
+                        .poll_frames(&store, now + 0.2 * f64::from(tick), &no_overlay())
+                        .is_empty(),
+                    "{filter:?}: tick {tick}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_idle_window_compares_coverage_each_second_or_on_a_packet_for_its_rows() {
+        let (store, mut ports, now) = idle_fixed_row(WaveFilter::None);
+        let checked = ports.slots[0].coverage_checked.expect("checked when idle");
+        let slot = &ports.slots[0];
+        let own = [(nslc("BHZ"), 5_000.0, 5_002.0)];
+        let other = [(nslc("BHE"), 20.0, 22.0)];
+        assert!(!coverage_due(slot, &[], checked + 0.5));
+        assert!(!coverage_due(slot, &other, checked + 0.5));
+        assert!(coverage_due(slot, &own, checked + 0.5));
+        assert!(coverage_due(slot, &[], checked + COVERAGE_RECHECK_S));
+        assert!(
+            coverage_due(slot, &[], checked - 10.0),
+            "the clock went back"
+        );
+        assert!(ports.poll_frames(&store, now, &no_overlay()).is_empty());
+    }
+
+    #[test]
+    fn a_coverage_change_inside_a_fixed_window_sends_a_frame() {
+        let now = 100_000.0;
+        let (t0, t1) = (now - 700.0, now - 100.0);
+        let mut store = ChannelStore::new();
+        store.set_visible(vec![VisibleWindow {
+            viewer: "main".into(),
+            nslc: nslc("BHZ"),
+            t0,
+            t1,
+        }]);
+        let limits = crate::store::FetchLimits::default();
+        let requests = store.next_requests(now, &limits);
+        assert!(!requests.is_empty());
+        for request in requests {
+            store.apply_fetch_reply(request.id, Vec::new(), now);
+        }
+        let mut ports = Viewports::default();
+        ports.set(one_row(TimeWindow::Fixed { t0, t1 }, 100.0));
+        let first = ports.poll_frames(&store, now, &no_overlay());
+        let (meta, _) = crate::frame::decode_frame(&first[0]).unwrap();
+        assert!(
+            meta.rows[0].coverage.iter().all(|s| s.state == "loading"),
+            "an empty answer this recent may still fill: {:?}",
+            meta.rows[0].coverage
+        );
+        assert!(
+            ports
+                .poll_frames(&store, now + 1.0, &no_overlay())
+                .is_empty()
+        );
+        // Fifteen minutes on, with no packet and no reply, the same answer
+        // is final: the page must stop showing it as loading.
+        let later = now + limits.empty_near_secs + 1.0;
+        let frames = ports.poll_frames(&store, later, &no_overlay());
+        assert_eq!(frames.len(), 1);
+        let (meta, _) = crate::frame::decode_frame(&frames[0]).unwrap();
+        assert!(
+            meta.rows[0].coverage.iter().all(|s| s.state == "empty"),
+            "{:?}",
+            meta.rows[0].coverage
+        );
+        assert!(
+            ports
+                .poll_frames(&store, later + 1.0, &no_overlay())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_live_frame_keeps_a_short_right_margin_and_the_same_columns() {
+        let now = 10_000.0;
+        let mut store = ChannelStore::new();
+        put(&mut store, now - 300.0, 20.0, noise(4, 300 * 20));
+        let span = 100.0;
+        let mut live = Viewports::default();
+        live.set(one_row(TimeWindow::Live { span_s: span }, 200.0));
+        let frames = live.poll_frames(&store, now, &no_overlay());
+        let (meta, samples) = crate::frame::decode_frame(&frames[0]).unwrap();
+        let count = meta.rows[0].count as i64;
+        let start = meta.k0 as f64 * meta.dt;
+        let end = (meta.k0 + count) as f64 * meta.dt;
+        // One screen of history on the left, as before.
+        assert!(start <= meta.t0 - span + meta.dt, "starts at {start}");
+        // On the right only the margin the page scrolls into before the next frame.
+        let margin = live_right_margin_s(span);
+        assert!((margin - 5.0).abs() < 1e-9);
+        assert!(
+            end >= now + margin && end <= now + margin + 2.0 * meta.dt,
+            "ends at {end}, now {now}"
+        );
+
+        // The same view as a fixed window draws a screen on each side; every
+        // column the live frame has is the same, and the ones it left out
+        // are empty.
+        let mut fixed = Viewports::default();
+        fixed.set(one_row(
+            TimeWindow::Fixed {
+                t0: now - span,
+                t1: now,
+            },
+            200.0,
+        ));
+        let frames = fixed.poll_frames(&store, now, &no_overlay());
+        let (fixed_meta, fixed_samples) = crate::frame::decode_frame(&frames[0]).unwrap();
+        assert_eq!(fixed_meta.k0, meta.k0);
+        assert_eq!(fixed_meta.dt, meta.dt);
+        assert!(fixed_meta.rows[0].count > meta.rows[0].count);
+        for (i, value) in fixed_samples.iter().enumerate() {
+            match samples.get(i) {
+                Some(live) => assert!(eq_sample(*live, *value), "column {}", i / 2),
+                None => assert!(value.is_nan(), "column {} is past now", i / 2),
+            }
+        }
+    }
+
     /// Release timing for a day of 30 channels. Run with
     /// `cargo test -p qn-engine --release --lib frame_timing -- --ignored --nocapture`.
     #[test]
@@ -3412,7 +4046,13 @@ mod tests {
         let wave_dt = stable_dt((t1 - t0) / 100.0, None);
         assert!((meta.dt - wave_dt).abs() < 1e-9);
         let (vk0, vk1) = view_columns(ColumnGrid::new(wave_dt), TimeView { t0, t1 });
-        let (pk0, _) = padded_columns(vk0, vk1);
+        let (_, pk0, _) = padding(
+            TimeWindow::Fixed { t0, t1 },
+            TimeView { t0, t1 },
+            wave_dt,
+            vk0,
+            vk1,
+        );
         assert_eq!(meta.k0, pk0);
         assert_eq!(meta.rows[0].mode, "spectrogram");
         assert_eq!(meta.rows[1].mode, "columns");
@@ -3612,7 +4252,13 @@ mod tests {
         let wave_dt = stable_dt((t1 - t0) / 100.0, None);
         assert!((meta.dt - wave_dt).abs() < 1e-9);
         let (vk0, vk1) = view_columns(ColumnGrid::new(wave_dt), TimeView { t0, t1 });
-        let (pk0, _) = padded_columns(vk0, vk1);
+        let (_, pk0, _) = padding(
+            TimeWindow::Fixed { t0, t1 },
+            TimeView { t0, t1 },
+            wave_dt,
+            vk0,
+            vk1,
+        );
         assert_eq!(meta.k0, pk0);
         assert_eq!(meta.rows[0].mode, "columns");
         assert!(meta.rows[0].grid.is_none());

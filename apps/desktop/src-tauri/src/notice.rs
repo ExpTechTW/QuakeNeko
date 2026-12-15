@@ -1,7 +1,7 @@
 //! Engine events to page notices and frames: forwarding, retention and replay.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use qn_engine::{EngineEvent, LinkPhase};
@@ -212,43 +212,79 @@ pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
     }
 }
 
-pub(crate) fn publish_notice(shell: &Shell, notice: Value) {
-    match notice.get("type").and_then(Value::as_str) {
-        Some("event") => *lock(&shell.event_notice) = Some(notice.clone()),
-        Some("stations") => *lock(&shell.stations_notice) = Some(notice.clone()),
-        Some("problem") => *lock(&shell.problem_notice) = Some(notice.clone()),
-        Some("status") => *lock(&shell.status_notice) = Some(notice.clone()),
-        Some("sources") => *lock(&shell.sources_notice) = Some(notice.clone()),
-        Some("catalog") => *lock(&shell.catalog_notice) = Some(notice.clone()),
-        Some("saved_events") => *lock(&shell.saved_notice) = Some(notice.clone()),
-        Some("monitor") => *lock(&shell.monitor_notice) = Some(notice.clone()),
-        Some("auto_events") => *lock(&shell.auto_events_notice) = Some(notice.clone()),
-        Some("monitor_picks") => *lock(&shell.monitor_picks_notice) = Some(notice.clone()),
-        Some("monitor_circles") => *lock(&shell.monitor_circles_notice) = Some(notice.clone()),
-        Some("mseed_loaded") => *lock(&shell.mseed_notice) = Some(notice.clone()),
-        Some("history") => *lock(&shell.history_notice) = Some(notice.clone()),
-        Some("station_qc") => *lock(&shell.qc_notice) = Some(notice.clone()),
-        _ => {}
-    }
-    // An alert is said once: a page that subscribes later must not raise it again.
-    if notice.get("type").and_then(Value::as_str) != Some("monitor_alert") {
-        *lock(&shell.last_notice) = Some(notice.clone());
-    }
-    let targets: Vec<(String, Channel<Value>)> = lock(&shell.notices)
-        .iter()
-        .map(|(label, ch)| (label.clone(), ch.clone()))
-        .collect();
-    let output = lock(&shell.output).clone();
-    if targets.len() == 1 && output.is_none() {
-        let (label, channel) = &targets[0];
-        if channel.send(notice).is_err() {
-            lock(&shell.notices).remove(label);
+/// Where the latest notice of a kind is kept for a page that subscribes later.
+fn retained_slot<'a>(shell: &'a Shell, kind: &str) -> Option<&'a Mutex<Option<Value>>> {
+    Some(match kind {
+        "event" => &shell.event_notice,
+        "stations" => &shell.stations_notice,
+        "problem" => &shell.problem_notice,
+        "status" => &shell.status_notice,
+        "sources" => &shell.sources_notice,
+        "catalog" => &shell.catalog_notice,
+        "saved_events" => &shell.saved_notice,
+        "monitor" => &shell.monitor_notice,
+        "auto_events" => &shell.auto_events_notice,
+        "monitor_picks" => &shell.monitor_picks_notice,
+        "monitor_circles" => &shell.monitor_circles_notice,
+        "mseed_loaded" => &shell.mseed_notice,
+        "history" => &shell.history_notice,
+        "station_qc" => &shell.qc_notice,
+        _ => return None,
+    })
+}
+
+/// Hands one notice to a counted number of destinations: a copy to each but
+/// the last, which takes the notice itself.
+struct FanOut {
+    notice: Option<Value>,
+    left: usize,
+}
+
+impl FanOut {
+    fn new(notice: Value, destinations: usize) -> Self {
+        Self {
+            notice: Some(notice),
+            left: destinations,
         }
-        return;
     }
+
+    fn next(&mut self) -> Value {
+        self.left = self.left.saturating_sub(1);
+        let value = if self.left == 0 {
+            self.notice.take()
+        } else {
+            self.notice.clone()
+        };
+        value.expect("a notice handed to more destinations than counted")
+    }
+}
+
+pub(crate) fn publish_notice(shell: &Shell, notice: Value) {
+    let kind = notice.get("type").and_then(Value::as_str);
+    let retained = kind.and_then(|kind| retained_slot(shell, kind));
+    // An alert is said once: a page that subscribes later must not raise it again.
+    let last = (kind != Some("monitor_alert")).then_some(&shell.last_notice);
+    let stores: Vec<&Mutex<Option<Value>>> = retained.into_iter().chain(last).collect();
+    let output = lock(&shell.output).clone();
+    let (mut fan, targets) = {
+        // Stored before the pages are read, under their lock, so a page that
+        // subscribes meanwhile gets the notice either sent or replayed.
+        let channels = lock(&shell.notices);
+        let count = stores.len() + channels.len() + usize::from(output.is_some());
+        let mut fan = FanOut::new(notice, count);
+        for store in stores {
+            let value = fan.next();
+            *lock(store) = Some(value);
+        }
+        let targets: Vec<(String, Channel<Value>)> = channels
+            .iter()
+            .map(|(label, ch)| (label.clone(), ch.clone()))
+            .collect();
+        (fan, targets)
+    };
     let mut dead = Vec::new();
     for (label, channel) in targets {
-        if channel.send(notice.clone()).is_err() {
+        if channel.send(fan.next()).is_err() {
             dead.push(label);
         }
     }
@@ -259,7 +295,7 @@ pub(crate) fn publish_notice(shell: &Shell, notice: Value) {
         }
     }
     if let Some(output) = output {
-        let _sent = output.tx.send(OutputItem::Notice(notice));
+        let _sent = output.tx.send(OutputItem::Notice(fan.next()));
     }
 }
 
@@ -978,6 +1014,57 @@ pub(crate) mod tests {
             lock(&shell.frames_by_id).get(ANALYZE_VIEWPORT),
             Some(&hidden)
         );
+        shell.shutdown();
+    }
+
+    /// A page channel that hands what it is sent to the test.
+    fn page_channel() -> (Channel<Value>, mpsc::Receiver<Value>) {
+        let (tx, rx) = mpsc::channel();
+        let channel = Channel::new(move |body| {
+            let InvokeResponseBody::Json(text) = body else {
+                panic!("notices are sent as JSON");
+            };
+            let _sent = tx.send(serde_json::from_str(&text).expect("valid JSON"));
+            Ok(())
+        });
+        (channel, rx)
+    }
+
+    #[test]
+    fn every_page_the_output_and_the_replay_get_the_same_notice() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let (main, main_rx) = page_channel();
+        let (heli, heli_rx) = page_channel();
+        lock(&shell.notices).insert("main".into(), main);
+        lock(&shell.notices).insert("helicorder".into(), heli);
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+
+        let monitor = json!({"type": "monitor", "monitor": {"state": "running", "rows": [1, 2]}});
+        publish_notice(&shell, monitor.clone());
+        assert_eq!(main_rx.try_recv().ok(), Some(monitor.clone()));
+        assert_eq!(heli_rx.try_recv().ok(), Some(monitor.clone()));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == monitor));
+        assert_eq!(lock(&shell.monitor_notice).as_ref(), Some(&monitor));
+        assert_eq!(lock(&shell.last_notice).as_ref(), Some(&monitor));
+
+        let alert = json!({"type": "monitor_alert", "event": {"id": "a"}});
+        publish_notice(&shell, alert.clone());
+        assert_eq!(main_rx.try_recv().ok(), Some(alert.clone()));
+        assert_eq!(heli_rx.try_recv().ok(), Some(alert.clone()));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == alert));
+        assert_eq!(
+            lock(&shell.last_notice).as_ref(),
+            Some(&monitor),
+            "an alert is not replayed"
+        );
+
+        shell.set_output(None);
+        lock(&shell.notices).clear();
+        let stats = json!({"type": "stats", "packets_per_s": 2.0});
+        publish_notice(&shell, stats.clone());
+        assert_eq!(lock(&shell.last_notice).as_ref(), Some(&stats));
+        assert_eq!(lock(&shell.monitor_notice).as_ref(), Some(&monitor));
         shell.shutdown();
     }
 

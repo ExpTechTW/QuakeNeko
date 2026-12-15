@@ -415,7 +415,7 @@ fn collect(
         if stop_set(stop) {
             return Err(SntpError::Stopped);
         }
-        match query_with_time_ref(server, timeout, now) {
+        match query_with_time(server, timeout, &mut *now) {
             Ok(sample) => {
                 if best
                     .as_ref()
@@ -432,15 +432,6 @@ fn collect(
     }
     best.map(SntpResult::from)
         .ok_or_else(|| last_err.unwrap_or(SntpError::NoSample))
-}
-
-fn query_with_time_ref(
-    server: &str,
-    timeout: Duration,
-    now: &mut impl FnMut() -> Epoch,
-) -> Result<SntpSample, SntpError> {
-    let addrs = server_addrs(server)?;
-    query_addrs(&addrs, timeout, now)
 }
 
 fn exchange(
@@ -675,6 +666,9 @@ pub struct NetClock {
     state: Mutex<State>,
     /// Wakes the background thread out of its interval or backoff sleep.
     wake: Condvar,
+    /// Times the background thread came back from a wait in [`pause_for`].
+    #[cfg(test)]
+    pause_wakes: std::sync::atomic::AtomicUsize,
 }
 
 /// Handle for a [`NetClock::spawn`] thread. Dropping it stops the thread and waits
@@ -700,6 +694,8 @@ impl NetClock {
                 last_now: None,
             }),
             wake: Condvar::new(),
+            #[cfg(test)]
+            pause_wakes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -803,7 +799,7 @@ impl NetClock {
         samples: usize,
         timeout: Duration,
     ) -> Result<SntpResult, SntpError> {
-        self.sync_stopping(server, samples, timeout, None)
+        self.sync_with_fallbacks_stopping(server, &[], samples, timeout, None)
     }
 
     fn sync_with_fallbacks_stopping(
@@ -845,27 +841,6 @@ impl NetClock {
         }
         self.note_error(&last_err);
         Err(last_err)
-    }
-
-    fn sync_stopping(
-        &self,
-        server: &str,
-        samples: usize,
-        timeout: Duration,
-        stop: Option<&AtomicBool>,
-    ) -> Result<SntpResult, SntpError> {
-        let mut now = qn_core::time::now;
-        match collect(server, samples, timeout, &mut now, stop) {
-            Ok(result) => {
-                self.install(&result);
-                Ok(result)
-            }
-            Err(SntpError::Stopped) => Err(SntpError::Stopped),
-            Err(e) => {
-                self.note_error(&e);
-                Err(e)
-            }
-        }
     }
 
     fn install(&self, result: &SntpResult) -> bool {
@@ -924,10 +899,16 @@ impl NetClockHandle {
         self.clock.wake.notify_one();
     }
 
-    /// Asks the sync thread to stop. It notices within a few dozen milliseconds,
-    /// or within the current reply timeout if it is blocked in a socket read.
+    /// Asks the sync thread to stop. A thread waiting out its interval or
+    /// backoff wakes at once; between the samples of a sync it notices within
+    /// 50 ms, and in a socket read within the current reply timeout.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        {
+            // Set under the lock `pause_for` checks it under, so the wake
+            // cannot fall between that check and the wait.
+            let _state = lock(&self.clock.state);
+            self.stop.store(true, Ordering::SeqCst);
+        }
         self.clock.wake.notify_one();
     }
 
@@ -949,15 +930,16 @@ impl NetClockHandle {
 
 impl Drop for NetClockHandle {
     fn drop(&mut self) {
-        self.stop();
-        if let Some(thread) = lock(&self.join).take() {
-            let _ = thread.join();
-        }
+        self.join();
     }
 }
 
 /// Waits out `total`, or returns early when `seen` is no longer the clock's
 /// generation. Returns false when `stop` is set.
+///
+/// Sleeps until the deadline: [`NetClockHandle::set_server`] and
+/// [`NetClockHandle::stop`] change what it checks under the same lock and then
+/// notify, so it wakes only for them, at the deadline, or spuriously.
 fn pause_for(clock: &NetClock, total: Duration, stop: &AtomicBool, seen: u64) -> bool {
     let deadline = Instant::now() + total;
     let mut guard = lock(&clock.state);
@@ -972,12 +954,13 @@ fn pause_for(clock: &NetClock, total: Duration, stop: &AtomicBool, seen: u64) ->
         if now >= deadline {
             return true;
         }
-        let slice = SLEEP_SLICE.min(deadline.saturating_duration_since(now));
         let (next, _) = clock
             .wake
-            .wait_timeout(guard, slice)
+            .wait_timeout(guard, deadline.saturating_duration_since(now))
             .unwrap_or_else(|poison| poison.into_inner());
         guard = next;
+        #[cfg(test)]
+        clock.pause_wakes.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1301,6 +1284,49 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(handle.clock.status().server, second.addr.to_string());
+    }
+
+    #[test]
+    fn an_idle_worker_sleeps_until_its_next_sync() {
+        const INTERVAL: Duration = Duration::from_secs(3_600);
+        let server = Mini::spawn(|req| Some(valid_reply(req)));
+        let handle = NetClock::spawn(server.addr.to_string(), INTERVAL);
+        assert!(
+            until(Duration::from_secs(5), || {
+                handle.clock.status().synced && server.hits() >= DEFAULT_SAMPLES
+            }),
+            "first sync did not finish: {:?}",
+            handle.clock.status()
+        );
+        let hits = server.hits();
+        let wakes = handle.clock.pause_wakes.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(600));
+        let woke = handle.clock.pause_wakes.load(Ordering::Relaxed) - wakes;
+        // Nothing is due for an hour. A 50 ms poll would have woken 12 times;
+        // one spurious wake-up is allowed.
+        assert!(woke <= 1, "woke {woke} times in 600 ms with nothing due");
+        assert_eq!(server.hits(), hits, "no sync before the interval");
+    }
+
+    #[test]
+    fn stop_wakes_an_idle_worker_at_once() {
+        let server = Mini::spawn(|req| Some(valid_reply(req)));
+        let handle = NetClock::spawn(server.addr.to_string(), Duration::from_secs(3_600));
+        assert!(
+            until(Duration::from_secs(5), || handle.clock.status().synced),
+            "first sync did not finish: {:?}",
+            handle.clock.status()
+        );
+        // Let the worker reach its hour-long wait.
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        handle.join();
+        assert!(handle.is_finished());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "join took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

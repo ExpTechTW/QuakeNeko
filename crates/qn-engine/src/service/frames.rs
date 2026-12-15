@@ -101,6 +101,103 @@ fn packet_rate(arrivals: &mut VecDeque<Epoch>, now: Epoch) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use crossbeam_channel::{Receiver, unbounded};
+    use qn_core::{Nslc, Trace};
+
+    use crate::service::{EngineConfig, ManualClock};
+    use crate::viewport::{DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportSpec};
+
+    /// An actor with no worker threads or sources, on a hand-set clock at `now`.
+    fn actor(now: Epoch) -> (Actor, Arc<ManualClock>, Receiver<EngineEvent>) {
+        let (events, rx) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        let clock = Arc::new(ManualClock::new(now));
+        let actor = Actor::new(
+            EngineConfig::default(),
+            clock.clone(),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        );
+        (actor, clock, rx)
+    }
+
+    fn frames(rx: &Receiver<EngineEvent>) -> usize {
+        rx.try_iter()
+            .filter(|event| matches!(event, EngineEvent::Frame(_)))
+            .count()
+    }
+
+    /// Moves the clock on by one 200 ms tick and runs the frame half of `on_tick`.
+    fn tick(actor: &mut Actor, clock: &ManualClock) {
+        let now = clock.get() + 0.2;
+        clock.set(now);
+        actor.refresh_viewports(now);
+        actor.emit_frames();
+    }
+
+    #[test]
+    fn live_packets_outside_a_fixed_viewport_send_no_frame() {
+        let start = 100_000.0;
+        let (mut actor, clock, rx) = actor(start);
+        let row = Nslc::new("TW", "NACB", "", "BHZ");
+        let other = Nslc::new("TW", "NACB", "", "BHN");
+        // An hour ago: [start-3600, start-3000) at 20 Hz, with a hole over
+        // [start-3400, start-3390).
+        actor.store.insert_live(
+            Trace::new(row.clone(), start - 3_600.0, 20.0, vec![1.0; 20 * 200]),
+            start,
+        );
+        actor.store.insert_live(
+            Trace::new(row.clone(), start - 3_390.0, 20.0, vec![1.0; 20 * 390]),
+            start,
+        );
+        assert!(actor.viewports.set(ViewportSpec {
+            id: "main".into(),
+            rows: vec![RowSpec::new(row.clone(), RowKind::Wave)],
+            window: TimeWindow::Fixed {
+                t0: start - 3_500.0,
+                t1: start - 3_200.0,
+            },
+            px_width: 300.0,
+            display: DisplayOptions::default(),
+        }));
+        tick(&mut actor, &clock);
+        assert_eq!(frames(&rx), 1, "the first frame");
+        tick(&mut actor, &clock);
+        assert_eq!(frames(&rx), 0, "idle");
+
+        // Five ticks of live packets for the row's channel and for a channel
+        // no row shows, all near now.
+        let live = start - 10.0;
+        for i in 0..5 {
+            for nslc in [&row, &other] {
+                let t0 = live + 2.0 * f64::from(i);
+                actor.ingest_live(Trace::new(nslc.clone(), t0, 20.0, vec![2.0; 40]), start);
+            }
+            tick(&mut actor, &clock);
+        }
+        assert_eq!(frames(&rx), 0, "packets outside the window send nothing");
+
+        // The same packet again adds nothing.
+        actor.ingest_live(Trace::new(row.clone(), live, 20.0, vec![2.0; 40]), start);
+        tick(&mut actor, &clock);
+        assert_eq!(frames(&rx), 0, "a repeated packet sends nothing");
+
+        // A late packet that fills the hole is on screen at once.
+        actor.ingest_live(
+            Trace::new(row.clone(), start - 3_400.0, 20.0, vec![5.0; 200]),
+            start,
+        );
+        tick(&mut actor, &clock);
+        assert_eq!(frames(&rx), 1, "samples inside the window send a frame");
+    }
 
     #[test]
     fn packet_rate_averages_recent_arrivals() {
