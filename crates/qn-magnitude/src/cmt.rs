@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use num_complex::Complex64;
 use parking_lot::Mutex;
@@ -184,34 +185,23 @@ impl GfStore {
         Self::from_raw_bytes(&raw)
     }
 
-    /// Decodes a zstd-compressed `GFS1` store from in-memory bytes.
-    pub fn from_zstd_bytes(bytes: &[u8]) -> io::Result<Self> {
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-        let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw)?;
-        Self::from_raw_bytes(&raw)
-    }
-
     fn from_raw_bytes(raw: &[u8]) -> io::Result<Self> {
-        let mut cur = io::Cursor::new(raw);
-        let mut magic = [0u8; 4];
-        cur.read_exact(&mut magic)?;
-        if &magic != b"GFS1" {
+        let mut cur = LeBytes(raw);
+        if &cur.take::<4>()? != b"GFS1" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "not a GFS1 Green's-function store",
             ));
         }
 
-        let nd = read_i32_le(&mut cur)?;
-        let nr = read_i32_le(&mut cur)?;
-        let nc = read_i32_le(&mut cur)?;
-        let deltat = read_f64_le(&mut cur)?;
-        let depth0_m = read_f64_le(&mut cur)?;
-        let ddepth_m = read_f64_le(&mut cur)?;
-        let dist0_m = read_f64_le(&mut cur)?;
-        let ddist_m = read_f64_le(&mut cur)?;
+        let nd = cur.i32()?;
+        let nr = cur.i32()?;
+        let nc = cur.i32()?;
+        let deltat = cur.f64()?;
+        let depth0_m = cur.f64()?;
+        let ddepth_m = cur.f64()?;
+        let dist0_m = cur.f64()?;
+        let ddist_m = cur.f64()?;
 
         if nd <= 0
             || nr <= 0
@@ -241,21 +231,17 @@ impl GfStore {
 
         let mut traces = Vec::with_capacity(total);
         for _ in 0..total {
-            let itmin = read_i32_le(&mut cur)?;
-            let n = read_i32_le(&mut cur)?;
+            let itmin = cur.i32()?;
+            let n = cur.i32()?;
             if n < 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "negative trace length in GFS1 store",
                 ));
             }
-            let begin = read_f32_le(&mut cur)?;
-            let end = read_f32_le(&mut cur)?;
-            let len = n as usize;
-            let mut data = Vec::with_capacity(len);
-            for _ in 0..len {
-                data.push(read_f32_le(&mut cur)?);
-            }
+            let begin = cur.f32()?;
+            let end = cur.f32()?;
+            let data = cur.f32s(n as usize)?;
             traces.push(GfTrace {
                 itmin,
                 data,
@@ -737,7 +723,8 @@ fn geo_offset(lat: f64, lon: f64, east_km: f64, north_km: f64) -> (f64, f64) {
     destination(lat, lon, az, dist)
 }
 
-type FilteredNode = Box<[Vec<f64>; 10]>;
+/// Ten band-passed elementary seismograms of one `(depth, distance)` node.
+type FilteredNode = Arc<[Vec<f64>; 10]>;
 
 struct FilteredStore<'a> {
     store: &'a GfStore,
@@ -745,6 +732,21 @@ struct FilteredStore<'a> {
     off: i32,
     n: usize,
     nodes: Mutex<HashMap<(usize, usize), FilteredNode>>,
+}
+
+/// Five deviatoric basis seismograms `[m][N, E, U]` over one window of node
+/// samples, stored flat: component `(p, c)` is `data[(3 p + c) len ..][..len]`.
+struct Basis {
+    len: usize,
+    data: Vec<f64>,
+}
+
+impl Basis {
+    #[inline]
+    fn comp(&self, p: usize, c: usize) -> &[f64] {
+        let o = (3 * p + c) * self.len;
+        &self.data[o..o + self.len]
+    }
 }
 
 impl<'a> FilteredStore<'a> {
@@ -762,9 +764,9 @@ impl<'a> FilteredStore<'a> {
         }
     }
 
-    fn node(&self, id: usize, ir: usize) -> Box<[Vec<f64>; 10]> {
+    fn node(&self, id: usize, ir: usize) -> FilteredNode {
         if let Some(cached) = self.nodes.lock().get(&(id, ir)) {
-            return cached.clone();
+            return Arc::clone(cached);
         }
         let g: [Vec<f64>; 10] = std::array::from_fn(|c| {
             let tr = self.store.at(id, ir, c);
@@ -772,14 +774,37 @@ impl<'a> FilteredStore<'a> {
             let _ = sosfiltfilt(&self.sos, &mut x);
             x
         });
-        let boxed = Box::new(g);
-        let mut guard = self.nodes.lock();
-        guard
-            .entry((id, ir))
-            .or_insert_with(|| boxed.clone())
-            .clone()
+        Arc::clone(
+            self.nodes
+                .lock()
+                .entry((id, ir))
+                .or_insert_with(|| Arc::new(g)),
+        )
     }
 
+    /// Lower distance node and interpolation weight for `dist_m`, `None`
+    /// outside the store.
+    fn distance_node(&self, dist_m: f64) -> Option<(usize, f64)> {
+        let x = (dist_m - self.store.dist0_m) / self.store.ddist_m;
+        let ir = x.floor() as isize;
+        if ir < 0 || (ir as usize) >= self.store.n_dist.saturating_sub(1) {
+            return None;
+        }
+        let ir = ir as usize;
+        Some((ir, x - ir as f64))
+    }
+
+    /// Node sample index of an `n`-sample window starting `i0` store samples
+    /// after origin, `None` if it leaves the filtered nodes.
+    fn window_start(&self, i0: i32, n: usize) -> Option<usize> {
+        let start = i0 + self.off;
+        if start < 0 || (start as usize) + n > self.n {
+            return None;
+        }
+        Some(start as usize)
+    }
+
+    /// Basis at `dist_m` for the window `[i0, i0 + n)` (store samples after origin).
     fn basis(
         &self,
         id: usize,
@@ -788,57 +813,67 @@ impl<'a> FilteredStore<'a> {
         baz_deg: f64,
         i0: i32,
         n: usize,
-    ) -> Option<[[Vec<f64>; 3]; 5]> {
-        let x = (dist_m - self.store.dist0_m) / self.store.ddist_m;
-        let ir = x.floor() as isize;
-        if ir < 0 || (ir as usize) >= self.store.n_dist.saturating_sub(1) {
-            return None;
-        }
-        let start = i0 + self.off;
-        if start < 0 || (start as usize) + n > self.n {
-            return None;
-        }
-        let start = start as usize;
-        let ir = ir as usize;
-        let w = x - ir as f64;
+    ) -> Option<Basis> {
+        let (ir, w) = self.distance_node(dist_m)?;
+        let start = self.window_start(i0, n)?;
+        Some(self.basis_between(id, ir, w, az_deg, baz_deg, start, n))
+    }
+
+    /// Basis over node samples `[start, start + len)` between distance nodes
+    /// `ir` and `ir + 1` (weight `w`). Every sample depends only on its own
+    /// node index, so a slice of a wide window equals the narrow window.
+    #[allow(clippy::too_many_arguments)]
+    fn basis_between(
+        &self,
+        id: usize,
+        ir: usize,
+        w: f64,
+        az_deg: f64,
+        baz_deg: f64,
+        start: usize,
+        len: usize,
+    ) -> Basis {
         let a = self.node(id, ir);
         let c = self.node(id, ir + 1);
 
         let (sa, ca) = az_deg.to_radians().sin_cos();
         let (s2a, c2a) = (2.0 * az_deg).to_radians().sin_cos();
         let (sb, cb) = (baz_deg.to_radians() - std::f64::consts::PI).sin_cos();
-
-        let full: [[Vec<f64>; 3]; 6] = std::array::from_fn(|k| {
+        // Radiation coefficients of the six unit tensors (gdms-eq order).
+        let coef: [[f64; 6]; 6] = std::array::from_fn(|k| {
             let mut m = [0.0f64; 6];
             m[k] = 1.0;
-            let f0 = m[0] * ca * ca + m[1] * sa * sa + m[3] * s2a;
-            let f1 = m[4] * ca + m[5] * sa;
-            let f2 = m[2];
-            let f3 = 0.5 * (m[1] - m[0]) * s2a + m[3] * c2a;
-            let f4 = m[5] * ca - m[4] * sa;
-            let f5 = m[0] * sa * sa + m[1] * ca * ca - m[3] * s2a;
-            let mut north = vec![0.0; n];
-            let mut east = vec![0.0; n];
-            let mut up = vec![0.0; n];
-            for i in 0..n {
-                let j = start + i;
-                let g = |e: usize| (1.0 - w) * a[e][j] + w * c[e][j];
-                let r = f0 * g(0) + f1 * g(1) + f2 * g(2) + f5 * g(8);
-                let t = f3 * g(3) + f4 * g(4);
-                let dn = f0 * g(5) + f1 * g(6) + f2 * g(7) + f5 * g(9);
-                north[i] = cb * r - sb * t;
-                east[i] = sb * r + cb * t;
-                up[i] = -dn;
-            }
-            [north, east, up]
+            [
+                m[0] * ca * ca + m[1] * sa * sa + m[3] * s2a,
+                m[4] * ca + m[5] * sa,
+                m[2],
+                0.5 * (m[1] - m[0]) * s2a + m[3] * c2a,
+                m[5] * ca - m[4] * sa,
+                m[0] * sa * sa + m[1] * ca * ca - m[3] * s2a,
+            ]
         });
 
-        let sub =
-            |u: &[f64], v: &[f64]| -> Vec<f64> { u.iter().zip(v).map(|(x, y)| x - y).collect() };
-        let b0 = std::array::from_fn(|q| sub(&full[0][q], &full[2][q]));
-        let b1 = std::array::from_fn(|q| sub(&full[1][q], &full[2][q]));
-        let [_, _, _, b2, b3, b4] = full;
-        Some([b0, b1, b2, b3, b4])
+        let mut data = vec![0.0; 15 * len];
+        for i in 0..len {
+            let j = start + i;
+            let g: [f64; 10] = std::array::from_fn(|e| (1.0 - w) * a[e][j] + w * c[e][j]);
+            let full: [[f64; 3]; 6] = std::array::from_fn(|k| {
+                let [f0, f1, f2, f3, f4, f5] = coef[k];
+                let r = f0 * g[0] + f1 * g[1] + f2 * g[2] + f5 * g[8];
+                let t = f3 * g[3] + f4 * g[4];
+                let dn = f0 * g[5] + f1 * g[6] + f2 * g[7] + f5 * g[9];
+                [cb * r - sb * t, sb * r + cb * t, -dn]
+            });
+            // Deviatoric basis: (Mnn - Mdd, Mee - Mdd, Mne, Mnd, Med).
+            for q in 0..3 {
+                data[q * len + i] = full[0][q] - full[2][q];
+                data[(3 + q) * len + i] = full[1][q] - full[2][q];
+                data[(6 + q) * len + i] = full[3][q];
+                data[(9 + q) * len + i] = full[4][q];
+                data[(12 + q) * len + i] = full[5][q];
+            }
+        }
+        Basis { len, data }
     }
 }
 
@@ -944,32 +979,158 @@ fn solve5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
     Some(x)
 }
 
-#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-fn solve_centroid(
+/// One station's unweighted normal-equation sums over its fit window.
+struct StationSums {
+    dd: f64,
+    bb: [f64; 5],
+    a: [[f64; 5]; 5],
+}
+
+/// Normal-equation sums of `input` against basis samples `[off, off + n)`,
+/// observed samples from `j0`; `None` if no component fits.
+#[allow(clippy::needless_range_loop)]
+fn station_sums(
+    input: &CmtInput,
+    basis: &Basis,
+    off: usize,
+    n: usize,
+    j0: usize,
+) -> Option<StationSums> {
+    let mut s_dd = 0.0;
+    let mut s_bb = [0.0f64; 5];
+    let mut s_a = [[0.0f64; 5]; 5];
+    let mut used_comp = false;
+    for c in 0..3 {
+        let Some(obs) = &input.comp[c] else {
+            continue;
+        };
+        if j0 + n > obs.len() {
+            continue;
+        }
+        used_comp = true;
+        let obs_slice = &obs[j0..j0 + n];
+        let g0 = &basis.comp(0, c)[off..off + n];
+        let g1 = &basis.comp(1, c)[off..off + n];
+        let g2 = &basis.comp(2, c)[off..off + n];
+        let g3 = &basis.comp(3, c)[off..off + n];
+        let g4 = &basis.comp(4, c)[off..off + n];
+        for i in 0..n {
+            let d = obs_slice[i];
+            let g = [g0[i], g1[i], g2[i], g3[i], g4[i]];
+            s_dd += d * d;
+            for p in 0..5 {
+                let gp = g[p];
+                s_bb[p] += gp * d;
+                for q in p..5 {
+                    s_a[p][q] += gp * g[q];
+                }
+            }
+        }
+    }
+    used_comp.then_some(StationSums {
+        dd: s_dd,
+        bb: s_bb,
+        a: s_a,
+    })
+}
+
+/// Weighted normal equations of the deviatoric moment tensor, accumulated
+/// station by station.
+#[derive(Clone, Default)]
+struct NormalEquations {
+    a: [[f64; 5]; 5],
+    bb: [f64; 5],
+    dd: f64,
+    nsta: usize,
+}
+
+impl NormalEquations {
+    /// Adds a station with weight² `w2`, factored out of the O(3·n·15) sums
+    /// by linearity.
+    fn add(&mut self, w2: f64, s: &StationSums) {
+        self.dd += w2 * s.dd;
+        for p in 0..5 {
+            self.bb[p] += w2 * s.bb[p];
+            for q in p..5 {
+                self.a[p][q] += w2 * s.a[p][q];
+            }
+        }
+        self.nsta += 1;
+    }
+
+    /// Moment tensor, variance reduction and station count.
+    #[allow(clippy::needless_range_loop)]
+    fn solve(self) -> ([f64; 5], f64, usize) {
+        let Self {
+            mut a,
+            bb,
+            dd,
+            nsta,
+        } = self;
+        if nsta < 3 || dd == 0.0 {
+            return ([0.0; 5], f64::NAN, nsta);
+        }
+        for p in 0..5 {
+            for q in 0..p {
+                a[p][q] = a[q][p];
+            }
+        }
+        let Some(m) = solve5(a, bb) else {
+            return ([0.0; 5], f64::NAN, nsta);
+        };
+        // Symmetric quadratic form: Σ_{p,q} m_p A_{pq} m_q = Σ_p m_p (A_{pp} m_p + 2 Σ_{q>p} A_{pq} m_q).
+        let mut res = dd;
+        for p in 0..5 {
+            let mp = m[p];
+            let mut cross = 0.0;
+            for q in (p + 1)..5 {
+                cross += a[p][q] * m[q];
+            }
+            res += mp * (a[p][p] * mp + 2.0 * (cross - bb[p]));
+        }
+        (m, 1.0 - res / dd, nsta)
+    }
+}
+
+/// Solves the centroid at `(lat, lon, depth id)` for every origin shift in
+/// `centroid_shifts` (plus the optional per-station shifts). Each station's
+/// basis is built once over the union of its shifted windows and sliced per
+/// shift; every shift sees the same additions in the same station order as a
+/// one-shift solve.
+#[allow(clippy::too_many_arguments)]
+fn solve_centroids(
     f: &FilteredStore<'_>,
     ins: &[CmtInput],
     lat: f64,
     lon: f64,
     id: usize,
-    shift: f64,
-    shifts: Option<&[f64]>,
+    centroid_shifts: &[f64],
+    station_shifts: Option<&[f64]>,
     unweighted: bool,
-) -> ([f64; 5], f64, usize) {
-    let mut a = [[0.0f64; 5]; 5];
-    let mut bb = [0.0f64; 5];
-    let mut dd = 0.0;
-    let mut nsta = 0usize;
-
+) -> Vec<([f64; 5], f64, usize)> {
+    let mut eqs = vec![NormalEquations::default(); centroid_shifts.len()];
+    let mut starts = vec![None; centroid_shifts.len()];
     let inv_dt = 1.0 / f.store.deltat;
 
     for (k, input) in ins.iter().enumerate() {
         let (dist, az, back_az) = distance_azimuth(lat, lon, input.lat, input.lon);
         let (from, n) = fit_window(input, f.store.deltat);
-        let ss = shifts.map_or(0.0, |s| s[k]);
-        let i0 = ((from - shift - ss) * inv_dt).round() as i32;
-        let Some(basis) = f.basis(id, dist * 1000.0, az, back_az, i0, n) else {
+        let ss = station_shifts.map_or(0.0, |s| s[k]);
+        let Some((ir, wd)) = f.distance_node(dist * 1000.0) else {
             continue;
         };
+        let (mut lo, mut hi) = (usize::MAX, 0);
+        for (start, &shift) in starts.iter_mut().zip(centroid_shifts) {
+            let i0 = ((from - shift - ss) * inv_dt).round() as i32;
+            *start = f.window_start(i0, n);
+            if let Some(s) = *start {
+                lo = lo.min(s);
+                hi = hi.max(s + n);
+            }
+        }
+        if lo == usize::MAX {
+            continue;
+        }
         let w = if unweighted {
             1.0
         } else {
@@ -981,72 +1142,43 @@ fn solve_centroid(
             continue;
         }
         let j0 = j0_isize as usize;
-        // Factor station weight w² out of the O(3·n·15) inner loop by linearity.
-        let mut s_dd = 0.0;
-        let mut s_bb = [0.0f64; 5];
-        let mut s_a = [[0.0f64; 5]; 5];
-        let mut used_comp = false;
-        for c in 0..3 {
-            let Some(obs) = &input.comp[c] else {
-                continue;
-            };
-            if j0 + n > obs.len() {
-                continue;
+        let basis = f.basis_between(id, ir, wd, az, back_az, lo, hi - lo);
+        for (eq, start) in eqs.iter_mut().zip(&starts) {
+            if let Some(s) = *start
+                && let Some(sums) = station_sums(input, &basis, s - lo, n, j0)
+            {
+                eq.add(w2, &sums);
             }
-            used_comp = true;
-            let obs_slice = &obs[j0..j0 + n];
-            let g0 = &basis[0][c][..n];
-            let g1 = &basis[1][c][..n];
-            let g2 = &basis[2][c][..n];
-            let g3 = &basis[3][c][..n];
-            let g4 = &basis[4][c][..n];
-            for i in 0..n {
-                let d = obs_slice[i];
-                let g = [g0[i], g1[i], g2[i], g3[i], g4[i]];
-                s_dd += d * d;
-                for p in 0..5 {
-                    let gp = g[p];
-                    s_bb[p] += gp * d;
-                    for q in p..5 {
-                        s_a[p][q] += gp * g[q];
-                    }
-                }
-            }
-        }
-        if used_comp {
-            dd += w2 * s_dd;
-            for p in 0..5 {
-                bb[p] += w2 * s_bb[p];
-                for q in p..5 {
-                    a[p][q] += w2 * s_a[p][q];
-                }
-            }
-            nsta += 1;
         }
     }
 
-    if nsta < 3 || dd == 0.0 {
-        return ([0.0; 5], f64::NAN, nsta);
-    }
-    for p in 0..5 {
-        for q in 0..p {
-            a[p][q] = a[q][p];
-        }
-    }
-    let Some(m) = solve5(a, bb) else {
-        return ([0.0; 5], f64::NAN, nsta);
-    };
-    // Symmetric quadratic form: Σ_{p,q} m_p A_{pq} m_q = Σ_p m_p (A_{pp} m_p + 2 Σ_{q>p} A_{pq} m_q).
-    let mut res = dd;
-    for p in 0..5 {
-        let mp = m[p];
-        let mut cross = 0.0;
-        for q in (p + 1)..5 {
-            cross += a[p][q] * m[q];
-        }
-        res += mp * (a[p][p] * mp + 2.0 * (cross - bb[p]));
-    }
-    (m, 1.0 - res / dd, nsta)
+    eqs.into_iter().map(NormalEquations::solve).collect()
+}
+
+/// [`solve_centroids`] for a single origin shift.
+#[allow(clippy::too_many_arguments)]
+fn solve_centroid(
+    f: &FilteredStore<'_>,
+    ins: &[CmtInput],
+    lat: f64,
+    lon: f64,
+    id: usize,
+    shift: f64,
+    shifts: Option<&[f64]>,
+    unweighted: bool,
+) -> ([f64; 5], f64, usize) {
+    solve_centroids(
+        f,
+        ins,
+        lat,
+        lon,
+        id,
+        std::slice::from_ref(&shift),
+        shifts,
+        unweighted,
+    )
+    .pop()
+    .expect("one solution per centroid shift")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1085,9 +1217,9 @@ fn synth_fits(
                 }
                 let o = comp[j0..j0 + n].to_vec();
                 let mut s = vec![0.0; n];
-                for p in 0..5 {
-                    for i in 0..n {
-                        s[i] += m[p] * basis[p][c][i];
+                for (p, &mp) in m.iter().enumerate() {
+                    for (si, &b) in s.iter_mut().zip(basis.comp(p, c)) {
+                        *si += mp * b;
                     }
                 }
                 cc[c] = corr(&o, &s);
@@ -1270,7 +1402,7 @@ fn quality_grade(n_sta: usize, vr: f64, gap_deg: f64) -> char {
 }
 
 fn search_once(
-    store: &GfStore,
+    filtered: &FilteredStore<'_>,
     ins: &[CmtInput],
     lat: f64,
     lon: f64,
@@ -1281,7 +1413,7 @@ fn search_once(
     if ins.len() < 3 {
         return None;
     }
-    let filtered = FilteredStore::new(store, band);
+    let store = filtered.store;
 
     let mut depths = Vec::new();
     let min_z = (depth_km - cfg.depth_range_km).max(store.depth0_m / 1000.0);
@@ -1300,28 +1432,43 @@ fn search_once(
         return None;
     }
 
-    let mut trials = Vec::new();
+    // One task per centroid position; its shifts share every station's basis.
+    let mut positions = Vec::new();
     for &id in &depths {
         for &dn in &cfg.offsets_km {
             for &de in &cfg.offsets_km {
                 let (la, lo) = geo_offset(lat, lon, de, dn);
-                for &sh in &cfg.shifts_s {
-                    trials.push((la, lo, id, sh));
-                }
+                positions.push((la, lo, id));
             }
         }
     }
 
-    let evaluated: Vec<_> = trials
+    let evaluated: Vec<Vec<_>> = positions
         .par_iter()
-        .map(|&(la, lo, id, sh)| {
-            let (m, vr, _) = solve_centroid(&filtered, ins, la, lo, id, sh, None, cfg.unweighted);
-            (la, lo, id, sh, m, vr)
+        .map(|&(la, lo, id)| {
+            let solved = solve_centroids(
+                filtered,
+                ins,
+                la,
+                lo,
+                id,
+                &cfg.shifts_s,
+                None,
+                cfg.unweighted,
+            );
+            cfg.shifts_s
+                .iter()
+                .zip(solved)
+                .map(|(&sh, (m, vr, _))| (la, lo, id, sh, m, vr))
+                .collect()
         })
         .collect();
 
+    // Trials in (depth, north, east, shift) order: `max_by` keeps the last of
+    // equal maxima, so the order decides ties.
     let best = evaluated
         .into_iter()
+        .flatten()
         .filter(|t| t.5.is_finite() && t.5 > 0.0)
         .max_by(|a, b| a.5.total_cmp(&b.5))?;
 
@@ -1330,7 +1477,7 @@ fn search_once(
     if !cfg.absolute_time {
         for _ in 0..2 {
             let fits = synth_fits(
-                &filtered, ins, best_lat, best_lon, best_id, best_shift, m, None,
+                filtered, ins, best_lat, best_lon, best_id, best_shift, m, None,
             );
             for (k, ft) in fits.iter().enumerate() {
                 if let Some(ft) = ft {
@@ -1338,7 +1485,7 @@ fn search_once(
                 }
             }
             let (next_m, next_vr, _) = solve_centroid(
-                &filtered,
+                filtered,
                 ins,
                 best_lat,
                 best_lon,
@@ -1362,7 +1509,7 @@ fn search_once(
     };
 
     let raw_fits = synth_fits(
-        &filtered,
+        filtered,
         ins,
         best_lat,
         best_lon,
@@ -1434,9 +1581,12 @@ pub fn invert(
         }
     }
     let mut ins = amplitude_qc(kept, store.deltat);
+    // The band-passed nodes do not depend on the station set: filter them once
+    // for all QC rounds.
+    let filtered = FilteredStore::new(store, band);
     let mut last: Option<CmtResult> = None;
     for round in 0..4 {
-        let r = search_once(store, &ins, lat, lon, depth_km, band, &cfg)?;
+        let r = search_once(&filtered, &ins, lat, lon, depth_km, band, &cfg)?;
         let mut keep = fit_qc(&ins, &r);
         if cfg.drop_worst > 0.0 && round == 0 {
             let g = drop_worst(keep.clone(), &r, cfg.drop_worst);
@@ -1951,31 +2101,507 @@ pub fn measure_cmt(
 
 // ---------------------------------------------------------------- binary helpers
 
-fn read_i32_le(r: &mut impl Read) -> io::Result<i32> {
-    let mut buf = [0u8; 4];
-    r.read_exact(&mut buf)?;
-    Ok(i32::from_le_bytes(buf))
+/// Little-endian reader over an in-memory byte slice; running out of bytes is
+/// `UnexpectedEof`, like `Read::read_exact`.
+struct LeBytes<'a>(&'a [u8]);
+
+impl LeBytes<'_> {
+    fn take<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>().ok_or_else(truncated)?;
+        self.0 = rest;
+        Ok(*head)
+    }
+
+    fn i32(&mut self) -> io::Result<i32> {
+        self.take().map(i32::from_le_bytes)
+    }
+
+    fn f32(&mut self) -> io::Result<f32> {
+        self.take().map(f32::from_le_bytes)
+    }
+
+    fn f64(&mut self) -> io::Result<f64> {
+        self.take().map(f64::from_le_bytes)
+    }
+
+    fn f32s(&mut self, len: usize) -> io::Result<Vec<f32>> {
+        let bytes = len
+            .checked_mul(4)
+            .filter(|&b| b <= self.0.len())
+            .ok_or_else(truncated)?;
+        let (head, rest) = self.0.split_at(bytes);
+        self.0 = rest;
+        Ok(head
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect())
+    }
 }
 
-fn read_f32_le(r: &mut impl Read) -> io::Result<f32> {
-    let mut buf = [0u8; 4];
-    r.read_exact(&mut buf)?;
-    Ok(f32::from_le_bytes(buf))
+fn truncated() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated GFS1 store")
 }
 
-fn read_f64_le(r: &mut impl Read) -> io::Result<f64> {
-    let mut buf = [0u8; 8];
-    r.read_exact(&mut buf)?;
-    Ok(f64::from_le_bytes(buf))
-}
+#[cfg(test)]
+#[path = "cmt_reference.rs"]
+mod reference;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::time::Instant;
 
     fn gf_store_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/gf/gf_taiwan_reg.bin.zst")
+    }
+
+    fn shared_store() -> &'static GfStore {
+        static STORE: OnceLock<GfStore> = OnceLock::new();
+        STORE.get_or_init(|| GfStore::load(gf_store_path()).expect("load Taiwan GF store"))
+    }
+
+    fn lcg(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    }
+
+    const SRC: (f64, f64, f64) = (23.8, 121.4, 16.0);
+
+    /// Noisy, distorted synthetic inputs with the quirks the grid search has to
+    /// skip: a missing component, a component too short for the fit window, a
+    /// station beyond the store's distance range, and per-station windows.
+    fn noisy_inputs(store: &GfStore, band: CmtBand) -> Vec<CmtInput> {
+        let (src_lat, src_lon, src_depth_km) = SRC;
+        let depth_id = store.depth_index(src_depth_km * 1000.0).unwrap();
+        let mt = double_couple(
+            FocalPlane {
+                strike: 35.0,
+                dip: 50.0,
+                rake: 85.0,
+            },
+            10f64.powf(1.5 * 4.6 + 9.1),
+        );
+        let sos = sos_band(band, 1.0 / store.deltat);
+        let n_series = ((SPAN_BEFORE + SPAN_AFTER) / store.deltat).round() as usize;
+        let i0_series = -(SPAN_BEFORE / store.deltat).round() as i32;
+        let coords = [
+            (24.75, 121.65),
+            (24.30, 120.70),
+            (23.10, 120.65),
+            (22.85, 121.15),
+            (23.45, 120.45),
+            (25.05, 121.50),
+            (24.10, 120.40),
+            (22.60, 120.60),
+            (23.00, 121.35),
+            (24.60, 121.00),
+            (22.30, 120.90),
+            (25.20, 121.80),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut out = Vec::new();
+        for (k, &(slat, slon)) in coords.iter().enumerate() {
+            let (dist, az, back_az) = distance_azimuth(src_lat, src_lon, slat, slon);
+            let basis = store
+                .basis(depth_id, dist * 1000.0, az, back_az, i0_series, n_series)
+                .expect("station inside GF store");
+            let mut syn = synthetic(&basis, mt);
+            let gain = 1.0 + 0.6 * lcg(&mut seed);
+            let lag = k % 4;
+            for s in &mut syn {
+                let peak = s.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                s.rotate_right(lag);
+                for v in s.iter_mut() {
+                    *v = *v * gain + 0.2 * peak * lcg(&mut seed);
+                }
+                sosfiltfilt(&sos, s).unwrap();
+            }
+            let [sn, se, sz] = syn;
+            let mut comp = [Some(sn), Some(se), Some(sz)];
+            if k == 3 {
+                comp[1] = None;
+            }
+            if k == 5 {
+                comp[2].as_mut().unwrap().truncate(300);
+            }
+            out.push(CmtInput {
+                station: StationId::new("TW", &format!("S{k:02}")),
+                loc: "10".into(),
+                lat: slat,
+                lon: slon,
+                dist_km: dist,
+                comp,
+                snr: [50.0, 50.0, 50.0],
+                tp_s: dist.hypot(src_depth_km) / 6.0,
+                from_s: if k % 3 == 0 { 50.0 } else { 0.0 },
+                len_s: 90.0,
+            });
+        }
+        // Beyond the store's distance range: the basis is None at every trial.
+        let far_km = store.max_dist_m() / 1000.0 + 40.0;
+        let (flat, flon) = destination(src_lat, src_lon, 20.0, far_km);
+        let mut far = out[0].clone();
+        far.station = StationId::new("TW", "FAR");
+        far.lat = flat;
+        far.lon = flon;
+        far.dist_km = far_km;
+        out.push(far);
+        out
+    }
+
+    fn result_bits(r: &CmtResult) -> Vec<u64> {
+        let mut v = vec![
+            r.lat.to_bits(),
+            r.lon.to_bits(),
+            r.depth_km.to_bits(),
+            r.shift_s.to_bits(),
+        ];
+        v.extend(r.mt.iter().map(|x| x.to_bits()));
+        v.extend([r.m0, r.mw, r.dc].map(f64::to_bits));
+        for p in [r.plane1, r.plane2] {
+            v.extend([p.strike, p.dip, p.rake].map(f64::to_bits));
+        }
+        v.extend([
+            r.vr.to_bits(),
+            r.n_sta as u64,
+            r.n_comp as u64,
+            r.gap_deg.to_bits(),
+            r.band.lo.to_bits(),
+            r.band.hi.to_bits(),
+            u64::from(r.quality),
+            r.fits.len() as u64,
+        ]);
+        for f in &r.fits {
+            v.extend(f.station.to_string().bytes().map(u64::from));
+            v.extend(f.loc.bytes().map(u64::from));
+            v.extend(
+                [
+                    f.dist_km,
+                    f.az_deg,
+                    f.shift_s,
+                    f.window_from_s,
+                    f.window_len_s,
+                ]
+                .map(f64::to_bits),
+            );
+            v.extend(f.cc.map(f64::to_bits));
+            for c in f.obs.iter().chain(&f.syn) {
+                match c {
+                    None => v.push(u64::MAX),
+                    Some(x) => {
+                        v.push(x.len() as u64);
+                        v.extend(x.iter().map(|y| y.to_bits()));
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    fn assert_same_result(label: &str, got: Option<&CmtResult>, want: Option<&CmtResult>) {
+        match (got, want) {
+            (None, None) => {}
+            (Some(g), Some(w)) => {
+                let (gb, wb) = (result_bits(g), result_bits(w));
+                let first = gb.iter().zip(&wb).position(|(a, b)| a != b);
+                assert!(
+                    gb == wb,
+                    "{label}: CMT result differs from the reference (len {} vs {}, first diff at {first:?})",
+                    gb.len(),
+                    wb.len()
+                );
+            }
+            _ => panic!(
+                "{label}: got {:?} vs reference {:?}",
+                got.map(|r| r.mw),
+                want.map(|r| r.mw)
+            ),
+        }
+    }
+
+    fn golden_configs() -> Vec<(&'static str, CmtConfig, bool)> {
+        vec![
+            (
+                "absolute, weighted, offsets, drop_worst",
+                CmtConfig {
+                    depth_range_km: 4.0,
+                    offsets_km: vec![-5.0, 0.0, 5.0],
+                    shifts_s: vec![-2.0, 0.0, 1.0],
+                    absolute_time: true,
+                    window_s: 90.0,
+                    min_dist_km: 40.0,
+                    drop_worst: 0.25,
+                    ..CmtConfig::default()
+                },
+                false,
+            ),
+            (
+                "relative time, unweighted",
+                CmtConfig {
+                    depth_range_km: 2.0,
+                    offsets_km: vec![0.0, 5.0],
+                    shifts_s: vec![0.0, 1.0],
+                    absolute_time: false,
+                    unweighted: true,
+                    window_s: 90.0,
+                    ..CmtConfig::default()
+                },
+                false,
+            ),
+            (
+                "per-station windows, shifts leaving the node window",
+                CmtConfig {
+                    depth_range_km: 2.0,
+                    offsets_km: vec![0.0],
+                    shifts_s: vec![0.0, 30.0, 70.0, 140.0, -400.0],
+                    absolute_time: true,
+                    window_s: 0.0,
+                    min_dist_km: 40.0,
+                    ..CmtConfig::default()
+                },
+                false,
+            ),
+            (
+                "P-relative windows (len_s = 0), relative time",
+                CmtConfig {
+                    depth_range_km: 2.0,
+                    offsets_km: vec![0.0],
+                    shifts_s: vec![0.0, 1.0, 2.0],
+                    drop_worst: 0.25,
+                    ..CmtConfig::default()
+                },
+                true,
+            ),
+        ]
+    }
+
+    #[test]
+    fn gf_parse_matches_reference_bit_for_bit() {
+        let file = File::open(gf_store_path()).expect("open GF store");
+        let mut decoder =
+            ruzstd::decoding::StreamingDecoder::new(BufReader::new(file)).expect("zstd header");
+        let mut raw = Vec::new();
+        decoder.read_to_end(&mut raw).expect("zstd body");
+        let got = GfStore::from_raw_bytes(&raw).expect("parse");
+        let want = reference::gf_from_raw_bytes(&raw).expect("reference parse");
+        assert_eq!(
+            [
+                got.deltat,
+                got.depth0_m,
+                got.ddepth_m,
+                got.dist0_m,
+                got.ddist_m
+            ]
+            .map(f64::to_bits),
+            [
+                want.deltat,
+                want.depth0_m,
+                want.ddepth_m,
+                want.dist0_m,
+                want.ddist_m
+            ]
+            .map(f64::to_bits)
+        );
+        assert_eq!(
+            (got.n_depth, got.n_dist, got.n_comp),
+            (want.n_depth, want.n_dist, want.n_comp)
+        );
+        assert_eq!(got.traces.len(), want.traces.len());
+        for (g, w) in got.traces.iter().zip(&want.traces) {
+            assert_eq!(g.itmin, w.itmin);
+            assert_eq!(g.begin.to_bits(), w.begin.to_bits());
+            assert_eq!(g.end.to_bits(), w.end.to_bits());
+            assert!(
+                g.data
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(w.data.iter().map(|x| x.to_bits()))
+            );
+        }
+        // Truncated and corrupt inputs fail the same way.
+        for cut in [0, 3, 4, 20, 52, 60, 70, raw.len() / 2] {
+            assert_eq!(
+                GfStore::from_raw_bytes(&raw[..cut])
+                    .map(|_| ())
+                    .map_err(|e| e.kind()),
+                reference::gf_from_raw_bytes(&raw[..cut])
+                    .map(|_| ())
+                    .map_err(|e| e.kind()),
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_basis_matches_reference_bit_for_bit() {
+        let store = shared_store();
+        let band = CmtBand { lo: 0.02, hi: 0.05 };
+        let new = FilteredStore::new(store, band);
+        let old = reference::FilteredStore::new(store, band);
+        let max_m = store.max_dist_m();
+        let mut seed = 7u64;
+        let mut cases = 0;
+        let mut some = 0;
+        for id in [
+            0,
+            3,
+            store.depth_index(16_000.0).unwrap(),
+            store.n_depth - 1,
+        ] {
+            for _ in 0..40 {
+                let dist_m = (lcg(&mut seed) + 0.5) * (max_m + 20_000.0) - 10_000.0;
+                let az = (lcg(&mut seed) + 0.5) * 360.0;
+                let baz = (lcg(&mut seed) + 0.5) * 360.0;
+                let i0 = (lcg(&mut seed) * 1000.0).round() as i32;
+                let n = 1 + ((lcg(&mut seed) + 0.5) * 400.0) as usize;
+                for (i0, n) in [(i0, n), (-120, 180), (-121, 180), (780, 180), (781, 180)] {
+                    cases += 1;
+                    let got = new.basis(id, dist_m, az, baz, i0, n);
+                    let want = old.basis(id, dist_m, az, baz, i0, n);
+                    assert_eq!(got.is_some(), want.is_some(), "{id} {dist_m} {i0} {n}");
+                    let (Some(got), Some(want)) = (got, want) else {
+                        continue;
+                    };
+                    some += 1;
+                    for (p, want_p) in want.iter().enumerate() {
+                        for (c, want_pc) in want_p.iter().enumerate() {
+                            assert!(
+                                got.comp(p, c)
+                                    .iter()
+                                    .map(|x| x.to_bits())
+                                    .eq(want_pc.iter().map(|x| x.to_bits())),
+                                "basis {p}/{c} differs at {id} {dist_m} {az} {baz} {i0} {n}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(some > cases / 4 && some < cases, "{some} of {cases}");
+    }
+
+    #[test]
+    fn invert_matches_reference_bit_for_bit() {
+        let store = shared_store();
+        let band = CmtBand { lo: 0.02, hi: 0.05 };
+        let base = noisy_inputs(store, band);
+        let (lat, lon, depth_km) = SRC;
+        for (label, cfg, p_relative) in golden_configs() {
+            let mut inputs = base.clone();
+            if p_relative {
+                for input in &mut inputs {
+                    input.len_s = 0.0;
+                }
+            }
+            let got = invert(store, &inputs, lat, lon, depth_km, band, &cfg);
+            let want = reference::invert(store, &inputs, lat, lon, depth_km, band, &cfg);
+            assert!(want.is_some(), "{label}: reference found no solution");
+            assert_same_result(label, got.as_ref(), want.as_ref());
+            // The single-round search agrees too (no QC rounds in between).
+            let cfg = cfg.with_defaults();
+            let filtered = FilteredStore::new(store, band);
+            let got = search_once(&filtered, &inputs, lat, lon, depth_km, band, &cfg);
+            let want = reference::search_once(store, &inputs, lat, lon, depth_km, band, &cfg);
+            assert_same_result(label, got.as_ref(), want.as_ref());
+        }
+    }
+
+    /// `cargo test --release -p qn-magnitude --lib -- --ignored --nocapture cmt_timing`
+    #[test]
+    #[ignore = "timing only"]
+    fn cmt_timing_reference_vs_live() {
+        let store = shared_store();
+        let band = CmtBand { lo: 0.02, hi: 0.05 };
+        let inputs = noisy_inputs(store, band);
+        let (lat, lon, depth_km) = SRC;
+        let standard = CmtConfig {
+            depth_range_km: 12.0,
+            offsets_km: vec![-10.0, -5.0, 0.0, 5.0, 10.0],
+            shifts_s: (-3..=6).map(f64::from).collect(),
+            absolute_time: true,
+            window_s: 90.0,
+            min_dist_km: 40.0,
+            drop_worst: 0.25,
+            ..CmtConfig::default()
+        };
+        let relative = CmtConfig {
+            window_s: 90.0,
+            ..CmtConfig::default()
+        };
+        for (label, cfg) in [
+            ("standard grid", &standard),
+            ("default relative", &relative),
+        ] {
+            let mut best = [f64::INFINITY; 2];
+            for _ in 0..5 {
+                let t = Instant::now();
+                let want = reference::invert(store, &inputs, lat, lon, depth_km, band, cfg);
+                best[0] = best[0].min(t.elapsed().as_secs_f64());
+                let t = Instant::now();
+                let got = invert(store, &inputs, lat, lon, depth_km, band, cfg);
+                best[1] = best[1].min(t.elapsed().as_secs_f64());
+                assert_same_result(label, got.as_ref(), want.as_ref());
+            }
+            println!(
+                "invert {label}: reference {:.1} ms -> live {:.1} ms ({:.1}x)",
+                best[0] * 1e3,
+                best[1] * 1e3,
+                best[0] / best[1]
+            );
+        }
+        let new = FilteredStore::new(store, band);
+        let old = reference::FilteredStore::new(store, band);
+        let id = store.depth_index(16_000.0).unwrap();
+        let (dist, az, baz, i0, n) = (103_456.7, 37.0, 217.5, -20, 180);
+        let _ = (
+            new.basis(id, dist, az, baz, i0, n),
+            old.basis(id, dist, az, baz, i0, n),
+        );
+        let mut best = [f64::INFINITY; 2];
+        for _ in 0..5 {
+            let t = Instant::now();
+            for _ in 0..2000 {
+                std::hint::black_box(old.basis(id, dist, az, baz, i0, n));
+            }
+            best[0] = best[0].min(t.elapsed().as_secs_f64() / 2000.0);
+            let t = Instant::now();
+            for _ in 0..2000 {
+                std::hint::black_box(new.basis(id, dist, az, baz, i0, n));
+            }
+            best[1] = best[1].min(t.elapsed().as_secs_f64() / 2000.0);
+        }
+        println!(
+            "FilteredStore::basis n=180: reference {:.2} us -> live {:.2} us",
+            best[0] * 1e6,
+            best[1] * 1e6
+        );
+        let raw = {
+            let file = File::open(gf_store_path()).unwrap();
+            let mut d = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file)).unwrap();
+            let mut raw = Vec::new();
+            d.read_to_end(&mut raw).unwrap();
+            raw
+        };
+        let mut best = [f64::INFINITY; 2];
+        for _ in 0..5 {
+            let t = Instant::now();
+            std::hint::black_box(reference::gf_from_raw_bytes(&raw).unwrap());
+            best[0] = best[0].min(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            std::hint::black_box(GfStore::from_raw_bytes(&raw).unwrap());
+            best[1] = best[1].min(t.elapsed().as_secs_f64());
+        }
+        println!(
+            "GFS1 parse: reference {:.1} ms -> live {:.1} ms",
+            best[0] * 1e3,
+            best[1] * 1e3
+        );
     }
 
     #[test]
