@@ -77,3 +77,35 @@ replace github.com/anyshake/HypoGo => /path/to/HypoGo
 
 then run `GOFLAGS=-mod=mod go run . > hypogo_geiger_parity.json` (Go 1.26).
 The output is deterministic.
+
+## `geiger_snapshot.json`
+
+A self-snapshot, not a reference answer: it pins the locator's current
+behaviour bit for bit so that refactors meant to be exact (the per-point
+travel-time memo in `Evaluator`, the single-elimination `invert4`) can be
+checked. `tests/locate_bitwise.rs` runs 56 scenarios (the 13 HypoGo parity
+cases above, two of them again with parallel trial starts, and the
+`tests/locate.rs` situations: homogeneous and two-layer models, noise,
+outliers, fixed depth, airquakes, the depth cap, distance limits, disabled
+picks, models with missing times or non-finite partials, degenerate
+geometry) and compares, per scenario, the result or error, the hypocentre
+and misfit as `f64::to_bits` in hex, iterations, starts, and an FNV-1a
+digest over the bits of every `Location` field (all arrivals and the
+covariance included).
+
+The bits depend on how the crates are compiled: the workspace dev profile
+builds qn-core unoptimised and qn-locate at opt-level 2, release optimises
+everything, and the two give different last bits. The file therefore holds
+a `dev` and a `release` section; the test reads the one for its build. Both
+sections were produced by the code before the memo (commit `6aa399c`) on
+macOS aarch64; another platform's libm may need its own regeneration.
+
+Regenerate a section (only after a deliberate behaviour change) with
+
+```
+QN_UPDATE_GEIGER_SNAPSHOT=1 cargo test -p qn-locate --test locate_bitwise
+QN_UPDATE_GEIGER_SNAPSHOT=1 cargo test --release -p qn-locate --test locate_bitwise
+```
+
+The same test asserts that the scenario set asks the model for at most 3/4
+of the 291 776 travel times it needed before the memo (`CALLS_BEFORE_MEMO`).

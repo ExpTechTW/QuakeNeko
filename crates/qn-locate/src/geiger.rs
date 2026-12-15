@@ -94,9 +94,9 @@ pub fn locate_detailed(
     } else {
         starts.iter().map(|s| solve(&p, &cfg, *s)).collect()
     };
-    let mut best: Option<&Trial> = None;
-    for t in results.iter().flatten() {
-        if t.ok && best.is_none_or(|b| t.misfit < b.misfit) {
+    let mut best: Option<Trial> = None;
+    for t in results.into_iter().flatten() {
+        if t.ok && best.as_ref().is_none_or(|b| t.misfit < b.misfit) {
             best = Some(t);
         }
     }
@@ -247,17 +247,31 @@ fn normalize_lon(lon: f64) -> f64 {
 // ---------------------------------------------------------------------------
 // Evaluator: travel times and partials of every observation at a source.
 
+/// Travel times and partials at one source point, remembered per
+/// observation: the step search, the next linearisation, the next gate round
+/// and the final summary all come back to the point last evaluated, and the
+/// model (a deterministic function of its arguments) need not be asked again.
 struct Evaluator {
     /// Per station: epicentral distance (km) and azimuth (degrees) from the source.
     dist: Vec<f64>,
     az: Vec<f64>,
-    /// Per observation.
+    /// Per observation: the outcome of the last `at` call.
     ok: Vec<bool>,
+    /// Per observation: the model's answer at `key` (valid where `have`).
     tt: Vec<f64>,
     gx: Vec<f64>,
     gy: Vec<f64>,
     gz: Vec<f64>,
     takeoff: Vec<f64>,
+    /// The source point (lat, lon, depth bits) the memo holds.
+    key: Option<[u64; 3]>,
+    /// Per observation: the model has been asked at `key`.
+    have: Vec<bool>,
+    /// Per observation: it gave a finite time; and finite partials too.
+    ok_time: Vec<bool>,
+    ok_part: Vec<bool>,
+    /// `dist` / `az` hold the distances from `key`.
+    geo_done: bool,
 }
 
 impl Evaluator {
@@ -273,6 +287,11 @@ impl Evaluator {
             gy: vec![0.0; n],
             gz: vec![0.0; n],
             takeoff: vec![f64::NAN; n],
+            key: None,
+            have: vec![false; n],
+            ok_time: vec![false; n],
+            ok_part: vec![false; n],
+            geo_done: false,
         }
     }
 
@@ -281,6 +300,7 @@ impl Evaluator {
     /// the travel-time derivatives (HypoGo `Evaluator.At`); without, only
     /// `ok` and `tt` (`Evaluator.TimesAt`). A travel time that is not finite,
     /// or (with partials) has non-finite derivatives, counts as missing.
+    /// `tt`, `gx`, `gy`, `gz` and `takeoff` are meaningful where `ok`.
     fn at(
         &mut self,
         p: &Problem,
@@ -290,12 +310,19 @@ impl Evaluator {
         want: Option<&[bool]>,
         partials: bool,
     ) {
-        if partials {
+        let key = [lat.to_bits(), lon.to_bits(), depth.to_bits()];
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.have.fill(false);
+            self.geo_done = false;
+        }
+        if partials && !self.geo_done {
             for (k, r) in p.stations.iter().enumerate() {
                 let (dist, az, _) = geo::distance_azimuth(lat, lon, r.lat, r.lon);
                 self.dist[k] = dist;
                 self.az[k] = az;
             }
+            self.geo_done = true;
         }
         let src = Source {
             lat,
@@ -307,25 +334,30 @@ impl Evaluator {
             if want.is_some_and(|w| !w[i]) {
                 continue;
             }
-            let Some(t) = p
-                .model
-                .travel_time(p.obs[i].phase, &src, p.stations[p.sta[i]])
-            else {
-                continue;
+            if !self.have[i] {
+                self.have[i] = true;
+                (self.ok_time[i], self.ok_part[i]) = (false, false);
+                if let Some(t) = p
+                    .model
+                    .travel_time(p.obs[i].phase, &src, p.stations[p.sta[i]])
+                {
+                    self.tt[i] = t.time;
+                    self.gx[i] = t.dtdx;
+                    self.gy[i] = t.dtdy;
+                    self.gz[i] = t.dtdz;
+                    self.takeoff[i] = t.takeoff_deg;
+                    self.ok_time[i] = t.time.is_finite();
+                    self.ok_part[i] = self.ok_time[i]
+                        && t.dtdx.is_finite()
+                        && t.dtdy.is_finite()
+                        && t.dtdz.is_finite();
+                }
+            }
+            self.ok[i] = if partials {
+                self.ok_part[i]
+            } else {
+                self.ok_time[i]
             };
-            if !t.time.is_finite()
-                || partials && !(t.dtdx.is_finite() && t.dtdy.is_finite() && t.dtdz.is_finite())
-            {
-                continue;
-            }
-            self.ok[i] = true;
-            self.tt[i] = t.time;
-            if partials {
-                self.gx[i] = t.dtdx;
-                self.gy[i] = t.dtdy;
-                self.gz[i] = t.dtdz;
-                self.takeoff[i] = t.takeoff_deg;
-            }
         }
     }
 }
@@ -397,6 +429,8 @@ struct Trial {
     converged: bool,
     misfit: f64,
     ok: bool,
+    /// The evaluator, holding the travel times at the solution.
+    e: Evaluator,
 }
 
 /// One trial start's working set; arrays are per observation.
@@ -749,7 +783,7 @@ impl<'p, 'a> State<'p, 'a> {
 
     /// Counts the used arrivals, computes the HYPO71 standard errors and the
     /// truncated misfit that chooses between trial starts.
-    fn finish(&self) -> Trial {
+    fn finish(self) -> Trial {
         let (cfg, p) = (self.cfg, self.p);
         let n = p.n();
         let mut t = Trial {
@@ -763,6 +797,7 @@ impl<'p, 'a> State<'p, 'a> {
             converged: self.converged,
             misfit: 0.0,
             ok: false,
+            e: Evaluator::new(p),
         };
         let mut stations = vec![false; p.stations.len()];
         let (mut nph, mut nsta) = (0usize, 0usize);
@@ -834,6 +869,7 @@ impl<'p, 'a> State<'p, 'a> {
             t.misfit += self.apriori[i] * v;
         }
         t.ok = nph >= 4 && nsta >= 3;
+        t.e = self.e;
         t
     }
 }
@@ -899,15 +935,46 @@ fn solve4(mut a: Mat4, mut b: Vec4) -> Option<Vec4> {
     Some(x)
 }
 
-/// The inverse by four solves (HypoGo `invert4`).
-fn invert4(a: Mat4) -> Option<Mat4> {
-    let mut inv = [[0.0; 4]; 4];
+/// The inverse (HypoGo `invert4`, four `solve4` calls on the unit vectors):
+/// one elimination carrying the four right-hand sides, then four back
+/// substitutions, each the very arithmetic `solve4` does for its column.
+fn invert4(mut a: Mat4) -> Option<Mat4> {
+    let mut b: Mat4 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
     for c in 0..4 {
-        let mut e = [0.0; 4];
-        e[c] = 1.0;
-        let x = solve4(a, e)?;
-        for r in 0..4 {
-            inv[r][c] = x[r];
+        let mut p = c;
+        for r in c + 1..4 {
+            if a[r][c].abs() > a[p][c].abs() {
+                p = r;
+            }
+        }
+        if a[p][c].is_nan() || a[p][c].abs() < 1e-14 {
+            return None;
+        }
+        a.swap(c, p);
+        b.swap(c, p);
+        for r in c + 1..4 {
+            let f = a[r][c] / a[c][c];
+            for k in c..4 {
+                a[r][k] -= f * a[c][k];
+            }
+            for j in 0..4 {
+                b[r][j] -= f * b[c][j];
+            }
+        }
+    }
+    let mut inv = [[0.0; 4]; 4];
+    for j in 0..4 {
+        for c in (0..4).rev() {
+            let mut v = b[c][j];
+            for k in c + 1..4 {
+                v -= a[c][k] * inv[k][j];
+            }
+            inv[c][j] = v / a[c][c];
         }
     }
     Some(inv)
@@ -931,8 +998,9 @@ fn median(x: &[f64]) -> f64 {
 // ---------------------------------------------------------------------------
 // Finalize (HypoGo locate.Finalize + classify, gdms-eq's Result).
 
-fn finalize(p: &Problem, s: &Trial, starts: usize) -> Location {
-    let mut e = Evaluator::new(p);
+fn finalize(p: &Problem, s: Trial, starts: usize) -> Location {
+    // The winner's evaluator: its last evaluation was at this point.
+    let mut e = s.e;
     e.at(p, s.lat, s.lon, s.depth, None, true);
     let mut arrivals = Vec::with_capacity(p.n());
     let (mut n_used, mut n_p, mut n_s, mut n_sta) = (0usize, 0usize, 0usize, 0usize);
@@ -1129,6 +1197,108 @@ mod tests {
         let mut n = a;
         n[0][0] = f64::NAN;
         assert!(solve4(n, b).is_none());
+    }
+
+    /// SplitMix64, uniform in [0, 1).
+    struct Rng(u64);
+
+    impl Rng {
+        fn u(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// The inverse by four full solves: `invert4` as HypoGo writes it, kept
+    /// as the reference for the single-elimination version.
+    fn invert4_reference(a: Mat4) -> Option<Mat4> {
+        let mut inv = [[0.0; 4]; 4];
+        for c in 0..4 {
+            let mut e = [0.0; 4];
+            e[c] = 1.0;
+            let x = solve4(a, e)?;
+            for r in 0..4 {
+                inv[r][c] = x[r];
+            }
+        }
+        Some(inv)
+    }
+
+    #[test]
+    fn invert4_is_bit_identical_to_four_solves() {
+        let mut rng = Rng(20261215);
+        let (mut some, mut none) = (0, 0);
+        for m in 0..20_000 {
+            let mut a: Mat4 = [[0.0; 4]; 4];
+            match m % 5 {
+                // Normal equations Σ w g gᵀ with Levenberg damping, as `finish`
+                // builds them (origin-time column of ones).
+                0 | 1 => {
+                    for _ in 0..(4 + m % 29) {
+                        let g = [rng.u() - 0.5, rng.u() - 0.5, 0.3 * rng.u() - 0.1, 1.0];
+                        let w = rng.u();
+                        for r in 0..4 {
+                            for c in 0..4 {
+                                a[r][c] += w * g[r] * g[c];
+                            }
+                        }
+                    }
+                    if m % 10 == 1 {
+                        // Fixed depth.
+                        a[2] = [0.0, 0.0, 1.0, 0.0];
+                        a[0][2] = 0.0;
+                        a[1][2] = 0.0;
+                        a[3][2] = 0.0;
+                    }
+                }
+                // Symmetric, signed, wide dynamic range.
+                2 | 3 => {
+                    for r in 0..4 {
+                        for c in r..4 {
+                            let v = (rng.u() - 0.5) * 10f64.powf(8.0 * rng.u() - 4.0);
+                            a[r][c] = v;
+                            a[c][r] = v;
+                        }
+                    }
+                }
+                // Singular, nearly singular, or with NaN / infinite entries.
+                _ => {
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            a[r][c] = rng.u() - 0.5;
+                        }
+                    }
+                    match (m / 5) % 4 {
+                        0 => a[3] = a[1],
+                        1 => {
+                            a[2] = a[0];
+                            a[2][3] += 1e-15;
+                        }
+                        2 => a[(m / 20) % 4][(m / 80) % 4] = f64::NAN,
+                        _ => a[(m / 20) % 4][(m / 80) % 4] = f64::INFINITY,
+                    }
+                }
+            }
+            match (invert4(a), invert4_reference(a)) {
+                (Some(x), Some(y)) => {
+                    some += 1;
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            assert_eq!(x[r][c].to_bits(), y[r][c].to_bits(), "matrix {m} {a:?}");
+                        }
+                    }
+                }
+                (None, None) => none += 1,
+                (x, y) => panic!("matrix {m}: {x:?} vs {y:?}"),
+            }
+        }
+        assert!(
+            some > 15_000 && none > 500,
+            "{some} invertible, {none} refused"
+        );
     }
 
     #[test]
