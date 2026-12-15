@@ -41,13 +41,14 @@ import {
   type LocaleState,
   type MonitorState,
 } from "./contexts.ts"
-import { attachConfigMirror, useSection } from "./config.ts"
+import { attachConfigMirror, configMirror, useSection } from "./config.ts"
 import { FrameStore, type FrameSlot } from "./frames.ts"
 import { noticeHub } from "./hub.ts"
 import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
 import { connectLegacyImport } from "./legacy/index.ts"
 import { connectRowInference } from "./legacy/subscriptions.section.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
+import { startupSpanOf } from "./prefs.ts"
 import { versionLabel } from "./updater.ts"
 import {
   activeRowKind,
@@ -163,6 +164,8 @@ export function WorkspaceProvider({
   initial?: Partial<WorkspaceState>
   children: ReactNode
 }) {
+  // Every window reads the engine's `locate`, `display` and `channel_prefs`
+  // sections itself (docs/STATE.md P12, D22, D23): no store holds a copy.
   const [store] = useState(() => {
     if (mode === "manual") {
       const base = defaultWorkspace()
@@ -186,6 +189,8 @@ export function WorkspaceProvider({
         {
           ...base,
           rows: [],
+          // Only the shell's own prefs (hardware acceleration, run in
+          // background) are left here until the store keeps `general`.
           prefs: saved.prefs,
           heli: {
             ...saved.heli,
@@ -202,6 +207,11 @@ export function WorkspaceProvider({
       storage
     )
   })
+  // The main window opens live on the engine's `display.startup_span_s`
+  // once its view holds that section; the harness may choose a window.
+  const [seedsStartupSpan] = useState(
+    () => mode === "live" && initial?.window === undefined
+  )
   const [frames] = useState(() => new FrameStore())
   const [keys] = useState(() => new KeyRegistry())
   const [sessions] = useState(() => new SessionStore())
@@ -432,6 +442,38 @@ export function WorkspaceProvider({
       stopInference()
     }
   }, [engine, frames, mode, routeAlert, sessions, store])
+
+  useEffect(() => {
+    if (!seedsStartupSpan) {
+      return undefined
+    }
+    // A one-time seed of this window's view: skipped once the user moved
+    // the window before the engine's view arrived.
+    const first = store.getState().window
+    const seed = (): boolean => {
+      const span = startupSpanOf(configMirror.getState())
+      if (span === null) {
+        return false
+      }
+      store.update((state) =>
+        state.window === first &&
+        state.window.kind === "live" &&
+        state.window.span_s !== span
+          ? { ...state, window: { kind: "live", span_s: span } }
+          : state
+      )
+      return true
+    }
+    if (seed()) {
+      return undefined
+    }
+    const stop = configMirror.subscribe(() => {
+      if (seed()) {
+        stop()
+      }
+    })
+    return stop
+  }, [seedsStartupSpan, store])
 
   const now = useCallback((): number => {
     const current = sessions.getState()

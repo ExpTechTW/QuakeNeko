@@ -2,11 +2,11 @@ import { useEffect, useRef } from "react"
 
 import type { EventView } from "@/engine/client.ts"
 import { hasStationTerms } from "@/event/panel.ts"
+import { useConfigState, useSection } from "@/state/config.ts"
 import {
   useAppMode,
   useEventActions,
   useSessionSelector,
-  useWorkspace,
 } from "@/state/provider.tsx"
 
 /** Minimum interval between automatic event-driven locate runs (5 seconds). */
@@ -69,8 +69,10 @@ export function useAutoLocate(): void {
   const mode = useAppMode()
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)
-  const model = useWorkspace((state) => state.prefs.model)
-  const stationTerms = useWorkspace((state) => state.prefs.stationTerms)
+  // The engine's `locate` section (docs/STATE.md P12). Until its first
+  // view arrives the window would locate with the defaults (D23).
+  const { model, station_terms: stationTerms } = useSection("locate")
+  const ready = useConfigState((state) => state.ready)
   const lastLocateAtRef = useRef(0)
   const lastAttemptKeyRef = useRef<string | null>(null)
   const timerRef = useRef(0)
@@ -78,7 +80,7 @@ export function useAutoLocate(): void {
   useEffect(() => {
     window.clearTimeout(timerRef.current)
     timerRef.current = 0
-    if (mode !== "manual") {
+    if (mode !== "manual" || !ready) {
       return undefined
     }
     const decision = shouldAutoLocate(
@@ -118,5 +120,5 @@ export function useAutoLocate(): void {
       window.clearTimeout(timerRef.current)
       timerRef.current = 0
     }
-  }, [event, events, mode, model, stationTerms])
+  }, [event, events, mode, model, ready, stationTerms])
 }

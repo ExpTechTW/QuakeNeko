@@ -26,6 +26,12 @@ import {
   viewportSpec,
   xAt,
 } from "./helpers-wave.ts"
+import {
+  seedLegacyPrefs,
+  settingsSent,
+  storedSettings,
+  storeSettings,
+} from "./helpers-prefs.ts"
 
 // docs/DESIGN.md, "Wave pane": rows, selection, the view / filter / sort
 // controls, the row menu, the crosshair and the status-bar readout.
@@ -909,6 +915,76 @@ test("hover draws one crosshair across all rows and reads out in the status bar"
   await page.mouse.move(5, 5)
   await expect(readout).toHaveCount(0)
   await expect(lines).toHaveCount(0)
+})
+
+/** The height a row is drawn at, CSS px. */
+async function rowHeight(page: Page, nslc = "TW.NACB..BHZ"): Promise<number> {
+  return page
+    .locator(`[data-row='${nslc}']`)
+    .first()
+    .evaluate((el) => (el as HTMLElement).getBoundingClientRect().height)
+}
+
+// The row height is the engine's `display.row_height_px`, the same in every
+// window (docs/STATE.md P12): each change is a command, and the rows draw
+// what the engine sends back.
+test("the row height is a setting the engine keeps: ±, a row-edge drag and Auto", async ({
+  page,
+}) => {
+  // A height a build before P12 saved is imported.
+  await seedLegacyPrefs(page, { rowHeightPx: 120 })
+  await openWave(page)
+  const trigger = page.locator("[data-row-height-trigger]")
+  await expect(trigger).toHaveText("120px")
+  await expect.poll(() => rowHeight(page)).toBe(120)
+
+  // + snaps 120 to the 16 px grid (128) and adds a step.
+  await page.locator("[data-row-height-inc]").click()
+  await expect(trigger).toHaveText("144px")
+  await expect.poll(() => rowHeight(page)).toBe(144)
+  expect(await settingsSent(page, "display")).toEqual([{ row_height_px: 144 }])
+
+  // A row-edge drag draws as it moves and sends one command, on release.
+  // The first row's bottom edge.
+  const box = await page
+    .locator("[data-row-resize-handle]")
+    .first()
+    .boundingBox()
+  if (!box) {
+    throw new Error("no resize handle")
+  }
+  const x = box.x + box.width / 2
+  const y = box.y + box.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x, y + 20, { steps: 4 })
+  await page.mouse.move(x, y + 40, { steps: 4 })
+  await expect.poll(() => rowHeight(page)).toBe(184)
+  expect(await settingsSent(page, "display")).toHaveLength(1)
+  await page.mouse.up()
+  await expect
+    .poll(() => settingsSent(page, "display"))
+    .toEqual([{ row_height_px: 144 }, { row_height_px: 184 }])
+  await expect(trigger).toHaveText("184px")
+  expect(await rowHeight(page)).toBe(184)
+
+  // A change made in another window reaches this one.
+  await storeSettings(page, {
+    type: "set",
+    section: "display",
+    patch: { row_height_px: 64 },
+  })
+  await expect(trigger).toHaveText("64px")
+  await expect.poll(() => rowHeight(page)).toBe(64)
+
+  // Auto fits the rows to the pane again.
+  await trigger.click()
+  await page.locator("[data-row-height-auto]").click()
+  await expect(trigger).toHaveText("Auto")
+  expect((await settingsSent(page, "display")).at(-1)).toEqual({
+    row_height_px: null,
+  })
+  expect((await storedSettings(page)).display.row_height_px).toBeNull()
 })
 
 // The pick tools are the manual window's (79ac7c9); the live window shows

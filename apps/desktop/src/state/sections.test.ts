@@ -27,16 +27,16 @@ const general: GeneralPrefs = {
 }
 
 const locate: LocatePrefs = {
-  method: ws.prefs.method,
-  model: ws.prefs.model,
+  method: "sta_lta",
+  model: "tw_ps_h14",
   stationTerms: false,
 }
 
 const display: DisplayPrefs = {
   pickDisplay: "current",
   rowHeightPx: 120,
-  startupSpanS: ws.prefs.startupSpanS,
-  spectroPalette: ws.prefs.spectroPalette,
+  startupSpanS: 1800,
+  spectroPalette: "viridis",
   spectroDb: { mode: "manual", min: -20, max: 30 },
   spectroWindowS: 4,
 }

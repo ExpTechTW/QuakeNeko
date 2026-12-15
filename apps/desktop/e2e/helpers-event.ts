@@ -539,11 +539,10 @@ export interface Persisted {
     filter: WaveFilter
   }
   map?: { base: string; showCatalog: boolean; showLabels: boolean }
+  /** The pick method, model and display are the engine's (docs/STATE.md P12). */
   prefs?: {
-    method: string
-    model: string
-    stationTerms: boolean
-    pickDisplay?: "current" | "all"
+    runInBackground?: boolean
+    hardwareAcceleration?: boolean
   }
   eventPanel?: {
     collapsed: boolean

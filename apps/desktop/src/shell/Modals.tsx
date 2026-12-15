@@ -43,6 +43,7 @@ import {
 } from "@/state/keybindings.ts"
 import { configActions, useConfig } from "@/state/config.ts"
 import { isMac, keyCap, type ShortcutGroup } from "@/state/keys.ts"
+import { usePrefsActions } from "@/state/prefs.ts"
 import { useAppUpdater, versionLabel } from "@/state/updater.ts"
 import {
   savedEventsOf,
@@ -192,8 +193,10 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
   const { theme, setTheme } = useTheme()
   const { zone, setZone } = useTimeZone()
   const actions = useActions()
-  const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
-  const startupSpanS = useWorkspace((state) => state.prefs.startupSpanS)
+  // The engine keeps both for every window (docs/STATE.md P12).
+  const spectroPalette = useConfig((view) => view.display.spectro_palette)
+  const startupSpanS = useConfig((view) => view.display.startup_span_s)
+  const prefs = usePrefsActions()
   const runInBackground = useWorkspace((state) => state.prefs.runInBackground)
   const hardwareAcceleration = useWorkspace(
     (state) => state.prefs.hardwareAcceleration
@@ -442,7 +445,7 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
                       variant={selected ? "secondary" : "ghost"}
                       aria-pressed={selected}
                       onClick={() => {
-                        actions.setPrefs({ startupSpanS: secs })
+                        void prefs.setDisplay({ startup_span_s: secs })
                         if (waveWindow.kind === "live") {
                           actions.setWindow({ kind: "live", span_s: secs })
                         }
@@ -475,7 +478,7 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
                       data-ui="control"
                       data-spectro-palette={palette}
                       onClick={() =>
-                        actions.setPrefs({ spectroPalette: palette })
+                        void prefs.setDisplay({ spectro_palette: palette })
                       }
                       className={cn(
                         "flex flex-col gap-1.5 rounded-[3px] border p-2 text-left transition-colors",

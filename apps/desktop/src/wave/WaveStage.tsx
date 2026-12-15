@@ -27,6 +27,8 @@ import { clockMs, signed } from "@/event/format.ts"
 import { formatPickMethod } from "@/event/panel.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { visibleInterval } from "@/lib/visibility.ts"
+import { useSection } from "@/state/config.ts"
+import { useChannelPrefs, usePrefsActions } from "@/state/prefs.ts"
 import {
   useActions,
   useAppMode,
@@ -349,15 +351,19 @@ export function WaveStage({
   const selection = useWorkspace((state) => state.selection)
   const armed = useWorkspace((state) => state.armed)
   const selectedPick = useWorkspace((state) => state.selectedPick)
-  const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
-  const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
-  const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
-  const channelSpectroDb = useWorkspace((state) => state.prefs.channelSpectroDb)
-  const spectroWindowS = useWorkspace((state) => state.prefs.spectroWindowS)
-  const channelSpectroWindowS = useWorkspace(
-    (state) => state.prefs.channelSpectroWindowS
-  )
-  const rowHeightPx = useWorkspace((state) => state.prefs.rowHeightPx)
+  // The engine's settings, the same in every window (docs/STATE.md P12).
+  const prefs = usePrefsActions()
+  const {
+    pick_display: pickDisplay,
+    spectro_palette: spectroPalette,
+    spectro_db: spectroDb,
+    spectro_window_s: spectroWindowS,
+    row_height_px: storedRowHeightPx,
+  } = useSection("display")
+  const { channelSpectroDb, channelSpectroWindowS } = useChannelPrefs()
+  // A row-edge drag draws its height here and saves it once, on release.
+  const [resizePx, setResizePx] = useState<number | null>(null)
+  const rowHeightPx = resizePx ?? storedRowHeightPx
   const stations = useSessionSelector((state) => state.stations)
   const liveChannels = useSessionSelector((state) => state.liveChannels)
   const stationQc = useSessionSelector((state) => state.stationQc)
@@ -431,6 +437,8 @@ export function WaveStage({
     startRowPx: number
     startScrollTop: number
     rowIndex: number
+    /** The height drawn so far; null until the pointer moves. */
+    lastPx: number | null
   } | null>(null)
   const [, setTick] = useState(0)
   const gesture = useRef<Gesture | null>(null)
@@ -1234,6 +1242,7 @@ export function WaveStage({
         startRowPx: rowPx,
         startScrollTop: scrollerRef.current?.scrollTop ?? 0,
         rowIndex: index,
+        lastPx: null,
       }
     },
     resizeMove: (ev) => {
@@ -1245,7 +1254,8 @@ export function WaveStage({
       const nextPx = clampRowHeightPx(
         drag.startRowPx + (ev.clientY - drag.startY)
       )
-      actions.setPrefs({ rowHeightPx: nextPx })
+      drag.lastPx = nextPx
+      setResizePx(nextPx)
       const scroller = scrollerRef.current
       if (scroller && drag.rowIndex > 0) {
         const nextScroll = Math.max(
@@ -1257,11 +1267,18 @@ export function WaveStage({
       }
     },
     resizeEnd: (ev) => {
-      if (rowResizeRef.current?.pointerId === ev.pointerId) {
+      const drag = rowResizeRef.current
+      if (drag?.pointerId === ev.pointerId) {
         ev.stopPropagation()
         rowResizeRef.current = null
         if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
           ev.currentTarget.releasePointerCapture(ev.pointerId)
+        }
+        // The drawn height stays until the engine's view holds it.
+        if (drag.lastPx !== null) {
+          void prefs
+            .setDisplay({ row_height_px: drag.lastPx })
+            .finally(() => setResizePx(null))
         }
       }
     },
@@ -1269,9 +1286,10 @@ export function WaveStage({
       if (rowResizeRef.current?.pointerId === ev.pointerId) {
         ev.stopPropagation()
         rowResizeRef.current = null
+        setResizePx(null)
       }
     },
-    resizeReset: () => actions.setPrefs({ rowHeightPx: null }),
+    resizeReset: () => void prefs.setDisplay({ row_height_px: null }),
   }
   const chosen = new Set(selection)
   // Read heads: per-row state from the engine's `progress.rows` while locked,

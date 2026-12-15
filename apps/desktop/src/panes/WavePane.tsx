@@ -11,7 +11,9 @@ import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
 import { historyProgressDisplay } from "@/shell/job.ts"
+import { useConfig } from "@/state/config.ts"
 import { getKeybindingOverrides } from "@/state/keybindings.ts"
+import { useChannelPrefs } from "@/state/prefs.ts"
 import {
   useActions,
   useAppMode,
@@ -63,10 +65,8 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
   const rows = useWorkspace((state) => state.rows)
   const timeWindow = useWorkspace((state) => state.window)
   const filter = useWorkspace((state) => state.filter)
-  const spectroWindowS = useWorkspace((state) => state.prefs.spectroWindowS)
-  const channelSpectroWindowS = useWorkspace(
-    (state) => state.prefs.channelSpectroWindowS
-  )
+  const spectroWindowS = useConfig((view) => view.display.spectro_window_s)
+  const { channelSpectroWindowS } = useChannelPrefs()
   const frames = useFrameStore()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)

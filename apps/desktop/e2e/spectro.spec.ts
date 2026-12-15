@@ -15,7 +15,14 @@ import {
   sent,
   shownWindow,
   timeAt,
+  viewportSpec,
 } from "./helpers-wave.ts"
+import {
+  seedLegacyPrefs,
+  settingsSent,
+  storedSettings,
+  storeSettings,
+} from "./helpers-prefs.ts"
 
 // docs/DESIGN.md, "Wave pane" and ARCHITECTURE.md "Channel view types": the
 // spectrogram replaces the trace in its row, capped at Nyquist, auto dB
@@ -346,6 +353,139 @@ test("S over a spectrogram row places S; the view keys act on the selection, els
   ).toHaveAttribute("aria-checked", "false")
   await page.locator("[role=menuitemradio][data-kind=wave]").click()
   await expect.poll(() => kinds(page)).toEqual(BHZ.map(() => "wave"))
+})
+
+/** Each row's STFT window in the viewport the page last sent, by NSLC. */
+async function windowsSent(page: Page): Promise<Record<string, number | null>> {
+  const spec = await viewportSpec(page)
+  return Object.fromEntries(
+    (spec?.rows ?? []).map((row) => [
+      `${row.nslc.net}.${row.nslc.sta}.${row.nslc.loc}.${row.nslc.cha}`,
+      row.spectro_window_s ?? null,
+    ])
+  )
+}
+
+// The spectrogram window, dB range and per-channel overrides are the
+// engine's `display` and `channel_prefs` settings: the same in every window
+// (docs/STATE.md P12, decision C6). The store keys a channel with an empty
+// location `NET.STA.--.CHA`; the page's rows key it `NET.STA..CHA`.
+test("spectrogram settings are the engine's: an override saved before P12 still reaches its row, and each change is a command", async ({
+  page,
+}) => {
+  await seedLegacyPrefs(page, {
+    spectroWindowS: 2,
+    channelSpectroWindowS: { "TW.NACB..BHZ": 10 },
+    channelSpectroDb: { "TW.NACB..BHZ": { mode: "manual", min: -10, max: 60 } },
+  })
+  await openSpectro(page)
+  expect(Object.keys((await storedSettings(page)).channel_prefs)).toEqual([
+    "TW.NACB.--.BHZ",
+  ])
+  await page.keyboard.press("g")
+  await expect.poll(() => kinds(page)).toEqual(Array(8).fill("spectrogram"))
+  await expect
+    .poll(async () => (await windowsSent(page))["TW.NACB..BHZ"])
+    .toBe(10)
+  expect((await windowsSent(page))["TW.KMNB..BHZ"]).toBe(2)
+  const scale = page.locator("[data-channel-spectro-db='TW.NACB..BHZ']")
+  await expect(scale).toHaveAttribute("data-custom", "true")
+  await expect(scale).toContainText("60")
+  await expect(scale).toContainText("-10")
+
+  await page.locator("[data-spectro-db-trigger]").click()
+  const menu = page.locator("[data-spectro-db-menu]")
+  await expect(menu).toBeVisible()
+  await expect(
+    page.locator("[data-spectro-db-trigger] [data-spectro-db-solo-count]")
+  ).toHaveAttribute("data-spectro-db-solo-count", "1")
+  // The global window: one `set`; the overridden row keeps its own.
+  await menu
+    .locator(
+      "[data-spectro-window-editor=global] [data-spectro-window-preset='5']"
+    )
+    .click()
+  await expect
+    .poll(async () => (await windowsSent(page))["TW.KMNB..BHZ"])
+    .toBe(5)
+  expect((await windowsSent(page))["TW.NACB..BHZ"]).toBe(10)
+  expect(await settingsSent(page, "display")).toEqual([{ spectro_window_s: 5 }])
+  // 手動 is a `set` of the global range.
+  await menu.locator("[data-spectro-db-mode=manual]").click()
+  await expect
+    .poll(async () => (await storedSettings(page)).display.spectro_db.mode)
+    .toBe("manual")
+  const sent = await settingsSent(page, "display")
+  expect(sent).toHaveLength(2)
+  expect(sent[1]).toMatchObject({ spectro_db: { mode: "manual" } })
+
+  // A change made in another window reaches this one.
+  await storeSettings(page, {
+    type: "channel_prefs_set",
+    nslc: "TW.KMNB..BHZ",
+    spectro_window_s: 20,
+  })
+  await expect
+    .poll(async () => (await windowsSent(page))["TW.KMNB..BHZ"])
+    .toBe(20)
+  await expect(
+    page.locator("[data-spectro-db-trigger] [data-spectro-db-solo-count]")
+  ).toHaveAttribute("data-spectro-db-solo-count", "2")
+
+  // Resetting the channels clears every override, both fields at once.
+  await menu.locator("[data-spectro-db-reset-all]").first().click()
+  await expect
+    .poll(async () => (await storedSettings(page)).channel_prefs)
+    .toEqual({})
+  expect(
+    (await settingsSent(page, "channel_prefs"))
+      .slice(1)
+      .map((cmd) => cmd.nslc)
+      .sort()
+  ).toEqual(["TW.KMNB.--.BHZ", "TW.NACB.--.BHZ"])
+  await expect
+    .poll(async () => (await windowsSent(page))["TW.NACB..BHZ"])
+    .toBe(5)
+  await expect(scale).toHaveAttribute("data-custom", "false")
+})
+
+test("Settings → 顯示 writes the palette and startup span to the engine, and the main window opens on the stored span", async ({
+  page,
+}) => {
+  await seedLegacyPrefs(page, { startupSpanS: 1800, spectroPalette: "viridis" })
+  await openWave(page)
+  // The startup span arrives with the engine's view (docs/STATE.md P12).
+  await expect
+    .poll(() => shownWindow(page))
+    .toEqual({ kind: "live", span_s: 1800 })
+  await page.keyboard.press("?")
+  const settings = page.locator("[data-modal=settings]")
+  await expect(settings).toBeVisible()
+  await settings.locator("[data-settings-tab=display]").click()
+  await expect(
+    settings.locator("[data-spectro-palette=viridis]")
+  ).toHaveAttribute("aria-checked", "true")
+  await expect(settings.locator("[data-startup-span]")).toHaveAttribute(
+    "data-startup-span",
+    "1800"
+  )
+  await settings.locator("[data-spectro-palette=swarm]").click()
+  await expect(
+    settings.locator("[data-spectro-palette=swarm]")
+  ).toHaveAttribute("aria-checked", "true")
+  await settings.locator("[data-startup-span-opt='300']").click()
+  await expect(settings.locator("[data-startup-span]")).toHaveAttribute(
+    "data-startup-span",
+    "300"
+  )
+  // The live window follows at once.
+  await expect
+    .poll(() => shownWindow(page))
+    .toEqual({ kind: "live", span_s: 300 })
+  expect(await settingsSent(page, "display")).toEqual([
+    { spectro_palette: "swarm" },
+    { startup_span_s: 300 },
+  ])
 })
 
 for (const item of [

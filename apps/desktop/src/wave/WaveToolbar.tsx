@@ -34,6 +34,8 @@ import {
   useWorkspace,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
+import { useConfig } from "@/state/config.ts"
+import { usePrefsActions } from "@/state/prefs.ts"
 import { windowSpan } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { CHECK, ITEM, LABEL, POPUP, POSITIONER } from "./menu.ts"
@@ -95,8 +97,10 @@ export const WaveToolbar = memo(function WaveToolbar() {
   const armed = useWorkspace((state) => state.armed)
   const rows = useWorkspace((state) => state.rows)
   const selection = useWorkspace((state) => state.selection)
-  const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
-  const pickMethod = useWorkspace((state) => state.prefs.method)
+  // The engine keeps both for every window (docs/STATE.md P12).
+  const pickDisplay = useConfig((view) => view.display.pick_display)
+  const pickMethod = useConfig((view) => view.locate.method)
+  const prefs = usePrefsActions()
   const sessions = useSessionStore()
   // Only what the toolbar shows, as primitives: a moving pick, a progress
   // tick or a history fetch's progress does not redraw it.
@@ -491,11 +495,7 @@ export const WaveToolbar = memo(function WaveToolbar() {
             className="ml-0.5 gap-1 px-2 text-[11px] font-medium"
             onClick={() => {
               const current = store.getState()
-              const next = autoPickCommand(
-                current,
-                current.prefs.method,
-                now()
-              )
+              const next = autoPickCommand(current, pickMethod, now())
               if (!("cmd" in next)) {
                 return
               }
@@ -555,7 +555,7 @@ export const WaveToolbar = memo(function WaveToolbar() {
                 <Menu.RadioGroup
                   value={pickDisplay}
                   onValueChange={(value: "current" | "all") =>
-                    actions.setPrefs({ pickDisplay: value })
+                    void prefs.setDisplay({ pick_display: value })
                   }
                 >
                   {(["current", "all"] as const).map((value) => (
@@ -672,8 +672,8 @@ export const WaveToolbar = memo(function WaveToolbar() {
 /** Compact channel row height control (`- | Auto / Npx | +` + presets/slider popover). */
 function RowHeightControl() {
   const { t } = useLocale()
-  const actions = useActions()
-  const rowHeightPx = useWorkspace((state) => state.prefs.rowHeightPx)
+  const prefs = usePrefsActions()
+  const rowHeightPx = useConfig((view) => view.display.row_height_px)
   const rowCount = useWorkspace((state) => state.rows.length)
 
   function currentEffectivePx(): number {
@@ -695,7 +695,7 @@ function RowHeightControl() {
     const base = currentEffectivePx()
     const snapped = Math.round(base / ROW_STEP_PX) * ROW_STEP_PX
     const next = clampRowHeightPx(snapped + delta)
-    actions.setPrefs({ rowHeightPx: next })
+    void prefs.setDisplay({ row_height_px: next })
   }
 
   const sliderValue = rowHeightPx ?? currentEffectivePx()
@@ -753,7 +753,7 @@ function RowHeightControl() {
                   data-ui="control"
                   data-row-height-auto
                   title={t("wave.row_height_auto_tip")}
-                  onClick={() => actions.setPrefs({ rowHeightPx: null })}
+                  onClick={() => void prefs.setDisplay({ row_height_px: null })}
                   className={cn(
                     "rounded-[2px] border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
                     rowHeightPx === null
@@ -774,8 +774,8 @@ function RowHeightControl() {
                   step={4}
                   value={sliderValue}
                   onChange={(ev) =>
-                    actions.setPrefs({
-                      rowHeightPx: clampRowHeightPx(Number(ev.target.value)),
+                    void prefs.setDisplay({
+                      row_height_px: clampRowHeightPx(Number(ev.target.value)),
                     })
                   }
                   className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
@@ -794,7 +794,9 @@ function RowHeightControl() {
                       type="button"
                       data-ui="control"
                       data-row-height-preset={px}
-                      onClick={() => actions.setPrefs({ rowHeightPx: px })}
+                      onClick={() =>
+                        void prefs.setDisplay({ row_height_px: px })
+                      }
                       className={cn(
                         "rounded-[2px] border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
                         active

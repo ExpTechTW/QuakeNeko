@@ -6,7 +6,9 @@ import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
-import { useActions, useWorkspace } from "@/state/provider.tsx"
+import { useSection } from "@/state/config.ts"
+import { usePrefsActions } from "@/state/prefs.ts"
+import { useActions } from "@/state/provider.tsx"
 import { stationOf } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { ChoiceMenu, StaleBanner } from "./controls.tsx"
@@ -353,9 +355,9 @@ export function LocateDetailsCard({
   showSolver?: boolean
   send: (section: Section, cmd: EventCommand) => void
 }) {
-  const model = useWorkspace((state) => state.prefs.model)
-  const stationTerms = useWorkspace((state) => state.prefs.stationTerms)
-  const actions = useActions()
+  // The engine keeps them for every window (docs/STATE.md P12).
+  const { model, station_terms: stationTerms } = useSection("locate")
+  const prefs = usePrefsActions()
   const locked = event.pending !== null
   const terms = hasStationTerms(model)
   const origin = event.origin
@@ -448,7 +450,7 @@ export function LocateDetailsCard({
               value={model}
               choices={MODELS}
               disabled={locked}
-              onChange={(value) => actions.setPrefs({ model: value })}
+              onChange={(value) => void prefs.setLocate({ model: value })}
             />
             {terms ? (
               <label
@@ -462,7 +464,9 @@ export function LocateDetailsCard({
                   checked={stationTerms}
                   disabled={locked}
                   onChange={(change) =>
-                    actions.setPrefs({ stationTerms: change.target.checked })
+                    void prefs.setLocate({
+                      station_terms: change.target.checked,
+                    })
                   }
                 />
                 {t("inspector.station_terms")}

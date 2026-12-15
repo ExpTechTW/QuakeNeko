@@ -14,6 +14,8 @@ import { Input } from "@/components/ui/input.tsx"
 import type { RowKind } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
+import { useSection } from "@/state/config.ts"
+import { useChannelPrefs, usePrefsActions } from "@/state/prefs.ts"
 import {
   useActions,
   useEngine,
@@ -506,7 +508,7 @@ function ChannelSpectroDbEditor({
   autoRange: DbBounds | null
 }) {
   const { t } = useLocale()
-  const actions = useActions()
+  const prefs = usePrefsActions()
   const isSolo = customRange !== undefined
   const soloMode: "global" | "manual" | "auto" = !isSolo
     ? "global"
@@ -529,23 +531,23 @@ function ChannelSpectroDbEditor({
     if (!clamped) {
       return
     }
-    actions.setChannelSpectroDb(nslc, {
-      mode: "manual",
-      min: clamped.min,
-      max: clamped.max,
+    void prefs.setChannelPrefs(nslc, {
+      spectro_db: { mode: "manual", min: clamped.min, max: clamped.max },
     })
   }
 
   function switchSoloMode(mode: "global" | "manual" | "auto") {
     if (mode === "global") {
-      actions.setChannelSpectroDb(nslc, null)
+      void prefs.setChannelPrefs(nslc, { spectro_db: null })
       return
     }
     if (mode === "auto") {
-      actions.setChannelSpectroDb(nslc, {
-        mode: "auto",
-        min: Math.round(effectiveMin),
-        max: Math.round(effectiveMax),
+      void prefs.setChannelPrefs(nslc, {
+        spectro_db: {
+          mode: "auto",
+          min: Math.round(effectiveMin),
+          max: Math.round(effectiveMax),
+        },
       })
       return
     }
@@ -664,15 +666,15 @@ function ChannelSpectroDbEditor({
  */
 function SpectroSettingsManager() {
   const { t } = useLocale()
-  const actions = useActions()
+  const prefs = usePrefsActions()
   const rows = useWorkspace((state) => state.rows)
-  const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
-  const channelSpectroDb = useWorkspace((state) => state.prefs.channelSpectroDb)
-  const spectroWindowS = useWorkspace((state) => state.prefs.spectroWindowS)
-  const channelSpectroWindowS = useWorkspace(
-    (state) => state.prefs.channelSpectroWindowS
-  )
-  const spectroPalette = useWorkspace((state) => state.prefs.spectroPalette)
+  // The engine's settings, the same in every window (docs/STATE.md P12).
+  const {
+    spectro_db: spectroDb,
+    spectro_window_s: spectroWindowS,
+    spectro_palette: spectroPalette,
+  } = useSection("display")
+  const { channelSpectroDb, channelSpectroWindowS } = useChannelPrefs()
   const { frame: waveFrame } = useWaveFrame()
   const { frame: heliFrame } = useHeliFrame()
   const frame = waveFrame ?? heliFrame
@@ -738,15 +740,15 @@ function SpectroSettingsManager() {
     if (!clamped) {
       return
     }
-    actions.setPrefs({
-      spectroDb: { mode: "manual", min: clamped.min, max: clamped.max },
+    void prefs.setDisplay({
+      spectro_db: { mode: "manual", min: clamped.min, max: clamped.max },
     })
   }
 
   function selectGlobalMode(mode: "auto" | "manual") {
     setView("global")
     if (mode === "auto") {
-      actions.setPrefs({ spectroDb: { ...spectroDb, mode: "auto" } })
+      void prefs.setDisplay({ spectro_db: { ...spectroDb, mode: "auto" } })
       return
     }
     if (spectroDb.mode === "manual") {
@@ -755,13 +757,12 @@ function SpectroSettingsManager() {
     if (globalAutoRange) {
       setGlobalManual(globalAutoRange.min, globalAutoRange.max)
     } else {
-      actions.setPrefs({ spectroDb: { ...spectroDb, mode: "manual" } })
+      void prefs.setDisplay({ spectro_db: { ...spectroDb, mode: "manual" } })
     }
   }
 
   function resetAllChannelOverrides() {
-    actions.clearChannelSpectroDb()
-    actions.clearChannelSpectroWindow()
+    void prefs.clearChannelPrefs()
   }
 
   return (
@@ -846,7 +847,7 @@ function SpectroSettingsManager() {
             globalWindowS={spectroWindowS}
             onChange={(next) => {
               if (next !== null) {
-                actions.setPrefs({ spectroWindowS: next })
+                void prefs.setDisplay({ spectro_window_s: next })
               }
             }}
           />
@@ -1008,10 +1009,12 @@ function SpectroSettingsManager() {
                             data-spectro-solo-clear={item.nslc}
                             title={t("wave.spectro_db_follow_global")}
                             aria-label={t("wave.spectro_db_follow_global")}
-                            onClick={() => {
-                              actions.setChannelSpectroDb(item.nslc, null)
-                              actions.setChannelSpectroWindow(item.nslc, null)
-                            }}
+                            onClick={() =>
+                              void prefs.setChannelPrefs(item.nslc, {
+                                spectro_db: null,
+                                spectro_window_s: null,
+                              })
+                            }
                             className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-[2px] text-muted-foreground hover:bg-panel hover:text-foreground"
                           >
                             <RotateCcwIcon className="size-2.5" />
@@ -1039,7 +1042,9 @@ function SpectroSettingsManager() {
                     customWindowS={channelSpectroWindowS[activeNslc]}
                     rate={rowRateMap.get(activeNslc)}
                     onChange={(next) =>
-                      actions.setChannelSpectroWindow(activeNslc, next)
+                      void prefs.setChannelPrefs(activeNslc, {
+                        spectro_window_s: next,
+                      })
                     }
                   />
                   <div className="border-t pt-2">
@@ -1127,6 +1132,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
 }) {
   const { t } = useLocale()
   const actions = useActions()
+  const prefs = usePrefsActions()
   const engine = useEngine()
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
   const open = controlledOpen ?? uncontrolledOpen
@@ -1232,10 +1238,12 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                   size="xs"
                   variant="ghost"
                   className="h-5 shrink-0 gap-1 px-1.5 text-[10px] text-muted-foreground"
-                  onClick={() => {
-                    actions.setChannelSpectroDb(nslc, null)
-                    actions.setChannelSpectroWindow(nslc, null)
-                  }}
+                  onClick={() =>
+                    void prefs.setChannelPrefs(nslc, {
+                      spectro_db: null,
+                      spectro_window_s: null,
+                    })
+                  }
                 >
                   <RotateCcwIcon className="size-2.5" />
                   <span>{t("wave.channel_settings_reset")}</span>
@@ -1300,7 +1308,9 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                       customWindowS={customWindowS}
                       rate={rate}
                       onChange={(next) =>
-                        actions.setChannelSpectroWindow(nslc, next)
+                        void prefs.setChannelPrefs(nslc, {
+                          spectro_window_s: next,
+                        })
                       }
                     />
                     <div className="border-t pt-2.5">
@@ -1375,12 +1385,9 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
  */
 export function SpectroDbControl() {
   const { t } = useLocale()
-  const spectroDb = useWorkspace((state) => state.prefs.spectroDb)
-  const channelSpectroDb = useWorkspace((state) => state.prefs.channelSpectroDb)
-  const spectroWindowS = useWorkspace((state) => state.prefs.spectroWindowS)
-  const channelSpectroWindowS = useWorkspace(
-    (state) => state.prefs.channelSpectroWindowS
-  )
+  const { spectro_db: spectroDb, spectro_window_s: spectroWindowS } =
+    useSection("display")
+  const { channelSpectroDb, channelSpectroWindowS } = useChannelPrefs()
   const [open, setOpen] = useState(false)
   const isManual = spectroDb.mode === "manual"
   const soloCount = useMemo(() => {

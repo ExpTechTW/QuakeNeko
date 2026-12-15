@@ -6,8 +6,10 @@ import {
   defaultWorkspace,
   DEFAULT_LAST_FILTER,
   HISTORY_MAX,
+  LEGACY_PREF_KEYS,
   loadWorkspace,
   nslcKey,
+  readLegacyPrefs,
   STORAGE_KEY,
   stationOf,
   toNslc,
@@ -54,7 +56,6 @@ describe("defaults", () => {
       "IU.TATO.00.BHZ",
     ])
     expect(state.window).toEqual({ kind: "live", span_s: 600 })
-    expect(state.prefs.startupSpanS).toBe(600)
     expect(state.filter).toEqual({ kind: "none" })
     expect(state.top).toEqual({
       tab: "helicorder",
@@ -423,9 +424,10 @@ describe("panels and transient state", () => {
     expect(a.setEventPanel(panel, { open: { locate: false } })).toBe(panel)
     expect(a.setHeli(state, { follow: false }).heli.follow).toBe(false)
     expect(a.setMap(state, { base: "terrain" }).map.base).toBe("terrain")
-    expect(a.setPrefs(state, { model: "tw_ps_h14" }).prefs.model).toBe(
-      "tw_ps_h14"
-    )
+    expect(
+      a.setPrefs(state, { runInBackground: false }).prefs.runInBackground
+    ).toBe(false)
+    expect(a.setPrefs(state, { runInBackground: true })).toBe(state)
     expect(a.setArmed(state, null)).toBe(state)
     expect(a.setArmed(state, "P").armed).toBe("P")
     expect(a.setActivePane(state, "wave")).toBe(state)
@@ -440,14 +442,6 @@ describe("panels and transient state", () => {
     expect(picked.selectedPick).toBe("p7")
     expect(a.setSelectedPick(picked, "p7")).toBe(picked)
     expect(a.setSelectedPick(picked, null).selectedPick).toBeNull()
-  })
-
-  it("the wave rows draw every pick by default, or the current event's only", () => {
-    const state = defaultWorkspace()
-    expect(state.prefs.pickDisplay).toBe("all")
-    const current = a.setPrefs(state, { pickDisplay: "current" })
-    expect(current.prefs.pickDisplay).toBe("current")
-    expect(a.setPrefs(current, { pickDisplay: "current" })).toBe(current)
   })
 
   it("modals are one at a time", () => {
@@ -627,80 +621,6 @@ describe("automatic events", () => {
     )
     expect(broken.autoSeen).toEqual({})
   })
-
-  it("persists per-channel spectrogram dB ranges and supports reset", () => {
-    const storage = memoryStorage()
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setChannelSpectroDb("IU.TATO.00.BHZ", {
-      mode: "manual",
-      min: 40,
-      max: 110,
-    })
-    store.actions.setChannelSpectroDb("TW.KMNB..BHZ", {
-      mode: "auto",
-      min: 0,
-      max: 100,
-    })
-    expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({
-      "IU.TATO.00.BHZ": { mode: "manual", min: 40, max: 110 },
-      "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
-    })
-
-    // Switching global mode between Auto and Manual preserves per-channel overrides
-    store.actions.setPrefs({
-      spectroDb: { mode: "manual", min: 20, max: 90 },
-    })
-    expect(store.getState().prefs.spectroDb).toEqual({
-      mode: "manual",
-      min: 20,
-      max: 90,
-    })
-    expect(store.getState().prefs.channelSpectroDb).toEqual({
-      "IU.TATO.00.BHZ": { mode: "manual", min: 40, max: 110 },
-      "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
-    })
-    store.actions.setPrefs({
-      spectroDb: { mode: "auto", min: 20, max: 90 },
-    })
-    expect(store.getState().prefs.channelSpectroDb).toEqual({
-      "IU.TATO.00.BHZ": { mode: "manual", min: 40, max: 110 },
-      "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
-    })
-
-    // Clearing one channel removes only that override
-    store.actions.setChannelSpectroDb("IU.TATO.00.BHZ", null)
-    expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({
-      "TW.KMNB..BHZ": { mode: "auto", min: 0, max: 100 },
-    })
-
-    // Clearing all channel overrides empties the map
-    store.actions.clearChannelSpectroDb()
-    expect(loadWorkspace(storage).prefs.channelSpectroDb).toEqual({})
-  })
-
-  it("persists global and per-channel spectrogram window sizes (default 5s)", () => {
-    const storage = memoryStorage()
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    expect(store.getState().prefs.spectroWindowS).toBe(5)
-    expect(store.getState().prefs.channelSpectroWindowS).toEqual({})
-
-    store.actions.setPrefs({ spectroWindowS: 4 })
-    store.actions.setChannelSpectroWindow("IU.TATO.00.BHZ", 8)
-    store.actions.setChannelSpectroWindow("TW.KMNB..BHZ", 0.1) // clamps to 0.25
-    expect(loadWorkspace(storage).prefs.spectroWindowS).toBe(4)
-    expect(loadWorkspace(storage).prefs.channelSpectroWindowS).toEqual({
-      "IU.TATO.00.BHZ": 8,
-      "TW.KMNB..BHZ": 0.25,
-    })
-
-    store.actions.setChannelSpectroWindow("IU.TATO.00.BHZ", null)
-    expect(loadWorkspace(storage).prefs.channelSpectroWindowS).toEqual({
-      "TW.KMNB..BHZ": 0.25,
-    })
-
-    store.actions.clearChannelSpectroWindow()
-    expect(loadWorkspace(storage).prefs.channelSpectroWindowS).toEqual({})
-  })
 })
 
 describe("persistence", () => {
@@ -761,7 +681,6 @@ describe("persistence", () => {
     store.actions.addRows(["X.Y..BHZ"])
     store.actions.setFilter({ kind: "highpass", low_hz: 2 })
     store.actions.setTop({ tab: "map", fraction: 0.3 })
-    store.actions.setPrefs({ startupSpanS: 1800 })
     store.actions.setWindow({ kind: "live", span_s: 300 })
     store.actions.setWindow({ kind: "fixed", t0: 1, t1: 2 })
     store.actions.setHeli({ end: 123 })
@@ -771,8 +690,9 @@ describe("persistence", () => {
     expect(back.filter).toEqual({ kind: "highpass", low_hz: 2 })
     expect(back.lastFilter).toEqual({ kind: "highpass", low_hz: 2 })
     expect(back.top).toEqual({ tab: "map", collapsed: false, fraction: 0.3 })
-    expect(back.prefs.startupSpanS).toBe(1800)
-    expect(back.window).toEqual({ kind: "live", span_s: 1800 })
+    // It opens on the default span; the engine's `display.startup_span_s`
+    // replaces it once the view arrives (docs/STATE.md P12).
+    expect(back.window).toEqual({ kind: "live", span_s: 600 })
     expect(back.heli.end).toBeNull()
     expect(back.selection).toEqual([])
 
@@ -795,38 +715,22 @@ describe("persistence", () => {
     ])
   })
 
-  it("persists the pick display, spectrogram palette, and event list fold, never the selected pick", () => {
+  it("persists the event list fold, never the selected pick", () => {
     const storage = memoryStorage()
     const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setPrefs({
-      pickDisplay: "current",
-      spectroPalette: "swarm",
-      spectroDb: { mode: "manual", min: 15, max: 85 },
-    })
     store.actions.setEventPanel({ open: { events: false } })
     store.actions.setSelectedPick("p9")
     const back = loadWorkspace(storage)
-    expect(back.prefs.pickDisplay).toBe("current")
-    expect(back.prefs.spectroPalette).toBe("swarm")
-    expect(back.prefs.spectroDb).toEqual({ mode: "manual", min: 15, max: 85 })
     expect(back.eventPanel.open.events).toBe(false)
     expect(back.eventPanel.open.picks).toBe(true)
     expect(back.selectedPick).toBeNull()
     const broken = loadWorkspace(
       memoryStorage({
         [STORAGE_KEY]: JSON.stringify({
-          prefs: {
-            pickDisplay: "some",
-            spectroPalette: "unknown",
-            spectroDb: { mode: "bogus", min: 90, max: 10 },
-          },
           eventPanel: { open: { events: "no" } },
         }),
       })
     )
-    expect(broken.prefs.pickDisplay).toBe("all")
-    expect(broken.prefs.spectroPalette).toBe("inferno")
-    expect(broken.prefs.spectroDb).toEqual({ mode: "auto", min: 0, max: 100 })
     expect(broken.eventPanel.open.events).toBe(true)
   })
 
@@ -875,5 +779,126 @@ describe("persistence", () => {
     store.actions.setArmed("P")
     expect(calls).toBe(1)
     expect(store.getState().armed).toBe("P")
+  })
+})
+
+/** A `qn.workspace.v2` written before P12, with every `prefs` field. */
+const OLD_PAYLOAD = {
+  rows: [
+    { nslc: "TW.NACB..BHZ", kind: "spectrogram" },
+    { nslc: "TW.SSLB..BHZ", kind: "wave" },
+  ],
+  liveSpan: 300,
+  filter: { kind: "bandpass", low_hz: 1, high_hz: 10 },
+  lastFilter: { kind: "highpass", low_hz: 2 },
+  top: { tab: "map", collapsed: false, fraction: 0.5 },
+  left: { tab: "channels", collapsed: true },
+  eventPanel: {
+    tab: "event",
+    collapsed: false,
+    open: { events: true, picks: false, locate: true, magnitude: true },
+  },
+  heli: {
+    nslc: "TW.NACB..BHZ",
+    follow: false,
+    line_s: 600,
+    span_h: 6,
+    filter: { kind: "none" },
+    kind: "spectrogram",
+  },
+  map: {
+    base: "terrain",
+    showCatalog: true,
+    showLabels: false,
+    showCircles: true,
+  },
+  prefs: {
+    method: "sta_lta",
+    model: "tw_ps_h14",
+    stationTerms: false,
+    pickDisplay: "current",
+    spectroPalette: "viridis",
+    spectroDb: { mode: "manual", min: -20, max: 80 },
+    channelSpectroDb: { "TW.NACB..BHZ": { mode: "manual", min: -10, max: 60 } },
+    spectroWindowS: 2,
+    channelSpectroWindowS: { "TW.NACB..BHZ": 10 },
+    rowHeightPx: 120,
+    startupSpanS: 1800,
+    runInBackground: false,
+    hardwareAcceleration: false,
+  },
+  autoSeen: { "auto-1": 2 },
+}
+
+describe("prefs the engine keeps (docs/STATE.md P12)", () => {
+  it("the locate, display and per-channel fields are gone from the prefs and from what is written", () => {
+    expect(defaultWorkspace().prefs).toEqual({
+      runInBackground: true,
+      hardwareAcceleration: true,
+    })
+    const storage = memoryStorage()
+    const store = new WorkspaceStore(loadWorkspace(storage), storage)
+    store.actions.setPrefs({ runInBackground: false })
+    const written = JSON.parse(storage.data.get(STORAGE_KEY) ?? "{}") as {
+      prefs: Record<string, unknown>
+    }
+    expect(written.prefs).toEqual({
+      runInBackground: false,
+      hardwareAcceleration: true,
+    })
+    expect(Object.keys(a)).not.toContain("setChannelSpectroDb")
+    expect(Object.keys(a)).not.toContain("setChannelSpectroWindow")
+  })
+
+  it("an old payload still loads: every other field is read, the moved prefs are not", () => {
+    const state = loadWorkspace(
+      memoryStorage({ [STORAGE_KEY]: JSON.stringify(OLD_PAYLOAD) })
+    )
+    expect(state.rows).toEqual(OLD_PAYLOAD.rows)
+    expect(state.filter).toEqual(OLD_PAYLOAD.filter)
+    expect(state.lastFilter).toEqual(OLD_PAYLOAD.lastFilter)
+    expect(state.top).toEqual(OLD_PAYLOAD.top)
+    expect(state.left).toEqual(OLD_PAYLOAD.left)
+    expect(state.eventPanel).toEqual(OLD_PAYLOAD.eventPanel)
+    expect(state.heli).toEqual({ ...OLD_PAYLOAD.heli, end: null })
+    expect(state.map).toEqual(OLD_PAYLOAD.map)
+    expect(state.autoSeen).toEqual(OLD_PAYLOAD.autoSeen)
+    expect(state.prefs).toEqual({
+      runInBackground: false,
+      hardwareAcceleration: false,
+    })
+    // The startup span is the engine's now: the default until it arrives.
+    expect(state.window).toEqual({ kind: "live", span_s: 600 })
+  })
+
+  it("keeps the moved prefs in storage as they were, for the legacy import (decision C7)", () => {
+    const storage = memoryStorage({
+      [STORAGE_KEY]: JSON.stringify(OLD_PAYLOAD),
+    })
+    const moved = Object.fromEntries(
+      LEGACY_PREF_KEYS.map((key) => [key, OLD_PAYLOAD.prefs[key]])
+    )
+    expect(readLegacyPrefs(storage)).toEqual(moved)
+    const store = new WorkspaceStore(loadWorkspace(storage), storage)
+    store.actions.setPrefs({ hardwareAcceleration: true })
+    store.actions.setLeft({ collapsed: false })
+    expect(storage.writes).toBe(2)
+    const written = JSON.parse(storage.data.get(STORAGE_KEY) ?? "{}") as {
+      prefs: Record<string, unknown>
+      left: unknown
+    }
+    expect(written.left).toEqual({ tab: "channels", collapsed: false })
+    expect(written.prefs).toEqual({
+      ...moved,
+      runInBackground: false,
+      hardwareAcceleration: true,
+    })
+    expect(readLegacyPrefs(storage)).toEqual(moved)
+    // Nothing stored, or storage that throws, has no legacy prefs.
+    expect(readLegacyPrefs(memoryStorage())).toEqual({})
+    expect(readLegacyPrefs(null)).toEqual({})
+    expect(readLegacyPrefs(memoryStorage({ [STORAGE_KEY]: "{oops" }))).toEqual(
+      {}
+    )
   })
 })

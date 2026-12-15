@@ -29,6 +29,12 @@ import {
   type OpenOptions,
 } from "./helpers-event.ts"
 import { assertLayout } from "./overlap.ts"
+import {
+  seedLegacyPrefs,
+  settingsSent,
+  storedSettings,
+  storeSettings,
+} from "./helpers-prefs.ts"
 
 /**
  * The right column's 事件 tab (src/panes/EventPane.tsx), the confirm-discard
@@ -748,30 +754,55 @@ test("locating follows the model and station terms, shows terms for models that 
   await expect(build).toBeEnabled()
 })
 
-// FIXME: the velocity model and station terms are forgotten every time the
-// manual window opens. src/state/provider.tsx:310-322 builds the manual
-// window's store from defaultWorkspace() with no storage (the helicorder
-// window right below loads `saved.prefs`), and only the manual window offers
-// the model (src/panes/EventPane.tsx:392, `showSolver={isManual}`), so the
-// choice docs/DESIGN.md ("Event panel", 定位) calls persisted never is.
-test.fixme("the manual window remembers the velocity model and station terms", async ({
+// The velocity model and station terms are the engine's `locate` settings,
+// which every window shares and which outlive them (docs/STATE.md P12). Only
+// the manual window offers the model (src/panes/EventPane.tsx,
+// `showSolver={isManual}`), and before P12 its store started from the
+// defaults (D23): the choice was never kept, and auto-location ran with
+// station terms on whatever the user had chosen.
+test("the manual window remembers the velocity model and station terms", async ({
   page,
 }) => {
+  // A choice a build before P12 saved is imported into the store.
+  await seedLegacyPrefs(page, { model: "taiwan_h14_1d", stationTerms: false })
   await openManual(page)
   await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
   await showSubTab(page, "overview")
   const model = page.locator("[data-choice=model]")
   const terms = page.locator("[data-station-terms]")
+  await expect(model).toHaveAttribute("data-value", "taiwan_h14_1d")
+  await expect(terms).not.toBeChecked()
+  await expect
+    .poll(() => lastLocate(page))
+    .toEqual({ type: "locate", model: "taiwan_h14_1d", station_terms: false })
+
+  // A change is a command; the store holds it.
   await model.click()
   await page.locator("[data-choice-item=tw_ps_h14]").click()
   await expect(model).toHaveAttribute("data-value", "tw_ps_h14")
   await terms.check()
+  await expect(terms).toBeChecked()
+  expect(await settingsSent(page, "locate")).toEqual([
+    { model: "tw_ps_h14" },
+    { station_terms: true },
+  ])
+  const saved = (await storedSettings(page)).locate
+  expect(saved).toEqual({
+    method: "phasenet",
+    model: "tw_ps_h14",
+    station_terms: true,
+  })
 
+  // The next manual window gets the stored settings from the shell.
   await openManual(page)
+  await storeSettings(page, { type: "set", section: "locate", patch: saved })
   await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
   await showSubTab(page, "overview")
   await expect(model).toHaveAttribute("data-value", "tw_ps_h14")
   await expect(terms).toBeChecked()
+  await expect
+    .poll(() => lastLocate(page))
+    .toEqual({ type: "locate", model: "tw_ps_h14", station_terms: true })
 })
 
 test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes are flagged", async ({

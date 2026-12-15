@@ -17,7 +17,9 @@ import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
 import { visibleInterval } from "@/lib/visibility.ts"
 import { MENU_ITEM, MENU_LABEL, MENU_POPUP } from "@/shell/menu.ts"
+import { useSection } from "@/state/config.ts"
 import { getKeybindingOverrides, matchesBinding } from "@/state/keybindings.ts"
+import { useChannelPrefs } from "@/state/prefs.ts"
 import {
   useActions,
   useEngine,
@@ -121,7 +123,9 @@ export const HelicorderStage = memo(function HelicorderStage({
   const now = useEngineNow()
   const { offsetSeconds } = useTimeZone()
   const heli = useWorkspace((state) => state.heli)
-  const prefs = useWorkspace((state) => state.prefs)
+  // The engine's settings, the same in every window (docs/STATE.md P12).
+  const display = useSection("display")
+  const { channelSpectroDb, channelSpectroWindowS } = useChannelPrefs()
   const rows = useWorkspace((state) => state.rows)
   const selection = useWorkspace((state) => state.selection)
   const waveWindow = useWorkspace((state) => state.window)
@@ -143,13 +147,13 @@ export const HelicorderStage = memo(function HelicorderStage({
   const isXy = heli.kind === "spectra" || heli.kind === "particle_motion"
   const isSpectro = heli.kind === "spectrogram"
   const effectiveSpectroDb =
-    (channelKey ? prefs.channelSpectroDb[channelKey] : undefined) ??
-    prefs.spectroDb
+    (channelKey ? channelSpectroDb[channelKey] : undefined) ??
+    display.spectro_db
   const effectiveSpectroWindowS =
-    (channelKey ? prefs.channelSpectroWindowS[channelKey] : undefined) ??
-    prefs.spectroWindowS
+    (channelKey ? channelSpectroWindowS[channelKey] : undefined) ??
+    display.spectro_window_s
   const spectroPaintKey = isSpectro
-    ? `${prefs.spectroPalette}|${effectiveSpectroDb.mode}|${effectiveSpectroDb.min}|${effectiveSpectroDb.max}`
+    ? `${display.spectro_palette}|${effectiveSpectroDb.mode}|${effectiveSpectroDb.min}|${effectiveSpectroDb.max}`
     : heli.kind
 
   // While following, remember the followed row so turning follow off keeps it.
@@ -621,7 +625,7 @@ export const HelicorderStage = memo(function HelicorderStage({
                 mode="helicorder"
                 frame={frame}
                 paintKey={spectroPaintKey}
-                spectroPalette={prefs.spectroPalette}
+                spectroPalette={display.spectro_palette}
                 spectroDb={effectiveSpectroDb}
                 onDrawn={(drawn) => {
                   void engine.frameDrawn(drawn).catch(() => undefined)

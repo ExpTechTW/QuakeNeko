@@ -31,6 +31,11 @@ import {
   type FrameRow,
 } from "./helpers-wave.ts"
 import { stationList } from "./helpers-event.ts"
+import {
+  settingsSent,
+  storedSettings,
+  storeSettings,
+} from "./helpers-prefs.ts"
 
 // docs/DESIGN.md, "Workspace": many picks per channel, many events, and
 // automatic association, end to end against `MockEngine`. The wave markers
@@ -794,8 +799,7 @@ test("the pick menu: items and disabled states for each owner, set_phase, 切換
 test("挑選 ▸ 顯示 目前事件 hides other events' and unassociated picks, and is remembered across a reload", async ({
   page,
 }) => {
-  // The live window keeps the choice; the manual one does not store its
-  // workspace.
+  // The engine keeps the choice for every window (docs/STATE.md P12).
   await openWorkspace(page, ROWS, false)
   const own = pick(Z, "P", 30)
   const theirs = pick(Z, "P", 50, { event_id: "e2" })
@@ -827,8 +831,14 @@ test("挑選 ▸ 顯示 目前事件 hides other events' and unassociated picks,
   await expect(page.locator("[data-pick][data-owner=current]")).toHaveCount(3)
   // The arrivals are the current event's: they stay.
   await expect(page.locator("[data-arrival]")).toHaveCount(2)
-  const stored = () =>
-    page.evaluate(
+  const stored = async () => (await storedSettings(page)).display.pick_display
+  await expect.poll(stored).toBe("current")
+  expect(await settingsSent(page, "display")).toEqual([
+    { pick_display: "current" },
+  ])
+  // The page no longer keeps it in its own storage.
+  expect(
+    await page.evaluate(
       () =>
         (
           JSON.parse(localStorage.getItem("qn.workspace.v2") ?? "{}") as {
@@ -836,9 +846,10 @@ test("挑選 ▸ 顯示 目前事件 hides other events' and unassociated picks,
           }
         ).prefs?.pickDisplay
     )
-  await expect.poll(stored).toBe("current")
+  ).toBeUndefined()
 
-  // A reload starts a fresh engine; the page keeps the choice.
+  // A reload starts a fresh mock engine. The app's store outlives the
+  // window: the new page draws what the store holds.
   await page.reload()
   await page.waitForFunction(
     () => (window.__QN_ENGINE as MockEngine | undefined)?.["lastFrame"] != null,
@@ -851,6 +862,12 @@ test("挑選 ▸ 顯示 目前事件 hides other events' and unassociated picks,
   await pushFrame(page, buildFrame({ t0: 0, t1: SPAN, rows: ROWS }))
   await expect(page.locator("[data-row]")).toHaveCount(ROWS.length)
   await pushEvent(page, view)
+  await expect(display).toHaveAttribute("data-pick-display", "all")
+  await storeSettings(page, {
+    type: "set",
+    section: "display",
+    patch: { pick_display: "current" },
+  })
   await expect(display).toHaveAttribute("data-pick-display", "current")
   await expect(page.locator("[data-pick][data-owner=current]")).toHaveCount(3)
   await expect(page.locator("[data-pick]")).toHaveCount(3)

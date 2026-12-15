@@ -7,14 +7,14 @@ import type {
   WaveFilter,
 } from "@/engine/client.ts"
 import type { AutoSeen } from "@/monitor/unread.ts"
-import type { SpectroDbRange } from "@/wave/spectro.ts"
+import type { SpectroDbRange, SpectroPalette } from "@/wave/spectro.ts"
 import type { KeyCombo } from "./keybindings.ts"
 import type {
   EventPanelState,
   HeliState,
   LeftState,
   MapState,
-  Prefs,
+  PickDisplay,
   WaveRow,
 } from "./workspace.ts"
 
@@ -36,22 +36,29 @@ export interface GeneralPrefs {
   hardwareAcceleration: boolean
 }
 
-export type LocatePrefs = Pick<Prefs, "method" | "model" | "stationTerms">
+/** `locate` in camelCase, as the page kept it in `Prefs` before P12. */
+export interface LocatePrefs {
+  method: string
+  model: string
+  stationTerms: boolean
+}
 
-export type DisplayPrefs = Pick<
-  Prefs,
-  | "pickDisplay"
-  | "rowHeightPx"
-  | "startupSpanS"
-  | "spectroPalette"
-  | "spectroDb"
-  | "spectroWindowS"
->
+/** `display` in camelCase, as the page kept it in `Prefs` before P12. */
+export interface DisplayPrefs {
+  pickDisplay: PickDisplay
+  /** `null` fits the rows to the view. */
+  rowHeightPx: number | null
+  startupSpanS: number
+  spectroPalette: SpectroPalette
+  spectroDb: SpectroDbRange
+  spectroWindowS: number
+}
 
-export type ChannelPrefsPrefs = Pick<
-  Prefs,
-  "channelSpectroDb" | "channelSpectroWindowS"
->
+/** `channel_prefs` as two maps keyed by NSLC, as `Prefs` kept them before P12. */
+export interface ChannelPrefsPrefs {
+  channelSpectroDb: Record<string, SpectroDbRange>
+  channelSpectroWindowS: Record<string, number>
+}
 
 export interface KeybindingsPrefs {
   overrides: Record<string, KeyCombo>

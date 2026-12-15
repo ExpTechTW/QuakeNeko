@@ -12,7 +12,6 @@ import {
   LIVE_T1,
   mainView,
   origin,
-  persisted,
   pick,
   pushEvent,
   shotsDir,
@@ -20,6 +19,11 @@ import {
 } from "./helpers-event.ts"
 import { openWave } from "./helpers-wave.ts"
 import { assertLayout } from "./overlap.ts"
+import {
+  settingsSent,
+  storedSettings,
+  storeSettings,
+} from "./helpers-prefs.ts"
 
 /**
  * 挑選 (docs/DESIGN.md, "Event panel (right)"): the pick table of the
@@ -465,13 +469,12 @@ test("auto-pick in the wave toolbar sends the wave rows and window on screen wit
   })
 })
 
-// FIXME: docs/DESIGN.md:247 says the auto-pick method select is persisted,
-// but it now exists only in the manual window (src/event/PicksSection.tsx:51-52
-// and :91-98), whose workspace starts from defaultWorkspace() with null
-// storage (src/state/provider.tsx:310-323): the choice is never saved nor read
-// back, so every manual window starts on PhaseNet. The helicorder window does
-// seed its prefs from the saved workspace (src/state/provider.tsx:326-332).
-test.fixme("the auto-pick method is remembered across reloads", async ({
+// docs/DESIGN.md:247: the auto-pick method is remembered. It is the
+// engine's `locate.method`, shared by every window and outliving them
+// (docs/STATE.md P12). Only the manual window offers it
+// (src/event/PicksSection.tsx), whose store started from the defaults
+// before P12, so every manual window started on PhaseNet.
+test("the auto-pick method is remembered across reloads", async ({
   page,
 }) => {
   await openManual(page)
@@ -480,10 +483,15 @@ test.fixme("the auto-pick method is remembered across reloads", async ({
   await method.click()
   await page.locator("[data-choice-item=sta_lta]").click()
   await expect(method).toHaveAttribute("data-value", "sta_lta")
-  expect((await persisted(page)).prefs?.method).toBe("sta_lta")
+  expect(await settingsSent(page, "locate")).toEqual([{ method: "sta_lta" }])
+  const saved = (await storedSettings(page)).locate
+  expect(saved.method).toBe("sta_lta")
 
+  // A new page starts a fresh mock engine; the shell sends it the store.
   await openManual(page)
   await showPicks(page)
+  await expect(method).toHaveAttribute("data-value", "phasenet")
+  await storeSettings(page, { type: "set", section: "locate", patch: saved })
   await expect(method).toHaveAttribute("data-value", "sta_lta")
 })
 

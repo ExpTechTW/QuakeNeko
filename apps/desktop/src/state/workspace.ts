@@ -8,15 +8,6 @@ import {
 } from "@/engine/client.ts"
 import { nslcKey, toNslc } from "@/engine/nslc.ts"
 import { markSeen, readSeen, type AutoSeen } from "@/monitor/unread.ts"
-import {
-  DEFAULT_SPECTRO_DB,
-  DEFAULT_SPECTRO_WINDOW_S,
-  normalizeSpectroDb,
-  normalizeSpectroWindowS,
-  SPECTRO_PALETTES,
-  type SpectroDbRange,
-  type SpectroPalette,
-} from "@/wave/spectro.ts"
 
 // The NSLC helpers live in `engine/nslc.ts`; re-exported for existing importers.
 export { nslcKey, stationOf, toNslc } from "@/engine/nslc.ts"
@@ -125,23 +116,13 @@ export interface MapState {
 /** Which picks the wave rows draw (docs/DESIGN.md, "Workspace"). */
 export type PickDisplay = "current" | "all"
 
+/**
+ * The page's own preferences. The pick method, velocity model, station
+ * terms, display and per-channel spectrogram settings are the engine's
+ * `locate`, `display` and `channel_prefs` sections (docs/STATE.md P12): read
+ * them with `useSection` and change them through `state/prefs.ts`.
+ */
 export interface Prefs {
-  method: string
-  model: string
-  stationTerms: boolean
-  pickDisplay: PickDisplay
-  spectroPalette: SpectroPalette
-  spectroDb: SpectroDbRange
-  /** Per-channel (`NET.STA.LOC.CHA`) spectrogram dB overrides, persisted across restarts. */
-  channelSpectroDb: Record<string, SpectroDbRange>
-  /** Global spectrogram STFT window length in seconds (default 2 s). */
-  spectroWindowS: number
-  /** Per-channel (`NET.STA.LOC.CHA`) spectrogram window length overrides (seconds). */
-  channelSpectroWindowS: Record<string, number>
-  /** Fixed channel row height in CSS px (`null` = auto-fit to viewport). */
-  rowHeightPx: number | null
-  /** Default live waveform window span (seconds) used on startup. */
-  startupSpanS: number
   /** Closing the main window hides it into the system tray instead of exiting. */
   runInBackground: boolean
   /** Use GPU hardware acceleration for WebView, WebGL2 waveforms, and MapLibre. Default true. */
@@ -265,17 +246,6 @@ export function defaultWorkspace(): WorkspaceState {
       showCircles: true,
     },
     prefs: {
-      method: "phasenet",
-      model: "taiwan_h14_1d",
-      stationTerms: true,
-      pickDisplay: "all",
-      spectroPalette: "inferno",
-      spectroDb: { ...DEFAULT_SPECTRO_DB },
-      channelSpectroDb: {},
-      spectroWindowS: DEFAULT_SPECTRO_WINDOW_S,
-      channelSpectroWindowS: {},
-      rowHeightPx: null,
-      startupSpanS: DEFAULT_LIVE_SPAN_S,
       runInBackground: true,
       hardwareAcceleration: true,
     },
@@ -985,143 +955,7 @@ function setPrefs(
   state: WorkspaceState,
   patch: Partial<Prefs>
 ): WorkspaceState {
-  let nextPatch = patch
-  if (patch.rowHeightPx !== undefined) {
-    const normalized =
-      patch.rowHeightPx === null
-        ? null
-        : Number.isFinite(patch.rowHeightPx)
-          ? Math.round(Math.min(360, Math.max(48, patch.rowHeightPx)))
-          : state.prefs.rowHeightPx
-    nextPatch = { ...nextPatch, rowHeightPx: normalized }
-  }
-  if (patch.startupSpanS !== undefined) {
-    const clamped = Number.isFinite(patch.startupSpanS)
-      ? clampSpan(patch.startupSpanS)
-      : state.prefs.startupSpanS
-    nextPatch = { ...nextPatch, startupSpanS: clamped }
-  }
-  if (nextPatch.spectroDb) {
-    const nextDb = normalizeSpectroDb(
-      nextPatch.spectroDb,
-      state.prefs.spectroDb
-    )
-    const cur = state.prefs.spectroDb
-    nextPatch = {
-      ...nextPatch,
-      spectroDb:
-        nextDb.mode === cur.mode &&
-        nextDb.min === cur.min &&
-        nextDb.max === cur.max
-          ? cur
-          : nextDb,
-    }
-  }
-  if (nextPatch.spectroWindowS !== undefined) {
-    nextPatch = {
-      ...nextPatch,
-      spectroWindowS: normalizeSpectroWindowS(
-        nextPatch.spectroWindowS,
-        state.prefs.spectroWindowS
-      ),
-    }
-  }
-  return withSlice(state, "prefs", merge(state.prefs, nextPatch))
-}
-
-function setChannelSpectroDb(
-  state: WorkspaceState,
-  nslc: string,
-  range: SpectroDbRange | null
-): WorkspaceState {
-  if (!nslc) {
-    return state
-  }
-  const currentMap = state.prefs.channelSpectroDb
-  if (range === null) {
-    if (!(nslc in currentMap)) {
-      return state
-    }
-    const nextMap = { ...currentMap }
-    delete nextMap[nslc]
-    return withSlice(state, "prefs", {
-      ...state.prefs,
-      channelSpectroDb: nextMap,
-    })
-  }
-  const cur = currentMap[nslc]
-  const nextDb = normalizeSpectroDb(range, cur ?? state.prefs.spectroDb)
-  if (
-    cur &&
-    cur.mode === nextDb.mode &&
-    cur.min === nextDb.min &&
-    cur.max === nextDb.max
-  ) {
-    return state
-  }
-  return withSlice(state, "prefs", {
-    ...state.prefs,
-    channelSpectroDb: {
-      ...currentMap,
-      [nslc]: nextDb,
-    },
-  })
-}
-
-function clearChannelSpectroDb(state: WorkspaceState): WorkspaceState {
-  if (Object.keys(state.prefs.channelSpectroDb).length === 0) {
-    return state
-  }
-  return withSlice(state, "prefs", {
-    ...state.prefs,
-    channelSpectroDb: {},
-  })
-}
-
-function setChannelSpectroWindow(
-  state: WorkspaceState,
-  nslc: string,
-  seconds: number | null
-): WorkspaceState {
-  if (!nslc) {
-    return state
-  }
-  const currentMap = state.prefs.channelSpectroWindowS
-  if (seconds === null) {
-    if (!(nslc in currentMap)) {
-      return state
-    }
-    const nextMap = { ...currentMap }
-    delete nextMap[nslc]
-    return withSlice(state, "prefs", {
-      ...state.prefs,
-      channelSpectroWindowS: nextMap,
-    })
-  }
-  const nextVal = normalizeSpectroWindowS(
-    seconds,
-    currentMap[nslc] ?? state.prefs.spectroWindowS
-  )
-  if (currentMap[nslc] === nextVal) {
-    return state
-  }
-  return withSlice(state, "prefs", {
-    ...state.prefs,
-    channelSpectroWindowS: {
-      ...currentMap,
-      [nslc]: nextVal,
-    },
-  })
-}
-
-function clearChannelSpectroWindow(state: WorkspaceState): WorkspaceState {
-  if (Object.keys(state.prefs.channelSpectroWindowS).length === 0) {
-    return state
-  }
-  return withSlice(state, "prefs", {
-    ...state.prefs,
-    channelSpectroWindowS: {},
-  })
+  return withSlice(state, "prefs", merge(state.prefs, patch))
 }
 
 function setCursor(
@@ -1246,10 +1080,6 @@ export const actions = {
   setHeli,
   setMap,
   setPrefs,
-  setChannelSpectroDb,
-  clearChannelSpectroDb,
-  setChannelSpectroWindow,
-  clearChannelSpectroWindow,
   setCursor,
   setSelectedPick,
   setLogSeen,
@@ -1300,6 +1130,31 @@ export function commandFor(action: ConfirmAction | OpenAction): EventCommand {
 
 export type KeyValueStore = Pick<Storage, "getItem" | "setItem">
 
+/**
+ * The `prefs` fields of `qn.workspace.v2` that the engine's `locate`,
+ * `display` and `channel_prefs` sections took over (docs/STATE.md P12). The
+ * page no longer reads them, but keeps them in the stored payload as they
+ * were: the legacy import reads them (`state/legacy/*.section.ts`), and the
+ * legacy keys stay until the cleanup (decision C7).
+ */
+export const LEGACY_PREF_KEYS = [
+  "method",
+  "model",
+  "stationTerms",
+  "pickDisplay",
+  "spectroPalette",
+  "spectroDb",
+  "channelSpectroDb",
+  "spectroWindowS",
+  "channelSpectroWindowS",
+  "rowHeightPx",
+  "startupSpanS",
+] as const
+
+export type LegacyPrefs = Partial<
+  Record<(typeof LEGACY_PREF_KEYS)[number], unknown>
+>
+
 interface Persisted {
   rows: WaveRow[]
   liveSpan: number
@@ -1310,7 +1165,7 @@ interface Persisted {
   eventPanel: EventPanelState
   heli: Omit<HeliState, "end">
   map: MapState
-  prefs: Prefs
+  prefs: Prefs & LegacyPrefs
   autoSeen: AutoSeen
 }
 
@@ -1502,96 +1357,38 @@ function readMap(value: unknown, fallback: MapState): MapState {
   }
 }
 
-function readChannelSpectroDb(
-  value: unknown,
-  fallback: SpectroDbRange
-): Record<string, SpectroDbRange> {
-  if (!isRecord(value)) {
-    return {}
-  }
-  const out: Record<string, SpectroDbRange> = {}
-  for (const [key, entry] of Object.entries(value)) {
-    if (key.length > 0 && isRecord(entry)) {
-      out[key] = normalizeSpectroDb(entry as Partial<SpectroDbRange>, fallback)
-    }
-  }
-  return out
-}
-
-function readChannelSpectroWindowS(value: unknown): Record<string, number> {
-  if (!isRecord(value)) {
-    return {}
-  }
-  const out: Record<string, number> = {}
-  for (const [key, entry] of Object.entries(value)) {
-    if (
-      key.length > 0 &&
-      typeof entry === "number" &&
-      Number.isFinite(entry) &&
-      entry > 0
-    ) {
-      out[key] = normalizeSpectroWindowS(entry)
-    }
-  }
-  return out
-}
-
 function readPrefs(value: unknown, fallback: Prefs): Prefs {
   if (!isRecord(value)) {
     return fallback
   }
-  const spectroDb = normalizeSpectroDb(
-    isRecord(value.spectroDb)
-      ? (value.spectroDb as Partial<SpectroDbRange>)
-      : undefined,
-    fallback.spectroDb
-  )
   return {
-    method:
-      typeof value.method === "string" && value.method !== ""
-        ? value.method
-        : fallback.method,
-    model:
-      typeof value.model === "string" && value.model !== ""
-        ? value.model
-        : fallback.model,
-    stationTerms: readBool(value.stationTerms, fallback.stationTerms),
-    pickDisplay:
-      value.pickDisplay === "current" || value.pickDisplay === "all"
-        ? value.pickDisplay
-        : fallback.pickDisplay,
-    spectroPalette: readOneOf(
-      value.spectroPalette,
-      SPECTRO_PALETTES,
-      fallback.spectroPalette
-    ),
-    spectroDb,
-    channelSpectroDb: readChannelSpectroDb(value.channelSpectroDb, spectroDb),
-    spectroWindowS: normalizeSpectroWindowS(
-      value.spectroWindowS,
-      fallback.spectroWindowS
-    ),
-    channelSpectroWindowS: readChannelSpectroWindowS(
-      value.channelSpectroWindowS
-    ),
-    rowHeightPx:
-      value.rowHeightPx === null
-        ? null
-        : typeof value.rowHeightPx === "number" &&
-            Number.isFinite(value.rowHeightPx)
-          ? Math.round(Math.min(360, Math.max(48, value.rowHeightPx)))
-          : fallback.rowHeightPx,
-    startupSpanS:
-      typeof value.startupSpanS === "number" &&
-      Number.isFinite(value.startupSpanS)
-        ? clampSpan(value.startupSpanS)
-        : fallback.startupSpanS,
     runInBackground: readBool(value.runInBackground, fallback.runInBackground),
     hardwareAcceleration: readBool(
       value.hardwareAcceleration,
       fallback.hardwareAcceleration
     ),
   }
+}
+
+/** The legacy `prefs` fields of the stored workspace, as they were stored. */
+export function readLegacyPrefs(storage: KeyValueStore | null): LegacyPrefs {
+  let raw: unknown = null
+  try {
+    const text = storage?.getItem(STORAGE_KEY) ?? null
+    raw = text === null ? null : (JSON.parse(text) as unknown)
+  } catch {
+    raw = null
+  }
+  const prefs = isRecord(raw) ? raw.prefs : null
+  const out: LegacyPrefs = {}
+  if (isRecord(prefs)) {
+    for (const key of LEGACY_PREF_KEYS) {
+      if (Object.hasOwn(prefs, key)) {
+        out[key] = prefs[key]
+      }
+    }
+  }
+  return out
 }
 
 /**
@@ -1616,7 +1413,9 @@ export function loadWorkspace(storage: KeyValueStore | null): WorkspaceState {
   return {
     ...base,
     rows: groupStationRows(readRows(raw.rows) ?? base.rows),
-    window: { kind: "live", span_s: prefs.startupSpanS },
+    // The engine's `display.startup_span_s` replaces the default once its
+    // view arrives (`startupSpanOf`, state/prefs.ts).
+    window: { kind: "live", span_s: DEFAULT_LIVE_SPAN_S },
     filter,
     lastFilter:
       lastFilter && lastFilter.kind !== "none" ? lastFilter : base.lastFilter,
@@ -1630,7 +1429,11 @@ export function loadWorkspace(storage: KeyValueStore | null): WorkspaceState {
   }
 }
 
-function persistedOf(state: WorkspaceState, liveSpan: number): Persisted {
+function persistedOf(
+  state: WorkspaceState,
+  liveSpan: number,
+  legacyPrefs: LegacyPrefs
+): Persisted {
   const heli = {
     nslc: state.heli.nslc,
     follow: state.heli.follow,
@@ -1650,7 +1453,7 @@ function persistedOf(state: WorkspaceState, liveSpan: number): Persisted {
     eventPanel: state.eventPanel,
     heli,
     map: state.map,
-    prefs: state.prefs,
+    prefs: { ...legacyPrefs, ...state.prefs },
     autoSeen: state.autoSeen,
   }
 }
@@ -1676,11 +1479,14 @@ export class WorkspaceStore {
   private state: WorkspaceState
   private readonly listeners = new Set<() => void>()
   private readonly storage: KeyValueStore | null
+  /** Written back unchanged with every save (`LEGACY_PREF_KEYS`). */
+  private readonly legacyPrefs: LegacyPrefs
   private liveSpan: number
 
   constructor(initial: WorkspaceState, storage: KeyValueStore | null = null) {
     this.state = initial
     this.storage = storage
+    this.legacyPrefs = readLegacyPrefs(storage)
     this.liveSpan =
       initial.window.kind === "live"
         ? initial.window.span_s
@@ -1735,7 +1541,7 @@ export class WorkspaceStore {
     try {
       this.storage.setItem(
         STORAGE_KEY,
-        JSON.stringify(persistedOf(next, this.liveSpan))
+        JSON.stringify(persistedOf(next, this.liveSpan, this.legacyPrefs))
       )
     } catch {
       // Blocked or full storage keeps the state for this session only.

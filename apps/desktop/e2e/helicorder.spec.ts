@@ -20,6 +20,11 @@ import {
   shotsDir,
   SIZES,
 } from "./helpers-event.ts"
+import {
+  seedLegacyPrefs,
+  settingsSent,
+  storeSettings,
+} from "./helpers-prefs.ts"
 import { assertLayout } from "./overlap.ts"
 
 /**
@@ -283,6 +288,52 @@ async function traceInk(page: Page): Promise<string> {
     { cols: COLS, nan0: 8, nan1: 16, n: LINES }
   )
 }
+
+/** The STFT window the helicorder last asked the engine for. */
+const heliSpectroWindow = (page: Page) =>
+  page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    const spec = engine?.helicorders.get("helicorder")
+    return spec?.kind === "spectrogram" ? (spec.spectro_window_s ?? null) : null
+  })
+
+// D22: the helicorder window kept its own copy of the prefs, so a channel's
+// spectrogram window set in the main window never reached it. Both now read
+// the engine's `display` and `channel_prefs` (docs/STATE.md P12).
+test("the helicorder spectrogram uses the engine's channel and global windows, and follows a change from another window", async ({
+  page,
+}) => {
+  await seedLegacyPrefs(page, {
+    spectroWindowS: 2,
+    channelSpectroWindowS: { [CHANNEL]: 10 },
+  })
+  await openHeli(page)
+  await page.locator("[data-heli-kind=spectrogram]").click()
+  await expect.poll(() => heliSpectroWindow(page)).toBe(10)
+
+  await storeSettings(page, {
+    type: "channel_prefs_set",
+    nslc: CHANNEL,
+    spectro_window_s: 4,
+  })
+  await expect.poll(() => heliSpectroWindow(page)).toBe(4)
+  await storeSettings(page, {
+    type: "channel_prefs_set",
+    nslc: CHANNEL,
+    spectro_window_s: null,
+  })
+  await expect.poll(() => heliSpectroWindow(page)).toBe(2)
+
+  // The helicorder's own control writes the same setting.
+  await page.locator("[data-spectro-db-trigger]").click()
+  await page
+    .locator(
+      "[data-spectro-db-menu] [data-spectro-window-editor=global] [data-spectro-window-preset='5']"
+    )
+    .click()
+  await expect.poll(() => heliSpectroWindow(page)).toBe(5)
+  expect(await settingsSent(page, "display")).toEqual([{ spectro_window_s: 5 }])
+})
 
 test("the toolbar sends channel, line length, span and filter", async ({
   page,

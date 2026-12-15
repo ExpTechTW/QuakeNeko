@@ -23,6 +23,7 @@ import {
   xAt,
   type FrameRow,
 } from "./helpers-wave.ts"
+import { storedSettings } from "./helpers-prefs.ts"
 
 // docs/DESIGN.md, "Wave pane" and "Workspace": one-shot P/S, the pick keys on
 // the hovered or selected pick, selecting and dragging a pick, how the
@@ -635,14 +636,9 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await page.keyboard.press("a")
   await page.waitForTimeout(150)
   expect(await sent(page, ...EDITS)).toEqual([])
+  // The engine keeps the choice for every window (docs/STATE.md P12).
   await expect
-    .poll(() =>
-      page.evaluate(
-        () =>
-          JSON.parse(localStorage.getItem("qn.workspace.v2") ?? "{}").prefs
-            ?.pickDisplay
-      )
-    )
+    .poll(async () => (await storedSettings(page)).display.pick_display)
     .toBe("current")
   await display.click()
   await page.locator("[data-pick-display-item=all]").click()
