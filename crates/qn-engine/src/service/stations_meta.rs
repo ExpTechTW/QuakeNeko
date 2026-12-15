@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId};
 use qn_net::{StationQuery, StreamFilter};
 
+use crate::sources::SourceProtocol;
+
 use super::Actor;
 use super::api::EngineEvent;
 use super::jobs::Job;
-use super::source_config::SourceProtocol;
 use super::streams::{sort_unique, station_query_for, taiwan_fallback_streams};
 
 impl Actor {

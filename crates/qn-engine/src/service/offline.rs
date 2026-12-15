@@ -7,12 +7,12 @@ use std::time::Duration;
 use qn_core::{Epoch, Nslc, Station, Trace};
 
 use crate::history::{HistoryFallbackSource, HistoryReport};
+use crate::sources::{SourceProtocol, earthscope_source};
 
 use super::Actor;
 use super::api::{EngineEvent, HistoryProgressView, HistoryView, MseedLoadedView};
 use super::history_probe::HistoryFetchTarget;
 use super::jobs::Job;
-use super::source_config::{SourceConfig, SourceProtocol};
 use super::stations_meta::{build_offline_stations, enrich_stations_from_response_db};
 use super::streams::sort_unique;
 
@@ -246,7 +246,7 @@ impl Actor {
             let protocol = protocol.unwrap_or(SourceProtocol::Fdsn);
             let endpoint = fdsn_url
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| SourceConfig::taiwan().fdsn);
+                .unwrap_or_else(|| earthscope_source().fdsn);
             let filter = filter.unwrap_or_default();
             vec![HistoryFetchTarget {
                 protocol,

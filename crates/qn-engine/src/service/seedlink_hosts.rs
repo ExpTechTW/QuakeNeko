@@ -7,9 +7,9 @@ use crossbeam_channel::RecvTimeoutError;
 use qn_core::Nslc;
 use qn_net::{SeedLinkConfig, SeedLinkEvent};
 
+use crate::sources::{SourceProtocol, normalize_host_key};
+
 use super::api::LinkPhase;
-use super::discovery::normalize_host_key;
-use super::source_config::SourceProtocol;
 use super::streams::{group_streams, sort_unique};
 use super::{Actor, HostSeedLink};
 

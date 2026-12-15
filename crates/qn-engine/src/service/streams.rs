@@ -4,10 +4,23 @@ use std::collections::{BTreeMap, HashMap};
 
 use qn_core::{Nslc, Station, StationId};
 use qn_net::{StationQuery, StreamRequest};
+use serde::Serialize;
 
 use super::Actor;
 use super::discovery::is_broadband_or_short;
-use super::source_config::AvailableServerStation;
+
+/// One station advertised by connected SeedLink servers (`INFO STREAMS`),
+/// enriched with coordinates and site name from FDSN or the global catalog.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AvailableServerStation {
+    pub net: String,
+    pub sta: String,
+    pub name: String,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub channels: Vec<String>,
+    pub subscribed: bool,
+}
 
 pub(super) fn station_query_for(channels: &[Nslc]) -> Option<StationQuery> {
     if channels.is_empty() {

@@ -14,12 +14,12 @@ use crate::monitor::{
     MonitorView,
 };
 use crate::saved::{ExportFormat, SavedEventsView};
+use crate::sources::{DataSourceConfig, SourceConfig, SourceProtocol, SourceStatusView};
 use crate::store::{FetchLimits, VisibleWindow};
 use crate::viewport::ViewportSpec;
 
 use super::DEFAULT_TICK;
 use super::history_probe::HistoryFetchTarget;
-use super::source_config::{DataSourceConfig, SourceConfig, SourceProtocol, SourceStatusView};
 
 /// Knobs for the actor. [`EngineConfig::default`] is the product timing.
 #[derive(Clone, Debug, PartialEq)]

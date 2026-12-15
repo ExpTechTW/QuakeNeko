@@ -27,7 +27,6 @@ mod monitor_glue;
 mod offline;
 mod report;
 mod seedlink_hosts;
-mod source_config;
 mod source_test;
 mod stations_meta;
 mod streams;
@@ -44,15 +43,11 @@ pub use self::api::{
 pub use self::clock::{EngineClock, ManualClock};
 pub use self::handle::{Engine, EngineHandle};
 pub use self::history_fetch::fetch_fdsn_responses_for_channels;
-pub use self::history_probe::{
-    HistoryFetchTarget, HistorySourceCatalog, HistorySourceQuery, probe_history_region,
-};
-pub use self::source_config::{
-    AvailableServerStation, DataSourceConfig, SourceConfig, SourceProtocol, SourceStatusView,
-    SourceTestResult,
-};
+pub use self::history_probe::{HistoryFetchTarget, HistorySourceCatalog, probe_history_region};
 pub use self::source_test::test_source_connection;
-pub use self::streams::{is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams};
+pub use self::streams::{
+    AvailableServerStation, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -70,6 +65,9 @@ use qn_pipeline::models::{ModelRegistry, TableProgress};
 use crate::event::{EventSession, MessageView, PickMethod, RowUpdate, TableView};
 use crate::helicorder::Helicorders;
 use crate::monitor::{MonitorJob, MonitorOutcome, MonitorRuntime};
+use crate::sources::{
+    DataSourceConfig, SourceProtocol, SourceStatusView, fdsn_endpoints_in_priority,
+};
 use crate::store::{ChannelStore, CoverageSpan, FetchError, VisibleWindow};
 use crate::time_axis::TimeView;
 use crate::viewport::Viewports;
@@ -206,8 +204,7 @@ struct HostSeedLink {
 
 impl ActiveSource {
     fn status_view(&self, available_stations: usize) -> SourceStatusView {
-        let fdsn_only =
-            self.config.protocol == SourceProtocol::Seedlink && !self.config.seedlink_enabled();
+        let fdsn_only = self.config.is_fdsn_only();
         let protocol = if fdsn_only {
             SourceProtocol::Fdsn
         } else {
@@ -601,19 +598,9 @@ impl Actor {
                 let _ = reply.send(self.inspect_channel_details(&nslc, t0, t1));
             }
             Msg::ActiveFdsnEndpoints { reply } => {
-                let mut urls = Vec::new();
-                for src in &self.sources {
-                    if !src.config.fdsn_enabled() {
-                        continue;
-                    }
-                    if let Some(raw) = src.config.effective_fdsn() {
-                        let u = raw.trim().to_string();
-                        if !u.is_empty() && !urls.contains(&u) {
-                            urls.push(u);
-                        }
-                    }
-                }
-                let _ = reply.send(urls);
+                let _ = reply.send(fdsn_endpoints_in_priority(
+                    self.sources.iter().map(|s| &s.config),
+                ));
             }
         }
     }
@@ -1066,7 +1053,6 @@ mod tests {
         source!("service/offline.rs"),
         source!("service/report.rs"),
         source!("service/seedlink_hosts.rs"),
-        source!("service/source_config.rs"),
         source!("service/source_test.rs"),
         source!("service/stations_meta.rs"),
         source!("service/streams.rs"),
@@ -1162,6 +1148,7 @@ mod tests {
             filter: String::new(),
             use_seedlink: false,
             use_fdsn: true,
+            auto_connect: true,
             discover_taiwan: false,
             poll_secs: 60,
             streams: Vec::new(),

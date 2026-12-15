@@ -6,7 +6,8 @@ use std::time::Duration;
 use qn_core::{Nslc, StationId};
 use qn_net::{FdsnClient, StationQuery, StreamFilter, WaveServerClient};
 
-use super::source_config::{DataSourceConfig, SourceProtocol, SourceTestResult};
+use crate::sources::{DataSourceConfig, SourceProtocol, SourceTestResult};
+
 use super::streams::{is_taiwan_stream, station_query_for};
 
 pub(super) fn validate_http_base_url(url: &str) -> Result<(), String> {

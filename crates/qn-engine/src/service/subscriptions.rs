@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use qn_core::{Nslc, Station};
 use qn_net::SeedLinkConn;
 
+use crate::sources::{SourceProtocol, normalize_host_key};
+
 use super::Actor;
 use super::api::{EngineEvent, LinkPhase};
-use super::discovery::normalize_host_key;
 use super::jobs::DiscoverHostItem;
-use super::source_config::SourceProtocol;
 use super::stations_meta::merge_subscribed_stations;
 use super::streams::sort_unique;
 

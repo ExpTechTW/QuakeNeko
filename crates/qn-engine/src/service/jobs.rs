@@ -13,13 +13,13 @@ use qn_net::{
 };
 
 use crate::history::{HistoryFallbackSource, HistoryReport};
+use crate::sources::DataSourceConfig;
 
 use super::api::HistoryProgressView;
 use super::discovery::{discover_seedlink_host, discover_source_streams};
 use super::history_fetch::fetch_history_targets;
 use super::history_probe::HistoryFetchTarget;
 use super::history_progress::HistoryProgressTracker;
-use super::source_config::DataSourceConfig;
 
 #[derive(Clone)]
 pub(super) enum ArchiveClient {

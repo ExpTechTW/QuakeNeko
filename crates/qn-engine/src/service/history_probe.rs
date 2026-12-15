@@ -7,20 +7,10 @@ use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId};
 use qn_net::{Area, DataRequest, FdsnClient, StationQuery, StreamFilter, WaveServerClient};
 use serde::{Deserialize, Serialize};
 
-use super::discovery::is_broadband_or_short;
-use super::source_config::SourceProtocol;
-use super::source_test::validate_http_base_url;
+use crate::sources::{HistorySourceQuery, SourceProtocol};
 
-/// Source descriptor used to discover queryable stations in History mode.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistorySourceQuery {
-    pub id: String,
-    #[serde(default)]
-    pub protocol: SourceProtocol,
-    pub endpoint: String,
-    #[serde(default)]
-    pub filter: String,
-}
+use super::discovery::is_broadband_or_short;
+use super::source_test::validate_http_base_url;
 
 /// Discovered stations for one configured history source.
 #[derive(Clone, Debug, PartialEq, Serialize)]

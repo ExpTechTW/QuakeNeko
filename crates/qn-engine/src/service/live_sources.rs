@@ -8,36 +8,16 @@ use std::time::{Duration, Instant};
 use qn_core::{Epoch, Nslc, Trace};
 use qn_net::{FdsnClient, StreamFilter, WaveServerClient};
 
+use crate::sources::{
+    DataSourceConfig, SourceProtocol, SourceStatusView, fdsn_endpoints_in_priority,
+    normalize_host_key, same_fdsn_config, same_stream_config,
+};
+
 use super::api::{EngineEvent, LinkPhase};
-use super::discovery::normalize_host_key;
 use super::jobs::{ArchiveClient, Job};
-use super::source_config::{DataSourceConfig, SourceProtocol, SourceStatusView};
 use super::source_test::validate_http_base_url;
 use super::streams::sort_unique;
 use super::{ActiveSource, Actor, MAX_POLL_CHANNELS};
-
-fn same_stream_config(a: &DataSourceConfig, b: &DataSourceConfig) -> bool {
-    if a.protocol != b.protocol
-        || a.seedlink_enabled() != b.seedlink_enabled()
-        || a.discover_taiwan != b.discover_taiwan
-        || a.filter.trim() != b.filter.trim()
-        || a.streams != b.streams
-        || a.poll_secs != b.poll_secs
-    {
-        return false;
-    }
-    match a.protocol {
-        SourceProtocol::Fdsn => a.effective_fdsn() == b.effective_fdsn(),
-        SourceProtocol::Seedlink if !a.seedlink_enabled() => true,
-        SourceProtocol::Seedlink | SourceProtocol::Winston | SourceProtocol::Earthworm => {
-            normalize_host_key(&a.effective_host()) == normalize_host_key(&b.effective_host())
-        }
-    }
-}
-
-fn same_fdsn_config(a: &DataSourceConfig, b: &DataSourceConfig) -> bool {
-    a.fdsn_enabled() == b.fdsn_enabled() && a.effective_fdsn() == b.effective_fdsn()
-}
 
 impl Actor {
     pub(super) fn reset_discover_cancel(&mut self) {
@@ -186,7 +166,7 @@ impl Actor {
             })
             .flatten();
 
-            let fdsn_only = cfg.protocol == SourceProtocol::Seedlink && !cfg.seedlink_enabled();
+            let fdsn_only = cfg.is_fdsn_only();
             let needs_discover = if fdsn_only {
                 false
             } else {
@@ -318,9 +298,7 @@ impl Actor {
         }
 
         for idx in fetch_stations_for {
-            if self.sources[idx].config.protocol == SourceProtocol::Seedlink
-                && !self.sources[idx].config.seedlink_enabled()
-            {
+            if self.sources[idx].config.is_fdsn_only() {
                 continue;
             }
             self.fetch_source_stations(idx);
@@ -367,8 +345,7 @@ impl Actor {
         self.store.reset_fetch_ledger();
         self.coverage_dirty = true;
 
-        let fdsn_only = self.sources[idx].config.protocol == SourceProtocol::Seedlink
-            && !self.sources[idx].config.seedlink_enabled();
+        let fdsn_only = self.sources[idx].config.is_fdsn_only();
         if fdsn_only {
             self.sources[idx].stations_pending = true;
             self.fetch_fdsn_only_stations();
@@ -541,18 +518,18 @@ impl Actor {
     /// All enabled FDSN archive clients in configured source priority order,
     /// deduplicated by endpoint URL.
     pub(super) fn monitor_fdsn_clients(&self) -> Vec<FdsnClient> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for s in &self.sources {
-            let Some(client) = s.fdsn_client.clone() else {
-                continue;
-            };
-            let key = s.config.effective_fdsn().unwrap_or("").trim().to_string();
-            if seen.insert(key) {
-                out.push(client);
-            }
-        }
-        out
+        // Sources sharing a URL share its validity, so the first source with
+        // the URL has a client exactly when any of them has one.
+        fdsn_endpoints_in_priority(self.sources.iter().map(|s| &s.config))
+            .into_iter()
+            .filter_map(|url| {
+                self.sources
+                    .iter()
+                    .find(|s| s.config.effective_fdsn() == Some(url.as_str()))?
+                    .fdsn_client
+                    .clone()
+            })
+            .collect()
     }
 
     /// Ordered archive clients to query for `nslcs`: matching sources in priority
@@ -579,8 +556,7 @@ impl Actor {
                     }
                 ),
             };
-            let fdsn_only =
-                s.config.protocol == SourceProtocol::Seedlink && !s.config.seedlink_enabled();
+            let fdsn_only = s.config.is_fdsn_only();
             let is_match = nslcs.iter().any(|nslc| {
                 let sid = nslc.station_id();
                 if fdsn_only {

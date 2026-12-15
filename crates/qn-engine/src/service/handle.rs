@@ -16,7 +16,7 @@ use super::api::{
 };
 use super::clock::EngineClock;
 use super::jobs::fetch_worker;
-use super::source_config::AvailableServerStation;
+use super::streams::AvailableServerStation;
 use super::{Actor, Msg, lock};
 
 /// Handle to a running engine. Dropping it shuts the engine down and joins

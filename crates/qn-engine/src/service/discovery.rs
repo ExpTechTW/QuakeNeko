@@ -7,9 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use qn_core::{Nslc, Station};
 use qn_net::{FdsnClient, SeedLinkConn, StationQuery, StreamFilter, StreamInfo, WaveServerClient};
 
+use crate::sources::{DataSourceConfig, SourceProtocol, normalize_host_key};
+
 use super::MAX_AUTO_DISCOVER_CHANNELS;
 use super::jobs::DiscoverHostItem;
-use super::source_config::{DataSourceConfig, SourceProtocol};
 use super::streams::{
     is_regional_default_stream, is_taiwan_stream, sort_unique, taiwan_fallback_streams,
 };
@@ -18,10 +19,6 @@ use super::streams::{
 struct SeedlinkInfoCacheFile {
     fetched_at_unix: u64,
     streams: Vec<StreamInfo>,
-}
-
-pub(super) fn normalize_host_key(host: &str) -> String {
-    host.trim().to_ascii_lowercase()
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -587,6 +584,7 @@ mod tests {
             filter: String::new(),
             use_seedlink: true,
             use_fdsn: true,
+            auto_connect: true,
             discover_taiwan: false,
             poll_secs: 10,
             streams: Vec::new(),

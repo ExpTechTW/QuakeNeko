@@ -11,11 +11,11 @@ use qn_net::{DataRequest, FdsnClient, StationQuery, StreamFilter, WaveServerClie
 use crate::history::{
     Answer, Answers, HistoryAttempt, HistoryFallbackSource, HistoryReport, Ledger, SourceKey,
 };
+use crate::sources::SourceProtocol;
 
 use super::discovery::{is_broadband_or_short, now_unix_secs};
 use super::history_probe::{HistoryFetchTarget, history_fdsn_queries, keep_latest_station_epochs};
 use super::history_progress::HistoryProgressTracker;
-use super::source_config::SourceProtocol;
 use super::source_test::validate_http_base_url;
 use super::streams::{sort_unique, station_query_for, taiwan_fallback_streams};
 

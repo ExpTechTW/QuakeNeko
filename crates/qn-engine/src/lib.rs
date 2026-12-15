@@ -16,6 +16,7 @@ pub mod responses;
 mod saved;
 pub mod scale;
 mod service;
+pub mod sources;
 mod spectro;
 mod store;
 pub mod time_axis;
@@ -76,12 +77,15 @@ pub use workspace::{SAME_PICK_S, Workspace, WsEvent, WsPick};
 pub use service::{
     AvailableServerStation, CatalogItem, CatalogView, ChannelBufferInfo, ChannelDetailsReport,
     ChannelEventInfo, ChannelEventPickInfo, ChannelLatency, ChannelQcIssue, ChannelResponseDetails,
-    ChannelSourceInfo, DataSourceConfig, Engine, EngineClock, EngineCommand, EngineConfig,
-    EngineEvent, EngineHandle, EngineStopped, HistoryFetchTarget, HistoryProgressView,
-    HistorySourceCatalog, HistorySourceQuery, HistoryView, Inspect, LinkPhase, LinkStats,
-    ManualClock, MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, SourceProtocol, SourceStatusView,
-    SourceTestResult, StationQcIssue, fetch_fdsn_responses_for_channels, is_taiwan_stream,
-    probe_history_region, taiwan_bhz, taiwan_fallback_streams, test_source_connection,
+    ChannelSourceInfo, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
+    EngineStopped, HistoryFetchTarget, HistoryProgressView, HistorySourceCatalog, HistoryView,
+    Inspect, LinkPhase, LinkStats, ManualClock, MseedLoadedView, SCOPE_VIEWPORT, StationQcIssue,
+    fetch_fdsn_responses_for_channels, is_taiwan_stream, probe_history_region, taiwan_bhz,
+    taiwan_fallback_streams, test_source_connection,
+};
+pub use sources::{
+    DataSourceConfig, HistorySourceOption, HistorySourceQuery, SourceConfig, SourceProtocol,
+    SourceStatusView, SourceTestResult,
 };
 pub use store::{
     ChannelStore, Coverage, CoverageSpan, FetchError, FetchLimits, FetchRequest, ViewerId,

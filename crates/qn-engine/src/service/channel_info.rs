@@ -2,12 +2,13 @@
 
 use qn_core::{ChannelInfo, Epoch, Nslc};
 
+use crate::sources::SourceProtocol;
+
 use super::Actor;
 use super::api::{
     ChannelBufferInfo, ChannelDetailsReport, ChannelEventInfo, ChannelEventPickInfo,
     ChannelQcIssue, ChannelResponseDetails, ChannelSourceInfo, EngineEvent, StationQcIssue,
 };
-use super::source_config::SourceProtocol;
 
 impl Actor {
     pub(super) fn refresh_station_qc(&mut self, force_emit: bool) {
