@@ -36,6 +36,15 @@ pub fn sl_packets(records: &[u8], first_seq: u32) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Loads the Green's-function store the analysis jobs use for CMT. Auto-pick
+/// and magnitude jobs decompress it on first use (36 MB of zstd: seconds in a
+/// debug build, many more on a loaded machine) and the process keeps it. A
+/// test that times a job, or waits for one with a deadline, calls this first
+/// so the one-time load is not part of what it measures.
+pub fn warm_gf_store() {
+    let _ = qn_engine::assets::load_gf_store(None);
+}
+
 /// One trace whose samples cover `[t0, t1)` at `rate` Hz.
 pub fn trace_covering(nslc: &Nslc, t0: Epoch, t1: Epoch, rate: f64) -> Trace {
     let n = ((t1 - t0) * rate).ceil().max(0.0) as usize;

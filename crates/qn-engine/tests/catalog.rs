@@ -16,7 +16,7 @@ use qn_engine::{
     EventView, FetchLimits, ManualClock, SourceConfig,
 };
 
-use common::{Handler, HttpReply, MockHttp, MockSeedlink};
+use common::{Handler, HttpReply, MockHttp, MockSeedlink, warm_gf_store};
 
 const NOW: f64 = 1_700_000_000.0;
 
@@ -580,10 +580,26 @@ fn a_catalogue_event_scopes_the_ten_nearest_streamed_stations() {
     run.eng.shutdown();
 }
 
+/// Sets the flag when dropped. A mock that holds a reply back until the flag
+/// is set lets it go however the test ends, so neither the mock nor the
+/// engine's shutdown sits out the mock's safety net after a failure.
+struct OpenOnDrop(Arc<AtomicBool>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Magnitudes read the scope's waveforms. Asked for while the archive is
 /// still answering, they wait (cancellably) and then name the empty channels.
 #[test]
 fn magnitudes_wait_for_the_scope_data_after_load_catalog_event() {
+    // The magnitude job loads the Green's-function store on first use:
+    // seconds in a debug build, far longer on a loaded machine.
+    warm_gf_store();
+    // Waits end on the engine's notices; this only bounds a failing test.
+    let patience = Duration::from_secs(60);
     let time = NOW - 3_000.0;
     let catalog = format!(
         "quake|{}|23.75|121.06|10.0|us|us|us|quake|ml|4.0|us|Nantou\n",
@@ -607,8 +623,11 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
             HttpReply::text(200, stations)
         } else if req.target.contains("dataselect") {
             hits.fetch_add(1, Ordering::SeqCst);
+            // Held until the test releases it. The bound is only a safety net
+            // and far past any run: answering on a timer, before the release,
+            // would end the wait this test checks.
             let start = Instant::now();
-            while !gate.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
+            while !gate.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(240) {
                 std::thread::sleep(Duration::from_millis(10));
             }
             HttpReply::empty(204)
@@ -618,13 +637,15 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
     }));
     let seedlink = MockSeedlink::spawn(None, Vec::new());
     let clock = Arc::new(ManualClock::new(NOW));
+    // The engine gives up on the held request only after the mock's bound.
     let eng = Engine::spawn(
         EngineConfig {
-            fdsn_timeout: Duration::from_secs(30),
+            fdsn_timeout: Duration::from_secs(300),
             ..catalog_config(&http.url)
         },
         clock as Arc<dyn EngineClock>,
     );
+    let _open = OpenOnDrop(Arc::clone(&release));
     let events = eng.events();
     let channels: Vec<Nslc> = ["NACB", "SSLB", "TPUB"]
         .into_iter()
@@ -638,7 +659,7 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
         streams: channels.clone(),
     }))
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + patience;
     let (mut catalog_ready, mut station_count) = (false, 0);
     while Instant::now() < deadline && !(catalog_ready && station_count == 3) {
         match events.recv_timeout(Duration::from_millis(30)) {
@@ -654,9 +675,7 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
 
     eng.send(EngineCommand::LoadCatalogEvent { id: "quake".into() })
         .unwrap();
-    let loaded = wait_event(&events, Duration::from_secs(5), |view| {
-        view.reference.is_some()
-    });
+    let loaded = wait_event(&events, patience, |view| view.reference.is_some());
     assert_eq!(loaded.scope.as_ref().unwrap().channels.len(), 3);
     for (nslc, phase, offset) in [
         (&channels[0], Phase::P, 10.0),
@@ -671,7 +690,7 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
         })
         .unwrap();
     }
-    let _ = wait_event(&events, Duration::from_secs(5), |view| {
+    let _ = wait_event(&events, patience, |view| {
         view.picks.len() == 4 && view.prerequisites.locate.is_none()
     });
     eng.send(EngineCommand::Locate {
@@ -679,16 +698,16 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
         station_terms: false,
     })
     .unwrap();
-    let located = wait_event(&events, Duration::from_secs(10), |view| {
+    let located = wait_event(&events, patience, |view| {
         view.origin.is_some() && view.pending.is_none()
     });
-    assert!(wait_until(Duration::from_secs(5), || {
+    assert!(wait_until(patience, || {
         archive_hits.load(Ordering::SeqCst) > 0
     }));
 
     // Asked for while the archive still holds the request: they wait.
     eng.send(EngineCommand::ComputeMagnitudes).unwrap();
-    let waiting = wait_event(&events, Duration::from_secs(5), |view| {
+    let waiting = wait_event(&events, patience, |view| {
         view.pending.as_deref() == Some("loading")
     });
     assert_eq!(waiting.progress.as_ref().unwrap().stage, "loading");
@@ -712,7 +731,7 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
     }
 
     eng.send(EngineCommand::CancelJob).unwrap();
-    let cancelled = wait_event(&events, Duration::from_secs(5), |view| {
+    let cancelled = wait_event(&events, patience, |view| {
         view.message
             .as_ref()
             .is_some_and(|message| message.key == "event.cancelled")
@@ -722,11 +741,11 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
     assert!(cancelled.magnitudes.is_empty());
 
     eng.send(EngineCommand::ComputeMagnitudes).unwrap();
-    let _ = wait_event(&events, Duration::from_secs(5), |view| {
+    let _ = wait_event(&events, patience, |view| {
         view.pending.as_deref() == Some("loading")
     });
     release.store(true, Ordering::SeqCst);
-    let done = wait_event(&events, Duration::from_secs(10), |view| {
+    let done = wait_event(&events, patience, |view| {
         view.pending.is_none()
             && view
                 .message

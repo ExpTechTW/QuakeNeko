@@ -5,19 +5,19 @@ mod common;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
-    DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EventView,
-    ExportFormat, FetchLimits, ManualClock, PickMethod, RowKind, RowSpec, RowState,
+    DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
+    EventView, ExportFormat, FetchLimits, ManualClock, PickMethod, RowKind, RowSpec, RowState,
     SavedEventsView, SourceConfig, TimeWindow, ViewportSpec, decode_frame,
 };
 
-use common::{HttpReply, MockHttp, MockSeedlink, fixture, sl_packets};
+use common::{HttpReply, MockHttp, MockSeedlink, fixture, sl_packets, warm_gf_store};
 
 fn test_config() -> EngineConfig {
     EngineConfig {
@@ -422,6 +422,36 @@ fn autopick_views(rx: &Receiver<EngineEvent>, timeout: Duration) -> Vec<EventVie
     panic!("auto-pick did not finish, last {last:?}");
 }
 
+/// Waits until the engine holds every sample of `traces`, which the mock
+/// SeedLink is streaming. It sends the fixture one channel after another, so
+/// the last channel's first packet lands long before its last one: starting
+/// once every channel had *some* samples raced auto-pick against the rest of
+/// that channel, and on a loaded machine it saw only the first packets.
+fn wait_for_live_fixture(eng: &EngineHandle, traces: &[qn_core::Trace]) {
+    let mut expected: HashMap<&Nslc, usize> = HashMap::new();
+    for trace in traces {
+        *expected.entry(&trace.nslc).or_default() += trace.data.len();
+    }
+    // Only a safety net: the loop ends as soon as the last packet is in.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let mut short: Vec<String> = expected
+            .iter()
+            .filter(|(nslc, want)| eng.samples(nslc).unwrap_or(0) < **want)
+            .map(|(nslc, _)| nslc.to_string())
+            .collect();
+        if short.is_empty() {
+            return;
+        }
+        short.sort();
+        assert!(
+            Instant::now() < deadline,
+            "live packets did not all arrive: {short:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Regression for "auto-pick picks nothing and the progress is wrong": the
 /// scope straddles a 10-minute archive chunk, the newer chunk answers at once
 /// and the older one is held back. A channel holding only the newer chunk used
@@ -746,7 +776,8 @@ fn the_loading_count_never_goes_back_when_near_now_gaps_are_rechecked() {
 /// what is held and names the silent channel.
 #[test]
 fn a_live_scope_does_not_wait_for_a_channel_without_data() {
-    let (channels, bytes, _traces) = nov8_fixture();
+    warm_gf_store();
+    let (channels, bytes, traces) = nov8_fixture();
     let stations = station_text();
     let http = MockHttp::spawn(Arc::new(move |req| {
         if req.target.contains("station") {
@@ -771,14 +802,7 @@ fn a_live_scope_does_not_wait_for_a_channel_without_data() {
         streams,
     }))
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while channels
-        .iter()
-        .any(|nslc| eng.samples(nslc).unwrap_or(0) == 0)
-    {
-        assert!(Instant::now() < deadline, "live packets did not arrive");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_live_fixture(&eng, &traces);
     let mut picked = channels.clone();
     picked.push(dead.clone());
     // What the page sends for a live 150 s window: it ends at the engine's now.
@@ -805,19 +829,39 @@ fn a_live_scope_does_not_wait_for_a_channel_without_data() {
     eng.shutdown();
 }
 
-/// The engine clock running from `base`, like the product's network clock.
-/// Every reading is also 5 ms after the previous one: in the app, drawing the
-/// frames of a tick takes that long, so two readings in one tick differ.
+/// The engine clock running from `base`, like the product's network clock,
+/// once [`RunningClock::start`] has been called. Every running reading is
+/// also 5 ms after the previous one: in the app, drawing the frames of a tick
+/// takes that long, so two readings in one tick differ. Before `start` it
+/// reads `base`, so however long the setup takes on a loaded machine, the
+/// window the test asks for is the same.
 struct RunningClock {
     base: f64,
-    start: Instant,
+    started: OnceLock<Instant>,
     reads: AtomicU32,
+}
+
+impl RunningClock {
+    fn new(base: f64) -> Self {
+        Self {
+            base,
+            started: OnceLock::new(),
+            reads: AtomicU32::new(0),
+        }
+    }
+
+    fn start(&self) {
+        let _ = self.started.set(Instant::now());
+    }
 }
 
 impl EngineClock for RunningClock {
     fn now(&self) -> f64 {
+        let Some(started) = self.started.get() else {
+            return self.base;
+        };
         let reads = self.reads.fetch_add(1, Ordering::SeqCst);
-        self.base + self.start.elapsed().as_secs_f64() + f64::from(reads) * 0.005
+        self.base + started.elapsed().as_secs_f64() + f64::from(reads) * 0.005
     }
 }
 
@@ -828,7 +872,8 @@ impl EngineClock for RunningClock {
 /// about a minute, until live data had filled the tail.
 #[test]
 fn a_live_scope_does_not_wait_for_the_latency_tail_with_a_running_clock() {
-    let (channels, bytes, _traces) = nov8_fixture();
+    warm_gf_store();
+    let (channels, bytes, traces) = nov8_fixture();
     let stations = station_text();
     let http = MockHttp::spawn(Arc::new(move |req| {
         if req.target.contains("station") {
@@ -839,11 +884,7 @@ fn a_live_scope_does_not_wait_for_the_latency_tail_with_a_running_clock() {
     }));
     let seedlink = MockSeedlink::spawn(None, sl_packets(&bytes, 1));
     // The live data ends at 13:54:00, 30 s before now: a latency tail.
-    let clock = Arc::new(RunningClock {
-        base: nov8(54, 30.0),
-        start: Instant::now(),
-        reads: AtomicU32::new(0),
-    });
+    let clock = Arc::new(RunningClock::new(nov8(54, 30.0)));
     let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
     let events = eng.events();
     eng.send(EngineCommand::Connect(SourceConfig {
@@ -854,14 +895,9 @@ fn a_live_scope_does_not_wait_for_the_latency_tail_with_a_running_clock() {
         streams: channels.clone(),
     }))
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while channels
-        .iter()
-        .any(|nslc| eng.samples(nslc).unwrap_or(0) == 0)
-    {
-        assert!(Instant::now() < deadline, "live packets did not arrive");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_live_fixture(&eng, &traces);
+    // Every packet is in; from here on the clock runs, as it does in the app.
+    clock.start();
     let now = clock.now();
     let started = Instant::now();
     eng.send(EngineCommand::AutoPick {
@@ -871,7 +907,9 @@ fn a_live_scope_does_not_wait_for_the_latency_tail_with_a_running_clock() {
         t1: now,
     })
     .unwrap();
-    let views = autopick_views(&events, Duration::from_secs(30));
+    // A safety net longer than the stall the assertion below catches, so a
+    // stall is reported by that assertion.
+    let views = autopick_views(&events, Duration::from_secs(120));
     let done = views.last().unwrap();
     // The regression bug caused auto-pick to stall ~60 s waiting for the live
     // tail; allow 25 s of wall-clock slack for 4-core CI contention when all
