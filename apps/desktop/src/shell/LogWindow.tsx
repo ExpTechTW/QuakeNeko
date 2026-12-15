@@ -286,6 +286,8 @@ export function LogWindow() {
     })
   }, [entries, filter, query])
 
+  // Follow every change of the shown rows, not just of their count: a full
+  // log drops its oldest rows as new ones come, and the count stays put.
   useEffect(() => {
     if (!autoScroll) {
       return
@@ -294,7 +296,7 @@ export function LogWindow() {
     if (el) {
       el.scrollTop = el.scrollHeight
     }
-  }, [autoScroll, filtered.length])
+  }, [autoScroll, filtered])
 
   const copyFiltered = () => {
     if (!navigator.clipboard || filtered.length === 0) {

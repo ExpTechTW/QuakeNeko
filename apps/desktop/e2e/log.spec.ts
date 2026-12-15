@@ -138,6 +138,10 @@ test("the log shows the snapshot, then streamed entries in order, skips a repeat
   const burst = range(10, 2610)
   burst.splice(90, 0, 100)
   await emit(page, burst)
+  // The burst goes in 500 at a time while it streams and the last 102 on the
+  // next frame. The list is full after the first 2500 already, so wait for
+  // the burst's last entry before reading it.
+  await expect(rows.last().locator(":scope > span").nth(3)).toHaveText("m2610")
   await expect(page.locator("[data-log-window] header")).toContainText(
     "2500/2500"
   )
@@ -159,6 +163,33 @@ test("the log shows the snapshot, then streamed entries in order, skips a repeat
   await expect(page.locator("[data-log-window] header")).toContainText(
     `${errors.length}/2500`
   )
+})
+
+test("a full log keeps following the bottom as newer entries push the oldest out", async ({
+  page,
+}) => {
+  await openLog(page, range(1, 2500).map(entry))
+  const rows = page.locator("[data-scroll] [data-log-entry]")
+  await expect(rows).toHaveCount(2500)
+  const gap = () =>
+    page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>("[data-scroll]")
+      return el ? el.scrollHeight - el.scrollTop - el.clientHeight : -1
+    })
+  await expect.poll(gap).toBeLessThan(2)
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => typeof (window as { __qnLogEmit?: unknown }).__qnLogEmit
+      )
+    )
+    .toBe("function")
+
+  // The count stays at 2500 while the rows change.
+  await emit(page, range(2501, 2600))
+  await expect(rows.last().locator(":scope > span").nth(3)).toHaveText("m2600")
+  await expect(rows).toHaveCount(2500)
+  await expect.poll(gap).toBeLessThan(2)
 })
 
 test("entries streamed one task at a time draw at most once per frame", async ({
