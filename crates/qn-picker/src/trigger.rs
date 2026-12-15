@@ -15,30 +15,13 @@ use std::collections::VecDeque;
 /// exceeds a threshold, as in NumPy's comparison. When `off > on` and nothing
 /// exceeds `off` there are no triggers.
 pub fn trigger_onset(c: &[f64], on: f64, off: f64) -> Vec<(usize, usize)> {
-    // Fast single-pass state machine for the standard case (off <= on): zero
-    // intermediate allocations and exact ObsPy parity.
+    // Single-pass state machine for the standard case (off <= on), with exact
+    // ObsPy parity; a trigger still on at the end closes on the last sample.
     if off <= on {
-        let mut out = Vec::new();
-        let mut start: Option<usize> = None;
-        for (i, &v) in c.iter().enumerate() {
-            match start {
-                None => {
-                    if v > on {
-                        start = Some(i);
-                    }
-                }
-                Some(s) => {
-                    if v <= off || v.is_nan() {
-                        out.push((s, i - 1));
-                        start = None;
-                    }
-                }
-            }
-        }
-        if let Some(s) = start {
-            out.push((s, c.len() - 1));
-        }
-        return out;
+        return runs_from_with(c, 0, on, off)
+            .into_iter()
+            .map(|(s, e)| (s, e.unwrap_or(c.len() - 1)))
+            .collect();
     }
     let ind1: Vec<i64> = (0..c.len())
         .filter(|&i| c[i] > on)
@@ -273,18 +256,24 @@ pub(crate) fn peak_of(curve: &[f64], on: usize, off: usize) -> Option<Peak> {
 /// curve. A run switches on at the first sample above `thr` and off at the
 /// first sample at or below `thr/2` (or NaN), as in [`trigger_onset`].
 pub(crate) fn runs_from(curve: &[f64], from: usize, thr: f64) -> Vec<(usize, Option<usize>)> {
-    let off_thr = thr / 2.0;
+    runs_from_with(curve, from, thr, thr / 2.0)
+}
+
+/// The trigger state machine behind [`runs_from`] and [`trigger_onset`]
+/// (`off <= on`): on at the first sample above `on`, off at the first sample
+/// at or below `off` or NaN.
+fn runs_from_with(c: &[f64], from: usize, on: f64, off: f64) -> Vec<(usize, Option<usize>)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
-    for (i, &v) in curve.iter().enumerate().skip(from) {
+    for (i, &v) in c.iter().enumerate().skip(from) {
         match start {
             None => {
-                if v > thr {
+                if v > on {
                     start = Some(i);
                 }
             }
             Some(s) => {
-                if v <= off_thr || v.is_nan() {
+                if v <= off || v.is_nan() {
                     out.push((s, Some(i - 1)));
                     start = None;
                 }
@@ -590,5 +579,116 @@ mod tests {
         assert!((half_width(&d, 100).expect("width") - want).abs() < 0.05);
         assert_eq!(half_width(&[1.0, 1.0, 1.0], 1), None);
         assert_eq!(half_width(&[], 0), None);
+    }
+
+    /// Verbatim copy of `trigger_onset`'s `off <= on` fast path and of
+    /// `runs_from` before they were merged into one state machine.
+    fn old_trigger_onset_fast(c: &[f64], on: f64, off: f64) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut start: Option<usize> = None;
+        for (i, &v) in c.iter().enumerate() {
+            match start {
+                None => {
+                    if v > on {
+                        start = Some(i);
+                    }
+                }
+                Some(s) => {
+                    if v <= off || v.is_nan() {
+                        out.push((s, i - 1));
+                        start = None;
+                    }
+                }
+            }
+        }
+        if let Some(s) = start {
+            out.push((s, c.len() - 1));
+        }
+        out
+    }
+
+    fn old_runs_from(curve: &[f64], from: usize, thr: f64) -> Vec<(usize, Option<usize>)> {
+        let off_thr = thr / 2.0;
+        let mut out = Vec::new();
+        let mut start: Option<usize> = None;
+        for (i, &v) in curve.iter().enumerate().skip(from) {
+            match start {
+                None => {
+                    if v > thr {
+                        start = Some(i);
+                    }
+                }
+                Some(s) => {
+                    if v <= off_thr || v.is_nan() {
+                        out.push((s, Some(i - 1)));
+                        start = None;
+                    }
+                }
+            }
+        }
+        if let Some(s) = start {
+            out.push((s, None));
+        }
+        out
+    }
+
+    #[test]
+    fn fast_trigger_and_runs_from_match_the_old_state_machines() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let levels = [0.0, 0.1, 0.15, 0.2, 0.3, 0.5, 0.6, 1.0];
+        for case in 0..10_000 {
+            let n = (next() % 64) as usize;
+            let c: Vec<f64> = (0..n)
+                .map(|_| match next() % 16 {
+                    0 => f64::NAN,
+                    1..=4 => levels[(next() % levels.len() as u64) as usize],
+                    _ => (next() >> 11) as f64 / (1u64 << 53) as f64,
+                })
+                .collect();
+            let on = levels[1 + (next() % (levels.len() as u64 - 1)) as usize];
+            let off = match case % 4 {
+                0 => on,
+                1 => on / 2.0,
+                2 => 0.0,
+                _ => on * ((next() >> 11) as f64 / (1u64 << 53) as f64),
+            };
+            assert_eq!(
+                trigger_onset(&c, on, off),
+                old_trigger_onset_fast(&c, on, off)
+            );
+            let from = (next() % (n as u64 + 3)) as usize;
+            assert_eq!(runs_from(&c, from, on), old_runs_from(&c, from, on));
+        }
+    }
+
+    /// `cargo test --release -p qn-picker --lib time_trigger -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing only"]
+    fn time_trigger_onset_fast_path() {
+        let c: Vec<f64> = (0..360_000)
+            .map(|i| ((i as f64 * 0.013).sin() * (i as f64 * 0.0007).cos()).abs())
+            .collect();
+        let time = |f: &dyn Fn() -> usize| {
+            (0..7)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(f());
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let old = time(&|| old_trigger_onset_fast(&c, 0.6, 0.3).len());
+        let new = time(&|| trigger_onset(&c, 0.6, 0.3).len());
+        println!(
+            "trigger_onset 360k: old {:.1} µs, new {:.1} µs",
+            old * 1e6,
+            new * 1e6
+        );
     }
 }

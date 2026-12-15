@@ -10,15 +10,47 @@ pub fn distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     distance_deg(lat1, lon1, lat2, lon2) * KM_PER_DEG
 }
 
-/// Great-circle distance in km and unit azimuth vector `(sin_az, cos_az)`
-/// from point 1 to point 2, computed in a single trig pass.
-pub fn distance_and_azimuth_unit(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64, f64) {
+/// The terms shared by every great-circle formula here, from point 1 to 2:
+/// the sines and cosines of both latitudes and of the longitude difference,
+/// `a = cos φ2 sin Δλ`, `b = cos φ1 sin φ2 − sin φ1 cos φ2 cos Δλ` and
+/// `c = sin φ1 sin φ2 + cos φ1 cos φ2 cos Δλ`.
+struct Sph {
+    sp1: f64,
+    cp1: f64,
+    sp2: f64,
+    cp2: f64,
+    sdl: f64,
+    cdl: f64,
+    a: f64,
+    b: f64,
+    c: f64,
+}
+
+#[inline(always)]
+fn sph(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> Sph {
     let (sp1, cp1) = lat1.to_radians().sin_cos();
     let (sp2, cp2) = lat2.to_radians().sin_cos();
     let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
     let a = cp2 * sdl;
     let b = cp1 * sp2 - sp1 * cp2 * cdl;
     let c = sp1 * sp2 + cp1 * cp2 * cdl;
+    Sph {
+        sp1,
+        cp1,
+        sp2,
+        cp2,
+        sdl,
+        cdl,
+        a,
+        b,
+        c,
+    }
+}
+
+/// Great-circle distance in km and unit azimuth vector `(sin_az, cos_az)`
+/// from point 1 to point 2, computed in a single trig pass.
+pub fn distance_and_azimuth_unit(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64, f64) {
+    let Sph { a, b, c, .. } = sph(lat1, lon1, lat2, lon2);
     let r = a.hypot(b);
     let dist_km = r.atan2(c).to_degrees() * KM_PER_DEG;
     if r == 0.0 {
@@ -31,40 +63,49 @@ pub fn distance_and_azimuth_unit(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> 
 /// Great-circle distance in degrees of arc (the atan2 form of Vincenty's
 /// spherical formula: accurate from coincident points to antipodes).
 pub fn distance_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let (sp1, cp1) = lat1.to_radians().sin_cos();
-    let (sp2, cp2) = lat2.to_radians().sin_cos();
-    let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
-    let a = cp2 * sdl;
-    let b = cp1 * sp2 - sp1 * cp2 * cdl;
-    let c = sp1 * sp2 + cp1 * cp2 * cdl;
+    let Sph { a, b, c, .. } = sph(lat1, lon1, lat2, lon2);
     a.hypot(b).atan2(c).to_degrees()
 }
 
 /// Azimuth (degrees clockwise from north, in [0, 360)) from point 1 to point 2.
 pub fn azimuth_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let (sp1, cp1) = lat1.to_radians().sin_cos();
-    let (sp2, cp2) = lat2.to_radians().sin_cos();
-    let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
-    let y = sdl * cp2;
-    let x = cp1 * sp2 - sp1 * cp2 * cdl;
-    let az = y.atan2(x).to_degrees();
-    (az + 360.0) % 360.0
+    let Sph { a, b, .. } = sph(lat1, lon1, lat2, lon2);
+    (a.atan2(b).to_degrees() + 360.0) % 360.0
 }
 
 /// Distance (km), azimuth and back-azimuth (degrees) from 1 to 2.
 pub fn distance_azimuth(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64, f64) {
-    let (sp1, cp1) = lat1.to_radians().sin_cos();
-    let (sp2, cp2) = lat2.to_radians().sin_cos();
-    let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
-    let a = cp2 * sdl;
-    let b = cp1 * sp2 - sp1 * cp2 * cdl;
-    let c = sp1 * sp2 + cp1 * cp2 * cdl;
+    let Sph {
+        sp1,
+        cp1,
+        sp2,
+        cp2,
+        sdl,
+        cdl,
+        a,
+        b,
+        c,
+    } = sph(lat1, lon1, lat2, lon2);
     let d = a.hypot(b).atan2(c).to_degrees() * KM_PER_DEG;
     let az = (a.atan2(b).to_degrees() + 360.0) % 360.0;
     let by = -sdl * cp1;
     let bx = cp2 * sp1 - sp2 * cp1 * cdl;
     let back_az = (by.atan2(bx).to_degrees() + 360.0) % 360.0;
     (d, az, back_az)
+}
+
+/// Hypocentral distance in km from a source at `depth_km` (positive down)
+/// to a station at `sta_elev_km` (positive up): the epicentral distance and
+/// the vertical offset `depth_km + sta_elev_km` as the sides of a right angle.
+pub fn hypocentral_km(
+    lat: f64,
+    lon: f64,
+    depth_km: f64,
+    sta_lat: f64,
+    sta_lon: f64,
+    sta_elev_km: f64,
+) -> f64 {
+    distance_km(lat, lon, sta_lat, sta_lon).hypot(depth_km + sta_elev_km)
 }
 
 /// The point at `dist_km` along azimuth `az_deg` from (lat, lon).
@@ -214,5 +255,175 @@ mod tests {
         assert_abs_diff_eq!(la, 24.5, epsilon = 1e-9);
         assert_abs_diff_eq!(lo, 121.9, epsilon = 1e-9);
         assert_eq!(p.to_latlon(0.0, 0.0), (23.8, 121.0));
+    }
+
+    /// Verbatim copies of the distance/azimuth functions before they shared
+    /// one private kernel.
+    mod old {
+        use super::super::KM_PER_DEG;
+
+        pub fn distance_and_azimuth_unit(
+            lat1: f64,
+            lon1: f64,
+            lat2: f64,
+            lon2: f64,
+        ) -> (f64, f64, f64) {
+            let (sp1, cp1) = lat1.to_radians().sin_cos();
+            let (sp2, cp2) = lat2.to_radians().sin_cos();
+            let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
+            let a = cp2 * sdl;
+            let b = cp1 * sp2 - sp1 * cp2 * cdl;
+            let c = sp1 * sp2 + cp1 * cp2 * cdl;
+            let r = a.hypot(b);
+            let dist_km = r.atan2(c).to_degrees() * KM_PER_DEG;
+            if r == 0.0 {
+                (dist_km, 0.0, 1.0)
+            } else {
+                (dist_km, a / r, b / r)
+            }
+        }
+
+        pub fn distance_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+            let (sp1, cp1) = lat1.to_radians().sin_cos();
+            let (sp2, cp2) = lat2.to_radians().sin_cos();
+            let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
+            let a = cp2 * sdl;
+            let b = cp1 * sp2 - sp1 * cp2 * cdl;
+            let c = sp1 * sp2 + cp1 * cp2 * cdl;
+            a.hypot(b).atan2(c).to_degrees()
+        }
+
+        pub fn azimuth_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+            let (sp1, cp1) = lat1.to_radians().sin_cos();
+            let (sp2, cp2) = lat2.to_radians().sin_cos();
+            let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
+            let y = sdl * cp2;
+            let x = cp1 * sp2 - sp1 * cp2 * cdl;
+            let az = y.atan2(x).to_degrees();
+            (az + 360.0) % 360.0
+        }
+
+        pub fn distance_azimuth(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64, f64) {
+            let (sp1, cp1) = lat1.to_radians().sin_cos();
+            let (sp2, cp2) = lat2.to_radians().sin_cos();
+            let (sdl, cdl) = (lon2 - lon1).to_radians().sin_cos();
+            let a = cp2 * sdl;
+            let b = cp1 * sp2 - sp1 * cp2 * cdl;
+            let c = sp1 * sp2 + cp1 * cp2 * cdl;
+            let d = a.hypot(b).atan2(c).to_degrees() * KM_PER_DEG;
+            let az = (a.atan2(b).to_degrees() + 360.0) % 360.0;
+            let by = -sdl * cp1;
+            let bx = cp2 * sp1 - sp2 * cp1 * cdl;
+            let back_az = (by.atan2(bx).to_degrees() + 360.0) % 360.0;
+            (d, az, back_az)
+        }
+    }
+
+    /// Random and special point pairs: coincident, poles, antipodes, the
+    /// date line, NaN and infinities.
+    fn point_pairs() -> Vec<[f64; 4]> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut u = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut v: Vec<[f64; 4]> = (0..20_000)
+            .map(|_| {
+                [
+                    u() * 180.0 - 90.0,
+                    u() * 1080.0 - 540.0,
+                    u() * 180.0 - 90.0,
+                    u() * 1080.0 - 540.0,
+                ]
+            })
+            .collect();
+        for _ in 0..5_000 {
+            let (la, lo) = (u() * 4.0 + 22.0, u() * 3.0 + 120.0);
+            v.push([la, lo, la + (u() - 0.5) * 1e-3, lo + (u() - 0.5) * 1e-3]);
+        }
+        let sp = [
+            0.0,
+            -0.0,
+            90.0,
+            -90.0,
+            180.0,
+            -180.0,
+            45.0,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        for &a in &sp {
+            for &b in &sp {
+                v.push([a, b, -a, b + 180.0]);
+                v.push([a, b, a, b]);
+                v.push([23.5, 121.0, a, b]);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn shared_kernel_matches_the_old_functions_bit_for_bit() {
+        let b = |x: f64| x.to_bits();
+        let b3 = |t: (f64, f64, f64)| (t.0.to_bits(), t.1.to_bits(), t.2.to_bits());
+        for [la1, lo1, la2, lo2] in point_pairs() {
+            assert_eq!(
+                b(distance_deg(la1, lo1, la2, lo2)),
+                b(old::distance_deg(la1, lo1, la2, lo2))
+            );
+            assert_eq!(
+                b(distance_km(la1, lo1, la2, lo2)),
+                b(old::distance_deg(la1, lo1, la2, lo2) * KM_PER_DEG)
+            );
+            assert_eq!(
+                b(azimuth_deg(la1, lo1, la2, lo2)),
+                b(old::azimuth_deg(la1, lo1, la2, lo2))
+            );
+            assert_eq!(
+                b3(distance_azimuth(la1, lo1, la2, lo2)),
+                b3(old::distance_azimuth(la1, lo1, la2, lo2))
+            );
+            assert_eq!(
+                b3(distance_and_azimuth_unit(la1, lo1, la2, lo2)),
+                b3(old::distance_and_azimuth_unit(la1, lo1, la2, lo2))
+            );
+        }
+    }
+
+    #[test]
+    fn hypocentral_km_is_the_epicentral_hypot() {
+        for [la1, lo1, la2, lo2] in point_pairs().into_iter().take(2_000) {
+            for (z, e) in [(10.0, 0.25), (0.0, 0.0), (-1.5, 3.9), (300.0, -0.1)] {
+                assert_eq!(
+                    hypocentral_km(la1, lo1, z, la2, lo2, e).to_bits(),
+                    distance_km(la1, lo1, la2, lo2).hypot(z + e).to_bits()
+                );
+            }
+        }
+        assert_abs_diff_eq!(hypocentral_km(23.0, 121.0, 3.0, 23.0, 121.0, 1.0), 4.0);
+    }
+
+    /// `cargo test --release -p qn-core --lib time_geo -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing only"]
+    fn time_geo_kernel() {
+        let pts = point_pairs();
+        let time = |f: &dyn Fn([f64; 4]) -> f64| {
+            (0..7)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let s: f64 = pts.iter().map(|&p| f(std::hint::black_box(p))).sum();
+                    std::hint::black_box(s);
+                    t.elapsed().as_secs_f64() / pts.len() as f64 * 1e9
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let o = time(&|[a, b, c, d]| {
+            old::distance_azimuth(a, b, c, d).1 + old::azimuth_deg(a, b, c, d)
+        });
+        let n = time(&|[a, b, c, d]| distance_azimuth(a, b, c, d).1 + azimuth_deg(a, b, c, d));
+        println!("distance_azimuth + azimuth_deg: old {o:.1} ns, new {n:.1} ns");
     }
 }

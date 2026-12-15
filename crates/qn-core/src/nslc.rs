@@ -64,6 +64,12 @@ impl Nslc {
         }
     }
 
+    /// Whether this channel belongs to station `id`; the same as
+    /// `self.station_id() == *id` without allocating.
+    pub fn is_station(&self, id: &StationId) -> bool {
+        self.net == id.net && self.sta == id.sta
+    }
+
     /// The component code: the channel's last character (`Z`, `N`, `E`, `1`, `2`…).
     pub fn component(&self) -> char {
         self.cha.chars().last().unwrap_or('?')
@@ -195,6 +201,28 @@ mod tests {
             Nslc::new("TW", "NACB", "", "HHZ").seedlink_selector(),
             "--HHZ"
         );
+    }
+
+    #[test]
+    fn is_station_agrees_with_comparing_station_ids() {
+        let ids = [
+            StationId::new("TW", "NACB"),
+            StationId::new("TW", "NACBX"),
+            StationId::new("TWX", "NACB"),
+            StationId::new("", ""),
+            StationId::new("IU", "TATO"),
+        ];
+        for n in [
+            Nslc::new("TW", "NACB", "", "HHZ"),
+            Nslc::new("TW", "NACB", "10", "HLE"),
+            Nslc::new("TW", "NACBX", "", "HHZ"),
+            Nslc::new("IU", "TATO", "00", "BHZ"),
+            Nslc::default(),
+        ] {
+            for id in &ids {
+                assert_eq!(n.is_station(id), n.station_id() == *id, "{n} {id}");
+            }
+        }
     }
 
     #[test]

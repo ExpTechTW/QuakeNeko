@@ -167,6 +167,11 @@ impl TraceBuffer {
         &self.segments
     }
 
+    /// The segments, moved out of the buffer.
+    pub fn into_segments(self) -> Vec<Trace> {
+        self.segments
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }
@@ -233,7 +238,7 @@ impl TraceBuffer {
                 return Vec::new();
             }
         }
-        let pieces = self.uncovered_pieces(&tr);
+        let pieces = self.uncovered_pieces(tr);
         if pieces.is_empty() {
             return Vec::new();
         }
@@ -254,23 +259,22 @@ impl TraceBuffer {
         self.version += 1;
     }
 
-    /// Splits `tr` into the runs of samples not within half a sample of existing data.
-    fn uncovered_pieces(&self, tr: &Trace) -> Vec<Trace> {
+    /// Splits `tr` into the runs of samples not within half a sample of
+    /// existing data (`tr` itself when nothing overlaps it).
+    fn uncovered_pieces(&self, tr: Trace) -> Vec<Trace> {
         let half = 0.5 / tr.rate;
         let t_end = tr.end_exclusive();
-        let overlapping: Vec<&Trace> = self
+        // The covered span `[lo, hi)` of every overlapping segment, in order.
+        let overlapping: Vec<(Epoch, Epoch)> = self
             .segments
             .iter()
             .filter(|s| s.start - half < t_end && s.end_exclusive() - half > tr.start)
+            .map(|s| (s.start - 0.5 / s.rate, s.end_exclusive() - 0.5 / s.rate))
             .collect();
         if overlapping.is_empty() {
-            return vec![tr.clone()];
+            return vec![tr];
         }
-        let covered = |t: Epoch| {
-            overlapping
-                .iter()
-                .any(|s| t >= s.start - 0.5 / s.rate && t < s.end_exclusive() - 0.5 / s.rate)
-        };
+        let covered = |t: Epoch| overlapping.iter().any(|&(lo, hi)| t >= lo && t < hi);
         let mut out = Vec::new();
         let mut run: Option<usize> = None;
         for i in 0..=tr.len() {
@@ -292,18 +296,17 @@ impl TraceBuffer {
         out
     }
 
+    /// Merges every segment into the one before it when it continues it, in
+    /// place (only the segments after the first merge move).
     fn coalesce(&mut self) {
-        let mut merged: Vec<Trace> = Vec::with_capacity(self.segments.len());
-        for s in self.segments.drain(..) {
-            if let Some(last) = merged.last_mut()
-                && last.is_followed_by(&s)
-            {
-                last.data.extend_from_slice(&s.data);
-                continue;
+        self.segments.dedup_by(|next, last| {
+            if last.is_followed_by(next) {
+                last.data.append(&mut next.data);
+                true
+            } else {
+                false
             }
-            merged.push(s);
-        }
-        self.segments = merged;
+        });
     }
 
     /// How far past `max_duration` the buffer may grow before it is cut
@@ -640,5 +643,305 @@ mod tests {
             b.segments()[0].data,
             vec![10.0, 10.0, 10.0, 10.0, 20.0, 20.0]
         );
+    }
+
+    /// Verbatim copy of the `TraceBuffer` insert path (`insert_dedup`,
+    /// `uncovered_pieces`, `coalesce`, `trim`) before the slow path stopped
+    /// copying the incoming trace twice and rebuilding the segment list.
+    #[derive(Clone)]
+    struct OldBuffer {
+        segments: Vec<Trace>,
+        max_duration: Option<f64>,
+        version: u64,
+    }
+
+    impl OldBuffer {
+        fn end(&self) -> Option<Epoch> {
+            self.segments
+                .iter()
+                .map(|s| s.end_exclusive())
+                .reduce(f64::max)
+        }
+
+        fn start(&self) -> Option<Epoch> {
+            self.segments.first().map(|s| s.start)
+        }
+
+        fn insert_dedup(&mut self, tr: Trace) -> Vec<Trace> {
+            if tr.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 || !tr.start.is_finite() {
+                return Vec::new();
+            }
+            if let Some(last) = self.segments.last_mut()
+                && last.is_followed_by(&tr)
+            {
+                last.data.extend_from_slice(&tr.data);
+                self.trim();
+                self.version += 1;
+                return vec![tr];
+            }
+            if let Some(last) = self.segments.last()
+                && (tr.rate - last.rate).abs() <= 1e-6 * last.rate.max(1.0)
+            {
+                let half = 0.5 / last.rate;
+                if tr.start >= last.start - half
+                    && tr.time_at(tr.len() - 1) < last.end_exclusive() - half
+                {
+                    return Vec::new();
+                }
+            }
+            let pieces = self.uncovered_pieces(&tr);
+            if pieces.is_empty() {
+                return Vec::new();
+            }
+            let accepted = pieces.clone();
+            for p in pieces {
+                let pos = self.segments.partition_point(|s| s.start < p.start);
+                self.segments.insert(pos, p);
+            }
+            self.coalesce();
+            self.trim();
+            self.version += 1;
+            accepted
+        }
+
+        fn uncovered_pieces(&self, tr: &Trace) -> Vec<Trace> {
+            let half = 0.5 / tr.rate;
+            let t_end = tr.end_exclusive();
+            let overlapping: Vec<&Trace> = self
+                .segments
+                .iter()
+                .filter(|s| s.start - half < t_end && s.end_exclusive() - half > tr.start)
+                .collect();
+            if overlapping.is_empty() {
+                return vec![tr.clone()];
+            }
+            let covered = |t: Epoch| {
+                overlapping
+                    .iter()
+                    .any(|s| t >= s.start - 0.5 / s.rate && t < s.end_exclusive() - 0.5 / s.rate)
+            };
+            let mut out = Vec::new();
+            let mut run: Option<usize> = None;
+            for i in 0..=tr.len() {
+                let keep = i < tr.len() && !covered(tr.time_at(i));
+                match (keep, run) {
+                    (true, None) => run = Some(i),
+                    (false, Some(a)) => {
+                        out.push(Trace {
+                            nslc: tr.nslc.clone(),
+                            start: tr.time_at(a),
+                            rate: tr.rate,
+                            data: tr.data[a..i].to_vec(),
+                        });
+                        run = None;
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        fn coalesce(&mut self) {
+            let mut merged: Vec<Trace> = Vec::with_capacity(self.segments.len());
+            for s in self.segments.drain(..) {
+                if let Some(last) = merged.last_mut()
+                    && last.is_followed_by(&s)
+                {
+                    last.data.extend_from_slice(&s.data);
+                    continue;
+                }
+                merged.push(s);
+            }
+            self.segments = merged;
+        }
+
+        fn trim_slack(&self) -> f64 {
+            self.max_duration.map_or(0.0, |m| (0.05 * m).min(600.0))
+        }
+
+        fn trim(&mut self) {
+            let (Some(max), Some(end), Some(start)) = (self.max_duration, self.end(), self.start())
+            else {
+                return;
+            };
+            if end - start <= max + self.trim_slack() {
+                return;
+            }
+            let cutoff = end - max;
+            self.segments.retain(|s| s.end_exclusive() > cutoff);
+            if let Some(first) = self.segments.first_mut()
+                && first.start < cutoff
+            {
+                let drop = ((cutoff - first.start) * first.rate).ceil() as usize;
+                let drop = drop.min(first.data.len());
+                first.data.drain(..drop);
+                first.start += drop as f64 / first.rate;
+            }
+            self.segments.retain(|s| !s.is_empty());
+        }
+    }
+
+    type TraceBits = (Nslc, u64, u64, Vec<u32>);
+
+    fn trace_bits(v: &[Trace]) -> Vec<TraceBits> {
+        v.iter()
+            .map(|t| {
+                let data = t.data.iter().map(|x| x.to_bits()).collect();
+                (t.nslc.clone(), t.start.to_bits(), t.rate.to_bits(), data)
+            })
+            .collect()
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// Packets for one stream: hundreds of pieces of a timeline with gaps
+    /// between them, in random order, plus duplicates, overlaps with
+    /// sub-sample jitter, rate glitches, NaN samples and invalid packets.
+    fn backfill_packets(rng: &mut Rng, t0: f64) -> Vec<Trace> {
+        let rate = [100.0, 20.0, 1.0][rng.below(3)];
+        let mut pieces = Vec::new();
+        let mut i = 0usize;
+        for _ in 0..300 {
+            let n = 1 + rng.below(60);
+            pieces.push((i, n));
+            i += n + if rng.below(2) == 0 {
+                0
+            } else {
+                1 + rng.below(20)
+            };
+        }
+        let mut out: Vec<Trace> = Vec::new();
+        for &(i0, n) in &pieces {
+            let data = (0..n).map(|_| rng.below(1000) as f32).collect();
+            out.push(tr(t0 + i0 as f64 / rate, rate, &[]).with(data));
+        }
+        for _ in 0..200 {
+            let (i0, n) = pieces[rng.below(pieces.len())];
+            let jitter = match rng.below(6) {
+                0 => 0.0,
+                1 => (rng.unit() - 0.5) * 0.9,
+                2 => (rng.unit() - 0.5) * 1.6,
+                3 => -(rng.below(30) as f64),
+                4 => rng.below(30) as f64,
+                _ => 0.5,
+            };
+            let r = match rng.below(20) {
+                0 => rate * 2.0,
+                1 => rate * (1.0 + 5e-7),
+                _ => rate,
+            };
+            let m = 1 + rng.below(n + 40);
+            let mut data: Vec<f32> = (0..m).map(|_| 5000.0 + rng.below(1000) as f32).collect();
+            if rng.below(10) == 0 {
+                data[rng.below(m)] = f32::NAN;
+            }
+            out.push(tr(t0 + (i0 as f64 + jitter) / r, r, &[]).with(data));
+        }
+        out.push(tr(t0, rate, &[]));
+        out.push(tr(f64::NAN, rate, &[1.0]));
+        out.push(tr(t0, 0.0, &[1.0]));
+        for k in (1..out.len()).rev() {
+            out.swap(k, rng.below(k + 1));
+        }
+        out
+    }
+
+    impl Trace {
+        fn with(mut self, data: Vec<f32>) -> Self {
+            self.data = data;
+            self
+        }
+    }
+
+    #[test]
+    fn slow_path_matches_the_old_insert_path_bit_for_bit() {
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        for case in 0..40 {
+            let t0 = 1_712_102_289.123_456 + case as f64 * 0.37;
+            let max = [None, Some(3.0), Some(40.0), Some(1000.0)][case % 4];
+            let mut new = TraceBuffer::new(max);
+            let mut old = OldBuffer {
+                segments: Vec::new(),
+                max_duration: max,
+                version: 0,
+            };
+            for p in backfill_packets(&mut rng, t0) {
+                let a = new.insert_dedup(p.clone());
+                let b = old.insert_dedup(p);
+                assert_eq!(trace_bits(&a), trace_bits(&b), "accepted, case {case}");
+                assert_eq!(trace_bits(new.segments()), trace_bits(&old.segments));
+                assert_eq!(new.version(), old.version);
+            }
+            assert!(
+                old.segments.len() > 1 || max.is_some(),
+                "case {case} has gaps"
+            );
+            assert_eq!(
+                trace_bits(&new.clone().into_segments()),
+                trace_bits(&old.segments)
+            );
+        }
+    }
+
+    /// Backfill into a buffer with 4 500 gaps: every insert takes the slow path.
+    /// `cargo test --release -p qn-core --lib time_gappy -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing only"]
+    fn time_gappy_backfill() {
+        let rate = 100.0;
+        let mut base = TraceBuffer::new(None);
+        let mut old = OldBuffer {
+            segments: Vec::new(),
+            max_duration: None,
+            version: 0,
+        };
+        for k in 0..4_500 {
+            let p = tr(k as f64 * 2.0, rate, &[1.0; 100]);
+            base.insert(p.clone());
+            old.insert_dedup(p);
+        }
+        assert_eq!(base.segments().len(), 4_500);
+        let fills: Vec<Trace> = (0..200)
+            .map(|k| tr((k * 22 + 7) as f64 * 2.0 + 1.0, rate, &[2.0; 50]))
+            .collect();
+        let time = |f: &mut dyn FnMut()| {
+            (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() / fills.len() as f64 * 1e6
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let o = time(&mut || {
+            let mut b = old.clone();
+            for p in &fills {
+                std::hint::black_box(b.insert_dedup(p.clone()));
+            }
+        });
+        let n = time(&mut || {
+            let mut b = base.clone();
+            for p in &fills {
+                std::hint::black_box(b.insert_dedup(p.clone()));
+            }
+        });
+        println!("gappy backfill (4 500 segments): old {o:.1} µs/insert, new {n:.1} µs/insert");
     }
 }

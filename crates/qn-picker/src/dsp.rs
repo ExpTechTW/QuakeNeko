@@ -24,27 +24,17 @@ pub(crate) fn detrend(x: &mut [f64]) {
 /// pre-warped — ObsPy's `filter("highpass", corners=order, zerophase=False)`
 /// as sections (gdms-eq `ButterHighpass`). An odd order is rounded down.
 pub(crate) fn butter_highpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
-    let w = 2.0 * fs * (std::f64::consts::PI * fc / fs).tan();
-    let c = 2.0 * fs;
-    (0..order / 2)
-        .map(|k| {
-            let theta = std::f64::consts::PI * (2 * k + 1) as f64 / (2 * order) as f64;
-            let b = 2.0 * theta.sin() * w;
-            let a0 = c * c + b * c + w * w;
-            Sos::from_row([
-                c * c / a0,
-                -2.0 * c * c / a0,
-                c * c / a0,
-                1.0,
-                (2.0 * w * w - 2.0 * c * c) / a0,
-                (c * c - b * c + w * w) / a0,
-            ])
-        })
-        .collect()
+    butter_sections(order, fc, fs, true)
 }
 
 /// The low-pass counterpart of [`butter_highpass`] (gdms-eq `ButterLowpass`).
 pub(crate) fn butter_lowpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
+    butter_sections(order, fc, fs, false)
+}
+
+/// The sections shared by [`butter_highpass`] and [`butter_lowpass`]; only
+/// the numerator differs.
+fn butter_sections(order: usize, fc: f64, fs: f64, high: bool) -> Vec<Sos> {
     let w = 2.0 * fs * (std::f64::consts::PI * fc / fs).tan();
     let c = 2.0 * fs;
     (0..order / 2)
@@ -52,10 +42,15 @@ pub(crate) fn butter_lowpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
             let theta = std::f64::consts::PI * (2 * k + 1) as f64 / (2 * order) as f64;
             let b = 2.0 * theta.sin() * w;
             let a0 = c * c + b * c + w * w;
+            let num = if high {
+                [c * c / a0, -2.0 * c * c / a0, c * c / a0]
+            } else {
+                [w * w / a0, 2.0 * w * w / a0, w * w / a0]
+            };
             Sos::from_row([
-                w * w / a0,
-                2.0 * w * w / a0,
-                w * w / a0,
+                num[0],
+                num[1],
+                num[2],
                 1.0,
                 (2.0 * w * w - 2.0 * c * c) / a0,
                 (c * c - b * c + w * w) / a0,
@@ -175,6 +170,83 @@ pub(crate) mod tests {
                 &read_f64("go/sos_lp_4_10_100.f64")
             ) < 1e-15
         );
+    }
+
+    /// Verbatim copies of the high- and low-pass designs before they shared
+    /// one section builder.
+    fn old_butter_highpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
+        let w = 2.0 * fs * (std::f64::consts::PI * fc / fs).tan();
+        let c = 2.0 * fs;
+        (0..order / 2)
+            .map(|k| {
+                let theta = std::f64::consts::PI * (2 * k + 1) as f64 / (2 * order) as f64;
+                let b = 2.0 * theta.sin() * w;
+                let a0 = c * c + b * c + w * w;
+                Sos::from_row([
+                    c * c / a0,
+                    -2.0 * c * c / a0,
+                    c * c / a0,
+                    1.0,
+                    (2.0 * w * w - 2.0 * c * c) / a0,
+                    (c * c - b * c + w * w) / a0,
+                ])
+            })
+            .collect()
+    }
+
+    fn old_butter_lowpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
+        let w = 2.0 * fs * (std::f64::consts::PI * fc / fs).tan();
+        let c = 2.0 * fs;
+        (0..order / 2)
+            .map(|k| {
+                let theta = std::f64::consts::PI * (2 * k + 1) as f64 / (2 * order) as f64;
+                let b = 2.0 * theta.sin() * w;
+                let a0 = c * c + b * c + w * w;
+                Sos::from_row([
+                    w * w / a0,
+                    2.0 * w * w / a0,
+                    w * w / a0,
+                    1.0,
+                    (2.0 * w * w - 2.0 * c * c) / a0,
+                    (c * c - b * c + w * w) / a0,
+                ])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn butterworth_coefficient_bits_are_pinned() {
+        let bits = |s: &[Sos]| -> Vec<u64> {
+            s.iter()
+                .flat_map(|x| x.to_row())
+                .map(f64::to_bits)
+                .collect()
+        };
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for order in [1, 2, 3, 4, 6, 8, 10] {
+            for fs in [20.0, 40.0, 50.0, 100.0, 200.0] {
+                for fc in [0.05, 0.5, 1.0, 2.0, 4.0, 7.5, 9.99] {
+                    let (hp, lp) = (
+                        butter_highpass(order, fc, fs),
+                        butter_lowpass(order, fc, fs),
+                    );
+                    assert_eq!(bits(&hp), bits(&old_butter_highpass(order, fc, fs)));
+                    assert_eq!(bits(&lp), bits(&old_butter_lowpass(order, fc, fs)));
+                    for b in bits(&hp).into_iter().chain(bits(&lp)) {
+                        h = (h ^ b).wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        // The design goes through the platform libm (`tan`, `cos`), whose last
+        // bits differ between macOS and glibc: the constant pins the platform
+        // it was captured on (Apple Silicon macOS); the copy check runs anywhere.
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(
+                h, 9_691_346_474_353_007_685,
+                "FNV-1a over every coefficient's bits"
+            );
+        }
     }
 
     #[test]
