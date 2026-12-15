@@ -1,34 +1,34 @@
 //! Remembers window position, size, and maximized state across restarts.
 //!
-//! Saves to `<app_config_dir>/window-state.json` (falling back to
-//! `<app_cache_dir>/window-state.json`). Restores before the main window is
-//! shown so there is no startup jump, and validates against currently connected
-//! monitors so unplugging an external display never strands the window off-screen.
+//! Kept in the settings store's `window` section (docs/SETTINGS_FORMAT.md
+//! 4.13, docs/STATE.md P17), which this module is the only writer of: the
+//! same file in dev and bundled builds, never exported by default. Builds
+//! before P17 kept it in `<app_config_dir>/window-state.json` (falling back
+//! to `<app_cache_dir>/window-state.json`); [`move_legacy_file`] moves that
+//! file into the store once. Restores before the main window is shown so
+//! there is no startup jump, and validates against currently connected
+//! monitors so unplugging an external display never strands the window
+//! off-screen.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use qn_engine::ConfigStore;
+pub use qn_engine::config::WindowBounds;
+use qn_engine::config::WindowSettings;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
 
-const FILE_NAME: &str = "window-state.json";
+use crate::legacy_file::{self, Moved};
+
+/// The file builds before P17 kept the geometry in.
+const LEGACY_FILE_NAME: &str = "window-state.json";
 const MIN_WIDTH: u32 = 320;
 const MIN_HEIGHT: u32 = 220;
 const MIN_VISIBLE_W: i64 = 80;
 const MIN_VISIBLE_H: i64 = 60;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WindowBounds {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    #[serde(default)]
-    pub maximized: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MonitorRect {
@@ -40,47 +40,74 @@ struct MonitorRect {
 
 #[derive(Default)]
 struct Inner {
-    bounds: HashMap<String, WindowBounds>,
-    dirty: bool,
+    /// The geometry last restored or captured, per label: what a capture
+    /// compares with.
+    known: HashMap<String, WindowBounds>,
+    /// Captured since the last save, per label.
+    pending: BTreeMap<String, WindowBounds>,
     last_change: Option<Instant>,
     flushing: bool,
 }
 
+impl Inner {
+    /// Note the geometry of window `label`: `live` is its current bounds
+    /// (`None` when they cannot be read or are unusable). A maximized window
+    /// keeps the bounds it had before, so un-maximizing after a restart goes
+    /// back to them. Returns whether anything changed.
+    fn note(&mut self, label: &str, live: Option<WindowBounds>, maximized: bool) -> bool {
+        let next = match (maximized, self.known.get(label)) {
+            (true, Some(existing)) if existing.maximized => return false,
+            (true, Some(existing)) => WindowBounds {
+                maximized: true,
+                ..existing.clone()
+            },
+            (_, _) => match live {
+                Some(b) if self.known.get(label) != Some(&b) => b,
+                _ => return false,
+            },
+        };
+        self.known.insert(label.to_owned(), next.clone());
+        self.pending.insert(label.to_owned(), next);
+        true
+    }
+}
+
 pub struct WindowStateStore {
-    enabled: bool,
-    path: Option<PathBuf>,
+    /// The store the geometry lives in; `None` turns this off (the check
+    /// modes never touch the user's settings).
+    config: Option<ConfigStore>,
     inner: Arc<Mutex<Inner>>,
 }
 
 impl WindowStateStore {
-    pub fn new(app: &AppHandle, enabled: bool) -> Self {
-        let path = enabled.then(|| resolve_path(app)).flatten();
-        let bounds = path.as_deref().map(load_from_disk).unwrap_or_default();
+    pub fn new(config: Option<ConfigStore>) -> Self {
+        let known = config
+            .as_ref()
+            .map(|c| stored_windows(c).into_iter().collect())
+            .unwrap_or_default();
         Self {
-            enabled,
-            path,
+            config,
             inner: Arc::new(Mutex::new(Inner {
-                bounds,
-                dirty: false,
-                last_change: None,
-                flushing: false,
+                known,
+                ..Inner::default()
             })),
         }
     }
 
     /// Applies any remembered geometry to `window` before it becomes visible.
+    /// It is read from the store now, so a change made since this store was
+    /// created (another process, an imported backup) is used.
     pub fn restore(&self, window: &WebviewWindow) {
-        if !self.enabled {
+        let Some(config) = &self.config else {
             return;
-        }
+        };
         let label = window.label();
-        let saved = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.bounds.get(label).cloned()
-        };
-        let Some(saved) = saved else {
+        let Some(saved) = stored_windows(config).remove(label) else {
             return;
         };
+        lock(&self.inner)
+            .known
+            .insert(label.to_owned(), saved.clone());
         let monitors = collect_monitors(window);
         let Some(resolved) = sanitize_bounds(&saved, &monitors) else {
             return;
@@ -106,7 +133,7 @@ impl WindowStateStore {
 
     /// Records a Tauri window event (`Moved`, `Resized`, `CloseRequested`, `Destroyed`).
     pub fn on_event(&self, window: &WebviewWindow, event: &WindowEvent) {
-        if !self.enabled {
+        if self.config.is_none() {
             return;
         }
         let label = window.label();
@@ -127,21 +154,11 @@ impl WindowStateStore {
 
     /// Writes any pending window state immediately (called on exit).
     pub fn flush_now(&self) {
-        if !self.enabled {
-            return;
-        }
-        let Some(path) = self.path.as_ref() else {
+        let Some(config) = &self.config else {
             return;
         };
-        let snapshot = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.dirty {
-                return;
-            }
-            guard.dirty = false;
-            guard.bounds.clone()
-        };
-        save_to_disk(path, &snapshot);
+        let pending = std::mem::take(&mut lock(&self.inner).pending);
+        save(config, &pending);
     }
 
     fn capture(&self, window: &WebviewWindow, immediate: bool) {
@@ -149,53 +166,25 @@ impl WindowStateStore {
             return;
         }
         let maximized = window.is_maximized().unwrap_or(false);
-        let label = window.label().to_string();
+        let live = read_live_bounds(window, maximized);
+        self.record(window.label(), live, maximized, immediate);
+    }
 
-        let changed = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if maximized {
-                if let Some(existing) = guard.bounds.get_mut(&label) {
-                    if !existing.maximized {
-                        existing.maximized = true;
-                        true
-                    } else {
-                        false
-                    }
-                } else if let Some(b) = read_live_bounds(window, true) {
-                    guard.bounds.insert(label, b);
-                    true
-                } else {
-                    false
-                }
-            } else if let Some(b) = read_live_bounds(window, false) {
-                if guard.bounds.get(&label) != Some(&b) {
-                    guard.bounds.insert(label, b);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-
-        if changed {
-            if immediate {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.dirty = true;
-                return;
-            }
+    /// Note `live` for `label`; save it after the debounce, or leave it for
+    /// the [`Self::flush_now`] that follows when `immediate`.
+    fn record(&self, label: &str, live: Option<WindowBounds>, maximized: bool, immediate: bool) {
+        let changed = lock(&self.inner).note(label, live, maximized);
+        if changed && !immediate {
             self.schedule_flush();
         }
     }
 
     fn schedule_flush(&self) {
-        let Some(path) = self.path.clone() else {
+        let Some(config) = self.config.clone() else {
             return;
         };
         let spawn = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.dirty = true;
+            let mut guard = lock(&self.inner);
             guard.last_change = Some(Instant::now());
             if guard.flushing {
                 false
@@ -213,9 +202,9 @@ impl WindowStateStore {
             .spawn(move || {
                 loop {
                     std::thread::sleep(SAVE_DEBOUNCE);
-                    let snapshot = {
-                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if !guard.dirty {
+                    let pending = {
+                        let mut guard = lock(&inner);
+                        if guard.pending.is_empty() {
                             guard.flushing = false;
                             return;
                         }
@@ -224,14 +213,67 @@ impl WindowStateStore {
                         {
                             continue;
                         }
-                        guard.dirty = false;
-                        guard.bounds.clone()
+                        std::mem::take(&mut guard.pending)
                     };
-                    save_to_disk(&path, &snapshot);
+                    save(&config, &pending);
                 }
             })
             .ok();
     }
+}
+
+fn lock(inner: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
+    inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The stored geometry per label; none when the store cannot be read.
+fn stored_windows(config: &ConfigStore) -> BTreeMap<String, WindowBounds> {
+    match config.window() {
+        Ok(WindowSettings { windows }) => windows,
+        Err(err) => {
+            log::warn!("window_state: cannot read the window geometry: {err}");
+            BTreeMap::new()
+        }
+    }
+}
+
+/// Store the captured labels, keeping every other one in the section.
+fn save(config: &ConfigStore, pending: &BTreeMap<String, WindowBounds>) {
+    if pending.is_empty() {
+        return;
+    }
+    if let Err(err) = config.save_windows(pending) {
+        log::warn!("window_state: cannot save the window geometry: {err}");
+    }
+}
+
+/// Where builds before P17 kept the geometry: `<app_config_dir>`, else
+/// `<app_cache_dir>`.
+pub fn legacy_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .or_else(|_| app.path().app_cache_dir())
+        .ok()
+        .map(|dir| dir.join(LEGACY_FILE_NAME))
+}
+
+/// The old file's map of label to bounds, as builds before P17 wrote it.
+fn parse_legacy(text: &str) -> Result<HashMap<String, WindowBounds>, String> {
+    serde_json::from_str(text).map_err(|err| err.to_string())
+}
+
+/// Move the old `window-state.json` at `path` into the `window` section once
+/// (see [`crate::legacy_file`]). Labels the store already holds keep their
+/// geometry; the file fills the others.
+pub fn move_legacy_file(config: &ConfigStore, path: &Path) -> Result<Moved, String> {
+    legacy_file::move_into_store(config, path, parse_legacy, |config, name, file| {
+        let note = format!("{} windows", file.len());
+        config.import_file::<WindowSettings>(name, &note, |value| {
+            for (label, bounds) in file {
+                value.windows.entry(label).or_insert(bounds);
+            }
+        })
+    })
 }
 
 fn read_live_bounds(window: &WebviewWindow, maximized: bool) -> Option<WindowBounds> {
@@ -330,34 +372,6 @@ fn overlaps_enough(win: &WindowBounds, mon: MonitorRect) -> bool {
     ox >= MIN_VISIBLE_W && oy >= MIN_VISIBLE_H
 }
 
-fn resolve_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .or_else(|_| app.path().app_cache_dir())
-        .ok()
-        .map(|dir| dir.join(FILE_NAME))
-}
-
-fn load_from_disk(path: &Path) -> HashMap<String, WindowBounds> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-fn save_to_disk(path: &Path, bounds: &HashMap<String, WindowBounds>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let Ok(json) = serde_json::to_string_pretty(bounds) else {
-        return;
-    };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,24 +440,203 @@ mod tests {
         assert_eq!(sanitize_bounds(&saved, &[]), None);
     }
 
+    use std::fs;
+
+    use qn_engine::{ConfigStore, Store};
+
+    use crate::legacy_file::tests::{disk_config, temp_dir};
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/legacy/window-state.json");
+
+    fn b(x: i32, y: i32, width: u32, height: u32, maximized: bool) -> WindowBounds {
+        WindowBounds {
+            x,
+            y,
+            width,
+            height,
+            maximized,
+        }
+    }
+
+    fn memory_config() -> ConfigStore {
+        ConfigStore::new(Store::in_memory().expect("store"))
+    }
+
+    /// Captured geometry goes to the `window` section and comes back from
+    /// it: a new store over the same settings (the next launch) knows it.
     #[test]
-    fn round_trips_json_on_disk() {
-        let dir = std::env::temp_dir().join(format!("qn-winstate-test-{}", std::process::id()));
-        let path = dir.join(FILE_NAME);
-        let mut map = HashMap::new();
-        map.insert(
-            "main".into(),
-            WindowBounds {
-                x: 42,
-                y: 84,
-                width: 720,
-                height: 540,
-                maximized: true,
-            },
+    fn round_trips_through_the_store() {
+        let config = memory_config();
+        let store = WindowStateStore::new(Some(config.clone()));
+        store.record("main", Some(b(42, 84, 720, 540, false)), false, true);
+        store.flush_now();
+        assert_eq!(
+            config.window().expect("window").windows["main"],
+            b(42, 84, 720, 540, false)
         );
-        save_to_disk(&path, &map);
-        let loaded = load_from_disk(&path);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(loaded, map);
+
+        // Maximizing keeps the bounds from before, marked maximized.
+        store.record("main", Some(b(0, 25, 1440, 875, true)), true, true);
+        store.flush_now();
+        let saved = b(42, 84, 720, 540, true);
+        assert_eq!(config.window().expect("window").windows["main"], saved);
+
+        let next = WindowStateStore::new(Some(config.clone()));
+        assert_eq!(lock(&next.inner).known.get("main"), Some(&saved));
+        assert_eq!(stored_windows(&config).remove("main"), Some(saved.clone()));
+        // Nothing changed: nothing is written.
+        let revision = config.store().revision().expect("revision");
+        next.record("main", Some(b(0, 25, 1440, 875, true)), true, true);
+        next.flush_now();
+        assert_eq!(config.store().revision().expect("revision"), revision);
+    }
+
+    /// The section is read where it is used and written label by label: a
+    /// change made after start (another process, an imported backup) is
+    /// what a restore finds, and a save of `main` keeps it. Each save is a
+    /// `StoreChange` naming `window`, which sends no `config` notice.
+    #[test]
+    fn follows_changes_made_elsewhere_and_keeps_them() {
+        let dir = temp_dir("winstate-external");
+        let config = disk_config(&dir);
+        let store = WindowStateStore::new(Some(config.clone()));
+        let changes = config.subscribe();
+
+        // Another connection to the same file: another process.
+        let other = disk_config(&dir);
+        let elsewhere = BTreeMap::from([
+            ("main".to_owned(), b(100, 100, 900, 700, false)),
+            ("helicorder-1".to_owned(), b(5, 5, 640, 480, false)),
+        ]);
+        assert!(other.save_windows(&elsewhere).expect("save elsewhere"));
+        assert_eq!(stored_windows(&config), elsewhere);
+        let change = config
+            .store()
+            .check_external()
+            .expect("check")
+            .or_else(|| changes.try_recv().ok())
+            .expect("external change");
+        assert!(change.sections.iter().any(|s| s == "window"));
+        assert!(!crate::notice::sends_config(&change));
+
+        store.record("main", Some(b(200, 150, 1000, 760, false)), false, true);
+        store.flush_now();
+        let stored = stored_windows(&other);
+        assert_eq!(stored["main"], b(200, 150, 1000, 760, false));
+        assert_eq!(stored["helicorder-1"], elsewhere["helicorder-1"]);
+        drop((store, config, other));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The old `window-state.json` moves into the store once: every label
+    /// and value is carried over, and the file is renamed only after the
+    /// commit.
+    #[test]
+    fn migrates_the_old_file_once() {
+        let dir = temp_dir("winstate-migrate");
+        let old = dir.join(LEGACY_FILE_NAME);
+        fs::write(&old, FIXTURE).expect("fixture");
+        let config = disk_config(&dir);
+
+        let moved = move_legacy_file(&config, &old).expect("move");
+        let renamed = dir.join("window-state.json.migrated");
+        assert_eq!(
+            moved,
+            Moved::Migrated {
+                renamed: renamed.clone()
+            }
+        );
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(&renamed).expect("renamed"), FIXTURE);
+        let windows = config.window().expect("window").windows;
+        assert_eq!(
+            windows,
+            BTreeMap::from([
+                ("main".to_owned(), b(0, 66, 2984, 1704, true)),
+                ("manual-1".to_owned(), b(-1440, 25, 1280, 800, false)),
+            ])
+        );
+        assert_eq!(
+            config
+                .store()
+                .migrated(LEGACY_FILE_NAME)
+                .expect("meta")
+                .as_deref(),
+            Some("2 windows")
+        );
+        // Nothing left to move.
+        assert_eq!(move_legacy_file(&config, &old), Ok(Moved::NotFound));
+        drop(config);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A crash after the commit and before the rename: the next start finds
+    /// the file with the marker set and only renames it, keeping what was
+    /// saved since.
+    #[test]
+    fn an_imported_file_left_behind_is_renamed_not_imported_again() {
+        let dir = temp_dir("winstate-crash");
+        let old = dir.join(LEGACY_FILE_NAME);
+        fs::write(&old, FIXTURE).expect("fixture");
+        let config = disk_config(&dir);
+        config
+            .import_file::<WindowSettings>(LEGACY_FILE_NAME, "2 windows", |w| {
+                w.windows.insert("main".into(), b(0, 66, 2984, 1704, true));
+            })
+            .expect("committed import");
+        let since = BTreeMap::from([("main".to_owned(), b(10, 10, 800, 600, false))]);
+        config.save_windows(&since).expect("saved since");
+
+        let moved = move_legacy_file(&config, &old).expect("move");
+        assert_eq!(
+            moved,
+            Moved::Renamed {
+                renamed: dir.join("window-state.json.migrated")
+            }
+        );
+        assert!(!old.exists());
+        assert_eq!(config.window().expect("window").windows, since);
+        drop(config);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file that does not parse, or an import the store refuses, leaves the
+    /// file untouched and the store without the marker; an in-memory store
+    /// never takes the file.
+    #[test]
+    fn a_failed_or_in_memory_migration_leaves_the_file() {
+        let dir = temp_dir("winstate-fail");
+        let old = dir.join(LEGACY_FILE_NAME);
+
+        let memory = memory_config();
+        fs::write(&old, FIXTURE).expect("fixture");
+        assert_eq!(move_legacy_file(&memory, &old), Ok(Moved::InMemory));
+        assert_eq!(fs::read_to_string(&old).expect("kept"), FIXTURE);
+        assert!(memory.window().expect("window").windows.is_empty());
+
+        let config = disk_config(&dir);
+        fs::write(&old, "{ not json").expect("broken");
+        assert!(move_legacy_file(&config, &old).is_err());
+        assert_eq!(fs::read_to_string(&old).expect("kept"), "{ not json");
+        assert_eq!(
+            config.store().migrated(LEGACY_FILE_NAME).expect("meta"),
+            None
+        );
+
+        // A `window` section from a newer build refuses the import.
+        fs::write(&old, FIXTURE).expect("fixture");
+        config
+            .store()
+            .write(|tx| tx.put_section("window", 99, &serde_json::json!({ "windows": {} })))
+            .expect("newer section");
+        assert!(move_legacy_file(&config, &old).is_err());
+        assert_eq!(fs::read_to_string(&old).expect("kept"), FIXTURE);
+        assert_eq!(
+            config.store().migrated(LEGACY_FILE_NAME).expect("meta"),
+            None
+        );
+        assert!(!dir.join("window-state.json.migrated").exists());
+        drop(config);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

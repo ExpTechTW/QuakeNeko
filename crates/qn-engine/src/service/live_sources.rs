@@ -300,7 +300,7 @@ impl Actor {
                 host,
                 sources: group,
                 timeout: self.cfg.discover_timeout,
-                cache_dir: self.cfg.data_dir.clone(),
+                cache: self.cfg.shared.as_ref().map(|shared| shared.store.clone()),
                 cache_ttl,
                 cancel: Arc::clone(&self.discover_cancel),
             });

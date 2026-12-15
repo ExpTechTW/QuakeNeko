@@ -1486,3 +1486,165 @@ fn the_settings_v1_all_fixture_round_trips() {
     assert_eq!(cs.view().expect("view").revision, revision + 1);
     assert_eq!(rows(&cs), before);
 }
+
+// ------------------------------------------------- shell sections (P17)
+
+fn bounds(x: i32, y: i32, width: u32, height: u32, maximized: bool) -> config::WindowBounds {
+    config::WindowBounds {
+        x,
+        y,
+        width,
+        height,
+        maximized,
+    }
+}
+
+/// `window` (format 4.13) is written by the desktop shell alone: one label
+/// at a time, keeping the others, and nothing at all when the geometry did
+/// not change. Each write is one `StoreChange` naming the section, which
+/// the view leaves out.
+#[test]
+fn save_windows_keeps_other_labels_and_skips_unchanged_writes() {
+    let cs = store();
+    let changes = cs.subscribe();
+    assert!(cs.window().expect("window").windows.is_empty());
+
+    let main = BTreeMap::from([("main".to_owned(), bounds(10, 20, 1200, 800, false))]);
+    assert!(cs.save_windows(&main).expect("save"));
+    let change = changes.try_recv().expect("change");
+    assert_eq!(change.sections, ["window"]);
+    assert_eq!(cs.window().expect("window").windows, main);
+
+    // The same geometry again: no write, no new revision.
+    let revision = cs.view().expect("view").revision;
+    assert!(!cs.save_windows(&main).expect("save"));
+    assert!(changes.try_recv().is_err());
+    assert_eq!(cs.view().expect("view").revision, revision);
+
+    // Another label, then a new geometry for `main`: both labels are kept.
+    let other = BTreeMap::from([("manual-1".to_owned(), bounds(-900, 0, 800, 600, false))]);
+    assert!(cs.save_windows(&other).expect("save"));
+    let moved = BTreeMap::from([("main".to_owned(), bounds(10, 20, 1200, 800, true))]);
+    assert!(cs.save_windows(&moved).expect("save"));
+    let stored = cs.window().expect("window").windows;
+    assert_eq!(stored.len(), 2);
+    assert!(stored["main"].maximized);
+    assert_eq!(stored["manual-1"], other["manual-1"]);
+
+    // `set` still refuses the section: the shell is its only writer.
+    let refused = cs.apply(ConfigCommand::Set {
+        section: "window".into(),
+        patch: Map::new(),
+    });
+    assert!(matches!(refused, Err(ConfigError::NotSettable { .. })));
+}
+
+/// `general()` reads the section alone; a `set{general}` is seen there at
+/// once.
+#[test]
+fn general_reads_the_stored_section() {
+    let cs = store();
+    let defaults = cs.general().expect("general");
+    assert!(defaults.run_in_background && defaults.hardware_acceleration);
+    set(
+        &cs,
+        "general",
+        json!({ "run_in_background": false, "hardware_acceleration": false }),
+    )
+    .expect("set");
+    let g = cs.general().expect("general");
+    assert!(!g.run_in_background && !g.hardware_acceleration);
+    assert_eq!(cs.view().expect("view").general, g);
+}
+
+/// The one-time import of an old shell file writes the section and
+/// `meta.migrated.<file>` in one write, once; a refused value writes
+/// neither, so the next start tries again.
+#[test]
+fn import_file_writes_the_section_and_the_marker_once() {
+    let cs = store();
+    let changes = cs.subscribe();
+    let imported = cs
+        .import_file::<config::GeneralSettings>(
+            "app-prefs.json",
+            "hardware_acceleration=false",
+            |g| {
+                g.hardware_acceleration = false;
+            },
+        )
+        .expect("import");
+    assert!(imported);
+    let change = changes.try_recv().expect("one write");
+    assert_eq!(change.sections, ["general"]);
+    assert!(changes.try_recv().is_err());
+    assert!(!cs.general().expect("general").hardware_acceleration);
+    assert_eq!(
+        cs.store()
+            .migrated("app-prefs.json")
+            .expect("meta")
+            .as_deref(),
+        Some("hardware_acceleration=false")
+    );
+
+    // A second import changes nothing and writes nothing.
+    let revision = cs.view().expect("view").revision;
+    let again = cs
+        .import_file::<config::GeneralSettings>("app-prefs.json", "again", |g| {
+            g.hardware_acceleration = true;
+        })
+        .expect("import");
+    assert!(!again);
+    assert!(!cs.general().expect("general").hardware_acceleration);
+    assert_eq!(cs.view().expect("view").revision, revision);
+
+    // A section from a newer build refuses the import: nothing is written,
+    // the marker included.
+    cs.store()
+        .write(|tx| tx.put_section("window", 99, &json!({ "windows": {} })))
+        .expect("newer window");
+    let refused = cs.import_file::<config::WindowSettings>("window-state.json", "1 window", |w| {
+        w.windows
+            .insert("main".into(), bounds(0, 0, 800, 600, false));
+    });
+    assert!(refused.is_err());
+    assert_eq!(
+        cs.store().migrated("window-state.json").expect("meta"),
+        None
+    );
+}
+
+/// Since P17 the shell writes `general.hardware_acceleration` before the
+/// page imports `general` (the old `app-prefs.json`, the Settings toggle):
+/// that stored value wins over the page's `localStorage` copy, and every
+/// other field comes from the page (docs/STATE.md 3.4).
+#[test]
+fn legacy_general_keeps_the_hardware_acceleration_the_shell_stored() {
+    let cs = store();
+    cs.import_file::<config::GeneralSettings>("app-prefs.json", "off", |g| {
+        g.hardware_acceleration = false;
+    })
+    .expect("import");
+    let report = cs
+        .import_legacy(vec![LegacySection {
+            section: "general".into(),
+            data: json!({ "locale": "ja", "theme": "dark", "run_in_background": false,
+                          "hardware_acceleration": true }),
+        }])
+        .expect("legacy");
+    assert_eq!(report.imported, ["general"]);
+    let g = cs.general().expect("general");
+    assert!(!g.hardware_acceleration, "the shell's value is kept");
+    assert!(!g.run_in_background, "the page's value");
+    assert_eq!(enum_text(&g.locale), "ja");
+    assert_eq!(g.theme, Theme::Dark);
+
+    // With nothing stored before, the page's value is taken.
+    let fresh = store();
+    fresh
+        .import_legacy(vec![LegacySection {
+            section: "general".into(),
+            data: json!({ "hardware_acceleration": false }),
+        }])
+        .expect("legacy");
+    assert!(!fresh.general().expect("general").hardware_acceleration);
+}

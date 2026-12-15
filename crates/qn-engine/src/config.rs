@@ -2526,6 +2526,73 @@ impl ConfigStore {
             .read(|conn| Ok(Stored::<Subscriptions>::load(conn)?.value))
     }
 
+    /// The `general` section alone: the desktop shell reads
+    /// `run_in_background` and `hardware_acceleration` from it (P17).
+    pub fn general(&self) -> Result<GeneralSettings, StoreError> {
+        self.store
+            .read(|conn| Ok(Stored::<GeneralSettings>::load(conn)?.value))
+    }
+
+    /// The `window` section: the window geometry the desktop shell restores
+    /// (format 4.13, P17). It is left out of the view.
+    pub fn window(&self) -> Result<WindowSettings, StoreError> {
+        self.store
+            .read(|conn| Ok(Stored::<WindowSettings>::load(conn)?.value))
+    }
+
+    /// Store the geometry of each window in `windows`, keeping the stored
+    /// geometry of every other label. The desktop shell is the only writer
+    /// of `window` (P17). Nothing is written when each label already holds
+    /// its bounds; returns whether it wrote.
+    pub fn save_windows(
+        &self,
+        windows: &BTreeMap<String, WindowBounds>,
+    ) -> Result<bool, ConfigError> {
+        let stored = self.window()?;
+        if windows
+            .iter()
+            .all(|(label, b)| stored.windows.get(label) == Some(b))
+        {
+            return Ok(false);
+        }
+        self.store.write(|tx| {
+            let mut value = Stored::<WindowSettings>::writable(tx)?.value;
+            value
+                .windows
+                .extend(windows.iter().map(|(k, b)| (k.clone(), b.clone())));
+            write_value(tx, value).map(|_| ())
+        })?;
+        Ok(true)
+    }
+
+    /// The one-time import of an old settings file of the desktop shell
+    /// (docs/STATE.md 3.4, P17): `edit` changes section `T`, and
+    /// `meta.migrated.<file>` = `note` records the import, in one write. The
+    /// section's rules apply; a refused value writes nothing. `Ok(false)`,
+    /// with nothing written, when `file` was imported before.
+    pub fn import_file<T: ConfigSection>(
+        &self,
+        file: &str,
+        note: &str,
+        edit: impl FnOnce(&mut T),
+    ) -> Result<bool, ConfigError> {
+        if self.store.migrated(file)?.is_some() {
+            return Ok(false);
+        }
+        self.store.write(|tx| {
+            // Again under the writer lock: another process may have
+            // imported it since.
+            if read_meta(tx, &qn_store::migrated_key(file))?.is_some() {
+                return Ok(false);
+            }
+            let mut value = Stored::<T>::writable(tx)?.value;
+            edit(&mut value);
+            write_value(tx, value)?;
+            tx.mark_migrated(file, note)?;
+            Ok(true)
+        })
+    }
+
     /// Pin channels: subscribed across restarts, and no longer unpinned.
     /// Pinning channels that are all pinned already writes nothing.
     pub fn pin(&self, nslcs: &[String]) -> Result<ConfigView, ConfigError> {
@@ -2586,7 +2653,22 @@ fn write_legacy(
         write_whole::<T>(tx, data).map(|(_, warnings)| warnings)
     }
     match name {
-        "general" => w::<GeneralSettings>(tx, data),
+        "general" => {
+            // Since P17 the desktop shell writes `hardware_acceleration` (the
+            // one-time import of `app-prefs.json`, and the Settings toggle)
+            // before the page imports `general`. The stored value is the
+            // user's latest choice; the page's `localStorage` copy is only a
+            // mirror of it (docs/STATE.md 3.4).
+            let mut data = data;
+            let stored = Stored::<GeneralSettings>::load(tx)?;
+            if stored.revision.is_some() && stored.newer.is_none() {
+                data.insert(
+                    "hardware_acceleration".into(),
+                    Value::Bool(stored.value.hardware_acceleration),
+                );
+            }
+            w::<GeneralSettings>(tx, data)
+        }
         "time" => w::<TimeSettings>(tx, data),
         "sources" => w::<SourcesSettings>(tx, data),
         "subscriptions" => w::<Subscriptions>(tx, data),

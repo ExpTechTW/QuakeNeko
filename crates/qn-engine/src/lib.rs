@@ -64,7 +64,7 @@ pub use monitor::{
 pub use qn_pipeline::realtime::EventStatus;
 pub use qn_report::Theme as ReportTheme;
 /// The settings database, as [`SharedState::store`] holds it.
-pub use qn_store::{Store, StoreChange, StoreError};
+pub use qn_store::{Store, StoreChange, StoreError, peek};
 pub use responses::{
     LEGACY_RESPONSES_META, LegacyError, LegacyMigration, RESPONSES_CODEC, RESPONSES_DB_FILENAME,
     RESPONSES_SCHEMA, RESPONSES_SECTION, RESPONSES_TABLE, ResponseEpochEntry, ResponseEpochSpan,

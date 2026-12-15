@@ -1,7 +1,6 @@
 //! Worker-pool jobs, their results, and the fetch worker loop.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -11,6 +10,7 @@ use qn_core::{Epoch, Nslc, Station, Trace};
 use qn_net::{
     DataRequest, EventQuery, EventSummary, FdsnClient, SeedLinkConn, StationQuery, WaveServerClient,
 };
+use qn_store::Store;
 
 use crate::history::{HistoryFallbackSource, HistoryReport};
 use crate::sources::DataSourceConfig;
@@ -48,15 +48,17 @@ pub(super) enum Job {
         timeout: Duration,
     },
     /// Shared `INFO STREAMS` discovery for one or more SeedLink sources pointing
-    /// at the same `host:port`, with optional 6-hour disk cache and reusable TCP
-    /// connection hand-off.
+    /// at the same `host:port`, with the optional 6-hour cache in the store and
+    /// reusable TCP connection hand-off.
     DiscoverSeedlinkHost {
         generation: u64,
         host_key: String,
         host: String,
         sources: Vec<(usize, DataSourceConfig)>,
         timeout: Duration,
-        cache_dir: Option<PathBuf>,
+        /// The store whose `cache_seedlink_streams` table caches listings;
+        /// `None` caches nothing.
+        cache: Option<Store>,
         cache_ttl: Duration,
         cancel: Arc<AtomicBool>,
     },
@@ -248,7 +250,7 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                 host,
                 sources,
                 timeout,
-                cache_dir,
+                cache,
                 cache_ttl,
                 cancel,
             } => {
@@ -256,7 +258,7 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                     &host,
                     &sources,
                     timeout,
-                    cache_dir.as_deref(),
+                    cache.as_ref(),
                     cache_ttl,
                     &cancel,
                 );

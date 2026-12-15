@@ -32,6 +32,7 @@ mod commands;
 mod gpu;
 mod hub;
 mod intents;
+mod legacy_file;
 mod logging;
 mod modes;
 mod nap;
@@ -103,6 +104,27 @@ fn move_legacy_responses(
     match qn_engine::migrate_legacy_responses(&shared.responses, &legacy) {
         Ok(_) => {}
         Err(err) => log::warn!("responses: {} stays where it is: {err}", legacy.display()),
+    }
+}
+
+/// Moves the shell's old settings files into the settings store once
+/// (docs/STATE.md 3.4, P17): `window-state.json` into `window`, and
+/// `app-prefs.json` into `general.hardware_acceleration`. Each move is
+/// crash-safe and only goes into a store on disk (see [`legacy_file`]); a
+/// failure leaves the old file in place and is tried again at the next
+/// start.
+fn move_legacy_shell_files(
+    shared: &SharedState,
+    window_state: Option<&Path>,
+    app_prefs: Option<&Path>,
+) {
+    if let Some(path) = window_state {
+        let moved = window_state::move_legacy_file(&shared.config, path);
+        legacy_file::log_outcome("window_state", path, moved);
+    }
+    if let Some(path) = app_prefs {
+        let moved = gpu::move_legacy_prefs(&shared.config, path);
+        legacy_file::log_outcome("gpu", path, moved);
     }
 }
 
@@ -179,7 +201,8 @@ pub fn run() {
     }
 
     let mode = mode_from_env();
-    let (gpu_path, gpu_active) = gpu::init_startup(mode == Mode::Normal);
+    // Before any webview exists: the store is only peeked here (see `gpu`).
+    let startup_gpu = gpu::init_startup(mode == Mode::Normal);
     if mode == Mode::Normal {
         awake::keep_awake();
     }
@@ -193,8 +216,9 @@ pub fn run() {
     }
     builder
         .manage(updater::UpdaterState::default())
-        .manage(gpu::GpuState::new(gpu_path, gpu_active))
-        .manage(window::BackgroundState::new(mode == Mode::Normal))
+        // Off until the setup has the store: the windowed app then follows
+        // `general.run_in_background`; the check modes have no tray.
+        .manage(window::BackgroundState::new(false))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
@@ -231,9 +255,40 @@ pub fn run() {
             // Before any engine starts, so every one sees the old epochs.
             move_legacy_responses(&shared, app_data_dir.as_deref(), data_dir.as_deref());
             qn_engine::install_responses(shared.responses.clone());
+            // Before anything reads `window` or `general`. The check modes
+            // never touch the user's files (their store is in memory too).
+            let legacy_window_state = (mode == Mode::Normal)
+                .then(|| window_state::legacy_path(app.handle()))
+                .flatten();
+            move_legacy_shell_files(
+                &shared,
+                legacy_window_state.as_deref(),
+                startup_gpu.legacy.as_deref(),
+            );
+            if let Some(peeked) = &startup_gpu.store
+                && shared.store.path().is_some_and(|opened| opened != peeked)
+            {
+                log::warn!(
+                    "gpu: the launch peeked {} but the settings store is {:?}",
+                    peeked.display(),
+                    shared.store.path()
+                );
+            }
+            app.manage(gpu::GpuState::new(
+                startup_gpu.active,
+                shared.config.clone(),
+            ));
+            if mode == Mode::Normal {
+                app.state::<window::BackgroundState>().follow(&shared);
+            }
             let live = Arc::new(
-                Shell::start(mode, shared, data_dir.clone(), events_dir.clone())
-                    .map_err(std::io::Error::other)?,
+                Shell::start(
+                    mode,
+                    Arc::clone(&shared),
+                    data_dir.clone(),
+                    events_dir.clone(),
+                )
+                .map_err(std::io::Error::other)?,
             );
             spawn_forwarder(&live);
             let hub = ShellHub::new(live, data_dir.clone(), events_dir);
@@ -262,7 +317,9 @@ pub fn run() {
             }
             app.manage(hub);
             app.manage(audio::AudioEngine::new());
-            let win_state = window_state::WindowStateStore::new(app.handle(), mode == Mode::Normal);
+            let win_state = window_state::WindowStateStore::new(
+                (mode == Mode::Normal).then(|| shared.config.clone()),
+            );
             let app_title = format!("QuakeNeko • {}", version::label(env!("CARGO_PKG_VERSION")));
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_title(&app_title);
@@ -591,6 +648,60 @@ mod tests {
         move_legacy_responses(&shared, Some(&app_data), None);
         assert_eq!(shared.responses.summary().epoch_count, 1);
         drop(shared);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P17 (docs/STATE.md 3.4): the old `window-state.json` and
+    /// `app-prefs.json` move into the windowed app's store once, and never
+    /// into an in-memory one, which would lose them when they are renamed.
+    #[test]
+    fn legacy_shell_files_move_into_the_store_on_disk_only() {
+        let root = temp_root("shell-files");
+        let config_dir = root.join("config");
+        let app_data = root.join("app data");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        let window_state = config_dir.join("window-state.json");
+        let app_prefs = config_dir.join("app-prefs.json");
+        std::fs::write(
+            &window_state,
+            include_str!("../tests/fixtures/legacy/window-state.json"),
+        )
+        .expect("window-state.json");
+        std::fs::write(
+            &app_prefs,
+            include_str!("../tests/fixtures/legacy/app-prefs.json"),
+        )
+        .expect("app-prefs.json");
+
+        let memory = open_shared_state_with(Mode::Normal, None, ClockSpec::System).expect("memory");
+        move_legacy_shell_files(&memory, Some(&window_state), Some(&app_prefs));
+        assert!(window_state.is_file() && app_prefs.is_file());
+        assert!(memory.config.window().expect("window").windows.is_empty());
+
+        let shared = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
+            .expect("windowed store");
+        move_legacy_shell_files(&shared, Some(&window_state), Some(&app_prefs));
+        assert!(!window_state.exists() && !app_prefs.exists());
+        assert!(config_dir.join("window-state.json.migrated").is_file());
+        assert!(config_dir.join("app-prefs.json.migrated").is_file());
+        assert_eq!(shared.config.window().expect("window").windows.len(), 2);
+        assert!(
+            !shared
+                .config
+                .general()
+                .expect("general")
+                .hardware_acceleration
+        );
+        drop(shared);
+
+        // After a restart: the values are in the store, and the next launch
+        // peeks the preference from it.
+        let again = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
+            .expect("reopened store");
+        assert_eq!(again.config.window().expect("window").windows.len(), 2);
+        let db = app_data.join(qn_engine::STORE_FILENAME);
+        drop(again);
+        assert!(!gpu::startup_preference(Some(&db), Some(&app_prefs)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,11 +1,18 @@
-//! SeedLink `INFO STREAMS` discovery, its disk cache, and source stream discovery.
+//! SeedLink `INFO STREAMS` discovery, its cache, and source stream discovery.
+//!
+//! The listings are cached in the store's `cache_seedlink_streams` table
+//! (docs/STATE.md 3.3, PS9, P17), one row per normalised `host:port`. This
+//! module is the table's only writer. Builds before P17 kept the cache in
+//! `<app_cache_dir>/seedlink_streams/*.json`; those files are not migrated
+//! (a cache) and are deleted in P21.
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qn_core::{Nslc, Station};
 use qn_net::{FdsnClient, SeedLinkConn, StationQuery, StreamFilter, StreamInfo, WaveServerClient};
+use qn_store::{Store, StoreError};
+use rusqlite::{OptionalExtension, params};
 
 use crate::sources::{DataSourceConfig, SourceProtocol, normalize_host_key};
 
@@ -15,11 +22,13 @@ use super::streams::{
     is_regional_default_stream, is_taiwan_stream, sort_unique, taiwan_fallback_streams,
 };
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SeedlinkInfoCacheFile {
-    fetched_at_unix: u64,
-    streams: Vec<StreamInfo>,
-}
+/// The store table the `INFO STREAMS` listings are cached in. Regenerable,
+/// never exported, emptied by `clear_caches`.
+pub const SEEDLINK_STREAMS_TABLE: &str = "cache_seedlink_streams";
+
+/// The TTL that accepts any cached listing, however old: the fallback when
+/// `INFO STREAMS` fails.
+const STALE_TTL: Duration = Duration::from_secs(u64::MAX / 2);
 
 fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim();
@@ -30,22 +39,6 @@ fn is_loopback_host(host: &str) -> bool {
     };
     let lower = name.to_ascii_lowercase();
     lower == "localhost" || lower == "::1" || lower.starts_with("127.")
-}
-
-fn seedlink_cache_path(cache_dir: &Path, host: &str) -> PathBuf {
-    let safe: String = normalize_host_key(host)
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    cache_dir
-        .join("seedlink_streams")
-        .join(format!("{safe}.json"))
 }
 
 pub(super) fn now_unix_secs() -> u64 {
@@ -61,48 +54,93 @@ pub(super) fn now_unix_secs() -> u64 {
 const SMALL_SEEDLINK_CACHE_MAX_STREAMS: usize = 500;
 const SMALL_SEEDLINK_CACHE_MAX_SECS: u64 = 5 * 60;
 
-fn read_seedlink_cache(cache_dir: &Path, host: &str, ttl: Duration) -> Option<Vec<StreamInfo>> {
+/// One row of [`SEEDLINK_STREAMS_TABLE`]: when the listing was fetched
+/// (unix seconds) and the listing.
+fn read_cached_listing(
+    store: &Store,
+    host: &str,
+) -> Result<Option<(u64, Vec<StreamInfo>)>, StoreError> {
+    let row: Option<(i64, String)> = store.read(|conn| {
+        conn.query_row(
+            "SELECT fetched_at, data FROM cache_seedlink_streams WHERE host = ?1",
+            [normalize_host_key(host)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    })?;
+    let Some((fetched_at, data)) = row else {
+        return Ok(None);
+    };
+    let streams: Vec<StreamInfo> = serde_json::from_str(&data)?;
+    Ok(Some((u64::try_from(fetched_at).unwrap_or(0), streams)))
+}
+
+/// The cached listing of `host` while it is younger than `ttl` (at most
+/// [`SMALL_SEEDLINK_CACHE_MAX_SECS`] for a small server). A zero TTL, a
+/// loopback host, an empty or unreadable row give `None`.
+fn read_seedlink_cache(store: &Store, host: &str, ttl: Duration) -> Option<Vec<StreamInfo>> {
     if ttl.is_zero() || is_loopback_host(host) {
         return None;
     }
-    let path = seedlink_cache_path(cache_dir, host);
-    let raw = std::fs::read(&path).ok()?;
-    let cached: SeedlinkInfoCacheFile = serde_json::from_slice(&raw).ok()?;
-    if cached.streams.is_empty() {
+    let (fetched_at, streams) = match read_cached_listing(store, host) {
+        Ok(Some(row)) => row,
+        Ok(None) => return None,
+        Err(err) => {
+            log::debug!("seedlink: cannot read the cached INFO STREAMS of {host}: {err}");
+            return None;
+        }
+    };
+    if streams.is_empty() {
         return None;
     }
-    let effective_ttl = if cached.streams.len() <= SMALL_SEEDLINK_CACHE_MAX_STREAMS {
+    let effective_ttl = if streams.len() <= SMALL_SEEDLINK_CACHE_MAX_STREAMS {
         ttl.as_secs().min(SMALL_SEEDLINK_CACHE_MAX_SECS)
     } else {
         ttl.as_secs()
     };
-    let age = now_unix_secs().saturating_sub(cached.fetched_at_unix);
+    let age = now_unix_secs().saturating_sub(fetched_at);
     if age > effective_ttl {
         return None;
     }
-    Some(cached.streams)
+    Some(streams)
 }
 
-fn write_seedlink_cache(cache_dir: &Path, host: &str, streams: &[StreamInfo]) {
+/// Cache `streams` as the listing of `host` fetched at `fetched_at` (unix
+/// seconds), replacing the previous one. Empty listings and loopback hosts
+/// are never cached.
+fn write_seedlink_cache_at(
+    store: &Store,
+    host: &str,
+    streams: &[StreamInfo],
+    fetched_at: u64,
+) -> Result<(), StoreError> {
     if streams.is_empty() || is_loopback_host(host) {
-        return;
+        return Ok(());
     }
-    let path = seedlink_cache_path(cache_dir, host);
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    let payload = SeedlinkInfoCacheFile {
-        fetched_at_unix: now_unix_secs(),
-        streams: streams.to_vec(),
-    };
-    let Ok(bytes) = serde_json::to_vec(&payload) else {
-        return;
-    };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    let data = serde_json::to_string(streams)?;
+    let count = i64::try_from(streams.len()).unwrap_or(i64::MAX);
+    let fetched_at = i64::try_from(fetched_at).unwrap_or(i64::MAX);
+    store.write(|tx| {
+        tx.execute(
+            "INSERT INTO cache_seedlink_streams (host, fetched_at, stream_count, data)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (host) DO UPDATE SET
+                 fetched_at = excluded.fetched_at,
+                 stream_count = excluded.stream_count,
+                 data = excluded.data",
+            params![normalize_host_key(host), fetched_at, count, data],
+        )?;
+        tx.touch_table(SEEDLINK_STREAMS_TABLE);
+        Ok(())
+    })
+}
+
+/// Cache a listing fetched now. A store that cannot be written (one from a
+/// newer build) only costs the next start a fresh `INFO STREAMS`.
+fn write_seedlink_cache(store: &Store, host: &str, streams: &[StreamInfo]) {
+    if let Err(err) = write_seedlink_cache_at(store, host, streams, now_unix_secs()) {
+        log::debug!("seedlink: cannot cache the INFO STREAMS of {host}: {err}");
     }
 }
 
@@ -168,7 +206,7 @@ pub(super) fn discover_seedlink_host(
     host: &str,
     sources: &[(usize, DataSourceConfig)],
     timeout: Duration,
-    cache_dir: Option<&Path>,
+    cache: Option<&Store>,
     cache_ttl: Duration,
     cancel: &AtomicBool,
 ) -> (Vec<DiscoverHostItem>, Vec<Nslc>, Option<SeedLinkConn>) {
@@ -185,8 +223,8 @@ pub(super) fn discover_seedlink_host(
         return (items, Vec::new(), None);
     }
 
-    if let Some(dir) = cache_dir
-        && let Some(cached) = read_seedlink_cache(dir, host, cache_ttl)
+    if let Some(store) = cache
+        && let Some(cached) = read_seedlink_cache(store, host, cache_ttl)
     {
         log::info!(
             "seedlink: using cached INFO STREAMS for {host} ({} streams)",
@@ -210,8 +248,8 @@ pub(super) fn discover_seedlink_host(
 
     match qn_net::list_streams_keep_conn(host, timeout, cancel) {
         Ok((list, conn)) => {
-            if let Some(dir) = cache_dir {
-                write_seedlink_cache(dir, host, &list);
+            if let Some(store) = cache {
+                write_seedlink_cache(store, host, &list);
             }
             let all_streams = data_nslcs_from_info(&list);
             let items = sources
@@ -229,9 +267,8 @@ pub(super) fn discover_seedlink_host(
             (items, all_streams, Some(conn))
         }
         Err(err) => {
-            if let Some(dir) = cache_dir
-                && let Some(stale) =
-                    read_seedlink_cache(dir, host, Duration::from_secs(u64::MAX / 2))
+            if let Some(store) = cache
+                && let Some(stale) = read_seedlink_cache(store, host, STALE_TTL)
             {
                 let all_streams = data_nslcs_from_info(&stale);
                 let items = sources
@@ -489,52 +526,245 @@ pub(super) fn discover_source_streams(
 mod tests {
     use super::*;
 
-    #[test]
-    fn seedlink_info_disk_cache_round_trips_and_skips_loopback() {
-        let dir = std::env::temp_dir().join(format!(
-            "qn-sl-cache-test-{}-{}",
-            std::process::id(),
-            now_unix_secs()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let sample = vec![StreamInfo {
-            net: "TW".into(),
-            sta: "NACB".into(),
+    fn stream(net: &str, sta: &str, cha: &str) -> StreamInfo {
+        StreamInfo {
+            net: net.into(),
+            sta: sta.into(),
             loc: String::new(),
-            cha: "BHZ".into(),
+            cha: cha.into(),
             kind: 'D',
             begin: None,
             end: None,
-        }];
-        let host = "rtserve.earthscope.org:18000";
-        write_seedlink_cache(&dir, host, &sample);
-        let hit = read_seedlink_cache(&dir, host, Duration::from_secs(6 * 3600));
-        assert_eq!(hit, Some(sample.clone()));
-        // Zero TTL disables reading cache.
-        assert_eq!(read_seedlink_cache(&dir, host, Duration::ZERO), None);
-        // Loopback hosts are never cached.
-        write_seedlink_cache(&dir, "127.0.0.1:18000", &sample);
-        assert_eq!(
-            read_seedlink_cache(&dir, "127.0.0.1:18000", Duration::from_secs(3600)),
-            None
-        );
-        // Small server caches expire after SMALL_SEEDLINK_CACHE_MAX_SECS even
-        // when the configured TTL is 6 hours.
-        let stale_path = seedlink_cache_path(&dir, "seedlink.exptech.dev:18000");
-        let stale_payload = SeedlinkInfoCacheFile {
-            fetched_at_unix: now_unix_secs().saturating_sub(SMALL_SEEDLINK_CACHE_MAX_SECS + 60),
-            streams: sample,
-        };
-        std::fs::write(&stale_path, serde_json::to_vec(&stale_payload).unwrap()).unwrap();
-        assert_eq!(
-            read_seedlink_cache(
-                &dir,
-                "seedlink.exptech.dev:18000",
-                Duration::from_secs(6 * 3600)
-            ),
-            None
-        );
+        }
+    }
+
+    /// More than [`SMALL_SEEDLINK_CACHE_MAX_STREAMS`] streams: a large
+    /// server, cached for the full TTL.
+    fn large_listing() -> Vec<StreamInfo> {
+        (0..=SMALL_SEEDLINK_CACHE_MAX_STREAMS)
+            .map(|i| stream("TW", &format!("S{i:03}"), "BHZ"))
+            .collect()
+    }
+
+    fn rows(store: &Store) -> Vec<(String, i64, i64)> {
+        store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT host, fetched_at, stream_count FROM cache_seedlink_streams \
+                     ORDER BY host",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, StoreError>(rows)
+            })
+            .unwrap()
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "qn-sl-cache-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The listing is written to and read from the store's table, keyed by
+    /// the normalised `host:port`, with a `StoreChange` naming the table;
+    /// a zero TTL reads nothing, loopback hosts and empty listings are never
+    /// cached, and `clear_caches` empties it.
+    #[test]
+    fn seedlink_streams_cache_round_trips_through_the_store_and_skips_loopback() {
+        let store = Store::in_memory().unwrap();
+        let changes = store.subscribe();
+        let sample = vec![stream("TW", "NACB", "BHZ")];
+        let host = "RTServe.EarthScope.org:18000";
+        write_seedlink_cache(&store, host, &sample);
+        let change = changes.try_recv().expect("a store change");
+        assert_eq!(change.tables, [SEEDLINK_STREAMS_TABLE]);
+        assert!(change.sections.is_empty(), "no settings section changes");
+        let stored = rows(&store);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].0, "rtserve.earthscope.org:18000");
+        assert_eq!(stored[0].2, 1);
+        let age = now_unix_secs().saturating_sub(u64::try_from(stored[0].1).unwrap());
+        assert!(age < 60, "fetched_at is now (unix seconds), age {age}");
+
+        let ttl = Duration::from_secs(6 * 3600);
+        assert_eq!(read_seedlink_cache(&store, host, ttl), Some(sample.clone()));
+        assert_eq!(
+            read_seedlink_cache(&store, "rtserve.earthscope.org:18000", ttl),
+            Some(sample.clone()),
+            "the key is normalised"
+        );
+        // Zero TTL disables reading the cache.
+        assert_eq!(read_seedlink_cache(&store, host, Duration::ZERO), None);
+        // Loopback hosts and empty listings are never cached.
+        write_seedlink_cache(&store, "127.0.0.1:18000", &sample);
+        write_seedlink_cache(&store, "localhost:18000", &sample);
+        write_seedlink_cache(&store, "seedlink.example:18000", &[]);
+        assert_eq!(rows(&store).len(), 1);
+        assert_eq!(
+            read_seedlink_cache(&store, "127.0.0.1:18000", Duration::from_secs(3600)),
+            None
+        );
+        // A newer listing replaces the row.
+        let two = vec![stream("TW", "NACB", "BHZ"), stream("TW", "SSLB", "BHZ")];
+        write_seedlink_cache(&store, host, &two);
+        assert_eq!(read_seedlink_cache(&store, host, ttl), Some(two));
+        assert_eq!(rows(&store)[0].2, 2);
+
+        assert_eq!(store.clear_caches().unwrap(), [SEEDLINK_STREAMS_TABLE]);
+        assert_eq!(read_seedlink_cache(&store, host, ttl), None);
+    }
+
+    /// Small servers (<= 500 streams) are cached for at most five minutes
+    /// even with a 6-hour TTL; large ones keep the TTL. The stale read (the
+    /// fallback when `INFO STREAMS` fails) accepts a large listing of any
+    /// age, while a small one stays capped at five minutes, as before P17.
+    #[test]
+    fn small_listings_expire_after_five_minutes_and_large_ones_keep_the_ttl() {
+        let store = Store::in_memory().unwrap();
+        let ttl = Duration::from_secs(6 * 3600);
+        let now = now_unix_secs();
+        let small = vec![stream("ET", "KHH1", "EHZ")];
+        let large = large_listing();
+
+        let fresh_small = now - (SMALL_SEEDLINK_CACHE_MAX_SECS - 60);
+        write_seedlink_cache_at(&store, "small.example:18000", &small, fresh_small).unwrap();
+        assert_eq!(
+            read_seedlink_cache(&store, "small.example:18000", ttl),
+            Some(small.clone())
+        );
+        let old_small = now - (SMALL_SEEDLINK_CACHE_MAX_SECS + 60);
+        write_seedlink_cache_at(&store, "small.example:18000", &small, old_small).unwrap();
+        assert_eq!(
+            read_seedlink_cache(&store, "small.example:18000", ttl),
+            None
+        );
+        assert_eq!(
+            read_seedlink_cache(&store, "small.example:18000", STALE_TTL),
+            None
+        );
+
+        // An hour old: past the small cap, within the TTL.
+        write_seedlink_cache_at(&store, "large.example:18000", &large, now - 3600).unwrap();
+        assert_eq!(
+            read_seedlink_cache(&store, "large.example:18000", ttl),
+            Some(large.clone())
+        );
+        // Past the TTL: only the stale read takes it.
+        write_seedlink_cache_at(&store, "large.example:18000", &large, now - 7 * 3600).unwrap();
+        assert_eq!(
+            read_seedlink_cache(&store, "large.example:18000", ttl),
+            None
+        );
+        assert_eq!(
+            read_seedlink_cache(&store, "large.example:18000", STALE_TTL),
+            Some(large)
+        );
+    }
+
+    /// The cache is the store file's table: it is there after the store is
+    /// closed and opened again, as after a restart of the app.
+    #[test]
+    fn seedlink_streams_cache_survives_a_restart() {
+        let dir = temp_dir("restart");
+        let path = dir.join("quakeneko.db");
+        let host = "seedlink.example:18000";
+        let sample = vec![stream("TW", "NACB", "BHZ"), stream("TW", "YULB", "BHZ")];
+        {
+            let store = Store::open(&path).unwrap();
+            write_seedlink_cache(&store, host, &sample);
+        }
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            read_seedlink_cache(&reopened, host, Duration::from_secs(3600)),
+            Some(sample)
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seedlink_source(name: &str) -> DataSourceConfig {
+        DataSourceConfig {
+            id: name.to_ascii_lowercase(),
+            name: name.into(),
+            enabled: true,
+            protocol: SourceProtocol::Seedlink,
+            endpoint: CACHE_ONLY_HOST.into(),
+            fdsn: String::new(),
+            filter: String::new(),
+            use_seedlink: true,
+            use_fdsn: false,
+            auto_connect: true,
+            discover_taiwan: false,
+            poll_secs: 10,
+            streams: Vec::new(),
+        }
+    }
+
+    /// A host whose port does not parse: `INFO STREAMS` fails at once,
+    /// before any name lookup or connection, so the test stays offline.
+    const CACHE_ONLY_HOST: &str = "cache-only.invalid:noport";
+
+    /// Discovery answers from a cached listing younger than the TTL without
+    /// asking the server, and falls back to an older one, with a warning,
+    /// when `INFO STREAMS` fails.
+    #[test]
+    fn discovery_uses_the_cached_listing_and_falls_back_to_a_stale_one() {
+        let store = Store::in_memory().unwrap();
+        let sources = vec![(3, seedlink_source("Cached"))];
+        let ttl = Duration::from_secs(6 * 3600);
+        let timeout = Duration::from_millis(200);
+        let cancel = AtomicBool::new(false);
+        let large = large_listing();
+
+        // Without a cache, the failure is reported.
+        let (items, all, conn) =
+            discover_seedlink_host(CACHE_ONLY_HOST, &sources, timeout, None, ttl, &cancel);
+        assert!(all.is_empty() && conn.is_none());
+        assert!(items[0].error.is_some(), "{:?}", items[0].error);
+
+        // A fresh listing: no server needed, no warning.
+        write_seedlink_cache_at(&store, CACHE_ONLY_HOST, &large, now_unix_secs()).unwrap();
+        let (items, all, conn) = discover_seedlink_host(
+            CACHE_ONLY_HOST,
+            &sources,
+            timeout,
+            Some(&store),
+            ttl,
+            &cancel,
+        );
+        assert!(conn.is_none());
+        assert_eq!(all.len(), large.len());
+        assert_eq!(items[0].source_idx, 3);
+        assert!(!items[0].streams.is_empty());
+        assert_eq!(items[0].warning, None);
+        assert_eq!(items[0].error, None);
+
+        // Past the TTL: INFO STREAMS is tried, fails, and the stale listing
+        // is used with a warning.
+        write_seedlink_cache_at(&store, CACHE_ONLY_HOST, &large, now_unix_secs() - 7 * 3600)
+            .unwrap();
+        let (items, all, conn) = discover_seedlink_host(
+            CACHE_ONLY_HOST,
+            &sources,
+            timeout,
+            Some(&store),
+            ttl,
+            &cancel,
+        );
+        assert!(conn.is_none());
+        assert_eq!(all.len(), large.len());
+        assert!(!items[0].streams.is_empty());
+        let warning = items[0].warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("using cached stream list"), "{warning}");
     }
 
     #[test]
