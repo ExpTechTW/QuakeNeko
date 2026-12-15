@@ -92,7 +92,7 @@ pub use service::{
     history_queries, is_taiwan_stream, plan_history_fetch, probe_history_region, taiwan_bhz,
     taiwan_fallback_streams, test_source_connection,
 };
-pub use shared::{ClockSpec, STORE_FILENAME, SharedState};
+pub use shared::{ClockSpec, STORE_FILENAME, SharedState, TableRegistry};
 pub use sources::{
     DataSourceConfig, HistorySourceOption, HistorySourceQuery, SourceConfig, SourceProtocol,
     SourceStatusView, SourceTestResult,

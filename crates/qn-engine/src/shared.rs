@@ -1,6 +1,7 @@
 //! The app-wide singletons every engine of one process shares
 //! (docs/STATE.md 3.2): the settings store, its typed [`ConfigStore`], the
-//! response epochs in it, the station registry, and the one NTP clock.
+//! response epochs in it, the station registry, the 3-D travel-time table
+//! services, and the one NTP clock.
 //!
 //! The desktop shell builds exactly one [`SharedState`] at startup and hands
 //! its `Arc` to every engine through [`crate::EngineConfig::shared`]. It is
@@ -14,7 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use qn_net::{
     ClockStatus, DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, FALLBACK_NTP, NetClock, NetClockHandle,
 };
+use qn_pipeline::PipelineError;
+use qn_pipeline::models::TableService;
 use qn_store::{Store, StoreError};
+use qn_velocity::BuildParams;
 
 use crate::config::ConfigStore;
 use crate::responses::ResponseStore;
@@ -63,6 +67,10 @@ pub struct SharedState {
     pub responses: ResponseStore,
     /// The station metadata every engine reads and writes (docs/STATE.md R3).
     pub stations: StationRegistry,
+    /// The 3-D travel-time table services every engine builds through
+    /// (docs/STATE.md P16): a station's tables are queued and built once
+    /// per process.
+    pub tables: TableRegistry,
     /// The live engine's latest earthquake catalogue items. The live engine
     /// owns the catalogue; a manual engine loads a catalogue event from here
     /// (docs/STATE.md D21).
@@ -101,6 +109,7 @@ impl SharedState {
             config,
             responses,
             stations: StationRegistry::new(),
+            tables: TableRegistry::new(),
             catalog: Mutex::new(Vec::new()),
             clock,
             handle: Mutex::new(handle),
@@ -189,6 +198,80 @@ impl SharedState {
         if let Some(handle) = lock(&self.handle).take() {
             handle.stop();
         }
+    }
+}
+
+/// Stations a table service builds at a time: each holds ~0.3–0.5 GB
+/// while it builds, so one per process.
+const TABLE_BATCH: usize = 1;
+
+/// The 3-D travel-time table services of one process (docs/STATE.md P16,
+/// D24): one [`TableService`] for each velocity directory, cache directory
+/// and set of build parameters, opened by the first engine that needs it.
+/// Every engine asking for the same one shares its builds and its tables,
+/// so the live engine and the manual ones never build a station twice nor
+/// write the same cache file at once. A clone shares the same services.
+#[derive(Clone, Default)]
+pub struct TableRegistry {
+    open: Arc<Mutex<Vec<OpenTables>>>,
+}
+
+struct OpenTables {
+    velocity_dir: PathBuf,
+    cache_dir: PathBuf,
+    params: BuildParams,
+    service: TableService,
+}
+
+impl TableRegistry {
+    /// No service open yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The service keeping tables built through `velocity_dir`'s 3-D model
+    /// with `params` in `cache_dir`: the one already open, else a new one.
+    /// Errors when the 3-D model cannot be read or `params` are unusable.
+    pub fn open(
+        &self,
+        velocity_dir: &Path,
+        cache_dir: &Path,
+        params: BuildParams,
+    ) -> Result<TableService, PipelineError> {
+        let mut open = lock(&self.open);
+        if let Some(found) = open.iter().find(|o| {
+            o.velocity_dir == velocity_dir && o.cache_dir == cache_dir && o.params == params
+        }) {
+            return Ok(found.service.clone());
+        }
+        let service = TableService::new(velocity_dir, cache_dir, params, TABLE_BATCH)?;
+        open.push(OpenTables {
+            velocity_dir: velocity_dir.to_owned(),
+            cache_dir: cache_dir.to_owned(),
+            params,
+            service: service.clone(),
+        });
+        Ok(service)
+    }
+
+    /// How many services are open.
+    pub fn service_count(&self) -> usize {
+        lock(&self.open).len()
+    }
+
+    /// Station builds started by every open service, failed ones included;
+    /// tables loaded from a cache directory are not counted.
+    pub fn builds(&self) -> usize {
+        lock(&self.open).iter().map(|o| o.service.builds()).sum()
+    }
+}
+
+impl fmt::Debug for TableRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let open = lock(&self.open);
+        f.debug_list()
+            .entries(open.iter().map(|o| &o.service))
+            .finish()
     }
 }
 
@@ -412,6 +495,89 @@ mod tests {
             shared.stations.is_empty(),
             "a new registry per shared state"
         );
+    }
+
+    fn velocity() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
+    }
+
+    #[test]
+    fn the_table_registry_opens_one_service_per_cache_and_parameters() {
+        let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+        let tables = &shared.tables;
+        assert_eq!(tables.service_count(), 0, "nothing is opened up front");
+        let base = std::env::temp_dir().join(format!(
+            "qn-shared-tables-{}-{}",
+            std::process::id(),
+            qn_core::time::now().to_bits()
+        ));
+        let (one, two) = (base.join("one"), base.join("two"));
+        let params = BuildParams::default();
+        let a = tables.open(&velocity(), &one, params).expect("open");
+        assert_eq!(a.dir(), one.as_path());
+        assert_eq!(a.params(), &params);
+        let again = tables
+            .clone()
+            .open(&velocity(), &one, params)
+            .expect("open");
+        assert_eq!(a, again, "the same cache gets the same service");
+        assert_eq!(tables.service_count(), 1);
+
+        let elsewhere = tables.open(&velocity(), &two, params).expect("open");
+        assert_ne!(a, elsewhere, "another cache directory");
+        let finer = BuildParams {
+            march_h: 1.0,
+            ..params
+        };
+        let finer = tables.open(&velocity(), &one, finer).expect("open");
+        assert_ne!(a, finer, "other build parameters");
+        assert_eq!(tables.service_count(), 3);
+        assert!(
+            tables
+                .open(Path::new("/nonexistent"), &one, params)
+                .is_err()
+        );
+        assert_eq!(tables.service_count(), 3, "a failed open is not kept");
+        assert_eq!(tables.builds(), 0);
+        assert!(format!("{tables:?}").contains("TableService"));
+
+        // Another shared state has services of its own.
+        let other = SharedState::in_memory(ClockSpec::System).expect("store");
+        assert_eq!(other.tables.service_count(), 0);
+        assert_ne!(
+            other.tables.open(&velocity(), &one, params).expect("open"),
+            a
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn threads_opening_one_cache_at_once_share_one_service() {
+        let tables = TableRegistry::new();
+        let cache = std::env::temp_dir().join(format!(
+            "qn-shared-tables-race-{}-{}",
+            std::process::id(),
+            qn_core::time::now().to_bits()
+        ));
+        let gate = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (tables, cache, gate) = (tables.clone(), cache.clone(), Arc::clone(&gate));
+                std::thread::spawn(move || {
+                    gate.wait();
+                    tables
+                        .open(&velocity(), &cache, BuildParams::default())
+                        .expect("open")
+                })
+            })
+            .collect();
+        let services: Vec<TableService> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect();
+        assert!(services.iter().all(|s| *s == services[0]));
+        assert_eq!(tables.service_count(), 1);
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]

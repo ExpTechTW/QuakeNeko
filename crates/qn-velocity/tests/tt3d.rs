@@ -781,8 +781,10 @@ fn cache_builds_loads_and_rebuilds() {
     assert_eq!(s1.len(), 1);
     assert!(c1.path_for("SSLB").exists());
     assert!(!dir.0.join("FAR.tt3d").exists());
+    assert_eq!(c1.builds(), 1, "only SSLB was built");
     // A second ensure on the same cache is a no-op.
     assert_eq!(c1.ensure(std::slice::from_ref(&st)).len(), 1);
+    assert_eq!(c1.builds(), 1);
 
     // A new cache on the same directory loads the file instead of building:
     // prove it by planting a file whose tables differ from a fresh build.
@@ -792,6 +794,7 @@ fn cache_builds_loads_and_rebuilds() {
     save_station_tables(&c1.path_for("SSLB"), m.name(), &params, &planted).unwrap();
     let c2 = TableCache::new(&dir.0, m.clone(), params);
     let s2 = c2.ensure(std::slice::from_ref(&st));
+    assert_eq!(c2.builds(), 0, "a load is not a build");
     let q = (23.6, 120.9, 10.0);
     assert_eq!(
         s2.time("SSLB", Phase::P, q.0, q.1, q.2),
@@ -837,8 +840,17 @@ fn cache_remembers_failed_builds() {
     let dir = TempDir::new("fail");
     let c = TableCache::new(&dir.0, slow.clone(), params).with_workers(1);
     let st = Station3D::new("SLOW", 23.7, 121.0, 0.0);
+    assert!(!c.forget_failure("SLOW"), "nothing failed yet");
     assert!(!c.ensure(std::slice::from_ref(&st)).has("SLOW"));
     assert!(!c.path_for("SLOW").exists());
+    assert_eq!(c.builds(), 1, "a failed build counts");
+    assert!(!c.ensure(std::slice::from_ref(&st)).has("SLOW"));
+    assert_eq!(c.builds(), 1, "not retried while the station is unchanged");
+    // Once its failure is forgotten, the next ensure tries it again.
+    assert!(c.forget_failure("SLOW"));
+    assert!(!c.forget_failure("SLOW"));
+    assert!(!c.ensure(std::slice::from_ref(&st)).has("SLOW"));
+    assert_eq!(c.builds(), 2);
     // Plant a valid file for the station: the cache that saw the failure
     // does not retry it while the station is unchanged, a fresh one loads it.
     let t = build_station(&h14(), &good_st, &params).unwrap();

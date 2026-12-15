@@ -73,6 +73,7 @@ use qn_pipeline::models::{ModelRegistry, TableProgress};
 use crate::event::{EventSession, MessageView, PickMethod, RowUpdate, TableView};
 use crate::helicorder::Helicorders;
 use crate::monitor::{MonitorJob, MonitorOutcome, MonitorRuntime};
+use crate::shared::TableRegistry;
 use crate::sources::{DataSourceConfig, SourceProtocol, SourceStatusView};
 use crate::stations::{ResponseFills, StationRegistry};
 use crate::store::{ChannelStore, CoverageSpan, FetchError, VisibleWindow};
@@ -336,8 +337,13 @@ struct Actor {
     coords_enriched: BTreeSet<(usize, StationId)>,
     stations_pending: bool,
     registry: ModelRegistry,
-    /// Present once [`EngineCommand::BuildTables3d`] has opened a table cache.
+    /// Present once a 3-D table build was asked for: this engine's
+    /// registry over its table service, counting its own stations' progress.
     tables: Option<ModelRegistry>,
+    /// Where [`Self::tables`] opens its service: the process's one
+    /// [`crate::SharedState::tables`], so every engine shares each station's
+    /// build (docs/STATE.md D24), or a private one without shared state.
+    table_registry: TableRegistry,
     phasenet: Option<Arc<Picker>>,
     stalta: Option<Arc<Picker>>,
     catalog: CatalogState,
@@ -377,6 +383,10 @@ impl Actor {
             .as_ref()
             .map_or_else(StationRegistry::new, |shared| shared.stations.clone());
         let station_revision = station_registry.revision();
+        let table_registry = config
+            .shared
+            .as_ref()
+            .map_or_else(TableRegistry::new, |shared| shared.tables.clone());
         Self {
             cfg: config,
             clock,
@@ -428,6 +438,7 @@ impl Actor {
             stations_pending: false,
             registry: ModelRegistry::new(velocity),
             tables: None,
+            table_registry,
             phasenet: None,
             stalta: None,
             catalog: CatalogState::new(),

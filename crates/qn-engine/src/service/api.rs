@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qn_core::{Epoch, Nslc, Phase, Polarity, Station};
+use qn_velocity::BuildParams;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{EventView, MessageView, PickMethod};
@@ -57,6 +58,10 @@ pub struct EngineConfig {
     /// Automatically build and cache 3-D travel-time tables in the background
     /// once station coordinates arrive. Off by default in unit tests.
     pub auto_build_tables3d: bool,
+    /// How 3-D travel-time tables are built: TW-PS-H14's default domain in
+    /// the product. Tests set a small domain so a build takes a moment.
+    #[doc(hidden)]
+    pub table_params: BuildParams,
     /// How long an analysis job waits before its work. Zero in the product.
     /// Tests set it so they can see progress, refuse edits, and cancel.
     #[doc(hidden)]
@@ -110,6 +115,7 @@ impl Default for EngineConfig {
             events_dir: None,
             offline: false,
             auto_build_tables3d: false,
+            table_params: BuildParams::default(),
             job_delay: Duration::ZERO,
             step_delay: Duration::ZERO,
             shared: None,

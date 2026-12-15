@@ -11,6 +11,11 @@
 //! (TW-PS-H14's horizontal average) until theirs arrive, so a location made
 //! while tables build is a mixed 1-D/3-D one, and the next is better.
 //! [`ModelRegistry::table_progress`] reports how far the builds are.
+//!
+//! The cache and its builder are a [`TableService`], which several
+//! registries can share: a station's tables are then queued and built once
+//! for all of them, and each registry reports the progress of the stations
+//! it asked for.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -252,11 +257,15 @@ impl TableProgress {
 #[derive(Default)]
 struct BuilderState {
     queue: VecDeque<Station3D>,
-    /// Every station asked for, by code, with the position asked for.
+    /// Every station queued, by code, at the position last asked for.
     requested: HashMap<String, Station3D>,
     building: Vec<String>,
     failed: HashSet<String>,
-    outside: HashSet<String>,
+    /// Stations queued again after a failed build: the worker has the cache
+    /// forget that failure before it builds them.
+    retry: HashSet<String>,
+    /// How many registries asked for each station code.
+    askers: HashMap<String, usize>,
     running: bool,
     shutdown: bool,
 }
@@ -279,9 +288,128 @@ impl TableBuilder {
             && st.lon <= d.lon_max + 1.0
     }
 
+    /// Queues `stations` (inside the domain) unless one is already queued,
+    /// building, built or failed at the same position: whoever asks again
+    /// waits on that one build. With `retry`, a station whose build failed
+    /// at that position is queued again. Returns how many were queued again
+    /// after a failure.
+    fn request(self: &Arc<Self>, stations: &[Station3D], retry: bool) -> usize {
+        let mut s = self.state.lock();
+        let mut queued = false;
+        let mut retried = 0;
+        for st in stations {
+            if s.requested.get(&st.code) == Some(st) {
+                if !(retry && s.failed.remove(&st.code)) {
+                    continue;
+                }
+                s.retry.insert(st.code.clone());
+                retried += 1;
+            } else {
+                s.requested.insert(st.code.clone(), st.clone());
+                s.failed.remove(&st.code);
+            }
+            s.queue.retain(|q| q.code != st.code);
+            s.queue.push_back(st.clone());
+            queued = true;
+        }
+        if queued && !s.running && !s.shutdown {
+            let worker = Arc::clone(self);
+            match std::thread::Builder::new()
+                .name("qn-tt3d".into())
+                .spawn(move || worker.work())
+            {
+                Ok(_) => s.running = true,
+                Err(e) => log::warn!("tt3d: no builder thread ({e}); 1-D only"),
+            }
+        }
+        self.cv.notify_all();
+        retried
+    }
+
+    /// Counts one more registry asking for each of `codes`.
+    fn adopt(&self, codes: &[String]) {
+        let mut s = self.state.lock();
+        for code in codes {
+            *s.askers.entry(code.clone()).or_default() += 1;
+        }
+    }
+
+    /// A registry that asked for `codes` is gone: a station no registry
+    /// asks for any more leaves the queue (a build under way finishes).
+    fn release<'a>(&self, codes: impl IntoIterator<Item = &'a String>) {
+        let mut s = self.state.lock();
+        for code in codes {
+            let Some(n) = s.askers.get_mut(code) else {
+                continue;
+            };
+            *n = n.saturating_sub(1);
+            if *n > 0 {
+                continue;
+            }
+            s.askers.remove(code);
+            let before = s.queue.len();
+            s.queue.retain(|q| q.code != *code);
+            if s.queue.len() != before {
+                s.requested.remove(code);
+                s.retry.remove(code);
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    /// How far the builds of the stations in `asked` are.
+    fn progress(&self, asked: &HashMap<String, Station3D>) -> TableProgress {
+        let s = self.state.lock();
+        let tables = self.tables.read();
+        let queued: HashSet<&str> = s.queue.iter().map(|q| q.code.as_str()).collect();
+        let mut p = TableProgress::default();
+        for (code, st) in asked {
+            if !self.inside(st) {
+                p.outside += 1;
+                continue;
+            }
+            p.requested += 1;
+            if tables.has(code) {
+                p.ready += 1;
+            }
+            if s.building.contains(code) {
+                p.building += 1;
+                p.pending += 1;
+            }
+            if queued.contains(code.as_str()) {
+                p.pending += 1;
+            }
+            if s.failed.contains(code) {
+                p.failed += 1;
+            }
+        }
+        p
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.state.lock();
+        while !(s.queue.is_empty() && s.building.is_empty()) {
+            if !s.running {
+                return false;
+            }
+            if self.cv.wait_until(&mut s, deadline).timed_out() {
+                return s.queue.is_empty() && s.building.is_empty();
+            }
+        }
+        true
+    }
+
+    fn shutdown(&self) {
+        let mut s = self.state.lock();
+        s.shutdown = true;
+        s.queue.clear();
+        self.cv.notify_all();
+    }
+
     fn work(self: Arc<Self>) {
         loop {
-            let batch: Vec<Station3D> = {
+            let (batch, again) = {
                 let mut s = self.state.lock();
                 while s.queue.is_empty() && !s.shutdown {
                     self.cv.wait(&mut s);
@@ -294,8 +422,17 @@ impl TableBuilder {
                 let n = self.batch.min(s.queue.len());
                 let b: Vec<Station3D> = s.queue.drain(..n).collect();
                 s.building = b.iter().map(|x| x.code.clone()).collect();
-                b
+                let again: Vec<String> = b
+                    .iter()
+                    .filter(|x| s.retry.remove(&x.code))
+                    .map(|x| x.code.clone())
+                    .collect();
+                (b, again)
             };
+            // Only this thread calls `ensure`, so the cache is free here.
+            for code in &again {
+                self.cache.forget_failure(code);
+            }
             let set = self.cache.ensure(&batch);
             let mut s = self.state.lock();
             for st in &batch {
@@ -310,16 +447,141 @@ impl TableBuilder {
     }
 }
 
+/// A TW-PS-H14 table cache and its background builder, which any number of
+/// [`ModelRegistry`]s can share ([`ModelRegistry::with_tables`]). A
+/// station's tables are loaded or built once for all of them: a registry
+/// asking for a station that is already queued, building or built waits on
+/// that one build; a failed build counts as failed in every registry that
+/// asked for it; and every registry sees the tables built for any of them.
+///
+/// A clone shares the same builder. The builder stops, after its current
+/// batch, when the last clone and the last registry using it are dropped.
+#[derive(Clone)]
+pub struct TableService {
+    owner: Arc<ServiceOwner>,
+}
+
+/// Stops the builder once nothing refers to the service any more.
+struct ServiceOwner {
+    builder: Arc<TableBuilder>,
+}
+
+impl Drop for ServiceOwner {
+    fn drop(&mut self) {
+        self.builder.shutdown();
+    }
+}
+
+impl fmt::Debug for TableService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableService")
+            .field("dir", &self.dir())
+            .field("batch", &self.builder().batch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Identity: two handles are equal only when they share one builder.
+impl PartialEq for TableService {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+    }
+}
+
+impl TableService {
+    /// Keeps TW-PS-H14 tables (read from `velocity_dir`) in `cache_dir`,
+    /// building at most `batch` stations at a time in the background (each
+    /// holds ~0.3–0.5 GB while it builds). Errors when the 3-D model cannot
+    /// be read or `params` are unusable.
+    pub fn new(
+        velocity_dir: &Path,
+        cache_dir: impl Into<PathBuf>,
+        params: BuildParams,
+        batch: usize,
+    ) -> Result<Self> {
+        params.validate()?;
+        let cache = qn_velocity::table_cache(velocity_dir, &cache_dir.into(), params)?;
+        Ok(Self::start(cache, batch))
+    }
+
+    /// Builds through `cache` (any velocity grid), at most `batch` stations
+    /// at a time. Errors when the cache's parameters are unusable.
+    pub fn with_cache(cache: TableCache, batch: usize) -> Result<Self> {
+        cache.params().validate()?;
+        Ok(Self::start(cache, batch))
+    }
+
+    fn start(cache: TableCache, batch: usize) -> Self {
+        let batch = batch.max(1);
+        let params = *cache.params();
+        let builder = TableBuilder {
+            cache: cache.with_workers(batch),
+            params,
+            batch,
+            state: Mutex::default(),
+            cv: Condvar::new(),
+            tables: RwLock::new(TableSet::new(BundledModel::TwPsH14_3D.name())),
+        };
+        Self {
+            owner: Arc::new(ServiceOwner {
+                builder: Arc::new(builder),
+            }),
+        }
+    }
+
+    fn builder(&self) -> &Arc<TableBuilder> {
+        &self.owner.builder
+    }
+
+    /// The cache directory.
+    pub fn dir(&self) -> &Path {
+        self.builder().cache.dir()
+    }
+
+    /// The build parameters.
+    pub fn params(&self) -> &BuildParams {
+        &self.builder().params
+    }
+
+    /// How many station builds have started, failed ones included; tables
+    /// loaded from the cache directory are not counted.
+    pub fn builds(&self) -> usize {
+        self.builder().cache.builds()
+    }
+
+    /// The tables ready now, for every registry sharing the service.
+    pub fn snapshot(&self) -> TableSet {
+        self.builder().tables.read().clone()
+    }
+}
+
+/// A registry's share of a [`TableService`]: the stations it asked for, so
+/// its progress counts only those.
+struct RegistryTables {
+    service: TableService,
+    /// Every station this registry asked for, by code, at the position
+    /// asked for.
+    asked: Mutex<HashMap<String, Station3D>>,
+}
+
+impl Drop for RegistryTables {
+    fn drop(&mut self) {
+        self.service.builder().release(self.asked.get_mut().keys());
+    }
+}
+
 /// Velocity models by name, with background 3-D table builds.
 ///
 /// `Send + Sync`: share one (e.g. in an `Arc`) between the GUI and worker
-/// threads. Dropping it stops the background builder after its current
-/// batch.
+/// threads. Several registries can also share one [`TableService`]: each
+/// counts its own stations' progress over the same builds. Dropping a
+/// registry takes the stations only it asked for off the queue; the builder
+/// stops when the last user of its service is dropped.
 pub struct ModelRegistry {
     velocity_dir: PathBuf,
     layered: Mutex<HashMap<ModelId, Arc<LayeredModel>>>,
     terms: Mutex<Option<Arc<StationTerms>>>,
-    builder: Option<Arc<TableBuilder>>,
+    tables: Option<RegistryTables>,
 }
 
 impl fmt::Debug for ModelRegistry {
@@ -328,7 +590,7 @@ impl fmt::Debug for ModelRegistry {
             .field("velocity_dir", &self.velocity_dir)
             .field(
                 "tables",
-                &self.builder.as_ref().map(|b| b.cache.dir().to_owned()),
+                &self.tables.as_ref().map(|t| t.service.dir().to_owned()),
             )
             .finish_non_exhaustive()
     }
@@ -343,39 +605,36 @@ impl ModelRegistry {
             velocity_dir: velocity_dir.into(),
             layered: Mutex::default(),
             terms: Mutex::default(),
-            builder: None,
+            tables: None,
         }
     }
 
     /// A registry that also keeps TW-PS-H14 tables in `cache_dir`, building
     /// at most `batch` stations at a time in the background (each holds
-    /// ~0.3–0.5 GB while it builds). Errors when the 3-D model cannot be
-    /// read or `params` are unusable.
+    /// ~0.3–0.5 GB while it builds), through a [`TableService`] of its own.
+    /// Errors when the 3-D model cannot be read or `params` are unusable.
     pub fn with_table_cache(
         velocity_dir: impl Into<PathBuf>,
         cache_dir: impl Into<PathBuf>,
         params: BuildParams,
         batch: usize,
     ) -> Result<Self> {
-        params.validate()?;
         let velocity_dir = velocity_dir.into();
-        let batch = batch.max(1);
-        let cache =
-            qn_velocity::table_cache(&velocity_dir, &cache_dir.into(), params)?.with_workers(batch);
-        let tables = TableSet::new(BundledModel::TwPsH14_3D.name());
-        Ok(Self {
-            velocity_dir,
-            layered: Mutex::default(),
-            terms: Mutex::default(),
-            builder: Some(Arc::new(TableBuilder {
-                cache,
-                params,
-                batch,
-                state: Mutex::default(),
-                cv: Condvar::new(),
-                tables: RwLock::new(tables),
-            })),
-        })
+        let service = TableService::new(&velocity_dir, cache_dir, params, batch)?;
+        Ok(Self::with_tables(velocity_dir, service))
+    }
+
+    /// A registry reading the bundled models from `velocity_dir` whose 3-D
+    /// tables come from `service`, shared with every other registry made
+    /// with it.
+    pub fn with_tables(velocity_dir: impl Into<PathBuf>, service: TableService) -> Self {
+        Self {
+            tables: Some(RegistryTables {
+                service,
+                asked: Mutex::default(),
+            }),
+            ..Self::new(velocity_dir)
+        }
     }
 
     /// The velocity directory.
@@ -480,110 +739,99 @@ impl ModelRegistry {
         })
     }
 
-    /// The 3-D tables ready now (empty without a table cache).
+    /// The 3-D tables ready now (empty without a table cache). With a
+    /// shared [`TableService`], those built for any registry sharing it.
     pub fn tables_snapshot(&self) -> TableSet {
-        match &self.builder {
-            Some(b) => b.tables.read().clone(),
+        match &self.tables {
+            Some(t) => t.service.snapshot(),
             None => TableSet::new(BundledModel::TwPsH14_3D.name()),
         }
     }
 
     /// Queues 3-D table builds for `stations` (keyed `NET.STA`) and returns
-    /// at once. Stations already asked for at the same position, and those
-    /// outside the model's domain, are not queued again. Returns how many
-    /// were queued; 0 without a table cache.
+    /// at once. Stations this registry already asked for at the same
+    /// position, and those outside the model's domain, are not queued
+    /// again. A station another registry sharing the service has queued, is
+    /// building or has built is not built twice: this registry waits on
+    /// that build, and a failed one is not tried again. Returns how many
+    /// stations this registry newly asked for inside the domain; 0 without
+    /// a table cache.
     pub fn request_tables(&self, stations: &[Station]) -> usize {
-        let Some(b) = &self.builder else { return 0 };
-        let mut s = b.state.lock();
-        let mut queued = 0;
+        self.ask_tables(stations, false)
+    }
+
+    /// Like [`request_tables`](Self::request_tables), and a station of
+    /// `stations` whose build failed at the same position is queued again.
+    /// Returns how many stations were newly asked for or queued again.
+    pub fn retry_tables(&self, stations: &[Station]) -> usize {
+        self.ask_tables(stations, true)
+    }
+
+    fn ask_tables(&self, stations: &[Station], retry: bool) -> usize {
+        let Some(t) = &self.tables else { return 0 };
+        let b = t.service.builder();
+        let mut asked = t.asked.lock();
+        let mut fresh = Vec::new();
+        let mut again = Vec::new();
+        let mut adopted = Vec::new();
         for st in stations {
             if !(st.lat.is_finite() && st.lon.is_finite() && st.elev_m.is_finite()) {
                 continue;
             }
             let s3 = Station3D::new(receiver_id(&st.id), st.lat, st.lon, st.elev_km());
-            if s.requested.get(&s3.code) == Some(&s3) {
-                continue;
+            let known = asked.get(&s3.code) == Some(&s3);
+            if !known && asked.insert(s3.code.clone(), s3.clone()).is_none() {
+                adopted.push(s3.code.clone());
             }
-            s.requested.insert(s3.code.clone(), s3.clone());
-            s.failed.remove(&s3.code);
             if !b.inside(&s3) {
-                s.outside.insert(s3.code);
                 continue;
             }
-            s.outside.remove(&s3.code);
-            s.queue.retain(|q| q.code != s3.code);
-            s.queue.push_back(s3);
-            queued += 1;
-        }
-        if queued > 0 && !s.running && !s.shutdown {
-            let worker = b.clone();
-            match std::thread::Builder::new()
-                .name("qn-tt3d".into())
-                .spawn(move || worker.work())
-            {
-                Ok(_) => s.running = true,
-                Err(e) => log::warn!("tt3d: no builder thread ({e}); 1-D only"),
+            if !known {
+                fresh.push(s3);
+            } else if retry {
+                again.push(s3);
             }
         }
-        b.cv.notify_all();
-        queued
+        if !adopted.is_empty() {
+            b.adopt(&adopted);
+        }
+        if !fresh.is_empty() {
+            b.request(&fresh, retry);
+        }
+        let retried = if again.is_empty() {
+            0
+        } else {
+            b.request(&again, true)
+        };
+        fresh.len() + retried
     }
 
-    /// How far the background builds are.
+    /// How far the background builds of the stations this registry asked
+    /// for are.
     pub fn table_progress(&self) -> TableProgress {
-        let Some(b) = &self.builder else {
+        let Some(t) = &self.tables else {
             return TableProgress::default();
         };
-        let s = b.state.lock();
-        let tables = b.tables.read();
-        let inside: Vec<&String> = s
-            .requested
-            .keys()
-            .filter(|k| !s.outside.contains(*k))
-            .collect();
-        let ready = inside.iter().filter(|k| tables.has(k)).count();
-        TableProgress {
-            requested: inside.len(),
-            ready,
-            pending: s.queue.len() + s.building.len(),
-            building: s.building.len(),
-            failed: s.failed.len(),
-            outside: s.outside.len(),
-        }
+        let asked = t.asked.lock();
+        t.service.builder().progress(&asked)
     }
 
-    /// Blocks until no build is waiting or running, or `timeout` passes.
-    /// Returns whether the builds are idle.
+    /// Blocks until the builder has nothing waiting or running (for any
+    /// registry sharing it), or `timeout` passes. Returns whether the
+    /// builds are idle.
     pub fn wait_for_tables(&self, timeout: Duration) -> bool {
-        let Some(b) = &self.builder else { return true };
-        let deadline = Instant::now() + timeout;
-        let mut s = b.state.lock();
-        while !(s.queue.is_empty() && s.building.is_empty()) {
-            if !s.running {
-                return false;
-            }
-            if b.cv.wait_until(&mut s, deadline).timed_out() {
-                return s.queue.is_empty() && s.building.is_empty();
-            }
+        match &self.tables {
+            Some(t) => t.service.builder().wait(timeout),
+            None => true,
         }
-        true
     }
 
-    /// Stops the background builder after its current batch; queued
-    /// stations are dropped.
+    /// Stops the background builder after its current batch, for every
+    /// registry sharing it; queued stations are dropped.
     pub fn shutdown(&self) {
-        if let Some(b) = &self.builder {
-            let mut s = b.state.lock();
-            s.shutdown = true;
-            s.queue.clear();
-            b.cv.notify_all();
+        if let Some(t) = &self.tables {
+            t.service.builder().shutdown();
         }
-    }
-}
-
-impl Drop for ModelRegistry {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 

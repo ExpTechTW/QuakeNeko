@@ -3743,6 +3743,80 @@ fn manual_engine_sees_coordinates_learned_by_live_engine() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// D24: the live and manual engines each opened a table cache of their own
+/// on the same `tt-cache` directory, so both could build the same station's
+/// 3-D tables at once, writing one `.tmp` file. Every engine now builds
+/// through the shared state's one table service: two windows showing the
+/// same station, loaded at once, queue it once, build it once, and each
+/// reports the progress of its own stations.
+#[test]
+fn two_engines_queue_a_station_table_once() {
+    let nslc = Nslc::new("XQ", "QNTT", "00", "HHZ");
+    let t0 = 1_700_000_000.0;
+    let now = t0 + 600.0;
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    // Coordinates another engine learned, inside the small domain below.
+    shared
+        .stations
+        .record([&qn_core::Station::new("XQ", "QNTT", 23.75, 121.0, 100.0)]);
+    let dir = temp_store_dir("tables");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("qntt.mseed");
+    std::fs::write(
+        &file,
+        encode_traces(&[trace_covering(&nslc, t0, t0 + 60.0, 20.0)]),
+    )
+    .expect("write the file");
+    let config = EngineConfig {
+        shared: Some(Arc::clone(&shared)),
+        offline: true,
+        data_dir: Some(dir.clone()),
+        auto_build_tables3d: true,
+        // A small domain: a build takes a moment.
+        table_params: qn_velocity::BuildParams {
+            domain: qn_velocity::Domain {
+                lat_min: 23.5,
+                lat_max: 24.0,
+                lon_min: 120.8,
+                lon_max: 121.2,
+                max_depth: 40.0,
+                margin: 10.0,
+            },
+            march_h: 2.0,
+        },
+        ..test_config()
+    };
+    let engines: Vec<_> = (0..2)
+        .map(|_| Engine::spawn(config.clone(), clock(now)))
+        .collect();
+    let events: Vec<_> = engines.iter().map(|eng| eng.events()).collect();
+    for eng in &engines {
+        eng.send(EngineCommand::LoadMseed {
+            paths: vec![file.clone()],
+            append: false,
+        })
+        .unwrap();
+    }
+    for (i, rx) in events.iter().enumerate() {
+        let ready = recv_matching(rx, Duration::from_secs(120), |ev| {
+            matches!(ev, EngineEvent::EventChanged(view)
+                if view.tables.requested == 1
+                    && view.tables.ready == 1
+                    && view.tables.pending == 0
+                    && view.tables.failed == 0)
+        });
+        assert!(ready.is_some(), "engine {i} reports its station's table");
+    }
+    assert_eq!(shared.tables.service_count(), 1, "one service for both");
+    assert_eq!(shared.tables.builds(), 1, "the station was built once");
+    assert!(dir.join("tt-cache").join("XQ.QNTT.tt3d").is_file());
+
+    for eng in engines {
+        eng.shutdown();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// D19: the global catalogue used to reach the live engine only, and an
 /// offline engine asked to rebuild would have dropped its dataset's
 /// stations. The desktop shell now sends `ApplyGlobalCatalog` to every

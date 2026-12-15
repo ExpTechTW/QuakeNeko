@@ -4,23 +4,24 @@ use std::path::{Path, PathBuf};
 
 use qn_core::{Station, StationId};
 use qn_pipeline::models::ModelRegistry;
-use qn_velocity::BuildParams;
 
 use crate::event::MessageView;
 
 use super::{Actor, error_text, table_view, velocity_dir};
 
 impl Actor {
+    /// Opens this engine's table registry over the process's table service
+    /// for its cache directory (docs/STATE.md P16): every engine asking for
+    /// the same tables shares one build of each station.
     fn ensure_tables_registry(&mut self) -> Result<(), qn_pipeline::PipelineError> {
         if self.tables.is_none() {
-            let dir = table_cache_dir(self.cfg.data_dir.as_deref());
-            let registry = ModelRegistry::with_table_cache(
-                velocity_dir(self.cfg.data_dir.as_deref()),
-                dir,
-                BuildParams::default(),
-                1,
+            let velocity = velocity_dir(self.cfg.data_dir.as_deref());
+            let service = self.table_registry.open(
+                &velocity,
+                &table_cache_dir(self.cfg.data_dir.as_deref()),
+                self.cfg.table_params,
             )?;
-            self.tables = Some(registry);
+            self.tables = Some(ModelRegistry::with_tables(velocity, service));
         }
         Ok(())
     }
@@ -74,7 +75,8 @@ impl Actor {
         let Some(registry) = self.tables.as_ref() else {
             return;
         };
-        let queued = registry.request_tables(&stations);
+        // Asked for explicitly: a station whose build failed is tried again.
+        let queued = registry.retry_tables(&stations);
         let progress = table_view(registry.table_progress());
         self.session.set_tables(progress);
         self.session

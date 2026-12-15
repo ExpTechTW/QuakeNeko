@@ -118,6 +118,7 @@ fn builds_in_background_and_reuses_the_cache() {
 fn shared_types_are_send_and_sync() {
     fn check<T: Send + Sync>() {}
     check::<ModelRegistry>();
+    check::<qn_pipeline::models::TableService>();
     check::<qn_pipeline::models::ResolvedModel>();
     check::<qn_pipeline::stations::StationIndex>();
     check::<qn_pipeline::assoc::AssocGrid>();

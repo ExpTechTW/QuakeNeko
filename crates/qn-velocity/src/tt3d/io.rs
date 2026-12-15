@@ -276,6 +276,8 @@ pub struct TableCache {
     params: BuildParams,
     workers: usize,
     state: Mutex<CacheState>,
+    /// Station builds started, successful or not (loads are not counted).
+    builds: AtomicUsize,
 }
 
 impl TableCache {
@@ -290,6 +292,7 @@ impl TableCache {
             params,
             workers: (cores / 2).max(1),
             state: Mutex::default(),
+            builds: AtomicUsize::new(0),
         }
     }
 
@@ -312,6 +315,20 @@ impl TableCache {
     /// The file a station's tables are kept in.
     pub fn path_for(&self, code: &str) -> PathBuf {
         self.dir.join(format!("{code}.tt3d"))
+    }
+
+    /// How many station builds [`ensure`](Self::ensure) has started, failed
+    /// ones included. Tables loaded from the directory are not counted.
+    pub fn builds(&self) -> usize {
+        self.builds.load(Ordering::Relaxed)
+    }
+
+    /// Forgets that `code`'s build failed, so the next
+    /// [`ensure`](Self::ensure) asking for it tries again. Returns whether a
+    /// failure was remembered. Blocks while an `ensure` runs.
+    pub fn forget_failure(&self, code: &str) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.failed.remove(code).is_some()
     }
 
     /// Makes sure every station given has tables, loading them from the
@@ -380,6 +397,7 @@ impl TableCache {
             let done = AtomicUsize::new(0);
             let total = build.len();
             let run = |st: &Station3D| {
+                self.builds.fetch_add(1, Ordering::Relaxed);
                 let r = build_station(&self.model, st, &self.params);
                 if let Ok(t) = &r {
                     // Not saved is only rebuilt next start; the tables are good.
