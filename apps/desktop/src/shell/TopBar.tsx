@@ -30,6 +30,7 @@ import type {
   HistorySourceCatalog,
   Station,
 } from "@/engine/client.ts"
+import { stationId, stationNslcs } from "@/engine/nslc.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import {
   historyFallbacksOf,
@@ -1019,18 +1020,8 @@ function writeHistorySelection(keys: string[]): void {
   }
 }
 
-function stationCodeOf(st: Station): string {
-  return `${st.id.net}.${st.id.sta}`
-}
-
 function historyStationKey(sourceId: string, st: Station): string {
-  return `${sourceId}|${stationCodeOf(st)}`
-}
-
-function stationChannelNslcs(st: Station): string[] {
-  return st.channels.map(
-    (ch) => `${st.id.net}.${st.id.sta}.${ch.loc}.${ch.cha}`
-  )
+  return `${sourceId}|${stationId(st)}`
 }
 
 function buildHistoryTargets(
@@ -1046,12 +1037,12 @@ function buildHistoryTargets(
     const inCatalog = new Set<string>()
     if (cat) {
       for (const st of cat.stations) {
-        const code = stationCodeOf(st)
+        const code = stationId(st)
         inCatalog.add(code)
         if (!selected.has(historyStationKey(src.id, st))) {
           continue
         }
-        for (const nslc of stationChannelNslcs(st)) {
+        for (const nslc of stationNslcs(st)) {
           if (!claimedChannels.has(nslc)) {
             claimedChannels.add(nslc)
             channels.push(nslc)
@@ -1236,13 +1227,13 @@ function HistoryQueryBar({
         const existing = next.get(item.id)
         const byCode = new Map<string, Station>()
         for (const st of existing?.stations ?? []) {
-          byCode.set(stationCodeOf(st), st)
+          byCode.set(stationId(st), st)
         }
         for (const st of item.stations) {
-          byCode.set(stationCodeOf(st), st)
+          byCode.set(stationId(st), st)
         }
         const list = [...byCode.values()].sort((a, b) =>
-          stationCodeOf(a).localeCompare(stationCodeOf(b))
+          stationId(a).localeCompare(stationId(b))
         )
         next.set(item.id, {
           id: item.id,
@@ -1706,7 +1697,7 @@ function HistoryQueryBar({
                                     />
                                     <span className="min-w-0 flex-1 truncate">
                                       <span className="font-mono font-medium text-foreground">
-                                        {stationCodeOf(st)}
+                                        {stationId(st)}
                                       </span>
                                       {st.name ? (
                                         <span className="ml-1 text-[10px] text-muted-foreground">

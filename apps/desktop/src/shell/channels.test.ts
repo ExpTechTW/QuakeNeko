@@ -16,11 +16,13 @@ import {
   filterStations,
   instrumentsOf,
   networksOf,
+  preferredChannelsForStation,
   sameChannelSet,
   selectChannels,
   shownStationsOf,
   sourcesOf,
   threeComponentsOf,
+  verticalChannelsOf,
   verticalsOf,
 } from "./channels.ts"
 
@@ -284,4 +286,33 @@ it("groups stations by top-level source and scopes each source to its streams", 
     ["TAO1", ["EHZ"]],
   ])
   expect(sourcesOf([nacb, tato], [])).toEqual([])
+})
+
+it("prefers seismic channels when subscribing a whole station", () => {
+  expect(
+    preferredChannelsForStation([
+      "TW.NACB..BHZ",
+      "TW.NACB..LDO",
+      "TW.NACB.00.hnz",
+      "TW.NACB..EHZ",
+      "TW.NACB..SLN",
+      "TW.NACB..BHZX",
+      "TW.NACB..VMZ",
+    ])
+  ).toEqual(["TW.NACB..BHZ", "TW.NACB.00.hnz", "TW.NACB..EHZ", "TW.NACB..SLN"])
+  const other = ["TW.NACB..LDO", "TW.NACB..VMZ"]
+  const kept = preferredChannelsForStation(other)
+  expect(kept).toEqual(other)
+  expect(kept).not.toBe(other)
+  expect(preferredChannelsForStation([])).toEqual([])
+})
+
+it("keeps every channel ending in Z, else the first channel", () => {
+  expect(
+    verticalChannelsOf(["TW.NACB..BHE", "TW.NACB..BHZ", "TW.NACB.00.hhz"])
+  ).toEqual(["TW.NACB..BHZ", "TW.NACB.00.hhz"])
+  expect(verticalChannelsOf(["TW.YHNB..BH1", "TW.YHNB..BH2"])).toEqual([
+    "TW.YHNB..BH1",
+  ])
+  expect(verticalChannelsOf([])).toEqual([])
 })

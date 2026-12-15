@@ -28,6 +28,7 @@ import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { AvailableServerStation } from "@/engine/client.ts"
+import { netStaKey } from "@/engine/nslc.ts"
 import {
   addSavedSubscriptions,
   removeSavedSubscriptions,
@@ -36,6 +37,7 @@ import { fill } from "@/i18n/index.ts"
 import { mapStyle, type MapTheme } from "@/map/style.ts"
 import { useActions, useEngine, useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
+import { preferredChannelsForStation, verticalChannelsOf } from "./channels.ts"
 
 const SOURCE_ID = "server-picker-stations"
 const HIT_LAYERS = ["server-picker-selected", "server-picker-available"]
@@ -49,28 +51,6 @@ const JAPAN_BOUNDS: [[number, number], [number, number]] = [
   [128.0, 29.5],
   [146.5, 43.0],
 ]
-
-function stationKey(st: Pick<AvailableServerStation, "net" | "sta">): string {
-  return `${st.net}.${st.sta}`
-}
-
-/** Prefer broadband / short-period seismic channels when subscribing a whole station. */
-export function preferredChannelsForStation(channels: readonly string[]): string[] {
-  const seismic = channels.filter((nslc) => {
-    const cha = (nslc.split(".")[3] ?? "").toUpperCase()
-    return (
-      cha.length === 3 &&
-      (cha[0] === "B" || cha[0] === "H" || cha[0] === "E" || cha[0] === "S") &&
-      (cha[1] === "H" || cha[1] === "L" || cha[1] === "N")
-    )
-  })
-  return seismic.length > 0 ? seismic : [...channels]
-}
-
-function verticalChannelsOf(channels: readonly string[]): string[] {
-  const zs = channels.filter((n) => n.toUpperCase().endsWith("Z"))
-  return zs.length > 0 ? zs : channels.slice(0, 1)
-}
 
 function useMapTheme(): MapTheme {
   const { theme } = useTheme()
@@ -140,7 +120,7 @@ function toGeoJson(
     if (st.lat === null || st.lon === null) {
       continue
     }
-    const key = stationKey(st)
+    const key = netStaKey(st)
     features.push({
       type: "Feature",
       geometry: { type: "Point", coordinates: [st.lon, st.lat] },
@@ -510,7 +490,7 @@ export function ServerStationsModal({
         const sub = new Set<string>()
         for (const st of list) {
           if (st.subscribed) {
-            sub.add(stationKey(st))
+            sub.add(netStaKey(st))
           }
         }
         setInitialSelected(sub)
@@ -532,7 +512,7 @@ export function ServerStationsModal({
   const byKey = useMemo(() => {
     const map = new Map<string, AvailableServerStation>()
     for (const st of stations) {
-      map.set(stationKey(st), st)
+      map.set(netStaKey(st), st)
     }
     return map
   }, [stations])
@@ -540,7 +520,7 @@ export function ServerStationsModal({
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
     return stations.filter((st) => {
-      const key = stationKey(st)
+      const key = netStaKey(st)
       const isSub = draftSelected.has(key)
       if (filterMode === "subscribed" && !isSub) {
         return false
@@ -573,7 +553,7 @@ export function ServerStationsModal({
     return Array.from(map.entries()).map(([net, list]) => {
       let subCount = 0
       for (const st of list) {
-        if (draftSelected.has(stationKey(st))) {
+        if (draftSelected.has(netStaKey(st))) {
           subCount += 1
         }
       }
@@ -879,7 +859,7 @@ export function ServerStationsModal({
                               {isOpen && visibleList.length > 0 ? (
                                 <div className="grid grid-cols-1 gap-px bg-border/30 sm:grid-cols-2">
                                   {visibleList.map((st) => {
-                                    const key = stationKey(st)
+                                    const key = netStaKey(st)
                                     const checked = draftSelected.has(key)
                                     const located =
                                       st.lat !== null && st.lon !== null

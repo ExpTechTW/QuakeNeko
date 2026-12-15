@@ -11,6 +11,7 @@ import type {
   SavedEvent,
   Station,
 } from "./client.ts"
+import { liveChannelKey } from "./nslc.ts"
 
 export interface NtpStatus {
   server: string
@@ -75,15 +76,6 @@ export const initialSession: SessionState = {
 }
 
 const LIVE_CHANNEL_GRACE_S = 180
-
-function normChannelLoc(raw: string): string {
-  const trimmed = raw.trim()
-  return trimmed === "--" || trimmed === "??" ? "" : trimmed.toUpperCase()
-}
-
-export function liveChannelKey(nslc: Nslc): string {
-  return `${nslc.net.trim().toUpperCase()}.${nslc.sta.trim().toUpperCase()}.${normChannelLoc(nslc.loc)}.${nslc.cha.trim().toUpperCase()}`
-}
 
 function sameStringSet(
   a: ReadonlySet<string> | null,

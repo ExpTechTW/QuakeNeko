@@ -2,11 +2,11 @@ import {
   taiwanBhzRows,
   type AutoEventItem,
   type EventCommand,
-  type Nslc,
   type RowKind,
   type TimeWindow,
   type WaveFilter,
 } from "@/engine/client.ts"
+import { nslcKey, toNslc } from "@/engine/nslc.ts"
 import { markSeen, readSeen, type AutoSeen } from "@/monitor/unread.ts"
 import {
   DEFAULT_SPECTRO_DB,
@@ -17,6 +17,9 @@ import {
   type SpectroDbRange,
   type SpectroPalette,
 } from "@/wave/spectro.ts"
+
+// The NSLC helpers live in `engine/nslc.ts`; re-exported for existing importers.
+export { nslcKey, stationOf, toNslc } from "@/engine/nslc.ts"
 
 /**
  * All page state that is not engine output, in one store (docs/DESIGN.md,
@@ -217,30 +220,6 @@ export const DEFAULT_LAST_FILTER: WaveFilter = {
   kind: "bandpass",
   low_hz: 1,
   high_hz: 10,
-}
-
-/** `NET.STA.LOC.CHA`; an empty location gives two dots in a row. */
-export function nslcKey(nslc: Nslc): string {
-  return `${nslc.net}.${nslc.sta}.${nslc.loc}.${nslc.cha}`
-}
-
-/** Inverse of `nslcKey`. A `--` location reads as empty. */
-export function toNslc(key: string): Nslc | null {
-  const parts = key.split(".")
-  if (parts.length !== 4) {
-    return null
-  }
-  const [net = "", sta = "", loc = "", cha = ""] = parts
-  if (sta === "" || cha === "") {
-    return null
-  }
-  return { net, sta, loc: loc === "--" ? "" : loc, cha }
-}
-
-/** `NET.STA` of an NSLC key. */
-export function stationOf(key: string): string {
-  const parts = key.split(".")
-  return `${parts[0] ?? ""}.${parts[1] ?? ""}`
 }
 
 export function defaultRows(): WaveRow[] {

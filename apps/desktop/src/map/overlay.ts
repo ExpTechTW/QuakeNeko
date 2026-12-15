@@ -6,8 +6,12 @@ import type {
   Station,
   WorkspaceEvent,
 } from "@/engine/client.ts"
-import { instrumentsOf, stationId, verticalsOf } from "@/shell/channels.ts"
-import { stationOf } from "@/state/workspace.ts"
+import { stationId, stationOf } from "@/engine/nslc.ts"
+import { instrumentsOf } from "@/shell/channels.ts"
+
+// `stationClickChannels` lives in `shell/channels.ts`; re-exported for existing
+// importers.
+export { stationClickChannels } from "@/shell/channels.ts"
 
 type Point = [number, number]
 type Ring = Point[]
@@ -176,19 +180,6 @@ export function stationCollection(
     type: "FeatureCollection",
     features,
   }
-}
-
-/**
- * The channels a click on a station toggles: its vertical channel, else the
- * first channel it has, so every station with channels does something.
- */
-export function stationClickChannels(station: Station): string[] {
-  const verticals = verticalsOf(station)
-  if (verticals.length > 0) {
-    return verticals
-  }
-  const first = instrumentsOf(station)[0]?.components[0]?.nslc
-  return first ? [first] : []
 }
 
 /** Hover text: `TW.NACB`, the name, and instruments as `BH ZNE · HH ZNE`. */

@@ -1,5 +1,6 @@
 import type { EventView, RowKind, Station } from "@/engine/client.ts"
 import type { Row } from "@/engine/frame.ts"
+import { normLoc } from "@/engine/nslc.ts"
 import { stationOf, type WaveRow } from "@/state/workspace.ts"
 import type { CoverageCaption } from "./interact.ts"
 
@@ -381,11 +382,6 @@ export const CHANNEL_STATUS_META: Record<
 }
 
 export const MIN_AI_PICK_RATE_HZ = 20
-
-function normLoc(raw: string): string {
-  const trimmed = raw.trim()
-  return trimmed === "--" || trimmed === "??" ? "" : trimmed.toUpperCase()
-}
 
 function channelHasResponse(ch: Station["channels"][number]): boolean {
   return (

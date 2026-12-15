@@ -3,6 +3,8 @@
  * Winston Wave Server, Earthworm WaveServerV) persisted in localStorage.
  */
 
+import { normalizeNslcKey } from "./nslc.ts"
+
 export type SourceProtocol = "seedlink" | "fdsn" | "winston" | "earthworm"
 
 export const SOURCE_PROTOCOLS: readonly SourceProtocol[] = [
@@ -560,19 +562,6 @@ export function historyFallbacksOf(
   return out
 }
 
-function normalizeSubscriptionKey(raw: string): string | null {
-  const parts = raw.trim().split(".")
-  if (parts.length !== 4) {
-    return null
-  }
-  const [net = "", sta = "", loc = "", cha = ""] = parts
-  if (sta === "" || cha === "") {
-    return null
-  }
-  const normLoc = loc === "--" ? "" : loc
-  return `${net}.${sta}.${normLoc}.${cha}`
-}
-
 /**
  * Reads user-added live channel subscriptions persisted in localStorage.
  * Returns `null` when the key has never been written yet (allowing one-time
@@ -597,7 +586,7 @@ export function readSavedSubscriptions(
     const set = new Set<string>()
     for (const item of parsed) {
       if (typeof item === "string") {
-        const key = normalizeSubscriptionKey(item)
+        const key = normalizeNslcKey(item)
         if (key) {
           set.add(key)
         }
@@ -618,7 +607,7 @@ export function writeSavedSubscriptions(
   }
   const set = new Set<string>()
   for (const item of nslcs) {
-    const key = normalizeSubscriptionKey(item)
+    const key = normalizeNslcKey(item)
     if (key) {
       set.add(key)
     }
@@ -636,7 +625,7 @@ export function addSavedSubscriptions(
 ): string[] {
   const cur = new Set(readSavedSubscriptions(storage) ?? [])
   for (const item of nslcs) {
-    const key = normalizeSubscriptionKey(item)
+    const key = normalizeNslcKey(item)
     if (key) {
       cur.add(key)
     }
@@ -656,7 +645,7 @@ export function removeSavedSubscriptions(
   }
   const drop = new Set<string>()
   for (const item of nslcs) {
-    const key = normalizeSubscriptionKey(item)
+    const key = normalizeNslcKey(item)
     if (key) {
       drop.add(key)
     }
@@ -693,7 +682,7 @@ export function inferSubscriptionsFromRows(
   }
   const out = new Set<string>()
   for (const raw of rowNslcs) {
-    const key = normalizeSubscriptionKey(raw)
+    const key = normalizeNslcKey(raw)
     if (!key) {
       continue
     }
@@ -705,7 +694,7 @@ export function inferSubscriptionsFromRows(
     const band = cha.slice(0, 2).toUpperCase()
     let matchedAny = false
     for (const chRaw of st.channels) {
-      const chKey = normalizeSubscriptionKey(chRaw)
+      const chKey = normalizeNslcKey(chRaw)
       if (!chKey) {
         continue
       }
@@ -717,7 +706,7 @@ export function inferSubscriptionsFromRows(
     }
     if (!matchedAny) {
       for (const chRaw of st.channels) {
-        const chKey = normalizeSubscriptionKey(chRaw)
+        const chKey = normalizeNslcKey(chRaw)
         if (chKey === key) {
           out.add(chKey)
         }

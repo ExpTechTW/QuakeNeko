@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core"
 
 import type { Frame } from "./frame.ts"
+import { nslcKey, stationKey } from "./nslc.ts"
 import type {
   DataSourceConfig,
   HistorySourceOption,
@@ -1839,13 +1840,13 @@ export class MockEngine implements EngineClient {
   private apply(ws: Workspace, cmd: EventCommand): EventView {
     switch (cmd.type) {
       case "place_pick": {
-        const nslc = nslcText(cmd.nslc)
-        const station = stationOf(nslc)
+        const nslc = nslcKey(cmd.nslc)
+        const station = stationKey(nslc)
         const existing = ws.picks.find(
           (pick) =>
             pick.event_id === ws.currentId &&
             pick.phase === cmd.phase &&
-            stationOf(pick.nslc) === station
+            stationKey(pick.nslc) === station
         )
         if (existing) {
           setPick(ws, existing.id, { nslc, time: cmd.time, ...MANUAL })
@@ -1884,7 +1885,7 @@ export class MockEngine implements EngineClient {
           return this.render(ws, noSuchPick())
         }
         if (pick.event_id !== null) {
-          release(ws, pick.event_id, stationOf(pick.nslc), cmd.phase, pick.id)
+          release(ws, pick.event_id, stationKey(pick.nslc), cmd.phase, pick.id)
         }
         setPick(ws, pick.id, { phase: cmd.phase })
         this.touch(pick.event_id)
@@ -1905,7 +1906,7 @@ export class MockEngine implements EngineClient {
           return this.render(ws, noSuchPick())
         }
         if (pick.event_id !== ws.currentId) {
-          release(ws, ws.currentId, stationOf(pick.nslc), pick.phase, pick.id)
+          release(ws, ws.currentId, stationKey(pick.nslc), pick.phase, pick.id)
           setPick(ws, pick.id, { event_id: ws.currentId })
           this.touch(pick.event_id)
           this.touch(ws.currentId)
@@ -2428,9 +2429,7 @@ export function currentEventItem(
         : null,
     quality: located && origin.quality !== "" ? origin.quality : null,
     n_picks: view.picks.length,
-    n_stations: new Set(
-      view.picks.map((pick) => pick.nslc.split(".").slice(0, 2).join("."))
-    ).size,
+    n_stations: new Set(view.picks.map((pick) => stationKey(pick.nslc))).size,
     located,
     origin_stale: view.origin_stale,
     dirty: view.dirty,
@@ -2509,15 +2508,6 @@ function currentIdOf(view: Partial<EventView>): string {
   return listed[0]?.id ?? "current"
 }
 
-function nslcText(nslc: Nslc): string {
-  return `${nslc.net}.${nslc.sta}.${nslc.loc}.${nslc.cha}`
-}
-
-/** `NET.STA` of an NSLC string. */
-function stationOf(nslc: string): string {
-  return nslc.split(".").slice(0, 2).join(".")
-}
-
 function findPick(ws: Workspace, id: string): PickItem | null {
   return ws.picks.find((pick) => pick.id === id) ?? null
 }
@@ -2543,7 +2533,7 @@ function release(
     pick.id !== keep &&
     pick.event_id === eventId &&
     pick.phase === phase &&
-    stationOf(pick.nslc) === station
+    stationKey(pick.nslc) === station
       ? { ...pick, event_id: null }
       : pick
   )
@@ -2772,7 +2762,7 @@ function refreshedItem(
     ...item,
     time: item.located || times.length === 0 ? item.time : Math.min(...times),
     n_picks: picks.length,
-    n_stations: new Set(picks.map((pick) => stationOf(pick.nslc))).size,
+    n_stations: new Set(picks.map((pick) => stationKey(pick.nslc))).size,
     ...(detail
       ? {
           dirty: detail.dirty,

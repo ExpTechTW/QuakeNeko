@@ -7,7 +7,6 @@ import {
   localClock,
   localStamp,
   originTime,
-  parseNslc,
   preferredMagnitude,
   qualityText,
   signed,
@@ -71,36 +70,6 @@ it("stamps known UTC epochs, including a leap day", () => {
   expect(utcStamp(0)).toBe("1970-01-01 00:00:00.000 UTC")
   expect(utcStamp(1_709_164_800)).toBe("2024-02-29 00:00:00.000 UTC")
   expect(utcStamp(1_794_145_828.031)).toBe("2026-11-08 13:50:28.031 UTC")
-})
-
-it("parses a dotted NSLC, including an empty location", () => {
-  expect(parseNslc("TW.NACB..BHZ")).toEqual({
-    net: "TW",
-    sta: "NACB",
-    loc: "",
-    cha: "BHZ",
-  })
-  expect(parseNslc("IU.TATO.00.BHZ")).toEqual({
-    net: "IU",
-    sta: "TATO",
-    loc: "00",
-    cha: "BHZ",
-  })
-  expect(parseNslc("TW.NACB.--.BHZ")).toEqual({
-    net: "TW",
-    sta: "NACB",
-    loc: "",
-    cha: "BHZ",
-  })
-  expect(parseNslc("  TW.NACB..BHN  ")).toEqual({
-    net: "TW",
-    sta: "NACB",
-    loc: "",
-    cha: "BHN",
-  })
-  expect(parseNslc("TW.NACB.BHZ")).toBeNull()
-  expect(parseNslc("TW..00.BHZ")).toBeNull()
-  expect(parseNslc("")).toBeNull()
 })
 
 it("formats a local clock to the hundredth of a second", () => {

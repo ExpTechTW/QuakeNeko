@@ -1,4 +1,5 @@
-import type { Nslc } from "@/engine/client.ts"
+// `stationKey` lives in `engine/nslc.ts`; re-exported for existing importers.
+export { stationKey } from "@/engine/nslc.ts"
 
 const DASH = "\u2014"
 const MINUS = "\u2212"
@@ -49,22 +50,6 @@ export function signed(value: number | null, digits: number): string {
   }
   const text = Math.abs(value).toFixed(digits)
   return value < 0 ? `${MINUS}${text}` : `+${text}`
-}
-
-/** `NET.STA.LOC.CHA`. An empty or `--` location becomes `""`. */
-export function parseNslc(text: string): Nslc | null {
-  const parts = text.trim().split(".")
-  if (parts.length !== 4) {
-    return null
-  }
-  const net = parts[0]?.trim() ?? ""
-  const sta = parts[1]?.trim() ?? ""
-  const loc = parts[2]?.trim() ?? ""
-  const cha = parts[3]?.trim() ?? ""
-  if (sta === "" || cha === "") {
-    return null
-  }
-  return { net, sta, loc: loc === "--" ? "" : loc, cha }
 }
 
 function pad(n: number, width: number): string {
@@ -121,12 +106,6 @@ export function clockMs(epoch: number | null, offsetSeconds: number): string {
     return DASH
   }
   return `${pad(parts.hh, 2)}:${pad(parts.mm, 2)}:${pad(parts.ss, 2)}.${pad(parts.frac, 3)}`
-}
-
-/** `NET.STA` of a dotted NSLC (the whole text when it has no dot). */
-export function stationKey(nslc: string): string {
-  const parts = nslc.split(".")
-  return parts.length < 2 ? nslc : `${parts[0]}.${parts[1]}`
 }
 
 /** The station code (`STA`) of a dotted NSLC. */

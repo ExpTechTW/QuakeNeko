@@ -1,5 +1,9 @@
 import type { SourceStatusView, Station } from "@/engine/client.ts"
-import { nslcKey, type WaveRow } from "@/state/workspace.ts"
+import { nslcKey, stationId } from "@/engine/nslc.ts"
+import type { WaveRow } from "@/state/workspace.ts"
+
+// `stationId` lives in `engine/nslc.ts`; re-exported for existing importers.
+export { stationId }
 
 export interface Component {
   /** The last letter of the channel code: Z, N, E, 1, 2… */
@@ -21,10 +25,6 @@ const COMPONENT_ORDER = ["Z", "N", "E", "1", "2", "3"]
 function componentRank(code: string): number {
   const index = COMPONENT_ORDER.indexOf(code)
   return index < 0 ? COMPONENT_ORDER.length : index
-}
-
-export function stationId(station: Station): string {
-  return `${station.id.net}.${station.id.sta}`
 }
 
 /** Instruments in the order the station lists them; components Z N E 1 2 first. */
@@ -71,6 +71,40 @@ export function verticalsOf(station: Station): string[] {
     }
   }
   return []
+}
+
+/**
+ * The channels a click on a station toggles: its vertical channel, else the
+ * first channel it has, so every station with channels does something.
+ */
+export function stationClickChannels(station: Station): string[] {
+  const verticals = verticalsOf(station)
+  if (verticals.length > 0) {
+    return verticals
+  }
+  const first = instrumentsOf(station)[0]?.components[0]?.nslc
+  return first ? [first] : []
+}
+
+/** Prefer broadband / short-period seismic channels when subscribing a whole station. */
+export function preferredChannelsForStation(
+  channels: readonly string[]
+): string[] {
+  const seismic = channels.filter((nslc) => {
+    const cha = (nslc.split(".")[3] ?? "").toUpperCase()
+    return (
+      cha.length === 3 &&
+      (cha[0] === "B" || cha[0] === "H" || cha[0] === "E" || cha[0] === "S") &&
+      (cha[1] === "H" || cha[1] === "L" || cha[1] === "N")
+    )
+  })
+  return seismic.length > 0 ? seismic : [...channels]
+}
+
+/** Every channel key ending in `Z` (any case), else the first channel. */
+export function verticalChannelsOf(channels: readonly string[]): string[] {
+  const zs = channels.filter((n) => n.toUpperCase().endsWith("Z"))
+  return zs.length > 0 ? zs : channels.slice(0, 1)
 }
 
 /** Every component of the first instrument. */
