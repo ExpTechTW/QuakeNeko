@@ -1,0 +1,38 @@
+//! The QuakeNeko settings store: one SQLite database (docs/STATE.md, section 3.3).
+//!
+//! - **Opening.** [`Store::open`] sets WAL and the other pragmas, migrates the
+//!   table layout by `PRAGMA user_version` from `migrations/*.sql` (after a
+//!   `VACUUM INTO` backup), opens a file from a newer build read-only, and
+//!   renames a corrupt file before starting fresh. [`Store::in_memory`] is for
+//!   check modes and tests.
+//! - **Connections.** One writer behind a mutex ([`Store::write`], one
+//!   transaction per call) and a pool of read-only connections ([`Store::read`]).
+//! - **Changes.** [`Store::subscribe`] receives a [`StoreChange`] after every
+//!   commit; a `PRAGMA data_version` watcher reports writes made by another
+//!   connection or process the same way.
+//! - **Sections.** One JSON document per section in `settings`.
+//!   [`SectionCodec`] is the per-section import/export interface;
+//!   [`JsonSection`] implements it for a [`JsonDocument`] type, and
+//!   [`merge_by_key`] / [`merge_maps`] implement keyed merges.
+//! - **Before launch.** [`peek`] reads one section without opening a store.
+//!
+//! The crate knows nothing about sources, monitors or responses; the typed
+//! sections live in `qn-engine`.
+
+mod error;
+mod migrate;
+mod section;
+mod store;
+
+pub use error::{SectionError, StoreError};
+pub use migrate::{MIGRATIONS, Migration, backup_path, latest_version, user_version};
+pub use section::{
+    ExportOptions, Fallback, ImportCounts, ImportMode, JsonDocument, JsonSection, Loaded, Merged,
+    Problem, ProblemCode, SectionCodec, SectionDiff, SectionPreview, diff_by_key, diff_maps,
+    field_diff, merge_by_key, merge_maps,
+};
+pub use store::{
+    BUSY_TIMEOUT, ChangeOrigin, DEFAULT_READERS, DEFAULT_WATCH_INTERVAL, NewerDatabase, OpenReport,
+    Store, StoreChange, StoreOptions, StoredSection, WriteTx, peek, read_meta, read_revision,
+    read_section,
+};
