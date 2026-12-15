@@ -6,6 +6,7 @@
 pub mod assets;
 mod auto;
 pub mod channel_analysis;
+pub mod config;
 mod event;
 mod frame;
 mod helicorder;
@@ -33,6 +34,7 @@ pub use channel_analysis::{
     CalibrationMode, ChannelAnalysisReport, ComponentCalibrationInfo, GDMS_COUNTS_PER_GAL,
     analyze_channel_from_store,
 };
+pub use config::{ConfigCommand, ConfigError, ConfigStore, ConfigView, LegacySection};
 pub use event::{
     AutoOutcome, AutoSummary, ChannelFill, CmtFitView, CmtView, EditResult, EventMagnitude,
     EventSession, EventView, FocalPlaneView, MessageView, PickItem, PickMethod, ProgressRow,

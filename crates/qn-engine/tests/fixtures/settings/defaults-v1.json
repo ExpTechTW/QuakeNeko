@@ -1,0 +1,211 @@
+{
+  "format": "quakeneko-settings",
+  "version": 1,
+  "app_version": "26.1.0-26w50a",
+  "created": "2026-12-15T02:36:12Z",
+  "sections": {
+    "general": {
+      "schema": 1,
+      "data": {
+        "hardware_acceleration": true,
+        "locale": "zh-TW",
+        "run_in_background": true,
+        "theme": "system",
+        "timezone": "taipei"
+      }
+    },
+    "time": {
+      "schema": 1,
+      "data": {
+        "ntp_server": null
+      }
+    },
+    "sources": {
+      "schema": 1,
+      "data": {
+        "sources": [
+          {
+            "auto_connect": true,
+            "discover_taiwan": true,
+            "enabled": true,
+            "endpoint": "rtserve.earthscope.org:18000",
+            "fdsn": "https://service.earthscope.org",
+            "filter": "TW.*.*.BH?, IU.TATO.00.BH?",
+            "id": "earthscope-tw",
+            "name": "EarthScope",
+            "poll_secs": 10,
+            "protocol": "seedlink",
+            "streams": [],
+            "use_fdsn": true,
+            "use_seedlink": true
+          },
+          {
+            "auto_connect": true,
+            "discover_taiwan": false,
+            "enabled": true,
+            "endpoint": "seedlink.exptech.dev:18000",
+            "fdsn": "https://fdsn.exptech.dev",
+            "filter": "ET.*.*.*, TW.*.*.BH?, IU.TATO.00.BH?, IU.MAJO.00.BH?, IU.GUMO.00.BH?, IU.INCN.00.BH?",
+            "id": "exptech-studio",
+            "name": "ExpTech Studio",
+            "poll_secs": 10,
+            "protocol": "seedlink",
+            "streams": [],
+            "use_fdsn": true,
+            "use_seedlink": true
+          }
+        ]
+      }
+    },
+    "subscriptions": {
+      "schema": 1,
+      "data": {
+        "pinned": [],
+        "unpinned": []
+      }
+    },
+    "stations": {
+      "schema": 1,
+      "data": {
+        "favourites": [],
+        "history_selection": [],
+        "picker_mode": "map"
+      }
+    },
+    "monitor": {
+      "schema": 1,
+      "data": {
+        "autostart": true,
+        "exclude": [],
+        "notify_magnitude": 3.0,
+        "popup": true,
+        "sound": true,
+        "step_s": 30.0,
+        "window_s": 300.0
+      }
+    },
+    "locate": {
+      "schema": 1,
+      "data": {
+        "method": "phasenet",
+        "model": "taiwan_h14_1d",
+        "station_terms": true
+      }
+    },
+    "display": {
+      "schema": 1,
+      "data": {
+        "pick_display": "all",
+        "row_height_px": null,
+        "spectro_db": {
+          "max": 100.0,
+          "min": 0.0,
+          "mode": "auto"
+        },
+        "spectro_palette": "inferno",
+        "spectro_window_s": 5.0,
+        "startup_span_s": 600.0
+      }
+    },
+    "channel_prefs": {
+      "schema": 1,
+      "data": {
+        "channels": {}
+      }
+    },
+    "map": {
+      "schema": 1,
+      "data": {
+        "base": "standard",
+        "show_catalog": true,
+        "show_circles": true,
+        "show_labels": true
+      }
+    },
+    "keybindings": {
+      "schema": 1,
+      "data": {
+        "overrides": {}
+      }
+    },
+    "workspace": {
+      "schema": 1,
+      "data": {
+        "auto_seen": {},
+        "event_panel": {
+          "collapsed": false,
+          "open": {
+            "events": true,
+            "locate": true,
+            "magnitude": true,
+            "picks": true
+          },
+          "tab": "locate"
+        },
+        "filter": {
+          "kind": "none"
+        },
+        "heli": {
+          "filter": {
+            "kind": "none"
+          },
+          "follow": true,
+          "kind": "wave",
+          "line_s": 900,
+          "nslc": null,
+          "span_h": 12
+        },
+        "last_filter": {
+          "high_hz": 10,
+          "kind": "bandpass",
+          "low_hz": 1
+        },
+        "left": {
+          "collapsed": false,
+          "tab": "map"
+        },
+        "live_span_s": 600,
+        "rows": [
+          {
+            "nslc": "TW.KMNB..BHZ",
+            "kind": "wave"
+          },
+          {
+            "nslc": "TW.NACB..BHZ",
+            "kind": "wave"
+          },
+          {
+            "nslc": "TW.SSLB..BHZ",
+            "kind": "wave"
+          },
+          {
+            "nslc": "TW.TPUB..BHZ",
+            "kind": "wave"
+          },
+          {
+            "nslc": "TW.TWGB..BHZ",
+            "kind": "wave"
+          },
+          {
+            "nslc": "TW.YHNB..BHZ",
+            "kind": "wave"
+          },
+          {
+            "nslc": "TW.YULB..BHZ",
+            "kind": "wave"
+          },
+          {
+            "nslc": "IU.TATO.00.BHZ",
+            "kind": "wave"
+          }
+        ]
+      }
+    },
+    "window": {
+      "schema": 1,
+      "data": {
+        "windows": {}
+      }
+    }
+  }
+}

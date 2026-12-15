@@ -1,0 +1,13 @@
+{
+  "qn.sources.v1": "[{\"name\":\"EarthScope\",\"endpoint\":",
+  "qn.subscribed.v1": "{\"TW.NACB..BHZ\":true}",
+  "qn.history.selection.v1": "[\"earthscope-tw-fdsn|TW.NACB\",42,null,\"no separator\"]",
+  "qn.history.pickerMode.v2": "grid",
+  "qn.monitor.v4": "{\"step_s\":7.5,\"window_s\":10,\"notify_magnitude\":12,\"sound\":\"yes\",\"popup\":null,\"autostart\":1,\"exclude\":[\"TW.ELD\",\"not a code\"]}",
+  "ntp.server": "   ",
+  "qn.workspace.v2": "{\"rows\":\"none\",\"map\":{\"base\":\"satellite\",\"showLabels\":0},\"prefs\":{\"method\":\"magic\",\"model\":\"\",\"stationTerms\":\"yes\",\"pickDisplay\":\"none\",\"spectroPalette\":\"rainbow\",\"spectroDb\":{\"mode\":\"manual\",\"min\":50,\"max\":10},\"spectroWindowS\":-3,\"rowHeightPx\":9999,\"startupSpanS\":1000000000.0,\"channelSpectroDb\":{\"bad key\":{\"mode\":\"auto\"},\"TW.NACB..BHZ\":\"loud\"},\"channelSpectroWindowS\":{\"TW.NACB..BHZ\":0},\"runInBackground\":\"no\",\"hardwareAcceleration\":null}}",
+  "theme": "blue",
+  "locale": "fr",
+  "timezone": "Asia/Taipei",
+  "qn.keybindings.v1": "{\"wave.zoom_in\":{\"key\":\"\"},\"wave.zoom_out\":\"minus\",\"global.undo\":{\"key\":\"z\",\"mod\":\"yes\"}}"
+}

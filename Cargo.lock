@@ -3800,12 +3800,14 @@ dependencies = [
  "qn-picker",
  "qn-pipeline",
  "qn-report",
+ "qn-store",
  "qn-velocity",
  "quick-xml 0.38.4",
  "rayon",
  "rusqlite",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "toml 1.2.1+spec-1.1.0",
 ]
 
@@ -3918,6 +3920,7 @@ name = "qn-store"
 version = "26.1.0-26w50a"
 dependencies = [
  "crossbeam-channel",
+ "flate2",
  "rusqlite",
  "serde",
  "serde_json",

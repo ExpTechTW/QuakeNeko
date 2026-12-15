@@ -15,15 +15,26 @@
 //!   [`JsonSection`] implements it for a [`JsonDocument`] type, and
 //!   [`merge_by_key`] / [`merge_maps`] implement keyed merges.
 //! - **Before launch.** [`peek`] reads one section without opening a store.
+//! - **Archives.** [`export`], [`read_archive`], [`preview`] and [`apply`]
+//!   implement the settings file of docs/SETTINGS_FORMAT.md over any set of
+//!   codecs.
 //!
 //! The crate knows nothing about sources, monitors or responses; the typed
 //! sections live in `qn-engine`.
 
+mod archive;
 mod error;
 mod migrate;
 mod section;
 mod store;
 
+pub use archive::{
+    ARCHIVE_FORMAT, ARCHIVE_VERSION, AppliedSection, ApplyError, Archive, ArchiveOptions,
+    ArchivePreview, ArchiveSection, ArchiveSectionPreview, Exported, FileInfo, ImportPlan, Limits,
+    MAX_COMPRESSED_BYTES, MAX_NESTING, MAX_UNCOMPRESSED_BYTES, apply, archive_file_name, export,
+    format_rfc3339_utc, json_size, preview, read_archive, read_archive_from, read_archive_with,
+    redact_userinfo,
+};
 pub use error::{SectionError, StoreError};
 pub use migrate::{MIGRATIONS, Migration, backup_path, latest_version, user_version};
 pub use section::{

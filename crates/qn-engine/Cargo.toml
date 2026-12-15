@@ -20,6 +20,7 @@ qn-locate.workspace = true
 qn-picker.workspace = true
 qn-pipeline.workspace = true
 qn-report.workspace = true
+qn-store = { path = "../qn-store" }
 encoding_rs.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
@@ -27,6 +28,7 @@ rusqlite.workspace = true
 num-complex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 approx.workspace = true

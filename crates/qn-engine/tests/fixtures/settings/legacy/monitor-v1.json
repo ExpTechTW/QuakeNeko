@@ -1,0 +1,3 @@
+{
+  "qn.monitor.v1": "{\"step_s\":15,\"window_s\":240,\"notify_magnitude\":4,\"sound\":true,\"autostart\":false}"
+}
