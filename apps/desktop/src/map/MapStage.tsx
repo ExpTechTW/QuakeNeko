@@ -13,14 +13,10 @@ import "maplibre-gl/dist/maplibre-gl.css"
 
 setWorkerUrl(maplibreWorkerUrl)
 
-import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { useTheme } from "@/components/theme-provider.tsx"
 import type { Station } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
-import { fixed, localStamp, magnitudeText } from "@/event/format.ts"
-import { fill } from "@/i18n/index.ts"
-import { magnitudeBadge, placeText, statusChip } from "@/monitor/format.ts"
 import { MENU_POPUP } from "@/shell/menu.ts"
 import { StationMenuItems } from "@/shell/StationMenu.tsx"
 import {
@@ -32,7 +28,6 @@ import {
   useWorkspace,
 } from "@/state/provider.tsx"
 import type { MapBase } from "@/state/workspace.ts"
-import { cn } from "cn"
 import {
   arrivalCirclesCollection,
   autoCollection,
@@ -50,7 +45,6 @@ import {
   stationBounds,
   stationClickChannels,
   stationCollection,
-  stationTip,
   workspaceCollection,
   type AutoCollection,
   type Bounds,
@@ -60,6 +54,7 @@ import {
   type StationCollection,
   type WorkspaceCollection,
 } from "./overlay.ts"
+import { MapTip, type Hit, type SetHover } from "./MapTip.tsx"
 import {
   mapStyle,
   ORIGIN_STAR,
@@ -142,12 +137,7 @@ function writeSource(
   }
 }
 
-function writeOverlays(map: MaplibreMap, overlays: Overlays) {
-  writeSource(map, "catalog", overlays.catalog)
-  writeSource(map, "stations", overlays.stations)
-  writeSource(map, "origin", overlays.origin)
-  writeSource(map, "circles", overlays.circles)
-}
+type SourceId = Parameters<typeof writeSource>[1]
 
 /** Registers the origin star for the `origin` symbol layer (styles drop images). */
 function addStar(map: MaplibreMap, theme: MapTheme) {
@@ -190,46 +180,161 @@ function addStar(map: MaplibreMap, theme: MapTheme) {
   })
 }
 
-function placeStationCodes(
-  map: MaplibreMap,
-  stations: StationCollection,
-  theme: MapTheme,
-  current: Marker[]
-): Marker[] {
-  for (const marker of current) {
-    marker.remove()
+type CodeFeature = StationCollection["features"][number]
+
+/** One station-code label and what it was drawn from. */
+interface CodeLabel {
+  code: string
+  status: CodeFeature["properties"]["status"]
+  lng: number
+  lat: number
+  el: HTMLSpanElement
+  /** The transform last written, to skip writing the same one. */
+  transform: string
+}
+
+/** The code's left edge sits this far right of its dot, centred on it. */
+const CODE_OFFSET_PX = 8
+
+function codeLabel(feature: CodeFeature, theme: MapTheme): CodeLabel {
+  const code = feature.properties.code
+  const el = document.createElement("span")
+  el.dataset.stationCode = code
+  el.dataset.ui = "label"
+  el.textContent = code.split(".").at(-1) ?? code
+  el.style.position = "absolute"
+  el.style.left = "0"
+  el.style.top = "0"
+  el.style.pointerEvents = "none"
+  el.style.fontFamily = 'ui-monospace, "SF Mono", Menlo, monospace'
+  el.style.fontSize = "10px"
+  el.style.lineHeight = "1"
+  el.style.whiteSpace = "nowrap"
+  const ink = OVERLAY_COLORS[theme]
+  const status = feature.properties.status
+  el.style.color =
+    status === "anomaly"
+      ? ink.danger
+      : status === "mag"
+        ? ink.mag
+        : status === "used"
+          ? ink.accent
+          : ink.muted
+  if (status === "mag" || status === "anomaly") {
+    el.style.fontWeight = "600"
   }
-  return stations.features.map((feature) => {
-    const code = feature.properties.code
-    const el = document.createElement("span")
-    el.dataset.stationCode = code
-    el.dataset.ui = "label"
-    el.textContent = code.split(".").at(-1) ?? code
-    el.style.pointerEvents = "none"
-    el.style.fontFamily = 'ui-monospace, "SF Mono", Menlo, monospace'
-    el.style.fontSize = "10px"
-    el.style.lineHeight = "1"
-    el.style.whiteSpace = "nowrap"
-    const ink = OVERLAY_COLORS[theme]
-    const status = feature.properties.status
-    el.style.color =
-      status === "anomaly"
-        ? ink.danger
-        : status === "mag"
-          ? ink.mag
-          : status === "used"
-            ? ink.accent
-            : ink.muted
-    if (status === "mag" || status === "anomaly") {
-      el.style.fontWeight = "600"
-    } else if (status === "unused") {
-      el.style.opacity = "0.7"
+  el.style.textShadow = `0 0 2px ${ink.background}, 0 0 2px ${ink.background}, 0 1px 1px ${ink.background}`
+  const [lng, lat] = feature.geometry.coordinates
+  return { code, status, lng, lat, el, transform: "" }
+}
+
+/**
+ * The station codes beside the dots, in one overlay layer over the canvas
+ * rather than a MapLibre `Marker` (its own compositing layer and five
+ * listeners) per code. One `move` listener places them all: unrounded while
+ * the map moves, on whole pixels once it stops, as a `Marker` does. Labels
+ * whose code, status, place and theme are unchanged keep their node; the
+ * layer's children stay in feature order (the stacking).
+ */
+class StationCodes {
+  private labels: CodeLabel[] = []
+  private theme: MapTheme | null = null
+  private map: MaplibreMap | null = null
+  private readonly layer = document.createElement("div")
+  private readonly onMove = () => this.place(false)
+  private readonly onMoveEnd = () => this.place(true)
+
+  constructor() {
+    this.layer.dataset.stationCodes = ""
+    this.layer.style.position = "absolute"
+    this.layer.style.left = "0"
+    this.layer.style.top = "0"
+    this.layer.style.pointerEvents = "none"
+  }
+
+  update(map: MaplibreMap, stations: StationCollection, theme: MapTheme) {
+    this.attach(map)
+    const features = stations.features
+    const previous = new Map<string, CodeLabel>()
+    if (theme === this.theme) {
+      for (const label of this.labels) {
+        previous.set(label.code, label)
+      }
     }
-    el.style.textShadow = `0 0 2px ${ink.background}, 0 0 2px ${ink.background}, 0 1px 1px ${ink.background}`
-    return new Marker({ element: el, anchor: "left", offset: [8, 0] })
-      .setLngLat(feature.geometry.coordinates)
-      .addTo(map)
-  })
+    const next = features.map((feature) => {
+      const { code, status } = feature.properties
+      const [lng, lat] = feature.geometry.coordinates
+      const label = previous.get(code)
+      if (
+        label &&
+        label.status === status &&
+        label.lng === lng &&
+        label.lat === lat
+      ) {
+        previous.delete(code)
+        return label
+      }
+      return codeLabel(feature, theme)
+    })
+    const keep = new Set(next)
+    for (const label of this.labels) {
+      if (!keep.has(label)) {
+        label.el.remove()
+      }
+    }
+    next.forEach((label, index) => {
+      const at = this.layer.children[index]
+      if (at !== label.el) {
+        this.layer.insertBefore(label.el, at ?? null)
+      }
+    })
+    this.labels = next
+    this.theme = theme
+    this.place(true)
+  }
+
+  clear() {
+    for (const label of this.labels) {
+      label.el.remove()
+    }
+    this.labels = []
+    if (this.map) {
+      this.map.off("move", this.onMove)
+      this.map.off("moveend", this.onMoveEnd)
+      this.map = null
+    }
+    this.layer.remove()
+  }
+
+  private attach(map: MaplibreMap) {
+    if (this.map === map) {
+      return
+    }
+    this.clear()
+    this.map = map
+    map.getCanvasContainer().append(this.layer)
+    map.on("move", this.onMove)
+    map.on("moveend", this.onMoveEnd)
+  }
+
+  private place(round: boolean) {
+    const map = this.map
+    if (!map) {
+      return
+    }
+    for (const label of this.labels) {
+      const at = map.project([label.lng, label.lat])
+      const x = round
+        ? Math.round(at.x + CODE_OFFSET_PX)
+        : at.x + CODE_OFFSET_PX
+      const y = round ? Math.round(at.y) : at.y
+      const transform = `translate(0,-50%) translate(${x}px, ${y}px)`
+      if (label.transform !== transform) {
+        label.transform = transform
+        label.el.style.transform = transform
+      }
+    }
+  }
 }
 
 /**
@@ -271,12 +376,6 @@ function placeWorkspaceLabels(
       .addTo(map)
   })
 }
-
-type Hit =
-  | { kind: "station"; code: string }
-  | { kind: "workspace"; id: string }
-  | { kind: "auto"; id: string }
-  | { kind: "catalog"; id: string }
 
 /** The topmost station, workspace event, automatic event or catalogue feature under a point. */
 function hitAt(map: MaplibreMap, point: PointLike): Hit | null {
@@ -327,7 +426,6 @@ export function MapStage({
   const { t } = useLocale()
   const mode = useAppMode()
   const theme = useMapTheme()
-  const { offsetSeconds } = useTimeZone()
   const actions = useActions()
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)
@@ -353,14 +451,13 @@ export function MapStage({
   const hardwareAccelRef = useRef(hardwareAcceleration)
   hardwareAccelRef.current = hardwareAcceleration
   const locked = event?.pending != null
-  const [hover, setHover] = useState<{ x: number; y: number; hit: Hit } | null>(
-    null
-  )
+  // The tooltip owns the hover state (MapTip); the map's handlers set it here.
+  const hoverRef = useRef<SetHover>(() => {})
   const [legendOpen, setLegendOpen] = useState(false)
   const [menuStation, setMenuStation] = useState<Station | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MaplibreMap | null>(null)
-  const markersRef = useRef<Marker[]>([])
+  const codesRef = useRef(new StationCodes())
   const workspaceMarkersRef = useRef<Marker[]>([])
   const [mapInstance, setMapInstance] = useState<MaplibreMap | null>(null)
 
@@ -488,26 +585,54 @@ export function MapStage({
     events.open({ kind: "load_catalog_event", id: hit.id })
   }
 
+  // What each GeoJSON source last got, so that a hidden map writes nothing
+  // and showing it again writes only what changed meanwhile. A style load
+  // empties the sources and clears this.
+  const writtenRef = useRef(new Map<SourceId, object>())
+  function write(
+    map: MaplibreMap,
+    id: SourceId,
+    data: Parameters<typeof writeSource>[2]
+  ) {
+    if (writtenRef.current.get(id) === data) {
+      return
+    }
+    writtenRef.current.set(id, data)
+    writeSource(map, id, data)
+  }
+  const writeRef = useRef(write)
+  writeRef.current = write
+
   function placeCodes(map: MaplibreMap) {
-    markersRef.current = labelsRef.current
-      ? placeStationCodes(
-          map,
-          overlaysRef.current.stations,
-          themeRef.current,
-          markersRef.current
-        )
-      : placeStationCodes(
-          map,
-          { type: "FeatureCollection", features: [] },
-          themeRef.current,
-          markersRef.current
-        )
+    codesRef.current.update(
+      map,
+      labelsRef.current
+        ? overlaysRef.current.stations
+        : { type: "FeatureCollection", features: [] },
+      themeRef.current
+    )
   }
   const placeCodesRef = useRef(placeCodes)
   placeCodesRef.current = placeCodes
 
+  const workspaceDrawnRef = useRef<{
+    data: WorkspaceCollection
+    theme: MapTheme
+  } | null>(null)
   function showWorkspace(map: MaplibreMap) {
-    writeSource(map, "workspace", workspaceRef.current)
+    const drawn = workspaceDrawnRef.current
+    if (
+      drawn &&
+      drawn.data === workspaceRef.current &&
+      drawn.theme === themeRef.current
+    ) {
+      return
+    }
+    workspaceDrawnRef.current = {
+      data: workspaceRef.current,
+      theme: themeRef.current,
+    }
+    write(map, "workspace", workspaceRef.current)
     workspaceMarkersRef.current = placeWorkspaceLabels(
       map,
       workspaceRef.current,
@@ -548,9 +673,15 @@ export function MapStage({
       window.__QN_MAP = map
     }
     const restore = () => {
+      writtenRef.current.clear()
+      workspaceDrawnRef.current = null
       addStar(map, themeRef.current)
-      writeOverlays(map, overlaysRef.current)
-      writeSource(map, "auto", autoRef.current)
+      const write = writeRef.current
+      write(map, "catalog", overlaysRef.current.catalog)
+      write(map, "stations", overlaysRef.current.stations)
+      write(map, "origin", overlaysRef.current.origin)
+      write(map, "circles", overlaysRef.current.circles)
+      write(map, "auto", autoRef.current)
       showWorkspaceRef.current(map)
       placeCodesRef.current(map)
     }
@@ -567,19 +698,19 @@ export function MapStage({
         if (hadHover) {
           hadHover = false
           map.getCanvas().style.cursor = ""
-          setHover(null)
+          hoverRef.current(null)
         }
         return
       }
       hadHover = true
       map.getCanvas().style.cursor = "pointer"
-      setHover({ x: move.point.x, y: move.point.y, hit })
+      hoverRef.current({ x: move.point.x, y: move.point.y, hit })
     })
     map.on("mouseout", () => {
       if (hadHover) {
         hadHover = false
         map.getCanvas().style.cursor = ""
-        setHover(null)
+        hoverRef.current(null)
       }
     })
     map.on("click", (click: MapMouseEvent) => {
@@ -602,13 +733,10 @@ export function MapStage({
       if (window.__QN_MAP === map) {
         delete window.__QN_MAP
       }
-      for (const marker of [
-        ...markersRef.current,
-        ...workspaceMarkersRef.current,
-      ]) {
+      codesRef.current.clear()
+      for (const marker of workspaceMarkersRef.current) {
         marker.remove()
       }
-      markersRef.current = []
       workspaceMarkersRef.current = []
       map.remove()
       setMapInstance(null)
@@ -625,53 +753,55 @@ export function MapStage({
       return
     }
     styleKey.current = key
-    setHover(null)
+    hoverRef.current(null)
     map.setStyle(resolvedStyle, { diff: false })
   }, [settings.base, theme, resolvedStyle, mapInstance])
 
+  // A hidden map is left alone: no source writes, labels or repaints. When it
+  // shows again these effects run once and write what changed meanwhile.
   useEffect(() => {
     const map = mapRef.current
-    if (!map) {
+    if (!map || !visible) {
       return
     }
-    writeSource(map, "stations", stationData)
+    writeRef.current(map, "stations", stationData)
     placeCodesRef.current(map)
-  }, [stationData, settings.showLabels, theme, mapInstance])
+  }, [stationData, settings.showLabels, theme, mapInstance, visible])
 
   useEffect(() => {
     const map = mapRef.current
-    if (map) {
-      writeSource(map, "catalog", catalogData)
+    if (map && visible) {
+      writeRef.current(map, "catalog", catalogData)
     }
-  }, [catalogData, mapInstance])
+  }, [catalogData, mapInstance, visible])
 
   useEffect(() => {
     const map = mapRef.current
-    if (map) {
-      writeSource(map, "origin", originData)
+    if (map && visible) {
+      writeRef.current(map, "origin", originData)
     }
-  }, [originData, mapInstance])
+  }, [originData, mapInstance, visible])
 
   useEffect(() => {
     const map = mapRef.current
-    if (map) {
-      writeSource(map, "circles", circlesData)
+    if (map && visible) {
+      writeRef.current(map, "circles", circlesData)
     }
-  }, [circlesData, mapInstance])
+  }, [circlesData, mapInstance, visible])
 
   useEffect(() => {
     const map = mapRef.current
-    if (map) {
-      writeSource(map, "auto", autoData)
+    if (map && visible) {
+      writeRef.current(map, "auto", autoData)
     }
-  }, [autoData, mapInstance])
+  }, [autoData, mapInstance, visible])
 
   useEffect(() => {
     const map = mapRef.current
-    if (map) {
+    if (map && visible) {
       showWorkspaceRef.current(map)
     }
-  }, [workspaceData, theme, mapInstance])
+  }, [workspaceData, theme, mapInstance, visible])
 
   useEffect(() => {
     if (!visible) {
@@ -826,19 +956,6 @@ export function MapStage({
     })
   }, [focusSeq, mapInstance])
 
-  const hoverStation =
-    hover?.hit.kind === "station" ? byCode.get(hover.hit.code) : undefined
-  const hoverQuake =
-    hover?.hit.kind === "catalog" ? catalogById.get(hover.hit.id) : undefined
-  const hoverAuto =
-    hover?.hit.kind === "auto" ? autoById.get(hover.hit.id) : undefined
-  const hoverChip = hoverAuto ? statusChip(hoverAuto) : null
-  const hoverWorkspace =
-    hover?.hit.kind === "workspace"
-      ? workspaceById.get(hover.hit.id)
-      : undefined
-  const tip = hoverStation ? stationTip(hoverStation) : null
-
   return (
     <div className="flex h-full min-h-0 w-full flex-col" data-map>
       <div className="flex min-h-[30px] shrink-0 flex-wrap items-center gap-x-1 gap-y-1 border-b bg-panel px-2 py-1">
@@ -937,117 +1054,27 @@ export function MapStage({
               menu.preventBaseUIHandler()
               return
             }
-            setHover(null)
+            hoverRef.current(null)
             setMenuStation(station)
           }}
         >
           <div className="absolute inset-0">
             <div ref={containerRef} className="h-full w-full" />
           </div>
-          {hover && (tip || hoverWorkspace || hoverQuake || hoverAuto) ? (
-            <div
-              role="tooltip"
-              data-map-tip={hover.hit.kind}
-              className="pointer-events-none absolute z-10 flex max-w-72 flex-col gap-0.5 rounded-[3px] border bg-popover px-2 py-1 break-words text-popover-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)]"
-              style={mapTipStyle(
-                hover.x,
-                hover.y,
-                containerRef.current?.clientWidth ?? 0,
-                containerRef.current?.clientHeight ?? 0
-              )}
-            >
-              {tip ? (
-                <>
-                  <span>
-                    <span className="font-mono">{tip.code}</span>
-                    {tip.name ? (
-                      <span className="text-muted-foreground"> {tip.name}</span>
-                    ) : null}
-                  </span>
-                  {stationQc[tip.code] ? (
-                    <span className="text-[11px] font-medium text-danger">
-                      {t("map.station_anomaly")}
-                      {" · "}
-                      {t(`qc.reason_${stationQc[tip.code]}`)}
-                    </span>
-                  ) : magUsed.has(tip.code) ? (
-                    <span className="text-[11px] font-medium text-live">
-                      {t("map.station_mag_used")}
-                    </span>
-                  ) : locateUsed.has(tip.code) ? (
-                    <span className="text-[11px] font-medium text-accent">
-                      {t("map.station_locate_used")}
-                    </span>
-                  ) : hasActiveEvent ? (
-                    <span className="text-[11px] text-muted-foreground">
-                      {t("map.station_unused")}
-                    </span>
-                  ) : null}
-                  <span className="font-mono text-muted-foreground">
-                    {tip.channels || t("map.no_channels")}
-                  </span>
-                  <span className="text-[11px] text-dim">
-                    {t("map.station_hint")}
-                  </span>
-                </>
-              ) : hoverWorkspace ? (
-                <>
-                  <span className="font-mono">
-                    #{hoverWorkspace.number} ·{" "}
-                    {localStamp(hoverWorkspace.time, offsetSeconds)} ·{" "}
-                    {magnitudeBadge(hoverWorkspace)} ·{" "}
-                    {fill(t("eventpanel.depth"), {
-                      km: fixed(hoverWorkspace.depth_km, 1),
-                    })}
-                  </span>
-                  {hoverWorkspace.id === currentId ? (
-                    <span className="text-[11px] text-accent">
-                      {t("map.workspace_current")}
-                    </span>
-                  ) : (
-                    <span
-                      data-busy-reason={locked ? "" : undefined}
-                      className={cn(
-                        "text-[11px]",
-                        locked ? "text-danger" : "text-dim"
-                      )}
-                    >
-                      {locked ? t("events.busy") : t("map.workspace_hint")}
-                    </span>
-                  )}
-                </>
-              ) : hoverAuto && hoverChip ? (
-                <>
-                  <span className="font-mono">
-                    {magnitudeBadge(hoverAuto)} ·{" "}
-                    {localStamp(hoverAuto.origin.time, offsetSeconds)}
-                  </span>
-                  <span className="text-muted-foreground">
-                    {placeText(hoverAuto)} ·{" "}
-                    {fill(t(hoverChip.key), hoverChip.args)}
-                  </span>
-                  <span className="text-[11px] text-dim">
-                    {t("map.auto_hint")}
-                  </span>
-                </>
-              ) : hoverQuake ? (
-                <>
-                  <span>
-                    <span className="font-mono">
-                      {magnitudeText(hoverQuake.magnitude)} ·{" "}
-                      {localStamp(hoverQuake.time, offsetSeconds)}
-                    </span>
-                  </span>
-                  <span className="text-muted-foreground">
-                    {hoverQuake.place}
-                  </span>
-                  <span className="text-[11px] text-dim">
-                    {t("map.catalog_hint")}
-                  </span>
-                </>
-              ) : null}
-            </div>
-          ) : null}
+          <MapTip
+            hoverRef={hoverRef}
+            containerRef={containerRef}
+            byCode={byCode}
+            catalogById={catalogById}
+            autoById={autoById}
+            workspaceById={workspaceById}
+            stationQc={stationQc}
+            magUsed={magUsed}
+            locateUsed={locateUsed}
+            hasActiveEvent={hasActiveEvent}
+            currentId={currentId}
+            locked={locked}
+          />
           <div
             data-map-legend
             className="absolute bottom-1.5 left-1.5 z-[5] flex flex-col items-start gap-1"
@@ -1135,21 +1162,6 @@ export function MapStage({
       </ContextMenu.Root>
     </div>
   )
-}
-
-function mapTipStyle(
-  x: number,
-  y: number,
-  width: number,
-  height: number
-): { left?: number; right?: number; top?: number; bottom?: number } {
-  const gap = 12
-  const flipX = width > 0 && x > width - 220
-  const flipY = height > 0 && y > height - 84
-  return {
-    ...(flipX ? { right: Math.max(4, width - x + gap) } : { left: x + gap }),
-    ...(flipY ? { bottom: Math.max(4, height - y + gap) } : { top: y + gap }),
-  }
 }
 
 function Toggle({

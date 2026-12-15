@@ -15,6 +15,7 @@ import {
   event,
   LIVE_T0,
   mainView,
+  notice,
   openApp,
   origin,
   persisted,
@@ -27,6 +28,7 @@ import {
   SIZES,
   spot,
   SPOTS,
+  stationList,
   type OpenOptions,
 } from "./helpers-event.ts"
 import { assertLayout } from "./overlap.ts"
@@ -980,6 +982,267 @@ test("the map stays mounted while the left panel shows 頻道", async ({
   await mapTab(page).click()
   await expect(canvas(page)).toBeVisible()
   await expect(canvas(page)).toHaveAttribute("data-token", "kept")
+})
+
+/** Codes of the station-code labels, in DOM order. */
+async function codeOrder(page: Page): Promise<string[]> {
+  return page
+    .locator("[data-map] [data-station-code]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-station-code") ?? "")
+    )
+}
+
+/**
+ * The labels' order as drawn: unused stations at the bottom, then used, each
+ * in station-list order (`stationCollection`).
+ */
+function expectedCodeOrder(used: (code: string) => boolean): string[] {
+  const codes = SPOTS.map((item) => `${item.net}.${item.sta}`)
+  return [
+    ...codes.filter((code) => !used(code)),
+    ...codes.filter((code) => used(code)),
+  ]
+}
+
+/** Gives every station-code label a token, to tell kept nodes from new ones. */
+async function tokenCodes(page: Page, token: string) {
+  await page
+    .locator("[data-map] [data-station-code]")
+    .evaluateAll((nodes, value) => {
+      for (const node of nodes) {
+        ;(node as HTMLElement).dataset.token = value
+      }
+    }, token)
+}
+
+async function codeTokens(page: Page): Promise<Record<string, string>> {
+  return page
+    .locator("[data-map] [data-station-code]")
+    .evaluateAll((nodes) =>
+      Object.fromEntries(
+        nodes.map((node) => [
+          node.getAttribute("data-station-code") ?? "",
+          (node as HTMLElement).dataset.token ?? "",
+        ])
+      )
+    )
+}
+
+/** Counts `setData` on every GeoJSON source of the map from now on. */
+async function countSetData(page: Page) {
+  await page.evaluate(() => {
+    const map = window.__QN_MAP
+    const box = window as unknown as { __qnSetData: number }
+    box.__qnSetData = 0
+    if (!map) {
+      return
+    }
+    for (const id of Object.keys(map.getStyle().sources)) {
+      const source = map.getSource(id) as
+        | { setData?: (...args: unknown[]) => unknown; __qnCounted?: boolean }
+        | undefined
+      if (!source?.setData || source.__qnCounted) {
+        continue
+      }
+      const write = source.setData.bind(source)
+      source.setData = (...args: unknown[]) => {
+        box.__qnSetData += 1
+        return write(...args)
+      }
+      source.__qnCounted = true
+    }
+  })
+}
+
+const setDataCount = (page: Page) =>
+  page.evaluate(
+    () => (window as unknown as { __qnSetData: number }).__qnSetData
+  )
+
+test("a station hover tip follows the pointer and goes when the pointer leaves the station", async ({
+  page,
+}) => {
+  await openMap(page)
+  await closeUp(page)
+  const hwab = await stationPoint(page, "HWAB")
+  await hoverMap(page, hwab)
+  const tip = page.locator("[data-map-tip=station]")
+  await expect(tip).toBeVisible()
+  await expect(tip).toContainText("TW.HWAB")
+  // The tip keeps 12 px from the pointer, flipped near the right and bottom
+  // edges (mapTipStyle), and moves with it.
+  const size = await canvas(page).evaluate((node) => ({
+    width: node.clientWidth,
+    height: node.clientHeight,
+  }))
+  const expected = (x: number, y: number) => {
+    const flipX = x > size.width - 220
+    const flipY = y > size.height - 84
+    return [
+      flipX ? null : x + 12,
+      flipX ? Math.max(4, size.width - x + 12) : null,
+      flipY ? null : y + 12,
+      flipY ? Math.max(4, size.height - y + 12) : null,
+    ].map((value) => (value === null ? null : Math.round(value * 100) / 100))
+  }
+  const placed = () =>
+    tip.evaluate((node) => {
+      const style = (node as HTMLElement).style
+      return [style.left, style.right, style.top, style.bottom].map((value) =>
+        value === "" ? null : Math.round(Number.parseFloat(value) * 100) / 100
+      )
+    })
+  // The pointer lands on whole page pixels.
+  const box = await canvas(page).boundingBox()
+  if (!box) {
+    throw new Error("missing map canvas")
+  }
+  const pointer = async (x: number, y: number) => {
+    const px = Math.round(box.x + x)
+    const py = Math.round(box.y + y)
+    await page.mouse.move(px, py)
+    return { x: px - box.x, y: py - box.y }
+  }
+  const at = await pointer(hwab.x, hwab.y)
+  await expect.poll(placed).toEqual(expected(at.x, at.y))
+  const moved = await pointer(hwab.x + 2, hwab.y + 1)
+  await expect.poll(placed).toEqual(expected(moved.x, moved.y))
+  await expect(tip).toContainText("TW.HWAB")
+
+  // Another station swaps the text.
+  const nacb = await stationPoint(page, "NACB")
+  await hoverMap(page, nacb)
+  await expect(tip).toContainText("TW.NACB")
+  await expect(tip).toContainText("Nanao")
+
+  // Off every feature the tip and the pointer cursor go.
+  await hoverMap(page, { x: nacb.x + 60, y: nacb.y - 60 })
+  await expect(page.locator("[data-map-tip]")).toHaveCount(0)
+  expect(
+    await canvas(page).evaluate((node) => getComputedStyle(node).cursor)
+  ).not.toBe("pointer")
+})
+
+test("station codes keep their order and nodes, and redraw when their stations change", async ({
+  page,
+}) => {
+  await openMap(page)
+  const unshown = new Set(["TW.HWAB", "TW.CHGB", "TW.LYUB"])
+  await expect
+    .poll(() => codeOrder(page))
+    .toEqual(expectedCodeOrder((code) => !unshown.has(code)))
+
+  // A notice that changes no label keeps every label node.
+  await tokenCodes(page, "a")
+  await pushEvent(page, event({ revision: 2 }))
+  await pushCatalog(page, QUAKES.slice(0, 2))
+  await page.waitForTimeout(300)
+  expect(Object.values(await codeTokens(page))).toEqual(SPOTS.map(() => "a"))
+
+  // A wave row change recolours and reorders the labels.
+  await closeUp(page)
+  await clickMap(page, await stationPoint(page, "HWAB"))
+  await expect
+    .poll(() => codeOrder(page))
+    .toEqual(
+      expectedCodeOrder((code) => code === "TW.HWAB" || !unshown.has(code))
+    )
+
+  // A new station gets a label; a dropped one loses it.
+  const more = [
+    ...SPOTS.filter((item) => item.sta !== "KMNB"),
+    { net: "TW", sta: "NEWB", loc: "", lat: 23.5, lon: 121.4, name: "New" },
+  ]
+  await notice(page, { type: "stations", stations: stationList(more) })
+  await expect(page.locator("[data-station-code='TW.NEWB']")).toHaveText("NEWB")
+  await expect(page.locator("[data-station-code='TW.KMNB']")).toHaveCount(0)
+  await expect(page.locator("[data-station-code]")).toHaveCount(more.length)
+})
+
+test("station codes sit 8 px right of their dots and follow a pan", async ({
+  page,
+}) => {
+  await openMap(page)
+  await closeUp(page)
+  const placed = async () => {
+    const box = await canvas(page).boundingBox()
+    return page.evaluate(
+      ({ x0, y0, spots }) => {
+        const map = window.__QN_MAP
+        return spots.map(({ code, lon, lat }) => {
+          const at = map?.project([lon, lat])
+          const node = document.querySelector(`[data-station-code='${code}']`)
+          const rect = node?.getBoundingClientRect()
+          return {
+            code,
+            dx: rect && at ? rect.left - (x0 + at.x) : Number.NaN,
+            dy:
+              rect && at
+                ? rect.top + rect.height / 2 - (y0 + at.y)
+                : Number.NaN,
+          }
+        })
+      },
+      {
+        x0: box?.x ?? 0,
+        y0: box?.y ?? 0,
+        spots: ["NACB", "HWAB", "YULB"].map((sta) => {
+          const item = spot(sta)
+          return {
+            code: `${item.net}.${item.sta}`,
+            lon: item.lon,
+            lat: item.lat,
+          }
+        }),
+      }
+    )
+  }
+  const check = (items: { code: string; dx: number; dy: number }[]) => {
+    for (const item of items) {
+      expect(Math.abs(item.dx - 8), item.code).toBeLessThanOrEqual(1)
+      expect(Math.abs(item.dy), item.code).toBeLessThanOrEqual(1)
+    }
+  }
+  check(await placed())
+  await jumpTo(page, 121.3, 23.5, 7.4)
+  check(await placed())
+})
+
+test("a hidden map writes nothing to its sources and catches up when shown", async ({
+  page,
+}) => {
+  await openMap(page)
+  await page.locator("[data-left-panel] [data-tab=channels]").click()
+  await expect(page.locator("[data-panel=channels]")).toBeVisible()
+  await countSetData(page)
+
+  const more = [
+    ...SPOTS,
+    { net: "TW", sta: "NEWB", loc: "", lat: 23.5, lon: 121.4, name: "New" },
+  ]
+  await notice(page, { type: "stations", stations: stationList(more) })
+  await pushEvent(page, event({ revision: 2, origin: origin() }))
+  await pushCatalog(page, QUAKES.slice(0, 1))
+  await page.waitForTimeout(300)
+  expect(await setDataCount(page)).toBe(0)
+  await expect(page.locator("[data-station-code='TW.NEWB']")).toHaveCount(0)
+
+  await mapTab(page).click()
+  await expect(canvas(page)).toBeVisible()
+  await expect(page.locator("[data-station-code='TW.NEWB']")).toHaveText("NEWB")
+  await expect.poll(() => eventKinds(page)).toContain("origin")
+  await expect.poll(() => renderedIds(page, "catalog")).toEqual(["quake-a"])
+  expect(await setDataCount(page)).toBeGreaterThan(0)
+
+  // Hiding and showing it again with nothing new writes nothing.
+  const written = await setDataCount(page)
+  await page.locator("[data-left-panel] [data-tab=channels]").click()
+  await expect(page.locator("[data-panel=channels]")).toBeVisible()
+  await mapTab(page).click()
+  await expect(canvas(page)).toBeVisible()
+  await page.waitForTimeout(300)
+  expect(await setDataCount(page)).toBe(written)
 })
 
 test("a station click fills an empty wave pane", async ({ page }) => {

@@ -10,17 +10,6 @@ export function clampSpan(span: number): number {
   return Math.min(MAX_SPAN_S, Math.max(MIN_SPAN_S, span))
 }
 
-/** Shifts a view back so it ends at or before `now`, keeping its span. */
-export function clampEdgesToNow(
-  edges: { left: number; span: number },
-  now: number
-): { left: number; span: number } {
-  if (!Number.isFinite(now) || edges.left + edges.span <= now) {
-    return edges
-  }
-  return { left: now - edges.span, span: edges.span }
-}
-
 /** A box zoom must cover this much time and this many CSS pixels (Swarm). */
 export const BOX_MIN_S = 0.5
 export const BOX_MIN_PX = 4
@@ -49,28 +38,6 @@ export function boxZoomRange(
     t0: Math.min(startTime, endTime),
     t1: Math.max(startTime, endTime),
   }
-}
-
-/** The row under a pointer height, or null outside the rows. */
-export function rowAt(
-  y: number,
-  top: number,
-  height: number,
-  rows: number
-): number | null {
-  if (!(height > 0) || rows <= 0 || y < top || y >= top + height) {
-    return null
-  }
-  return Math.min(rows - 1, Math.floor(((y - top) / height) * rows))
-}
-
-/** Moves the window by `delta` seconds. Positive delta looks later. */
-export function panBy(
-  left: number,
-  span: number,
-  delta: number
-): { left: number; span: number } {
-  return { left: left + delta, span }
 }
 
 /** Station code and channel from `NET.STA.LOC.CHA`. */

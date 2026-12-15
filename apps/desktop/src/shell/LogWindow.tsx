@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
 import {
@@ -29,6 +29,34 @@ export interface LogEntry {
 }
 
 const MAX_CLIENT_ENTRIES = 2500
+/** Streamed entries wait for the next frame, or until this many are queued. */
+const FLUSH_AT = 500
+
+/**
+ * Appends streamed entries as appending them one at a time would: an entry
+ * whose seq repeats the last one's is skipped, and only the newest `max`
+ * stay. Returns `prev` itself when nothing is added.
+ */
+export function appendLogEntries(
+  prev: LogEntry[],
+  batch: LogEntry[],
+  max: number
+): LogEntry[] {
+  let last = prev.length > 0 ? prev[prev.length - 1]?.seq : undefined
+  const added: LogEntry[] = []
+  for (const item of batch) {
+    if (item.seq === last) {
+      continue
+    }
+    added.push(item)
+    last = item.seq
+  }
+  if (added.length === 0) {
+    return prev
+  }
+  const next = prev.concat(added)
+  return next.length > max ? next.slice(next.length - max) : next
+}
 
 const LEVEL_STYLES: Record<
   LogLevel,
@@ -135,6 +163,8 @@ export function LogWindow() {
   const [logPath, setLogPath] = useState<string | null>(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
   const copyTimer = useRef(0)
+  /** Streamed entries not drawn yet (see the `log-entry` listener). */
+  const queued = useRef<LogEntry[]>([])
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -152,6 +182,8 @@ export function LogWindow() {
     void invoke<LogEntry[]>("log_entries")
       .then((initial) => {
         if (active && Array.isArray(initial)) {
+          // The snapshot replaces whatever was streamed before it.
+          queued.current = []
           setEntries(initial)
         }
       })
@@ -164,20 +196,31 @@ export function LogWindow() {
       })
       .catch(() => undefined)
 
+    // Tauri delivers each entry in its own task; queue them and draw once
+    // per frame. A window that does not paint (hidden) still takes them in
+    // every FLUSH_AT entries, so the queue stays bounded.
+    let frame = 0
+    const flush = () => {
+      cancelAnimationFrame(frame)
+      frame = 0
+      const batch = queued.current
+      queued.current = []
+      if (active && batch.length > 0) {
+        setEntries((prev) => appendLogEntries(prev, batch, MAX_CLIENT_ENTRIES))
+      }
+    }
+
     let unlisten: (() => void) | null = null
     void listen<LogEntry>("log-entry", (event) => {
       if (!active || !event.payload) {
         return
       }
-      setEntries((prev) => {
-        if (prev.length > 0 && prev[prev.length - 1]?.seq === event.payload.seq) {
-          return prev
-        }
-        const next = [...prev, event.payload]
-        return next.length > MAX_CLIENT_ENTRIES
-          ? next.slice(next.length - MAX_CLIENT_ENTRIES)
-          : next
-      })
+      queued.current.push(event.payload)
+      if (queued.current.length >= FLUSH_AT) {
+        flush()
+      } else if (frame === 0) {
+        frame = requestAnimationFrame(flush)
+      }
     })
       .then((fn) => {
         if (active) {
@@ -190,6 +233,8 @@ export function LogWindow() {
 
     return () => {
       active = false
+      cancelAnimationFrame(frame)
+      queued.current = []
       unlisten?.()
     }
   }, [])
@@ -266,7 +311,7 @@ export function LogWindow() {
       .catch(() => undefined)
   }
 
-  const copyOne = (entry: LogEntry) => {
+  const copyOne = useCallback((entry: LogEntry) => {
     if (!navigator.clipboard) {
       return
     }
@@ -278,9 +323,13 @@ export function LogWindow() {
         copyTimer.current = window.setTimeout(() => setCopiedSeq(null), 1200)
       })
       .catch(() => undefined)
-  }
+  }, [])
+
+  const copyLabel = t("log.copy")
+  const copiedLabel = t("log.copied")
 
   const handleClear = () => {
+    queued.current = []
     setEntries([])
     void invoke("log_clear").catch(() => undefined)
   }
@@ -481,59 +530,16 @@ export function LogWindow() {
             }
           }}
         >
-          {filtered.map((entry) => {
-            const lvl = normalizeLevel(entry.level)
-            const style = LEVEL_STYLES[lvl]
-            return (
-              <div
-                key={entry.seq}
-                data-log-entry={lvl}
-                className={cn(
-                  "group flex items-start gap-2 border-b border-border/35 px-3 py-1 transition-colors",
-                  style.row
-                )}
-              >
-                <span className="w-[82px] shrink-0 text-[11px] text-dim">
-                  {entry.time}
-                </span>
-                <span
-                  className={cn(
-                    "mt-[2px] inline-flex h-[16px] w-[36px] shrink-0 items-center justify-center rounded-[3px] border text-[9.5px] leading-none tracking-wide",
-                    style.badge
-                  )}
-                >
-                  {style.short}
-                </span>
-                <span
-                  title={entry.target}
-                  className="mt-[1px] max-w-[168px] shrink-0 truncate rounded-[3px] bg-raised/80 px-1.5 text-[10.5px] text-muted-foreground"
-                >
-                  {shortTarget(entry.target)}
-                </span>
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 break-words whitespace-pre-wrap",
-                    style.message
-                  )}
-                >
-                  {entry.message}
-                </span>
-                <button
-                  type="button"
-                  data-ui="control"
-                  title={copiedSeq === entry.seq ? t("log.copied") : t("log.copy")}
-                  className="invisible mt-[1px] inline-flex size-5 shrink-0 items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground"
-                  onClick={() => copyOne(entry)}
-                >
-                  {copiedSeq === entry.seq ? (
-                    <CheckIcon className="size-3 text-ok" />
-                  ) : (
-                    <CopyIcon className="size-3" />
-                  )}
-                </button>
-              </div>
-            )
-          })}
+          {filtered.map((entry) => (
+            <LogRow
+              key={entry.seq}
+              entry={entry}
+              copied={copiedSeq === entry.seq}
+              copyLabel={copyLabel}
+              copiedLabel={copiedLabel}
+              onCopy={copyOne}
+            />
+          ))}
         </div>
       )}
 
@@ -548,3 +554,71 @@ export function LogWindow() {
     </div>
   )
 }
+
+interface LogRowProps {
+  entry: LogEntry
+  copied: boolean
+  copyLabel: string
+  copiedLabel: string
+  onCopy: (entry: LogEntry) => void
+}
+
+/** One log line; redraws only when its own entry or copy state changes. */
+const LogRow = memo(function LogRow({
+  entry,
+  copied,
+  copyLabel,
+  copiedLabel,
+  onCopy,
+}: LogRowProps) {
+  const lvl = normalizeLevel(entry.level)
+  const style = LEVEL_STYLES[lvl]
+  return (
+    <div
+      data-log-entry={lvl}
+      className={cn(
+        "group flex items-start gap-2 border-b border-border/35 px-3 py-1 transition-colors",
+        style.row
+      )}
+    >
+      <span className="w-[82px] shrink-0 text-[11px] text-dim">
+        {entry.time}
+      </span>
+      <span
+        className={cn(
+          "mt-[2px] inline-flex h-[16px] w-[36px] shrink-0 items-center justify-center rounded-[3px] border text-[9.5px] leading-none tracking-wide",
+          style.badge
+        )}
+      >
+        {style.short}
+      </span>
+      <span
+        title={entry.target}
+        className="mt-[1px] max-w-[168px] shrink-0 truncate rounded-[3px] bg-raised/80 px-1.5 text-[10.5px] text-muted-foreground"
+      >
+        {shortTarget(entry.target)}
+      </span>
+      <span
+        className={cn(
+          "min-w-0 flex-1 break-words whitespace-pre-wrap",
+          style.message
+        )}
+      >
+        {entry.message}
+      </span>
+      <button
+        type="button"
+        data-ui="control"
+        title={copied ? copiedLabel : copyLabel}
+        className="invisible mt-[1px] inline-flex size-5 shrink-0 items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground"
+        onClick={() => onCopy(entry)}
+      >
+        {copied ? (
+          <CheckIcon className="size-3 text-ok" />
+        ) : (
+          <CopyIcon className="size-3" />
+        )}
+      </button>
+    </div>
+  )
+})

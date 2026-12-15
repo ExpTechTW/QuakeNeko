@@ -2,11 +2,16 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import type { MockEngine, Station } from "../src/engine/client.ts"
+import type {
+  MockEngine,
+  SourceStatusView,
+  Station,
+} from "../src/engine/client.ts"
 import {
   assertShellLayout,
   DEFAULT_ROWS,
   openShell,
+  pushNotice,
   pushStations,
   SHOTS,
   SIZES,
@@ -379,6 +384,347 @@ test("search matches NET.STA, the station name and channel codes", async ({
   await expect(page.getByText("No station matches the search.")).toBeVisible()
   await search.fill("")
   await expect.poll(shown).toEqual(["TW.NACB", "TW.KMNB", "TW.LONG", "IU.TATO"])
+})
+
+function source(
+  id: string,
+  name: string,
+  phase: SourceStatusView["phase"],
+  streams: string[]
+): SourceStatusView {
+  return {
+    id,
+    name,
+    protocol: "seedlink",
+    endpoint: "",
+    phase,
+    detail: "",
+    channels: streams.length,
+    streams,
+  }
+}
+
+/** Where a point sits on a MapLibre map (Web Mercator, 512 px tiles). */
+function mercatorPx(
+  lat: number,
+  lon: number,
+  center: { lat: number; lon: number },
+  zoom: number,
+  size: { width: number; height: number }
+): { x: number; y: number } {
+  const world = 512 * 2 ** zoom
+  const x = (value: number) => ((value + 180) / 360) * world
+  const y = (value: number) =>
+    ((180 -
+      (180 / Math.PI) *
+        Math.log(Math.tan(Math.PI / 4 + (value * Math.PI) / 360))) /
+      360) *
+    world
+  return {
+    x: x(lon) - x(center.lon) + size.width / 2,
+    y: y(lat) - y(center.lat) + size.height / 2,
+  }
+}
+
+test("the server station map names the station under the pointer, and the name follows a click", async ({
+  page,
+}) => {
+  await openChannels(page)
+  await page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine
+    engine.listAvailableStations = () =>
+      Promise.resolve([
+        {
+          net: "TW",
+          sta: "AAA",
+          name: "Alpha",
+          lat: 24,
+          lon: 121.5,
+          channels: ["BHZ", "BHN", "BHE"],
+          subscribed: true,
+        },
+        {
+          net: "TW",
+          sta: "BBB",
+          name: "Bravo",
+          lat: 24,
+          lon: 125,
+          channels: ["HHZ"],
+          subscribed: false,
+        },
+      ])
+  })
+  await pushNotice(page, {
+    type: "sources",
+    sources: [
+      {
+        ...source("src-a", "Source A", "connected", ["TW.NACB..BHZ"]),
+        available_stations: 2,
+      },
+    ],
+  })
+  await page.locator("[data-browse-server-stations]").click()
+  const dialog = page.locator("[data-server-stations-modal]")
+  await expect(dialog).toContainText("2 stations · 1 nets")
+  await dialog.locator("[data-browser-mode=map]").click()
+  const canvas = dialog.locator(".maplibregl-canvas")
+  await expect(canvas).toBeVisible()
+  const box = await canvas.boundingBox()
+  if (!box) {
+    throw new Error("no map canvas")
+  }
+  const at = (lat: number, lon: number) => {
+    const p = mercatorPx(lat, lon, { lat: 24, lon: 121.5 }, 3.5, box)
+    return { x: box.x + p.x, y: box.y + p.y }
+  }
+  const tip = dialog.locator(".bottom-2.left-2")
+  const a = at(24, 121.5)
+  const b = at(24, 125)
+
+  // The layers arrive with the style; hover until the first one answers.
+  await expect
+    .poll(async () => {
+      await page.mouse.move(a.x + 1, a.y)
+      await page.mouse.move(a.x, a.y)
+      return tip.count()
+    })
+    .toBe(1)
+  await expect(tip).toContainText("TW.AAA")
+  await expect(tip).toContainText("3 ch")
+  await expect(tip).toContainText("Subscribed")
+  await expect(tip).toContainText("Alpha")
+  await expect(canvas).toHaveCSS("cursor", "pointer")
+
+  // Moving over the same dot keeps the same tip.
+  for (const dx of [1, -1, 2, 0]) {
+    await page.mouse.move(a.x + dx, a.y + 1)
+    await expect(tip).toContainText("TW.AAA")
+  }
+
+  await page.mouse.move(b.x, b.y)
+  await expect(tip).toContainText("TW.BBB")
+  await expect(tip).toContainText("1 ch")
+  await expect(tip).not.toContainText("Subscribed")
+
+  // A click subscribes it; the next move over it says so.
+  await page.mouse.click(b.x, b.y)
+  await expect
+    .poll(async () => {
+      await page.mouse.move(b.x + 1, b.y)
+      await page.mouse.move(b.x, b.y)
+      return tip.textContent()
+    })
+    .toContain("Subscribed")
+  await expect(tip).toContainText("TW.BBB")
+
+  await page.mouse.move(b.x, b.y + 60)
+  await expect(tip).toHaveCount(0)
+  await expect(canvas).not.toHaveCSS("cursor", "pointer")
+})
+
+const openInstruments = (page: Page, scope: string, id: string) =>
+  page.locator(`${scope} [data-station="${id}"] [data-instrument]`)
+
+test("with sources the tree groups stations by source, and its folds and chips work", async ({
+  page,
+}) => {
+  await openChannels(page)
+  // Source A carries two NACB channels and KMNB's vertical, source B the
+  // TATO vertical. Unclaimed channels join the first source, so A also lists
+  // LONG and TATO's horizontals.
+  await pushNotice(page, {
+    type: "sources",
+    sources: [
+      source("src-a", "Source A", "connected", [
+        "TW.NACB..BHZ",
+        "TW.NACB..BHN",
+        "TW.KMNB..BHZ",
+      ]),
+      source("src-b", "Source B", "error", ["IU.TATO.00.BHZ"]),
+    ],
+  })
+  const a = "[data-source-group=src-a]"
+  const b = "[data-source-group=src-b]"
+  await expect(page.locator(`${a} > button`)).toHaveText("Source A4 stations")
+  await expect(page.locator(`${b} > button`)).toHaveText("Source B1 stations")
+  const idsIn = (scope: string) =>
+    page
+      .locator(`${scope} [data-station]`)
+      .evaluateAll((nodes) =>
+        nodes.map((node) => node.getAttribute("data-station"))
+      )
+  expect(await idsIn(a)).toEqual(["TW.NACB", "TW.KMNB", "TW.LONG", "IU.TATO"])
+  expect(await idsIn(b)).toEqual(["IU.TATO"])
+
+  // Stations with a wave row were open when the list arrived, in every source.
+  await expect(openInstruments(page, a, "TW.NACB")).toHaveCount(2)
+  await expect(openInstruments(page, a, "IU.TATO")).toHaveCount(1)
+  await expect(openInstruments(page, b, "IU.TATO")).toHaveCount(1)
+  await expect(openInstruments(page, a, "TW.LONG")).toHaveCount(0)
+
+  // A closed station opens only under the source it was clicked in.
+  await page.locator(`${a} [data-station="TW.LONG"] [data-station-row]`).click()
+  await expect(openInstruments(page, a, "TW.LONG")).toHaveCount(2)
+  // Closing a station opened by its rows closes it under every source; opening
+  // it again opens it only where it was clicked.
+  await page.locator(`${a} [data-station="IU.TATO"] [data-station-row]`).click()
+  await expect(openInstruments(page, a, "IU.TATO")).toHaveCount(0)
+  await expect(openInstruments(page, b, "IU.TATO")).toHaveCount(0)
+  await page.locator(`${b} [data-station="IU.TATO"] [data-station-row]`).click()
+  await expect(openInstruments(page, b, "IU.TATO")).toHaveCount(1)
+  await expect(openInstruments(page, a, "IU.TATO")).toHaveCount(0)
+
+  // A chip under a source toggles the row like any other chip.
+  const bhz = page.locator(`${b} [data-channel="IU.TATO.00.BHZ"]`)
+  await expect(bhz).toHaveAttribute("aria-pressed", "true")
+  await bhz.click()
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual(DEFAULT_ROWS.filter((nslc) => nslc !== "IU.TATO.00.BHZ"))
+  await expect(bhz).toHaveAttribute("aria-pressed", "false")
+  await expect(
+    page.locator(`${b} [data-station="IU.TATO"] [data-in-waves]`)
+  ).toHaveCount(0)
+  const lonBhn = page.locator(`${a} [data-channel="TW.LONG..BHN"]`)
+  await lonBhn.click()
+  await expect(lonBhn).toHaveAttribute("aria-pressed", "true")
+  await expect(
+    page.locator(`${a} [data-station="TW.LONG"] [data-in-waves]`)
+  ).toHaveCount(1)
+
+  // The network header folds its stations under that source only.
+  await page.locator(`${a} [data-network=IU] > button`).click()
+  await expect(page.locator(`${a} [data-station="IU.TATO"]`)).toHaveCount(0)
+  await expect(page.locator(`${b} [data-station="IU.TATO"]`)).toHaveCount(1)
+  // The source header folds the whole source.
+  await page.locator(`${a} > button`).click()
+  await expect(page.locator(`${a} [data-station]`)).toHaveCount(0)
+  await page.locator(`${a} > button`).click()
+  expect(await idsIn(a)).toEqual(["TW.NACB", "TW.KMNB", "TW.LONG"])
+  await expect(openInstruments(page, a, "TW.LONG")).toHaveCount(2)
+})
+
+test("open stations and chips survive a station refresh and a panel resize, and changed stations redraw", async ({
+  page,
+}) => {
+  await openChannels(page)
+  await stationRow(page, "TW.LONG").click()
+  await chip(page, "TW.LONG..BHN").click()
+  await expect(chip(page, "TW.LONG..BHN")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  // The same list again, as new objects: nothing changes.
+  await pushStations(page, structuredClone(STATIONS))
+  await expect(
+    station(page, "TW.LONG").locator("[data-instrument]")
+  ).toHaveCount(2)
+  await expect(chip(page, "TW.LONG..BHN")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect(
+    stationRow(page, "TW.LONG").locator("[data-in-waves]")
+  ).toHaveCount(1)
+
+  // A station whose name or channels changed redraws.
+  const changed = structuredClone(STATIONS)
+  changed[2].name = "Renamed"
+  changed[2].channels.push({ loc: "10", cha: "HNE" })
+  await pushStations(page, changed)
+  await expect(stationRow(page, "TW.LONG")).toContainText("Renamed")
+  await expect(chip(page, "TW.LONG.10.HNE")).toHaveText("E")
+  await expect(chip(page, "TW.LONG.10.HNE")).toHaveAttribute(
+    "aria-pressed",
+    "false"
+  )
+
+  // Dragging the panel edge resizes it and leaves the tree as it was.
+  const panel = page.locator("[data-left-panel]")
+  const edge = await page.locator("[data-left-splitter]").boundingBox()
+  if (!edge) {
+    throw new Error("missing splitter")
+  }
+  const x = edge.x + edge.width / 2
+  const y = edge.y + edge.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 40, y, { steps: 4 })
+  // Mid-drag the panel already follows the pointer.
+  await expect
+    .poll(async () => Math.round((await panel.boundingBox())?.width ?? 0))
+    .toBe(360)
+  await page.mouse.move(x + 80, y, { steps: 4 })
+  await page.mouse.up()
+  await expect
+    .poll(async () => Math.round((await panel.boundingBox())?.width ?? 0))
+    .toBe(400)
+  await expect(
+    station(page, "TW.LONG").locator("[data-instrument]")
+  ).toHaveCount(2)
+  await expect(chip(page, "TW.LONG..BHN")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  // Below the minimum it stops at 240 px.
+  const edge2 = await page.locator("[data-left-splitter]").boundingBox()
+  if (!edge2) {
+    throw new Error("missing splitter")
+  }
+  await page.mouse.move(edge2.x + edge2.width / 2, y)
+  await page.mouse.down()
+  await page.mouse.move(edge2.x - 400, y, { steps: 4 })
+  await page.mouse.up()
+  await expect
+    .poll(async () => Math.round((await panel.boundingBox())?.width ?? 0))
+    .toBe(240)
+})
+
+test("the map is built the first time its tab is shown and draws the stations pushed before", async ({
+  page,
+}) => {
+  await openShell(page, {
+    storage: {
+      "qn.workspace.v2": JSON.stringify({
+        left: { tab: "channels", collapsed: false },
+      }),
+    },
+  })
+  await expect(leftTab(page, "channels")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await pushStations(page, STATIONS)
+  await expect(station(page, "TW.NACB")).toBeVisible()
+  // No MapLibre map (no WebGL context, no tiles) until the tab is shown.
+  await expect(page.locator("[data-map]")).toHaveCount(0)
+
+  await leftTab(page, "map").click()
+  await expect(page.locator("[data-panel=map] [data-map] canvas")).toBeVisible()
+  await expect(page.locator("[data-map] [data-station-code]")).toHaveCount(
+    STATIONS.length,
+    { timeout: 15_000 }
+  )
+  await expect(
+    page.locator("[data-map] [data-station-code='TW.NACB']")
+  ).toHaveText("NACB")
+  // Once built it stays: back to 頻道 and again to 地圖 keeps the same map.
+  await page.evaluate(() => {
+    ;(window as unknown as { __qnFirstMap: unknown }).__qnFirstMap =
+      window.__QN_MAP
+  })
+  await leftTab(page, "channels").click()
+  await expect(page.locator("[data-panel=channels]")).toBeVisible()
+  await expect(page.locator("[data-map]")).toHaveCount(1)
+  await leftTab(page, "map").click()
+  await expect(page.locator("[data-panel=map] [data-map] canvas")).toBeVisible()
+  expect(
+    await page.evaluate(
+      () =>
+        (window as unknown as { __qnFirstMap: unknown }).__qnFirstMap ===
+        window.__QN_MAP
+    )
+  ).toBe(true)
 })
 
 test("before the station list arrives the tab says why it is empty", async ({

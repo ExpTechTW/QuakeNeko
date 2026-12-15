@@ -1,0 +1,291 @@
+import { expect, test, type Page } from "@playwright/test"
+
+import type { LogEntry } from "../src/shell/LogWindow.tsx"
+import { blockExternal } from "./helpers-shell.ts"
+
+// The log window (`index.html?mode=log`) talks to Tauri directly: it invokes
+// `log_entries` for the snapshot and listens for `log-entry`. The browser has
+// no Tauri, so these tests stand in a small `__TAURI_INTERNALS__` that answers
+// those calls and keeps the listener, then stream entries through it the way
+// Tauri delivers them.
+
+function entry(seq: number): LogEntry {
+  const levels = ["info", "warn", "error", "debug"]
+  return {
+    seq,
+    time: "12:00:00.000",
+    level: levels[seq % levels.length] ?? "info",
+    target: "qn_engine::monitor",
+    message: `m${seq}`,
+  }
+}
+
+/**
+ * Opens the log window over the stand-in Tauri. With `hold`, the snapshot
+ * waits for `__qnReleaseSnapshot()`.
+ */
+async function openLog(
+  page: Page,
+  snapshot: LogEntry[],
+  hold = false
+): Promise<void> {
+  await blockExternal(page)
+  await page.setViewportSize({ width: 1000, height: 700 })
+  await page.addInitScript(
+    ({ initial, hold }) => {
+      const callbacks = new Map<number, (event: unknown) => void>()
+      let next = 0
+      const w = window as unknown as Record<string, unknown>
+      w.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+      w.__TAURI_INTERNALS__ = {
+        metadata: {
+          currentWindow: { label: "log" },
+          currentWebview: { windowLabel: "log", label: "log" },
+        },
+        transformCallback(callback: (event: unknown) => void) {
+          next += 1
+          callbacks.set(next, callback)
+          return next
+        },
+        invoke(cmd: string, args: Record<string, unknown>) {
+          if (cmd === "log_entries") {
+            if (!hold) {
+              return Promise.resolve(initial)
+            }
+            return new Promise((resolve) => {
+              w.__qnReleaseSnapshot = () => resolve(initial)
+            })
+          }
+          if (cmd === "log_dir") {
+            return Promise.resolve("/tmp/quakeneko/logs")
+          }
+          if (cmd === "plugin:event|listen" && args.event === "log-entry") {
+            const handler = callbacks.get(args.handler as number)
+            w.__qnLogEmit = (payload: unknown) =>
+              handler?.({ event: "log-entry", id: 1, payload })
+            return Promise.resolve(1)
+          }
+          return Promise.resolve(null)
+        },
+      }
+    },
+    { initial: snapshot, hold }
+  )
+  await page.goto("/index.html?mode=log")
+  await expect(page.locator("[data-log-window]")).toBeVisible()
+}
+
+/** Emits entries in one task, as one burst. */
+async function emit(page: Page, seqs: number[]): Promise<void> {
+  await page.evaluate(
+    ({ seqs, entries }) => {
+      const send = (window as unknown as { __qnLogEmit: (p: unknown) => void })
+        .__qnLogEmit
+      for (let i = 0; i < seqs.length; i += 1) {
+        send(entries[i])
+      }
+    },
+    { seqs, entries: seqs.map(entry) }
+  )
+}
+
+function rowMessages(page: Page): Promise<string[]> {
+  return page.evaluate(() =>
+    Array.from(
+      document.querySelectorAll("[data-scroll] [data-log-entry]"),
+      (row) => row.children[3]?.textContent ?? ""
+    )
+  )
+}
+
+function range(from: number, to: number): number[] {
+  return Array.from({ length: to - from + 1 }, (_, i) => from + i)
+}
+
+test("the log shows the snapshot, then streamed entries in order, skips a repeat of the last one and keeps the newest 2500", async ({
+  page,
+}) => {
+  await openLog(page, [entry(1), entry(2), entry(3)])
+  const rows = page.locator("[data-scroll] [data-log-entry]")
+  await expect(rows).toHaveCount(3)
+  await expect(page.locator("[data-log-window] header")).toContainText("3/3")
+
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => typeof (window as { __qnLogEmit?: unknown }).__qnLogEmit
+      )
+    )
+    .toBe("function")
+
+  // 3 repeats the snapshot's last entry; 5 repeats the one before it.
+  await emit(page, [3, 4, 5, 5, 6])
+  await expect(rows).toHaveCount(6)
+  expect(await rowMessages(page)).toEqual(range(1, 6).map((n) => `m${n}`))
+  await expect(rows.nth(3)).toHaveAttribute("data-log-entry", "info")
+  await expect(rows.nth(4)).toHaveAttribute("data-log-entry", "warn")
+  await expect(rows.nth(5)).toHaveAttribute("data-log-entry", "error")
+
+  // A repeat across bursts is skipped too.
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => resolve(null)))
+  )
+  await emit(page, [6, 7, 8, 9])
+  await expect(rows).toHaveCount(9)
+  expect(await rowMessages(page)).toEqual(range(1, 9).map((n) => `m${n}`))
+
+  // Past 2500 only the newest stay, and the list follows the bottom.
+  const burst = range(10, 2610)
+  burst.splice(90, 0, 100)
+  await emit(page, burst)
+  await expect(page.locator("[data-log-window] header")).toContainText(
+    "2500/2500"
+  )
+  const all = range(1, 2610)
+  expect(await rowMessages(page)).toEqual(all.slice(-2500).map((n) => `m${n}`))
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const el = document.querySelector<HTMLElement>("[data-scroll]")
+        return el ? el.scrollHeight - el.scrollTop - el.clientHeight : -1
+      })
+    )
+    .toBeLessThan(2)
+
+  // Filters and counts follow the streamed entries.
+  await page.locator("[data-log-filter=error]").click()
+  const errors = all.slice(-2500).filter((n) => n % 4 === 2)
+  await expect(rows).toHaveCount(errors.length)
+  await expect(page.locator("[data-log-window] header")).toContainText(
+    `${errors.length}/2500`
+  )
+})
+
+test("entries streamed one task at a time draw at most once per frame", async ({
+  page,
+}) => {
+  await openLog(page, [entry(1)])
+  const rows = page.locator("[data-scroll] [data-log-entry]")
+  await expect(rows).toHaveCount(1)
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => typeof (window as { __qnLogEmit?: unknown }).__qnLogEmit
+      )
+    )
+    .toBe("function")
+
+  // Tauri hands each event to the page in its own task. Send 120 of them a
+  // few milliseconds apart, count the frames that pass, and count the commits
+  // that change the list (one MutationObserver callback per commit).
+  const got = await page.evaluate(
+    (entries) =>
+      new Promise<{ frames: number; commits: number }>((resolve) => {
+        const send = (
+          window as unknown as { __qnLogEmit: (p: unknown) => void }
+        ).__qnLogEmit
+        const scroller = document.querySelector("[data-scroll]")
+        let commits = 0
+        const observer = new MutationObserver(() => {
+          commits += 1
+        })
+        if (scroller) {
+          observer.observe(scroller, { childList: true })
+        }
+        let frames = 0
+        let streaming = true
+        const tick = () => {
+          frames += 1
+          if (streaming) {
+            requestAnimationFrame(tick)
+          }
+        }
+        requestAnimationFrame(tick)
+        let i = 0
+        const timer = setInterval(() => {
+          send(entries[i])
+          i += 1
+          if (i === entries.length) {
+            clearInterval(timer)
+            // Let the last frame land before counting.
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => {
+                streaming = false
+                observer.disconnect()
+                resolve({ frames, commits })
+              })
+            )
+          }
+        }, 2)
+      }),
+    range(2, 121).map(entry)
+  )
+  await expect(rows).toHaveCount(121)
+  expect(await rowMessages(page)).toEqual(range(1, 121).map((n) => `m${n}`))
+  expect(got.commits).toBeGreaterThan(0)
+  expect(got.commits).toBeLessThanOrEqual(got.frames + 1)
+})
+
+test("the snapshot and Clear replace what was streamed before them, also entries not drawn yet", async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem("locale", "en"))
+  await openLog(page, range(1, 5).map(entry), true)
+  const rows = page.locator("[data-scroll] [data-log-entry]")
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          typeof (window as { __qnLogEmit?: unknown }).__qnLogEmit ===
+            "function" &&
+          typeof (window as { __qnReleaseSnapshot?: unknown })
+            .__qnReleaseSnapshot === "function"
+      )
+    )
+    .toBe(true)
+
+  // Entries that arrive before the snapshot are in it: the snapshot stands,
+  // also when they came in the same task, before a frame drew them.
+  await emit(page, [1, 2, 3])
+  await page.evaluate((entries) => {
+    const w = window as unknown as {
+      __qnLogEmit: (p: unknown) => void
+      __qnReleaseSnapshot: () => void
+    }
+    for (const item of entries) {
+      w.__qnLogEmit(item)
+    }
+    w.__qnReleaseSnapshot()
+  }, [4, 5].map(entry))
+  await expect(rows).toHaveCount(5)
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)))
+      )
+  )
+  expect(await rowMessages(page)).toEqual(range(1, 5).map((n) => `m${n}`))
+
+  await emit(page, [6])
+  await expect(rows).toHaveCount(6)
+
+  // Clear empties the list, entries received just before it included.
+  await page.evaluate((entries) => {
+    const w = window as unknown as { __qnLogEmit: (p: unknown) => void }
+    for (const item of entries) {
+      w.__qnLogEmit(item)
+    }
+    document.querySelector<HTMLButtonElement>('button[title="Clear"]')?.click()
+  }, [7, 8].map(entry))
+  await expect(rows).toHaveCount(0)
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)))
+      )
+  )
+  await expect(rows).toHaveCount(0)
+  await emit(page, [9])
+  await expect(rows).toHaveCount(1)
+  expect(await rowMessages(page)).toEqual(["m9"])
+})

@@ -12,7 +12,6 @@ import {
   BOX_MIN_S,
   boxZoomRange,
   captionFits,
-  clampEdgesToNow,
   coverageCaption,
   formatClock,
   formatScale,
@@ -21,7 +20,6 @@ import {
   markerLayout,
   pickLabel,
   polarityOf,
-  rowAt,
   rowLabel,
   rowParts,
   sampleValue,
@@ -130,35 +128,6 @@ it("keeps every label the engine spaced for the plot, and every tick line", () =
       (tick) => tick.showLabel
     )
   ).toBe(false)
-})
-
-it("never lets a view end past now, keeping its span", () => {
-  expect(clampEdgesToNow({ left: 950, span: 100 }, 1000)).toEqual({
-    left: 900,
-    span: 100,
-  })
-  expect(clampEdgesToNow({ left: 800, span: 100 }, 1000)).toEqual({
-    left: 800,
-    span: 100,
-  })
-  expect(clampEdgesToNow({ left: 900, span: 100 }, 1000)).toEqual({
-    left: 900,
-    span: 100,
-  })
-  expect(clampEdgesToNow({ left: 950, span: 100 }, Number.NaN)).toEqual({
-    left: 950,
-    span: 100,
-  })
-})
-
-it("finds the row under a pointer height", () => {
-  expect(rowAt(100, 100, 400, 4)).toBe(0)
-  expect(rowAt(299.9, 100, 400, 4)).toBe(1)
-  expect(rowAt(499.9, 100, 400, 4)).toBe(3)
-  expect(rowAt(500, 100, 400, 4)).toBeNull()
-  expect(rowAt(99, 100, 400, 4)).toBeNull()
-  expect(rowAt(200, 100, 0, 4)).toBeNull()
-  expect(rowAt(200, 100, 400, 0)).toBeNull()
 })
 
 it("labels a channel on one line", () => {

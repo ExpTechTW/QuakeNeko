@@ -353,10 +353,11 @@ export function LocateDetailsCard({
   showSolver?: boolean
   send: (section: Section, cmd: EventCommand) => void
 }) {
-  const prefs = useWorkspace((state) => state.prefs)
+  const model = useWorkspace((state) => state.prefs.model)
+  const stationTerms = useWorkspace((state) => state.prefs.stationTerms)
   const actions = useActions()
   const locked = event.pending !== null
-  const terms = hasStationTerms(prefs.model)
+  const terms = hasStationTerms(model)
   const origin = event.origin
   const stale = staleBanners(event).origin
 
@@ -444,7 +445,7 @@ export function LocateDetailsCard({
             </span>
             <ChoiceMenu
               data="model"
-              value={prefs.model}
+              value={model}
               choices={MODELS}
               disabled={locked}
               onChange={(value) => actions.setPrefs({ model: value })}
@@ -458,7 +459,7 @@ export function LocateDetailsCard({
                   type="checkbox"
                   data-station-terms
                   className="size-3 accent-[var(--accent)]"
-                  checked={prefs.stationTerms}
+                  checked={stationTerms}
                   disabled={locked}
                   onChange={(change) =>
                     actions.setPrefs({ stationTerms: change.target.checked })
@@ -468,7 +469,7 @@ export function LocateDetailsCard({
               </label>
             ) : null}
           </div>
-          {prefs.model === TABLE_MODEL ? (
+          {model === TABLE_MODEL ? (
             <TablesLine
               event={event}
               t={t}

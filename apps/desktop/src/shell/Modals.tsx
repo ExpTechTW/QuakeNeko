@@ -192,7 +192,10 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
     (state) => state.prefs.hardwareAcceleration
   )
   const waveWindow = useWorkspace((state) => state.window)
-  const ntp = useSessionSelector((state) => state.ntp)
+  // Primitives: every stats notice carries a new `ntp` object.
+  const ntpServer = useSessionSelector((state) => state.ntp.server)
+  const ntpSynced = useSessionSelector((state) => state.ntp.synced)
+  const ntpOffsetS = useSessionSelector((state) => state.ntp.offset_s)
   const version = useSessionSelector((state) => state.version)
   const saved = useSessionSelector(savedEventsOf)
   const engine = useEngine()
@@ -528,9 +531,9 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
               </div>
               <div className="mt-3">
                 <NtpServer
-                  server={ntp.server}
-                  synced={ntp.synced}
-                  offsetS={ntp.offset_s}
+                  server={ntpServer}
+                  synced={ntpSynced}
+                  offsetS={ntpOffsetS}
                   onSet={async (host) => {
                     const trimmed = host.trim()
                     await engine.setNtpServer(trimmed)

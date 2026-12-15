@@ -61,11 +61,6 @@ export interface KeyLike {
   altKey: boolean
 }
 
-/** `⌘` is Cmd on macOS and Ctrl elsewhere; either one counts. */
-export function hasMod(event: KeyLike): boolean {
-  return event.metaKey || event.ctrlKey
-}
-
 const GLOBAL_BINDING_MAP: readonly [
   | "global.undo"
   | "global.redo"
@@ -118,45 +113,6 @@ export function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 export type ShortcutGroup = "global" | "wave" | "helicorder"
-
-export interface Shortcut {
-  group: ShortcutGroup
-  /** Key caps; `Mod` is drawn as ⌘ on macOS and Ctrl elsewhere. */
-  keys: string[][]
-  /** i18n key of the description. */
-  label: string
-}
-
-/** Every binding in docs/DESIGN.md "Keyboard", for the shortcut sheet. */
-export const SHORTCUTS: Shortcut[] = [
-  { group: "global", keys: [["Mod", "Z"]], label: "keys.undo" },
-  { group: "global", keys: [["Shift", "Mod", "Z"]], label: "keys.redo" },
-  { group: "global", keys: [["Mod", "S"]], label: "keys.save" },
-  { group: "global", keys: [["Mod", "N"]], label: "keys.new" },
-  { group: "global", keys: [["Mod", "G"]], label: "keys.goto" },
-  { group: "global", keys: [["Mod", ","]], label: "keys.settings" },
-  { group: "global", keys: [["?"]], label: "keys.shortcuts" },
-  { group: "global", keys: [["Esc"]], label: "keys.escape" },
-  { group: "wave", keys: [["←"], ["→"]], label: "keys.pan" },
-  { group: "wave", keys: [["="], ["-"]], label: "keys.zoom" },
-  { group: "wave", keys: [["Backspace"]], label: "keys.back" },
-  { group: "wave", keys: [["End"]], label: "keys.live" },
-  { group: "wave", keys: [["W"], [","]], label: "keys.kind_wave" },
-  { group: "wave", keys: [["."]], label: "keys.kind_spectra" },
-  { group: "wave", keys: [["G"], ["/"]], label: "keys.kind_spectrogram" },
-  { group: "wave", keys: [["O"], [";"]], label: "keys.kind_particle" },
-  { group: "wave", keys: [["F"]], label: "keys.filter" },
-  { group: "wave", keys: [["P"], ["S"]], label: "keys.pick" },
-  { group: "wave", keys: [["C"], ["D"], ["N"]], label: "keys.polarity" },
-  { group: "wave", keys: [["0"], ["4"]], label: "keys.weight" },
-  { group: "wave", keys: [["A"]], label: "keys.associate" },
-  { group: "wave", keys: [["U"]], label: "keys.unassociate" },
-  { group: "wave", keys: [["X"], ["Delete"]], label: "keys.delete" },
-  { group: "wave", keys: [["↑"], ["↓"]], label: "keys.select_step" },
-  { group: "wave", keys: [["Mod", "A"]], label: "keys.select_all" },
-  { group: "helicorder", keys: [["←"], ["→"]], label: "keys.heli_scroll" },
-  { group: "helicorder", keys: [["End"]], label: "keys.heli_now" },
-]
 
 /** True on macOS, where `Mod` is drawn as ⌘. */
 export function isMac(): boolean {

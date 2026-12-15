@@ -599,6 +599,76 @@ test("hover shows the time in the status bar, and the wheel does nothing", async
   await expect(page.locator("[data-heli-band]")).toHaveCount(0)
 })
 
+/** Hides or shows the page the way minimising the window does. */
+async function setPageHidden(page: Page, hidden: boolean) {
+  await page.evaluate((value) => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (value ? "hidden" : "visible"),
+    })
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => value,
+    })
+    document.dispatchEvent(new Event("visibilitychange"))
+  }, hidden)
+}
+
+/** The now line's place along its line, in percent. */
+const nowLeft = (page: Page) =>
+  page
+    .locator("[data-now]")
+    .evaluate((node) => Number.parseFloat((node as HTMLElement).style.left))
+
+/** Where the now line belongs at this moment, in percent. */
+const nowExpected = (page: Page) =>
+  page.evaluate(
+    ({ offset, lineS }) => {
+      const heli = document.querySelector<HTMLElement>("[data-heli]")
+      const arrived = Number(heli?.dataset.arrived ?? 0)
+      const elapsed = arrived === 0 ? 0 : (performance.now() - arrived) / 1000
+      return ((offset + elapsed) / lineS) * 100
+    },
+    { offset: NOW_OFFSET, lineS: LINE_S }
+  )
+
+test("the now line moves with the clock twice a second, stops while the window is hidden, and catches up when shown", async ({
+  page,
+}) => {
+  await openHeli(page)
+  await expect(page.locator("[data-now]")).toBeVisible()
+  // Half a second of clock is 0.056 % of a 15-minute line.
+  const halfSecond = (0.5 / LINE_S) * 100
+  const seen = await page.evaluate(async () => {
+    const node = document.querySelector<HTMLElement>("[data-now]")
+    const values = new Set<string>()
+    const until = performance.now() + 2100
+    while (performance.now() < until) {
+      values.add(node?.style.left ?? "")
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    }
+    return values.size
+  })
+  expect(seen).toBeGreaterThanOrEqual(4)
+  expect(
+    Math.abs((await nowLeft(page)) - (await nowExpected(page)))
+  ).toBeLessThanOrEqual(halfSecond * 1.5)
+
+  await setPageHidden(page, true)
+  await page.waitForTimeout(100)
+  const hiddenAt = await nowLeft(page)
+  await page.waitForTimeout(1600)
+  expect(await nowLeft(page)).toBe(hiddenAt)
+
+  await setPageHidden(page, false)
+  await expect
+    .poll(async () => (await nowLeft(page)) - hiddenAt)
+    .toBeGreaterThan(halfSecond * 2)
+  expect(
+    Math.abs((await nowLeft(page)) - (await nowExpected(page)))
+  ).toBeLessThanOrEqual(halfSecond * 1.5)
+})
+
 test("without a channel the helicorder asks for one until stations arrive", async ({
   page,
 }) => {

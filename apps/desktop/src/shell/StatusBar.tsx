@@ -5,6 +5,7 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type { EventView } from "@/engine/client.ts"
 import { fixed, preferredMagnitude } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
+import { isDocumentVisible, subscribeVisibility } from "@/lib/visibility.ts"
 import { historyProgressDisplay } from "@/shell/job.ts"
 import { clockMs, sMinusP } from "@/state/readout.ts"
 import {
@@ -197,27 +198,72 @@ function eventSummary(
   return parts.join(" · ")
 }
 
-/** Local and UTC clocks from the engine's now, ticking with `performance.now()`. */
+/** The engine's clock now: its last `now` plus the time since it arrived. */
+function engineEpoch(now: number | null, clockAt: number): number | null {
+  return now === null
+    ? null
+    : now + (clockAt === 0 ? 0 : (performance.now() - clockAt) / 1000)
+}
+
+/**
+ * Local and UTC clocks from the engine's now, ticking with `performance.now()`.
+ * They show whole seconds, so they re-render only when the engine's second
+ * turns over (a timer set for that moment, re-aimed when a stats notice moves
+ * the clock), and not at all while the page is hidden.
+ */
 function Clocks() {
   const { t } = useLocale()
   const sessions = useSessionStore()
   const hasClock = useSessionSelector((state) => state.now !== null)
-  const ntp = useSessionSelector((state) => state.ntp)
+  // Primitives: every stats notice carries a new `ntp` object.
+  const synced = useSessionSelector((state) => state.ntp.synced)
+  const offsetMs = useSessionSelector((state) =>
+    state.ntp.synced ? Math.round(state.ntp.offset_s * 1000) : null
+  )
   const { zone, offsetSeconds } = useTimeZone()
   const [, tick] = useState(0)
   useEffect(() => {
     if (!hasClock) {
       return undefined
     }
-    const id = window.setInterval(() => tick((value) => value + 1), 500)
-    return () => window.clearInterval(id)
-  }, [hasClock])
+    let timer = 0
+    let shown = Number.NaN
+    let base = sessions.getState()
+    const aim = () => {
+      window.clearTimeout(timer)
+      timer = 0
+      if (!isDocumentVisible()) {
+        return
+      }
+      const epoch = engineEpoch(base.now, base.clockAt)
+      if (epoch === null) {
+        return
+      }
+      const second = Math.floor(epoch)
+      if (second !== shown) {
+        shown = second
+        tick((value) => value + 1)
+      }
+      const wait = Math.max(1, Math.ceil((second + 1 - epoch) * 1000))
+      timer = window.setTimeout(aim, wait)
+    }
+    aim()
+    const stopSession = sessions.subscribe(() => {
+      const next = sessions.getState()
+      if (next.now !== base.now || next.clockAt !== base.clockAt) {
+        base = next
+        aim()
+      }
+    })
+    const stopVisibility = subscribeVisibility(aim)
+    return () => {
+      window.clearTimeout(timer)
+      stopSession()
+      stopVisibility()
+    }
+  }, [hasClock, sessions])
   const { now, clockAt } = sessions.getState()
-  const epoch =
-    now === null
-      ? null
-      : now + (clockAt === 0 ? 0 : (performance.now() - clockAt) / 1000)
-  const synced = ntp.synced
+  const epoch = engineEpoch(now, clockAt)
   return (
     <span className="flex shrink-0 items-center gap-3">
       {zone !== "utc" ? (
@@ -236,7 +282,7 @@ function Clocks() {
         title={
           synced
             ? fill(t("settings.ntp_synced"), {
-                ms: String(Math.round(ntp.offset_s * 1000)),
+                ms: String(offsetMs),
               })
             : t("settings.ntp_unsynced")
         }

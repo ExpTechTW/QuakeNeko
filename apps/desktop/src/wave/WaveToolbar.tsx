@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import { memo, useMemo, type ReactNode } from "react"
 import { Menu } from "@base-ui/react/menu"
 import { Popover } from "@base-ui/react/popover"
 import {
@@ -14,6 +14,7 @@ import {
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
+import type { MessageView } from "@/engine/client.ts"
 import {
   autoPickCommand,
   disabledReason,
@@ -57,6 +58,11 @@ function Separator() {
   return <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-border" />
 }
 
+/** A message as a string the store can compare, `null` for none. */
+function messageKey(message: MessageView | null): string | null {
+  return message === null ? null : JSON.stringify(message)
+}
+
 /** A disabled button shows no tooltip of its own; the reason sits on a wrapper. */
 function Why({
   reason,
@@ -74,9 +80,10 @@ function Why({
 
 /**
  * The wave pane toolbar (docs/DESIGN.md, "Wave pane"): time, live, view,
- * filter, pick and sort, left to right.
+ * filter, pick and sort, left to right. It takes no props and reads only the
+ * slices it shows, so the pane redrawing for each event push leaves it be.
  */
-export function WaveToolbar() {
+export const WaveToolbar = memo(function WaveToolbar() {
   const { t } = useLocale()
   const mode = useAppMode()
   const actions = useActions()
@@ -91,10 +98,39 @@ export function WaveToolbar() {
   const pickDisplay = useWorkspace((state) => state.prefs.pickDisplay)
   const pickMethod = useWorkspace((state) => state.prefs.method)
   const sessions = useSessionStore()
-  const event = useSessionSelector((state) => state.event)
-  const mseed = useSessionSelector((state) => state.mseed)
-  const history = useSessionSelector((state) => state.history)
-  const locked = event?.pending != null
+  // Only what the toolbar shows, as primitives: a moving pick, a progress
+  // tick or a history fetch's progress does not redraw it.
+  const pending = useSessionSelector((state) => state.event?.pending ?? null)
+  const autopickHeldKey = useSessionSelector((state) =>
+    messageKey(state.event?.prerequisites.autopick ?? null)
+  )
+  const autopickHeld = useMemo(
+    () =>
+      autopickHeldKey === null
+        ? null
+        : (JSON.parse(autopickHeldKey) as MessageView),
+    [autopickHeldKey]
+  )
+  const suggestsAutopick = useSessionSelector(
+    (state) =>
+      state.event === null || suggestedAction(state.event) === "autopick"
+  )
+  const hasEpicentre = useSessionSelector(
+    (state) => epicentreOf(state.event) !== null
+  )
+  const showsPhases = useSessionSelector(
+    (state) =>
+      state.event !== null &&
+      (state.event.origin !== null || state.event.picks.length > 0)
+  )
+  const mseedT0 = useSessionSelector((state) => state.mseed?.t0 ?? null)
+  const mseedT1 = useSessionSelector((state) => state.mseed?.t1 ?? null)
+  const historyReady = useSessionSelector(
+    (state) => state.history?.state === "ready"
+  )
+  const historyT0 = useSessionSelector((state) => state.history?.t0 ?? null)
+  const historyT1 = useSessionSelector((state) => state.history?.t1 ?? null)
+  const locked = pending !== null
   const live = timeWindow.kind === "live"
   const span = windowSpan(timeWindow)
   const hasPartialSelection =
@@ -104,7 +140,6 @@ export function WaveToolbar() {
     ? selection
     : rows.map((row) => row.nslc)
   const kind = commonKind(rows, viewTargets)
-  const epicentre = epicentreOf(event)
   const withKey = (label: string, key: string) =>
     fill(t("wave.with_key"), { label, key })
 
@@ -122,10 +157,11 @@ export function WaveToolbar() {
   }
 
   function sort(order: SortOrder) {
+    const session = sessions.getState()
     const context = {
-      stations: sessions.getState().stations,
-      epicentre,
-      picks: event?.picks ?? [],
+      stations: session.stations,
+      epicentre: epicentreOf(session.event),
+      picks: session.event?.picks ?? [],
     }
     store.update((state) => {
       const next = sortRows(state.rows, order, context)
@@ -145,9 +181,8 @@ export function WaveToolbar() {
 
   const viewReason = rows.length === 0 ? t("wave.view_need_rows") : null
   const preset = presetIndex(span)
-  const showAutoPick =
-    mode === "manual" && (mseed !== null || history?.state === "ready")
-  const activeRun = runningSection(event?.pending ?? null)
+  const showAutoPick = mode === "manual" && (mseedT0 !== null || historyReady)
+  const activeRun = runningSection(pending)
   const locating = activeRun === "locate" || activeRun === "magnitude"
   const autoCmd = showAutoPick
     ? autoPickCommand({ rows, window: timeWindow }, pickMethod, now())
@@ -155,18 +190,15 @@ export function WaveToolbar() {
   const autoReason = showAutoPick
     ? disabledReason(
         "picks",
-        event?.pending ?? null,
-        event?.prerequisites.autopick ?? null,
+        pending,
+        autopickHeld,
         t,
         autoCmd && "reason" in autoCmd ? autoCmd.reason : null
       )
     : null
   const autoDisabled =
-    locked ||
-    (event?.prerequisites.autopick ?? null) !== null ||
-    (autoCmd !== null && "reason" in autoCmd)
-  const autoPrimary =
-    showAutoPick && (event === null || suggestedAction(event) === "autopick")
+    locked || autopickHeld !== null || (autoCmd !== null && "reason" in autoCmd)
+  const autoPrimary = showAutoPick && suggestsAutopick
 
   return (
     <div
@@ -301,9 +333,7 @@ export function WaveToolbar() {
             {t("waves.back_to_live")}
           </Button>
         )
-      ) : history?.state === "ready" &&
-        history.t0 !== null &&
-        history.t1 !== null ? (
+      ) : historyReady && historyT0 !== null && historyT1 !== null ? (
         <Button
           data-ui="control"
           data-fit-history
@@ -312,14 +342,14 @@ export function WaveToolbar() {
           title={t("history.fit_range_tip")}
           onClick={() =>
             actions.setWindow(
-              { kind: "fixed", t0: history.t0!, t1: history.t1! },
+              { kind: "fixed", t0: historyT0, t1: historyT1 },
               { push: true }
             )
           }
         >
           {t("file.fit_range")}
         </Button>
-      ) : mseed ? (
+      ) : mseedT0 !== null && mseedT1 !== null ? (
         <Button
           data-ui="control"
           data-fit-mseed
@@ -328,7 +358,7 @@ export function WaveToolbar() {
           title={t("file.fit_range_tip")}
           onClick={() =>
             actions.setWindow(
-              { kind: "fixed", t0: mseed.t0, t1: mseed.t1 },
+              { kind: "fixed", t0: mseedT0, t1: mseedT1 },
               { push: true }
             )
           }
@@ -576,13 +606,13 @@ export function WaveToolbar() {
                 data-sort-by="distance"
                 className={cn(
                   ITEM,
-                  epicentre ? null : "h-auto flex-col items-start gap-0 py-1"
+                  hasEpicentre ? null : "h-auto flex-col items-start gap-0 py-1"
                 )}
-                disabled={!epicentre}
+                disabled={!hasEpicentre}
                 onClick={() => sort("distance")}
               >
                 {t("wave.sort_distance")}
-                {epicentre ? null : (
+                {hasEpicentre ? null : (
                   <span
                     data-reason
                     className="text-[11px] text-muted-foreground"
@@ -606,9 +636,7 @@ export function WaveToolbar() {
       <RowHeightControl />
       <Separator />
       <ChannelPresetMenu variant="ghost" align="start" testId="toolbar" />
-      {mode === "manual" ||
-      (event !== null &&
-        (event.origin !== null || event.picks.length > 0)) ? (
+      {mode === "manual" || showsPhases ? (
         <div
           data-ui="label"
           data-wave-legend
@@ -639,7 +667,7 @@ export function WaveToolbar() {
       ) : null}
     </div>
   )
-}
+})
 
 /** Compact channel row height control (`- | Auto / Npx | +` + presets/slider popover). */
 function RowHeightControl() {

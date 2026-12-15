@@ -402,18 +402,23 @@ export function circleRing(
   const angular = radiusKm / EARTH_KM
   const phi = (lat * Math.PI) / 180
   const lambda = (lon * Math.PI) / 180
+  // Loop invariants, hoisted: the same calls on the same arguments, and the
+  // same products in the same order, so every point is bit for bit the same.
+  const sinPhi = Math.sin(phi)
+  const cosPhi = Math.cos(phi)
+  const sinAngular = Math.sin(angular)
+  const cosAngular = Math.cos(angular)
   const ring: Ring = []
   for (let i = 0; i < steps; i += 1) {
     const bearing = (2 * Math.PI * i) / steps
     const phi2 = Math.asin(
-      Math.sin(phi) * Math.cos(angular) +
-        Math.cos(phi) * Math.sin(angular) * Math.cos(bearing)
+      sinPhi * cosAngular + cosPhi * sinAngular * Math.cos(bearing)
     )
     const lambda2 =
       lambda +
       Math.atan2(
-        Math.sin(bearing) * Math.sin(angular) * Math.cos(phi),
-        Math.cos(angular) - Math.sin(phi) * Math.sin(phi2)
+        Math.sin(bearing) * sinAngular * cosPhi,
+        cosAngular - sinPhi * Math.sin(phi2)
       )
     ring.push([(lambda2 * 180) / Math.PI, (phi2 * 180) / Math.PI])
   }

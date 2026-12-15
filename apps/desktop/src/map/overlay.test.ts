@@ -357,6 +357,58 @@ it("draws a closed circle at the given radius", () => {
   expect(ring[0]?.[1]).toBeGreaterThan(23.95)
 })
 
+/** `circleRing` as first written (sines and cosines inside the loop). */
+function circleRingReference(
+  lat: number,
+  lon: number,
+  radiusKm: number,
+  steps = 64
+): [number, number][] {
+  const angular = radiusKm / 6371
+  const phi = (lat * Math.PI) / 180
+  const lambda = (lon * Math.PI) / 180
+  const ring: [number, number][] = []
+  for (let i = 0; i < steps; i += 1) {
+    const bearing = (2 * Math.PI * i) / steps
+    const phi2 = Math.asin(
+      Math.sin(phi) * Math.cos(angular) +
+        Math.cos(phi) * Math.sin(angular) * Math.cos(bearing)
+    )
+    const lambda2 =
+      lambda +
+      Math.atan2(
+        Math.sin(bearing) * Math.sin(angular) * Math.cos(phi),
+        Math.cos(angular) - Math.sin(phi) * Math.sin(phi2)
+      )
+    ring.push([(lambda2 * 180) / Math.PI, (phi2 * 180) / Math.PI])
+  }
+  const first = ring[0]
+  if (first) {
+    ring.push([first[0], first[1]])
+  }
+  return ring
+}
+
+it("draws circles bit for bit as the first implementation", () => {
+  const cases: [number, number, number, number | undefined][] = [
+    [23.95, 121.6, 10, 32],
+    [23.95, 121.6, 1.8, undefined],
+    [-41.3, 174.8, 350, 96],
+    [89.9, -12.5, 25, 16],
+    [0, 180, 4000, 64],
+    [24.17, 121.6, 0, 8],
+  ]
+  for (const [lat, lon, radius, steps] of cases) {
+    const ring = circleRing(lat, lon, radius, steps)
+    const want = circleRingReference(lat, lon, radius, steps)
+    expect(ring).toHaveLength(want.length)
+    ring.forEach((point, index) => {
+      expect(Object.is(point[0], want[index]?.[0])).toBe(true)
+      expect(Object.is(point[1], want[index]?.[1])).toBe(true)
+    })
+  }
+})
+
 it("draws the ERH circle, the reference and the origin star", () => {
   expect(eventCollection(null).features).toEqual([])
   expect(eventCollection(emptyEventView()).features).toEqual([])

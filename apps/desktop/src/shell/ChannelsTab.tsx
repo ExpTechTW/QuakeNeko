@@ -1,10 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
 import { ChevronDownIcon, ChevronRightIcon, GlobeIcon, PlusIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import type { Station } from "@/engine/client.ts"
+import { stationNslcs } from "@/engine/nslc.ts"
 import { addSavedSubscriptions } from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
 import {
@@ -31,9 +40,10 @@ import { StationMenuItems, type StationMenuTarget } from "./StationMenu.tsx"
 
 /**
  * Network → station → instrument tree. A component chip toggles that channel
- * as a wave row; a station double-click adds its vertical.
+ * as a wave row; a station double-click adds its vertical. Memoised: it has
+ * no props, so a parent re-render (the side-panel resize) skips it.
  */
-export function ChannelsTab() {
+export const ChannelsTab = memo(function ChannelsTab() {
   const { t } = useLocale()
   const actions = useActions()
   const engine = useEngine()
@@ -41,6 +51,8 @@ export function ChannelsTab() {
   const sources = useSessionSelector((state) => state.sources)
   const rows = useWorkspace((state) => state.rows)
   const [query, setQuery] = useState("")
+  // The input shows every keystroke at once; the tree filters behind it.
+  const deferredQuery = useDeferredValue(query)
   const [serverStreams, setServerStreams] = useState<string[]>([])
   const [browserOpen, setBrowserOpen] = useState(false)
   const availableStationCount = useMemo(() => {
@@ -59,16 +71,31 @@ export function ChannelsTab() {
   const [closedNets, setClosedNets] = useState<Set<string>>(() => new Set())
   const [menuTarget, setMenuTarget] = useState<StationMenuTarget | null>(null)
   const shown = useMemo(() => new Set(rows.map((row) => row.nslc)), [rows])
+  // A station node gets the shown channels of its own station as one string,
+  // so a chip toggle redraws only the stations it touches.
+  const shownKeyOf = useMemo(() => {
+    const cache = new WeakMap<Station, string>()
+    return (station: Station): string => {
+      let key = cache.get(station)
+      if (key === undefined) {
+        key = stationNslcs(station)
+          .filter((nslc) => shown.has(nslc))
+          .join("\n")
+        cache.set(station, key)
+      }
+      return key
+    }
+  }, [shown])
   const matches = useMemo(
-    () => filterStations(stations, query),
-    [stations, query]
+    () => filterStations(stations, deferredQuery),
+    [stations, deferredQuery]
   )
   const rawSourceGroups = useMemo(
     () => sourcesOf(stations, sources),
     [stations, sources]
   )
-  const searching = query.trim() !== ""
-  const trimmedQuery = query.trim()
+  const searching = deferredQuery.trim() !== ""
+  const trimmedQuery = deferredQuery.trim()
   const sourceGroups = useMemo(() => {
     if (rawSourceGroups.length === 0) {
       return []
@@ -86,6 +113,15 @@ export function ChannelsTab() {
       }))
       .filter((group) => group.stations.length > 0)
   }, [rawSourceGroups, searching, trimmedQuery])
+  const sourceNetworks = useMemo(
+    () =>
+      sourceGroups.map((group) => ({
+        group,
+        networks: networksOf(group.stations),
+      })),
+    [sourceGroups]
+  )
+  const matchNetworks = useMemo(() => networksOf(matches), [matches])
 
   useEffect(() => {
     if (trimmedQuery.length < 2) {
@@ -176,15 +212,30 @@ export function ChannelsTab() {
     [stations]
   )
 
-  function toggleStation(id: string) {
-    const next = new Set(open)
-    if (next.has(id)) {
-      next.delete(id)
-    } else {
-      next.add(id)
-    }
-    setExpanded(next)
-  }
+  // `key` is the station's key in the tree (`source/NET.STA` under a source,
+  // else `NET.STA`); `sid` is `NET.STA`, which the first list seeds.
+  const toggleStation = useCallback((key: string, sid: string) => {
+    setExpanded((current) => {
+      const next = new Set(current)
+      if (next.has(key) || next.has(sid)) {
+        next.delete(key)
+        next.delete(sid)
+      } else {
+        next.add(key)
+      }
+      return next
+    })
+  }, [])
+  const addVertical = useCallback(
+    (station: Station) => actions.addRows(verticalsOf(station)),
+    [actions]
+  )
+  const toggleChip = useCallback(
+    (nslc: string) => actions.toggleRows([nslc]),
+    [actions]
+  )
+  const addLabel = t("sources.add_channel")
+  const removeLabel = t("sources.remove_channel")
 
   function toggleSource(id: string) {
     setClosedSources((current) => {
@@ -285,7 +336,7 @@ export function ChannelsTab() {
           ) : (
             <>
               {useSourceTree
-                ? sourceGroups.map((srcGroup) => {
+                ? sourceNetworks.map(({ group: srcGroup, networks }) => {
                     const srcOpen = searching || !closedSources.has(srcGroup.id)
                     const dotClass =
                       srcGroup.phase === "connected"
@@ -325,7 +376,7 @@ export function ChannelsTab() {
                           </span>
                         </button>
                         {srcOpen
-                          ? networksOf(srcGroup.stations).map((group) => {
+                          ? networks.map((group) => {
                               const netKey = `${srcGroup.id}/${group.net}`
                               const netOpen =
                                 searching || !closedNets.has(netKey)
@@ -359,38 +410,19 @@ export function ChannelsTab() {
                                           <StationNode
                                             key={stationKey}
                                             station={station}
+                                            treeKey={stationKey}
                                             nested
                                             open={
                                               searching ||
                                               open.has(stationKey) ||
                                               open.has(sid)
                                             }
-                                            shown={shown}
-                                            onToggle={() => {
-                                              const next = new Set(open)
-                                              if (
-                                                next.has(stationKey) ||
-                                                next.has(sid)
-                                              ) {
-                                                next.delete(stationKey)
-                                                next.delete(sid)
-                                              } else {
-                                                next.add(stationKey)
-                                              }
-                                              setExpanded(next)
-                                            }}
-                                            onAddVertical={() =>
-                                              actions.addRows(
-                                                verticalsOf(station)
-                                              )
-                                            }
-                                            onChip={(nslc) =>
-                                              actions.toggleRows([nslc])
-                                            }
-                                            addLabel={t("sources.add_channel")}
-                                            removeLabel={t(
-                                              "sources.remove_channel"
-                                            )}
+                                            shownKey={shownKeyOf(station)}
+                                            onToggle={toggleStation}
+                                            onAddVertical={addVertical}
+                                            onChip={toggleChip}
+                                            addLabel={addLabel}
+                                            removeLabel={removeLabel}
                                           />
                                         )
                                       })
@@ -402,7 +434,7 @@ export function ChannelsTab() {
                       </div>
                     )
                   })
-                : networksOf(matches).map((group) => {
+                : matchNetworks.map((group) => {
                     const netOpen = searching || !closedNets.has(group.net)
                     return (
                       <div key={group.net} data-network={group.net}>
@@ -427,23 +459,23 @@ export function ChannelsTab() {
                           </span>
                         </button>
                         {netOpen
-                          ? group.stations.map((station) => (
-                              <StationNode
-                                key={stationId(station)}
-                                station={station}
-                                open={searching || open.has(stationId(station))}
-                                shown={shown}
-                                onToggle={() =>
-                                  toggleStation(stationId(station))
-                                }
-                                onAddVertical={() =>
-                                  actions.addRows(verticalsOf(station))
-                                }
-                                onChip={(nslc) => actions.toggleRows([nslc])}
-                                addLabel={t("sources.add_channel")}
-                                removeLabel={t("sources.remove_channel")}
-                              />
-                            ))
+                          ? group.stations.map((station) => {
+                              const sid = stationId(station)
+                              return (
+                                <StationNode
+                                  key={sid}
+                                  station={station}
+                                  treeKey={sid}
+                                  open={searching || open.has(sid)}
+                                  shownKey={shownKeyOf(station)}
+                                  onToggle={toggleStation}
+                                  onAddVertical={addVertical}
+                                  onChip={toggleChip}
+                                  addLabel={addLabel}
+                                  removeLabel={removeLabel}
+                                />
+                              )
+                            })
                           : null}
                       </div>
                     )
@@ -534,34 +566,76 @@ export function ChannelsTab() {
       <ServerStationsModal open={browserOpen} onOpenChange={setBrowserOpen} />
     </div>
   )
+})
+
+interface StationNodeProps {
+  station: Station
+  /** The station's key in the tree; `onToggle` gets it with `NET.STA`. */
+  treeKey: string
+  nested?: boolean
+  open: boolean
+  /** The station's channels that are wave rows, newline-joined. */
+  shownKey: string
+  onToggle: (treeKey: string, sid: string) => void
+  onAddVertical: (station: Station) => void
+  onChip: (nslc: string) => void
+  addLabel: string
+  removeLabel: string
 }
 
-function StationNode({
+/**
+ * Same drawn station: code, name and channel list. A refreshed list or a
+ * source status update makes new station objects with the same content.
+ */
+function sameStation(a: Station, b: Station): boolean {
+  if (a === b) {
+    return true
+  }
+  if (
+    a.id.net !== b.id.net ||
+    a.id.sta !== b.id.sta ||
+    a.name !== b.name ||
+    a.channels.length !== b.channels.length
+  ) {
+    return false
+  }
+  return a.channels.every(
+    (channel, i) =>
+      channel.loc === b.channels[i]?.loc && channel.cha === b.channels[i]?.cha
+  )
+}
+
+function sameStationNode(a: StationNodeProps, b: StationNodeProps): boolean {
+  return (
+    a.treeKey === b.treeKey &&
+    a.nested === b.nested &&
+    a.open === b.open &&
+    a.shownKey === b.shownKey &&
+    a.onToggle === b.onToggle &&
+    a.onAddVertical === b.onAddVertical &&
+    a.onChip === b.onChip &&
+    a.addLabel === b.addLabel &&
+    a.removeLabel === b.removeLabel &&
+    sameStation(a.station, b.station)
+  )
+}
+
+const StationNode = memo(function StationNode({
   station,
+  treeKey,
   nested = false,
   open,
-  shown,
+  shownKey,
   onToggle,
   onAddVertical,
   onChip,
   addLabel,
   removeLabel,
-}: {
-  station: Station
-  nested?: boolean
-  open: boolean
-  shown: Set<string>
-  onToggle: () => void
-  onAddVertical: () => void
-  onChip: (nslc: string) => void
-  addLabel: string
-  removeLabel: string
-}) {
+}: StationNodeProps) {
   const id = stationId(station)
-  const instruments = instrumentsOf(station)
-  const inWaves = instruments.some((instrument) =>
-    instrument.components.some((item) => shown.has(item.nslc))
-  )
+  const instruments = useMemo(() => instrumentsOf(station), [station])
+  const shown = useMemo(() => new Set(shownKey.split("\n")), [shownKey])
+  const inWaves = shownKey !== ""
   return (
     <div data-station={id}>
       <div
@@ -570,10 +644,10 @@ function StationNode({
           "flex h-6 min-w-0 cursor-default items-center gap-1 pr-2 select-none hover:bg-raised",
           nested ? "pl-6" : "pl-4"
         )}
-        onClick={onToggle}
+        onClick={() => onToggle(treeKey, id)}
         onDoubleClick={(event) => {
           event.preventDefault()
-          onAddVertical()
+          onAddVertical(station)
         }}
       >
         {open ? (
@@ -635,4 +709,4 @@ function StationNode({
         : null}
     </div>
   )
-}
+}, sameStationNode)

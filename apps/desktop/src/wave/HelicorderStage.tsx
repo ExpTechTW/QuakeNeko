@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react"
 import { Menu } from "@base-ui/react/menu"
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
 
@@ -7,6 +15,7 @@ import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { HELICORDER_ID, type Station } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
+import { visibleInterval } from "@/lib/visibility.ts"
 import { MENU_ITEM, MENU_LABEL, MENU_POPUP } from "@/shell/menu.ts"
 import { getKeybindingOverrides, matchesBinding } from "@/state/keybindings.ts"
 import {
@@ -52,8 +61,10 @@ import {
 const LABEL_PX = 10
 /** A drag moves the wave window at most this often (about 25 Hz). */
 const DRAG_MS = 40
-/** How often a live wave window's band is redrawn. */
+/** How often a live wave window's band, and the live now line, move. */
 const LIVE_BAND_MS = 500
+/** How often the now line moves otherwise. */
+const NOW_LINE_MS = 1000
 
 /** True once every line is a confirmed gap, with no held or loading span. */
 function confirmedGap(frame: Frame): boolean {
@@ -69,15 +80,17 @@ function confirmedGap(frame: Frame): boolean {
   )
 }
 
-/** Re-renders every `ms` while `active`, for drawings that follow the clock. */
+/**
+ * Re-renders every `ms` while `active` and the page is visible, for drawings
+ * that follow the clock; showing the page again re-renders at once.
+ */
 function useTicker(active: boolean, ms: number): void {
   const [, setTick] = useState(0)
   useEffect(() => {
     if (!active) {
       return undefined
     }
-    const id = window.setInterval(() => setTick((n) => n + 1), ms)
-    return () => window.clearInterval(id)
+    return visibleInterval(() => setTick((n) => n + 1), ms)
   }, [active, ms])
 }
 
@@ -86,7 +99,7 @@ function useTicker(active: boolean, ms: number): void {
  * a click or drag on the lines moves the wave pane's window, which is drawn
  * back here as an accent band.
  */
-export function HelicorderStage({
+export const HelicorderStage = memo(function HelicorderStage({
   toolbarStart = null,
   toolbarEnd = null,
   standalone = false,
@@ -257,6 +270,12 @@ export function HelicorderStage({
     layout.nowLine >= 0 &&
     layout.nowLine < rowCount
   const nowOrigin = showNow && layout ? layout.nowOffsetS : null
+  const liveClock = waveWindow.kind === "live" && rowCount > 0
+  // The band is drawn in the main window, or for a picked (fixed) window.
+  const showBand = !standalone || waveWindow.kind === "fixed"
+  // A live window moves the now line twice a second (it used to ride on the
+  // band's re-render), otherwise once a second; nothing moves while hidden.
+  const nowLineMs = liveClock ? LIVE_BAND_MS : NOW_LINE_MS
 
   useEffect(() => {
     const node = nowRef.current
@@ -271,12 +290,11 @@ export function HelicorderStage({
       node.style.left = `${(offset / lineLength) * 100}%`
     }
     update()
-    // Helicorder lines span 10–60 minutes; 1 Hz movement is sub-pixel smooth.
-    const id = window.setInterval(update, 1000)
-    return () => window.clearInterval(id)
-  }, [arrivedAt, layout, nowOrigin])
+    return visibleInterval(update, nowLineMs)
+  }, [arrivedAt, layout, nowOrigin, nowLineMs])
 
-  useTicker(waveWindow.kind === "live" && rowCount > 0, LIVE_BAND_MS)
+  // Only a band that follows the live clock needs the stage re-rendered.
+  useTicker(liveClock && showBand && !isXy, LIVE_BAND_MS)
 
   /** Time under the pointer, from the frame's lines. */
   function timeAt(clientX: number, clientY: number): number | null {
@@ -351,7 +369,6 @@ export function HelicorderStage({
   }
 
   const clock = now()
-  const showBand = !standalone || waveWindow.kind === "fixed"
   const edges = windowEdges(waveWindow, clock)
   const band = showBand ? bandSegments(lines, lineS, edges.t0, edges.t1) : []
   const ticks = [
@@ -365,6 +382,11 @@ export function HelicorderStage({
       : null
   const step = labelStep(rowCount > 0 ? plotHeight / rowCount : 0)
   const rowPct = rowCount > 0 ? 100 / rowCount : 0
+  const rowNslcs = useMemo(() => rows.map((row) => row.nslc), [rows])
+  const pickChannel = useCallback(
+    (nslc: string) => actions.setHeli({ nslc, follow: false }),
+    [actions]
+  )
 
   return (
     <div
@@ -378,8 +400,8 @@ export function HelicorderStage({
         <ChannelSelect
           channel={channelKey}
           stations={stations}
-          rows={rows.map((row) => row.nslc)}
-          onPick={(nslc) => actions.setHeli({ nslc, follow: false })}
+          rows={rowNslcs}
+          onPick={pickChannel}
         />
         {!standalone ? (
           <label
@@ -728,14 +750,14 @@ export function HelicorderStage({
       )}
     </div>
   )
-}
+})
 
 const TRIGGER = cn(
   buttonVariants({ variant: "ghost", size: "xs" }),
   "font-mono tabular-nums data-popup-open:bg-raised"
 )
 
-function ChannelSelect({
+const ChannelSelect = memo(function ChannelSelect({
   channel,
   stations,
   rows,
@@ -747,21 +769,24 @@ function ChannelSelect({
   onPick: (nslc: string) => void
 }) {
   const { t } = useLocale()
-  const groups =
-    stations.length > 0
-      ? stations.map((station) => ({
-          id: `${station.id.net}.${station.id.sta}`,
-          name: station.name,
-          channels: station.channels.map((item) =>
-            nslcKey({
-              net: station.id.net,
-              sta: station.id.sta,
-              loc: item.loc,
-              cha: item.cha,
-            })
-          ),
-        }))
-      : [{ id: "", name: "", channels: rows }]
+  const groups = useMemo(
+    () =>
+      stations.length > 0
+        ? stations.map((station) => ({
+            id: `${station.id.net}.${station.id.sta}`,
+            name: station.name,
+            channels: station.channels.map((item) =>
+              nslcKey({
+                net: station.id.net,
+                sta: station.id.sta,
+                loc: item.loc,
+                cha: item.cha,
+              })
+            ),
+          }))
+        : [{ id: "", name: "", channels: rows }],
+    [rows, stations]
+  )
   return (
     <Menu.Root>
       <Menu.Trigger
@@ -810,7 +835,7 @@ function ChannelSelect({
       </Menu.Portal>
     </Menu.Root>
   )
-}
+})
 
 function ChoiceMenu({
   data,

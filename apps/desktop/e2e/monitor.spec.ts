@@ -352,6 +352,19 @@ test("the popover shows the engine's measured values, — for null, the error in
   )
   await expect(control.locator("[data-monitor-replaying]")).toHaveText("重播中")
 
+  // The replay clock moves on with each report while the popover is open,
+  // and the replay leaves both places when it ends.
+  await pushMonitor(page, {
+    replay: { t0: AT - 600, t1: AT + 300, now: AT + 80 },
+  })
+  await expect(popover.locator("[data-monitor-replay-now]")).toHaveText(
+    "03:44:40"
+  )
+  await expect(control.locator("[data-monitor-replaying]")).toHaveText("重播中")
+  await pushMonitor(page, { replay: null })
+  await expect(popover.locator("[data-monitor-replay]")).toHaveCount(0)
+  await expect(control.locator("[data-monitor-replaying]")).toHaveCount(0)
+
   await page.keyboard.press("Escape")
   await expect(popover).toHaveCount(0)
 })

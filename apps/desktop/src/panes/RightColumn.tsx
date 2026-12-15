@@ -1,4 +1,3 @@
-import { useRef, useState } from "react"
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -10,6 +9,7 @@ import {
 import { Button } from "@/components/ui/button.tsx"
 import { unreadAutoCount } from "@/monitor/unread.ts"
 import { EventsTab } from "@/shell/EventsTab.tsx"
+import { useSideWidth } from "@/shell/useSideWidth.ts"
 import {
   useActions,
   useAppMode,
@@ -27,9 +27,12 @@ const TABS: { id: RightTab; label: string; Icon: typeof ZapIcon }[] = [
   { id: "event", label: "eventpanel.title", Icon: FileTextIcon },
 ]
 
-const RIGHT_DEFAULT_PX = 340
-const RIGHT_MIN_PX = 280
-const RIGHT_MAX_PX = 720
+const WIDTH = {
+  defaultPx: 340,
+  minPx: 280,
+  maxPx: 720,
+  edge: "left",
+} as const
 
 /**
  * Full-height right column: 定位 (auto/catalog/saved events) and 事件 (picking,
@@ -48,20 +51,30 @@ export function RightColumn() {
   )
   const autoSeen = useWorkspace((state) => state.autoSeen)
   const autoEvents = useSessionSelector((state) => state.autoEvents)
-  const event = useSessionSelector((state) => state.event)
+  // Primitives only: the event view is a new object on every event notice.
+  const dirty = useSessionSelector((state) => state.event?.dirty ?? false)
+  const hasOpenedEvent = useSessionSelector((state) => {
+    const event = state.event
+    return (
+      event !== null &&
+      (event.origin !== null ||
+        event.picks.length > 0 ||
+        event.auto_id !== null ||
+        event.reference !== null ||
+        event.path !== null)
+    )
+  })
+  const eventHasSource = useSessionSelector((state) => {
+    const event = state.event
+    return (
+      event !== null &&
+      (event.auto_id !== null ||
+        event.reference !== null ||
+        event.path !== null)
+    )
+  })
 
-  const [width, setWidth] = useState(RIGHT_DEFAULT_PX)
-  const [draggingW, setDraggingW] = useState(false)
-  const widthDragRef = useRef<{ startX: number; startW: number } | null>(null)
-
-  const dirty = event?.dirty ?? false
-  const hasOpenedEvent =
-    event !== null &&
-    (event.origin !== null ||
-      event.picks.length > 0 ||
-      event.auto_id !== null ||
-      event.reference !== null ||
-      event.path !== null)
+  const { width, panelRef, dragging, handle } = useSideWidth(WIDTH)
   const showEventTab = mode === "manual" || hasOpenedEvent
   const visibleTabs = showEventTab
     ? TABS
@@ -72,12 +85,7 @@ export function RightColumn() {
       ? unreadAutoCount(autoEvents, autoSeen)
       : 0
 
-  const canExitEvent =
-    hasSavedEvent ||
-    (event !== null &&
-      (event.auto_id !== null ||
-        event.reference !== null ||
-        event.path !== null))
+  const canExitEvent = hasSavedEvent || eventHasSource
 
   const exitEvent = () => {
     if (mode === "live") {
@@ -140,6 +148,7 @@ export function RightColumn() {
 
   return (
     <aside
+      ref={panelRef}
       data-right-column
       data-event-panel
       data-panel-collapsed="false"
@@ -153,36 +162,9 @@ export function RightColumn() {
         data-right-splitter
         className={cn(
           "absolute inset-y-0 -left-[2px] z-20 w-[5px] cursor-col-resize hover:bg-accent/50",
-          draggingW && "bg-accent"
+          dragging && "bg-accent"
         )}
-        onDoubleClick={() => setWidth(RIGHT_DEFAULT_PX)}
-        onPointerDown={(e) => {
-          if (e.button !== 0) {
-            return
-          }
-          e.currentTarget.setPointerCapture(e.pointerId)
-          widthDragRef.current = { startX: e.clientX, startW: width }
-          setDraggingW(true)
-        }}
-        onPointerMove={(e) => {
-          const d = widthDragRef.current
-          if (!d) {
-            return
-          }
-          const next = Math.min(
-            RIGHT_MAX_PX,
-            Math.max(RIGHT_MIN_PX, d.startW - (e.clientX - d.startX))
-          )
-          setWidth(next)
-        }}
-        onPointerUp={() => {
-          widthDragRef.current = null
-          setDraggingW(false)
-        }}
-        onPointerCancel={() => {
-          widthDragRef.current = null
-          setDraggingW(false)
-        }}
+        {...handle}
       />
 
       {/* Same-level tab bar: 定位 · 事件 */}

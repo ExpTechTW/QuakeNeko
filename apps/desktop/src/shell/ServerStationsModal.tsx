@@ -142,6 +142,28 @@ interface ServerStationsMapProps {
   onSelectMany: (keys: readonly string[]) => void
 }
 
+interface HoveredStation {
+  key: string
+  name: string
+  channels: number
+  selected: boolean
+}
+
+function sameHovered(
+  a: HoveredStation | null,
+  b: HoveredStation | null
+): boolean {
+  return (
+    a === b ||
+    (a !== null &&
+      b !== null &&
+      a.key === b.key &&
+      a.name === b.name &&
+      a.channels === b.channels &&
+      a.selected === b.selected)
+  )
+}
+
 function ServerStationsMap({
   stations,
   selected,
@@ -162,12 +184,7 @@ function ServerStationsMap({
     x1: number
     y1: number
   } | null>(null)
-  const [hovered, setHovered] = useState<{
-    key: string
-    name: string
-    channels: number
-    selected: boolean
-  } | null>(null)
+  const [hovered, setHovered] = useState<HoveredStation | null>(null)
 
   const onToggleRef = useRef(onToggleKey)
   onToggleRef.current = onToggleKey
@@ -235,12 +252,14 @@ function ServerStationsMap({
       const props = hits[0]?.properties
       if (props && typeof props.key === "string") {
         map.getCanvas().style.cursor = "pointer"
-        setHovered({
+        const next: HoveredStation = {
           key: props.key,
           name: typeof props.name === "string" ? props.name : "",
           channels: Number(props.channels ?? 0),
           selected: Boolean(props.selected),
-        })
+        }
+        // Moving over the same dot keeps the same state: no redraw.
+        setHovered((prev) => (sameHovered(prev, next) ? prev : next))
       } else {
         map.getCanvas().style.cursor = boxModeRef.current ? "crosshair" : ""
         setHovered(null)

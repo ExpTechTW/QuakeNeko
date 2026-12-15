@@ -7,7 +7,12 @@ import {
   SOURCES_STORAGE_KEY,
   type DataSourceConfig,
 } from "../src/engine/sources.ts"
-import { blockExternal, FIXTURE_NOW, pushNotice } from "./helpers-shell.ts"
+import {
+  blockExternal,
+  FIXTURE_NOW,
+  pushNotice,
+  viewportWindow,
+} from "./helpers-shell.ts"
 
 // The manual window's history fetch (撈取歷史). docs/DESIGN.md principle 7:
 // only true state. When a fetch finishes, every selected station that got no
@@ -208,6 +213,45 @@ test("the fallback stage shows while other sources are tried", async ({
     "正在改由其他來源撈取無資料的測站…"
   )
   await expect(page.locator("[data-history-fetch]")).toContainText("95%")
+})
+
+test("符合範圍 sets the window to a ready fetch's range and shows only then", async ({
+  page,
+}) => {
+  await openHistory(page)
+  const fit = page.locator("[data-fit-history]")
+  await expect(fit).toHaveCount(0)
+  for (const done of [10, 60, 120]) {
+    await pushNotice(page, {
+      type: "history",
+      history: {
+        state: "loading",
+        t0: T0,
+        t1: T1,
+        channels: [],
+        traces: 0,
+        error: null,
+        progress: {
+          stage: "waveforms",
+          done,
+          total: 126,
+          elapsed_s: 3,
+          eta_s: 9,
+        },
+      },
+    })
+    await expect(page.locator("[data-history-progress]")).toBeVisible()
+    await expect(fit).toHaveCount(0)
+  }
+  await pushNotice(page, { type: "history", history: readyView({ t1: null }) })
+  await expect(page.locator("[data-history-summary]")).toBeVisible()
+  await expect(fit).toHaveCount(0)
+  await pushNotice(page, { type: "history", history: readyView() })
+  await expect(fit).toBeVisible()
+  await fit.click()
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({ kind: "fixed", t0: T0, t1: T1 })
 })
 
 test("missing and fallback stations show next to the summary, with reasons", async ({

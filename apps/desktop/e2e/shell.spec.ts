@@ -997,6 +997,89 @@ test("panels collapse to strips, a strip icon opens its tab, and the column edge
   await expect.poll(() => width(right)).toBe(340)
 })
 
+/** Hides or shows the page the way minimising the window does. */
+async function setPageHidden(page: Page, hidden: boolean) {
+  await page.evaluate((value) => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (value ? "hidden" : "visible"),
+    })
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => value,
+    })
+    document.dispatchEvent(new Event("visibilitychange"))
+  }, hidden)
+}
+
+test("the status-bar clock turns over on the engine's second, pauses while hidden and catches up when shown", async ({
+  page,
+}) => {
+  await openShell(page)
+  const utcText = (epoch: number) =>
+    `UTC ${new Date(Math.floor(epoch) * 1000).toISOString().slice(11, 19)}`
+  // The engine's clock reads 19:48:00.9 UTC as the stats arrive.
+  const start = 1_794_253_680 + 0.9
+  const seen = await page.evaluate(async (now) => {
+    const engine = window.__QN_ENGINE as MockEngine
+    engine.pushEvent({
+      type: "stats",
+      packets_per_s: 42,
+      median_latency_s: 1.2,
+      now,
+      ntp: { synced: true, offset_s: 0.002, server: "time.exptech.com.tw" },
+      latency: [],
+    })
+    const t0 = performance.now()
+    ;(window as unknown as { __qnClockT0: number }).__qnClockT0 = t0
+    const node = document.querySelector("[data-clock=utc]")
+    const changes: { at: number; text: string }[] = []
+    let last = ""
+    while (performance.now() - t0 < 2300) {
+      const text = node?.textContent ?? ""
+      if (text !== last) {
+        changes.push({ at: performance.now() - t0, text })
+        last = text
+      }
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    }
+    return changes
+  }, start)
+  // Each second shows from the moment the engine's clock reaches it.
+  const at = (text: string) =>
+    seen.find((change) => change.text === text)?.at ?? Number.NaN
+  for (const [offset, due] of [
+    [1, 100],
+    [2, 1100],
+    [3, 2100],
+  ] as const) {
+    const when = at(utcText(start + offset))
+    expect(when, utcText(start + offset)).toBeGreaterThanOrEqual(due - 20)
+    expect(when, utcText(start + offset)).toBeLessThanOrEqual(due + 120)
+  }
+
+  // Hidden, the clock stands still; shown, it reads the engine's time at once.
+  await setPageHidden(page, true)
+  const utc = page.locator("[data-clock=utc]")
+  const frozen = await utc.textContent()
+  await page.waitForTimeout(1500)
+  expect(await utc.textContent()).toBe(frozen)
+  await setPageHidden(page, false)
+  const elapsed = await page.evaluate(
+    () =>
+      (performance.now() -
+        (window as unknown as { __qnClockT0: number }).__qnClockT0) /
+      1000
+  )
+  await expect
+    .poll(() => utc.textContent(), { timeout: 300 })
+    .not.toBe(frozen)
+  const shown = (await utc.textContent()) ?? ""
+  expect([utcText(start + elapsed), utcText(start + elapsed + 0.3)]).toContain(
+    shown
+  )
+})
+
 test("the wave pane is the active pane and shows the accent bar", async ({
   page,
 }) => {

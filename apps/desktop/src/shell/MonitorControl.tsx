@@ -34,8 +34,12 @@ export const TONE_CLASS: Record<MonitorTone, string> = {
  */
 export function MonitorControl() {
   const { t } = useLocale()
-  const monitor = useSessionSelector((state) => state.monitor)
-  const state = monitor?.state ?? null
+  // The trigger shows the state and whether a replay runs; the report's
+  // other values (a replay's moving clock among them) live in the popover.
+  const state = useSessionSelector((session) => session.monitor?.state ?? null)
+  const replaying = useSessionSelector(
+    (session) => (session.monitor?.replay ?? null) !== null
+  )
   const tone = monitorTone(state)
   const stateKey = monitorStateKey(state)
   const word = stateKey ? t(stateKey) : "—"
@@ -66,7 +70,7 @@ export function MonitorControl() {
         >
           {word}
         </span>
-        {monitor?.replay ? (
+        {replaying ? (
           <span
             data-monitor-replaying
             className="whitespace-nowrap text-accent"

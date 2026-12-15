@@ -54,7 +54,6 @@ export function HelicorderWindow({
   const { zone, offsetSeconds, setZone } = useTimeZone()
   const heli = useWorkspace((state) => state.heli)
   const waveWindow = useWorkspace((state) => state.window)
-  const cursor = useWorkspace((state) => state.cursor)
   const stations = useSessionSelector((state) => state.stations)
   const version = useSessionSelector((state) => state.version)
   const mseed = useSessionSelector((state) => state.mseed)
@@ -154,20 +153,25 @@ export function HelicorderWindow({
 
   const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
 
-  const toolbarStart = (
-    <div className="mr-1 flex shrink-0 items-center gap-1.5 border-r pr-2">
-      <NekoLogo className="size-4 shrink-0" />
-      <span
-        data-ui="label"
-        className="text-[11px] font-medium whitespace-nowrap text-foreground"
-      >
-        {t("panel.helicorder")}
-      </span>
-    </div>
+  // Memoised so the (memoised) stage skips this window's other re-renders.
+  const toolbarStart = useMemo(
+    () => (
+      <div className="mr-1 flex shrink-0 items-center gap-1.5 border-r pr-2">
+        <NekoLogo className="size-4 shrink-0" />
+        <span
+          data-ui="label"
+          className="text-[11px] font-medium whitespace-nowrap text-foreground"
+        >
+          {t("panel.helicorder")}
+        </span>
+      </div>
+    ),
+    [t]
   )
 
-  const toolbarEnd =
-    waveWindow.kind === "fixed" ? (
+  const toolbarEnd = useMemo(
+    () =>
+      waveWindow.kind === "fixed" ? (
       <div className="flex shrink-0 items-center gap-1">
         <Button
           data-ui="control"
@@ -202,7 +206,9 @@ export function HelicorderWindow({
           <XIcon className="size-3" />
         </Button>
       </div>
-    ) : null
+    ) : null,
+    [actions, engine, offsetSeconds, t, waveWindow]
+  )
 
   return (
     <div className="flex h-svh w-svw flex-col overflow-hidden bg-background text-[12px] text-foreground select-none">
@@ -224,15 +230,7 @@ export function HelicorderWindow({
           ) : null}
         </span>
         <span className="min-w-0 flex-1 truncate text-center">
-          {cursor ? (
-            <span className="text-foreground tabular-nums">
-              {localStamp(cursor.t, offsetSeconds)} {tzLabel}
-            </span>
-          ) : (
-            <span className="font-sans text-muted-foreground/80">
-              {t("heli.click_hint")}
-            </span>
-          )}
+          <CursorStamp tzLabel={tzLabel} />
         </span>
         <button
           type="button"
@@ -244,5 +242,24 @@ export function HelicorderWindow({
         </button>
       </footer>
     </div>
+  )
+}
+
+/**
+ * The time under the pointer, or the click hint. It reads the cursor itself,
+ * so a pointer moving over the lines re-renders only this, not the window.
+ */
+function CursorStamp({ tzLabel }: { tzLabel: string }) {
+  const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
+  const cursor = useWorkspace((state) => state.cursor)
+  return cursor ? (
+    <span className="text-foreground tabular-nums">
+      {localStamp(cursor.t, offsetSeconds)} {tzLabel}
+    </span>
+  ) : (
+    <span className="font-sans text-muted-foreground/80">
+      {t("heli.click_hint")}
+    </span>
   )
 }

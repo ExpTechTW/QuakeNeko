@@ -1,4 +1,4 @@
-import { useRef, useState } from "react"
+import { useState } from "react"
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -16,15 +16,19 @@ import {
 import type { LeftTab } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { ChannelsTab } from "./ChannelsTab.tsx"
+import { useSideWidth } from "./useSideWidth.ts"
 
 const TABS: { id: Exclude<LeftTab, "log">; label: string; Icon: typeof MapIcon }[] = [
   { id: "channels", label: "panel.channels", Icon: ListTreeIcon },
   { id: "map", label: "panel.map", Icon: MapIcon },
 ]
 
-const LEFT_DEFAULT_PX = 320
-const LEFT_MIN_PX = 240
-const LEFT_MAX_PX = 680
+const WIDTH = {
+  defaultPx: 320,
+  minPx: 240,
+  maxPx: 680,
+  edge: "right",
+} as const
 
 /**
  * Full-height left column: 頻道 · 地圖 on the same tab bar, with a resizable
@@ -37,9 +41,15 @@ export function LeftPanel() {
   const activeTab: Exclude<LeftTab, "log"> =
     left.tab === "map" ? "map" : "channels"
 
-  const [width, setWidth] = useState(LEFT_DEFAULT_PX)
-  const [draggingW, setDraggingW] = useState(false)
-  const widthDragRef = useRef<{ startX: number; startW: number } | null>(null)
+  const { width, panelRef, dragging, handle } = useSideWidth(WIDTH)
+  // MapLibre (WebGL context, worker, style and tiles) is built the first time
+  // the map tab shows, then kept mounted so it retains its context and camera
+  // across tab switches.
+  const mapVisible = !left.collapsed && activeTab === "map"
+  const [mapMounted, setMapMounted] = useState(mapVisible)
+  if (mapVisible && !mapMounted) {
+    setMapMounted(true)
+  }
 
   if (left.collapsed) {
     return (
@@ -79,6 +89,7 @@ export function LeftPanel() {
 
   return (
     <aside
+      ref={panelRef}
       data-left-panel
       data-panel-collapsed="false"
       className="relative flex min-h-0 shrink-0 flex-col border-r bg-panel"
@@ -111,14 +122,13 @@ export function LeftPanel() {
         </Button>
       </div>
 
-      {/* Keep MapStage mounted so MapLibre retains WebGL context & camera across tab switches. */}
       <div
         data-panel="map"
         className={
           activeTab === "map" ? "flex min-h-0 flex-1 flex-col" : "hidden"
         }
       >
-        <MapStage visible={!left.collapsed && activeTab === "map"} />
+        {mapMounted ? <MapStage visible={mapVisible} /> : null}
       </div>
       {activeTab === "channels" ? (
         <div data-panel="channels" className="flex min-h-0 flex-1 flex-col">
@@ -133,36 +143,9 @@ export function LeftPanel() {
         data-left-splitter
         className={cn(
           "absolute inset-y-0 -right-[2px] z-20 w-[5px] cursor-col-resize hover:bg-accent/50",
-          draggingW && "bg-accent"
+          dragging && "bg-accent"
         )}
-        onDoubleClick={() => setWidth(LEFT_DEFAULT_PX)}
-        onPointerDown={(e) => {
-          if (e.button !== 0) {
-            return
-          }
-          e.currentTarget.setPointerCapture(e.pointerId)
-          widthDragRef.current = { startX: e.clientX, startW: width }
-          setDraggingW(true)
-        }}
-        onPointerMove={(e) => {
-          const d = widthDragRef.current
-          if (!d) {
-            return
-          }
-          const next = Math.min(
-            LEFT_MAX_PX,
-            Math.max(LEFT_MIN_PX, d.startW + (e.clientX - d.startX))
-          )
-          setWidth(next)
-        }}
-        onPointerUp={() => {
-          widthDragRef.current = null
-          setDraggingW(false)
-        }}
-        onPointerCancel={() => {
-          widthDragRef.current = null
-          setDraggingW(false)
-        }}
+        {...handle}
       />
     </aside>
   )

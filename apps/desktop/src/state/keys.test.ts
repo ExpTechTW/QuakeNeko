@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { globalKeyOf, KeyRegistry, SHORTCUTS, type KeyLike } from "./keys.ts"
+import { globalKeyOf, KeyRegistry, type KeyLike } from "./keys.ts"
 
 function key(value: string, mods: Partial<KeyLike> = {}): KeyLike {
   return {
@@ -69,10 +69,4 @@ describe("KeyRegistry", () => {
     keys.focusTimeField()
     expect(focused).toBe(1)
   })
-})
-
-it("the shortcut sheet lists every pane group", () => {
-  const groups = new Set(SHORTCUTS.map((item) => item.group))
-  expect([...groups]).toEqual(["global", "wave", "helicorder"])
-  expect(SHORTCUTS.every((item) => item.label.startsWith("keys."))).toBe(true)
 })

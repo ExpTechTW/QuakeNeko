@@ -10,6 +10,7 @@ import {
   eventView,
   kinds,
   openWave,
+  origin,
   pick,
   PLOT,
   plotBox,
@@ -585,6 +586,49 @@ test("sort menu: station code, epicentral distance (needs an origin), P arrival"
       "TW.YHNB..BHZ",
       "TW.YULB..BHZ",
     ])
+})
+
+test("the toolbar legend shows in the manual window, and in the live one while the event has picks or a location", async ({
+  page,
+}) => {
+  await openWave(page)
+  const legend = page.locator("[data-wave-legend]")
+  await expect(page.locator("[data-wave-toolbar]")).toBeVisible()
+  await expect(legend).toHaveCount(0)
+  await pushEvent(page, eventView({ picks: [pick("TW.NACB..BHZ", "P", 20)] }))
+  await expect(legend).toBeVisible()
+  await pushEvent(page, eventView())
+  await expect(legend).toHaveCount(0)
+  await pushEvent(page, eventView({ origin: origin() }))
+  await expect(legend).toBeVisible()
+  // A pick moving or a job running leaves it shown.
+  await pushEvent(
+    page,
+    eventView({ origin: origin(), pending: "locating", revision: 2 })
+  )
+  await expect(legend).toBeVisible()
+  await pushEvent(page, eventView({ revision: 3 }))
+  await expect(legend).toHaveCount(0)
+})
+
+test("符合範圍 sets the manual window to the loaded files' range", async ({
+  page,
+}) => {
+  await openFixed(page, 120, 400, true)
+  await expect(page.locator("[data-wave-legend]")).toBeVisible()
+  const fit = page.locator("[data-fit-mseed]")
+  await expect(fit).toBeVisible()
+  await page.locator("[data-zoom=in]").click()
+  await expect
+    .poll(async () => {
+      const shown = await shownWindow(page)
+      return shown?.kind === "fixed" ? shown.t1 - shown.t0 : null
+    })
+    .toBeLessThan(120)
+  await fit.click()
+  await expect
+    .poll(() => shownWindow(page))
+    .toEqual({ kind: "fixed", t0: 0, t1: 120 })
 })
 
 // Picks are placed in the manual window only (79ac7c9); the live window's
