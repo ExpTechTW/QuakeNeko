@@ -297,7 +297,11 @@ fn encode_series(
         let (count, frames, data): (usize, u8, Vec<u8>) = match opts.encoding {
             Encoding::Steim1 | Encoding::Steim2 => {
                 let frames = space / FRAME_LEN;
-                let chunk = &ints[done..(done + 65_535).min(n)];
+                // A record holds at most 15 words × 7 differences per frame.
+                // The +7 keeps every look-ahead of the packer inside the
+                // slice, so the packing is the same as with the whole series.
+                let cap = frames * 16 * 7 + 7;
+                let chunk = &ints[done..(done + cap.min(65_535)).min(n)];
                 let (bytes, used) = if opts.encoding == Encoding::Steim1 {
                     encode_steim1(chunk, prev, frames)?
                 } else {
