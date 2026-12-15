@@ -21,27 +21,25 @@ import {
 } from "@/state/provider.tsx"
 
 /**
- * 3-column layout: LeftPanel (頻道 · 地圖 · 紀錄), Centre (WavePane),
- * RightColumn (定位 · 事件). When the window shrinks below the threshold
- * needed for side panels, collapses into a clean full-window waveform monitor.
+ * The page's reactions to the current event: the event load, auto-location,
+ * and in the manual window unfolding the 事件 tab and showing a new location
+ * on the map. They read the whole event, which changes with every event
+ * notice (job progress up to 10 Hz), so they live in this leaf that draws
+ * nothing instead of in `App`, whose re-render would redraw the whole page.
+ * It is App's last child, so its effects still run after the panes' and
+ * before App's own, as when they were App's.
  */
-export function App() {
+function EventEffects() {
   useEventLoad()
   useAutoLocate()
   const mode = useAppMode()
   const actions = useActions()
-  const compact = useCompactViewport()
-  const runInBackground = useWorkspace((state) => state.prefs.runInBackground)
-  const monitorState = useSessionSelector(
-    (state) => state.monitor?.state ?? null
-  )
   const manualEvent = useSessionSelector((state) => state.event)
   const manualHasEvent =
     manualEvent !== null &&
     (manualEvent.picks.length > 0 ||
       manualEvent.origin !== null ||
       manualEvent.pending !== null)
-  const prevMonitorActive = useRef<boolean | null>(null)
   const prevManualHasEvent = useRef(false)
   const prevLocatedKey = useRef<string | null>(null)
 
@@ -81,6 +79,24 @@ export function App() {
       prevLocatedKey.current = null
     }
   }, [actions, manualEvent, mode])
+
+  return null
+}
+
+/**
+ * 3-column layout: LeftPanel (頻道 · 地圖 · 紀錄), Centre (WavePane),
+ * RightColumn (定位 · 事件). When the window shrinks below the threshold
+ * needed for side panels, collapses into a clean full-window waveform monitor.
+ */
+export function App() {
+  const mode = useAppMode()
+  const actions = useActions()
+  const compact = useCompactViewport()
+  const runInBackground = useWorkspace((state) => state.prefs.runInBackground)
+  const monitorState = useSessionSelector(
+    (state) => state.monitor?.state ?? null
+  )
+  const prevMonitorActive = useRef<boolean | null>(null)
 
   useEffect(() => {
     if (mode === "live") {
@@ -128,6 +144,7 @@ export function App() {
       <Modals />
       {mode === "live" ? <MonitorAlerts /> : null}
       <GlobalKeys />
+      <EventEffects />
     </div>
   )
 }
