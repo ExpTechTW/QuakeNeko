@@ -91,6 +91,21 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.qn-pipeline]
 opt-level = 2
+# The live engine path: debug builds of these made `tauri dev` use about four
+# times the CPU of an optimized engine and stalled the actor thread for up to
+# 0.85 s on each QC pass (measured on 20 live rows with the monitor running).
+[profile.dev.package.qn-engine]
+opt-level = 2
+[profile.dev.package.qn-core]
+opt-level = 2
+[profile.dev.package.qn-net]
+opt-level = 2
+[profile.dev.package.qn-magnitude]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.crossbeam-channel]
+opt-level = 2
 
 [profile.release]
 lto = "thin"
