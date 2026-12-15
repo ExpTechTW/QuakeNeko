@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -62,6 +62,10 @@ pub(crate) struct Shell {
     pub(crate) received: AtomicU64,
     pub(crate) drawn: AtomicU64,
     pub(crate) forwarder: Mutex<Option<JoinHandle<()>>>,
+    /// Shells that also get this shell's app-wide notices (`catalog`): the
+    /// manual windows' shells, on the live one (docs/STATE.md 3.2, D21).
+    /// Empty on a manual shell.
+    pub(crate) mirrors: Mutex<Vec<Weak<Shell>>>,
     pub(crate) events_dir: Option<PathBuf>,
     pub(crate) mode: Mode,
     pub(crate) stop: Arc<AtomicBool>,
@@ -162,21 +166,12 @@ impl Shell {
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
+            mirrors: Mutex::new(Vec::new()),
             events_dir,
             mode,
             stop: Arc::new(AtomicBool::new(false)),
         };
         Ok(shell)
-    }
-
-    /// Snapshot of stations currently known to this shell (for offline MiniSEED
-    /// windows to inherit live FDSN coordinates and sensitivities).
-    pub(crate) fn stations_snapshot(&self) -> Vec<qn_core::Station> {
-        lock(&self.stations_notice)
-            .as_ref()
-            .and_then(|v| v.get("stations"))
-            .and_then(|s| serde_json::from_value(s.clone()).ok())
-            .unwrap_or_default()
     }
 
     pub(crate) fn frame_drawn(&self, app: Option<&tauri::AppHandle>) {

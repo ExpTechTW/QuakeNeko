@@ -1,12 +1,17 @@
 //! Station metadata: station lists, coordinates and instrument responses.
+//! What an engine learns goes into the shared [`crate::stations::StationRegistry`]
+//! (docs/STATE.md R3), and what the others learned comes back from it.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
-use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId};
+use qn_core::{Epoch, Nslc, Station, StationId};
 use qn_net::{StationQuery, StreamFilter};
 
 use crate::sources::SourceProtocol;
+use crate::stations::{
+    build_offline_stations, enrich_stations_from_response_db, fill_from_global_catalog, is_located,
+    merge_subscribed_stations,
+};
 
 use super::Actor;
 use super::api::EngineEvent;
@@ -27,13 +32,9 @@ impl Actor {
         self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
         match result {
             Ok(stations) => {
-                for st in &stations {
-                    if st.lat.is_finite() && st.lon.is_finite() {
-                        self.known_stations.insert(st.id.clone(), st.clone());
-                    }
-                }
+                self.station_registry.record(&stations);
                 let sub = self.sources[source_idx].subscribed.clone();
-                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                let known = self.station_registry.stations_for(&sub);
                 // Merge new FDSN results with any previously fetched metadata on
                 // this source so an enrichment query and the source's own query
                 // accumulate rather than overwriting one another.
@@ -59,7 +60,7 @@ impl Actor {
                 self.problem(format!("{name} station metadata: {err}"));
                 let sub = self.sources[source_idx].subscribed.clone();
                 let cur = std::mem::take(&mut self.sources[source_idx].stations);
-                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                let known = self.station_registry.stations_for(&sub);
                 let merged = merge_subscribed_stations(cur, &sub, &known);
                 if !merged.is_empty() {
                     self.sources[source_idx].stations = merged;
@@ -101,9 +102,6 @@ impl Actor {
             for src in &mut self.sources {
                 enrich_stations_from_response_db(&mut src.stations, epoch_s);
             }
-            for st in self.known_stations.values_mut() {
-                enrich_stations_from_response_db(std::slice::from_mut(st), epoch_s);
-            }
         }
         self.emit(EngineEvent::StationsUpdated {
             stations: self.stations.clone(),
@@ -113,12 +111,10 @@ impl Actor {
         }
     }
 
+    /// Keep this engine's located stations in the shared registry, so they
+    /// outlive a source switch and reach the other engines.
     pub(super) fn remember_known_stations(&mut self) {
-        for st in &self.stations {
-            if st.lat.is_finite() && st.lon.is_finite() {
-                self.known_stations.insert(st.id.clone(), st.clone());
-            }
-        }
+        self.station_registry.record(&self.stations);
     }
 
     pub(super) fn ensure_viewport_stations(&mut self) {
@@ -130,17 +126,79 @@ impl Actor {
             let already_located = self
                 .stations
                 .iter()
-                .any(|st| st.id == sid && st.lat.is_finite() && st.lon.is_finite());
+                .any(|st| st.id == sid && is_located(st));
             if already_located {
                 return false;
             }
-            self.known_stations
-                .get(&sid)
-                .is_some_and(|st| st.lat.is_finite() && st.lon.is_finite())
-                || qn_net::lookup_global_station(&sid).is_some()
+            self.station_registry.knows(&sid) || qn_net::lookup_global_station(&sid).is_some()
         });
         if resolvable_missing {
             self.rebuild_stations();
+        }
+    }
+
+    /// On the tick: when the shared registry changed since the last look
+    /// (this engine or another learned a station), fill what this engine's
+    /// stations lack (docs/STATE.md D20).
+    pub(super) fn follow_station_registry(&mut self) {
+        let revision = self.station_registry.revision();
+        if revision == self.station_revision {
+            return;
+        }
+        self.station_revision = revision;
+        self.fill_known_stations();
+    }
+
+    /// The global station catalogue has loaded (docs/STATE.md D19). A
+    /// streaming engine rebuilds its stations; one showing loaded files or a
+    /// history window fills its dataset's stations in place, and keeps them.
+    pub(super) fn apply_global_catalog(&mut self) {
+        if self.offline_mode {
+            self.refill_offline_stations();
+        } else {
+            self.rebuild_stations();
+        }
+    }
+
+    /// Fills coordinates, names and responses this engine's stations lack
+    /// from the shared registry and the global catalogue. A streaming engine
+    /// rebuilds only when that would add something, so its own writes to the
+    /// registry do not loop.
+    fn fill_known_stations(&mut self) {
+        if self.offline_mode {
+            self.refill_offline_stations();
+            return;
+        }
+        let mut probe = self.stations.clone();
+        let now = self.clock.now();
+        let fills = self.station_registry.fill_missing(&mut probe, now);
+        if fills || fill_from_global_catalog(&mut probe) {
+            self.rebuild_stations();
+        } else {
+            self.ensure_viewport_stations();
+        }
+    }
+
+    /// The stations of the loaded dataset, filled in place from the shared
+    /// registry and the global catalogue; announced when anything changed.
+    pub(super) fn refill_offline_stations(&mut self) {
+        if self.stations.is_empty() {
+            return;
+        }
+        let at = self
+            .offline_span
+            .map_or(f64::NAN, |(t0, t1)| 0.5 * (t0 + t1));
+        let mut changed = self.station_registry.fill_missing(&mut self.stations, at);
+        changed |= fill_from_global_catalog(&mut self.stations);
+        if !changed {
+            return;
+        }
+        self.auto_queue_tables();
+        self.emit(EngineEvent::StationsUpdated {
+            stations: self.stations.clone(),
+        });
+        if self.session.event().origin.is_some() {
+            self.emit_event();
         }
     }
 
@@ -207,33 +265,21 @@ impl Actor {
             sort_unique(&mut watchable_streams);
             sort_unique(&mut missing_vp);
             if !missing_vp.is_empty() {
-                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                let known = self.station_registry.stations_for(&missing_vp);
                 for st in build_offline_stations(&missing_vp, &HashMap::new(), &known) {
-                    if st.lat.is_finite() && st.lon.is_finite() {
+                    if is_located(&st) {
                         by_id.entry(st.id.clone()).or_insert(st);
                     }
                 }
             }
         }
         let mut merged: Vec<Station> = by_id.into_values().collect();
-        // Lowest-priority baseline: fill missing coords/names from the local
-        // global station catalog without ever overriding configured FDSN data.
-        for st in &mut merged {
-            let needs_coords = !st.lat.is_finite() || !st.lon.is_finite();
-            let needs_name = st.name.is_empty() || st.name == st.id.sta;
-            if (needs_coords || needs_name)
-                && let Some(entry) = qn_net::lookup_global_station(&st.id)
-            {
-                if needs_coords {
-                    st.lat = entry.lat;
-                    st.lon = entry.lon;
-                    st.elev_m = entry.elev_m;
-                }
-                if needs_name && !entry.name.is_empty() {
-                    st.name = entry.name;
-                }
-            }
-        }
+        // What this engine's sources say goes to the shared registry; what
+        // other engines learned fills the gaps; the global catalogue is the
+        // lowest-priority baseline. Neither overrides configured FDSN data.
+        self.station_registry.record(&merged);
+        self.station_registry.fill_missing(&mut merged, now);
+        fill_from_global_catalog(&mut merged);
         enrich_stations_from_response_db(&mut merged, now);
         self.stations = merged.clone();
         self.auto_queue_tables();
@@ -371,7 +417,7 @@ impl Actor {
         let Some(client) = self.sources[idx].fdsn_client.clone() else {
             if !sub.is_empty() {
                 let cur = std::mem::take(&mut self.sources[idx].stations);
-                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                let known = self.station_registry.stations_for(&sub);
                 self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
                 self.rebuild_stations();
             }
@@ -382,7 +428,7 @@ impl Actor {
         let Some(query) = station_query_for(&sub) else {
             if !sub.is_empty() {
                 let cur = std::mem::take(&mut self.sources[idx].stations);
-                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                let known = self.station_registry.stations_for(&sub);
                 self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
                 self.rebuild_stations();
             }
@@ -408,7 +454,7 @@ impl Actor {
             self.sources[idx].stations_pending = false;
             if !sub.is_empty() {
                 let cur = std::mem::take(&mut self.sources[idx].stations);
-                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                let known = self.station_registry.stations_for(&sub);
                 self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
                 self.rebuild_stations();
             }
@@ -416,193 +462,6 @@ impl Actor {
             self.problem("archive workers have stopped".into());
         }
     }
-}
-
-/// Fills each channel that has neither a usable sensitivity nor poles and
-/// zeros from the bundled response database at `epoch_s`: overall
-/// sensitivity, its frequency (1 Hz when the response gives none) and the
-/// ground-motion units its input units name. Does nothing for a non-finite
-/// `epoch_s`.
-pub(super) fn enrich_stations_from_response_db(stations: &mut [Station], epoch_s: Epoch) {
-    if !epoch_s.is_finite() {
-        return;
-    }
-    for st in stations.iter_mut() {
-        for ch in st.channels.iter_mut() {
-            let has_sens = ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0);
-            if has_sens || ch.paz.is_some() {
-                continue;
-            }
-            let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
-            if let crate::responses::ResponseLookup::Matched(epoch) =
-                crate::responses::lookup_response(&nslc, epoch_s)
-            {
-                let sens = epoch.overall_sensitivity();
-                if sens.is_finite() && sens != 0.0 {
-                    ch.sensitivity = Some(sens);
-                    ch.sensitivity_freq = epoch.sensitivity.map(|(_, f)| f).or(Some(1.0));
-                    let u = epoch.input_units().trim().to_ascii_uppercase();
-                    let u_head = u.split(['-', '(']).next().unwrap_or(&u).trim();
-                    if u.contains("M/S**2")
-                        || u.contains("M/S^2")
-                        || u.contains("M/S2")
-                        || u.contains("M/S/S")
-                        || u.contains("M/SEC**2")
-                        || u.contains("CM/S**2")
-                        || u.contains("CM/S2")
-                        || u.contains("ACCELERATION")
-                        || u_head == "GAL"
-                    {
-                        ch.units = qn_core::ResponseUnits::Acceleration;
-                    } else if u_head == "M/S"
-                        || u_head == "M/SEC"
-                        || u_head == "NM/S"
-                        || u_head == "CM/S"
-                        || u.contains("VELOCITY")
-                    {
-                        ch.units = qn_core::ResponseUnits::Velocity;
-                    } else if u_head == "M"
-                        || u_head == "NM"
-                        || u_head == "CM"
-                        || u.contains("DISPLACEMENT")
-                    {
-                        ch.units = qn_core::ResponseUnits::Displacement;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The bundled `GDMSstations.csv`, parsed once: with the networks it names,
-/// and with every station put in `TW`.
-fn gdms_stations() -> &'static (Vec<Station>, Vec<Station>) {
-    static GDMS: OnceLock<(Vec<Station>, Vec<Station>)> = OnceLock::new();
-    GDMS.get_or_init(|| {
-        let csv = crate::assets::GDMS_STATIONS_CSV;
-        (
-            qn_pipeline::stations::parse_station_csv(csv, None).unwrap_or_default(),
-            qn_pipeline::stations::parse_station_csv(csv, Some("TW")).unwrap_or_default(),
-        )
-    })
-}
-
-/// Builds station metadata for offline MiniSEED channels from live fallback
-/// stations, bundled `GDMSstations.csv`, and placeholder stations for unknown
-/// codes so every imported channel renders and is selectable.
-pub(super) fn build_offline_stations(
-    channels: &[Nslc],
-    rates: &HashMap<Nslc, f64>,
-    hints: &[Station],
-) -> Vec<Station> {
-    let (gdms_raw, gdms_tw) = gdms_stations();
-
-    let mut by_sta: std::collections::BTreeMap<StationId, Station> =
-        std::collections::BTreeMap::new();
-    for nslc in channels {
-        let sid = nslc.station_id();
-        let entry = by_sta.entry(sid.clone()).or_insert_with(|| {
-            let global_hit = qn_net::lookup_global_station(&sid).map(|e| e.to_station());
-            let matched = hints
-                .iter()
-                .find(|s| s.id == sid && s.lat.is_finite() && s.lon.is_finite())
-                .or(global_hit.as_ref())
-                .or_else(|| gdms_raw.iter().find(|s| s.id == sid))
-                .or_else(|| gdms_tw.iter().find(|s| s.id == sid))
-                .or_else(|| gdms_raw.iter().find(|s| s.id.sta == sid.sta))
-                .or_else(|| hints.iter().find(|s| s.id == sid));
-            match matched {
-                Some(s) => Station {
-                    id: sid.clone(),
-                    lat: s.lat,
-                    lon: s.lon,
-                    elev_m: s.elev_m,
-                    name: s.name.clone(),
-                    channels: s.channels.clone(),
-                },
-                None => Station {
-                    id: sid.clone(),
-                    lat: f64::NAN,
-                    lon: f64::NAN,
-                    elev_m: 0.0,
-                    name: String::new(),
-                    channels: Vec::new(),
-                },
-            }
-        });
-        let rate = rates.get(nslc).copied().unwrap_or(100.0);
-        if !entry
-            .channels
-            .iter()
-            .any(|c| c.loc == nslc.loc && c.cha == nslc.cha)
-        {
-            let hinted_ch = hints
-                .iter()
-                .filter(|s| s.id == sid)
-                .flat_map(|s| s.channels.iter())
-                .find(|c| c.loc == nslc.loc && c.cha == nslc.cha)
-                .cloned();
-            entry.channels.push(hinted_ch.unwrap_or_else(|| {
-                let azimuth = if nslc.cha.ends_with('E') { 90.0 } else { 0.0 };
-                let dip = if nslc.cha.ends_with('Z') { -90.0 } else { 0.0 };
-                ChannelInfo {
-                    loc: nslc.loc.clone(),
-                    cha: nslc.cha.clone(),
-                    rate,
-                    azimuth,
-                    dip,
-                    ..ChannelInfo::default()
-                }
-            }));
-        }
-    }
-    by_sta.into_values().collect()
-}
-
-/// Merges FDSN/known station metadata with every subscribed stream so channels
-/// from custom/private SeedLink sources remain visible in the channel tree even
-/// when FDSN fails or omits those stations, while rich FDSN metadata always wins.
-pub(super) fn merge_subscribed_stations(
-    fetched: Vec<Station>,
-    subscribed: &[Nslc],
-    fallback_hints: &[Station],
-) -> Vec<Station> {
-    let mut by_id: std::collections::BTreeMap<StationId, Station> =
-        std::collections::BTreeMap::new();
-    for st in &fetched {
-        by_id.insert(st.id.clone(), st.clone());
-    }
-    let mut hints = fetched;
-    hints.extend(fallback_hints.iter().cloned());
-    let synth = build_offline_stations(subscribed, &HashMap::new(), &hints);
-    for st in synth {
-        by_id
-            .entry(st.id.clone())
-            .and_modify(|existing| {
-                if (!existing.lat.is_finite() || !existing.lon.is_finite())
-                    && st.lat.is_finite()
-                    && st.lon.is_finite()
-                {
-                    existing.lat = st.lat;
-                    existing.lon = st.lon;
-                    existing.elev_m = st.elev_m;
-                }
-                if existing.name.is_empty() {
-                    existing.name = st.name.clone();
-                }
-                for ch in &st.channels {
-                    if !existing
-                        .channels
-                        .iter()
-                        .any(|c| c.loc == ch.loc && c.cha == ch.cha)
-                    {
-                        existing.channels.push(ch.clone());
-                    }
-                }
-            })
-            .or_insert(st);
-    }
-    by_id.into_values().collect()
 }
 
 /// Keeps the channels a person can watch: being streamed, in their current epoch.
@@ -664,134 +523,5 @@ mod tests {
             "a station with only retired channels is dropped"
         );
         assert_eq!(kept[0].id.sta, "NACB", "coordinates-only stations stay");
-    }
-
-    #[test]
-    fn merge_subscribed_stations_uses_known_coords_when_fdsn_omits_lat_lon() {
-        let fetched = vec![Station {
-            id: StationId::new("TW", "NACB"),
-            lat: f64::NAN,
-            lon: f64::NAN,
-            elev_m: 0.0,
-            name: String::new(),
-            channels: vec![ChannelInfo {
-                loc: String::new(),
-                cha: "BHZ".into(),
-                rate: 20.0,
-                ..ChannelInfo::default()
-            }],
-        }];
-        let fallback = vec![Station {
-            id: StationId::new("TW", "NACB"),
-            lat: 24.173,
-            lon: 121.595,
-            elev_m: 130.0,
-            name: "Nanao".into(),
-            channels: Vec::new(),
-        }];
-        let sub = vec![Nslc::new("TW", "NACB", "", "BHZ")];
-        let merged = merge_subscribed_stations(fetched, &sub, &fallback);
-        assert_eq!(merged.len(), 1);
-        assert!((merged[0].lat - 24.173).abs() < 1e-6);
-        assert!((merged[0].lon - 121.595).abs() < 1e-6);
-        assert_eq!(merged[0].name, "Nanao");
-    }
-
-    /// Codes no hint or global entry knows take the bundled GDMS list: by
-    /// id as written, as TW, then by station code alone; others get a
-    /// placeholder. Each channel is listed once, with the hint's details
-    /// when one has them.
-    #[test]
-    fn offline_stations_fall_back_to_the_bundled_gdms_list() {
-        let nslcs = vec![
-            Nslc::new("CWASN", "ANP", "", "HHZ"),
-            Nslc::new("TW", "ALS", "", "HHZ"),
-            Nslc::new("TW", "ALS", "", "HHE"),
-            Nslc::new("TW", "ALS", "", "HHZ"),
-            Nslc::new("XX", "BAC", "10", "HHN"),
-            Nslc::new("ZZ", "NOPE", "", "EHZ"),
-        ];
-        let hint = Station {
-            id: StationId::new("ZZ", "NOPE"),
-            lat: f64::NAN,
-            lon: f64::NAN,
-            elev_m: 3.0,
-            name: "Hinted".into(),
-            channels: vec![ChannelInfo {
-                loc: String::new(),
-                cha: "EHZ".into(),
-                rate: 250.0,
-                ..ChannelInfo::default()
-            }],
-        };
-        let rates = HashMap::from([(nslcs[1].clone(), 50.0)]);
-        for _ in 0..2 {
-            let stations = build_offline_stations(&nslcs, &rates, std::slice::from_ref(&hint));
-            let summary: Vec<(String, f64, f64, f64, String)> = stations
-                .iter()
-                .map(|s| (s.id.to_string(), s.lat, s.lon, s.elev_m, s.name.clone()))
-                .collect();
-            let names: Vec<&str> = summary.iter().map(|s| s.0.as_str()).collect();
-            assert_eq!(names, ["CWASN.ANP", "TW.ALS", "XX.BAC", "ZZ.NOPE"]);
-            assert_eq!(
-                (summary[0].1, summary[0].2, summary[0].3),
-                (25.1828, 121.5293, 836.0)
-            );
-            assert_eq!(
-                (summary[1].1, summary[1].2, summary[1].3),
-                (23.5084, 120.8134, 2417.0)
-            );
-            assert_eq!((summary[2].1, summary[2].2), (24.9975, 121.4418));
-            assert_eq!(summary[3].4, "Hinted", "the last fallback is any hint");
-            assert!(summary[3].1.is_nan());
-            let als: Vec<(&str, f64, f64, f64)> = stations[1]
-                .channels
-                .iter()
-                .map(|c| (c.cha.as_str(), c.rate, c.azimuth, c.dip))
-                .collect();
-            assert_eq!(als, [("HHZ", 50.0, 0.0, -90.0), ("HHE", 100.0, 90.0, 0.0)]);
-            assert_eq!(stations[2].channels[0].loc, "10");
-            assert_eq!(stations[3].channels.len(), 1);
-            assert_eq!(stations[3].channels[0].rate, 250.0);
-        }
-    }
-
-    #[test]
-    fn global_catalog_fills_missing_coords_and_fdsn_overrides_it() {
-        let cat = qn_net::GlobalStationCatalog::parse_tsv(
-            "JP\tJMJ\t24.7900\t125.2800\t40.0\tMiyakojima\t0\t2013\n\
-             TW\tNACB\t24.0000\t121.0000\t10.0\tGlobalOld\t1\t\n",
-        );
-        qn_net::set_global_catalog(std::sync::Arc::new(cat));
-
-        let fdsn_hint = vec![Station {
-            id: StationId::new("TW", "NACB"),
-            lat: 24.173,
-            lon: 121.595,
-            elev_m: 130.0,
-            name: "FdsnFresh".into(),
-            channels: Vec::new(),
-        }];
-        let nslcs = vec![
-            Nslc::new("JP", "JMJ", "", "BHZ"),
-            Nslc::new("TW", "NACB", "", "BHZ"),
-        ];
-        let rates = HashMap::from([(nslcs[0].clone(), 20.0), (nslcs[1].clone(), 20.0)]);
-        let stations = build_offline_stations(&nslcs, &rates, &fdsn_hint);
-        let jmj = stations
-            .iter()
-            .find(|s| s.id == StationId::new("JP", "JMJ"))
-            .expect("JP.JMJ present");
-        assert!((jmj.lat - 24.79).abs() < 1e-6);
-        assert!((jmj.lon - 125.28).abs() < 1e-6);
-        assert_eq!(jmj.name, "Miyakojima");
-
-        let nacb = stations
-            .iter()
-            .find(|s| s.id == StationId::new("TW", "NACB"))
-            .expect("TW.NACB present");
-        assert!((nacb.lat - 24.173).abs() < 1e-6);
-        assert!((nacb.lon - 121.595).abs() < 1e-6);
-        assert_eq!(nacb.name, "FdsnFresh");
     }
 }

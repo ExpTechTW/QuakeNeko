@@ -39,7 +39,7 @@ pub(crate) fn event_command(
     hub: tauri::State<'_, Arc<ShellHub>>,
     cmd: EventCommand,
 ) -> Result<(), String> {
-    hub.shell_for(window.label())?.event_command(cmd)
+    hub.event_command(window.label(), cmd)
 }
 
 #[tauri::command]

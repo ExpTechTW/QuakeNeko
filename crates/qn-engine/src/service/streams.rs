@@ -110,13 +110,17 @@ pub fn taiwan_bhz() -> Vec<Nslc> {
 }
 
 impl Actor {
-    fn station_meta_lookup(&self) -> HashMap<StationId, &Station> {
-        let mut by_id: HashMap<StationId, &Station> = HashMap::new();
-        for (id, st) in &self.known_stations {
-            by_id.insert(id.clone(), st);
-        }
+    /// Station metadata by id: what the engines learned (the shared
+    /// registry), overridden by this engine's own stations.
+    fn station_meta_lookup(&self) -> HashMap<StationId, Station> {
+        let mut by_id: HashMap<StationId, Station> = self
+            .station_registry
+            .snapshot()
+            .into_iter()
+            .map(|st| (st.id.clone(), st))
+            .collect();
         for st in &self.stations {
-            by_id.insert(st.id.clone(), st);
+            by_id.insert(st.id.clone(), st.clone());
         }
         by_id
     }
@@ -192,7 +196,7 @@ impl Actor {
         let mut out = Vec::with_capacity(grouped.len());
         for ((net, sta), nslcs) in grouped {
             let sid = StationId::new(&net, &sta);
-            let local = local_meta.get(&sid).copied();
+            let local = local_meta.get(&sid);
             let glob = global.as_ref().and_then(|g| g.get(&sid));
             let (lat, lon) = match local {
                 Some(st) if st.lat.is_finite() && st.lon.is_finite() => {

@@ -412,19 +412,14 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             let t0: f64 = argument(args, "t0")?;
             let t1: f64 = argument(args, "t1")?;
             let targets: Vec<HistoryTargetInput> = argument(args, "targets")?;
-            let fallback = shell.stations_snapshot();
-            shell.fetch_history(t0, t1, parse_history_targets(targets)?, fallback)?;
+            shell.fetch_history(t0, t1, parse_history_targets(targets)?)?;
             Ok(Value::Null)
         }
         "pick_mseed_files" => Err("pick_mseed_files is only available in the desktop app".into()),
         "import_mseed_paths" => {
             let paths: Vec<String> = argument(args, "paths")?;
             let append: bool = args.get("append").and_then(Value::as_bool).unwrap_or(false);
-            let n = shell.load_mseed(
-                paths.into_iter().map(PathBuf::from).collect(),
-                append,
-                Vec::new(),
-            )?;
+            let n = shell.load_mseed(paths.into_iter().map(PathBuf::from).collect(), append)?;
             Ok(json!(n))
         }
         "frame_drawn" => {

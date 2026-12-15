@@ -8,21 +8,16 @@ use qn_core::{Epoch, Nslc, Station, Trace};
 
 use crate::history::{HistoryFallbackSource, HistoryReport};
 use crate::sources::{SourceProtocol, earthscope_source};
+use crate::stations::{build_offline_stations, enrich_stations_from_response_db};
 
 use super::Actor;
 use super::api::{EngineEvent, HistoryProgressView, HistoryView, MseedLoadedView};
 use super::history_probe::HistoryFetchTarget;
 use super::jobs::Job;
-use super::stations_meta::{build_offline_stations, enrich_stations_from_response_db};
 use super::streams::sort_unique;
 
 impl Actor {
-    pub(super) fn load_mseed(
-        &mut self,
-        paths: Vec<PathBuf>,
-        append: bool,
-        fallback_stations: Vec<Station>,
-    ) {
+    pub(super) fn load_mseed(&mut self, paths: Vec<PathBuf>, append: bool) {
         if paths.is_empty() {
             return;
         }
@@ -140,10 +135,12 @@ impl Actor {
         }
         self.offline_span = Some((min_t, max_t));
 
-        // Merge station metadata: file header coords + existing stations + live fallback + bundled GDMS stations.
+        // Merge station metadata: file header coords, the stations already
+        // loaded, what the engines learned (the shared registry), then the
+        // global catalogue and the bundled GDMS stations.
         let mut hints = decoded_stations;
         hints.extend(self.stations.clone());
-        hints.extend(fallback_stations);
+        hints.extend(self.station_registry.stations_for(&self.subscribed));
         self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
         enrich_stations_from_response_db(&mut self.stations, 0.5 * (min_t + max_t));
         self.stations_pending = false;
@@ -190,7 +187,6 @@ impl Actor {
         channels: Vec<Nslc>,
         targets: Vec<HistoryFetchTarget>,
         fallback_sources: Vec<HistoryFallbackSource>,
-        fallback_stations: Vec<Station>,
     ) {
         const HISTORY_MAX_S: f64 = 6.0 * 3600.0;
 
@@ -285,7 +281,6 @@ impl Actor {
                 timeout,
                 t0,
                 t1,
-                fallback_stations,
             })
             .is_err()
         {
@@ -332,7 +327,6 @@ impl Actor {
         t1: Epoch,
         traces: Result<Vec<Trace>, String>,
         fetched_stations: Vec<Station>,
-        fallback_stations: Vec<Station>,
         report: Option<HistoryReport>,
     ) {
         if seq != self.history_seq {
@@ -399,8 +393,11 @@ impl Actor {
         }
         sort_unique(&mut self.subscribed);
 
+        // What the fetch learned reaches every engine (docs/STATE.md D20);
+        // what they learned fills the rest.
+        self.station_registry.record(&fetched_stations);
         let mut hints = fetched_stations;
-        hints.extend(fallback_stations);
+        hints.extend(self.station_registry.stations_for(&self.subscribed));
         self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
         enrich_stations_from_response_db(&mut self.stations, 0.5 * (t0 + t1));
         self.stations_pending = false;

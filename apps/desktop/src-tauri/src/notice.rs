@@ -417,7 +417,12 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
                     EngineEvent::Frame(bytes) => publish_frame(&shared, bytes, true),
                     other => {
                         if let Some(notice) = notice_json(&shared, &other) {
-                            publish_notice(&shared, notice);
+                            if is_mirrored(&notice) {
+                                publish_notice(&shared, notice.clone());
+                                publish_mirrored(&shared, &notice);
+                            } else {
+                                publish_notice(&shared, notice);
+                            }
                         }
                     }
                 }
@@ -425,6 +430,47 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
         })
         .expect("spawn frame forwarder");
     *lock(&shell.forwarder) = Some(thread);
+}
+
+/// Notice types the live engine owns for the whole app: its shell passes
+/// them on to every manual window's shell (docs/STATE.md 3.2, D21).
+const MIRRORED: &[&str] = &["catalog"];
+
+fn is_mirrored(notice: &Value) -> bool {
+    notice
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| MIRRORED.contains(&kind))
+}
+
+/// Publish `notice` into every shell `source` mirrors to, retained. The
+/// list stays locked while it publishes, so a shell being added gets either
+/// this notice or the retained one, never the older one last.
+fn publish_mirrored(source: &Shell, notice: &Value) {
+    let mut mirrors = lock(&source.mirrors);
+    mirrors.retain(|shell| shell.strong_count() > 0);
+    for shell in mirrors.iter().filter_map(std::sync::Weak::upgrade) {
+        publish_notice(&shell, notice.clone());
+    }
+}
+
+/// Make `target` a mirror of `source`, and give it `source`'s retained
+/// mirrored notices now (docs/STATE.md D21: a manual window shows the live
+/// catalogue at once).
+pub(crate) fn add_mirror(source: &Shell, target: &Arc<Shell>) {
+    let mut mirrors = lock(&source.mirrors);
+    mirrors.retain(|shell| shell.strong_count() > 0);
+    mirrors.push(Arc::downgrade(target));
+    let retained = lock(&source.catalog_notice).clone();
+    if let Some(notice) = retained {
+        publish_notice(target, notice);
+    }
+}
+
+/// Stop mirroring into `target`.
+pub(crate) fn remove_mirror(source: &Shell, target: &Shell) {
+    lock(&source.mirrors)
+        .retain(|shell| shell.strong_count() > 0 && !std::ptr::eq(shell.as_ptr(), target));
 }
 
 pub(crate) fn retained_notices(shell: &Shell) -> Vec<Value> {
@@ -624,6 +670,7 @@ pub(crate) mod tests {
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
+            mirrors: Mutex::new(Vec::new()),
             events_dir: None,
             mode,
             stop: Arc::new(AtomicBool::new(false)),

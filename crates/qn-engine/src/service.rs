@@ -73,9 +73,8 @@ use qn_pipeline::models::{ModelRegistry, TableProgress};
 use crate::event::{EventSession, MessageView, PickMethod, RowUpdate, TableView};
 use crate::helicorder::Helicorders;
 use crate::monitor::{MonitorJob, MonitorOutcome, MonitorRuntime};
-use crate::sources::{
-    DataSourceConfig, SourceProtocol, SourceStatusView, fdsn_endpoints_in_priority,
-};
+use crate::sources::{DataSourceConfig, SourceProtocol, SourceStatusView};
+use crate::stations::StationRegistry;
 use crate::store::{ChannelStore, CoverageSpan, FetchError, VisibleWindow};
 use crate::time_axis::TimeView;
 use crate::viewport::Viewports;
@@ -159,9 +158,6 @@ enum Msg {
         t0: Option<Epoch>,
         t1: Option<Epoch>,
         reply: Sender<ChannelDetailsReport>,
-    },
-    ActiveFdsnEndpoints {
-        reply: Sender<Vec<String>>,
     },
 }
 
@@ -323,9 +319,14 @@ struct Actor {
     viewport_windows: Vec<VisibleWindow>,
     session: EventSession,
     stations: Vec<Station>,
-    /// Session-wide memory of stations that returned finite coordinates, used as
-    /// fallback when switching to a relay source whose FDSN omits lat/lon.
-    known_stations: HashMap<StationId, Station>,
+    /// The stations every engine of the process learned with finite
+    /// coordinates (docs/STATE.md R3): [`crate::SharedState::stations`], or a
+    /// private registry without shared state. It keeps coordinates across a
+    /// source switch to a relay whose FDSN omits them, and carries them
+    /// between the live engine and the manual ones (D20).
+    station_registry: StationRegistry,
+    /// [`StationRegistry::revision`] when this engine last looked.
+    station_revision: u64,
     /// `(source_idx, station_id)` pairs already queried for FDSN metadata in the
     /// current generation, preventing duplicate cross-source enrichment requests.
     coords_enriched: BTreeSet<(usize, StationId)>,
@@ -367,6 +368,11 @@ impl Actor {
         }
         let offline_mode = config.offline;
         let velocity = velocity_dir(config.data_dir.as_deref());
+        let station_registry = config
+            .shared
+            .as_ref()
+            .map_or_else(StationRegistry::new, |shared| shared.stations.clone());
+        let station_revision = station_registry.revision();
         Self {
             cfg: config,
             clock,
@@ -411,7 +417,8 @@ impl Actor {
             viewport_windows: Vec::new(),
             session: EventSession::default(),
             stations: Vec::new(),
-            known_stations: HashMap::new(),
+            station_registry,
+            station_revision,
             coords_enriched: BTreeSet::new(),
             stations_pending: false,
             registry: ModelRegistry::new(velocity),
@@ -632,11 +639,6 @@ impl Actor {
             } => {
                 let _ = reply.send(self.inspect_channel_details(&nslc, t0, t1));
             }
-            Msg::ActiveFdsnEndpoints { reply } => {
-                let _ = reply.send(fdsn_endpoints_in_priority(
-                    self.sources.iter().map(|s| &s.config),
-                ));
-            }
         }
     }
 
@@ -655,7 +657,7 @@ impl Actor {
                 self.connect_sources(list, true);
             }
             EngineCommand::RefreshSourceFdsn(id) => self.refresh_source_fdsn(&id),
-            EngineCommand::ApplyGlobalCatalog => self.rebuild_stations(),
+            EngineCommand::ApplyGlobalCatalog => self.apply_global_catalog(),
             EngineCommand::Disconnect => {
                 self.take_over_sources();
                 self.disconnect();
@@ -793,11 +795,7 @@ impl Actor {
                 self.take_over_monitor();
                 self.monitor_replay(t0, t1, speed);
             }
-            EngineCommand::LoadMseed {
-                paths,
-                append,
-                fallback_stations,
-            } => self.load_mseed(paths, append, fallback_stations),
+            EngineCommand::LoadMseed { paths, append } => self.load_mseed(paths, append),
             EngineCommand::FetchHistory {
                 fdsn_url,
                 protocol,
@@ -807,7 +805,6 @@ impl Actor {
                 channels,
                 targets,
                 fallback_sources,
-                fallback_stations,
             } => self.fetch_history(
                 fdsn_url,
                 protocol,
@@ -817,7 +814,6 @@ impl Actor {
                 channels,
                 targets,
                 fallback_sources,
-                fallback_stations,
             ),
             EngineCommand::RefreshResponses { clear_missing } => {
                 self.refresh_responses(clear_missing);
@@ -873,9 +869,8 @@ impl Actor {
                 t1,
                 traces,
                 stations,
-                fallback_stations,
                 report,
-            } => self.on_history_fetch(seq, t0, t1, traces, stations, fallback_stations, report),
+            } => self.on_history_fetch(seq, t0, t1, traces, stations, report),
         }
     }
 
@@ -909,6 +904,7 @@ impl Actor {
         self.poll_pins_startup();
         self.poll_source_startup();
         self.poll_monitor_startup();
+        self.follow_station_registry();
         let now = self.effective_now();
         self.refresh_viewports(now);
         if self.has_archive_client() {

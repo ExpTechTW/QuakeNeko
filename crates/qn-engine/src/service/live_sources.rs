@@ -350,9 +350,8 @@ impl Actor {
             return;
         };
         client.clear_etag_cache();
-        for st in &self.sources[idx].stations {
-            self.known_stations.remove(&st.id);
-        }
+        self.station_registry
+            .forget(self.sources[idx].stations.iter().map(|st| &st.id));
         self.sources[idx].stations.clear();
         self.coords_enriched.retain(|(src_idx, _)| *src_idx != idx);
         self.store.reset_fetch_ledger();

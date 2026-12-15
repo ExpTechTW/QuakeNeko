@@ -325,14 +325,21 @@ impl Actor {
         self.pump_waiting();
     }
 
+    /// A manual engine does not fetch the catalogue: the item comes from
+    /// the live engine's, through the shared state (docs/STATE.md D21).
     pub(super) fn load_catalog_event(&mut self, id: String) {
-        let Some(item) = self
+        let own = self
             .catalog
             .items
             .iter()
             .find(|item| item.id == id)
-            .cloned()
-        else {
+            .cloned();
+        let Some(item) = own.or_else(|| {
+            self.cfg
+                .shared
+                .as_ref()
+                .and_then(|shared| shared.catalog_item(&id))
+        }) else {
             self.session
                 .set_message(MessageView::new("event.unknown_catalog_id").arg("id", id));
             self.emit_event();

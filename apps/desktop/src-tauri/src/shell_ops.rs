@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use qn_engine::sources::fdsn_endpoints_in_priority;
 use qn_engine::{
     DataSourceConfig, EngineCommand, HelicorderSpec, HistorySourceRequest, ViewportSpec,
     plan_history_fetch,
@@ -141,8 +142,10 @@ impl Shell {
             .engine
             .analyze_channel(parsed.clone(), t0, t1, calibration)?;
         // In Auto mode, if any present component lacks a local response, try fetching
-        // FDSN `level=response` StationXML from active FDSN sources (off the actor thread)
-        // and cache it in SQLite before re-running analysis once.
+        // FDSN `level=response` StationXML (off the actor thread) and cache it in
+        // SQLite before re-running analysis once. The endpoints are the configured
+        // sources', in priority order, whatever window asks (docs/STATE.md D17: a
+        // manual window's engine runs no sources).
         if calibration == qn_engine::CalibrationMode::Auto && !report.calibrated {
             let missing: Vec<qn_core::Nslc> = report
                 .components
@@ -151,7 +154,14 @@ impl Shell {
                 .filter_map(|c| qn_core::Nslc::parse(&c.nslc))
                 .collect();
             if !missing.is_empty() {
-                let endpoints = self.engine.active_fdsn_endpoints();
+                let sources = match self.shared.config.view() {
+                    Ok(view) => view.sources,
+                    Err(err) => {
+                        log::warn!("analysis: cannot read the configured sources: {err}");
+                        Vec::new()
+                    }
+                };
+                let endpoints = fdsn_endpoints_in_priority(&sources);
                 let fetched = qn_engine::fetch_fdsn_responses_for_channels(
                     &endpoints,
                     &missing,
@@ -195,18 +205,11 @@ impl Shell {
             .render_report_png(parsed_theme, tz_offset_secs, display_ver)
     }
 
-    pub(crate) fn load_mseed(
-        &self,
-        paths: Vec<PathBuf>,
-        append: bool,
-        fallback_stations: Vec<qn_core::Station>,
-    ) -> Result<usize, String> {
+    /// Station metadata comes from the shared station registry, which every
+    /// engine reads and writes (docs/STATE.md R3, D20).
+    pub(crate) fn load_mseed(&self, paths: Vec<PathBuf>, append: bool) -> Result<usize, String> {
         let count = paths.len();
-        self.send(EngineCommand::LoadMseed {
-            paths,
-            append,
-            fallback_stations,
-        })?;
+        self.send(EngineCommand::LoadMseed { paths, append })?;
         Ok(count)
     }
 
@@ -219,7 +222,6 @@ impl Shell {
         t0: f64,
         t1: f64,
         requests: Vec<HistorySourceRequest>,
-        fallback_stations: Vec<qn_core::Station>,
     ) -> Result<(), String> {
         let sources = self
             .shared
@@ -228,7 +230,7 @@ impl Shell {
             .map_err(|err| err.to_string())?
             .sources;
         let plan = plan_history_fetch(&sources, requests)?;
-        self.send(plan.command(t0, t1, fallback_stations))
+        self.send(plan.command(t0, t1))
     }
 
     /// Trims `host` and rejects an empty result or one that still contains

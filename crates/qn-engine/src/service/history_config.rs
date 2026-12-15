@@ -3,7 +3,7 @@
 //! protocols, filters and the fallback order from one snapshot of the
 //! configured sources, with [`history_sources`] and [`history_fallbacks`].
 
-use qn_core::{Epoch, Nslc, Station};
+use qn_core::{Epoch, Nslc};
 use serde::{Deserialize, Serialize};
 
 use crate::history::HistoryFallbackSource;
@@ -35,7 +35,8 @@ pub struct HistoryPlan {
 
 impl HistoryPlan {
     /// The [`EngineCommand::FetchHistory`] that runs this plan over `[t0, t1]`.
-    pub fn command(self, t0: Epoch, t1: Epoch, fallback_stations: Vec<Station>) -> EngineCommand {
+    /// Station metadata comes from the fetch and the shared station registry.
+    pub fn command(self, t0: Epoch, t1: Epoch) -> EngineCommand {
         EngineCommand::FetchHistory {
             fdsn_url: None,
             protocol: None,
@@ -45,7 +46,6 @@ impl HistoryPlan {
             channels: Vec::new(),
             targets: self.targets,
             fallback_sources: self.fallbacks,
-            fallback_stations,
         }
     }
 }
@@ -236,14 +236,13 @@ mod tests {
             channels,
             targets,
             fallback_sources,
-            fallback_stations,
-        } = plan.command(10.0, 20.0, Vec::new())
+        } = plan.command(10.0, 20.0)
         else {
             panic!("a history fetch");
         };
         assert_eq!((fdsn_url, protocol, filter), (None, None, None));
         assert_eq!((t0, t1), (10.0, 20.0));
-        assert!(channels.is_empty() && fallback_stations.is_empty());
+        assert!(channels.is_empty());
         assert_eq!(targets, expected.targets);
         assert_eq!(fallback_sources, expected.fallbacks);
     }

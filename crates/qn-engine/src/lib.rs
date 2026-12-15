@@ -20,6 +20,7 @@ mod service;
 pub mod shared;
 pub mod sources;
 mod spectro;
+pub mod stations;
 mod store;
 pub mod time_axis;
 mod viewport;
@@ -94,6 +95,7 @@ pub use sources::{
     DataSourceConfig, HistorySourceOption, HistorySourceQuery, SourceConfig, SourceProtocol,
     SourceStatusView, SourceTestResult,
 };
+pub use stations::StationRegistry;
 pub use store::{
     ChannelStore, Coverage, CoverageSpan, FetchError, FetchLimits, FetchRequest, ViewerId,
     VisibleWindow,

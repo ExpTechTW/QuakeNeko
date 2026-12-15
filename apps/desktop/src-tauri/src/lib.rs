@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use qn_engine::{ClockSpec, EngineCommand, SharedState};
+use qn_engine::{ClockSpec, SharedState};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -209,10 +209,13 @@ pub fn run() {
                     .map_err(std::io::Error::other)?,
             );
             spawn_forwarder(&live);
+            let hub = ShellHub::new(live, data_dir.clone(), app_data_dir.clone(), events_dir);
             if mode == Mode::Normal
                 && let Some(cache_dir) = data_dir.clone()
             {
-                let live_for_cat = Arc::clone(&live);
+                // Every engine fills its stations once the catalogue is in,
+                // the manual windows' too (docs/STATE.md D19).
+                let hub_for_cat = Arc::downgrade(&hub);
                 let local_seed = [
                     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                         .join("../../../data")
@@ -225,7 +228,9 @@ pub fn run() {
                 .into_iter()
                 .find(|p| p.is_file());
                 qn_net::spawn_global_catalog_loader(cache_dir, local_seed, move |_| {
-                    let _ = live_for_cat.send(EngineCommand::ApplyGlobalCatalog);
+                    if let Some(hub) = hub_for_cat.upgrade() {
+                        hub.global_catalog_ready();
+                    }
                 });
             }
             let resp_dir = app_data_dir.as_ref().or(data_dir.as_ref());
@@ -250,7 +255,7 @@ pub fn run() {
                     );
                 }
             }
-            app.manage(ShellHub::new(live, data_dir, app_data_dir, events_dir));
+            app.manage(hub);
             app.manage(audio::AudioEngine::new());
             let win_state = window_state::WindowStateStore::new(app.handle(), mode == Mode::Normal);
             let app_title = format!("QuakeNeko • {}", version::label(env!("CARGO_PKG_VERSION")));

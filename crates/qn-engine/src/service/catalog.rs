@@ -117,6 +117,12 @@ impl Actor {
         match result {
             Ok(events) => {
                 self.catalog.items = catalog_items(events);
+                // The live engine owns the catalogue; manual engines read it.
+                if !self.cfg.offline
+                    && let Some(shared) = self.cfg.shared.as_ref()
+                {
+                    shared.set_catalog_items(self.catalog.items.clone());
+                }
                 self.catalog.fetched_at = Some(now);
                 self.catalog.phase = CatalogPhase::Ready;
                 self.catalog.message = None;

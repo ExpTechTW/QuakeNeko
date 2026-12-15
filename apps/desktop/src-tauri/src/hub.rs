@@ -7,10 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use qn_engine::{DataSourceConfig, EngineCommand, HistorySourceRequest, SharedState};
 
-use crate::intents::MonitorCommand;
+use crate::intents::{EventCommand, MonitorCommand};
 use crate::lock;
 use crate::modes::Mode;
-use crate::notice::{HELICORDER_VIEWPORT, publish_config, spawn_forwarder, spawn_shared_forwarder};
+use crate::notice::{
+    HELICORDER_VIEWPORT, add_mirror, publish_config, remove_mirror, spawn_forwarder,
+    spawn_shared_forwarder,
+};
 use crate::shell::Shell;
 
 /// Manages the live streaming shell (`main` window) alongside any number of
@@ -80,6 +83,14 @@ impl ShellHub {
     pub(crate) fn responses_db_path(&self) -> Result<PathBuf, String> {
         self.responses_storage_dir()
             .map(|d| d.join(qn_engine::RESPONSES_DB_FILENAME))
+    }
+
+    /// The global station catalogue has loaded: every engine fills its
+    /// stations from it, the manual ones included (docs/STATE.md D19).
+    pub(crate) fn global_catalog_ready(&self) {
+        for shell in self.shells() {
+            let _ = shell.send(EngineCommand::ApplyGlobalCatalog);
+        }
     }
 
     pub(crate) fn refresh_responses_all(&self, clear_missing: bool) {
@@ -202,6 +213,28 @@ impl ShellHub {
         crate::commands::monitor::run(&live, cmd, false)
     }
 
+    /// An event command, in window `caller`'s engine (see
+    /// [`Self::event_shell_for`]).
+    pub(crate) fn event_command(&self, caller: &str, cmd: EventCommand) -> Result<(), String> {
+        self.event_shell_for(caller, &cmd)?.event_command(cmd)
+    }
+
+    /// The shell an event command from window `caller` goes to: the
+    /// window's own, except a catalogue refresh, which goes to the live
+    /// engine, the owner of the catalogue every window shows (docs/STATE.md
+    /// D21).
+    pub(crate) fn event_shell_for(
+        &self,
+        caller: &str,
+        cmd: &EventCommand,
+    ) -> Result<Arc<Shell>, String> {
+        if matches!(cmd, EventCommand::RefreshCatalog) {
+            self.live_for(caller)
+        } else {
+            self.shell_for(caller)
+        }
+    }
+
     pub(crate) fn create_manual_shell(&self) -> Result<(String, Arc<Shell>), String> {
         let seq = self.next_file.fetch_add(1, Ordering::SeqCst);
         let label = format!("manual-{seq}");
@@ -213,14 +246,18 @@ impl ShellHub {
         )?);
         spawn_forwarder(&shell);
         // Listed first, so a change from now on reaches it through the
-        // `qn-shared` thread; then the current view, for its page.
+        // `qn-shared` thread; then the current view, for its page. The live
+        // catalogue likewise: mirrored from now on, the latest one now.
         lock(&self.files).insert(label.clone(), Arc::clone(&shell));
         publish_config(std::slice::from_ref(&shell));
+        add_mirror(&self.live, &shell);
         Ok((label, shell))
     }
 
     pub(crate) fn remove_file_shell(&self, label: &str) {
-        if let Some(shell) = lock(&self.files).remove(label) {
+        let removed = lock(&self.files).remove(label);
+        if let Some(shell) = removed {
+            remove_mirror(&self.live, &shell);
             shell.shutdown();
         }
     }
@@ -231,9 +268,7 @@ impl ShellHub {
         paths: Vec<PathBuf>,
         append: bool,
     ) -> Result<usize, String> {
-        let shell = self.shell_for(label)?;
-        let fallback = self.live.stations_snapshot();
-        shell.load_mseed(paths, append, fallback)
+        self.shell_for(label)?.load_mseed(paths, append)
     }
 
     /// A history fetch in window `label`'s engine, of archives named by
@@ -245,9 +280,7 @@ impl ShellHub {
         t1: f64,
         requests: Vec<HistorySourceRequest>,
     ) -> Result<(), String> {
-        let shell = self.shell_for(label)?;
-        let fallback = self.live.stations_snapshot();
-        shell.fetch_history(t0, t1, requests, fallback)
+        self.shell_for(label)?.fetch_history(t0, t1, requests)
     }
 
     pub(crate) fn shutdown_all(&self) {
@@ -1146,5 +1179,249 @@ mod tests {
         assert_eq!(untouched.source, "");
         assert!(untouched.subscribed.is_empty());
         hub.shutdown_all();
+    }
+
+    /// Answers every HTTP request with 204 and keeps each request line, so
+    /// the test sees what was asked and nothing leaves the machine.
+    fn fdsn_recorder() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind FDSN recorder");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("recorder address")
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if let Some(line) = head.lines().next() {
+                    lock(&log).push(line.to_owned());
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    /// D17: analysing data in a manual window asked that window's engine
+    /// for its FDSN endpoints, and a manual engine runs no sources, so a
+    /// missing response was never fetched. The endpoints now come from the
+    /// configured sources, in priority order, for any window.
+    #[test]
+    fn analyze_from_manual_window_uses_configured_fdsn() {
+        let hub = smoke_hub();
+        let (fdsn, seen) = fdsn_recorder();
+        // The built-ins are off; the one enabled source is the recorder.
+        let off = |id: &str| {
+            json!({
+                "id": id,
+                "name": "off",
+                "protocol": "seedlink",
+                "enabled": false,
+                "auto_connect": false,
+                "endpoint": format!("127.0.0.1:{}", closed_port()),
+                "fdsn": "",
+            })
+        };
+        let sources = vec![
+            off(qn_engine::sources::EARTHSCOPE_SOURCE_ID),
+            off(qn_engine::sources::EXPTECH_SOURCE_ID),
+            json!({
+                "id": "archive",
+                "name": "Local archive",
+                "protocol": "fdsn",
+                "auto_connect": false,
+                "endpoint": fdsn,
+            }),
+        ];
+        let view = run(
+            &hub.live,
+            "main",
+            ConfigCommand::ImportLegacy {
+                sections: vec![LegacySection {
+                    section: "sources".into(),
+                    data: json!({ "sources": sources }),
+                }],
+            },
+        )
+        .expect("import");
+        assert_eq!(
+            qn_engine::sources::fdsn_endpoints_in_priority(&view.sources),
+            std::slice::from_ref(&fdsn),
+            "only the recorder may be asked"
+        );
+
+        // A manual window shows a file of a station nobody has a response for.
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        let dir = std::env::temp_dir().join(format!(
+            "qn-analyze-manual-{}-{}",
+            std::process::id(),
+            qn_core::time::now().to_bits()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("qzz9.ascii");
+        let samples: Vec<String> = (0..400)
+            .map(|i| format!("{:.1}", (f64::from(i) * 0.3).sin() * 100.0))
+            .collect();
+        std::fs::write(
+            &path,
+            format!(
+                "TIMESERIES XQ_QZZ9_00_HHZ_D, 400 samples, 20 sps, 2026-12-13T08:00:00.000000, SLIST, FLOAT, COUNTS\n{}\n",
+                samples.join("\n")
+            ),
+        )
+        .expect("write the file");
+        hub.import_mseed_paths(&label, vec![path], false)
+            .expect("import the file");
+        wait_for("the file to load", || lock(&file.mseed_notice).is_some());
+
+        let report = hub
+            .shell_for(&label)
+            .expect("manual shell")
+            .analyze_channel(
+                "XQ.QZZ9.00.HHZ".into(),
+                None,
+                None,
+                qn_engine::CalibrationMode::Auto,
+            )
+            .expect("analysis");
+        assert!(!report.calibrated, "no response anywhere");
+        let asked: Vec<String> = lock(&seen).clone();
+        assert!(
+            asked.iter().any(|line| line.contains("/fdsnws/station/")
+                && line.contains("level=response")
+                && line.contains("QZZ9")),
+            "the configured FDSN was asked for the response: {asked:?}"
+        );
+        hub.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D21: a manual engine does not fetch the catalogue, so its window
+    /// showed "loading" until a refresh fetched a second copy. The live
+    /// shell's `catalog` notices now reach every manual window, at once when
+    /// it opens and after each change, and a refresh from a manual window
+    /// reaches the live engine, which owns the catalogue.
+    #[test]
+    fn live_catalog_reaches_file_windows() {
+        let hub = smoke_hub();
+        spawn_forwarder(&hub.live);
+        let state = |shell: &Shell| {
+            lock(&shell.catalog_notice)
+                .as_ref()
+                .map(|notice| notice["catalog"]["state"].clone())
+        };
+        // The smoke catalogue points at a closed local port: it fails.
+        wait_for("the live catalogue", || {
+            state(&hub.live) == Some(json!("failed"))
+        });
+
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        assert_eq!(
+            *lock(&file.catalog_notice),
+            *lock(&hub.live.catalog_notice),
+            "a new manual window starts with the live catalogue"
+        );
+
+        let (page, rx) = page_channel();
+        file.subscribe_events(&label, page)
+            .expect("manual subscribes");
+        hub.live
+            .event_command(EventCommand::RefreshCatalog)
+            .expect("refresh");
+        // The subscribe replay first (the retained "failed"), then the refresh.
+        let refreshed = [json!("loading"), json!("failed")];
+        let mut states = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !states.ends_with(&refreshed) {
+            if let Ok(notice) = rx.recv_timeout(Duration::from_millis(50))
+                && notice["type"] == "catalog"
+            {
+                states.push(notice["catalog"]["state"].clone());
+            }
+        }
+        assert!(
+            states.ends_with(&refreshed),
+            "the manual page follows the live catalogue: {states:?}"
+        );
+
+        // A refresh from the manual window goes to the live engine; other
+        // event commands stay in the window's own engine.
+        let refresh = hub
+            .event_shell_for(&label, &EventCommand::RefreshCatalog)
+            .expect("route");
+        assert!(Arc::ptr_eq(&refresh, &hub.live));
+        let own = hub
+            .event_shell_for(&label, &EventCommand::NewEvent)
+            .expect("route");
+        assert!(Arc::ptr_eq(&own, &file));
+
+        hub.remove_file_shell(&label);
+        assert!(
+            lock(&hub.live.mirrors).is_empty(),
+            "a closed window is let go"
+        );
+        hub.shutdown_all();
+    }
+
+    /// A file of `samples` zeros for `code` (`NET_STA_LOC_CHA`) at 20 Hz, as
+    /// ObsPy ASCII, in a new temporary directory, which is returned too.
+    fn ascii_file(tag: &str, code: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "qn-hub-{tag}-{}-{}",
+            std::process::id(),
+            qn_core::time::now().to_bits()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(format!("{tag}.ascii"));
+        let samples = vec!["0.0"; 200].join("\n");
+        std::fs::write(
+            &path,
+            format!(
+                "TIMESERIES {code}_D, 200 samples, 20 sps, 2026-12-13T08:00:00.000000, SLIST, FLOAT, COUNTS\n{samples}\n"
+            ),
+        )
+        .expect("write the file");
+        (dir, path)
+    }
+
+    /// The `lat` of station `id` in `shell`'s last stations notice.
+    fn notice_lat(shell: &Shell, id: &str) -> Option<Value> {
+        let notice = lock(&shell.stations_notice).clone()?;
+        notice["stations"]
+            .as_array()?
+            .iter()
+            .find(|st| st["id"]["sta"] == id)
+            .map(|st| st["lat"].clone())
+    }
+
+    /// D19: the global catalogue's readiness reached the live engine only.
+    /// It now goes to every shell, and a manual window's stations fill in.
+    /// The only test of this binary that installs a global catalogue.
+    #[test]
+    fn global_catalog_ready_reaches_every_shell() {
+        let hub = smoke_hub();
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        let (dir, path) = ascii_file("qzg1", "XQ_QZG1_00_HHZ");
+        hub.import_mseed_paths(&label, vec![path], false)
+            .expect("import the file");
+        wait_for("the loaded station", || {
+            notice_lat(&file, "QZG1") == Some(Value::Null)
+        });
+
+        qn_net::set_global_catalog(Arc::new(qn_net::GlobalStationCatalog::parse_tsv(
+            "XQ\tQZG1\t23.75\t120.25\t40\tGlobal Ridge\t1\t\n",
+        )));
+        hub.global_catalog_ready();
+        wait_for("the global coordinates", || {
+            notice_lat(&file, "QZG1") == Some(json!(23.75))
+        });
+        hub.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

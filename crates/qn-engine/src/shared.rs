@@ -1,6 +1,6 @@
 //! The app-wide singletons every engine of one process shares
-//! (docs/STATE.md 3.2): the settings store, its typed [`ConfigStore`], and
-//! the one NTP clock.
+//! (docs/STATE.md 3.2): the settings store, its typed [`ConfigStore`], the
+//! station registry, and the one NTP clock.
 //!
 //! The desktop shell builds exactly one [`SharedState`] at startup and hands
 //! its `Arc` to every engine through [`crate::EngineConfig::shared`]. It is
@@ -17,7 +17,8 @@ use qn_net::{
 use qn_store::{Store, StoreError};
 
 use crate::config::ConfigStore;
-use crate::service::EngineClock;
+use crate::service::{CatalogItem, EngineClock};
+use crate::stations::StationRegistry;
 
 /// The settings database's file name, in the app data directory.
 pub const STORE_FILENAME: &str = "quakeneko.db";
@@ -48,12 +49,19 @@ impl ClockSpec {
     }
 }
 
-/// The store, the settings over it, and the one clock (docs/STATE.md 3.2).
+/// The store, the settings over it, the station registry, and the one clock
+/// (docs/STATE.md 3.2).
 pub struct SharedState {
     /// `quakeneko.db`, or an in-memory store in the check modes and tests.
     pub store: Store,
     /// Typed, validated sections over [`Self::store`]; the only settings writer.
     pub config: ConfigStore,
+    /// The station metadata every engine reads and writes (docs/STATE.md R3).
+    pub stations: StationRegistry,
+    /// The live engine's latest earthquake catalogue items. The live engine
+    /// owns the catalogue; a manual engine loads a catalogue event from here
+    /// (docs/STATE.md D21).
+    catalog: Mutex<Vec<CatalogItem>>,
     clock: Arc<NetClock>,
     /// The sync thread of [`Self::clock`]; `None` for the system clock.
     handle: Mutex<Option<NetClockHandle>>,
@@ -85,6 +93,8 @@ impl SharedState {
         Arc::new(SharedState {
             store,
             config,
+            stations: StationRegistry::new(),
+            catalog: Mutex::new(Vec::new()),
             clock,
             handle: Mutex::new(handle),
             followed_ntp: Mutex::new(followed_ntp),
@@ -103,6 +113,19 @@ impl SharedState {
             source,
         })?;
         Store::open(store_path(dir))
+    }
+
+    /// The catalogue item `id` the live engine last fetched.
+    pub fn catalog_item(&self, id: &str) -> Option<CatalogItem> {
+        lock(&self.catalog)
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+    }
+
+    /// The live engine's latest catalogue items, replacing the previous ones.
+    pub fn set_catalog_items(&self, items: Vec<CatalogItem>) {
+        *lock(&self.catalog) = items;
     }
 
     /// The one clock, for [`crate::Engine::spawn`].
@@ -358,6 +381,30 @@ mod tests {
         assert!(store_path(&nested).is_file());
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_items_are_replaced_and_found_by_id() {
+        let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+        assert!(shared.catalog_item("us1").is_none());
+        let item = |id: &str| CatalogItem {
+            id: id.into(),
+            time: 1.0,
+            lat: 24.0,
+            lon: 121.0,
+            depth_km: Some(10.0),
+            magnitude: Some(4.5),
+            mag_type: None,
+            place: String::new(),
+        };
+        shared.set_catalog_items(vec![item("us1"), item("us2")]);
+        assert_eq!(shared.catalog_item("us2"), Some(item("us2")));
+        shared.set_catalog_items(vec![item("us3")]);
+        assert!(shared.catalog_item("us1").is_none());
+        assert!(
+            shared.stations.is_empty(),
+            "a new registry per shared state"
+        );
     }
 
     #[test]

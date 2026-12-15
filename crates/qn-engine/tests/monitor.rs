@@ -1639,7 +1639,6 @@ fn offline_mseed_import_populates_stations_and_runs_autopick() {
     eng.send(EngineCommand::LoadMseed {
         paths: vec![fixture],
         append: false,
-        fallback_stations: Vec::new(),
     })
     .unwrap();
 
@@ -1731,7 +1730,6 @@ fn history_fetch_pulls_fdsn_waveforms_and_runs_autopick() {
         t0,
         t1,
         channels: channels.clone(),
-        fallback_stations: Vec::new(),
         targets: Vec::new(),
         fallback_sources: Vec::new(),
     })
@@ -1787,7 +1785,6 @@ fn offline_jma_csv_import_renders_and_analyzes() {
     eng.send(EngineCommand::LoadMseed {
         paths: vec![fixture],
         append: false,
-        fallback_stations: Vec::new(),
     })
     .unwrap();
 

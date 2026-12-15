@@ -133,7 +133,10 @@ pub enum EngineCommand {
     /// single active source (by source `id`), clearing its ETag cache without
     /// disconnecting any SeedLink streams.
     RefreshSourceFdsn(String),
-    /// Re-apply baseline coordinates/names once the local global station catalog finishes loading.
+    /// Re-apply baseline coordinates and names once the local global station
+    /// catalogue finishes loading. The desktop shell sends it to every engine
+    /// (docs/STATE.md D19): a streaming engine rebuilds its stations, one
+    /// showing loaded files or a history window fills its dataset's stations.
     ApplyGlobalCatalog,
     Disconnect,
     /// Connect every enabled source of the settings store (`shared`), with a
@@ -308,10 +311,11 @@ pub enum EngineCommand {
     /// SU, ObsPy ASCII, CWA/GDMS TXT, CSV) into offline file mode.
     /// When `append` is false, replaces any previously loaded files and clears
     /// the workspace; when true, merges the new traces into the current set.
+    /// Station metadata comes from the file headers, the shared station
+    /// registry, the global catalogue and the bundled GDMS list.
     LoadMseed {
         paths: Vec<PathBuf>,
         append: bool,
-        fallback_stations: Vec<Station>,
     },
     /// Fetch historical 3-C waveforms from one or more FDSN / Winston /
     /// Earthworm sources for `[t0, t1]` (up to 6 hours) in History mode.
@@ -328,7 +332,6 @@ pub enum EngineCommand {
         /// Other enabled FDSN sources, in configured order, tried for
         /// stations their chosen source gave no samples.
         fallback_sources: Vec<HistoryFallbackSource>,
-        fallback_stations: Vec<Station>,
     },
     /// Re-enrich loaded stations from the local instrument response database
     /// after responses were imported, deleted, or cleared, and recalculate

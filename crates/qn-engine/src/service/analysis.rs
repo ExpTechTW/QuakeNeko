@@ -27,10 +27,10 @@ use crate::event::{
     missing_message, settled_count,
 };
 use crate::frame::ArrivalMark;
+use crate::stations::enrich_stations_from_response_db;
 use crate::store::Coverage;
 use crate::workspace::Workspace;
 
-use super::stations_meta::enrich_stations_from_response_db;
 use super::{Actor, Msg, PROGRESS_INTERVAL, error_text, table_view};
 
 pub(super) struct ActiveJob {

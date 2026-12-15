@@ -489,6 +489,47 @@ fn load_catalog_event_unknown_id_leaves_the_event() {
     run.eng.shutdown();
 }
 
+/// D21: a manual window's engine does not fetch the catalogue; the window
+/// shows the live one. Loading one of its events there takes the item from
+/// the live engine's catalogue, through the shared state.
+#[test]
+fn manual_engine_loads_an_event_from_the_live_catalogue() {
+    let shared = qn_engine::SharedState::in_memory(qn_engine::ClockSpec::System).expect("store");
+    let http = MockHttp::spawn(text_handler(CATALOG_BODY));
+    let live = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(&shared)),
+            ..catalog_config(&http.url)
+        },
+        Arc::new(ManualClock::new(NOW)),
+    );
+    wait_catalog(&live.events(), Duration::from_secs(5), |view| {
+        view.state == "ready"
+    });
+    let manual = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(&shared)),
+            offline: true,
+            // Never asked: a manual engine does not fetch the catalogue.
+            ..catalog_config("http://127.0.0.1:1")
+        },
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let events = manual.events();
+    manual
+        .send(EngineCommand::LoadCatalogEvent { id: "old".into() })
+        .unwrap();
+    let opened = wait_event(&events, Duration::from_secs(5), |view| {
+        view.reference.is_some()
+    });
+    let reference = opened.reference.expect("reference");
+    assert_eq!(reference.catalog_id, "old");
+    assert_eq!((reference.lat, reference.lon), (23.1, 121.2));
+    assert_eq!(event_requests(&http).len(), 1, "only the live engine asked");
+    live.shutdown();
+    manual.shutdown();
+}
+
 /// `ST01` … `ST12` step north from the epicentre. `NOST` sits on it with no
 /// stream and `NOCO` streams with no coordinates; neither may be chosen.
 fn nearest_fixture() -> (String, Vec<Nslc>) {

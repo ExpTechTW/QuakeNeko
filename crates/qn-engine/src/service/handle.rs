@@ -249,15 +249,6 @@ impl EngineHandle {
             .map_err(|_| "channel inspection timed out".to_string())
     }
 
-    /// Returns the FDSN HTTP base URLs of active sources in priority order.
-    pub fn active_fdsn_endpoints(&self) -> Vec<String> {
-        let (reply, rx) = bounded(1);
-        if self.tx.send(Msg::ActiveFdsnEndpoints { reply }).is_err() {
-            return Vec::new();
-        }
-        rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
-    }
-
     pub fn shutdown(&self) {
         let (ack, _rx) = bounded(1);
         let _ = self.tx.send(Msg::Cmd(EngineCommand::Shutdown, ack));

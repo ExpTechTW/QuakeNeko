@@ -6,11 +6,11 @@ use qn_core::{Nslc, Station};
 use qn_net::SeedLinkConn;
 
 use crate::sources::{SourceProtocol, normalize_host_key};
+use crate::stations::merge_subscribed_stations;
 
 use super::Actor;
 use super::api::{EngineEvent, LinkPhase};
 use super::jobs::DiscoverHostItem;
-use super::stations_meta::merge_subscribed_stations;
 use super::streams::sort_unique;
 use super::subscription_config::drop_unpinned;
 
@@ -86,7 +86,6 @@ impl Actor {
             self.ensure_viewport_stations();
             return;
         }
-        let known: Vec<Station> = self.known_stations.values().cloned().collect();
         let mut hosts_to_restart: BTreeSet<String> = BTreeSet::new();
         let mut fetch_targets: Vec<usize> = Vec::new();
         for (target_idx, _added) in added_by_source {
@@ -101,6 +100,7 @@ impl Actor {
             // the channel tree and map while FDSN metadata loads asynchronously.
             let cur = std::mem::take(&mut self.sources[target_idx].stations);
             let sub = self.sources[target_idx].subscribed.clone();
+            let known = self.station_registry.stations_for(&sub);
             self.sources[target_idx].stations = merge_subscribed_stations(cur, &sub, &known);
             fetch_targets.push(target_idx);
         }

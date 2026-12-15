@@ -80,7 +80,6 @@ pub(super) enum Job {
         timeout: Duration,
         t0: Epoch,
         t1: Epoch,
-        fallback_stations: Vec<Station>,
     },
 }
 
@@ -130,7 +129,6 @@ pub(super) enum JobOut {
         t1: Epoch,
         traces: Result<Vec<Trace>, String>,
         stations: Vec<Station>,
-        fallback_stations: Vec<Station>,
         report: Option<HistoryReport>,
     },
 }
@@ -322,7 +320,6 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                 timeout,
                 t0,
                 t1,
-                fallback_stations,
             } => {
                 let tracker = HistoryProgressTracker::new(seq, t0, t1, tx.clone());
                 let (traces, stations, report) = fetch_history_targets(
@@ -339,7 +336,6 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                     t1,
                     traces,
                     stations,
-                    fallback_stations,
                     report,
                 }
             }

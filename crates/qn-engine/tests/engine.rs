@@ -2140,7 +2140,6 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|Current|2.0E9|0.02|m/s|20.0|2020-01-01
             },
         ],
         fallback_sources: Vec::new(),
-        fallback_stations: Vec::new(),
     })
     .unwrap();
 
@@ -2256,7 +2255,6 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T0
             history_fallback("dead", dead),
             history_fallback("good", &good.url),
         ],
-        fallback_stations: Vec::new(),
     })
     .unwrap();
 
@@ -2361,7 +2359,6 @@ fn history_falls_back_to_earthscope_for_an_unreachable_source() {
             history_fallback("fake", "http://127.0.0.1:1"),
             history_fallback("earthscope-tw-fdsn", qn_net::EARTHSCOPE_FDSN),
         ],
-        fallback_stations: Vec::new(),
     })
     .unwrap();
 
@@ -2419,7 +2416,6 @@ fn history_error_carries_the_report_when_no_station_loads() {
         channels: Vec::new(),
         targets: vec![history_target("empty", &empty.url, vec![yulb.clone()])],
         fallback_sources: Vec::new(),
-        fallback_stations: Vec::new(),
     })
     .unwrap();
 
@@ -2589,7 +2585,7 @@ fn history_targets_resolve_from_config() {
     let sources = shared.config.view().expect("view").sources;
     let plan = plan_history_fetch(&sources, vec![ask("paired-fdsn", &[&nacb])]).expect("plan");
     let eng = Engine::spawn(test_config(), clock(now));
-    eng.send(plan.command(t0, t1, Vec::new())).unwrap();
+    eng.send(plan.command(t0, t1)).unwrap();
     let view = finished_history(&eng);
     assert_eq!(view.state, "ready", "{:?}", view.error);
     assert_eq!(view.channels, std::slice::from_ref(&nacb));
@@ -2642,7 +2638,7 @@ fn fallbacks_skip_the_target_source() {
     assert_eq!(fallback_ids, ["first-fdsn", "second"]);
 
     let eng = Engine::spawn(test_config(), clock(now));
-    eng.send(plan.command(t0, t1, Vec::new())).unwrap();
+    eng.send(plan.command(t0, t1)).unwrap();
     let view = finished_history(&eng);
     assert_eq!(view.state, "ready", "{:?}", view.error);
     assert_eq!(view.channels, std::slice::from_ref(&nacb));
@@ -2788,8 +2784,19 @@ PS|ISG||BHZ|24.3793|124.2347|27|0|0|-90|STS-1|1.0E9|0.02|m/s|20.0|2005-02-24T00:
     eng.shutdown();
 }
 
+/// The global station catalogue is a process static: the tests that install
+/// one take this lock, so they do not swap it under each other.
+static GLOBAL_CATALOG: Mutex<()> = Mutex::new(());
+
+fn global_catalog_lock() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_CATALOG
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
 #[test]
 fn viewport_stations_receive_global_catalog_coordinates_even_when_unsubscribed() {
+    let _catalog = global_catalog_lock();
     let cat = qn_net::GlobalStationCatalog::parse_tsv(
         "#net\tsta\tlat\tlon\telev\tname\tactive\tend\n\
 JP\tYOJ\t24.4672\t123.0113\t32\tYonagunijima Island\t1\t\n\
@@ -3534,7 +3541,6 @@ fn manual_engine_unsubscribe_leaves_config() {
     eng.send(EngineCommand::LoadMseed {
         paths: vec![file],
         append: false,
-        fallback_stations: Vec::new(),
     })
     .unwrap();
     wait_subscribed(&eng, &[bhz.clone(), bhn.clone()], "the loaded file");
@@ -3555,5 +3561,262 @@ fn manual_engine_unsubscribe_leaves_config() {
         (vec!["TW.NACB.--.BHZ".to_string()], Vec::new())
     );
     eng.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------- one station registry (P14)
+
+/// An FDSN station service that knows `XQ.<sta>` for each station of
+/// `known` named in the query, at `(lat, lon)`, with an HHZ sensitivity of
+/// 1e9 counts per m/s. Other services answer 204.
+fn station_service(known: &'static [(&'static str, f64, f64)]) -> MockHttp {
+    MockHttp::spawn(Arc::new(move |req| {
+        if !req.target.contains("/fdsnws/station/") {
+            return HttpReply::empty(204);
+        }
+        let mut body = String::from(
+            "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n",
+        );
+        let mut any = false;
+        for (sta, lat, lon) in known {
+            if req.target.contains(sta) {
+                any = true;
+                body.push_str(&format!(
+                    "XQ|{sta}|00|HHZ|{lat}|{lon}|50|0|0|-90|Sensor|1.0E9|1.0|m/s|20.0|2020-01-01T00:00:00|\n"
+                ));
+            }
+        }
+        if any {
+            HttpReply::text(200, &body)
+        } else {
+            HttpReply::empty(204)
+        }
+    }))
+}
+
+/// A SeedLink source with explicit `streams` (no discovery) and `fdsn` as
+/// its station service; empty `fdsn` streams only.
+fn explicit_source(addr: &str, fdsn: &str, streams: Vec<Nslc>) -> DataSourceConfig {
+    DataSourceConfig {
+        id: "live".into(),
+        name: "Live".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        auto_connect: true,
+        endpoint: addr.into(),
+        fdsn: fdsn.into(),
+        discover_taiwan: false,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: !fdsn.is_empty(),
+        streams,
+    }
+}
+
+/// A manual window's engine on `shared`: offline, showing `file`.
+fn manual_engine_showing(
+    shared: &Arc<SharedState>,
+    file: std::path::PathBuf,
+    now: f64,
+) -> qn_engine::EngineHandle {
+    let eng = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(shared)),
+            offline: true,
+            ..test_config()
+        },
+        clock(now),
+    );
+    eng.send(EngineCommand::LoadMseed {
+        paths: vec![file],
+        append: false,
+    })
+    .unwrap();
+    eng
+}
+
+/// The station `id` of the next station notice that `accept`s it.
+fn station_where(
+    events: &Receiver<EngineEvent>,
+    id: &qn_core::StationId,
+    what: &str,
+    mut accept: impl FnMut(&qn_core::Station) -> bool,
+) -> qn_core::Station {
+    let mut found = None;
+    let got = recv_matching(events, Duration::from_secs(10), |ev| {
+        if let EngineEvent::StationsUpdated { stations } = ev
+            && let Some(st) = stations.iter().find(|s| &s.id == id)
+            && accept(st)
+        {
+            found = Some(st.clone());
+            return true;
+        }
+        false
+    });
+    assert!(got.is_some(), "no station notice with {what}");
+    found.expect("found")
+}
+
+/// D20: a manual window's engine used to get one copy of the live
+/// engine's stations when it loaded data. Both now read and write the one
+/// registry in the shared state: what the live engine learned before the
+/// load fills the dataset at once, and what it learns later reaches the
+/// open window on its next tick, without any station list passed along.
+#[test]
+fn manual_engine_sees_coordinates_learned_by_live_engine() {
+    let early = Nslc::new("XQ", "QNAA", "00", "HHZ");
+    let late = Nslc::new("XQ", "QNBB", "00", "HHZ");
+    let t0 = 1_700_000_000.0;
+    let now = t0 + 600.0;
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    let fdsn = station_service(&[("QNAA", 23.5, 120.5), ("QNBB", 22.25, 121.25)]);
+    let sl = MockSeedlink::spawn(None, Vec::new());
+
+    // The live engine learns QNAA from its station service.
+    let live = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(&shared)),
+            ..test_config()
+        },
+        clock(now),
+    );
+    let live_events = live.events();
+    live.send(EngineCommand::ConnectSources(vec![explicit_source(
+        &sl.addr,
+        &fdsn.url,
+        vec![early.clone()],
+    )]))
+    .unwrap();
+    station_where(&live_events, &early.station_id(), "QNAA located", |st| {
+        st.lat == 23.5
+    });
+    assert!(shared.stations.knows(&early.station_id()));
+
+    // A manual window loads both stations: QNAA comes located, with its
+    // sensitivity; nothing is known about QNBB yet.
+    let dir = temp_store_dir("registry");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("both.mseed");
+    std::fs::write(
+        &file,
+        encode_traces(&[
+            trace_covering(&early, t0, t0 + 60.0, 20.0),
+            trace_covering(&late, t0, t0 + 60.0, 20.0),
+        ]),
+    )
+    .expect("write the file");
+    let manual = manual_engine_showing(&shared, file, now);
+    let manual_events = manual.events();
+    let mut loaded = None;
+    let got = recv_matching(&manual_events, Duration::from_secs(10), |ev| {
+        if let EngineEvent::StationsUpdated { stations } = ev
+            && stations.len() == 2
+        {
+            loaded = Some(stations.clone());
+            return true;
+        }
+        false
+    });
+    assert!(got.is_some(), "the manual engine announced its stations");
+    let loaded = loaded.expect("stations");
+    let qnaa = loaded.iter().find(|s| s.id == early.station_id()).unwrap();
+    assert_eq!((qnaa.lat, qnaa.lon), (23.5, 120.5));
+    assert_eq!(qnaa.channels[0].sensitivity, Some(1.0e9));
+    let qnbb = loaded.iter().find(|s| s.id == late.station_id()).unwrap();
+    assert!(qnbb.lat.is_nan(), "QNBB is not known yet: {qnbb:?}");
+    assert_eq!(qnbb.channels[0].sensitivity, None);
+
+    // The live engine learns QNBB later; the open manual window gets it.
+    live.send(EngineCommand::Subscribe(vec![late.clone()]))
+        .unwrap();
+    let qnbb = station_where(&manual_events, &late.station_id(), "QNBB located", |st| {
+        st.lat.is_finite()
+    });
+    assert_eq!((qnbb.lat, qnbb.lon), (22.25, 121.25));
+    assert_eq!(qnbb.channels.len(), 1, "the loaded channel, no more");
+    assert_eq!(qnbb.channels[0].sensitivity, Some(1.0e9));
+    assert_eq!(manual.inspect().expect("inspect").subscribed.len(), 2);
+
+    live.shutdown();
+    manual.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// D19: the global catalogue used to reach the live engine only, and an
+/// offline engine asked to rebuild would have dropped its dataset's
+/// stations. The desktop shell now sends `ApplyGlobalCatalog` to every
+/// engine: the streaming one rebuilds, the manual one fills its dataset's
+/// stations in place.
+#[test]
+fn global_catalog_ready_rebuilds_every_engine() {
+    let _catalog = global_catalog_lock();
+    let gc = Nslc::new("XQ", "QNGC", "00", "HHZ");
+    let without = "#net\tsta\tlat\tlon\telev\tname\tactive\tend\n\
+JP\tYOJ\t24.4672\t123.0113\t32\tYonagunijima Island\t1\t\n\
+HK\tHKPS\t22.2776\t114.1415\t196.3\tPo Shan, Hong Kong\t1\t\n";
+    qn_net::set_global_catalog(Arc::new(qn_net::GlobalStationCatalog::parse_tsv(without)));
+
+    let t0 = 1_700_000_000.0;
+    let now = t0 + 600.0;
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    let sl = MockSeedlink::spawn(None, Vec::new());
+    let live = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(&shared)),
+            ..test_config()
+        },
+        clock(now),
+    );
+    let live_events = live.events();
+    live.send(EngineCommand::ConnectSources(vec![explicit_source(
+        &sl.addr,
+        "",
+        vec![gc.clone()],
+    )]))
+    .unwrap();
+    station_where(&live_events, &gc.station_id(), "QNGC listed", |st| {
+        st.lat.is_nan()
+    });
+
+    let dir = temp_store_dir("global");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("qngc.mseed");
+    std::fs::write(
+        &file,
+        encode_traces(&[trace_covering(&gc, t0, t0 + 60.0, 20.0)]),
+    )
+    .expect("write the file");
+    let manual = manual_engine_showing(&shared, file, now);
+    let manual_events = manual.events();
+    station_where(&manual_events, &gc.station_id(), "QNGC loaded", |st| {
+        st.lat.is_nan()
+    });
+
+    // The catalogue finishes loading, now with QNGC; the shell tells every
+    // engine.
+    let with = format!("{without}XQ\tQNGC\t24.125\t121.625\t75\tGlobal Hill\t1\t\n");
+    qn_net::set_global_catalog(Arc::new(qn_net::GlobalStationCatalog::parse_tsv(&with)));
+    for eng in [&live, &manual] {
+        eng.send(EngineCommand::ApplyGlobalCatalog).unwrap();
+    }
+    for (events, what) in [(&live_events, "live"), (&manual_events, "manual")] {
+        let st = station_where(events, &gc.station_id(), what, |st| st.lat.is_finite());
+        assert_eq!(
+            (st.lat, st.lon, st.elev_m),
+            (24.125, 121.625, 75.0),
+            "{what}"
+        );
+        assert_eq!(st.name, "Global Hill", "{what}");
+        assert_eq!(st.channels.len(), 1, "{what} keeps the channel");
+    }
+    assert_eq!(
+        manual.inspect().expect("inspect").subscribed,
+        vec![gc.clone()],
+        "the manual engine keeps its dataset"
+    );
+
+    live.shutdown();
+    manual.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
