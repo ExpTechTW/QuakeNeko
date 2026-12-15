@@ -1475,7 +1475,7 @@ export function WaveStage({
                       : statusEval.issues.map(formatIssueTip).join("\n")
                   return (
                     <RowLabel
-                      key={row.label}
+                      key={`${index}-${row.label}`}
                       nslc={row.label}
                       index={index}
                       rowPx={rowPx}
