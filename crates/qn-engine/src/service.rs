@@ -9370,6 +9370,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The station queries and grouping must not drift apart: a code that is
+    /// queried but absent from `DEFAULT_BANDS` is subscribed, counted, and
+    /// then dropped before auto-pick and the auto monitor ever see it.
+    #[test]
+    fn station_query_channels_are_all_grouping_bands() {
+        for code in STATION_QUERY_CHANNELS.split(',') {
+            let band = code.trim().trim_end_matches('?');
+            assert_eq!(band.len(), 2, "{code} is not a band + instrument code");
+            assert!(
+                qn_pipeline::grouping::DEFAULT_BANDS
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(band)),
+                "{code} is queried but missing from DEFAULT_BANDS"
+            );
+        }
+    }
+
     #[test]
     fn merge_subscribed_stations_uses_known_coords_when_fdsn_omits_lat_lon() {
         let fetched = vec![Station {
