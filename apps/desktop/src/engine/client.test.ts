@@ -1067,3 +1067,47 @@ it("MockEngine runs the source commands as the engine does", async () => {
     "exptech-studio",
   ])
 })
+
+it("MockEngine pins on subscribe and unpins on unsubscribe, as the live engine does", async () => {
+  const engine = new MockEngine()
+  const notices: EngineNotice[] = []
+  await engine.subscribeEvents((notice) => notices.push(notice))
+  const start = (await engine.config({ type: "get" })).revision
+
+  await engine.subscribeChannels(["JP.YOJ..BHZ", "tw.nacb.--.bhe"])
+  let view = await engine.config({ type: "get" })
+  expect(view.subscriptions).toEqual({
+    pinned: ["JP.YOJ.--.BHZ", "TW.NACB.--.BHE"],
+    unpinned: [],
+  })
+  expect(view.revision).toBe(start + 1)
+  expect(notices.at(-1)).toEqual({ type: "config", config: view })
+
+  // One state per channel: unsubscribing moves it to the unpinned set.
+  await engine.unsubscribeChannels(["JP.YOJ..BHZ", "TW.YULB..BHZ"])
+  view = await engine.config({ type: "get" })
+  expect(view.subscriptions).toEqual({
+    pinned: ["TW.NACB.--.BHE"],
+    unpinned: ["JP.YOJ.--.BHZ", "TW.YULB.--.BHZ"],
+  })
+
+  // Nothing changes, nothing is written.
+  const revision = view.revision
+  await engine.unsubscribeChannels(["JP.YOJ.--.BHZ"])
+  expect((await engine.config({ type: "get" })).revision).toBe(revision)
+  expect(engine.subscribeCalls).toEqual([["JP.YOJ..BHZ", "tw.nacb.--.bhe"]])
+  expect(engine.unsubscribeCalls).toHaveLength(2)
+})
+
+it("MockEngine as a manual window's engine leaves the settings alone", async () => {
+  const engine = new MockEngine()
+  engine.manual = true
+  const before = await engine.config({ type: "get" })
+  await engine.subscribeChannels(["JP.YOJ..BHZ"])
+  await engine.unsubscribeChannels(["TW.NACB..BHZ"])
+  const after = await engine.config({ type: "get" })
+  expect(after.revision).toBe(before.revision)
+  expect(after.subscriptions).toEqual({ pinned: [], unpinned: [] })
+  expect(engine.subscribeCalls).toEqual([["JP.YOJ..BHZ"]])
+  expect(engine.unsubscribeCalls).toEqual([["TW.NACB..BHZ"]])
+})

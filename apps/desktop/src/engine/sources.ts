@@ -5,8 +5,6 @@
  * (`ConfigView.sources`, docs/STATE.md P9).
  */
 
-import { normalizeNslcKey } from "./nslc.ts"
-
 export type SourceProtocol = "seedlink" | "fdsn" | "winston" | "earthworm"
 
 export const SOURCE_PROTOCOLS: readonly SourceProtocol[] = [
@@ -71,7 +69,6 @@ export interface HistorySourceOption {
 }
 
 export const SOURCES_STORAGE_KEY = "qn.sources.v1"
-export const SUBSCRIPTIONS_STORAGE_KEY = "qn.subscribed.v1"
 
 export const SOURCE_PRESETS: readonly Omit<
   DataSourceConfig,
@@ -385,166 +382,4 @@ export function historyFallbacksOf(
     )
   }
   return out
-}
-
-/**
- * Reads user-added live channel subscriptions persisted in localStorage.
- * Returns `null` when the key has never been written yet (allowing one-time
- * migration from legacy persisted `workspace.rows`), or a sorted deduplicated
- * array otherwise.
- */
-export function readSavedSubscriptions(
-  storage: Pick<Storage, "getItem"> | null = defaultStorage()
-): string[] | null {
-  if (!storage) {
-    return null
-  }
-  try {
-    const raw = storage.getItem(SUBSCRIPTIONS_STORAGE_KEY)
-    if (raw === null) {
-      return null
-    }
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) {
-      return []
-    }
-    const set = new Set<string>()
-    for (const item of parsed) {
-      if (typeof item === "string") {
-        const key = normalizeNslcKey(item)
-        if (key) {
-          set.add(key)
-        }
-      }
-    }
-    return [...set].sort()
-  } catch {
-    return null
-  }
-}
-
-export function writeSavedSubscriptions(
-  nslcs: readonly string[],
-  storage: Pick<Storage, "setItem"> | null = defaultStorage()
-): void {
-  if (!storage) {
-    return
-  }
-  const set = new Set<string>()
-  for (const item of nslcs) {
-    const key = normalizeNslcKey(item)
-    if (key) {
-      set.add(key)
-    }
-  }
-  try {
-    storage.setItem(SUBSCRIPTIONS_STORAGE_KEY, JSON.stringify([...set].sort()))
-  } catch {
-    // Ignore quota / private-mode storage errors.
-  }
-}
-
-export function addSavedSubscriptions(
-  nslcs: readonly string[],
-  storage: Pick<Storage, "getItem" | "setItem"> | null = defaultStorage()
-): string[] {
-  const cur = new Set(readSavedSubscriptions(storage) ?? [])
-  for (const item of nslcs) {
-    const key = normalizeNslcKey(item)
-    if (key) {
-      cur.add(key)
-    }
-  }
-  const next = [...cur].sort()
-  writeSavedSubscriptions(next, storage)
-  return next
-}
-
-export function removeSavedSubscriptions(
-  nslcs: readonly string[],
-  storage: Pick<Storage, "getItem" | "setItem"> | null = defaultStorage()
-): string[] {
-  const cur = readSavedSubscriptions(storage)
-  if (cur === null) {
-    return []
-  }
-  const drop = new Set<string>()
-  for (const item of nslcs) {
-    const key = normalizeNslcKey(item)
-    if (key) {
-      drop.add(key)
-    }
-  }
-  const next = cur.filter((item) => !drop.has(item))
-  writeSavedSubscriptions(next, storage)
-  return next
-}
-
-/**
- * Matches persisted waveform rows (such as vertical channels `JP.YOJ..BHZ`)
- * against the server's advertised stations and returns all real channels of the
- * matching `(net, sta, loc, band)` for any station not yet subscribed, so
- * legacy persisted rows automatically restore full 3-component live streaming.
- */
-export function inferSubscriptionsFromRows(
-  rowNslcs: readonly string[],
-  available: readonly {
-    net: string
-    sta: string
-    channels: readonly string[]
-    subscribed: boolean
-  }[]
-): string[] {
-  if (rowNslcs.length === 0 || available.length === 0) {
-    return []
-  }
-  const byStation = new Map<
-    string,
-    { channels: readonly string[]; subscribed: boolean }
-  >()
-  for (const st of available) {
-    byStation.set(`${st.net}.${st.sta}`, st)
-  }
-  const out = new Set<string>()
-  for (const raw of rowNslcs) {
-    const key = normalizeNslcKey(raw)
-    if (!key) {
-      continue
-    }
-    const [net = "", sta = "", loc = "", cha = ""] = key.split(".")
-    const st = byStation.get(`${net}.${sta}`)
-    if (!st || st.subscribed) {
-      continue
-    }
-    const band = cha.slice(0, 2).toUpperCase()
-    let matchedAny = false
-    for (const chRaw of st.channels) {
-      const chKey = normalizeNslcKey(chRaw)
-      if (!chKey) {
-        continue
-      }
-      const [, , chLoc = "", chCha = ""] = chKey.split(".")
-      if (chLoc === loc && chCha.slice(0, 2).toUpperCase() === band) {
-        out.add(chKey)
-        matchedAny = true
-      }
-    }
-    if (!matchedAny) {
-      for (const chRaw of st.channels) {
-        const chKey = normalizeNslcKey(chRaw)
-        if (chKey === key) {
-          out.add(chKey)
-        }
-      }
-    }
-  }
-  return [...out].sort()
-}
-
-function defaultStorage(): Storage | null {
-  try {
-    return localStorage
-  } catch {
-    return null
-  }
 }

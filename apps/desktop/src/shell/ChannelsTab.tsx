@@ -14,10 +14,10 @@ import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import type { Station } from "@/engine/client.ts"
 import { stationNslcs } from "@/engine/nslc.ts"
-import { addSavedSubscriptions } from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   useActions,
+  useAppMode,
   useEngine,
   useLocale,
   useSessionSelector,
@@ -42,11 +42,16 @@ import { StationMenuItems, type StationMenuTarget } from "./StationMenu.tsx"
  * Network → station → instrument tree. A component chip toggles that channel
  * as a wave row; a station double-click adds its vertical. Memoised: it has
  * no props, so a parent re-render (the side-panel resize) skips it.
+ *
+ * The live window also subscribes from the server (search matches and the
+ * station browser); the engine pins what it subscribes (docs/STATE.md P10).
+ * A manual window shows a loaded dataset and has no server to subscribe from.
  */
 export const ChannelsTab = memo(function ChannelsTab() {
   const { t } = useLocale()
   const actions = useActions()
   const engine = useEngine()
+  const serverUi = useAppMode() !== "manual"
   const stations = useSessionSelector((state) => state.stations)
   const sources = useSessionSelector((state) => state.sources)
   const rows = useWorkspace((state) => state.rows)
@@ -124,7 +129,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
   const matchNetworks = useMemo(() => networksOf(matches), [matches])
 
   useEffect(() => {
-    if (trimmedQuery.length < 2) {
+    if (!serverUi || trimmedQuery.length < 2) {
       setServerStreams([])
       return undefined
     }
@@ -147,7 +152,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [engine, stations.length, trimmedQuery])
+  }, [engine, serverUi, stations.length, trimmedQuery])
 
   const serverGroups = useMemo(() => {
     const map = new Map<
@@ -176,7 +181,6 @@ export const ChannelsTab = memo(function ChannelsTab() {
     void engine
       .subscribeChannels(nslcs)
       .then(() => {
-        addSavedSubscriptions(nslcs)
         if (showNslcs.length > 0) {
           actions.addRows(showNslcs)
         }
@@ -278,7 +282,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
         />
         <ChannelPresetMenu variant="outline" align="end" testId="sidebar" />
       </div>
-      {availableStationCount > 0 ? (
+      {serverUi && availableStationCount > 0 ? (
         <div className="shrink-0 border-b border-border/60 px-1.5 pb-1.5">
           <Button
             type="button"
@@ -563,7 +567,9 @@ export const ChannelsTab = memo(function ChannelsTab() {
           </ContextMenu.Positioner>
         </ContextMenu.Portal>
       </ContextMenu.Root>
-      <ServerStationsModal open={browserOpen} onOpenChange={setBrowserOpen} />
+      {serverUi ? (
+        <ServerStationsModal open={browserOpen} onOpenChange={setBrowserOpen} />
+      ) : null}
     </div>
   )
 })

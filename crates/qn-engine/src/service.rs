@@ -31,6 +31,7 @@ mod source_config;
 mod source_test;
 mod stations_meta;
 mod streams;
+mod subscription_config;
 mod subscriptions;
 mod tables;
 
@@ -77,7 +78,7 @@ use crate::viewport::Viewports;
 use self::analysis::{ActiveJob, AnalysisJob, AnalysisResult};
 use self::catalog::CatalogState;
 use self::jobs::{ArchiveClient, Job, JobOut};
-use self::source_config::SourceStartup;
+use self::source_config::SettingsWait;
 
 /// The engine's own viewport over the scope. It loads data; nothing draws it.
 pub const SCOPE_VIEWPORT: &str = "analyze";
@@ -273,7 +274,10 @@ struct Actor {
     /// listed after the running ones until the source runs again.
     parked: Vec<SourceStatusView>,
     /// The source startup, until it has run (docs/STATE.md P9).
-    source_startup: Option<SourceStartup>,
+    source_startup: Option<SettingsWait>,
+    /// The pins step, until it has run: `extra_subscribed` starts from the
+    /// stored `subscriptions.pinned` (docs/STATE.md P10).
+    pins_startup: Option<SettingsWait>,
     /// Multiplexed SeedLink connections keyed by normalized `host:port`.
     host_links: BTreeMap<String, HostSeedLink>,
     /// Cancellation flag shared by in-flight SeedLink `INFO STREAMS` jobs of
@@ -283,7 +287,9 @@ struct Actor {
     subscribed: Vec<Nslc>,
     /// User-added live stream subscriptions (from `EngineCommand::Subscribe`)
     /// preserved across SeedLink discovery and source reconnects until
-    /// explicitly removed via `EngineCommand::Unsubscribe`.
+    /// explicitly removed via `EngineCommand::Unsubscribe`. The live engine
+    /// starts them from the stored `subscriptions.pinned` and keeps that
+    /// section in step (docs/STATE.md P10).
     extra_subscribed: Vec<Nslc>,
     /// Full catalog of data streams discovered via `INFO STREAMS` across
     /// connected SeedLink servers, searchable on demand without subscribing all.
@@ -373,6 +379,7 @@ impl Actor {
             applied_sources: Vec::new(),
             parked: Vec::new(),
             source_startup: None,
+            pins_startup: None,
             host_links: BTreeMap::new(),
             discover_cancel: Arc::new(AtomicBool::new(false)),
             generation: 0,
@@ -437,6 +444,7 @@ impl Actor {
         if !self.cfg.offline {
             self.monitor_startup();
         }
+        self.arm_pins_startup();
         self.arm_source_startup();
         let mut next_tick = Instant::now();
         while !self.quit {
@@ -878,6 +886,7 @@ impl Actor {
     }
 
     fn on_tick(&mut self) {
+        self.poll_pins_startup();
         self.poll_source_startup();
         let now = self.effective_now();
         self.refresh_viewports(now);
@@ -1090,6 +1099,7 @@ mod tests {
         source!("service/source_test.rs"),
         source!("service/stations_meta.rs"),
         source!("service/streams.rs"),
+        source!("service/subscription_config.rs"),
         source!("service/subscriptions.rs"),
         source!("service/tables.rs"),
     ];

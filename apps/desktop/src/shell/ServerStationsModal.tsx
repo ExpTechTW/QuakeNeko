@@ -29,10 +29,6 @@ import { Input } from "@/components/ui/input.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { AvailableServerStation } from "@/engine/client.ts"
 import { netStaKey } from "@/engine/nslc.ts"
-import {
-  addSavedSubscriptions,
-  removeSavedSubscriptions,
-} from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
 import { mapStyle, type MapTheme } from "@/map/style.ts"
 import { useActions, useEngine, useLocale } from "@/state/provider.tsx"
@@ -662,14 +658,14 @@ export function ServerStationsModal({
       for (const st of delta.removed) {
         toUnsubscribe.push(...st.channels)
       }
+      // The live engine keeps both in the settings: unsubscribed streams
+      // stay off, subscribed ones stay pinned (docs/STATE.md P10).
       if (toUnsubscribe.length > 0) {
         await engine.unsubscribeChannels(toUnsubscribe)
-        removeSavedSubscriptions(toUnsubscribe)
         actions.removeRows(toUnsubscribe)
       }
       if (toSubscribe.length > 0) {
         await engine.subscribeChannels(toSubscribe)
-        addSavedSubscriptions(toSubscribe)
         if (toShowRows.length > 0) {
           actions.addRows(toShowRows)
         }

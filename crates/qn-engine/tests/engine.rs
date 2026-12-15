@@ -18,7 +18,8 @@ use qn_engine::{
 };
 
 use common::{
-    HttpReply, MockHttp, MockSeedlink, fixture, parse_dataselect, sl_packets, trace_covering,
+    HttpReply, MockHttp, MockSeedlink, encode_traces, fixture, parse_dataselect, sl_packets,
+    trace_covering,
 };
 
 fn test_config() -> EngineConfig {
@@ -3019,4 +3020,302 @@ fn apply_connects_enabled_and_clears_needs_apply() {
     assert!(!shared.config.view().unwrap().needs_apply);
     assert_eq!(eng.inspect().unwrap().source, "a +1");
     eng.shutdown();
+}
+
+// ------------------------------------- subscriptions owned by the settings
+
+/// What the mock servers below advertise in `INFO STREAMS`.
+const PIN_STREAMS_XML: &str = r#"<?xml version="1.0"?>
+<seedlink software="mock" organization="test">
+  <station name="NACB" network="TW">
+    <stream location="" seedname="BHZ" type="D"/>
+  </station>
+  <station name="YULB" network="TW">
+    <stream location="" seedname="BHZ" type="D"/>
+  </station>
+  <station name="YOJ" network="JP">
+    <stream location="" seedname="BHZ" type="D"/>
+  </station>
+  <station name="TATO" network="IU">
+    <stream location="00" seedname="BHZ" type="D"/>
+  </station>
+</seedlink>"#;
+
+/// The Taiwan filter of the sources below: it finds TW.NACB and TW.YULB.
+const TW_FILTER: &str = "TW.*.*.BH?";
+
+/// A SeedLink source at `addr` whose streams come from discovery with
+/// `filter`, as the `sources` section holds it.
+fn discovering_seedlink(id: &str, addr: &str, filter: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "name": id,
+        "protocol": "seedlink",
+        "enabled": true,
+        "auto_connect": true,
+        "endpoint": addr,
+        "fdsn": "",
+        "filter": filter,
+    })
+}
+
+/// A mock SeedLink server that advertises [`PIN_STREAMS_XML`] once.
+fn pin_server() -> MockSeedlink {
+    MockSeedlink::spawn(Some(Ok(PIN_STREAMS_XML.into())), Vec::new())
+}
+
+/// The page's one-time import of `qn.subscribed.v1`.
+fn import_pins(shared: &SharedState, pinned: &[&str]) -> qn_engine::config::LegacyReport {
+    let report = shared
+        .config
+        .import_legacy(vec![LegacySection {
+            section: "subscriptions".into(),
+            data: serde_json::json!({ "pinned": pinned, "unpinned": [] }),
+        }])
+        .expect("import the subscriptions");
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    report
+}
+
+/// The stored `(pinned, unpinned)` channels.
+fn pins_of(shared: &SharedState) -> (Vec<String>, Vec<String>) {
+    let section = shared.config.view().expect("view").subscriptions;
+    (section.pinned, section.unpinned)
+}
+
+fn sorted(mut list: Vec<Nslc>) -> Vec<Nslc> {
+    list.sort();
+    list
+}
+
+/// Waits until the engine streams exactly `want`, then returns it.
+fn wait_subscribed(eng: &qn_engine::EngineHandle, want: &[Nslc], what: &str) {
+    let want = sorted(want.to_vec());
+    assert!(
+        wait_until(Duration::from_secs(5), || eng
+            .inspect()
+            .is_ok_and(|i| i.subscribed == want)),
+        "{what}: want {want:?}, got {:?}",
+        eng.inspect().map(|i| i.subscribed)
+    );
+}
+
+/// The commands of the session on `sl` that streams (the one with `END`),
+/// once there is one.
+fn streaming_session(sl: &MockSeedlink) -> Vec<String> {
+    assert!(
+        wait_until(Duration::from_secs(5), || sl
+            .sessions()
+            .iter()
+            .any(|cmds| cmds.iter().any(|c| c == "END"))),
+        "no streaming session: {:?}",
+        sl.sessions()
+    );
+    sl.sessions()
+        .into_iter()
+        .rev()
+        .find(|cmds| cmds.iter().any(|c| c == "END"))
+        .unwrap_or_default()
+}
+
+/// A temporary directory for a settings database that outlives one engine.
+fn temp_store_dir(tag: &str) -> std::path::PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "qn-engine-store-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn unsubscribed_discovered_stream_stays_off_after_reconnect() {
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+    let sl = pin_server();
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_sources(
+        &shared,
+        vec![discovering_seedlink("disc", &sl.addr, TW_FILTER)],
+    );
+    let eng = startup_engine(&shared, Duration::ZERO);
+    wait_subscribed(&eng, &[nacb.clone(), yulb.clone()], "the filter");
+
+    // Turning off a stream the filter found unpins it in the settings.
+    eng.send(EngineCommand::Unsubscribe(vec![yulb.clone()]))
+        .unwrap();
+    wait_subscribed(&eng, std::slice::from_ref(&nacb), "after unsubscribe");
+    assert_eq!(
+        pins_of(&shared),
+        (Vec::new(), vec!["TW.YULB.--.BHZ".to_string()])
+    );
+
+    // Apply asks the server again (the mock answers INFO once, so a fresh
+    // server stands in for the same one): the filter finds YULB again, and
+    // the engine leaves it out (docs/STATE.md D8).
+    let again = pin_server();
+    upsert(
+        &shared,
+        discovering_seedlink("disc", &again.addr, TW_FILTER),
+    );
+    eng.send(EngineCommand::ApplySources).unwrap();
+    let cmds = streaming_session(&again);
+    assert!(cmds.iter().any(|c| c == "INFO STREAMS"), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c == "STATION NACB TW"), "{cmds:?}");
+    assert!(!cmds.iter().any(|c| c == "STATION YULB TW"), "{cmds:?}");
+    wait_subscribed(&eng, std::slice::from_ref(&nacb), "after Apply");
+    eng.shutdown();
+
+    // A restart on the same settings leaves it off too.
+    let restarted = pin_server();
+    upsert(
+        &shared,
+        discovering_seedlink("disc", &restarted.addr, TW_FILTER),
+    );
+    let eng = startup_engine(&shared, Duration::ZERO);
+    let cmds = streaming_session(&restarted);
+    assert!(!cmds.iter().any(|c| c == "STATION YULB TW"), "{cmds:?}");
+    wait_subscribed(&eng, std::slice::from_ref(&nacb), "after a restart");
+
+    // Subscribing it again by hand pins it: it is back, and no longer off.
+    eng.send(EngineCommand::Subscribe(vec![yulb.clone()]))
+        .unwrap();
+    wait_subscribed(&eng, &[nacb.clone(), yulb.clone()], "subscribed again");
+    assert_eq!(
+        pins_of(&shared),
+        (vec!["TW.YULB.--.BHZ".to_string()], Vec::new())
+    );
+    eng.shutdown();
+}
+
+#[test]
+fn pins_survive_restart() {
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+    let yoj = Nslc::new("JP", "YOJ", "", "BHZ");
+    let tato = Nslc::new("IU", "TATO", "00", "BHZ");
+    let dir = temp_store_dir("pins");
+    let open = || {
+        SharedState::new(
+            SharedState::open_store(&dir).expect("open the settings"),
+            ClockSpec::System,
+        )
+    };
+
+    // First run: the page imports its old pins (`qn.subscribed.v1`), and the
+    // engine streams them with no command from the page. The filter does
+    // not find IU.TATO; its pin brings it in.
+    let sl = pin_server();
+    let shared = open();
+    import_sources(
+        &shared,
+        vec![discovering_seedlink("disc", &sl.addr, TW_FILTER)],
+    );
+    let report = import_pins(&shared, &["IU.TATO.00.BHZ"]);
+    assert_eq!(report.imported, ["subscriptions"]);
+    let eng = startup_engine(&shared, Duration::from_secs(60));
+    wait_subscribed(
+        &eng,
+        &[nacb.clone(), yulb.clone(), tato.clone()],
+        "the imported pin",
+    );
+
+    // A channel subscribed by hand is pinned in the settings.
+    eng.send(EngineCommand::Subscribe(vec![yoj.clone()]))
+        .unwrap();
+    wait_subscribed(
+        &eng,
+        &[nacb.clone(), yulb.clone(), tato.clone(), yoj.clone()],
+        "subscribed by hand",
+    );
+    assert_eq!(
+        pins_of(&shared).0,
+        ["IU.TATO.00.BHZ".to_string(), "JP.YOJ.--.BHZ".to_string()]
+    );
+    eng.shutdown();
+    drop(shared);
+
+    // A restart opens the same file. The page loads again and imports its
+    // (now stale) key once more: ignored, the stored pins win.
+    let restarted = pin_server();
+    let shared = open();
+    upsert(
+        &shared,
+        discovering_seedlink("disc", &restarted.addr, TW_FILTER),
+    );
+    assert_eq!(import_pins(&shared, &[]).ignored, ["subscriptions"]);
+    let eng = startup_engine(&shared, Duration::from_secs(60));
+    wait_subscribed(
+        &eng,
+        &[nacb.clone(), yulb.clone(), tato.clone(), yoj.clone()],
+        "the pins after a restart",
+    );
+    let cmds = streaming_session(&restarted);
+    assert!(cmds.iter().any(|c| c == "STATION YOJ JP"), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c == "STATION TATO IU"), "{cmds:?}");
+    eng.shutdown();
+    drop(shared);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manual_engine_unsubscribe_leaves_config() {
+    let bhz = Nslc::new("TW", "NACB", "", "BHZ");
+    let bhn = Nslc::new("TW", "NACB", "", "BHN");
+    let yoj = Nslc::new("JP", "YOJ", "", "BHZ");
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_pins(&shared, &["TW.NACB..BHZ"]);
+    let before = shared.config.view().expect("view");
+
+    let dir = temp_store_dir("manual");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("nacb.mseed");
+    let t0 = 1_700_000_000.0;
+    std::fs::write(
+        &file,
+        encode_traces(&[
+            trace_covering(&bhz, t0, t0 + 60.0, 20.0),
+            trace_covering(&bhn, t0, t0 + 60.0, 20.0),
+        ]),
+    )
+    .expect("write the file");
+
+    // A manual window's engine: offline, on the same settings. Asked to run
+    // the startup steps, it still does not.
+    let eng = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(&shared)),
+            source_startup: Some(Duration::ZERO),
+            offline: true,
+            ..test_config()
+        },
+        clock(t0 + 120.0),
+    );
+    eng.send(EngineCommand::LoadMseed {
+        paths: vec![file],
+        append: false,
+        fallback_stations: Vec::new(),
+    })
+    .unwrap();
+    wait_subscribed(&eng, &[bhz.clone(), bhn.clone()], "the loaded file");
+
+    // "Remove" in the manual window edits the dataset only (docs/STATE.md
+    // D9): the live pin of the same channel stays, nothing is unpinned.
+    eng.send(EngineCommand::Unsubscribe(vec![bhz.clone()]))
+        .unwrap();
+    wait_subscribed(&eng, std::slice::from_ref(&bhn), "after remove");
+    eng.send(EngineCommand::Subscribe(vec![yoj])).unwrap();
+    // Commands run in order: once `inspect` answers, both have run.
+    eng.inspect().expect("inspect");
+    let after = shared.config.view().expect("view");
+    assert_eq!(after.revision, before.revision, "the settings were written");
+    assert_eq!(after.subscriptions, before.subscriptions);
+    assert_eq!(
+        pins_of(&shared),
+        (vec!["TW.NACB.--.BHZ".to_string()], Vec::new())
+    );
+    eng.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

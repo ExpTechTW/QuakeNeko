@@ -1843,6 +1843,16 @@ export class MockEngine implements EngineClient {
   readonly testedSources: DataSourceConfig[] = []
   readonly mseedImports: { paths: string[]; append: boolean }[] = []
   readonly configCommands: ConfigCommand[] = []
+  /** Every `subscribeChannels` call, in order. */
+  readonly subscribeCalls: string[][] = []
+  /** Every `unsubscribeChannels` call, in order. */
+  readonly unsubscribeCalls: string[][] = []
+  /**
+   * Stands in for a manual window's engine: subscribing and unsubscribing
+   * edit its dataset only and leave the settings alone (docs/STATE.md P10).
+   * Otherwise they pin and unpin, as the live engine does.
+   */
+  manual = false
   rejectNtp = false
   /** True while the mock runs at least one source. */
   connected = false
@@ -2330,12 +2340,58 @@ export class MockEngine implements EngineClient {
     return Promise.resolve([])
   }
 
-  subscribeChannels(_nslcs: string[]): Promise<void> {
+  subscribeChannels(nslcs: string[]): Promise<void> {
+    this.subscribeCalls.push([...nslcs])
+    if (!this.manual) {
+      this.editSubscriptions(nslcs, true)
+    }
     return Promise.resolve()
   }
 
-  unsubscribeChannels(_nslcs: string[]): Promise<void> {
+  unsubscribeChannels(nslcs: string[]): Promise<void> {
+    this.unsubscribeCalls.push([...nslcs])
+    if (!this.manual) {
+      this.editSubscriptions(nslcs, false)
+    }
     return Promise.resolve()
+  }
+
+  /**
+   * Pin (`pin`) or unpin `nslcs` in the settings, as the live engine's
+   * `subscribe` / `unsubscribe` do: one state per channel, sorted sets, and
+   * no new revision when nothing changes.
+   */
+  private editSubscriptions(nslcs: readonly string[], pin: boolean): void {
+    const view = this.configView
+    const states = new Map<string, boolean>()
+    for (const key of view.subscriptions.unpinned) {
+      states.set(key, false)
+    }
+    for (const key of view.subscriptions.pinned) {
+      states.set(key, true)
+    }
+    let changed = false
+    for (const raw of nslcs) {
+      const key = storedNslc(raw)
+      if (key && states.get(key) !== pin) {
+        states.set(key, pin)
+        changed = true
+      }
+    }
+    if (!changed) {
+      return
+    }
+    const keys = [...states.keys()].sort()
+    this.commitConfig(
+      {
+        ...view,
+        subscriptions: {
+          pinned: keys.filter((key) => states.get(key)),
+          unpinned: keys.filter((key) => !states.get(key)),
+        },
+      },
+      ["subscriptions"]
+    )
   }
 
   testSource(source: DataSourceConfig): Promise<SourceTestResult> {

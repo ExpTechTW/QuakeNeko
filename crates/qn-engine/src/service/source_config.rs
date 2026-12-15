@@ -22,12 +22,15 @@ use super::link_phase_str;
 /// section before it connects the stored sources anyway (docs/STATE.md 3.4).
 pub const SOURCE_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The settings section the startup step waits for.
+/// The settings section the source startup waits for.
 const SOURCES_SECTION: &str = "sources";
 
-/// The source startup, armed and waiting for the `sources` section.
-pub(super) struct SourceStartup {
-    /// Connect anyway from this instant on.
+/// A startup step of the live engine (docs/STATE.md 3.4, step 6), armed and
+/// waiting for the page to import one legacy settings section.
+pub(super) struct SettingsWait {
+    /// The section it waits for.
+    section: &'static str,
+    /// Run anyway from this instant on.
     deadline: Instant,
     /// Store changes since it was armed; one may be the section's import.
     changes: Receiver<StoreChange>,
@@ -35,50 +38,63 @@ pub(super) struct SourceStartup {
     recheck: bool,
 }
 
-impl Actor {
-    /// Arm the startup step when the config asks for it. Runs at once when
-    /// the `sources` section was imported in an earlier session.
-    pub(super) fn arm_source_startup(&mut self) {
-        let Some(timeout) = self.cfg.source_startup else {
-            return;
-        };
-        if self.cfg.offline {
-            return;
+impl SettingsWait {
+    /// True once `section` is imported or the wait is over.
+    pub(super) fn due(&mut self, shared: &SharedState) -> bool {
+        while self.changes.try_recv().is_ok() {
+            self.recheck = true;
         }
-        let Some(shared) = self.cfg.shared.as_ref() else {
-            return;
-        };
+        if Instant::now() >= self.deadline {
+            return true;
+        }
+        if !self.recheck {
+            return false;
+        }
+        self.recheck = false;
+        match shared.config.legacy_imported(self.section) {
+            Ok(imported) => imported,
+            Err(err) => {
+                log::warn!("{} startup: cannot read the settings ({err})", self.section);
+                false
+            }
+        }
+    }
+}
+
+impl Actor {
+    /// A wait for `section` when the config asks this engine to run the
+    /// startup steps: a live engine with the settings store. `None` for an
+    /// offline engine, one without `shared`, or `source_startup: None`.
+    pub(super) fn settings_wait(&self, section: &'static str) -> Option<SettingsWait> {
+        let timeout = self.cfg.source_startup?;
+        if self.cfg.offline {
+            return None;
+        }
+        let shared = self.cfg.shared.as_ref()?;
         // Subscribe before the first check, so an import in between is seen.
         let changes = shared.config.subscribe();
-        self.source_startup = Some(SourceStartup {
+        Some(SettingsWait {
+            section,
             deadline: Instant::now() + timeout,
             changes,
             recheck: true,
-        });
+        })
+    }
+
+    /// Arm the startup step when the config asks for it. Runs at once when
+    /// the `sources` section was imported in an earlier session.
+    pub(super) fn arm_source_startup(&mut self) {
+        self.source_startup = self.settings_wait(SOURCES_SECTION);
         self.poll_source_startup();
     }
 
     /// Run the startup step once the `sources` section is imported or the
     /// wait is over. Cheap while it is not armed.
     pub(super) fn poll_source_startup(&mut self) {
-        let Some(startup) = self.source_startup.as_mut() else {
-            return;
+        let due = match (self.source_startup.as_mut(), self.cfg.shared.as_ref()) {
+            (Some(wait), Some(shared)) => wait.due(shared),
+            _ => false,
         };
-        while startup.changes.try_recv().is_ok() {
-            startup.recheck = true;
-        }
-        let mut due = Instant::now() >= startup.deadline;
-        if !due && startup.recheck {
-            startup.recheck = false;
-            if let Some(shared) = self.cfg.shared.as_ref() {
-                match shared.config.legacy_imported(SOURCES_SECTION) {
-                    Ok(imported) => due = imported,
-                    Err(err) => {
-                        log::warn!("sources startup: cannot read the settings ({err})");
-                    }
-                }
-            }
-        }
         if due {
             self.run_source_startup();
         }
@@ -96,6 +112,9 @@ impl Actor {
         let startup = startup_sources(&view.sources);
         if !startup.is_empty() {
             self.connect_sources(startup, false);
+            // Pinned channels the pins step already loaded: queued for the
+            // discovery under way, or routed now (docs/STATE.md P10).
+            self.route_pins();
         }
         self.record_applied(&shared, &view.sources);
     }

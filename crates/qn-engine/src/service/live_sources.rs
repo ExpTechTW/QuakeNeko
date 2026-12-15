@@ -17,6 +17,7 @@ use super::api::{EngineEvent, LinkPhase};
 use super::jobs::{ArchiveClient, Job};
 use super::source_test::validate_http_base_url;
 use super::streams::sort_unique;
+use super::subscription_config::drop_unpinned;
 use super::{ActiveSource, Actor, MAX_POLL_CHANNELS};
 
 impl Actor {
@@ -119,6 +120,8 @@ impl Actor {
         let mut sl_ready_hosts: Vec<String> = Vec::new();
         let mut desired_hosts: BTreeSet<String> = BTreeSet::new();
         let mut fetch_stations_for: Vec<usize> = Vec::new();
+        // Configured streams the user turned off stay off (docs/STATE.md D8).
+        let unpinned = self.unpinned_channels();
 
         for (idx, cfg) in enabled.into_iter().enumerate() {
             if let Some(mut prev) = old_by_id.remove(&cfg.id)
@@ -182,7 +185,8 @@ impl Actor {
                 }
             };
 
-            let explicit = cfg.streams.clone();
+            let mut explicit = cfg.streams.clone();
+            let all_unpinned = drop_unpinned(&mut explicit, &unpinned);
             self.sources.push(ActiveSource {
                 config: cfg.clone(),
                 phase: if fdsn_only {
@@ -232,6 +236,10 @@ impl Actor {
                 } else {
                     self.sources[idx].subscribed = explicit;
                     sort_unique(&mut self.sources[idx].subscribed);
+                    if all_unpinned {
+                        self.sources[idx].phase = LinkPhase::Disconnected;
+                        self.sources[idx].detail = "unsubscribed".into();
+                    }
                     if !sl_ready_hosts.contains(&host_key) {
                         sl_ready_hosts.push(host_key);
                     }
@@ -247,8 +255,13 @@ impl Actor {
             } else {
                 self.sources[idx].subscribed = explicit;
                 sort_unique(&mut self.sources[idx].subscribed);
-                self.sources[idx].phase = LinkPhase::Connected;
-                self.sources[idx].detail.clear();
+                if all_unpinned {
+                    self.sources[idx].phase = LinkPhase::Disconnected;
+                    self.sources[idx].detail = "unsubscribed".into();
+                } else {
+                    self.sources[idx].phase = LinkPhase::Connected;
+                    self.sources[idx].detail.clear();
+                }
                 fetch_stations_for.push(idx);
             }
         }

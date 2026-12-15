@@ -9,6 +9,7 @@ import type {
 } from "../src/engine/client.ts"
 import {
   assertShellLayout,
+  blockExternal,
   DEFAULT_ROWS,
   openShell,
   pushNotice,
@@ -735,6 +736,176 @@ test("before the station list arrives the tab says why it is empty", async ({
   await expect(page.locator("[data-panel=channels]")).toContainText(
     "No stations yet. Connect to a source or refresh stations."
   )
+})
+
+// Subscriptions belong to the engine (docs/STATE.md P10): the live engine
+// pins what the page subscribes and unpins what it unsubscribes; the page
+// keeps no copy, and a manual window never touches them.
+
+/** The mock engine's settings view, as `config_command{get}` returns it. */
+const settingsView = (page: Page) =>
+  page.evaluate(() =>
+    (window.__QN_ENGINE as MockEngine).config({ type: "get" })
+  )
+
+/** The page's old pins key, which nothing writes any more. */
+const oldPinsKey = (page: Page) =>
+  page.evaluate(() => localStorage.getItem("qn.subscribed.v1"))
+
+/** Every `unsubscribeChannels` call the page made. */
+const unsubscribeCalls = (page: Page) =>
+  page.evaluate(() => (window.__QN_ENGINE as MockEngine).unsubscribeCalls)
+
+/** The server search answers `streams`, and records each query in `__qnSearches`. */
+async function serverStreams(page: Page, streams: string[]) {
+  await page.evaluate((list) => {
+    const engine = window.__QN_ENGINE as MockEngine
+    const queries: string[] = []
+    ;(window as unknown as { __qnSearches: string[] }).__qnSearches = queries
+    engine.searchAvailableStreams = (query: string) => {
+      queries.push(query)
+      return Promise.resolve(list)
+    }
+  }, streams)
+}
+
+const NACB_CHANNELS = [
+  "TW.NACB..BHZ",
+  "TW.NACB..BHN",
+  "TW.NACB..BHE",
+  "TW.NACB.00.HHZ",
+  "TW.NACB.00.HHN",
+  "TW.NACB.00.HHE",
+]
+
+test("the old pins are imported into the engine once, and the page no longer sends them", async ({
+  page,
+}) => {
+  await openShell(page, {
+    storage: { "qn.subscribed.v1": JSON.stringify(["JP.YOJ..BHZ", "bad"]) },
+  })
+  await expect
+    .poll(async () => (await settingsView(page)).subscriptions)
+    .toEqual({ pinned: ["JP.YOJ.--.BHZ"], unpinned: [] })
+  // The engine streams its pins itself: a running source no longer makes
+  // the page subscribe them (docs/STATE.md D7).
+  await pushNotice(page, {
+    type: "sources",
+    sources: [source("src-a", "Source A", "connected", ["TW.NACB..BHZ"])],
+  })
+  await expect
+    .poll(async () => (await settingsView(page)).legacy_pending)
+    .not.toContain("subscriptions")
+  expect(
+    await page.evaluate(() => (window.__QN_ENGINE as MockEngine).subscribeCalls)
+  ).toEqual([])
+})
+
+test("subscribing from the server pins the channel in the engine, not in the page", async ({
+  page,
+}) => {
+  await openChannels(page)
+  await serverStreams(page, ["JP.YOJ..BHE", "JP.YOJ..BHN", "JP.YOJ..BHZ"])
+  await page.locator("[data-channel-search]").fill("YOJ")
+  const matches = page.locator("[data-server-stream-matches]")
+  await expect(matches).toBeVisible()
+  await matches.locator('[data-subscribe-channel="JP.YOJ..BHZ"]').click()
+
+  await expect
+    .poll(async () => (await settingsView(page)).subscriptions)
+    .toEqual({ pinned: ["JP.YOJ.--.BHZ"], unpinned: [] })
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual([...DEFAULT_ROWS, "JP.YOJ..BHZ"])
+  expect(await oldPinsKey(page)).toBeNull()
+})
+
+test("unsubscribing a station in the live window unpins it in the engine", async ({
+  page,
+}) => {
+  await openChannels(page)
+  await pushNotice(page, {
+    type: "sources",
+    sources: [
+      source("src-a", "Source A", "connected", NACB_CHANNELS.slice(0, 3)),
+    ],
+  })
+  const menu = page.locator("[data-station-menu]")
+  await stationRow(page, "TW.NACB").click({ button: "right" })
+  const unsubscribe = menu.locator("[data-menu=unsubscribe]")
+  await expect(unsubscribe).toHaveText("Unsubscribe station")
+  await unsubscribe.click()
+
+  // Turned off for good: discovery leaves these out from now on.
+  await expect
+    .poll(async () => (await settingsView(page)).subscriptions)
+    .toEqual({
+      pinned: [],
+      unpinned: [
+        "TW.NACB.--.BHE",
+        "TW.NACB.--.BHN",
+        "TW.NACB.--.BHZ",
+        "TW.NACB.00.HHE",
+        "TW.NACB.00.HHN",
+        "TW.NACB.00.HHZ",
+      ],
+    })
+  expect(await unsubscribeCalls(page)).toEqual([NACB_CHANNELS])
+  await expect
+    .poll(() => viewportRows(page))
+    .toEqual(DEFAULT_ROWS.filter((nslc) => !nslc.startsWith("TW.NACB.")))
+  expect(await oldPinsKey(page)).toBeNull()
+})
+
+test("a manual window offers no server subscription, and its remove edits only the loaded data", async ({
+  page,
+}) => {
+  await blockExternal(page)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto("/harness.html?mode=manual&theme=dark&locale=en")
+  await expect(page.locator("[data-manual-empty]")).toBeVisible({
+    timeout: 15_000,
+  })
+  await serverStreams(page, ["JP.YOJ..BHZ"])
+  const before = await settingsView(page)
+  await pushStations(page, STATIONS)
+  // Even a server's station count (the live engine's) offers nothing here.
+  await pushNotice(page, {
+    type: "sources",
+    sources: [
+      {
+        ...source("src-a", "Source A", "connected", NACB_CHANNELS.slice(0, 3)),
+        available_stations: 2,
+      },
+    ],
+  })
+  await showChannelsTab(page)
+  await expect(page.locator("[data-browse-server-stations]")).toHaveCount(0)
+  await page.locator("[data-channel-search]").fill("YOJ")
+  await expect(page.locator("[data-panel=channels]")).toContainText(
+    "No station matches the search."
+  )
+  // Past the search's debounce: the server was never asked.
+  await page.waitForTimeout(400)
+  await expect(page.locator("[data-server-stream-matches]")).toHaveCount(0)
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __qnSearches: string[] }).__qnSearches
+    )
+  ).toEqual([])
+  await page.locator("[data-channel-search]").fill("")
+
+  // "Remove" is a dataset edit: the manual engine drops the channels, and
+  // the settings, the live window's pins among them, stay as they were.
+  await stationRow(page, "TW.NACB").click({ button: "right" })
+  const remove = page.locator("[data-station-menu] [data-menu=unsubscribe]")
+  await expect(remove).toHaveText("Remove station from workspace")
+  await remove.click()
+  await expect.poll(() => unsubscribeCalls(page)).toEqual([NACB_CHANNELS])
+  const after = await settingsView(page)
+  expect(after.revision).toBe(before.revision)
+  expect(after.subscriptions).toEqual({ pinned: [], unpinned: [] })
+  expect(await oldPinsKey(page)).toBeNull()
 })
 
 for (const size of SIZES) {

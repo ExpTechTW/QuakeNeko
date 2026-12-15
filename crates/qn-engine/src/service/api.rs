@@ -76,6 +76,11 @@ pub struct EngineConfig {
     /// until the page has imported the `sources` section, or this long.
     /// `None` (the default) never runs it; neither does an offline engine
     /// or one without `shared`. A source command sent before it cancels it.
+    ///
+    /// The same wait gates the pins step (docs/STATE.md P10): once, after
+    /// the page has imported the `subscriptions` section or this long, the
+    /// stored `subscriptions.pinned` join the running subscriptions. A
+    /// source command does not cancel it.
     pub source_startup: Option<Duration>,
 }
 

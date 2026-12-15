@@ -62,6 +62,8 @@ const bridge = params.get("bridge")
 const engine = bridge ? new BridgeEngine(bridge) : new MockEngine()
 window.__QN_ENGINE = engine
 if (engine instanceof MockEngine) {
+  // A manual window's engine edits its dataset and never the settings.
+  engine.manual = mode === "manual" || (helicorder && heliSource === "manual")
   // The shell sends every page the retained settings view when it
   // subscribes; the legacy import and the source startup follow from it.
   engine.publishConfig()

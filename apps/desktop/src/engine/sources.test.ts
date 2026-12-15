@@ -2,34 +2,17 @@ import { describe, expect, it } from "vitest"
 
 import { BUILTIN_SOURCES } from "./client.ts"
 import {
-  addSavedSubscriptions,
   historyFallbacksOf,
   historySourcesOf,
-  inferSubscriptionsFromRows,
   normalizeSource,
-  readSavedSubscriptions,
-  removeSavedSubscriptions,
   reorderEnabledSources,
   toggleSourceTransport,
-  writeSavedSubscriptions,
   type DataSourceConfig,
 } from "./sources.ts"
 
 const [DEFAULT_TAIWAN_SOURCE, DEFAULT_EXPTECH_SOURCE] = BUILTIN_SOURCES.map(
   ({ streams: _streams, ...source }): DataSourceConfig => source
 ) as [DataSourceConfig, DataSourceConfig]
-
-function memStorage(initial: Record<string, string> = {}) {
-  const map = new Map(Object.entries(initial))
-  return {
-    getItem(k: string) {
-      return map.get(k) ?? null
-    },
-    setItem(k: string, v: string) {
-      map.set(k, v)
-    },
-  }
-}
 
 describe("sources config", () => {
   it("extracts historical query sources from FDSN, WaveServer, and paired SeedLink", () => {
@@ -196,74 +179,5 @@ describe("sources config", () => {
         (s) => s.id
       )
     ).toEqual(["earthscope-tw", "exptech-studio", "disabled-one"])
-  })
-
-  it("persists, removes, and infers live channel subscriptions from legacy rows", () => {
-    const store = memStorage()
-    expect(readSavedSubscriptions(store)).toBeNull()
-
-    addSavedSubscriptions(
-      ["JP.YOJ.--.BHZ", "JP.YOJ..BHE", "JP.YOJ..BHZ", "bad"],
-      store
-    )
-    expect(readSavedSubscriptions(store)).toEqual([
-      "JP.YOJ..BHE",
-      "JP.YOJ..BHZ",
-    ])
-
-    removeSavedSubscriptions(["JP.YOJ..BHE"], store)
-    expect(readSavedSubscriptions(store)).toEqual(["JP.YOJ..BHZ"])
-
-    writeSavedSubscriptions([], store)
-    expect(readSavedSubscriptions(store)).toEqual([])
-
-    const inferred = inferSubscriptionsFromRows(
-      [
-        "TW.NACB..BHZ",
-        "JP.YOJ..BHZ",
-        "HK.HKPS..BHZ",
-        "HK.HKPS.00.BHZ",
-        "ES.OFFLINE.00.SNZ",
-      ],
-      [
-        {
-          net: "TW",
-          sta: "NACB",
-          channels: ["TW.NACB..BHE", "TW.NACB..BHN", "TW.NACB..BHZ"],
-          subscribed: true,
-        },
-        {
-          net: "JP",
-          sta: "YOJ",
-          channels: ["JP.YOJ..BHE", "JP.YOJ..BHN", "JP.YOJ..BHZ"],
-          subscribed: false,
-        },
-        {
-          net: "HK",
-          sta: "HKPS",
-          channels: [
-            "HK.HKPS..BHE",
-            "HK.HKPS..BHN",
-            "HK.HKPS..BHZ",
-            "HK.HKPS..HHZ",
-            "HK.HKPS.00.BHE",
-            "HK.HKPS.00.BHN",
-            "HK.HKPS.00.BHZ",
-          ],
-          subscribed: false,
-        },
-      ]
-    )
-    expect(inferred).toEqual([
-      "HK.HKPS..BHE",
-      "HK.HKPS..BHN",
-      "HK.HKPS..BHZ",
-      "HK.HKPS.00.BHE",
-      "HK.HKPS.00.BHN",
-      "HK.HKPS.00.BHZ",
-      "JP.YOJ..BHE",
-      "JP.YOJ..BHN",
-      "JP.YOJ..BHZ",
-    ])
   })
 })

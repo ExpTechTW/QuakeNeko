@@ -12,9 +12,26 @@ use super::api::{EngineEvent, LinkPhase};
 use super::jobs::DiscoverHostItem;
 use super::stations_meta::merge_subscribed_stations;
 use super::streams::sort_unique;
+use super::subscription_config::drop_unpinned;
 
 impl Actor {
+    /// `Subscribe`: add channels to the running subscription. A live engine
+    /// also pins them in the settings, so they come back after a restart
+    /// and discovery no longer leaves them out (docs/STATE.md P10).
     pub(super) fn subscribe(&mut self, nslcs: Vec<Nslc>) {
+        if nslcs.is_empty() {
+            return;
+        }
+        self.persist_subscriptions(&nslcs, true);
+        self.route_subscriptions(nslcs);
+    }
+
+    /// Keep `nslcs` as pins (`extra_subscribed`) and give each to the
+    /// source whose SeedLink host advertises it. While a discovery is under
+    /// way an unmatched pin waits for it (`on_discover_seedlink_host`);
+    /// otherwise it goes to the first SeedLink source. A channel a running
+    /// source already carries is left where it is.
+    pub(super) fn route_subscriptions(&mut self, nslcs: Vec<Nslc>) {
         if nslcs.is_empty() {
             return;
         }
@@ -34,6 +51,9 @@ impl Actor {
             .any(|s| s.config.seedlink_enabled() && s.discover_pending);
         let mut added_by_source: BTreeMap<usize, Vec<Nslc>> = BTreeMap::new();
         for n in nslcs {
+            if self.sources.iter().any(|s| s.subscribed.contains(&n)) {
+                continue;
+            }
             let matched_idx = self
                 .sources
                 .iter()
@@ -103,11 +123,16 @@ impl Actor {
         self.emit_all_status();
     }
 
+    /// `Unsubscribe`: drop channels from the running subscription. A live
+    /// engine also unpins them in the settings, so discovery leaves them out
+    /// from now on (docs/STATE.md D8). An offline engine only edits its
+    /// loaded dataset and leaves the settings alone (D9).
     pub(super) fn unsubscribe(&mut self, nslcs: &[Nslc]) {
         if nslcs.is_empty() {
             return;
         }
         self.extra_subscribed.retain(|n| !nslcs.contains(n));
+        self.persist_subscriptions(nslcs, false);
         if self.sources.is_empty() {
             if !self.offline_mode {
                 return;
@@ -213,14 +238,15 @@ impl Actor {
             return;
         }
         sort_unique(&mut streams);
+        let unpinned = self.unpinned_channels();
+        let all_unpinned = drop_unpinned(&mut streams, &unpinned);
         self.sources[source_idx].subscribed = streams;
         if !stations.is_empty() {
             self.sources[source_idx].stations = stations;
         }
         self.rebuild_subscribed();
         if self.sources[source_idx].subscribed.is_empty() {
-            self.sources[source_idx].phase = LinkPhase::Error;
-            self.sources[source_idx].detail = "discovery returned no streams".into();
+            mark_empty(&mut self.sources[source_idx], all_unpinned);
             self.sources[source_idx].stations_pending = false;
             self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
             self.emit_all_status();
@@ -275,6 +301,7 @@ impl Actor {
         }
         let mut fetch_stations = Vec::new();
         let mut first_ok_idx: Option<usize> = None;
+        let unpinned = self.unpinned_channels();
         for item in results {
             let idx = item.source_idx;
             if idx >= self.sources.len() {
@@ -296,10 +323,10 @@ impl Actor {
             }
             let mut streams = item.streams;
             sort_unique(&mut streams);
+            let all_unpinned = drop_unpinned(&mut streams, &unpinned);
             self.sources[idx].subscribed = streams;
             if self.sources[idx].subscribed.is_empty() {
-                self.sources[idx].phase = LinkPhase::Error;
-                self.sources[idx].detail = "discovery returned no streams".into();
+                mark_empty(&mut self.sources[idx], all_unpinned);
                 self.sources[idx].stations_pending = false;
                 continue;
             }
@@ -377,5 +404,18 @@ impl Actor {
         sort_unique(&mut all);
         self.subscribed = all;
         self.store.set_live(self.subscribed.clone());
+    }
+}
+
+/// The phase of a source left with no streams after discovery: an error
+/// when nothing was found, `disconnected` when the user turned every found
+/// stream off (as `unsubscribe` leaves one).
+fn mark_empty(source: &mut super::ActiveSource, all_unpinned: bool) {
+    if all_unpinned {
+        source.phase = LinkPhase::Disconnected;
+        source.detail = "unsubscribed".into();
+    } else {
+        source.phase = LinkPhase::Error;
+        source.detail = "discovery returned no streams".into();
     }
 }

@@ -2519,12 +2519,21 @@ impl ConfigStore {
         self.view()
     }
 
+    /// The `subscriptions` section alone, without building the whole view:
+    /// the live engine reads it when it starts and on each discovery.
+    pub fn subscriptions(&self) -> Result<Subscriptions, StoreError> {
+        self.store
+            .read(|conn| Ok(Stored::<Subscriptions>::load(conn)?.value))
+    }
+
     /// Pin channels: subscribed across restarts, and no longer unpinned.
+    /// Pinning channels that are all pinned already writes nothing.
     pub fn pin(&self, nslcs: &[String]) -> Result<ConfigView, ConfigError> {
         self.edit_subscriptions(nslcs, true)
     }
 
     /// Unpin channels: never subscribed by discovery, and no longer pinned.
+    /// Unpinning channels that are all unpinned already writes nothing.
     pub fn unpin(&self, nslcs: &[String]) -> Result<ConfigView, ConfigError> {
         self.edit_subscriptions(nslcs, false)
     }
@@ -2546,6 +2555,13 @@ impl ConfigStore {
         }
         if !problems.is_empty() {
             return Err(ConfigError::Invalid(problems));
+        }
+        // A write always takes a new revision and notifies every window, so
+        // an edit that changes nothing (subscribing a pinned channel again)
+        // is not written.
+        let states = self.subscriptions()?.states();
+        if keys.iter().all(|k| states.get(k) == Some(&pin)) {
+            return Ok(self.view()?);
         }
         self.store.write(|tx| {
             let mut states = Stored::<Subscriptions>::writable(tx)?.value.states();

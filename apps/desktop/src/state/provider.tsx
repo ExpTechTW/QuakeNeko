@@ -20,11 +20,6 @@ import { applySavedNtpHost } from "@/engine/ntp.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { alertRouter } from "@/engine/session.ts"
 import {
-  inferSubscriptionsFromRows,
-  readSavedSubscriptions,
-  writeSavedSubscriptions,
-} from "@/engine/sources.ts"
-import {
   configureCommand,
   readMonitorSettings,
   sameMonitorSettings,
@@ -58,6 +53,7 @@ import { FrameStore, type FrameSlot } from "./frames.ts"
 import { noticeHub } from "./hub.ts"
 import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
 import { connectLegacyImport } from "./legacy/index.ts"
+import { connectRowInference } from "./legacy/subscriptions.section.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
 import { versionLabel } from "./updater.ts"
 import {
@@ -143,31 +139,6 @@ export function losesEdits(
   return (
     (item?.dirty ?? false) || (action.id === event.current_id && event.dirty)
   )
-}
-
-/**
- * Engines this webview sent its saved pins to. The engine connects the
- * sources itself (docs/STATE.md P9); the pins (`qn.subscribed.v1`) stay
- * page-driven until P10 and go out on the first `sources` notice, once the
- * engine runs a source.
- */
-const pinnedSubs = new WeakSet<EngineClient>()
-const migratedLegacySubs = new WeakSet<EngineClient>()
-
-/** Sends the saved pins once per engine. */
-function pinSavedSubscriptions(engine: EngineClient): void {
-  if (pinnedSubs.has(engine)) {
-    return
-  }
-  pinnedSubs.add(engine)
-  const saved = readSavedSubscriptions()
-  if (!saved || saved.length === 0) {
-    return
-  }
-  void engine.subscribeChannels(saved).catch((error: unknown) => {
-    pinnedSubs.delete(engine)
-    reportToEngine("error", `saved subscriptions: ${String(error)}`)
-  })
 }
 
 function browserStorage(): KeyValueStore | null {
@@ -449,43 +420,14 @@ export function WorkspaceProvider({
           }
         }
       }
-      if (
-        mode === "live" &&
-        notice.type === "sources" &&
-        notice.sources.length > 0
-      ) {
-        pinSavedSubscriptions(engine)
-      }
-      if (
-        mode === "live" &&
-        notice.type === "sources" &&
-        !migratedLegacySubs.has(engine) &&
-        readSavedSubscriptions() === null &&
-        notice.sources.some((s) => (s.available_stations ?? 0) > 0)
-      ) {
-        migratedLegacySubs.add(engine)
-        void engine
-          .listAvailableStations()
-          .then((available) => {
-            if (cancelled || available.length === 0) {
-              return
-            }
-            const rowNslcs = store.getState().rows.map((row) => row.nslc)
-            const inferred = inferSubscriptionsFromRows(rowNslcs, available)
-            writeSavedSubscriptions(inferred)
-            if (inferred.length > 0) {
-              return engine.subscribeChannels(inferred)
-            }
-            return undefined
-          })
-          .catch(() => {
-            migratedLegacySubs.delete(engine)
-          })
-      }
       routeAlert(notice)
     })
     const stopConfig = attachConfigMirror(hub)
     const stopImport = connectLegacyImport(hub)
+    // The engine starts its stored pins itself (docs/STATE.md P10); a page
+    // that never kept pins matches its rows once, in the live window.
+    const stopInference =
+      mode === "live" ? connectRowInference(hub) : () => undefined
     void hub
       .start()
       .then(() => {
@@ -506,6 +448,7 @@ export function WorkspaceProvider({
       stopSession()
       stopConfig()
       stopImport()
+      stopInference()
     }
   }, [engine, frames, mode, routeAlert, sessions, store])
 
