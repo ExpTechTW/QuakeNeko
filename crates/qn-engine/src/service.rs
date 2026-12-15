@@ -18,6 +18,7 @@ mod discovery;
 mod event_ops;
 mod frames;
 mod handle;
+mod history_config;
 mod history_fetch;
 mod history_probe;
 mod history_progress;
@@ -45,6 +46,9 @@ pub use self::api::{
 };
 pub use self::clock::{EngineClock, ManualClock};
 pub use self::handle::{Engine, EngineHandle};
+pub use self::history_config::{
+    HistoryPlan, HistorySourceRequest, history_queries, plan_history_fetch,
+};
 pub use self::history_fetch::fetch_fdsn_responses_for_channels;
 pub use self::history_probe::{HistoryFetchTarget, HistorySourceCatalog, probe_history_region};
 pub use self::source_config::SOURCE_STARTUP_TIMEOUT;
@@ -1103,6 +1107,7 @@ mod tests {
         source!("service/event_ops.rs"),
         source!("service/frames.rs"),
         source!("service/handle.rs"),
+        source!("service/history_config.rs"),
         source!("service/history_fetch.rs"),
         source!("service/history_probe.rs"),
         source!("service/history_progress.rs"),

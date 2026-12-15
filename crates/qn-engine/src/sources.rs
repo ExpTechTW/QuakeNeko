@@ -675,16 +675,18 @@ fn paired_fdsn_identity(s: &DataSourceConfig) -> (String, String) {
     (format!("{}-fdsn", s.id), format!("{} (FDSN)", s.name))
 }
 
-/// The archives the history picker lists, like the frontend's
-/// `historySourcesOf`: FDSN, Winston and Earthworm sources as themselves, and
-/// the paired FDSN of SeedLink sources. Disabled and FDSN-off sources are
-/// included, as today (decision C1 in docs/STATE.md would change that).
-/// Duplicates of protocol, endpoint and filter keep the first. With nothing to
-/// list, EarthScope's FDSN is listed.
+/// The archives the history picker lists (decision C1 in docs/STATE.md):
+/// the enabled sources with a usable archive. FDSN, Winston and Earthworm
+/// sources are listed as themselves, and SeedLink sources with FDSN on
+/// (`use_fdsn`) and a paired URL as their paired FDSN. Duplicates of
+/// protocol, endpoint and filter keep the first. With nothing to list, the
+/// built-in EarthScope source's FDSN is listed, under the id of its paired
+/// FDSN, so history keys that name it survive the pruning of
+/// `stations.history_selection`.
 pub fn history_sources(sources: &[DataSourceConfig]) -> Vec<HistorySourceOption> {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for s in sources {
+    for s in sources.iter().filter(|s| s.enabled) {
         let (key, (id, name), protocol, endpoint) = match s.protocol {
             SourceProtocol::Fdsn | SourceProtocol::Winston | SourceProtocol::Earthworm => (
                 format!("{}|{}|{}", s.protocol.as_str(), s.endpoint, s.filter),
@@ -694,7 +696,7 @@ pub fn history_sources(sources: &[DataSourceConfig]) -> Vec<HistorySourceOption>
             ),
             SourceProtocol::Seedlink => {
                 let fdsn = s.fdsn.trim();
-                if fdsn.is_empty() {
+                if fdsn.is_empty() || !s.use_fdsn {
                     continue;
                 }
                 (
@@ -717,9 +719,10 @@ pub fn history_sources(sources: &[DataSourceConfig]) -> Vec<HistorySourceOption>
     }
     if out.is_empty() {
         let builtin = earthscope_source();
+        let (id, name) = paired_fdsn_identity(&builtin);
         out.push(HistorySourceOption {
-            id: "earthscope-fdsn".into(),
-            name: "EarthScope (FDSN)".into(),
+            id,
+            name,
             protocol: SourceProtocol::Fdsn,
             endpoint: builtin.fdsn,
             filter: builtin.filter,
@@ -728,10 +731,11 @@ pub fn history_sources(sources: &[DataSourceConfig]) -> Vec<HistorySourceOption>
     out
 }
 
-/// The fallback sources of a history fetch, like the frontend's
-/// `historyFallbacksOf`: every enabled source with `use_fdsn`, in configured
-/// order, named as in [`history_sources`]. Endpoints are trimmed; duplicates
-/// (ignoring case and trailing slashes) keep the first.
+/// The fallback sources of a history fetch: every enabled source with
+/// `use_fdsn`, in configured order, named as in [`history_sources`].
+/// Endpoints are trimmed; duplicates (ignoring case and trailing slashes)
+/// keep the first. A station never falls back to the source it was chosen
+/// from: the ids match the picker's, so the fetch skips it.
 pub fn history_fallbacks(sources: &[DataSourceConfig]) -> Vec<HistoryFallbackSource> {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1179,22 +1183,69 @@ mod tests {
         assert_eq!(history[1].filter, "TW.*.*.BHZ");
     }
 
+    // Decision C1 (docs/STATE.md D11): only enabled sources with a usable
+    // archive are listed.
+    #[test]
+    fn history_sources_leave_out_disabled_and_fdsn_off_sources() {
+        let list = [
+            DataSourceConfig {
+                id: "off".into(),
+                name: "Off".into(),
+                enabled: false,
+                fdsn: "https://off.example".into(),
+                ..earthscope_source()
+            },
+            DataSourceConfig {
+                id: "sl-only".into(),
+                name: "SL only".into(),
+                use_fdsn: false,
+                fdsn: "https://sl.example".into(),
+                ..earthscope_source()
+            },
+            DataSourceConfig {
+                enabled: false,
+                ..winston("wws-off", "")
+            },
+            DataSourceConfig {
+                id: "geofon".into(),
+                name: "GEOFON".into(),
+                protocol: SourceProtocol::Fdsn,
+                endpoint: "https://geofon.example".into(),
+                fdsn: String::new(),
+                use_seedlink: false,
+                ..earthscope_source()
+            },
+            // A Winston source is an archive itself, FDSN off or not.
+            winston("wws", ""),
+        ];
+        let ids: Vec<String> = history_sources(&list).into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, ["geofon", "wws"]);
+    }
+
     #[test]
     fn history_sources_dedupe_and_fall_back_to_earthscope() {
         let bare = DataSourceConfig {
             fdsn: String::new(),
             ..earthscope_source()
         };
-        assert_eq!(
-            history_sources(&[bare]),
-            [HistorySourceOption {
-                id: "earthscope-fdsn".into(),
-                name: "EarthScope (FDSN)".into(),
-                protocol: SourceProtocol::Fdsn,
-                endpoint: "https://service.earthscope.org".into(),
-                filter: "TW.*.*.BH?, IU.TATO.00.BH?".into(),
-            }]
-        );
+        let fallback = [HistorySourceOption {
+            id: "earthscope-tw-fdsn".into(),
+            name: "EarthScope (FDSN)".into(),
+            protocol: SourceProtocol::Fdsn,
+            endpoint: "https://service.earthscope.org".into(),
+            filter: "TW.*.*.BH?, IU.TATO.00.BH?".into(),
+        }];
+        assert_eq!(history_sources(&[bare]), fallback);
+        // Every source disabled: the built-in EarthScope archive, under the
+        // id its history keys use.
+        let all_off: Vec<DataSourceConfig> = builtin_sources()
+            .into_iter()
+            .map(|s| DataSourceConfig {
+                enabled: false,
+                ..s
+            })
+            .collect();
+        assert_eq!(history_sources(&all_off), fallback);
         // Same protocol, endpoint and filter: kept once. Another filter: kept.
         let list = [
             winston("a", ""),
@@ -1643,7 +1694,7 @@ mod tests {
                 "src-geofon-gfz-2kq-1-fdsn",
             ]
         );
-        // The picker still lists the disabled GeoNet source (decision C1 pending).
+        // The picker leaves out the disabled GeoNet source (decision C1).
         assert_eq!(
             history_sources(&parsed)
                 .iter()
@@ -1653,7 +1704,6 @@ mod tests {
                 "EarthScope (FDSN)",
                 "ExpTech Studio (FDSN)",
                 "GEOFON (GFZ) (FDSN)",
-                "GeoNet (NZ) FDSN (FDSN)",
                 "Local Winston (WWS) (Winston)",
             ]
         );

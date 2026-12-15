@@ -11,7 +11,7 @@ import type {
   EventCommand,
   GlobalStationEntry,
   HelicorderSpec,
-  HistoryFetchOptions,
+  HistoryFetchTarget,
   HistoryRegionProbeParams,
   HistorySourceCatalog,
   MonitorCommand,
@@ -366,7 +366,7 @@ export class BridgeEngine implements EngineClient {
     params: HistoryRegionProbeParams
   ): Promise<HistorySourceCatalog[]> {
     const value = await this.request("probe_history_region", {
-      sources: params.sources,
+      sourceIds: params.sourceIds,
       minLat: params.minLat,
       maxLat: params.maxLat,
       minLon: params.minLon,
@@ -388,18 +388,9 @@ export class BridgeEngine implements EngineClient {
   fetchHistory(
     t0: number,
     t1: number,
-    opts?: string | HistoryFetchOptions
+    targets: HistoryFetchTarget[]
   ): Promise<void> {
-    const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
-    return this.call("fetch_history", {
-      t0,
-      t1,
-      fdsnUrl: resolved.fdsnUrl ?? null,
-      protocol: resolved.protocol ?? null,
-      filter: resolved.filter ?? null,
-      targets: resolved.targets ?? null,
-      fallbacks: resolved.fallbacks ?? null,
-    })
+    return this.call("fetch_history", { t0, t1, targets })
   }
 
   async pickMseedFiles(append = false): Promise<number> {

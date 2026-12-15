@@ -315,6 +315,8 @@ pub enum EngineCommand {
     },
     /// Fetch historical 3-C waveforms from one or more FDSN / Winston /
     /// Earthworm sources for `[t0, t1]` (up to 6 hours) in History mode.
+    /// The desktop app builds it from source ids with
+    /// [`crate::plan_history_fetch`] and [`crate::HistoryPlan::command`].
     FetchHistory {
         fdsn_url: Option<String>,
         protocol: Option<SourceProtocol>,
@@ -323,8 +325,8 @@ pub enum EngineCommand {
         t1: Epoch,
         channels: Vec<Nslc>,
         targets: Vec<HistoryFetchTarget>,
-        /// Other enabled FDSN sources, in page order, tried for stations
-        /// their chosen source gave no samples.
+        /// Other enabled FDSN sources, in configured order, tried for
+        /// stations their chosen source gave no samples.
         fallback_sources: Vec<HistoryFallbackSource>,
         fallback_stations: Vec<Station>,
     },

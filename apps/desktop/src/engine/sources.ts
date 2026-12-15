@@ -294,19 +294,13 @@ export function reorderEnabledSources<T extends DataSourceConfig>(
   return sources.map((s) => (s.enabled ? nextEnabled[cursor++]! : s))
 }
 
-/** History's source when no configured source can be queried. */
-const EARTHSCOPE_HISTORY: HistorySourceOption = {
-  id: "earthscope-fdsn",
-  name: "EarthScope (FDSN)",
-  protocol: "fdsn",
-  endpoint: "https://service.earthscope.org",
-  filter: "TW.*.*.BH?, IU.TATO.00.BH?",
-}
-
 /**
- * Extracts queryable historical endpoints from the configured sources:
- * - FDSN, Winston, Earthworm sources directly
- * - SeedLink sources that have a paired `fdsn` base URL
+ * The archives History lists, as the engine derives `ConfigView.history_sources`
+ * (`sources::history_sources`, decision C1 in docs/STATE.md). The page reads
+ * the engine's list; the mock engines use this copy. Enabled sources only:
+ * FDSN, Winston and Earthworm sources as themselves, and SeedLink sources
+ * with FDSN on and a paired URL as `<id>-fdsn`. With nothing to list, the
+ * built-in EarthScope source's FDSN.
  */
 export function historySourcesOf(
   sources: readonly DataSourceConfig[]
@@ -314,6 +308,9 @@ export function historySourcesOf(
   const out: HistorySourceOption[] = []
   const seen = new Set<string>()
   for (const s of sources) {
+    if (!s.enabled) {
+      continue
+    }
     if (
       s.protocol === "fdsn" ||
       s.protocol === "winston" ||
@@ -330,7 +327,11 @@ export function historySourcesOf(
           filter: s.filter,
         })
       }
-    } else if (s.protocol === "seedlink" && s.fdsn.trim() !== "") {
+    } else if (
+      s.protocol === "seedlink" &&
+      s.use_fdsn &&
+      s.fdsn.trim() !== ""
+    ) {
       const key = `fdsn|${s.fdsn.trim()}|${s.filter}`
       if (!seen.has(key)) {
         seen.add(key)
@@ -345,41 +346,13 @@ export function historySourcesOf(
     }
   }
   if (out.length === 0) {
-    out.push({ ...EARTHSCOPE_HISTORY })
-  }
-  return out
-}
-
-/**
- * The fallback sources of a history fetch: every enabled source with FDSN on
- * (`use_fdsn`), in configured order, named as in `historySourcesOf` (the
- * FDSN of a SeedLink source is `<id>-fdsn`). For a station whose chosen
- * source gives no samples the engine tries these in order, skipping sources
- * the station already tried. Duplicate endpoints keep the first.
- */
-export function historyFallbacksOf(
-  sources: readonly DataSourceConfig[]
-): Pick<HistorySourceOption, "id" | "name" | "endpoint">[] {
-  const out: Pick<HistorySourceOption, "id" | "name" | "endpoint">[] = []
-  const seen = new Set<string>()
-  for (const s of sources) {
-    if (!s.enabled || !s.use_fdsn) {
-      continue
-    }
-    const endpoint = (s.protocol === "fdsn" ? s.endpoint : s.fdsn).trim()
-    if (endpoint === "") {
-      continue
-    }
-    const key = endpoint.replace(/\/+$/, "").toLowerCase()
-    if (seen.has(key)) {
-      continue
-    }
-    seen.add(key)
-    out.push(
-      s.protocol === "fdsn"
-        ? { id: s.id, name: `${s.name} (${protocolLabel("fdsn")})`, endpoint }
-        : { id: `${s.id}-fdsn`, name: `${s.name} (FDSN)`, endpoint }
-    )
+    out.push({
+      id: "earthscope-tw-fdsn",
+      name: "EarthScope (FDSN)",
+      protocol: "fdsn",
+      endpoint: "https://service.earthscope.org",
+      filter: "TW.*.*.BH?, IU.TATO.00.BH?",
+    })
   }
   return out
 }

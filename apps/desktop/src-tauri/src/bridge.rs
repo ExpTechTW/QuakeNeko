@@ -21,6 +21,7 @@ use tungstenite::protocol::WebSocket;
 use tungstenite::{Error, Message, accept};
 
 use crate::commands::config::MAIN_WINDOW;
+use crate::commands::history::{HistoryTargetInput, parse_history_targets};
 use crate::modes::Mode;
 use crate::notice::{
     replay_last_notice, replay_retained, replay_status, spawn_forwarder, spawn_shared_forwarder,
@@ -376,15 +377,21 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             Err("open_manual_window is only available in the desktop app".into())
         }
         "probe_history_region" => {
-            let sources: Vec<qn_engine::HistorySourceQuery> = argument(args, "sources")?;
+            let source_ids: Vec<String> = argument(args, "sourceIds")?;
             let min_lat: f64 = argument(args, "minLat")?;
             let max_lat: f64 = argument(args, "maxLat")?;
             let min_lon: f64 = argument(args, "minLon")?;
             let max_lon: f64 = argument(args, "maxLon")?;
             let t0: f64 = argument(args, "t0")?;
             let t1: f64 = argument(args, "t1")?;
+            let sources = shell
+                .shared
+                .config
+                .view()
+                .map_err(|err| err.to_string())?
+                .sources;
             let list = qn_engine::probe_history_region(
-                &sources,
+                &qn_engine::history_queries(&sources, &source_ids),
                 min_lat,
                 max_lat,
                 min_lon,
@@ -404,87 +411,9 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
         "fetch_history" => {
             let t0: f64 = argument(args, "t0")?;
             let t1: f64 = argument(args, "t1")?;
-            let fdsn_url = args
-                .get("fdsnUrl")
-                .or_else(|| args.get("fdsn_url"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let protocol: Option<qn_engine::SourceProtocol> = args
-                .get("protocol")
-                .filter(|v| !v.is_null())
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|err| err.to_string())?;
-            let filter = args
-                .get("filter")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let mut targets: Vec<qn_engine::HistoryFetchTarget> = Vec::new();
-            if let Some(arr) = args.get("targets").and_then(Value::as_array) {
-                for item in arr {
-                    let protocol: qn_engine::SourceProtocol = item
-                        .get("protocol")
-                        .cloned()
-                        .map(serde_json::from_value)
-                        .transpose()
-                        .map_err(|err| err.to_string())?
-                        .unwrap_or(qn_engine::SourceProtocol::Fdsn);
-                    let endpoint = item
-                        .get("endpoint")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let filter = item
-                        .get("filter")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let mut channels = Vec::new();
-                    if let Some(chs) = item.get("channels").and_then(Value::as_array) {
-                        for c in chs {
-                            if let Some(raw) = c.as_str()
-                                && let Some(n) = qn_core::Nslc::parse(raw)
-                            {
-                                channels.push(n);
-                            }
-                        }
-                    }
-                    let text = |key: &str| {
-                        item.get(key)
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string()
-                    };
-                    targets.push(qn_engine::HistoryFetchTarget {
-                        id: text("id"),
-                        name: text("name"),
-                        protocol,
-                        endpoint,
-                        filter,
-                        channels,
-                    });
-                }
-            }
-            let fallback_sources: Vec<qn_engine::HistoryFallbackSource> = args
-                .get("fallbacks")
-                .filter(|v| !v.is_null())
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|err| err.to_string())?
-                .unwrap_or_default();
+            let targets: Vec<HistoryTargetInput> = argument(args, "targets")?;
             let fallback = shell.stations_snapshot();
-            shell.fetch_history(
-                fdsn_url,
-                protocol,
-                filter,
-                t0,
-                t1,
-                targets,
-                fallback_sources,
-                fallback,
-            )?;
+            shell.fetch_history(t0, t1, parse_history_targets(targets)?, fallback)?;
             Ok(Value::Null)
         }
         "pick_mseed_files" => Err("pick_mseed_files is only available in the desktop app".into()),

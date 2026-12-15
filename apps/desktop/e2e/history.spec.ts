@@ -20,6 +20,11 @@ import {
 // only true state. When a fetch finishes, every selected station that got no
 // samples, and every station loaded from another source, is reported next to
 // "歷史波形 · N 頻道", with station → source → reason in a popover.
+//
+// The engine owns the history choices (docs/STATE.md P13): it lists the
+// archives (decision C1), keeps the station selection and picker mode for
+// every manual window (decision C2, the `stations` section), and resolves
+// the endpoints and fallbacks of a fetch, which names archives by id.
 
 // The built-ins as the page used to save them in `qn.sources.v1`, which the
 // page imports into the engine once (docs/STATE.md P9).
@@ -42,6 +47,15 @@ const BACKUP: DataSourceConfig = {
   use_fdsn: true,
 }
 
+// The keys as the manual window used to save them in `qn.history.selection.v1`.
+// ExpTech is disabled below: its key stays, but is neither listed, counted
+// nor fetched.
+const SELECTION = [
+  "earthscope-tw-fdsn|TW.NACB",
+  "exptech-studio-fdsn|TW.SSLB",
+  "backup|TW.YULB",
+]
+
 async function openHistory(page: Page): Promise<void> {
   await blockExternal(page)
   await page.addInitScript(
@@ -56,10 +70,7 @@ async function openHistory(page: Page): Promise<void> {
         DEFAULT_TAIWAN_SOURCE,
         BACKUP,
       ]),
-      "qn.history.selection.v1": JSON.stringify([
-        "earthscope-tw-fdsn|TW.NACB",
-        "backup|TW.YULB",
-      ]),
+      "qn.history.selection.v1": JSON.stringify(SELECTION),
     }
   )
   await page.setViewportSize({ width: 1280, height: 800 })
@@ -141,29 +152,49 @@ function readyView(extra: Partial<HistoryView> = {}): HistoryView {
   }
 }
 
-test("a fetch names each source and passes the enabled FDSN sources as fallbacks", async ({
+/** The data of every `section` the page imported, in order. */
+function imported(
+  page: Page,
+  section: string
+): Promise<Record<string, unknown>[]> {
+  return page.evaluate(
+    (name) =>
+      (window.__QN_ENGINE as MockEngine).configCommands.flatMap((cmd) =>
+        cmd.type === "import_legacy"
+          ? cmd.sections
+              .filter((entry) => entry.section === name)
+              .map((entry) => entry.data)
+          : []
+      ),
+    section
+  )
+}
+
+/** Every `set{stations}` patch sent, in order. */
+function stationSets(page: Page): Promise<Record<string, unknown>[]> {
+  return page.evaluate(() =>
+    (window.__QN_ENGINE as MockEngine).configCommands.flatMap((cmd) =>
+      cmd.type === "set" && cmd.section === "stations" ? [cmd.patch] : []
+    )
+  )
+}
+
+test("a fetch names each archive by source id; the engine resolves the rest", async ({
   page,
 }) => {
   await openHistory(page)
-  // The seeded `qn.sources.v1` reached the engine in the one-time import,
-  // and History reads the engine's list.
+  // The seeded `qn.sources.v1` and history keys reached the engine in the
+  // one-time import, and History reads the engine's lists.
   await expect
-    .poll(() =>
-      page.evaluate(() =>
-        (window.__QN_ENGINE as MockEngine).configCommands.flatMap((cmd) =>
-          cmd.type === "import_legacy"
-            ? cmd.sections.flatMap((entry) =>
-                entry.section === "sources"
-                  ? ((entry.data.sources ?? []) as { id: string }[]).map(
-                      (source) => source.id
-                    )
-                  : []
-              )
-            : []
-        )
+    .poll(async () =>
+      (await imported(page, "sources")).flatMap((data) =>
+        ((data.sources ?? []) as { id: string }[]).map((source) => source.id)
       )
     )
     .toEqual(["exptech-studio", "earthscope-tw", "backup"])
+  expect(await imported(page, "stations")).toEqual([
+    { history_selection: SELECTION, picker_mode: "map", favourites: [] },
+  ])
   // The catalogue's "pick this time" hook sets the window (and opens the
   // station picker, closed again here).
   await page.evaluate(
@@ -176,42 +207,111 @@ test("a fetch names each source and passes the enabled FDSN sources as fallbacks
   await expect(page.locator("[data-history-stations-popover]")).toBeVisible()
   await page.keyboard.press("Escape")
   await expect(page.locator("[data-history-stations-popover]")).toBeHidden()
+  // D12: the key of the disabled source is not counted.
+  await expect(page.locator("[data-history-stations-trigger]")).toHaveText(
+    "測站 · 2 站"
+  )
   await page.locator("[data-history-fetch]").click()
   const fetches = await page.evaluate(
     () => (window.__QN_ENGINE as MockEngine).historyFetches
   )
   expect(fetches).toHaveLength(1)
+  // Source ids and channels only: no endpoint, filter or fallback list.
   expect(fetches[0].targets).toEqual([
-    {
-      id: "earthscope-tw-fdsn",
-      name: "EarthScope (FDSN)",
-      protocol: "fdsn",
-      endpoint: "https://service.earthscope.org",
-      filter: DEFAULT_TAIWAN_SOURCE.filter,
-      channels: ["TW.NACB.*.*"],
-    },
-    {
-      id: "backup",
-      name: "Backup (FDSN)",
-      protocol: "fdsn",
-      endpoint: "https://fdsn.backup.example",
-      filter: "",
-      channels: ["TW.YULB.*.*"],
-    },
+    { source_id: "earthscope-tw-fdsn", channels: ["TW.NACB.*.*"] },
+    { source_id: "backup", channels: ["TW.YULB.*.*"] },
   ])
-  // Configured order; the disabled ExpTech source is left out.
-  expect(fetches[0].fallbacks).toEqual([
-    {
-      id: "earthscope-tw-fdsn",
-      name: "EarthScope (FDSN)",
-      endpoint: "https://service.earthscope.org",
-    },
-    {
-      id: "backup",
-      name: "Backup (FDSN)",
-      endpoint: "https://fdsn.backup.example",
-    },
+})
+
+const STATION = (sta: string, lat: number) => ({
+  id: { net: "TW", sta },
+  name: sta,
+  lat,
+  lon: 121.3,
+  channels: [{ loc: "", cha: "BHZ" }],
+})
+
+test("the station selection and picker mode are the engine's, for every manual window", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem("qn.history.pickerMode.v2", "list")
+  )
+  await openHistory(page)
+  expect(await imported(page, "stations")).toEqual([
+    { history_selection: SELECTION, picker_mode: "list", favourites: [] },
   ])
+  // The backup archive has two stations in the window.
+  await page.evaluate(
+    (stations) => {
+      const engine = window.__QN_ENGINE as MockEngine
+      const probe = engine.probeHistoryRegion.bind(engine)
+      engine.probeHistoryRegion = async (params) =>
+        (await probe(params)).map((catalog) =>
+          catalog.id === "backup" ? { ...catalog, stations } : catalog
+        )
+    },
+    [STATION("YULB", 23.39), STATION("HUAL", 23.98)]
+  )
+  await pickTime(page, T0, T1)
+  const popover = page.locator("[data-history-stations-popover]")
+  const trigger = page.locator("[data-history-stations-trigger]")
+  await expect(popover).toHaveAttribute("data-picker-mode", "list")
+
+  // C1 (D11): the disabled ExpTech source is not listed.
+  await expect(popover.locator("[data-history-source-group]")).toHaveCount(2)
+  expect(
+    await popover
+      .locator("[data-history-source-group]")
+      .evaluateAll((groups) =>
+        groups.map((g) => g.getAttribute("data-history-source-group"))
+      )
+  ).toEqual(["earthscope-tw-fdsn", "backup"])
+
+  // Each change sends the whole selection to the engine, which echoes it.
+  const yulb = popover.locator(
+    '[data-history-station-item="backup|TW.YULB"] input'
+  )
+  const hual = popover.locator(
+    '[data-history-station-item="backup|TW.HUAL"] input'
+  )
+  await expect(yulb).toBeChecked()
+  await hual.check()
+  await expect
+    .poll(() => stationSets(page))
+    .toEqual([{ history_selection: [...SELECTION, "backup|TW.HUAL"] }])
+  await expect(trigger).toHaveText("測站 · 3 站")
+  await yulb.uncheck()
+  await expect
+    .poll(async () => (await stationSets(page)).at(-1))
+    .toEqual({
+      history_selection: [
+        "earthscope-tw-fdsn|TW.NACB",
+        "exptech-studio-fdsn|TW.SSLB",
+        "backup|TW.HUAL",
+      ],
+    })
+  await expect(trigger).toHaveText("測站 · 2 站")
+
+  // C2: a change from another manual window shows here at once.
+  await page.evaluate(() =>
+    (window.__QN_ENGINE as MockEngine).config({
+      type: "set",
+      section: "stations",
+      patch: { history_selection: ["backup|TW.YULB"] },
+    })
+  )
+  await expect(yulb).toBeChecked()
+  await expect(hual).not.toBeChecked()
+  await expect(trigger).toHaveText("測站 · 1 站")
+
+  // The picker mode is part of the section too.
+  const sent = (await stationSets(page)).length
+  await popover.locator('[data-history-picker-mode="map"]').click()
+  await expect
+    .poll(async () => (await stationSets(page)).slice(sent))
+    .toEqual([{ picker_mode: "map" }])
+  await expect(popover).toHaveAttribute("data-picker-mode", "map")
 })
 
 test("the fallback stage shows while other sources are tried", async ({

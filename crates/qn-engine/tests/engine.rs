@@ -2438,6 +2438,244 @@ fn history_error_carries_the_report_when_no_station_loads() {
     eng.shutdown();
 }
 
+/// An FDSN service that lists `TW|NACB||BHZ` and answers dataselect with
+/// `mseed`.
+fn nacb_archive(mseed: Vec<u8>) -> MockHttp {
+    MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("level=response") {
+            HttpReply::empty(204)
+        } else if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                &format!(
+                    "{STATION_HEADER}\
+TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T00:00:00|\n"
+                ),
+            )
+        } else {
+            HttpReply::bytes(200, "application/vnd.fdsn.mseed", mseed.clone())
+        }
+    }))
+}
+
+fn ask(source_id: &str, channels: &[&Nslc]) -> qn_engine::HistorySourceRequest {
+    qn_engine::HistorySourceRequest {
+        source_id: source_id.into(),
+        channels: channels.iter().map(|n| (*n).clone()).collect(),
+    }
+}
+
+/// P13 (D11, D13): a history fetch names archives by source id. Their
+/// endpoints, protocols, filters and the fallbacks come from one read of
+/// the configured sources; disabled, FDSN-off and removed sources are
+/// refused.
+#[test]
+fn history_targets_resolve_from_config() {
+    use qn_engine::plan_history_fetch;
+
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let now = 1_797_219_000.0_f64;
+    let t0 = now - 600.0;
+    let t1 = now - 300.0;
+    let archive = nacb_archive(common::encode_traces(&[Trace::new(
+        nacb.clone(),
+        t0,
+        20.0,
+        vec![7.0; 200],
+    )]));
+    let moved = nacb_archive(Vec::new());
+    let unused = MockHttp::spawn(Arc::new(|_| HttpReply::empty(204)));
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    let paired = |fdsn: &str| {
+        serde_json::json!({
+            "id": "paired", "name": "Paired", "protocol": "seedlink",
+            "auto_connect": false, "endpoint": "127.0.0.1:1", "fdsn": fdsn,
+            "filter": "TW.*.*.BH?",
+        })
+    };
+    import_sources(
+        &shared,
+        vec![
+            paired(&archive.url),
+            serde_json::json!({
+                "id": "wws", "name": "WWS", "protocol": "winston",
+                "auto_connect": false, "endpoint": "127.0.0.1:1", "filter": "TW.*.*.HH?",
+            }),
+            serde_json::json!({
+                "id": "off", "name": "Off", "protocol": "fdsn", "enabled": false,
+                "auto_connect": false, "endpoint": unused.url,
+            }),
+            serde_json::json!({
+                "id": "sl-only", "name": "SL only", "protocol": "seedlink",
+                "auto_connect": false, "endpoint": "127.0.0.1:1", "fdsn": unused.url,
+                "use_seedlink": true, "use_fdsn": false,
+            }),
+        ],
+    );
+    let sources = shared.config.view().expect("view").sources;
+    let ids: Vec<String> = shared
+        .config
+        .view()
+        .expect("view")
+        .history_sources
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+    assert_eq!(ids, ["paired-fdsn", "wws"], "decision C1");
+
+    // Disabled, FDSN-off, removed, and the disabled built-in: refused.
+    for id in ["off", "sl-only-fdsn", "gone", "earthscope-tw-fdsn"] {
+        let err = plan_history_fetch(
+            &sources,
+            vec![ask("paired-fdsn", &[&nacb]), ask(id, &[&nacb])],
+        )
+        .expect_err(id);
+        assert!(err.ends_with(id), "{err}");
+    }
+
+    let plan = plan_history_fetch(
+        &sources,
+        vec![ask("paired-fdsn", &[&nacb]), ask("wws", &[&nacb])],
+    )
+    .expect("plan");
+    let targets: Vec<(&str, &str, SourceProtocol, &str, &str)> = plan
+        .targets
+        .iter()
+        .map(|t| {
+            (
+                t.id.as_str(),
+                t.name.as_str(),
+                t.protocol,
+                t.endpoint.as_str(),
+                t.filter.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            (
+                "paired-fdsn",
+                "Paired (FDSN)",
+                SourceProtocol::Fdsn,
+                archive.url.as_str(),
+                "TW.*.*.BH?"
+            ),
+            (
+                "wws",
+                "WWS (Winston)",
+                SourceProtocol::Winston,
+                "127.0.0.1:1",
+                "TW.*.*.HH?"
+            ),
+        ]
+    );
+    let fallbacks: Vec<(&str, &str)> = plan
+        .fallbacks
+        .iter()
+        .map(|f| (f.id.as_str(), f.endpoint.as_str()))
+        .collect();
+    assert_eq!(fallbacks, [("paired-fdsn", archive.url.as_str())]);
+
+    // An edit reaches targets and fallbacks together (D13).
+    upsert(&shared, paired(&moved.url));
+    let sources = shared.config.view().expect("view").sources;
+    let plan = plan_history_fetch(&sources, vec![ask("paired-fdsn", &[&nacb])]).expect("plan");
+    assert_eq!(plan.targets[0].endpoint, moved.url);
+    assert_eq!(plan.fallbacks[0].endpoint, moved.url);
+
+    // The resolved fetch reads the configured archive.
+    upsert(&shared, paired(&archive.url));
+    let sources = shared.config.view().expect("view").sources;
+    let plan = plan_history_fetch(&sources, vec![ask("paired-fdsn", &[&nacb])]).expect("plan");
+    let eng = Engine::spawn(test_config(), clock(now));
+    eng.send(plan.command(t0, t1, Vec::new())).unwrap();
+    let view = finished_history(&eng);
+    assert_eq!(view.state, "ready", "{:?}", view.error);
+    assert_eq!(view.channels, std::slice::from_ref(&nacb));
+    assert!(
+        archive
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.body_text().contains("NACB"))
+    );
+    assert!(moved.requests().iter().all(|r| r.method != "POST"));
+    assert!(unused.requests().is_empty());
+    eng.shutdown();
+}
+
+/// P13: the fallbacks are every enabled FDSN source in configured order,
+/// the station's own source included; the fetch never asks that one again.
+/// A SeedLink source's paired FDSN has the same id in both lists.
+#[test]
+fn fallbacks_skip_the_target_source() {
+    use qn_engine::{HistoryOutcome, plan_history_fetch};
+
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let now = 1_797_219_000.0_f64;
+    let t0 = now - 600.0;
+    let t1 = now - 300.0;
+    let empty = MockHttp::spawn(Arc::new(|_| HttpReply::empty(204)));
+    let good = nacb_archive(common::encode_traces(&[Trace::new(
+        nacb.clone(),
+        t0,
+        20.0,
+        vec![7.0; 200],
+    )]));
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_sources(
+        &shared,
+        vec![
+            serde_json::json!({
+                "id": "first", "name": "First", "protocol": "seedlink",
+                "auto_connect": false, "endpoint": "127.0.0.1:1", "fdsn": empty.url,
+            }),
+            serde_json::json!({
+                "id": "second", "name": "Second", "protocol": "fdsn",
+                "auto_connect": false, "endpoint": good.url,
+            }),
+        ],
+    );
+    let sources = shared.config.view().expect("view").sources;
+    let plan = plan_history_fetch(&sources, vec![ask("first-fdsn", &[&nacb])]).expect("plan");
+    let fallback_ids: Vec<&str> = plan.fallbacks.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(fallback_ids, ["first-fdsn", "second"]);
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    eng.send(plan.command(t0, t1, Vec::new())).unwrap();
+    let view = finished_history(&eng);
+    assert_eq!(view.state, "ready", "{:?}", view.error);
+    assert_eq!(view.channels, std::slice::from_ref(&nacb));
+    let report = view.report.expect("report");
+    assert_eq!(
+        (report.loaded, report.via_fallback, report.missing),
+        (1, 1, 0)
+    );
+    let steps: Vec<(&str, HistoryOutcome)> = report.stations[0]
+        .attempts
+        .iter()
+        .map(|a| (a.source_id.as_str(), a.outcome))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("first-fdsn", HistoryOutcome::NoData),
+            ("second", HistoryOutcome::Ok),
+        ]
+    );
+    assert_eq!(
+        report.stations[0].loaded_from.as_deref(),
+        Some("Second (FDSN)")
+    );
+    let asked = empty
+        .requests()
+        .iter()
+        .filter(|r| r.method == "POST" && r.body_text().contains("NACB"))
+        .count();
+    assert_eq!(asked, 1, "the chosen source is asked once");
+    eng.shutdown();
+}
+
 #[test]
 fn startup_subscribe_survives_async_seedlink_discovery_and_fetches_station_coords() {
     const XML: &str = r#"<?xml version="1.0"?>

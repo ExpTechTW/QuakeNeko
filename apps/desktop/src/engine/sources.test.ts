@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest"
 
 import { BUILTIN_SOURCES } from "./client.ts"
 import {
-  historyFallbacksOf,
   historySourcesOf,
   normalizeSource,
   reorderEnabledSources,
@@ -54,17 +53,10 @@ describe("sources config", () => {
     ])
   })
 
-  it("lists enabled FDSN sources in configured order as history fallbacks", () => {
+  it("lists only enabled sources with an archive, as the engine does (C1)", () => {
     const base = DEFAULT_TAIWAN_SOURCE
     const list: DataSourceConfig[] = [
-      { ...DEFAULT_EXPTECH_SOURCE },
-      {
-        ...base,
-        id: "off",
-        name: "Off",
-        enabled: false,
-        fdsn: "https://off.example",
-      },
+      { ...DEFAULT_EXPTECH_SOURCE, enabled: false },
       {
         ...base,
         id: "sl-only",
@@ -77,16 +69,9 @@ describe("sources config", () => {
         id: "geofon",
         name: "GEOFON",
         protocol: "fdsn",
-        endpoint: " https://geofon.example/ ",
+        endpoint: "https://geofon.example",
         fdsn: "",
         use_seedlink: false,
-      },
-      { ...base },
-      // Same FDSN as EarthScope with a trailing slash: kept once.
-      {
-        ...base,
-        id: "earthscope-copy",
-        fdsn: "https://SERVICE.earthscope.org/",
       },
       {
         ...base,
@@ -98,29 +83,29 @@ describe("sources config", () => {
         use_seedlink: false,
         use_fdsn: false,
       },
+      {
+        ...base,
+        id: "ws-off",
+        name: "Winston off",
+        protocol: "winston",
+        endpoint: "127.0.0.1:16023",
+        enabled: false,
+      },
     ]
-    expect(historyFallbacksOf(list)).toEqual([
-      {
-        id: "exptech-studio-fdsn",
-        name: "ExpTech Studio (FDSN)",
-        endpoint: "https://fdsn.exptech.dev",
-      },
-      {
-        id: "geofon",
-        name: "GEOFON (FDSN)",
-        endpoint: "https://geofon.example/",
-      },
+    expect(historySourcesOf(list).map((h) => h.id)).toEqual(["geofon", "ws"])
+    // Nothing to list: the built-in EarthScope archive, under the id its
+    // history keys use.
+    expect(
+      historySourcesOf(list.map((s) => ({ ...s, enabled: false })))
+    ).toEqual([
       {
         id: "earthscope-tw-fdsn",
         name: "EarthScope (FDSN)",
+        protocol: "fdsn",
         endpoint: "https://service.earthscope.org",
+        filter: DEFAULT_TAIWAN_SOURCE.filter,
       },
     ])
-    // The ids match the history picker's, so a station's chosen source is
-    // recognised in the fallback list.
-    const pickerIds = historySourcesOf(list).map((h) => h.id)
-    expect(pickerIds).toContain("exptech-studio-fdsn")
-    expect(pickerIds).toContain("earthscope-tw-fdsn")
   })
 
   it("toggles SeedLink/FDSN independently without ever turning both off", () => {

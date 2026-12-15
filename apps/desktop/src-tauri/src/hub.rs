@@ -5,10 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use qn_engine::{
-    DataSourceConfig, EngineCommand, HistoryFallbackSource, HistoryFetchTarget, SharedState,
-    SourceProtocol,
-};
+use qn_engine::{DataSourceConfig, EngineCommand, HistorySourceRequest, SharedState};
 
 use crate::intents::MonitorCommand;
 use crate::lock;
@@ -239,30 +236,18 @@ impl ShellHub {
         shell.load_mseed(paths, append, fallback)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A history fetch in window `label`'s engine, of archives named by
+    /// source id (see [`Shell::fetch_history`]).
     pub(crate) fn fetch_history(
         &self,
         label: &str,
-        fdsn_url: Option<String>,
-        protocol: Option<SourceProtocol>,
-        filter: Option<String>,
         t0: f64,
         t1: f64,
-        targets: Vec<HistoryFetchTarget>,
-        fallback_sources: Vec<HistoryFallbackSource>,
+        requests: Vec<HistorySourceRequest>,
     ) -> Result<(), String> {
         let shell = self.shell_for(label)?;
         let fallback = self.live.stations_snapshot();
-        shell.fetch_history(
-            fdsn_url,
-            protocol,
-            filter,
-            t0,
-            t1,
-            targets,
-            fallback_sources,
-            fallback,
-        )
+        shell.fetch_history(t0, t1, requests, fallback)
     }
 
     pub(crate) fn shutdown_all(&self) {
@@ -915,6 +900,86 @@ mod tests {
             serde_json::to_value(&view.stations).expect("json")["picker_mode"],
             json!("list")
         );
+        hub.shutdown_all();
+    }
+
+    /// P13 (C2, D12): the history selection is app-wide. A manual window
+    /// sets it and every window gets it; removing a source drops its keys
+    /// everywhere, and a fetch that still names the source is refused
+    /// before it reaches an engine.
+    #[test]
+    fn removed_source_prunes_selection() {
+        let hub = smoke_hub();
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        let (main_page, main_rx) = page_channel();
+        let (file_page, file_rx) = page_channel();
+        hub.live
+            .subscribe_events("main", main_page)
+            .expect("main subscribes");
+        file.subscribe_events(&label, file_page)
+            .expect("manual subscribes");
+
+        // Nothing listens on the source's port: nothing leaves the machine.
+        let local = json!({
+            "id": "local",
+            "name": "Local",
+            "protocol": "fdsn",
+            "auto_connect": false,
+            "endpoint": format!("http://127.0.0.1:{}", closed_port()),
+        });
+        let view = run(
+            &hub.live,
+            "main",
+            ConfigCommand::SourceUpsert { source: local },
+        )
+        .expect("upsert");
+        assert!(view.history_sources.iter().any(|h| h.id == "local"));
+
+        let chosen = json!(["local|TW.NACB", "earthscope-tw-fdsn|TW.SSLB"]);
+        let view = run(
+            &hub.live,
+            &label,
+            set("stations", json!({ "history_selection": chosen })),
+        )
+        .expect("set stations");
+        for rx in [&main_rx, &file_rx] {
+            let (config, _) = config_until(rx, view.revision);
+            assert_eq!(config["stations"]["history_selection"], chosen);
+        }
+
+        let view = run(
+            &hub.live,
+            "main",
+            ConfigCommand::SourceRemove { id: "local".into() },
+        )
+        .expect("remove");
+        assert_eq!(
+            view.stations.history_selection,
+            ["earthscope-tw-fdsn|TW.SSLB"]
+        );
+        assert!(view.history_sources.iter().all(|h| h.id != "local"));
+        for rx in [&main_rx, &file_rx] {
+            let (config, _) = config_until(rx, view.revision);
+            assert_eq!(
+                config["stations"]["history_selection"],
+                json!(["earthscope-tw-fdsn|TW.SSLB"])
+            );
+        }
+
+        let nacb = Nslc::parse("TW.NACB.*.*").expect("code");
+        let err = hub
+            .fetch_history(
+                &label,
+                1_700_000_000.0,
+                1_700_000_600.0,
+                vec![HistorySourceRequest {
+                    source_id: "local".into(),
+                    channels: vec![nacb],
+                }],
+            )
+            .expect_err("the source is gone");
+        assert!(err.ends_with("local"), "{err}");
+        assert!(lock(&file.history_notice).is_none(), "nothing was fetched");
         hub.shutdown_all();
     }
 

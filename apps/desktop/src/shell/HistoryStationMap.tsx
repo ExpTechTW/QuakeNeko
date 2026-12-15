@@ -318,7 +318,7 @@ export function HistoryStationMap({
         probeTimerRef.current = null
         void engine
           .probeHistoryRegion({
-            sources: [...srcs],
+            sourceIds: srcs.map((s) => s.id),
             minLat,
             maxLat,
             minLon,

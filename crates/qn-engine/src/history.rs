@@ -19,7 +19,7 @@ const MAX_DETAIL_CHARS: usize = 160;
 /// Stations named in one log line before the rest are counted.
 const LOG_STATIONS: usize = 8;
 
-/// Another configured FDSN source the engine may try, in the page's order,
+/// Another configured FDSN source the engine may try, in configured order,
 /// for stations their chosen source could not serve.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryFallbackSource {
@@ -442,7 +442,7 @@ impl Ledger {
     }
 
     /// The next fallback round: every station still without samples goes
-    /// to the first source in `fallbacks` (page order) it has not tried.
+    /// to the first source in `fallbacks` (configured order) it has not tried.
     /// Pairs of (index into `fallbacks`, stations), by index.
     pub(crate) fn plan_round(
         &self,

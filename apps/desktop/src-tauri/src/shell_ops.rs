@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use qn_engine::{
-    DataSourceConfig, EngineCommand, HelicorderSpec, HistoryFallbackSource, HistoryFetchTarget,
-    SourceProtocol, ViewportSpec,
+    DataSourceConfig, EngineCommand, HelicorderSpec, HistorySourceRequest, ViewportSpec,
+    plan_history_fetch,
 };
 
 use crate::intents::{EventCommand, MonitorCommand, monitor_to_engine, to_engine};
@@ -210,29 +210,25 @@ impl Shell {
         Ok(count)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A history fetch of archives named by source id. The endpoints,
+    /// protocols, filters and fallbacks all come from one read of the
+    /// configured sources (docs/STATE.md P13, D13). Refused when a source
+    /// is not an enabled history source or nothing is selected.
     pub(crate) fn fetch_history(
         &self,
-        fdsn_url: Option<String>,
-        protocol: Option<SourceProtocol>,
-        filter: Option<String>,
         t0: f64,
         t1: f64,
-        targets: Vec<HistoryFetchTarget>,
-        fallback_sources: Vec<HistoryFallbackSource>,
+        requests: Vec<HistorySourceRequest>,
         fallback_stations: Vec<qn_core::Station>,
     ) -> Result<(), String> {
-        self.send(EngineCommand::FetchHistory {
-            fdsn_url,
-            protocol,
-            filter,
-            t0,
-            t1,
-            channels: Vec::new(),
-            targets,
-            fallback_sources,
-            fallback_stations,
-        })
+        let sources = self
+            .shared
+            .config
+            .view()
+            .map_err(|err| err.to_string())?
+            .sources;
+        let plan = plan_history_fetch(&sources, requests)?;
+        self.send(plan.command(t0, t1, fallback_stations))
     }
 
     /// Trims `host` and rejects an empty result or one that still contains

@@ -8,7 +8,6 @@ import { historySourcesOf } from "./sources.ts"
 import type {
   DataSourceConfig,
   HistorySourceOption,
-  SourceProtocol,
   SourceStatusView,
   SourceTestResult,
 } from "./sources.ts"
@@ -39,37 +38,21 @@ export interface GlobalStationEntry {
   end_year: number | null
 }
 
+/**
+ * The channels a history fetch asks one archive for, by the id
+ * `ConfigView.history_sources` lists it under. The engine resolves the
+ * endpoint, protocol, filter and the fallback sources from its settings
+ * (docs/STATE.md P13).
+ */
 export interface HistoryFetchTarget {
-  /** The page's source id (`earthscope-tw-fdsn`), for the report and logs. */
-  id?: string
-  /** The source's display name, for the report. */
-  name?: string
-  protocol: SourceProtocol
-  endpoint: string
-  filter?: string
+  source_id: string
+  /** `NET.STA.LOC.CHA`; `NET.STA.*.*` picks a whole station. */
   channels: string[]
 }
 
-/**
- * Another enabled FDSN source, in the page's order, that the engine tries
- * for stations their chosen source gave no samples.
- */
-export interface HistoryFallbackSource {
-  id: string
-  name: string
-  endpoint: string
-}
-
-export interface HistoryFetchOptions {
-  fdsnUrl?: string
-  protocol?: SourceProtocol
-  filter?: string
-  targets?: HistoryFetchTarget[]
-  fallbacks?: HistoryFallbackSource[]
-}
-
 export interface HistoryRegionProbeParams {
-  sources: HistorySourceOption[]
+  /** Ids of `ConfigView.history_sources`; the engine skips any other. */
+  sourceIds: string[]
   minLat: number
   maxLat: number
   minLon: number
@@ -1526,10 +1509,11 @@ export interface EngineClient {
     query: string,
     limit?: number
   ): Promise<GlobalStationEntry[]>
+  /** Refused when a target names no enabled history source. */
   fetchHistory(
     t0: number,
     t1: number,
-    opts?: string | HistoryFetchOptions
+    targets: HistoryFetchTarget[]
   ): Promise<void>
   pickMseedFiles(append?: boolean): Promise<number>
   importMseedPaths(paths: string[], append?: boolean): Promise<number>
@@ -1775,7 +1759,7 @@ export class TauriEngine implements EngineClient {
     params: HistoryRegionProbeParams
   ): Promise<HistorySourceCatalog[]> {
     return invoke<HistorySourceCatalog[]>("probe_history_region", {
-      sources: params.sources,
+      sourceIds: params.sourceIds,
       minLat: params.minLat,
       maxLat: params.maxLat,
       minLon: params.minLon,
@@ -1799,18 +1783,9 @@ export class TauriEngine implements EngineClient {
   fetchHistory(
     t0: number,
     t1: number,
-    opts?: string | HistoryFetchOptions
+    targets: HistoryFetchTarget[]
   ): Promise<void> {
-    const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
-    return invoke("fetch_history", {
-      t0,
-      t1,
-      fdsnUrl: resolved.fdsnUrl ?? null,
-      protocol: resolved.protocol ?? null,
-      filter: resolved.filter ?? null,
-      targets: resolved.targets ?? null,
-      fallbacks: resolved.fallbacks ?? null,
-    })
+    return invoke("fetch_history", { t0, t1, targets })
   }
 
   pickMseedFiles(append = false): Promise<number> {
@@ -1847,11 +1822,7 @@ export class MockEngine implements EngineClient {
   readonly historyFetches: {
     t0: number
     t1: number
-    fdsnUrl?: string
-    protocol?: SourceProtocol
-    filter?: string
-    targets?: HistoryFetchTarget[]
-    fallbacks?: HistoryFallbackSource[]
+    targets: HistoryFetchTarget[]
   }[] = []
   readonly connectedSources: DataSourceConfig[][] = []
   readonly testedSources: DataSourceConfig[] = []
@@ -2338,11 +2309,15 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
+  /** Finds no station in any listed source; unlisted ids are skipped, as the engine does. */
   probeHistoryRegion(
     params: HistoryRegionProbeParams
   ): Promise<HistorySourceCatalog[]> {
+    const listed = new Set(this.configView.history_sources.map((s) => s.id))
     return Promise.resolve(
-      params.sources.map((s) => ({ id: s.id, stations: [], error: null }))
+      [...new Set(params.sourceIds)]
+        .filter((id) => listed.has(id))
+        .map((id) => ({ id, stations: [], error: null }))
     )
   }
 
@@ -2365,22 +2340,25 @@ export class MockEngine implements EngineClient {
     )
   }
 
+  /** Records the fetch; refused, as by the engine, when a target names no listed source. */
   fetchHistory(
     t0: number,
     t1: number,
-    opts?: string | HistoryFetchOptions
+    targets: HistoryFetchTarget[]
   ): Promise<void> {
-    const resolved = typeof opts === "string" ? { fdsnUrl: opts } : (opts ?? {})
-    this.historyFetches.push({
-      t0,
-      t1,
-      fdsnUrl: resolved.fdsnUrl,
-      protocol: resolved.protocol,
-      filter: resolved.filter,
-      targets: resolved.targets,
-      fallbacks: resolved.fallbacks,
-    })
-    return Promise.resolve()
+    this.historyFetches.push({ t0, t1, targets })
+    const listed = new Set(this.configView.history_sources.map((s) => s.id))
+    const unknown = targets
+      .filter((target) => target.channels.length > 0)
+      .map((target) => target.source_id)
+      .filter((id) => !listed.has(id))
+    return unknown.length > 0
+      ? Promise.reject(
+          new Error(
+            `not an enabled history source in the settings: ${unknown.join(", ")}`
+          )
+        )
+      : Promise.resolve()
   }
 
   connectSources(

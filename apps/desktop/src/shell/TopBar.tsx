@@ -33,7 +33,6 @@ import type {
 import { stationId, stationNslcs } from "@/engine/nslc.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import {
-  historyFallbacksOf,
   protocolLabel,
   type HistorySourceOption,
   type SourceStatusView,
@@ -48,8 +47,9 @@ import { historyProgressDisplay } from "@/shell/job.ts"
 import { monitorActive } from "@/monitor/format.ts"
 import {
   configActions,
-  useConfig,
+  useConfigState,
   useHistorySources,
+  useSection,
   useSourceRows,
 } from "@/state/config.ts"
 import { formatBinding, useKeybindings } from "@/state/keybindings.ts"
@@ -986,33 +986,32 @@ function ManualSourceBar() {
   )
 }
 
-const HISTORY_SELECTION_KEY = "qn.history.selection.v1"
-
-function readHistorySelection(): string[] | null {
-  try {
-    const raw = localStorage.getItem(HISTORY_SELECTION_KEY)
-    if (!raw) {
-      return null
-    }
-    const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed)
-      ? parsed.filter((v): v is string => typeof v === "string")
-      : null
-  } catch {
-    return null
-  }
-}
-
-function writeHistorySelection(keys: string[]): void {
-  try {
-    localStorage.setItem(HISTORY_SELECTION_KEY, JSON.stringify(keys))
-  } catch {
-    // Ignore storage quota / private-mode errors.
-  }
-}
-
 function historyStationKey(sourceId: string, st: Station): string {
   return `${sourceId}|${stationId(st)}`
+}
+
+/** The source id of a `<source id>|<NET.STA>` history key. */
+function historyKeySource(key: string): string {
+  const bar = key.indexOf("|")
+  return bar < 0 ? "" : key.slice(0, bar)
+}
+
+/**
+ * The selected keys whose source History lists. Keys of a disabled source
+ * stay selected for when it is enabled again, but are neither counted nor
+ * fetched (docs/STATE.md D12).
+ */
+function listedHistoryKeys(
+  sources: readonly HistorySourceOption[],
+  selected: ReadonlySet<string>
+): Set<string> {
+  const ids = new Set(sources.map((src) => src.id))
+  return new Set([...selected].filter((key) => ids.has(historyKeySource(key))))
+}
+
+/** A fetch the engine refused, such as one naming a source just disabled. */
+function reportFetchError(error: unknown): void {
+  reportToEngine("error", `fetchHistory: ${String(error)}`)
 }
 
 function buildHistoryTargets(
@@ -1061,14 +1060,7 @@ function buildHistoryTargets(
       }
     }
     if (channels.length > 0) {
-      targets.push({
-        id: src.id,
-        name: src.name,
-        protocol: src.protocol,
-        endpoint: src.endpoint,
-        filter: src.filter,
-        channels,
-      })
+      targets.push({ source_id: src.id, channels })
     }
   }
   return targets
@@ -1092,31 +1084,31 @@ function HistoryQueryBar({
   const engine = useEngine()
   const now = useEngineNow()
   const history = useSessionSelector((state) => state.history)
-  // The engine's lists (decision C1); P13 moves the fallbacks into the engine.
+  // The engine lists the archives (decision C1) and keeps the selection and
+  // picker mode app-wide (decision C2, the `stations` section). A fetch
+  // names archives by id; the engine resolves them and the fallbacks.
   const historySources = useHistorySources()
-  const configuredSources = useConfig((view) => view.sources)
+  const stations = useSection("stations")
+  // The selection is the engine's once this page's import of the old keys
+  // is in (docs/STATE.md 3.4).
+  const stationsReady = useConfigState(
+    (state) => state.ready && !state.view.legacy_pending.includes("stations")
+  )
+  const selectedKeys = useMemo(
+    () => new Set(stations.history_selection),
+    [stations.history_selection]
+  )
+  const pickerMode = stations.picker_mode
   const [availableCatalogs, setAvailableCatalogs] = useState<
     Map<string, HistorySourceCatalog>
   >(() => new Map())
   const [listProbing, setListProbing] = useState(false)
   const [probeRefreshToken, setProbeRefreshToken] = useState(0)
   const [pickerOpen, setPickerOpen] = useState(false)
-  const [pickerMode, setPickerMode] = useState<"list" | "map">(() => {
-    try {
-      return localStorage.getItem("qn.history.pickerMode.v2") === "list"
-        ? "list"
-        : "map"
-    } catch {
-      return "map"
-    }
-  })
   const [search, setSearch] = useState("")
   const [searchJumpTargets, setSearchJumpTargets] = useState<
     GlobalStationEntry[]
   >([])
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
-    () => new Set(readHistorySelection() ?? [])
-  )
   const [spanS, setSpanS] = useState<number>(() => {
     if (initialT0 !== null && initialT1 !== null) {
       const diff = Math.round(initialT1 - initialT0)
@@ -1254,7 +1246,7 @@ function HistoryQueryBar({
     setListProbing(true)
     void engine
       .probeHistoryRegion({
-        sources: historySources,
+        sourceIds: historySources.map((src) => src.id),
         minLat: 19.0,
         maxLat: 27.5,
         minLon: 118.0,
@@ -1292,8 +1284,14 @@ function HistoryQueryBar({
 
   // Auto-fetch once when opened from Auto/Helicorder mode with a specific [t0, t1] window,
   // but ONLY if at least one station is selected; otherwise open the station picker first.
+  // Waits for the engine's selection.
   useEffect(() => {
-    if (autoFetched.current || initialT0 === null || initialT1 === null) {
+    if (
+      autoFetched.current ||
+      initialT0 === null ||
+      initialT1 === null ||
+      !stationsReady
+    ) {
       return
     }
     autoFetched.current = true
@@ -1302,13 +1300,10 @@ function HistoryQueryBar({
       availableCatalogs,
       selectedKeys
     )
-    if (selectedKeys.size > 0 && chosenTargets.length > 0) {
+    if (chosenTargets.length > 0) {
       void engine
-        .fetchHistory(initialT0, initialT1, {
-          targets: chosenTargets,
-          fallbacks: historyFallbacksOf(configuredSources),
-        })
-        .catch(() => {})
+        .fetchHistory(initialT0, initialT1, chosenTargets)
+        .catch(reportFetchError)
     } else {
       setPickerOpen(true)
     }
@@ -1319,6 +1314,7 @@ function HistoryQueryBar({
     initialT0,
     initialT1,
     selectedKeys,
+    stationsReady,
   ])
 
   useEffect(() => {
@@ -1333,9 +1329,16 @@ function HistoryQueryBar({
     }
   }, [history?.t0, history?.t1])
 
+  function updateStations(patch: Record<string, unknown>) {
+    void configActions(engine)
+      .set("stations", patch)
+      .catch((error: unknown) => {
+        reportToEngine("error", `history selection: ${String(error)}`)
+      })
+  }
+
   function updateSelection(next: Set<string>) {
-    setSelectedKeys(next)
-    writeHistorySelection([...next])
+    updateStations({ history_selection: [...next] })
   }
 
   function toggleStation(key: string) {
@@ -1392,11 +1395,8 @@ function HistoryQueryBar({
   }
 
   function switchPickerMode(next: "list" | "map") {
-    setPickerMode(next)
-    try {
-      localStorage.setItem("qn.history.pickerMode.v2", next)
-    } catch {
-      // Ignore storage errors.
+    if (next !== pickerMode) {
+      updateStations({ picker_mode: next })
     }
   }
 
@@ -1405,7 +1405,10 @@ function HistoryQueryBar({
     availableCatalogs,
     selectedKeys
   )
-  const selectedStationCount = selectedKeys.size
+  const selectedStationCount = listedHistoryKeys(
+    historySources,
+    selectedKeys
+  ).size
   const selectedSourceCount = targets.length
 
   function submit() {
@@ -1423,16 +1426,11 @@ function HistoryQueryBar({
       availableCatalogs,
       selectedKeys
     )
-    if (selectedKeys.size === 0 || chosenTargets.length === 0) {
+    if (chosenTargets.length === 0) {
       setPickerOpen(true)
       return
     }
-    void engine
-      .fetchHistory(t0, t1, {
-        targets: chosenTargets,
-        fallbacks: historyFallbacksOf(configuredSources),
-      })
-      .catch(() => undefined)
+    void engine.fetchHistory(t0, t1, chosenTargets).catch(reportFetchError)
   }
 
   const query = search.trim().toLowerCase()

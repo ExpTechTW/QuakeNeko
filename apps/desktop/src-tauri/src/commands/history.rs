@@ -1,52 +1,42 @@
 //! History queries: region probes, global station search and archive fetches.
+//! The page names archives by source id; the engine resolves them from the
+//! settings (docs/STATE.md P13).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use qn_core::Nslc;
 use qn_engine::{
-    HistoryFallbackSource, HistoryFetchTarget, HistorySourceCatalog, HistorySourceQuery,
-    SourceProtocol, probe_history_region as engine_probe_history_region,
+    HistorySourceCatalog, HistorySourceRequest, history_queries,
+    probe_history_region as engine_probe_history_region,
 };
 use serde::Deserialize;
 
 use crate::hub::ShellHub;
 
+/// One `targets` entry of `fetch_history`: an archive by source id and the
+/// channels picked from it.
 #[derive(Deserialize)]
 pub(crate) struct HistoryTargetInput {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    protocol: SourceProtocol,
-    endpoint: String,
-    #[serde(default)]
-    filter: String,
+    source_id: String,
     #[serde(default)]
     channels: Vec<String>,
 }
 
-fn parse_history_targets(
-    raw: Option<Vec<HistoryTargetInput>>,
-) -> Result<Vec<HistoryFetchTarget>, String> {
-    let Some(list) = raw else {
-        return Ok(Vec::new());
-    };
+/// The requests of `targets`; refused on the first channel that is not
+/// `NET.STA.LOC.CHA`.
+pub(crate) fn parse_history_targets(
+    list: Vec<HistoryTargetInput>,
+) -> Result<Vec<HistorySourceRequest>, String> {
     let mut out = Vec::with_capacity(list.len());
     for item in list {
-        let mut parsed = Vec::with_capacity(item.channels.len());
+        let mut channels = Vec::with_capacity(item.channels.len());
         for ch in item.channels {
-            let n = Nslc::parse(&ch).ok_or_else(|| format!("invalid channel NSLC '{ch}'"))?;
-            parsed.push(n);
+            channels.push(Nslc::parse(&ch).ok_or_else(|| format!("invalid channel NSLC '{ch}'"))?);
         }
-        out.push(HistoryFetchTarget {
-            id: item.id,
-            name: item.name,
-            protocol: item.protocol,
-            endpoint: item.endpoint,
-            filter: item.filter,
-            channels: parsed,
+        out.push(HistorySourceRequest {
+            source_id: item.source_id,
+            channels,
         });
     }
     Ok(out)
@@ -55,7 +45,8 @@ fn parse_history_targets(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn probe_history_region(
-    sources: Vec<HistorySourceQuery>,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    source_ids: Vec<String>,
     min_lat: f64,
     max_lat: f64,
     min_lon: f64,
@@ -63,9 +54,16 @@ pub(crate) async fn probe_history_region(
     t0: f64,
     t1: f64,
 ) -> Result<Vec<HistorySourceCatalog>, String> {
+    let sources = hub
+        .shared
+        .config
+        .view()
+        .map_err(|err| err.to_string())?
+        .sources;
+    let queries = history_queries(&sources, &source_ids);
     tauri::async_runtime::spawn_blocking(move || {
         engine_probe_history_region(
-            &sources,
+            &queries,
             min_lat,
             max_lat,
             min_lon,
@@ -91,27 +89,12 @@ pub(crate) async fn search_global_stations(
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fetch_history(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
     t0: f64,
     t1: f64,
-    fdsn_url: Option<String>,
-    protocol: Option<SourceProtocol>,
-    filter: Option<String>,
-    targets: Option<Vec<HistoryTargetInput>>,
-    fallbacks: Option<Vec<HistoryFallbackSource>>,
+    targets: Vec<HistoryTargetInput>,
 ) -> Result<(), String> {
-    let parsed_targets = parse_history_targets(targets)?;
-    hub.fetch_history(
-        window.label(),
-        fdsn_url,
-        protocol,
-        filter,
-        t0,
-        t1,
-        parsed_targets,
-        fallbacks.unwrap_or_default(),
-    )
+    hub.fetch_history(window.label(), t0, t1, parse_history_targets(targets)?)
 }
