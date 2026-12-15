@@ -5,8 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use qn_engine::{EngineCommand, HistoryFallbackSource, HistoryFetchTarget, SourceProtocol};
+use qn_engine::{
+    DataSourceConfig, EngineCommand, HistoryFallbackSource, HistoryFetchTarget, SourceProtocol,
+};
 
+use crate::intents::MonitorCommand;
 use crate::lock;
 use crate::modes::Mode;
 use crate::notice::{HELICORDER_VIEWPORT, spawn_forwarder};
@@ -141,6 +144,47 @@ impl ShellHub {
             .ok_or_else(|| format!("unknown window {label}"))
     }
 
+    /// The live shell: the streaming engine, the auto monitor and the NTP clock.
+    pub(crate) fn live(&self) -> Arc<Shell> {
+        Arc::clone(&self.live)
+    }
+
+    /// The live shell, for a command from window `caller` that changes
+    /// app-wide state: sources, the auto monitor, the NTP server. These reach
+    /// the live engine whichever window sends them (STATE.md D1-D3); a manual
+    /// window's engine is offline and has no clock. `caller` must still be a
+    /// known window.
+    fn live_for(&self, caller: &str) -> Result<Arc<Shell>, String> {
+        let _ = self.shell_for(caller)?;
+        Ok(self.live())
+    }
+
+    pub(crate) fn connect_sources(
+        &self,
+        caller: &str,
+        sources: Vec<DataSourceConfig>,
+        refresh: bool,
+    ) -> Result<(), String> {
+        self.live_for(caller)?.connect_sources(sources, refresh)
+    }
+
+    pub(crate) fn refresh_source_fdsn(&self, caller: &str, id: String) -> Result<(), String> {
+        self.live_for(caller)?.refresh_source_fdsn(id)
+    }
+
+    pub(crate) fn disconnect(&self, caller: &str) -> Result<(), String> {
+        self.live_for(caller)?.disconnect()
+    }
+
+    pub(crate) fn set_ntp_server(&self, caller: &str, host: &str) -> Result<(), String> {
+        self.live_for(caller)?.set_ntp_server(host)
+    }
+
+    /// `monitor_replay` stays bridge-only: the windowed app gets an error.
+    pub(crate) fn monitor_command(&self, caller: &str, cmd: MonitorCommand) -> Result<(), String> {
+        self.live_for(caller)?.monitor_command(cmd, false)
+    }
+
     pub(crate) fn create_manual_shell(&self) -> Result<(String, Arc<Shell>), String> {
         let seq = self.next_file.fetch_add(1, Ordering::SeqCst);
         let label = format!("manual-{seq}");
@@ -209,6 +253,19 @@ impl ShellHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use qn_core::Nslc;
+    use qn_engine::{LinkPhase, MonitorSettings};
+    use qn_net::NetClock;
+    use serde_json::{Value, json};
+
+    use crate::notice::ntp_json;
+    use crate::notice::tests::{NtpProbe, shell_with};
 
     #[test]
     fn shell_hub_isolates_live_and_file_windows() {
@@ -231,6 +288,156 @@ mod tests {
         assert!(hub.shell_for("manual-1").is_err());
         assert!(hub.shell_for("manual-2").is_ok());
         assert!(hub.shell_for("main").is_ok());
+
+        hub.shutdown_all();
+    }
+
+    /// Answers every HTTP request with 204 (FDSN's "no data") and counts the
+    /// station-service queries, so the test never leaves the machine.
+    fn fdsn_stub() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind FDSN stub");
+        let url = format!("http://{}", listener.local_addr().expect("stub address"));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&queries);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if String::from_utf8_lossy(&buf[..n]).contains("/fdsnws/station/") {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        (url, queries)
+    }
+
+    /// A local port with nothing listening: the SeedLink link fails at once.
+    fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("address").port()
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "timed out waiting for {what}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn monitor_field(shell: &Shell, field: &str) -> Value {
+        lock(&shell.monitor_notice)
+            .as_ref()
+            .map_or(Value::Null, |notice| notice["monitor"][field].clone())
+    }
+
+    #[test]
+    fn file_windows_send_source_monitor_and_ntp_commands_to_the_live_shell() {
+        let first = NtpProbe::spawn();
+        let second = NtpProbe::spawn();
+        let handle = NetClock::spawn(first.addr.clone(), Duration::from_secs(3_600));
+        let clock = Arc::clone(&handle.clock);
+        let live = Arc::new(shell_with(Mode::Normal, Some(handle)));
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, None, None);
+        let (from, manual) = hub.create_manual_shell().expect("manual starts");
+        assert_eq!(from, "manual-1");
+
+        let (fdsn, station_queries) = fdsn_stub();
+        let mut streams: Vec<Nslc> = ["TW.P1T..HHZ", "TW.P1T..HHN", "TW.P1T..HHE"]
+            .iter()
+            .map(|code| Nslc::parse(code).expect("channel code"))
+            .collect();
+        streams.sort();
+        let source: DataSourceConfig = serde_json::from_value(json!({
+            "id": "p1",
+            "name": "P1 local",
+            "protocol": "seedlink",
+            "endpoint": format!("127.0.0.1:{}", closed_port()),
+            "fdsn": fdsn,
+            "streams": streams,
+        }))
+        .expect("source config");
+
+        // Sources → Apply.
+        hub.connect_sources(&from, vec![source], false)
+            .expect("connect_sources");
+        let now = hub.live().engine.inspect().expect("live inspect");
+        assert_eq!(now.source, "P1 local");
+        assert_eq!(now.subscribed, streams);
+
+        // Monitor settings: excluding TW.P1T empties the live monitor.
+        wait_for("the live monitor to count TW.P1T", || {
+            monitor_field(&hub.live, "stations_total") == json!(1)
+        });
+        let settings = MonitorSettings {
+            exclude: vec!["TW.P1T".into()],
+            ..MonitorSettings::default()
+        };
+        hub.monitor_command(&from, MonitorCommand::Configure(settings))
+            .expect("monitor_configure");
+        wait_for("the live monitor to drop TW.P1T", || {
+            monitor_field(&hub.live, "stations_total") == json!(0)
+        });
+        hub.monitor_command(&from, MonitorCommand::Start)
+            .expect("monitor_start");
+        wait_for("the live monitor to start", || {
+            !matches!(
+                monitor_field(&hub.live, "state").as_str(),
+                Some("stopped") | None
+            )
+        });
+        hub.monitor_command(&from, MonitorCommand::Stop)
+            .expect("monitor_stop");
+        wait_for("the live monitor to stop", || {
+            monitor_field(&hub.live, "state") == json!("stopped")
+        });
+        let replay = MonitorCommand::Replay {
+            t0: 100.0,
+            t1: 760.0,
+            speed: 20.0,
+        };
+        assert!(hub.monitor_command(&from, replay).is_err());
+
+        // Refreshing a source's FDSN metadata queries the live source again.
+        wait_for("the live source's station query", || {
+            station_queries.load(Ordering::SeqCst) >= 1
+        });
+        let before = station_queries.load(Ordering::SeqCst);
+        hub.refresh_source_fdsn(&from, "p1".into())
+            .expect("refresh_source_fdsn");
+        wait_for("the refreshed station query", || {
+            station_queries.load(Ordering::SeqCst) > before
+        });
+
+        // NTP: the live clock switches; the manual shell has none.
+        hub.set_ntp_server(&from, &second.addr)
+            .expect("set_ntp_server");
+        assert_eq!(clock.status().server, second.addr);
+        assert_eq!(ntp_json(&manual)["server"], json!(""));
+
+        // Disconnect.
+        hub.disconnect(&from).expect("disconnect");
+        let now = hub.live().engine.inspect().expect("live inspect");
+        assert_eq!(now.source, "");
+        assert_eq!(now.phase, LinkPhase::Disconnected);
+        assert!(now.subscribed.is_empty());
+
+        // None of it reached the manual engine.
+        let untouched = manual.engine.inspect().expect("manual inspect");
+        assert_eq!(untouched.source, "");
+        assert!(untouched.subscribed.is_empty());
+        assert!(
+            lock(&manual.monitor_notice).is_none(),
+            "a monitor command reached the manual engine"
+        );
 
         hub.shutdown_all();
     }

@@ -351,7 +351,7 @@ pub(crate) fn replay_status(shell: &Shell) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use qn_engine::{
         AutoEventItem, AutoMagnitude, AutoOrigin, CatalogItem, CatalogView, EventSession,
@@ -378,14 +378,14 @@ mod tests {
 
     /// Local SNTP responder. Replies echo the client's transmit timestamp, so
     /// the offset stays near zero and the test never leaves the machine.
-    struct NtpProbe {
-        addr: String,
+    pub(crate) struct NtpProbe {
+        pub(crate) addr: String,
         stop: Arc<AtomicBool>,
         join: Option<JoinHandle<()>>,
     }
 
     impl NtpProbe {
-        fn spawn() -> Self {
+        pub(crate) fn spawn() -> Self {
             let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
             sock.set_nonblocking(true).unwrap();
             let addr = sock.local_addr().unwrap().to_string();
@@ -437,7 +437,7 @@ mod tests {
 
     /// A shell that does not open SeedLink. The catalogue points at a closed
     /// port so the actor's first fetch stays on the machine.
-    fn shell_with(mode: Mode, handle: Option<NetClockHandle>) -> Shell {
+    pub(crate) fn shell_with(mode: Mode, handle: Option<NetClockHandle>) -> Shell {
         let clock: Arc<dyn EngineClock> = match &handle {
             Some(handle) => handle.clock.clone(),
             None => NetClock::system(),
