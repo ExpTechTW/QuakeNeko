@@ -136,6 +136,39 @@ fn km_outside_box(box_: &qn_pipeline::assoc::AssocConfig, lat: f64, lon: f64) ->
     qn_core::geo::distance_km(lat, lon, edge_lat, edge_lon)
 }
 
+impl AutoWindow {
+    /// Whether `pick` lies in `[t0, t1]`.
+    fn holds(&self, pick: &Pick) -> bool {
+        pick.time >= self.t0 && pick.time <= self.t1
+    }
+}
+
+impl AutoContext<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+}
+
+/// What step 2 changed, for the steps after it.
+struct Replaced {
+    /// The unedited events that lost automatic picks.
+    touched: BTreeSet<String>,
+    /// Events step 2 left without picks; they are gone.
+    emptied: BTreeSet<String>,
+    /// The ids of the picks this run added.
+    new_ids: BTreeSet<String>,
+    /// The current event was among `emptied` (a placeholder is current).
+    current_deleted: bool,
+}
+
+/// What step 3 changed.
+struct Absorbed {
+    /// Events that took free picks.
+    extended: BTreeSet<String>,
+    /// Of those, the catalogue events without an origin (first location).
+    first_located: BTreeSet<String>,
+}
+
 /// Steps 2–6 on `ws` for the picker's `picks` over `window`. Progress is
 /// `locating` and `magnitudes`, counting events. `Ok(None)` when cancelled
 /// (`ws` is then a half-done copy to throw away).
@@ -151,12 +184,33 @@ pub fn integrate(
     ctx: &AutoContext,
     progress: &mut dyn FnMut(&str, u32, u32),
 ) -> Result<Option<AutoSummary>, String> {
-    let cancelled = || ctx.cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
-    let (t0, t1) = (window.t0, window.t1);
-    let inside = |pick: &Pick| pick.time >= t0 && pick.time <= t1;
-    let original = ws.current_id().to_string();
+    let mut replaced = replace(ws, picks, window);
+    if ctx.cancelled() {
+        return Ok(None);
+    }
+    let evidence = window_evidence(ws, window, ctx);
+    let absorbed = absorb(ws, window, ctx, &evidence);
+    if ctx.cancelled() {
+        return Ok(None);
+    }
+    let Some(created) = associate(ws, window, ctx, &evidence, &mut replaced.new_ids)? else {
+        return Ok(None);
+    };
+    let Some(measure) = locate_changed(ws, ctx, &replaced, &absorbed, &created, progress) else {
+        return Ok(None);
+    };
+    if !measure_magnitudes(ws, ctx, &measure, progress) {
+        return Ok(None);
+    }
+    Ok(Some(finish(ws, &replaced, &absorbed, created)))
+}
 
-    // 2. Replace.
+/// Step 2: deletes the earlier automatic picks in the window on the scope
+/// channels that are free or belong to an unedited event, and the events
+/// that leaves empty (a placeholder becomes current when the current one
+/// went), then adds the new `picks` that are not a kept arrival again.
+fn replace(ws: &mut Workspace, picks: Vec<Pick>, window: &AutoWindow) -> Replaced {
+    let original = ws.current_id().to_string();
     let unedited: BTreeSet<String> = ws
         .events()
         .iter()
@@ -168,7 +222,7 @@ pub fn integrate(
     ws.picks_mut().retain(|entry| {
         let pick = &entry.pick;
         let replace = pick.source != PickSource::Manual
-            && inside(pick)
+            && window.holds(pick)
             && channels.contains(&pick.nslc)
             && entry
                 .event_id
@@ -190,41 +244,52 @@ pub fn integrate(
         let placeholder = ws.add_event(WsEvent::default());
         ws.set_current_unchecked(placeholder);
     }
-    let kept: Vec<(StationId, Phase, Epoch)> = ws
-        .picks()
-        .iter()
-        .map(|e| (e.pick.nslc.station_id(), e.pick.phase, e.pick.time))
-        .collect();
+    let mut kept: HashMap<(StationId, Phase), Vec<Epoch>> = HashMap::new();
+    for entry in ws.picks() {
+        let pick = &entry.pick;
+        kept.entry((pick.nslc.station_id(), pick.phase))
+            .or_default()
+            .push(pick.time);
+    }
     let mut new_ids: BTreeSet<String> = BTreeSet::new();
     for pick in picks {
         if !pick.time.is_finite() {
             continue;
         }
-        let sta = pick.nslc.station_id();
-        let again = kept.iter().any(|(s, phase, t)| {
-            *s == sta && *phase == pick.phase && (t - pick.time).abs() <= DUPLICATE_PICK_S
-        });
+        let again = kept
+            .get(&(pick.nslc.station_id(), pick.phase))
+            .is_some_and(|times| {
+                times
+                    .iter()
+                    .any(|t| (t - pick.time).abs() <= DUPLICATE_PICK_S)
+            });
         if !again {
             new_ids.insert(ws.add_pick(pick, None));
         }
     }
-    if cancelled() {
-        return Ok(None);
+    Replaced {
+        touched,
+        emptied,
+        new_ids,
+        current_deleted,
     }
+}
 
-    // The likelihood's evidence (docs/ASSOCIATION.md), once for steps 3 and
-    // 4: each station's coverage (all its runs of data) and Pd noise from
-    // the scope's waveforms, the pick rates over the window, and the window
-    // as the Occam factor's time range (at most `occam_span_s`).
+/// The likelihood's evidence (docs/ASSOCIATION.md), once for steps 3 and
+/// 4: each station's coverage (all its runs of data) and Pd noise from the
+/// scope's waveforms, the pick rates over the window, and the window as
+/// the Occam factor's time range (at most `occam_span_s`).
+fn window_evidence(ws: &Workspace, window: &AutoWindow, ctx: &AutoContext) -> EvidenceSource {
+    let (t0, t1) = (window.t0, window.t1);
     let span = t1 - t0;
     let window_picks: Vec<Pick> = ws
         .picks()
         .iter()
         .map(|e| &e.pick)
-        .filter(|p| inside(p))
+        .filter(|p| window.holds(p))
         .cloned()
         .collect();
-    let evidence = EvidenceSource::from_traces(
+    EvidenceSource::from_traces(
         ctx.traces,
         ctx.stations,
         0.5 * (t0 + t1),
@@ -232,9 +297,19 @@ pub fn integrate(
         span,
         span,
         &ctx.locate.likelihood_config(),
-    );
+    )
+}
 
-    // 3. Absorb.
+/// Step 3: each event with an origin in or near the window, earliest
+/// first, takes the free picks [`rescan_matches`] gives it at stations and
+/// phases it lacks. An edited event that took some goes stale.
+fn absorb(
+    ws: &mut Workspace,
+    window: &AutoWindow,
+    ctx: &AutoContext,
+    evidence: &EvidenceSource,
+) -> Absorbed {
+    let (t0, t1) = (window.t0, window.t1);
     let mut near: Vec<(Epoch, String, qn_core::Origin)> = ws
         .events()
         .iter()
@@ -248,7 +323,7 @@ pub fn integrate(
     let mut extended: BTreeSet<String> = BTreeSet::new();
     let mut first_located: BTreeSet<String> = BTreeSet::new();
     for (_, id, origin) in &near {
-        let free: Vec<usize> = free_inside(ws, &inside);
+        let free: Vec<usize> = free_inside(ws, window);
         if free.is_empty() {
             break;
         }
@@ -263,7 +338,7 @@ pub fn integrate(
             ctx.stations,
             ctx.model,
             ctx.locate,
-            &evidence,
+            evidence,
         )
         .into_iter()
         .filter(|&k| !has.contains(&(free_picks[k].nslc.station_id(), free_picks[k].phase)))
@@ -287,12 +362,24 @@ pub fn integrate(
             event.dirty = true;
         }
     }
-    if cancelled() {
-        return Ok(None);
+    Absorbed {
+        extended,
+        first_located,
     }
+}
 
-    // 4. Associate.
-    let free: Vec<usize> = free_inside(ws, &inside);
+/// Step 4: [`associate_and_judge`] over the free picks in the window; each
+/// accepted, reliable solution becomes a new event with its picks (those
+/// not in the workspace are added and go into `new_ids`). Returns the new
+/// events by origin time; `Ok(None)` when cancelled after the judging.
+fn associate(
+    ws: &mut Workspace,
+    window: &AutoWindow,
+    ctx: &AutoContext,
+    evidence: &EvidenceSource,
+    new_ids: &mut BTreeSet<String>,
+) -> Result<Option<Vec<String>>, String> {
+    let free: Vec<usize> = free_inside(ws, window);
     let free_ids: Vec<String> = free.iter().map(|&i| ws.picks()[i].id.clone()).collect();
     let free_picks: Vec<Pick> = free.iter().map(|&i| ws.picks()[i].pick.clone()).collect();
     let solutions = if free_picks.is_empty() {
@@ -306,7 +393,7 @@ pub fn integrate(
             &cfg,
             ctx.curves,
             None,
-            Some(&evidence),
+            Some(evidence),
         )
         .map_err(|err| err.to_string())?;
         for judgement in &out.judged {
@@ -314,7 +401,7 @@ pub fn integrate(
         }
         out.events
     };
-    if cancelled() {
+    if ctx.cancelled() {
         return Ok(None);
     }
     let mut by_key: HashMap<(String, Phase, u64), Vec<usize>> = HashMap::new();
@@ -361,13 +448,28 @@ pub fn integrate(
         created.push((time, id));
     }
     created.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let created: Vec<String> = created.into_iter().map(|(_, id)| id).collect();
+    Ok(Some(created.into_iter().map(|(_, id)| id).collect()))
+}
 
-    // 5. Locate what changed, then magnitudes.
-    let mut relocate: Vec<String> = extended
+/// Step 5, locate: the unedited events steps 2–3 changed and the catalogue
+/// events step 3 gave their first picks, then the predicted arrivals of
+/// the `created` events. Progress `locating` counts both. Returns the
+/// events to measure; `None` when cancelled.
+fn locate_changed(
+    ws: &mut Workspace,
+    ctx: &AutoContext,
+    replaced: &Replaced,
+    absorbed: &Absorbed,
+    created: &[String],
+    progress: &mut dyn FnMut(&str, u32, u32),
+) -> Option<Vec<String>> {
+    let mut relocate: Vec<String> = absorbed
+        .extended
         .iter()
-        .chain(touched.difference(&emptied))
-        .filter(|id| first_located.contains(*id) || ws.event(id).is_some_and(|e| !e.edited))
+        .chain(replaced.touched.difference(&replaced.emptied))
+        .filter(|id| {
+            absorbed.first_located.contains(*id) || ws.event(id).is_some_and(|e| !e.edited)
+        })
         .cloned()
         .collect();
     relocate.sort();
@@ -377,8 +479,8 @@ pub fn integrate(
     progress("locating", 0, total);
     let mut measure: Vec<String> = Vec::new();
     for id in &relocate {
-        if cancelled() {
-            return Ok(None);
+        if ctx.cancelled() {
+            return None;
         }
         let Some(event) = ws.core_event(id) else {
             continue;
@@ -418,7 +520,7 @@ pub fn integrate(
         done += 1;
         progress("locating", done, total);
     }
-    for id in &created {
+    for id in created {
         let hypo = ws.event(id).and_then(|e| e.origin.as_ref().map(|o| o.hypo));
         if let (Some(hypo), Some(entry)) = (hypo, ws.event_mut(id)) {
             entry.arrivals = arrival_marks(ctx.model, &hypo, ctx.stations);
@@ -427,44 +529,67 @@ pub fn integrate(
         done += 1;
         progress("locating", done, total);
     }
-    if let Some(mc) = ctx.magnitude {
-        let located: Vec<qn_core::Event> = ws
-            .events()
-            .iter()
-            .filter(|e| e.origin.is_some())
-            .filter_map(|e| ws.core_event(&e.id))
-            .collect();
-        let total = as_u32(measure.len());
-        progress("magnitudes", 0, total);
-        for (k, id) in measure.iter().enumerate() {
-            if cancelled() {
-                return Ok(None);
-            }
-            let Some(event) = ws.core_event(id) else {
-                continue;
-            };
-            let others = other_hypocenters(&event, &located);
-            let model: &dyn TravelTimeModel = ctx.model;
-            let (magnitudes, diagnostics, cmt) = compute_magnitudes_full(
-                &event,
-                ctx.stations.stations(),
-                ctx.traces,
-                Some(model),
-                &others,
-                mc,
-                ctx.gf_store,
-            );
-            if let Some(entry) = ws.event_mut(id) {
-                entry.magnitudes = magnitudes;
-                entry.magnitude_diagnostics = diagnostics;
-                entry.cmt = cmt;
-                entry.magnitudes_stale = false;
-            }
-            progress("magnitudes", as_u32(k + 1), total);
-        }
-    }
+    Some(measure)
+}
 
-    // 6. What stayed free stays unassociated; the current event.
+/// Step 5, magnitudes for the events `measure`, when the context asks for
+/// them, from the scope's data. Progress `magnitudes`. `false` when
+/// cancelled.
+fn measure_magnitudes(
+    ws: &mut Workspace,
+    ctx: &AutoContext,
+    measure: &[String],
+    progress: &mut dyn FnMut(&str, u32, u32),
+) -> bool {
+    let Some(mc) = ctx.magnitude else {
+        return true;
+    };
+    let located: Vec<qn_core::Event> = ws
+        .events()
+        .iter()
+        .filter(|e| e.origin.is_some())
+        .filter_map(|e| ws.core_event(&e.id))
+        .collect();
+    let total = as_u32(measure.len());
+    progress("magnitudes", 0, total);
+    for (k, id) in measure.iter().enumerate() {
+        if ctx.cancelled() {
+            return false;
+        }
+        let Some(event) = ws.core_event(id) else {
+            continue;
+        };
+        let others = other_hypocenters(&event, &located);
+        let model: &dyn TravelTimeModel = ctx.model;
+        let (magnitudes, diagnostics, cmt) = compute_magnitudes_full(
+            &event,
+            ctx.stations.stations(),
+            ctx.traces,
+            Some(model),
+            &others,
+            mc,
+            ctx.gf_store,
+        );
+        if let Some(entry) = ws.event_mut(id) {
+            entry.magnitudes = magnitudes;
+            entry.magnitude_diagnostics = diagnostics;
+            entry.cmt = cmt;
+            entry.magnitudes_stale = false;
+        }
+        progress("magnitudes", as_u32(k + 1), total);
+    }
+    true
+}
+
+/// Step 6: what stayed free stays unassociated; counts this run's picks
+/// and settles the current event.
+fn finish(
+    ws: &mut Workspace,
+    replaced: &Replaced,
+    absorbed: &Absorbed,
+    created: Vec<String>,
+) -> AutoSummary {
+    let new_ids = &replaced.new_ids;
     let associated = ws
         .picks()
         .iter()
@@ -477,19 +602,19 @@ pub fn integrate(
         .count();
     let current_blank = ws.event(ws.current_id()).is_some_and(WsEvent::is_blank)
         && ws.event_picks(ws.current_id()).next().is_none();
-    if (current_deleted || current_blank)
+    if (replaced.current_deleted || current_blank)
         && let Some(first) = created.first()
     {
         let left = ws.current_id().to_string();
         ws.select(first);
         ws.drop_if_blank(&left);
     }
-    Ok(Some(AutoSummary {
-        events: created.len() + extended.len(),
+    AutoSummary {
+        events: created.len() + absorbed.extended.len(),
         associated,
         unassociated,
         created,
-    }))
+    }
 }
 
 /// The origin step 3 predicts from: the event's own, else its catalogue
@@ -510,11 +635,11 @@ fn absorb_origin(event: &WsEvent) -> Option<qn_core::Origin> {
 }
 
 /// Indices of the unassociated picks inside the window.
-fn free_inside(ws: &Workspace, inside: &impl Fn(&Pick) -> bool) -> Vec<usize> {
+fn free_inside(ws: &Workspace, window: &AutoWindow) -> Vec<usize> {
     ws.picks()
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.event_id.is_none() && inside(&e.pick))
+        .filter(|(_, e)| e.event_id.is_none() && window.holds(&e.pick))
         .map(|(i, _)| i)
         .collect()
 }
@@ -1015,6 +1140,153 @@ mod tests {
             &window(),
             &setup.context(Some(&cancel)),
             &mut |_, _, _| {},
+        );
+        assert_eq!(out, Ok(None));
+    }
+
+    /// A new pick within [`DUPLICATE_PICK_S`] of a pick that stays (same
+    /// station and phase, any channel) is that arrival again. Picks this
+    /// run adds do not count, nor does a kept pick without a time; a new
+    /// pick without a time is dropped.
+    #[test]
+    fn a_new_pick_near_a_kept_one_is_the_same_arrival() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        ws.place(Nslc::new("TW", "A", "", "BHZ"), Phase::P, 1_000.0);
+        ws.place(Nslc::new("TW", "B", "", "BHZ"), Phase::P, 1_100.0);
+        ws.picks_mut()[1].pick.time = f64::NAN;
+        let picks = vec![
+            automatic("A", "BHN", Phase::P, 1_000.5),
+            automatic("A", "BHZ", Phase::P, 1_000.51),
+            automatic("A", "BHZ", Phase::S, 1_000.0),
+            automatic("B", "BHZ", Phase::P, 1_100.0),
+            automatic("C", "BHZ", Phase::P, 1_450.0),
+            automatic("C", "BHZ", Phase::P, 1_450.2),
+            automatic("D", "BHZ", Phase::P, f64::NAN),
+        ];
+        let summary = run(&mut ws, picks, &setup, &mut Vec::new());
+        assert_eq!(summary.events, 0);
+        assert_eq!(summary.unassociated, 5);
+        let added: Vec<(&str, &str, Phase, Epoch)> = ws.picks()[2..]
+            .iter()
+            .map(|e| {
+                let p = &e.pick;
+                (p.nslc.sta.as_str(), p.nslc.cha.as_str(), p.phase, p.time)
+            })
+            .collect();
+        assert_eq!(
+            added,
+            [
+                ("A", "BHZ", Phase::P, 1_000.51),
+                ("A", "BHZ", Phase::S, 1_000.0),
+                ("B", "BHZ", Phase::P, 1_100.0),
+                ("C", "BHZ", Phase::P, 1_450.0),
+                ("C", "BHZ", Phase::P, 1_450.2),
+            ]
+        );
+        assert_eq!(ws.picks()[0].pick.time, 1_000.0, "the kept pick stays");
+    }
+
+    /// Progress counts the relocated events, then the new ones, then the
+    /// magnitudes of both.
+    #[test]
+    fn progress_counts_relocated_then_new_events_then_magnitudes() {
+        let setup = Setup::new();
+        let mut ws = Workspace::new();
+        let start = Hypocenter {
+            lat: FIRST.lat + 0.1,
+            ..FIRST
+        };
+        let id = ws.add_with_picks(
+            WsEvent {
+                origin: Some(qn_core::Origin {
+                    hypo: start,
+                    ..qn_core::Origin::default()
+                }),
+                ..WsEvent::default()
+            },
+            setup.quake(&FIRST, &["A", "B", "C", "D", "E", "F"]),
+        );
+        let mut only_g = window();
+        only_g.channels.retain(|n| n.sta == "G");
+        let mut picks = setup.quake(&FIRST, &["G"]);
+        picks.extend(setup.quake(&SECOND, &all()));
+        let magnitude = MagnitudeConfig::default();
+        let ctx = AutoContext {
+            magnitude: Some(&magnitude),
+            ..setup.context(None)
+        };
+        let mut stages = Vec::new();
+        let summary = integrate(&mut ws, picks, &only_g, &ctx, &mut |stage, done, total| {
+            stages.push((stage.to_string(), done, total));
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(summary.events, 2);
+        assert_eq!(summary.created.len(), 1);
+        assert_eq!(ws.event_picks(&id).count(), 14);
+        let stage = |s: &str, done: u32, total: u32| (s.to_string(), done, total);
+        assert_eq!(
+            stages,
+            [
+                stage("locating", 0, 2),
+                stage("locating", 1, 2),
+                stage("locating", 2, 2),
+                stage("magnitudes", 0, 2),
+                stage("magnitudes", 1, 2),
+                stage("magnitudes", 2, 2),
+            ]
+        );
+    }
+
+    /// Cancelling while new events are placed takes effect at the
+    /// magnitudes; without magnitudes the run finishes.
+    #[test]
+    fn a_cancel_during_locating_stops_at_the_next_check() {
+        let setup = Setup::new();
+        let magnitude = MagnitudeConfig::default();
+        for with_magnitudes in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let ctx = AutoContext {
+                magnitude: with_magnitudes.then_some(&magnitude),
+                ..setup.context(Some(&cancel))
+            };
+            let mut ws = Workspace::new();
+            let out = integrate(
+                &mut ws,
+                both_quakes(&setup),
+                &window(),
+                &ctx,
+                &mut |stage, _, _| {
+                    if stage == "locating" {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(out.is_some(), !with_magnitudes, "{with_magnitudes}");
+        }
+        // With an event to relocate, the locate loop checks first.
+        let cancel = AtomicBool::new(false);
+        let mut ws = Workspace::new();
+        ws.add_with_picks(
+            WsEvent {
+                origin: Some(qn_core::Origin {
+                    hypo: FIRST,
+                    ..qn_core::Origin::default()
+                }),
+                ..WsEvent::default()
+            },
+            setup.quake(&FIRST, &["A", "B", "C", "D", "E", "F"]),
+        );
+        let mut only_g = window();
+        only_g.channels.retain(|n| n.sta == "G");
+        let out = integrate(
+            &mut ws,
+            setup.quake(&FIRST, &["G"]),
+            &only_g,
+            &setup.context(Some(&cancel)),
+            &mut |_, _, _| cancel.store(true, Ordering::SeqCst),
         );
         assert_eq!(out, Ok(None));
     }

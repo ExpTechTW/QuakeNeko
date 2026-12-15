@@ -1,6 +1,7 @@
 //! Station metadata: station lists, coordinates and instrument responses.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId};
 use qn_net::{StationQuery, StreamFilter};
@@ -417,9 +418,11 @@ impl Actor {
     }
 }
 
-/// Builds station metadata for offline MiniSEED channels from live fallback
-/// stations, bundled `GDMSstations.csv`, and placeholder stations for unknown
-/// codes so every imported channel renders and is selectable.
+/// Fills each channel that has neither a usable sensitivity nor poles and
+/// zeros from the bundled response database at `epoch_s`: overall
+/// sensitivity, its frequency (1 Hz when the response gives none) and the
+/// ground-motion units its input units name. Does nothing for a non-finite
+/// `epoch_s`.
 pub(super) fn enrich_stations_from_response_db(stations: &mut [Station], epoch_s: Epoch) {
     if !epoch_s.is_finite() {
         return;
@@ -471,16 +474,28 @@ pub(super) fn enrich_stations_from_response_db(stations: &mut [Station], epoch_s
     }
 }
 
+/// The bundled `GDMSstations.csv`, parsed once: with the networks it names,
+/// and with every station put in `TW`.
+fn gdms_stations() -> &'static (Vec<Station>, Vec<Station>) {
+    static GDMS: OnceLock<(Vec<Station>, Vec<Station>)> = OnceLock::new();
+    GDMS.get_or_init(|| {
+        let csv = crate::assets::GDMS_STATIONS_CSV;
+        (
+            qn_pipeline::stations::parse_station_csv(csv, None).unwrap_or_default(),
+            qn_pipeline::stations::parse_station_csv(csv, Some("TW")).unwrap_or_default(),
+        )
+    })
+}
+
+/// Builds station metadata for offline MiniSEED channels from live fallback
+/// stations, bundled `GDMSstations.csv`, and placeholder stations for unknown
+/// codes so every imported channel renders and is selectable.
 pub(super) fn build_offline_stations(
     channels: &[Nslc],
     rates: &HashMap<Nslc, f64>,
     hints: &[Station],
 ) -> Vec<Station> {
-    let gdms_raw = qn_pipeline::stations::parse_station_csv(crate::assets::GDMS_STATIONS_CSV, None)
-        .unwrap_or_default();
-    let gdms_tw =
-        qn_pipeline::stations::parse_station_csv(crate::assets::GDMS_STATIONS_CSV, Some("TW"))
-            .unwrap_or_default();
+    let (gdms_raw, gdms_tw) = gdms_stations();
 
     let mut by_sta: std::collections::BTreeMap<StationId, Station> =
         std::collections::BTreeMap::new();
@@ -680,6 +695,65 @@ mod tests {
         assert!((merged[0].lat - 24.173).abs() < 1e-6);
         assert!((merged[0].lon - 121.595).abs() < 1e-6);
         assert_eq!(merged[0].name, "Nanao");
+    }
+
+    /// Codes no hint or global entry knows take the bundled GDMS list: by
+    /// id as written, as TW, then by station code alone; others get a
+    /// placeholder. Each channel is listed once, with the hint's details
+    /// when one has them.
+    #[test]
+    fn offline_stations_fall_back_to_the_bundled_gdms_list() {
+        let nslcs = vec![
+            Nslc::new("CWASN", "ANP", "", "HHZ"),
+            Nslc::new("TW", "ALS", "", "HHZ"),
+            Nslc::new("TW", "ALS", "", "HHE"),
+            Nslc::new("TW", "ALS", "", "HHZ"),
+            Nslc::new("XX", "BAC", "10", "HHN"),
+            Nslc::new("ZZ", "NOPE", "", "EHZ"),
+        ];
+        let hint = Station {
+            id: StationId::new("ZZ", "NOPE"),
+            lat: f64::NAN,
+            lon: f64::NAN,
+            elev_m: 3.0,
+            name: "Hinted".into(),
+            channels: vec![ChannelInfo {
+                loc: String::new(),
+                cha: "EHZ".into(),
+                rate: 250.0,
+                ..ChannelInfo::default()
+            }],
+        };
+        let rates = HashMap::from([(nslcs[1].clone(), 50.0)]);
+        for _ in 0..2 {
+            let stations = build_offline_stations(&nslcs, &rates, std::slice::from_ref(&hint));
+            let summary: Vec<(String, f64, f64, f64, String)> = stations
+                .iter()
+                .map(|s| (s.id.to_string(), s.lat, s.lon, s.elev_m, s.name.clone()))
+                .collect();
+            let names: Vec<&str> = summary.iter().map(|s| s.0.as_str()).collect();
+            assert_eq!(names, ["CWASN.ANP", "TW.ALS", "XX.BAC", "ZZ.NOPE"]);
+            assert_eq!(
+                (summary[0].1, summary[0].2, summary[0].3),
+                (25.1828, 121.5293, 836.0)
+            );
+            assert_eq!(
+                (summary[1].1, summary[1].2, summary[1].3),
+                (23.5084, 120.8134, 2417.0)
+            );
+            assert_eq!((summary[2].1, summary[2].2), (24.9975, 121.4418));
+            assert_eq!(summary[3].4, "Hinted", "the last fallback is any hint");
+            assert!(summary[3].1.is_nan());
+            let als: Vec<(&str, f64, f64, f64)> = stations[1]
+                .channels
+                .iter()
+                .map(|c| (c.cha.as_str(), c.rate, c.azimuth, c.dip))
+                .collect();
+            assert_eq!(als, [("HHZ", 50.0, 0.0, -90.0), ("HHE", 100.0, 90.0, 0.0)]);
+            assert_eq!(stations[2].channels[0].loc, "10");
+            assert_eq!(stations[3].channels.len(), 1);
+            assert_eq!(stations[3].channels[0].rate, 250.0);
+        }
     }
 
     #[test]

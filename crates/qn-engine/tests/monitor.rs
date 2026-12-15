@@ -23,8 +23,8 @@ use qn_core::{
 };
 use qn_engine::{
     AutoEventItem, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EventView,
-    FetchLimits, ManualClock, MonitorSettings, MonitorState, MonitorView, SourceConfig,
-    auto_file_name, write_auto_event,
+    FetchLimits, ManualClock, MonitorScanView, MonitorSettings, MonitorState, MonitorView,
+    RowState, SourceConfig, auto_file_name, write_auto_event,
 };
 use qn_pipeline::realtime::{AutoEvent, EventStatus, ReportKind, parse_auto_event_xml};
 use qn_pipeline::resp::{RespSet, attach_responses};
@@ -1272,6 +1272,51 @@ fn startup_backfills_1h_from_fdsn_and_runs_initial_locate_with_busy_state() {
         scans.last().copied(),
         Some(&None),
         "must clear scan overlay when cycle ends"
+    );
+    // The cycle's rows: each monitor station once, in code order, over one
+    // data span. A row only moves forward (waiting, running, then done or
+    // failed); a waiting or done row has no read position; the last scan
+    // has every row finished.
+    let shown: Vec<&MonitorScanView> = scans.iter().filter_map(|s| s.as_ref()).collect();
+    let codes = |scan: &MonitorScanView| -> Vec<String> {
+        scan.rows.iter().map(|r| r.station.clone()).collect()
+    };
+    let first = codes(shown[0]);
+    let mut sorted = first.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(first, sorted);
+    assert_eq!(first.len(), 23);
+    let rank = |state: RowState| match state {
+        RowState::Waiting => 0,
+        RowState::Running => 1,
+        RowState::Done | RowState::Failed => 2,
+    };
+    for pair in shown.windows(2) {
+        assert_eq!((pair[0].t0, pair[0].t1), (pair[1].t0, pair[1].t1));
+        assert_eq!(codes(pair[1]), first);
+        for (a, b) in pair[0].rows.iter().zip(&pair[1].rows) {
+            assert!(rank(a.state) <= rank(b.state), "{a:?} then {b:?}");
+        }
+    }
+    for row in shown.iter().flat_map(|s| s.rows.iter()) {
+        if matches!(row.state, RowState::Waiting | RowState::Done) {
+            assert_eq!(row.t, None, "{row:?}");
+        }
+    }
+    let last = shown.last().unwrap();
+    assert!(
+        last.rows
+            .iter()
+            .all(|r| matches!(r.state, RowState::Done | RowState::Failed)),
+        "{:?}",
+        last.rows
+    );
+    assert!(
+        last.t0 < last.t1 && last.t1 <= now,
+        "{} {}",
+        last.t0,
+        last.t1
     );
     // Individual P and S picks from the auto monitor are streamed for waveform display.
     let latest_picks = events

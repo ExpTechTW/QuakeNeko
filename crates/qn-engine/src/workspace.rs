@@ -12,7 +12,7 @@
 //! The rules here change the data only; [`crate::EventSession`] records the
 //! undo steps and marks the events an edit touched.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use qn_core::{
     CmtSolution, Detection, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase,
@@ -237,13 +237,23 @@ impl Workspace {
 
     /// Origin time, else the first pick time.
     pub fn event_time(&self, event: &WsEvent) -> Option<Epoch> {
+        Self::time_of(event, self.event_picks(&event.id))
+    }
+
+    /// Origin time of `event`, else the earliest finite time of `picks`
+    /// (its picks, in workspace order).
+    pub(crate) fn time_of<'a>(
+        event: &WsEvent,
+        picks: impl IntoIterator<Item = &'a WsPick>,
+    ) -> Option<Epoch> {
         event
             .origin
             .as_ref()
             .map(|o| o.hypo.time)
             .filter(|t| t.is_finite())
             .or_else(|| {
-                self.event_picks(&event.id)
+                picks
+                    .into_iter()
                     .map(|p| p.pick.time)
                     .filter(|t| t.is_finite())
                     .reduce(f64::min)
@@ -253,10 +263,19 @@ impl Workspace {
     /// Events in display order: by origin time, else first pick time, else
     /// creation order (timeless events last). `number` is the position + 1.
     pub fn ordered(&self) -> Vec<&WsEvent> {
+        self.ordered_by(&self.picks_by_event())
+    }
+
+    /// [`Self::ordered`], with the picks already grouped by
+    /// [`Self::picks_by_event`].
+    pub(crate) fn ordered_by(&self, by_event: &BTreeMap<&str, Vec<&WsPick>>) -> Vec<&WsEvent> {
         let mut list: Vec<(Option<Epoch>, &WsEvent)> = self
             .events
             .iter()
-            .map(|e| (self.event_time(e), e))
+            .map(|e| {
+                let picks = by_event.get(e.id.as_str()).into_iter().flatten().copied();
+                (Self::time_of(e, picks), e)
+            })
             .collect();
         list.sort_by(|(ta, a), (tb, b)| {
             let key = |t: &Option<Epoch>| t.unwrap_or(f64::INFINITY);
@@ -540,8 +559,6 @@ impl Workspace {
         map
     }
 
-    /// Takes `snapshot`'s picks, events and current event; the id counters
-    /// stay, so ids are never handed out twice.
     /// Removes event `id` when it is not current, blank and has no picks
     /// (the empty event a new workspace or `new_event` starts with, left
     /// behind when another event was added). Returns whether it went.
@@ -555,28 +572,42 @@ impl Workspace {
         blank
     }
 
-    pub(crate) fn restore(&mut self, snapshot: Workspace) {
-        let (next_pick, next_event) = (self.next_pick, self.next_event);
-        *self = Workspace {
-            next_pick,
-            next_event,
-            ..snapshot
-        };
+    /// Takes `live`'s id counters, for a snapshot that replaces `live`: the
+    /// snapshot keeps its picks, events and current event, and ids are never
+    /// handed out twice.
+    pub(crate) fn adopt_counters(&mut self, live: &Workspace) {
+        self.next_pick = live.next_pick;
+        self.next_event = live.next_event;
     }
 
     /// Puts picks `ids` into event `event`, moved to the end of the list in
     /// this order (so the event's picks keep the order its origin's
     /// arrivals index). Unknown ids are skipped.
     pub(crate) fn assign_in_order(&mut self, ids: &[String], event: &str) {
-        let mut moved = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(index) = self.picks.iter().position(|p| &p.id == id) {
-                let mut entry = self.picks.remove(index);
-                entry.event_id = Some(event.to_string());
-                moved.push(entry);
+        // One pass: the n-th pick with an id (workspace order) answers the
+        // n-th mention of that id in `ids`, which is what taking the first
+        // remaining match for each id in turn would pick.
+        let mut wanted: HashMap<&str, VecDeque<usize>> = HashMap::new();
+        for (k, id) in ids.iter().enumerate() {
+            wanted.entry(id.as_str()).or_default().push_back(k);
+        }
+        let mut moved: Vec<(usize, WsPick)> = Vec::with_capacity(ids.len());
+        let mut kept = Vec::with_capacity(self.picks.len());
+        for mut entry in std::mem::take(&mut self.picks) {
+            match wanted
+                .get_mut(entry.id.as_str())
+                .and_then(VecDeque::pop_front)
+            {
+                Some(k) => {
+                    entry.event_id = Some(event.to_string());
+                    moved.push((k, entry));
+                }
+                None => kept.push(entry),
             }
         }
-        self.picks.extend(moved);
+        moved.sort_by_key(|(k, _)| *k);
+        kept.extend(moved.into_iter().map(|(_, entry)| entry));
+        self.picks = kept;
     }
 
     pub(crate) fn picks_mut(&mut self) -> &mut Vec<WsPick> {
@@ -703,5 +734,61 @@ mod tests {
         assert_eq!(arrivals[0].pick_index, 1, "already right");
         assert_eq!(arrivals[1].pick_index, 2, "repointed at C");
         assert!(ws.core_event("e99").is_none());
+    }
+
+    #[test]
+    fn assign_in_order_moves_the_picks_to_the_end_in_the_given_order() {
+        let mut ws = Workspace::new();
+        for (sta, t) in [("A", 1.0), ("B", 2.0), ("C", 3.0), ("D", 4.0), ("E", 5.0)] {
+            ws.add_pick(Pick::manual(nslc(sta), Phase::P, t), Some("e1".into()));
+        }
+        let id = ws.add_event(WsEvent::default());
+        let ids: Vec<String> = ["p4", "p9", "p2", "p4", "p1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        ws.assign_in_order(&ids, &id);
+        let order: Vec<(&str, Option<&str>)> = ws
+            .picks()
+            .iter()
+            .map(|p| (p.id.as_str(), p.event_id.as_deref()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("p3", Some("e1")),
+                ("p5", Some("e1")),
+                ("p4", Some(id.as_str())),
+                ("p2", Some(id.as_str())),
+                ("p1", Some(id.as_str())),
+            ],
+            "unknown ids are skipped, a repeated one counts once"
+        );
+        ws.assign_in_order(&[], "e1");
+        assert_eq!(ws.picks().len(), 5);
+        assert_eq!(ws.event_picks(&id).count(), 3);
+    }
+
+    #[test]
+    fn event_times_and_order_follow_each_events_own_picks() {
+        let mut ws = Workspace::new();
+        let other = ws.add_event(WsEvent::default());
+        // Interleaved: e1, other, e1, other, unassociated, other (no time).
+        ws.add_pick(Pick::manual(nslc("A"), Phase::P, 40.0), Some("e1".into()));
+        ws.add_pick(Pick::manual(nslc("A"), Phase::P, 30.0), Some(other.clone()));
+        ws.add_pick(Pick::manual(nslc("B"), Phase::P, 20.0), Some("e1".into()));
+        ws.add_pick(Pick::manual(nslc("B"), Phase::P, 35.0), Some(other.clone()));
+        ws.add_pick(Pick::manual(nslc("C"), Phase::P, 10.0), None);
+        ws.add_pick(
+            Pick::manual(nslc("C"), Phase::P, f64::NAN),
+            Some(other.clone()),
+        );
+        assert_eq!(ws.event_time(ws.event("e1").unwrap()), Some(20.0));
+        assert_eq!(ws.event_time(ws.event(&other).unwrap()), Some(30.0));
+        let order: Vec<&str> = ws.ordered().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(order, ["e1", other.as_str()]);
+        ws.event_mut(&other).unwrap().origin = Some(origin_at(5.0));
+        let order: Vec<&str> = ws.ordered().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(order, [other.as_str(), "e1"]);
     }
 }

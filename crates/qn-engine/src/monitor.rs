@@ -14,8 +14,8 @@
 //! station counts as live while its three components have data within the
 //! store's live grace (`FetchLimits::live_grace_secs`, 180 s), and an event
 //! closes (final or withdrawn) `window_s` after its origin on the wall
-//! clock, which is about `window_s` − 60…90 s of data after it: 150–180 s
-//! with the default 240 s window, enough for P and S across Taiwan and its
+//! clock, which is about `window_s` − 60…90 s of data after it: 210–240 s
+//! with the default 300 s window, enough for P and S across Taiwan and its
 //! offshore events. A source much further behind shortens that.
 //!
 //! A replay runs a second `Monitor` over archived data held in a buffer of
@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDateTime, TimeZone};
@@ -45,7 +45,8 @@ use qn_pipeline::realtime::{
 use qn_pipeline::stations::StationIndex;
 use serde::{Deserialize, Serialize};
 
-use crate::event::{ProgressRow, RowState};
+use crate::event::{ProgressRow, RowState, finite};
+use crate::history::{dataselect_split, matches_request};
 
 /// Fewer live monitor stations than this is `no_data`.
 pub const MONITOR_MIN_STATIONS: usize = 4;
@@ -68,8 +69,6 @@ pub(crate) const VIEW_INTERVAL: Duration = Duration::from_secs(1);
 /// cap and rejects with HTTP 413, [`fetch_chunk_adaptive`] automatically splits
 /// the chunk in half until every sub-request succeeds.
 const REPLAY_CHUNK: usize = 90;
-/// Minimum time slice (s) when adaptively bisecting an HTTP 413 dataselect request.
-const MIN_SPLIT_WINDOW_S: f64 = 60.0;
 /// The longest replay window, s.
 const REPLAY_MAX_S: f64 = 6.0 * 3600.0;
 /// A replay stops at the latest this many steps after `t1 + window_s`.
@@ -433,20 +432,20 @@ pub(crate) fn collect_monitor_picks(
     let pool_t0 = now - window_s;
     let event_t0 = now - AUTO_EVENTS_KEEP_S;
     let mut out: Vec<MonitorPickItem> = Vec::new();
-    let mut seen: Vec<(String, String, Epoch)> = Vec::new();
+    // The times taken so far per `NET.STA` and phase: a pick within 0.5 s
+    // of one of them is the same pick (the first one wins).
+    let mut seen: HashMap<(String, String), Vec<Epoch>> = HashMap::new();
     let mut push = |p: &qn_core::Pick, auto_id: Option<String>, min_t: Epoch| {
         if !p.time.is_finite() || p.time < min_t || p.time > now {
             return;
         }
         let sta = format!("{}.{}", p.nslc.net, p.nslc.sta);
         let phase = p.phase.to_string();
-        if seen
-            .iter()
-            .any(|(s, ph, t)| s == &sta && ph == &phase && (*t - p.time).abs() <= 0.5)
-        {
+        let times = seen.entry((sta, phase.clone())).or_default();
+        if times.iter().any(|t| (*t - p.time).abs() <= 0.5) {
             return;
         }
-        seen.push((sta, phase.clone(), p.time));
+        times.push(p.time);
         let nslc = p.nslc.to_string();
         let id = format!("auto|{}|{}|{:.3}", nslc, phase, p.time);
         out.push(MonitorPickItem {
@@ -501,10 +500,6 @@ pub struct AutoEventItem {
     pub place: Option<String>,
     /// The event's file.
     pub path: Option<String>,
-}
-
-fn finite(v: f64) -> Option<f64> {
-    v.is_finite().then_some(v)
 }
 
 /// ML when finite, else the first finite magnitude (the pipeline lists ML,
@@ -727,9 +722,10 @@ pub fn monitor_instruments(streams: &[Nslc], settings: &MonitorSettings) -> Vec<
             .push(n);
     }
     let mut out: Vec<MonitorInstrument> = Vec::new();
+    let mut taken: HashSet<String> = HashSet::new();
     for ((net, sta, _, _), chans) in groups {
         let station = format!("{net}.{sta}");
-        if settings.excludes(&station) || out.iter().any(|i| i.station == station) {
+        if settings.excludes(&station) || taken.contains(&station) {
             continue;
         }
         let comp = |c: u8| {
@@ -744,6 +740,7 @@ pub fn monitor_instruments(streams: &[Nslc], settings: &MonitorSettings) -> Vec<
             _ => comp(b'1').zip(comp(b'2')),
         };
         if let Some((h1, h2)) = horizontals {
+            taken.insert(station.clone());
             out.push(MonitorInstrument {
                 station,
                 channels: [z, h1, h2],
@@ -985,95 +982,30 @@ fn run_cycle(job: CycleJob, tx: &Sender<MonitorOutcome>) -> MonitorOutcome {
         let model = model?;
         let index = StationIndex::new(stations);
         if kind == CycleKind::Live {
-            let mut sta_names: Vec<String> = traces
-                .iter()
-                .map(|t| format!("{}.{}", t.nslc.net, t.nslc.sta))
-                .collect();
-            sta_names.sort();
-            sta_names.dedup();
-            let t0 = traces
-                .iter()
-                .map(|t| t.start)
-                .filter(|t| t.is_finite())
-                .fold(f64::INFINITY, f64::min);
-            let t1 = traces
-                .iter()
-                .map(|t| t.end_exclusive())
-                .filter(|t| t.is_finite())
-                .fold(f64::NEG_INFINITY, f64::max);
-            let scan_t0 = if t0.is_finite() { t0 } else { now };
-            let scan_t1 = if t1.is_finite() { t1 } else { now };
-            let rows = std::sync::Mutex::new(
-                sta_names
-                    .into_iter()
-                    .map(|station| ProgressRow {
-                        station,
-                        state: RowState::Waiting,
-                        t: None,
-                        error: None,
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            let last_sent = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
-            let emit_scan = |force: bool| {
-                let mut sent = last_sent.lock().unwrap_or_else(|e| e.into_inner());
-                if !force && sent.elapsed() < Duration::from_millis(60) {
-                    return;
-                }
-                *sent = Instant::now();
-                let snapshot = rows.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let _ = tx.send(MonitorOutcome::Scan {
-                    kind,
-                    scan: MonitorScanView {
-                        t0: scan_t0,
-                        t1: scan_t1,
-                        rows: snapshot,
-                    },
+            let scan = ScanRows::new(kind, now, &traces, tx);
+            let on_start = |station: &StationId| {
+                scan.update(station, true, |row| {
+                    row.state = RowState::Running;
+                    row.t = None;
                 });
             };
-            let on_start = |station: &StationId| {
-                let code = station.to_string();
-                {
-                    let mut list = rows.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(row) = list.iter_mut().find(|r| r.station == code) {
-                        row.state = RowState::Running;
-                        row.t = None;
-                    }
-                }
-                emit_scan(true);
-            };
             let on_position = |station: &StationId, t: Epoch| {
-                let code = station.to_string();
-                {
-                    let mut list = rows.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(row) = list.iter_mut().find(|r| r.station == code) {
-                        row.state = RowState::Running;
-                        row.t = Some(t);
-                    }
-                }
-                emit_scan(false);
+                scan.update(station, false, |row| {
+                    row.state = RowState::Running;
+                    row.t = Some(t);
+                });
             };
             let on_finish = |station: &StationId| {
-                let code = station.to_string();
-                {
-                    let mut list = rows.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(row) = list.iter_mut().find(|r| r.station == code) {
-                        row.state = RowState::Done;
-                        row.t = None;
-                    }
-                }
-                emit_scan(true);
+                scan.update(station, true, |row| {
+                    row.state = RowState::Done;
+                    row.t = None;
+                });
             };
             let on_failure = |station: &StationId, err: &str| {
-                let code = station.to_string();
-                {
-                    let mut list = rows.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(row) = list.iter_mut().find(|r| r.station == code) {
-                        row.state = RowState::Failed;
-                        row.error = Some(err.to_string());
-                    }
-                }
-                emit_scan(true);
+                scan.update(station, true, |row| {
+                    row.state = RowState::Failed;
+                    row.error = Some(err.to_string());
+                });
             };
             let control = PickControl {
                 on_start: Some(&on_start),
@@ -1100,49 +1032,102 @@ fn run_cycle(job: CycleJob, tx: &Sender<MonitorOutcome>) -> MonitorOutcome {
     }
 }
 
-fn matches_chunk_req(r: &DataRequest, n: &Nslc) -> bool {
-    r.net == n.net && r.sta == n.sta && r.loc == n.loc && r.cha == n.cha
+/// A live cycle's read heads: one row per station of its data (`NET.STA`,
+/// in code order) over the data's span, sent to the actor as
+/// [`MonitorOutcome::Scan`].
+struct ScanRows<'a> {
+    kind: CycleKind,
+    t0: Epoch,
+    t1: Epoch,
+    rows: Mutex<Vec<ProgressRow>>,
+    last_sent: Mutex<Instant>,
+    tx: &'a Sender<MonitorOutcome>,
 }
 
+impl<'a> ScanRows<'a> {
+    /// Every station of `traces` waiting; the span is `now` when the
+    /// traces have no finite start (end).
+    fn new(kind: CycleKind, now: Epoch, traces: &[Trace], tx: &'a Sender<MonitorOutcome>) -> Self {
+        let mut stations: Vec<String> = traces
+            .iter()
+            .map(|t| format!("{}.{}", t.nslc.net, t.nslc.sta))
+            .collect();
+        stations.sort();
+        stations.dedup();
+        let t0 = traces
+            .iter()
+            .map(|t| t.start)
+            .filter(|t| t.is_finite())
+            .fold(f64::INFINITY, f64::min);
+        let t1 = traces
+            .iter()
+            .map(|t| t.end_exclusive())
+            .filter(|t| t.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let rows = stations
+            .into_iter()
+            .map(|station| ProgressRow {
+                station,
+                state: RowState::Waiting,
+                t: None,
+                error: None,
+            })
+            .collect();
+        Self {
+            kind,
+            t0: if t0.is_finite() { t0 } else { now },
+            t1: if t1.is_finite() { t1 } else { now },
+            rows: Mutex::new(rows),
+            last_sent: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            tx,
+        }
+    }
+
+    /// Applies `edit` to `station`'s row (when it has one), then sends the
+    /// rows: always with `force`, else at most every 60 ms.
+    fn update(&self, station: &StationId, force: bool, edit: impl FnOnce(&mut ProgressRow)) {
+        let code = station.to_string();
+        {
+            let mut list = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(row) = list.iter_mut().find(|r| r.station == code) {
+                edit(row);
+            }
+        }
+        let mut sent = self.last_sent.lock().unwrap_or_else(|e| e.into_inner());
+        if !force && sent.elapsed() < Duration::from_millis(60) {
+            return;
+        }
+        *sent = Instant::now();
+        let snapshot = self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let _ = self.tx.send(MonitorOutcome::Scan {
+            kind: self.kind,
+            scan: MonitorScanView {
+                t0: self.t0,
+                t1: self.t1,
+                rows: snapshot,
+            },
+        });
+    }
+}
+
+/// Fetches `chunk` from `client` into `traces`, splitting it on HTTP 413
+/// ([`dataselect_split`]); each failed request's error goes to `failures`.
 pub(crate) fn fetch_chunk_adaptive(
     client: &FdsnClient,
     chunk: &[DataRequest],
     traces: &mut Vec<Trace>,
     failures: &mut Vec<String>,
 ) {
-    if chunk.is_empty() {
-        return;
-    }
-    match client.dataselect(chunk) {
-        // Keep only what this chunk asked for, so overlapping replies
+    let fetch = |reqs: &[DataRequest]| client.dataselect(reqs);
+    dataselect_split(chunk, &fetch, &mut |reqs, answer| match answer {
+        // Keep only what this request asked for, so overlapping replies
         // cannot double a channel.
         Ok(got) => traces.extend(
             got.into_iter()
-                .filter(|t| chunk.iter().any(|r| matches_chunk_req(r, &t.nslc))),
+                .filter(|t| reqs.iter().any(|r| matches_request(r, t))),
         ),
-        Err(qn_net::FdsnError::Http { status: 413, .. }) if chunk.len() > 1 => {
-            let mid = chunk.len() / 2;
-            fetch_chunk_adaptive(client, &chunk[..mid], traces, failures);
-            fetch_chunk_adaptive(client, &chunk[mid..], traces, failures);
-        }
-        Err(qn_net::FdsnError::Http { status: 413, .. })
-            if chunk.len() == 1 && (chunk[0].end - chunk[0].start) > MIN_SPLIT_WINDOW_S =>
-        {
-            let r = &chunk[0];
-            let mid = r.start + (r.end - r.start) * 0.5;
-            let first = DataRequest {
-                end: mid,
-                ..r.clone()
-            };
-            let second = DataRequest {
-                start: mid,
-                ..r.clone()
-            };
-            fetch_chunk_adaptive(client, &[first], traces, failures);
-            fetch_chunk_adaptive(client, &[second], traces, failures);
-        }
         Err(err) => failures.push(err.to_string()),
-    }
+    });
 }
 
 fn fetch_chunks_multi(
@@ -1162,7 +1147,7 @@ fn fetch_chunks_multi(
             let mut errs = Vec::new();
             fetch_chunk_adaptive(client, &remaining, &mut got, &mut errs);
             if !got.is_empty() {
-                remaining.retain(|r| !got.iter().any(|t| matches_chunk_req(r, &t.nslc)));
+                remaining.retain(|r| !got.iter().any(|t| matches_request(r, t)));
                 traces.extend(got);
             }
             if errs.is_empty() {
@@ -1598,6 +1583,13 @@ impl Track {
                 }
             }
         }
+        // A full copy, not the changes replayed onto the list: not every
+        // change of the monitor's events reaches here as a change. A cycle
+        // closes events (`Tracker::finalize`) before it associates, and when
+        // association then fails the cycle's error carries no changes
+        // (qn-pipeline `Monitor::step_with_control`); `Monitor::restore`
+        // returns only the closings, not the events it added. The copy
+        // costs about 0.2 ms for 100 events with 3500 picks.
         if let Some(monitor) = &self.monitor {
             self.events = monitor.events().to_vec();
         }
@@ -1785,7 +1777,9 @@ impl MonitorRuntime {
     /// that lies past this packet's end (the earliest pending trigger
     /// wins).
     pub fn observe_live(&mut self, trace: &Trace, now: Epoch) -> bool {
-        if !self.running || self.replay.is_some() {
+        // The detector only takes verticals: name the station for the
+        // exclusion check only then.
+        if !self.running || self.replay.is_some() || !trace.nslc.is_vertical() {
             return false;
         }
         let station = format!("{}.{}", trace.nslc.net, trace.nslc.sta);
@@ -2211,6 +2205,27 @@ mod tests {
         let some = monitor_instruments(&streams, &settings);
         assert_eq!(some.len(), 2);
         assert!(some.iter().all(|i| i.station != "TW.A"));
+        // A station's first group without horizontals does not take its
+        // place: the next complete one does.
+        let later = vec![
+            n("D", "", "BHZ"),
+            n("D", "10", "HHZ"),
+            n("D", "10", "HH1"),
+            n("D", "10", "HH2"),
+            n("D", "20", "HHZ"),
+            n("D", "20", "HHN"),
+            n("D", "20", "HHE"),
+        ];
+        let d = monitor_instruments(&later, &MonitorSettings::default());
+        assert_eq!(d.len(), 1);
+        assert_eq!(
+            d[0].channels,
+            [
+                n("D", "10", "HHZ"),
+                n("D", "10", "HH1"),
+                n("D", "10", "HH2")
+            ]
+        );
     }
 
     #[test]
@@ -2520,6 +2535,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `apply` lists the monitor's events as they are, also those no change
+    /// describes: a cycle that fails after closing events hands over none.
+    #[test]
+    fn apply_follows_the_monitors_events_even_without_changes() {
+        let mut track = Track::new(new_monitor(&MonitorSettings::default()));
+        let closed = track.monitor.as_mut().unwrap().restore(
+            vec![
+                auto("a", T0, EventStatus::Open),
+                auto("b", T0 + 900.0, EventStatus::Final),
+            ],
+            T0 + 3601.0,
+        );
+        assert_eq!(closed.len(), 1, "`a` closes");
+        assert!(track.events.is_empty());
+        let (alerts, problems) = track.apply(&[], None, 3.0);
+        assert!(alerts.is_empty() && problems.is_empty());
+        let stamp = |events: &[AutoEvent]| -> Vec<(String, EventStatus, u32, usize)> {
+            events
+                .iter()
+                .map(|e| (e.id.clone(), e.status, e.revision, e.revisions.len()))
+                .collect()
+        };
+        assert_eq!(
+            stamp(&track.events),
+            stamp(track.monitor.as_ref().unwrap().events())
+        );
+        assert_eq!(track.events.len(), 2);
+    }
+
+    #[test]
+    fn collect_monitor_picks_dedups_within_half_second_first_wins() {
+        let now = T0 + 600.0;
+        let oldest = now - AUTO_EVENTS_KEEP_S;
+        let pick = |sta: &str, cha: &str, phase: Phase, t: f64| {
+            let mut p = Pick::manual(Nslc::new("TW", sta, "", cha), phase, t);
+            p.source = PickSource::Ml("PhaseNet ETHZ".into());
+            p.probability = Some(0.8);
+            p
+        };
+        let event = |id: &str, status: EventStatus, picks: Vec<Pick>| {
+            let mut e = auto(id, T0, status);
+            e.event.picks = picks;
+            e
+        };
+        let first = event(
+            "first",
+            EventStatus::Open,
+            vec![
+                pick("A", "BHZ", Phase::P, T0 + 5.0),
+                pick("A", "BHN", Phase::S, T0 + 9.0),
+                pick("B", "BHZ", Phase::P, T0 + 6.0),
+            ],
+        );
+        let second = event(
+            "second",
+            EventStatus::Final,
+            vec![
+                // 0.5 s from `first`'s P at A, on another channel: the same pick.
+                pick("A", "HHZ", Phase::P, T0 + 5.5),
+                // 0.51 s from `first`'s P at B: another one.
+                pick("B", "BHZ", Phase::P, T0 + 6.51),
+                pick("B", "BHZ", Phase::S, T0 + 6.0),
+                pick("C", "BHZ", Phase::P, f64::NAN),
+                pick("C", "BHZ", Phase::P, now + 1.0),
+                pick("C", "BHZ", Phase::P, oldest - 1.0),
+                pick("C", "BHZ", Phase::P, oldest),
+            ],
+        );
+        let gone = event(
+            "gone",
+            EventStatus::Withdrawn,
+            vec![pick("D", "BHZ", Phase::P, T0 + 7.0)],
+        );
+        let late = event(
+            "late",
+            EventStatus::Open,
+            vec![
+                pick("B", "BHZ", Phase::P, T0 + 6.2),
+                pick("E", "BHZ", Phase::P, T0 + 20.0),
+            ],
+        );
+        let track = vec![first.clone(), second.clone(), gone.clone()];
+        // The monitor holds the track's events (as it does between cycles)
+        // and one more.
+        let mut monitor = new_monitor(&MonitorSettings::default());
+        monitor.restore(vec![first, second, gone, late], now);
+
+        let got = collect_monitor_picks(&track, Some(&monitor), now, 300.0);
+        let keys: Vec<(&str, &str, f64, Option<&str>)> = got
+            .iter()
+            .map(|p| {
+                (
+                    p.nslc.as_str(),
+                    p.phase.as_str(),
+                    p.time,
+                    p.auto_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("TW.C..BHZ", "P", oldest, Some("second")),
+                ("TW.A..BHZ", "P", T0 + 5.0, Some("first")),
+                ("TW.B..BHZ", "P", T0 + 6.0, Some("first")),
+                ("TW.B..BHZ", "S", T0 + 6.0, Some("second")),
+                ("TW.B..BHZ", "P", T0 + 6.51, Some("second")),
+                ("TW.A..BHN", "S", T0 + 9.0, Some("first")),
+                ("TW.E..BHZ", "P", T0 + 20.0, Some("late")),
+            ]
+        );
+        for p in &got {
+            assert_eq!(p.id, format!("auto|{}|{}|{:.3}", p.nslc, p.phase, p.time));
+            assert_eq!((p.method.as_str(), p.probability), ("PhaseNet", Some(0.8)));
+        }
+        let alone = collect_monitor_picks(&track, None, now, 300.0);
+        assert_eq!(alone.len(), 6, "the listed events only");
+        assert!(alone.iter().all(|p| p.auto_id.as_deref() != Some("late")));
+        assert!(collect_monitor_picks(&track, Some(&monitor), f64::NAN, 300.0).is_empty());
+        assert!(collect_monitor_picks(&track, Some(&monitor), now, 0.0).is_empty());
+    }
+
     #[test]
     fn view_states_follow_the_runtime() {
         let mut rt = MonitorRuntime::new();
@@ -2669,6 +2806,11 @@ mod tests {
         let mut rt = MonitorRuntime::new();
         rt.running = true;
         rt.note_live_finished(900.0);
+        rt.settings.exclude = vec!["TW.BBB".into()];
+        // Horizontals and excluded stations never reach the detector.
+        assert!(!rt.observe_live(&horiz, 2000.0));
+        assert!(!rt.observe_live(&with_burst("BBB", 1020.0, 10.0, 1024.0, 12), 2000.0));
+        assert!(!rt.sta_pending && rt.sta_due_at.is_none());
         for (k, sta) in ["AAA", "CCC"].iter().enumerate() {
             assert!(!rt.observe_live(&quiet(sta, 1000.0, 20.0, k as u64 + 1), 2000.0));
         }

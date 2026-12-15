@@ -12,6 +12,7 @@
 //! - CWA / GDMS / TSMIP ASCII text (key-value headers + 1-C or 3-C tables)
 //! - Generic CSV / TSV / whitespace-delimited numeric ASCII (`.csv`, `.tsv`, `.txt`)
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -38,11 +39,11 @@ pub fn read_waveform_file(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, 
         .unwrap_or_default();
 
     // 1. MiniSEED (try first when extension suggests it or magic looks like MiniSEED 2/3).
-    if matches!(
+    let mseed_tried = matches!(
         ext.as_str(),
         "mseed" | "miniseed" | "seed" | "ms" | "mseed2" | "mseed3"
-    ) || looks_like_mseed(bytes)
-    {
+    ) || looks_like_mseed(bytes);
+    if mseed_tried {
         if let Ok(traces) = qn_mseed::read_traces(bytes)
             && !traces.is_empty()
         {
@@ -94,8 +95,10 @@ pub fn read_waveform_file(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, 
         }
     }
 
-    // 5. Fallback: try MiniSEED even with non-standard extension, then SU.
-    if let Ok(traces) = qn_mseed::read_traces(bytes)
+    // 5. Fallback: try MiniSEED even with non-standard extension (unless
+    // step 1 already did, with the same answer), then SU.
+    if !mseed_tried
+        && let Ok(traces) = qn_mseed::read_traces(bytes)
         && !traces.is_empty()
     {
         return Ok(LoadedWaveforms {
@@ -339,31 +342,36 @@ fn try_read_sac_binary(path: &Path, bytes: &[u8]) -> Option<LoadedWaveforms> {
         })
         .collect();
 
-    let mut stations = Vec::new();
-    if is_sac_f_defined(stla)
-        && is_sac_f_defined(stlo)
-        && (-90.0..=90.0).contains(&stla)
-        && (-180.0..=180.0).contains(&stlo)
-    {
-        let elev_m = if is_sac_f_defined(stel) {
-            f64::from(stel)
-        } else {
-            0.0
-        };
-        stations.push(Station::new(
-            &nslc.net,
-            &nslc.sta,
-            f64::from(stla),
-            f64::from(stlo),
-            elev_m,
-        ));
-    }
-
+    let stations = sac_station(&nslc, stla, stlo, stel);
     Some(LoadedWaveforms {
         format: "SAC",
         traces: vec![Trace::new(nslc, start, rate, data)],
         stations,
     })
+}
+
+/// The station a SAC header's `STLA`, `STLO` and `STEL` give (elevation 0 m
+/// when undefined), when both coordinates are defined and in range.
+fn sac_station(nslc: &Nslc, stla: f32, stlo: f32, stel: f32) -> Vec<Station> {
+    let placed = is_sac_f_defined(stla)
+        && is_sac_f_defined(stlo)
+        && (-90.0..=90.0).contains(&stla)
+        && (-180.0..=180.0).contains(&stlo);
+    if !placed {
+        return Vec::new();
+    }
+    let elev_m = if is_sac_f_defined(stel) {
+        f64::from(stel)
+    } else {
+        0.0
+    };
+    vec![Station::new(
+        &nslc.net,
+        &nslc.sta,
+        f64::from(stla),
+        f64::from(stlo),
+        elev_m,
+    )]
 }
 
 fn try_read_sac_alpha(path: &Path, text: &str) -> Option<LoadedWaveforms> {
@@ -431,26 +439,7 @@ fn try_read_sac_alpha(path: &Path, text: &str) -> Option<LoadedWaveforms> {
     );
     let rate = 1.0 / f64::from(delta);
 
-    let mut stations = Vec::new();
-    let (stla, stlo, stel) = (floats[31], floats[32], floats[33]);
-    if is_sac_f_defined(stla)
-        && is_sac_f_defined(stlo)
-        && (-90.0..=90.0).contains(&stla)
-        && (-180.0..=180.0).contains(&stlo)
-    {
-        stations.push(Station::new(
-            &nslc.net,
-            &nslc.sta,
-            f64::from(stla),
-            f64::from(stlo),
-            if is_sac_f_defined(stel) {
-                f64::from(stel)
-            } else {
-                0.0
-            },
-        ));
-    }
-
+    let stations = sac_station(&nslc, floats[31], floats[32], floats[33]);
     Some(LoadedWaveforms {
         format: "SAC Alpha",
         traces: vec![Trace::new(nslc, start, rate, data)],
@@ -592,35 +581,7 @@ fn read_segy(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, String> {
     let bin_ns = segy_u16(bin, 20, be) as usize;
 
     let base_nslc = infer_nslc_from_path(path);
-    let mut traces = Vec::new();
-    let mut off = 3600usize;
-    let mut idx = 0usize;
-    while off + 240 <= bytes.len() {
-        let hdr = &bytes[off..off + 240];
-        let mut ns = segy_u16(hdr, 114, be) as usize;
-        if ns == 0 {
-            ns = bin_ns;
-        }
-        let mut dt_us = segy_u16(hdr, 116, be);
-        if dt_us == 0 {
-            dt_us = bin_dt_us;
-        }
-        if ns == 0 || dt_us == 0 {
-            break;
-        }
-        let data_bytes = ns * bps;
-        let data_start = off + 240;
-        if data_start + data_bytes > bytes.len() {
-            break;
-        }
-        let samples = decode_segy_samples(&bytes[data_start..data_start + data_bytes], fmt, be)?;
-        let rate = 1_000_000.0 / f64::from(dt_us);
-        let start = segy_trace_epoch(hdr, be);
-        let nslc = trace_nslc_for_index(&base_nslc, idx);
-        traces.push(Trace::new(nslc, start, rate, samples));
-        off = data_start + data_bytes;
-        idx += 1;
-    }
+    let (traces, _) = walk_segy_traces(bytes, 3600, be, fmt, bps, (bin_ns, bin_dt_us), &base_nslc)?;
     if traces.is_empty() {
         return Err("SEG-Y contains no valid traces".into());
     }
@@ -635,37 +596,12 @@ fn read_su(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, String> {
     if bytes.len() <= 240 {
         return Err("SU file too short".into());
     }
+    let base_nslc = infer_nslc_from_path(path);
+    // SU has no binary header to fall back on, holds IEEE floats only, and
+    // must end exactly after its last trace.
     let try_endian = |be: bool| -> Option<Vec<Trace>> {
-        let base_nslc = infer_nslc_from_path(path);
-        let mut traces = Vec::new();
-        let mut off = 0usize;
-        let mut idx = 0usize;
-        while off + 240 <= bytes.len() {
-            let hdr = &bytes[off..off + 240];
-            let ns = segy_u16(hdr, 114, be) as usize;
-            let dt_us = segy_u16(hdr, 116, be);
-            if ns == 0 || dt_us == 0 {
-                return None;
-            }
-            let data_bytes = ns * 4;
-            let data_start = off + 240;
-            if data_start + data_bytes > bytes.len() {
-                return None;
-            }
-            let samples =
-                decode_segy_samples(&bytes[data_start..data_start + data_bytes], 5, be).ok()?;
-            let rate = 1_000_000.0 / f64::from(dt_us);
-            let start = segy_trace_epoch(hdr, be);
-            traces.push(Trace::new(
-                trace_nslc_for_index(&base_nslc, idx),
-                start,
-                rate,
-                samples,
-            ));
-            off = data_start + data_bytes;
-            idx += 1;
-        }
-        (off == bytes.len() && !traces.is_empty()).then_some(traces)
+        let (traces, end) = walk_segy_traces(bytes, 0, be, 5, 4, (0, 0), &base_nslc).ok()?;
+        (end == bytes.len() && !traces.is_empty()).then_some(traces)
     };
     let traces = try_endian(false)
         .or_else(|| try_endian(true))
@@ -675,6 +611,49 @@ fn read_su(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, String> {
         traces,
         stations: Vec::new(),
     })
+}
+
+/// Walks SEG-Y trace headers from byte `off`: each 240-byte header, then
+/// its `ns` samples of format `fmt` (`bps` bytes each). A header's zero
+/// sample count or interval (µs) takes `fallback`'s; the walk stops at a
+/// header still without one, or at a trace that runs past the end. Returns
+/// the traces, named from `base` by index, and the offset it stopped at.
+fn walk_segy_traces(
+    bytes: &[u8],
+    mut off: usize,
+    be: bool,
+    fmt: u16,
+    bps: usize,
+    fallback: (usize, u16),
+    base: &Nslc,
+) -> Result<(Vec<Trace>, usize), String> {
+    let mut traces = Vec::new();
+    while off + 240 <= bytes.len() {
+        let hdr = &bytes[off..off + 240];
+        let mut ns = segy_u16(hdr, 114, be) as usize;
+        if ns == 0 {
+            ns = fallback.0;
+        }
+        let mut dt_us = segy_u16(hdr, 116, be);
+        if dt_us == 0 {
+            dt_us = fallback.1;
+        }
+        if ns == 0 || dt_us == 0 {
+            break;
+        }
+        let data_bytes = ns * bps;
+        let data_start = off + 240;
+        if data_start + data_bytes > bytes.len() {
+            break;
+        }
+        let samples = decode_segy_samples(&bytes[data_start..data_start + data_bytes], fmt, be)?;
+        let rate = 1_000_000.0 / f64::from(dt_us);
+        let start = segy_trace_epoch(hdr, be);
+        let nslc = trace_nslc_for_index(base, traces.len());
+        traces.push(Trace::new(nslc, start, rate, samples));
+        off = data_start + data_bytes;
+    }
+    Ok((traces, off))
 }
 
 fn trace_nslc_for_index(base: &Nslc, idx: usize) -> Nslc {
@@ -827,23 +806,24 @@ fn try_read_obspy_ascii(path: &Path, text: &str) -> Option<LoadedWaveforms> {
 
 /// Decodes raw file bytes as text, handling UTF-8 (with/without BOM),
 /// UTF-16 LE/BE, Shift_JIS / CP932 (standard for JMA kyoshin CSV files),
-/// and EUC-JP. Returns `None` for binary files containing NUL bytes.
-fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+/// and EUC-JP. Returns `None` for binary files containing NUL bytes. UTF-8
+/// text is borrowed, not copied.
+fn decode_text_bytes(bytes: &[u8]) -> Option<Cow<'_, str>> {
     if bytes.is_empty() {
         return None;
     }
     // UTF-8 BOM
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return std::str::from_utf8(rest).ok().map(str::to_string);
+        return std::str::from_utf8(rest).ok().map(Cow::Borrowed);
     }
     // UTF-16 LE / BE BOM
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
-        return Some(cow.into_owned());
+        return Some(cow);
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
-        return Some(cow.into_owned());
+        return Some(cow);
     }
     // Reject obvious binary payloads (MiniSEED, SAC, SEG-Y, SU, etc.) that contain NUL bytes.
     let probe_len = bytes.len().min(4096);
@@ -852,23 +832,23 @@ fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
     }
     // Strict UTF-8 first.
     if let Ok(s) = std::str::from_utf8(bytes) {
-        return Some(s.to_string());
+        return Some(Cow::Borrowed(s));
     }
     // Fallback for Japanese strong-motion CSV archives: Shift_JIS / CP932 vs EUC-JP.
     let (sjis, _, sjis_had_err) = encoding_rs::SHIFT_JIS.decode(bytes);
     if !sjis_had_err {
-        return Some(sjis.into_owned());
+        return Some(sjis);
     }
     let (euc, _, euc_had_err) = encoding_rs::EUC_JP.decode(bytes);
     if !euc_had_err {
-        return Some(euc.into_owned());
+        return Some(euc);
     }
     let sjis_rep = sjis.chars().filter(|&c| c == '\u{FFFD}').count();
     let euc_rep = euc.chars().filter(|&c| c == '\u{FFFD}').count();
     if sjis_rep <= euc_rep {
-        Some(sjis.into_owned())
+        Some(sjis)
     } else {
-        Some(euc.into_owned())
+        Some(euc)
     }
 }
 
@@ -1192,11 +1172,14 @@ fn infer_jma_station_code_from_path(path: &Path) -> Option<String> {
     None
 }
 
+/// How many leading lines [`looks_like_jma_csv`] reads.
+const JMA_HEADER_LINES: usize = 28;
+
 fn looks_like_jma_csv(lines: &[String]) -> bool {
     let mut has_site = false;
     let mut has_jma_key = false;
     let mut has_comp = false;
-    for line in lines.iter().take(28) {
+    for line in lines.iter().take(JMA_HEADER_LINES) {
         if line.is_empty() {
             continue;
         }
@@ -1241,10 +1224,18 @@ fn looks_like_jma_csv(lines: &[String]) -> bool {
 }
 
 fn try_read_jma_csv(path: &Path, text: &str) -> Option<LoadedWaveforms> {
-    let lines: Vec<String> = text.lines().map(normalize_jma_line).collect();
+    // Normalise the header lines the test reads first, and the rest only
+    // for a JMA file.
+    let mut raw = text.lines();
+    let mut lines: Vec<String> = raw
+        .by_ref()
+        .take(JMA_HEADER_LINES)
+        .map(normalize_jma_line)
+        .collect();
     if !looks_like_jma_csv(&lines) {
         return None;
     }
+    lines.extend(raw.map(normalize_jma_line));
 
     let fallback = infer_nslc_from_path(path);
     let mut site_code: Option<String> = None;
@@ -2194,6 +2185,223 @@ mod tests {
         assert_eq!(loaded.format, "SU");
         assert!((loaded.traces[0].rate - 50.0).abs() < 1e-6);
         assert_eq!(loaded.traces[0].data, vec![10.0, 20.0, 30.0]);
+    }
+
+    /// SEG-Y takes a trace's sample count and interval from the binary
+    /// header when its own are zero, and stops at a trace that runs past
+    /// the end; SU needs every byte to belong to a trace, in either byte order.
+    #[test]
+    fn segy_and_su_walk_their_trace_headers() {
+        fn push_trace(buf: &mut Vec<u8>, ns: u16, dt_us: u16, year: i16, samples: &[i16]) {
+            let mut hdr = [0u8; 240];
+            hdr[114..116].copy_from_slice(&ns.to_be_bytes());
+            hdr[116..118].copy_from_slice(&dt_us.to_be_bytes());
+            hdr[156..158].copy_from_slice(&year.to_be_bytes());
+            hdr[158..160].copy_from_slice(&1i16.to_be_bytes());
+            buf.extend_from_slice(&hdr);
+            for s in samples {
+                buf.extend_from_slice(&s.to_be_bytes());
+            }
+        }
+        // Big-endian int16 (format 3), 3 samples at 200 Hz in the binary header.
+        let mut segy = vec![0u8; 3600];
+        segy[3200 + 16..3200 + 18].copy_from_slice(&5_000u16.to_be_bytes());
+        segy[3200 + 20..3200 + 22].copy_from_slice(&3u16.to_be_bytes());
+        segy[3200 + 24..3200 + 26].copy_from_slice(&3u16.to_be_bytes());
+        push_trace(&mut segy, 0, 0, 26, &[1, -2, 3]);
+        push_trace(&mut segy, 2, 10_000, 2025, &[7, 8]);
+        push_trace(&mut segy, 5, 10_000, 2025, &[9]);
+        let loaded = read_waveform_file(Path::new("TW.SSLB..HHZ.sgy"), &segy).expect("segy");
+        assert_eq!(loaded.format, "SEG-Y");
+        assert_eq!(
+            loaded.traces.len(),
+            2,
+            "the truncated third trace ends the walk"
+        );
+        let t = &loaded.traces;
+        assert_eq!(t[0].nslc, Nslc::new("TW", "SSLB", "", "HHZ"));
+        assert_eq!(t[1].nslc, Nslc::new("TW", "SSLB", "", "HHN"));
+        assert_eq!(t[0].data, [1.0, -2.0, 3.0]);
+        assert_eq!(t[1].data, [7.0, 8.0]);
+        assert_eq!((t[0].rate, t[1].rate), (200.0, 100.0));
+        let jan1 = |y: i32| Utc.with_ymd_and_hms(y, 1, 1, 0, 0, 0).unwrap().timestamp() as f64;
+        assert_eq!((t[0].start, t[1].start), (jan1(2026), jan1(2025)));
+        segy.truncate(3600 + 240 + 6 + 240 + 4);
+        segy[3200 + 24..3200 + 26].copy_from_slice(&4u16.to_be_bytes());
+        let err = read_waveform_file(Path::new("x.sgy"), &segy).unwrap_err();
+        assert_eq!(err, "invalid SEG-Y binary header");
+
+        let mut su = Vec::new();
+        for samples in [[1.0f32, 2.0], [3.0, 4.0]] {
+            let mut hdr = [0u8; 240];
+            hdr[114..116].copy_from_slice(&2u16.to_be_bytes());
+            hdr[116..118].copy_from_slice(&4_000u16.to_be_bytes());
+            su.extend_from_slice(&hdr);
+            for s in samples {
+                su.extend_from_slice(&s.to_be_bytes());
+            }
+        }
+        let loaded = read_waveform_file(Path::new("TW.SSLB..HHZ.su"), &su).expect("big-endian su");
+        assert_eq!(loaded.format, "SU");
+        assert_eq!(loaded.traces.len(), 2);
+        assert_eq!(loaded.traces[1].nslc, Nslc::new("TW", "SSLB", "", "HHN"));
+        assert_eq!(loaded.traces[1].data, [3.0, 4.0]);
+        assert_eq!(loaded.traces[0].rate, 250.0);
+        su.extend_from_slice(&[0u8; 7]);
+        let err = read_waveform_file(Path::new("line2.su"), &su).unwrap_err();
+        assert_eq!(err, "invalid Seismic Unix (SU) trace headers");
+    }
+
+    #[test]
+    fn sac_alpha_and_binary_keep_the_station_coordinates() {
+        let alpha = |stla: f64, stlo: f64, stel: f64| {
+            let mut s = String::new();
+            for line in 0..14 {
+                for col in 0..5 {
+                    let v = match line * 5 + col {
+                        0 => 0.05,
+                        5 => 0.0,
+                        31 => stla,
+                        32 => stlo,
+                        33 => stel,
+                        _ => -12345.0,
+                    };
+                    s.push_str(&format!("{v:15.7}"));
+                }
+                s.push('\n');
+            }
+            for line in 0..8 {
+                for col in 0..5 {
+                    let v = match line * 5 + col {
+                        0 => 2026,
+                        1 => 1,
+                        2..=5 => 0,
+                        6 => 6,
+                        9 => 2,
+                        _ => -12345,
+                    };
+                    s.push_str(&format!("{v:10}"));
+                }
+                s.push('\n');
+            }
+            s.push_str("YULB    -12345          \n");
+            for _ in 0..6 {
+                s.push_str("-12345  -12345  -12345  \n");
+            }
+            s.push_str("BHZ     TW      -12345  \n1.0 2.0\n");
+            s
+        };
+        let read = |text: String| read_waveform_file(Path::new("yulb.saca"), text.as_bytes());
+        let with = read(alpha(23.5, 121.25, -12345.0)).expect("sac alpha");
+        assert_eq!(with.stations.len(), 1);
+        let st = &with.stations[0];
+        assert_eq!(st.id, qn_core::StationId::new("TW", "YULB"));
+        assert_eq!((st.lat, st.lon, st.elev_m), (23.5, 121.25, 0.0));
+        let high = read(alpha(23.5, 121.25, 812.5)).expect("sac alpha");
+        assert_eq!(high.stations[0].elev_m, 812.5);
+        assert!(read(alpha(95.0, 121.25, 0.0)).unwrap().stations.is_empty());
+        assert!(
+            read(alpha(23.5, -12345.0, 0.0))
+                .unwrap()
+                .stations
+                .is_empty()
+        );
+
+        let nslc = Nslc::new("TW", "NACB", "00", "BHZ");
+        let bytes = build_sac_binary(true, &nslc, 100.0, &[1.0, 2.0]);
+        let st = &read_waveform_file(Path::new("t.sac"), &bytes)
+            .unwrap()
+            .stations[0];
+        assert_eq!(st.id, qn_core::StationId::new("TW", "NACB"));
+        assert_eq!(
+            (st.lat, st.lon, st.elev_m),
+            (f64::from(24.17f32), f64::from(121.59f32), 150.0)
+        );
+    }
+
+    #[test]
+    fn decodes_text_in_every_supported_encoding() {
+        let decoded = |bytes: &[u8]| decode_text_bytes(bytes).map(|t| t.to_string());
+        assert_eq!(decoded(b"\xEF\xBB\xBFabc"), Some("abc".into()));
+        assert_eq!(
+            decoded(b"\xEF\xBB\xBF\xFF"),
+            None,
+            "a BOM before invalid UTF-8"
+        );
+        let utf16 = |be: bool| {
+            let mut out = if be {
+                vec![0xFE, 0xFF]
+            } else {
+                vec![0xFF, 0xFE]
+            };
+            for unit in "hi 地震".encode_utf16() {
+                out.extend(if be {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                });
+            }
+            out
+        };
+        assert_eq!(decoded(&utf16(false)), Some("hi 地震".into()));
+        assert_eq!(decoded(&utf16(true)), Some("hi 地震".into()));
+        assert_eq!(decoded("héllo 地震".as_bytes()), Some("héllo 地震".into()));
+        assert_eq!(decoded(b"ab\0cd"), None, "binary");
+        assert_eq!(decoded(b""), None);
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("登米市,38.65");
+        assert_eq!(decoded(&sjis), Some("登米市,38.65".into()));
+    }
+
+    /// The JMA test reads only the first 28 lines, but every line is
+    /// normalised (full-width digits, ideographic spaces, trailing commas).
+    #[test]
+    fn reads_a_long_jma_csv_with_full_width_rows_past_the_header() {
+        let mut doc = String::from(
+            "SITE CODE= 54032 登米市登米町\n LAT.=   38.6580\n LON.=  141.2761\n \
+             SAMPLING RATE= 100Hz\n UNIT  = gal(cm/s/s)\nINITIAL TIME = 2021 02 13 23 08 00\n\
+             NS,EW,UD\n",
+        );
+        for k in 0..40 {
+            let row = format!("{k}.5,-{k}.25,{k}.0");
+            if k < 20 {
+                doc.push_str(&row);
+            } else {
+                doc.push('\u{3000}');
+                doc.extend(row.chars().map(|c| match c {
+                    '0'..='9' | '.' | ',' | '-' => char::from_u32(c as u32 + 0xFEE0).unwrap(),
+                    _ => c,
+                }));
+                doc.push_str(",,,");
+            }
+            doc.push('\n');
+        }
+        let loaded = read_waveform_file(Path::new("long.csv"), doc.as_bytes()).expect("jma csv");
+        assert_eq!(loaded.format, "JMA CSV");
+        assert_eq!(loaded.traces.len(), 3);
+        let want: Vec<f32> = (0..40).map(|k| k as f32 + 0.5).collect();
+        assert_eq!(loaded.traces[0].data, want);
+        assert_eq!(loaded.traces[1].data[39], -39.25);
+        assert_eq!(loaded.traces[2].data[25], 25.0);
+    }
+
+    /// A file that only looks like MiniSEED is decoded once and falls
+    /// through the other readers.
+    #[test]
+    fn a_broken_miniseed_reports_by_extension() {
+        let mut bytes = vec![0u8; 48];
+        bytes[..8].copy_from_slice(b"000001D ");
+        assert_eq!(
+            read_waveform_file(Path::new("a.mseed"), &bytes).unwrap_err(),
+            "MiniSEED decode failed or no waveform records"
+        );
+        assert_eq!(
+            read_waveform_file(Path::new("a.mseed3"), &bytes).unwrap_err(),
+            "unsupported or unrecognized waveform format (.mseed3)"
+        );
+        assert_eq!(
+            read_waveform_file(Path::new("a.dat"), &bytes).unwrap_err(),
+            "unsupported or unrecognized waveform format (.dat)"
+        );
     }
 
     #[test]

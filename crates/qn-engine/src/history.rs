@@ -216,47 +216,24 @@ impl Answers {
     }
 }
 
-/// Fetches one dataselect chunk for a history source, splitting on HTTP 413
-/// as the monitor does, and notes what each requested station got. Logs a
-/// WARN for each request that failed or had no data. Returns the last error
-/// text, if any.
-pub(crate) fn fetch_chunk(
-    client: &FdsnClient,
-    source: &str,
+/// Asks `fetch` for `chunk`, splitting it on HTTP 413: several channels in
+/// two halves, a single channel's window in two halves while it is longer
+/// than [`MIN_SPLIT_WINDOW_S`]. `done` gets each request that was not split
+/// again with its answer, in request order (the first half first). An
+/// empty chunk asks nothing.
+pub(crate) fn dataselect_split<T>(
     chunk: &[DataRequest],
-    traces: &mut Vec<Trace>,
-    answers: &mut Answers,
-) -> Option<String> {
+    fetch: &impl Fn(&[DataRequest]) -> Result<T, FdsnError>,
+    done: &mut impl FnMut(&[DataRequest], Result<T, FdsnError>),
+) {
     if chunk.is_empty() {
-        return None;
+        return;
     }
-    let stations = || chunk_stations(chunk);
-    match client.dataselect_reply(chunk) {
-        Ok(reply) => {
-            traces.extend(
-                reply
-                    .traces
-                    .into_iter()
-                    .filter(|t| chunk.iter().any(|r| matches_request(r, t))),
-            );
-            if reply.status != 200 {
-                log::warn!(
-                    "history: source {source}: POST {} answered no data (HTTP {}) for {}",
-                    redact_url(&client.dataselect_url()),
-                    reply.status,
-                    station_list(&stations()),
-                );
-            }
-            for sid in stations() {
-                answers.note(sid, Answer::Status(reply.status));
-            }
-            None
-        }
+    match fetch(chunk) {
         Err(FdsnError::Http { status: 413, .. }) if chunk.len() > 1 => {
             let mid = chunk.len() / 2;
-            let a = fetch_chunk(client, source, &chunk[..mid], traces, answers);
-            let b = fetch_chunk(client, source, &chunk[mid..], traces, answers);
-            b.or(a)
+            dataselect_split(&chunk[..mid], fetch, done);
+            dataselect_split(&chunk[mid..], fetch, done);
         }
         Err(FdsnError::Http { status: 413, .. })
             if chunk.len() == 1 && (chunk[0].end - chunk[0].start) > MIN_SPLIT_WINDOW_S =>
@@ -271,26 +248,67 @@ pub(crate) fn fetch_chunk(
                 start: mid,
                 ..r.clone()
             };
-            let a = fetch_chunk(client, source, &[first], traces, answers);
-            let b = fetch_chunk(client, source, &[second], traces, answers);
-            b.or(a)
+            dataselect_split(&[first], fetch, done);
+            dataselect_split(&[second], fetch, done);
         }
-        Err(err) => {
-            log::warn!(
-                "history: source {source}: POST {} failed for {}: {err}",
-                redact_url(&client.dataselect_url()),
-                station_list(&stations()),
-            );
-            let answer = Answer::from_fdsn(&err);
-            for sid in stations() {
-                answers.note(sid, answer.clone());
-            }
-            Some(err.to_string())
-        }
+        answer => done(chunk, answer),
     }
 }
 
-fn matches_request(r: &DataRequest, t: &Trace) -> bool {
+/// Fetches one dataselect chunk for a history source, splitting on HTTP 413
+/// as the monitor does ([`dataselect_split`]), and notes what each
+/// requested station got. Logs a WARN for each request that failed or had
+/// no data. Returns the last error text, if any.
+pub(crate) fn fetch_chunk(
+    client: &FdsnClient,
+    source: &str,
+    chunk: &[DataRequest],
+    traces: &mut Vec<Trace>,
+    answers: &mut Answers,
+) -> Option<String> {
+    let mut last = None;
+    let fetch = |reqs: &[DataRequest]| client.dataselect_reply(reqs);
+    dataselect_split(chunk, &fetch, &mut |reqs, answer| {
+        let stations = || chunk_stations(reqs);
+        match answer {
+            Ok(reply) => {
+                traces.extend(
+                    reply
+                        .traces
+                        .into_iter()
+                        .filter(|t| reqs.iter().any(|r| matches_request(r, t))),
+                );
+                if reply.status != 200 {
+                    log::warn!(
+                        "history: source {source}: POST {} answered no data (HTTP {}) for {}",
+                        redact_url(&client.dataselect_url()),
+                        reply.status,
+                        station_list(&stations()),
+                    );
+                }
+                for sid in stations() {
+                    answers.note(sid, Answer::Status(reply.status));
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "history: source {source}: POST {} failed for {}: {err}",
+                    redact_url(&client.dataselect_url()),
+                    station_list(&stations()),
+                );
+                let answer = Answer::from_fdsn(&err);
+                for sid in stations() {
+                    answers.note(sid, answer.clone());
+                }
+                last = Some(err.to_string());
+            }
+        }
+    });
+    last
+}
+
+/// Whether trace `t` is the channel request `r` asked for.
+pub(crate) fn matches_request(r: &DataRequest, t: &Trace) -> bool {
     r.net == t.nslc.net && r.sta == t.nslc.sta && r.loc == t.nslc.loc && r.cha == t.nslc.cha
 }
 
@@ -510,6 +528,126 @@ mod tests {
             name: format!("{id} name"),
             endpoint: endpoint.into(),
         }
+    }
+
+    /// A local dataselect service: answers the `n`-th POST (from 0) with
+    /// `reply(n, body)`, as long as the test runs.
+    fn mock_dataselect(
+        reply: impl Fn(usize, &str) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> FdsnClient {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().flatten().enumerate() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break String::new(),
+                        Ok(k) => raw.extend_from_slice(&chunk[..k]),
+                    }
+                    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + len {
+                        break String::from_utf8_lossy(&raw[end + 4..end + 4 + len]).into_owned();
+                    }
+                };
+                let (status, payload) = reply(n, &body);
+                let head = format!(
+                    "HTTP/1.1 {status} Reply\r\nContent-Type: application/vnd.fdsn.mseed\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&payload);
+            }
+        });
+        FdsnClient::new(&format!("http://{addr}"))
+    }
+
+    fn mseed(sta: &str) -> Vec<u8> {
+        let trace = Trace::new(Nslc::new("TW", sta, "", "BHZ"), 1000.0, 20.0, vec![1.0; 40]);
+        qn_mseed::write_traces(&[trace], qn_mseed::Encoding::Float32, 512).unwrap()
+    }
+
+    /// HTTP 413 halves a chunk, then a single channel's window down to
+    /// 60 s; every station gets what its own request got, and the error
+    /// returned is the last one in request order.
+    #[test]
+    fn fetch_chunk_splits_on_http_413_and_returns_the_last_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let s04 = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (s04_seen, log) = (Arc::clone(&s04), Arc::clone(&asked));
+        let client = mock_dataselect(move |_, body| {
+            let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+            log.lock().unwrap().push(lines.len());
+            if lines.len() > 1 {
+                return (413, b"too large".to_vec());
+            }
+            let line = lines.first().copied().unwrap_or("");
+            if line.contains(" S01 ") {
+                // Another station the request did not ask for is dropped.
+                let mut both = mseed("S01");
+                both.extend(mseed("S09"));
+                (200, both)
+            } else if line.contains(" S02 ") {
+                (204, Vec::new())
+            } else if line.contains(" S03 ") {
+                (500, b"S03 broke".to_vec())
+            } else {
+                match s04_seen.fetch_add(1, Ordering::SeqCst) {
+                    0 => (413, b"too large".to_vec()),
+                    1 => (503, b"S04 early half".to_vec()),
+                    _ => (204, Vec::new()),
+                }
+            }
+        });
+        let chunk: Vec<DataRequest> = ["S01", "S02", "S03", "S04"]
+            .into_iter()
+            .map(|sta| DataRequest::from_nslc(&Nslc::new("TW", sta, "", "BHZ"), 1000.0, 1100.0))
+            .collect();
+        let mut traces = Vec::new();
+        let mut answers = Answers::default();
+        let last = fetch_chunk(&client, "mock", &chunk, &mut traces, &mut answers);
+        let last = last.expect("an error");
+        assert!(last.contains("S04 early half"), "{last}");
+        assert_eq!(*asked.lock().unwrap(), [4, 2, 1, 1, 2, 1, 1, 1, 1]);
+        assert_eq!(s04.load(Ordering::SeqCst), 3, "whole, then two halves");
+        let stas: Vec<&str> = traces.iter().map(|t| t.nslc.sta.as_str()).collect();
+        assert_eq!(stas, ["S01"]);
+        assert_eq!(answers.0[&sid("TW", "S01")], [Answer::Status(200)]);
+        assert_eq!(answers.0[&sid("TW", "S02")], [Answer::Status(204)]);
+        let failed = |status: u16, text: &str| Answer::Failed {
+            outcome: HistoryOutcome::Http,
+            status: Some(status),
+            detail: text.into(),
+        };
+        assert_eq!(answers.0[&sid("TW", "S03")], [failed(500, "S03 broke")]);
+        assert_eq!(
+            answers.0[&sid("TW", "S04")],
+            [failed(503, "S04 early half"), Answer::Status(204)]
+        );
+        assert_eq!(answers.0.len(), 4);
+
+        // Nothing to ask: no request, no error.
+        let before = asked.lock().unwrap().len();
+        assert_eq!(
+            fetch_chunk(&client, "mock", &[], &mut traces, &mut answers),
+            None
+        );
+        assert_eq!(asked.lock().unwrap().len(), before);
     }
 
     #[test]

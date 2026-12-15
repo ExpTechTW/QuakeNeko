@@ -84,16 +84,22 @@ impl Undo {
         self.redo.clear();
     }
 
-    fn undo(&mut self, current: Workspace) -> Option<Workspace> {
-        let prev = self.undo.pop()?;
-        self.redo.push(current);
-        Some(prev)
+    /// The state an undo (`undo`) or redo goes back to, taken off its stack.
+    fn take(&mut self, undo: bool) -> Option<Workspace> {
+        if undo {
+            self.undo.pop()
+        } else {
+            self.redo.pop()
+        }
     }
 
-    fn redo(&mut self, current: Workspace) -> Option<Workspace> {
-        let next = self.redo.pop()?;
-        self.undo.push(current);
-        Some(next)
+    /// Keeps the state an undo (`undo`) or redo left, for the way back.
+    fn keep(&mut self, undo: bool, left: Workspace) {
+        if undo {
+            self.redo.push(left);
+        } else {
+            self.undo.push(left);
+        }
     }
 }
 
@@ -250,7 +256,8 @@ pub fn nearest_station_channels(
     out
 }
 
-fn finite(value: f64) -> Option<f64> {
+/// `value` when finite (the views send `null` for NaN and infinities).
+pub(crate) fn finite(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
@@ -1347,6 +1354,9 @@ impl EventSession {
         let ws = &self.ws;
         let current = ws.current();
         let current_id = current.id.as_str();
+        let by_event = ws.picks_by_event();
+        let picks_of = |id: &str| by_event.get(id).map_or(&[][..], Vec::as_slice);
+        let current_picks = picks_of(current_id);
         EventView {
             revision: self.revision,
             dirty: current.dirty,
@@ -1360,7 +1370,7 @@ impl EventSession {
             reference: current.reference.clone(),
             origin_stale: current.origin_stale,
             magnitudes_stale: current.magnitudes_stale,
-            picks: ws.event_picks(current_id).map(pick_item).collect(),
+            picks: current_picks.iter().copied().map(pick_item).collect(),
             other_picks: ws
                 .picks()
                 .iter()
@@ -1368,10 +1378,10 @@ impl EventSession {
                 .map(pick_item)
                 .collect(),
             events: ws
-                .ordered()
+                .ordered_by(&by_event)
                 .into_iter()
                 .enumerate()
-                .map(|(index, event)| workspace_event(ws, event, index + 1))
+                .map(|(index, event)| workspace_event(event, index + 1, picks_of(&event.id)))
                 .collect(),
             current_id: current_id.to_string(),
             unassociated: ws.unassociated(),
@@ -1399,7 +1409,7 @@ impl EventSession {
                 .collect(),
             magnitude_diagnostics: current.magnitude_diagnostics.clone(),
             cmt: current.cmt.as_ref().map(cmt_view),
-            prerequisites: self.prerequisites(),
+            prerequisites: self.prerequisites_for(current_picks),
             pending: self.pending.clone(),
             progress: self.progress.clone(),
             message: self.message.clone(),
@@ -1439,6 +1449,13 @@ impl EventSession {
     }
 
     fn prerequisites(&self) -> PrerequisiteView {
+        let picks: Vec<&WsPick> = self.ws.event_picks(self.ws.current_id()).collect();
+        self.prerequisites_for(&picks)
+    }
+
+    /// What blocks locate, auto-pick and magnitudes, given the current
+    /// event's picks.
+    fn prerequisites_for(&self, picks: &[&WsPick]) -> PrerequisiteView {
         if self.pending.is_some() {
             let busy = Some(MessageView::new("event.busy"));
             return PrerequisiteView {
@@ -1448,7 +1465,6 @@ impl EventSession {
             };
         }
         let current = self.ws.current();
-        let picks: Vec<&WsPick> = self.ws.event_picks(&current.id).collect();
         let stations: BTreeSet<StationId> = picks
             .iter()
             .map(|pick| pick.pick.nslc.station_id())
@@ -1489,17 +1505,13 @@ impl EventSession {
     }
 
     fn swap_history(&mut self, undo: bool) -> bool {
-        let current = self.ws.clone();
-        let Some(snapshot) = (if undo {
-            self.undo.undo(current)
-        } else {
-            self.undo.redo(current)
-        }) else {
+        let Some(mut snapshot) = self.undo.take(undo) else {
             return false;
         };
-        let live = self.ws.clone();
-        self.ws.restore(snapshot);
-        adopt_history(&mut self.ws, &live);
+        snapshot.adopt_counters(&self.ws);
+        adopt_history(&mut snapshot, &self.ws);
+        let live = std::mem::replace(&mut self.ws, snapshot);
+        self.undo.keep(undo, live);
         self.touch();
         true
     }
@@ -1620,8 +1632,9 @@ fn pick_item(entry: &WsPick) -> PickItem {
     }
 }
 
-fn workspace_event(ws: &Workspace, event: &WsEvent, number: usize) -> WorkspaceEvent {
-    let picks: Vec<&WsPick> = ws.event_picks(&event.id).collect();
+/// Event `event` at display position `number`, with its picks `picks`
+/// (workspace order).
+fn workspace_event(event: &WsEvent, number: usize, picks: &[&WsPick]) -> WorkspaceEvent {
     let stations: BTreeSet<StationId> = picks
         .iter()
         .map(|pick| pick.pick.nslc.station_id())
@@ -1630,7 +1643,7 @@ fn workspace_event(ws: &Workspace, event: &WsEvent, number: usize) -> WorkspaceE
     WorkspaceEvent {
         id: event.id.clone(),
         number,
-        time: ws.event_time(event),
+        time: Workspace::time_of(event, picks.iter().copied()),
         lat: origin.and_then(|o| finite(o.hypo.lat)),
         lon: origin.and_then(|o| finite(o.hypo.lon)),
         depth_km: origin.and_then(|o| finite(o.hypo.depth_km)),
@@ -2427,6 +2440,97 @@ mod tests {
         assert_eq!(first.lat, Some(23.0));
         assert_eq!(first.quality.as_deref(), Some("A"));
         assert_eq!(view.events[1].quality, None);
+    }
+
+    /// Each event's entry counts its own picks; the current event's picks
+    /// and everyone else's keep the workspace order.
+    #[test]
+    fn the_view_counts_each_events_own_picks_in_workspace_order() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 400.0);
+        session.place(nslc("B"), Phase::P, 401.0);
+        let second = session.new_event();
+        session.place(nslc("A"), Phase::P, 200.0);
+        session.place(nslc("A"), Phase::S, 205.0);
+        session.place(nslc("C"), Phase::P, 202.0);
+        assert!(session.select_event("e1"));
+        session.place(nslc("C"), Phase::P, 399.0);
+        session.place(nslc("D"), Phase::S, 410.0);
+        assert_eq!(session.unassociate_pick("p2"), EditResult::Applied);
+        let third = session.new_event();
+        session.set_origin(
+            Origin {
+                hypo: Hypocenter {
+                    time: 300.0,
+                    lat: 23.0,
+                    lon: 121.0,
+                    depth_km: 10.0,
+                },
+                ..located(0.2)
+            },
+            Vec::new(),
+            false,
+        );
+        assert!(session.select_event("e1"));
+        let view = session.view();
+        let ids =
+            |items: &[PickItem]| -> Vec<String> { items.iter().map(|p| p.id.clone()).collect() };
+        assert_eq!(ids(&view.picks), ["p1", "p6", "p7"]);
+        assert_eq!(ids(&view.other_picks), ["p2", "p3", "p4", "p5"]);
+        let events: Vec<(&str, usize, Option<f64>, usize, usize)> = view
+            .events
+            .iter()
+            .map(|e| (e.id.as_str(), e.number, e.time, e.n_picks, e.n_stations))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (second.as_str(), 1, Some(200.0), 3, 2),
+                (third.as_str(), 2, Some(300.0), 0, 0),
+                ("e1", 3, Some(399.0), 3, 3),
+            ]
+        );
+        assert_eq!(view.unassociated, 1);
+        assert_eq!(
+            view.prerequisites.locate,
+            Some(
+                MessageView::new("event.need_picks")
+                    .arg("picks", 3)
+                    .arg("stations", 3)
+            )
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_walk_the_history_both_ways_and_keep_the_id_counters() {
+        let mut session = EventSession::default();
+        let r0 = session.revision();
+        assert!(!session.undo() && !session.redo());
+        assert_eq!(session.revision(), r0, "nothing to undo: no new revision");
+        let picks = |s: &EventSession| -> Vec<String> {
+            s.workspace().picks().iter().map(|p| p.id.clone()).collect()
+        };
+        for (sta, t) in [("A", 1.0), ("B", 2.0), ("C", 3.0)] {
+            session.place(nslc(sta), Phase::P, t);
+        }
+        assert!(session.undo() && session.undo());
+        assert_eq!(picks(&session), ["p1"]);
+        assert!(session.redo());
+        assert_eq!(picks(&session), ["p1", "p2"]);
+        session.place(nslc("D"), Phase::P, 4.0);
+        assert_eq!(picks(&session), ["p1", "p2", "p4"], "p3 is never reused");
+        let r = session.revision();
+        assert!(!session.redo(), "an edit clears the redo steps");
+        assert_eq!(session.revision(), r);
+        let mut undone = 0;
+        while session.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, 3);
+        assert!(picks(&session).is_empty());
+        while session.redo() {}
+        assert_eq!(picks(&session), ["p1", "p2", "p4"]);
+        assert!(session.revision() > r);
     }
 
     #[test]
