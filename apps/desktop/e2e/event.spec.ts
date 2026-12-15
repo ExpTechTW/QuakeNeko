@@ -509,21 +509,21 @@ test("the reference block shows the catalogue earthquake in the display zone", a
   )
 })
 
-// FIXME: the live window's 事件 tab takes the whole page down when its event
-// gains or loses an origin. src/panes/EventPane.tsx:118-144 returns the
-// 自動監測模式 guide early for an event with no picks and no origin, before
-// the useState at EventPane.tsx:148, so React throws "Rendered more hooks
-// than during the previous render" and unmounts the app (an empty #root).
-// RightColumn.tsx:58-65 lists the tab for a loaded catalogue earthquake
-// (reference only), so loading one from the map's catalogue layer and then
-// opening an automatic event (map or alert toast) blanks the window.
-test.fixme("the live 事件 tab survives a loaded catalogue earthquake turning into a located event", async ({
+// The live window lists the 事件 tab for a loaded catalogue earthquake
+// (reference only, RightColumn.tsx), where the panel shows the 自動監測模式
+// guide. EventPane used to return that guide before its useState, so the
+// first origin or pick threw "Rendered more hooks than during the previous
+// render" and unmounted the app (an empty #root).
+test("the live 事件 tab survives a loaded catalogue earthquake turning into a located event", async ({
   page,
 }) => {
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
   await open(page)
   await pushEvent(page, event({ reference: reference() }))
   await showEventTab(page)
   await expect(panel(page).locator("[data-panel=event]")).toBeVisible()
+  await expect(panel(page).locator("[data-guide-manual]")).toBeVisible()
   await pushEvent(
     page,
     event({ picks: PICKS, origin: origin(), reference: reference() })
@@ -531,6 +531,11 @@ test.fixme("the live 事件 tab survives a loaded catalogue earthquake turning i
   await expect(
     panel(page).locator("[data-origin-hero] [data-reference]")
   ).toBeVisible()
+  await expect(panel(page).locator("[data-guide-manual]")).toHaveCount(0)
+  await expect(subTab(page, "overview")).toHaveAttribute(
+    "aria-selected",
+    "true"
+  )
   // And back: another catalogue earthquake, not located yet.
   await pushEvent(
     page,
@@ -538,6 +543,75 @@ test.fixme("the live 事件 tab survives a loaded catalogue earthquake turning i
   )
   await expect(panel(page).locator("[data-panel=event]")).toBeVisible()
   await expect(panel(page).locator("[data-origin-hero]")).toHaveCount(0)
+  await expect(panel(page).locator("[data-guide-manual]")).toBeVisible()
+  // Picks without an origin open on 挑選.
+  await pushEvent(
+    page,
+    event({ picks: PICKS, reference: reference({ catalog_id: "us7000west" }) })
+  )
+  await expect(subTab(page, "picks")).toHaveAttribute("aria-selected", "true")
+  await expect(subTab(page, "arrivals")).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test("the manual window unfolds the 事件 tab for a new event and shows each new location on the map once", async ({
+  page,
+}) => {
+  await openManual(page)
+  const leftTab = (tab: "channels" | "map") =>
+    page.locator(`[data-left-panel] [data-tab=${tab}]`)
+  const showChannels = async () => {
+    await leftTab("channels").click()
+    await expect(leftTab("channels")).toHaveAttribute("aria-pressed", "true")
+  }
+  const fold = async () => {
+    await page.locator("[data-event-panel] [data-event-toggle]").click()
+    await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
+  }
+  // A quiet moment, for steps that must change nothing.
+  const settle = () => page.waitForTimeout(400)
+
+  // Folded on 定位: the event's first pick unfolds the column on 事件.
+  await rightTab(page, "locate").click()
+  await fold()
+  await pushEvent(page, event({ picks: PICKS.slice(0, 1) }))
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(rightTab(page, "event")).toHaveAttribute("aria-pressed", "true")
+  // More picks leave the column as the user set it.
+  await fold()
+  await pushEvent(page, event({ picks: PICKS }))
+  await settle()
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
+  // Empty, then picks again: unfolds again.
+  await pushEvent(page, event())
+  await settle()
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
+  await pushEvent(page, event({ picks: PICKS }))
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(rightTab(page, "event")).toHaveAttribute("aria-pressed", "true")
+
+  // A finished location switches the left column to the map, once.
+  await showChannels()
+  const located = { picks: PICKS, prerequisites: READY, origin: origin() }
+  await pushEvent(page, event(located))
+  await expect(leftTab("map")).toHaveAttribute("aria-pressed", "true")
+  await showChannels()
+  await pushEvent(page, event({ ...located, magnitudes: MAGNITUDES }))
+  await settle()
+  await expect(leftTab("channels")).toHaveAttribute("aria-pressed", "true")
+  // A location still running waits; its result moves the map.
+  const moved = { ...located, origin: origin({ lat: 24.1 }) }
+  await pushEvent(page, event({ ...moved, pending: "locating" }))
+  await settle()
+  await expect(leftTab("channels")).toHaveAttribute("aria-pressed", "true")
+  await pushEvent(page, event(moved))
+  await expect(leftTab("map")).toHaveAttribute("aria-pressed", "true")
+  // Losing the origin forgets it: the same location shows again.
+  await showChannels()
+  await pushEvent(page, event({ picks: PICKS }))
+  await settle()
+  await pushEvent(page, event(moved))
+  await expect(leftTab("map")).toHaveAttribute("aria-pressed", "true")
 })
 
 test("at most one action is solid accent: 自動挑選 in the toolbar while there are no picks", async ({

@@ -92,6 +92,15 @@ export function EventPane() {
   const looseCount = Math.max(view.unassociated, unassociatedRows(view).length)
   const showEventsTab = isManual && (eventRows.length > 1 || looseCount > 0)
 
+  // Auto-select Overview when opening or finishing a location, and Picks when blank.
+  // Every hook runs before the Auto-mode guide below returns early: a live
+  // window can go from that guide to an event with picks or an origin.
+  const contextKey = `${view.current_id}:${hasOrigin ? "1" : "0"}`
+  const [tabState, setTabState] = useState<{ key: string; tab: SubTab }>(() => ({
+    key: contextKey,
+    tab: hasOrigin ? "overview" : "picks",
+  }))
+
   const openInManual = () => {
     const originTime = view.origin?.time
     if (originTime !== null && originTime !== undefined && Number.isFinite(originTime)) {
@@ -146,13 +155,6 @@ export function EventPane() {
       </div>
     )
   }
-
-  // Auto-select Overview when opening or finishing a location, and Picks when blank.
-  const contextKey = `${view.current_id}:${hasOrigin ? "1" : "0"}`
-  const [tabState, setTabState] = useState<{ key: string; tab: SubTab }>(() => ({
-    key: contextKey,
-    tab: hasOrigin ? "overview" : "picks",
-  }))
 
   let activeTab: SubTab =
     tabState.key === contextKey
