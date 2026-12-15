@@ -18,7 +18,6 @@ use qn_picker::{PhaseNet, PhaseNetConfig, Picker};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
 use qn_pipeline::resp::{RespSet, attach_responses};
 use qn_pipeline::stations::StationIndex;
-use qn_pipeline::workflow::{WindowConfig, WindowOutput, process_window};
 use qn_velocity::{BuildParams, BundledModel};
 use serde::Deserialize;
 
@@ -375,7 +374,7 @@ fn rescan_on_phasenet_curves() {
     assert_eq!(e.picks.len(), 11, "{:?}", e.picks); // HWA has no S
     let model = h14_terms();
     let rc = qn_pipeline::locate::RescanConfig::default();
-    let r = qn_pipeline::locate::locate_with_rescan(
+    let r = locate_with_rescan(
         &e,
         &idx,
         &model,

@@ -35,8 +35,8 @@
 //!    withdrawn event inside the window that is matched again reopens, and
 //!    needs `withdraw_after` matched cycles in a row again to become final.
 //!    Created and updated events get their magnitudes
-//!    (with [`MonitorConfig::magnitude`]) as [`crate::workflow::process_window`]
-//!    measures them.
+//!    (with [`MonitorConfig::magnitude`], measured by
+//!    [`crate::magnitude::compute_magnitudes`]).
 //!
 //! The monitor keeps no clock: `now` is the caller's (the engine clock, or a
 //! replay's). Persist each [`EventChange`] with [`auto_event_json`] and read
@@ -78,8 +78,8 @@ use crate::workflow::{AutoLocateConfig, Judgement, associate_and_judge};
 
 /// The monitor's settings. The defaults are the design's: a 15 s cycle, a
 /// 240 s association window, STA/LTA restarted 30 s before its unpicked data
-/// (PhaseNet streams on its own grid), a 10 min pick pool, and the batch pipeline's grouping, picking and
-/// location settings ([`crate::workflow::WindowConfig`]) — except that a
+/// (PhaseNet streams on its own grid), a 10 min pick pool, and the default grouping, picking and
+/// location settings — except that a
 /// monitor station needs a horizontal (`group.vertical_only` false) and no
 /// coverage of a fixed window (`group.min_coverage` 0: the live store's
 /// extent is the window).

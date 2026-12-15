@@ -225,10 +225,6 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             shell.remove_viewport(argument(args, "id")?)?;
             Ok(Value::Null)
         }
-        "connect" => {
-            shell.connect()?;
-            Ok(Value::Null)
-        }
         "connect_sources" => {
             let refresh = args
                 .get("refresh")
@@ -336,7 +332,6 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             let report = shell.analyze_channel(nslc, t0, t1, mode)?;
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
-        "open_responses_dir" => Ok(Value::Null),
         "get_responses_summary" => {
             serde_json::to_value(qn_engine::responses_summary()).map_err(|e| e.to_string())
         }
@@ -366,16 +361,6 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
         "open_manual_window" => {
             Err("open_manual_window is only available in the desktop app".into())
         }
-        "open_file_window" => Err("open_file_window is only available in the desktop app".into()),
-        "open_history_window" => {
-            Err("open_history_window is only available in the desktop app".into())
-        }
-        "list_history_stations" => {
-            let sources: Vec<qn_engine::HistorySourceQuery> = argument(args, "sources")?;
-            let list =
-                qn_engine::list_history_stations(&sources, std::time::Duration::from_secs(20));
-            serde_json::to_value(list).map_err(|err| err.to_string())
-        }
         "probe_history_region" => {
             let sources: Vec<qn_engine::HistorySourceQuery> = argument(args, "sources")?;
             let min_lat: f64 = argument(args, "minLat")?;
@@ -400,25 +385,6 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             let query: String = argument(args, "query")?;
             let limit: Option<usize> = optional(args, "limit")?;
             let list = qn_net::search_global_stations(&query, limit.unwrap_or(60).clamp(1, 200));
-            serde_json::to_value(list).map_err(|err| err.to_string())
-        }
-        "query_global_stations_in_bounds" => {
-            let min_lat: f64 = argument(args, "minLat")?;
-            let max_lat: f64 = argument(args, "maxLat")?;
-            let min_lon: f64 = argument(args, "minLon")?;
-            let max_lon: f64 = argument(args, "maxLon")?;
-            let include_retired: bool = optional(args, "includeRetired")?.unwrap_or(false);
-            let query: String = optional(args, "query")?.unwrap_or_default();
-            let limit: usize = optional(args, "limit")?.unwrap_or(600).clamp(1, 1500);
-            let list = qn_net::query_global_stations_in_bounds(
-                min_lat,
-                max_lat,
-                min_lon,
-                max_lon,
-                include_retired,
-                &query,
-                limit,
-            );
             serde_json::to_value(list).map_err(|err| err.to_string())
         }
         "fetch_history" => {

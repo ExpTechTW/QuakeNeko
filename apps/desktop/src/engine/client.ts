@@ -74,16 +74,6 @@ export interface HistoryRegionProbeParams {
   t1: number
 }
 
-export interface GlobalStationBoundsQuery {
-  minLat: number
-  maxLat: number
-  minLon: number
-  maxLon: number
-  includeRetired?: boolean
-  query?: string
-  limit?: number
-}
-
 /** One NSLC, in the shape `ViewportSpec` deserializes. */
 export interface Nslc {
   net: string
@@ -1108,7 +1098,6 @@ export interface EngineClient {
   setViewport(spec: ViewportSpec): Promise<void>
   setHelicorder(spec: HelicorderSpec): Promise<void>
   removeViewport(id: string): Promise<void>
-  connect(): Promise<void>
   connectSources(sources: DataSourceConfig[], refresh?: boolean): Promise<void>
   refreshSourceFdsn(id: string): Promise<void>
   searchAvailableStreams(query: string, limit?: number): Promise<string[]>
@@ -1150,7 +1139,6 @@ export interface EngineClient {
     nslc: string,
     opts?: { t0?: number; t1?: number }
   ): Promise<ChannelDetailsReport>
-  openResponsesDir(): Promise<void>
   getResponsesSummary(): Promise<ResponseInventorySummary>
   importResponseFiles(paths: string[]): Promise<ResponseInventorySummary>
   pickAndImportResponseFiles(): Promise<ResponseInventorySummary | null>
@@ -1169,20 +1157,12 @@ export interface EngineClient {
     t0?: number
     t1?: number
   }): Promise<void>
-  openFileWindow(): Promise<void>
-  openHistoryWindow(): Promise<void>
-  listHistoryStations(
-    sources: HistorySourceOption[]
-  ): Promise<HistorySourceCatalog[]>
   probeHistoryRegion(
     params: HistoryRegionProbeParams
   ): Promise<HistorySourceCatalog[]>
   searchGlobalStations(
     query: string,
     limit?: number
-  ): Promise<GlobalStationEntry[]>
-  queryGlobalStationsInBounds(
-    params: GlobalStationBoundsQuery
   ): Promise<GlobalStationEntry[]>
   fetchHistory(
     t0: number,
@@ -1205,10 +1185,6 @@ export class TauriEngine implements EngineClient {
 
   removeViewport(id: string): Promise<void> {
     return invoke("remove_viewport", { id })
-  }
-
-  connect(): Promise<void> {
-    return invoke("connect")
   }
 
   connectSources(
@@ -1372,10 +1348,6 @@ export class TauriEngine implements EngineClient {
     })
   }
 
-  openResponsesDir(): Promise<void> {
-    return invoke("open_responses_dir")
-  }
-
   getResponsesSummary(): Promise<ResponseInventorySummary> {
     return invoke("get_responses_summary")
   }
@@ -1431,20 +1403,6 @@ export class TauriEngine implements EngineClient {
     })
   }
 
-  async openFileWindow(): Promise<void> {
-    await invoke("open_file_window")
-  }
-
-  async openHistoryWindow(): Promise<void> {
-    await invoke("open_history_window")
-  }
-
-  async listHistoryStations(
-    sources: HistorySourceOption[]
-  ): Promise<HistorySourceCatalog[]> {
-    return invoke<HistorySourceCatalog[]>("list_history_stations", { sources })
-  }
-
   async probeHistoryRegion(
     params: HistoryRegionProbeParams
   ): Promise<HistorySourceCatalog[]> {
@@ -1469,19 +1427,6 @@ export class TauriEngine implements EngineClient {
     })
   }
 
-  queryGlobalStationsInBounds(
-    params: GlobalStationBoundsQuery
-  ): Promise<GlobalStationEntry[]> {
-    return invoke<GlobalStationEntry[]>("query_global_stations_in_bounds", {
-      minLat: params.minLat,
-      maxLat: params.maxLat,
-      minLon: params.minLon,
-      maxLon: params.maxLon,
-      includeRetired: params.includeRetired ?? false,
-      query: params.query ?? "",
-      limit: params.limit ?? 600,
-    })
-  }
 
   fetchHistory(
     t0: number,
@@ -1522,7 +1467,6 @@ export class MockEngine implements EngineClient {
   savedEventsDirOpened = 0
   logDirOpened = 0
   readonly mockLogDir = "/mock/QuakeNeko/logs"
-  fileWindowsOpened = 0
   historyWindowsOpened = 0
   readonly historyFetches: {
     t0: number
@@ -1570,11 +1514,6 @@ export class MockEngine implements EngineClient {
     this.viewports.delete(id)
     this.helicorders.delete(id)
     this.removed.push(id)
-    return Promise.resolve()
-  }
-
-  connect(): Promise<void> {
-    this.connected = true
     return Promise.resolve()
   }
 
@@ -1683,10 +1622,6 @@ export class MockEngine implements EngineClient {
     return Promise.reject(new Error("inspectChannel not available in fake engine"))
   }
 
-  openResponsesDir(): Promise<void> {
-    return Promise.resolve()
-  }
-
   getResponsesSummary(): Promise<ResponseInventorySummary> {
     return Promise.resolve({
       db_path: "",
@@ -1740,24 +1675,6 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
-  openFileWindow(): Promise<void> {
-    this.fileWindowsOpened += 1
-    return Promise.resolve()
-  }
-
-  openHistoryWindow(): Promise<void> {
-    this.historyWindowsOpened += 1
-    return Promise.resolve()
-  }
-
-  listHistoryStations(
-    sources: HistorySourceOption[]
-  ): Promise<HistorySourceCatalog[]> {
-    return Promise.resolve(
-      sources.map((s) => ({ id: s.id, stations: [], error: null }))
-    )
-  }
-
   probeHistoryRegion(
     params: HistoryRegionProbeParams
   ): Promise<HistorySourceCatalog[]> {
@@ -1782,38 +1699,6 @@ export class MockEngine implements EngineClient {
           `${e.net}.${e.sta} ${e.name}`.toLowerCase().includes(q)
         )
         .slice(0, limit)
-    )
-  }
-
-  queryGlobalStationsInBounds(
-    params: GlobalStationBoundsQuery
-  ): Promise<GlobalStationEntry[]> {
-    const q = (params.query ?? "").trim().toLowerCase()
-    const loLat = Math.min(params.minLat, params.maxLat)
-    const hiLat = Math.max(params.minLat, params.maxLat)
-    const cap = params.limit ?? 600
-    return Promise.resolve(
-      this.globalStations
-        .filter((e) => {
-          if (!params.includeRetired && !e.active) {
-            return false
-          }
-          if (e.lat < loLat || e.lat > hiLat) {
-            return false
-          }
-          if (params.minLon <= params.maxLon) {
-            if (e.lon < params.minLon || e.lon > params.maxLon) {
-              return false
-            }
-          } else if (e.lon < params.minLon && e.lon > params.maxLon) {
-            return false
-          }
-          if (q !== "") {
-            return `${e.net}.${e.sta} ${e.name}`.toLowerCase().includes(q)
-          }
-          return true
-        })
-        .slice(0, cap)
     )
   }
 

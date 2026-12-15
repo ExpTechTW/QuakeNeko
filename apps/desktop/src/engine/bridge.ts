@@ -7,13 +7,11 @@ import type {
   EngineClient,
   EngineNotice,
   EventCommand,
-  GlobalStationBoundsQuery,
   GlobalStationEntry,
   HelicorderSpec,
   HistoryFetchOptions,
   HistoryRegionProbeParams,
   HistorySourceCatalog,
-  HistorySourceOption,
   MonitorCommand,
   ReportTheme,
   ResponseEpochEntry,
@@ -103,10 +101,6 @@ export class BridgeEngine implements EngineClient {
   removeViewport(id: string): Promise<void> {
     this.viewports.delete(id)
     return this.call("remove_viewport", { id })
-  }
-
-  connect(): Promise<void> {
-    return this.call("connect", {})
   }
 
   connectSources(
@@ -297,10 +291,6 @@ export class BridgeEngine implements EngineClient {
     return value as ChannelDetailsReport
   }
 
-  openResponsesDir(): Promise<void> {
-    return this.call("open_responses_dir", {})
-  }
-
   async getResponsesSummary(): Promise<ResponseInventorySummary> {
     const value = await this.request("get_responses_summary", {})
     return value as ResponseInventorySummary
@@ -365,21 +355,6 @@ export class BridgeEngine implements EngineClient {
     })
   }
 
-  openFileWindow(): Promise<void> {
-    return this.call("open_file_window", {})
-  }
-
-  openHistoryWindow(): Promise<void> {
-    return this.call("open_history_window", {})
-  }
-
-  async listHistoryStations(
-    sources: HistorySourceOption[]
-  ): Promise<HistorySourceCatalog[]> {
-    const value = await this.request("list_history_stations", { sources })
-    return Array.isArray(value) ? (value as HistorySourceCatalog[]) : []
-  }
-
   async probeHistoryRegion(
     params: HistoryRegionProbeParams
   ): Promise<HistorySourceCatalog[]> {
@@ -400,21 +375,6 @@ export class BridgeEngine implements EngineClient {
     limit = 40
   ): Promise<GlobalStationEntry[]> {
     const value = await this.request("search_global_stations", { query, limit })
-    return Array.isArray(value) ? (value as GlobalStationEntry[]) : []
-  }
-
-  async queryGlobalStationsInBounds(
-    params: GlobalStationBoundsQuery
-  ): Promise<GlobalStationEntry[]> {
-    const value = await this.request("query_global_stations_in_bounds", {
-      minLat: params.minLat,
-      maxLat: params.maxLat,
-      minLon: params.minLon,
-      maxLon: params.maxLon,
-      includeRetired: params.includeRetired ?? false,
-      query: params.query ?? "",
-      limit: params.limit ?? 600,
-    })
     return Array.isArray(value) ? (value as GlobalStationEntry[]) : []
   }
 

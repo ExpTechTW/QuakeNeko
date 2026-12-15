@@ -19,9 +19,6 @@ pub enum PipelineError {
     /// A velocity model, station-terms file or travel-time table failed.
     #[error("velocity: {0}")]
     Velocity(#[from] qn_velocity::VelocityError),
-    /// miniSEED encoding or decoding failed.
-    #[error("miniSEED: {0}")]
-    Mseed(#[from] qn_mseed::MseedError),
     /// A JSON document could not be written or read.
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),

@@ -1,8 +1,7 @@
 # QuakeNeko desktop: Tauri + Rust core + React
 
-Audience: anyone implementing or reviewing QuakeNeko. This replaces the egui app
-(`crates/quakeneko`, `crates/qn-waveview`, `crates/qn-map`), which stays frozen until
-the new app reaches feature parity and is then removed.
+Audience: anyone implementing or reviewing QuakeNeko. This replaced the egui app
+(`crates/quakeneko`, `crates/qn-waveview`, `crates/qn-map`), which has been removed.
 
 ## The rule
 

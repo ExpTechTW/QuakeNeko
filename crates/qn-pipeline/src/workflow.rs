@@ -27,24 +27,18 @@
 use std::collections::BTreeMap;
 
 use qn_core::traveltime::{Source, TravelTimeModel};
-use qn_core::{
-    Detection, Epoch, Event, Hypocenter, Origin, Phase, Pick, SilentStation, StationId, Trace,
-};
+use qn_core::{Detection, Epoch, Event, Hypocenter, Origin, Phase, Pick, SilentStation, StationId};
 use qn_locate::LocateConfig;
-use qn_magnitude::MagnitudeConfig;
-use qn_picker::Picker;
 use serde::{Deserialize, Serialize};
 
 use crate::assoc::{AssocConfig, AssocGrid, AssocStation, assoc_picks, assoc_stations};
-use crate::autopick::{AutoPickConfig, AutoPickResult, StationCurves, auto_pick};
+use crate::autopick::StationCurves;
 use crate::error::Result;
-use crate::grouping::{GroupConfig, group_traces};
 use crate::likelihood::{
     Candidate, EvidenceSource, LikelihoodConfig, ModelTravelTimes, Prior, Score, choose_pick,
     laplace_information, score,
 };
 use crate::locate::{RescanConfig, RescanSource, observations, rescan};
-use crate::magnitude::{compute_magnitudes, other_hypocenters};
 use crate::models::ResolvedModel;
 use crate::stations::{StationIndex, receiver_of};
 
@@ -638,76 +632,6 @@ pub fn associate_and_judge(
         t(a).total_cmp(&t(b))
     });
     Ok(AssocOutcome { events, judged })
-}
-
-/// Settings of [`process_window`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WindowConfig {
-    /// Channel grouping.
-    pub group: GroupConfig,
-    /// Picking.
-    pub pick: AutoPickConfig,
-    /// Association, location and acceptance.
-    pub locate: AutoLocateConfig,
-    /// Magnitudes (`None`: not measured).
-    pub magnitude: Option<MagnitudeConfig>,
-}
-
-/// What [`process_window`] produced.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct WindowOutput {
-    /// Every station's picks and diagnostics.
-    pub picks: AutoPickResult,
-    /// The located events, by origin time, with magnitudes when configured.
-    pub events: Vec<Event>,
-}
-
-/// The whole automatic pipeline over a window of raw waveforms: one
-/// instrument per station cut to `window`, picked in parallel, associated,
-/// located with rescans, judged by the likelihood (the evidence from
-/// `traces`: rates over the window, which is also the Occam span up to
-/// [`LikelihoodConfig::occam_span_s`]; noise and Pd where `stations` carry
-/// responses), and — with `cfg.magnitude` —
-/// measured (`stations` must then carry responses).
-pub fn process_window(
-    traces: &[Trace],
-    window: (Epoch, Epoch),
-    stations: &StationIndex,
-    picker: &Picker,
-    model: &ResolvedModel,
-    cfg: &WindowConfig,
-) -> Result<WindowOutput> {
-    let instruments = group_traces(traces, Some(window), &cfg.group)?;
-    let picks = auto_pick(picker, &instruments, Some(stations), None, &cfg.pick);
-    let span = window.1 - window.0;
-    let evidence = EvidenceSource::from_traces(
-        traces,
-        stations,
-        0.5 * (window.0 + window.1),
-        &picks.picks,
-        span,
-        span,
-        &cfg.locate.likelihood_config(),
-    );
-    let mut events = associate_and_locate_ext(
-        &picks.picks,
-        stations,
-        model,
-        &cfg.locate,
-        None,
-        None,
-        Some(&evidence),
-    )?;
-    if let Some(mc) = &cfg.magnitude {
-        let snapshot = events.clone();
-        for e in &mut events {
-            let others = other_hypocenters(e, &snapshot);
-            e.magnitudes =
-                compute_magnitudes(e, stations.stations(), traces, Some(model), &others, mc);
-        }
-    }
-    Ok(WindowOutput { picks, events })
 }
 
 #[cfg(test)]

@@ -219,7 +219,7 @@ fn bad_rates_are_errors() {
 #[test]
 fn recorded_twenty_hz_taiwan_trace_is_resampled_to_100() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../quakeneko/tests/fixtures/taiwan.mseed");
+        .join("../qn-engine/tests/fixtures/taiwan.mseed");
     let traces = qn_mseed::read_traces(&std::fs::read(&path).expect("taiwan.mseed"))
         .expect("decode taiwan.mseed");
     let take = |cha: &str| {

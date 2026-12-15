@@ -1,18 +1,16 @@
 //! Magnitudes of a located event: `qn_magnitude::compute_all` /
 //! `compute_report` (gdms-eq's `pipeline.measure`) fed from the pipeline's
-//! types, plus helpers to give station metadata the responses it needs.
+//! types.
 //!
 //! Responses: `qn_magnitude` reads each channel's overall sensitivity and
 //! input units from the stations' [`ChannelInfo`](qn_core::ChannelInfo)s.
 //! StationXML (qn-net) fills them; for SEED RESP files attach them with
-//! [`crate::resp::attach_responses`] (or [`with_responses`] here).
+//! [`crate::resp::attach_responses`].
 
 use qn_core::traveltime::TravelTimeModel;
 use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Station, Trace};
 pub use qn_magnitude::MagnitudeDiagnostic;
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
-
-use crate::resp::RespSet;
 
 /// Filters out traces that failed basic waveform QC (per-channel or when all
 /// vertical channels on a station fail).
@@ -129,13 +127,6 @@ pub fn compute_magnitudes_full(
     (report.magnitudes(), diagnostics, cmt)
 }
 
-/// Copies of `stations` with their RESP epochs attached.
-pub fn with_responses(stations: &[Station], resp: &RespSet) -> Vec<Station> {
-    let mut v = stations.to_vec();
-    crate::resp::attach_responses(&mut v, resp);
-    v
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,7 +224,5 @@ mod tests {
         assert!(
             compute_magnitudes(&Event::default(), &stations, &traces, None, &[], &cfg).is_empty()
         );
-        let none = with_responses(&stations, &RespSet::new());
-        assert_eq!(none, stations);
     }
 }

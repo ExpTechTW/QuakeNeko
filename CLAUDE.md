@@ -3,7 +3,8 @@
 A modern, Swarm-like seismic waveform viewer and earthquake locator in Rust:
 real-time IRIS streaming (SeedLink / FDSN), manual and automatic (STA/LTA+AIC,
 PhaseNet ETHZ) P/S picking, HYPO71-style location in 1-D or 3-D velocity
-models, magnitudes, i18n, deep customisation. GUI: winit + wgpu + egui.
+models, magnitudes, i18n, deep customisation. GUI: Tauri 2 desktop app with a
+React frontend (`apps/desktop`).
 
 ## Crates (`crates/`)
 
@@ -19,9 +20,7 @@ models, magnitudes, i18n, deep customisation. GUI: winit + wgpu + egui.
 | `qn-picker` | STA/LTA+AIC picker; PhaseNet ETHZ 100 Hz via `tract-onnx` — ported from `../gdms-eq/internal/picker` |
 | `qn-pipeline` | glue the app's real backend calls: 3-C grouping, parallel auto-picking, association (gdms-eq `assoc` port), locate with model registry (1-D / 3-D with background table builds), magnitudes, RESP parsing, HYPO71/JSON export |
 | `qn-engine` | application core. No GUI or Tauri dependency; the desktop shell calls into it |
-| `qn-map` | GPU vector map for egui (port of TREM-Lite native's map): ExpTech basemap MVT, optional terrain hillshade and OSM streets (DPIP's sources/styles), seismic overlays |
-| `qn-waveview` | GPU (wgpu) waveform widgets for egui: wave stack with picking, helicorder, spectrogram, colormaps, time axis |
-| `quakeneko` | the app (binary): winit + wgpu + egui runtime, panels, i18n, config, backends |
+| `quakeneko-desktop` (`apps/desktop/src-tauri`) | the app (binary): Tauri 2 shell around `qn-engine` — commands, windows, tray, updater; the React frontend is `apps/desktop/src` |
 
 Reference implementations live next to this repo and are **read-only**:
 `../gdms-eq` (Go: picker, locate, tt3d, magnitude), `../HypoGo` (Go: geiger

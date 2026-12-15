@@ -77,13 +77,6 @@ pub fn window_focus(app: tauri::AppHandle) {
     focus_main(&app);
 }
 
-/// Hides the main window to the background tray.
-#[tauri::command]
-pub fn window_hide(app: tauri::AppHandle) {
-    log::info!("window: hide requested");
-    hide_main(&app);
-}
-
 /// Requests user attention (flashes taskbar / bounces Dock icon).
 #[tauri::command]
 pub fn window_request_attention(app: tauri::AppHandle, critical: bool) {

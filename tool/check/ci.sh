@@ -8,7 +8,7 @@
 #   tool/check/ci.sh --rust         # rust fmt, clippy, unit + integration tests
 #   tool/check/ci.sh --rust-fmt     # cargo fmt --all -- --check
 #   tool/check/ci.sh --rust-clippy  # cargo clippy --workspace --all-targets -- -D warnings
-#   tool/check/ci.sh --rust-test    # cargo test (exact CI crate selection)
+#   tool/check/ci.sh --rust-test    # cargo test --workspace
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
@@ -45,13 +45,13 @@ run_rust_fmt() {
 }
 
 run_rust_clippy() {
-  echo "==> [rust] cargo clippy --workspace (desktop + core crates) --all-targets -- -D warnings"
-  run_tool cargo clippy --workspace --exclude qn-map --exclude qn-waveview --exclude quakeneko --all-targets -- -D warnings
+  echo "==> [rust] cargo clippy --workspace --all-targets -- -D warnings"
+  run_tool cargo clippy --workspace --all-targets -- -D warnings
 }
 
 run_rust_test() {
   echo "==> [rust] cargo test --workspace (CI suite)"
-  run_tool cargo test --workspace --exclude qn-map --exclude qn-waveview --exclude quakeneko
+  run_tool cargo test --workspace
 }
 
 mode="${1:-all}"

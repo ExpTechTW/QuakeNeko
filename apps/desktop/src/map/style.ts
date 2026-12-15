@@ -12,7 +12,7 @@ export type MapTheme = "dark" | "light"
 /** ExpTech vector basemap (`global`, `city`, `town`). */
 export const BASEMAP_TILES =
   "https://static.lb.exptech.dev/api/v1/map/tiles/{z}/{x}/{y}.pbf"
-/** Mapbox terrain-RGB, from `qn-map` terrain.rs. */
+/** Mapbox terrain-RGB tiles. */
 export const TERRAIN_TILES =
   "https://static.lb.exptech.dev/api/v1/map/terrain/{z}/{x}/{y}.png"
 /** DPIP OSM streets (`gsi` is the tile route name). */

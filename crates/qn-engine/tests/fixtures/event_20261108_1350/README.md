@@ -1,6 +1,6 @@
 # 2026-11-08 13:50 UTC local earthquake
 
-Recorded once from EarthScope on 2026-11-08. A local earthquake is visible near 13:50:40 UTC on these stations. It is too small for the USGS catalogue (`usgs_events.txt` in the parent fixtures directory has nothing for it).
+Recorded once from EarthScope on 2026-11-08. A local earthquake is visible near 13:50:40 UTC on these stations. It is too small for the USGS catalogue (a USGS event query for 2026-11-01 through 2026-11-08, M ≥ 3, over Taiwan has nothing for it).
 
 ## Files
 

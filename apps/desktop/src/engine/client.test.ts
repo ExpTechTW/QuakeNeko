@@ -18,6 +18,7 @@ import {
   type WorkspaceEvent,
 } from "./client.ts"
 import { decodeFrame } from "./frame.ts"
+import { defaultSources } from "./sources.ts"
 
 it("replays frames and remembers the viewport", async () => {
   const engine = new MockEngine()
@@ -49,7 +50,7 @@ it("replays frames and remembers the viewport", async () => {
   const frame = decodeFrame(bytes)
   await engine.frameDrawn(frame)
   expect(engine.drawn).toHaveLength(1)
-  await engine.connect()
+  await engine.connectSources(defaultSources())
   expect(engine.connected).toBe(true)
   await engine.disconnect()
   expect(engine.connected).toBe(false)

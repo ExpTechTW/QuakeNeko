@@ -276,39 +276,6 @@ impl Event {
         .iter()
         .find_map(|t| self.magnitudes.iter().find(|m| m.mag_type == *t))
     }
-
-    /// Picks on one station, in time order.
-    pub fn picks_for(&self, sta: &StationId) -> Vec<&Pick> {
-        let mut v: Vec<&Pick> = self
-            .picks
-            .iter()
-            .filter(|p| &p.nslc.station_id() == sta)
-            .collect();
-        v.sort_by(|a, b| a.time.total_cmp(&b.time));
-        v
-    }
-
-    /// Replaces any pick of the same phase on the same station, or adds it.
-    pub fn upsert_pick(&mut self, pick: Pick) {
-        let sid = pick.nslc.station_id();
-        if let Some(p) = self
-            .picks
-            .iter_mut()
-            .find(|p| p.phase == pick.phase && p.nslc.station_id() == sid)
-        {
-            *p = pick;
-        } else {
-            self.picks.push(pick);
-        }
-    }
-
-    /// Removes the pick of `phase` on station `sta`; returns whether one was removed.
-    pub fn remove_pick(&mut self, sta: &StationId, phase: Phase) -> bool {
-        let n = self.picks.len();
-        self.picks
-            .retain(|p| !(p.phase == phase && &p.nslc.station_id() == sta));
-        self.picks.len() != n
-    }
 }
 
 #[cfg(test)]
@@ -363,24 +330,6 @@ mod tests {
         assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::ML);
         e.magnitudes.push(mag(MagType::Mw, 5.2));
         assert_eq!(e.preferred_magnitude().unwrap().value, 5.2);
-    }
-
-    #[test]
-    fn upsert_replaces_same_station_phase_regardless_of_channel() {
-        let mut e = Event::default();
-        let z = Nslc::new("TW", "NACB", "", "HHZ");
-        let n = Nslc::new("TW", "NACB", "", "HHN");
-        e.upsert_pick(Pick::manual(z.clone(), Phase::P, 10.0));
-        e.upsert_pick(Pick::manual(n.clone(), Phase::S, 15.0));
-        e.upsert_pick(Pick::manual(z.clone(), Phase::P, 10.5));
-        assert_eq!(e.picks.len(), 2);
-        let sid = z.station_id();
-        let ps = e.picks_for(&sid);
-        assert_eq!(ps[0].time, 10.5);
-        assert_eq!(ps[1].phase, Phase::S);
-        assert!(e.remove_pick(&sid, Phase::S));
-        assert!(!e.remove_pick(&sid, Phase::S));
-        assert_eq!(e.picks.len(), 1);
     }
 
     #[test]

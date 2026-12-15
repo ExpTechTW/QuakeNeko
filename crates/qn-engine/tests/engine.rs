@@ -2060,7 +2060,7 @@ ET|TAO1|00|EHZ|24.9293|121.3168|81|0|0|-90|||||250|2026-12-14T01:55:16|\n",
 }
 
 #[test]
-fn history_lists_and_fetches_across_multiple_sources() {
+fn history_fetches_across_multiple_sources() {
     let tao1 = Nslc::new("ET", "TAO1", "00", "SHZ");
     let nacb = Nslc::new("TW", "NACB", "", "BHZ");
     let now = 1_797_219_000.0_f64;
@@ -2094,36 +2094,7 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|Current|2.0E9|0.02|m/s|20.0|2020-01-01
         }
     }));
 
-    // 1. Discover stations concurrently across both sources (deduping retired epoch on TW.NACB).
-    let cats = qn_engine::list_history_stations(
-        &[
-            qn_engine::HistorySourceQuery {
-                id: "exptech".into(),
-                protocol: SourceProtocol::Fdsn,
-                endpoint: fdsn_a.url.clone(),
-                filter: String::new(),
-            },
-            qn_engine::HistorySourceQuery {
-                id: "earthscope".into(),
-                protocol: SourceProtocol::Fdsn,
-                endpoint: fdsn_b.url.clone(),
-                filter: "TW.*.*.BH?".into(),
-            },
-        ],
-        Duration::from_secs(5),
-    );
-    assert_eq!(cats.len(), 2);
-    assert_eq!(cats[0].stations.len(), 1);
-    assert_eq!(cats[0].stations[0].id, tao1.station_id());
-    assert_eq!(cats[1].stations.len(), 1);
-    assert_eq!(cats[1].stations[0].id, nacb.station_id());
-    assert_eq!(
-        cats[1].stations[0].channels.len(),
-        1,
-        "retired epoch should be deduplicated"
-    );
-
-    // 2. Fetch selected channels from BOTH sources in one FetchHistory command.
+    // Fetch selected channels from BOTH sources in one FetchHistory command.
     let eng = Engine::spawn(test_config(), clock(now));
     eng.send(EngineCommand::FetchHistory {
         fdsn_url: None,

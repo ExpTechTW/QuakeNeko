@@ -806,17 +806,6 @@ impl NetClock {
         self.sync_stopping(server, samples, timeout, None)
     }
 
-    /// Like [`Self::sync_once`], trying `fallbacks` in order if `server` fails.
-    pub fn sync_once_with_fallbacks(
-        &self,
-        server: &str,
-        fallbacks: &[&str],
-        samples: usize,
-        timeout: Duration,
-    ) -> Result<SntpResult, SntpError> {
-        self.sync_with_fallbacks_stopping(server, fallbacks, samples, timeout, None)
-    }
-
     fn sync_with_fallbacks_stopping(
         &self,
         server: &str,

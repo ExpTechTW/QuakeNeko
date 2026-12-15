@@ -8,7 +8,6 @@ license.workspace = true
 
 [dependencies]
 qn-core.workspace = true
-qn-mseed.workspace = true
 qn-dsp.workspace = true
 qn-magnitude.workspace = true
 qn-velocity.workspace = true
@@ -26,3 +25,4 @@ num-complex.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+qn-mseed.workspace = true

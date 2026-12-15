@@ -247,137 +247,6 @@ impl GlobalStationCatalog {
             .map(|(_, idx)| self.entries[idx].clone())
             .collect()
     }
-
-    /// Returns stations inside `[min_lat, max_lat]` × `[min_lon, max_lon]`
-    /// (supports antimeridian wrap when `min_lon > max_lon`).
-    ///
-    /// When more than `limit` stations fall in the viewport, spatially thins
-    /// them round-robin across a 32×24 grid (active stations prioritized) so
-    /// zoomed-out views stay evenly covered.
-    #[allow(clippy::too_many_arguments)]
-    pub fn in_bounds(
-        &self,
-        min_lat: f64,
-        max_lat: f64,
-        min_lon: f64,
-        max_lon: f64,
-        include_retired: bool,
-        query: &str,
-        limit: usize,
-    ) -> Vec<GlobalStationEntry> {
-        if limit == 0
-            || !min_lat.is_finite()
-            || !max_lat.is_finite()
-            || !min_lon.is_finite()
-            || !max_lon.is_finite()
-        {
-            return Vec::new();
-        }
-        let lo_lat = min_lat.min(max_lat).clamp(-90.0, 90.0);
-        let hi_lat = min_lat.max(max_lat).clamp(-90.0, 90.0);
-        let full_world = (max_lon - min_lon).abs() >= 359.5;
-        let wrap = !full_world && min_lon > max_lon;
-        let lon_span = if full_world {
-            360.0
-        } else if wrap {
-            (180.0 - min_lon) + (max_lon + 180.0)
-        } else {
-            (max_lon - min_lon).max(1e-6)
-        };
-        let lat_span = (hi_lat - lo_lat).max(1e-6);
-        let q = query.trim().to_ascii_lowercase();
-
-        let mut matched: Vec<usize> = Vec::new();
-        for (idx, e) in self.entries.iter().enumerate() {
-            if !include_retired && !e.active {
-                continue;
-            }
-            if e.lat < lo_lat || e.lat > hi_lat {
-                continue;
-            }
-            if !full_world {
-                let in_lon = if wrap {
-                    e.lon >= min_lon || e.lon <= max_lon
-                } else {
-                    e.lon >= min_lon && e.lon <= max_lon
-                };
-                if !in_lon {
-                    continue;
-                }
-            }
-            if !q.is_empty() {
-                let code_lc = format!("{}.{}", e.net, e.sta).to_ascii_lowercase();
-                if !code_lc.contains(&q) && !e.name.to_ascii_lowercase().contains(&q) {
-                    continue;
-                }
-            }
-            matched.push(idx);
-        }
-
-        if matched.len() <= limit {
-            matched.sort_by(|&a, &b| {
-                self.entries[b]
-                    .active
-                    .cmp(&self.entries[a].active)
-                    .then_with(|| self.entries[a].net.cmp(&self.entries[b].net))
-                    .then_with(|| self.entries[a].sta.cmp(&self.entries[b].sta))
-            });
-            return matched
-                .into_iter()
-                .map(|idx| self.entries[idx].clone())
-                .collect();
-        }
-
-        // Spatial grid thinning (32 × 24 cells) with active stations prioritized.
-        const GX: usize = 32;
-        const GY: usize = 24;
-        let mut cells: Vec<Vec<usize>> = vec![Vec::new(); GX * GY];
-        for idx in matched {
-            let e = &self.entries[idx];
-            let lon_off = if full_world {
-                (e.lon + 180.0).rem_euclid(360.0)
-            } else if wrap && e.lon < min_lon {
-                (180.0 - min_lon) + (e.lon + 180.0)
-            } else {
-                e.lon - min_lon
-            };
-            let cx = ((lon_off / lon_span) * GX as f64).floor() as isize;
-            let cy = (((e.lat - lo_lat) / lat_span) * GY as f64).floor() as isize;
-            let ix = cx.clamp(0, (GX - 1) as isize) as usize;
-            let iy = cy.clamp(0, (GY - 1) as isize) as usize;
-            cells[iy * GX + ix].push(idx);
-        }
-        for cell in &mut cells {
-            if cell.len() > 1 {
-                cell.sort_by(|&a, &b| {
-                    self.entries[b]
-                        .active
-                        .cmp(&self.entries[a].active)
-                        .then_with(|| self.entries[a].net.cmp(&self.entries[b].net))
-                        .then_with(|| self.entries[a].sta.cmp(&self.entries[b].sta))
-                });
-            }
-        }
-        let mut out = Vec::with_capacity(limit);
-        let mut round = 0usize;
-        while out.len() < limit {
-            let mut progressed = false;
-            for cell in &cells {
-                if let Some(&idx) = cell.get(round) {
-                    out.push(self.entries[idx].clone());
-                    progressed = true;
-                    if out.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            if !progressed {
-                break;
-            }
-            round += 1;
-        }
-        out
-    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) {
@@ -417,31 +286,6 @@ pub fn lookup_global_station(id: &StationId) -> Option<GlobalStationEntry> {
 pub fn search_global_stations(query: &str, limit: usize) -> Vec<GlobalStationEntry> {
     global_catalog()
         .map(|cat| cat.search(query, limit))
-        .unwrap_or_default()
-}
-
-/// Queries stations in the process-wide global catalog inside the given map bounds.
-pub fn query_global_stations_in_bounds(
-    min_lat: f64,
-    max_lat: f64,
-    min_lon: f64,
-    max_lon: f64,
-    include_retired: bool,
-    query: &str,
-    limit: usize,
-) -> Vec<GlobalStationEntry> {
-    global_catalog()
-        .map(|cat| {
-            cat.in_bounds(
-                min_lat,
-                max_lat,
-                min_lon,
-                max_lon,
-                include_retired,
-                query,
-                limit,
-            )
-        })
         .unwrap_or_default()
 }
 
@@ -543,26 +387,5 @@ PS\tISG\t24.3793\t124.2347\t27\tIshigaki, Ryukyu Islands, Japan\t1\t
         .unwrap();
         assert_eq!(cat.len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn in_bounds_filters_region_retired_and_query() {
-        let cat = GlobalStationCatalog::parse_tsv(SAMPLE_TSV);
-        // Ryukyu box around Miyako + Ishigaki + Yonaguni (excludes Taipei at 121.5E).
-        let active_only = cat.in_bounds(24.0, 25.2, 122.5, 126.0, false, "", 50);
-        let codes: Vec<String> = active_only
-            .iter()
-            .map(|e| format!("{}.{}", e.net, e.sta))
-            .collect();
-        assert_eq!(codes, vec!["JP.JMJ2", "JP.YOJ", "PS.ISG"]);
-
-        // Including retired adds JP.JMJ as well.
-        let with_retired = cat.in_bounds(24.0, 25.2, 122.5, 126.0, true, "", 50);
-        assert_eq!(with_retired.len(), 4);
-        assert!(with_retired.iter().any(|e| e.sta == "JMJ" && !e.active));
-
-        // Text query narrows inside the box.
-        let miyako = cat.in_bounds(24.0, 25.2, 122.5, 126.0, true, "miyako", 50);
-        assert_eq!(miyako.len(), 2);
     }
 }

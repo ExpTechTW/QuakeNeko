@@ -16,11 +16,9 @@ use qn_pipeline::autopick::{AutoPickConfig, auto_pick};
 use qn_pipeline::event_json::{event_from_json, event_to_json};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::hypo71::{Hypo71Options, hypo71_phase_cards, hypo71_summary_line};
-use qn_pipeline::locate::{RescanConfig, RescanSource, locate_with_rescan};
+use qn_pipeline::locate::{RescanConfig, RescanSource};
 use qn_pipeline::models::{ModelChoice, ModelRegistry};
-use qn_pipeline::mseed_export::{MseedOptions, export_event_mseed};
 use qn_pipeline::quakeml::quakeml;
-use qn_pipeline::workflow::{WindowConfig, process_window};
 use qn_velocity::BundledModel;
 
 const T0: f64 = 1_800_000_000.0;
@@ -314,10 +312,4 @@ fn exports_round_trip() {
         std::fs::write(p, &x).unwrap();
     }
     assert_eq!(x.matches("<pick ").count(), e.picks.len());
-    let ms = export_event_mseed(e, &traces, 10.0, 20.0, true, &MseedOptions::default()).unwrap();
-    let rt = qn_mseed::read_traces(&ms).unwrap();
-    assert_eq!(rt.len(), 42);
-    let orig = traces.iter().find(|t| t.nslc == rt[0].nslc).unwrap();
-    let i0 = ((rt[0].start - orig.start) * 100.0).round() as usize;
-    assert_eq!(&orig.data[i0..i0 + rt[0].len()], &rt[0].data[..]);
 }

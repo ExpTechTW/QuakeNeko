@@ -6,10 +6,10 @@
 //! HYPO71 weight codes) and runs `qn_locate`; [`ModelRegistry::locate_event`]
 //! does the same with a model chosen by name.
 //!
-//! [`locate_with_rescan`] is gdms-eq's pipeline step (`pipeline.go`,
-//! `associate`): locate, then look at every station for an arrival near the
-//! time the solution predicts — within `tol + frac × travel time` — and
-//! relocate with what was found, twice. Where gdms-eq looks only in its pool
+//! [`rescan`] is gdms-eq's pipeline step (`pipeline.go`, `associate`): after
+//! a location, look at every station for an arrival near the time the
+//! solution predicts — within `tol + frac × travel time` — so the caller can
+//! relocate with what was found. Where gdms-eq looks only in its pool
 //! of picks (every PhaseNet pick of the hour, including those below the
 //! associator's probability floor), the sources here are any of: a pool of
 //! picks, PhaseNet probability curves (the highest peak in the window,
@@ -469,73 +469,6 @@ pub fn rescan(
     out
 }
 
-/// What [`locate_with_rescan`] produced.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RescanOutcome {
-    /// The event with its final picks and origin.
-    pub event: Event,
-    /// Picks the rescans added (not in the input event).
-    pub added: Vec<Pick>,
-    /// Rescan-and-relocate rounds done.
-    pub passes: usize,
-}
-
-fn same_pick(a: &Pick, b: &Pick) -> bool {
-    a.nslc == b.nslc && a.phase == b.phase && (a.time - b.time).abs() < 1e-6
-}
-
-/// Locates `event`, then rescans every station the sources cover for
-/// arrivals near the predicted times and relocates, `cfg.passes` times
-/// (gdms-eq's three locations with two rescans), each pass starting from the
-/// last solution. A rescan that leaves fewer than `cfg.min_phases` phases,
-/// or a relocation that fails, ends the passes with the last good solution.
-/// Errors only when the first location fails.
-pub fn locate_with_rescan(
-    event: &Event,
-    stations: &StationIndex,
-    model: &dyn TravelTimeModel,
-    locate_cfg: &LocateConfig,
-    start: Option<Hypocenter>,
-    sources: &[RescanSource],
-    cfg: &RescanConfig,
-) -> Result<RescanOutcome> {
-    let mut ev = event.clone();
-    let mut origin = locate_with_model(&ev, stations, model, locate_cfg, start)?;
-    let mut passes = 0;
-    for _ in 0..cfg.passes {
-        let found = rescan(&ev, &origin, stations, model, sources, cfg);
-        let mut trial = ev.clone();
-        if cfg.reselect {
-            trial.picks = found;
-        } else {
-            trial.picks.extend(found);
-            trial.picks.sort_by(|a, b| a.time.total_cmp(&b.time));
-        }
-        if trial.picks.len() < cfg.min_phases {
-            break;
-        }
-        let start = Some(origin.hypo);
-        let Ok(o) = locate_with_model(&trial, stations, model, locate_cfg, start) else {
-            break;
-        };
-        ev = trial;
-        origin = o;
-        passes += 1;
-    }
-    let added = ev
-        .picks
-        .iter()
-        .filter(|p| !event.picks.iter().any(|q| same_pick(p, q)))
-        .cloned()
-        .collect();
-    ev.origin = Some(origin);
-    Ok(RescanOutcome {
-        event: ev,
-        added,
-        passes,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,49 +606,6 @@ mod tests {
         assert_eq!(
             rescan(&sparse, &o, &idx, &m, &[RescanSource::Picks(&pool)], &re).len(),
             10
-        );
-        let out = locate_with_rescan(
-            &sparse,
-            &idx,
-            &m,
-            &LocateConfig::default(),
-            None,
-            &[RescanSource::Picks(&pool)],
-            &RescanConfig::default(),
-        )
-        .unwrap();
-        assert_eq!(out.added.len(), 4);
-        assert_eq!(out.event.picks.len(), 10);
-        // Too few phases after a reselecting rescan: the first location stands.
-        let strict = RescanConfig {
-            reselect: true,
-            min_phases: 20,
-            ..RescanConfig::default()
-        };
-        let out = locate_with_rescan(
-            &sparse,
-            &idx,
-            &m,
-            &LocateConfig::default(),
-            None,
-            &[RescanSource::Picks(&pool)],
-            &strict,
-        )
-        .unwrap();
-        assert_eq!(out.passes, 0);
-        assert!(out.added.is_empty());
-        // A first location that fails is an error.
-        assert!(
-            locate_with_rescan(
-                &Event::default(),
-                &idx,
-                &m,
-                &LocateConfig::default(),
-                None,
-                &[],
-                &strict
-            )
-            .is_err()
         );
     }
 

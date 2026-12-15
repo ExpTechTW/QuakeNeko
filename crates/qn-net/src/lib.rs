@@ -45,8 +45,8 @@ pub use fdsn::{
 };
 pub use global_stations::{
     GLOBAL_STATIONS_FILENAME, GLOBAL_STATIONS_URL, GlobalStationCatalog, GlobalStationEntry,
-    global_catalog, lookup_global_station, query_global_stations_in_bounds, search_global_stations,
-    set_global_catalog, spawn_global_catalog_loader,
+    global_catalog, lookup_global_station, search_global_stations, set_global_catalog,
+    spawn_global_catalog_loader,
 };
 pub use seedlink::{
     DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, IRIS_SEEDLINK, SeedLinkConfig, SeedLinkConn,

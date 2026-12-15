@@ -15,9 +15,8 @@ use qn_engine::{
     EngineEvent, EngineHandle, ExportFormat, HelicorderSpec, HistoryFallbackSource,
     HistoryFetchTarget, HistorySourceCatalog, HistorySourceQuery, LinkPhase, MonitorSettings,
     PickMethod, RowKind, RowSpec, SourceConfig, SourceProtocol, SourceTestResult, TimeWindow,
-    ViewportSpec, decode_frame, list_history_stations as engine_list_history_stations,
-    probe_history_region as engine_probe_history_region, taiwan_bhz, test_source_connection,
-    validate_replay,
+    ViewportSpec, decode_frame, probe_history_region as engine_probe_history_region, taiwan_bhz,
+    test_source_connection, validate_replay,
 };
 use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, FALLBACK_NTP, NetClock, NetClockHandle};
 use serde::Deserialize;
@@ -590,10 +589,6 @@ impl Shell {
 
     fn remove_viewport(&self, id: String) -> Result<(), String> {
         self.send(EngineCommand::RemoveViewport(id))
-    }
-
-    fn connect(&self) -> Result<(), String> {
-        self.send(EngineCommand::Connect(SourceConfig::taiwan()))
     }
 
     pub(crate) fn connect_sources(
@@ -2800,13 +2795,6 @@ async fn inspect_channel(
 }
 
 #[tauri::command]
-fn open_responses_dir(hub: tauri::State<'_, Arc<ShellHub>>) -> Result<(), String> {
-    let dir = hub.responses_storage_dir()?;
-    std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-    open_in_file_manager(&dir)
-}
-
-#[tauri::command]
 fn get_responses_summary(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
@@ -2936,22 +2924,6 @@ async fn clear_responses(
     Ok(summary)
 }
 
-#[tauri::command]
-async fn open_file_window(
-    app: tauri::AppHandle,
-    hub: tauri::State<'_, Arc<ShellHub>>,
-) -> Result<String, String> {
-    open_manual_window(app, hub, Some("file".into()), None, None).await
-}
-
-#[tauri::command]
-async fn open_history_window(
-    app: tauri::AppHandle,
-    hub: tauri::State<'_, Arc<ShellHub>>,
-) -> Result<String, String> {
-    open_manual_window(app, hub, Some("history".into()), None, None).await
-}
-
 #[derive(Deserialize)]
 struct HistoryTargetInput {
     #[serde(default)]
@@ -2993,17 +2965,6 @@ fn parse_history_targets(
 }
 
 #[tauri::command]
-async fn list_history_stations(
-    sources: Vec<HistorySourceQuery>,
-) -> Result<Vec<HistorySourceCatalog>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        engine_list_history_stations(&sources, Duration::from_secs(20))
-    })
-    .await
-    .map_err(|err| err.to_string())
-}
-
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn probe_history_region(
     sources: Vec<HistorySourceQuery>,
@@ -3039,29 +3000,6 @@ async fn search_global_stations(
     tauri::async_runtime::spawn_blocking(move || qn_net::search_global_stations(&query, cap))
         .await
         .map_err(|err| err.to_string())
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn query_global_stations_in_bounds(
-    min_lat: f64,
-    max_lat: f64,
-    min_lon: f64,
-    max_lon: f64,
-    include_retired: Option<bool>,
-    query: Option<String>,
-    limit: Option<usize>,
-) -> Result<Vec<qn_net::GlobalStationEntry>, String> {
-    let cap = limit.unwrap_or(600).clamp(1, 1500);
-    let retired = include_retired.unwrap_or(false);
-    let q = query.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
-        qn_net::query_global_stations_in_bounds(
-            min_lat, max_lat, min_lon, max_lon, retired, &q, cap,
-        )
-    })
-    .await
-    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -3195,11 +3133,6 @@ fn remove_viewport(
     id: String,
 ) -> Result<(), String> {
     hub.shell_for(window.label())?.remove_viewport(id)
-}
-
-#[tauri::command]
-fn connect(window: tauri::Window, hub: tauri::State<'_, Arc<ShellHub>>) -> Result<(), String> {
-    hub.shell_for(window.label())?.connect()
 }
 
 #[tauri::command]
@@ -3660,7 +3593,6 @@ pub fn run() {
             set_helicorder,
             event_command,
             remove_viewport,
-            connect,
             connect_sources,
             refresh_source_fdsn,
             search_available_streams,
@@ -3689,7 +3621,6 @@ pub fn run() {
             open_analysis_window,
             analyze_channel,
             inspect_channel,
-            open_responses_dir,
             get_responses_summary,
             import_response_files,
             pick_and_import_response_files,
@@ -3698,17 +3629,12 @@ pub fn run() {
             delete_response_epoch,
             clear_responses,
             open_manual_window,
-            open_file_window,
-            open_history_window,
-            list_history_stations,
             probe_history_region,
             search_global_stations,
-            query_global_stations_in_bounds,
             fetch_history,
             pick_mseed_files,
             import_mseed_paths,
             window::window_focus,
-            window::window_hide,
             window::window_request_attention,
             window::set_background_run,
             gpu::get_hardware_acceleration,

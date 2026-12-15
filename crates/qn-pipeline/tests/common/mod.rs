@@ -1,12 +1,25 @@
-//! Shared test helpers: paths, and a synthetic Taiwan-like network with
-//! three-component records of known earthquakes.
+//! Shared test helpers: paths, a synthetic Taiwan-like network with
+//! three-component records of known earthquakes, and the batch pipeline
+//! (`process_window`, `locate_with_rescan`) the parity tests compare against.
 
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
-use qn_core::{Epoch, Nslc, Phase, Station, StationId, Trace, geo};
+use qn_core::traveltime::TravelTimeModel;
+use qn_core::{Epoch, Event, Hypocenter, Nslc, Phase, Pick, Station, StationId, Trace, geo};
+use qn_locate::LocateConfig;
+use qn_magnitude::MagnitudeConfig;
+use qn_picker::Picker;
+use qn_pipeline::Result;
+use qn_pipeline::autopick::{AutoPickConfig, AutoPickResult, auto_pick};
+use qn_pipeline::grouping::{GroupConfig, group_traces};
+use qn_pipeline::likelihood::EvidenceSource;
+use qn_pipeline::locate::{RescanConfig, RescanSource, locate_with_model, rescan};
+use qn_pipeline::magnitude::{compute_magnitudes, other_hypocenters};
+use qn_pipeline::models::ResolvedModel;
 use qn_pipeline::stations::{StationIndex, parse_station_csv};
+use qn_pipeline::workflow::{AutoLocateConfig, associate_and_locate_ext};
 use qn_velocity::LayeredModel;
 
 pub fn manifest() -> PathBuf {
@@ -166,4 +179,141 @@ pub fn km_between(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 
 pub fn exists(p: &Path) -> bool {
     p.exists()
+}
+
+/// Settings of [`process_window`].
+#[derive(Clone, Debug, Default)]
+pub struct WindowConfig {
+    /// Channel grouping.
+    pub group: GroupConfig,
+    /// Picking.
+    pub pick: AutoPickConfig,
+    /// Association, location and acceptance.
+    pub locate: AutoLocateConfig,
+    /// Magnitudes (`None`: not measured).
+    pub magnitude: Option<MagnitudeConfig>,
+}
+
+/// What [`process_window`] produced.
+#[derive(Clone, Debug, Default)]
+pub struct WindowOutput {
+    /// Every station's picks and diagnostics.
+    pub picks: AutoPickResult,
+    /// The located events, by origin time, with magnitudes when configured.
+    pub events: Vec<Event>,
+}
+
+/// The whole automatic pipeline over a window of raw waveforms, composed
+/// from the crate's steps as the batch reference of the parity tests: one
+/// instrument per station cut to `window`, picked in parallel, associated,
+/// located with rescans, judged by the likelihood (the evidence from
+/// `traces`: rates over the window, which is also the Occam span up to
+/// `LikelihoodConfig::occam_span_s`; noise and Pd where `stations` carry
+/// responses), and — with `cfg.magnitude` —
+/// measured (`stations` must then carry responses).
+pub fn process_window(
+    traces: &[Trace],
+    window: (Epoch, Epoch),
+    stations: &StationIndex,
+    picker: &Picker,
+    model: &ResolvedModel,
+    cfg: &WindowConfig,
+) -> Result<WindowOutput> {
+    let instruments = group_traces(traces, Some(window), &cfg.group)?;
+    let picks = auto_pick(picker, &instruments, Some(stations), None, &cfg.pick);
+    let span = window.1 - window.0;
+    let evidence = EvidenceSource::from_traces(
+        traces,
+        stations,
+        0.5 * (window.0 + window.1),
+        &picks.picks,
+        span,
+        span,
+        &cfg.locate.likelihood_config(),
+    );
+    let mut events = associate_and_locate_ext(
+        &picks.picks,
+        stations,
+        model,
+        &cfg.locate,
+        None,
+        None,
+        Some(&evidence),
+    )?;
+    if let Some(mc) = &cfg.magnitude {
+        let snapshot = events.clone();
+        for e in &mut events {
+            let others = other_hypocenters(e, &snapshot);
+            e.magnitudes =
+                compute_magnitudes(e, stations.stations(), traces, Some(model), &others, mc);
+        }
+    }
+    Ok(WindowOutput { picks, events })
+}
+
+/// What [`locate_with_rescan`] produced.
+#[derive(Clone, Debug)]
+pub struct RescanOutcome {
+    /// The event with its final picks and origin.
+    pub event: Event,
+    /// Picks the rescans added (not in the input event).
+    pub added: Vec<Pick>,
+    /// Rescan-and-relocate rounds done.
+    pub passes: usize,
+}
+
+fn same_pick(a: &Pick, b: &Pick) -> bool {
+    a.nslc == b.nslc && a.phase == b.phase && (a.time - b.time).abs() < 1e-6
+}
+
+/// Locates `event`, then rescans every station the sources cover for
+/// arrivals near the predicted times and relocates, `cfg.passes` times
+/// (gdms-eq's three locations with two rescans), each pass starting from the
+/// last solution. A rescan that leaves fewer than `cfg.min_phases` phases,
+/// or a relocation that fails, ends the passes with the last good solution.
+/// Errors only when the first location fails.
+pub fn locate_with_rescan(
+    event: &Event,
+    stations: &StationIndex,
+    model: &dyn TravelTimeModel,
+    locate_cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+    sources: &[RescanSource],
+    cfg: &RescanConfig,
+) -> Result<RescanOutcome> {
+    let mut ev = event.clone();
+    let mut origin = locate_with_model(&ev, stations, model, locate_cfg, start)?;
+    let mut passes = 0;
+    for _ in 0..cfg.passes {
+        let found = rescan(&ev, &origin, stations, model, sources, cfg);
+        let mut trial = ev.clone();
+        if cfg.reselect {
+            trial.picks = found;
+        } else {
+            trial.picks.extend(found);
+            trial.picks.sort_by(|a, b| a.time.total_cmp(&b.time));
+        }
+        if trial.picks.len() < cfg.min_phases {
+            break;
+        }
+        let start = Some(origin.hypo);
+        let Ok(o) = locate_with_model(&trial, stations, model, locate_cfg, start) else {
+            break;
+        };
+        ev = trial;
+        origin = o;
+        passes += 1;
+    }
+    let added = ev
+        .picks
+        .iter()
+        .filter(|p| !event.picks.iter().any(|q| same_pick(p, q)))
+        .cloned()
+        .collect();
+    ev.origin = Some(origin);
+    Ok(RescanOutcome {
+        event: ev,
+        added,
+        passes,
+    })
 }
