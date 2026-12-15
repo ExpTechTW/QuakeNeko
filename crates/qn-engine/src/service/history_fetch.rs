@@ -14,7 +14,7 @@ use crate::history::{
 };
 use crate::sources::SourceProtocol;
 
-use super::discovery::{menu_streams, now_unix_secs};
+use super::discovery::{STATION_QUERY_CHANNELS, menu_streams, now_unix_secs};
 use super::history_probe::{
     HistoryFetchTarget, history_fdsn_queries, keep_latest_station_epochs, scoped_map,
 };
@@ -175,7 +175,7 @@ fn fetch_history_waveforms(
                     let q_any = StationQuery {
                         network: Some(join_unique(wildcards.iter().map(|s| s.net.as_str()))),
                         station: Some(join_unique(wildcards.iter().map(|s| s.sta.as_str()))),
-                        channel: Some("BH?,HH?,SH?,EH?".into()),
+                        channel: Some(STATION_QUERY_CHANNELS.into()),
                         ..StationQuery::default()
                     };
                     let q_window = StationQuery {

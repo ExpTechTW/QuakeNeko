@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sources::{HistorySourceQuery, SourceProtocol};
 
-use super::discovery::is_broadband_or_short;
+use super::discovery::{STATION_QUERY_CHANNELS, is_broadband_or_short};
 use super::source_test::validate_http_base_url;
 
 /// Discovered stations for one configured history source.
@@ -117,7 +117,7 @@ fn is_global_fdsn_archive(endpoint: &str) -> bool {
 
 fn taiwan_broadband_station_query(now: Epoch) -> StationQuery {
     StationQuery {
-        channel: Some("BH?,HH?,SH?".into()),
+        channel: Some(STATION_QUERY_CHANNELS.into()),
         start: Some(now - 365.0 * 86_400.0),
         area: Some(Area::Rect {
             min_lat: 19.0,
@@ -294,7 +294,7 @@ fn probe_one_history_source(
             let mut last_err: Option<String> = None;
             for (r_min_lon, r_max_lon) in rects {
                 let mut q = StationQuery {
-                    channel: Some("BH?,HH?,SH?,EH?".into()),
+                    channel: Some(STATION_QUERY_CHANNELS.into()),
                     start: Some(t0),
                     end: Some(t1),
                     area: Some(Area::Rect {
