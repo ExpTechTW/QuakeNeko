@@ -247,7 +247,7 @@ test("the table lists 站 相 時間 極性 權重 殘差 in the display zone, a
   // Automatic picks say how they were made and how sure the model was.
   await expect(row(page, NACB_S)).toHaveAttribute(
     "title",
-    "TW.NACB..BHN · 自動 (PhaseNet 0.87)"
+    "TW.NACB..BHN · 自動 (AI 挑選 0.87)"
   )
   await expect(row(page, TATO_P)).toHaveAttribute(
     "title",
@@ -434,7 +434,7 @@ test("auto-pick in the wave toolbar sends the wave rows and window on screen wit
     "title",
     "用波形窗格目前的 8 列與畫面上的時間窗自動挑選"
   )
-  await expect(method).toHaveText("PhaseNet")
+  await expect(method).toHaveText("AI 挑選")
   await auto.click()
   expect(await commandsOf(page, "auto_pick")).toEqual([
     {

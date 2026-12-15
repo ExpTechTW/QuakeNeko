@@ -515,10 +515,10 @@ test("several P picks on one station: owners, labels, solid or dashed, 45% for o
   await page.mouse.move((await xOf(page, 50)) + 3, await rowMidY(page, 1))
   await expect(other).toHaveAttribute("data-highlighted", "true")
   await expect(tip).toHaveAttribute("data-pick-tip", theirs.id)
-  await expect(tip).toHaveText("事件 #2 · PhaseNet · 機率 0.87")
+  await expect(tip).toHaveText("事件 #2 · AI 挑選 · 機率 0.87")
   await page.mouse.move((await xOf(page, 70)) + 3, await rowMidY(page, 2))
   await expect(tip).toHaveAttribute("data-pick-tip", looseP.id)
-  await expect(tip).toHaveText("未關聯 · PhaseNet · 機率 0.42")
+  await expect(tip).toHaveText("未關聯 · AI 挑選 · 機率 0.42")
   await page.mouse.move((await xOf(page, 90)) - 3, await rowMidY(page, 3))
   await expect(tip).toHaveAttribute("data-pick-tip", looseS.id)
   await expect(tip).toHaveText("未關聯 · STA/LTA · 機率 —")
@@ -1240,7 +1240,7 @@ test("未關聯挑選: the count, unfolding the table, a row selects and centres
     "KMNBZ",
     "P",
     "08:00:20.000",
-    "PhaseNet",
+    "AI 挑選",
     "0.66",
     "",
   ])
@@ -1598,7 +1598,7 @@ test("while a job runs the wave pane refuses pick edits and says why: menu, tool
   await expect(tip.locator("[data-busy-reason]")).toHaveText(BUSY)
   await page.mouse.move((await xOf(page, 60)) + 2, y)
   await expect(tip).toHaveAttribute("data-pick-tip", theirs)
-  await expect(tip).toHaveText(`事件 #2 · PhaseNet · 機率 0.87${BUSY}`)
+  await expect(tip).toHaveText(`事件 #2 · AI 挑選 · 機率 0.87${BUSY}`)
 
   // The pick keys on the hovered pick send nothing.
   await page.mouse.move((await xOf(page, 30)) + 2, y)

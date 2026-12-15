@@ -46,7 +46,7 @@ const STAGES = [
 
 const enStage: Record<(typeof STAGES)[number], string> = {
   loading: "Loading waveforms",
-  model: "Loading the PhaseNet model",
+  model: "Loading picker model",
   picking: "Auto-picking",
   associating: "Associating picks",
   locating: "Locating",
@@ -55,7 +55,7 @@ const enStage: Record<(typeof STAGES)[number], string> = {
 
 const zhStage: Record<(typeof STAGES)[number], string> = {
   loading: "載入波形資料",
-  model: "載入 PhaseNet 模型",
+  model: "載入自動挑選模型",
   picking: "自動挑選中",
   associating: "關聯事件中",
   locating: "定位中",
@@ -438,7 +438,7 @@ test("reduced motion keeps the dim and stops the motion", async ({ page }) => {
   await openWave(page)
   await pushEvent(page, running("model", 0, 0))
   await expect(page.locator("[data-job-stage]")).toHaveText(
-    "Loading the PhaseNet model"
+    "Loading picker model"
   )
   await allDimmed(page)
   const bar = await page
