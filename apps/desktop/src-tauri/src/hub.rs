@@ -197,9 +197,12 @@ impl ShellHub {
         self.live_for(caller)?.set_ntp_server(host)
     }
 
+    /// The monitor's settings are validated and stored before the live
+    /// engine gets them (see [`crate::commands::monitor::run`]).
     /// `monitor_replay` stays bridge-only: the windowed app gets an error.
     pub(crate) fn monitor_command(&self, caller: &str, cmd: MonitorCommand) -> Result<(), String> {
-        self.live_for(caller)?.monitor_command(cmd, false)
+        let live = self.live_for(caller)?;
+        crate::commands::monitor::run(&live, cmd, false)
     }
 
     pub(crate) fn create_manual_shell(&self) -> Result<(String, Arc<Shell>), String> {
@@ -467,6 +470,226 @@ mod tests {
             "a monitor command reached the manual engine"
         );
 
+        hub.shutdown_all();
+    }
+
+    /// A live source the monitor counts: one station, three components, on
+    /// a closed local port with no FDSN, so nothing leaves the machine.
+    fn counted_source(hub: &ShellHub) {
+        let mut streams: Vec<Nslc> = ["TW.P1T..HHZ", "TW.P1T..HHN", "TW.P1T..HHE"]
+            .iter()
+            .map(|code| Nslc::parse(code).expect("channel code"))
+            .collect();
+        streams.sort();
+        let source: DataSourceConfig = serde_json::from_value(json!({
+            "id": "p1",
+            "name": "P1 local",
+            "protocol": "seedlink",
+            "endpoint": format!("127.0.0.1:{}", closed_port()),
+            "fdsn": "",
+            "streams": streams,
+        }))
+        .expect("source config");
+        hub.connect_sources("main", vec![source], false)
+            .expect("connect_sources");
+    }
+
+    #[test]
+    fn monitor_configure_from_any_window_persists_only_valid_settings() {
+        let live = Arc::new(shell_with(Mode::Normal, None));
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, None, None);
+        let (from, manual) = hub.create_manual_shell().expect("manual starts");
+        let (main_page, main_rx) = page_channel();
+        let (file_page, file_rx) = page_channel();
+        hub.live
+            .subscribe_events("main", main_page)
+            .expect("main subscribes");
+        manual
+            .subscribe_events(&from, file_page)
+            .expect("manual subscribes");
+        counted_source(&hub);
+        wait_for("the live monitor to count TW.P1T", || {
+            monitor_field(&hub.live, "stations_total") == json!(1)
+        });
+
+        // From the file window: validated, stored in its normal form, sent
+        // to every window, and applied by the live monitor (D2).
+        let settings = MonitorSettings {
+            notify_magnitude: 4.5,
+            autostart: false,
+            exclude: vec![" tw.p1t ".into(), "TW.P1T".into()],
+            ..MonitorSettings::default()
+        };
+        hub.monitor_command(&from, MonitorCommand::Configure(settings))
+            .expect("monitor_configure");
+        let stored = MonitorSettings {
+            notify_magnitude: 4.5,
+            autostart: false,
+            exclude: vec!["TW.P1T".into()],
+            ..MonitorSettings::default()
+        };
+        let view = hub.shared.config.view().expect("view");
+        assert_eq!(view.monitor, stored);
+        for rx in [&main_rx, &file_rx] {
+            let (config, _) = config_until(rx, view.revision);
+            assert_eq!(config["monitor"]["exclude"], json!(["TW.P1T"]));
+            assert_eq!(config["monitor"]["notify_magnitude"], json!(4.5));
+        }
+        wait_for("the live monitor to leave TW.P1T out", || {
+            monitor_field(&hub.live, "stations_total") == json!(0)
+        });
+
+        // Out of range or a bad station code: refused with the reason;
+        // nothing is stored and no engine gets it (D16).
+        let refused = [
+            MonitorSettings {
+                step_s: 0.0,
+                ..MonitorSettings::default()
+            },
+            MonitorSettings {
+                window_s: 4_000.0,
+                ..MonitorSettings::default()
+            },
+            MonitorSettings {
+                notify_magnitude: 10.5,
+                ..MonitorSettings::default()
+            },
+            MonitorSettings {
+                exclude: vec!["not a code".into()],
+                ..MonitorSettings::default()
+            },
+        ];
+        for (caller, bad) in [from.as_str(), "main", from.as_str(), "main"]
+            .into_iter()
+            .zip(refused)
+        {
+            let err = hub
+                .monitor_command(caller, MonitorCommand::Configure(bad.clone()))
+                .expect_err("invalid settings");
+            assert!(err.contains("invalid settings"), "{bad:?}: {err}");
+        }
+        let after = hub.shared.config.view().expect("view");
+        assert_eq!(after.revision, view.revision);
+        assert_eq!(after.monitor, stored);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            monitor_field(&hub.live, "stations_total"),
+            json!(0),
+            "a refused configure reached the live monitor"
+        );
+
+        // From main and from a helicorder window too; an unknown window is
+        // refused.
+        hub.monitor_command(
+            "main",
+            MonitorCommand::Configure(MonitorSettings::default()),
+        )
+        .expect("from main");
+        assert_eq!(
+            hub.shared.config.view().expect("view").monitor,
+            MonitorSettings::default()
+        );
+        wait_for("the live monitor to count TW.P1T again", || {
+            monitor_field(&hub.live, "stations_total") == json!(1)
+        });
+        let (heli, _owner) = hub.register_helicorder(&from).expect("helicorder");
+        hub.monitor_command(&heli, MonitorCommand::Configure(stored.clone()))
+            .expect("from a helicorder window");
+        assert_eq!(hub.shared.config.view().expect("view").monitor, stored);
+        let before = hub.shared.config.view().expect("view").revision;
+        assert!(
+            hub.monitor_command("manual-99", MonitorCommand::Configure(stored))
+                .is_err()
+        );
+        assert_eq!(hub.shared.config.view().expect("view").revision, before);
+
+        assert!(
+            lock(&manual.monitor_notice).is_none(),
+            "a monitor command reached the manual engine"
+        );
+        hub.shutdown_all();
+    }
+
+    #[test]
+    fn set_time_from_a_file_window_changes_the_shared_clock() {
+        let first = NtpProbe::spawn();
+        let second = NtpProbe::spawn();
+        let store = Store::in_memory().expect("store");
+        ConfigStore::new(store.clone())
+            .apply(set("time", json!({"ntp_server": first.addr})))
+            .expect("set time");
+        let shared = SharedState::new(
+            store,
+            ClockSpec::Ntp {
+                host: None,
+                fallbacks: Vec::new(),
+            },
+        );
+        let live = Arc::new(shell_on(Mode::Normal, shared));
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, None, None);
+        let (from, manual) = hub.create_manual_shell().expect("manual starts");
+        let (page, rx) = page_channel();
+        manual
+            .subscribe_events(&from, page)
+            .expect("manual subscribes");
+        assert_eq!(ntp_json(&hub.live)["server"], json!(first.addr));
+
+        // `set{time}` from the file window: stored trimmed, sent to every
+        // window, and the one clock switches (D3).
+        let view = run(
+            &hub.live,
+            &from,
+            set(
+                "time",
+                json!({"ntp_server": format!("  {}  ", second.addr)}),
+            ),
+        )
+        .expect("set time");
+        assert_eq!(view.time.ntp_server.as_deref(), Some(second.addr.as_str()));
+        let (config, _) = config_until(&rx, view.revision);
+        assert_eq!(config["time"]["ntp_server"], json!(second.addr));
+        wait_for("the shared clock to switch", || {
+            ntp_json(&manual)["server"] == json!(second.addr)
+        });
+        assert_eq!(ntp_json(&hub.live)["server"], json!(second.addr));
+
+        // An invalid host is refused: the setting and the clock stay.
+        let err = run(
+            &hub.live,
+            &from,
+            set("time", json!({"ntp_server": "time host"})),
+        )
+        .expect_err("a host with a space");
+        assert!(err.contains("invalid settings"), "{err}");
+        let held = hub.shared.config.view().expect("view").time.ntp_server;
+        assert_eq!(held.as_deref(), Some(second.addr.as_str()));
+
+        // Another section leaves the clock alone.
+        let view =
+            run(&hub.live, &from, set("map", json!({"show_labels": false}))).expect("set map");
+        config_until(&rx, view.revision);
+        assert_eq!(ntp_json(&manual)["server"], json!(second.addr));
+
+        // The page's one-time import of `ntp.server` (the first launch after
+        // an upgrade) points the clock at the saved host too (D15).
+        let view = run(
+            &hub.live,
+            "main",
+            ConfigCommand::ImportLegacy {
+                sections: vec![LegacySection {
+                    section: "time".into(),
+                    data: json!({"ntp_server": first.addr}),
+                }],
+            },
+        )
+        .expect("import");
+        assert!(!view.legacy_pending.contains(&"time".to_owned()));
+        wait_for("the clock to follow the imported host", || {
+            ntp_json(&hub.live)["server"] == json!(first.addr)
+        });
+        assert_eq!(ntp_json(&manual)["server"], json!(first.addr));
         hub.shutdown_all();
     }
 

@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs"
 import { expect, test, type Page } from "@playwright/test"
 
 import type { ConfigCommand, MockEngine } from "../src/engine/client.ts"
-import { NTP_HOST_KEY } from "../src/engine/ntp.ts"
+import { NTP_HOST_KEY } from "../src/state/legacy/time.section.ts"
 import {
   assertShellLayout,
   displayOffset,
@@ -68,6 +68,26 @@ async function closeModal(page: Page) {
   await expect(page.locator("[data-overlay=modal]")).toHaveCount(0)
 }
 
+/** The `set{time}` patches the page sent, oldest first. */
+async function timeSets(page: Page): Promise<unknown[]> {
+  return page.evaluate(() =>
+    ((window.__QN_ENGINE as MockEngine | undefined)?.configCommands ?? [])
+      .filter((cmd) => cmd.type === "set" && cmd.section === "time")
+      .map((cmd) => (cmd.type === "set" ? cmd.patch : null))
+  )
+}
+
+/** `time.ntp_server` as the engine stores it. */
+async function storedNtp(page: Page): Promise<string | null> {
+  return page.evaluate(async () => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    return engine
+      ? (await engine.config({ type: "get" })).time.ntp_server
+      : null
+  })
+}
+
+/** The old command, which the page no longer sends (docs/STATE.md P11). */
 async function ntpServers(page: Page): Promise<string[]> {
   return page.evaluate(
     () => (window.__QN_ENGINE as MockEngine | undefined)?.ntpServers ?? []
@@ -226,7 +246,7 @@ test("the display zone defaults to UTC+8, and UTC follows through every time sho
     })
 })
 
-test("NTP shows the server in use and Set applies a trimmed host", async ({
+test("NTP shows the configured and the in-use server; Set stores a trimmed host in the engine", async ({
   page,
 }) => {
   await openShell(page)
@@ -236,35 +256,68 @@ test("NTP shows the server in use and Set applies a trimmed host", async ({
     name: "Set",
     exact: true,
   })
-  await expect(input).toHaveValue("time.exptech.com.tw")
+  const inUse = page.locator("[data-ntp-in-use]")
+  // Nothing configured: the field is empty and names the built-in server;
+  // the clock reports the server it uses.
+  await expect(input).toHaveValue("")
+  await expect(input).toHaveAttribute(
+    "placeholder",
+    "Built-in (time.exptech.com.tw)"
+  )
   await expect(set).toBeDisabled()
+  await expect(inUse).toHaveText("In use: time.exptech.com.tw")
   await expect(page.locator("[data-ntp-status]")).toHaveText(
     "Synced, offset +2 ms"
   )
 
-  const stats = (synced: boolean, offset: number) => ({
+  const stats = (synced: boolean, offset: number, server: string) => ({
     type: "stats" as const,
     packets_per_s: 42,
     median_latency_s: 1.2,
     now: 1_794_253_734,
-    ntp: { synced, offset_s: offset, server: "time.exptech.com.tw" },
+    ntp: { synced, offset_s: offset, server },
     latency: [],
   })
-  await pushNotice(page, stats(false, 0))
+  await pushNotice(page, stats(false, 0, "time.exptech.com.tw"))
   await expect(page.locator("[data-ntp-status]")).toHaveText("Not synced")
-  await pushNotice(page, stats(true, -0.015))
+  await pushNotice(page, stats(true, -0.015, "time.exptech.com.tw"))
   await expect(page.locator("[data-ntp-status]")).toHaveText(
     "Synced, offset −15 ms"
   )
 
-  await input.fill("")
+  await input.fill("   ")
   await expect(set).toBeDisabled()
-  await input.fill("  pool.ntp.org  ")
+  await input.fill("  ntp.example  ")
   await expect(set).toBeEnabled()
   await set.click()
-  await expect.poll(() => ntpServers(page)).toEqual(["pool.ntp.org"])
-  await expect(input).toHaveValue("pool.ntp.org")
+  await expect
+    .poll(() => timeSets(page))
+    .toEqual([{ ntp_server: "ntp.example" }])
+  await expect.poll(() => storedNtp(page)).toBe("ntp.example")
+  await expect(input).toHaveValue("ntp.example")
+  await expect(set).toBeDisabled()
+  // The in-use line follows the clock, not the field.
+  await expect(inUse).toHaveText("In use: time.exptech.com.tw")
+  await pushNotice(page, stats(true, 0.001, "ntp.example"))
+  await expect(inUse).toHaveText("In use: ntp.example")
+  // The page keeps no copy and no longer sends the old command.
+  expect(
+    await page.evaluate((key) => localStorage.getItem(key), NTP_HOST_KEY)
+  ).toBeNull()
+  expect(await ntpServers(page)).toEqual([])
 
+  // A change from another window shows in the field.
+  await page.evaluate(async () => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    await engine?.config({
+      type: "set",
+      section: "time",
+      patch: { ntp_server: "other.example:1123" },
+    })
+  })
+  await expect(input).toHaveValue("other.example:1123")
+
+  // A refused host says so and changes nothing.
   await page.evaluate(() => {
     const engine = window.__QN_ENGINE as MockEngine | undefined
     if (engine) {
@@ -276,20 +329,39 @@ test("NTP shows the server in use and Set applies a trimmed host", async ({
   const error = page.locator("[data-ntp-error]")
   await expect(error).toHaveText("Invalid server name")
   await expect(error).toHaveClass(/text-danger/)
-  await expect
-    .poll(() => ntpServers(page))
-    .toEqual(["pool.ntp.org", "bad.example"])
+  expect(await storedNtp(page)).toBe("other.example:1123")
+
+  // Emptying the field goes back to the built-in server.
+  await page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    if (engine) {
+      engine.rejectNtp = false
+    }
+  })
+  await input.fill("")
+  await expect(set).toBeEnabled()
+  await set.click()
+  await expect.poll(() => storedNtp(page)).toBeNull()
+  expect((await timeSets(page)).at(-1)).toEqual({ ntp_server: null })
 })
 
-test("a saved NTP host is applied at startup", async ({ page }) => {
-  await openShell(page, { storage: { [NTP_HOST_KEY]: "pool.ntp.org" } })
-  await expect.poll(() => ntpServers(page)).toEqual(["pool.ntp.org"])
+test("a saved NTP host is imported into the engine once, without a command", async ({
+  page,
+}) => {
+  await openShell(page, { storage: { [NTP_HOST_KEY]: "  ntp.example  " } })
+  await expect.poll(() => storedNtp(page)).toBe("ntp.example")
+  await openSettingsTab(page, "time")
+  await expect(page.locator("[data-ntp-host]")).toHaveValue("ntp.example")
+  expect(await ntpServers(page)).toEqual([])
+  expect(await timeSets(page)).toEqual([])
 })
 
 test("startup leaves NTP alone when nothing was saved", async ({ page }) => {
   await openShell(page)
   await expect.poll(() => displayOffset(page, "viewport")).toBe(28_800)
+  expect(await storedNtp(page)).toBeNull()
   expect(await ntpServers(page)).toEqual([])
+  expect(await timeSets(page)).toEqual([])
 })
 
 /** The source commands the page sent, oldest first. */

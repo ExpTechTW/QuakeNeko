@@ -5,5 +5,6 @@ pub(crate) mod engine;
 pub(crate) mod files;
 pub(crate) mod history;
 pub(crate) mod logs;
+pub(crate) mod monitor;
 pub(crate) mod responses;
 pub(crate) mod windows;

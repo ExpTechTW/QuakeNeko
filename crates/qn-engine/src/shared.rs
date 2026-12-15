@@ -57,12 +57,16 @@ pub struct SharedState {
     clock: Arc<NetClock>,
     /// The sync thread of [`Self::clock`]; `None` for the system clock.
     handle: Mutex<Option<NetClockHandle>>,
+    /// `time.ntp_server` as the clock last followed it: at spawn, then
+    /// after each change [`Self::follow_time_settings`] applied.
+    followed_ntp: Mutex<Option<String>>,
 }
 
 impl SharedState {
     /// Start the clock `spec` describes over `store`.
     pub fn new(store: Store, spec: ClockSpec) -> Arc<SharedState> {
         let config = ConfigStore::new(store.clone());
+        let followed_ntp = stored_ntp_server(&config);
         let handle = match spec {
             ClockSpec::System => None,
             ClockSpec::Running(handle) => Some(handle),
@@ -83,6 +87,7 @@ impl SharedState {
             config,
             clock,
             handle: Mutex::new(handle),
+            followed_ntp: Mutex::new(followed_ntp),
         })
     }
 
@@ -123,6 +128,32 @@ impl SharedState {
         }
     }
 
+    /// Point the clock at the stored `time.ntp_server` (the built-in server
+    /// when it is `null`) when it differs from the value the clock last
+    /// followed: `set{time}` from any window, or the page's legacy import
+    /// (docs/STATE.md 3.2, P11). A change of something else, or the same
+    /// value written again, leaves the clock alone, so a clock started on a
+    /// test override keeps it until the setting really changes. Returns true
+    /// when the clock was pointed at a new server.
+    pub fn follow_time_settings(&self) -> bool {
+        let configured = match self.config.view() {
+            Ok(view) => view.time.ntp_server,
+            Err(err) => {
+                log::warn!("settings: cannot read the NTP server ({err})");
+                return false;
+            }
+        };
+        {
+            let mut followed = lock(&self.followed_ntp);
+            if *followed == configured {
+                return false;
+            }
+            followed.clone_from(&configured);
+        }
+        let host = configured.unwrap_or_else(|| EXPTECH_NTP.to_owned());
+        self.set_ntp_server(&host)
+    }
+
     /// Stop the clock's sync thread. The clock keeps its last offset.
     pub fn stop_clock(&self) {
         if let Some(handle) = lock(&self.handle).take() {
@@ -149,6 +180,12 @@ pub fn configured_ntp_host(config: &ConfigStore) -> String {
             EXPTECH_NTP.to_owned()
         }
     }
+}
+
+/// `time.ntp_server` as stored; `None` (the built-in server) when it is
+/// unset or the store cannot be read.
+fn stored_ntp_server(config: &ConfigStore) -> Option<String> {
+    config.view().ok().and_then(|view| view.time.ntp_server)
 }
 
 impl fmt::Debug for SharedState {
@@ -258,6 +295,54 @@ mod tests {
         assert_eq!(shared.clock_status().server, second);
         shared.stop_clock();
         assert!(!shared.set_ntp_server(&first), "a stopped clock is let go");
+    }
+
+    #[test]
+    fn the_clock_follows_time_ntp_server_only_when_it_changes() {
+        let (_first, first) = silent_ntp();
+        let (_second, second) = silent_ntp();
+        let (_forced, forced) = silent_ntp();
+        let store = Store::in_memory().expect("store");
+        set_time(&ConfigStore::new(store.clone()), &first);
+        // Started on a test override: nothing changed yet, so the clock
+        // keeps it.
+        let shared = SharedState::new(
+            store,
+            ClockSpec::Ntp {
+                host: Some(forced.clone()),
+                fallbacks: Vec::new(),
+            },
+        );
+        assert!(!shared.follow_time_settings());
+        assert_eq!(shared.clock_status().server, forced);
+
+        // Another section, or the same server written again: no change.
+        let Some(patch) = json!({ "show_labels": false }).as_object().cloned() else {
+            panic!("patch object");
+        };
+        shared
+            .config
+            .apply(ConfigCommand::Set {
+                section: "map".into(),
+                patch,
+            })
+            .expect("set map");
+        set_time(&shared.config, &first);
+        assert!(!shared.follow_time_settings());
+        assert_eq!(shared.clock_status().server, forced);
+
+        // A new server: the clock switches at once, and only once.
+        set_time(&shared.config, &format!("  {second}  "));
+        assert!(shared.follow_time_settings());
+        assert_eq!(shared.clock_status().server, second);
+        assert!(!shared.follow_time_settings());
+        shared.stop_clock();
+
+        // The system clock has no server to point anywhere.
+        let system = SharedState::in_memory(ClockSpec::System).expect("store");
+        set_time(&system.config, &first);
+        assert!(!system.follow_time_settings());
+        assert_eq!(system.clock_status().server, "");
     }
 
     #[test]

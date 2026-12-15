@@ -1,4 +1,11 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react"
 import { Dialog } from "@base-ui/react/dialog"
 import {
   ActivityIcon,
@@ -18,7 +25,6 @@ import { useTimeZone, type TimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import { writeNtpHost } from "@/engine/ntp.ts"
 import { signed } from "@/event/format.ts"
 import { fill, LOCALES } from "@/i18n/index.ts"
 import {
@@ -35,6 +41,7 @@ import {
   useKeybindings,
   type BindingId,
 } from "@/state/keybindings.ts"
+import { configActions, useConfig } from "@/state/config.ts"
 import { isMac, keyCap, type ShortcutGroup } from "@/state/keys.ts"
 import { useAppUpdater, versionLabel } from "@/state/updater.ts"
 import {
@@ -192,6 +199,9 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
     (state) => state.prefs.hardwareAcceleration
   )
   const waveWindow = useWorkspace((state) => state.window)
+  // The server the user chose (null: the built-in one), from the settings,
+  // and the one the shared clock uses, from the stats.
+  const ntpConfigured = useConfig((view) => view.time.ntp_server)
   // Primitives: every stats notice carries a new `ntp` object.
   const ntpServer = useSessionSelector((state) => state.ntp.server)
   const ntpSynced = useSessionSelector((state) => state.ntp.synced)
@@ -199,6 +209,7 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
   const version = useSessionSelector((state) => state.version)
   const saved = useSessionSelector(savedEventsOf)
   const engine = useEngine()
+  const config = useMemo(() => configActions(engine), [engine])
   const updater = useAppUpdater()
   const [tab, setTab] = useState<SettingsTab>(initialTab)
   const [gpuRestartRequired, setGpuRestartRequired] = useState(false)
@@ -531,13 +542,14 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
               </div>
               <div className="mt-3">
                 <NtpServer
-                  server={ntpServer}
+                  configured={ntpConfigured}
+                  inUse={ntpServer}
                   synced={ntpSynced}
                   offsetS={ntpOffsetS}
                   onSet={async (host) => {
-                    const trimmed = host.trim()
-                    await engine.setNtpServer(trimmed)
-                    writeNtpHost(trimmed)
+                    // The engine stores it and points the one clock at it,
+                    // from any window (docs/STATE.md P11).
+                    await config.set("time", { ntp_server: host })
                   }}
                 />
               </div>
@@ -635,27 +647,37 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
   )
 }
 
+/**
+ * The NTP server: the field holds the configured host (`time.ntp_server`;
+ * empty is the built-in server) and follows it while it is not being
+ * edited; below it, the server the shared clock uses and its sync state
+ * (`stats.ntp`).
+ */
 function NtpServer({
-  server,
+  configured,
+  inUse,
   synced,
   offsetS,
   onSet,
 }: {
-  server: string
+  configured: string | null
+  inUse: string
   synced: boolean
   offsetS: number
-  onSet: (host: string) => Promise<void>
+  /** `null` goes back to the built-in server. */
+  onSet: (host: string | null) => Promise<void>
 }) {
   const { t } = useLocale()
-  const [host, setHost] = useState(server)
+  const stored = configured ?? ""
+  const [host, setHost] = useState(stored)
   const [invalid, setInvalid] = useState(false)
-  const followed = useRef(server)
+  const followed = useRef(stored)
   useEffect(() => {
-    setHost((current) => (current === followed.current ? server : current))
-    followed.current = server
-  }, [server])
+    setHost((current) => (current === followed.current ? stored : current))
+    followed.current = stored
+  }, [stored])
   const trimmed = host.trim()
-  const unchanged = trimmed === "" || trimmed === server
+  const unchanged = trimmed === stored
   const status = synced
     ? fill(t("settings.ntp_synced"), {
         ms: signed(Math.round(offsetS * 1000), 0),
@@ -670,6 +692,7 @@ function NtpServer({
           data-ntp-host
           aria-label={t("settings.ntp")}
           className="min-w-0 flex-1"
+          placeholder={t("settings.ntp_builtin")}
           value={host}
           onChange={(change) => {
             setInvalid(false)
@@ -683,11 +706,10 @@ function NtpServer({
           disabled={unchanged}
           onClick={() => {
             setInvalid(false)
-            void onSet(host)
+            void onSet(trimmed === "" ? null : trimmed)
               .then(() => {
-                const next = host.trim()
-                followed.current = next
-                setHost(next)
+                followed.current = trimmed
+                setHost(trimmed)
               })
               .catch(() => setInvalid(true))
           }}
@@ -698,6 +720,15 @@ function NtpServer({
       {invalid ? (
         <p data-ui="label" data-ntp-error className="text-[11px] text-danger">
           {t("settings.ntp_invalid")}
+        </p>
+      ) : null}
+      {inUse ? (
+        <p
+          data-ui="label"
+          data-ntp-in-use
+          className="truncate font-mono text-[11px] text-muted-foreground"
+        >
+          {fill(t("settings.ntp_in_use"), { server: inUse })}
         </p>
       ) : null}
       <p

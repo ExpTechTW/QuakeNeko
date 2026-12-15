@@ -558,6 +558,8 @@
   "settings.monitor_threshold_tip": "震级达到这个值时通知（优先用 ML）",
   "settings.monitor_window": "关联窗口 (s)",
   "settings.ntp": "NTP 服务器",
+  "settings.ntp_builtin": "内置（time.exptech.com.tw）",
+  "settings.ntp_in_use": "使用中：{server}",
   "settings.ntp_invalid": "服务器名称无效",
   "settings.ntp_set": "应用",
   "settings.ntp_synced": "已同步，时差 {ms} 毫秒",

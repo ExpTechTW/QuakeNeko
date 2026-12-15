@@ -558,6 +558,8 @@
   "settings.monitor_threshold_tip": "規模達到這個值時通知（優先用 ML）",
   "settings.monitor_window": "關聯視窗 (s)",
   "settings.ntp": "NTP 伺服器",
+  "settings.ntp_builtin": "內建（time.exptech.com.tw）",
+  "settings.ntp_in_use": "使用中：{server}",
   "settings.ntp_invalid": "伺服器名稱無效",
   "settings.ntp_set": "套用",
   "settings.ntp_synced": "已同步，時差 {ms} 毫秒",

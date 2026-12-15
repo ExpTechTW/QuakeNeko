@@ -1068,6 +1068,102 @@ it("MockEngine runs the source commands as the engine does", async () => {
   ])
 })
 
+it("MockEngine stores monitor settings and runs the monitor startup once, as the engine does", async () => {
+  const engine = new MockEngine()
+  const notices: EngineNotice[] = []
+  await engine.subscribeEvents((notice) => notices.push(notice))
+  const base = defaultConfigView().monitor
+
+  // A configure is stored in its normal form and echoed to every window.
+  await engine.monitor({
+    type: "monitor_configure",
+    ...base,
+    step_s: 600,
+    exclude: [" tw.nacb ", "TW.NACB"],
+  })
+  let view = await engine.config({ type: "get" })
+  expect(view.monitor).toEqual({ ...base, step_s: 600, exclude: ["TW.NACB"] })
+  expect(view.section_revisions.monitor).toBe(view.revision)
+  expect(notices.at(-1)).toEqual({ type: "config", config: view })
+
+  // Outside the engine's limits: refused, nothing stored.
+  for (const bad of [
+    { step_s: 0 },
+    { window_s: 3601 },
+    { notify_magnitude: 10.5 },
+  ]) {
+    await expect(
+      engine.monitor({ type: "monitor_configure", ...base, ...bad })
+    ).rejects.toThrow("invalid settings")
+  }
+  expect((await engine.config({ type: "get" })).revision).toBe(view.revision)
+  await engine.monitor({ type: "monitor_start" })
+  expect(engine.monitorCommands.map((cmd) => cmd.type)).toEqual([
+    "monitor_configure",
+    "monitor_configure",
+    "monitor_configure",
+    "monitor_configure",
+    "monitor_start",
+  ])
+  expect(engine.monitorStartup).toEqual([])
+
+  // The import runs the startup with the imported settings, once.
+  const saved = { ...base, notify_magnitude: 4, autostart: true }
+  view = await engine.config({
+    type: "import_legacy",
+    sections: [{ section: "monitor", data: saved }],
+  })
+  expect(view.monitor).toEqual(saved)
+  expect(engine.monitorStartup).toEqual([
+    { type: "monitor_configure", ...saved },
+    { type: "monitor_start" },
+  ])
+  await engine.config({
+    type: "import_legacy",
+    sections: [{ section: "monitor", data: saved }],
+  })
+  expect(engine.monitorStartup).toHaveLength(2)
+
+  // Without autostart it only configures; a manual window's engine never
+  // runs it.
+  const quiet = new MockEngine()
+  await quiet.config({
+    type: "import_legacy",
+    sections: [{ section: "monitor", data: { ...base, autostart: false } }],
+  })
+  expect(quiet.monitorStartup.map((cmd) => cmd.type)).toEqual([
+    "monitor_configure",
+  ])
+  const manual = new MockEngine()
+  manual.manual = true
+  await manual.config({
+    type: "import_legacy",
+    sections: [{ section: "monitor", data: { ...base } }],
+  })
+  expect(manual.monitorStartup).toEqual([])
+})
+
+it("MockEngine refuses the time settings while rejectNtp is set", async () => {
+  const engine = new MockEngine()
+  const view = await engine.config({
+    type: "set",
+    section: "time",
+    patch: { ntp_server: "ntp.example" },
+  })
+  expect(view.time.ntp_server).toBe("ntp.example")
+  engine.rejectNtp = true
+  await expect(
+    engine.config({
+      type: "set",
+      section: "time",
+      patch: { ntp_server: "bad.example" },
+    })
+  ).rejects.toThrow("invalid settings")
+  expect((await engine.config({ type: "get" })).time.ntp_server).toBe(
+    "ntp.example"
+  )
+})
+
 it("MockEngine pins on subscribe and unpins on unsubscribe, as the live engine does", async () => {
   const engine = new MockEngine()
   const notices: EngineNotice[] = []

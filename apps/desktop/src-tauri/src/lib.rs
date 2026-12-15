@@ -376,7 +376,7 @@ pub fn run() {
             commands::engine::subscribe_frames,
             commands::engine::subscribe_events,
             commands::engine::frame_drawn,
-            commands::engine::monitor_command,
+            commands::monitor::monitor_command,
             commands::engine::play_alert_sound,
             commands::files::open_auto_events_dir,
             commands::files::open_saved_events_dir,

@@ -3,7 +3,11 @@ import { ChevronDownIcon, ChevronRightIcon, Volume2Icon } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
-import type { MessageView, MonitorSettings } from "@/engine/client.ts"
+import type {
+  MessageView,
+  MonitorLimits,
+  MonitorSettings,
+} from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { playTone } from "@/monitor/alert.ts"
 import {
@@ -14,10 +18,13 @@ import {
   excludeText,
   type Checked,
 } from "@/monitor/settings.ts"
+import { useConfig } from "@/state/config.ts"
 import { useLocale, useMonitor } from "@/state/provider.tsx"
 import { cn } from "cn"
 
 type Field = "threshold" | "step" | "window" | "exclude"
+
+const FIELDS: readonly Field[] = ["threshold", "step", "window", "exclude"]
 
 interface Texts {
   threshold: string
@@ -39,16 +46,21 @@ function errorOf<T>(checked: Checked<T>): MessageView | null {
   return "error" in checked ? checked.error : null
 }
 
-/** Every text field checked; the settings they make when all are valid. */
+/**
+ * Every text field checked against the engine's `limits`; the settings they
+ * make when all are valid.
+ */
 function draftOf(
   texts: Texts,
-  settings: MonitorSettings
+  settings: MonitorSettings,
+  limits: MonitorLimits
 ): { errors: Record<Field, MessageView | null>; next: MonitorSettings | null } {
-  const threshold = checkThreshold(texts.threshold)
-  const step = checkStep(texts.step)
+  const threshold = checkThreshold(texts.threshold, limits)
+  const step = checkStep(texts.step, limits)
   const window = checkWindow(
     texts.window,
-    "value" in step ? step.value : settings.step_s
+    "value" in step ? step.value : settings.step_s,
+    limits
   )
   const exclude = checkExclude(texts.exclude)
   const errors = {
@@ -82,7 +94,9 @@ function draftOf(
  * threshold, sound, and under 進階 the cycle, the association window and the
  * excluded stations. Text fields apply on Enter, on leaving the field and
  * when the dialog closes, and only when every field is valid; an invalid one
- * says why under it.
+ * says why under it, with the engine's ranges (docs/STATE.md R6). A field
+ * not edited here follows the stored settings, so a change from another
+ * window is shown and never sent back stale.
  */
 export function MonitorSettingsSection({
   embedded = false,
@@ -91,9 +105,28 @@ export function MonitorSettingsSection({
 } = {}) {
   const { t } = useLocale()
   const { settings, setSettings } = useMonitor()
+  const limits = useConfig((view) => view.limits.monitor)
   const [texts, setTexts] = useState<Texts>(() => textsOf(settings))
   const [advanced, setAdvanced] = useState(false)
-  const draft = draftOf(texts, settings)
+  const draft = draftOf(texts, settings, limits)
+
+  // The stored text of each field when it was last followed: a field that
+  // still shows it was not edited, and takes the new stored value.
+  const followed = useRef(texts)
+  useEffect(() => {
+    const prev = followed.current
+    const next = textsOf(settings)
+    followed.current = next
+    setTexts((current) => {
+      let out = current
+      for (const field of FIELDS) {
+        if (current[field] === prev[field] && current[field] !== next[field]) {
+          out = { ...out, [field]: next[field] }
+        }
+      }
+      return out
+    })
+  }, [settings])
 
   const commit = () => {
     if (draft.next) {
@@ -155,8 +188,8 @@ export function MonitorSettingsSection({
           type="number"
           inputMode="decimal"
           step={0.1}
-          min={0}
-          max={9}
+          min={limits.notify_magnitude[0]}
+          max={limits.notify_magnitude[1]}
           className={cn(
             "w-20 font-mono",
             draft.errors.threshold && "border-danger"

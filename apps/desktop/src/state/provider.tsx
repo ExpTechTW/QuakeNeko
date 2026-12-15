@@ -16,16 +16,9 @@ import type {
   EventCommand,
 } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
-import { applySavedNtpHost } from "@/engine/ntp.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { alertRouter } from "@/engine/session.ts"
-import {
-  configureCommand,
-  readMonitorSettings,
-  sameMonitorSettings,
-  startMonitorOnce,
-  writeMonitorSettings,
-} from "@/monitor/settings.ts"
+import { configureCommand, sameMonitorSettings } from "@/monitor/settings.ts"
 import {
   readLocale,
   translate,
@@ -48,7 +41,7 @@ import {
   type LocaleState,
   type MonitorState,
 } from "./contexts.ts"
-import { attachConfigMirror } from "./config.ts"
+import { attachConfigMirror, useSection } from "./config.ts"
 import { FrameStore, type FrameSlot } from "./frames.ts"
 import { noticeHub } from "./hub.ts"
 import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
@@ -217,10 +210,9 @@ export function WorkspaceProvider({
   )
   const intent = useRef<OpenAction | null>(null)
   const [load, setLoad] = useState<LoadSignal | null>(null)
-  const [monitorSettings, setMonitorSettingsState] = useState(() =>
-    readMonitorSettings()
-  )
-  const monitorRef = useRef(monitorSettings)
+  // The engine owns the monitor's settings (docs/STATE.md P11): every
+  // window reads the same stored copy.
+  const monitorSettings = useSection("monitor")
   const [alertHandlers] = useState(
     () => new Set<(event: AutoEventItem) => void>()
   )
@@ -243,9 +235,6 @@ export function WorkspaceProvider({
   }, [locale])
 
   useEffect(() => {
-    if (mode === "live") {
-      applySavedNtpHost(engine)
-    }
     void engine
       .engineInfo()
       .then((version) => {
@@ -428,21 +417,13 @@ export function WorkspaceProvider({
     // that never kept pins matches its rows once, in the live window.
     const stopInference =
       mode === "live" ? connectRowInference(hub) : () => undefined
-    void hub
-      .start()
-      .then(() => {
-        if (cancelled || mode !== "live") {
-          return
-        }
-        // The engine connects the saved sources itself after the legacy
-        // import (docs/STATE.md P9). DESIGN.md "Auto monitor", Contract:
-        // configure at startup, then start when autostart is set. Once per
-        // engine.
-        return startMonitorOnce(engine, monitorRef.current)
-      })
-      .catch((error: unknown) => {
-        reportToEngine("error", `monitor startup: ${String(error)}`)
-      })
+    // The engine runs its startup steps itself after the legacy import:
+    // the saved sources (docs/STATE.md P9), the pins (P10), the NTP server
+    // and the monitor, configured and started when autostart is set (P11).
+    // Once per engine, so a page that loads again sends nothing (D7).
+    void hub.start().catch((error: unknown) => {
+      reportToEngine("error", `notices: ${String(error)}`)
+    })
     return () => {
       cancelled = true
       stopSession()
@@ -553,14 +534,15 @@ export function WorkspaceProvider({
   const monitor = useMemo<MonitorState>(
     () => ({
       settings: monitorSettings,
+      // Only sends: the shell validates and stores the settings, then every
+      // window gets them back in its `config` notice (docs/STATE.md P11).
       setSettings: (next) => {
-        if (sameMonitorSettings(monitorRef.current, next)) {
+        if (sameMonitorSettings(monitorSettings, next)) {
           return
         }
-        monitorRef.current = next
-        setMonitorSettingsState(next)
-        writeMonitorSettings(next)
-        void engine.monitor(configureCommand(next)).catch(() => undefined)
+        engine.monitor(configureCommand(next)).catch((error: unknown) => {
+          reportToEngine("error", `monitor settings: ${String(error)}`)
+        })
       },
       onAlert: (handler) => {
         alertHandlers.add(handler)

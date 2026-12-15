@@ -23,7 +23,6 @@ import {
   SHOTS,
   TAIPEI,
   viewportWindow,
-  waitReady,
   zoned,
 } from "./helpers-shell.ts"
 import { stationList } from "./helpers-event.ts"
@@ -31,10 +30,14 @@ import { stationList } from "./helpers-event.ts"
 // The auto monitor's page side (docs/DESIGN.md, "Auto monitor"): the top bar
 // control and its popover, the settings and what they send, the 自動 list
 // (the right column's 定位 tab) with unread tracking, the map circles (the
-// left panel's 地圖 tab), and the alert toast. The mock engine only records
-// monitor commands; every notice is pushed here.
+// left panel's 地圖 tab), and the alert toast. The mock engine records the
+// monitor commands the page sends and stores the settings, as the shell
+// does; it also runs the engine's own startup (configure, then start with
+// autostart) after the legacy import, which the page no longer sends
+// (docs/STATE.md P11). Every other notice is pushed here.
 
 const shots = `${SHOTS}/monitor-ui`
+/** The page's old settings key: imported once into the engine's store. */
 const MONITOR_KEY = "qn.monitor.v4"
 
 /** 2026-11-10 03:43:20 in Taipei, 5 min 34 s before the fixture's now. */
@@ -143,6 +146,22 @@ async function monitorCommands(page: Page): Promise<MonitorCommand[]> {
 
 async function monitorTypes(page: Page): Promise<string[]> {
   return (await monitorCommands(page)).map((cmd) => cmd.type)
+}
+
+/** What the engine's own startup ran (the mock's `monitorStartup`). */
+async function monitorStartup(page: Page): Promise<MonitorCommand[]> {
+  return page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    return engine ? [...engine.monitorStartup] : []
+  })
+}
+
+/** The monitor settings the engine stores (`ConfigView.monitor`). */
+async function storedMonitor(page: Page): Promise<MonitorSettings | null> {
+  return page.evaluate(async () => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    return engine ? (await engine.config({ type: "get" })).monitor : null
+  })
 }
 
 async function pushMonitor(page: Page, extra: Partial<MonitorView> = {}) {
@@ -371,9 +390,12 @@ test("the popover shows the engine's measured values, — for null, the error in
 
 test("Start and Stop send monitor_start and monitor_stop", async ({ page }) => {
   await openShell(page, { locale: "zh-TW" })
-  // Autostart is on by default: startup configures, then starts.
-  const startup = ["monitor_configure", "monitor_start"]
-  await expect.poll(() => monitorTypes(page)).toEqual(startup)
+  // Autostart is on by default: the engine's startup configures, then
+  // starts. The page sends none of it.
+  await expect
+    .poll(async () => (await monitorStartup(page)).map((cmd) => cmd.type))
+    .toEqual(["monitor_configure", "monitor_start"])
+  expect(await monitorTypes(page)).toEqual([])
   await page.locator("[data-monitor-control]").click()
   const toggle = page.locator("[data-monitor-popover] [data-monitor-toggle]")
 
@@ -381,16 +403,14 @@ test("Start and Stop send monitor_start and monitor_stop", async ({ page }) => {
   await expect(toggle).toHaveAttribute("data-monitor-toggle", "start")
   await expect(toggle).toHaveText("開始")
   await toggle.click()
-  await expect
-    .poll(() => monitorTypes(page))
-    .toEqual([...startup, "monitor_start"])
+  await expect.poll(() => monitorTypes(page)).toEqual(["monitor_start"])
 
   await pushMonitor(page, { state: "running" })
   await expect(toggle).toHaveText("停止")
   await toggle.click()
   await expect
     .poll(() => monitorTypes(page))
-    .toEqual([...startup, "monitor_start", "monitor_stop"])
+    .toEqual(["monitor_start", "monitor_stop"])
 
   // Too few stations or an error: the monitor is still on, so it stops.
   for (const state of ["no_data", "error"] as const) {
@@ -401,13 +421,14 @@ test("Start and Stop send monitor_start and monitor_stop", async ({ page }) => {
   await expect(page.locator("[data-monitor-state]")).toHaveText("錯誤")
 })
 
-test("settings are validated, persisted and sent; reload configures, and starts only with autostart", async ({
+test("settings are validated against the engine's limits, stored by the engine and sent", async ({
   page,
 }) => {
   await openShell(page, { locale: "zh-TW" })
   await expect
-    .poll(() => monitorCommands(page))
+    .poll(() => monitorStartup(page))
     .toEqual([configure(DEFAULT_MONITOR_SETTINGS), { type: "monitor_start" }])
+  expect(await monitorCommands(page)).toEqual([])
 
   await openMonitorSettings(page)
   const settings = modal(page, "settings")
@@ -438,10 +459,12 @@ test("settings are validated, persisted and sent; reload configures, and starts 
   await expect(field("window")).toHaveValue("300")
   await expect(field("exclude")).toHaveValue("")
 
-  // An invalid value says why and sends nothing.
+  // An invalid value says why, with the engine's ranges, and sends nothing.
+  await expect(field("threshold")).toHaveAttribute("min", "-5")
+  await expect(field("threshold")).toHaveAttribute("max", "10")
   await field("threshold").fill("12")
   await field("threshold").press("Enter")
-  await expect(error("threshold")).toHaveText("須介於 0 到 9 之間")
+  await expect(error("threshold")).toHaveText("須介於 -5 到 10 之間")
   await expect(field("threshold")).toHaveAttribute("aria-invalid", "true")
   await field("threshold").fill("3.5")
   await expect(error("threshold")).toHaveCount(0)
@@ -450,9 +473,9 @@ test("settings are validated, persisted and sent; reload configures, and starts 
     .poll(async () => (await monitorCommands(page)).at(-1))
     .toEqual(configure({ ...DEFAULT_MONITOR_SETTINGS, notify_magnitude: 3.5 }))
 
-  await field("step").fill("4")
+  await field("step").fill("0")
   await field("step").press("Tab")
-  await expect(error("step")).toHaveText("須介於 5 到 300 之間")
+  await expect(error("step")).toHaveText("須介於 1 到 600 之間")
   // Leaving a valid field applies it (the window still holds two cycles).
   await field("step").fill("60")
   await field("window").fill("100")
@@ -500,11 +523,11 @@ test("settings are validated, persisted and sent; reload configures, and starts 
   await expect
     .poll(async () => (await monitorCommands(page)).at(-1))
     .toEqual(configure(saved))
-  const stored = await page.evaluate(
-    (key) => JSON.parse(localStorage.getItem(key) ?? "null") as unknown,
-    MONITOR_KEY
-  )
-  expect(stored).toEqual(saved)
+  // The engine stores them; the page keeps no copy of its own.
+  await expect.poll(() => storedMonitor(page)).toEqual(saved)
+  expect(
+    await page.evaluate((key) => localStorage.getItem(key), MONITOR_KEY)
+  ).toBeNull()
 
   // A typed value that was never confirmed still applies when the dialog closes.
   await field("threshold").fill("4")
@@ -513,31 +536,80 @@ test("settings are validated, persisted and sent; reload configures, and starts 
   await expect
     .poll(async () => (await monitorCommands(page)).at(-1))
     .toEqual(configure({ ...saved, notify_magnitude: 4 }))
-
-  // Without autostart a reload only configures.
-  await page.reload()
-  await waitReady(page)
   await expect
-    .poll(() => monitorCommands(page))
-    .toEqual([configure({ ...saved, notify_magnitude: 4 })])
-  await page.waitForTimeout(200)
-  expect(await monitorTypes(page)).toEqual(["monitor_configure"])
+    .poll(() => storedMonitor(page))
+    .toEqual({ ...saved, notify_magnitude: 4 })
+  // The startup ran once, before any of it; nothing ran it again.
+  expect(await monitorStartup(page)).toHaveLength(2)
 
-  // With it, a reload configures, then starts.
+  // The form shows what the engine stored, also a change from another
+  // window, and sends nothing back for a field it did not edit.
   await openMonitorSettings(page)
   await expect(field("threshold")).toHaveValue("4")
   await expect(field("autostart")).not.toBeChecked()
-  await field("autostart").check()
+  await page.evaluate(async (next) => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    await engine?.monitor(next)
+  }, configure({ ...saved, notify_magnitude: 5 }))
+  await expect(field("threshold")).toHaveValue("5")
+  const sent = (await monitorCommands(page)).length
   await page.keyboard.press("Escape")
   await expect(settings).toHaveCount(0)
-  await page.reload()
-  await waitReady(page)
+  await page.waitForTimeout(200)
+  expect(await monitorCommands(page)).toHaveLength(sent)
+})
+
+test("the engine's startup uses the imported qn.monitor.v4: configures, and starts only with autostart", async ({
+  page,
+}) => {
+  const seeded: MonitorSettings = {
+    step_s: 60,
+    window_s: 600,
+    notify_magnitude: 4,
+    sound: false,
+    popup: false,
+    autostart: false,
+    exclude: ["TW.NACB"],
+  }
+  await openShell(page, {
+    locale: "zh-TW",
+    storage: { [MONITOR_KEY]: JSON.stringify(seeded) },
+  })
+  // Without autostart the engine only configures; the page sends nothing.
+  await expect.poll(() => monitorStartup(page)).toEqual([configure(seeded)])
+  await expect.poll(() => storedMonitor(page)).toEqual(seeded)
+  await page.waitForTimeout(200)
+  expect(await monitorStartup(page)).toEqual([configure(seeded)])
+  expect(await monitorCommands(page)).toEqual([])
+  await openMonitorSettings(page)
+  const section = modal(page, "settings").locator("[data-monitor-settings]")
+  await expect(
+    section.locator("[data-monitor-setting=threshold]")
+  ).toHaveValue("4")
+  await expect(
+    section.locator("[data-monitor-setting=autostart]")
+  ).not.toBeChecked()
+  await page.keyboard.press("Escape")
+  await page.waitForTimeout(100)
+  expect(await monitorCommands(page)).toEqual([])
+})
+
+test("with autostart in qn.monitor.v4 the engine's startup configures, then starts", async ({
+  page,
+}) => {
+  const seeded: MonitorSettings = {
+    ...DEFAULT_MONITOR_SETTINGS,
+    notify_magnitude: 4.5,
+    autostart: true,
+  }
+  await openShell(page, {
+    locale: "zh-TW",
+    storage: { [MONITOR_KEY]: JSON.stringify(seeded) },
+  })
   await expect
-    .poll(() => monitorCommands(page))
-    .toEqual([
-      configure({ ...saved, notify_magnitude: 4, autostart: true }),
-      { type: "monitor_start" },
-    ])
+    .poll(() => monitorStartup(page))
+    .toEqual([configure(seeded), { type: "monitor_start" }])
+  expect(await monitorCommands(page)).toEqual([])
 })
 
 test("the 自動 list: newest first, status chips, unread dots and the tab badge, withdrawn muted", async ({

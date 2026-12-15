@@ -81,6 +81,11 @@ pub struct EngineConfig {
     /// the page has imported the `subscriptions` section or this long, the
     /// stored `subscriptions.pinned` join the running subscriptions. A
     /// source command does not cancel it.
+    ///
+    /// It also gates the monitor startup (docs/STATE.md P11): once, after
+    /// the page has imported the `monitor` section or this long, the monitor
+    /// is configured with the stored settings and started when `autostart`
+    /// is set. A monitor start, stop or replay sent before cancels it.
     pub source_startup: Option<Duration>,
 }
 

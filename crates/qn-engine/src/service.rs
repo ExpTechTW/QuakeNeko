@@ -23,6 +23,7 @@ mod history_probe;
 mod history_progress;
 mod jobs;
 mod live_sources;
+mod monitor_config;
 mod monitor_glue;
 mod offline;
 mod report;
@@ -278,6 +279,10 @@ struct Actor {
     /// The pins step, until it has run: `extra_subscribed` starts from the
     /// stored `subscriptions.pinned` (docs/STATE.md P10).
     pins_startup: Option<SettingsWait>,
+    /// The monitor startup, until it has run: configure from the stored
+    /// `monitor` section, then start when `autostart` is set (docs/STATE.md
+    /// P11).
+    monitor_startup: Option<SettingsWait>,
     /// Multiplexed SeedLink connections keyed by normalized `host:port`.
     host_links: BTreeMap<String, HostSeedLink>,
     /// Cancellation flag shared by in-flight SeedLink `INFO STREAMS` jobs of
@@ -380,6 +385,7 @@ impl Actor {
             parked: Vec::new(),
             source_startup: None,
             pins_startup: None,
+            monitor_startup: None,
             host_links: BTreeMap::new(),
             discover_cancel: Arc::new(AtomicBool::new(false)),
             generation: 0,
@@ -446,6 +452,7 @@ impl Actor {
         }
         self.arm_pins_startup();
         self.arm_source_startup();
+        self.arm_monitor_startup();
         let mut next_tick = Instant::now();
         while !self.quit {
             while let Ok(msg) = cmd_rx.try_recv() {
@@ -769,10 +776,19 @@ impl Actor {
             EngineCommand::ListSavedEvents => self.emit_saved_events(),
             EngineCommand::OpenAutoEvent { id } => self.open_auto_event(&id),
             EngineCommand::MonitorDeleteAutoEvent { id } => self.monitor_delete_auto_event(&id),
-            EngineCommand::MonitorStart => self.monitor_start(),
-            EngineCommand::MonitorStop => self.monitor_stop(),
+            EngineCommand::MonitorStart => {
+                self.take_over_monitor();
+                self.monitor_start();
+            }
+            EngineCommand::MonitorStop => {
+                self.take_over_monitor();
+                self.monitor_stop();
+            }
             EngineCommand::MonitorConfigure(settings) => self.monitor_configure(settings),
-            EngineCommand::MonitorReplay { t0, t1, speed } => self.monitor_replay(t0, t1, speed),
+            EngineCommand::MonitorReplay { t0, t1, speed } => {
+                self.take_over_monitor();
+                self.monitor_replay(t0, t1, speed);
+            }
             EngineCommand::LoadMseed {
                 paths,
                 append,
@@ -888,6 +904,7 @@ impl Actor {
     fn on_tick(&mut self) {
         self.poll_pins_startup();
         self.poll_source_startup();
+        self.poll_monitor_startup();
         let now = self.effective_now();
         self.refresh_viewports(now);
         if self.has_archive_client() {
@@ -1091,6 +1108,7 @@ mod tests {
         source!("service/history_progress.rs"),
         source!("service/jobs.rs"),
         source!("service/live_sources.rs"),
+        source!("service/monitor_config.rs"),
         source!("service/monitor_glue.rs"),
         source!("service/offline.rs"),
         source!("service/report.rs"),

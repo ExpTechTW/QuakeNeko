@@ -7,7 +7,9 @@
 //!   threshold below its ML and none above, and notice shapes as
 //!   `src/engine/client.ts` declares them;
 //! - live cycles over mock SeedLink data: `no_data`, exclusions, start/stop;
-//! - restore at startup, a new window applied live, and `open_auto_event`.
+//! - restore at startup, a new window applied live, and `open_auto_event`;
+//! - the startup from the settings store: configure, then start with
+//!   `autostart`, once per engine (docs/STATE.md P11).
 
 mod common;
 
@@ -22,9 +24,10 @@ use qn_core::{
     Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase, Pick, ResponseUnits, Station, Trace,
 };
 use qn_engine::{
-    AutoEventItem, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EventView,
-    FetchLimits, ManualClock, MonitorScanView, MonitorSettings, MonitorState, MonitorView,
-    RowState, SourceConfig, auto_file_name, write_auto_event,
+    AutoEventItem, ClockSpec, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent,
+    EventView, FetchLimits, LegacySection, ManualClock, MonitorScanView, MonitorSettings,
+    MonitorState, MonitorView, RowState, SharedState, SourceConfig, auto_file_name,
+    write_auto_event,
 };
 use qn_pipeline::realtime::{AutoEvent, EventStatus, ReportKind, parse_auto_event_xml};
 use qn_pipeline::resp::{RespSet, attach_responses};
@@ -1840,4 +1843,216 @@ fn offline_jma_csv_import_renders_and_analyzes() {
     assert!(report.calibrated);
     assert!(report.analysis.is_some());
     eng.shutdown();
+}
+
+// ------------------------------------------------ startup from the settings
+
+/// The `sources` section: the built-ins switched off and pointed at a closed
+/// local port, then one local SeedLink source streaming `channels` (no
+/// discovery, no FDSN), so the source startup never leaves the machine.
+fn local_sources(seedlink: &str, channels: &[Nslc]) -> serde_json::Value {
+    let mut list: Vec<serde_json::Value> = qn_engine::sources::BUILTIN_SOURCE_IDS
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "protocol": "seedlink",
+                "enabled": false,
+                "auto_connect": false,
+                "endpoint": "127.0.0.1:1",
+                "fdsn": "",
+            })
+        })
+        .collect();
+    list.push(serde_json::json!({
+        "id": "local",
+        "name": "local",
+        "protocol": "seedlink",
+        "enabled": true,
+        "auto_connect": true,
+        "endpoint": seedlink,
+        "fdsn": "",
+        "streams": channels.iter().map(Nslc::to_string).collect::<Vec<_>>(),
+    }));
+    serde_json::json!({ "sources": list })
+}
+
+/// The monitor settings a page imports: TW.BBB left out (written as the
+/// user typed it), a 15 s cycle.
+fn stored_monitor(autostart: bool) -> serde_json::Value {
+    serde_json::json!({
+        "step_s": 15,
+        "window_s": 240,
+        "exclude": ["tw.bbb"],
+        "autostart": autostart,
+    })
+}
+
+/// The page's one-time import of one legacy section; returns what the store
+/// did with it.
+fn import_section(
+    shared: &SharedState,
+    section: &str,
+    data: serde_json::Value,
+) -> qn_engine::config::LegacyReport {
+    let report = shared
+        .config
+        .import_legacy(vec![LegacySection {
+            section: section.into(),
+            data,
+        }])
+        .expect("import");
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    report
+}
+
+/// An engine on `shared` that runs the startup steps, waiting up to `wait`
+/// for the page's import. Refuses a store with an enabled source off this
+/// machine.
+fn settings_engine(shared: &Arc<SharedState>, wait: Duration) -> qn_engine::EngineHandle {
+    for s in shared.config.view().expect("view").sources {
+        assert!(
+            !s.enabled || s.endpoint.starts_with("127.0.0.1:"),
+            "source {} would reach {}",
+            s.id,
+            s.endpoint
+        );
+    }
+    Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(shared)),
+            source_startup: Some(wait),
+            ..test_config(None)
+        },
+        Arc::new(ManualClock::new(NOW)) as Arc<dyn EngineClock>,
+    )
+}
+
+/// The monitor views that arrive within `wait`.
+fn views_within(rx: &Receiver<EngineEvent>, wait: Duration) -> Vec<MonitorView> {
+    let deadline = Instant::now() + wait;
+    let mut out = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(left.min(Duration::from_millis(30))) {
+            Ok(EngineEvent::Monitor(v)) => out.push(v),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    out
+}
+
+fn is_on(v: &MonitorView) -> bool {
+    v.state != MonitorState::Stopped
+}
+
+#[test]
+fn autostart_from_config() {
+    let channels: Vec<Nslc> = ["AAA", "BBB"].iter().flat_map(|c| bh(c)).collect();
+    let seedlink = MockSeedlink::spawn(None, Vec::new());
+
+    // Imported in an earlier session, with autostart: the engine configures
+    // the monitor with the stored settings (TW.BBB left out of the two
+    // stations) and starts it, without any page command.
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_section(&shared, "sources", local_sources(&seedlink.addr, &channels));
+    import_section(&shared, "monitor", stored_monitor(true));
+    assert_eq!(
+        shared.config.view().expect("view").monitor.exclude,
+        ["TW.BBB"]
+    );
+    let eng = settings_engine(&shared, Duration::ZERO);
+    let rx = eng.events();
+    collect_until(
+        &rx,
+        Duration::from_secs(10),
+        |e| matches!(e, EngineEvent::Monitor(v) if is_on(v) && v.stations_total == 1),
+    );
+    eng.shutdown();
+
+    // Without autostart: configured, not started.
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_section(&shared, "sources", local_sources(&seedlink.addr, &channels));
+    import_section(&shared, "monitor", stored_monitor(false));
+    let eng = settings_engine(&shared, Duration::ZERO);
+    let rx = eng.events();
+    let seen = collect_until(
+        &rx,
+        Duration::from_secs(10),
+        |e| matches!(e, EngineEvent::Monitor(v) if v.stations_total == 1),
+    );
+    assert!(!monitor_views(&seen).into_iter().any(is_on), "it started");
+    assert!(
+        !views_within(&rx, Duration::from_millis(400))
+            .iter()
+            .any(is_on)
+    );
+    eng.shutdown();
+
+    // Not imported yet: the monitor waits, stopped, with the default
+    // settings; the page's import runs the startup.
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_section(&shared, "sources", local_sources(&seedlink.addr, &channels));
+    let eng = settings_engine(&shared, Duration::from_secs(60));
+    let rx = eng.events();
+    let waiting = views_within(&rx, Duration::from_millis(400));
+    assert!(!waiting.iter().any(is_on), "started before the import");
+    import_section(&shared, "monitor", stored_monitor(true));
+    collect_until(
+        &rx,
+        Duration::from_secs(10),
+        |e| matches!(e, EngineEvent::Monitor(v) if is_on(v) && v.stations_total == 1),
+    );
+
+    // Once per engine: the user stops it, a page that loads again imports
+    // again, and nothing starts it (docs/STATE.md D7).
+    eng.send(EngineCommand::MonitorStop).unwrap();
+    collect_until(
+        &rx,
+        Duration::from_secs(5),
+        |e| matches!(e, EngineEvent::Monitor(v) if !is_on(v)),
+    );
+    let again = import_section(&shared, "monitor", stored_monitor(true));
+    assert_eq!(again.ignored, ["monitor"]);
+    assert!(
+        !views_within(&rx, Duration::from_millis(400))
+            .iter()
+            .any(is_on)
+    );
+    eng.shutdown();
+
+    // A start or stop before the startup runs cancels it: the user took over.
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_section(&shared, "sources", local_sources(&seedlink.addr, &channels));
+    let eng = settings_engine(&shared, Duration::from_secs(60));
+    let rx = eng.events();
+    eng.send(EngineCommand::MonitorStop).unwrap();
+    // A round trip through the actor: the stop has been handled.
+    eng.inspect().unwrap();
+    import_section(&shared, "monitor", stored_monitor(true));
+    assert!(
+        !views_within(&rx, Duration::from_millis(600))
+            .iter()
+            .any(is_on)
+    );
+    eng.shutdown();
+
+    // An offline engine (a file window) on the same settings never runs it.
+    let offline = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(&shared)),
+            source_startup: Some(Duration::ZERO),
+            offline: true,
+            ..test_config(None)
+        },
+        Arc::new(ManualClock::new(NOW)) as Arc<dyn EngineClock>,
+    );
+    let rx = offline.events();
+    assert!(
+        !views_within(&rx, Duration::from_millis(400))
+            .iter()
+            .any(is_on)
+    );
+    offline.shutdown();
 }

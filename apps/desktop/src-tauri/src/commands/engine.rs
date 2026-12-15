@@ -1,5 +1,6 @@
 //! Commands that forward to an engine. Views and events go to the caller's
-//! engine; sources, the monitor and NTP go to the live one (see [`ShellHub`]).
+//! engine; sources and NTP go to the live one (see [`ShellHub`]). The
+//! monitor's command is in [`super::monitor`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 
 use crate::audio;
 use crate::hub::ShellHub;
-use crate::intents::{EventCommand, MonitorCommand};
+use crate::intents::EventCommand;
 
 #[tauri::command]
 pub(crate) fn engine_info(
@@ -25,15 +26,6 @@ pub(crate) fn engine_info(
 #[tauri::command]
 pub(crate) fn quit(app: tauri::AppHandle) {
     app.exit(0);
-}
-
-#[tauri::command]
-pub(crate) fn monitor_command(
-    window: tauri::Window,
-    hub: tauri::State<'_, Arc<ShellHub>>,
-    cmd: MonitorCommand,
-) -> Result<(), String> {
-    hub.monitor_command(window.label(), cmd)
 }
 
 #[tauri::command]

@@ -558,6 +558,8 @@
   "settings.monitor_threshold_tip": "Alert when the magnitude reaches this (ML first)",
   "settings.monitor_window": "Association window (s)",
   "settings.ntp": "NTP server",
+  "settings.ntp_builtin": "Built-in (time.exptech.com.tw)",
+  "settings.ntp_in_use": "In use: {server}",
   "settings.ntp_invalid": "Invalid server name",
   "settings.ntp_set": "Set",
   "settings.ntp_synced": "Synced, offset {ms} ms",

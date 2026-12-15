@@ -288,7 +288,7 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
         }
         // The bridge serves the browser harness, so replays are allowed here.
         "monitor_command" => {
-            shell.monitor_command(argument(args, "cmd")?, true)?;
+            crate::commands::monitor::run(shell, argument(args, "cmd")?, true)?;
             Ok(Value::Null)
         }
         "play_alert_sound" => Ok(Value::Null),
@@ -651,6 +651,21 @@ mod tests {
         );
         assert!(cmd(json!({"type": "monitor_replay", "t0": 1.0, "t1": 0.0, "speed": 20})).is_err());
         assert!(dispatch(&shell, "monitor_command", &json!({})).is_err());
+
+        // Settings are stored before the engine gets them; a refused one is not.
+        let configure = |step: f64| {
+            json!({
+                "type": "monitor_configure", "step_s": step, "window_s": 300,
+                "notify_magnitude": 2.5, "sound": true, "popup": false,
+                "autostart": false, "exclude": ["tw.nacb"],
+            })
+        };
+        assert_eq!(cmd(configure(10.0)), Ok(Value::Null));
+        let stored = shell.shared.config.view().expect("view").monitor;
+        assert_eq!((stored.step_s, stored.popup), (10.0, false));
+        assert_eq!(stored.exclude, ["TW.NACB"]);
+        assert!(cmd(configure(0.0)).is_err());
+        assert_eq!(shell.shared.config.view().expect("view").monitor, stored);
         shell.shutdown();
     }
 

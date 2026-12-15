@@ -348,11 +348,19 @@ pub(crate) fn publish_config(shells: &[Arc<Shell>]) {
     }
 }
 
+/// A change of the `time` section: the shared clock may need a new server.
+pub(crate) fn changes_time(change: &StoreChange) -> bool {
+    change.sections.iter().any(|section| section == "time")
+}
+
 /// The `qn-shared` thread (docs/STATE.md 3.2). It publishes the settings
 /// view into every shell `targets` lists now, retained for pages that
-/// subscribe later, and again after each settings change. `targets` holds
-/// its shells weakly and returns `None` once their owner is gone; the thread
-/// then ends, as it does when the store closes.
+/// subscribe later, and again after each settings change. A change of
+/// `time.ntp_server`, from `set{time}` in any window or the page's legacy
+/// import, also points the shared clock at the new server first
+/// (docs/STATE.md D3, D15). `targets` holds its shells weakly and returns
+/// `None` once their owner is gone; the thread then ends, as it does when
+/// the store closes.
 pub(crate) fn spawn_shared_forwarder<F>(shared: &SharedState, targets: F)
 where
     F: Fn() -> Option<Vec<Arc<Shell>>> + Send + 'static,
@@ -367,9 +375,11 @@ where
         .spawn(move || {
             while let Ok(change) = changes.recv() {
                 let mut send = sends_config(&change);
+                let mut time = changes_time(&change);
                 // One view for a burst of commits.
                 while let Ok(more) = changes.try_recv() {
                     send |= sends_config(&more);
+                    time |= changes_time(&more);
                 }
                 if !send {
                     continue;
@@ -377,6 +387,10 @@ where
                 let Some(shells) = targets() else {
                     break;
                 };
+                if time && let Some(first) = shells.first() {
+                    // Every shell holds the same shared state and clock.
+                    first.shared.follow_time_settings();
+                }
                 publish_config(&shells);
             }
         })

@@ -768,14 +768,18 @@ export interface ConfigView {
   keybindings: { overrides: Record<string, KeyCombo> }
   /** Only in the reply to `get` with `include: ["workspace"]`. */
   workspace?: Record<string, unknown>
-  /** The ranges the engine accepts, `[min, max]`. */
-  limits: {
-    monitor: {
-      step_s: [number, number]
-      window_s: [number, number]
-      notify_magnitude: [number, number]
-    }
-  }
+  /** The ranges the engine accepts. */
+  limits: { monitor: MonitorLimits }
+}
+
+/**
+ * The monitor ranges the engine accepts, `[min, max]` (`MonitorSettings::validate`).
+ * The page's validators take them from the view (docs/STATE.md R6).
+ */
+export interface MonitorLimits {
+  step_s: [number, number]
+  window_s: [number, number]
+  notify_magnitude: [number, number]
 }
 
 /**
@@ -1012,8 +1016,10 @@ function withImported(
 }
 
 /**
- * The auto monitor's settings (docs/DESIGN.md, "Auto monitor"). The page
- * keeps them and sends `monitor_configure` at startup and on change.
+ * The auto monitor's settings (docs/DESIGN.md, "Auto monitor"). The engine
+ * keeps them in the settings store (`ConfigView.monitor`) and applies them
+ * at startup; the page sends `monitor_configure` on change, which the shell
+ * validates and stores before the live engine gets it (docs/STATE.md P11).
  */
 export interface MonitorSettings {
   /** Seconds between cycles. Default 30. */
@@ -1824,7 +1830,15 @@ export class MockEngine implements EngineClient {
   readonly drawn: Frame[] = []
   readonly events: EventCommand[] = []
   readonly ntpServers: string[] = []
+  /** The monitor commands the page sent, in order. */
   readonly monitorCommands: MonitorCommand[] = []
+  /**
+   * What the mock's own monitor startup ran, as the engine does once after
+   * the `monitor` section is imported (docs/STATE.md P11): configure with
+   * the stored settings, then start when `autostart` is set. Not in
+   * `monitorCommands`: the page sends none of it.
+   */
+  readonly monitorStartup: MonitorCommand[] = []
   autoEventsDirOpened = 0
   savedEventsDirOpened = 0
   logDirOpened = 0
@@ -1853,6 +1867,7 @@ export class MockEngine implements EngineClient {
    * Otherwise they pin and unpin, as the live engine does.
    */
   manual = false
+  /** Refuse the next `set_ntp_server` and `set{time}`, as for an invalid host. */
   rejectNtp = false
   /** True while the mock runs at least one source. */
   connected = false
@@ -1871,6 +1886,8 @@ export class MockEngine implements EngineClient {
   private liveSources = new Set<string>()
   /** `activeSignature` of the sources last applied; null before the first. */
   private appliedSignature: string | null = null
+  /** True once the mock's monitor startup ran (`monitorStartup`). */
+  private monitorStarted = false
   /**
    * Event-level fields of the workspace events, so a non-current event keeps
    * its origin, magnitudes and flags while another one is current. Filled from
@@ -1912,6 +1929,9 @@ export class MockEngine implements EngineClient {
         if (cmd.section === "workspace") {
           this.configWorkspace = { ...this.configWorkspace, ...cmd.patch }
           return Promise.resolve(this.commitConfig(view, ["workspace"]))
+        }
+        if (cmd.section === "time" && this.rejectNtp) {
+          return Promise.reject(new Error("invalid settings: time.ntp_server"))
         }
         const next: ConfigView = {
           ...view,
@@ -2044,6 +2064,9 @@ export class MockEngine implements EngineClient {
           return Promise.resolve(view)
         }
         const committed = this.commitConfig(next, imported)
+        if (imported.includes("monitor") && !this.manual) {
+          this.runMonitorStartup(committed.monitor)
+        }
         if (imported.includes("sources") && this.appliedSignature === null) {
           // The engine's source startup (docs/STATE.md P9): it runs once,
           // after the import, and records the sources as applied.
@@ -2143,10 +2166,51 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
-  /** Records the command. Tests push `monitor` / `auto_events` notices themselves. */
+  /**
+   * Records the command. `monitor_configure` is checked against
+   * `limits.monitor` and stored in the view, echoed as a `config` notice,
+   * as the shell does; a refused one changes nothing. Tests push `monitor`
+   * / `auto_events` notices themselves.
+   */
   monitor(cmd: MonitorCommand): Promise<void> {
     this.monitorCommands.push(cmd)
+    if (cmd.type === "monitor_configure") {
+      const { type: _type, ...settings } = cmd
+      const limits = this.configView.limits.monitor
+      const within = (v: number, [min, max]: [number, number]) =>
+        Number.isFinite(v) && v >= min && v <= max
+      if (
+        !within(settings.step_s, limits.step_s) ||
+        !within(settings.window_s, limits.window_s) ||
+        !within(settings.notify_magnitude, limits.notify_magnitude)
+      ) {
+        return Promise.reject(new Error("invalid settings: monitor"))
+      }
+      const exclude = [
+        ...new Set(settings.exclude.map((c) => c.trim().toUpperCase())),
+      ]
+      this.commitConfig(
+        { ...this.configView, monitor: { ...settings, exclude } },
+        ["monitor"]
+      )
+    }
     return Promise.resolve()
+  }
+
+  /** The engine's monitor startup: once per engine. */
+  private runMonitorStartup(settings: MonitorSettings): void {
+    if (this.monitorStarted) {
+      return
+    }
+    this.monitorStarted = true
+    this.monitorStartup.push({
+      type: "monitor_configure",
+      ...settings,
+      exclude: [...settings.exclude],
+    })
+    if (settings.autostart) {
+      this.monitorStartup.push({ type: "monitor_start" })
+    }
   }
 
   openAutoEventsDir(): Promise<void> {
