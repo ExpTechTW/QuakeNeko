@@ -9,6 +9,7 @@ export type NoticeListener = (notice: EngineNotice) => void
  */
 export const RETAINED_NOTICES = [
   "config",
+  "responses",
   "status",
   "sources",
   "stations",

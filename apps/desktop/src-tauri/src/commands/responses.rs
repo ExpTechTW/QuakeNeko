@@ -1,4 +1,4 @@
-//! Channel analysis and the instrument response database.
+//! Channel analysis and the instrument response epochs in the settings store.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,20 +38,16 @@ pub(crate) async fn inspect_channel(
         .map_err(|err| err.to_string())?
 }
 
+// The response epochs live in the settings store (P15). Every write marks
+// the `response_epochs` table; the `qn-shared` thread then publishes the
+// `responses` notice into every window and sends `RefreshResponses` to every
+// engine (docs/STATE.md R5, D18), so these commands notify nobody.
+
 #[tauri::command]
 pub(crate) fn get_responses_summary(
     hub: tauri::State<'_, Arc<ShellHub>>,
-) -> Result<qn_engine::ResponseInventorySummary, String> {
-    let mut summary = qn_engine::responses_summary();
-    if summary.db_path.is_empty()
-        && let Ok(db_path) = hub.responses_db_path()
-    {
-        if let Ok(init_summary) = qn_engine::init_responses_db(&db_path) {
-            return Ok(init_summary);
-        }
-        summary.db_path = db_path.display().to_string();
-    }
-    Ok(summary)
+) -> qn_engine::ResponseInventorySummary {
+    hub.shared.responses.summary()
 }
 
 #[tauri::command]
@@ -59,65 +55,51 @@ pub(crate) async fn import_response_files(
     hub: tauri::State<'_, Arc<ShellHub>>,
     paths: Vec<String>,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
-    let db_path = hub.responses_db_path()?;
+    let responses = hub.shared.responses.clone();
     let srcs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let summary = tauri::async_runtime::spawn_blocking(move || {
-        qn_engine::import_response_paths(&db_path, &srcs)
+    tauri::async_runtime::spawn_blocking(move || responses.import_paths(&srcs))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+/// Picks files (or folders) and imports them; `None` when nothing was picked.
+async fn pick_and_import(
+    hub: &ShellHub,
+    folders: bool,
+) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
+    let responses = hub.shared.responses.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dialog = rfd::FileDialog::new();
+        let picked = if folders {
+            dialog
+                .set_title("Import Response Folders (RESP / SeisComP XML / StationXML)")
+                .pick_folders()
+        } else {
+            dialog
+                .set_title("Import Response Files (RESP / SeisComP XML / StationXML)")
+                .pick_files()
+        };
+        match picked {
+            Some(paths) if !paths.is_empty() => responses.import_paths(&paths).map(Some),
+            _ => Ok(None),
+        }
     })
     .await
-    .map_err(|err| err.to_string())??;
-    hub.refresh_responses_all(false);
-    Ok(summary)
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn pick_and_import_response_files(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
-    let db_path = hub.responses_db_path()?;
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let picked = rfd::FileDialog::new()
-            .set_title("Import Response Files (RESP / SeisComP XML / StationXML)")
-            .pick_files();
-        let Some(paths) = picked else {
-            return Ok(None);
-        };
-        if paths.is_empty() {
-            return Ok(None);
-        }
-        qn_engine::import_response_paths(&db_path, &paths).map(Some)
-    })
-    .await
-    .map_err(|err| err.to_string())??;
-    if result.is_some() {
-        hub.refresh_responses_all(false);
-    }
-    Ok(result)
+    pick_and_import(&hub, false).await
 }
 
 #[tauri::command]
 pub(crate) async fn pick_and_import_response_folders(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
-    let db_path = hub.responses_db_path()?;
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let picked = rfd::FileDialog::new()
-            .set_title("Import Response Folders (RESP / SeisComP XML / StationXML)")
-            .pick_folders();
-        let Some(paths) = picked else {
-            return Ok(None);
-        };
-        if paths.is_empty() {
-            return Ok(None);
-        }
-        qn_engine::import_response_paths(&db_path, &paths).map(Some)
-    })
-    .await
-    .map_err(|err| err.to_string())??;
-    if result.is_some() {
-        hub.refresh_responses_all(false);
-    }
-    Ok(result)
+    pick_and_import(&hub, true).await
 }
 
 #[tauri::command]
@@ -126,17 +108,12 @@ pub(crate) async fn query_responses(
     filter: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<qn_engine::ResponseEpochEntry>, String> {
-    let db_path = hub.responses_db_path()?;
+    let responses = hub.shared.responses.clone();
     let q = filter.unwrap_or_default();
     let cap = limit.unwrap_or(100);
-    tauri::async_runtime::spawn_blocking(move || {
-        if qn_engine::responses_summary().db_path.is_empty() {
-            let _ = qn_engine::init_responses_db(&db_path);
-        }
-        qn_engine::query_responses(&q, cap)
-    })
-    .await
-    .map_err(|err| err.to_string())?
+    tauri::async_runtime::spawn_blocking(move || responses.query(&q, cap))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -148,22 +125,20 @@ pub(crate) async fn delete_response_epoch(
     cha: String,
     start_ms: i64,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
-    let summary = tauri::async_runtime::spawn_blocking(move || {
-        qn_engine::delete_response_epoch(&net, &sta, &loc, &cha, start_ms)
+    let responses = hub.shared.responses.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        responses.delete_epoch(&net, &sta, &loc, &cha, start_ms)
     })
     .await
-    .map_err(|err| err.to_string())??;
-    hub.refresh_responses_all(true);
-    Ok(summary)
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn clear_responses(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
-    let summary = tauri::async_runtime::spawn_blocking(qn_engine::clear_responses)
+    let responses = hub.shared.responses.clone();
+    tauri::async_runtime::spawn_blocking(move || responses.clear())
         .await
-        .map_err(|err| err.to_string())??;
-    hub.refresh_responses_all(true);
-    Ok(summary)
+        .map_err(|err| err.to_string())?
 }

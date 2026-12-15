@@ -102,10 +102,15 @@ impl Problem {
     }
 }
 
-/// Options for [`SectionCodec::export`]. Empty today; later phases add fields.
+/// Options for [`SectionCodec::export`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ExportOptions {}
+pub struct ExportOptions {
+    /// Also export rows that can be downloaded again: the `responses`
+    /// section's `origin: "fdsn"` epochs (docs/SETTINGS_FORMAT.md 4.14,
+    /// "include downloaded responses"). Off by default.
+    pub include_downloaded: bool,
+}
 
 /// Keyed counts of an import or a preview. `removed` is always 0 for `merge`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

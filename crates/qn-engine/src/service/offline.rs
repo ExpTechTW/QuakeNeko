@@ -138,11 +138,14 @@ impl Actor {
         // Merge station metadata: file header coords, the stations already
         // loaded, what the engines learned (the shared registry), then the
         // global catalogue and the bundled GDMS stations.
+        // The stations already loaded go in without what the response store
+        // filled, which is filled again for the new span.
         let mut hints = decoded_stations;
-        hints.extend(self.stations.clone());
+        hints.extend(self.response_fills.stripped(&self.stations));
         hints.extend(self.station_registry.stations_for(&self.subscribed));
         self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
-        enrich_stations_from_response_db(&mut self.stations, 0.5 * (min_t + max_t));
+        self.response_fills =
+            enrich_stations_from_response_db(&mut self.stations, 0.5 * (min_t + max_t));
         self.stations_pending = false;
         self.coverage_dirty = true;
         self.auto_queue_tables();
@@ -399,7 +402,7 @@ impl Actor {
         let mut hints = fetched_stations;
         hints.extend(self.station_registry.stations_for(&self.subscribed));
         self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
-        enrich_stations_from_response_db(&mut self.stations, 0.5 * (t0 + t1));
+        self.response_fills = enrich_stations_from_response_db(&mut self.stations, 0.5 * (t0 + t1));
         self.stations_pending = false;
         self.coverage_dirty = true;
         self.auto_queue_tables();

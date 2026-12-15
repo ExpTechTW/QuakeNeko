@@ -49,6 +49,8 @@ pub(crate) fn run() -> Result<(), String> {
         Some(cache),
         Some(bridge_events_dir()),
     )?);
+    // Its engine looks responses up in that memory store too.
+    qn_engine::install_responses(shell.shared.responses.clone());
     spawn_forwarder(&shell);
     attach_shared(&shell);
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| err.to_string())?;
@@ -58,8 +60,8 @@ pub(crate) fn run() -> Result<(), String> {
     serve(shell, listener, Arc::new(AtomicBool::new(false)))
 }
 
-/// The bridge's `qn-shared` thread: the settings view goes to its one shell,
-/// which it holds weakly.
+/// The bridge's `qn-shared` thread: the settings view and the responses
+/// summary go to its one shell, which it holds weakly.
 fn attach_shared(shell: &Arc<Shell>) {
     let weak = Arc::downgrade(shell);
     spawn_shared_forwarder(&shell.shared, move || {
@@ -347,17 +349,14 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             let report = shell.analyze_channel(nslc, t0, t1, mode)?;
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
-        "get_responses_summary" => {
-            serde_json::to_value(qn_engine::responses_summary()).map_err(|e| e.to_string())
-        }
-        "import_response_files" => {
-            serde_json::to_value(qn_engine::responses_summary()).map_err(|e| e.to_string())
+        "get_responses_summary" | "import_response_files" => {
+            serde_json::to_value(shell.shared.responses.summary()).map_err(|e| e.to_string())
         }
         "pick_and_import_response_files" | "pick_and_import_response_folders" => Ok(Value::Null),
         "query_responses" => {
             let filter: String = optional::<String>(args, "filter")?.unwrap_or_default();
             let limit: usize = optional::<usize>(args, "limit")?.unwrap_or(100);
-            let rows = qn_engine::query_responses(&filter, limit)?;
+            let rows = shell.shared.responses.query(&filter, limit)?;
             serde_json::to_value(rows).map_err(|e| e.to_string())
         }
         "delete_response_epoch" => {
@@ -366,11 +365,14 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             let loc: String = argument(args, "loc")?;
             let cha: String = argument(args, "cha")?;
             let start_ms: i64 = argument(args, "startMs")?;
-            let summary = qn_engine::delete_response_epoch(&net, &sta, &loc, &cha, start_ms)?;
+            let summary = shell
+                .shared
+                .responses
+                .delete_epoch(&net, &sta, &loc, &cha, start_ms)?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
         "clear_responses" => {
-            let summary = qn_engine::clear_responses()?;
+            let summary = shell.shared.responses.clear()?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
         "open_manual_window" => {

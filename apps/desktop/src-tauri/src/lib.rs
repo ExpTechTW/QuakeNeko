@@ -82,6 +82,30 @@ pub(crate) fn memory_shared(mode: Mode) -> Result<Arc<SharedState>, String> {
     SharedState::in_memory(clock_spec(mode)).map_err(|err| format!("settings store: {err}"))
 }
 
+/// Moves the old `responses.db` into the settings store once
+/// (docs/STATE.md 3.4, P15): from the app data directory, or from the cache
+/// directory of builds before that. Only into a store on disk: an in-memory
+/// one (a check mode, or a store that would not open) would lose the epochs
+/// when the old file is renamed. A failure leaves the old file in place and
+/// is tried again at the next start.
+fn move_legacy_responses(
+    shared: &SharedState,
+    app_data_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) {
+    if shared.store.path().is_none() {
+        return;
+    }
+    let Some(legacy) = qn_engine::legacy_responses_path(&shared.responses, app_data_dir, cache_dir)
+    else {
+        return;
+    };
+    match qn_engine::migrate_legacy_responses(&shared.responses, &legacy) {
+        Ok(_) => {}
+        Err(err) => log::warn!("responses: {} stays where it is: {err}", legacy.display()),
+    }
+}
+
 /// The process's one [`SharedState`], built once in setup. A store that
 /// cannot be opened leaves the app running on an in-memory one, with a
 /// warning.
@@ -204,12 +228,15 @@ pub fn run() {
             let events_dir = events_dir(app, mode);
             let shared =
                 open_shared_state(mode, app_data_dir.as_deref()).map_err(std::io::Error::other)?;
+            // Before any engine starts, so every one sees the old epochs.
+            move_legacy_responses(&shared, app_data_dir.as_deref(), data_dir.as_deref());
+            qn_engine::install_responses(shared.responses.clone());
             let live = Arc::new(
                 Shell::start(mode, shared, data_dir.clone(), events_dir.clone())
                     .map_err(std::io::Error::other)?,
             );
             spawn_forwarder(&live);
-            let hub = ShellHub::new(live, data_dir.clone(), app_data_dir.clone(), events_dir);
+            let hub = ShellHub::new(live, data_dir.clone(), events_dir);
             if mode == Mode::Normal
                 && let Some(cache_dir) = data_dir.clone()
             {
@@ -232,28 +259,6 @@ pub fn run() {
                         hub.global_catalog_ready();
                     }
                 });
-            }
-            let resp_dir = app_data_dir.as_ref().or(data_dir.as_ref());
-            if let Some(dir) = resp_dir {
-                let db_path = dir.join(qn_engine::RESPONSES_DB_FILENAME);
-                // One-time migration if a responses.db was created in the cache dir earlier.
-                if !db_path.exists()
-                    && let Some(cache_dir) = data_dir.as_ref()
-                    && cache_dir != dir
-                {
-                    let legacy = cache_dir.join(qn_engine::RESPONSES_DB_FILENAME);
-                    if legacy.is_file() {
-                        let _ = std::fs::create_dir_all(dir);
-                        let _ = std::fs::rename(&legacy, &db_path)
-                            .or_else(|_| std::fs::copy(&legacy, &db_path).map(|_| ()));
-                    }
-                }
-                if let Err(err) = qn_engine::init_responses_db(&db_path) {
-                    log::warn!(
-                        "responses: failed to open sqlite store {}: {err}",
-                        db_path.display()
-                    );
-                }
             }
             app.manage(hub);
             app.manage(audio::AudioEngine::new());
@@ -539,6 +544,53 @@ mod tests {
             .expect("memory");
         assert_eq!(fallback.store.path(), None);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P15 (docs/STATE.md 3.4): the old `responses.db` moves into the
+    /// windowed app's store once, and never into an in-memory one, which
+    /// would lose its epochs when the old file is renamed.
+    #[test]
+    fn legacy_responses_move_into_the_store_on_disk_only() {
+        let root = temp_root("responses");
+        let app_data = root.join("app data");
+        std::fs::create_dir_all(&app_data).expect("app data dir");
+        // An old file with one imported epoch. The store's own table holds
+        // every column of the old one, so it stands in for it.
+        let old = app_data.join(qn_engine::RESPONSES_DB_FILENAME);
+        {
+            let file =
+                qn_engine::ResponseStore::new(qn_engine::Store::open(&old).expect("old file"));
+            let xml = r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="XQ"><Station code="QNOLD">
+    <Channel code="HHZ" locationCode="00" startDate="2020-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>4.2E8</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#;
+            let epochs = qn_engine::parse_stationxml_responses(xml, "mine.xml").expect("parse");
+            file.insert_epochs(epochs, qn_engine::ResponseOrigin::User)
+                .expect("insert");
+        }
+
+        let memory = open_shared_state_with(Mode::Normal, None, ClockSpec::System).expect("memory");
+        move_legacy_responses(&memory, Some(&app_data), None);
+        assert!(old.is_file(), "an in-memory store leaves the old file");
+        assert_eq!(memory.responses.summary().epoch_count, 0);
+
+        let shared = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
+            .expect("windowed store");
+        move_legacy_responses(&shared, Some(&app_data), None);
+        assert!(!old.exists());
+        assert!(app_data.join("responses.db.migrated").is_file());
+        let rows = shared.responses.query("QNOLD", 10).expect("query");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source_file, "mine.xml");
+        // Nothing to move the next time.
+        move_legacy_responses(&shared, Some(&app_data), None);
+        assert_eq!(shared.responses.summary().epoch_count, 1);
+        drop(shared);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

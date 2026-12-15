@@ -87,25 +87,25 @@ impl Actor {
         } else {
             self.effective_now()
         };
-        if clear_missing && self.offline_mode {
-            for st in &mut self.stations {
-                for ch in &mut st.channels {
-                    if ch.paz.is_none() {
-                        ch.sensitivity = None;
-                        ch.sensitivity_freq = None;
-                    }
-                }
-            }
+        // `clear_missing` used to drop every sensitivity of an offline
+        // engine without poles and zeros, those of the file headers and of
+        // FDSN too. Now exactly what the store filled is taken out, every
+        // time, so a deleted or replaced epoch leaves (D18).
+        let _ = clear_missing;
+        if self.offline_mode {
+            let fills = std::mem::take(&mut self.response_fills);
+            fills.strip(&mut self.stations);
+            self.station_registry
+                .fill_missing(&mut self.stations, epoch_s);
+            self.response_fills = enrich_stations_from_response_db(&mut self.stations, epoch_s);
+            self.emit(EngineEvent::StationsUpdated {
+                stations: self.stations.clone(),
+            });
+        } else {
+            // A streaming engine's sources hold only what their services
+            // said; the rebuild fills from the store as it is now.
+            self.rebuild_stations();
         }
-        enrich_stations_from_response_db(&mut self.stations, epoch_s);
-        if !self.offline_mode {
-            for src in &mut self.sources {
-                enrich_stations_from_response_db(&mut src.stations, epoch_s);
-            }
-        }
-        self.emit(EngineEvent::StationsUpdated {
-            stations: self.stations.clone(),
-        });
         if self.session.event().origin.is_some() && !self.session.is_busy() {
             self.compute_magnitudes();
         }
@@ -113,8 +113,10 @@ impl Actor {
 
     /// Keep this engine's located stations in the shared registry, so they
     /// outlive a source switch and reach the other engines.
+    /// What the response store filled stays out of the registry (D18).
     pub(super) fn remember_known_stations(&mut self) {
-        self.station_registry.record(&self.stations);
+        let stations = self.response_fills.stripped(&self.stations);
+        self.station_registry.record(&stations);
     }
 
     pub(super) fn ensure_viewport_stations(&mut self) {
@@ -280,7 +282,7 @@ impl Actor {
         self.station_registry.record(&merged);
         self.station_registry.fill_missing(&mut merged, now);
         fill_from_global_catalog(&mut merged);
-        enrich_stations_from_response_db(&mut merged, now);
+        self.response_fills = enrich_stations_from_response_db(&mut merged, now);
         self.stations = merged.clone();
         self.auto_queue_tables();
         let watchable = watchable_stations(merged, &watchable_streams, now);

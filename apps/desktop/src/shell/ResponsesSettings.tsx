@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react"
+import { isTauri } from "@tauri-apps/api/core"
 import { getCurrentWebview } from "@tauri-apps/api/webview"
 import {
   DatabaseIcon,
@@ -9,12 +10,10 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
-import type {
-  ResponseEpochEntry,
-  ResponseInventorySummary,
-} from "@/engine/client.ts"
+import type { ResponseEpochEntry } from "@/engine/client.ts"
 import { localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
+import { useResponsesSummary } from "@/state/config.ts"
 import { useEngine, useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
 
@@ -27,14 +26,16 @@ function nslcLabel(row: ResponseEpochEntry): string {
 }
 
 /**
- * Settings section for the SQLite instrument response store (`<data_dir>/responses.db`):
+ * Settings section for the instrument response epochs in the settings store:
  * import files or folders (or drag-and-drop) with automatic upsert/overwrite of duplicate
  * `(NSLC, start)` epochs, search stored channels/epochs, and remove individual or all entries.
+ * The summary is the `responses` notice every window gets after a change anywhere
+ * (docs/STATE.md P15), so an import in an analysis window shows here too.
  */
 export function ResponsesSettingsSection() {
   const { t } = useLocale()
   const engine = useEngine()
-  const [summary, setSummary] = useState<ResponseInventorySummary | null>(null)
+  const summary = useResponsesSummary(engine)
   const [rows, setRows] = useState<ResponseEpochEntry[]>([])
   const [query, setQuery] = useState("")
   const [busy, setBusy] = useState(false)
@@ -54,32 +55,7 @@ export function ResponsesSettingsSection() {
     [engine]
   )
 
-  const refreshAll = useCallback(
-    async (filterText: string) => {
-      setBusy(true)
-      setError(null)
-      try {
-        const next = await engine.getResponsesSummary()
-        setSummary(next)
-        if (next.epoch_count > 0) {
-          const list = await engine.queryResponses(filterText, 80)
-          setRows(list)
-        } else {
-          setRows([])
-        }
-      } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : String(err))
-      } finally {
-        setBusy(false)
-      }
-    },
-    [engine]
-  )
-
-  useEffect(() => {
-    void refreshAll("")
-  }, [refreshAll])
-
+  // The rows follow every new summary, from this window or another.
   useEffect(() => {
     if (!summary || summary.epoch_count === 0) {
       setRows([])
@@ -91,7 +67,24 @@ export function ResponsesSettingsSection() {
     return () => window.clearTimeout(timer)
   }, [query, summary, refreshRows])
 
+  /** Runs one change; the new summary arrives as a notice. */
+  const run = useCallback(async (change: () => Promise<unknown>) => {
+    setBusy(true)
+    setError(null)
+    try {
+      await change()
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
   useEffect(() => {
+    // Native file drops exist only in the desktop app.
+    if (!isTauri()) {
+      return
+    }
     let unlisten: (() => void) | null = null
     let disposed = false
     void getCurrentWebview()
@@ -104,15 +97,7 @@ export function ResponsesSettingsSection() {
           setDragging(false)
           const paths = event.payload.paths
           if (paths.length > 0) {
-            setBusy(true)
-            setError(null)
-            void engine
-              .importResponseFiles(paths)
-              .then((next) => setSummary(next))
-              .catch((err: unknown) =>
-                setError(err instanceof Error ? err.message : String(err))
-              )
-              .finally(() => setBusy(false))
+            void run(() => engine.importResponseFiles(paths))
           }
         }
       })
@@ -128,71 +113,35 @@ export function ResponsesSettingsSection() {
       disposed = true
       unlisten?.()
     }
-  }, [engine])
+  }, [engine, run])
 
   async function handleImportFiles() {
-    setBusy(true)
-    setError(null)
-    try {
-      const next = await engine.pickAndImportResponseFiles()
-      if (next) {
-        setSummary(next)
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
+    await run(() => engine.pickAndImportResponseFiles())
   }
 
   async function handleImportFolders() {
-    setBusy(true)
-    setError(null)
-    try {
-      const next = await engine.pickAndImportResponseFolders()
-      if (next) {
-        setSummary(next)
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
+    await run(() => engine.pickAndImportResponseFolders())
   }
 
   async function handleDeleteEpoch(row: ResponseEpochEntry) {
-    setBusy(true)
-    setError(null)
-    try {
-      const next = await engine.deleteResponseEpoch(
+    await run(() =>
+      engine.deleteResponseEpoch(
         row.net,
         row.sta,
         row.loc,
         row.cha,
         row.start_ms
       )
-      setSummary(next)
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
+    )
   }
 
   async function handleClear() {
-    setBusy(true)
-    setError(null)
     setConfirmClear(false)
-    try {
-      const next = await engine.clearResponses()
-      setSummary(next)
+    await run(async () => {
+      await engine.clearResponses()
       setRows([])
       setQuery("")
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
   const lastImport = summary?.last_import ?? null
@@ -281,7 +230,10 @@ export function ResponsesSettingsSection() {
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
         <span>{t("responses.section_hint")}</span>
         {summary ? (
-          <span className="shrink-0 font-mono text-[10px] text-foreground">
+          <span
+            data-responses-summary
+            className="shrink-0 font-mono text-[10px] text-foreground"
+          >
             {fill(t("responses.summary_counts"), {
               stations: String(summary.station_count),
               channels: String(summary.channel_count),
@@ -292,7 +244,10 @@ export function ResponsesSettingsSection() {
       </div>
 
       {lastImport ? (
-        <p className="mt-1.5 rounded-[2px] border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] text-emerald-300">
+        <p
+          data-responses-last-import
+          className="mt-1.5 rounded-[2px] border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] text-emerald-300"
+        >
           {fill(t("responses.last_import"), {
             files: String(lastImport.files_scanned),
             added: String(lastImport.added),
@@ -339,6 +294,7 @@ export function ResponsesSettingsSection() {
                   return (
                     <div
                       key={key}
+                      data-response-row={nslcLabel(row)}
                       className="flex items-center justify-between gap-2 px-2 py-1 hover:bg-raised/40"
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2">

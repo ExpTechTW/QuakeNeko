@@ -24,11 +24,18 @@ pub struct Migration {
 }
 
 /// The table layout of this build, oldest step first.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_init",
-    sql: include_str!("../migrations/0001_init.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_init",
+        sql: include_str!("../migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_responses",
+        sql: include_str!("../migrations/0002_responses.sql"),
+    },
+];
 
 /// The newest `user_version` of `migrations`, after checking that the steps
 /// are numbered `1, 2, 3, …`.

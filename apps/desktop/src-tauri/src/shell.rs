@@ -48,6 +48,10 @@ pub(crate) struct Shell {
     /// Latest settings view, published into every shell by the `qn-shared`
     /// thread. Never replaced by an older revision.
     pub(crate) config_notice: Mutex<Option<Value>>,
+    /// Latest summary of the response epochs in the store, published into
+    /// every shell by the `qn-shared` thread (P15). Never replaced by an
+    /// older revision.
+    pub(crate) responses_notice: Mutex<Option<Value>>,
     /// Latest event-folder listing, sent once at startup and after each save.
     pub(crate) saved_notice: Mutex<Option<Value>>,
     /// Latest auto monitor state. The first one is sent before the page subscribes.
@@ -155,6 +159,7 @@ impl Shell {
             sources_notice: Mutex::new(None),
             catalog_notice: Mutex::new(None),
             config_notice: Mutex::new(None),
+            responses_notice: Mutex::new(None),
             saved_notice: Mutex::new(None),
             monitor_notice: Mutex::new(None),
             auto_events_notice: Mutex::new(None),

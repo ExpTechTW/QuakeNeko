@@ -205,7 +205,7 @@ fn reopening_keeps_the_data() {
         store.meta("legacy_imported.monitor").expect("meta"),
         Some("1".to_owned())
     );
-    assert_eq!(store.report().found_version, 1);
+    assert_eq!(store.report().found_version, latest());
     assert_eq!(store.report().migrated_from, None);
 }
 
@@ -263,7 +263,15 @@ fn in_memory_store_has_the_tables_and_no_file() {
             Ok::<_, StoreError>(names)
         })
         .expect("tables");
-    assert_eq!(tables, ["cache_seedlink_streams", "meta", "settings"]);
+    assert_eq!(
+        tables,
+        [
+            "cache_seedlink_streams",
+            "meta",
+            "response_epochs",
+            "settings"
+        ]
+    );
     assert_eq!(
         store.section("general").expect("read").expect("row").data,
         json!({"locale": "zh-TW"})
@@ -290,23 +298,32 @@ fn app_version_is_stamped_on_open() {
 
 // ---------------------------------------------------------------- migrations
 
-const V2: &[Migration] = &[
-    MIGRATIONS[0],
-    Migration {
-        version: 2,
-        name: "0002_test",
-        sql: "CREATE TABLE extra (x INTEGER NOT NULL);
-              INSERT INTO meta (key, value) VALUES ('m2', 'ran');",
-    },
-];
+/// The layout of this build: `MIGRATIONS` is 1, 2.
+fn latest() -> u32 {
+    qn_store::latest_version(MIGRATIONS).expect("this build's layout")
+}
 
-const V3: &[Migration] = &[
-    V2[0],
-    V2[1],
+/// This build's steps plus one test step.
+const NEXT: &[Migration] = &[
+    MIGRATIONS[0],
+    MIGRATIONS[1],
     Migration {
         version: 3,
         name: "0003_test",
-        sql: "INSERT INTO extra (x) VALUES (3);",
+        sql: "CREATE TABLE extra (x INTEGER NOT NULL);
+              INSERT INTO meta (key, value) VALUES ('m3', 'ran');",
+    },
+];
+
+/// [`NEXT`] plus a second test step.
+const AFTER: &[Migration] = &[
+    NEXT[0],
+    NEXT[1],
+    NEXT[2],
+    Migration {
+        version: 4,
+        name: "0004_test",
+        sql: "INSERT INTO extra (x) VALUES (4);",
     },
 ];
 
@@ -321,7 +338,7 @@ fn with_migrations(migrations: &'static [Migration]) -> StoreOptions {
 fn a_migration_runs_once_and_leaves_one_backup() {
     let dir = TempDir::new("migrate");
     {
-        let store = Store::open(dir.db()).expect("open v1");
+        let store = Store::open(dir.db()).expect("open v2");
         assert_eq!(store.report().migrated_from, Some(0));
         // A brand-new file has nothing to back up.
         assert_eq!(store.report().backup, None);
@@ -330,14 +347,14 @@ fn a_migration_runs_once_and_leaves_one_backup() {
     assert!(dir.files_containing(".bak").is_empty());
 
     {
-        let store = Store::open_with(dir.db(), with_migrations(V2)).expect("open v2");
+        let store = Store::open_with(dir.db(), with_migrations(NEXT)).expect("open v3");
         let report = store.report();
-        assert_eq!(report.found_version, 1);
-        assert_eq!(report.migrated_from, Some(1));
+        assert_eq!(report.found_version, 2);
+        assert_eq!(report.migrated_from, Some(2));
         let backup = report.backup.clone().expect("backup taken");
-        assert_eq!(backup, qn_store::backup_path(&dir.db(), 1));
-        assert!(backup.to_string_lossy().ends_with("quakeneko.db.bak-v1"));
-        assert_eq!(store.meta("m2").expect("meta"), Some("ran".into()));
+        assert_eq!(backup, qn_store::backup_path(&dir.db(), 2));
+        assert!(backup.to_string_lossy().ends_with("quakeneko.db.bak-v2"));
+        assert_eq!(store.meta("m3").expect("meta"), Some("ran".into()));
         assert_eq!(
             store.section("monitor").expect("read").expect("row").data,
             json!({"step_s": 10})
@@ -347,7 +364,7 @@ fn a_migration_runs_once_and_leaves_one_backup() {
         let v: i64 = copy
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("backup version");
-        assert_eq!(v, 1);
+        assert_eq!(v, 2);
         let data: String = copy
             .query_row(
                 "SELECT data FROM settings WHERE section = 'monitor'",
@@ -357,18 +374,18 @@ fn a_migration_runs_once_and_leaves_one_backup() {
             .expect("backup row");
         assert_eq!(data, r#"{"step_s":10}"#);
     }
-    assert_eq!(raw_user_version(&dir.db()), 2);
+    assert_eq!(raw_user_version(&dir.db()), 3);
 
     {
-        // Already at v2: nothing runs (the INSERT into meta would fail on a
+        // Already at v3: nothing runs (the INSERT into meta would fail on a
         // second run), no new backup.
-        let store = Store::open_with(dir.db(), with_migrations(V2)).expect("reopen v2");
+        let store = Store::open_with(dir.db(), with_migrations(NEXT)).expect("reopen v3");
         assert_eq!(store.report().migrated_from, None);
         assert_eq!(store.report().backup, None);
         let n: i64 = store
             .read(|c| {
                 Ok::<_, StoreError>(c.query_row(
-                    "SELECT count(*) FROM meta WHERE key = 'm2'",
+                    "SELECT count(*) FROM meta WHERE key = 'm3'",
                     [],
                     |r| r.get(0),
                 )?)
@@ -378,40 +395,41 @@ fn a_migration_runs_once_and_leaves_one_backup() {
     }
     assert_eq!(
         dir.files_containing(".bak"),
-        [qn_store::backup_path(&dir.db(), 1)]
+        [qn_store::backup_path(&dir.db(), 2)]
     );
 
     {
-        let store = Store::open_with(dir.db(), with_migrations(V3)).expect("open v3");
-        assert_eq!(store.report().migrated_from, Some(2));
+        let store = Store::open_with(dir.db(), with_migrations(AFTER)).expect("open v4");
+        assert_eq!(store.report().migrated_from, Some(3));
     }
     // Only the newest backup is kept.
     assert_eq!(
         dir.files_containing(".bak"),
-        [qn_store::backup_path(&dir.db(), 2)]
+        [qn_store::backup_path(&dir.db(), 3)]
     );
-    assert_eq!(raw_user_version(&dir.db()), 3);
+    assert_eq!(raw_user_version(&dir.db()), 4);
 }
 
 #[test]
 fn a_failing_migration_rolls_back_and_keeps_the_file_at_its_version() {
     const BROKEN: &[Migration] = &[
         MIGRATIONS[0],
+        MIGRATIONS[1],
         Migration {
-            version: 2,
-            name: "0002_broken",
+            version: 3,
+            name: "0003_broken",
             sql: "CREATE TABLE ok (x INTEGER); THIS IS NOT SQL;",
         },
     ];
     let dir = TempDir::new("broken-migration");
-    drop(Store::open(dir.db()).expect("open v1"));
+    drop(Store::open(dir.db()).expect("open v2"));
     let err = Store::open_with(dir.db(), with_migrations(BROKEN)).expect_err("fails");
     assert!(
-        matches!(err, StoreError::Migration { version: 2, .. }),
+        matches!(err, StoreError::Migration { version: 3, .. }),
         "{err}"
     );
     assert!(!err.is_corrupt());
-    assert_eq!(raw_user_version(&dir.db()), 1);
+    assert_eq!(raw_user_version(&dir.db()), 2);
     let has_ok: i64 = raw(&dir.db())
         .query_row(
             "SELECT count(*) FROM sqlite_schema WHERE name = 'ok'",
@@ -436,7 +454,7 @@ fn a_bad_migration_list_is_refused() {
     assert!(matches!(err, StoreError::BadMigrations(_)));
     let err = Store::in_memory_with(with_migrations(&[])).expect_err("empty");
     assert!(matches!(err, StoreError::BadMigrations(_)));
-    assert_eq!(qn_store::latest_version(V3).expect("v3"), 3);
+    assert_eq!(qn_store::latest_version(AFTER).expect("v4"), 4);
 }
 
 // ---------------------------------------------------------------- failure modes
@@ -458,7 +476,7 @@ fn a_newer_user_version_opens_read_only_and_refuses_writes() {
         store.report().read_only,
         Some(NewerDatabase {
             found: 99,
-            known: 1
+            known: 2
         })
     );
     assert_eq!(store.report().migrated_from, None);
@@ -471,7 +489,7 @@ fn a_newer_user_version_opens_read_only_and_refuses_writes() {
             err,
             StoreError::ReadOnly {
                 found: 99,
-                known: 1
+                known: 2
             }
         ),
         "{err}"
@@ -779,7 +797,7 @@ fn a_write_through_a_second_connection_is_seen_through_data_version() {
     assert_eq!(change.origin, ChangeOrigin::External);
     assert_eq!(change.revision, 1);
     assert_eq!(change.sections, ["display"]);
-    assert_eq!(change.tables, ["cache_seedlink_streams"]);
+    assert_eq!(change.tables, ["cache_seedlink_streams", "response_epochs"]);
     assert_eq!(rx.try_recv().expect("broadcast"), change);
     assert_eq!(store.check_external().expect("check again"), None);
     assert_eq!(
@@ -1334,5 +1352,217 @@ fn wire_names_match_the_settings_format() {
     assert_eq!(
         serde_json::to_value(ChangeOrigin::External).expect("ser"),
         json!("external")
+    );
+}
+
+// ---------------------------------------------------------------- layout 2
+
+#[test]
+fn layout_2_adds_response_epochs_with_origin() {
+    let store = Store::in_memory().expect("memory");
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO response_epochs (net, sta, loc, cha, start_ms, end_ms, start_s,
+                     end_s, format, source_file, stage_count, sensitivity, input_units,
+                     epoch_json, updated_at)
+                 VALUES ('TW', 'NACB', '', 'BHZ', 0, NULL, 0.0, NULL, 'resp', 'RESP.x', 3,
+                     1.0e9, 'M/S', '{}', 1)",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .expect("insert");
+    let origin: String = store
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT origin FROM response_epochs WHERE sta = 'NACB'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("origin");
+    assert_eq!(origin, "user", "a row without origin is a user row");
+    let refused = store.write(|tx| {
+        tx.execute(
+            "UPDATE response_epochs SET origin = 'somewhere' WHERE sta = 'NACB'",
+            [],
+        )?;
+        Ok::<_, StoreError>(())
+    });
+    assert!(refused.is_err(), "origin is user or fdsn");
+    let indexes: Vec<String> = store
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT name FROM sqlite_schema
+                 WHERE type = 'index' AND tbl_name = 'response_epochs' AND sql IS NOT NULL
+                 ORDER BY name",
+            )?;
+            let names = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok::<_, StoreError>(names)
+        })
+        .expect("indexes");
+    assert_eq!(
+        indexes,
+        ["idx_response_epochs_nsc", "idx_response_epochs_nslc_start"]
+    );
+}
+
+#[test]
+fn a_layout_1_file_migrates_to_layout_2_after_a_backup() {
+    const V1: &[Migration] = &[MIGRATIONS[0]];
+    let dir = TempDir::new("layout-1");
+    {
+        let store = Store::open_with(dir.db(), with_migrations(V1)).expect("open v1");
+        put(&store, "monitor", json!({"step_s": 10}));
+    }
+    assert_eq!(raw_user_version(&dir.db()), 1);
+    let store = Store::open(dir.db()).expect("open v2");
+    assert_eq!(store.report().found_version, 1);
+    assert_eq!(store.report().migrated_from, Some(1));
+    assert_eq!(
+        store.report().backup,
+        Some(qn_store::backup_path(&dir.db(), 1))
+    );
+    assert_eq!(
+        store.section("monitor").expect("read").expect("row").data,
+        json!({"step_s": 10})
+    );
+    let rows: i64 = store
+        .read(|c| {
+            Ok::<_, StoreError>(
+                c.query_row("SELECT count(*) FROM response_epochs", [], |r| r.get(0))?,
+            )
+        })
+        .expect("table");
+    assert_eq!(rows, 0);
+    drop(store);
+    assert_eq!(raw_user_version(&dir.db()), 2);
+}
+
+// ---------------------------------------------------------------- old files
+
+/// An old WAL-mode file with `rows` rows in `old(x)`, written with automatic
+/// checkpoints off, so the rows live only in its `-wal` while `keep` is open.
+fn old_wal_file(path: &Path, rows: i64) -> Connection {
+    let conn = Connection::open(path).expect("open old file");
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+        .expect("wal");
+    assert_eq!(mode, "wal");
+    conn.pragma_update(None, "wal_autocheckpoint", 0)
+        .expect("no checkpoints");
+    conn.execute_batch("CREATE TABLE old (x INTEGER NOT NULL);")
+        .expect("table");
+    for x in 0..rows {
+        conn.execute("INSERT INTO old (x) VALUES (?1)", [x])
+            .expect("row");
+    }
+    conn
+}
+
+fn attached_names(store: &Store) -> Vec<String> {
+    store
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT name FROM pragma_database_list ORDER BY seq")?;
+            let names = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok::<_, StoreError>(names)
+        })
+        .expect("databases")
+}
+
+#[test]
+fn write_attached_copies_from_an_old_file_and_detaches() {
+    let dir = TempDir::new("attach");
+    let old = dir.0.join("old.db");
+    let keep = old_wal_file(&old, 5);
+    // Copy the file and its WAL while the writer is still open: the copy
+    // holds no checkpointed rows, only the WAL does.
+    let copy = dir.0.join("copy.db");
+    fs::copy(&old, &copy).expect("copy db");
+    fs::copy(dir.0.join("old.db-wal"), dir.0.join("copy.db-wal")).expect("copy wal");
+    drop(keep);
+
+    let store = Store::open_with(
+        dir.db(),
+        StoreOptions {
+            readers: 0,
+            ..no_watcher()
+        },
+    )
+    .expect("open");
+    let rx = store.subscribe();
+    let copied = store
+        .write_attached(&copy, "legacy", |tx| {
+            tx.execute_batch("CREATE TABLE copied (x INTEGER NOT NULL);")?;
+            let n = tx.execute("INSERT INTO copied (x) SELECT x FROM legacy.old", [])?;
+            tx.mark_migrated("old.db", "5 rows")?;
+            tx.touch_table("copied");
+            Ok::<_, StoreError>(n)
+        })
+        .expect("attached write");
+    assert_eq!(copied, 5, "the rows only the WAL held are read");
+    assert_eq!(
+        store.migrated("old.db").expect("meta"),
+        Some("5 rows".into())
+    );
+    assert_eq!(qn_store::migrated_key("old.db"), "migrated.old.db");
+    let change = rx.try_recv().expect("broadcast");
+    assert_eq!(change.tables, ["copied"]);
+    assert_eq!(attached_names(&store), ["main"], "detached after the write");
+
+    // A failing write rolls back and still detaches.
+    let err = store
+        .write_attached(&copy, "legacy", |tx| {
+            tx.execute("INSERT INTO copied (x) SELECT x FROM legacy.old", [])?;
+            tx.execute("SELECT * FROM legacy.missing", [])?;
+            Ok::<_, StoreError>(())
+        })
+        .expect_err("fails");
+    assert!(matches!(err, StoreError::Sqlite(_)), "{err}");
+    let n: i64 = store
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row("SELECT count(*) FROM copied", [], |r| r.get(0))?)
+        })
+        .expect("count");
+    assert_eq!(n, 5, "the failed write left nothing");
+    assert_eq!(attached_names(&store), ["main"]);
+    assert!(rx.try_recv().is_err(), "a failed write sends nothing");
+
+    // A file that is not a database fails before any write.
+    let garbage = dir.0.join("garbage.db");
+    fs::write(&garbage, vec![b'x'; 4096]).expect("garbage");
+    let err = store
+        .write_attached(&garbage, "legacy", |tx| {
+            tx.execute("INSERT INTO copied (x) SELECT x FROM legacy.old", [])?;
+            Ok::<_, StoreError>(())
+        })
+        .expect_err("not a database");
+    assert!(err.is_corrupt(), "{err}");
+    assert_eq!(attached_names(&store), ["main"]);
+    assert_eq!(store.migrated("garbage.db").expect("meta"), None);
+}
+
+#[test]
+fn write_attached_is_refused_on_a_read_only_store() {
+    let dir = TempDir::new("attach-read-only");
+    drop(Store::open(dir.db()).expect("open"));
+    raw(&dir.db())
+        .pragma_update(None, "user_version", 99)
+        .expect("bump user_version");
+    let store = Store::open_with(dir.db(), no_watcher()).expect("open newer");
+    let err = store
+        .write_attached(&dir.0.join("old.db"), "legacy", |_tx| {
+            Ok::<_, StoreError>(())
+        })
+        .expect_err("refused");
+    assert!(matches!(err, StoreError::ReadOnly { .. }), "{err}");
+    assert!(
+        !dir.0.join("old.db").exists(),
+        "nothing was attached or created"
     );
 }

@@ -329,14 +329,76 @@ pub(crate) fn fill_from_global_catalog(stations: &mut [Station]) -> bool {
     changed
 }
 
+/// What [`enrich_stations_from_response_db`] wrote into a station list:
+/// for each channel it filled, the value it wrote and what was there
+/// before. An engine keeps it beside its stations so that, when the response
+/// store changes, it can take exactly those values out again and fill from
+/// the store as it is now, and so that it never hands them to the shared
+/// registry, where they would outlive a deleted response (docs/STATE.md
+/// D18).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ResponseFills(Vec<ResponseFill>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct ResponseFill {
+    id: StationId,
+    loc: String,
+    cha: String,
+    start: Option<Epoch>,
+    end: Option<Epoch>,
+    /// The sensitivity written.
+    filled: f64,
+    sensitivity: Option<f64>,
+    sensitivity_freq: Option<f64>,
+    units: qn_core::ResponseUnits,
+}
+
+impl ResponseFills {
+    /// Puts back what each filled channel of `stations` held before, where
+    /// the channel still holds the value written. Returns true when anything
+    /// was put back.
+    pub(crate) fn strip(&self, stations: &mut [Station]) -> bool {
+        let mut changed = false;
+        for fill in &self.0 {
+            let Some(st) = stations.iter_mut().find(|s| s.id == fill.id) else {
+                continue;
+            };
+            for ch in st.channels.iter_mut().filter(|c| {
+                c.loc == fill.loc
+                    && c.cha == fill.cha
+                    && c.start == fill.start
+                    && c.end == fill.end
+                    && c.sensitivity == Some(fill.filled)
+            }) {
+                ch.sensitivity = fill.sensitivity;
+                ch.sensitivity_freq = fill.sensitivity_freq;
+                ch.units = fill.units.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// A copy of `stations` without what was filled.
+    pub(crate) fn stripped(&self, stations: &[Station]) -> Vec<Station> {
+        let mut out = stations.to_vec();
+        self.strip(&mut out);
+        out
+    }
+}
+
 /// Fills each channel that has neither a usable sensitivity nor poles and
-/// zeros from the bundled response database at `epoch_s`: overall
-/// sensitivity, its frequency (1 Hz when the response gives none) and the
-/// ground-motion units its input units name. Does nothing for a non-finite
-/// `epoch_s`.
-pub(crate) fn enrich_stations_from_response_db(stations: &mut [Station], epoch_s: Epoch) {
+/// zeros from the response store at `epoch_s`: overall sensitivity, its
+/// frequency (1 Hz when the response gives none) and the ground-motion units
+/// its input units name. Does nothing for a non-finite `epoch_s`. Returns
+/// what it filled.
+pub(crate) fn enrich_stations_from_response_db(
+    stations: &mut [Station],
+    epoch_s: Epoch,
+) -> ResponseFills {
+    let mut fills = ResponseFills::default();
     if !epoch_s.is_finite() {
-        return;
+        return fills;
     }
     for st in stations.iter_mut() {
         for ch in st.channels.iter_mut() {
@@ -350,6 +412,17 @@ pub(crate) fn enrich_stations_from_response_db(stations: &mut [Station], epoch_s
             {
                 let sens = epoch.overall_sensitivity();
                 if sens.is_finite() && sens != 0.0 {
+                    fills.0.push(ResponseFill {
+                        id: st.id.clone(),
+                        loc: ch.loc.clone(),
+                        cha: ch.cha.clone(),
+                        start: ch.start,
+                        end: ch.end,
+                        filled: sens,
+                        sensitivity: ch.sensitivity,
+                        sensitivity_freq: ch.sensitivity_freq,
+                        units: ch.units.clone(),
+                    });
                     ch.sensitivity = Some(sens);
                     ch.sensitivity_freq = epoch.sensitivity.map(|(_, f)| f).or(Some(1.0));
                     let u = epoch.input_units().trim().to_ascii_uppercase();
@@ -383,6 +456,7 @@ pub(crate) fn enrich_stations_from_response_db(stations: &mut [Station], epoch_s
             }
         }
     }
+    fills
 }
 
 /// The bundled `GDMSstations.csv`, parsed once: with the networks it names,
@@ -855,5 +929,86 @@ mod tests {
         assert_eq!(list[0].name, "Miyakojima");
         assert_eq!(list[1], fdsn_hint[0]);
         assert!(!fill_from_global_catalog(&mut list), "nothing left");
+    }
+
+    /// D18: what the response store filled can be taken out exactly, and
+    /// filled again from the store as it is now; values of other origins
+    /// stay.
+    #[test]
+    fn response_fills_strip_exactly_what_the_store_filled() {
+        use crate::responses::{ResponseOrigin, ResponseStore, install_responses};
+        let _guard = crate::responses::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = ResponseStore::open_in_memory().unwrap();
+        install_responses(store.clone());
+        let xml = |gain: f64| {
+            format!(
+                r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="XX"><Station code="FILL">
+    <Channel code="HHZ" locationCode="00" startDate="2018-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>{gain}</Value><Frequency>2.0</Frequency>
+        <InputUnits><Name>M/S**2</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#
+            )
+        };
+        let epochs =
+            |gain| crate::responses::parse_stationxml_responses(&xml(gain), "x.xml").unwrap();
+        store
+            .insert_epochs(epochs(500.0), ResponseOrigin::User)
+            .unwrap();
+
+        let at = 1_600_000_000.0;
+        let original = vec![station(
+            "FILL",
+            23.0,
+            "Fill",
+            vec![channel("HHZ", 0.0, None), channel("HHN", 0.0, Some(7.0))],
+        )];
+        // Channel responses only: the helper's azimuth is NaN.
+        let responses = |list: &[Station]| -> Vec<_> {
+            list[0]
+                .channels
+                .iter()
+                .map(|c| (c.sensitivity, c.sensitivity_freq, c.units.clone()))
+                .collect()
+        };
+        let mut stations = original.clone();
+        let fills = enrich_stations_from_response_db(&mut stations, at);
+        let hhz = &stations[0].channels[0];
+        assert_eq!(hhz.sensitivity, Some(500.0));
+        assert_eq!(hhz.sensitivity_freq, Some(2.0));
+        assert_eq!(hhz.units, qn_core::ResponseUnits::Acceleration);
+        assert_eq!(stations[0].channels[1].sensitivity, Some(7.0));
+        assert_eq!(responses(&fills.stripped(&stations)), responses(&original));
+        assert_eq!(
+            enrich_stations_from_response_db(&mut stations.clone(), f64::NAN),
+            ResponseFills::default()
+        );
+
+        // Replaced in the store: strip, fill again, the new value.
+        store.clear().unwrap();
+        store
+            .insert_epochs(epochs(800.0), ResponseOrigin::User)
+            .unwrap();
+        assert!(fills.strip(&mut stations));
+        assert_eq!(responses(&stations), responses(&original));
+        let fills = enrich_stations_from_response_db(&mut stations, at);
+        assert_eq!(stations[0].channels[0].sensitivity, Some(800.0));
+
+        // Deleted: strip, nothing to fill.
+        store.clear().unwrap();
+        assert!(fills.strip(&mut stations));
+        assert_eq!(
+            enrich_stations_from_response_db(&mut stations, at),
+            ResponseFills::default()
+        );
+        assert_eq!(responses(&stations), responses(&original));
+        // A value someone else set since is not the store's to take.
+        stations[0].channels[0].sensitivity = Some(9.0);
+        assert!(!fills.strip(&mut stations));
+        assert_eq!(stations[0].channels[0].sensitivity, Some(9.0));
     }
 }

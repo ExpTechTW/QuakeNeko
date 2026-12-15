@@ -646,6 +646,14 @@ export type EngineNotice =
    * subscribe and again after each change (docs/STATE.md 3.5).
    */
   | { type: "config"; config: ConfigView }
+  /**
+   * The summary of the instrument response epochs in the settings store,
+   * retained: every window gets the latest at subscribe and again after
+   * each import, download, delete or clear in any window or engine
+   * (docs/STATE.md 3.5, P15). `revision` is the store revision it was read
+   * at; an older one never replaces a newer one.
+   */
+  | { type: "responses"; summary: ResponseInventorySummary; revision: number }
 
 /** A section of the settings store (docs/SETTINGS_FORMAT.md, section 4). */
 export type SectionName =
@@ -1850,6 +1858,10 @@ export class MockEngine implements EngineClient {
   private eventHandlers: ((event: EngineNotice) => void)[] = []
   private lastFrame: ArrayBuffer | null = null
   private notices: EngineNotice[] = []
+  /** The mock's response epochs (the store's `response_epochs` table). */
+  private responseEpochs: ResponseEpochEntry[] = []
+  private responsesRevision = 0
+  private lastResponseImport: ResponseImportStats | null = null
   /** The in-memory settings store behind `config()`. */
   private configView: ConfigView = defaultConfigView()
   private configWorkspace: Record<string, unknown> = {}
@@ -2256,19 +2268,80 @@ export class MockEngine implements EngineClient {
     return Promise.reject(new Error("inspectChannel not available in fake engine"))
   }
 
-  getResponsesSummary(): Promise<ResponseInventorySummary> {
-    return Promise.resolve({
-      db_path: "",
-      station_count: 0,
-      channel_count: 0,
-      epoch_count: 0,
-      formats: [],
-      last_import: null,
+  /** The summary of the mock's response epochs, as the store computes it. */
+  private responsesSummary(): ResponseInventorySummary {
+    const epochs = this.responseEpochs
+    const channel = (e: ResponseEpochEntry) =>
+      `${e.net}.${e.sta}.${e.loc}.${e.cha}`
+    return {
+      db_path: ":memory:",
+      station_count: new Set(epochs.map((e) => `${e.net}.${e.sta}`)).size,
+      channel_count: new Set(epochs.map(channel)).size,
+      epoch_count: epochs.length,
+      formats: [...new Set(epochs.map((e) => e.format))].sort(),
+      last_import: this.lastResponseImport,
+    }
+  }
+
+  /**
+   * Sends the current responses summary as a `responses` notice, retained
+   * for later subscribers, as the shell does for every window after each
+   * change of the response table.
+   */
+  publishResponses(): void {
+    this.pushEvent({
+      type: "responses",
+      summary: this.responsesSummary(),
+      revision: this.responsesRevision,
     })
   }
 
-  importResponseFiles(_paths: string[]): Promise<ResponseInventorySummary> {
-    return this.getResponsesSummary()
+  /** One write to the response table: a new revision, then the notice. */
+  private commitResponses(): ResponseInventorySummary {
+    this.responsesRevision += 1
+    this.publishResponses()
+    return this.responsesSummary()
+  }
+
+  /**
+   * Stores `epochs` as an import of `files` files would, replacing epochs
+   * with the same channel and start, and announces the new summary. Stands
+   * in for an import from another window (tests).
+   */
+  addResponseEpochs(
+    epochs: ResponseEpochEntry[],
+    files = 1
+  ): ResponseInventorySummary {
+    const key = (e: ResponseEpochEntry) =>
+      `${e.net}.${e.sta}.${e.loc}.${e.cha}@${e.start_ms}`
+    let added = 0
+    let replaced = 0
+    for (const epoch of epochs) {
+      const at = this.responseEpochs.findIndex((e) => key(e) === key(epoch))
+      if (at >= 0) {
+        this.responseEpochs[at] = epoch
+        replaced += 1
+      } else {
+        this.responseEpochs.push(epoch)
+        added += 1
+      }
+    }
+    this.lastResponseImport = {
+      files_scanned: files,
+      added,
+      replaced,
+      errors: [],
+    }
+    return this.commitResponses()
+  }
+
+  getResponsesSummary(): Promise<ResponseInventorySummary> {
+    return Promise.resolve(this.responsesSummary())
+  }
+
+  /** The mock parses nothing: an import scans the files and adds no epoch. */
+  importResponseFiles(paths: string[]): Promise<ResponseInventorySummary> {
+    return Promise.resolve(this.addResponseEpochs([], paths.length))
   }
 
   pickAndImportResponseFiles(): Promise<ResponseInventorySummary | null> {
@@ -2279,25 +2352,43 @@ export class MockEngine implements EngineClient {
     return Promise.resolve(null)
   }
 
-  queryResponses(
-    _filter?: string,
-    _limit?: number
-  ): Promise<ResponseEpochEntry[]> {
-    return Promise.resolve([])
+  queryResponses(filter = "", limit = 100): Promise<ResponseEpochEntry[]> {
+    const tokens = filter
+      .split(/\s+/)
+      .map((t) => t.trim().toUpperCase())
+      .filter((t) => t.length > 0)
+    const rows = this.responseEpochs.filter((e) => {
+      const text =
+        `${e.net}.${e.sta}.${e.loc}.${e.cha} ${e.source_file} ${e.format}`.toUpperCase()
+      return tokens.every((t) => text.includes(t))
+    })
+    return Promise.resolve(rows.slice(0, Math.min(Math.max(limit, 1), 500)))
   }
 
   deleteResponseEpoch(
-    _net: string,
-    _sta: string,
-    _loc: string,
-    _cha: string,
-    _startMs: number
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
   ): Promise<ResponseInventorySummary> {
-    return this.getResponsesSummary()
+    this.responseEpochs = this.responseEpochs.filter(
+      (e) =>
+        !(
+          e.net === net &&
+          e.sta === sta &&
+          e.loc === loc &&
+          e.cha === cha &&
+          e.start_ms === startMs
+        )
+    )
+    return Promise.resolve(this.commitResponses())
   }
 
   clearResponses(): Promise<ResponseInventorySummary> {
-    return this.getResponsesSummary()
+    this.responseEpochs = []
+    this.lastResponseImport = null
+    return Promise.resolve(this.commitResponses())
   }
 
   openManualWindow(_opts?: {

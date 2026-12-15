@@ -74,7 +74,7 @@ use crate::event::{EventSession, MessageView, PickMethod, RowUpdate, TableView};
 use crate::helicorder::Helicorders;
 use crate::monitor::{MonitorJob, MonitorOutcome, MonitorRuntime};
 use crate::sources::{DataSourceConfig, SourceProtocol, SourceStatusView};
-use crate::stations::StationRegistry;
+use crate::stations::{ResponseFills, StationRegistry};
 use crate::store::{ChannelStore, CoverageSpan, FetchError, VisibleWindow};
 use crate::time_axis::TimeView;
 use crate::viewport::Viewports;
@@ -319,6 +319,10 @@ struct Actor {
     viewport_windows: Vec<VisibleWindow>,
     session: EventSession,
     stations: Vec<Station>,
+    /// What the response store filled into [`Self::stations`]: taken out
+    /// again before the stations reach the shared registry, and when the
+    /// store changes (docs/STATE.md D18).
+    response_fills: ResponseFills,
     /// The stations every engine of the process learned with finite
     /// coordinates (docs/STATE.md R3): [`crate::SharedState::stations`], or a
     /// private registry without shared state. It keeps coordinates across a
@@ -417,6 +421,7 @@ impl Actor {
             viewport_windows: Vec::new(),
             session: EventSession::default(),
             stations: Vec::new(),
+            response_fills: ResponseFills::default(),
             station_registry,
             station_revision,
             coords_enriched: BTreeSet::new(),

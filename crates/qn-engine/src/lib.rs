@@ -66,10 +66,12 @@ pub use qn_report::Theme as ReportTheme;
 /// The settings database, as [`SharedState::store`] holds it.
 pub use qn_store::{Store, StoreChange, StoreError};
 pub use responses::{
-    RESPONSES_DB_FILENAME, ResponseEpochEntry, ResponseEpochSpan, ResponseImportStats,
-    ResponseInventorySummary, ResponseLookup, ResponseStore, clear_responses,
-    delete_response_epoch, has_response_at, import_response_paths, import_stationxml_str,
-    init_responses_db, lookup_response, parse_seed_resp, parse_seiscomp_xml,
+    LEGACY_RESPONSES_META, LegacyError, LegacyMigration, RESPONSES_CODEC, RESPONSES_DB_FILENAME,
+    RESPONSES_SCHEMA, RESPONSES_SECTION, RESPONSES_TABLE, ResponseEpochEntry, ResponseEpochSpan,
+    ResponseImportStats, ResponseInventorySummary, ResponseLookup, ResponseOrigin, ResponseStore,
+    ResponsesCodec, clear_responses, delete_response_epoch, has_response_at, import_response_paths,
+    import_stationxml_str, install_responses, installed_responses, legacy_responses_path,
+    lookup_response, migrate_legacy_responses, parse_seed_resp, parse_seiscomp_xml,
     parse_stationxml_responses, query_responses, responses_summary,
 };
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};

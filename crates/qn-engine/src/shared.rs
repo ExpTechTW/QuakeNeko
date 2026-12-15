@@ -1,6 +1,6 @@
 //! The app-wide singletons every engine of one process shares
 //! (docs/STATE.md 3.2): the settings store, its typed [`ConfigStore`], the
-//! station registry, and the one NTP clock.
+//! response epochs in it, the station registry, and the one NTP clock.
 //!
 //! The desktop shell builds exactly one [`SharedState`] at startup and hands
 //! its `Arc` to every engine through [`crate::EngineConfig::shared`]. It is
@@ -17,6 +17,7 @@ use qn_net::{
 use qn_store::{Store, StoreError};
 
 use crate::config::ConfigStore;
+use crate::responses::ResponseStore;
 use crate::service::{CatalogItem, EngineClock};
 use crate::stations::StationRegistry;
 
@@ -56,6 +57,10 @@ pub struct SharedState {
     pub store: Store,
     /// Typed, validated sections over [`Self::store`]; the only settings writer.
     pub config: ConfigStore,
+    /// The instrument response epochs in [`Self::store`] (P15). The desktop
+    /// shell installs it for the engine's free lookup functions
+    /// ([`crate::install_responses`]).
+    pub responses: ResponseStore,
     /// The station metadata every engine reads and writes (docs/STATE.md R3).
     pub stations: StationRegistry,
     /// The live engine's latest earthquake catalogue items. The live engine
@@ -74,6 +79,7 @@ impl SharedState {
     /// Start the clock `spec` describes over `store`.
     pub fn new(store: Store, spec: ClockSpec) -> Arc<SharedState> {
         let config = ConfigStore::new(store.clone());
+        let responses = ResponseStore::new(store.clone());
         let followed_ntp = stored_ntp_server(&config);
         let handle = match spec {
             ClockSpec::System => None,
@@ -93,6 +99,7 @@ impl SharedState {
         Arc::new(SharedState {
             store,
             config,
+            responses,
             stations: StationRegistry::new(),
             catalog: Mutex::new(Vec::new()),
             clock,

@@ -127,6 +127,7 @@ it("does not replay the last notice twice when it is a retained one", () => {
 it("keeps the same retained kinds as the shell", () => {
   expect(RETAINED_NOTICES).toEqual([
     "config",
+    "responses",
     "status",
     "sources",
     "stations",

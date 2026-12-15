@@ -4,7 +4,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use qn_engine::{ConfigView, EngineEvent, LinkPhase, SharedState, StoreChange};
+use qn_engine::{
+    ConfigView, EngineCommand, EngineEvent, LinkPhase, RESPONSES_TABLE, ResponseInventorySummary,
+    SharedState, StoreChange,
+};
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
@@ -214,6 +217,7 @@ fn retained_slot<'a>(shell: &'a Shell, kind: &str) -> Option<&'a Mutex<Option<Va
         "sources" => &shell.sources_notice,
         "catalog" => &shell.catalog_notice,
         "config" => &shell.config_notice,
+        "responses" => &shell.responses_notice,
         "saved_events" => &shell.saved_notice,
         "monitor" => &shell.monitor_notice,
         "auto_events" => &shell.auto_events_notice,
@@ -266,6 +270,9 @@ pub(crate) fn publish_notice(shell: &Shell, notice: Value) {
         if kind == Some("config") && is_older_config(shell, &notice) {
             return;
         }
+        if kind == Some("responses") && is_older_responses(shell, &notice) {
+            return;
+        }
         let count = stores.len() + channels.len() + usize::from(output.is_some());
         let mut fan = FanOut::new(notice, count);
         for store in stores {
@@ -315,6 +322,54 @@ fn is_older_config(shell: &Shell, notice: &Value) -> bool {
     }
 }
 
+/// Like [`is_older_config`], for the `responses` notice's `revision`.
+fn is_older_responses(shell: &Shell, notice: &Value) -> bool {
+    let revision = |n: &Value| n.get("revision").and_then(Value::as_u64);
+    let held = lock(&shell.responses_notice).as_ref().and_then(revision);
+    match (held, revision(notice)) {
+        (Some(held), Some(new)) => new < held,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// The `responses` notice: the summary of the response epochs in the store
+/// at store revision `revision` (docs/STATE.md 3.5, P15).
+pub(crate) fn responses_notice(summary: &ResponseInventorySummary, revision: u64) -> Value {
+    json!({ "type": "responses", "summary": summary, "revision": revision })
+}
+
+/// Store changes that name the response table: an import, a download, a
+/// delete or a clear, in any window or engine, or another process.
+pub(crate) fn changes_responses(change: &StoreChange) -> bool {
+    change.tables.iter().any(|table| table == RESPONSES_TABLE)
+}
+
+/// Publish the current responses summary into each of `shells`, retained.
+/// They all hold the same shared state; the summary is read once.
+pub(crate) fn publish_responses(shells: &[Arc<Shell>]) {
+    let Some(first) = shells.first() else {
+        return;
+    };
+    let (summary, revision) = first.shared.responses.summary_with_revision();
+    let notice = responses_notice(&summary, revision);
+    for shell in shells {
+        publish_notice(shell, notice.clone());
+    }
+}
+
+/// The response epochs changed (docs/STATE.md R5, D18): every window gets
+/// the new summary, and every engine fills its stations from the store
+/// again, dropping what a deleted or replaced epoch had filled.
+pub(crate) fn responses_changed(shells: &[Arc<Shell>]) {
+    publish_responses(shells);
+    for shell in shells {
+        let _ = shell.send(EngineCommand::RefreshResponses {
+            clear_missing: true,
+        });
+    }
+}
+
 /// The `config` notice: the settings view every window mirrors
 /// (docs/STATE.md 3.5).
 pub(crate) fn config_notice(view: &ConfigView) -> Value {
@@ -354,8 +409,9 @@ pub(crate) fn changes_time(change: &StoreChange) -> bool {
 }
 
 /// The `qn-shared` thread (docs/STATE.md 3.2). It publishes the settings
-/// view into every shell `targets` lists now, retained for pages that
-/// subscribe later, and again after each settings change. A change of
+/// view and the responses summary into every shell `targets` lists now,
+/// retained for pages that subscribe later, and again after each change of
+/// the settings or of the response table ([`responses_changed`]). A change of
 /// `time.ntp_server`, from `set{time}` in any window or the page's legacy
 /// import, also points the shared clock at the new server first
 /// (docs/STATE.md D3, D15). `targets` holds its shells weakly and returns
@@ -369,6 +425,7 @@ where
     let changes = shared.config.subscribe();
     if let Some(shells) = targets() {
         publish_config(&shells);
+        publish_responses(&shells);
     }
     thread::Builder::new()
         .name("qn-shared".into())
@@ -376,12 +433,14 @@ where
             while let Ok(change) = changes.recv() {
                 let mut send = sends_config(&change);
                 let mut time = changes_time(&change);
+                let mut responses = changes_responses(&change);
                 // One view for a burst of commits.
                 while let Ok(more) = changes.try_recv() {
                     send |= sends_config(&more);
                     time |= changes_time(&more);
+                    responses |= changes_responses(&more);
                 }
-                if !send {
+                if !(send || responses) {
                     continue;
                 }
                 let Some(shells) = targets() else {
@@ -391,7 +450,12 @@ where
                     // Every shell holds the same shared state and clock.
                     first.shared.follow_time_settings();
                 }
-                publish_config(&shells);
+                if send {
+                    publish_config(&shells);
+                }
+                if responses {
+                    responses_changed(&shells);
+                }
             }
         })
         .expect("spawn shared-state forwarder");
@@ -476,6 +540,7 @@ pub(crate) fn remove_mirror(source: &Shell, target: &Shell) {
 pub(crate) fn retained_notices(shell: &Shell) -> Vec<Value> {
     [
         lock(&shell.config_notice).clone(),
+        lock(&shell.responses_notice).clone(),
         lock(&shell.status_notice).clone(),
         lock(&shell.sources_notice).clone(),
         lock(&shell.stations_notice).clone(),
@@ -659,6 +724,7 @@ pub(crate) mod tests {
             sources_notice: Mutex::new(None),
             catalog_notice: Mutex::new(None),
             config_notice: Mutex::new(None),
+            responses_notice: Mutex::new(None),
             saved_notice: Mutex::new(None),
             monitor_notice: Mutex::new(None),
             auto_events_notice: Mutex::new(None),

@@ -333,10 +333,15 @@ pub enum EngineCommand {
         /// stations their chosen source gave no samples.
         fallback_sources: Vec<HistoryFallbackSource>,
     },
-    /// Re-enrich loaded stations from the local instrument response database
-    /// after responses were imported, deleted, or cleared, and recalculate
-    /// magnitudes if the current event already has an origin.
+    /// Fill the stations from the response store again after epochs were
+    /// imported, downloaded, deleted or cleared: what the store filled
+    /// before is taken out first, so a deleted or replaced epoch leaves
+    /// (docs/STATE.md D18). Recalculates magnitudes when the current event
+    /// has an origin. The desktop shell sends it to every engine on each
+    /// change of the store's `response_epochs` table.
     RefreshResponses {
+        /// Kept for the command's shape; the engine always takes out what
+        /// the store filled.
         clear_missing: bool,
     },
     Shutdown,

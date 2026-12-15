@@ -6,6 +6,8 @@ import {
   defaultConfigView,
   MockEngine,
   type ConfigView,
+  type ResponseEpochEntry,
+  type ResponseInventorySummary,
 } from "@/engine/client.ts"
 import type { SourceStatusView } from "@/engine/sources.ts"
 import {
@@ -15,6 +17,7 @@ import {
   configActions,
   mergeView,
   sourceRowsOf,
+  useResponsesSummary,
   useSection,
   useSourceRows,
   writeBootCache,
@@ -324,4 +327,86 @@ it("follows the engine through the hub, and takes the replies of its actions", a
     nslc: "tw.nacb..bhz",
     spectro_window_s: 4,
   })
+})
+
+function summary(epochs: number): ResponseInventorySummary {
+  return {
+    db_path: ":memory:",
+    station_count: epochs,
+    channel_count: epochs,
+    epoch_count: epochs,
+    formats: epochs > 0 ? ["stationxml"] : [],
+    last_import: null,
+  }
+}
+
+function epoch(sta: string): ResponseEpochEntry {
+  return {
+    net: "XQ",
+    sta,
+    loc: "00",
+    cha: "HHZ",
+    start_ms: 1_577_836_800_000,
+    start: 1_577_836_800,
+    end: null,
+    format: "stationxml",
+    source_file: `${sta}.xml`,
+    stage_count: 1,
+    sensitivity: 4.2e8,
+    input_units: "M/S",
+  }
+}
+
+it("keeps the newest responses summary, and a fetched one only fills the gap", () => {
+  const { mirror, calls } = mirrorWith()
+  expect(mirror.getState().responses).toBeNull()
+  mirror.receiveResponses(summary(1), null)
+  expect(mirror.getState().responses).toEqual({
+    summary: summary(1),
+    revision: null,
+  })
+  mirror.receive({ type: "responses", summary: summary(2), revision: 5 })
+  expect(mirror.getState().responses?.summary.epoch_count).toBe(2)
+  // Older, or fetched: dropped. The same again: no render.
+  mirror.receive({ type: "responses", summary: summary(9), revision: 4 })
+  mirror.receiveResponses(summary(9), null)
+  const before = calls()
+  mirror.receive({ type: "responses", summary: summary(2), revision: 5 })
+  expect(calls()).toBe(before)
+  expect(mirror.getState().responses).toEqual({
+    summary: summary(2),
+    revision: 5,
+  })
+  mirror.receive({ type: "responses", summary: summary(0), revision: 6 })
+  expect(mirror.getState().responses?.summary.epoch_count).toBe(0)
+})
+
+it("useResponsesSummary follows the responses notices of every window", async () => {
+  const engine = new MockEngine()
+  const hub = new NoticeHub(engine)
+  const { mirror } = mirrorWith()
+  attachConfigMirror(hub, mirror)
+  engine.publishResponses()
+  await hub.start()
+  const Probe = () =>
+    String(useResponsesSummary(engine, mirror)?.epoch_count ?? "none")
+  expect(renderToString(createElement(Probe))).toBe("0")
+
+  // An import in another window, a delete, a clear: each one a notice.
+  engine.addResponseEpochs([epoch("QNAA"), epoch("QNBB")], 2)
+  expect(renderToString(createElement(Probe))).toBe("2")
+  expect(mirror.getState().responses?.summary.last_import).toEqual({
+    files_scanned: 2,
+    added: 2,
+    replaced: 0,
+    errors: [],
+  })
+  await engine.deleteResponseEpoch("XQ", "QNAA", "00", "HHZ", 1_577_836_800_000)
+  expect(renderToString(createElement(Probe))).toBe("1")
+  expect((await engine.queryResponses("qnbb")).map((e) => e.sta)).toEqual([
+    "QNBB",
+  ])
+  await engine.clearResponses()
+  expect(renderToString(createElement(Probe))).toBe("0")
+  expect(mirror.getState().responses?.summary.last_import).toBeNull()
 })

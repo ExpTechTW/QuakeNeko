@@ -1,6 +1,6 @@
 //! Comprehensive single-channel / three-component ground-motion and
-//! multi-country seismic intensity analysis backed by the SQLite response
-//! store (`<app_data_dir>/responses.db`).
+//! multi-country seismic intensity analysis backed by the response epochs in
+//! the settings store (`response_epochs` in `quakeneko.db`).
 
 use qn_core::{Epoch, Nslc, ResponseUnits, Station, StationId};
 use qn_dsp::{
@@ -19,7 +19,7 @@ pub const GDMS_COUNTS_PER_GAL: f64 = 10_000.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CalibrationMode {
-    /// Use local SQLite response store (`responses.db`) matching the waveform timestamp,
+    /// Use the local response epochs (the settings store) matching the waveform timestamp,
     /// falling back to FDSN-fetched PAZ metadata if available.
     #[default]
     Auto,

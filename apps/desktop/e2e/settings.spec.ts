@@ -43,8 +43,6 @@ const SETTINGS_TABS = [
 
 /**
  * Opens Settings on `tab`. `?` opens it on 快捷鍵, then the side nav switches.
- * ⚙ always opens 一般, which takes the page down in the harness (see the
- * fixme test below), so every other tab is reached this way.
  */
 async function openSettingsTab(page: Page, tab: string) {
   await page.keyboard.press("?")
@@ -457,15 +455,9 @@ test("資料來源 lists the sources imported from qn.sources.v1, with the built
   ).toHaveAttribute("aria-checked", "false")
 })
 
-// FIXME: ⚙ (and ⌘,) open Settings on 一般, whose ResponsesSettingsSection
-// effect calls `getCurrentWebview()` unguarded
-// (src/shell/ResponsesSettings.tsx:98). Outside Tauri (the browser harness)
-// `window.__TAURI_INTERNALS__` is undefined, so it throws synchronously; the
-// `.catch(() => undefined)` at src/shell/ResponsesSettings.tsx:127 only covers
-// an async rejection. React gets an uncaught effect error and unmounts the
-// whole root (#root empty), so 一般 (theme, language, event folder) cannot be
-// shown or tested in the harness.
-test.fixme("⚙ opens Settings on 一般: theme, language and the event folder", async ({
+// The responses section of 一般 listens for native file drops only inside
+// Tauri (P15), so ⚙ opens 一般 in the harness too.
+test("⚙ opens Settings on 一般: theme, language and the event folder", async ({
   page,
 }) => {
   await openShell(page)
@@ -508,6 +500,68 @@ test.fixme("⚙ opens Settings on 一般: theme, language and the event folder",
   await expect(settings.locator("[data-event-folder]")).toHaveText(
     "/Users/someone/Documents/QuakeNeko/events/a/rather/deep/folder/for/events"
   )
+})
+
+/** A response epoch of `XQ.<sta>.00.HHZ` from 2020, as the store lists it. */
+function responseEpoch(sta: string) {
+  return {
+    net: "XQ",
+    sta,
+    loc: "00",
+    cha: "HHZ",
+    start_ms: 1_577_836_800_000,
+    start: 1_577_836_800,
+    end: null,
+    format: "stationxml",
+    source_file: `${sta.toLowerCase()}.xml`,
+    stage_count: 1,
+    sensitivity: 4.2e8,
+    input_units: "M/S",
+  }
+}
+
+// D18 (P15): the response library shows the `responses` notice, which every
+// window gets after an import, a download, a delete or a clear anywhere. It
+// used to read the summary once and miss an import from an analysis window.
+test("一般 › the response library follows imports from another window, deletes and clears", async ({
+  page,
+}) => {
+  await openShell(page)
+  await page.locator("[data-open=settings]").click()
+  const settings = modal(page, "settings")
+  const library = settings.locator("[data-responses-settings]")
+  const counts = library.locator("[data-responses-summary]")
+  await expect(counts).toHaveText("0 sta · 0 ch · 0 epochs")
+  await expect(library.locator("[data-responses-last-import]")).toHaveCount(0)
+
+  // An import in an analysis window: the summary and the rows follow.
+  const epochs = [responseEpoch("QNAA"), responseEpoch("QNBB")]
+  await page.evaluate((list) => {
+    ;(window.__QN_ENGINE as MockEngine).addResponseEpochs(list, 2)
+  }, epochs)
+  await expect(counts).toHaveText("2 sta · 2 ch · 2 epochs")
+  await expect(library.locator("[data-responses-last-import]")).toHaveText(
+    "Last import: 2 files · +2 added · 0 overwritten"
+  )
+  await expect(library.locator("[data-response-row]")).toHaveCount(2)
+
+  // A delete here.
+  await library
+    .locator("[data-response-row='XQ.QNAA.00.HHZ']")
+    .getByTitle("Delete epoch")
+    .click()
+  await expect(counts).toHaveText("1 sta · 1 ch · 1 epochs")
+  await expect(library.locator("[data-response-row]")).toHaveCount(1)
+  await expect(
+    library.locator("[data-response-row='XQ.QNBB.00.HHZ']")
+  ).toBeVisible()
+
+  // A clear here: the section is empty again.
+  await library.locator("[data-settings-clear-responses]").click()
+  await library.getByRole("button", { name: "Confirm clear" }).click()
+  await expect(counts).toHaveText("0 sta · 0 ch · 0 epochs")
+  await expect(library.locator("[data-response-row]")).toHaveCount(0)
+  await expect(library.locator("[data-responses-last-import]")).toHaveCount(0)
 })
 
 test("Settings has a tab per category; About shows the version and Quit quits", async ({

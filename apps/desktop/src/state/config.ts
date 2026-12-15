@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore } from "react"
+import { useEffect, useMemo, useSyncExternalStore } from "react"
 
 import {
   defaultConfigView,
@@ -8,6 +8,7 @@ import {
   type EngineClient,
   type EngineNotice,
   type GeneralSettings,
+  type ResponseInventorySummary,
   type SectionName,
   type SetSection,
 } from "@/engine/client.ts"
@@ -37,6 +38,15 @@ export interface ConfigState {
   statuses: SourceStatusView[]
   /** The latest `status` notice. */
   status: AggregateStatus | null
+  /** The latest `responses` notice; null before the first (P15). */
+  responses: ResponsesState | null
+}
+
+/** The responses summary the mirror holds. */
+export interface ResponsesState {
+  summary: ResponseInventorySummary
+  /** The store revision it was read at; null for one fetched before any notice. */
+  revision: number | null
 }
 
 /** The sections a `ConfigView` carries. */
@@ -170,6 +180,7 @@ export class ConfigMirror {
     view: defaultConfigView(),
     statuses: [],
     status: null,
+    responses: null,
   }
   private readonly listeners = new Set<() => void>()
   private readonly storage: () => KeyValueStore | null
@@ -187,11 +198,14 @@ export class ConfigMirror {
     }
   }
 
-  /** A hub listener: takes `config`, `sources` and `status` notices. */
+  /** A hub listener: takes `config`, `responses`, `sources` and `status` notices. */
   receive = (notice: EngineNotice): void => {
     switch (notice.type) {
       case "config":
         this.receiveView(notice.config)
+        break
+      case "responses":
+        this.receiveResponses(notice.summary, notice.revision)
         break
       case "sources":
         if (!sameJson(this.state.statuses, notice.sources)) {
@@ -225,6 +239,30 @@ export class ConfigMirror {
       this.set({ ...this.state, ready: true, view: merged })
     }
     writeBootCache(this.storage(), merged)
+  }
+
+  /**
+   * Takes a responses summary at store `revision` unless the mirror holds a
+   * newer one. One without a revision (fetched before any notice came) only
+   * fills an empty mirror: a notice is never replaced by it.
+   */
+  receiveResponses(
+    summary: ResponseInventorySummary,
+    revision: number | null
+  ): void {
+    const held = this.state.responses
+    if (held !== null) {
+      if (revision === null) {
+        return
+      }
+      if (held.revision !== null && revision < held.revision) {
+        return
+      }
+      if (held.revision === revision && sameJson(held.summary, summary)) {
+        return
+      }
+    }
+    this.set({ ...this.state, responses: { summary, revision } })
   }
 
   private set(next: ConfigState): void {
@@ -269,6 +307,38 @@ export function useSection<K extends ViewSection>(
   mirror: ConfigMirror = configMirror
 ): ConfigView[K] {
   return useConfig((view) => view[name], mirror)
+}
+
+/**
+ * The summary of the response epochs in the store (docs/STATE.md 3.6,
+ * P15): the latest `responses` notice, which every window gets after each
+ * import, download, delete or clear anywhere. Until the first one comes,
+ * what `engine` answers. Null while neither has arrived.
+ */
+export function useResponsesSummary(
+  engine?: EngineClient | null,
+  mirror: ConfigMirror = configMirror
+): ResponseInventorySummary | null {
+  const held = useConfigState((state) => state.responses, mirror)
+  const missing = held === null
+  useEffect(() => {
+    if (!missing || !engine) {
+      return
+    }
+    let live = true
+    engine
+      .getResponsesSummary()
+      .then((summary) => {
+        if (live) {
+          mirror.receiveResponses(summary, null)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      live = false
+    }
+  }, [engine, missing, mirror])
+  return held?.summary ?? null
 }
 
 /** The sources History can query, derived by the engine (decision C1). */

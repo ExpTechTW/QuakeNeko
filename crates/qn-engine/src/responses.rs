@@ -1,4 +1,4 @@
-//! SQLite-backed local instrument response store (`<data_dir>/responses.db`).
+//! Instrument responses: the parsers and the epochs in the settings store.
 //!
 //! Parses and indexes time-bounded instrument responses from:
 //! - **SEED RESP** (`RESP.*`, `*.resp`, rdseed / GDMS `output=RESP`)
@@ -6,14 +6,37 @@
 //! - **FDSN StationXML** (`<FDSNStationXML>`)
 //!
 //! Every epoch retains its exact `[start, end]` validity window keyed by
-//! `(net, sta, loc, cha, start_ms)`. Importing files or directories upserts into
-//! SQLite so duplicate epochs (even from different filenames or formats) are
-//! cleanly overwritten while distinct historical time ranges are preserved.
+//! `(net, sta, loc, cha, start_ms)`, in the store's `response_epochs` table
+//! ([`ResponseStore`], P15). Importing files or directories upserts, so
+//! duplicate epochs (even from different filenames or formats) are cleanly
+//! overwritten while distinct historical time ranges are preserved.
+//!
+//! - [`store`](ResponseStore): the typed view, the installed store and the
+//!   free functions engines call;
+//! - [`ResponsesCodec`]: the `responses` section of the settings archive;
+//! - [`migrate_legacy_responses`]: the one-time move of the old
+//!   `responses.db` into the store.
+
+mod codec;
+mod legacy;
+mod store;
+
+pub use codec::{RESPONSES_CODEC, RESPONSES_SCHEMA, RESPONSES_SECTION, ResponsesCodec};
+pub use legacy::{
+    LEGACY_RESPONSES_META, LegacyError, LegacyMigration, legacy_responses_path,
+    migrate_legacy_responses,
+};
+#[cfg(test)]
+pub(crate) use store::INSTALL_TEST_LOCK;
+pub use store::{
+    RESPONSES_TABLE, ResponseOrigin, ResponseStore, clear_responses, delete_response_epoch,
+    has_response_at, import_response_paths, import_stationxml_str, install_responses,
+    installed_responses, lookup_response, query_responses, responses_summary,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -22,11 +45,11 @@ use qn_core::Nslc;
 use qn_dsp::{FirSymmetry, RespDecimation, RespEpoch, RespFilter, RespFir, RespPaz, RespStage};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use rayon::prelude::*;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
-/// SQLite database file stored inside the app's data directory.
+/// The old response database's file name, in the app data directory (in the
+/// cache directory before that). Read once by [`migrate_legacy_responses`],
+/// then renamed to `responses.db.migrated`.
 pub const RESPONSES_DB_FILENAME: &str = "responses.db";
 
 /// Counts from the most recent import operation.
@@ -146,561 +169,6 @@ fn now_unix_s() -> i64 {
         .unwrap_or(0)
 }
 
-/// SQLite-backed store of parsed instrument response epochs.
-pub struct ResponseStore {
-    db_path: PathBuf,
-    conn: Mutex<Connection>,
-    last_import: Mutex<Option<ResponseImportStats>>,
-}
-
-impl ResponseStore {
-    /// Opens (or creates) the SQLite response database at `db_path`.
-    pub fn open(db_path: &Path) -> Result<Self, String> {
-        if let Some(parent) = db_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create response db dir {}: {e}", parent.display()))?;
-        }
-        let conn = Connection::open(db_path)
-            .map_err(|e| format!("open response db {}: {e}", db_path.display()))?;
-        init_schema(&conn)?;
-        Ok(Self {
-            db_path: db_path.to_path_buf(),
-            conn: Mutex::new(conn),
-            last_import: Mutex::new(None),
-        })
-    }
-
-    /// Opens an in-memory SQLite database (for tests).
-    #[cfg(test)]
-    pub fn open_in_memory() -> Result<Self, String> {
-        let conn = Connection::open_in_memory().map_err(|e| format!("open memory db: {e}"))?;
-        init_schema(&conn)?;
-        Ok(Self {
-            db_path: PathBuf::from(":memory:"),
-            conn: Mutex::new(conn),
-            last_import: Mutex::new(None),
-        })
-    }
-
-    /// Parses all given files/directories (recursively) and upserts epochs into SQLite.
-    /// Duplicate `(net, sta, loc, cha, start_ms)` rows are overwritten.
-    pub fn import_paths(&self, paths: &[PathBuf]) -> Result<ResponseInventorySummary, String> {
-        let mut files: Vec<(PathBuf, String)> = Vec::new();
-        for src in paths {
-            if !src.exists() {
-                continue;
-            }
-            if src.is_dir() {
-                let root_name = src
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                collect_files_with_labels(src, src, &root_name, &mut files);
-            } else if src.is_file() {
-                let label = src
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| src.display().to_string());
-                files.push((src.clone(), label));
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-
-        // Parse files in parallel across cores before writing in one SQLite transaction.
-        let parsed: Vec<(String, Result<Vec<RespEpoch>, String>)> = files
-            .par_iter()
-            .map(|(path, label)| {
-                let res = parse_response_file(path, label);
-                (label.clone(), res)
-            })
-            .collect();
-
-        let mut stats = ResponseImportStats {
-            files_scanned: files.len(),
-            ..Default::default()
-        };
-        let now = now_unix_s();
-
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| "response db lock poisoned".to_string())?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("begin response import transaction: {e}"))?;
-        {
-            let mut exists_stmt = tx
-                .prepare_cached(
-                    "SELECT 1 FROM response_epochs \
-                     WHERE net = ?1 AND sta = ?2 AND loc = ?3 AND cha = ?4 AND start_ms = ?5",
-                )
-                .map_err(|e| format!("prepare exists query: {e}"))?;
-            let mut upsert_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO response_epochs (\
-                        net, sta, loc, cha, start_ms, end_ms, start_s, end_s, \
-                        format, source_file, stage_count, sensitivity, input_units, \
-                        epoch_json, updated_at\
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
-                     ON CONFLICT(net, sta, loc, cha, start_ms) DO UPDATE SET \
-                        end_ms = excluded.end_ms, \
-                        start_s = excluded.start_s, \
-                        end_s = excluded.end_s, \
-                        format = excluded.format, \
-                        source_file = excluded.source_file, \
-                        stage_count = excluded.stage_count, \
-                        sensitivity = excluded.sensitivity, \
-                        input_units = excluded.input_units, \
-                        epoch_json = excluded.epoch_json, \
-                        updated_at = excluded.updated_at",
-                )
-                .map_err(|e| format!("prepare upsert query: {e}"))?;
-
-            for (label, res) in parsed {
-                match res {
-                    Ok(epochs) => {
-                        for mut ep in epochs {
-                            let key = ChannelKey::from_parts(&ep.net, &ep.sta, &ep.loc, &ep.cha);
-                            ep.net = key.net;
-                            ep.sta = key.sta;
-                            ep.loc = key.loc;
-                            ep.cha = key.cha;
-                            let start_ms = epoch_to_ms(ep.start);
-                            let end_ms = ep.end.map(epoch_to_ms);
-                            let sens = ep.overall_sensitivity();
-                            let sensitivity = (sens.is_finite() && sens != 0.0).then_some(sens);
-                            let input_units = ep
-                                .stages
-                                .first()
-                                .map(|s| s.input_units.clone())
-                                .unwrap_or_default();
-                            let Ok(json) = serde_json::to_string(&ep) else {
-                                stats
-                                    .errors
-                                    .push(format!("{label}: serialize epoch failed"));
-                                continue;
-                            };
-                            let existed = exists_stmt
-                                .query_row(
-                                    params![ep.net, ep.sta, ep.loc, ep.cha, start_ms],
-                                    |_| Ok(()),
-                                )
-                                .optional()
-                                .map_err(|e| format!("check existing epoch: {e}"))?
-                                .is_some();
-                            upsert_stmt
-                                .execute(params![
-                                    ep.net,
-                                    ep.sta,
-                                    ep.loc,
-                                    ep.cha,
-                                    start_ms,
-                                    end_ms,
-                                    ep.start,
-                                    ep.end,
-                                    ep.format,
-                                    ep.source_file,
-                                    ep.stages.len() as i64,
-                                    sensitivity,
-                                    input_units,
-                                    json,
-                                    now
-                                ])
-                                .map_err(|e| format!("upsert response epoch: {e}"))?;
-                            if existed {
-                                stats.replaced += 1;
-                            } else {
-                                stats.added += 1;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if stats.errors.len() < 20 {
-                            stats.errors.push(format!("{label}: {err}"));
-                        }
-                    }
-                }
-            }
-        }
-        tx.commit()
-            .map_err(|e| format!("commit response import transaction: {e}"))?;
-        drop(conn);
-
-        if let Ok(mut guard) = self.last_import.lock() {
-            *guard = Some(stats);
-        }
-        Ok(self.summary())
-    }
-
-    /// Inserts parsed epochs into SQLite. When `overwrite` is `false` (used for
-    /// automatic FDSN StationXML caching), existing user-imported epochs with the
-    /// same `(net, sta, loc, cha, start_ms)` are preserved.
-    pub fn insert_epochs(&self, epochs: Vec<RespEpoch>, overwrite: bool) -> Result<usize, String> {
-        if epochs.is_empty() {
-            return Ok(0);
-        }
-        let now = now_unix_s();
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| "response db lock poisoned".to_string())?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("begin response insert transaction: {e}"))?;
-        let sql = if overwrite {
-            "INSERT INTO response_epochs (\
-                net, sta, loc, cha, start_ms, end_ms, start_s, end_s, \
-                format, source_file, stage_count, sensitivity, input_units, \
-                epoch_json, updated_at\
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
-             ON CONFLICT(net, sta, loc, cha, start_ms) DO UPDATE SET \
-                end_ms = excluded.end_ms, \
-                start_s = excluded.start_s, \
-                end_s = excluded.end_s, \
-                format = excluded.format, \
-                source_file = excluded.source_file, \
-                stage_count = excluded.stage_count, \
-                sensitivity = excluded.sensitivity, \
-                input_units = excluded.input_units, \
-                epoch_json = excluded.epoch_json, \
-                updated_at = excluded.updated_at"
-        } else {
-            "INSERT OR IGNORE INTO response_epochs (\
-                net, sta, loc, cha, start_ms, end_ms, start_s, end_s, \
-                format, source_file, stage_count, sensitivity, input_units, \
-                epoch_json, updated_at\
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
-        };
-        let mut written = 0usize;
-        {
-            let mut stmt = tx
-                .prepare_cached(sql)
-                .map_err(|e| format!("prepare insert response epoch: {e}"))?;
-            for mut ep in epochs {
-                let key = ChannelKey::from_parts(&ep.net, &ep.sta, &ep.loc, &ep.cha);
-                ep.net = key.net;
-                ep.sta = key.sta;
-                ep.loc = key.loc;
-                ep.cha = key.cha;
-                let start_ms = epoch_to_ms(ep.start);
-                let end_ms = ep.end.map(epoch_to_ms);
-                let sens = ep.overall_sensitivity();
-                let sensitivity = (sens.is_finite() && sens != 0.0).then_some(sens);
-                let input_units = ep
-                    .stages
-                    .first()
-                    .map(|s| s.input_units.clone())
-                    .unwrap_or_default();
-                let Ok(json) = serde_json::to_string(&ep) else {
-                    continue;
-                };
-                let changed = stmt
-                    .execute(params![
-                        ep.net,
-                        ep.sta,
-                        ep.loc,
-                        ep.cha,
-                        start_ms,
-                        end_ms,
-                        ep.start,
-                        ep.end,
-                        ep.format,
-                        ep.source_file,
-                        ep.stages.len() as i64,
-                        sensitivity,
-                        input_units,
-                        json,
-                        now
-                    ])
-                    .map_err(|e| format!("insert response epoch: {e}"))?;
-                written += changed;
-            }
-        }
-        tx.commit()
-            .map_err(|e| format!("commit response insert transaction: {e}"))?;
-        Ok(written)
-    }
-
-    /// Looks up the active response epoch for `(nslc, epoch_s)`.
-    pub fn lookup(&self, nslc: &Nslc, epoch_s: f64) -> ResponseLookup {
-        let key = ChannelKey::from_nslc(nslc);
-        let Ok(conn) = self.conn.lock() else {
-            return ResponseLookup::NotFound;
-        };
-
-        let try_with_loc_fallback = |k: &ChannelKey| -> Option<ResponseLookup> {
-            if let Some(found) = lookup_for_key(&conn, k, epoch_s) {
-                return Some(found);
-            }
-            // Loc fallback when waveform has "" or "00": prefer "00" if waveform is ""
-            // and "00" exists, otherwise use the sole distinct loc in the DB.
-            if k.loc.is_empty() || k.loc == "00" {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT DISTINCT loc FROM response_epochs \
-                         WHERE net = ?1 AND sta = ?2 AND cha = ?3 AND loc != ?4 LIMIT 4",
-                    )
-                    .ok()?;
-                let locs: Vec<String> = stmt
-                    .query_map(params![k.net, k.sta, k.cha, k.loc], |r| r.get(0))
-                    .ok()
-                    .map(|rows| rows.flatten().collect())
-                    .unwrap_or_default();
-                let picked_loc = if k.loc.is_empty() && locs.iter().any(|l| l == "00") {
-                    Some("00".to_string())
-                } else if locs.len() == 1 {
-                    Some(locs[0].clone())
-                } else {
-                    None
-                };
-                if let Some(loc) = picked_loc {
-                    let fallback = ChannelKey { loc, ..k.clone() };
-                    if let Some(found) = lookup_for_key(&conn, &fallback, epoch_s) {
-                        return Some(found);
-                    }
-                }
-            }
-            None
-        };
-
-        if let Some(found) = try_with_loc_fallback(&key) {
-            return found;
-        }
-
-        // Horizontal component alias fallback (N <-> 1, E <-> 2) for sensors whose
-        // RESP files label orthogonal horizontals as 1/2 while waveforms use N/E
-        // (or vice versa, e.g. CWASN HH1/HH2 vs HHN/HHE).
-        if let Some(alt_cha) = horizontal_alias(&key.cha) {
-            let alt = ChannelKey {
-                cha: alt_cha,
-                ..key
-            };
-            if let Some(found) = try_with_loc_fallback(&alt) {
-                return found;
-            }
-        }
-
-        ResponseLookup::NotFound
-    }
-
-    /// Searches stored response epochs by free-text tokens (network, station,
-    /// channel, format, or source file name).
-    pub fn query(&self, filter: &str, limit: usize) -> Result<Vec<ResponseEpochEntry>, String> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "response db lock poisoned".to_string())?;
-        let tokens: Vec<String> = filter
-            .split_whitespace()
-            .map(|t| t.trim().to_ascii_uppercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        let cap = limit.clamp(1, 500) as i64;
-
-        let mut sql = String::from(
-            "SELECT net, sta, loc, cha, start_ms, start_s, end_s, format, source_file, \
-                    stage_count, sensitivity, input_units \
-             FROM response_epochs ",
-        );
-        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
-        if !tokens.is_empty() {
-            sql.push_str("WHERE ");
-            for (idx, tok) in tokens.iter().enumerate() {
-                if idx > 0 {
-                    sql.push_str(" AND ");
-                }
-                sql.push_str(
-                    "UPPER(net || '.' || sta || '.' || loc || '.' || cha || ' ' || source_file || ' ' || format) LIKE ?",
-                );
-                bind_values.push(rusqlite::types::Value::Text(format!("%{tok}%")));
-            }
-        }
-        sql.push_str(" ORDER BY net ASC, sta ASC, loc ASC, cha ASC, start_ms DESC LIMIT ?");
-        bind_values.push(rusqlite::types::Value::Integer(cap));
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| format!("prepare response query: {e}"))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind_values.iter()), |row| {
-                Ok(ResponseEpochEntry {
-                    net: row.get(0)?,
-                    sta: row.get(1)?,
-                    loc: row.get(2)?,
-                    cha: row.get(3)?,
-                    start_ms: row.get(4)?,
-                    start: row.get(5)?,
-                    end: row.get(6)?,
-                    format: row.get(7)?,
-                    source_file: row.get(8)?,
-                    stage_count: row.get::<_, i64>(9)?.max(0) as usize,
-                    sensitivity: row.get(10)?,
-                    input_units: row.get(11)?,
-                })
-            })
-            .map_err(|e| format!("query responses: {e}"))?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| format!("read response row: {e}"))?);
-        }
-        Ok(out)
-    }
-
-    /// Deletes one response epoch identified by its primary key.
-    pub fn delete_epoch(
-        &self,
-        net: &str,
-        sta: &str,
-        loc: &str,
-        cha: &str,
-        start_ms: i64,
-    ) -> Result<ResponseInventorySummary, String> {
-        let key = ChannelKey::from_parts(net, sta, loc, cha);
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "response db lock poisoned".to_string())?;
-        conn.execute(
-            "DELETE FROM response_epochs \
-             WHERE net = ?1 AND sta = ?2 AND loc = ?3 AND cha = ?4 AND start_ms = ?5",
-            params![key.net, key.sta, key.loc, key.cha, start_ms],
-        )
-        .map_err(|e| format!("delete response epoch: {e}"))?;
-        drop(conn);
-        Ok(self.summary())
-    }
-
-    /// Removes all imported response epochs from SQLite and compacts the file.
-    pub fn clear(&self) -> Result<ResponseInventorySummary, String> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "response db lock poisoned".to_string())?;
-        conn.execute("DELETE FROM response_epochs", [])
-            .map_err(|e| format!("clear response_epochs: {e}"))?;
-        let _ = conn.execute_batch("VACUUM;");
-        drop(conn);
-        if let Ok(mut guard) = self.last_import.lock() {
-            *guard = None;
-        }
-        Ok(self.summary())
-    }
-
-    /// Returns aggregate counts and metadata for the SQLite response store.
-    pub fn summary(&self) -> ResponseInventorySummary {
-        let mut out = ResponseInventorySummary {
-            db_path: self.db_path.display().to_string(),
-            last_import: self.last_import.lock().ok().and_then(|g| g.clone()),
-            ..Default::default()
-        };
-        let Ok(conn) = self.conn.lock() else {
-            return out;
-        };
-        if let Ok((epochs, channels, stations)) = conn.query_row(
-            "SELECT COUNT(*), \
-                    COUNT(DISTINCT net || '.' || sta || '.' || loc || '.' || cha), \
-                    COUNT(DISTINCT net || '.' || sta) \
-             FROM response_epochs",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?.max(0) as usize,
-                    row.get::<_, i64>(1)?.max(0) as usize,
-                    row.get::<_, i64>(2)?.max(0) as usize,
-                ))
-            },
-        ) {
-            out.epoch_count = epochs;
-            out.channel_count = channels;
-            out.station_count = stations;
-        }
-        if let Ok(mut stmt) =
-            conn.prepare_cached("SELECT DISTINCT format FROM response_epochs ORDER BY format ASC")
-            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-        {
-            out.formats = rows.flatten().collect();
-        }
-        out
-    }
-}
-
-fn init_schema(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;
-         CREATE TABLE IF NOT EXISTS response_epochs (
-             net TEXT NOT NULL,
-             sta TEXT NOT NULL,
-             loc TEXT NOT NULL,
-             cha TEXT NOT NULL,
-             start_ms INTEGER NOT NULL,
-             end_ms INTEGER,
-             start_s REAL NOT NULL,
-             end_s REAL,
-             format TEXT NOT NULL,
-             source_file TEXT NOT NULL,
-             stage_count INTEGER NOT NULL,
-             sensitivity REAL,
-             input_units TEXT NOT NULL,
-             epoch_json TEXT NOT NULL,
-             updated_at INTEGER NOT NULL,
-             PRIMARY KEY (net, sta, loc, cha, start_ms)
-         );
-         CREATE INDEX IF NOT EXISTS idx_response_epochs_nslc_start
-             ON response_epochs (net, sta, loc, cha, start_ms DESC);
-         CREATE INDEX IF NOT EXISTS idx_response_epochs_nsc
-             ON response_epochs (net, sta, cha);",
-    )
-    .map_err(|e| format!("init response db schema: {e}"))
-}
-
-fn lookup_for_key(conn: &Connection, key: &ChannelKey, epoch_s: f64) -> Option<ResponseLookup> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT start_s, end_s, source_file, format, epoch_json \
-             FROM response_epochs \
-             WHERE net = ?1 AND sta = ?2 AND loc = ?3 AND cha = ?4 \
-             ORDER BY start_ms DESC",
-        )
-        .ok()?;
-    let rows = stmt
-        .query_map(params![key.net, key.sta, key.loc, key.cha], |row| {
-            Ok((
-                row.get::<_, f64>(0)?,
-                row.get::<_, Option<f64>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })
-        .ok()?;
-
-    let mut spans = Vec::new();
-    for item in rows.flatten() {
-        let (start, end, source_file, format, json) = item;
-        if epoch_s >= start
-            && end.is_none_or(|e| epoch_s <= e)
-            && let Ok(ep) = serde_json::from_str::<RespEpoch>(&json)
-        {
-            return Some(ResponseLookup::Matched(ep));
-        }
-        spans.push(ResponseEpochSpan {
-            start,
-            end,
-            source_file,
-            format,
-        });
-    }
-    if spans.is_empty() {
-        None
-    } else {
-        Some(ResponseLookup::OutOfRange(spans))
-    }
-}
-
 fn parse_response_file(path: &Path, label: &str) -> Result<Vec<RespEpoch>, String> {
     let bytes = fs::read(path).map_err(|e| format!("read error: {e}"))?;
     let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -752,105 +220,6 @@ fn collect_files_with_labels(
             out.push((path, label));
         }
     }
-}
-
-static STORE: OnceLock<RwLock<Option<Arc<ResponseStore>>>> = OnceLock::new();
-
-fn global_slot() -> &'static RwLock<Option<Arc<ResponseStore>>> {
-    STORE.get_or_init(|| RwLock::new(None))
-}
-
-fn active_store() -> Option<Arc<ResponseStore>> {
-    global_slot().read().ok().and_then(|g| g.clone())
-}
-
-/// Initializes the global SQLite response database at `db_path`.
-pub fn init_responses_db(db_path: &Path) -> Result<ResponseInventorySummary, String> {
-    let store = Arc::new(ResponseStore::open(db_path)?);
-    let summary = store.summary();
-    log::info!(
-        "responses: opened sqlite store {} ({} station(s), {} channel(s), {} epoch(s))",
-        db_path.display(),
-        summary.station_count,
-        summary.channel_count,
-        summary.epoch_count,
-    );
-    if let Ok(mut guard) = global_slot().write() {
-        *guard = Some(store);
-    }
-    Ok(summary)
-}
-
-/// Imports files and/or directories directly into the SQLite response store,
-/// overwriting duplicate `(net, sta, loc, cha, start_ms)` epochs.
-pub fn import_response_paths(
-    db_path: &Path,
-    paths: &[PathBuf],
-) -> Result<ResponseInventorySummary, String> {
-    let store = match active_store() {
-        Some(s) if s.db_path == db_path => s,
-        _ => {
-            let _ = init_responses_db(db_path)?;
-            active_store().ok_or_else(|| "response store unavailable".to_string())?
-        }
-    };
-    store.import_paths(paths)
-}
-
-/// Looks up the active response epoch for `(nslc, epoch_s)` in SQLite.
-pub fn lookup_response(nslc: &Nslc, epoch_s: f64) -> ResponseLookup {
-    active_store()
-        .map(|s| s.lookup(nslc, epoch_s))
-        .unwrap_or(ResponseLookup::NotFound)
-}
-
-/// Returns true if SQLite already holds an active response epoch for `(nslc, epoch_s)`.
-pub fn has_response_at(nslc: &Nslc, epoch_s: f64) -> bool {
-    matches!(lookup_response(nslc, epoch_s), ResponseLookup::Matched(_))
-}
-
-/// Parses an FDSN StationXML (`level=response`) payload and caches any new
-/// multi-stage epochs into SQLite without overwriting manually imported epochs.
-pub fn import_stationxml_str(xml: &str, source_label: &str) -> Result<usize, String> {
-    let epochs = parse_stationxml_responses(xml, source_label)?;
-    if epochs.is_empty() {
-        return Ok(0);
-    }
-    let Some(store) = active_store() else {
-        return Ok(0);
-    };
-    store.insert_epochs(epochs, false)
-}
-
-/// Returns the summary of the SQLite response store.
-pub fn responses_summary() -> ResponseInventorySummary {
-    active_store().map(|s| s.summary()).unwrap_or_default()
-}
-
-/// Searches stored response epochs in SQLite.
-pub fn query_responses(filter: &str, limit: usize) -> Result<Vec<ResponseEpochEntry>, String> {
-    match active_store() {
-        Some(s) => s.query(filter, limit),
-        None => Ok(Vec::new()),
-    }
-}
-
-/// Deletes a single response epoch from SQLite.
-pub fn delete_response_epoch(
-    net: &str,
-    sta: &str,
-    loc: &str,
-    cha: &str,
-    start_ms: i64,
-) -> Result<ResponseInventorySummary, String> {
-    let store = active_store().ok_or_else(|| "response store is not initialized".to_string())?;
-    store.delete_epoch(net, sta, loc, cha, start_ms)
-}
-
-/// Clears all response epochs from SQLite.
-pub fn clear_responses() -> Result<ResponseInventorySummary, String> {
-    let store = active_store().ok_or_else(|| "response store is not initialized".to_string())?;
-    store.clear()
 }
 
 // ---------------------------------------------------------------------------
@@ -1909,6 +1278,7 @@ pub fn parse_stationxml_responses(text: &str, source_file: &str) -> Result<Vec<R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::OptionalExtension;
 
     #[test]
     fn parses_seiscomp_xml_vel_and_acc_streams() {
@@ -2069,7 +1439,13 @@ B058F05     Frequency of sensitivity:              1.0
         fs::write(&f2, resp_v2).unwrap();
 
         let store = ResponseStore::open_in_memory().unwrap();
+        let changes = store.store().subscribe();
+        let rev0 = store.revision().unwrap();
         let s1 = store.import_paths(&[f1]).unwrap();
+        let rev1 = store.revision().unwrap();
+        assert!(rev1 > rev0, "an import grows the revision");
+        let change = changes.try_recv().expect("an import broadcasts a change");
+        assert_eq!(change.tables, vec![RESPONSES_TABLE.to_string()]);
         assert_eq!(s1.epoch_count, 1);
         assert_eq!(s1.channel_count, 1);
         assert_eq!(s1.station_count, 1);
@@ -2109,12 +1485,15 @@ B058F05     Frequency of sensitivity:              1.0
         assert_eq!(rows[0].cha, "HHZ");
 
         // Delete single epoch
+        let rev2 = store.revision().unwrap();
         let s3 = store
             .delete_epoch("TW", "ALS", "10", "HHZ", rows[0].start_ms)
             .unwrap();
         assert_eq!(s3.epoch_count, 0);
+        let rev3 = store.revision().unwrap();
+        assert!(rev3 > rev2, "a delete grows the revision");
 
-        // insert_epochs with overwrite = false adds new epochs without overwriting existing ones
+        // An fdsn insert adds new epochs without overwriting existing ones
         let fdsn_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
   <Network code="IU">
@@ -2134,11 +1513,31 @@ B058F05     Frequency of sensitivity:              1.0
 </FDSNStationXML>"#;
         let parsed = parse_stationxml_responses(fdsn_xml, "FDSN (test)").unwrap();
         assert_eq!(parsed.len(), 1);
-        assert_eq!(store.insert_epochs(parsed.clone(), false).unwrap(), 1);
-        // Re-inserting same epoch with overwrite=false is ignored (0 rows written)
+        assert_eq!(
+            store
+                .insert_epochs(parsed.clone(), ResponseOrigin::Fdsn)
+                .unwrap(),
+            1
+        );
+        // Re-inserting the same epoch as fdsn is ignored (0 rows written)
         let mut modified = parsed;
         modified[0].source_file = "FDSN (other)".into();
-        assert_eq!(store.insert_epochs(modified, false).unwrap(), 0);
+        assert_eq!(
+            store.insert_epochs(modified, ResponseOrigin::Fdsn).unwrap(),
+            0
+        );
+        let origin: String = store
+            .store()
+            .read(|c| {
+                c.query_row(
+                    "SELECT origin FROM response_epochs WHERE sta = 'TATO'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(qn_store::StoreError::from)
+            })
+            .unwrap();
+        assert_eq!(origin, "fdsn");
         let tato = Nslc::new("IU", "TATO", "00", "BHZ");
         match store.lookup(&tato, t_2020) {
             ResponseLookup::Matched(ep) => assert_eq!(ep.source_file, "FDSN (test)"),
@@ -2146,10 +1545,100 @@ B058F05     Frequency of sensitivity:              1.0
         }
 
         // Clear
+        let rev4 = store.revision().unwrap();
         let s4 = store.clear().unwrap();
         assert_eq!(s4.epoch_count, 0);
+        assert!(s4.last_import.is_none());
+        assert!(
+            store.revision().unwrap() > rev4,
+            "a clear grows the revision"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn origin_of(store: &ResponseStore, sta: &str) -> Option<String> {
+        store
+            .store()
+            .read(|c| {
+                c.query_row(
+                    "SELECT origin FROM response_epochs WHERE sta = ?1",
+                    [sta],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(qn_store::StoreError::from)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_user_epoch_replaces_a_downloaded_one_and_a_download_never_replaces_a_user_one() {
+        let xml = r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="TW"><Station code="NACB">
+    <Channel code="HHZ" locationCode="" startDate="2018-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>500.0</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#;
+        let store = ResponseStore::open_in_memory().unwrap();
+        let downloaded = parse_stationxml_responses(xml, "FDSN (test)").unwrap();
+        assert_eq!(
+            store
+                .insert_epochs(downloaded, ResponseOrigin::Fdsn)
+                .unwrap(),
+            1
+        );
+        assert_eq!(origin_of(&store, "NACB").as_deref(), Some("fdsn"));
+
+        let mine = parse_stationxml_responses(xml, "mine.xml").unwrap();
+        assert_eq!(store.insert_epochs(mine, ResponseOrigin::User).unwrap(), 1);
+        assert_eq!(origin_of(&store, "NACB").as_deref(), Some("user"));
+
+        // A download that adds nothing does not mark the table, so no
+        // window or engine refreshes for it.
+        let again = parse_stationxml_responses(xml, "FDSN (test)").unwrap();
+        let changes = store.store().subscribe();
+        assert_eq!(store.insert_epochs(again, ResponseOrigin::Fdsn).unwrap(), 0);
+        assert_eq!(origin_of(&store, "NACB").as_deref(), Some("user"));
+        while let Ok(change) = changes.try_recv() {
+            assert!(!change.tables.iter().any(|t| t == RESPONSES_TABLE));
+        }
+        let nslc = Nslc::new("TW", "NACB", "", "HHZ");
+        match store.lookup(&nslc, parse_iso_utc("2020-01-01T00:00:00Z").unwrap()) {
+            ResponseLookup::Matched(ep) => assert_eq!(ep.source_file, "mine.xml"),
+            other => panic!("expected the user epoch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_free_functions_use_the_installed_store() {
+        let _guard = store::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = ResponseStore::open_in_memory().unwrap();
+        install_responses(store.clone());
+        let xml = r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="TW"><Station code="FREE">
+    <Channel code="HHZ" locationCode="" startDate="2018-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>500.0</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#;
+        assert_eq!(import_stationxml_str(xml, "FDSN (test)").unwrap(), 1);
+        assert_eq!(origin_of(&store, "FREE").as_deref(), Some("fdsn"));
+        let nslc = Nslc::new("TW", "FREE", "", "HHZ");
+        let t = parse_iso_utc("2020-01-01T00:00:00Z").unwrap();
+        assert!(has_response_at(&nslc, t));
+        assert_eq!(responses_summary().epoch_count, 1);
+        let rows = query_responses("FREE", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let after = delete_response_epoch("TW", "FREE", "", "HHZ", rows[0].start_ms).unwrap();
+        assert_eq!(after.epoch_count, 0);
+        assert!(!has_response_at(&nslc, t));
+        assert_eq!(clear_responses().unwrap().epoch_count, 0);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use crate::intents::{EventCommand, MonitorCommand};
 use crate::lock;
 use crate::modes::Mode;
 use crate::notice::{
-    HELICORDER_VIEWPORT, add_mirror, publish_config, remove_mirror, spawn_forwarder,
-    spawn_shared_forwarder,
+    HELICORDER_VIEWPORT, add_mirror, publish_config, publish_responses, remove_mirror,
+    spawn_forwarder, spawn_shared_forwarder,
 };
 use crate::shell::Shell;
 
@@ -29,8 +29,6 @@ pub(crate) struct ShellHub {
     heli_parents: Mutex<HashMap<String, String>>,
     /// Cache directory (FDSN / global catalog caches).
     data_dir: Option<PathBuf>,
-    /// Persistent app data directory storing `responses.db`.
-    app_data_dir: Option<PathBuf>,
     events_dir: Option<PathBuf>,
     next_file: AtomicU64,
     next_heli: AtomicU64,
@@ -39,12 +37,13 @@ pub(crate) struct ShellHub {
 
 impl ShellHub {
     /// The hub around `live`, whose shared state every manual shell gets too.
-    /// Starts the `qn-shared` thread, which publishes the settings view into
-    /// every shell, now and after each change.
+    /// Starts the `qn-shared` thread, which publishes the settings view and
+    /// the responses summary into every shell, now and after each change,
+    /// and sends `RefreshResponses` to every engine when the response epochs
+    /// change (docs/STATE.md R5, D18).
     pub(crate) fn new(
         live: Arc<Shell>,
         data_dir: Option<PathBuf>,
-        app_data_dir: Option<PathBuf>,
         events_dir: Option<PathBuf>,
     ) -> Arc<Self> {
         let shared = Arc::clone(&live.shared);
@@ -54,7 +53,6 @@ impl ShellHub {
             files: Mutex::new(HashMap::new()),
             heli_parents: Mutex::new(HashMap::new()),
             data_dir,
-            app_data_dir,
             events_dir,
             next_file: AtomicU64::new(1),
             next_heli: AtomicU64::new(1),
@@ -72,34 +70,11 @@ impl ShellHub {
         shells
     }
 
-    fn responses_storage_dir(&self) -> Result<PathBuf, String> {
-        self.app_data_dir
-            .clone()
-            .or_else(|| self.data_dir.clone())
-            .or_else(|| self.events_dir.clone())
-            .ok_or_else(|| "responses storage directory is not configured".to_string())
-    }
-
-    pub(crate) fn responses_db_path(&self) -> Result<PathBuf, String> {
-        self.responses_storage_dir()
-            .map(|d| d.join(qn_engine::RESPONSES_DB_FILENAME))
-    }
-
     /// The global station catalogue has loaded: every engine fills its
     /// stations from it, the manual ones included (docs/STATE.md D19).
     pub(crate) fn global_catalog_ready(&self) {
         for shell in self.shells() {
             let _ = shell.send(EngineCommand::ApplyGlobalCatalog);
-        }
-    }
-
-    pub(crate) fn refresh_responses_all(&self, clear_missing: bool) {
-        let _ = self
-            .live
-            .send(EngineCommand::RefreshResponses { clear_missing });
-        let shells: Vec<Arc<Shell>> = lock(&self.files).values().cloned().collect();
-        for shell in shells {
-            let _ = shell.send(EngineCommand::RefreshResponses { clear_missing });
         }
     }
 
@@ -246,10 +221,12 @@ impl ShellHub {
         )?);
         spawn_forwarder(&shell);
         // Listed first, so a change from now on reaches it through the
-        // `qn-shared` thread; then the current view, for its page. The live
-        // catalogue likewise: mirrored from now on, the latest one now.
+        // `qn-shared` thread; then the current view and responses summary,
+        // for its page. The live catalogue likewise: mirrored from now on,
+        // the latest one now.
         lock(&self.files).insert(label.clone(), Arc::clone(&shell));
         publish_config(std::slice::from_ref(&shell));
+        publish_responses(std::slice::from_ref(&shell));
         add_mirror(&self.live, &shell);
         Ok((label, shell))
     }
@@ -319,7 +296,7 @@ mod tests {
     fn shell_hub_isolates_live_and_file_windows() {
         let live =
             Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
-        let hub = ShellHub::new(live, None, None, None);
+        let hub = ShellHub::new(live, None, None);
         assert!(Arc::ptr_eq(&hub.shell_for("main").unwrap(), &hub.live));
         assert!(hub.shell_for("manual-99").is_err());
 
@@ -395,7 +372,7 @@ mod tests {
         let clock = Arc::clone(&handle.clock);
         let live = Arc::new(shell_with(Mode::Normal, Some(handle)));
         spawn_forwarder(&live);
-        let hub = ShellHub::new(live, None, None, None);
+        let hub = ShellHub::new(live, None, None);
         let (from, manual) = hub.create_manual_shell().expect("manual starts");
         assert_eq!(from, "manual-1");
 
@@ -516,7 +493,7 @@ mod tests {
     fn monitor_configure_from_any_window_persists_only_valid_settings() {
         let live = Arc::new(shell_with(Mode::Normal, None));
         spawn_forwarder(&live);
-        let hub = ShellHub::new(live, None, None, None);
+        let hub = ShellHub::new(live, None, None);
         let (from, manual) = hub.create_manual_shell().expect("manual starts");
         let (main_page, main_rx) = page_channel();
         let (file_page, file_rx) = page_channel();
@@ -646,7 +623,7 @@ mod tests {
         );
         let live = Arc::new(shell_on(Mode::Normal, shared));
         spawn_forwarder(&live);
-        let hub = ShellHub::new(live, None, None, None);
+        let hub = ShellHub::new(live, None, None);
         let (from, manual) = hub.create_manual_shell().expect("manual starts");
         let (page, rx) = page_channel();
         manual
@@ -721,7 +698,7 @@ mod tests {
     fn smoke_hub() -> Arc<ShellHub> {
         let live =
             Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
-        ShellHub::new(live, None, None, None)
+        ShellHub::new(live, None, None)
     }
 
     /// The revisions of the `config` notices a page gets, until the one with
@@ -873,7 +850,7 @@ mod tests {
         );
         let live = Arc::new(shell_on(Mode::Normal, shared));
         spawn_forwarder(&live);
-        let hub = ShellHub::new(live, None, None, None);
+        let hub = ShellHub::new(live, None, None);
         let (from, manual) = hub.create_manual_shell().expect("manual starts");
 
         // D14: the manual engine reads the shared NTP clock, not the system one.
@@ -1034,7 +1011,7 @@ mod tests {
     fn source_commands_from_any_window_reach_the_live_engine() {
         let live = Arc::new(shell_with(Mode::Normal, None));
         spawn_forwarder(&live);
-        let hub = ShellHub::new(live, None, None, None);
+        let hub = ShellHub::new(live, None, None);
         let (from, manual) = hub.create_manual_shell().expect("manual starts");
 
         // The built-ins are switched off and point at a closed local port:
@@ -1423,5 +1400,139 @@ mod tests {
         });
         hub.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `responses` notices a page gets, until the one at `revision`,
+    /// whose summary is returned; then the `stations` notice the engine
+    /// sends when `RefreshResponses` reached it.
+    fn responses_until(rx: &mpsc::Receiver<Value>, revision: u64) -> Value {
+        let summary = loop {
+            let notice = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("no responses notice at revision {revision}"));
+            if notice["type"] != json!("responses") {
+                continue;
+            }
+            let got = notice["revision"].as_u64().expect("revision");
+            if got == revision {
+                break notice["summary"].clone();
+            }
+            assert!(got < revision, "revision {got} came before {revision}");
+        };
+        loop {
+            let notice = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the engine refreshed its stations");
+            if notice["type"] == json!("stations") {
+                return summary;
+            }
+        }
+    }
+
+    fn retained_responses(shell: &Shell) -> Option<(u64, u64)> {
+        lock(&shell.responses_notice).as_ref().map(|notice| {
+            (
+                notice["revision"].as_u64().expect("revision"),
+                notice["summary"]["epoch_count"].as_u64().expect("count"),
+            )
+        })
+    }
+
+    /// D18: an import, a download, a delete or a clear, from any window or
+    /// engine, reaches every window as a `responses` notice (retained, for
+    /// a page that subscribes later and a window opened later) and every
+    /// engine as `RefreshResponses`. Before P15 only the analysis window
+    /// that imported saw the new summary, and a download reached no one.
+    #[test]
+    fn responses_notice_reaches_every_window() {
+        // The live engine's events reach its page too, as in the app.
+        let live =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, None);
+        let responses = hub.shared.responses.clone();
+        assert_eq!(retained_responses(&hub.live), Some((0, 0)));
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        assert_eq!(retained_responses(&file), Some((0, 0)));
+        let (main_page, main_rx) = page_channel();
+        let (file_page, file_rx) = page_channel();
+        hub.live
+            .subscribe_events("main", main_page)
+            .expect("main subscribes");
+        file.subscribe_events(&label, file_page)
+            .expect("manual subscribes");
+
+        let dir = std::env::temp_dir().join(format!(
+            "qn-hub-responses-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let xml = |sta: &str| {
+            format!(
+                r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="XQ"><Station code="{sta}">
+    <Channel code="HHZ" locationCode="00" startDate="2020-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>4.2E8</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#
+            )
+        };
+
+        // An import, as the commands make it.
+        let file_path = dir.join("qnaa.xml");
+        std::fs::write(&file_path, xml("QNAA")).expect("write");
+        responses.import_paths(&[file_path]).expect("import");
+        let revision = responses.revision().expect("revision");
+        for rx in [&main_rx, &file_rx] {
+            let summary = responses_until(rx, revision);
+            assert_eq!(summary["epoch_count"], json!(1));
+            assert_eq!(summary["last_import"]["added"], json!(1));
+        }
+
+        // A download, as an engine caches one.
+        let downloaded =
+            qn_engine::parse_stationxml_responses(&xml("QNBB"), "FDSN (test)").expect("parse");
+        responses
+            .insert_epochs(downloaded, qn_engine::ResponseOrigin::Fdsn)
+            .expect("cache");
+        let revision = responses.revision().expect("revision");
+        for rx in [&main_rx, &file_rx] {
+            assert_eq!(responses_until(rx, revision)["epoch_count"], json!(2));
+        }
+
+        // A delete, then a clear.
+        let rows = responses.query("QNAA", 10).expect("query");
+        responses
+            .delete_epoch("XQ", "QNAA", "00", "HHZ", rows[0].start_ms)
+            .expect("delete");
+        let revision = responses.revision().expect("revision");
+        for rx in [&main_rx, &file_rx] {
+            assert_eq!(responses_until(rx, revision)["epoch_count"], json!(1));
+        }
+        responses.clear().expect("clear");
+        let revision = responses.revision().expect("revision");
+        for rx in [&main_rx, &file_rx] {
+            let summary = responses_until(rx, revision);
+            assert_eq!(summary["epoch_count"], json!(0));
+            assert_eq!(summary["last_import"], Value::Null);
+        }
+
+        // Retained in every shell and in a window opened later; an older
+        // summary published late never replaces it.
+        assert_eq!(retained_responses(&hub.live), Some((revision, 0)));
+        assert_eq!(retained_responses(&file), Some((revision, 0)));
+        let (_, later) = hub.create_manual_shell().expect("manual starts");
+        assert_eq!(retained_responses(&later), Some((revision, 0)));
+        let stale =
+            crate::notice::responses_notice(&qn_engine::ResponseInventorySummary::default(), 1);
+        publish_notice(&later, stale);
+        assert_eq!(retained_responses(&later), Some((revision, 0)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        hub.shutdown_all();
     }
 }

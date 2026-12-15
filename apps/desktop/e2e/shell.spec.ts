@@ -873,17 +873,9 @@ test("? opens Settings on its shortcuts tab, one modal at a time", async ({
   await expect(overlays).toHaveCount(0)
 })
 
-// FIXME: ⌘, and ⚙ open Settings on 一般, whose ResponsesSettingsSection
-// effect calls `getCurrentWebview()` unguarded
-// (src/shell/ResponsesSettings.tsx:97, rendered from src/shell/Modals.tsx:404).
-// Outside Tauri (the browser harness) `window.__TAURI_INTERNALS__` is
-// undefined, so it throws synchronously ("undefined is not an object
-// (evaluating 'window.__TAURI_INTERNALS__.metadata')"); the
-// `.catch(() => undefined)` at src/shell/ResponsesSettings.tsx:126 only covers
-// an async rejection. React unmounts the whole root (#root empty), so ⌘, and
-// ⚙ cannot be tested in the harness. Same bug as the fixme in
-// e2e/settings.spec.ts.
-test.fixme("⌘, and ⚙ open Settings on 一般, one modal at a time", async ({
+// 一般's response library listens for native file drops only inside Tauri
+// (P15), so ⌘, and ⚙ open it in the harness too.
+test("⌘, and ⚙ open Settings on 一般, one modal at a time", async ({
   page,
 }) => {
   await openShell(page)

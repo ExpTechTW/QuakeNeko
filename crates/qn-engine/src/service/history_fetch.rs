@@ -402,9 +402,11 @@ fn fetch_history_waveforms(
 }
 
 /// Queries FDSN `level=response` StationXML for any channels in `channels`
-/// that do not yet have an active epoch in the local SQLite response store at
-/// `0.5 * (t0 + t1)`, caches all multi-stage epochs into SQLite (without
-/// overwriting user-imported epochs), and returns parsed `Station` PAZ metadata.
+/// that do not yet have an active epoch in the response store at
+/// `0.5 * (t0 + t1)`, caches all multi-stage epochs there as `fdsn` rows
+/// (never replacing a stored epoch), and returns parsed `Station` PAZ
+/// metadata. The write names the `response_epochs` table, so every window and
+/// engine hears of it (docs/STATE.md D18).
 fn fetch_and_cache_fdsn_responses(
     target_idx: usize,
     client: &FdsnClient,
@@ -516,7 +518,7 @@ fn fetch_and_cache_fdsn_responses(
 }
 
 /// Fetches missing FDSN `level=response` StationXML for `channels` across
-/// `endpoints` (in priority order) and caches them into SQLite `responses.db`.
+/// `endpoints` (in priority order) and caches them in the response store.
 /// Returns how many new response epochs were stored.
 pub fn fetch_fdsn_responses_for_channels(
     endpoints: &[String],

@@ -107,6 +107,7 @@ describe("reading", () => {
         },
         statuses: [],
         status: null,
+        responses: null,
       }) satisfies ConfigState
     expect(startupSpanOf(state(false, []))).toBeNull()
     expect(startupSpanOf(state(true, ["display", "locate"]))).toBeNull()

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
+import { isTauri } from "@tauri-apps/api/core"
 import { getCurrentWebview } from "@tauri-apps/api/webview"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
@@ -18,11 +19,10 @@ import type {
   CalibrationMode,
   ChannelAnalysisReport,
   EngineClient,
-  ResponseInventorySummary,
 } from "@/engine/client.ts"
 import { localClock, localStamp } from "@/event/format.ts"
 import { fill, readLocale, translate } from "@/i18n/index.ts"
-import { attachConfigMirror } from "@/state/config.ts"
+import { attachConfigMirror, useResponsesSummary } from "@/state/config.ts"
 import { noticeHub } from "@/state/hub.ts"
 import { cn } from "cn"
 import {
@@ -157,15 +157,15 @@ export function AnalysisWindow({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [report, setReport] = useState<ChannelAnalysisReport | null>(null)
-  const [respSummary, setRespSummary] =
-    useState<ResponseInventorySummary | null>(null)
   const [dragging, setDragging] = useState(false)
   const [shareOpen, setShareOpen] = useState(false)
   const [rsMode, setRsMode] = useState<"sv" | "sa">("sv")
   const [engTab, setEngTab] = useState<"lpgm" | "hvsr" | "husid">("lpgm")
 
   // The window's notices come through the webview's hub, which keeps the
-  // settings mirror current; nothing here reads it yet.
+  // settings mirror current: the responses summary is read from it, so an
+  // import or delete in any window shows here (docs/STATE.md D18).
+  const respSummary = useResponsesSummary(engine)
   useEffect(() => {
     const hub = noticeHub(engine)
     const detach = attachConfigMirror(hub)
@@ -180,22 +180,18 @@ export function AnalysisWindow({
       setLoading(true)
       setError(null)
       try {
-        const [rep, sum] = await Promise.all([
-          engine.analyzeChannel(nslc, {
-            t0: useSpan && initialT0 !== null ? initialT0 : undefined,
-            t1: useSpan && initialT1 !== null ? initialT1 : undefined,
-            calibration: mode,
-          }),
-          engine.getResponsesSummary().catch(() => null),
-        ])
+        const rep = await engine.analyzeChannel(nslc, {
+          t0: useSpan && initialT0 !== null ? initialT0 : undefined,
+          t1: useSpan && initialT1 !== null ? initialT1 : undefined,
+          calibration: mode,
+        })
         setReport(rep)
-        if (sum) {
-          setRespSummary(sum)
+        if (isTauri()) {
+          const titleIdent = `${rep.net}.${rep.sta}${rep.loc ? `.${rep.loc}` : ""} ${rep.band}`
+          void getCurrentWindow()
+            .setTitle(`QuakeNeko — ${titleIdent} ${t("analysis.window_title")}`)
+            .catch(() => undefined)
         }
-        const titleIdent = `${rep.net}.${rep.sta}${rep.loc ? `.${rep.loc}` : ""} ${rep.band}`
-        void getCurrentWindow()
-          .setTitle(`QuakeNeko — ${titleIdent} ${t("analysis.window_title")}`)
-          .catch(() => undefined)
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : String(err))
       } finally {
@@ -209,8 +205,12 @@ export function AnalysisWindow({
     void runAnalysis()
   }, [runAnalysis])
 
-  // Native drag-and-drop response files directly onto this analysis window.
+  // Native drag-and-drop response files directly onto this analysis window
+  // (desktop app only).
   useEffect(() => {
+    if (!isTauri()) {
+      return
+    }
     let unlisten: (() => void) | null = null
     let disposed = false
     void getCurrentWebview()
@@ -225,10 +225,7 @@ export function AnalysisWindow({
           if (paths.length > 0) {
             void engine
               .importResponseFiles(paths)
-              .then((sum) => {
-                setRespSummary(sum)
-                return runAnalysis("auto")
-              })
+              .then(() => runAnalysis("auto"))
               .catch((err: unknown) => {
                 setError(err instanceof Error ? err.message : String(err))
               })
@@ -253,7 +250,6 @@ export function AnalysisWindow({
     try {
       const sum = await engine.pickAndImportResponseFiles()
       if (sum) {
-        setRespSummary(sum)
         await runAnalysis("auto")
       }
     } catch (err: unknown) {
@@ -265,7 +261,6 @@ export function AnalysisWindow({
     try {
       const sum = await engine.pickAndImportResponseFolders()
       if (sum) {
-        setRespSummary(sum)
         await runAnalysis("auto")
       }
     } catch (err: unknown) {
