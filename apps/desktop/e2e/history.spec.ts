@@ -270,6 +270,98 @@ test("missing and fallback stations show next to the summary, with reasons", asy
   await expect(page.locator("[data-history-report]")).toHaveCount(0)
 })
 
+interface ProbeCall {
+  t0: number
+  t1: number
+}
+
+type ProbeWindow = Window & { __probes?: ProbeCall[] }
+
+/** Counts the page's `probeHistoryRegion` calls, with the window each asked for. */
+async function countProbes(page: Page): Promise<() => Promise<ProbeCall[]>> {
+  await page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine
+    const calls: ProbeCall[] = []
+    ;(window as ProbeWindow).__probes = calls
+    const probe = engine.probeHistoryRegion.bind(engine)
+    engine.probeHistoryRegion = (params) => {
+      calls.push({ t0: params.t0, t1: params.t1 })
+      return probe(params)
+    }
+  })
+  return () =>
+    page.evaluate(() => [...((window as ProbeWindow).__probes ?? [])])
+}
+
+/** The catalogue's "pick this time" hook: sets the window, opens the picker. */
+async function pickTime(page: Page, t0: number, t1: number): Promise<void> {
+  await page.evaluate(
+    ({ t0, t1 }) =>
+      window.dispatchEvent(
+        new CustomEvent("qn:history-pick-time", { detail: { t0, t1 } })
+      ),
+    { t0, t1 }
+  )
+}
+
+test("the list picker probes the default region once per window, not on every render", async ({
+  page,
+}) => {
+  // The mock finds no station, so the probe's answer adds nothing. The probe
+  // used to run again on every render after that (3,453 calls in 2 s).
+  await page.addInitScript(() =>
+    localStorage.setItem("qn.history.pickerMode.v2", "list")
+  )
+  await openHistory(page)
+  const probes = await countProbes(page)
+  const popover = page.locator("[data-history-stations-popover]")
+
+  // 3,000 s rounds up to the 1 h span, from the whole second: [T0, now].
+  const start = Math.floor(T0)
+  await pickTime(page, T0, T1)
+  await expect(popover).toBeVisible()
+  await expect(popover).toHaveAttribute("data-picker-mode", "list")
+  await expect.poll(async () => (await probes()).length).toBeGreaterThan(0)
+  await page.waitForTimeout(1000)
+  const first = await probes()
+  expect(first.length).toBeLessThanOrEqual(2)
+  for (const call of first) {
+    expect(call.t0).toBe(start)
+    expect(call.t1).toBeGreaterThan(start)
+    expect(call.t1).toBeLessThanOrEqual(start + 3600)
+  }
+
+  // Re-renders that change no input probe nothing.
+  await page.locator("[data-history-stations-search]").fill("NA")
+  await page.locator("[data-history-stations-search]").fill("")
+  await page.waitForTimeout(500)
+  expect(await probes()).toHaveLength(first.length)
+
+  // Another window probes again, once.
+  const t0 = start - 7200
+  await pickTime(page, t0, t0 + 600)
+  await expect
+    .poll(async () => (await probes()).length)
+    .toBeGreaterThan(first.length)
+  await page.waitForTimeout(1000)
+  const second = (await probes()).slice(first.length)
+  expect(second.length).toBeLessThanOrEqual(2)
+  for (const call of second) {
+    expect(call).toEqual({ t0, t1: t0 + 600 })
+  }
+
+  // 重新載入測站清單 probes the same window again.
+  const before = (await probes()).length
+  await popover.getByTitle("重新載入測站清單").click()
+  await expect.poll(async () => (await probes()).length).toBeGreaterThan(before)
+  await page.waitForTimeout(1000)
+  const third = (await probes()).slice(before)
+  expect(third.length).toBeLessThanOrEqual(2)
+  for (const call of third) {
+    expect(call).toEqual({ t0, t1: t0 + 600 })
+  }
+})
+
 test("a fetch where no station loads keeps the error and the report", async ({
   page,
 }) => {

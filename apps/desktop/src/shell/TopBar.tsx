@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Menu } from "@base-ui/react/menu"
 import { Popover } from "@base-ui/react/popover"
 import {
@@ -546,15 +546,26 @@ function TimePickerField() {
   const keybindings = useKeybindings()
   const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
 
-  const loadedRange =
+  const loaded =
     mseed && Number.isFinite(mseed.t0) && Number.isFinite(mseed.t1) && mseed.t1 > mseed.t0
-      ? { t0: mseed.t0, t1: mseed.t1 }
+      ? mseed
       : history?.state === "ready" &&
           history.t0 !== null &&
           history.t1 !== null &&
           history.t1 > history.t0
-        ? { t0: history.t0, t1: history.t1 }
+        ? history
         : null
+  const loadedT0 = loaded?.t0 ?? null
+  const loadedT1 = loaded?.t1 ?? null
+  // Kept by value, so `openPicker` (and the ⌘G registration) only changes
+  // with the loaded span, not on every render.
+  const loadedRange = useMemo(
+    () =>
+      loadedT0 !== null && loadedT1 !== null
+        ? { t0: loadedT0, t1: loadedT1 }
+        : null,
+    [loadedT0, loadedT1]
+  )
 
   const seedFromCurrent = useCallback(() => {
     const clock = now()
@@ -1154,7 +1165,7 @@ function HistoryQueryBar({
 
   // Clear previously probed availability whenever the time window changes.
   useEffect(() => {
-    setAvailableCatalogs(new Map())
+    setAvailableCatalogs((prev) => (prev.size === 0 ? prev : new Map()))
   }, [startEpoch, spanS])
 
   // Allow catalog rows in manual mode to populate the time window and open station selection.
@@ -1213,6 +1224,10 @@ function HistoryQueryBar({
 
   const mergeProbedResults = useCallback((results: HistorySourceCatalog[]) => {
     setAvailableCatalogs((prev) => {
+      // Nothing found keeps the same map, so an empty answer renders nothing.
+      if (results.every((item) => item.stations.length === 0)) {
+        return prev
+      }
       const next = new Map(prev)
       for (const item of results) {
         if (item.stations.length === 0) {
@@ -1241,11 +1256,13 @@ function HistoryQueryBar({
 
   // If the user opens the picker directly in List mode with no probed results
   // yet for this time window, probe the default Taiwan + Ryukyu region once.
+  // The window is read here, not from `queryTimeRange` (a new object every
+  // render): an empty answer re-renders, and must not probe again.
   useEffect(() => {
     if (
       !pickerOpen ||
       pickerMode !== "list" ||
-      !queryTimeRange ||
+      !validStart ||
       availableCatalogs.size > 0 ||
       historySources.length === 0
     ) {
@@ -1260,8 +1277,8 @@ function HistoryQueryBar({
         maxLat: 27.5,
         minLon: 118.0,
         maxLon: 126.2,
-        t0: queryTimeRange.t0,
-        t1: queryTimeRange.t1,
+        t0: startEpoch,
+        t1: Math.min(Math.floor(now()), startEpoch + spanS),
       })
       .then((results) => {
         if (!cancelled) {
@@ -1282,9 +1299,13 @@ function HistoryQueryBar({
     engine,
     historySources,
     mergeProbedResults,
+    now,
     pickerMode,
     pickerOpen,
-    queryTimeRange,
+    probeRefreshToken,
+    spanS,
+    startEpoch,
+    validStart,
   ])
 
   // Auto-fetch once when opened from Auto/Helicorder mode with a specific [t0, t1] window,
