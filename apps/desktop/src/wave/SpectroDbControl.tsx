@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react"
+import { memo, useEffect, useId, useMemo, useState } from "react"
 import { Popover } from "@base-ui/react/popover"
 import {
   ActivityIcon,
@@ -1088,9 +1088,11 @@ export function LiveSpectroDbEditor() {
  * Unified per-channel settings popover anchored to each row in the left channel
  * gutter. On spectrogram rows the trigger is the compact vertical dB color bar;
  * on other row kinds an invisible anchor lets the row context menu ("通道設定…")
- * open the exact same unified panel right beside the row.
+ * open the exact same unified panel right beside the row. Memoised: the wave
+ * stage renders up to 10 times a second while live, and its row labels hand
+ * over stable props (`coords` and `onOpenChange` included).
  */
-export function ChannelSettingsPopover({
+export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
   nslc,
   label,
   kind,
@@ -1365,7 +1367,7 @@ export function ChannelSettingsPopover({
       </Popover.Portal>
     </Popover.Root>
   )
-}
+})
 
 /**
  * Toolbar popover for adjusting spectrogram window size & dB display scale.

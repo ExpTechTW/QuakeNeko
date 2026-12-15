@@ -766,3 +766,195 @@ for (const width of [1280, 1920]) {
     }
   })
 }
+
+// Live redraws (frontend audit R1). The plot is placed from its left edge
+// snapped to a whole device pixel, so the live loop draws only when that
+// pixel steps or an input changes, and nothing while the page is hidden.
+
+/** Counts clears of the wave plot's canvas, WebGL2 or the Canvas 2D fallback. */
+async function countPlotClears(page: Page) {
+  await page.addInitScript(() => {
+    const counter = window as unknown as { __qnPlotClears: number }
+    counter.__qnPlotClears = 0
+    const onPlot = (canvas: unknown) =>
+      canvas instanceof HTMLCanvasElement &&
+      canvas.closest("[data-pane=wave] [data-plot]") !== null
+    const clear = WebGL2RenderingContext.prototype.clear
+    WebGL2RenderingContext.prototype.clear = function (mask: number) {
+      if (onPlot(this.canvas)) {
+        counter.__qnPlotClears += 1
+      }
+      clear.call(this, mask)
+    }
+    const clearRect = CanvasRenderingContext2D.prototype.clearRect
+    CanvasRenderingContext2D.prototype.clearRect = function (
+      x: number,
+      y: number,
+      w: number,
+      h: number
+    ) {
+      if (onPlot(this.canvas)) {
+        counter.__qnPlotClears += 1
+      }
+      clearRect.call(this, x, y, w, h)
+    }
+  })
+}
+
+/** Plot draws counted over the next `ms` milliseconds. */
+async function plotClearsOver(page: Page, ms: number) {
+  return page.evaluate(async (wait) => {
+    const counter = window as unknown as { __qnPlotClears: number }
+    const from = counter.__qnPlotClears
+    await new Promise((resolve) => setTimeout(resolve, wait))
+    return counter.__qnPlotClears - from
+  }, ms)
+}
+
+/** Hides or shows the page the way minimising the window does. */
+async function setPageHidden(page: Page, hidden: boolean) {
+  await page.evaluate((value) => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (value ? "hidden" : "visible"),
+    })
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => value,
+    })
+    document.dispatchEvent(new Event("visibilitychange"))
+  }, hidden)
+}
+
+test("a live window redraws once per device pixel it moves, not on every vsync", async ({
+  page,
+}) => {
+  await countPlotClears(page)
+  await openWave(page)
+  await waitLive(page, LIVE)
+  const devicePx = await page
+    .locator(`${PLOT} canvas`)
+    .evaluate((canvas) => (canvas as HTMLCanvasElement).width)
+  // 10 minutes across the plot: the traces move devicePx / 600 px a second.
+  const draws = await plotClearsOver(page, 3000)
+  expect(draws).toBeLessThanOrEqual(3 * (devicePx / LIVE) + 3)
+  expect(draws).toBeGreaterThan(0)
+})
+
+test("a short live window still redraws on every vsync", async ({ page }) => {
+  await countPlotClears(page)
+  await openWave(page, { query: "&span=10" })
+  await waitLive(page, 10)
+  expect(await plotClearsOver(page, 1000)).toBeGreaterThan(20)
+})
+
+test("a still live window does not redraw, but a new frame redraws at once", async ({
+  page,
+}) => {
+  await countPlotClears(page)
+  // Six hours across the plot: under a pixel a minute, so nothing moves.
+  await openWave(page, { query: "&span=21600" })
+  await waitLive(page, 21600)
+  await plotClearsOver(page, 300)
+  expect(await plotClearsOver(page, 1500)).toBe(0)
+  const clears = () =>
+    page.evaluate(
+      () => (window as unknown as { __qnPlotClears: number }).__qnPlotClears
+    )
+  const before = await clears()
+  await pushFrame(page, readFileSync(resolve(here, "fixtures/live-120s.bin")))
+  await expect.poll(clears, { timeout: 1000 }).toBeGreaterThan(before)
+})
+
+test("a hidden page does not draw, and draws again as soon as it is shown", async ({
+  page,
+}) => {
+  await countPlotClears(page)
+  await openWave(page, { query: "&span=10" })
+  await waitLive(page, 10)
+  await setPageHidden(page, true)
+  await plotClearsOver(page, 100)
+  expect(await plotClearsOver(page, 1000)).toBe(0)
+  await setPageHidden(page, false)
+  expect(await plotClearsOver(page, 500)).toBeGreaterThan(5)
+})
+
+/** Commits that moved the wave pane's time axis within the next `ms` ms. */
+async function axisMoves(page: Page, ms: number) {
+  return page.evaluate(async (wait) => {
+    const axis = document.querySelector("[data-pane=wave] [data-tick]")
+      ?.parentElement?.parentElement
+    if (!axis) {
+      throw new Error("no time axis")
+    }
+    let moves = 0
+    const observer = new MutationObserver(() => {
+      moves += 1
+    })
+    observer.observe(axis, {
+      attributes: true,
+      childList: true,
+      subtree: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, wait))
+    observer.disconnect()
+    return moves
+  }, ms)
+}
+
+test("the live time axis follows each device pixel, and holds while the page is hidden", async ({
+  page,
+}) => {
+  await openWave(page)
+  await waitLive(page, LIVE)
+  await expect(
+    page.locator("[data-pane=wave] [data-tick]").first()
+  ).toBeVisible()
+  const devicePx = await page
+    .locator(`${PLOT} canvas`)
+    .evaluate((canvas) => (canvas as HTMLCanvasElement).width)
+  // The overlays used to follow a 10 Hz clock; now only whole-pixel steps.
+  const moves = await axisMoves(page, 3000)
+  expect(moves).toBeLessThanOrEqual(3 * (devicePx / LIVE) + 3)
+  expect(moves).toBeGreaterThan(0)
+
+  await setPageHidden(page, true)
+  expect(await axisMoves(page, 1500)).toBe(0)
+  // Shown again, the axis catches up at once.
+  const caughtUp = axisMoves(page, 300)
+  await setPageHidden(page, false)
+  expect(await caughtUp).toBeGreaterThan(0)
+})
+
+// docs/DESIGN.md, principle 7: nothing moves that does not measure progress.
+// The loading hatch stands still, so a fixed window that is still loading
+// draws once and then waits for the next frame.
+test("a loading gap is a still hatch: a fixed window does not redraw while it loads", async ({
+  page,
+}) => {
+  await countPlotClears(page)
+  await openWave(page, { query: "&fixed&span=120" })
+  await pushFrame(
+    page,
+    buildFrame({
+      t0: 0,
+      t1: 120,
+      rows: BHZ.map((label) => ({
+        label,
+        coverage: [{ state: "loading", t0: 60, t1: 120 }],
+      })),
+    })
+  )
+  await expect(
+    page.locator("[data-pane=wave] [data-coverage-label]").first()
+  ).toHaveText("Loading…")
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => (window as unknown as { __qnPlotClears: number }).__qnPlotClears
+      )
+    )
+    .toBeGreaterThan(0)
+  await plotClearsOver(page, 300)
+  expect(await plotClearsOver(page, 1000)).toBe(0)
+})

@@ -311,15 +311,16 @@ void main() {
 export const COVER_FS = `#version 300 es
 precision highp float;
 flat in float vKind;
-uniform float uPhase;
 uniform float uDpr;
 out vec4 fragColor;
 void main() {
   if (vKind > 1.5) {
     // Normalize stripe pitch to CSS pixels so loading hatch density is identical
-    // across 100%, 125%, 150%, and 200% displays.
+    // across 100%, 125%, 150%, and 200% displays. The stripes stand still:
+    // loading shows as the hatched gap shrinking with the data that really
+    // arrives, never as motion keyed to the clock (docs/DESIGN.md, principle 7).
     float cssCoord = (gl_FragCoord.x + gl_FragCoord.y) / max(uDpr, 1.0);
-    float stripe = fract(cssCoord * 0.08 + uPhase);
+    float stripe = fract(cssCoord * 0.08);
     float on = step(0.55, stripe);
     fragColor = vec4(0.45, 0.50, 0.62, 0.05 + on * 0.10);
   } else if (vKind > 0.5) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangleIcon,
   CheckCircle2Icon,
@@ -12,7 +12,7 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { ChannelDetailsReport } from "@/engine/client.ts"
-import { clockMs, localStamp } from "@/event/format.ts"
+import { clockMs, fixed, localStamp } from "@/event/format.ts"
 import { formatPickMethod } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
 import {
@@ -29,13 +29,6 @@ import {
   type ChannelHealthStatus,
   type ChannelStatusEvaluation,
 } from "./rows.ts"
-
-function fmtNum(v: number | null | undefined, digits = 2): string {
-  if (v === null || v === undefined || !Number.isFinite(v)) {
-    return "—"
-  }
-  return v.toFixed(digits)
-}
 
 function fmtSci(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) {
@@ -90,14 +83,14 @@ function formatPlainSummary(
       : []),
     `${t("cd.station")}: ${r.net}.${r.sta}${r.station_name ? ` (${r.station_name})` : ""}`,
     `${t("cd.coords")}: ${r.lat !== null && r.lon !== null ? `${r.lat.toFixed(4)}°, ${r.lon.toFixed(4)}°` : "—"} | ${t("cd.elev")}: ${r.elev_m !== null ? `${r.elev_m.toFixed(1)} m` : "—"}`,
-    `${t("cd.sample_rate")}: ${r.sample_rate !== null ? `${r.sample_rate} Hz` : "—"} | ${t("cd.orientation")}: Az ${fmtNum(r.azimuth, 1)}° / Dip ${fmtNum(r.dip, 1)}°`,
+    `${t("cd.sample_rate")}: ${r.sample_rate !== null ? `${r.sample_rate} Hz` : "—"} | ${t("cd.orientation")}: Az ${fixed(r.azimuth, 1)}° / Dip ${fixed(r.dip, 1)}°`,
     `${t("cd.source")}: [${r.source.mode}] ${r.source.name}${r.source.endpoint ? ` (${r.source.endpoint})` : ""}`,
     `${t("cd.buffer_span")}: ${fmtEpoch(r.buffer.start, offsetSeconds)} ~ ${fmtEpoch(r.buffer.end, offsetSeconds)} (${fmtDuration(r.buffer.duration_s)}, ${r.buffer.samples} samples, ${r.buffer.gaps} gaps)`,
     `${t("cd.qc_status")}: ${r.qc_status}${r.station_qc_issue ? ` (station: ${r.station_qc_issue})` : ""}`,
   ]
   if (r.qc) {
     lines.push(
-      `QC: range=${fmtSci(r.qc.peak_to_peak)} rms=${fmtSci(r.qc.rms)} mean=${fmtSci(r.qc.mean)} same=${r.qc.same_consecutive_pct.toFixed(1)}% clip=${r.qc.clipped_pct.toFixed(1)}% localAC=${fmtSci(r.qc.local_ac_2s)} driftIQR=${fmtNum(r.qc.drift_iqr_ratio, 2)}x drift95=${fmtNum(r.qc.drift_p95_ratio, 2)}x drift10s=${fmtNum(r.qc.drift_10s_ratio, 2)}x`
+      `QC: range=${fmtSci(r.qc.peak_to_peak)} rms=${fmtSci(r.qc.rms)} mean=${fmtSci(r.qc.mean)} same=${r.qc.same_consecutive_pct.toFixed(1)}% clip=${r.qc.clipped_pct.toFixed(1)}% localAC=${fmtSci(r.qc.local_ac_2s)} driftIQR=${fixed(r.qc.drift_iqr_ratio, 2)}x drift95=${fixed(r.qc.drift_p95_ratio, 2)}x drift10s=${fixed(r.qc.drift_10s_ratio, 2)}x`
     )
   }
   lines.push(
@@ -105,13 +98,17 @@ function formatPlainSummary(
   )
   if (r.event.has_origin) {
     lines.push(
-      `${t("cd.event")}: dist=${fmtNum(r.event.dist_km, 1)} km az=${fmtNum(r.event.azimuth_deg, 1)}° locate=${r.event.used_in_locate} mags=[${r.event.used_in_magnitudes.join(", ")}]`
+      `${t("cd.event")}: dist=${fixed(r.event.dist_km, 1)} km az=${fixed(r.event.azimuth_deg, 1)}° locate=${r.event.used_in_locate} mags=[${r.event.used_in_magnitudes.join(", ")}]`
     )
   }
   return lines.join("\n")
 }
 
-export function ChannelDetailsModal({
+/**
+ * Memoised: the wave stage renders up to 10 times a second while live. The
+ * Escape listener reads `onClose` through a ref, so it is bound once.
+ */
+export const ChannelDetailsModal = memo(function ChannelDetailsModal({
   nslc,
   t0,
   t1,
@@ -122,6 +119,8 @@ export function ChannelDetailsModal({
   t1?: number
   onClose: () => void
 }) {
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const { t } = useLocale()
   const mode = useAppMode()
   const engine = useEngine()
@@ -159,12 +158,12 @@ export function ChannelDetailsModal({
     function onKey(ev: KeyboardEvent) {
       if (ev.key === "Escape") {
         ev.preventDefault()
-        onClose()
+        onCloseRef.current()
       }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [onClose])
+  }, [])
 
   const qc = report?.qc ?? null
   const qcBad =
@@ -484,7 +483,7 @@ export function ChannelDetailsModal({
                     label={t("cd.orientation")}
                     value={
                       report.azimuth !== null || report.dip !== null
-                        ? `Az ${fmtNum(report.azimuth, 1)}° / Dip ${fmtNum(report.dip, 1)}°`
+                        ? `Az ${fixed(report.azimuth, 1)}° / Dip ${fixed(report.dip, 1)}°`
                         : "—"
                     }
                     mono
@@ -672,7 +671,7 @@ export function ChannelDetailsModal({
                       label={t("cd.qc_drift_iqr")}
                       value={
                         qc.baseline_iqr_2s !== null
-                          ? `${fmtSci(qc.baseline_iqr_2s)} (${fmtNum(qc.drift_iqr_ratio, 2)}×)`
+                          ? `${fmtSci(qc.baseline_iqr_2s)} (${fixed(qc.drift_iqr_ratio, 2)}×)`
                           : "—"
                       }
                       mono
@@ -682,7 +681,7 @@ export function ChannelDetailsModal({
                       label={t("cd.qc_drift_p95")}
                       value={
                         qc.baseline_p95_2s !== null
-                          ? `${fmtSci(qc.baseline_p95_2s)} (${fmtNum(qc.drift_p95_ratio, 2)}×)`
+                          ? `${fmtSci(qc.baseline_p95_2s)} (${fixed(qc.drift_p95_ratio, 2)}×)`
                           : "—"
                       }
                       mono
@@ -692,7 +691,7 @@ export function ChannelDetailsModal({
                       label={t("cd.qc_drift_10s")}
                       value={
                         qc.baseline_p95_10s !== null
-                          ? `${fmtSci(qc.baseline_p95_10s)} (${fmtNum(qc.drift_10s_ratio, 2)}×)`
+                          ? `${fmtSci(qc.baseline_p95_10s)} (${fixed(qc.drift_10s_ratio, 2)}×)`
                           : "—"
                       }
                       mono
@@ -813,7 +812,7 @@ export function ChannelDetailsModal({
                     <Grid>
                       <Item
                         label={t("cd.ev_dist_az")}
-                        value={`${fmtNum(report.event.dist_km, 1)} km · ${fmtNum(report.event.azimuth_deg, 1)}°`}
+                        value={`${fixed(report.event.dist_km, 1)} km · ${fixed(report.event.azimuth_deg, 1)}°`}
                         mono
                       />
                       <Item
@@ -881,7 +880,7 @@ export function ChannelDetailsModal({
       </div>
     </div>
   )
-}
+})
 
 function Section({
   title,

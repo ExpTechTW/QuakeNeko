@@ -105,24 +105,6 @@ export class WaveResources {
   }
 }
 
-/** True when any non-xy row has an animated loading coverage stripe. */
-export function hasLoadingCoverage(frame: Frame | null): boolean {
-  if (!frame) {
-    return false
-  }
-  for (const row of frame.rows) {
-    if (row.mode === "xy") {
-      continue
-    }
-    for (const span of row.coverage) {
-      if (span.state === "loading") {
-        return true
-      }
-    }
-  }
-  return false
-}
-
 /**
  * Coverage quads in seconds relative to `frame.t0`, so the buffer stays put
  * while the view scrolls. Each quad is `rel0, rel1, kind, row`.
@@ -144,13 +126,11 @@ function rowCoverageBridgeS(frame: Frame, mode: string): number {
   return span > 0 ? Math.min(0.5, span / 400) : 0
 }
 
-/** Instances in {@link coverageFloats}. The two must count the same rows. */
-export function coverageInstances(frame: Frame): number {
-  return coverageFloats(frame).length / 4
-}
-
-export function coverageFloats(frame: Frame): Float32Array {
-  const values: number[] = []
+/** Calls `emit(rel0, rel1, kind, row)` for each coverage quad, in upload order. */
+function eachCoverageQuad(
+  frame: Frame,
+  emit: (rel0: number, rel1: number, kind: number, row: number) => void
+): void {
   for (let index = 0; index < frame.rows.length; index += 1) {
     const row = frame.rows[index]
     if (row.mode === "xy") {
@@ -160,12 +140,6 @@ export function coverageFloats(frame: Frame): Float32Array {
     let curStart = 0
     let curEnd = 0
     let curKind = -1
-    const flush = () => {
-      if (curKind >= 0) {
-        values.push(curStart - frame.t0, curEnd - frame.t0, curKind, index)
-        curKind = -1
-      }
-    }
     for (const span of row.coverage) {
       if (span.state === "held" || span.state === "awaiting") {
         continue
@@ -174,15 +148,41 @@ export function coverageFloats(frame: Frame): Float32Array {
       if (curKind === kind && span.t0 - curEnd <= bridgeS + 1e-6) {
         curEnd = Math.max(curEnd, span.t1)
       } else {
-        flush()
+        if (curKind >= 0) {
+          emit(curStart - frame.t0, curEnd - frame.t0, curKind, index)
+        }
         curStart = span.t0
         curEnd = span.t1
         curKind = kind
       }
     }
-    flush()
+    if (curKind >= 0) {
+      emit(curStart - frame.t0, curEnd - frame.t0, curKind, index)
+    }
   }
-  return new Float32Array(values)
+}
+
+/** Instances in {@link coverageFloats}. The two must count the same rows. */
+export function coverageInstances(frame: Frame): number {
+  let count = 0
+  eachCoverageQuad(frame, () => {
+    count += 1
+  })
+  return count
+}
+
+/** The quads counted first, then written straight into the upload buffer. */
+export function coverageFloats(frame: Frame): Float32Array {
+  const out = new Float32Array(coverageInstances(frame) * 4)
+  let at = 0
+  eachCoverageQuad(frame, (rel0, rel1, kind, row) => {
+    out[at] = rel0
+    out[at + 1] = rel1
+    out[at + 2] = kind
+    out[at + 3] = row
+    at += 4
+  })
+  return out
 }
 
 /** Clip-space x of column `k0` and the width of one column. */
@@ -208,8 +208,54 @@ export function snapLeft(left: number, span: number, devicePx: number): number {
   if (!(span > 0) || !(devicePx > 0) || !Number.isFinite(left)) {
     return left
   }
-  const px = span / devicePx
-  return Math.round(left / px) * px
+  return livePixel(left, span, devicePx) * (span / devicePx)
+}
+
+/**
+ * The whole device pixel `left` snaps to: `snapLeft` is `livePixel` times
+ * `span / devicePx`. Columns, spectrograms, coverage and polylines are all
+ * placed from the snapped edge, so two draws with the same pixel (and the
+ * same other inputs) are identical. Without a pixel grid it returns `left`
+ * itself, so a caller comparing pixels still sees every change.
+ */
+export function livePixel(
+  left: number,
+  span: number,
+  devicePx: number
+): number {
+  if (!(span > 0) || !(devicePx > 0) || !Number.isFinite(left)) {
+    return left
+  }
+  return Math.round(left / (span / devicePx))
+}
+
+/**
+ * Skips a redraw whose inputs equal the last drawn ones. The live loop asks
+ * on every vsync, but at the default 600 s span the plot moves about 2.5
+ * device pixels a second; the key holds `livePixel` instead of the edge, so
+ * only a whole-pixel step (or a real input change) draws.
+ */
+export class DrawGate {
+  private last: readonly unknown[] | null = null
+
+  /** True when `key` equals the last drawn key, item by item (`Object.is`). */
+  unchanged(key: readonly unknown[]): boolean {
+    const last = this.last
+    if (last === null || last.length !== key.length) {
+      return false
+    }
+    for (let index = 0; index < key.length; index += 1) {
+      if (!Object.is(key[index], last[index])) {
+        return false
+      }
+    }
+    return true
+  }
+
+  /** Remembers `key` as drawn; `null` forgets, so the next call draws. */
+  drawn(key: readonly unknown[] | null): void {
+    this.last = key
+  }
 }
 
 /** Clip-space map for times stored relative to `frameT0`. */

@@ -6,11 +6,13 @@ import { expect, it } from "vitest"
 
 import { decodeFrame } from "@/engine/frame.ts"
 import {
+  DrawGate,
   WaveResources,
   columnPlacement,
   coverageFloats,
   coverageInstances,
   liveEdges,
+  livePixel,
   snapLeft,
   type BufferDevice,
   type BufferHandle,
@@ -129,4 +131,190 @@ it("snaps the left edge to whole device pixels so columns scroll rigidly", () =>
   for (const left of [0.21, 0.5, 3.333, 17.08]) {
     expect(phase(left)).toBeCloseTo(first, 6)
   }
+})
+
+it("livePixel is the device pixel snapLeft snaps to", () => {
+  const cases: [number, number, number][] = [
+    [10.04, 100, 1000],
+    [10.06, 100, 1000],
+    [1794253491.805142, 600, 1336],
+    [1794253491.805142, 10, 977],
+    [-3.3, 120, 701],
+    [0, 21600, 2880],
+  ]
+  for (const [left, span, devicePx] of cases) {
+    const pixel = livePixel(left, span, devicePx)
+    expect(Number.isInteger(pixel)).toBe(true)
+    expect(snapLeft(left, span, devicePx)).toBe(pixel * (span / devicePx))
+    // Never more than half a device pixel from the unsnapped edge.
+    expect(
+      Math.abs(snapLeft(left, span, devicePx) - left) / (span / devicePx)
+    ).toBeLessThanOrEqual(0.5 + 1e-6)
+  }
+  // Without a pixel grid it hands back the edge, so every change still shows.
+  expect(livePixel(10.04, 0, 1000)).toBe(10.04)
+  expect(livePixel(10.04, 100, 0)).toBe(10.04)
+  expect(livePixel(Number.NaN, 100, 1000)).toBeNaN()
+})
+
+/** The live loop of WaveCanvas: one call per vsync, a draw only when the key changed. */
+function liveLoop(gate: DrawGate) {
+  let draws = 0
+  const vsync = (key: readonly unknown[], ok = true) => {
+    if (gate.unchanged(key)) {
+      return
+    }
+    draws += 1
+    gate.drawn(ok ? key : null)
+  }
+  return { vsync, draws: () => draws }
+}
+
+it("a live loop draws nothing more while no input changes", () => {
+  const frame = {}
+  const span = 600
+  const width = 1336
+  const px = span / width
+  const loop = liveLoop(new DrawGate())
+  const key = (left: number) => [
+    frame,
+    width,
+    800,
+    48,
+    0,
+    span,
+    livePixel(left, span, width),
+    "inferno",
+  ]
+  const left = 1794253000 + 0.1 * px
+  for (let vsync = 0; vsync < 60; vsync += 1) {
+    loop.vsync(key(left))
+  }
+  expect(loop.draws()).toBe(1)
+  // Moving inside the same device pixel draws nothing either.
+  for (let vsync = 0; vsync < 60; vsync += 1) {
+    loop.vsync(key(left + (vsync / 60) * 0.3 * px))
+  }
+  expect(loop.draws()).toBe(1)
+})
+
+it("a live loop draws once per device pixel step", () => {
+  const frame = {}
+  const span = 600
+  const width = 1336
+  const loop = liveLoop(new DrawGate())
+  const right0 = 1794253491.805142
+  // One second of 60 Hz vsyncs while now advances 1 s: 1336 / 600 px.
+  for (let vsync = 0; vsync <= 60; vsync += 1) {
+    const left = right0 + vsync / 60 - span
+    loop.vsync([frame, width, 800, 48, 0, span, livePixel(left, span, width)])
+  }
+  const steps =
+    livePixel(right0 + 1 - span, span, width) -
+    livePixel(right0 - span, span, width)
+  expect(steps).toBeGreaterThanOrEqual(2)
+  expect(loop.draws()).toBe(1 + steps)
+
+  // A short span moves several pixels a vsync: every vsync draws.
+  const fast = liveLoop(new DrawGate())
+  for (let vsync = 0; vsync < 60; vsync += 1) {
+    const left = right0 + vsync / 60 - 10
+    fast.vsync([frame, width, 800, 48, 0, 10, livePixel(left, 10, width)])
+  }
+  expect(fast.draws()).toBe(60)
+})
+
+it("any other input change draws at once, and a failed draw is tried again", () => {
+  const gate = new DrawGate()
+  const loop = liveLoop(gate)
+  const base = [{}, 1336, 800, 48, 0, 600, 4000, "inferno", undefined, {}]
+  loop.vsync(base)
+  expect(loop.draws()).toBe(1)
+  for (let index = 0; index < base.length; index += 1) {
+    const changed = [...base]
+    changed[index] = index === 8 ? { dbMin: -10, dbMax: 40 } : Symbol(index)
+    loop.vsync(changed)
+    expect(loop.draws()).toBe(2 + index * 2)
+    loop.vsync(base)
+    expect(loop.draws()).toBe(3 + index * 2)
+  }
+  const drawn = loop.draws()
+  // A draw that found no pixels is not remembered.
+  loop.vsync([...base, "resized"], false)
+  loop.vsync([...base, "resized"])
+  expect(loop.draws()).toBe(drawn + 2)
+  // NaN equals NaN, as React compares props.
+  const nan = [...base, Number.NaN]
+  loop.vsync(nan)
+  loop.vsync([...base, Number.NaN])
+  expect(loop.draws()).toBe(drawn + 3)
+})
+
+/** `coverageFloats` as it was, with a growing `number[]`: the parity reference. */
+function coverageReference(frame: Parameters<typeof coverageFloats>[0]) {
+  const values: number[] = []
+  for (let index = 0; index < frame.rows.length; index += 1) {
+    const row = frame.rows[index]
+    if (row.mode === "xy") {
+      continue
+    }
+    const span = Number.isFinite(frame.t1 - frame.t0) ? frame.t1 - frame.t0 : 0
+    const bridgeS =
+      row.mode === "spectrogram" ? 8 : span > 0 ? Math.min(0.5, span / 400) : 0
+    let curStart = 0
+    let curEnd = 0
+    let curKind = -1
+    const flush = () => {
+      if (curKind >= 0) {
+        values.push(curStart - frame.t0, curEnd - frame.t0, curKind, index)
+        curKind = -1
+      }
+    }
+    for (const item of row.coverage) {
+      if (item.state === "held" || item.state === "awaiting") {
+        continue
+      }
+      const kind =
+        item.state === "failed" ? 1 : item.state === "loading" ? 2 : 0
+      if (curKind === kind && item.t0 - curEnd <= bridgeS + 1e-6) {
+        curEnd = Math.max(curEnd, item.t1)
+      } else {
+        flush()
+        curStart = item.t0
+        curEnd = item.t1
+        curKind = kind
+      }
+    }
+    flush()
+  }
+  return new Float32Array(values)
+}
+
+it("fills the coverage quads straight into a Float32Array, as before", () => {
+  const t0 = 1794253371.805142
+  const states = ["loading", "empty", "failed", "held", "awaiting", "unknown"]
+  const modes = ["columns", "polyline", "spectrogram", "xy", "columns"]
+  const rows = modes.map((mode, index) => ({
+    mode,
+    coverage: Array.from({ length: 40 }, (_, k) => {
+      const start = t0 + k * 3.1 + index * 0.37
+      return {
+        state: states[(k * (index + 1) + (k >> 2)) % states.length],
+        t0: start,
+        t1: start + 1.3 + (k % 3) * 0.9,
+      }
+    }),
+  }))
+  const frame = { t0, t1: t0 + 120, rows } as unknown as Parameters<
+    typeof coverageFloats
+  >[0]
+  const floats = coverageFloats(frame)
+  expect(floats).toBeInstanceOf(Float32Array)
+  expect(Array.from(floats)).toEqual(Array.from(coverageReference(frame)))
+  expect(floats.length).toBeGreaterThan(40)
+  expect(coverageInstances(frame)).toBe(floats.length / 4)
+  const recorded = golden()
+  expect(Array.from(coverageFloats(recorded))).toEqual(
+    Array.from(coverageReference(recorded))
+  )
 })

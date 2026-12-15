@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -7,6 +9,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
   type Ref,
+  type RefObject,
 } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
 import { ChevronRightIcon, InfoIcon, SlidersHorizontalIcon } from "lucide-react"
@@ -23,6 +26,7 @@ import type { Frame, Row, XyAxes } from "@/engine/frame.ts"
 import { clockMs, signed } from "@/event/format.ts"
 import { formatPickMethod } from "@/event/panel.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
+import { visibleInterval } from "@/lib/visibility.ts"
 import {
   useActions,
   useAppMode,
@@ -45,6 +49,7 @@ import { Spinner } from "@/components/ui/spinner.tsx"
 import { cn } from "cn"
 import { usePickCommands } from "./commands.ts"
 import type { RowLayout as CanvasLayout } from "./draw.ts"
+import { livePixel } from "./geometry.ts"
 import { readRow, type ReadRow } from "./heads.ts"
 import {
   BOX_MIN_PX,
@@ -92,6 +97,8 @@ import {
   rememberSpectro,
   spectroCell,
   type SpectroCopy,
+  type SpectroDbRange,
+  type SpectroPalette,
 } from "./spectro.ts"
 import { ChannelSettingsPopover } from "./SpectroDbControl.tsx"
 import { WaveCanvas } from "./WaveCanvas.tsx"
@@ -106,6 +113,12 @@ const GESTURE_MS = 400
 const LABEL_PX = 112
 const NO_MARKS: WaveMark[] = []
 const NO_AUTO_PICKS: MonitorPickItem[] = []
+/** Coverage captions, in the plot and on the row label. */
+const CAPTION_KEY: Record<CoverageCaption, string> = {
+  loading: "waves.archive_loading",
+  empty: "waves.archive_empty",
+  failed: "waves.failed",
+}
 
 /** Positions a floating label near `(x, y)` while flipping inside the plot bounds. */
 function tipStyle(
@@ -288,6 +301,27 @@ function edgesOf(
 }
 
 /**
+ * Live scroll stays monotonic across small IPC delivery jitter: a right edge
+ * less than 0.5 s behind the last one (`prev`) holds there, so a newly
+ * arrived frame never steps the traces backwards. Null when it moves on.
+ */
+function heldEdges(
+  raw: Edges,
+  prev: { span: number; right: number } | null
+): Edges | null {
+  const right = raw.left + raw.span
+  if (
+    prev &&
+    prev.span === raw.span &&
+    right < prev.right &&
+    prev.right - right < 0.5
+  ) {
+    return { left: prev.right - raw.span, span: raw.span }
+  }
+  return null
+}
+
+/**
  * Wave rows: the label column, the plot (WebGL traces, DOM marks, crosshair,
  * box zoom) and the row and pick context menus. Rows are at least 48 px tall
  * and scroll vertically; all rows share one time axis.
@@ -421,20 +455,6 @@ export function WaveStage({
   const empty = storeRows.length === 0
   const live = timeWindow.kind === "live"
 
-  // A live window scrolls: WebGL draws at 60 FPS via WaveCanvas, while DOM
-  // overlays (ticks, picks) advance at 10 Hz to avoid 60–120 FPS React churn.
-  useEffect(() => {
-    if (!frame || !live) {
-      return undefined
-    }
-    const id = window.setInterval(() => {
-      setTick((value) => (value + 1) % 1_000_000)
-    }, 100)
-    return () => window.clearInterval(id)
-  }, [frame, live])
-
-  // Keep live scroll monotonic across small IPC delivery-latency jitter (< 0.5 s)
-  // so newly arriving frames never step the traces backwards.
   const liveClockRef = useRef<{ span: number; right: number } | null>(null)
   const getEdges = () => {
     const raw = edgesOf(timeWindow, frame, arrivedAt, now())
@@ -442,17 +462,11 @@ export function WaveStage({
       liveClockRef.current = null
       return raw
     }
-    const right = raw.left + raw.span
-    const prev = liveClockRef.current
-    if (
-      prev &&
-      prev.span === raw.span &&
-      right < prev.right &&
-      prev.right - right < 0.5
-    ) {
-      return { left: prev.right - raw.span, span: raw.span }
+    const held = heldEdges(raw, liveClockRef.current)
+    if (held) {
+      return held
     }
-    liveClockRef.current = { span: raw.span, right }
+    liveClockRef.current = { span: raw.span, right: raw.left + raw.span }
     return raw
   }
   const edges = getEdges()
@@ -468,6 +482,28 @@ export function WaveStage({
   useLayoutEffect(() => {
     drawnEdges.current = edges
   })
+
+  // A live window scrolls. WaveCanvas draws whenever the plot moves a device
+  // pixel; the DOM overlays (axis, picks, heads) follow at most 10 times a
+  // second, and only when that pixel changed since the last render. Nothing
+  // runs while the page is hidden; showing it catches up at once.
+  const plotDevicePx = Math.round(plotWidth * (window.devicePixelRatio || 1))
+  useEffect(() => {
+    if (!frame || timeWindow.kind !== "live") {
+      return undefined
+    }
+    return visibleInterval(() => {
+      const raw = edgesOf(timeWindow, frame, arrivedAt, nowRef.current())
+      const view = heldEdges(raw, liveClockRef.current) ?? raw
+      const shown = drawnEdges.current
+      if (
+        livePixel(view.left, view.span, plotDevicePx) !==
+        livePixel(shown.left, shown.span, plotDevicePx)
+      ) {
+        setTick((value) => (value + 1) % 1_000_000)
+      }
+    }, 100)
+  }, [frame, timeWindow, arrivedAt, plotDevicePx])
 
   const count = frame?.rows.length ?? 0
   const layout = rowLayout(count, viewportPx, { fixedPx: rowHeightPx })
@@ -1152,6 +1188,11 @@ export function WaveStage({
     })
   }
 
+  // The label column calls back through this one stable object, refreshed
+  // below on every render, so a memoised row label keeps its props equal.
+  const rowActions = useRef<RowLabelActions | null>(null)
+  const closeDetails = useCallback(() => setDetailsModal(null), [])
+
   if (empty) {
     return (
       <div className="relative flex min-h-0 flex-1 items-center justify-center px-6">
@@ -1168,6 +1209,69 @@ export function WaveStage({
 
   const rowPx = layout.rowPx
   const contentPx = Math.max(layout.contentPx, viewportPx)
+  rowActions.current = {
+    pointerDown: onRowPointerDown,
+    pointerMove: onRowPointerMove,
+    finishDrag: finishRowDrag,
+    click: clickRow,
+    settingsOpenChange: (nslc, nextOpen) => {
+      if (!nextOpen && performance.now() < dbPopoverGuardUntilRef.current) {
+        return
+      }
+      setDbPopoverRow((cur) => (nextOpen ? nslc : cur === nslc ? null : cur))
+    },
+    resizeStart: (ev, index) => {
+      if (ev.button !== 0) {
+        return
+      }
+      ev.stopPropagation()
+      ev.preventDefault()
+      ev.currentTarget.setPointerCapture(ev.pointerId)
+      rowResizeRef.current = {
+        pointerId: ev.pointerId,
+        startY: ev.clientY,
+        startRowPx: rowPx,
+        startScrollTop: scrollerRef.current?.scrollTop ?? 0,
+        rowIndex: index,
+      }
+    },
+    resizeMove: (ev) => {
+      const drag = rowResizeRef.current
+      if (!drag || drag.pointerId !== ev.pointerId) {
+        return
+      }
+      ev.stopPropagation()
+      const nextPx = clampRowHeightPx(
+        drag.startRowPx + (ev.clientY - drag.startY)
+      )
+      actions.setPrefs({ rowHeightPx: nextPx })
+      const scroller = scrollerRef.current
+      if (scroller && drag.rowIndex > 0) {
+        const nextScroll = Math.max(
+          0,
+          drag.startScrollTop + drag.rowIndex * (nextPx - drag.startRowPx)
+        )
+        scroller.scrollTop = nextScroll
+        setScrollTop(nextScroll)
+      }
+    },
+    resizeEnd: (ev) => {
+      if (rowResizeRef.current?.pointerId === ev.pointerId) {
+        ev.stopPropagation()
+        rowResizeRef.current = null
+        if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+          ev.currentTarget.releasePointerCapture(ev.pointerId)
+        }
+      }
+    },
+    resizeCancel: (ev) => {
+      if (rowResizeRef.current?.pointerId === ev.pointerId) {
+        ev.stopPropagation()
+        rowResizeRef.current = null
+      }
+    },
+    resizeReset: () => actions.setPrefs({ rowHeightPx: null }),
+  }
   const chosen = new Set(selection)
   // Read heads: per-row state from the engine's `progress.rows` while locked,
   // or from the live auto monitor's `monitorScan` (without row spinners).
@@ -1215,12 +1319,7 @@ export function WaveStage({
         : hover.pick && !locked
           ? "pick"
           : "idle"
-  const captionText = (caption: CoverageCaption) =>
-    caption === "loading"
-      ? t("waves.archive_loading")
-      : caption === "empty"
-        ? t("waves.archive_empty")
-        : t("waves.failed")
+  const captionText = (caption: CoverageCaption) => t(CAPTION_KEY[caption])
 
   /** Coverage captions per row: placed in the plot, or on the label when they do not fit. */
   const captions = (frame?.rows ?? []).map((row) => {
@@ -1308,29 +1407,19 @@ export function WaveStage({
                 style={{ width: LABEL_PX }}
               >
                 {frame?.rows.map((row, index) => {
-                  const isSelected = chosen.has(row.label)
-                  const parts = rowParts(row.label)
                   const timeRow =
                     row.mode === "columns" || row.mode === "polyline"
                   const half = Math.abs(row.yMax - row.yMin) / 2
                   const meta = timeRow
                     ? `${rateText(row.rate)} Hz · ±${formatScale(half)}`
                     : `${rateText(row.rate)} Hz`
-                  const caption = captions[index]?.label ?? null
                   const read = reads[index] ?? null
                   const failed = read?.state === "failed"
-                  const rowKind: RowKind = kindOf.get(row.label) ?? "wave"
-                  const customWinS =
-                    row.mode === "spectrogram"
-                      ? channelSpectroWindowS[row.label]
-                      : undefined
                   const stationKey = stationOf(row.label)
                   const station = stationById.get(stationKey)
                   const qcReason =
                     channelQc[row.label] ?? stationQc[stationKey] ?? null
                   const coords = stationCoords(station)
-                  const hasLocation = coords !== null
-                  const hasResponse = stationHasResponse(station, row.label)
                   const covFlags = rowCoverageFlags(row, failed)
                   const statusEval: ChannelStatusEvaluation =
                     evaluateChannelStatus({
@@ -1344,8 +1433,6 @@ export function WaveStage({
                       hasGaps: covFlags.hasGaps,
                       latencyS: row.latencyS,
                     })
-                  const indicatorClass =
-                    CHANNEL_STATUS_META[statusEval.primary].barClass
                   const formatIssueTip = (st: ChannelHealthStatus): string => {
                     if (st === "anomaly" && statusEval.qcReason) {
                       return `${t("wave.status_anomaly")}（${t(`qc.reason_${statusEval.qcReason}`)}）`
@@ -1363,252 +1450,51 @@ export function WaveStage({
                     }
                     return t(`wave.status_${st}`)
                   }
-                  const qcTip = qcReason
-                    ? `${t("wave.status_anomaly")}：${t(`qc.reason_${qcReason}`)}`
-                    : null
                   const indicatorTip =
                     statusEval.issues.length === 0
                       ? `${t("wave.status_ready")}：${t("wave.status_desc_ready")}`
                       : statusEval.issues.map(formatIssueTip).join("\n")
-                  const isDraggingThis =
-                    rowDrag?.active === true && rowDrag.nslc === row.label
                   return (
-                    <div
+                    <RowLabel
                       key={row.label}
-                      role="button"
-                      tabIndex={-1}
-                      data-ui="control"
-                      data-row={row.label}
-                      data-selected={isSelected ? "true" : "false"}
-                      data-dragging={isDraggingThis ? "true" : undefined}
-                      title={
-                        failed && read.error ? read.error : t("wave.label_tip")
+                      nslc={row.label}
+                      index={index}
+                      rowPx={rowPx}
+                      selected={chosen.has(row.label)}
+                      dragging={
+                        rowDrag?.active === true && rowDrag.nslc === row.label
                       }
-                      className={cn(
-                        "group absolute inset-x-0 flex items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1 pl-1.5 select-none",
-                        isDraggingThis
-                          ? "z-20 cursor-grabbing bg-raised/95 ring-1 ring-accent/70"
-                          : storeRows.length > 1
-                            ? isSelected
-                              ? "cursor-grab bg-raised"
-                              : "cursor-grab hover:bg-raised/40"
-                            : isSelected
-                              ? "cursor-default bg-raised"
-                              : "cursor-default hover:bg-raised/40"
-                      )}
-                      style={{ top: index * rowPx, height: rowPx }}
-                      onPointerDown={(down) =>
-                        onRowPointerDown(down, row.label, index)
+                      rowCount={storeRows.length}
+                      errorTip={failed && read.error ? read.error : null}
+                      failed={failed}
+                      spinner={read?.spinner === true}
+                      meta={meta}
+                      customWinS={
+                        row.mode === "spectrogram"
+                          ? channelSpectroWindowS[row.label]
+                          : undefined
                       }
-                      onPointerMove={onRowPointerMove}
-                      onPointerUp={(up) => finishRowDrag(up, true)}
-                      onPointerCancel={(cancel) => finishRowDrag(cancel, false)}
-                      onClick={(click) => {
-                        if (
-                          click.target instanceof Node &&
-                          !click.currentTarget.contains(click.target)
-                        ) {
-                          return
-                        }
-                        clickRow(row.label, selectMode(click))
-                      }}
-                      onDoubleClick={(ev) => {
-                        if (
-                          ev.target instanceof Node &&
-                          !ev.currentTarget.contains(ev.target)
-                        ) {
-                          return
-                        }
-                        if (
-                          ev.target instanceof Element &&
-                          ev.target.closest(
-                            'button, input, select, textarea, [data-ui="control"]'
-                          )
-                        ) {
-                          return
-                        }
-                        void engine
-                          .openHelicorderWindow(row.label)
-                          .catch(() => undefined)
-                      }}
-                    >
-                      {isSelected ? (
-                        <span
-                          data-row-accent
-                          className="absolute inset-y-0 left-0 w-[2px] bg-accent"
-                        />
-                      ) : null}
-                      <div className="relative flex min-w-0 flex-1 items-center gap-1.5">
-                        <span
-                          data-row-location={hasLocation ? "known" : "unknown"}
-                          data-row-response={hasResponse ? "known" : "unknown"}
-                          data-row-status={statusEval.primary}
-                          data-row-issues={statusEval.issues.join(",")}
-                          data-row-qc={qcReason ?? undefined}
-                          title={indicatorTip}
-                          className={cn(
-                            "h-6 w-[2px] shrink-0 rounded-full",
-                            indicatorClass
-                          )}
-                        />
-                        <div className="flex min-w-0 flex-1 flex-col justify-center">
-                          <span className="flex min-w-0 items-center gap-1 whitespace-nowrap">
-                            <span
-                              data-row-station
-                              className={cn(
-                                "shrink-0 font-mono",
-                                failed || qcReason
-                                  ? "text-danger"
-                                  : "text-foreground"
-                              )}
-                            >
-                              {parts.station}
-                            </span>
-                            {parts.channel ? (
-                              <span
-                                data-row-channel
-                                className="truncate font-mono text-dim"
-                              >
-                                {parts.channel}
-                              </span>
-                            ) : null}
-                            {qcReason ? (
-                              <span
-                                data-row-qc-badge
-                                title={qcTip ?? undefined}
-                                className="shrink-0 rounded-[2px] bg-danger/20 px-1 font-mono text-[9px] leading-tight font-semibold text-danger"
-                              >
-                                QC
-                              </span>
-                            ) : null}
-                            {read?.spinner ? (
-                              <Spinner className="size-2.5 self-center text-muted-foreground" />
-                            ) : null}
-                          </span>
-                          <span
-                            data-row-meta
-                            className="truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground"
-                          >
-                            <span>{meta}</span>
-                            {customWinS !== undefined ? (
-                              <span
-                                data-row-spectro-window
-                                className="text-accent/90"
-                              >
-                                {" · "}
-                                {formatSpectroWindowS(customWinS)}
-                              </span>
-                            ) : null}
-                            {caption ? (
-                              <span
-                                data-row-caption={caption}
-                                className={
-                                  caption === "failed"
-                                    ? "text-danger"
-                                    : undefined
-                                }
-                              >
-                                {" · "}
-                                {captionText(caption)}
-                              </span>
-                            ) : null}
-                          </span>
-                        </div>
-                      </div>
-                      <ChannelSettingsPopover
-                        nslc={row.label}
-                        label={rowLabel(row.label)}
-                        kind={rowKind}
-                        rowCount={storeRows.length}
-                        rate={row.rate}
-                        autoMin={row.grid?.dbMin ?? Number.NaN}
-                        autoMax={row.grid?.dbMax ?? Number.NaN}
-                        palette={spectroPalette}
-                        globalRange={spectroDb}
-                        customRange={channelSpectroDb[row.label]}
-                        globalWindowS={spectroWindowS}
-                        customWindowS={channelSpectroWindowS[row.label]}
-                        coords={coords}
-                        open={dbPopoverRow === row.label}
-                        onOpenChange={(nextOpen) => {
-                          if (
-                            !nextOpen &&
-                            performance.now() < dbPopoverGuardUntilRef.current
-                          ) {
-                            return
-                          }
-                          setDbPopoverRow((cur) =>
-                            nextOpen
-                              ? row.label
-                              : cur === row.label
-                                ? null
-                                : cur
-                          )
-                        }}
-                      />
-                      <div
-                        data-ui="control"
-                        data-row-resize-handle
-                        title={t("wave.row_height_resize_tip")}
-                        className="absolute inset-x-0 bottom-0 z-20 h-[5px] cursor-ns-resize transition-colors hover:bg-accent/55"
-                        onPointerDown={(ev) => {
-                          if (ev.button !== 0) {
-                            return
-                          }
-                          ev.stopPropagation()
-                          ev.preventDefault()
-                          ev.currentTarget.setPointerCapture(ev.pointerId)
-                          rowResizeRef.current = {
-                            pointerId: ev.pointerId,
-                            startY: ev.clientY,
-                            startRowPx: rowPx,
-                            startScrollTop: scrollerRef.current?.scrollTop ?? 0,
-                            rowIndex: index,
-                          }
-                        }}
-                        onPointerMove={(ev) => {
-                          const drag = rowResizeRef.current
-                          if (!drag || drag.pointerId !== ev.pointerId) {
-                            return
-                          }
-                          ev.stopPropagation()
-                          const nextPx = clampRowHeightPx(
-                            drag.startRowPx + (ev.clientY - drag.startY)
-                          )
-                          actions.setPrefs({ rowHeightPx: nextPx })
-                          const scroller = scrollerRef.current
-                          if (scroller && drag.rowIndex > 0) {
-                            const nextScroll = Math.max(
-                              0,
-                              drag.startScrollTop +
-                                drag.rowIndex * (nextPx - drag.startRowPx)
-                            )
-                            scroller.scrollTop = nextScroll
-                            setScrollTop(nextScroll)
-                          }
-                        }}
-                        onPointerUp={(ev) => {
-                          if (rowResizeRef.current?.pointerId === ev.pointerId) {
-                            ev.stopPropagation()
-                            rowResizeRef.current = null
-                            if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
-                              ev.currentTarget.releasePointerCapture(ev.pointerId)
-                            }
-                          }
-                        }}
-                        onPointerCancel={(ev) => {
-                          if (rowResizeRef.current?.pointerId === ev.pointerId) {
-                            ev.stopPropagation()
-                            rowResizeRef.current = null
-                          }
-                        }}
-                        onClick={(ev) => ev.stopPropagation()}
-                        onDoubleClick={(ev) => {
-                          ev.stopPropagation()
-                          actions.setPrefs({ rowHeightPx: null })
-                        }}
-                      />
-                    </div>
+                      caption={captions[index]?.label ?? null}
+                      qcReason={qcReason}
+                      hasLocation={coords !== null}
+                      hasResponse={stationHasResponse(station, row.label)}
+                      status={statusEval.primary}
+                      issues={statusEval.issues.join(",")}
+                      indicatorTip={indicatorTip}
+                      kind={kindOf.get(row.label) ?? "wave"}
+                      rate={row.rate}
+                      autoMin={row.grid?.dbMin ?? Number.NaN}
+                      autoMax={row.grid?.dbMax ?? Number.NaN}
+                      palette={spectroPalette}
+                      globalRange={spectroDb}
+                      customRange={channelSpectroDb[row.label]}
+                      globalWindowS={spectroWindowS}
+                      customWindowS={channelSpectroWindowS[row.label]}
+                      lat={coords?.lat ?? null}
+                      lon={coords?.lon ?? null}
+                      settingsOpen={dbPopoverRow === row.label}
+                      actions={rowActions}
+                    />
                   )
                 })}
                 {rowDrag?.active && rowDrag.targetIndex !== rowDrag.fromIndex ? (
@@ -2095,12 +1981,279 @@ export function WaveStage({
           nslc={detailsModal.nslc}
           t0={detailsModal.t0}
           t1={detailsModal.t1}
-          onClose={() => setDetailsModal(null)}
+          onClose={closeDetails}
         />
       ) : null}
     </div>
   )
 }
+
+/** What a row label calls back into the stage with (see `rowActions`). */
+interface RowLabelActions {
+  pointerDown(
+    down: ReactPointerEvent<HTMLDivElement>,
+    nslc: string,
+    index: number
+  ): void
+  pointerMove(move: ReactPointerEvent<HTMLDivElement>): void
+  finishDrag(end: ReactPointerEvent<HTMLDivElement>, commit: boolean): void
+  click(nslc: string, mode: SelectMode): void
+  settingsOpenChange(nslc: string, open: boolean): void
+  resizeStart(ev: ReactPointerEvent<HTMLDivElement>, index: number): void
+  resizeMove(ev: ReactPointerEvent<HTMLDivElement>): void
+  resizeEnd(ev: ReactPointerEvent<HTMLDivElement>): void
+  resizeCancel(ev: ReactPointerEvent<HTMLDivElement>): void
+  resizeReset(): void
+}
+
+/**
+ * One row of the label column: station and channel, status bar, the second
+ * line (rate, scale, spectrogram window, coverage caption), the channel
+ * settings popover and the height handle. Memoised on plain values and one
+ * stable callback object, so the stage's live overlay renders (up to 10 a
+ * second) leave the labels and their popovers alone.
+ */
+const RowLabel = memo(function RowLabel({
+  nslc,
+  index,
+  rowPx,
+  selected,
+  dragging,
+  rowCount,
+  errorTip,
+  failed,
+  spinner,
+  meta,
+  customWinS,
+  caption,
+  qcReason,
+  hasLocation,
+  hasResponse,
+  status,
+  issues,
+  indicatorTip,
+  kind,
+  rate,
+  autoMin,
+  autoMax,
+  palette,
+  globalRange,
+  customRange,
+  globalWindowS,
+  customWindowS,
+  lat,
+  lon,
+  settingsOpen,
+  actions,
+}: {
+  nslc: string
+  index: number
+  rowPx: number
+  selected: boolean
+  dragging: boolean
+  rowCount: number
+  /** The read failure, shown as the label's tooltip. */
+  errorTip: string | null
+  failed: boolean
+  spinner: boolean
+  meta: string
+  customWinS: number | undefined
+  caption: CoverageCaption | null
+  qcReason: string | null
+  hasLocation: boolean
+  hasResponse: boolean
+  status: ChannelHealthStatus
+  /** Every active issue, comma separated. */
+  issues: string
+  indicatorTip: string
+  kind: RowKind
+  rate: number
+  autoMin: number
+  autoMax: number
+  palette: SpectroPalette
+  globalRange: SpectroDbRange
+  customRange: SpectroDbRange | undefined
+  globalWindowS: number
+  customWindowS: number | undefined
+  lat: number | null
+  lon: number | null
+  settingsOpen: boolean
+  actions: RefObject<RowLabelActions | null>
+}) {
+  const { t } = useLocale()
+  const engine = useEngine()
+  const parts = rowParts(nslc)
+  const coords = useMemo(
+    () => (lat !== null && lon !== null ? { lat, lon } : null),
+    [lat, lon]
+  )
+  const onSettingsOpenChange = useCallback(
+    (open: boolean) => actions.current?.settingsOpenChange(nslc, open),
+    [actions, nslc]
+  )
+  const qcTip = qcReason
+    ? `${t("wave.status_anomaly")}：${t(`qc.reason_${qcReason}`)}`
+    : null
+  const draggable = rowCount > 1
+  return (
+    <div
+      role="button"
+      tabIndex={-1}
+      data-ui="control"
+      data-row={nslc}
+      data-selected={selected ? "true" : "false"}
+      data-dragging={dragging ? "true" : undefined}
+      title={errorTip ?? t("wave.label_tip")}
+      className={cn(
+        "group absolute inset-x-0 flex items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1 pl-1.5 select-none",
+        dragging
+          ? "z-20 cursor-grabbing bg-raised/95 ring-1 ring-accent/70"
+          : draggable
+            ? selected
+              ? "cursor-grab bg-raised"
+              : "cursor-grab hover:bg-raised/40"
+            : selected
+              ? "cursor-default bg-raised"
+              : "cursor-default hover:bg-raised/40"
+      )}
+      style={{ top: index * rowPx, height: rowPx }}
+      onPointerDown={(down) => actions.current?.pointerDown(down, nslc, index)}
+      onPointerMove={(move) => actions.current?.pointerMove(move)}
+      onPointerUp={(up) => actions.current?.finishDrag(up, true)}
+      onPointerCancel={(cancel) => actions.current?.finishDrag(cancel, false)}
+      onClick={(click) => {
+        if (
+          click.target instanceof Node &&
+          !click.currentTarget.contains(click.target)
+        ) {
+          return
+        }
+        actions.current?.click(nslc, selectMode(click))
+      }}
+      onDoubleClick={(ev) => {
+        if (
+          ev.target instanceof Node &&
+          !ev.currentTarget.contains(ev.target)
+        ) {
+          return
+        }
+        if (
+          ev.target instanceof Element &&
+          ev.target.closest(
+            'button, input, select, textarea, [data-ui="control"]'
+          )
+        ) {
+          return
+        }
+        void engine.openHelicorderWindow(nslc).catch(() => undefined)
+      }}
+    >
+      {selected ? (
+        <span
+          data-row-accent
+          className="absolute inset-y-0 left-0 w-[2px] bg-accent"
+        />
+      ) : null}
+      <div className="relative flex min-w-0 flex-1 items-center gap-1.5">
+        <span
+          data-row-location={hasLocation ? "known" : "unknown"}
+          data-row-response={hasResponse ? "known" : "unknown"}
+          data-row-status={status}
+          data-row-issues={issues}
+          data-row-qc={qcReason ?? undefined}
+          title={indicatorTip}
+          className={cn(
+            "h-6 w-[2px] shrink-0 rounded-full",
+            CHANNEL_STATUS_META[status].barClass
+          )}
+        />
+        <div className="flex min-w-0 flex-1 flex-col justify-center">
+          <span className="flex min-w-0 items-center gap-1 whitespace-nowrap">
+            <span
+              data-row-station
+              className={cn(
+                "shrink-0 font-mono",
+                failed || qcReason ? "text-danger" : "text-foreground"
+              )}
+            >
+              {parts.station}
+            </span>
+            {parts.channel ? (
+              <span data-row-channel className="truncate font-mono text-dim">
+                {parts.channel}
+              </span>
+            ) : null}
+            {qcReason ? (
+              <span
+                data-row-qc-badge
+                title={qcTip ?? undefined}
+                className="shrink-0 rounded-[2px] bg-danger/20 px-1 font-mono text-[9px] leading-tight font-semibold text-danger"
+              >
+                QC
+              </span>
+            ) : null}
+            {spinner ? (
+              <Spinner className="size-2.5 self-center text-muted-foreground" />
+            ) : null}
+          </span>
+          <span
+            data-row-meta
+            className="truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground"
+          >
+            <span>{meta}</span>
+            {customWinS !== undefined ? (
+              <span data-row-spectro-window className="text-accent/90">
+                {" · "}
+                {formatSpectroWindowS(customWinS)}
+              </span>
+            ) : null}
+            {caption ? (
+              <span
+                data-row-caption={caption}
+                className={caption === "failed" ? "text-danger" : undefined}
+              >
+                {" · "}
+                {t(CAPTION_KEY[caption])}
+              </span>
+            ) : null}
+          </span>
+        </div>
+      </div>
+      <ChannelSettingsPopover
+        nslc={nslc}
+        label={rowLabel(nslc)}
+        kind={kind}
+        rowCount={rowCount}
+        rate={rate}
+        autoMin={autoMin}
+        autoMax={autoMax}
+        palette={palette}
+        globalRange={globalRange}
+        customRange={customRange}
+        globalWindowS={globalWindowS}
+        customWindowS={customWindowS}
+        coords={coords}
+        open={settingsOpen}
+        onOpenChange={onSettingsOpenChange}
+      />
+      <div
+        data-ui="control"
+        data-row-resize-handle
+        title={t("wave.row_height_resize_tip")}
+        className="absolute inset-x-0 bottom-0 z-20 h-[5px] cursor-ns-resize transition-colors hover:bg-accent/55"
+        onPointerDown={(ev) => actions.current?.resizeStart(ev, index)}
+        onPointerMove={(ev) => actions.current?.resizeMove(ev)}
+        onPointerUp={(ev) => actions.current?.resizeEnd(ev)}
+        onPointerCancel={(ev) => actions.current?.resizeCancel(ev)}
+        onClick={(ev) => ev.stopPropagation()}
+        onDoubleClick={(ev) => {
+          ev.stopPropagation()
+          actions.current?.resizeReset()
+        }}
+      />
+    </div>
+  )
+})
 
 /**
  * One row's read state while a job runs (DESIGN.md "Read heads"): the parts

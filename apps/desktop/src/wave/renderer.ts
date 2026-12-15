@@ -29,7 +29,6 @@ export interface PlotRenderer {
     frame: Frame,
     left: number,
     span: number,
-    phaseMs: number,
     layout?: RowLayout,
     palette?: SpectroPalette,
     spectroDb?: SpectroDbRange,
@@ -37,7 +36,6 @@ export interface PlotRenderer {
   ): boolean
   drawHelicorder(
     frame: Frame,
-    phaseMs: number,
     palette?: SpectroPalette,
     spectroDb?: SpectroDbRange
   ): boolean

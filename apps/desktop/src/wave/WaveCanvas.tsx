@@ -1,6 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react"
 
 import type { Frame } from "@/engine/frame.ts"
+import { useDocumentVisible } from "@/lib/visibility.ts"
 import { useFrameStore, useWorkspace } from "@/state/provider.tsx"
 import {
   Canvas2dPlot,
@@ -9,16 +10,20 @@ import {
   type PlotRenderer,
   type RowLayout,
 } from "./draw.ts"
-import { hasLoadingCoverage } from "./geometry.ts"
+import { DrawGate, livePixel } from "./geometry.ts"
+import { plotInk } from "./renderer.ts"
 import type { SpectroDbRange, SpectroPalette } from "./spectro.ts"
 
 /**
  * Shared demand-driven plot canvas (WebGL2 with automatic Canvas 2D fallback)
  * for both the wave plot and the helicorder. Only runs a continuous
- * `requestAnimationFrame` loop while `animate` is true (live scroll) or while
- * a coverage span is actively loading; otherwise paints on demand when
- * `frame`, `paintKey`, size, DPR, scroll, or theme changes. Also recovers
- * cleanly from WebGL context loss (Windows GPU reset / sleep-wake / RDP).
+ * `requestAnimationFrame` loop while `animate` is true (live scroll);
+ * otherwise paints on demand when `frame`, `paintKey`, size, DPR, scroll, or
+ * theme changes. The live loop asks every vsync but draws only when the plot
+ * has moved a whole device pixel or an input changed (`DrawGate`). Nothing
+ * moves with the clock alone (the loading hatch is static), and nothing runs
+ * while the page is hidden. Also recovers cleanly from WebGL context loss
+ * (Windows GPU reset / sleep-wake / RDP).
  */
 export function WaveCanvas({
   mode = "wave",
@@ -57,6 +62,7 @@ export function WaveCanvas({
   onWidth: (devicePx: number, cssPx: number) => void
 }) {
   const frames = useFrameStore()
+  const visible = useDocumentVisible()
   const hardwareAcceleration = useWorkspace(
     (state) => state.prefs.hardwareAcceleration
   )
@@ -76,7 +82,8 @@ export function WaveCanvas({
   const contextLostRef = useRef(false)
   const widthRef = useRef(0)
   const cssRef = useRef(0)
-  const paintRef = useRef<() => void>(() => {})
+  /** Paints now; `gated` skips a draw whose inputs equal the last one. */
+  const paintRef = useRef<(gated: boolean) => void>(() => {})
   framesRef.current = frames
   frameRef.current = frame
   modeRef.current = mode
@@ -139,7 +146,9 @@ export function WaveCanvas({
         onWidthRef.current(deviceWidth, cssWidth)
       }
     }
-    const paint = (resized = false) => {
+    // A new renderer starts with an empty gate: its first draw always happens.
+    const gate = new DrawGate()
+    const paint = (resized = false, gated = false) => {
       const drawing = ensure()
       if (resized || widthRef.current === 0) {
         measure(drawing)
@@ -163,10 +172,10 @@ export function WaveCanvas({
         }
         drew = drawing.drawHelicorder(
           current,
-          performance.now(),
           paletteRef.current,
           spectroDbRef.current
         )
+        gate.drawn(null)
       } else {
         const edges = getEdgesRef.current
           ? getEdgesRef.current()
@@ -181,23 +190,42 @@ export function WaveCanvas({
               scrollPx: scrollRef?.current?.scrollTop ?? base.scrollPx,
             }
           : undefined
+        // Everything the draw reads. The edge enters as its device pixel:
+        // every layer is placed from the snapped edge, so the same pixel
+        // draws the same image.
+        const key = [
+          current,
+          canvas.width,
+          canvas.height,
+          layout?.rowPx,
+          layout?.scrollPx,
+          edges.span,
+          livePixel(edges.left, edges.span, canvas.width),
+          paletteRef.current,
+          spectroDbRef.current,
+          channelSpectroDbRef.current,
+          plotInk(),
+        ]
+        if (gated && gate.unchanged(key)) {
+          return
+        }
         drew = drawing.draw(
           current,
           edges.left,
           edges.span,
-          performance.now(),
           layout,
           paletteRef.current,
           spectroDbRef.current,
           channelSpectroDbRef.current
         )
+        gate.drawn(drew ? key : null)
       }
       if (drew && reportedRef.current !== current) {
         reportedRef.current = current
         onDrawnRef.current(current)
       }
     }
-    paintRef.current = () => paint(false)
+    paintRef.current = (gated) => paint(false, gated)
 
     // Recover gracefully from WebGL2 context loss (Windows GPU TDR, sleep/wake,
     // monitor dock/undock, or RDP reconnect).
@@ -268,39 +296,42 @@ export function WaveCanvas({
     }
   }, [edgesRef, hardwareAcceleration, layoutRef, scrollRef])
 
-  const loadingOnly = !animate && hasLoadingCoverage(frame)
-  const needsLoop = animate || loadingOnly
+  // A hidden page runs no loop and paints nothing; showing it paints at once.
+  const needsLoop = animate && visible
   useEffect(() => {
     if (!needsLoop) {
       return undefined
     }
     let raf = 0
-    let lastPaint = 0
-    const loop = (ts: number) => {
-      // Full 60 FPS for smooth live wave scrolling; 20 FPS for subtle loading
-      // hatch animation so multi-line spectrogram backfills stay responsive.
-      if (!loadingOnly || ts - lastPaint >= 50) {
-        lastPaint = ts
-        paintRef.current()
-      }
+    const loop = () => {
+      // Asked every vsync for smooth live scrolling; draws only on a pixel step.
+      paintRef.current(true)
       raf = requestAnimationFrame(loop)
     }
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [loadingOnly, needsLoop])
+  }, [needsLoop])
 
   useEffect(() => {
     // When the rAF loop is active it already reads the latest refs on the next
     // vsync; otherwise coalesce on-demand repaints onto one rAF callback so
     // WebGL never paints mid-commit out of sync with the compositor.
-    if (needsLoop) {
+    if (needsLoop || !visible) {
       return undefined
     }
     const raf = requestAnimationFrame(() => {
-      paintRef.current()
+      paintRef.current(false)
     })
     return () => cancelAnimationFrame(raf)
-  }, [needsLoop, frame, paintKey, spectroPalette, spectroDb, channelSpectroDb])
+  }, [
+    needsLoop,
+    visible,
+    frame,
+    paintKey,
+    spectroPalette,
+    spectroDb,
+    channelSpectroDb,
+  ])
 
   return (
     <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />

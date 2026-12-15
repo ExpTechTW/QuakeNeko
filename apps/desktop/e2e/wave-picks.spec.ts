@@ -608,7 +608,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await page.mouse.move(xAt(plot, WINDOW, 50) + 3, y)
   await expect(other).toHaveAttribute("data-highlighted", "true")
   await expect(tip).toHaveAttribute("data-pick-tip", theirs.id)
-  await expect(tip).toHaveText("Event #2 · PhaseNet · probability 0.87")
+  await expect(tip).toHaveText("Event #2 · AI Picker · probability 0.87")
   await page.mouse.move(xAt(plot, WINDOW, 90) - 3, await rowMidY(page, 4))
   await expect(unassociated).toHaveAttribute("data-highlighted", "true")
   await expect(tip).toHaveText("Unassociated · STA/LTA · probability —")
@@ -936,6 +936,7 @@ test("the pick and row menus read as docs/DESIGN.md says in zh-TW", async ({
   await page.mouse.click(xAt(plot, WINDOW, 105), y, { button: "right" })
   const rowMenu = page.locator("[data-row-menu]")
   await expect(rowMenu.locator("[data-menu]")).toHaveText([
+    "頻道詳情…",
     "通道設定…",
     "檢視",
     "套用此檢視至全部通道",

@@ -618,6 +618,7 @@ test("row menu: settings, view, pick here, move, analysis, helicorder, map, remo
         nodes.map((node) => node.getAttribute("data-menu"))
       )
   ).toEqual([
+    "channel-details",
     "channel-settings",
     "view",
     "view-apply-all",
@@ -631,6 +632,7 @@ test("row menu: settings, view, pick here, move, analysis, helicorder, map, remo
     "remove",
   ])
   await expect(menu.locator("[data-menu]")).toHaveText([
+    "Channel details…",
     "Channel settings…",
     "View",
     "Apply view to all channels",
@@ -764,6 +766,41 @@ test.fixme("a label double-click opens that channel's helicorder window", async 
     .poll(() => heliWindows(page))
     .toEqual(["TW.YULB..BHZ", "TW.SSLB..BHZ"])
   expect(await rowKeys(page)).toHaveLength(8)
+})
+
+// The details modal sits over a live window that renders up to 10 times a
+// second; its Escape listener is bound once and still closes it.
+test("row menu → channel details opens over a live window, and Esc closes it", async ({
+  page,
+}) => {
+  await openWave(page, { query: "&span=10" })
+  const nslc = await page.locator("[data-row]").nth(1).getAttribute("data-row")
+  const plot = await plotBox(page)
+  await page.mouse.click(plot.x + plot.width * 0.4, await rowMidY(page, 1), {
+    button: "right",
+  })
+  const menu = page.locator("[data-row-menu]")
+  await expect(menu).toBeVisible()
+  await menu.locator("[data-menu=channel-details]").click()
+  await expect(menu).toHaveCount(0)
+  const modal = page.locator("[data-channel-details-modal]")
+  await expect(modal).toBeVisible()
+  await expect(modal).toContainText(nslc ?? "")
+  // The harness engine cannot inspect a channel: the modal says so.
+  await expect(modal).toContainText("inspectChannel not available")
+  await page.waitForTimeout(600)
+  await expect(modal).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(modal).toHaveCount(0)
+
+  // It opens again, and its ✕ closes it as well.
+  await page.mouse.click(plot.x + plot.width * 0.4, await rowMidY(page, 1), {
+    button: "right",
+  })
+  await menu.locator("[data-menu=channel-details]").click()
+  await expect(modal).toBeVisible()
+  await modal.getByRole("button", { name: "Cancel" }).click()
+  await expect(modal).toHaveCount(0)
 })
 
 test("hover draws one crosshair across all rows and reads out in the status bar", async ({

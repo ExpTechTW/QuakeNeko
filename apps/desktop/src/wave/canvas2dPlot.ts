@@ -43,6 +43,8 @@ export class Canvas2dPlot implements PlotRenderer {
   private readonly canvas: HTMLCanvasElement
   private readonly ctx: CanvasRenderingContext2D
   private readonly spectros: (Spectro2dSlot | null)[] = []
+  /** Coverage quads of the last frame drawn: built once per frame, not per draw. */
+  private coverage: { frame: Frame; floats: Float32Array } | null = null
   private cssWidth = 0
   private cssHeight = 0
   private dpr = 1
@@ -180,7 +182,6 @@ export class Canvas2dPlot implements PlotRenderer {
     frame: Frame,
     left: number,
     span: number,
-    phaseMs: number,
     layout?: RowLayout,
     palette: SpectroPalette = "inferno",
     spectroDb?: SpectroDbRange,
@@ -207,11 +208,12 @@ export class Canvas2dPlot implements PlotRenderer {
     ctx.clearRect(0, 0, width, height)
     ctx.setTransform(dprX, 0, 0, dprY, 0, 0)
 
+    // Coverage, columns, lines and spectrograms all start from the edge
+    // snapped to a whole canvas pixel, as in the WebGL path.
     this.drawCoverage(
       frame,
-      left,
+      snapLeft(left, span, width),
       span,
-      phaseMs / 1000,
       cssW,
       rowCss,
       scrollCss
@@ -261,7 +263,6 @@ export class Canvas2dPlot implements PlotRenderer {
 
   drawHelicorder(
     frame: Frame,
-    phaseMs: number,
     palette: SpectroPalette = "inferno",
     spectroDb?: SpectroDbRange
   ): boolean {
@@ -290,15 +291,7 @@ export class Canvas2dPlot implements PlotRenderer {
     ctx.clearRect(0, 0, width, height)
     ctx.setTransform(dprX, 0, 0, dprY, 0, 0)
 
-    this.drawCoverage(
-      frame,
-      left,
-      span > 0 ? span : 1,
-      phaseMs / 1000,
-      cssW,
-      rowCss,
-      0
-    )
+    this.drawCoverage(frame, left, span > 0 ? span : 1, cssW, rowCss, 0)
 
     for (let index = 0; index < rows; index += 1) {
       const row = frame.rows[index]
@@ -345,13 +338,13 @@ export class Canvas2dPlot implements PlotRenderer {
 
   dispose(): void {
     this.spectros.length = 0
+    this.coverage = null
   }
 
   private drawCoverage(
     frame: Frame,
     left: number,
     span: number,
-    phase: number,
     cssW: number,
     rowCss: number,
     scrollCss: number
@@ -360,7 +353,10 @@ export class Canvas2dPlot implements PlotRenderer {
       return
     }
     const ctx = this.ctx
-    const floats = coverageFloats(frame)
+    if (this.coverage?.frame !== frame) {
+      this.coverage = { frame, floats: coverageFloats(frame) }
+    }
+    const floats = this.coverage.floats
     for (let i = 0; i < floats.length; i += 4) {
       const rel0 = floats[i]!
       const rel1 = floats[i + 1]!
@@ -383,10 +379,10 @@ export class Canvas2dPlot implements PlotRenderer {
         ctx.clip()
         ctx.strokeStyle = "rgba(115, 128, 158, 0.14)"
         ctx.lineWidth = 4
+        // Static stripes, as in the WebGL path.
         const pitch = 12.5
-        const shift = (((phase * pitch) % pitch) + pitch) % pitch
         ctx.beginPath()
-        for (let sx = rx - rowCss - pitch + shift; sx < rx + rw + pitch; sx += pitch) {
+        for (let sx = rx - rowCss - pitch; sx < rx + rw + pitch; sx += pitch) {
           ctx.moveTo(sx, ry + rowCss)
           ctx.lineTo(sx + rowCss, ry)
         }
@@ -441,6 +437,7 @@ export class Canvas2dPlot implements PlotRenderer {
       if (row.count < 2) {
         return
       }
+      const lineLeft = range ? left : snapLeft(left, span, this.canvas.width)
       ctx.strokeStyle = traceCss
       ctx.lineWidth = 1.2
       ctx.beginPath()
@@ -452,7 +449,7 @@ export class Canvas2dPlot implements PlotRenderer {
           open = false
           continue
         }
-        const x = ((frame.t0 + rel - left) / span) * cssW
+        const x = ((frame.t0 + rel - lineLeft) / span) * cssW
         const y = mapY(val)
         if (!open) {
           ctx.moveTo(x, y)
@@ -466,7 +463,7 @@ export class Canvas2dPlot implements PlotRenderer {
     }
 
     // Columns (min/max envelope per pixel column).
-    const colLeft = range ? left : snapLeft(left, span, cssW * this.dpr)
+    const colLeft = range ? left : snapLeft(left, span, this.canvas.width)
     const colW = (frame.dt / span) * cssW
     const drawW = Math.max(colW, 1 / Math.max(this.dpr, 1))
     const minH = Math.max(1.15 / Math.max(this.dpr, 1), 0.75)
@@ -515,7 +512,7 @@ export class Canvas2dPlot implements PlotRenderer {
     }
     const origin = slot.k0 * slot.dt
     const gridW = (slot.cols * slot.dt / span) * cssW
-    const dx = ((origin - snapLeft(left, span, cssW * this.dpr)) / span) * cssW
+    const dx = ((origin - snapLeft(left, span, this.canvas.width)) / span) * cssW
     // Source crop for the displayed band; bins sit half a bin above k·df.
     const { sy, sh } = spectroSourceRows(slot.bins, slot.yMin, slot.yMax)
     const ctx = this.ctx

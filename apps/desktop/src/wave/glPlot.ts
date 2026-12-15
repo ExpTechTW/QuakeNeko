@@ -228,7 +228,6 @@ export class GlPlot implements PlotRenderer {
     uScale: WebGLUniformLocation
     uBand: WebGLUniformLocation
     uTop0: WebGLUniformLocation
-    uPhase: WebGLUniformLocation
     uDpr: WebGLUniformLocation
   }
   private readonly uSolid: {
@@ -323,7 +322,6 @@ export class GlPlot implements PlotRenderer {
       uScale: uniform(gl, this.coverage, "uScale"),
       uBand: uniform(gl, this.coverage, "uBand"),
       uTop0: uniform(gl, this.coverage, "uTop0"),
-      uPhase: uniform(gl, this.coverage, "uPhase"),
       uDpr: uniform(gl, this.coverage, "uDpr"),
     }
     this.uSolid = {
@@ -393,7 +391,6 @@ export class GlPlot implements PlotRenderer {
     frame: Frame,
     left: number,
     span: number,
-    phaseMs: number,
     layout?: RowLayout,
     palette: SpectroPalette = "inferno",
     spectroDb?: SpectroDbRange,
@@ -411,7 +408,9 @@ export class GlPlot implements PlotRenderer {
       return false
     }
     const pixelY = 2 / height
-    const place = relativePlacement(frame.t0, left, span)
+    // Coverage moves with the columns, from the edge snapped to a whole
+    // device pixel, so a draw depends on `left` only through `livePixel`.
+    const place = relativePlacement(frame.t0, snapLeft(left, span, width), span)
     const color = plotInk().trace
     const rows = frame.rows.length
     const cssH = this.cssHeight > 0 ? this.cssHeight : height
@@ -440,7 +439,7 @@ export class GlPlot implements PlotRenderer {
     // Draw coverage stripes (loading hatch / gaps / errors) across the full
     // viewport BEFORE enabling per-row scissor; otherwise the previous frame's
     // final row scissor rect clips away coverage on every row above the bottom.
-    this.drawCoverage(place.origin, place.scale, phaseMs / 1000, {
+    this.drawCoverage(place.origin, place.scale, {
       band: (rowCss / cssH) * 2,
       top0: clipY(-scrollCss),
     })
@@ -491,7 +490,6 @@ export class GlPlot implements PlotRenderer {
    */
   drawHelicorder(
     frame: Frame,
-    phaseMs: number,
     palette: SpectroPalette = "inferno",
     spectroDb?: SpectroDbRange
   ): boolean {
@@ -530,7 +528,7 @@ export class GlPlot implements PlotRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT)
 
     const place = relativePlacement(frame.t0, left, span > 0 ? span : 1)
-    this.drawCoverage(place.origin, place.scale, phaseMs / 1000, {
+    this.drawCoverage(place.origin, place.scale, {
       band: 2 / rows,
       top0: 1,
     })
@@ -954,7 +952,6 @@ export class GlPlot implements PlotRenderer {
   private drawCoverage(
     origin: number,
     scale: number,
-    phase: number,
     rows: { band: number; top0: number }
   ): void {
     const handle = this.resources.coverageBuffer()
@@ -980,7 +977,6 @@ export class GlPlot implements PlotRenderer {
     gl.uniform1f(this.uCoverage.uScale, scale)
     gl.uniform1f(this.uCoverage.uBand, rows.band)
     gl.uniform1f(this.uCoverage.uTop0, rows.top0)
-    gl.uniform1f(this.uCoverage.uPhase, phase)
     gl.uniform1f(this.uCoverage.uDpr, Math.max(1, this.dpr))
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, instances)
   }
@@ -1037,7 +1033,9 @@ export class GlPlot implements PlotRenderer {
       if (row.count < 2) {
         return
       }
-      const place = relativePlacement(frame.t0, left, span)
+      // Snapped like the columns (helicorder lines stay put and are not).
+      const lineLeft = range ? left : snapLeft(left, span, this.canvas.width)
+      const place = relativePlacement(frame.t0, lineLeft, span)
       this.bindSegmentPairs(buffer)
       gl.useProgram(this.segments)
       gl.uniform1f(this.uSegments.uOrigin, place.origin)
