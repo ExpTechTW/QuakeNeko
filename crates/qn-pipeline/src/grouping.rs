@@ -25,8 +25,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::{PipelineError, Result};
 
 /// The default band + instrument preference: broadband and short-period
-/// seismometers, then accelerometers (gdms-eq's archive bands plus `EN`/`BN`).
-pub const DEFAULT_BANDS: [&str; 9] = ["HH", "BH", "EH", "SH", "HN", "HL", "HG", "EN", "BN"];
+/// seismometers, then accelerometers (gdms-eq's archive bands plus `EN`/`BN`),
+/// then the remaining codes the station queries can return — `SL`, `SN` (the
+/// ES-Net series publishes `SN`), `BL` and `EL` — last, because they are the
+/// weakest instruments. Every code the station queries ask for must be here:
+/// a station discovered under a code grouping drops is picked on by nothing.
+pub const DEFAULT_BANDS: [&str; 13] = [
+    "HH", "BH", "EH", "SH", "HN", "HL", "HG", "EN", "BN", "SL", "SN", "BL", "EL",
+];
 
 /// The most samples one component may be cut to (≈ 5.8 days at 100 Hz).
 pub const MAX_SAMPLES: usize = 50_000_000;
@@ -418,5 +424,26 @@ mod tests {
         let best = best_per_station(all, &GroupConfig::default());
         let ids: Vec<String> = best.iter().map(Instrument::id).collect();
         assert_eq!(ids, ["AAA..EH", "BBB..HH"]);
+    }
+
+    #[test]
+    fn es_net_and_low_gain_bands_group() {
+        // The station queries ask for every `B|H|E|S` × `H|L|N` code. A
+        // station published only under one of the rarely used ones (an
+        // ES-Net device is `SN`) must still become an instrument, or it is
+        // subscribed and then silently dropped by grouping.
+        for band in ["SL", "SN", "BL", "EL"] {
+            let t = three("AAA", "", band, ['N', 'E'], 500);
+            let g = group_traces(&t, None, &GroupConfig::default()).unwrap();
+            assert_eq!(g.len(), 1, "{band} dropped");
+            assert_eq!(g[0].band, band);
+            assert_eq!(g[0].horizontals(), 2);
+        }
+        // A preferred band still wins over the newly accepted ones.
+        let mut t = three("AAA", "", "SN", ['N', 'E'], 500);
+        t.extend(three("AAA", "", "BH", ['N', 'E'], 500));
+        let g = group_traces(&t, None, &GroupConfig::default()).unwrap();
+        let ids: Vec<String> = g.iter().map(Instrument::id).collect();
+        assert_eq!(ids, ["AAA..BH"]);
     }
 }
