@@ -6,7 +6,7 @@ use qn_core::geo::LocalProjection;
 use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
 
 use crate::layered::LayeredModel;
-use crate::tt3d::TableSet;
+use crate::tt3d::{TableSet, flatten};
 
 /// The half-width of the central differences that give the tables'
 /// derivatives, km (HypoGo's `FieldStep`).
@@ -78,18 +78,26 @@ impl<F: TravelTimeModel> Model3D<F> {
             return None;
         }
         let tab = self.tables.lookup(&rcv.id)?.table(phase);
+        // The source and its four horizontal neighbours share a depth: one
+        // flattening and one level bracket.
+        let zf = flatten(src.depth_km);
+        let lv = tab.level(zf)?;
         let (x0, y0) = tab.fr.forward(src.lat, src.lon);
-        let t = tab.at(x0, y0, crate::tt3d::flatten(src.depth_km))?;
+        let t = tab.at_level(x0, y0, zf, lv)?;
         let h = self.fd_step_km;
+        // The neighbours go through `LocalProjection` itself: a local copy
+        // of its trigonometry is not bit-identical across crates (in a debug
+        // build qn-core and this crate lower `sin_cos` differently).
         let p = LocalProjection::new(src.lat, src.lon);
         let at_xy = |east: f64, north: f64| {
             let (la, lo) = p.to_latlon(east, north);
-            tab.time(la, lo, src.depth_km)
+            let (x, y) = tab.fr.forward(la, lo);
+            tab.at_level(x, y, zf, lv)
         };
         let (e1, e0) = (at_xy(h, 0.0)?, at_xy(-h, 0.0)?);
         let (n1, n0) = (at_xy(0.0, h)?, at_xy(0.0, -h)?);
-        let z1 = tab.at(x0, y0, crate::tt3d::flatten(src.depth_km + h))?;
-        let z0 = tab.at(x0, y0, crate::tt3d::flatten(src.depth_km - h))?;
+        let z1 = tab.at(x0, y0, flatten(src.depth_km + h))?;
+        let z0 = tab.at(x0, y0, flatten(src.depth_km - h))?;
         let (gx, gy, gz) = (
             (e1 - e0) / (2.0 * h),
             (n1 - n0) / (2.0 * h),

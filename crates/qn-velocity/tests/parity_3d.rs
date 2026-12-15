@@ -88,10 +88,16 @@ fn march_matches_go() {
             f64::from(((got - want) / want).abs())
         };
         worst = worst.max(rel);
-        differ += usize::from(got != want);
+        differ += usize::from(got.to_bits() != want.to_bits());
         assert!(rel <= 1e-6, "case {c} node {i}: rust {got} go {want}");
     }
     assert_eq!(rows.len(), 2 * g.size());
+    // The golden field is bit-identical today; any change to the solver's
+    // arithmetic or heap order shows up here before it reaches tolerance.
+    assert_eq!(
+        differ, 0,
+        "march no longer bit-identical to the golden field"
+    );
     eprintln!(
         "march: {} nodes, {differ} not bit-identical, max relative difference {worst:e}",
         rows.len()
@@ -107,6 +113,12 @@ fn h14_interpolation_matches_go() {
         let (vp, vs) = m.at(num(&r[0]), num(&r[1]), num(&r[2]));
         let d = (vp - num(&r[3])).abs().max((vs - num(&r[4])).abs());
         assert!(d <= 1e-12, "{r:?}: rust {vp} {vs}");
+        // Bit-identical today: pins the column interpolation's arithmetic.
+        assert_eq!(
+            (vp.to_bits(), vs.to_bits()),
+            (num(&r[3]).to_bits(), num(&r[4]).to_bits()),
+            "{r:?}: rust {vp} {vs}"
+        );
         worst = worst.max(d);
     }
     assert_eq!(rows.len(), 109);

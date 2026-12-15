@@ -28,6 +28,11 @@ use crate::gomath;
 /// (`SwarmConfig.velocityRatio`, default 1.73).
 pub const SWARM_DEFAULT_VPVS: f64 = 1.73;
 
+/// Up to this many layers below the source, `travel` sums each head wave on
+/// its own; with more, it sums them all together (independent chains), which
+/// is faster for shallow sources in many-layer models. Same result either way.
+const FEW_LAYERS_BELOW: usize = 4;
+
 /// One constant-velocity layer.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
@@ -47,15 +52,79 @@ impl Layer {
 }
 
 /// A stack of constant-velocity layers; the last is a half-space.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LayeredModel {
     name: String,
     top: Vec<f64>,
     vp: Vec<f64>,
     vs: Vec<f64>,
-    /// Precomputed `1 / vp²` and `1 / vs²` (squared slowness) to avoid divisions in `travel`.
-    inv_vp2: Vec<f64>,
-    inv_vs2: Vec<f64>,
+    /// Head-wave terms precomputed from `vp` and `vs`.
+    heads_p: Heads,
+    heads_s: Heads,
+}
+
+/// Equal names and layers (the precomputed terms follow from the layers).
+impl PartialEq for LayeredModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.top == other.top
+            && self.vp == other.vp
+            && self.vs == other.vs
+    }
+}
+
+/// One phase's head-wave terms, which depend only on the velocities: the
+/// expressions `travel` used to evaluate on every call, evaluated once.
+#[derive(Clone)]
+struct Heads {
+    /// `prefix_max[i]`: the fastest of layers `0..=i` (Go `math.Max` folded
+    /// from 0, as the direct ray's bracket needs it).
+    prefix_max: Vec<f64>,
+    /// `refr[mm]`: layer `mm` is faster than every layer above it, so a head
+    /// wave runs along its top.
+    refr: Vec<bool>,
+    /// `p[mm] = 1 / v[mm]`: the head wave's ray parameter.
+    p: Vec<f64>,
+    /// `eta[i * n + mm] = sqrt(1/v[i]² − p[mm]²)` for `i < mm`, the vertical
+    /// slowness in layer `i` of the head wave along layer `mm` (0 elsewhere).
+    eta: Vec<f64>,
+}
+
+impl Heads {
+    fn new(v: &[f64]) -> Self {
+        let n = v.len();
+        let inv_v2: Vec<f64> = v.iter().map(|&v| 1.0 / (v * v)).collect();
+        let mut prefix_max = Vec::with_capacity(n);
+        let mut vmax = 0.0;
+        for &vi in v {
+            vmax = gomath::max(vmax, vi);
+            prefix_max.push(vmax);
+        }
+        let mut refr = vec![false; n];
+        let mut p = vec![0.0; n];
+        let mut eta = vec![0.0; n * n];
+        for mm in 1..n {
+            refr[mm] = v[mm] > prefix_max[mm - 1];
+            let pm = 1.0 / v[mm];
+            let p2 = pm * pm;
+            p[mm] = pm;
+            for (i, &iv2) in inv_v2[..mm].iter().enumerate() {
+                eta[i * n + mm] = (iv2 - p2).sqrt();
+            }
+        }
+        Self {
+            prefix_max,
+            refr,
+            p,
+            eta,
+        }
+    }
+}
+
+impl std::fmt::Debug for Heads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Heads").finish_non_exhaustive()
+    }
 }
 
 /// A first arrival and its partial derivatives.
@@ -80,15 +149,15 @@ impl LayeredModel {
         vp: Vec<f64>,
         vs: Vec<f64>,
     ) -> Result<Self, VelocityError> {
-        let inv_vp2 = vp.iter().map(|&v| 1.0 / (v * v)).collect();
-        let inv_vs2 = vs.iter().map(|&v| 1.0 / (v * v)).collect();
+        let heads_p = Heads::new(&vp);
+        let heads_s = Heads::new(&vs);
         let m = Self {
             name,
             top,
             vp,
             vs,
-            inv_vp2,
-            inv_vs2,
+            heads_p,
+            heads_s,
         };
         m.validate()?;
         Ok(m)
@@ -258,10 +327,10 @@ impl LayeredModel {
         Ok(())
     }
 
-    fn velocities(&self, phase: Phase) -> (&[f64], &[f64]) {
+    fn velocities(&self, phase: Phase) -> (&[f64], &Heads) {
         match phase {
-            Phase::P => (&self.vp, &self.inv_vp2),
-            Phase::S => (&self.vs, &self.inv_vs2),
+            Phase::P => (&self.vp, &self.heads_p),
+            Phase::S => (&self.vs, &self.heads_s),
         }
     }
 
@@ -271,7 +340,7 @@ impl LayeredModel {
     /// away: its elevation is clamped to 1 m above the second layer's top.
     /// NaN inputs give NaN times or a vertical ray, as in Go.
     pub fn travel(&self, phase: Phase, dist_km: f64, depth_km: f64, elev_km: f64) -> Arrival {
-        let (v, inv_v2) = self.velocities(phase);
+        let (v, hw) = self.velocities(phase);
         let dist = dist_km;
         let n = v.len();
         let mut elev = elev_km;
@@ -301,49 +370,86 @@ impl LayeredModel {
         }
         h[k] = zs - top(k);
 
-        let mut best = direct(&v[..=k], h, dist);
-
-        // Head waves along the top of each faster layer below the source.
-        let mut vmax = 0.0;
-        for &vi in &v[..=k] {
-            vmax = gomath::max(vmax, vi);
+        let mut best = direct(&v[..=k], h, dist, hw.prefix_max[k]);
+        if k + 1 == n {
+            return best;
         }
-        for (mm, &vm) in v.iter().enumerate().skip(k + 1) {
-            if vm <= vmax {
-                vmax = gomath::max(vmax, vm);
+
+        // Head waves along the top of each faster layer mm below the source:
+        // t = Δ·p + Σ_{i<mm} leg_i·η_i, x = Σ_{i<mm} leg_i·p/η_i, where leg_i
+        // is the up-going leg (full layer) plus the down-going one from the
+        // source. η = sqrt(1/vi² − p²) = sqrt(1 − p²·vi²)/vi, so
+        // p·vi / sqrt(1 − p²·vi²) == p/η. Either loop order adds each mm's
+        // terms in increasing i, so both give the same bits.
+        let leg = |i: usize| {
+            let thick = top(i + 1) - top(i);
+            if i >= k {
+                thick + if i == k { top(k + 1) - zs } else { thick }
+            } else {
+                thick
+            }
+        };
+        let mut tbuf = [0.0f64; 32];
+        let mut xbuf = [0.0f64; 32];
+        let (mut tvec, mut xvec) = (Vec::new(), Vec::new());
+        let (tt, xx): (&mut [f64], &mut [f64]) = if n <= tbuf.len() {
+            (&mut tbuf[..n], &mut xbuf[..n])
+        } else {
+            tvec.resize(n, 0.0);
+            xvec.resize(n, 0.0);
+            (&mut tvec, &mut xvec)
+        };
+        if n - (k + 1) <= FEW_LAYERS_BELOW {
+            for mm in k + 1..n {
+                if !hw.refr[mm] {
+                    continue;
+                }
+                let p = hw.p[mm];
+                let (mut t, mut x) = (dist * p, 0.0);
+                for i in 0..mm {
+                    let eta = hw.eta[i * n + mm];
+                    let leg = leg(i);
+                    t += leg * eta;
+                    x += leg * p / eta;
+                }
+                tt[mm] = t;
+                xx[mm] = x;
+            }
+        } else {
+            // Every candidate mm's sums advance together, layer by layer
+            // (non-refractors too; they are skipped below).
+            for (t, &p) in tt[k + 1..].iter_mut().zip(&hw.p[k + 1..]) {
+                *t = dist * p;
+            }
+            for i in 0..n - 1 {
+                let lo = (k + 1).max(i + 1);
+                let leg = leg(i);
+                let row = i * n;
+                for (((t, x), &eta), &p) in tt[lo..]
+                    .iter_mut()
+                    .zip(&mut xx[lo..])
+                    .zip(&hw.eta[row + lo..row + n])
+                    .zip(&hw.p[lo..])
+                {
+                    *t += leg * eta;
+                    *x += leg * p / eta;
+                }
+            }
+        }
+        for mm in k + 1..n {
+            if !hw.refr[mm] {
                 continue;
             }
-            let p = 1.0 / vm;
-            let p2 = p * p;
-            let (mut t, mut x) = (dist * p, 0.0);
-            let mut eta_k = 0.0;
-            for (i, &iv2) in inv_v2[..mm].iter().enumerate() {
-                // Up-going leg (full layer) plus down-going leg from source.
-                // Since η = sqrt(1/vi² - p²) = sqrt(1 - p²·vi²)/vi,
-                // p·vi / sqrt(1 - p²·vi²) == p / η (1 sqrt instead of 3).
-                let thick = top(i + 1) - top(i);
-                let eta = (iv2 - p2).sqrt();
-                if i == k {
-                    eta_k = eta;
-                }
-                let leg = if i >= k {
-                    thick + if i == k { top(k + 1) - zs } else { thick }
-                } else {
-                    thick
-                };
-                t += leg * eta;
-                x += leg * p / eta;
-            }
+            let (t, x, p) = (tt[mm], xx[mm], hw.p[mm]);
             if dist >= x && t < best.time {
                 best = Arrival {
                     time: t,
                     dtdd: p,
-                    dtdz: -eta_k,
+                    dtdz: -hw.eta[k * n + mm],
                     head: true,
                     takeoff_deg: gomath::min(p * v[k], 1.0).asin().to_degrees(),
                 };
             }
-            vmax = vm;
         }
         best
     }
@@ -373,40 +479,34 @@ impl LayeredModel {
             )));
         }
         let (nd, nz) = (fd as usize + 1, fz as usize + 1);
-        let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..nz)
-            .into_par_iter()
-            .map(|iz| {
-                let z = iz as f64 * dz;
-                let mut p = Vec::with_capacity(nd);
-                let mut s = Vec::with_capacity(nd);
-                for id in 0..nd {
-                    let d = id as f64 * dd;
-                    p.push(self.travel(Phase::P, d, z, 0.0).time as f32);
-                    s.push(self.travel(Phase::S, d, z, 0.0).time as f32);
-                }
-                (p, s)
-            })
-            .collect();
         let mut t = LayeredTable {
             dd,
             dz,
             nd,
             nz,
-            p: Vec::with_capacity(nd * nz),
-            s: Vec::with_capacity(nd * nz),
+            p: vec![0.0; nd * nz],
+            s: vec![0.0; nd * nz],
         };
-        for (p, s) in rows {
-            t.p.extend(p);
-            t.s.extend(s);
-        }
+        t.p.par_chunks_mut(nd)
+            .zip(t.s.par_chunks_mut(nd))
+            .enumerate()
+            .for_each(|(iz, (p, s))| {
+                let z = iz as f64 * dz;
+                for (id, (p, s)) in p.iter_mut().zip(s).enumerate() {
+                    let d = id as f64 * dd;
+                    *p = self.travel(Phase::P, d, z, 0.0).time as f32;
+                    *s = self.travel(Phase::S, d, z, 0.0).time as f32;
+                }
+            });
         Ok(t)
     }
 }
 
 /// Traces the up-going ray from the bottom of the last leg in `h` through
 /// layers of velocity `v` (`v[i]` for thickness `h[i]`) to the surface, `dist`
-/// away (gdms-eq `direct`).
-fn direct(v: &[f64], h: &[f64], dist: f64) -> Arrival {
+/// away (gdms-eq `direct`). `vmax` is the fastest of `v` (Go `math.Max`
+/// folded from 0: [`Heads::prefix_max`]).
+fn direct(v: &[f64], h: &[f64], dist: f64, vmax: f64) -> Arrival {
     let k = v.len() - 1;
     // Closed-form straight ray when the source sits strictly inside the top layer.
     if k == 0 && h[0] > 0.0 {
@@ -425,10 +525,6 @@ fn direct(v: &[f64], h: &[f64], dist: f64) -> Arrival {
             head: false,
             takeoff_deg: 180.0 - gomath::min(p * v0, 1.0).asin().to_degrees(),
         };
-    }
-    let mut vmax = 0.0;
-    for &vi in v {
-        vmax = gomath::max(vmax, vi);
     }
     let x = |p: f64| -> (f64, f64) {
         let (mut x, mut dx) = (0.0, 0.0);

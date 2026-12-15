@@ -6,7 +6,8 @@
 //!
 //! - [`LayeredModel`] — flat layers, HYPO71-style direct and head waves with
 //!   analytic derivatives; reads `.vel` files and Swarm's
-//!   `DefaultVelocityModel.txt`. Bit-identical to gdms-eq's `Travel`.
+//!   `DefaultVelocityModel.txt`. Matches gdms-eq's `Travel` to ~5e-12 s
+//!   (`tests/parity_1d.rs`).
 //! - [`Model3D`] — per-station fast-marching tables through TW-PS-H14
 //!   ([`tt3d`]), with derivatives by central differences and a 1-D fallback.
 //! - [`WithStationTerms`] — adds static and source-specific station terms

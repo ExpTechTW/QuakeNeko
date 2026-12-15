@@ -36,8 +36,11 @@ cd /tmp/g && GOARCH=amd64 go build -o gen . \
   looked up at 50 random off-node points (some beyond the grid), P and S.
 
 Tolerances (`tests/parity_1d.rs`): |ΔT|, |Δ dt/dΔ|, |Δ dt/dz| ≤ 1e-9 and the
-head-wave flag identical; table lookups ≤ 1e-6 s. Observed: **0** — the Rust
-port is bit-identical (it ports Go's `math.Hypot` rather than using libm's).
+head-wave flag identical; table lookups ≤ 1e-6 s. Observed: max |ΔT|
+4.9e-12 s and max |Δ derivative| 1.6e-15 s/km — not bit-identical since the
+head-wave and `1/c³` expressions were rearranged (commit `0e5d3db`); the
+port still uses Go's `math.Hypot`/`Max`/`Min` rather than libm's. The Rust
+implementation's own bits are pinned by `tests/layered_bitwise.rs`.
 
 ## `march_golden.csv`, `h14_at_golden.csv`, `sslb_small.tt3d`, `sslb_small_times.csv`
 
@@ -58,10 +61,10 @@ cd /tmp/t && GOARCH=amd64 go build -o gen . \
 - `march_golden.csv` — the raw `march` T field (f32) on a 13 × 11 × 9 grid
   with irregular levels and a layered slowness with a lateral gradient, from a
   source on a node and one off it (moved to its nearest node). Tolerance
-  ≤ 1e-6 relative; observed bit-identical.
+  ≤ 1e-6 relative; bit-identical, and asserted so.
 - `h14_at_golden.csv` — `Model.At` of the bundled `tw_ps_h14.bin` at 109
   points, inside and outside the box and above sea level. Tolerance ≤ 1e-12;
-  observed 0.
+  bit-identical, and asserted so.
 - `sslb_small.tt3d` — station SSLB (23.7876, 120.9540, 0.45 km) built by Go's
   `Build` on the small domain 23.5–24.0 N, 120.8–121.2 E, 40 km deep, 10 km
   margin, saved by Go's `saveStation` (format version 1). The Rust tests load

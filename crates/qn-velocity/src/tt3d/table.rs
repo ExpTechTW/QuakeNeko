@@ -195,8 +195,9 @@ pub struct Table {
     pub(crate) x0: f64,
     pub(crate) y0: f64,
     pub(crate) h: f64,
-    /// Flattened levels, km.
-    pub(crate) z: Vec<f64>,
+    /// Flattened levels, km; shared with the station's other phase when they
+    /// are the same (see [`StationTables::at_depth_both`]).
+    pub(crate) z: Arc<[f64]>,
     /// The station's flattened z.
     pub(crate) zs: f64,
     /// Slowness at the station and far away (flattened, s/km).
@@ -208,7 +209,13 @@ pub struct Table {
 
 impl Table {
     fn reference(&self, r: f64) -> f64 {
-        self.s_far * r + (self.s0 - self.s_far) * REF_R * (r / REF_R).tanh()
+        self.reference_th(r, (r / REF_R).tanh())
+    }
+
+    /// [`Self::reference`] with `th = tanh(r / REF_R)` given.
+    #[inline]
+    fn reference_th(&self, r: f64, th: f64) -> f64 {
+        self.s_far * r + (self.s0 - self.s_far) * REF_R * th
     }
 
     /// The travel time from a hypocentre at `lat`, `lon`, `depth_km` (below
@@ -219,15 +226,36 @@ impl Table {
     }
 
     pub(crate) fn at(&self, x: f64, y: f64, zf: f64) -> Option<f64> {
-        let (fx, fy) = ((x - self.x0) / self.h, (y - self.y0) / self.h);
+        let lv = self.level(zf)?;
+        self.at_level(x, y, zf, lv)
+    }
+
+    /// [`Self::at`] with `lv = self.level(zf)` given, for several lookups at
+    /// one depth.
+    #[inline]
+    pub(crate) fn at_level(&self, x: f64, y: f64, zf: f64, lv: (usize, f64)) -> Option<f64> {
+        let c = self.cell(x, y)?;
+        Some(self.reference(self.dist(x, y, zf)) + self.deviation(c, lv) * DEV_UNIT)
+    }
+
+    /// The level below flattened `zf` and the weight of the one beneath, or
+    /// `None` outside the levels (NaN too).
+    #[inline]
+    pub(crate) fn level(&self, zf: f64) -> Option<(usize, f64)> {
         let zl = self.z.len();
-        // Written so that NaN is outside too.
-        let inside = fx >= 0.0
-            && fy >= 0.0
-            && fx <= (self.nx - 1) as f64
-            && fy <= (self.ny - 1) as f64
-            && zf >= self.z[0]
-            && zf <= self.z[zl - 1];
+        if !(zf >= self.z[0] && zf <= self.z[zl - 1]) {
+            return None;
+        }
+        Some(bracket(&self.z, zf))
+    }
+
+    /// The horizontal cell holding (`x`, `y`): its south-west node (i, j) and
+    /// the weights of the nodes east and north; `None` outside (NaN too).
+    #[inline]
+    fn cell(&self, x: f64, y: f64) -> Option<(usize, usize, f64, f64)> {
+        let (fx, fy) = ((x - self.x0) / self.h, (y - self.y0) / self.h);
+        let inside =
+            fx >= 0.0 && fy >= 0.0 && fx <= (self.nx - 1) as f64 && fy <= (self.ny - 1) as f64;
         if !inside {
             return None;
         }
@@ -235,8 +263,12 @@ impl Table {
             (fx as usize).min(self.nx - 2),
             (fy as usize).min(self.ny - 2),
         );
-        let (wx, wy) = (fx - i as f64, fy - j as f64);
-        let (k, wz) = bracket(&self.z, zf);
+        Some((i, j, fx - i as f64, fy - j as f64))
+    }
+
+    /// The stored deviation interpolated trilinearly in a located cell.
+    #[inline]
+    fn deviation(&self, (i, j, wx, wy): (usize, usize, f64, f64), (k, wz): (usize, f64)) -> f64 {
         let nxy = self.nx * self.ny;
         let mut v = 0.0;
         for dk in 0..2 {
@@ -247,8 +279,25 @@ impl Table {
             let b = d(self.nx) * (1.0 - wx) + d(self.nx + 1) * wx;
             v += ww * (a * (1.0 - wy) + b * wy);
         }
-        let r = (x * x + y * y + (zf - self.zs) * (zf - self.zs)).sqrt();
-        Some(self.reference(r) + v * DEV_UNIT)
+        v
+    }
+
+    /// Distance from the station in the flat grid, km.
+    #[inline]
+    fn dist(&self, x: f64, y: f64, zf: f64) -> f64 {
+        (x * x + y * y + (zf - self.zs) * (zf - self.zs)).sqrt()
+    }
+
+    /// Whether `o` interpolates on exactly this table's grid (levels shared,
+    /// not just equal), so one cell, level and distance serve both.
+    fn same_grid(&self, o: &Table) -> bool {
+        self.nx == o.nx
+            && self.ny == o.ny
+            && self.x0.to_bits() == o.x0.to_bits()
+            && self.y0.to_bits() == o.y0.to_bits()
+            && self.h.to_bits() == o.h.to_bits()
+            && self.zs.to_bits() == o.zs.to_bits()
+            && Arc::ptr_eq(&self.z, &o.z)
     }
 
     /// Lookup nodes (east, north, levels).
@@ -322,6 +371,39 @@ impl StationTables {
     /// (km below sea level), or `None` outside the table.
     pub fn at_depth(&self, phase: Phase, x: f64, y: f64, depth_km: f64) -> Option<f64> {
         self.table(phase).at(x, y, flatten(depth_km))
+    }
+
+    /// P and S at once, bit for bit `(at_depth(P, ..), at_depth(S, ..))`:
+    /// tables built or loaded here share their grid, and then the cell, the
+    /// level and the reference cone's `tanh` are worked out once.
+    pub fn at_depth_both(&self, x: f64, y: f64, depth_km: f64) -> (Option<f64>, Option<f64>) {
+        let (p, s) = (&self.p, &self.s);
+        let zf = flatten(depth_km);
+        if !p.same_grid(s) {
+            return (p.at(x, y, zf), s.at(x, y, zf));
+        }
+        let (Some(lv), Some(c)) = (p.level(zf), p.cell(x, y)) else {
+            return (None, None);
+        };
+        let r = p.dist(x, y, zf);
+        let th = (r / REF_R).tanh();
+        (
+            Some(p.reference_th(r, th) + p.deviation(c, lv) * DEV_UNIT),
+            Some(s.reference_th(r, th) + s.deviation(c, lv) * DEV_UNIT),
+        )
+    }
+
+    /// Makes `s` share `p`'s levels when they are bit-identical (what
+    /// [`Self::at_depth_both`]'s shared path checks for).
+    pub(crate) fn share_levels(&mut self) {
+        let (p, s) = (&self.p.z, &self.s.z);
+        if !Arc::ptr_eq(p, s)
+            && p.iter()
+                .map(|v| v.to_bits())
+                .eq(s.iter().map(|v| v.to_bits()))
+        {
+            self.s.z = self.p.z.clone();
+        }
     }
 
     /// Memory held by both tables, bytes.
@@ -438,8 +520,9 @@ pub(crate) fn layout(st: &Station3D, params: &BuildParams) -> Result<Layout, Vel
 /// Computes a station's P and S tables: the slowness of `model` on a grid
 /// in the station's frame, fast marching from the station (by reciprocity,
 /// the travel time from every hypocentre to it), stored relative to the
-/// reference cone (gdms-eq `Build`; identical to it with the default
-/// `march_h`).
+/// reference cone (gdms-eq `Build`; with the default `march_h` it matches
+/// Go's tables within one 2 ms unit at ≤ 0.1 % of nodes, see
+/// `tests/parity_3d.rs`).
 pub fn build_station(
     model: &VelocityGrid,
     st: &Station3D,
@@ -458,6 +541,7 @@ pub fn build_station(
     let mut sp = vec![0f32; g.size()];
     let mut ss = vec![0f32; g.size()];
     let depths: Vec<f64> = g.z.iter().map(|&zf| unflatten(zf)).collect();
+    let sea = bracket(model.depth(), 0.0);
     let mut cols = Vec::with_capacity(nxy);
     for j in 0..g.ny {
         let y = g.y0 + j as f64 * g.h;
@@ -470,12 +554,15 @@ pub fn build_station(
         let base = k * nxy;
         let sp_slice = &mut sp[base..base + nxy];
         let ss_slice = &mut ss[base..base + nxy];
+        // Every column has the same depth axis: bracket each level once.
+        let lv = bracket(model.depth(), d);
         for (ij, c) in cols.iter().enumerate() {
-            let (vp, vs) = c.at(d);
+            let (vp, vs) = c.at_bracketed(d, lv, sea);
             sp_slice[ij] = flat_slow(1.0 / vp, d) as f32;
             ss_slice[ij] = flat_slow(1.0 / vs, d) as f32;
         }
     }
+    let levels: Arc<[f64]> = lookup_k.iter().map(|&k| g.z[k]).collect();
     let mk = |slow: &[f32], s_far: f64| -> Result<Table, VelocityError> {
         let tt = march(&g, slow, 0.0, 0.0, zs)?;
         let si = (-g.x0 / g.h).round() as usize;
@@ -488,7 +575,7 @@ pub fn build_station(
             x0: g.x0,
             y0: g.y0,
             h: 2.0 * g.h,
-            z: lookup_k.iter().map(|&k| g.z[k]).collect(),
+            z: levels.clone(),
             zs,
             s0: f64::from(slow[g.index(si, sj, sk)]),
             s_far,
@@ -638,7 +725,7 @@ mod tests {
             x0: -10.0,
             y0: -8.0,
             h: 4.0,
-            z: z.clone(),
+            z: z.clone().into(),
             zs: 0.0,
             s0: 0.0,
             s_far: 0.0,

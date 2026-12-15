@@ -73,9 +73,19 @@ impl MarchGrid {
     }
 }
 
-const FAR: u8 = 0;
-const TRIAL: u8 = 1;
-const ACCEPTED: u8 = 2;
+/// [`Nd::sp`] of a node no neighbour has offered a time yet.
+const FAR: i32 = -1;
+/// [`Nd::sp`] of an accepted node; a trial node holds its heap position.
+const ACCEPTED: i32 = -2;
+
+/// One node's march state, kept together so a neighbour lookup touches one
+/// cache line: `tau` = T / (s0·r), `sp` = [`FAR`], [`ACCEPTED`] or the
+/// node's position in the trial heap (`>= 0`).
+#[derive(Clone, Copy)]
+struct Nd {
+    tau: f32,
+    sp: i32,
+}
 
 #[derive(Clone, Copy)]
 struct Item {
@@ -104,10 +114,8 @@ struct AxisStep {
 
 struct Marcher<'a> {
     g: &'a MarchGrid,
-    s: &'a [f32],  // slowness per node, s/km
-    tau: Vec<f32>, // T / (s0·r)
-    st: Vec<u8>,   // FAR / TRIAL / ACCEPTED
-    pos: Vec<i32>, // heap position of a trial node
+    s: &'a [f32], // slowness per node, s/km
+    nd: Vec<Nd>,
     hp: Vec<Item>,
     sx: f64,
     sy: f64,
@@ -239,9 +247,13 @@ pub fn march(
     let mut m = Marcher {
         g,
         s: slow,
-        tau: vec![f32::INFINITY; n],
-        st: vec![FAR; n],
-        pos: vec![0; n],
+        nd: vec![
+            Nd {
+                tau: f32::INFINITY,
+                sp: FAR,
+            };
+            n
+        ],
         hp: Vec::new(),
         sx: g.x0 + si as f64 * g.h,
         sy: g.y0 + sj as f64 * g.h,
@@ -253,16 +265,19 @@ pub fn march(
         z_dn,
         z_up,
     };
-    m.tau[src] = 1.0;
-    m.st[src] = ACCEPTED;
+    m.nd[src] = Nd {
+        tau: 1.0,
+        sp: ACCEPTED,
+    };
     m.relax(src);
     while !m.hp.is_empty() {
         let idx = m.pop() as usize;
-        m.st[idx] = ACCEPTED;
+        m.nd[idx].sp = ACCEPTED;
         m.relax(idx);
     }
-    // τ → T in place without integer division per node.
-    let mut tau = std::mem::take(&mut m.tau);
+    // τ → T without integer division per node.
+    let mut tau: Vec<f32> = m.nd.iter().map(|nd| nd.tau).collect();
+    drop(m.nd);
     let (nx, ny, nz) = (g.nx, g.ny, g.z.len());
     let mut idx = 0usize;
     for k in 0..nz {
@@ -318,23 +333,22 @@ impl Marcher<'_> {
     #[inline]
     fn try_node(&mut self, ni: usize, nj: usize, nk: usize) {
         let nb = self.g.index(ni, nj, nk);
-        if self.st[nb] == ACCEPTED {
+        if self.nd[nb].sp == ACCEPTED {
             return;
         }
         let (tau, t) = self.solve(ni, nj, nk);
         if tau == f64::INFINITY {
             return;
         }
-        match self.st[nb] {
+        match self.nd[nb].sp {
             FAR => {
-                self.tau[nb] = tau as f32;
-                self.st[nb] = TRIAL;
+                self.nd[nb].tau = tau as f32;
                 self.push(Item { t, idx: nb as i32 });
             }
-            TRIAL => {
-                let p = self.pos[nb] as usize;
+            sp if sp >= 0 => {
+                let p = sp as usize;
                 if t < self.hp[p].t {
-                    self.tau[nb] = tau as f32;
+                    self.nd[nb].tau = tau as f32;
                     self.decrease(p, t);
                 }
             }
@@ -357,8 +371,8 @@ impl Marcher<'_> {
         n2: Option<usize>,
         st: AxisStep,
     ) -> Option<Axis> {
-        let n1 = n1.filter(|&n| self.st[n] == ACCEPTED)?;
-        let tau1 = f64::from(self.tau[n1]);
+        let n1 = n1.filter(|&n| self.nd[n].sp == ACCEPTED)?;
+        let tau1 = f64::from(self.nd[n1].tau);
         let r1 = (r2 + st.delta1 * (2.0 * da + st.delta1)).max(0.0).sqrt();
         let t1 = self.s0 * r1 * tau1;
         let mut a = Axis {
@@ -368,8 +382,8 @@ impl Marcher<'_> {
             cn: tau1 * st.inv_h1,
             p,
         };
-        if let Some(n2) = n2.filter(|&n| self.st[n] == ACCEPTED) {
-            let tau2 = f64::from(self.tau[n2]);
+        if let Some(n2) = n2.filter(|&n| self.nd[n].sp == ACCEPTED) {
+            let tau2 = f64::from(self.nd[n2].tau);
             let r2_nb = (r2 + st.delta2 * (2.0 * da + st.delta2)).max(0.0).sqrt();
             let t2 = self.s0 * r2_nb * tau2;
             if t2 <= t1 {
@@ -518,12 +532,13 @@ impl Marcher<'_> {
         (f64::INFINITY, f64::INFINITY)
     }
 
-    // Binary min-heap on t, with positions for decrease-key.
+    // Binary min-heap on t, with positions (`Nd::sp`) for decrease-key. A
+    // popped node keeps a stale position until the caller marks it accepted.
 
     fn push(&mut self, it: Item) {
         self.hp.push(it);
         let last = self.hp.len() - 1;
-        self.pos[it.idx as usize] = last as i32;
+        self.nd[it.idx as usize].sp = last as i32;
         self.up(last);
     }
 
@@ -531,7 +546,7 @@ impl Marcher<'_> {
         let top = self.hp[0].idx;
         let last = self.hp.len() - 1;
         self.hp[0] = self.hp[last];
-        self.pos[self.hp[0].idx as usize] = 0;
+        self.nd[self.hp[0].idx as usize].sp = 0;
         self.hp.truncate(last);
         if last > 0 {
             self.down(0);
@@ -551,8 +566,8 @@ impl Marcher<'_> {
                 return;
             }
             self.hp.swap(p, q);
-            self.pos[self.hp[p].idx as usize] = p as i32;
-            self.pos[self.hp[q].idx as usize] = q as i32;
+            self.nd[self.hp[p].idx as usize].sp = p as i32;
+            self.nd[self.hp[q].idx as usize].sp = q as i32;
             p = q;
         }
     }
@@ -573,8 +588,8 @@ impl Marcher<'_> {
                 return;
             }
             self.hp.swap(p, c);
-            self.pos[self.hp[p].idx as usize] = p as i32;
-            self.pos[self.hp[c].idx as usize] = c as i32;
+            self.nd[self.hp[p].idx as usize].sp = p as i32;
+            self.nd[self.hp[c].idx as usize].sp = c as i32;
             p = c;
         }
     }

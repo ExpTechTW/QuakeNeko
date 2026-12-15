@@ -272,12 +272,23 @@ impl Column<'_> {
     /// Vp and Vs at depth `z` in the column (see [`VelocityGrid::at`]).
     pub(crate) fn at(&self, z: f64) -> (f64, f64) {
         let d = &self.m.depth;
-        let (k, w) = bracket(d, z);
+        let sea = if z < 0.0 { bracket(d, 0.0) } else { (0, 0.0) };
+        self.at_bracketed(z, bracket(d, z), sea)
+    }
+
+    /// [`Self::at`] with the depth axis bracketed by the caller:
+    /// `(k, w) = bracket(depth, z)` and, used only for `z < 0`,
+    /// `(k0, w0) = bracket(depth, 0)`.
+    pub(crate) fn at_bracketed(
+        &self,
+        z: f64,
+        (k, w): (usize, f64),
+        (k0, w0): (usize, f64),
+    ) -> (f64, f64) {
         let (p0, s0) = self.level(k);
         let (p1, s1) = self.level(k + 1);
         let (mut vp, mut vs) = (p0 + w * (p1 - p0), s0 + w * (s1 - s0));
         if z < 0.0 {
-            let (k0, w0) = bracket(d, 0.0);
             let (a0, b0) = self.level(k0);
             let (a1, b1) = self.level(k0 + 1);
             vp = gomath::min(vp, a0 + w0 * (a1 - a0));

@@ -112,7 +112,7 @@ impl Table {
             x0: self.x0,
             y0: self.y0,
             h: self.h,
-            z: self.z.clone(),
+            z: self.z.to_vec(),
             zs: self.zs,
             s0: self.s0,
             s_far: self.s_far,
@@ -159,7 +159,7 @@ impl TableHead {
             x0: self.x0,
             y0: self.y0,
             h: self.h,
-            z: self.z.clone(),
+            z: self.z.as_slice().into(),
             zs: self.zs,
             s0: self.s0,
             s_far: self.s_far,
@@ -242,11 +242,12 @@ pub fn station_tables_from_bytes(
     };
     let p = h.p.table(vals(0, np));
     let s = h.s.table(vals(np, ns));
-    let st = StationTables {
+    let mut st = StationTables {
         station: h.station.clone(),
         p,
         s,
     };
+    st.share_levels();
     Ok((h, st))
 }
 

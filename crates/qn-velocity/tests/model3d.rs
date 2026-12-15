@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use approx::assert_abs_diff_eq;
 use qn_core::Phase;
 use qn_velocity::tt3d::{
     BuildParams, Domain, Station3D, StationTables, TableSet, VelocityGrid, build_station,
@@ -112,20 +111,17 @@ fn derivatives_are_central_differences_of_the_table() {
         let (la, lo) = p.to_latlon(e, n);
         tab.time(Phase::P, la, lo, src.depth_km + dz).unwrap()
     };
-    assert_abs_diff_eq!(
-        tt.dtdx,
-        (at(0.5, 0.0, 0.0) - at(-0.5, 0.0, 0.0)) / 1.0,
-        epsilon = 1e-15
+    assert_eq!(
+        tt.dtdx.to_bits(),
+        ((at(0.5, 0.0, 0.0) - at(-0.5, 0.0, 0.0)) / 1.0).to_bits()
     );
-    assert_abs_diff_eq!(
-        tt.dtdy,
-        (at(0.0, 0.5, 0.0) - at(0.0, -0.5, 0.0)) / 1.0,
-        epsilon = 1e-15
+    assert_eq!(
+        tt.dtdy.to_bits(),
+        ((at(0.0, 0.5, 0.0) - at(0.0, -0.5, 0.0)) / 1.0).to_bits()
     );
-    assert_abs_diff_eq!(
-        tt.dtdz,
-        (at(0.0, 0.0, 0.5) - at(0.0, 0.0, -0.5)) / 1.0,
-        epsilon = 1e-15
+    assert_eq!(
+        tt.dtdz.to_bits(),
+        ((at(0.0, 0.0, 0.5) - at(0.0, 0.0, -0.5)) / 1.0).to_bits()
     );
     // A smaller step changes them only by the interpolation's piecewise linearity.
     let fine = h14_model()
