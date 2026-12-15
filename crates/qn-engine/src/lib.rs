@@ -17,6 +17,7 @@ pub mod responses;
 mod saved;
 pub mod scale;
 mod service;
+pub mod shared;
 pub mod sources;
 mod spectro;
 mod store;
@@ -61,6 +62,8 @@ pub use monitor::{
 /// An automatic event's status, as [`AutoEventItem::status`] carries it.
 pub use qn_pipeline::realtime::EventStatus;
 pub use qn_report::Theme as ReportTheme;
+/// The settings database, as [`SharedState::store`] holds it.
+pub use qn_store::{Store, StoreChange, StoreError};
 pub use responses::{
     RESPONSES_DB_FILENAME, ResponseEpochEntry, ResponseEpochSpan, ResponseImportStats,
     ResponseInventorySummary, ResponseLookup, ResponseStore, clear_responses,
@@ -85,6 +88,7 @@ pub use service::{
     fetch_fdsn_responses_for_channels, is_taiwan_stream, probe_history_region, taiwan_bhz,
     taiwan_fallback_streams, test_source_connection,
 };
+pub use shared::{ClockSpec, STORE_FILENAME, SharedState};
 pub use sources::{
     DataSourceConfig, HistorySourceOption, HistorySourceQuery, SourceConfig, SourceProtocol,
     SourceStatusView, SourceTestResult,

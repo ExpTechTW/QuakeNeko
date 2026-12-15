@@ -20,8 +20,11 @@ use serde_json::{Value, json};
 use tungstenite::protocol::WebSocket;
 use tungstenite::{Error, Message, accept};
 
+use crate::commands::config::MAIN_WINDOW;
 use crate::modes::Mode;
-use crate::notice::{replay_last_notice, replay_retained, replay_status, spawn_forwarder};
+use crate::notice::{
+    replay_last_notice, replay_retained, replay_status, spawn_forwarder, spawn_shared_forwarder,
+};
 use crate::shell::{OutputItem, OutputSink, Shell};
 
 /// How often a blocked read returns so queued frames can be written.
@@ -38,17 +41,29 @@ pub(crate) fn run() -> Result<(), String> {
         .parse()
         .map_err(|_| format!("QN_BRIDGE must be a TCP port, got {raw}"))?;
     let cache = cache_dir()?;
+    // Browser runs never open the user's settings: the store is in memory.
     let shell = Arc::new(Shell::start(
         Mode::Normal,
+        crate::memory_shared(Mode::Normal)?,
         Some(cache),
         Some(bridge_events_dir()),
     )?);
     spawn_forwarder(&shell);
+    attach_shared(&shell);
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| err.to_string())?;
     let addr = listener.local_addr().map_err(|err| err.to_string())?;
     eprintln!("bridge: listening on {addr}");
     let _ = io::stderr().flush();
     serve(shell, listener, Arc::new(AtomicBool::new(false)))
+}
+
+/// The bridge's `qn-shared` thread: the settings view goes to its one shell,
+/// which it holds weakly.
+fn attach_shared(shell: &Arc<Shell>) {
+    let weak = Arc::downgrade(shell);
+    spawn_shared_forwarder(&shell.shared, move || {
+        weak.upgrade().map(|shell| vec![shell])
+    });
 }
 
 /// Browser tests save events here, never into the user's Documents folder:
@@ -493,6 +508,12 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             Ok(Value::Null)
         }
         "engine_info" => Ok(Value::String(shell.engine_info().to_owned())),
+        // One client, which stands for the main window.
+        "config_command" => {
+            let view =
+                crate::commands::config::run(&shell.shared, MAIN_WINDOW, argument(args, "cmd")?)?;
+            serde_json::to_value(view).map_err(|err| err.to_string())
+        }
         "inspect_channel" => {
             let nslc: String = argument(args, "nslc")?;
             let t0: Option<f64> = optional(args, "t0")?;
@@ -560,6 +581,8 @@ mod tests {
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
+    use crate::notice::tests::smoke_shared;
+
     struct Server {
         stop: Arc<AtomicBool>,
         addr: SocketAddr,
@@ -619,7 +642,7 @@ mod tests {
 
     #[test]
     fn monitor_commands_reach_the_engine_and_replays_are_allowed() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let cmd = |value: Value| dispatch(&shell, "monitor_command", &json!({ "cmd": value }));
         assert_eq!(cmd(json!({"type": "monitor_start"})), Ok(Value::Null));
         assert_eq!(cmd(json!({"type": "monitor_stop"})), Ok(Value::Null));
@@ -641,7 +664,8 @@ mod tests {
 
     #[test]
     fn websocket_speaks_the_tauri_command_protocol() {
-        let shell = Arc::new(Shell::start(Mode::Smoke, None, None).expect("shell starts"));
+        let shell =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -693,6 +717,134 @@ mod tests {
         crate::notice::publish_notice(&shell, notice.clone());
         let value: Value = serde_json::from_str(&text_of(read_message(&mut socket))).unwrap();
         assert_eq!(value, json!({"notice": notice}));
+
+        let _ = socket.close(None);
+        drop(socket);
+        drop(server);
+        shell.shutdown();
+    }
+
+    /// Reads until `done` accepts a text message, skipping frames and other
+    /// messages; returns the accepted one.
+    fn read_until(
+        socket: &mut WebSocket<TcpStream>,
+        mut done: impl FnMut(&Value) -> bool,
+    ) -> Value {
+        let started = Instant::now();
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timed out waiting for a message"
+            );
+            if let Message::Text(text) = read_message(socket) {
+                let value: Value = serde_json::from_str(text.as_str()).expect("json");
+                if done(&value) {
+                    return value;
+                }
+            }
+        }
+    }
+
+    fn is_config_notice(value: &Value, revision: u64) -> bool {
+        value["notice"]["type"] == json!("config")
+            && value["notice"]["config"]["revision"] == json!(revision)
+    }
+
+    #[test]
+    fn config_command_round_trips_over_the_websocket() {
+        let shell =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
+        attach_shared(&shell);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(&shell);
+        let flag = Arc::clone(&stop);
+        let join = thread::spawn(move || serve(shared, listener, flag));
+        let server = Server {
+            stop,
+            addr,
+            join: Some(join),
+        };
+        let mut socket = dial(addr);
+        socket
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        // A client that attaches gets the retained settings view.
+        let first = read_until(&mut socket, |v| is_config_notice(v, 0));
+        assert_eq!(first["notice"]["config"]["map"]["show_labels"], json!(true));
+
+        // `set` replies with the new view and announces it as a notice.
+        socket
+            .send(Message::text(
+                json!({
+                    "id": 7,
+                    "cmd": "config_command",
+                    "args": {"cmd": {"type": "set", "section": "map", "patch": {"show_labels": false}}},
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let mut reply = None;
+        let mut notice = None;
+        while reply.is_none() || notice.is_none() {
+            let value = read_until(&mut socket, |v| {
+                v["reply"] == json!(7) || is_config_notice(v, 1)
+            });
+            if value["reply"] == json!(7) {
+                reply = Some(value);
+            } else {
+                notice = Some(value);
+            }
+        }
+        let reply = reply.expect("reply");
+        assert!(reply.get("err").is_none(), "{reply}");
+        assert_eq!(reply["ok"]["revision"], json!(1));
+        assert_eq!(reply["ok"]["map"]["show_labels"], json!(false));
+        let notice = notice.expect("notice");
+        assert_eq!(notice["notice"]["config"], reply["ok"]);
+
+        // The bridge client is the main window: it may read and write the
+        // workspace. Refusals come back as errors.
+        socket
+            .send(Message::text(
+                json!({
+                    "id": 8,
+                    "cmd": "config_command",
+                    "args": {"cmd": {"type": "set", "section": "workspace", "patch": {"live_span_s": 120}}},
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let value = read_until(&mut socket, |v| v["reply"] == json!(8));
+        assert_eq!(value["ok"]["revision"], json!(2));
+        socket
+            .send(Message::text(
+                r#"{"id":9,"cmd":"config_command","args":{"cmd":{"type":"get","include":["workspace"]}}}"#,
+            ))
+            .unwrap();
+        let value = read_until(&mut socket, |v| v["reply"] == json!(9));
+        assert_eq!(value["ok"]["workspace"]["live_span_s"], json!(120));
+        socket
+            .send(Message::text(
+                r#"{"id":10,"cmd":"config_command","args":{"cmd":{"type":"set","section":"sources","patch":{}}}}"#,
+            ))
+            .unwrap();
+        let value = read_until(&mut socket, |v| v["reply"] == json!(10));
+        let err = value["err"].as_str().expect("err string");
+        assert!(err.contains("source_upsert"), "{err}");
+        socket
+            .send(Message::text(
+                r#"{"id":11,"cmd":"config_command","args":{}}"#,
+            ))
+            .unwrap();
+        let value = read_until(&mut socket, |v| v["reply"] == json!(11));
+        assert!(
+            value["err"].as_str().is_some_and(|e| e.contains("missing")),
+            "{value}"
+        );
 
         let _ = socket.close(None);
         drop(socket);

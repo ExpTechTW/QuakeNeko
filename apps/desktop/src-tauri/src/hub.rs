@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use qn_engine::{
-    DataSourceConfig, EngineCommand, HistoryFallbackSource, HistoryFetchTarget, SourceProtocol,
+    DataSourceConfig, EngineCommand, HistoryFallbackSource, HistoryFetchTarget, SharedState,
+    SourceProtocol,
 };
 
 use crate::intents::MonitorCommand;
 use crate::lock;
 use crate::modes::Mode;
-use crate::notice::{HELICORDER_VIEWPORT, spawn_forwarder};
+use crate::notice::{HELICORDER_VIEWPORT, publish_config, spawn_forwarder, spawn_shared_forwarder};
 use crate::shell::Shell;
 
 /// Manages the live streaming shell (`main` window) alongside any number of
@@ -20,6 +21,8 @@ use crate::shell::Shell;
 /// monitoring stays running in the background while analyzing files.
 pub(crate) struct ShellHub {
     pub(crate) live: Arc<Shell>,
+    /// The store, settings and clock every shell shares: the live shell's.
+    pub(crate) shared: Arc<SharedState>,
     files: Mutex<HashMap<String, Arc<Shell>>>,
     /// Maps each standalone helicorder window label (`helicorder-<n>`) to its
     /// backing owner window label (`main` or `manual-<m>`).
@@ -35,14 +38,19 @@ pub(crate) struct ShellHub {
 }
 
 impl ShellHub {
+    /// The hub around `live`, whose shared state every manual shell gets too.
+    /// Starts the `qn-shared` thread, which publishes the settings view into
+    /// every shell, now and after each change.
     pub(crate) fn new(
         live: Arc<Shell>,
         data_dir: Option<PathBuf>,
         app_data_dir: Option<PathBuf>,
         events_dir: Option<PathBuf>,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        let shared = Arc::clone(&live.shared);
+        let hub = Arc::new(Self {
             live,
+            shared,
             files: Mutex::new(HashMap::new()),
             heli_parents: Mutex::new(HashMap::new()),
             data_dir,
@@ -51,7 +59,17 @@ impl ShellHub {
             next_file: AtomicU64::new(1),
             next_heli: AtomicU64::new(1),
             next_analysis: AtomicU64::new(1),
-        }
+        });
+        let weak = Arc::downgrade(&hub);
+        spawn_shared_forwarder(&hub.shared, move || weak.upgrade().map(|hub| hub.shells()));
+        hub
+    }
+
+    /// The live shell and every manual one.
+    pub(crate) fn shells(&self) -> Vec<Arc<Shell>> {
+        let mut shells = vec![Arc::clone(&self.live)];
+        shells.extend(lock(&self.files).values().cloned());
+        shells
     }
 
     fn responses_storage_dir(&self) -> Result<PathBuf, String> {
@@ -152,8 +170,7 @@ impl ShellHub {
     /// The live shell, for a command from window `caller` that changes
     /// app-wide state: sources, the auto monitor, the NTP server. These reach
     /// the live engine whichever window sends them (STATE.md D1-D3); a manual
-    /// window's engine is offline and has no clock. `caller` must still be a
-    /// known window.
+    /// window's engine is offline. `caller` must still be a known window.
     fn live_for(&self, caller: &str) -> Result<Arc<Shell>, String> {
         let _ = self.shell_for(caller)?;
         Ok(self.live())
@@ -190,11 +207,15 @@ impl ShellHub {
         let label = format!("manual-{seq}");
         let shell = Arc::new(Shell::start(
             Mode::Manual,
+            Arc::clone(&self.shared),
             self.data_dir.clone(),
             self.events_dir.clone(),
         )?);
         spawn_forwarder(&shell);
+        // Listed first, so a change from now on reaches it through the
+        // `qn-shared` thread; then the current view, for its page.
         lock(&self.files).insert(label.clone(), Arc::clone(&shell));
+        publish_config(std::slice::from_ref(&shell));
         Ok((label, shell))
     }
 
@@ -247,6 +268,7 @@ impl ShellHub {
             shell.shutdown();
         }
         self.live.shutdown();
+        self.shared.stop_clock();
     }
 }
 
@@ -260,16 +282,20 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use qn_core::Nslc;
-    use qn_engine::{LinkPhase, MonitorSettings};
+    use qn_engine::config::ViewPart;
+    use qn_engine::{ClockSpec, ConfigCommand, ConfigStore, LinkPhase, MonitorSettings, Store};
     use qn_net::NetClock;
     use serde_json::{Value, json};
+    use std::sync::mpsc;
 
-    use crate::notice::ntp_json;
-    use crate::notice::tests::{NtpProbe, shell_with};
+    use crate::commands::config::run;
+    use crate::notice::tests::{NtpProbe, page_channel, shell_on, shell_with, smoke_shared};
+    use crate::notice::{config_notice, ntp_json, publish_notice};
 
     #[test]
     fn shell_hub_isolates_live_and_file_windows() {
-        let live = Arc::new(Shell::start(Mode::Smoke, None, None).expect("live starts"));
+        let live =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
         let hub = ShellHub::new(live, None, None, None);
         assert!(Arc::ptr_eq(&hub.shell_for("main").unwrap(), &hub.live));
         assert!(hub.shell_for("manual-99").is_err());
@@ -417,11 +443,11 @@ mod tests {
             station_queries.load(Ordering::SeqCst) > before
         });
 
-        // NTP: the live clock switches; the manual shell has none.
+        // NTP: the live clock switches, and the manual shell reads that clock.
         hub.set_ntp_server(&from, &second.addr)
             .expect("set_ntp_server");
         assert_eq!(clock.status().server, second.addr);
-        assert_eq!(ntp_json(&manual)["server"], json!(""));
+        assert_eq!(ntp_json(&manual)["server"], json!(second.addr));
 
         // Disconnect.
         hub.disconnect(&from).expect("disconnect");
@@ -439,6 +465,239 @@ mod tests {
             "a monitor command reached the manual engine"
         );
 
+        hub.shutdown_all();
+    }
+
+    fn set(section: &str, patch: Value) -> ConfigCommand {
+        ConfigCommand::Set {
+            section: section.into(),
+            patch: patch.as_object().cloned().expect("patch object"),
+        }
+    }
+
+    fn smoke_hub() -> Arc<ShellHub> {
+        let live =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
+        ShellHub::new(live, None, None, None)
+    }
+
+    /// The revisions of the `config` notices a page gets, until the one with
+    /// `revision`, which is returned.
+    fn config_until(rx: &mpsc::Receiver<Value>, revision: u64) -> (Value, Vec<u64>) {
+        let mut seen = Vec::new();
+        loop {
+            let notice = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("no config notice with revision {revision}"));
+            if notice["type"] != json!("config") {
+                continue;
+            }
+            let got = notice["config"]["revision"].as_u64().expect("revision");
+            seen.push(got);
+            if got == revision {
+                return (notice["config"].clone(), seen);
+            }
+            assert!(got < revision, "revision {got} came before {revision}");
+        }
+    }
+
+    fn retained_revision(shell: &Shell) -> Option<u64> {
+        lock(&shell.config_notice)
+            .as_ref()
+            .and_then(|notice| notice["config"]["revision"].as_u64())
+    }
+
+    #[test]
+    fn config_notice_reaches_live_and_file_windows() {
+        let hub = smoke_hub();
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        assert!(Arc::ptr_eq(&hub.live.shared, &file.shared));
+        let (main_page, main_rx) = page_channel();
+        let (file_page, file_rx) = page_channel();
+        hub.live
+            .subscribe_events("main", main_page)
+            .expect("main subscribes");
+        file.subscribe_events(&label, file_page)
+            .expect("manual subscribes");
+
+        // A change from the manual window reaches both windows, and so does
+        // one from main.
+        let view = run(
+            &hub.shared,
+            &label,
+            set("map", json!({"show_labels": false})),
+        )
+        .expect("set map");
+        assert!(!view.map.show_labels);
+        for rx in [&main_rx, &file_rx] {
+            let (config, _) = config_until(rx, view.revision);
+            assert_eq!(config["map"]["show_labels"], json!(false));
+            assert!(config.get("workspace").is_none(), "{config}");
+        }
+        let view = run(
+            &hub.shared,
+            "main",
+            set("display", json!({"pick_display": "current"})),
+        )
+        .expect("set display");
+        for rx in [&main_rx, &file_rx] {
+            let (config, _) = config_until(rx, view.revision);
+            assert_eq!(config["display"]["pick_display"], json!("current"));
+        }
+
+        // A workspace-only commit and emptying the caches send no notice;
+        // the next settings change does.
+        let workspace = run(
+            &hub.shared,
+            "main",
+            set("workspace", json!({"live_span_s": 120})),
+        )
+        .expect("set workspace");
+        let cleared = run(&hub.shared, "main", ConfigCommand::ClearCaches).expect("clear caches");
+        assert_eq!(cleared.revision, workspace.revision + 1);
+        let view = run(
+            &hub.shared,
+            "main",
+            ConfigCommand::ChannelPrefsSet {
+                nslc: "tw.nacb..bhz".into(),
+                spectro_db: None,
+                spectro_window_s: Some(Some(4.0)),
+            },
+        )
+        .expect("channel prefs");
+        for rx in [&main_rx, &file_rx] {
+            let (config, seen) = config_until(rx, view.revision);
+            assert_eq!(
+                config["channel_prefs"]["TW.NACB.--.BHZ"]["spectro_window_s"],
+                json!(4.0)
+            );
+            assert!(!seen.contains(&workspace.revision), "{seen:?}");
+            assert!(!seen.contains(&cleared.revision), "{seen:?}");
+        }
+        assert_eq!(retained_revision(&hub.live), Some(view.revision));
+        assert_eq!(retained_revision(&file), Some(view.revision));
+        hub.shutdown_all();
+    }
+
+    #[test]
+    fn late_subscriber_gets_the_config() {
+        let hub = smoke_hub();
+        let first = hub.shared.config.view().expect("first view");
+        // The first view is retained before any page subscribes.
+        assert_eq!(retained_revision(&hub.live), Some(first.revision));
+
+        let view =
+            run(&hub.shared, "main", set("map", json!({"base": "terrain"}))).expect("set map");
+        wait_for("the live shell to retain the new view", || {
+            retained_revision(&hub.live) == Some(view.revision)
+        });
+        let (page, rx) = page_channel();
+        hub.live
+            .subscribe_events("main", page)
+            .expect("main subscribes");
+        let notice = rx.recv_timeout(Duration::from_secs(2)).expect("replay");
+        assert_eq!(notice["type"], json!("config"));
+        assert_eq!(notice["config"]["revision"], json!(view.revision));
+        assert_eq!(notice["config"]["map"]["base"], json!("terrain"));
+
+        // A manual window opened later holds the view before its page
+        // subscribes.
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        assert_eq!(retained_revision(&file), Some(view.revision));
+        let (page, rx) = page_channel();
+        file.subscribe_events(&label, page)
+            .expect("manual subscribes");
+        let notice = rx.recv_timeout(Duration::from_secs(2)).expect("replay");
+        assert_eq!(notice["type"], json!("config"));
+        assert_eq!(notice["config"]["map"]["base"], json!("terrain"));
+
+        // An older view, published late, never replaces the retained one.
+        publish_notice(&file, config_notice(&first));
+        assert_eq!(retained_revision(&file), Some(view.revision));
+        hub.shutdown_all();
+    }
+
+    #[test]
+    fn manual_shell_reports_the_shared_ntp_server() {
+        let first = NtpProbe::spawn();
+        let second = NtpProbe::spawn();
+        // The one clock starts on the stored `time.ntp_server`.
+        let store = Store::in_memory().expect("store");
+        ConfigStore::new(store.clone())
+            .apply(set("time", json!({"ntp_server": first.addr})))
+            .expect("set time");
+        let shared = SharedState::new(
+            store,
+            ClockSpec::Ntp {
+                host: None,
+                fallbacks: Vec::new(),
+            },
+        );
+        let live = Arc::new(shell_on(Mode::Normal, shared));
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, None, None);
+        let (from, manual) = hub.create_manual_shell().expect("manual starts");
+
+        // D14: the manual engine reads the shared NTP clock, not the system one.
+        assert_eq!(ntp_json(&manual)["server"], json!(first.addr));
+        wait_for("the shared clock to sync", || {
+            ntp_json(&manual)["synced"] == json!(true)
+        });
+        assert_eq!(ntp_json(&manual), ntp_json(&hub.live));
+
+        // D3, display: a server set from the manual window shows in both.
+        hub.set_ntp_server(&from, &second.addr)
+            .expect("set_ntp_server");
+        assert_eq!(ntp_json(&manual)["server"], json!(second.addr));
+        assert_eq!(ntp_json(&hub.live)["server"], json!(second.addr));
+
+        // Closing the manual window leaves the clock running; quitting stops it.
+        hub.remove_file_shell(&from);
+        assert!(hub.shared.set_ntp_server(&first.addr));
+        hub.shutdown_all();
+        assert!(!hub.shared.set_ntp_server(&second.addr));
+    }
+
+    #[test]
+    fn set_workspace_only_from_main() {
+        let hub = smoke_hub();
+        let (label, _file) = hub.create_manual_shell().expect("manual starts");
+        let (heli, _owner) = hub.register_helicorder("main").expect("helicorder");
+        let patch = json!({"live_span_s": 120});
+        let before = hub.shared.config.view().expect("view").revision;
+        for caller in [label.as_str(), heli.as_str()] {
+            let err = run(&hub.shared, caller, set("workspace", patch.clone()))
+                .expect_err("only main writes the workspace");
+            assert!(err.contains("main window"), "{err}");
+        }
+        assert_eq!(hub.shared.config.view().expect("view").revision, before);
+
+        let view = run(&hub.shared, "main", set("workspace", patch)).expect("main writes");
+        assert_eq!(view.revision, before + 1);
+        let got = run(
+            &hub.shared,
+            "main",
+            ConfigCommand::Get {
+                include: vec![ViewPart::Workspace],
+            },
+        )
+        .expect("get");
+        assert_eq!(got.workspace.expect("workspace")["live_span_s"], json!(120));
+
+        // Other sections may be set from any window; the source commands
+        // come later (P9).
+        let view = run(
+            &hub.shared,
+            &label,
+            set("stations", json!({"picker_mode": "list"})),
+        )
+        .expect("set stations");
+        assert_eq!(
+            serde_json::to_value(&view.stations).expect("json")["picker_mode"],
+            json!("list")
+        );
+        let err = run(&hub.shared, "main", ConfigCommand::SourcesApply).expect_err("P9");
+        assert!(err.contains("sources_apply"), "{err}");
         hub.shutdown_all();
     }
 }

@@ -1,6 +1,7 @@
 //! The engine's public API types: config, commands, events and views.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use qn_core::{Epoch, Nslc, Phase, Polarity, Station};
@@ -14,6 +15,7 @@ use crate::monitor::{
     MonitorView,
 };
 use crate::saved::{ExportFormat, SavedEventsView};
+use crate::shared::SharedState;
 use crate::sources::{DataSourceConfig, SourceConfig, SourceProtocol, SourceStatusView};
 use crate::store::{FetchLimits, VisibleWindow};
 use crate::viewport::ViewportSpec;
@@ -64,6 +66,10 @@ pub struct EngineConfig {
     /// watch and a cancel lands while stations are still being read.
     #[doc(hidden)]
     pub step_delay: Duration,
+    /// The process's one store, settings and clock (docs/STATE.md 3.2). The
+    /// desktop shell gives every engine the same one. `None` in engine tests
+    /// that do not need it.
+    pub shared: Option<Arc<SharedState>>,
 }
 
 impl Default for EngineConfig {
@@ -89,6 +95,7 @@ impl Default for EngineConfig {
             auto_build_tables3d: false,
             job_delay: Duration::ZERO,
             step_delay: Duration::ZERO,
+            shared: None,
         }
     }
 }

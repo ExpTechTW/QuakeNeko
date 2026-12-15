@@ -1,7 +1,10 @@
 import { Channel, invoke } from "@tauri-apps/api/core"
 
+import type { KeyCombo } from "../state/keybindings.ts"
+import type { SpectroDbRange, SpectroPalette } from "../wave/spectro.ts"
 import type { Frame } from "./frame.ts"
-import { nslcKey, stationKey } from "./nslc.ts"
+import { nslcKey, normLoc, stationKey, toNslc } from "./nslc.ts"
+import { defaultSources, historySourcesOf } from "./sources.ts"
 import type {
   DataSourceConfig,
   HistorySourceOption,
@@ -655,6 +658,268 @@ export type EngineNotice =
   | { type: "sources"; sources: SourceStatusView[] }
   /** Stations & channels flagged by basic waveform QC. */
   | { type: "station_qc"; issues: StationQcIssue[]; channels?: ChannelQcIssue[] }
+  /**
+   * The app-wide settings, retained: every window gets the latest at
+   * subscribe and again after each change (docs/STATE.md 3.5).
+   */
+  | { type: "config"; config: ConfigView }
+
+/** A section of the settings store (docs/SETTINGS_FORMAT.md, section 4). */
+export type SectionName =
+  | "general"
+  | "time"
+  | "sources"
+  | "subscriptions"
+  | "stations"
+  | "monitor"
+  | "locate"
+  | "display"
+  | "channel_prefs"
+  | "map"
+  | "keybindings"
+  | "workspace"
+  | "window"
+  | "responses"
+
+/** The sections `set` may change. The others have their own writers. */
+export type SetSection =
+  | "general"
+  | "time"
+  | "stations"
+  | "locate"
+  | "display"
+  | "map"
+  | "keybindings"
+  | "workspace"
+
+/** App-wide appearance and shell behaviour (format 4.1). */
+export interface GeneralSettings {
+  locale: "zh-TW" | "zh-CN" | "en" | "ja"
+  timezone: "taipei" | "utc"
+  theme: "system" | "light" | "dark"
+  run_in_background: boolean
+  /** Applies at the next launch. */
+  hardware_acceleration: boolean
+}
+
+/** A configured source as the store keeps it: `streams` are NSLC strings. */
+export interface ConfigSource extends DataSourceConfig {
+  streams: string[]
+}
+
+/** Waveform and spectrogram display (format 4.8). */
+export interface DisplaySettings {
+  pick_display: "current" | "all"
+  /** `null` fits the rows to the view. */
+  row_height_px: number | null
+  startup_span_s: number
+  spectro_palette: SpectroPalette
+  spectro_db: SpectroDbRange
+  spectro_window_s: number
+}
+
+/** One channel's overrides of the display settings (format 4.9). */
+export interface ChannelPrefs {
+  spectro_db?: SpectroDbRange
+  spectro_window_s?: number
+}
+
+/** The base map and its layers (format 4.10). */
+export interface MapSettings {
+  base: "standard" | "terrain" | "streets"
+  show_catalog: boolean
+  show_labels: boolean
+  show_circles: boolean
+}
+
+/** What every window sees of the settings (docs/STATE.md 3.5). */
+export interface ConfigView {
+  /** The store's revision; a mirror drops an older view. */
+  revision: number
+  /** Per section; a mirror replaces only the sections that changed. */
+  section_revisions: Partial<Record<SectionName, number>>
+  /** Not imported from localStorage yet. */
+  legacy_pending: SectionName[]
+  /** Written by a newer build: shown with defaults, never written. */
+  read_only_sections: SectionName[]
+  general: GeneralSettings
+  /** `null` is the built-in server. */
+  time: { ntp_server: string | null }
+  /** The configured sources, in priority order. */
+  sources: ConfigSource[]
+  /** Sources that cannot be deleted. */
+  builtin_ids: string[]
+  /** The enabled sources differ from the ones last applied. */
+  needs_apply: boolean
+  history_sources: HistorySourceOption[]
+  subscriptions: { pinned: string[]; unpinned: string[] }
+  stations: {
+    history_selection: string[]
+    picker_mode: "map" | "list"
+    favourites: string[]
+  }
+  /** What the engine accepted. */
+  monitor: MonitorSettings
+  locate: { method: string; model: string; station_terms: boolean }
+  display: DisplaySettings
+  /** Keyed by NSLC, upper-case, with an empty location as `--`. */
+  channel_prefs: Record<string, ChannelPrefs>
+  map: MapSettings
+  keybindings: { overrides: Record<string, KeyCombo> }
+  /** Only in the reply to `get` with `include: ["workspace"]`. */
+  workspace?: Record<string, unknown>
+  /** The ranges the engine accepts, `[min, max]`. */
+  limits: {
+    monitor: {
+      step_s: [number, number]
+      window_s: [number, number]
+      notify_magnitude: [number, number]
+    }
+  }
+}
+
+/**
+ * `config_command{cmd}`. The reply is the new view; every window, the
+ * caller included, also gets it as a `config` notice. Only the main window
+ * may `set` the workspace. The source commands come later (docs/STATE.md P9).
+ */
+export type ConfigCommand =
+  | { type: "get"; include?: "workspace"[] }
+  /** The first import of each section wins (docs/STATE.md 3.4). */
+  | {
+      type: "import_legacy"
+      sections: { section: SectionName; data: Record<string, unknown> }[]
+    }
+  /** Merged shallowly into the section, then validated. */
+  | { type: "set"; section: SetSection; patch: Record<string, unknown> }
+  /** A value sets an override, `null` clears it, a missing field keeps it. */
+  | {
+      type: "channel_prefs_set"
+      nslc: string
+      spectro_db?: SpectroDbRange | null
+      spectro_window_s?: number | null
+    }
+  /** Empties the caches; the settings stay. */
+  | { type: "clear_caches" }
+
+/** Sections the page imports once from localStorage. */
+const LEGACY_SECTIONS: readonly SectionName[] = [
+  "general",
+  "time",
+  "sources",
+  "subscriptions",
+  "stations",
+  "monitor",
+  "locate",
+  "display",
+  "channel_prefs",
+  "map",
+  "keybindings",
+  "workspace",
+]
+
+const SET_SECTIONS: ReadonlySet<string> = new Set<SetSection>([
+  "general",
+  "time",
+  "stations",
+  "locate",
+  "display",
+  "map",
+  "keybindings",
+  "workspace",
+])
+
+/**
+ * The view of a new store: the data of `defaults-v1.json`
+ * (`crates/qn-engine/tests/fixtures/settings`), nothing imported yet.
+ */
+export function defaultConfigView(): ConfigView {
+  const sources = defaultSources().map((source) => ({
+    ...source,
+    streams: [],
+  }))
+  return {
+    revision: 0,
+    section_revisions: {},
+    legacy_pending: [...LEGACY_SECTIONS],
+    read_only_sections: [],
+    general: {
+      locale: "zh-TW",
+      timezone: "taipei",
+      theme: "system",
+      run_in_background: true,
+      hardware_acceleration: true,
+    },
+    time: { ntp_server: null },
+    sources,
+    builtin_ids: sources.map((source) => source.id),
+    needs_apply: false,
+    history_sources: historySourcesOf(sources),
+    subscriptions: { pinned: [], unpinned: [] },
+    stations: { history_selection: [], picker_mode: "map", favourites: [] },
+    monitor: { ...DEFAULT_MONITOR_SETTINGS, exclude: [] },
+    locate: { method: "phasenet", model: "taiwan_h14_1d", station_terms: true },
+    display: {
+      pick_display: "all",
+      row_height_px: null,
+      startup_span_s: 600,
+      spectro_palette: "inferno",
+      spectro_db: { mode: "auto", min: 0, max: 100 },
+      spectro_window_s: 5,
+    },
+    channel_prefs: {},
+    map: {
+      base: "standard",
+      show_catalog: true,
+      show_labels: true,
+      show_circles: true,
+    },
+    keybindings: { overrides: {} },
+    limits: {
+      monitor: {
+        step_s: [1, 600],
+        window_s: [30, 3600],
+        notify_magnitude: [-5, 10],
+      },
+    },
+  }
+}
+
+/** An NSLC as the store keys it: upper-case, an empty location as `--`. */
+function storedNslc(raw: string): string | null {
+  const nslc = toNslc(raw.trim())
+  if (!nslc) {
+    return null
+  }
+  const loc = normLoc(nslc.loc)
+  return [nslc.net, nslc.sta, loc === "" ? "--" : loc, nslc.cha]
+    .map((part) => part.trim().toUpperCase())
+    .join(".")
+}
+
+/** `view` with one section replaced by imported `data`, over its defaults. */
+function withImported(
+  view: ConfigView,
+  section: Exclude<SectionName, "workspace" | "window" | "responses">,
+  data: Record<string, unknown>
+): ConfigView {
+  const defaults = defaultConfigView()
+  switch (section) {
+    case "sources": {
+      const sources = Array.isArray(data.sources)
+        ? (data.sources as ConfigSource[])
+        : defaults.sources
+      return { ...view, sources, history_sources: historySourcesOf(sources) }
+    }
+    case "channel_prefs":
+      return {
+        ...view,
+        channel_prefs: (data.channels ?? {}) as Record<string, ChannelPrefs>,
+      }
+    default:
+      return { ...view, [section]: { ...defaults[section], ...data } }
+  }
+}
 
 /**
  * The auto monitor's settings (docs/DESIGN.md, "Auto monitor"). The page
@@ -1172,10 +1437,16 @@ export interface EngineClient {
   ): Promise<void>
   pickMseedFiles(append?: boolean): Promise<number>
   importMseedPaths(paths: string[], append?: boolean): Promise<number>
+  /** `config_command`: read or change the app-wide settings. */
+  config(cmd: ConfigCommand): Promise<ConfigView>
 }
 
 /** Tauri commands. Each one forwards to `qn-engine`. */
 export class TauriEngine implements EngineClient {
+  config(cmd: ConfigCommand): Promise<ConfigView> {
+    return invoke("config_command", { cmd })
+  }
+
   setViewport(spec: ViewportSpec): Promise<void> {
     return invoke("set_viewport", { spec })
   }
@@ -1481,6 +1752,7 @@ export class MockEngine implements EngineClient {
   readonly connectedSources: DataSourceConfig[][] = []
   readonly testedSources: DataSourceConfig[] = []
   readonly mseedImports: { paths: string[]; append: boolean }[] = []
+  readonly configCommands: ConfigCommand[] = []
   rejectNtp = false
   connected = false
   quitRequested = false
@@ -1491,6 +1763,9 @@ export class MockEngine implements EngineClient {
   private eventHandlers: ((event: EngineNotice) => void)[] = []
   private lastFrame: ArrayBuffer | null = null
   private notices: EngineNotice[] = []
+  /** The in-memory settings store behind `config()`. */
+  private configView: ConfigView = defaultConfigView()
+  private configWorkspace: Record<string, unknown> = {}
   /**
    * Event-level fields of the workspace events, so a non-current event keeps
    * its origin, magnitudes and flags while another one is current. Filled from
@@ -1504,6 +1779,110 @@ export class MockEngine implements EngineClient {
   setViewport(spec: ViewportSpec): Promise<void> {
     this.viewports.set(spec.id, spec)
     return Promise.resolve()
+  }
+
+  /**
+   * The settings store in memory. A change bumps the revision and is
+   * echoed as a `config` notice, except one to the workspace only, as the
+   * engine does. Values are not validated.
+   */
+  config(cmd: ConfigCommand): Promise<ConfigView> {
+    this.configCommands.push(cmd)
+    const view = this.configView
+    switch (cmd.type) {
+      case "get":
+        return Promise.resolve(
+          cmd.include?.includes("workspace")
+            ? { ...view, workspace: { ...this.configWorkspace } }
+            : view
+        )
+      case "clear_caches":
+        return Promise.resolve(view)
+      case "set": {
+        if (!SET_SECTIONS.has(cmd.section)) {
+          return Promise.reject(
+            new Error(`section "${cmd.section}" cannot be changed with set`)
+          )
+        }
+        if (cmd.section === "workspace") {
+          this.configWorkspace = { ...this.configWorkspace, ...cmd.patch }
+          return Promise.resolve(this.commitConfig(view, ["workspace"]))
+        }
+        const next: ConfigView = {
+          ...view,
+          [cmd.section]: { ...view[cmd.section], ...cmd.patch },
+        }
+        return Promise.resolve(this.commitConfig(next, [cmd.section]))
+      }
+      case "channel_prefs_set": {
+        const key = storedNslc(cmd.nslc)
+        if (!key) {
+          return Promise.reject(new Error(`${cmd.nslc} is not NET.STA.LOC.CHA`))
+        }
+        const old = view.channel_prefs[key] ?? {}
+        const spectroDb =
+          cmd.spectro_db === undefined ? old.spectro_db : cmd.spectro_db
+        const windowS =
+          cmd.spectro_window_s === undefined
+            ? old.spectro_window_s
+            : cmd.spectro_window_s
+        const entry: ChannelPrefs = {}
+        if (spectroDb) {
+          entry.spectro_db = spectroDb
+        }
+        if (typeof windowS === "number") {
+          entry.spectro_window_s = windowS
+        }
+        const channels = Object.fromEntries(
+          Object.entries(view.channel_prefs).filter(([nslc]) => nslc !== key)
+        )
+        if (Object.keys(entry).length > 0) {
+          channels[key] = entry
+        }
+        return Promise.resolve(
+          this.commitConfig({ ...view, channel_prefs: channels }, [
+            "channel_prefs",
+          ])
+        )
+      }
+      case "import_legacy": {
+        const imported: SectionName[] = []
+        let next = view
+        for (const { section, data } of cmd.sections) {
+          if (!next.legacy_pending.includes(section)) {
+            continue
+          }
+          if (section === "workspace") {
+            this.configWorkspace = { ...data }
+          } else if (section !== "window" && section !== "responses") {
+            next = withImported(next, section, data)
+          }
+          next = {
+            ...next,
+            legacy_pending: next.legacy_pending.filter((s) => s !== section),
+          }
+          imported.push(section)
+        }
+        return Promise.resolve(
+          imported.length > 0 ? this.commitConfig(next, imported) : view
+        )
+      }
+    }
+  }
+
+  /** Store `next` under a new revision and echo it unless only the workspace changed. */
+  private commitConfig(next: ConfigView, sections: SectionName[]): ConfigView {
+    const revision = this.configView.revision + 1
+    const sectionRevisions = { ...next.section_revisions }
+    for (const section of sections) {
+      sectionRevisions[section] = revision
+    }
+    const view = { ...next, revision, section_revisions: sectionRevisions }
+    this.configView = view
+    if (sections.some((s) => s !== "workspace" && s !== "window")) {
+      this.pushEvent({ type: "config", config: view })
+    }
+    return view
   }
 
   setHelicorder(spec: HelicorderSpec): Promise<void> {

@@ -1,5 +1,6 @@
 //! Thin Tauri shell. Commands forward to [`qn_engine`]; the frontend only displays.
 
+use std::path::Path;
 #[cfg(feature = "bridge")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use qn_engine::EngineCommand;
+use qn_engine::{ClockSpec, EngineCommand, SharedState};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -17,7 +18,7 @@ use crate::checks::realcheck::arm_realcheck;
 use crate::checks::record::arm_record;
 use crate::checks::smoke::arm_smoke_timeout;
 use crate::hub::ShellHub;
-use crate::modes::{Mode, mode_from_env};
+use crate::modes::{Mode, bridge_override, mode_from_env};
 use crate::notice::spawn_forwarder;
 use crate::paths::{events_dir, resolve_log_dir};
 use crate::shell::Shell;
@@ -50,6 +51,80 @@ pub(crate) static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The one clock of this process: the system clock in smoke mode (no
+/// network), else NTP with `time.ntp_server` or the built-in server. A
+/// browser run over the bridge may point it elsewhere with `QN_NTP_SERVER`.
+pub(crate) fn clock_spec(mode: Mode) -> ClockSpec {
+    match mode {
+        Mode::Smoke | Mode::Manual => ClockSpec::System,
+        Mode::Normal | Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck => {
+            ClockSpec::ntp(bridge_override("QN_NTP_SERVER"))
+        }
+    }
+}
+
+/// Where the settings store lives (docs/STATE.md 3.3): `quakeneko.db` in
+/// the app data directory for the windowed app; `None` (in memory) for the
+/// check modes, which never touch the user's files, and when there is no
+/// app data directory.
+pub(crate) fn store_dir(mode: Mode, app_data_dir: Option<&Path>) -> Option<&Path> {
+    match mode {
+        Mode::Normal => app_data_dir,
+        Mode::Smoke | Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck | Mode::Manual => None,
+    }
+}
+
+/// A shared state over a private in-memory store, for the bridge.
+#[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
+pub(crate) fn memory_shared(mode: Mode) -> Result<Arc<SharedState>, String> {
+    SharedState::in_memory(clock_spec(mode)).map_err(|err| format!("settings store: {err}"))
+}
+
+/// The process's one [`SharedState`], built once in setup. A store that
+/// cannot be opened leaves the app running on an in-memory one, with a
+/// warning.
+pub(crate) fn open_shared_state(
+    mode: Mode,
+    app_data_dir: Option<&Path>,
+) -> Result<Arc<SharedState>, String> {
+    open_shared_state_with(mode, app_data_dir, clock_spec(mode))
+}
+
+/// [`open_shared_state`] with the clock given.
+fn open_shared_state_with(
+    mode: Mode,
+    app_data_dir: Option<&Path>,
+    clock: ClockSpec,
+) -> Result<Arc<SharedState>, String> {
+    let in_memory =
+        |clock| SharedState::in_memory(clock).map_err(|err| format!("settings store: {err}"));
+    let Some(dir) = store_dir(mode, app_data_dir) else {
+        return in_memory(clock);
+    };
+    match SharedState::open_store(dir) {
+        Ok(store) => {
+            let report = store.report();
+            if let Some(renamed) = &report.corrupt_renamed {
+                log::warn!(
+                    "settings: the store was damaged and moved to {}",
+                    renamed.display()
+                );
+            }
+            if store.is_read_only() {
+                log::warn!("settings: the store comes from a newer QuakeNeko and is read-only");
+            }
+            Ok(SharedState::new(store, clock))
+        }
+        Err(err) => {
+            log::warn!(
+                "settings: cannot open the store in {} ({err}); keeping settings in memory",
+                dir.display()
+            );
+            in_memory(clock)
+        }
+    }
 }
 
 fn shutdown_shell(app: &tauri::AppHandle) {
@@ -127,8 +202,10 @@ pub fn run() {
             let data_dir = app.path().app_cache_dir().ok();
             let app_data_dir = app.path().app_data_dir().ok();
             let events_dir = events_dir(app, mode);
+            let shared =
+                open_shared_state(mode, app_data_dir.as_deref()).map_err(std::io::Error::other)?;
             let live = Arc::new(
-                Shell::start(mode, data_dir.clone(), events_dir.clone())
+                Shell::start(mode, shared, data_dir.clone(), events_dir.clone())
                     .map_err(std::io::Error::other)?,
             );
             spawn_forwarder(&live);
@@ -173,12 +250,7 @@ pub fn run() {
                     );
                 }
             }
-            app.manage(Arc::new(ShellHub::new(
-                live,
-                data_dir,
-                app_data_dir,
-                events_dir,
-            )));
+            app.manage(ShellHub::new(live, data_dir, app_data_dir, events_dir));
             app.manage(audio::AudioEngine::new());
             let win_state = window_state::WindowStateStore::new(app.handle(), mode == Mode::Normal);
             let app_title = format!("QuakeNeko • {}", version::label(env!("CARGO_PKG_VERSION")));
@@ -284,6 +356,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::config::config_command,
             commands::engine::engine_info,
             commands::logs::frontend_log,
             commands::engine::quit,
@@ -361,4 +434,106 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use qn_engine::ConfigCommand;
+    use qn_net::FALLBACK_NTP;
+    use serde_json::json;
+
+    /// A fresh directory under the temp directory: tests never touch the
+    /// user's real app data.
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("qn-desktop-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    fn hide_labels() -> ConfigCommand {
+        ConfigCommand::Set {
+            section: "map".into(),
+            patch: json!({ "show_labels": false })
+                .as_object()
+                .cloned()
+                .expect("patch object"),
+        }
+    }
+
+    #[test]
+    fn store_opens_in_app_data_dir_and_check_modes_use_memory() {
+        let root = temp_root("store");
+
+        // The windowed app opens <app_data_dir>/quakeneko.db, creating the
+        // directory, and finds what it wrote after a restart.
+        let app_data = root.join("app data");
+        let db = app_data.join(qn_engine::STORE_FILENAME);
+        let shared = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
+            .expect("windowed store");
+        assert_eq!(shared.store.path(), Some(db.as_path()));
+        assert!(db.is_file());
+        shared.config.apply(hide_labels()).expect("write a setting");
+        drop(shared);
+        let again = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
+            .expect("reopened store");
+        assert!(!again.config.view().expect("view").map.show_labels);
+        drop(again);
+
+        // The check modes never touch the directory: their store is in memory.
+        let untouched = root.join("check modes");
+        for mode in [
+            Mode::Smoke,
+            Mode::Realcheck(30),
+            Mode::Record,
+            Mode::Eventcheck,
+        ] {
+            assert_eq!(store_dir(mode, Some(&untouched)), None, "{mode:?}");
+            let shared = open_shared_state_with(mode, Some(&untouched), ClockSpec::System)
+                .expect("check-mode store");
+            assert_eq!(shared.store.path(), None, "{mode:?}");
+            assert_eq!(shared.config.view().expect("view").revision, 0);
+        }
+        let smoke = open_shared_state(Mode::Smoke, Some(&untouched)).expect("smoke store");
+        assert_eq!(smoke.store.path(), None);
+        assert!(
+            !untouched.exists(),
+            "a check mode created {}",
+            untouched.display()
+        );
+
+        // Smoke mode stays off the network; the others run one NTP clock on
+        // `time.ntp_server` or the built-in server, with the fallback behind.
+        assert!(matches!(clock_spec(Mode::Smoke), ClockSpec::System));
+        assert_eq!(smoke.clock_status().server, "");
+        for mode in [
+            Mode::Normal,
+            Mode::Realcheck(30),
+            Mode::Record,
+            Mode::Eventcheck,
+        ] {
+            assert!(
+                matches!(
+                    clock_spec(mode),
+                    ClockSpec::Ntp { host: None, ref fallbacks } if fallbacks == &[FALLBACK_NTP]
+                ),
+                "{mode:?}"
+            );
+        }
+
+        // No app data directory, or one that cannot be created: the app
+        // still starts, on an in-memory store.
+        let none = open_shared_state_with(Mode::Normal, None, ClockSpec::System).expect("memory");
+        assert_eq!(none.store.path(), None);
+        let blocked = root.join("a file");
+        std::fs::write(&blocked, b"not a directory").expect("write a file");
+        let fallback = open_shared_state_with(Mode::Normal, Some(&blocked), ClockSpec::System)
+            .expect("memory");
+        assert_eq!(fallback.store.path(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

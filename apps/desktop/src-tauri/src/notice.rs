@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use qn_engine::{EngineEvent, LinkPhase};
+use qn_engine::{ConfigView, EngineEvent, LinkPhase, SharedState, StoreChange};
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
@@ -23,23 +23,15 @@ fn phase_name(phase: LinkPhase) -> &'static str {
     }
 }
 
+/// The shared clock's state, the same in every shell. The system clock of
+/// smoke mode reports `synced: false`, offset 0 and an empty server.
 pub(crate) fn ntp_json(shell: &Shell) -> Value {
-    let guard = lock(&shell.clock);
-    match guard.as_ref() {
-        Some(handle) => {
-            let status = handle.clock.status();
-            json!({
-                "synced": status.synced,
-                "offset_s": status.offset_s,
-                "server": status.server,
-            })
-        }
-        None => json!({
-            "synced": false,
-            "offset_s": 0.0,
-            "server": "",
-        }),
-    }
+    let status = shell.shared.clock_status();
+    json!({
+        "synced": status.synced,
+        "offset_s": status.offset_s,
+        "server": status.server,
+    })
 }
 
 pub(crate) fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
@@ -221,6 +213,7 @@ fn retained_slot<'a>(shell: &'a Shell, kind: &str) -> Option<&'a Mutex<Option<Va
         "status" => &shell.status_notice,
         "sources" => &shell.sources_notice,
         "catalog" => &shell.catalog_notice,
+        "config" => &shell.config_notice,
         "saved_events" => &shell.saved_notice,
         "monitor" => &shell.monitor_notice,
         "auto_events" => &shell.auto_events_notice,
@@ -270,6 +263,9 @@ pub(crate) fn publish_notice(shell: &Shell, notice: Value) {
         // Stored before the pages are read, under their lock, so a page that
         // subscribes meanwhile gets the notice either sent or replayed.
         let channels = lock(&shell.notices);
+        if kind == Some("config") && is_older_config(shell, &notice) {
+            return;
+        }
         let count = stores.len() + channels.len() + usize::from(output.is_some());
         let mut fan = FanOut::new(notice, count);
         for store in stores {
@@ -297,6 +293,94 @@ pub(crate) fn publish_notice(shell: &Shell, notice: Value) {
     if let Some(output) = output {
         let _sent = output.tx.send(OutputItem::Notice(fan.next()));
     }
+}
+
+/// A `config` notice's `config.revision`.
+fn config_revision(notice: &Value) -> Option<u64> {
+    notice.get("config")?.get("revision")?.as_u64()
+}
+
+/// Two threads may publish settings views into one shell at once (the
+/// `qn-shared` thread and a new window's first view). The retained one only
+/// moves forward: an older revision is dropped. The same one is sent again,
+/// so a replay reaches a client that attached late.
+fn is_older_config(shell: &Shell, notice: &Value) -> bool {
+    let held = lock(&shell.config_notice)
+        .as_ref()
+        .and_then(config_revision);
+    match (held, config_revision(notice)) {
+        (Some(held), Some(new)) => new < held,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// The `config` notice: the settings view every window mirrors
+/// (docs/STATE.md 3.5).
+pub(crate) fn config_notice(view: &ConfigView) -> Value {
+    json!({ "type": "config", "config": view })
+}
+
+/// Settings changes that send a `config` notice: any section but
+/// `workspace` and `window`, which the view leaves out. Table changes (the
+/// caches) send nothing.
+pub(crate) fn sends_config(change: &StoreChange) -> bool {
+    change
+        .sections
+        .iter()
+        .any(|section| section != "workspace" && section != "window")
+}
+
+/// Publish the current settings view into each of `shells`, retained. They
+/// all hold the same shared state; the view is read once.
+pub(crate) fn publish_config(shells: &[Arc<Shell>]) {
+    let Some(first) = shells.first() else {
+        return;
+    };
+    match first.shared.config.view() {
+        Ok(view) => {
+            let notice = config_notice(&view);
+            for shell in shells {
+                publish_notice(shell, notice.clone());
+            }
+        }
+        Err(err) => log::warn!("settings: cannot read the settings view: {err}"),
+    }
+}
+
+/// The `qn-shared` thread (docs/STATE.md 3.2). It publishes the settings
+/// view into every shell `targets` lists now, retained for pages that
+/// subscribe later, and again after each settings change. `targets` holds
+/// its shells weakly and returns `None` once their owner is gone; the thread
+/// then ends, as it does when the store closes.
+pub(crate) fn spawn_shared_forwarder<F>(shared: &SharedState, targets: F)
+where
+    F: Fn() -> Option<Vec<Arc<Shell>>> + Send + 'static,
+{
+    // Subscribed before the first view is read, so no change falls between.
+    let changes = shared.config.subscribe();
+    if let Some(shells) = targets() {
+        publish_config(&shells);
+    }
+    thread::Builder::new()
+        .name("qn-shared".into())
+        .spawn(move || {
+            while let Ok(change) = changes.recv() {
+                let mut send = sends_config(&change);
+                // One view for a burst of commits.
+                while let Ok(more) = changes.try_recv() {
+                    send |= sends_config(&more);
+                }
+                if !send {
+                    continue;
+                }
+                let Some(shells) = targets() else {
+                    break;
+                };
+                publish_config(&shells);
+            }
+        })
+        .expect("spawn shared-state forwarder");
 }
 
 pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
@@ -331,6 +415,7 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
 
 pub(crate) fn retained_notices(shell: &Shell) -> Vec<Value> {
     [
+        lock(&shell.config_notice).clone(),
         lock(&shell.status_notice).clone(),
         lock(&shell.sources_notice).clone(),
         lock(&shell.stations_notice).clone(),
@@ -405,7 +490,7 @@ pub(crate) mod tests {
 
     use qn_core::{Nslc, Phase};
     use qn_engine::{
-        DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, HelicorderSpec, RowKind,
+        ClockSpec, DisplayOptions, Engine, EngineCommand, EngineConfig, HelicorderSpec, RowKind,
     };
     use qn_net::{NetClock, NetClockHandle};
 
@@ -471,23 +556,35 @@ pub(crate) mod tests {
         }
     }
 
-    /// A shell that does not open SeedLink. The catalogue points at a closed
-    /// port so the actor's first fetch stays on the machine.
+    /// The shared state of a smoke shell: in memory, on the system clock.
+    pub(crate) fn smoke_shared() -> Arc<SharedState> {
+        crate::memory_shared(Mode::Smoke).expect("in-memory settings store")
+    }
+
+    /// A shell that does not open SeedLink, on `handle`'s clock (the system
+    /// clock when `None`) and its own in-memory store.
     pub(crate) fn shell_with(mode: Mode, handle: Option<NetClockHandle>) -> Shell {
-        let clock: Arc<dyn EngineClock> = match &handle {
-            Some(handle) => handle.clock.clone(),
-            None => NetClock::system(),
-        };
+        let spec = handle.map_or(ClockSpec::System, ClockSpec::Running);
+        shell_on(
+            mode,
+            SharedState::in_memory(spec).expect("in-memory settings store"),
+        )
+    }
+
+    /// A shell on `shared` that does not open SeedLink. The catalogue points
+    /// at a closed port so the actor's first fetch stays on the machine.
+    pub(crate) fn shell_on(mode: Mode, shared: Arc<SharedState>) -> Shell {
         let engine = Engine::spawn(
             EngineConfig {
                 catalog_url: Some("http://127.0.0.1:1".into()),
+                shared: Some(Arc::clone(&shared)),
                 ..EngineConfig::default()
             },
-            clock,
+            shared.clock(),
         );
         Shell {
             engine,
-            clock: Mutex::new(handle),
+            shared,
             frames: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
             output: Mutex::new(None),
@@ -501,6 +598,7 @@ pub(crate) mod tests {
             status_notice: Mutex::new(None),
             sources_notice: Mutex::new(None),
             catalog_notice: Mutex::new(None),
+            config_notice: Mutex::new(None),
             saved_notice: Mutex::new(None),
             monitor_notice: Mutex::new(None),
             auto_events_notice: Mutex::new(None),
@@ -520,7 +618,8 @@ pub(crate) mod tests {
 
     #[test]
     fn replaying_the_last_notice_does_not_deadlock() {
-        let shell = Arc::new(Shell::start(Mode::Smoke, None, None).expect("shell starts"));
+        let shell =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
         *lock(&shell.last_notice) = Some(serde_json::json!({ "type": "status" }));
         let (done, finished) = mpsc::channel();
         let worker = Arc::clone(&shell);
@@ -563,7 +662,7 @@ pub(crate) mod tests {
 
     #[test]
     fn monitor_notices_have_the_client_shapes() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let view = MonitorView {
             state: MonitorState::NoData,
             busy: false,
@@ -706,7 +805,7 @@ pub(crate) mod tests {
 
     #[test]
     fn saved_events_notice_is_retained_and_replayed() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let notice = notice_json(
             &shell,
             &EngineEvent::SavedEvents(SavedEventsView {
@@ -736,7 +835,7 @@ pub(crate) mod tests {
 
     #[test]
     fn catalog_notice_is_type_catalog() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let notice = notice_json(
             &shell,
             &EngineEvent::Catalog(CatalogView {
@@ -766,7 +865,7 @@ pub(crate) mod tests {
 
     #[test]
     fn event_notice_carries_the_read_head_rows() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let mut session = EventSession::default();
         session.set_scope(Some(qn_engine::Scope {
             t0: 100.0,
@@ -803,7 +902,7 @@ pub(crate) mod tests {
     /// their event, every event, the current id, the unassociated count.
     #[test]
     fn event_notice_carries_the_workspace() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let mut session = EventSession::default();
         session.place(Nslc::new("TW", "NACB", "", "BHZ"), Phase::P, 100.0);
         session.place(Nslc::new("TW", "SSLB", "", "BHZ"), Phase::S, 104.0);
@@ -890,7 +989,7 @@ pub(crate) mod tests {
 
     #[test]
     fn set_ntp_server_trims_and_rejects_empty_or_spaced_hosts() {
-        let smoke = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let smoke = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         assert!(smoke.set_ntp_server("").is_err());
         assert!(smoke.set_ntp_server("   ").is_err());
         assert!(smoke.set_ntp_server("time host").is_err());
@@ -917,7 +1016,7 @@ pub(crate) mod tests {
 
     #[test]
     fn ntp_json_includes_the_server_in_use() {
-        let smoke = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let smoke = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         assert_eq!(
             ntp_json(&smoke),
             json!({"synced": false, "offset_s": 0.0, "server": ""})
@@ -955,7 +1054,7 @@ pub(crate) mod tests {
 
     #[test]
     fn output_sink_receives_frames_notices_and_the_subscribe_replay() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let (tx, rx) = mpsc::channel();
         shell.set_output(Some(OutputSink::new(tx)));
         let status = json!({
@@ -986,7 +1085,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_engines_analyze_viewport_never_reaches_the_page() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let (tx, rx) = mpsc::channel();
         shell.set_output(Some(OutputSink::new(tx)));
         let meta = |viewport: &str| qn_engine::FrameMeta {
@@ -1018,7 +1117,7 @@ pub(crate) mod tests {
     }
 
     /// A page channel that hands what it is sent to the test.
-    fn page_channel() -> (Channel<Value>, mpsc::Receiver<Value>) {
+    pub(crate) fn page_channel() -> (Channel<Value>, mpsc::Receiver<Value>) {
         let (tx, rx) = mpsc::channel();
         let channel = Channel::new(move |body| {
             let InvokeResponseBody::Json(text) = body else {
@@ -1032,7 +1131,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_page_the_output_and_the_replay_get_the_same_notice() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let (main, main_rx) = page_channel();
         let (heli, heli_rx) = page_channel();
         lock(&shell.notices).insert("main".into(), main);
@@ -1070,7 +1169,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_late_subscriber_gets_what_was_announced_before_it_attached() {
-        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let stations = json!({"type": "stations", "stations": []});
         let catalog = json!({"type": "catalog", "catalog": {"state": "ready"}});
         let stats = json!({"type": "stats", "packets_per_s": 1.0});

@@ -1,4 +1,4 @@
-//! One engine with its clock, the page channels and the retained notices.
+//! One engine on the shared clock, the page channels and the retained notices.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use qn_engine::{
-    Engine, EngineClock, EngineCommand, EngineConfig, EngineHandle, SourceConfig, decode_frame,
+    Engine, EngineCommand, EngineConfig, EngineHandle, SharedState, SourceConfig, decode_frame,
 };
-use qn_net::{DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, FALLBACK_NTP, NetClock, NetClockHandle};
 use serde_json::Value;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
@@ -20,7 +19,9 @@ use crate::notice::{is_helicorder_window, publish_frame, retained_notices};
 
 pub(crate) struct Shell {
     pub(crate) engine: EngineHandle,
-    pub(crate) clock: Mutex<Option<NetClockHandle>>,
+    /// The process's one store, settings and NTP clock, shared by every shell
+    /// (docs/STATE.md 3.2). Manual windows read the same clock as `main`.
+    pub(crate) shared: Arc<SharedState>,
     pub(crate) frames: Mutex<HashMap<String, Channel<InvokeResponseBody>>>,
     pub(crate) notices: Mutex<HashMap<String, Channel<Value>>>,
     /// Frames and notices for one bridge client. `None` in the windowed app.
@@ -42,6 +43,9 @@ pub(crate) struct Shell {
     pub(crate) sources_notice: Mutex<Option<Value>>,
     /// Latest catalogue. The first one usually arrives before the page subscribes.
     pub(crate) catalog_notice: Mutex<Option<Value>>,
+    /// Latest settings view, published into every shell by the `qn-shared`
+    /// thread. Never replaced by an older revision.
+    pub(crate) config_notice: Mutex<Option<Value>>,
     /// Latest event-folder listing, sent once at startup and after each save.
     pub(crate) saved_notice: Mutex<Option<Value>>,
     /// Latest auto monitor state. The first one is sent before the page subscribes.
@@ -84,32 +88,22 @@ impl OutputSink {
 }
 
 impl Shell {
+    /// Start one engine on the shared clock. Every shell of the process gets
+    /// the same `shared` (docs/STATE.md D14: manual windows used to run on
+    /// the system clock).
     pub(crate) fn start(
         mode: Mode,
+        shared: Arc<SharedState>,
         data_dir: Option<PathBuf>,
         events_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let (clock_handle, clock) = match mode {
-            Mode::Smoke | Mode::Manual => {
-                let clock: Arc<dyn EngineClock> = NetClock::system();
-                (None, clock)
-            }
-            Mode::Normal | Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck => {
-                let ntp = bridge_override("QN_NTP_SERVER");
-                let handle = NetClock::spawn_with_fallbacks(
-                    ntp.as_deref().unwrap_or(EXPTECH_NTP),
-                    [FALLBACK_NTP.to_string()],
-                    DEFAULT_SYNC_INTERVAL,
-                );
-                let clock: Arc<dyn EngineClock> = handle.clock.clone();
-                (Some(handle), clock)
-            }
-        };
+        let clock = shared.clock();
         let mut config = EngineConfig {
             data_dir,
             events_dir: events_dir.clone(),
             offline: mode == Mode::Manual,
             auto_build_tables3d: !matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck),
+            shared: Some(Arc::clone(&shared)),
             ..EngineConfig::default()
         };
         if matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck) {
@@ -133,7 +127,7 @@ impl Shell {
         }
         let shell = Self {
             engine,
-            clock: Mutex::new(clock_handle),
+            shared,
             frames: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
             output: Mutex::new(None),
@@ -147,6 +141,7 @@ impl Shell {
             status_notice: Mutex::new(None),
             sources_notice: Mutex::new(None),
             catalog_notice: Mutex::new(None),
+            config_notice: Mutex::new(None),
             saved_notice: Mutex::new(None),
             monitor_notice: Mutex::new(None),
             auto_events_notice: Mutex::new(None),
@@ -256,12 +251,11 @@ impl Shell {
         *lock(&self.output) = sink;
     }
 
+    /// Stop this shell's engine. The shared clock keeps running for the
+    /// other shells: [`crate::hub::ShellHub::shutdown_all`] stops it.
     pub(crate) fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.engine.shutdown();
-        if let Some(clock) = lock(&self.clock).take() {
-            clock.stop();
-        }
         // Detach the forwarder. Joining it here can deadlock: a channel send
         // waits for the webview, and this function runs on the webview thread.
         drop(lock(&self.forwarder).take());

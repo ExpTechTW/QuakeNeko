@@ -3,6 +3,8 @@ import type {
   CalibrationMode,
   ChannelAnalysisReport,
   ChannelDetailsReport,
+  ConfigCommand,
+  ConfigView,
   DataSourceConfig,
   EngineClient,
   EngineNotice,
@@ -188,6 +190,11 @@ export class BridgeEngine implements EngineClient {
 
   setNtpServer(host: string): Promise<void> {
     return this.call("set_ntp_server", { host })
+  }
+
+  async config(cmd: ConfigCommand): Promise<ConfigView> {
+    const value = await this.request("config_command", { cmd })
+    return value as ConfigView
   }
 
   monitor(cmd: MonitorCommand): Promise<void> {

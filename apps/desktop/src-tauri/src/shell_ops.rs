@@ -8,7 +8,6 @@ use qn_engine::{
 };
 
 use crate::intents::{EventCommand, MonitorCommand, monitor_to_engine, to_engine};
-use crate::lock;
 use crate::modes::Mode;
 use crate::paths::open_in_file_manager;
 use crate::shell::Shell;
@@ -237,7 +236,8 @@ impl Shell {
     }
 
     /// Trims `host` and rejects an empty result or one that still contains
-    /// whitespace. Smoke mode has no clock handle and leaves the shell alone.
+    /// whitespace, then points the shared clock at it. Smoke mode runs on the
+    /// system clock and leaves it alone.
     pub(crate) fn set_ntp_server(&self, host: &str) -> Result<(), String> {
         let host = host.trim();
         if host.is_empty() || host.chars().any(char::is_whitespace) {
@@ -246,9 +246,7 @@ impl Shell {
         if self.mode == Mode::Smoke {
             return Ok(());
         }
-        if let Some(handle) = lock(&self.clock).as_ref() {
-            handle.set_server(host);
-        }
+        self.shared.set_ntp_server(host);
         Ok(())
     }
 }

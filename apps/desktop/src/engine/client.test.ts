@@ -5,12 +5,15 @@ import { fileURLToPath } from "node:url"
 import { expect, it } from "vitest"
 
 import {
+  defaultConfigView,
   emptyEventView,
   MockEngine,
   progressView,
   taiwanBhzRows,
   withCurrentEvent,
+  type ConfigView,
   type EngineNotice,
+  type SetSection,
   type EventCommand,
   type EventView,
   type PickItem,
@@ -844,4 +847,146 @@ it("starts from a pushed view without the workspace fields", async () => {
     ["current", 1],
     ["e1", 2],
   ])
+})
+
+function settingsFixture(): Record<
+  string,
+  { schema: number; data: Record<string, unknown> }
+> {
+  const text = readFileSync(
+    resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../../crates/qn-engine/tests/fixtures/settings/defaults-v1.json"
+    ),
+    "utf8"
+  )
+  return (
+    JSON.parse(text) as {
+      sections: Record<
+        string,
+        { schema: number; data: Record<string, unknown> }
+      >
+    }
+  ).sections
+}
+
+it("MockEngine starts from the settings store's defaults", async () => {
+  const sections = settingsFixture()
+  const data = (name: string) => sections[name]?.data
+  const view = await new MockEngine().config({ type: "get" })
+  expect(view).toEqual(defaultConfigView())
+  expect(view.revision).toBe(0)
+  expect(view.workspace).toBeUndefined()
+  expect(view.legacy_pending).toHaveLength(12)
+  for (const name of [
+    "general",
+    "time",
+    "subscriptions",
+    "stations",
+    "monitor",
+    "locate",
+    "display",
+    "map",
+    "keybindings",
+  ] as const) {
+    expect(view[name], name).toEqual(data(name))
+  }
+  expect(view.sources).toEqual(data("sources")?.sources)
+  expect(view.channel_prefs).toEqual(data("channel_prefs")?.channels)
+  expect(view.builtin_ids).toEqual(["earthscope-tw", "exptech-studio"])
+})
+
+it("MockEngine config() echoes each change as a notice with a new revision", async () => {
+  const engine = new MockEngine()
+  const seen: EngineNotice[] = []
+  await engine.subscribeEvents((notice) => seen.push(notice))
+  const configs = () =>
+    seen.flatMap((notice) => (notice.type === "config" ? [notice.config] : []))
+
+  // Reading changes nothing.
+  const first = await engine.config({ type: "get" })
+  expect(seen).toEqual([])
+
+  const map = await engine.config({
+    type: "set",
+    section: "map",
+    patch: { show_labels: false },
+  })
+  expect(map.revision).toBe(first.revision + 1)
+  expect(map.map).toEqual({ ...first.map, show_labels: false })
+  expect(map.section_revisions).toEqual({ map: 1 })
+  expect(seen).toEqual([{ type: "config", config: map }])
+
+  const prefs = await engine.config({
+    type: "channel_prefs_set",
+    nslc: "tw.nacb..bhz",
+    spectro_window_s: 4,
+  })
+  expect(prefs.revision).toBe(2)
+  expect(prefs.channel_prefs).toEqual({
+    "TW.NACB.--.BHZ": { spectro_window_s: 4 },
+  })
+  const cleared = await engine.config({
+    type: "channel_prefs_set",
+    nslc: "TW.NACB.--.BHZ",
+    spectro_window_s: null,
+  })
+  expect(cleared.channel_prefs).toEqual({})
+  expect(configs().map((view) => view.revision)).toEqual([1, 2, 3])
+
+  // The workspace bumps the revision without a notice, and is read back
+  // only on request. Emptying the caches changes no setting.
+  const workspace = await engine.config({
+    type: "set",
+    section: "workspace",
+    patch: { live_span_s: 120 },
+  })
+  expect(workspace.revision).toBe(4)
+  expect(workspace.workspace).toBeUndefined()
+  expect(configs()).toHaveLength(3)
+  const read = await engine.config({ type: "get", include: ["workspace"] })
+  expect(read.workspace).toEqual({ live_span_s: 120 })
+  const caches = await engine.config({ type: "clear_caches" })
+  expect(caches.revision).toBe(4)
+  expect(configs()).toHaveLength(3)
+
+  // The first legacy import of a section wins.
+  const imported = await engine.config({
+    type: "import_legacy",
+    sections: [
+      { section: "time", data: { ntp_server: "ntp.example" } },
+      { section: "channel_prefs", data: { channels: {} } },
+    ],
+  })
+  expect(imported.revision).toBe(5)
+  expect(imported.time.ntp_server).toBe("ntp.example")
+  expect(imported.legacy_pending).not.toContain("time")
+  expect(imported.legacy_pending).not.toContain("channel_prefs")
+  expect(imported.section_revisions.time).toBe(5)
+  const again = await engine.config({
+    type: "import_legacy",
+    sections: [{ section: "time", data: { ntp_server: "other.example" } }],
+  })
+  expect(again).toBe(imported)
+  expect(configs().at(-1)).toEqual(imported)
+
+  // Sections with their own writers are refused, and nothing changes.
+  await expect(
+    engine.config({
+      type: "set",
+      section: "sources" as unknown as SetSection,
+      patch: {},
+    })
+  ).rejects.toThrow("cannot be changed with set")
+  expect((await engine.config({ type: "get" })).revision).toBe(5)
+
+  // A window that subscribes later gets the latest view in the replay.
+  const late: ConfigView[] = []
+  await engine.subscribeEvents((notice) => {
+    if (notice.type === "config") {
+      late.push(notice.config)
+    }
+  })
+  expect(late.at(-1)).toEqual(imported)
+  expect(engine.configCommands).toHaveLength(11)
 })

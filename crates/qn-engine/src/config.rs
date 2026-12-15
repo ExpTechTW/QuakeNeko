@@ -9,8 +9,8 @@
 //!   `apply(ConfigCommand)`, `import_legacy`, `record_applied`, `pin` / `unpin`.
 //! - [`legacy`] maps the old `localStorage` values to section data.
 //!
-//! Not wired into the app yet (P7). The `responses` section belongs to
-//! `responses.rs` (P15).
+//! The desktop shell holds the one `ConfigStore` in [`crate::SharedState`]
+//! (P7). The `responses` section belongs to `responses.rs` (P15).
 //!
 //! Rules every section follows:
 //! - a missing field takes its default; unknown fields are ignored and kept
