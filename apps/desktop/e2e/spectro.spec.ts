@@ -138,9 +138,19 @@ const shiftedFrame = spectroFrame(SHIFT)
 
 async function openSpectro(
   page: Page,
-  options: { width?: number; height?: number; theme?: "dark" | "light" } = {}
+  options: {
+    width?: number
+    height?: number
+    theme?: "dark" | "light"
+    manual?: boolean
+  } = {}
 ) {
-  await openWave(page, { ...options, query: `&fixed&span=${COLS}` })
+  const { manual, ...size } = options
+  await openWave(page, {
+    ...size,
+    query: `&fixed&span=${COLS}`,
+    manual: manual ? { t0: 0, t1: COLS } : undefined,
+  })
   await pushFrame(page, firstFrame)
   await expect(page.locator("[data-row]")).toHaveCount(3)
   await expect(
@@ -291,10 +301,12 @@ test("a spectrogram row: ticks, gradient, gaps, Hz dB readout, and it pans with 
   expect(errors).toEqual([])
 })
 
-test("S over a spectrogram row places S; the view keys need a selected row", async ({
+// Picks are placed in the manual window only (79ac7c9). W S G O switch every
+// row when none is selected (c269eb2), the selected rows otherwise.
+test("S over a spectrogram row places S; the view keys act on the selection, else on every row", async ({
   page,
 }) => {
-  await openSpectro(page)
+  await openSpectro(page, { manual: true })
   const box = await plotBox(page)
   const x = Math.round(box.x + box.width * 0.3)
   await page.mouse.move(x, await rowMidY(page, 1))
@@ -312,8 +324,9 @@ test("S over a spectrogram row places S; the view keys need a selected row", asy
   expect(await kinds(page)).toEqual(Array(8).fill("wave"))
 
   await page.keyboard.press("g")
-  await page.waitForTimeout(200)
-  expect(await kinds(page)).toEqual(Array(8).fill("wave"))
+  await expect.poll(() => kinds(page)).toEqual(Array(8).fill("spectrogram"))
+  await page.keyboard.press("w")
+  await expect.poll(() => kinds(page)).toEqual(Array(8).fill("wave"))
   await page.locator("[data-row]").nth(1).click()
   await page.keyboard.press("g")
   await expect

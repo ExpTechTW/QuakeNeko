@@ -26,10 +26,13 @@ import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
   GlobalStationEntry,
   HistoryFetchTarget,
+  HistoryReportView,
   HistorySourceCatalog,
   Station,
 } from "@/engine/client.ts"
+import { reportToEngine } from "@/engine/report.ts"
 import {
+  historyFallbacksOf,
   historySourcesOf,
   protocolLabel,
   readSources,
@@ -37,6 +40,12 @@ import {
   type HistorySourceOption,
 } from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
+import {
+  historyReportRows,
+  historyReportSummary,
+  historyReportTitle,
+} from "@/shell/historyReport.ts"
+import { historyProgressDisplay } from "@/shell/job.ts"
 import { monitorActive } from "@/monitor/format.ts"
 import { formatBinding, useKeybindings } from "@/state/keybindings.ts"
 import { isMac } from "@/state/keys.ts"
@@ -916,7 +925,9 @@ function ManualSourceBar() {
                 className="shrink-0 gap-1"
                 title={t("file.append_tip")}
                 onClick={() => {
-                  void engine.pickMseedFiles(true).catch(() => undefined)
+                  void engine.pickMseedFiles(true).catch((error: unknown) => {
+                    reportToEngine("error", `pickMseedFiles: ${String(error)}`)
+                  })
                 }}
               >
                 <FilePlus2Icon className="size-3" />
@@ -930,7 +941,9 @@ function ManualSourceBar() {
                 className="shrink-0 gap-1 text-muted-foreground hover:text-foreground"
                 title={t("file.replace_tip")}
                 onClick={() => {
-                  void engine.pickMseedFiles(false).catch(() => undefined)
+                  void engine.pickMseedFiles(false).catch((error: unknown) => {
+                    reportToEngine("error", `pickMseedFiles: ${String(error)}`)
+                  })
                 }}
               >
                 <FileUpIcon className="size-3" />
@@ -1056,6 +1069,8 @@ function buildHistoryTargets(
     }
     if (channels.length > 0) {
       targets.push({
+        id: src.id,
+        name: src.name,
         protocol: src.protocol,
         endpoint: src.endpoint,
         filter: src.filter,
@@ -1286,7 +1301,10 @@ function HistoryQueryBar({
     )
     if (selectedKeys.size > 0 && chosenTargets.length > 0) {
       void engine
-        .fetchHistory(initialT0, initialT1, { targets: chosenTargets })
+        .fetchHistory(initialT0, initialT1, {
+          targets: chosenTargets,
+          fallbacks: historyFallbacksOf(readSources()),
+        })
         .catch(() => {})
     } else {
       setPickerOpen(true)
@@ -1407,7 +1425,10 @@ function HistoryQueryBar({
       return
     }
     void engine
-      .fetchHistory(t0, t1, { targets: chosenTargets })
+      .fetchHistory(t0, t1, {
+        targets: chosenTargets,
+        fallbacks: historyFallbacksOf(readSources()),
+      })
       .catch(() => undefined)
   }
 
@@ -1728,7 +1749,14 @@ function HistoryQueryBar({
         ) : (
           <DownloadIcon className="size-3.5" />
         )}
-        {loading ? t("history.loading_short") : t("history.fetch")}
+        {loading
+          ? (() => {
+              const info = historyProgressDisplay(history?.progress, t)
+              return info.percent !== null
+                ? `${t("history.loading_short")} ${info.percent}%`
+                : t("history.loading_short")
+            })()
+          : t("history.fetch")}
       </Button>
       {history?.state === "ready" ? (
         <span
@@ -1750,6 +1778,107 @@ function HistoryQueryBar({
           {history.error}
         </span>
       ) : null}
+      {history?.state === "ready" || history?.state === "error" ? (
+        <HistoryReportChip report={history.report ?? null} />
+      ) : null}
     </div>
+  )
+}
+
+/**
+ * `· 15 站無資料` / `· 12 站改由其他來源取得` after the history summary. Opens
+ * a list of station → source → reason for every station its chosen source
+ * left empty. Hidden when every station loaded from its own source.
+ */
+function HistoryReportChip({ report }: { report: HistoryReportView | null }) {
+  const { t } = useLocale()
+  const summary = historyReportSummary(report, t)
+  if (!report || !summary) {
+    return null
+  }
+  const rows = historyReportRows(report, t)
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        data-ui="control"
+        data-history-report
+        title={t("history.report_tip")}
+        className="inline-flex h-[22px] min-w-0 shrink cursor-pointer items-center gap-1 truncate rounded-[3px] px-1 font-mono text-[11px] outline-none hover:bg-raised focus-visible:ring-1 focus-visible:ring-accent"
+      >
+        {summary.missing ? (
+          <span data-history-report-missing className="truncate text-danger">
+            · {summary.missing}
+          </span>
+        ) : null}
+        {summary.fallback ? (
+          <span
+            data-history-report-fallback
+            className="truncate text-muted-foreground"
+          >
+            · {summary.fallback}
+          </span>
+        ) : null}
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner
+          className={MENU_POSITIONER}
+          align="start"
+          sideOffset={4}
+        >
+          <Popover.Popup
+            data-overlay="popover"
+            data-history-report-popover
+            className="flex max-h-[70vh] w-[28rem] flex-col rounded-[4px] border bg-panel p-2.5 text-[12px] text-foreground shadow-lg outline-none"
+          >
+            <div className="mb-1.5 text-[11px] font-medium">
+              {historyReportTitle(report, t)}
+            </div>
+            <ul className="min-h-0 overflow-y-auto">
+              {rows.map((row) => (
+                <li
+                  key={row.station}
+                  data-history-report-row={row.station}
+                  className="border-t py-1 first:border-t-0"
+                >
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-[5.5rem] shrink-0 font-mono">
+                      {row.station}
+                    </span>
+                    <span
+                      className={cn(
+                        "min-w-0 truncate",
+                        row.missing ? "text-danger" : "text-foreground"
+                      )}
+                    >
+                      {row.verdict}
+                    </span>
+                  </div>
+                  {row.attempts.map((attempt, i) => (
+                    <div
+                      key={`${attempt.source}-${i}`}
+                      className="flex items-baseline gap-2 pl-[6rem] text-[11px] text-muted-foreground"
+                      title={attempt.detail || undefined}
+                    >
+                      <span className="max-w-[50%] shrink-0 truncate">
+                        {attempt.source}
+                      </span>
+                      <span className="shrink-0">·</span>
+                      <span className="shrink-0 font-mono">
+                        {attempt.reason}
+                      </span>
+                      {attempt.detail ? (
+                        <span className="min-w-0 truncate text-dim">
+                          {attempt.detail}
+                        </span>
+                      ) : null}
+                    </div>
+                  ))}
+                </li>
+              ))}
+            </ul>
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   )
 }

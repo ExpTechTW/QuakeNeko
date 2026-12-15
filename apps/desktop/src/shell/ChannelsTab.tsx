@@ -5,6 +5,7 @@ import { ChevronDownIcon, ChevronRightIcon, GlobeIcon, PlusIcon } from "lucide-r
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import type { Station } from "@/engine/client.ts"
+import { addSavedSubscriptions } from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   useActions,
@@ -139,6 +140,7 @@ export function ChannelsTab() {
     void engine
       .subscribeChannels(nslcs)
       .then(() => {
+        addSavedSubscriptions(nslcs)
         if (showNslcs.length > 0) {
           actions.addRows(showNslcs)
         }

@@ -12,13 +12,26 @@ import { stationOf } from "@/state/workspace.ts"
 type Point = [number, number]
 type Ring = Point[]
 
+export type StationStatus = "unused" | "used" | "mag" | "anomaly"
+
 export interface StationCollection {
   type: "FeatureCollection"
   features: {
     type: "Feature"
     geometry: { type: "Point"; coordinates: Point }
-    /** `code` is `NET.STA`; `shown` is true when any of its channels is a wave row. */
-    properties: { code: string; shown: boolean }
+    /**
+     * `code` is `NET.STA`; `shown` is true when any of its channels is a wave
+     * row; `mag` is true when the station participated in the active event's
+     * magnitude calculation; `anomaly` is true when basic waveform QC flagged
+     * and excluded the station; `status` classifies the rendered map marker.
+     */
+    properties: {
+      code: string
+      shown: boolean
+      mag: boolean
+      anomaly: boolean
+      status: StationStatus
+    }
   }[]
 }
 
@@ -32,31 +45,136 @@ export function shownStations(rows: { nslc: string }[]): Set<string> {
 }
 
 /**
- * One dot per station that has coordinates. `shown` (a wave row exists)
- * draws it filled in the accent; otherwise it is a muted outline.
+ * `NET.STA` codes of stations that participated in the active event's location
+ * (used arrivals, or picks when no arrivals are listed, or monitor arrival circles).
+ */
+export function locateStations(
+  event: Pick<EventView, "origin" | "picks"> | null,
+  monitorCircles: MonitorCirclesView | null
+): Set<string> {
+  const origin = event?.origin
+  if (origin && finite(origin.lat) && finite(origin.lon)) {
+    const out = new Set<string>()
+    if (origin.arrivals.length > 0) {
+      for (const a of origin.arrivals) {
+        if (a.used) {
+          out.add(stationOf(a.nslc))
+        }
+      }
+    } else {
+      for (const p of event?.picks ?? []) {
+        out.add(stationOf(p.nslc))
+      }
+    }
+    return out
+  }
+  const out = new Set<string>()
+  for (const c of monitorCircles?.circles ?? []) {
+    out.add(c.station)
+  }
+  return out
+}
+
+/**
+ * `NET.STA` codes of stations that participated in the active event's
+ * magnitude calculation: uses the current workspace event's preferred (ML, else
+ * first finite) magnitude when located, otherwise falls back to the newest
+ * automatic monitor event's magnitude stations.
+ */
+export function magnitudeStations(
+  event: Pick<EventView, "origin" | "magnitudes"> | null,
+  monitorCircles: MonitorCirclesView | null
+): Set<string> {
+  const origin = event?.origin
+  if (origin && finite(origin.lat) && finite(origin.lon)) {
+    const mags = event?.magnitudes ?? []
+    const preferred =
+      mags.find(
+        (m) => m.mag_type.toUpperCase() === "ML" && finite(m.value)
+      ) ?? mags.find((m) => finite(m.value))
+    if (preferred?.stations && preferred.stations.length > 0) {
+      return new Set(preferred.stations)
+    }
+    const union = new Set<string>()
+    for (const m of mags) {
+      if (!finite(m.value) || !m.stations) {
+        continue
+      }
+      for (const sta of m.stations) {
+        union.add(sta)
+      }
+    }
+    return union
+  }
+  return new Set(monitorCircles?.magnitude_stations ?? [])
+}
+
+const STATUS_Z: Record<StationStatus, number> = {
+  unused: 0,
+  used: 1,
+  mag: 2,
+  anomaly: 3,
+}
+
+/**
+ * One dot per station that has coordinates:
+ * - `anomaly` (red + halo): flagged by basic waveform QC and excluded.
+ * - `mag` (green + halo): participated in the active event's magnitude.
+ * - `used` (amber): participated in the active event's location (or has a wave
+ *   row when no event is active).
+ * - `unused` (grey): not used by the active event (or not shown when idle).
  */
 export function stationCollection(
   stations: Station[],
-  shown: ReadonlySet<string> = new Set()
+  shown: ReadonlySet<string> = new Set(),
+  magUsed: ReadonlySet<string> = new Set(),
+  locateUsed?: ReadonlySet<string>,
+  qcIssues?: Readonly<Record<string, string>>
 ): StationCollection {
+  const hasActiveEvent = (locateUsed?.size ?? 0) > 0 || magUsed.size > 0
+  const features = stations.flatMap((station) => {
+    if (!finite(station.lat) || !finite(station.lon)) {
+      return []
+    }
+    const code = stationId(station)
+    const isAnomaly = Boolean(qcIssues?.[code])
+    const isMag = !isAnomaly && magUsed.has(code)
+    const isShown = shown.has(code)
+    const isUsed =
+      !isAnomaly &&
+      !isMag &&
+      (hasActiveEvent ? (locateUsed?.has(code) ?? false) : isShown)
+    const status: StationStatus = isAnomaly
+      ? "anomaly"
+      : isMag
+        ? "mag"
+        : isUsed
+          ? "used"
+          : "unused"
+    return [
+      {
+        type: "Feature" as const,
+        geometry: {
+          type: "Point" as const,
+          coordinates: [station.lon, station.lat] as Point,
+        },
+        properties: {
+          code,
+          shown: isShown,
+          mag: isMag,
+          anomaly: isAnomaly,
+          status,
+        },
+      },
+    ]
+  })
+  // Draw unused at bottom, then used, then mag, then anomaly on top.
+  features.sort(
+    (a, b) => STATUS_Z[a.properties.status] - STATUS_Z[b.properties.status]
+  )
   return {
     type: "FeatureCollection",
-    features: stations.flatMap((station) => {
-      if (!finite(station.lat) || !finite(station.lon)) {
-        return []
-      }
-      const code = stationId(station)
-      return [
-        {
-          type: "Feature" as const,
-          geometry: {
-            type: "Point" as const,
-            coordinates: [station.lon, station.lat] as Point,
-          },
-          properties: { code, shown: shown.has(code) },
-        },
-      ]
-    }),
+    features,
   }
 }
 

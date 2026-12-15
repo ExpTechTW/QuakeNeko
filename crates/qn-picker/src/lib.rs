@@ -26,7 +26,9 @@ pub mod input;
 pub mod phasenet;
 pub mod picker;
 pub mod polarity;
+pub mod snr;
 pub mod stalta;
+pub mod stream;
 pub mod trigger;
 
 pub use error::{PickerError, Result};
@@ -34,5 +36,7 @@ pub use input::ThreeComponent;
 pub use phasenet::{Curves, PhaseNet, PhaseNetConfig, PhaseNetOutput, RunStats, Stacking};
 pub use picker::{PhasePicker, Picker};
 pub use polarity::{FirstMotion, FirstMotionStatus, first_motion, repick_aic};
+pub use snr::arrival_snr;
 pub use stalta::{StaLtaConfig, StaLtaKind, StaLtaPicker};
+pub use stream::{StreamOutput, StreamState};
 pub use trigger::{aic_simple, classic_sta_lta, recursive_sta_lta, trigger_onset};

@@ -35,15 +35,15 @@ export function App() {
   const monitorState = useSessionSelector(
     (state) => state.monitor?.state ?? null
   )
-  const manualHasEvent = useSessionSelector((state) => {
-    const ev = state.event
-    return (
-      ev !== null &&
-      (ev.picks.length > 0 || ev.origin !== null || ev.pending !== null)
-    )
-  })
+  const manualEvent = useSessionSelector((state) => state.event)
+  const manualHasEvent =
+    manualEvent !== null &&
+    (manualEvent.picks.length > 0 ||
+      manualEvent.origin !== null ||
+      manualEvent.pending !== null)
   const prevMonitorActive = useRef<boolean | null>(null)
   const prevManualHasEvent = useRef(false)
+  const prevLocatedKey = useRef<string | null>(null)
 
   useEffect(() => {
     if (mode !== "manual") {
@@ -54,6 +54,33 @@ export function App() {
     }
     prevManualHasEvent.current = manualHasEvent
   }, [actions, manualHasEvent, mode])
+
+  useEffect(() => {
+    if (mode !== "manual") {
+      return
+    }
+    const origin = manualEvent?.origin ?? null
+    if (
+      origin &&
+      origin.lat !== null &&
+      origin.lon !== null &&
+      Number.isFinite(origin.lat) &&
+      Number.isFinite(origin.lon) &&
+      manualEvent?.pending === null
+    ) {
+      const timeKey =
+        origin.time !== null && Number.isFinite(origin.time)
+          ? origin.time.toFixed(3)
+          : ""
+      const key = `${manualEvent.current_id}:${timeKey}:${origin.lat.toFixed(4)}:${origin.lon.toFixed(4)}`
+      if (prevLocatedKey.current !== key) {
+        prevLocatedKey.current = key
+        actions.showOnMap({ lat: origin.lat, lon: origin.lon })
+      }
+    } else if (!origin) {
+      prevLocatedKey.current = null
+    }
+  }, [actions, manualEvent, mode])
 
   useEffect(() => {
     if (mode === "live") {

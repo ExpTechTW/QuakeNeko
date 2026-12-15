@@ -9,7 +9,8 @@ import {
   type Ref,
 } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
-import { ChevronRightIcon, SlidersHorizontalIcon } from "lucide-react"
+import { ChevronRightIcon, InfoIcon, SlidersHorizontalIcon } from "lucide-react"
+import { ChannelDetailsModal } from "./ChannelDetailsModal.tsx"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type {
@@ -20,6 +21,7 @@ import type {
 } from "@/engine/client.ts"
 import type { Frame, Row, XyAxes } from "@/engine/frame.ts"
 import { clockMs, signed } from "@/event/format.ts"
+import { formatPickMethod } from "@/event/panel.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import {
   useActions,
@@ -71,12 +73,18 @@ import {
   type WaveMark,
 } from "./marks.ts"
 import {
+  CHANNEL_STATUS_META,
   clampRowHeightPx,
+  evaluateChannelStatus,
   labelCaption,
   rowAtY,
+  rowCoverageFlags,
   rowLayout,
+  stationHasResponse,
   VIEW_KINDS,
   visibleRange,
+  type ChannelHealthStatus,
+  type ChannelStatusEvaluation,
 } from "./rows.ts"
 import {
   formatSpectroWindowS,
@@ -223,6 +231,15 @@ function phaseColor(phase: string): string {
       : "var(--foreground)"
 }
 
+/** Distinct colours for theoretical (predicted) P / S arrivals so they are never confused with picks. */
+function arrivalColor(phase: string): string {
+  return phase === "P"
+    ? "var(--phase-p-pred)"
+    : phase === "S"
+      ? "var(--phase-s-pred)"
+      : "var(--muted-foreground)"
+}
+
 /** Unassociated picks are grey whatever their phase. */
 function markColor(mark: Pick<WaveMark, "phase" | "owner">): string {
   return mark.owner === "unassociated"
@@ -308,6 +325,9 @@ export function WaveStage({
   )
   const rowHeightPx = useWorkspace((state) => state.prefs.rowHeightPx)
   const stations = useSessionSelector((state) => state.stations)
+  const liveChannels = useSessionSelector((state) => state.liveChannels)
+  const stationQc = useSessionSelector((state) => state.stationQc)
+  const channelQc = useSessionSelector((state) => state.channelQc)
   const event = useSessionSelector((state) => state.event)
   const stationById = useMemo(() => {
     const map = new Map<string, Station>()
@@ -349,6 +369,16 @@ export function WaveStage({
   const [menu, setMenu] = useState<MenuTarget | null>(null)
   const [dbPopoverRow, setDbPopoverRow] = useState<string | null>(null)
   const pendingDbPopoverRef = useRef<string | null>(null)
+  const [detailsModal, setDetailsModal] = useState<{
+    nslc: string
+    t0?: number
+    t1?: number
+  } | null>(null)
+  const pendingDetailsRef = useRef<{
+    nslc: string
+    t0?: number
+    t1?: number
+  } | null>(null)
   const dbPopoverGuardUntilRef = useRef(0)
   const [rowDrag, setRowDrag] = useState<{
     nslc: string
@@ -1086,6 +1116,7 @@ export function WaveStage({
 
   function onContextMenu(open: ContextMenuEvent) {
     pendingDbPopoverRef.current = null
+    pendingDetailsRef.current = null
     setDbPopoverRow(null)
     const loc = locate(open.clientX, open.clientY)
     const inPlot =
@@ -1248,6 +1279,11 @@ export function WaveStage({
               pendingDbPopoverRef.current = null
               setTimeout(() => openDbPopoverFor(target), 0)
             }
+            const detailsTarget = pendingDetailsRef.current
+            if (detailsTarget) {
+              pendingDetailsRef.current = null
+              setTimeout(() => setDetailsModal(detailsTarget), 0)
+            }
           }
         }}
       >
@@ -1288,10 +1324,52 @@ export function WaveStage({
                     row.mode === "spectrogram"
                       ? channelSpectroWindowS[row.label]
                       : undefined
-                  const coords = stationCoords(
-                    stationById.get(stationOf(row.label))
-                  )
+                  const stationKey = stationOf(row.label)
+                  const station = stationById.get(stationKey)
+                  const qcReason =
+                    channelQc[row.label] ?? stationQc[stationKey] ?? null
+                  const coords = stationCoords(station)
                   const hasLocation = coords !== null
+                  const hasResponse = stationHasResponse(station, row.label)
+                  const covFlags = rowCoverageFlags(row, failed)
+                  const statusEval: ChannelStatusEvaluation =
+                    evaluateChannelStatus({
+                      mode,
+                      station,
+                      nslc: row.label,
+                      liveChannels,
+                      qcReason,
+                      rate: row.rate,
+                      noData: covFlags.noData,
+                      hasGaps: covFlags.hasGaps,
+                      latencyS: row.latencyS,
+                    })
+                  const indicatorClass =
+                    CHANNEL_STATUS_META[statusEval.primary].barClass
+                  const formatIssueTip = (st: ChannelHealthStatus): string => {
+                    if (st === "anomaly" && statusEval.qcReason) {
+                      return `${t("wave.status_anomaly")}（${t(`qc.reason_${statusEval.qcReason}`)}）`
+                    }
+                    if (st === "incomplete_data") {
+                      return statusEval.hasGaps
+                        ? `${t("wave.status_incomplete_data")}（${t("wave.status_sub_gaps")}）`
+                        : t("wave.status_incomplete_data")
+                    }
+                    if (
+                      st === "low_sample_rate" &&
+                      statusEval.lowSampleRateHz !== null
+                    ) {
+                      return `${t("wave.status_low_sample_rate")}（${rateText(statusEval.lowSampleRateHz)} Hz）`
+                    }
+                    return t(`wave.status_${st}`)
+                  }
+                  const qcTip = qcReason
+                    ? `${t("wave.status_anomaly")}：${t(`qc.reason_${qcReason}`)}`
+                    : null
+                  const indicatorTip =
+                    statusEval.issues.length === 0
+                      ? `${t("wave.status_ready")}：${t("wave.status_desc_ready")}`
+                      : statusEval.issues.map(formatIssueTip).join("\n")
                   const isDraggingThis =
                     rowDrag?.active === true && rowDrag.nslc === row.label
                   return (
@@ -1363,10 +1441,14 @@ export function WaveStage({
                       <div className="relative flex min-w-0 flex-1 items-center gap-1.5">
                         <span
                           data-row-location={hasLocation ? "known" : "unknown"}
-                          aria-hidden="true"
+                          data-row-response={hasResponse ? "known" : "unknown"}
+                          data-row-status={statusEval.primary}
+                          data-row-issues={statusEval.issues.join(",")}
+                          data-row-qc={qcReason ?? undefined}
+                          title={indicatorTip}
                           className={cn(
                             "h-6 w-[2px] shrink-0 rounded-full",
-                            hasLocation ? "bg-live" : "bg-accent"
+                            indicatorClass
                           )}
                         />
                         <div className="flex min-w-0 flex-1 flex-col justify-center">
@@ -1375,7 +1457,9 @@ export function WaveStage({
                               data-row-station
                               className={cn(
                                 "shrink-0 font-mono",
-                                failed ? "text-danger" : "text-foreground"
+                                failed || qcReason
+                                  ? "text-danger"
+                                  : "text-foreground"
                               )}
                             >
                               {parts.station}
@@ -1386,6 +1470,15 @@ export function WaveStage({
                                 className="truncate font-mono text-dim"
                               >
                                 {parts.channel}
+                              </span>
+                            ) : null}
+                            {qcReason ? (
+                              <span
+                                data-row-qc-badge
+                                title={qcTip ?? undefined}
+                                className="shrink-0 rounded-[2px] bg-danger/20 px-1 font-mono text-[9px] leading-tight font-semibold text-danger"
+                              >
+                                QC
                               </span>
                             ) : null}
                             {read?.spinner ? (
@@ -1716,7 +1809,7 @@ export function WaveStage({
                               : fill(t("pick.event"), {
                                   number: String(hover.pick.number ?? "?"),
                                 }),
-                          method: hover.pick.method,
+                          method: formatPickMethod(hover.pick.method, t),
                           probability: probabilityText(hover.pick.probability),
                         })}
                       </span>
@@ -1772,6 +1865,20 @@ export function WaveStage({
                   <div className={cn(LABEL, "font-mono")}>
                     {rowLabel(menu.nslc)}
                   </div>
+                  <ContextMenu.Item
+                    data-menu="channel-details"
+                    className={ITEM}
+                    onClick={() => {
+                      pendingDetailsRef.current = {
+                        nslc: menu.nslc,
+                        t0: frame?.t0,
+                        t1: frame?.t1,
+                      }
+                    }}
+                  >
+                    <InfoIcon className="size-3 text-muted-foreground" />
+                    <span>{t("wave.channel_details_menu")}</span>
+                  </ContextMenu.Item>
                   <ContextMenu.Item
                     data-menu="channel-settings"
                     className={ITEM}
@@ -1983,6 +2090,14 @@ export function WaveStage({
           )}
         </div>
       </div>
+      {detailsModal ? (
+        <ChannelDetailsModal
+          nslc={detailsModal.nslc}
+          t0={detailsModal.t0}
+          t1={detailsModal.t1}
+          onClose={() => setDetailsModal(null)}
+        />
+      ) : null}
     </div>
   )
 }
@@ -2274,16 +2389,16 @@ function RowOverlay({
             style={{
               ...band,
               left: `${mark.leftPercent}%`,
-              borderColor: phaseColor(mark.phase),
-              opacity: stale ? 0.4 : 0.9,
+              borderColor: arrivalColor(mark.phase),
+              opacity: stale ? 0.45 : 0.9,
             }}
           >
             {mark.showLabel ? (
               <span
-                className="absolute bottom-[3px] left-[3px] font-mono text-[10px] leading-none"
-                style={{ color: phaseColor(mark.phase) }}
+                className="absolute bottom-[3px] left-[3px] font-mono text-[10px] leading-none font-medium"
+                style={{ color: arrivalColor(mark.phase) }}
               >
-                {mark.phase}
+                ~{mark.phase}
               </span>
             ) : null}
           </div>

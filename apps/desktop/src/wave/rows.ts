@@ -1,4 +1,5 @@
 import type { EventView, RowKind, Station } from "@/engine/client.ts"
+import type { Row } from "@/engine/frame.ts"
 import { stationOf, type WaveRow } from "@/state/workspace.ts"
 import type { CoverageCaption } from "./interact.ts"
 
@@ -300,4 +301,394 @@ export function labelCaption(
     }
   }
   return best
+}
+
+// ------------------------------------------------------ status indicator
+
+export type ChannelHealthStatus =
+  | "anomaly"
+  | "no_location"
+  | "no_data"
+  | "incomplete_data"
+  | "missing_channels"
+  | "missing_response"
+  | "low_sample_rate"
+  | "ready"
+
+export const CHANNEL_STATUS_ORDER: readonly ChannelHealthStatus[] = [
+  "anomaly",
+  "no_location",
+  "no_data",
+  "incomplete_data",
+  "missing_channels",
+  "missing_response",
+  "low_sample_rate",
+  "ready",
+] as const
+
+export const CHANNEL_STATUS_META: Record<
+  ChannelHealthStatus,
+  { hex: string; barClass: string; dotClass: string; badgeClass: string }
+> = {
+  anomaly: {
+    hex: "#ef4444",
+    barClass: "bg-[#ef4444]",
+    dotClass: "bg-[#ef4444]",
+    badgeClass: "border-[#ef4444]/40 bg-[#ef4444]/15 text-[#f87171]",
+  },
+  no_location: {
+    hex: "#d946ef",
+    barClass: "bg-[#d946ef]",
+    dotClass: "bg-[#d946ef]",
+    badgeClass: "border-[#d946ef]/40 bg-[#d946ef]/15 text-[#e879f9]",
+  },
+  no_data: {
+    hex: "#6b7280",
+    barClass: "bg-[#6b7280]",
+    dotClass: "bg-[#6b7280]",
+    badgeClass: "border-[#6b7280]/40 bg-[#6b7280]/15 text-[#9ca3af]",
+  },
+  incomplete_data: {
+    hex: "#eab308",
+    barClass: "bg-[#eab308]",
+    dotClass: "bg-[#eab308]",
+    badgeClass: "border-[#eab308]/40 bg-[#eab308]/15 text-[#facc15]",
+  },
+  missing_channels: {
+    hex: "#f97316",
+    barClass: "bg-[#f97316]",
+    dotClass: "bg-[#f97316]",
+    badgeClass: "border-[#f97316]/40 bg-[#f97316]/15 text-[#fb923c]",
+  },
+  missing_response: {
+    hex: "#38bdf8",
+    barClass: "bg-[#38bdf8]",
+    dotClass: "bg-[#38bdf8]",
+    badgeClass: "border-[#38bdf8]/40 bg-[#38bdf8]/15 text-[#38bdf8]",
+  },
+  low_sample_rate: {
+    hex: "#a855f7",
+    barClass: "bg-[#a855f7]",
+    dotClass: "bg-[#a855f7]",
+    badgeClass: "border-[#a855f7]/40 bg-[#a855f7]/15 text-[#c084fc]",
+  },
+  ready: {
+    hex: "#22c55e",
+    barClass: "bg-[#22c55e]",
+    dotClass: "bg-[#22c55e]",
+    badgeClass: "border-[#22c55e]/40 bg-[#22c55e]/15 text-[#4ade80]",
+  },
+}
+
+export const MIN_AI_PICK_RATE_HZ = 20
+
+function normLoc(raw: string): string {
+  const trimmed = raw.trim()
+  return trimmed === "--" || trimmed === "??" ? "" : trimmed.toUpperCase()
+}
+
+function channelHasResponse(ch: Station["channels"][number]): boolean {
+  return (
+    (typeof ch.sensitivity === "number" &&
+      Number.isFinite(ch.sensitivity) &&
+      ch.sensitivity !== 0) ||
+    ch.paz != null
+  )
+}
+
+export function stationHasResponse(
+  station: Station | undefined,
+  nslc: string
+): boolean {
+  if (!station || station.channels.length === 0) {
+    return false
+  }
+  const segs = nslc.split(".")
+  const loc = normLoc(segs[2] ?? "")
+  const cha = (segs[3] ?? "").trim().toUpperCase()
+  if (cha) {
+    const exact = station.channels.filter(
+      (ch) => normLoc(ch.loc) === loc && ch.cha.trim().toUpperCase() === cha
+    )
+    if (exact.length > 0) {
+      return exact.some(channelHasResponse)
+    }
+    const band = cha.slice(0, 2)
+    const sameBand = station.channels.filter(
+      (ch) =>
+        normLoc(ch.loc) === loc && ch.cha.trim().toUpperCase().startsWith(band)
+    )
+    if (sameBand.length > 0) {
+      return sameBand.some(channelHasResponse)
+    }
+  }
+  return station.channels.some(channelHasResponse)
+}
+
+/**
+ * Whether `station` has a complete 3-component instrument (`Z` + `N`/`E` or
+ * `Z` + `1`/`2`) eligible for live auto-location (mirrors `monitor_instruments`
+ * + `live_count` in `qn-engine/src/monitor.rs`). When `liveChannels` is
+ * non-null (after the first `stats` tick), all 3 components must also have
+ * live data within the monitor's grace window.
+ */
+export function stationCanAutoLocate(
+  station: Station | undefined,
+  liveChannels: ReadonlySet<string> | null
+): boolean {
+  if (!station || station.channels.length === 0) {
+    return false
+  }
+  const net = station.id.net.trim().toUpperCase()
+  const sta = station.id.sta.trim().toUpperCase()
+  const groups = new Map<string, { loc: string; chas: Set<string> }>()
+  for (const ch of station.channels) {
+    const cha = ch.cha.trim().toUpperCase()
+    if (cha.length !== 3) {
+      continue
+    }
+    const loc = normLoc(ch.loc)
+    const key = `${loc}|${cha.slice(0, 2)}`
+    let group = groups.get(key)
+    if (!group) {
+      group = { loc, chas: new Set() }
+      groups.set(key, group)
+    }
+    group.chas.add(cha)
+  }
+  for (const { loc, chas } of groups.values()) {
+    const arr = [...chas]
+    const findComp = (suffix: string) => arr.find((c) => c.endsWith(suffix))
+    const z = findComp("Z")
+    if (!z) {
+      continue
+    }
+    const n = findComp("N")
+    const e = findComp("E")
+    const c1 = findComp("1")
+    const c2 = findComp("2")
+    const triplets: [string, string, string][] = []
+    if (n && e) {
+      triplets.push([z, n, e])
+    }
+    if (c1 && c2) {
+      triplets.push([z, c1, c2])
+    }
+    for (const triplet of triplets) {
+      if (liveChannels === null) {
+        return true
+      }
+      if (triplet.every((cha) => liveChannels.has(`${net}.${sta}.${loc}.${cha}`))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Whether `nslc`'s own instrument `(loc, band)` on `station` (or from
+ * `siblingChannels`) has a complete 3-component triplet (`Z+N+E` or `Z+1+2`).
+ * When `liveChannels` is non-null, all 3 components must also be live.
+ */
+export function channelHasComplete3c(
+  station: Station | undefined,
+  nslc: string,
+  liveChannels: ReadonlySet<string> | null,
+  siblingChannels?: readonly string[]
+): boolean {
+  const segs = nslc.split(".")
+  const net = (segs[0] ?? station?.id.net ?? "").trim().toUpperCase()
+  const sta = (segs[1] ?? station?.id.sta ?? "").trim().toUpperCase()
+  const targetLoc = normLoc(segs[2] ?? "")
+  const targetCha = (segs[3] ?? "").trim().toUpperCase()
+
+  if (targetCha.length !== 3) {
+    return stationCanAutoLocate(station, liveChannels)
+  }
+  const targetBand = targetCha.slice(0, 2)
+  const chas = new Set<string>()
+  if (station && station.channels.length > 0) {
+    for (const ch of station.channels) {
+      const cha = ch.cha.trim().toUpperCase()
+      if (
+        cha.length === 3 &&
+        normLoc(ch.loc) === targetLoc &&
+        cha.slice(0, 2) === targetBand
+      ) {
+        chas.add(cha)
+      }
+    }
+  } else if (siblingChannels && siblingChannels.length > 0) {
+    for (const raw of siblingChannels) {
+      const parts = raw.split(".")
+      const loc = normLoc(parts[0] ?? "")
+      const cha = (parts[1] ?? raw).trim().toUpperCase()
+      if (
+        cha.length === 3 &&
+        loc === targetLoc &&
+        cha.slice(0, 2) === targetBand
+      ) {
+        chas.add(cha)
+      }
+    }
+  }
+  const arr = [...chas]
+  const findComp = (suffix: string) => arr.find((c) => c.endsWith(suffix))
+  const z = findComp("Z")
+  if (!z) {
+    return false
+  }
+  const n = findComp("N")
+  const e = findComp("E")
+  const c1 = findComp("1")
+  const c2 = findComp("2")
+  const triplets: [string, string, string][] = []
+  if (n && e) {
+    triplets.push([z, n, e])
+  }
+  if (c1 && c2) {
+    triplets.push([z, c1, c2])
+  }
+  for (const triplet of triplets) {
+    if (liveChannels === null) {
+      return true
+    }
+    if (
+      triplet.every((cha) =>
+        liveChannels.has(`${net}.${sta}.${targetLoc}.${cha}`)
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Summarizes whether a rendered frame row has no data or gaps/incomplete coverage. */
+export function rowCoverageFlags(
+  row: Pick<Row, "coverage" | "count" | "rate">,
+  readFailed: boolean
+): { noData: boolean; hasGaps: boolean } {
+  const heldCount = row.coverage.filter((s) => s.state === "held").length
+  const noData =
+    readFailed ||
+    (row.coverage.length > 0
+      ? heldCount === 0 && row.count === 0
+      : row.count === 0 && (!Number.isFinite(row.rate) || row.rate <= 0))
+  if (noData) {
+    return { noData: true, hasGaps: false }
+  }
+  const hasGaps =
+    heldCount > 1 ||
+    row.coverage.some(
+      (s) =>
+        s.state === "failed" ||
+        s.state === "loading" ||
+        ((s.state === "empty" || s.state === "unknown") && s.t1 - s.t0 > 5)
+    )
+  return { noData: false, hasGaps }
+}
+
+export interface ChannelStatusInput {
+  mode: string
+  station: Station | undefined
+  nslc: string
+  liveChannels: ReadonlySet<string> | null
+  qcReason: string | null
+  rate: number
+  noData: boolean
+  hasGaps: boolean
+  latencyS: number | null
+  hasLocationOverride?: boolean
+  responseStatus?: string
+  siblingChannels?: readonly string[]
+}
+
+export interface ChannelStatusEvaluation {
+  primary: ChannelHealthStatus
+  /** Every active issue in priority order (empty when `primary === "ready"`). */
+  issues: ChannelHealthStatus[]
+  qcReason: string | null
+  hasGaps: boolean
+  responseOutOfRange: boolean
+  lowSampleRateHz: number | null
+}
+
+/**
+ * Unified 8-state channel readiness evaluator used identically in Auto (live)
+ * and Manual (history/file) modes across both the waveform sidebar and the
+ * Channel Details modal.
+ */
+export function evaluateChannelStatus(
+  input: ChannelStatusInput
+): ChannelStatusEvaluation {
+  const issues: ChannelHealthStatus[] = []
+  const qcReason = input.qcReason
+  if (qcReason) {
+    issues.push("anomaly")
+  }
+
+  const hasLocation =
+    input.hasLocationOverride !== undefined
+      ? input.hasLocationOverride
+      : input.station !== undefined &&
+        typeof input.station.lat === "number" &&
+        typeof input.station.lon === "number" &&
+        Number.isFinite(input.station.lat) &&
+        Number.isFinite(input.station.lon)
+  if (!hasLocation) {
+    issues.push("no_location")
+  }
+
+  if (input.noData) {
+    issues.push("no_data")
+  }
+
+  const hasGaps = !input.noData && input.hasGaps
+  if (hasGaps) {
+    issues.push("incomplete_data")
+  }
+
+  const effectiveLive = input.mode === "live" ? input.liveChannels : null
+  if (
+    !channelHasComplete3c(
+      input.station,
+      input.nslc,
+      effectiveLive,
+      input.siblingChannels
+    )
+  ) {
+    issues.push("missing_channels")
+  }
+
+  const responseOutOfRange = input.responseStatus === "out_of_range"
+  const hasResponse =
+    input.responseStatus !== undefined
+      ? input.responseStatus === "matched_db" ||
+        input.responseStatus === "matched_metadata"
+      : stationHasResponse(input.station, input.nslc)
+  if (!hasResponse) {
+    issues.push("missing_response")
+  }
+
+  const lowSampleRateHz =
+    !input.noData &&
+    Number.isFinite(input.rate) &&
+    input.rate > 0 &&
+    input.rate < MIN_AI_PICK_RATE_HZ
+      ? input.rate
+      : null
+  if (lowSampleRateHz !== null) {
+    issues.push("low_sample_rate")
+  }
+
+  return {
+    primary: issues[0] ?? "ready",
+    issues,
+    qcReason,
+    hasGaps,
+    responseOutOfRange,
+    lowSampleRateHz,
+  }
 }

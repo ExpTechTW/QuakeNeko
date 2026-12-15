@@ -1,26 +1,35 @@
 //! The automatic pipeline end to end, as gdms-eq runs it on an archive hour
-//! (`internal/pipeline/pipeline.go`):
+//! (`internal/pipeline/pipeline.go`), with the acceptance and the pick
+//! ownership of `docs/ASSOCIATION.md`:
 //!
 //! ```text
 //! traces ─▶ 3-C instruments ─▶ picks (parallel) ─▶ association (best first)
-//!        ─▶ locate ─▶ rescan every station ─▶ relocate (×2) ─▶ quality gate
-//!        ─▶ absorb the event's other picks ─▶ magnitudes
+//!        ─▶ locate ─▶ choose each station's picks ─▶ relocate (×2)
+//!        ─▶ likelihood ratio ─▶ absorb the event's other picks ─▶ magnitudes
 //! ```
 //!
-//! [`associate_and_locate`] is gdms-eq's `associate`: each candidate the
-//! grid offers is located from its grid node; then every station is
-//! searched for the free pick of each phase closest to the predicted time
-//! (within `tol + frac × travel time`, so weaker picks the associator would
-//! not vote with come in), and the event relocated from those — twice. A
-//! solution with too few phases or stations, a large RMS or large errors is
-//! not an event but a chance alignment of noise picks, and is rejected
-//! (its seed is not tried again). An accepted event takes its used picks
-//! and also every free pick between its P and S windows at each station (a
-//! P labelled S, triggers in its coda, far arrivals left unused), so they
-//! cannot seed a ghost copy of it.
+//! [`associate_and_judge`] is gdms-eq's `associate` with the likelihood:
+//! each candidate the grid offers is located from its grid node; then at
+//! every station, for P and for S, the free pick with the largest evidence
+//! for the candidate ([`choose_pick`]: time fit against the station's
+//! background pick rate, and the Pd against the magnitude) is taken when
+//! that evidence is positive, and the event relocated from those — twice.
+//! The last location is scored ([`score`]): it is an event when its
+//! log-likelihood ratio reaches τ with the structural floor (3 sites, 4
+//! phases, 2 P; co-located stations are one site) and its RMS is at most
+//! [`QualityGate::max_rms`]; otherwise
+//! it is a chance alignment of noise picks and is rejected (its seed is not
+//! tried again). An accepted event takes its picks and also every free pick
+//! between its P and S windows at each station (a P labelled S, triggers in
+//! its coda, far arrivals left unused), so they cannot seed a ghost copy of
+//! it.
+
+use std::collections::BTreeMap;
 
 use qn_core::traveltime::{Source, TravelTimeModel};
-use qn_core::{Epoch, Event, Hypocenter, Phase, Pick, Trace};
+use qn_core::{
+    Detection, Epoch, Event, Hypocenter, Origin, Phase, Pick, SilentStation, StationId, Trace,
+};
 use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
 use qn_picker::Picker;
@@ -30,58 +39,52 @@ use crate::assoc::{AssocConfig, AssocGrid, AssocStation, assoc_picks, assoc_stat
 use crate::autopick::{AutoPickConfig, AutoPickResult, StationCurves, auto_pick};
 use crate::error::Result;
 use crate::grouping::{GroupConfig, group_traces};
+use crate::likelihood::{
+    Candidate, EvidenceSource, LikelihoodConfig, ModelTravelTimes, Prior, Score, choose_pick,
+    laplace_information, score,
+};
 use crate::locate::{RescanConfig, RescanSource, observations, rescan};
 use crate::magnitude::{compute_magnitudes, other_hypocenters};
 use crate::models::ResolvedModel;
 use crate::stations::{StationIndex, receiver_of};
 
-/// What a located candidate must reach to be an event (gdms-eq's
-/// `MinP`, `MinPhases`, `MinSt`, `MaxRMS`, `MaxERH`, `MaxERZ`).
+/// The one hard limit left beside the likelihood: a diverged solution.
+/// Everything else a count or an error bound used to reject (phases,
+/// stations, P, ERH, ERZ) is weighed by [`crate::likelihood::score`] (its
+/// structural floor and its Occam factor).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QualityGate {
-    /// Used P phases. Default 4.
-    pub min_p: usize,
-    /// Used phases. Default 6.
-    pub min_phases: usize,
-    /// Stations with used phases. Default 4.
-    pub min_stations: usize,
-    /// Largest RMS, s. Default 1.0.
+    /// Largest RMS, s. Default 3.
     pub max_rms: f64,
-    /// Largest ERH, km (an undetermined ERH fails). Default 10.
-    pub max_erh_km: f64,
-    /// Largest ERZ, km. Default 20.
-    pub max_erz_km: f64,
 }
 
 impl Default for QualityGate {
     fn default() -> Self {
-        Self {
-            min_p: 4,
-            min_phases: 6,
-            min_stations: 4,
-            max_rms: 1.0,
-            max_erh_km: 10.0,
-            max_erz_km: 20.0,
-        }
+        Self { max_rms: 3.0 }
     }
 }
 
 impl QualityGate {
-    /// Whether `o` passes.
-    pub fn passes(&self, o: &qn_core::Origin) -> bool {
-        o.n_p >= self.min_p
-            && o.n_phases() >= self.min_phases
-            && o.n_stations >= self.min_stations
+    /// Whether `o` has a finite hypocentre and an RMS of at most
+    /// [`Self::max_rms`].
+    pub fn passes(&self, o: &Origin) -> bool {
+        let h = o.hypo;
+        [h.time, h.lat, h.lon, h.depth_km]
+            .iter()
+            .all(|v| v.is_finite())
+            && o.rms.is_finite()
             && o.rms <= self.max_rms
-            && o.erh_km <= self.max_erh_km
-            && o.erz_km <= self.max_erz_km
     }
 }
 
-/// Association and location settings. [`Default`] is gdms-eq's service:
-/// the associator wants 3 P (`AssocMinP`; the rescan adds the weaker ones),
-/// the event 4.
+/// Association and location settings: gdms-eq's service with the
+/// likelihood's acceptance (`docs/ASSOCIATION.md`). The grid's vote minima
+/// are the likelihood's structural floor (2 P, 4 picks, 3 stations), its
+/// sites the likelihood's (co-located stations count once), and every pick
+/// the picker emits votes (`min_prob` 0.4, the S threshold), so any
+/// candidate that could pass reaches the likelihood; whether it is an
+/// earthquake is the likelihood's to say.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoLocateConfig {
@@ -90,62 +93,44 @@ pub struct AutoLocateConfig {
     /// The locator.
     pub locate: LocateConfig,
     /// The rescan windows and rounds (`reselect` is implied: every station's
-    /// picks are chosen afresh from the pool; `min_phases` rejects).
+    /// picks are chosen afresh from the pool, by [`choose_pick`]).
     pub rescan: RescanConfig,
-    /// The acceptance thresholds.
+    /// The diverged-solution cap.
     pub gate: QualityGate,
+    /// The likelihood: τ, pfail, σ, the structural floor (its tolerances
+    /// are the rescan's, [`LikelihoodConfig::with_rescan`]).
+    pub likelihood: LikelihoodConfig,
 }
 
 impl Default for AutoLocateConfig {
     fn default() -> Self {
+        let likelihood = LikelihoodConfig::default();
         Self {
             assoc: AssocConfig {
-                min_p: 3,
-                min_picks: 6,
+                min_p: likelihood.min_p,
+                min_picks: likelihood.min_phases,
+                min_sta: likelihood.min_stations,
+                min_prob: 0.4,
+                site_radius_km: likelihood.site_radius_km,
+                site_elev_m: likelihood.site_elev_m,
                 ..AssocConfig::default()
             },
             locate: LocateConfig::default(),
             rescan: RescanConfig {
+                min_phases: likelihood.min_phases,
                 reselect: true,
                 ..RescanConfig::default()
             },
             gate: QualityGate::default(),
+            likelihood,
         }
     }
 }
 
 impl AutoLocateConfig {
-    /// Network-aware defaults: dense networks (> 12 stations, e.g. CWA/GDMS)
-    /// use [`Self::default`]; sparse networks (≤ 12 stations, e.g. EarthScope
-    /// Taiwan BATS's 8 stations) allow 3-station / 2-P associations with a
-    /// tighter RMS gate so real local earthquakes are not dropped.
-    pub fn for_network(n_stations: usize) -> Self {
-        if n_stations > 12 {
-            return Self::default();
-        }
-        Self {
-            assoc: AssocConfig {
-                min_p: 2,
-                min_picks: 4,
-                min_sta: 3,
-                min_prob: 0.3,
-                ..AssocConfig::default()
-            },
-            locate: LocateConfig::default(),
-            rescan: RescanConfig {
-                min_phases: 4,
-                reselect: true,
-                ..RescanConfig::default()
-            },
-            gate: QualityGate {
-                min_p: 2,
-                min_phases: 5,
-                min_stations: 3,
-                max_rms: 0.8,
-                max_erh_km: 15.0,
-                max_erz_km: 25.0,
-            },
-        }
+    /// The likelihood settings with the rescan's tolerances.
+    pub fn likelihood_config(&self) -> LikelihoodConfig {
+        self.likelihood.clone().with_rescan(&self.rescan)
     }
 }
 
@@ -176,36 +161,20 @@ fn predict(
     tt.is_finite().then_some((tt, h.time + tt))
 }
 
-/// The rescan rule: of `candidates` (index, time), the one closest to
-/// `pred` within `tol`; the first of equally close ones.
-fn closest(
-    pred: Epoch,
-    tol: f64,
-    candidates: impl IntoIterator<Item = (usize, Epoch)>,
-) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (k, t) in candidates {
-        let r = (t - pred).abs();
-        if r <= tol && best.is_none_or(|(_, b)| r < b) {
-            best = Some((k, r));
-        }
-    }
-    best.map(|(k, _)| k)
-}
-
-/// The picks `origin` takes from `picks` under [`associate_and_locate`]'s
-/// rescan rule: at every station `stations` knows, for P and for S, the pick
-/// of that phase closest to the time `model` predicts, when it lies within
-/// `rescan.tolerance(phase, travel time)`. At most one pick per station and
-/// phase; indices into `picks`, ascending. Picks on unknown stations, with
-/// a non-finite time, or whose station has no prediction are not taken.
-/// An origin with a non-finite hypocentre takes nothing.
-pub fn rescan_matches(
-    origin: &qn_core::Origin,
+/// The station and phase picks [`choose_pick`] gives a located candidate:
+/// at every station of `free` (indices into `picks`), for P and for S, the
+/// free pick with the largest positive evidence. Indices into `picks`,
+/// ascending. `own` (indices into `picks`) are the candidate's current
+/// picks, from which its magnitude comes.
+#[allow(clippy::too_many_arguments)]
+fn choose_picks(
+    origin: &Origin,
+    own: Vec<usize>,
+    free: &[usize],
     picks: &[Pick],
-    stations: &StationIndex,
-    model: &dyn TravelTimeModel,
-    rescan: &RescanConfig,
+    evidence: &crate::likelihood::Evidence,
+    tt: &ModelTravelTimes<'_>,
+    cfg: &LikelihoodConfig,
 ) -> Vec<usize> {
     let h = origin.hypo;
     if ![h.time, h.lat, h.lon, h.depth_km]
@@ -214,49 +183,201 @@ pub fn rescan_matches(
     {
         return Vec::new();
     }
-    let mut by_station: std::collections::BTreeMap<qn_core::StationId, Vec<usize>> =
-        std::collections::BTreeMap::new();
-    for (k, p) in picks.iter().enumerate() {
-        if p.time.is_finite() {
-            by_station.entry(p.nslc.station_id()).or_default().push(k);
+    let candidate = Candidate::from_origin(origin, own);
+    let mut by_key: BTreeMap<(StationId, Phase), Vec<usize>> = BTreeMap::new();
+    for &i in free {
+        if let Some(p) = picks.get(i).filter(|p| p.time.is_finite()) {
+            by_key
+                .entry((p.nslc.station_id(), p.phase))
+                .or_default()
+                .push(i);
         }
     }
-    let mut out = Vec::new();
-    for (id, ks) in &by_station {
-        let Some(rcv) = stations.get(id).map(receiver_of) else {
-            continue;
-        };
-        for phase in [Phase::P, Phase::S] {
-            let Some((tt, pred)) = predict(model, origin, &rcv, phase) else {
-                continue;
-            };
-            let candidates = ks
-                .iter()
-                .filter(|&&k| picks[k].phase == phase)
-                .map(|&k| (k, picks[k].time));
-            out.extend(closest(pred, rescan.tolerance(phase, tt), candidates));
-        }
-    }
+    let mut out: Vec<usize> = by_key
+        .iter()
+        .filter_map(|((sid, phase), list)| {
+            choose_pick(sid, *phase, picks, list, &candidate, evidence, tt, cfg)
+        })
+        .collect();
     out.sort_unstable();
     out
 }
 
+/// The picks `origin` takes from the free `picks` under
+/// [`associate_and_judge`]'s rule ([`choose_pick`]): at every station
+/// `stations` knows, for P and for S, the free pick of that phase within
+/// the rescan tolerance with the largest positive evidence for the origin.
+/// `own` are the event's picks already, which give its magnitude; their
+/// evidence and the free picks' come from `evidence`. At most one pick per
+/// station and phase; indices into `picks`, ascending. Picks on unknown
+/// stations, with a non-finite time, or whose station has no prediction
+/// are not taken; an origin with a non-finite hypocentre takes nothing.
+pub fn rescan_matches(
+    origin: &Origin,
+    own: &[Pick],
+    picks: &[Pick],
+    stations: &StationIndex,
+    model: &dyn TravelTimeModel,
+    cfg: &AutoLocateConfig,
+    evidence: &EvidenceSource,
+) -> Vec<usize> {
+    let all: Vec<Pick> = own.iter().chain(picks).cloned().collect();
+    let ev = evidence.evidence(&all);
+    let tt = ModelTravelTimes { model, stations };
+    let n = own.len();
+    let free: Vec<usize> = (n..all.len()).collect();
+    choose_picks(
+        origin,
+        (0..n).collect(),
+        &free,
+        &all,
+        &ev,
+        &tt,
+        &cfg.likelihood_config(),
+    )
+    .into_iter()
+    .map(|i| i - n)
+    .collect()
+}
+
+/// A located candidate and the likelihood's verdict on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Judgement {
+    /// The last location.
+    pub origin: Origin,
+    /// The picks it was located from (and scored with).
+    pub picks: Vec<Pick>,
+    /// The likelihood ratio and its terms.
+    pub score: Score,
+    /// The RMS was within [`QualityGate::max_rms`] and the hypocentre finite.
+    pub gate: bool,
+    /// The hypocentre lies where the prior is (see [`inside_prior`]).
+    pub inside: bool,
+    /// The rescans kept the structural floor's phase count.
+    pub rescans: bool,
+    /// An event: `score.accepted`, `gate`, `inside` and `rescans`.
+    pub accepted: bool,
+}
+
+/// Whether `h` lies in the support of the location prior: the associator's
+/// grid box (the area [`Prior::from_assoc`] takes) from the surface down to
+/// its deepest node. The prior is uniform there and zero elsewhere, so a
+/// solution the locator pulls outside (beyond the box's edge, or below the
+/// deepest node, often pinned at the locator's depth cap) is not a
+/// hypothesis the likelihood ratio was computed for; such alignments come
+/// from chance coincidences fitted with a far, poorly constrained source.
+pub fn inside_prior(h: &Hypocenter, assoc: &AssocConfig) -> bool {
+    let c = assoc.effective();
+    let deepest = c.depths.iter().copied().fold(0.0f64, f64::max);
+    let within = |v: f64, a: f64, b: f64| v >= a.min(b) && v <= a.max(b);
+    within(h.lat, c.lat_min, c.lat_max)
+        && within(h.lon, c.lon_min, c.lon_max)
+        && h.depth_km.is_finite()
+        && h.depth_km <= deepest
+}
+
+impl Judgement {
+    /// The verdict as the event records it.
+    pub fn detection(&self) -> Detection {
+        detection_of(&self.score)
+    }
+
+    /// One line for the logs: time, place, LLR, its Occam part, `M`, the
+    /// associated stations and phases, and the top silent stations.
+    pub fn summary(&self) -> String {
+        let h = self.origin.hypo;
+        let stations: std::collections::BTreeSet<StationId> =
+            self.picks.iter().map(|p| p.nslc.station_id()).collect();
+        let silent: Vec<String> = self
+            .score
+            .silent
+            .iter()
+            .take(Detection::MAX_SILENT)
+            .map(|(s, p)| format!("{s} {p:.2}"))
+            .collect();
+        let why = if self.accepted {
+            "accepted"
+        } else if !self.rescans {
+            "rejected (rescan below the floor)"
+        } else if !self.gate {
+            "rejected (RMS)"
+        } else if !self.inside {
+            "rejected (outside the grid)"
+        } else if !self.score.floor {
+            "rejected (floor)"
+        } else {
+            "rejected (LLR)"
+        };
+        format!(
+            "{why}: {} {:.3}N {:.3}E {:.1} km, LLR {:.2} (Occam {:.2}), M {}, \
+             {} stations {} phases, RMS {:.2} s; silent: {}",
+            qn_core::time::format_iso(h.time),
+            h.lat,
+            h.lon,
+            h.depth_km,
+            self.score.llr,
+            self.score.occam,
+            self.score
+                .magnitude
+                .map_or_else(|| "-".to_string(), |m| format!("{m:.1}")),
+            stations.len(),
+            self.picks.len(),
+            self.origin.rms,
+            if silent.is_empty() {
+                "-".to_string()
+            } else {
+                silent.join(", ")
+            },
+        )
+    }
+}
+
+/// `score` as an event's [`Detection`]: the LLR, `M` and the top silent
+/// stations.
+pub fn detection_of(score: &Score) -> Detection {
+    Detection {
+        llr: score.llr,
+        magnitude: score.magnitude,
+        silent: score
+            .silent
+            .iter()
+            .take(Detection::MAX_SILENT)
+            .map(|(s, p)| SilentStation {
+                station: s.to_string(),
+                pdet: *p,
+            })
+            .collect(),
+    }
+}
+
+/// What [`associate_and_judge`] produced.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AssocOutcome {
+    /// The accepted events, by origin time, each with its [`Detection`].
+    pub events: Vec<Event>,
+    /// Every located candidate, accepted or not, in the order offered.
+    pub judged: Vec<Judgement>,
+}
+
 /// Associates and locates `picks` (any order) into events, by origin time —
-/// gdms-eq's `pipeline.associate` (see the module docs). Picks on stations
-/// `stations` does not know are ignored. `model` gives the grid's 1-D (and
-/// 3-D) times and the locator's model (with terms when chosen).
+/// gdms-eq's `pipeline.associate` with the likelihood (see the module
+/// docs). Picks on stations `stations` does not know are ignored. `model`
+/// gives the grid's 1-D (and 3-D) times and the locator's model (with terms
+/// when chosen). Without waveforms the likelihood has only the picks
+/// ([`EvidenceSource::from_picks`] over their time span).
 pub fn associate_and_locate(
     picks: &[Pick],
     stations: &StationIndex,
     model: &ResolvedModel,
     cfg: &AutoLocateConfig,
 ) -> Result<Vec<Event>> {
-    associate_and_locate_ext(picks, stations, model, cfg, None, None)
+    associate_and_locate_ext(picks, stations, model, cfg, None, None, None)
 }
 
 /// Like [`associate_and_locate`], optionally reusing a cached [`AssocGrid`]
-/// (matching `cached_stations`) and/or rescanning PhaseNet probability
-/// `curves` to recover weaker arrivals on stations without a pool pick.
+/// (matching `cached_stations`), rescanning PhaseNet probability `curves`
+/// to recover weaker arrivals on stations without a pool pick, and weighing
+/// the run's `evidence` (else only the picks').
 pub fn associate_and_locate_ext(
     picks: &[Pick],
     stations: &StationIndex,
@@ -264,7 +385,35 @@ pub fn associate_and_locate_ext(
     cfg: &AutoLocateConfig,
     curves: Option<&[StationCurves]>,
     cached_grid: Option<(&[AssocStation], &AssocGrid)>,
+    evidence: Option<&EvidenceSource>,
 ) -> Result<Vec<Event>> {
+    associate_and_judge(picks, stations, model, cfg, curves, cached_grid, evidence)
+        .map(|o| o.events)
+}
+
+/// The time span of `picks`, at least a minute: the window a run without
+/// waveforms takes for its rates and its Occam factor.
+fn picks_span(picks: &[Pick]) -> f64 {
+    let (lo, hi) = picks
+        .iter()
+        .map(|p| p.time)
+        .filter(|t| t.is_finite())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), t| {
+            (a.min(t), b.max(t))
+        });
+    if hi > lo { (hi - lo).max(60.0) } else { 60.0 }
+}
+
+/// [`associate_and_locate_ext`] with every located candidate's verdict.
+pub fn associate_and_judge(
+    picks: &[Pick],
+    stations: &StationIndex,
+    model: &ResolvedModel,
+    cfg: &AutoLocateConfig,
+    curves: Option<&[StationCurves]>,
+    cached_grid: Option<(&[AssocStation], &AssocGrid)>,
+    evidence: Option<&EvidenceSource>,
+) -> Result<AssocOutcome> {
     let (list, sta_of) = match cached_grid {
         Some((cached_list, _)) => {
             let mut pos = std::collections::HashMap::with_capacity(cached_list.len());
@@ -288,7 +437,7 @@ pub fn associate_and_locate_ext(
         .filter(|t| t.is_finite())
         .fold(f64::INFINITY, f64::min);
     if list.is_empty() || !reference.is_finite() {
-        return Ok(Vec::new());
+        return Ok(AssocOutcome::default());
     }
     let reference = reference.floor();
     let (ap, order) = assoc_picks(picks, &sta_of, reference);
@@ -311,11 +460,37 @@ pub fn associate_and_locate_ext(
     for (k, p) in ap.iter().enumerate() {
         by_station[p.sta].push(k);
     }
+    // Each pick's place among the associator's picks.
+    let mut ap_of = vec![usize::MAX; picks.len()];
+    for (k, &i) in order.iter().enumerate() {
+        ap_of[i] = k;
+    }
     let mut taken = vec![false; ap.len()];
     let pick_of = |k: usize| picks[order[k]].clone();
     let rc = &cfg.rescan;
+    let lcfg = cfg.likelihood_config();
     let tm: &dyn TravelTimeModel = model.model.as_ref();
+    let tt = ModelTravelTimes {
+        model: tm,
+        stations,
+    };
+    let fallback;
+    let source = match evidence {
+        Some(s) => s,
+        None => {
+            let span = picks_span(picks);
+            fallback =
+                EvidenceSource::from_picks(picks, span, span, &lcfg).with_sites(stations, &lcfg);
+            &fallback
+        }
+    };
+    let run_ev = source.evidence(picks);
+    // The origin-time range: the association window, at most
+    // `occam_span_s` (the calibrated false-event rate is per that range,
+    // however long the analysed window).
+    let prior = Prior::from_assoc(&cfg.assoc, source.window_s.min(lcfg.occam_span_s));
     let mut events: Vec<Event> = Vec::new();
+    let mut judged: Vec<Judgement> = Vec::new();
 
     grid.run(&ap, |cand| {
         let mut obs_idx = cand.picks.clone();
@@ -327,6 +502,7 @@ pub fn associate_and_locate_ext(
             depth_km: cand.depth,
         };
         let mut origin = None;
+        let mut rescans = true;
         for pass in 0..=rc.passes {
             let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| pick_of(k)).collect();
             ev_picks.extend(extra_picks.iter().cloned());
@@ -339,21 +515,16 @@ pub fn associate_and_locate_ext(
                 origin = Some(o);
                 break;
             }
-            // Rescan: per station and phase, the free pick closest to the prediction.
-            let mut next = Vec::new();
-            for (si, rcv) in receivers.iter().enumerate() {
-                let Some(rcv) = rcv else { continue };
-                for phase in [Phase::P, Phase::S] {
-                    let Some((tt, pred)) = predict(tm, &o, rcv, phase) else {
-                        continue;
-                    };
-                    let free = by_station[si]
-                        .iter()
-                        .filter(|&&k| !taken[k] && ap[k].phase == phase)
-                        .map(|&k| (k, reference + ap[k].t));
-                    next.extend(closest(pred, rc.tolerance(phase, tt), free));
-                }
-            }
+            // Per station and phase, the free pick with the most evidence.
+            let free: Vec<usize> = (0..ap.len())
+                .filter(|&k| !taken[k] && receivers[ap[k].sta].is_some())
+                .map(|k| order[k])
+                .collect();
+            let own: Vec<usize> = obs_idx.iter().map(|&k| order[k]).collect();
+            let mut next: Vec<usize> = choose_picks(&o, own, &free, picks, &run_ev, &tt, &lcfg)
+                .into_iter()
+                .map(|i| ap_of[i])
+                .collect();
             next.sort_unstable();
             // When PhaseNet curves are kept, also fill missing station/phase
             // arrivals from sub-threshold curve peaks (`rc.min_probability`).
@@ -365,14 +536,61 @@ pub fn associate_and_locate_ext(
                 };
                 next_extra = rescan(&seed_ev, &o, stations, tm, &[RescanSource::Curves(sc)], rc);
             }
-            if next.len() + next_extra.len() < rc.min_phases {
-                return None;
+            let site_phases = run_ev
+                .sites
+                .phases(next.iter().map(|&k| &picks[order[k]]).chain(&next_extra));
+            if site_phases < lcfg.min_phases {
+                // Too few site phases left to be an event: judged as it stands.
+                rescans = false;
+                origin = Some(o);
+                break;
             }
             obs_idx = next;
             extra_picks = next_extra;
         }
         let o = origin?;
-        if !cfg.gate.passes(&o) {
+        let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| pick_of(k)).collect();
+        ev_picks.extend(extra_picks.iter().cloned());
+        let own: Vec<usize> = obs_idx.iter().map(|&k| order[k]).collect();
+        // The Occam factor's spreads: the time terms' own curvature at the
+        // solution (the locator's errors scale by the residual scatter,
+        // undetermined with four phases).
+        let candidate = |all: &[Pick], idx: Vec<usize>| {
+            let mut c = Candidate::from_origin(&o, idx);
+            c.information = Some(laplace_information(&o.hypo, all, &c.picks, &tt, &lcfg));
+            c
+        };
+        let sc = if extra_picks.is_empty() {
+            score(&candidate(picks, own), picks, &run_ev, &tt, &prior, &lcfg)
+        } else {
+            // Curve picks are not among the run's: score a copy with them.
+            let mut all = picks.to_vec();
+            let mut ev = run_ev.clone();
+            let extra_ev = source.evidence(&extra_picks);
+            let mut idx = own;
+            for (j, p) in extra_picks.iter().enumerate() {
+                idx.push(all.len());
+                all.push(p.clone());
+                ev.pd.push(extra_ev.pd[j]);
+                ev.q.push(extra_ev.q[j]);
+            }
+            score(&candidate(&all, idx), &all, &ev, &tt, &prior, &lcfg)
+        };
+        let gate = cfg.gate.passes(&o);
+        let inside = inside_prior(&o.hypo, &cfg.assoc);
+        let accepted = rescans && gate && inside && sc.accepted;
+        let judgement = Judgement {
+            origin: o.clone(),
+            picks: ev_picks.clone(),
+            score: sc,
+            gate,
+            inside,
+            rescans,
+            accepted,
+        };
+        let detection = judgement.detection();
+        judged.push(judgement);
+        if !accepted {
             return None;
         }
         let used: Vec<usize> = o
@@ -404,8 +622,6 @@ pub fn associate_and_locate_ext(
             taken[k] = true;
         }
         taken[cand.seed] = true;
-        let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| pick_of(k)).collect();
-        ev_picks.extend(extra_picks);
         events.push(Event {
             id: event_id(o.hypo.time),
             picks: ev_picks,
@@ -413,6 +629,7 @@ pub fn associate_and_locate_ext(
             magnitudes: Vec::new(),
             cmt: None,
             comment: String::new(),
+            detection: Some(detection),
         });
         Some((used, absorbed))
     })?;
@@ -420,7 +637,7 @@ pub fn associate_and_locate_ext(
         let t = |e: &Event| e.origin.as_ref().map_or(f64::INFINITY, |o| o.hypo.time);
         t(a).total_cmp(&t(b))
     });
-    Ok(events)
+    Ok(AssocOutcome { events, judged })
 }
 
 /// Settings of [`process_window`].
@@ -448,8 +665,11 @@ pub struct WindowOutput {
 
 /// The whole automatic pipeline over a window of raw waveforms: one
 /// instrument per station cut to `window`, picked in parallel, associated,
-/// located with rescans, gated, and — with `cfg.magnitude` — measured
-/// (`stations` must then carry responses).
+/// located with rescans, judged by the likelihood (the evidence from
+/// `traces`: rates over the window, which is also the Occam span up to
+/// [`LikelihoodConfig::occam_span_s`]; noise and Pd where `stations` carry
+/// responses), and — with `cfg.magnitude` —
+/// measured (`stations` must then carry responses).
 pub fn process_window(
     traces: &[Trace],
     window: (Epoch, Epoch),
@@ -460,7 +680,25 @@ pub fn process_window(
 ) -> Result<WindowOutput> {
     let instruments = group_traces(traces, Some(window), &cfg.group)?;
     let picks = auto_pick(picker, &instruments, Some(stations), None, &cfg.pick);
-    let mut events = associate_and_locate(&picks.picks, stations, model, &cfg.locate)?;
+    let span = window.1 - window.0;
+    let evidence = EvidenceSource::from_traces(
+        traces,
+        stations,
+        0.5 * (window.0 + window.1),
+        &picks.picks,
+        span,
+        span,
+        &cfg.locate.likelihood_config(),
+    );
+    let mut events = associate_and_locate_ext(
+        &picks.picks,
+        stations,
+        model,
+        &cfg.locate,
+        None,
+        None,
+        Some(&evidence),
+    )?;
     if let Some(mc) = &cfg.magnitude {
         let snapshot = events.clone();
         for e in &mut events {
@@ -487,31 +725,62 @@ mod tests {
             "20260928182100.00"
         );
         let g = QualityGate::default();
+        assert_eq!(g.max_rms, 3.0);
         let mut o = Origin {
-            n_p: 4,
-            n_s: 2,
-            n_stations: 4,
-            rms: 0.3,
-            erh_km: 2.0,
-            erz_km: 3.0,
+            n_p: 2,
+            n_s: 1,
+            n_stations: 2,
+            rms: 2.9,
+            erh_km: f64::NAN,
+            erz_km: 80.0,
             ..Default::default()
         };
-        assert!(g.passes(&o));
-        o.erh_km = f64::NAN;
+        assert!(g.passes(&o), "counts and errors are the likelihood's");
+        o.rms = 3.1;
         assert!(!g.passes(&o));
-        o.erh_km = 2.0;
-        o.n_p = 3;
+        o.rms = f64::NAN;
         assert!(!g.passes(&o));
+        o.rms = 0.2;
+        o.hypo.lat = f64::NAN;
+        assert!(!g.passes(&o));
+        // The grid's vote minima are the likelihood's structural floor, and
+        // every pick the picker emits (S ≥ 0.4) votes.
         let d = AutoLocateConfig::default();
-        assert_eq!(d.assoc.min_p, 3);
+        let l = &d.likelihood;
+        assert_eq!(
+            (d.assoc.min_p, d.assoc.min_picks, d.assoc.min_sta),
+            (l.min_p, l.min_phases, l.min_stations)
+        );
+        assert_eq!((l.min_p, l.min_phases, l.min_stations), (2, 4, 3));
+        assert_eq!(d.assoc.min_prob, 0.4);
+        // The grid's sites are the likelihood's (co-located stations once).
+        assert_eq!(
+            (d.assoc.site_radius_km, d.assoc.site_elev_m),
+            (l.site_radius_km, l.site_elev_m)
+        );
+        assert_eq!((l.site_radius_km, l.site_elev_m), (1.0, 100.0));
+        assert_eq!(d.rescan.min_phases, 4);
         assert!(d.rescan.reselect);
+        let lc = d.likelihood_config();
+        assert_eq!(
+            (lc.tol_p, lc.tol_s, lc.tol_frac),
+            (d.rescan.tol_p, d.rescan.tol_s, d.rescan.frac)
+        );
+        // Old settings files (count fields in the gate) still parse.
+        let old: AutoLocateConfig =
+            serde_json::from_str(r#"{"gate": {"min_p": 4, "min_phases": 6, "max_rms": 1.0}}"#)
+                .unwrap();
+        assert_eq!(old.gate.max_rms, 1.0);
+        assert_eq!(old.likelihood, LikelihoodConfig::default());
     }
 
-    /// The rescan rule, taken alone: per station and phase the closest pick
-    /// within `tol + frac × tt`; nothing from unknown stations, other
-    /// phases, non-finite times or a non-finite origin.
+    /// The rescan rule, taken alone: per station and phase the free pick
+    /// with the most evidence within `tol + frac × tt` (for equal
+    /// probabilities and rates, the closest one); nothing from unknown
+    /// stations, other phases, non-finite times or a non-finite origin; and
+    /// not a nearer pick of lower probability over a well-fitting sure one.
     #[test]
-    fn rescan_matches_take_the_closest_pick_per_station_and_phase() {
+    fn rescan_matches_take_the_best_pick_per_station_and_phase() {
         let m = ResolvedModel::layered_only(
             qn_velocity::LayeredModel::from_vel_str("m", "0 6 3.5\n").unwrap(),
         );
@@ -537,7 +806,8 @@ mod tests {
         let pick = |sta: &str, phase: Phase, time: f64| {
             Pick::manual(qn_core::Nslc::new("TW", sta, "", "BHZ"), phase, time)
         };
-        let rc = RescanConfig::default();
+        let cfg = AutoLocateConfig::default();
+        let rc = &cfg.rescan;
         let (tt_a, pa) = at("A", Phase::P);
         let (_, sa) = at("A", Phase::S);
         let (tt_b, pb) = at("B", Phase::P);
@@ -556,17 +826,70 @@ mod tests {
             rc.tolerance(Phase::P, tt_a) > 1.5,
             "the window grows with tt"
         );
-        assert_eq!(
-            rescan_matches(&origin, &picks, &idx, tm, &rc),
-            vec![1, 2, 5]
-        );
-        // Equally close picks: the first one.
+        let lc = cfg.likelihood_config();
+        let src = |p: &[Pick]| EvidenceSource::from_picks(p, 600.0, 240.0, &lc);
+        let matches = |o: &Origin, p: &[Pick]| rescan_matches(o, &[], p, &idx, tm, &cfg, &src(p));
+        assert_eq!(matches(&origin, &picks), vec![1, 2, 5]);
+        // Equally good picks: the first one.
         let tie = vec![pick("A", Phase::P, pa + 0.5), pick("A", Phase::P, pa - 0.5)];
-        assert_eq!(rescan_matches(&origin, &tie, &idx, tm, &rc), vec![0]);
+        assert_eq!(matches(&origin, &tie), vec![0]);
+        // A nearer pick of probability 0.42 does not beat a sure one 0.35 s
+        // off; the closest-pick rule took the near one.
+        let mut near = pick("A", Phase::P, pa - 0.05);
+        near.probability = Some(0.42);
+        let mut sure = pick("A", Phase::P, pa + 0.35);
+        sure.probability = Some(0.95);
+        assert_eq!(matches(&origin, &[near, sure]), vec![1]);
         let mut lost = origin.clone();
         lost.hypo.lat = f64::NAN;
-        assert!(rescan_matches(&lost, &picks, &idx, tm, &rc).is_empty());
-        assert!(rescan_matches(&origin, &[], &idx, tm, &rc).is_empty());
+        assert!(matches(&lost, &picks).is_empty());
+        assert!(matches(&origin, &[]).is_empty());
+    }
+
+    /// The prior's support: the grid box, from the surface to the deepest
+    /// node (edges included), with the box's defaults filling a zero box.
+    #[test]
+    fn inside_prior_is_the_grid_box_down_to_its_deepest_node() {
+        let a = AssocConfig::default();
+        let h = |lat: f64, lon: f64, depth_km: f64| Hypocenter {
+            time: 0.0,
+            lat,
+            lon,
+            depth_km,
+        };
+        assert!(inside_prior(&h(23.5, 121.0, 10.0), &a));
+        assert!(inside_prior(&h(a.lat_min, a.lon_max, 250.0), &a));
+        assert!(inside_prior(&h(24.0, 122.0, -1.0), &a), "above sea level");
+        for out in [
+            h(23.151, 124.633, 100.0), // east of the box
+            h(22.761, 118.166, 2.2),   // west of it
+            h(20.95, 121.6, 40.0),     // south of it
+            h(22.8, 122.2, 250.9),     // below the deepest node
+            h(23.5, 121.0, f64::NAN),
+        ] {
+            assert!(!inside_prior(&out, &a), "{out:?}");
+        }
+        // Reversed edges and a custom grid.
+        let custom = AssocConfig {
+            lat_min: 40.0,
+            lat_max: 30.0,
+            lon_min: -120.0,
+            lon_max: -110.0,
+            depths: vec![5.0, 20.0],
+            ..AssocConfig::default()
+        };
+        assert!(inside_prior(&h(35.0, -115.0, 20.0), &custom));
+        assert!(!inside_prior(&h(35.0, -115.0, 20.5), &custom));
+        assert!(!inside_prior(&h(23.5, 121.0, 10.0), &custom));
+        let zero = AssocConfig {
+            lat_min: 0.0,
+            lat_max: 0.0,
+            lon_min: 0.0,
+            lon_max: 0.0,
+            depths: Vec::new(),
+            ..AssocConfig::default()
+        };
+        assert!(inside_prior(&h(23.5, 121.0, 10.0), &zero));
     }
 
     #[test]

@@ -41,9 +41,21 @@ export const MODELS = [
 ] as const
 
 export const METHODS = [
-  { value: "phasenet", label: "PhaseNet" },
+  { value: "phasenet", label: "AI" },
   { value: "sta_lta", label: "STA/LTA" },
 ] as const
+
+/** Localized label for a pick method (hides internal ML model branding). */
+export function formatPickMethod(method: string, t: Translate): string {
+  const lower = method.trim().toLowerCase()
+  if (lower === "phasenet" || lower.startsWith("phasenet")) {
+    return t("event.method_ai")
+  }
+  if (lower === "manual") {
+    return t("event.method_manual")
+  }
+  return method
+}
 
 /** The 3-D model, whose travel-time tables are built in the background. */
 export const TABLE_MODEL = "tw_ps_h14"

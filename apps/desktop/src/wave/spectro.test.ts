@@ -1,6 +1,7 @@
 import { expect, it } from "vitest"
 
-import type { Row } from "@/engine/frame.ts"
+import type { Frame, Row } from "@/engine/frame.ts"
+import { FrameStore } from "@/state/provider.tsx"
 import {
   DEFAULT_SPECTRO_DB,
   freqTickPlaces,
@@ -278,4 +279,88 @@ it("samples the legend gradient from the colormap the cells use", () => {
   expect(right).toContain(hex(0.5))
   const down = spectroGradient("inferno", "to bottom")
   expect(down.startsWith(`linear-gradient(to bottom, ${hex(1)},`)).toBe(true)
+})
+
+function spectroRow(
+  label: string,
+  values: number[],
+  hasPayload: boolean
+): Row {
+  return {
+    label,
+    mode: "spectrogram",
+    rate: 20,
+    latencyS: null,
+    count: hasPayload ? values.length : 0,
+    yMin: 10,
+    yMax: 160,
+    samples: hasPayload ? Float32Array.from(values) : new Float32Array(0),
+    grid: {
+      k0: 100,
+      dt: 1,
+      cols: 2,
+      bins: 2,
+      fMin: 1,
+      fMax: 10,
+      fNyq: 10,
+      dbMin: 10,
+      dbMax: 160,
+      hasPayload,
+      freqTicks: [],
+    },
+    picks: [],
+    arrivals: [],
+    coverage: [],
+  }
+}
+
+function spectroFrame(rows: Row[]): Frame {
+  return {
+    viewport: "main",
+    t0: 100,
+    t1: 700,
+    now: 800,
+    dt: 1,
+    k0: 100,
+    rows,
+    ticks: [],
+  }
+}
+
+it("preserves spectrogram copies by channel label when rows reorder without payloads", () => {
+  const initial = rememberSpectro([], [
+    spectroRow("JP.YOJ..BHZ", [11, 12, 13, 14], true),
+    spectroRow("TW.YULB..BHZ", [21, 22, 23, 24], true),
+  ])
+  const reordered = rememberSpectro(initial, [
+    spectroRow("TW.YULB..BHZ", [], false),
+    spectroRow("JP.YOJ..BHZ", [], false),
+  ])
+  expect(Array.from(reordered[0]?.values ?? [])).toEqual([21, 22, 23, 24])
+  expect(Array.from(reordered[1]?.values ?? [])).toEqual([11, 12, 13, 14])
+})
+
+it("carries unconsumed spectrogram payloads across coalesced frames until synced", () => {
+  const store = new FrameStore()
+  const withPayloads = spectroFrame([
+    spectroRow("TW.YULB..BHZ", [21, 22, 23, 24], true),
+    spectroRow("JP.YOJ..BHZ", [11, 12, 13, 14], true),
+  ])
+  store.set("wave", withPayloads)
+  // A follow-up frame arrives before rAF paints the previous frame and omits payloads.
+  const withoutPayloads = spectroFrame([
+    spectroRow("TW.YULB..BHZ", [], false),
+    spectroRow("JP.YOJ..BHZ", [], false),
+  ])
+  store.set("wave", withoutPayloads)
+  const coalesced = store.wave.frame!
+  expect(coalesced.rows[0]?.grid?.hasPayload).toBe(true)
+  expect(Array.from(coalesced.rows[0]?.samples ?? [])).toEqual([21, 22, 23, 24])
+  expect(coalesced.rows[1]?.grid?.hasPayload).toBe(true)
+  expect(Array.from(coalesced.rows[1]?.samples ?? [])).toEqual([11, 12, 13, 14])
+
+  // Once the renderer marks the frame synced, subsequent payload-less frames stay lightweight.
+  store.markSynced("wave", coalesced)
+  store.set("wave", withoutPayloads)
+  expect(store.wave.frame?.rows[0]?.grid?.hasPayload).toBe(false)
 })

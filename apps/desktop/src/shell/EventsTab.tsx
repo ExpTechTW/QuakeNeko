@@ -120,6 +120,11 @@ function DetectedSection() {
                     )
                   }
                   actions.setEventPanel({ tab: "event", collapsed: false })
+                  actions.showOnMap(
+                    row.lat !== null && row.lon !== null
+                      ? { lat: row.lat, lon: row.lon }
+                      : null
+                  )
                 }}
               >
                 {row.current ? (
@@ -299,9 +304,13 @@ function AutoSection() {
               item={item}
               unread={isUnread(item, baseline)}
               opened={opened === item.id}
-              onOpen={() =>
+              onOpen={() => {
                 events.open({ kind: "open_auto_event", id: item.id })
-              }
+                actions.showOnMap({
+                  lat: item.origin.lat,
+                  lon: item.origin.lon,
+                })
+              }}
               onShare={() => {
                 if (opened !== item.id) {
                   events.open({ kind: "open_auto_event", id: item.id })

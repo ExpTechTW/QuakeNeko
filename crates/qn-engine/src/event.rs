@@ -15,6 +15,7 @@ use qn_core::{
     CmtSolution, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase, PickSource,
     Polarity, Station, StationId,
 };
+use qn_pipeline::magnitude::MagnitudeDiagnostic;
 use serde::{Deserialize, Serialize};
 
 use crate::frame::ArrivalMark;
@@ -389,6 +390,8 @@ pub struct EventView {
     pub unassociated: usize,
     pub origin: Option<OriginView>,
     pub magnitudes: Vec<MagnitudeView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
     pub cmt: Option<CmtView>,
     pub prerequisites: PrerequisiteView,
     /// `loading` while waveforms or stations are still arriving, otherwise the
@@ -510,6 +513,9 @@ pub struct MagnitudeView {
     pub value: Option<f64>,
     pub uncertainty: Option<f64>,
     pub n_used: usize,
+    /// Deduplicated `NET.STA` codes of stations whose amplitude/duration was used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stations: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -517,6 +523,23 @@ pub struct FocalPlaneView {
     pub strike: f64,
     pub dip: f64,
     pub rake: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CmtFitView {
+    pub station: String,
+    pub loc: String,
+    pub dist_km: f64,
+    pub az_deg: f64,
+    pub shift_s: f64,
+    pub window_from_s: f64,
+    pub window_len_s: f64,
+    /// Per-component correlation coefficient (`[N, E, Z]`).
+    pub cc: [Option<f64>; 3],
+    /// Downsampled observed displacement traces (`[N, E, Z]`).
+    pub obs: [Option<Vec<f32>>; 3],
+    /// Downsampled synthetic displacement traces (`[N, E, Z]`).
+    pub syn: [Option<Vec<f32>>; 3],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -538,6 +561,8 @@ pub struct CmtView {
     pub band_lo: f64,
     pub band_hi: f64,
     pub quality: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fits: Vec<CmtFitView>,
 }
 
 fn cmt_view(cmt: &CmtSolution) -> CmtView {
@@ -546,6 +571,26 @@ fn cmt_view(cmt: &CmtSolution) -> CmtView {
         dip: p.dip,
         rake: p.rake,
     };
+    let fits = cmt
+        .fits
+        .iter()
+        .map(|ft| CmtFitView {
+            station: ft.station.to_string(),
+            loc: ft.loc.clone(),
+            dist_km: ft.dist_km,
+            az_deg: ft.az_deg,
+            shift_s: ft.shift_s,
+            window_from_s: ft.window_from_s,
+            window_len_s: ft.window_len_s,
+            cc: [
+                ft.cc[0].and_then(finite),
+                ft.cc[1].and_then(finite),
+                ft.cc[2].and_then(finite),
+            ],
+            obs: ft.obs.clone(),
+            syn: ft.syn.clone(),
+        })
+        .collect();
     CmtView {
         lat: cmt.lat,
         lon: cmt.lon,
@@ -564,6 +609,7 @@ fn cmt_view(cmt: &CmtSolution) -> CmtView {
         band_lo: cmt.band_lo,
         band_hi: cmt.band_hi,
         quality: cmt.quality.to_string(),
+        fits,
     }
 }
 
@@ -793,6 +839,7 @@ impl EventSession {
             origin: event.origin,
             magnitudes: event.magnitudes,
             cmt: event.cmt,
+            detection: event.detection,
             path: Some(path),
             edited: true,
             ..WsEvent::default()
@@ -823,6 +870,7 @@ impl EventSession {
             origin: event.origin,
             magnitudes: event.magnitudes,
             cmt: event.cmt,
+            detection: event.detection,
             auto_id: Some(auto_id.to_owned()),
             edited: true,
             ..WsEvent::default()
@@ -1226,6 +1274,7 @@ impl EventSession {
     /// Applies a new location together with any magnitudes/CMT computed in the
     /// same locate pass. If no magnitudes could be computed (e.g. no waveforms
     /// available), preserves any prior stale flag and never clobbers `fallback_1d`.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_origin_and_magnitudes_for(
         &mut self,
         target: &str,
@@ -1233,13 +1282,15 @@ impl EventSession {
         arrivals: Vec<(String, ArrivalMark)>,
         fallback_1d: bool,
         magnitudes: Vec<Magnitude>,
+        magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
         cmt: Option<CmtSolution>,
     ) {
         self.set_origin_for(target, origin, arrivals, fallback_1d);
-        if (!magnitudes.is_empty() || cmt.is_some())
+        if (!magnitudes.is_empty() || !magnitude_diagnostics.is_empty() || cmt.is_some())
             && let Some(event) = self.ws.event_mut(target)
         {
             event.magnitudes = magnitudes;
+            event.magnitude_diagnostics = magnitude_diagnostics;
             event.cmt = cmt;
             event.magnitudes_stale = false;
         }
@@ -1258,13 +1309,14 @@ impl EventSession {
 
     /// New magnitudes of event `target`. Clears its `magnitudes_stale`.
     pub fn set_magnitudes_for(&mut self, target: &str, magnitudes: Vec<Magnitude>) {
-        self.set_magnitudes_and_cmt_for(target, magnitudes, None);
+        self.set_magnitudes_and_cmt_for(target, magnitudes, Vec::new(), None);
     }
 
     pub fn set_magnitudes_and_cmt_for(
         &mut self,
         target: &str,
         magnitudes: Vec<Magnitude>,
+        magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
         cmt: Option<CmtSolution>,
     ) {
         self.magnitudes_waiting = false;
@@ -1277,6 +1329,7 @@ impl EventSession {
         }
         if let Some(event) = self.ws.event_mut(target) {
             event.magnitudes = magnitudes;
+            event.magnitude_diagnostics = magnitude_diagnostics;
             event.cmt = cmt;
             event.magnitudes_stale = false;
             event.dirty = true;
@@ -1326,13 +1379,25 @@ impl EventSession {
             magnitudes: current
                 .magnitudes
                 .iter()
-                .map(|mag| MagnitudeView {
-                    mag_type: mag.mag_type.to_string(),
-                    value: finite(mag.value),
-                    uncertainty: finite(mag.uncertainty),
-                    n_used: mag.n_used(),
+                .map(|mag| {
+                    let mut stations: Vec<String> = mag
+                        .station_magnitudes
+                        .iter()
+                        .filter(|sm| sm.used)
+                        .map(|sm| sm.station.to_string())
+                        .collect();
+                    stations.sort();
+                    stations.dedup();
+                    MagnitudeView {
+                        mag_type: mag.mag_type.to_string(),
+                        value: finite(mag.value),
+                        uncertainty: finite(mag.uncertainty),
+                        n_used: mag.n_used(),
+                        stations,
+                    }
                 })
                 .collect(),
+            magnitude_diagnostics: current.magnitude_diagnostics.clone(),
             cmt: current.cmt.as_ref().map(cmt_view),
             prerequisites: self.prerequisites(),
             pending: self.pending.clone(),
@@ -3127,6 +3192,7 @@ mod tests {
             Vec::new(),
             false,
             vec![mag],
+            Vec::new(),
             None,
         );
         let view = session.view();
@@ -3136,7 +3202,15 @@ mod tests {
         assert!(!view.magnitudes_stale);
 
         // Relocating without traces preserves stale flag on prior magnitudes and keeps fallback_1d.
-        session.set_origin_and_magnitudes_for(&target, origin, Vec::new(), true, Vec::new(), None);
+        session.set_origin_and_magnitudes_for(
+            &target,
+            origin,
+            Vec::new(),
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
         let after = session.view();
         assert!(after.fallback_1d);
         assert!(after.magnitudes_stale);

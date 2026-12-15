@@ -9,13 +9,22 @@
 //!    picks. A new pick within [`DUPLICATE_PICK_S`] of a pick that stays (same
 //!    station and phase) is that arrival again and is not added.
 //! 3. *Absorb*: each event with an origin in or near the window takes the
-//!    free picks [`rescan_matches`] gives it, one per station and phase.
+//!    free picks [`rescan_matches`] gives it, one per station and phase:
+//!    the one with the most likelihood evidence for it, when positive.
 //!    An edited event that gains picks gets `origin_stale`; an unedited one
 //!    is relocated in step 5. A catalogue event without an origin predicts
 //!    from its reference hypocentre; when it gains picks it is located in
 //!    step 5 from the reference (a first location, not stale) and measured.
-//! 4. *Associate*: [`associate_and_locate`] over the free picks in the
-//!    window. Each accepted solution is a new event (not edited).
+//! 4. *Associate*: [`associate_and_judge`] over the free picks in the
+//!    window, each candidate judged by its likelihood ratio
+//!    (`docs/ASSOCIATION.md`; the candidates are logged at debug on
+//!    `qn_engine::auto`). Each accepted solution is a new event (not
+//!    edited), with its verdict ([`WsEvent::detection`]).
+//!
+//! Steps 3 and 4 share one evidence: the scope's waveforms give each
+//! station's coverage and Pd noise and each P pick's Pd, the window's picks
+//! the background pick rates, and the window is the Occam factor's span
+//! (at most `LikelihoodConfig::occam_span_s`).
 //! 5. *Locate* the unedited events steps 2–3 changed and the catalogue
 //!    events step 3 gave their first picks, then *magnitudes* for the new
 //!    and located events, from the scope's data.
@@ -26,14 +35,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use qn_core::traveltime::TravelTimeModel;
 use qn_core::{Epoch, Hypocenter, Nslc, Phase, Pick, PickSource, StationId, Trace};
-use qn_magnitude::MagnitudeConfig;
-use qn_pipeline::assoc::assoc_stations;
+use qn_magnitude::{GfStore, MagnitudeConfig};
+use qn_pipeline::assoc::{AssocStation, assoc_stations};
 use qn_pipeline::autopick::StationCurves;
+use qn_pipeline::likelihood::EvidenceSource;
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
-use qn_pipeline::magnitude::{compute_magnitudes, other_hypocenters};
+use qn_pipeline::magnitude::{compute_magnitudes_full, other_hypocenters};
 use qn_pipeline::models::ResolvedModel;
 use qn_pipeline::stations::StationIndex;
-use qn_pipeline::workflow::{AutoLocateConfig, associate_and_locate_ext, rescan_matches};
+use qn_pipeline::workflow::{AutoLocateConfig, associate_and_judge, rescan_matches};
 
 use crate::event::{AutoSummary, file_safe_id, origin_unreliable};
 use crate::frame::ArrivalMark;
@@ -69,15 +79,26 @@ pub struct AutoContext<'a> {
     pub locate: &'a AutoLocateConfig,
     /// `None`: no magnitudes.
     pub magnitude: Option<&'a MagnitudeConfig>,
+    /// Optional Green's-function store for CMT (`Mw*` / focal mechanism / waveform fit).
+    pub gf_store: Option<&'a GfStore>,
     /// Optional PhaseNet probability curves for rescanning weaker arrivals.
     pub curves: Option<&'a [StationCurves]>,
     /// Checked between steps and events.
     pub cancel: Option<&'a AtomicBool>,
 }
 
-/// The association grid: Taiwan's box (the auto monitor's) widened to the
-/// picked stations' extent plus 1°, or only the stations' box when none of
-/// them lies in Taiwan's.
+/// How far outside Taiwan's association box a picked station may lie and
+/// still widen the workbench's grid, km (from the station to the box's
+/// nearest edge). The grid takes 1° around such stations, not around the
+/// far ones: JP stations up to 2400 km away grew the prior volume, a
+/// stricter Occam factor by about 2.7 nats per event, for hypocentres
+/// where the TW-H14 1-D model does not hold anyway.
+pub const GRID_STATION_REACH_KM: f64 = 300.0;
+
+/// The association grid: Taiwan's box (the auto monitor's) widened to 1°
+/// around the picked stations within [`GRID_STATION_REACH_KM`] of it, or,
+/// when no picked station lies that near (a network elsewhere), the box of
+/// all the picked stations plus 1°.
 pub fn grid_config(
     picks: &[Pick],
     stations: &StationIndex,
@@ -88,20 +109,31 @@ pub fn grid_config(
     if list.is_empty() {
         return cfg;
     }
-    let around = base.assoc.around_stations(&list, 1.0);
     let b = &base.assoc;
-    let inside = list.iter().any(|s| {
-        (b.lat_min..=b.lat_max).contains(&s.lat) && (b.lon_min..=b.lon_max).contains(&s.lon)
-    });
-    if inside {
+    let near: Vec<AssocStation> = list
+        .iter()
+        .filter(|s| km_outside_box(b, s.lat, s.lon) <= GRID_STATION_REACH_KM)
+        .cloned()
+        .collect();
+    if near.is_empty() {
+        cfg.assoc = base.assoc.around_stations(&list, 1.0);
+    } else {
+        let around = base.assoc.around_stations(&near, 1.0);
         cfg.assoc.lat_min = b.lat_min.min(around.lat_min);
         cfg.assoc.lat_max = b.lat_max.max(around.lat_max);
         cfg.assoc.lon_min = b.lon_min.min(around.lon_min);
         cfg.assoc.lon_max = b.lon_max.max(around.lon_max);
-    } else {
-        cfg.assoc = around;
     }
     cfg
+}
+
+/// The distance from (`lat`, `lon`) to the nearest point of `box_`'s
+/// latitude–longitude box, km (0 inside it).
+fn km_outside_box(box_: &qn_pipeline::assoc::AssocConfig, lat: f64, lon: f64) -> f64 {
+    let clamp = |v: f64, a: f64, b: f64| v.clamp(a.min(b), a.max(b));
+    let edge_lat = clamp(lat, box_.lat_min, box_.lat_max);
+    let edge_lon = clamp(lon, box_.lon_min, box_.lon_max);
+    qn_core::geo::distance_km(lat, lon, edge_lat, edge_lon)
 }
 
 /// Steps 2–6 on `ws` for the picker's `picks` over `window`. Progress is
@@ -180,6 +212,28 @@ pub fn integrate(
         return Ok(None);
     }
 
+    // The likelihood's evidence (docs/ASSOCIATION.md), once for steps 3 and
+    // 4: each station's coverage (all its runs of data) and Pd noise from
+    // the scope's waveforms, the pick rates over the window, and the window
+    // as the Occam factor's time range (at most `occam_span_s`).
+    let span = t1 - t0;
+    let window_picks: Vec<Pick> = ws
+        .picks()
+        .iter()
+        .map(|e| &e.pick)
+        .filter(|p| inside(p))
+        .cloned()
+        .collect();
+    let evidence = EvidenceSource::from_traces(
+        ctx.traces,
+        ctx.stations,
+        0.5 * (t0 + t1),
+        &window_picks,
+        span,
+        span,
+        &ctx.locate.likelihood_config(),
+    );
+
     // 3. Absorb.
     let mut near: Vec<(Epoch, String, qn_core::Origin)> = ws
         .events()
@@ -199,16 +253,17 @@ pub fn integrate(
             break;
         }
         let free_picks: Vec<Pick> = free.iter().map(|&i| ws.picks()[i].pick.clone()).collect();
-        let has: BTreeSet<(StationId, Phase)> = ws
-            .event_picks(id)
-            .map(|e| (e.pick.nslc.station_id(), e.pick.phase))
-            .collect();
+        let own: Vec<Pick> = ws.event_picks(id).map(|e| e.pick.clone()).collect();
+        let has: BTreeSet<(StationId, Phase)> =
+            own.iter().map(|p| (p.nslc.station_id(), p.phase)).collect();
         let taken: Vec<usize> = rescan_matches(
             origin,
+            &own,
             &free_picks,
             ctx.stations,
             ctx.model,
-            &ctx.locate.rescan,
+            ctx.locate,
+            &evidence,
         )
         .into_iter()
         .filter(|&k| !has.contains(&(free_picks[k].nslc.station_id(), free_picks[k].phase)))
@@ -244,8 +299,20 @@ pub fn integrate(
         Vec::new()
     } else {
         let cfg = grid_config(&free_picks, ctx.stations, ctx.locate);
-        associate_and_locate_ext(&free_picks, ctx.stations, ctx.model, &cfg, ctx.curves, None)
-            .map_err(|err| err.to_string())?
+        let out = associate_and_judge(
+            &free_picks,
+            ctx.stations,
+            ctx.model,
+            &cfg,
+            ctx.curves,
+            None,
+            Some(&evidence),
+        )
+        .map_err(|err| err.to_string())?;
+        for judgement in &out.judged {
+            log::debug!(target: "qn_engine::auto", "auto-pick candidate {}", judgement.summary());
+        }
+        out.events
     };
     if cancelled() {
         return Ok(None);
@@ -281,6 +348,7 @@ pub fn integrate(
             name: file_safe_id(&solution.id),
             start: Some(origin.hypo),
             origin: Some(origin),
+            detection: solution.detection,
             dirty: true,
             ..WsEvent::default()
         });
@@ -377,16 +445,19 @@ pub fn integrate(
             };
             let others = other_hypocenters(&event, &located);
             let model: &dyn TravelTimeModel = ctx.model;
-            let magnitudes = compute_magnitudes(
+            let (magnitudes, diagnostics, cmt) = compute_magnitudes_full(
                 &event,
                 ctx.stations.stations(),
                 ctx.traces,
                 Some(model),
                 &others,
                 mc,
+                ctx.gf_store,
             );
             if let Some(entry) = ws.event_mut(id) {
                 entry.magnitudes = magnitudes;
+                entry.magnitude_diagnostics = diagnostics;
+                entry.cmt = cmt;
                 entry.magnitudes_stale = false;
             }
             progress("magnitudes", as_u32(k + 1), total);
@@ -544,6 +615,7 @@ mod tests {
                 traces: &[],
                 locate: &self.locate,
                 magnitude: None,
+                gf_store: None,
                 curves: None,
                 cancel,
             }
@@ -947,12 +1019,19 @@ mod tests {
         assert_eq!(out, Ok(None));
     }
 
+    /// Taiwan's box, widened to 1° around the picked stations within
+    /// 300 km of it (Z, 100 km east) but not around farther ones (Y in
+    /// central Japan, X 380 km east: the 1-D model does not hold there and
+    /// the prior volume would grow); a network away from Taiwan gets its
+    /// own box.
     #[test]
-    fn the_grid_covers_taiwan_and_the_picked_stations() {
+    fn the_grid_covers_taiwan_and_the_picked_stations_near_it() {
+        assert_eq!(GRID_STATION_REACH_KM, 300.0);
         let base = AutoLocateConfig::default();
         let far = StationIndex::new([
             Station::new("TW", "A", 24.0, 121.6, 0.0),
             Station::new("JP", "Z", 24.5, 125.5, 0.0),
+            Station::new("JP", "X", 26.8, 128.3, 0.0),
             Station::new("JP", "Y", 35.0, 139.0, 0.0),
         ]);
         let pick =
@@ -962,12 +1041,29 @@ mod tests {
         assert_eq!(widened.assoc.lat_max, base.assoc.lat_max);
         assert_eq!(widened.assoc.lon_min, base.assoc.lon_min);
         assert!((widened.assoc.lon_max - 126.5).abs() < 1e-9);
+        let all = [
+            pick("TW", "A"),
+            pick("JP", "Z"),
+            pick("JP", "X"),
+            pick("JP", "Y"),
+        ];
+        let near = grid_config(&all, &far, &base);
+        assert_eq!(near.assoc, widened.assoc, "X and Y do not widen it");
+        let taiwan = grid_config(&[pick("TW", "A"), pick("JP", "Y")], &far, &base);
+        assert_eq!(taiwan.assoc, base.assoc);
         let away = grid_config(&[pick("JP", "Y")], &far, &base);
         assert!((away.assoc.lat_min - 34.0).abs() < 1e-9);
         assert!((away.assoc.lon_max - 140.0).abs() < 1e-9);
         let none = grid_config(&[pick("XX", "Q")], &far, &base);
         assert_eq!(none.assoc.lat_min, base.assoc.lat_min);
         assert_eq!(none.assoc.lon_max, base.assoc.lon_max);
+        // The distance to the box: 0 inside, to the nearest edge outside.
+        let b = &base.assoc;
+        assert_eq!(km_outside_box(b, 24.0, 121.0), 0.0);
+        let east = km_outside_box(b, 24.0, 125.5);
+        let want = qn_core::geo::distance_km(24.0, 125.5, 24.0, 124.5);
+        assert!((east - want).abs() < 1e-9 && east > 95.0 && east < 110.0);
+        assert!(km_outside_box(b, 26.8, 128.3) > GRID_STATION_REACH_KM);
     }
 
     #[test]

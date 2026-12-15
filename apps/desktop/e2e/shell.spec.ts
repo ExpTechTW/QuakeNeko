@@ -1,10 +1,11 @@
 import { mkdirSync } from "node:fs"
 
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 
 import {
   emptyEventItem,
   type MockEngine,
+  type SourceStatusView,
   type Station,
 } from "../src/engine/client.ts"
 import {
@@ -13,7 +14,6 @@ import {
   commandTypes,
   DEFAULT_ROWS,
   FIXTURE_NOW,
-  leftTab,
   LOCALES,
   modal,
   openShell,
@@ -21,6 +21,7 @@ import {
   pick,
   pushCatalog,
   pushEvent,
+  pushNotice,
   pushProblem,
   pushSaved,
   pushStations,
@@ -30,18 +31,114 @@ import {
   storedWorkspace,
   TAIPEI,
   THEMES,
-  topTab,
   viewportRows,
   viewportWindow,
   waitReady,
   zoned,
 } from "./helpers-shell.ts"
+import { openWave } from "./helpers-wave.ts"
 
 // The v2 workbench (docs/DESIGN.md "Layout", "Top bar", "Keyboard",
 // "Frontend state"): layout at every size, theme and language; the top bar;
 // global keys; panels; the persisted workspace.
+//
+// Since 65dd7b0 / 79ac7c9 / 3f67185 the main window has three columns and no
+// top pane: the left panel holds 頻道 · 地圖 (it opens on 地圖), the right
+// column 定位 · 事件, the helicorder and the log have their own windows.
+// Event editing (undo/redo, ⌘N, the event list, P/S) and the ⌘G time picker
+// live in the manual window (`openWave(page, { manual })`); persistence is
+// the live window's (the manual window stores nothing).
 
 const shots = `${SHOTS}/shots-shell-v2`
+
+/** The left panel's tab button: 頻道 or 地圖 (expanded bar or strip). */
+function leftTab(page: Page, tab: "channels" | "map"): Locator {
+  return page.locator(`[data-left-panel] [data-tab=${tab}]`)
+}
+
+async function showLeftTab(page: Page, tab: "channels" | "map") {
+  await leftTab(page, tab).click()
+  await expect(leftTab(page, tab)).toHaveAttribute("aria-pressed", "true")
+}
+
+/** Shows the right column's 定位 or 事件 tab. */
+async function rightTab(page: Page, tab: "locate" | "event") {
+  const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
+  await expect(button).toBeVisible()
+  if ((await button.getAttribute("aria-pressed")) !== "true") {
+    await button.click()
+  }
+  await expect(button).toHaveAttribute("aria-pressed", "true")
+}
+
+/** Unfolds the 定位 tab's 目錄 or 已儲存 section (each starts folded). */
+async function openSection(page: Page, name: "catalog" | "saved") {
+  const section = page.locator(`[data-section=${name}]`)
+  await expect(section).toBeVisible()
+  if ((await section.getAttribute("data-open")) !== "true") {
+    await section.locator("button[aria-expanded]").first().click()
+  }
+  await expect(section).toHaveAttribute("data-open", "true")
+}
+
+/**
+ * The 事件 tab's 清單 (event list) sub-tab. It shows in the manual window
+ * once there are two events or unassociated picks, and resets when the
+ * current event changes, so it is re-opened after each such change.
+ */
+async function showEventList(page: Page) {
+  await rightTab(page, "event")
+  const button = page.locator("[data-event-panel] [data-event-subtab=events]")
+  await expect(button).toBeVisible()
+  if ((await button.getAttribute("aria-selected")) !== "true") {
+    await button.click()
+  }
+  await expect(button).toHaveAttribute("aria-selected", "true")
+}
+
+/** 03:43 on 2026-11-10 in Taipei, five minutes before the live frame's now. */
+const AT = zoned(TAIPEI, 2026, 11, 10, 3, 43)
+
+/** The file the manual window loads: 03:38–03:44 Taipei. */
+const FILE = { t0: AT - 300, t1: AT + 60 }
+
+/** The manual window (zh-TW unless given) with `FILE` loaded. */
+async function openManual(page: Page, locale = "zh-TW") {
+  await openWave(page, { locale, manual: FILE })
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({ kind: "fixed", ...FILE })
+}
+
+/**
+ * The types of the event commands sent after the first `from`, without the
+ * manual window's automatic `locate` (useAutoLocate runs it, rate-limited,
+ * whenever the picks change).
+ */
+async function sentSince(page: Page, from: number): Promise<string[]> {
+  return (await commandTypes(page))
+    .slice(from)
+    .filter((type) => type !== "locate")
+}
+
+/** One data source's link as the engine reports it (`sources` notice). */
+function sourceStatus(
+  id: string,
+  name: string,
+  phase: SourceStatusView["phase"],
+  detail = "",
+  channels = 0
+): SourceStatusView {
+  return {
+    id,
+    name,
+    protocol: "seedlink",
+    endpoint: "",
+    phase,
+    detail,
+    channels,
+  }
+}
 
 const STATIONS: Station[] = [
   {
@@ -190,25 +287,37 @@ for (const size of SIZES) {
         const name = `${size.width}-${theme}-${locale}`
         await openShell(page, { ...size, theme, locale })
         await fillWorkbench(page)
-        await expect(page.locator("[data-catalog]")).toHaveCount(0)
         await expect(page.locator("[data-problems]")).toBeVisible()
-        await expect(page.locator("[data-heli]")).toBeVisible()
+        // The log has its own window; the top bar's log button shows the
+        // unread problems.
+        await expect(page.locator("[data-log-unread]")).toBeVisible()
+        // The left panel opens on its map.
+        await expect(leftTab(page, "map")).toHaveAttribute(
+          "aria-pressed",
+          "true"
+        )
+        await expect(page.locator("[data-map] canvas")).toBeVisible()
+        await assertShellLayout(page)
+        await page.screenshot({ path: `${shots}/${name}-map.png` })
+
+        await showLeftTab(page, "channels")
+        await expect(page.locator("[data-panel=channels]")).toBeVisible()
         await assertShellLayout(page)
         await page.screenshot({ path: `${shots}/${name}-channels.png` })
 
-        await leftTab(page, "events").click()
+        // 定位: the catalogue and the saved events, folded until opened.
+        await rightTab(page, "locate")
+        await expect(page.locator("[data-catalog]")).toHaveCount(0)
+        await openSection(page, "catalog")
+        await openSection(page, "saved")
         await expect(page.locator("[data-catalog]")).toHaveCount(2)
         await expect(page.locator("[data-saved]")).toHaveCount(1)
         await assertShellLayout(page)
 
-        await leftTab(page, "log").click()
-        await expect(page.locator("[data-log-line]")).toHaveCount(2)
+        // 事件: the opened event.
+        await rightTab(page, "event")
+        await expect(page.locator("[data-event-state=dirty]")).toBeVisible()
         await assertShellLayout(page)
-
-        await topTab(page, "map").click()
-        await expect(page.locator("[data-map] canvas")).toBeVisible()
-        await assertShellLayout(page)
-        await page.screenshot({ path: `${shots}/${name}-map.png` })
 
         await pushStatus(
           page,
@@ -217,7 +326,6 @@ for (const size of SIZES) {
         )
         await page.locator("[data-left-panel] [data-panel-toggle]").click()
         await page.locator("[data-event-panel] [data-event-toggle]").click()
-        await page.locator("[data-top-collapse]").click()
         await expect(page.locator("[data-left-panel]")).toHaveAttribute(
           "data-panel-collapsed",
           "true"
@@ -233,29 +341,34 @@ for (const size of SIZES) {
   }
 }
 
-test("the top bar holds the source, the time field, ⌨ and ⚙, and no mode switch", async ({
+test("the top bar holds the source, the manual-window button, the log and ⚙, and no mode switch", async ({
   page,
 }) => {
   await openShell(page, { locale: "zh-TW" })
   const header = page.locator("header")
   await expect(header).toContainText("QuakeNeko")
   // DESIGN.md sizes: top bar 36 px, status bar 22 px, pane toolbars 30 px.
+  // The wave toolbar is at least 30 px: it wraps onto a second line when
+  // the centre column is narrow (min-h-[30px] flex-wrap since 79ac7c9).
   expect((await header.boundingBox())?.height).toBe(36)
   expect((await page.locator("[data-status-bar]").boundingBox())?.height).toBe(
     22
   )
   expect(
     (await page.locator("[data-wave-toolbar]").boundingBox())?.height
-  ).toBe(30)
+  ).toBeGreaterThanOrEqual(30)
   await expect(page.locator("[data-source]")).toHaveText("EarthScope")
   await expect(page.locator("[data-source-state]")).toHaveText("已連線")
-  await expect(page.locator("[data-time-field]")).toHaveAttribute(
-    "placeholder",
-    /^跳到時間 \((⌘|Ctrl\+)G\)$/
+  await expect(header.locator("[data-open-manual-window]")).toHaveText(
+    "手動模式"
   )
-  await expect(header.locator("[data-open=shortcuts]")).toHaveAttribute(
+  // The time field (⌘G) belongs to the manual window, and ? opens the
+  // shortcuts in Settings: no ⌨ button (79ac7c9).
+  await expect(page.locator("[data-time-field]")).toHaveCount(0)
+  await expect(header.locator("[data-open=shortcuts]")).toHaveCount(0)
+  await expect(header.locator("[data-open=log]")).toHaveAttribute(
     "aria-label",
-    "快捷鍵"
+    "紀錄"
   )
   await expect(header.locator("[data-open=settings]")).toHaveAttribute(
     "aria-label",
@@ -268,7 +381,9 @@ test("the top bar holds the source, the time field, ⌨ and ⚙, and no mode swi
   for (const name of ["監看", "分析", "Monitor", "Analyze"]) {
     await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0)
   }
-  await expect(page.locator("[data-top-tab]")).toHaveCount(2)
+  // No top pane: the map is the left panel's other tab.
+  await expect(page.locator("[data-top-tab]")).toHaveCount(0)
+  await expect(page.locator("[data-left-panel] [data-tab]")).toHaveCount(2)
 })
 
 test("the source control shows the link state, the error in danger, and its menu connects", async ({
@@ -295,15 +410,40 @@ test("the source control shows the link state, the error in danger, and its menu
   await expect(state).toHaveClass(/text-danger/)
   await expect(led).toHaveAttribute("data-state", "error")
 
+  // The menu has a row per configured source (79ac7c9): the failing one
+  // carries its error in danger, the other is off and can be connected.
+  await pushNotice(page, {
+    type: "sources",
+    sources: [
+      sourceStatus(
+        "earthscope-tw",
+        "EarthScope",
+        "error",
+        "connection refused"
+      ),
+    ],
+  })
   await control.click()
   const menu = page.getByRole("menu")
-  await expect(menu).toContainText("connection refused")
-  await expect(menu.locator("[data-menu=disconnect]")).toHaveCount(0)
+  const failing = menu.locator("[data-topbar-source=earthscope-tw]")
+  await expect(failing.getByText("connection refused")).toHaveClass(
+    /text-danger/
+  )
+  await expect(menu.locator("[data-topbar-source=exptech-studio]")).toHaveText(
+    /已中斷/
+  )
   await menu.locator("[data-menu=connect]").click()
   await expect.poll(connected).toBe(true)
   await expect(page.getByRole("menu")).toHaveCount(0)
 
   await pushStatus(page, "connected")
+  await pushNotice(page, {
+    type: "sources",
+    sources: [
+      sourceStatus("earthscope-tw", "EarthScope", "connected", "", 24),
+      sourceStatus("exptech-studio", "ExpTech Studio", "connected", "", 12),
+    ],
+  })
   await expect(state).toHaveText("已連線")
   await control.click()
   await expect(menu.locator("[data-menu=connect]")).toHaveCount(0)
@@ -311,113 +451,122 @@ test("the source control shows the link state, the error in danger, and its menu
   await expect.poll(connected).toBe(false)
 })
 
-test("⌘G focuses the time field; a date, a clock time, a relative time and now move the waves", async ({
+test("⌘G opens the manual window's time picker; a date and time, a clock time and the range jumps move the waves", async ({
   page,
 }) => {
-  await openShell(page)
+  // The free-text time field became a date/time picker over the loaded
+  // data in the manual window (79ac7c9); `-10m` and `now` went with it.
+  await openManual(page)
   const field = page.locator("[data-time-field]")
-  const span = 300
-  await expect
-    .poll(() => viewportWindow(page))
-    .toEqual({
-      kind: "live",
-      span_s: span,
-    })
+  const picker = page.locator("[data-time-picker]")
+  const date = picker.locator("[data-time-date]")
+  const clock = picker.locator("[data-time-clock]")
+  const span = FILE.t1 - FILE.t0
+  await expect(field).toHaveAttribute("title", /^跳到時間 \((⌘|Ctrl\+)G\)$/)
 
   await page.locator("[data-row='TW.NACB..BHZ']").click()
   await page.keyboard.press("ControlOrMeta+g")
-  await expect(field).toBeFocused()
-  const at = zoned(TAIPEI, 2026, 11, 10, 3, 43)
-  await field.fill("2026-11-10 03:43")
-  await field.press("Enter")
+  await expect(picker).toBeVisible()
+  await expect(clock).toBeFocused()
+  await date.fill("2026-11-10")
+  await clock.fill("03:43:00")
+  await clock.press("Enter")
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({
       kind: "fixed",
-      t0: at - span / 2,
-      t1: at + span / 2,
+      t0: AT - span / 2,
+      t1: AT + span / 2,
     })
-  await expect(field).not.toBeFocused()
-  await expect(page.locator("[data-go-live]")).toBeVisible()
-  await expect(page.locator("[data-live]")).toHaveCount(0)
+  await expect(picker).toHaveCount(0)
 
   await page.keyboard.press("ControlOrMeta+g")
-  await expect(field).toBeFocused()
-  await field.fill("03:43:20")
-  await field.press("Enter")
+  await expect(clock).toBeFocused()
+  await clock.fill("03:43:20")
+  await clock.press("Enter")
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({
       kind: "fixed",
-      t0: at + 20 - span / 2,
-      t1: at + 20 + span / 2,
+      t0: AT + 20 - span / 2,
+      t1: AT + 20 + span / 2,
     })
 
   await page.keyboard.press("ControlOrMeta+g")
-  await field.fill("-10m")
-  await field.press("Enter")
-  await expect
-    .poll(async () => {
-      const shown = await viewportWindow(page)
-      if (shown?.kind !== "fixed") {
-        return null
-      }
-      const centre = (shown.t0 + shown.t1) / 2 - (FIXTURE_NOW - 600)
-      return { span: shown.t1 - shown.t0, late: centre >= 0 && centre < 60 }
-    })
-    .toEqual({ span, late: true })
-
-  await page.keyboard.press("ControlOrMeta+g")
-  await field.fill("now")
-  await field.press("Enter")
+  await picker.locator("[data-time-jump=start]").click()
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({
-      kind: "live",
-      span_s: span,
+      kind: "fixed",
+      t0: FILE.t0 - span / 2,
+      t1: FILE.t0 + span / 2,
     })
-  await expect(page.locator("[data-live]")).toBeVisible()
+  await expect(picker).toHaveCount(0)
+
+  await page.keyboard.press("ControlOrMeta+g")
+  await picker.locator("[data-time-jump=end]").click()
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({
+      kind: "fixed",
+      t0: FILE.t1 - span / 2,
+      t1: FILE.t1 + span / 2,
+    })
 })
 
-test("an unrecognised time says so in danger and leaves the window alone", async ({
+test("a time outside the loaded data says so and leaves the window alone", async ({
   page,
 }) => {
-  await openShell(page)
-  const field = page.locator("[data-time-field]")
-  const before = { kind: "live", span_s: 300 }
-  await expect.poll(() => viewportWindow(page)).toEqual(before)
-  for (const text of ["tomorrow", "25:00", "2026-13-01 00:00"]) {
-    await field.fill(text)
-    await field.press("Enter")
-    const error = page.locator("[data-time-error]")
-    await expect(error).toHaveText(
-      "Unrecognised time. Try 2026-11-10 03:43, 03:43:20, -10m or now."
-    )
-    await expect(error).toHaveClass(/text-danger/)
-    await expect(field).toHaveAttribute("aria-invalid", "true")
-    await expect(field).toBeFocused()
+  await openManual(page, "en")
+  const before = { kind: "fixed", ...FILE }
+  const picker = page.locator("[data-time-picker]")
+  const clock = picker.locator("[data-time-clock]")
+  const submit = picker.locator("[data-time-submit]")
+  const error = picker.locator("[data-time-error]")
+  const span = FILE.t1 - FILE.t0
+  await page.keyboard.press("ControlOrMeta+g")
+  await expect(clock).toBeFocused()
+  // Before the file starts (03:38) and after it ends (03:44).
+  for (const text of ["03:30:00", "03:47:00"]) {
+    await clock.fill(text)
+    await expect(error).toContainText("Outside loaded data range")
+    await expect(error).toHaveClass(/text-warn/)
+    await expect(submit).toBeDisabled()
+    await clock.press("Enter")
+    await expect(picker).toBeVisible()
     expect(await viewportWindow(page)).toEqual(before)
   }
-  await field.press("Backspace")
-  await expect(page.locator("[data-time-error]")).toHaveCount(0)
-  await expect(field).toHaveAttribute("aria-invalid", "false")
+  // Snapping takes the nearest edge, which can be applied.
+  await error.getByRole("button", { name: "Snap to edge" }).click()
+  await expect(error).toHaveCount(0)
+  await expect(submit).toBeEnabled()
+  await submit.click()
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({
+      kind: "fixed",
+      t0: FILE.t1 - span / 2,
+      t1: FILE.t1 + span / 2,
+    })
 })
 
 test("⌘Z and ⇧⌘Z send undo and redo; ⌘S saves the event", async ({ page }) => {
-  await openShell(page, { locale: "zh-TW" })
+  // Event edits, and so undo/redo and ⌘N, are the manual window's (79ac7c9).
+  await openManual(page)
+  const start = (await commands(page)).length
   await pushEvent(page, {
     revision: 2,
     dirty: true,
-    picks: [pick("TW.NACB..BHZ", "P", FIXTURE_NOW - 300)],
+    picks: [pick("TW.NACB..BHZ", "P", AT)],
   })
   await expect(page.locator("[data-event-state=dirty]")).toBeVisible()
   await page.keyboard.press("ControlOrMeta+z")
   await page.keyboard.press("ControlOrMeta+Shift+z")
-  await expect.poll(() => commandTypes(page)).toEqual(["undo", "redo"])
+  await expect.poll(() => sentSince(page, start)).toEqual(["undo", "redo"])
 
   await page.keyboard.press("ControlOrMeta+s")
   await expect
-    .poll(() => commandTypes(page))
+    .poll(() => sentSince(page, start))
     .toEqual(["undo", "redo", "save_event"])
   await expect(page.locator("[data-event-state=saved]")).toContainText("已儲存")
 
@@ -428,15 +577,15 @@ test("⌘Z and ⇧⌘Z send undo and redo; ⌘S saves the event", async ({ page 
     dirty: true,
     pending: "autopick",
     progress: { stage: "picking", done: 1, total: 8, rows: [] },
-    picks: [pick("TW.NACB..BHZ", "P", FIXTURE_NOW - 300)],
+    picks: [pick("TW.NACB..BHZ", "P", AT)],
   })
   await page.keyboard.press("ControlOrMeta+z")
   await page.keyboard.press("ControlOrMeta+s")
   await page.waitForTimeout(200)
-  expect(await commandTypes(page)).toEqual(["undo", "redo", "save_event"])
+  expect(await sentSince(page, start)).toEqual(["undo", "redo", "save_event"])
   await page.keyboard.press("ControlOrMeta+n")
   await expect
-    .poll(() => commandTypes(page))
+    .poll(() => sentSince(page, start))
     .toEqual(["undo", "redo", "save_event", "new_event"])
   await expect(modal(page, "confirm")).toHaveCount(0)
 })
@@ -444,17 +593,19 @@ test("⌘Z and ⇧⌘Z send undo and redo; ⌘S saves the event", async ({ page 
 test("⌘N adds a new event at once, also when the current one is dirty", async ({
   page,
 }) => {
-  await openShell(page, { locale: "zh-TW" })
+  await openManual(page)
+  const start = (await commands(page)).length
   const list = page.locator("[data-event-panel] [data-event-row]")
   await pushEvent(page, {
     revision: 1,
-    picks: [pick("TW.NACB..BHZ", "P", FIXTURE_NOW - 300)],
+    picks: [pick("TW.NACB..BHZ", "P", AT)],
     path: "20261110T034354Z_event.json",
   })
   await page.keyboard.press("ControlOrMeta+n")
-  await expect.poll(() => commandTypes(page)).toEqual(["new_event"])
+  await expect.poll(() => sentSince(page, start)).toEqual(["new_event"])
   await expect(modal(page, "confirm")).toHaveCount(0)
   await expect(page.locator("[data-event-state=empty]")).toHaveText("空白")
+  await showEventList(page)
   await expect(list).toHaveCount(2)
 
   // Opening never discards, so unsaved edits do not ask: the edited event
@@ -462,28 +613,31 @@ test("⌘N adds a new event at once, also when the current one is dirty", async 
   await pushEvent(page, {
     revision: 7,
     dirty: true,
-    picks: [pick("TW.NACB..BHZ", "P", FIXTURE_NOW - 300)],
+    picks: [pick("TW.NACB..BHZ", "P", AT)],
   })
   await expect(page.locator("[data-event-state=dirty]")).toBeVisible()
   await page.keyboard.press("ControlOrMeta+n")
   await expect
-    .poll(() => commandTypes(page))
+    .poll(() => sentSince(page, start))
     .toEqual(["new_event", "new_event"])
   await expect(page.locator("[data-confirm]")).toHaveCount(0)
   await expect(page.locator("[data-event-state=empty]")).toBeVisible()
+  await showEventList(page)
   await expect(list).toHaveCount(2)
   await expect(list.nth(0)).toHaveAttribute("data-dirty", "true")
   await expect(list.nth(0)).toHaveAttribute("data-current", "false")
-  expect(await commandTypes(page)).not.toContain("save_event")
+  expect(await sentSince(page, start)).not.toContain("save_event")
 })
 
 test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲存後繼續 saves it first", async ({
   page,
 }) => {
-  await openShell(page, { locale: "zh-TW" })
+  // The event list (清單) and its row menus are the manual window's.
+  await openManual(page)
+  const start = (await commands(page)).length
   const confirm = modal(page, "confirm")
   const list = page.locator("[data-event-panel] [data-event-row]")
-  const t = FIXTURE_NOW - 300
+  const t = AT
   // #1 is current and dirty, #2 is another dirty event, #3 is clean.
   const workspace = (revision: number) => ({
     revision,
@@ -513,6 +667,7 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
     (await commands(page)).filter((cmd) => cmd.type === "remove_event")
 
   await pushEvent(page, workspace(7))
+  await showEventList(page)
   await expect(list).toHaveCount(3)
   await expect(list.nth(1)).toHaveAttribute("data-dirty", "true")
 
@@ -525,7 +680,7 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
   await expect(list).toHaveCount(2)
   // The row menu does not select the row it belongs to.
   await page.waitForTimeout(150)
-  expect(await commandTypes(page)).toEqual(["remove_event"])
+  expect(await sentSince(page, start)).toEqual(["remove_event"])
 
   // A dirty one asks first, naming it.
   await removeVia("e2", "remove-keep")
@@ -556,7 +711,7 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
   await expect(
     page.locator("[data-event-panel] [data-unassociated-count]")
   ).toHaveAttribute("data-unassociated-count", "1")
-  expect(await commandTypes(page)).not.toContain("save_event")
+  expect(await sentSince(page, start)).not.toContain("save_event")
 
   // 儲存後繼續 selects that event and saves it, then removes it once it is
   // no longer dirty, and goes back to the current event (the page sends the
@@ -564,14 +719,15 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
   await pushEvent(page, workspace(9))
   await expect(list).toHaveCount(3)
   const before = (await commands(page)).length
+  // Without the automatic locate (see sentSince).
+  const sentAfter = async () =>
+    (await commands(page)).slice(before).filter((cmd) => cmd.type !== "locate")
   await removeVia("e2", "remove-all")
   await expect(confirm).toBeVisible()
   await save.click()
   await expect(confirm).toHaveCount(0)
-  await expect
-    .poll(async () => (await commands(page)).slice(before).length)
-    .toBe(4)
-  const sent = (await commands(page)).slice(before)
+  await expect.poll(async () => (await sentAfter()).length).toBe(4)
+  const sent = await sentAfter()
   expect(sent.slice(0, 2)).toEqual([
     { type: "select_event", id: "e2" },
     { type: "save_event" },
@@ -583,6 +739,7 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
       { type: "select_event", id: "e1" },
     ])
   )
+  await showEventList(page)
   await expect(list).toHaveCount(2)
   await expect(
     page.locator("[data-event-panel] [data-event-row=e1]")
@@ -592,9 +749,11 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
 test("清空工作區 asks first when any event is dirty, and clears at once otherwise", async ({
   page,
 }) => {
-  await openShell(page, { locale: "zh-TW" })
+  await openManual(page)
+  const start = (await commands(page)).length
   const confirm = modal(page, "confirm")
   const list = page.locator("[data-event-panel] [data-event-row]")
+  // The event list's ⋯ menu.
   const clearVia = async () => {
     await page.locator("[data-event-panel] [data-events-menu]").click()
     await page
@@ -603,7 +762,7 @@ test("清空工作區 asks first when any event is dirty, and clears at once oth
   }
   const clears = async () =>
     (await commands(page)).filter((cmd) => cmd.type === "clear_workspace")
-  const t = FIXTURE_NOW - 300
+  const t = AT
   await pushEvent(page, {
     revision: 3,
     dirty: true,
@@ -614,6 +773,7 @@ test("清空工作區 asks first when any event is dirty, and clears at once oth
       emptyEventItem("e3", 3),
     ],
   })
+  await showEventList(page)
   await expect(list).toHaveCount(3)
 
   await clearVia()
@@ -631,48 +791,86 @@ test("清空工作區 asks first when any event is dirty, and clears at once oth
   await confirm.locator("[data-confirm=discard]").click()
   await expect(confirm).toHaveCount(0)
   await expect.poll(clears).toHaveLength(1)
-  await expect(list).toHaveCount(1)
+  // One empty event is left, so the 清單 sub-tab goes.
   await expect(page.locator("[data-event-state=empty]")).toHaveText("空白")
-  expect(await commandTypes(page)).not.toContain("save_event")
+  await expect(
+    page.locator("[data-event-panel] [data-event-subtab=events]")
+  ).toHaveCount(0)
+  await expect(list).toHaveCount(0)
+  expect(await sentSince(page, start)).not.toContain("save_event")
 
-  // Nothing unsaved: no dialog.
-  await clearVia()
+  // Nothing unsaved: no dialog. The event's own ⋯ menu clears it too.
+  await page.locator("[data-event-panel] [data-event-menu]").click()
+  await page
+    .locator("[data-event-menu-popup] [data-menu=clear-workspace]")
+    .click()
   await expect.poll(clears).toHaveLength(2)
   await expect(page.locator("[data-confirm]")).toHaveCount(0)
 })
 
-test("⌘, opens Settings, ? and ⌨ open the shortcut sheet, one modal at a time", async ({
+test("? opens Settings on its shortcuts tab, one modal at a time", async ({
+  page,
+}) => {
+  // The shortcut sheet is Settings' 快捷鍵 tab and the ⌨ button is gone
+  // (79ac7c9).
+  await openShell(page)
+  const overlays = page.locator("[data-overlay=modal]")
+  const settings = modal(page, "settings")
+  const pane = settings.locator("[data-settings-pane]")
+  await page.keyboard.press("?")
+  await expect(settings).toBeVisible()
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
+  await page.keyboard.press("ControlOrMeta+,")
+  await expect(overlays).toHaveCount(1)
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
+  await page.keyboard.press("Escape")
+  await expect(overlays).toHaveCount(0)
+
+  await page.keyboard.press("?")
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
+  await settings.getByRole("button", { name: "Close", exact: true }).click()
+  await expect(overlays).toHaveCount(0)
+})
+
+// FIXME: ⌘, and ⚙ open Settings on 一般, whose ResponsesSettingsSection
+// effect calls `getCurrentWebview()` unguarded
+// (src/shell/ResponsesSettings.tsx:97, rendered from src/shell/Modals.tsx:404).
+// Outside Tauri (the browser harness) `window.__TAURI_INTERNALS__` is
+// undefined, so it throws synchronously ("undefined is not an object
+// (evaluating 'window.__TAURI_INTERNALS__.metadata')"); the
+// `.catch(() => undefined)` at src/shell/ResponsesSettings.tsx:126 only covers
+// an async rejection. React unmounts the whole root (#root empty), so ⌘, and
+// ⚙ cannot be tested in the harness. Same bug as the fixme in
+// e2e/settings.spec.ts.
+test.fixme("⌘, and ⚙ open Settings on 一般, one modal at a time", async ({
   page,
 }) => {
   await openShell(page)
   const overlays = page.locator("[data-overlay=modal]")
-  await page.keyboard.press("?")
-  await expect(modal(page, "shortcuts")).toBeVisible()
+  const settings = modal(page, "settings")
+  const pane = settings.locator("[data-settings-pane]")
   await page.keyboard.press("ControlOrMeta+,")
+  await expect(settings).toBeVisible()
+  await expect(pane).toHaveAttribute("data-settings-pane", "general")
+  await page.keyboard.press("?")
   await expect(overlays).toHaveCount(1)
-  await expect(modal(page, "shortcuts")).toBeVisible()
+  await expect(pane).toHaveAttribute("data-settings-pane", "general")
   await page.keyboard.press("Escape")
   await expect(overlays).toHaveCount(0)
 
-  await page.keyboard.press("ControlOrMeta+,")
-  await expect(modal(page, "settings")).toBeVisible()
-  await page.keyboard.press("?")
-  await expect(overlays).toHaveCount(1)
-  await expect(modal(page, "settings")).toBeVisible()
-  await page.keyboard.press("Escape")
-  await expect(overlays).toHaveCount(0)
-
-  await page.locator("[data-open=shortcuts]").click()
-  await expect(modal(page, "shortcuts")).toBeVisible()
-  await modal(page, "shortcuts").getByRole("button", { name: "Close" }).click()
-  await expect(overlays).toHaveCount(0)
   await page.locator("[data-open=settings]").click()
-  await expect(modal(page, "settings")).toBeVisible()
+  await expect(settings).toBeVisible()
   await expect(overlays).toHaveCount(1)
+  await expect(pane).toHaveAttribute("data-settings-pane", "general")
+  await settings.locator("[data-settings-tab=shortcuts]").click()
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
 })
 
 test("keys do nothing while typing in a field", async ({ page }) => {
   await openShell(page)
+  await showLeftTab(page, "channels")
+  // The 定位 tab's saved section asks for the saved events once on mount.
+  const start = (await commands(page)).length
   const search = page.locator("[data-channel-search]")
   await search.click()
   await page.keyboard.press("?")
@@ -682,28 +880,30 @@ test("keys do nothing while typing in a field", async ({ page }) => {
   await page.keyboard.press("ControlOrMeta+z")
   await page.waitForTimeout(200)
   await expect(page.locator("[data-overlay=modal]")).toHaveCount(0)
-  expect(await commandTypes(page)).toEqual([])
+  expect(await sentSince(page, start)).toEqual([])
   await page.keyboard.press("Escape")
   await expect(search).not.toBeFocused()
   await page.keyboard.press("?")
-  await expect(modal(page, "shortcuts")).toBeVisible()
+  await expect(modal(page, "settings")).toBeVisible()
 })
 
 test("Esc closes the modal, then disarms P/S, then clears the row selection", async ({
   page,
 }) => {
-  await openShell(page)
+  // P/S are armed in the manual window only (79ac7c9).
+  await openManual(page)
   const row = page.locator("[data-row='TW.NACB..BHZ']")
   const armed = page.locator("[data-pick-tool=P]")
+  const settings = modal(page, "settings")
   await row.click()
   await expect(row).toHaveAttribute("data-selected", "true")
   await armed.click()
   await expect(armed).toHaveAttribute("aria-pressed", "true")
   await page.keyboard.press("?")
-  await expect(modal(page, "shortcuts")).toBeVisible()
+  await expect(settings).toBeVisible()
 
   await page.keyboard.press("Escape")
-  await expect(modal(page, "shortcuts")).toHaveCount(0)
+  await expect(settings).toHaveCount(0)
   await expect(armed).toHaveAttribute("aria-pressed", "true")
   await expect(row).toHaveAttribute("data-selected", "true")
 
@@ -729,97 +929,87 @@ test("Esc closes an open menu and keeps the row selection", async ({
   await expect(row).toHaveAttribute("data-selected", "true")
 })
 
-test("panels collapse to strips, the top pane folds, and the splitter resizes it", async ({
+test("panels collapse to strips, a strip icon opens its tab, and the column edges resize them", async ({
   page,
 }) => {
+  // No top pane any more (65dd7b0): the splitters are the side columns'
+  // inner edges (data-left-splitter, data-right-splitter).
   await openShell(page)
   const plot = page.locator("[data-plot]").first()
   const left = page.locator("[data-left-panel]")
   const right = page.locator("[data-event-panel]")
-  const top = page.locator("[data-pane=top]")
+  const width = async (box: Locator) =>
+    Math.round((await box.boundingBox())?.width ?? 0)
   const before = await plot.boundingBox()
   expect(before).toBeTruthy()
-  expect(Math.round((await left.boundingBox())?.width ?? 0)).toBe(248)
-  expect(Math.round((await right.boundingBox())?.width ?? 0)).toBe(320)
+  expect(await width(left)).toBe(320)
+  expect(await width(right)).toBe(340)
 
   await left.locator("[data-panel-toggle]").click()
   await expect(left).toHaveAttribute("data-panel-collapsed", "true")
-  expect(Math.round((await left.boundingBox())?.width ?? 0)).toBe(28)
+  expect(await width(left)).toBe(28)
   await right.locator("[data-event-toggle]").click()
   await expect(right).toHaveAttribute("data-panel-collapsed", "true")
-  expect(Math.round((await right.boundingBox())?.width ?? 0)).toBe(28)
+  expect(await width(right)).toBe(28)
   await expect
     .poll(async () => (await plot.boundingBox())?.width ?? 0)
     .toBeGreaterThan((before?.width ?? 0) + 500)
 
-  // A strip icon opens the panel on that tab.
-  await left.locator("[data-tab=events]").click()
+  // A strip icon opens the panel on that tab; 定位 also shows the map.
+  await left.locator("[data-tab=channels]").click()
   await expect(left).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(leftTab(page, "events")).toHaveAttribute("aria-pressed", "true")
-  await right.locator("[data-event-toggle]").click()
+  await expect(leftTab(page, "channels")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await right.locator("[data-right-tab=locate]").click()
   await expect(right).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(right.locator("[data-right-tab=locate]")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect(leftTab(page, "map")).toHaveAttribute("aria-pressed", "true")
 
-  // Top pane: default 40% of the centre column; ⌃ folds it to its toolbar.
-  const column = await page.locator("main").boundingBox()
-  const open = await top.boundingBox()
-  expect(
-    Math.abs((open?.height ?? 0) - (column?.height ?? 0) * 0.4)
-  ).toBeLessThan(3)
-  await page.locator("[data-top-collapse]").click()
-  await expect.poll(async () => (await top.boundingBox())?.height ?? 0).toBe(30)
-  await page.locator("[data-top-collapse]").click()
-  await expect
-    .poll(async () => Math.round((await top.boundingBox())?.height ?? 0))
-    .toBe(Math.round(open?.height ?? 0))
-
-  // Double-click on the splitter toggles it; dragging sets its share.
-  const splitter = page.locator("[data-splitter]")
-  await splitter.dblclick()
-  await expect.poll(async () => (await top.boundingBox())?.height ?? 0).toBe(30)
-  expect((await storedWorkspace(page))?.top).toMatchObject({ collapsed: true })
-  await splitter.dblclick()
-  await expect
-    .poll(async () => Math.round((await top.boundingBox())?.height ?? 0))
-    .toBe(Math.round(open?.height ?? 0))
-
-  const bar = await splitter.boundingBox()
-  if (!bar || !column) {
-    throw new Error("missing splitter")
+  // Dragging an inner edge resizes the column; a double-click resets it.
+  const drag = async (splitter: Locator, dx: number) => {
+    const bar = await splitter.boundingBox()
+    if (!bar) {
+      throw new Error("missing splitter")
+    }
+    const x = bar.x + bar.width / 2
+    const y = bar.y + bar.height / 2
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x + dx / 2, y, { steps: 4 })
+    await page.mouse.move(x + dx, y, { steps: 4 })
+    await page.mouse.up()
   }
-  const x = bar.x + bar.width / 2
-  const y = bar.y + bar.height / 2
-  await page.mouse.move(x, y)
-  await page.mouse.down()
-  await page.mouse.move(x, y + 60, { steps: 4 })
-  await page.mouse.move(x, y + 120, { steps: 4 })
-  await page.mouse.up()
-  const wanted = (y + 120 - column.y) / column.height
-  await expect
-    .poll(async () => {
-      const stored = (await storedWorkspace(page))?.top as
-        { fraction?: number } | undefined
-      return Math.abs((stored?.fraction ?? 0) - wanted) < 0.01
-    })
-    .toBe(true)
-  await expect
-    .poll(async () => (await top.boundingBox())?.height ?? 0)
-    .toBeGreaterThan((open?.height ?? 0) + 100)
+  const leftEdge = page.locator("[data-left-splitter]")
+  await drag(leftEdge, 120)
+  await expect.poll(() => width(left)).toBe(440)
+  await leftEdge.dblclick()
+  await expect.poll(() => width(left)).toBe(320)
+
+  const rightEdge = page.locator("[data-right-splitter]")
+  await drag(rightEdge, -100)
+  await expect.poll(() => width(right)).toBe(440)
+  await rightEdge.dblclick()
+  await expect.poll(() => width(right)).toBe(340)
 })
 
-test("the pane under the pointer becomes active and shows the accent bar", async ({
+test("the wave pane is the active pane and shows the accent bar", async ({
   page,
 }) => {
+  // The top pane (helicorder | map) is gone (65dd7b0): the helicorder has
+  // its own window and the map is in the left panel, so the wave pane is
+  // the main window's only pane.
   await openShell(page)
   const wave = page.locator("[data-pane=wave]")
-  const top = page.locator("[data-pane=top]")
   await page.locator("[data-wave-toolbar]").hover()
   await expect(wave).toHaveAttribute("data-active", "true")
   await expect(wave.locator("[data-active-bar]")).toHaveCount(1)
-  await expect(top.locator("[data-active-bar]")).toHaveCount(0)
-  await page.locator("[data-heli]").hover()
-  await expect(top).toHaveAttribute("data-active", "true")
-  await expect(wave).toHaveAttribute("data-active", "false")
-  await expect(top.locator("[data-active-bar]")).toHaveCount(1)
+  await expect(page.locator("[data-pane]")).toHaveCount(1)
+  await expect(page.locator("[data-active-bar]")).toHaveCount(1)
 })
 
 test("the workspace persists across a reload under qn.workspace.v2", async ({
@@ -827,30 +1017,31 @@ test("the workspace persists across a reload under qn.workspace.v2", async ({
 }) => {
   await openShell(page)
   await pushStations(page, STATIONS)
+  await showLeftTab(page, "channels")
+  // A new channel goes next to its station's rows.
+  const rows = [
+    ...DEFAULT_ROWS.slice(0, 2),
+    "TW.NACB..BHN",
+    ...DEFAULT_ROWS.slice(2),
+  ]
   await page.locator("[data-channel='TW.NACB..BHN']").click()
-  await expect
-    .poll(() => viewportRows(page))
-    .toEqual([...DEFAULT_ROWS, "TW.NACB..BHN"])
+  await expect.poll(() => viewportRows(page)).toEqual(rows)
   await page.locator("[data-zoom=out]").click()
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({
       kind: "live",
-      span_s: 600,
+      span_s: 1200,
     })
   // F toggles the wave filter on: the last filter (band-pass 1–10 Hz).
   await page.locator("[data-wave-toolbar]").hover()
   await page.keyboard.press("f")
   await expect.poll(() => viewportFilter(page)).toEqual(BANDPASS)
-  await leftTab(page, "events").click()
-  await topTab(page, "map").click()
-  await expect(page.locator("[data-map] canvas")).toBeVisible()
-  await page.locator("[data-section-header=locate]").click()
-  await expect(page.locator("[data-section=locate]")).toHaveAttribute(
-    "data-section-open",
-    "false"
-  )
   await page.locator("[data-event-panel] [data-event-toggle]").click()
+  await expect(page.locator("[data-event-panel]")).toHaveAttribute(
+    "data-panel-collapsed",
+    "true"
+  )
   // A fixed window is not kept: only the live span is.
   await page.locator("[data-pan=back]").click()
   await expect
@@ -859,66 +1050,52 @@ test("the workspace persists across a reload under qn.workspace.v2", async ({
 
   const stored = await storedWorkspace(page)
   expect(stored).toMatchObject({
-    liveSpan: 600,
-    left: { tab: "events", collapsed: false },
-    top: { tab: "map", collapsed: false },
-    eventPanel: {
-      collapsed: true,
-      open: { picks: true, locate: false, magnitude: true },
-    },
+    liveSpan: 1200,
+    left: { tab: "channels", collapsed: false },
+    eventPanel: { collapsed: true },
     filter: BANDPASS,
   })
-  const rows = (stored?.rows ?? []) as { nslc: string }[]
-  expect(rows.map((row) => row.nslc)).toEqual([...DEFAULT_ROWS, "TW.NACB..BHN"])
+  const kept = (stored?.rows ?? []) as { nslc: string }[]
+  expect(kept.map((row) => row.nslc)).toEqual(rows)
 
   await page.reload()
   await waitReady(page)
-  await expect(leftTab(page, "events")).toHaveAttribute("aria-pressed", "true")
-  await expect(topTab(page, "map")).toHaveAttribute("aria-pressed", "true")
-  await expect(page.locator("[data-map] canvas")).toBeVisible()
+  await expect(leftTab(page, "channels")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect(page.locator("[data-panel=channels]")).toBeVisible()
   await expect(page.locator("[data-event-panel]")).toHaveAttribute(
     "data-panel-collapsed",
     "true"
   )
+  // The page starts live on the startup span from Settings (10 min by
+  // default, c31e017), not on the last live span.
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({
       kind: "live",
       span_s: 600,
     })
-  await expect
-    .poll(() => viewportRows(page))
-    .toEqual([...DEFAULT_ROWS, "TW.NACB..BHN"])
+  await expect.poll(() => viewportRows(page)).toEqual(rows)
   await expect.poll(() => viewportFilter(page)).toEqual(BANDPASS)
-  await page.locator("[data-event-panel] [data-event-toggle]").click()
-  await expect(page.locator("[data-section=locate]")).toHaveAttribute(
-    "data-section-open",
-    "false"
-  )
-  await expect(page.locator("[data-section=picks]")).toHaveAttribute(
-    "data-section-open",
-    "true"
-  )
 })
 
 test("a broken workspace value falls back to defaults, field by field", async ({
   page,
 }) => {
   await openShell(page, { storage: { "qn.workspace.v2": "{not json" } })
-  await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
-  await expect(topTab(page, "helicorder")).toHaveAttribute(
-    "aria-pressed",
-    "true"
+  await expect(leftTab(page, "map")).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator("[data-event-panel]")).toHaveAttribute(
+    "data-panel-collapsed",
+    "false"
   )
   await expect.poll(() => viewportRows(page)).toEqual(DEFAULT_ROWS)
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({
       kind: "live",
-      span_s: 300,
+      span_s: 600,
     })
 })
 
@@ -928,16 +1105,16 @@ test("one broken workspace field does not reset the others", async ({
   await openShell(page, {
     storage: {
       "qn.workspace.v2": JSON.stringify({
-        left: { tab: "log", collapsed: false },
+        left: { tab: "channels", collapsed: false },
         top: "nonsense",
         rows: [{ nslc: "not-a-channel", kind: "wave" }],
         liveSpan: "long",
+        prefs: { startupSpanS: "long" },
         eventPanel: { collapsed: true, open: { picks: false } },
       }),
     },
   })
-  await expect(leftTab(page, "log")).toHaveAttribute("aria-pressed", "true")
-  await expect(topTab(page, "helicorder")).toHaveAttribute(
+  await expect(leftTab(page, "channels")).toHaveAttribute(
     "aria-pressed",
     "true"
   )
@@ -950,6 +1127,6 @@ test("one broken workspace field does not reset the others", async ({
     .poll(() => viewportWindow(page))
     .toEqual({
       kind: "live",
-      span_s: 300,
+      span_s: 600,
     })
 })

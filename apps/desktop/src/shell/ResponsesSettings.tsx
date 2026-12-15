@@ -3,7 +3,6 @@ import { getCurrentWebview } from "@tauri-apps/api/webview"
 import {
   DatabaseIcon,
   FolderInputIcon,
-  FolderOpenIcon,
   SearchIcon,
   Trash2Icon,
   UploadIcon,
@@ -215,19 +214,6 @@ export function ResponsesSettingsSection() {
           <Button
             type="button"
             data-ui="control"
-            data-settings-open-responses-dir
-            size="xs"
-            variant="ghost"
-            onClick={() =>
-              void engine.openResponsesDir().catch(() => undefined)
-            }
-          >
-            <FolderOpenIcon className="size-3.5" />
-            <span>{t("responses.open_dir")}</span>
-          </Button>
-          <Button
-            type="button"
-            data-ui="control"
             data-settings-import-responses
             size="xs"
             variant="ghost"
@@ -291,10 +277,6 @@ export function ResponsesSettingsSection() {
           ) : null}
         </div>
       </div>
-
-      <p className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1 font-mono text-[11px] break-all text-muted-foreground">
-        {summary?.db_path || "—"}
-      </p>
 
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
         <span>{t("responses.section_hint")}</span>

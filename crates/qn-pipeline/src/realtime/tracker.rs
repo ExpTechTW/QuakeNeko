@@ -530,6 +530,7 @@ mod tests {
             magnitudes: Vec::new(),
             cmt: None,
             comment: String::new(),
+            detection: None,
         }
     }
 

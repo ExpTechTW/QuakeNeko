@@ -499,6 +499,9 @@ export const OVERLAY_COLORS = {
     hole: PALETTE.dark.background,
     circleP: "#4ea1ff",
     circleS: "#ff7d45",
+    mag: "#22c55e",
+    danger: "#ef4444",
+    unused: "#64748b",
   },
   light: {
     accent: "#b4730f",
@@ -508,6 +511,9 @@ export const OVERLAY_COLORS = {
     hole: PALETTE.light.background,
     circleP: "#2a78d6",
     circleS: "#eb6834",
+    mag: "#15803d",
+    danger: "#dc2626",
+    unused: "#94a3b8",
   },
 } as const
 
@@ -527,6 +533,8 @@ export const OVERLAY_LAYERS = [
   "arrival-erh",
   "origin-erh",
   "origin-erh-line",
+  "stations-mag-ring",
+  "stations-anomaly-ring",
   "stations",
   "reference",
   "origin",
@@ -539,7 +547,9 @@ function kindIs(kind: string): FilterSpecification {
 function overlayLayers(theme: MapTheme): LayerSpecification[] {
   const dark = theme === "dark"
   const ink = OVERLAY_COLORS[theme]
-  const shown = ["==", ["get", "shown"], true]
+  const isAnomaly = ["==", ["get", "status"], "anomaly"]
+  const isMag = ["==", ["get", "status"], "mag"]
+  const isUsed = ["==", ["get", "status"], "used"]
   return [
     {
       id: "catalog",
@@ -694,17 +704,85 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       },
     },
     {
+      id: "stations-mag-ring",
+      type: "circle",
+      source: "stations",
+      filter: filter(["==", ["get", "mag"], true]),
+      paint: {
+        "circle-radius": 9.5,
+        "circle-color": ink.mag,
+        "circle-opacity": 0.18,
+        "circle-stroke-width": 1.5,
+        "circle-stroke-color": ink.mag,
+        "circle-stroke-opacity": 0.85,
+      },
+    },
+    {
+      id: "stations-anomaly-ring",
+      type: "circle",
+      source: "stations",
+      filter: filter(["==", ["get", "anomaly"], true]),
+      paint: {
+        "circle-radius": 8.5,
+        "circle-color": ink.danger,
+        "circle-opacity": 0.22,
+        "circle-stroke-width": 1.5,
+        "circle-stroke-color": ink.danger,
+        "circle-stroke-opacity": 0.9,
+      },
+    },
+    {
       id: "stations",
       type: "circle",
       source: "stations",
       paint: {
-        "circle-radius": expression(["case", shown, 5.5, 4.5]),
-        "circle-color": expression(["case", shown, ink.accent, ink.hole]),
-        "circle-opacity": expression(["case", shown, 1, 0.75]),
-        "circle-stroke-width": expression(["case", shown, 1, 1.5]),
+        "circle-radius": expression([
+          "case",
+          isAnomaly,
+          5.5,
+          isMag,
+          6,
+          isUsed,
+          5.5,
+          4,
+        ]),
+        "circle-color": expression([
+          "case",
+          isAnomaly,
+          ink.danger,
+          isMag,
+          ink.mag,
+          isUsed,
+          ink.accent,
+          ink.unused,
+        ]),
+        "circle-opacity": expression([
+          "case",
+          isAnomaly,
+          1,
+          isMag,
+          1,
+          isUsed,
+          1,
+          0.55,
+        ]),
+        "circle-stroke-width": expression([
+          "case",
+          isAnomaly,
+          1.5,
+          isMag,
+          1.5,
+          isUsed,
+          1,
+          1,
+        ]),
         "circle-stroke-color": expression([
           "case",
-          shown,
+          isAnomaly,
+          ink.background,
+          isMag,
+          ink.background,
+          isUsed,
           ink.background,
           ink.muted,
         ]),

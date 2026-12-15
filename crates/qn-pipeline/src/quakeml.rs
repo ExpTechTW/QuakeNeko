@@ -409,6 +409,7 @@ mod tests {
             }],
             cmt: None,
             comment: "a & b".into(),
+            detection: None,
         }
     }
 

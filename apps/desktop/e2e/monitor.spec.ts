@@ -14,7 +14,6 @@ import {
 import {
   commands,
   FIXTURE_NOW,
-  leftTab,
   modal,
   openShell,
   origin,
@@ -23,7 +22,6 @@ import {
   pushNotice,
   SHOTS,
   TAIPEI,
-  topTab,
   viewportWindow,
   waitReady,
   zoned,
@@ -32,11 +30,12 @@ import { stationList } from "./helpers-event.ts"
 
 // The auto monitor's page side (docs/DESIGN.md, "Auto monitor"): the top bar
 // control and its popover, the settings and what they send, the 自動 list
-// with unread tracking, the map circles, and the alert toast. The mock
-// engine only records monitor commands; every notice is pushed here.
+// (the right column's 定位 tab) with unread tracking, the map circles (the
+// left panel's 地圖 tab), and the alert toast. The mock engine only records
+// monitor commands; every notice is pushed here.
 
 const shots = `${SHOTS}/monitor-ui`
-const MONITOR_KEY = "qn.monitor.v1"
+const MONITOR_KEY = "qn.monitor.v4"
 
 /** 2026-11-10 03:43:20 in Taipei, 5 min 34 s before the fixture's now. */
 const AT = zoned(TAIPEI, 2026, 11, 10, 3, 43, 20)
@@ -172,6 +171,31 @@ async function unreadIds(page: Page): Promise<string[]> {
 
 function configure(settings: MonitorSettings): MonitorCommand {
   return { type: "monitor_configure", ...settings }
+}
+
+/** Opens a tab of the right column: 定位 (`locate`) or 事件 (`event`). */
+async function rightTab(page: Page, tab: "locate" | "event") {
+  const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
+  await expect(button).toBeVisible()
+  if ((await button.getAttribute("aria-pressed")) !== "true") {
+    await button.click()
+  }
+  await expect(button).toHaveAttribute("aria-pressed", "true")
+}
+
+/**
+ * Opens Settings on its 自動監測 tab. `?` opens the dialog on 快捷鍵; ⚙
+ * opens 一般, which takes the harness page down (see settings.spec.ts).
+ */
+async function openMonitorSettings(page: Page) {
+  await page.keyboard.press("?")
+  const settings = modal(page, "settings")
+  await expect(settings).toBeVisible()
+  await settings.locator("[data-settings-tab=monitor]").click()
+  await expect(settings.locator("[data-settings-pane]")).toHaveAttribute(
+    "data-settings-pane",
+    "monitor"
+  )
 }
 
 test("the LED and label follow each monitor state, after the source control", async ({
@@ -334,7 +358,9 @@ test("the popover shows the engine's measured values, — for null, the error in
 
 test("Start and Stop send monitor_start and monitor_stop", async ({ page }) => {
   await openShell(page, { locale: "zh-TW" })
-  await expect.poll(() => monitorTypes(page)).toEqual(["monitor_configure"])
+  // Autostart is on by default: startup configures, then starts.
+  const startup = ["monitor_configure", "monitor_start"]
+  await expect.poll(() => monitorTypes(page)).toEqual(startup)
   await page.locator("[data-monitor-control]").click()
   const toggle = page.locator("[data-monitor-popover] [data-monitor-toggle]")
 
@@ -344,14 +370,14 @@ test("Start and Stop send monitor_start and monitor_stop", async ({ page }) => {
   await toggle.click()
   await expect
     .poll(() => monitorTypes(page))
-    .toEqual(["monitor_configure", "monitor_start"])
+    .toEqual([...startup, "monitor_start"])
 
   await pushMonitor(page, { state: "running" })
   await expect(toggle).toHaveText("停止")
   await toggle.click()
   await expect
     .poll(() => monitorTypes(page))
-    .toEqual(["monitor_configure", "monitor_start", "monitor_stop"])
+    .toEqual([...startup, "monitor_start", "monitor_stop"])
 
   // Too few stations or an error: the monitor is still on, so it stops.
   for (const state of ["no_data", "error"] as const) {
@@ -368,22 +394,26 @@ test("settings are validated, persisted and sent; reload configures, and starts 
   await openShell(page, { locale: "zh-TW" })
   await expect
     .poll(() => monitorCommands(page))
-    .toEqual([configure(DEFAULT_MONITOR_SETTINGS)])
+    .toEqual([configure(DEFAULT_MONITOR_SETTINGS), { type: "monitor_start" }])
 
-  await page.locator("[data-open=settings]").click()
+  await openMonitorSettings(page)
   const settings = modal(page, "settings")
+  await expect(settings.locator("[data-settings-tab=monitor]")).toHaveText(
+    "自動監測"
+  )
   const section = settings.locator("[data-monitor-settings]")
-  await expect(section).toContainText("自動監測")
   const field = (id: string) => section.locator(`[data-monitor-setting=${id}]`)
   const error = (id: string) =>
     section.locator(`[data-monitor-error-for=${id}]`)
   await expect(section).toContainText("啟動時自動開始")
-  await expect(field("autostart")).not.toBeChecked()
+  await expect(field("autostart")).toBeChecked()
   await expect(section).toContainText("通知門檻")
   await expect(field("threshold")).toHaveValue("3")
   await expect(field("threshold")).toHaveAttribute("step", "0.1")
   await expect(section).toContainText("提示音")
-  await expect(field("sound")).not.toBeChecked()
+  await expect(field("sound")).toBeChecked()
+  await expect(section).toContainText("自動定位到地震時彈出視窗")
+  await expect(field("popup")).toBeChecked()
   await expect(field("step")).toHaveCount(0)
 
   await section.locator("[data-monitor-advanced]").click()
@@ -392,7 +422,7 @@ test("settings are validated, persisted and sent; reload configures, and starts 
   await expect(section).toContainText("關聯視窗 (s)")
   await expect(section).toContainText("排除測站")
   await expect(field("step")).toHaveValue("30")
-  await expect(field("window")).toHaveValue("3600")
+  await expect(field("window")).toHaveValue("300")
   await expect(field("exclude")).toHaveValue("")
 
   // An invalid value says why and sends nothing.
@@ -415,17 +445,17 @@ test("settings are validated, persisted and sent; reload configures, and starts 
   await field("window").fill("100")
   await expect
     .poll(async () => (await monitorCommands(page)).at(-1))
-    .toMatchObject({ type: "monitor_configure", step_s: 60, window_s: 3600 })
+    .toMatchObject({ type: "monitor_configure", step_s: 60, window_s: 300 })
   const before = (await monitorCommands(page)).length
   await field("window").press("Enter")
   await expect(error("window")).toHaveText("至少要是週期的兩倍（120 秒）")
   await page.waitForTimeout(100)
   expect(await monitorCommands(page)).toHaveLength(before)
-  await field("window").fill("300")
+  await field("window").fill("600")
   await field("window").press("Enter")
   await expect
     .poll(async () => (await monitorCommands(page)).at(-1))
-    .toMatchObject({ type: "monitor_configure", step_s: 60, window_s: 300 })
+    .toMatchObject({ type: "monitor_configure", step_s: 60, window_s: 600 })
 
   await field("exclude").fill("TW.NACB, bad")
   await field("exclude").press("Enter")
@@ -436,17 +466,22 @@ test("settings are validated, persisted and sent; reload configures, and starts 
     .poll(async () => (await monitorCommands(page)).at(-1))
     .toMatchObject({ exclude: ["TW.NACB", "IU.TATO"] })
 
-  await field("sound").check()
+  await field("sound").uncheck()
   await expect
     .poll(async () => (await monitorCommands(page)).at(-1))
-    .toMatchObject({ sound: true, autostart: false })
-  await field("autostart").check()
+    .toMatchObject({ sound: false, popup: true, autostart: true })
+  await field("popup").uncheck()
+  await expect
+    .poll(async () => (await monitorCommands(page)).at(-1))
+    .toMatchObject({ sound: false, popup: false, autostart: true })
+  await field("autostart").uncheck()
   const saved: MonitorSettings = {
     step_s: 60,
-    window_s: 300,
+    window_s: 600,
     notify_magnitude: 3.5,
-    sound: true,
-    autostart: true,
+    sound: false,
+    popup: false,
+    autostart: false,
     exclude: ["TW.NACB", "IU.TATO"],
   }
   await expect
@@ -466,27 +501,30 @@ test("settings are validated, persisted and sent; reload configures, and starts 
     .poll(async () => (await monitorCommands(page)).at(-1))
     .toEqual(configure({ ...saved, notify_magnitude: 4 }))
 
+  // Without autostart a reload only configures.
+  await page.reload()
+  await waitReady(page)
+  await expect
+    .poll(() => monitorCommands(page))
+    .toEqual([configure({ ...saved, notify_magnitude: 4 })])
+  await page.waitForTimeout(200)
+  expect(await monitorTypes(page)).toEqual(["monitor_configure"])
+
+  // With it, a reload configures, then starts.
+  await openMonitorSettings(page)
+  await expect(field("threshold")).toHaveValue("4")
+  await expect(field("autostart")).not.toBeChecked()
+  await field("autostart").check()
+  await page.keyboard.press("Escape")
+  await expect(settings).toHaveCount(0)
   await page.reload()
   await waitReady(page)
   await expect
     .poll(() => monitorCommands(page))
     .toEqual([
-      configure({ ...saved, notify_magnitude: 4 }),
+      configure({ ...saved, notify_magnitude: 4, autostart: true }),
       { type: "monitor_start" },
     ])
-
-  await page.locator("[data-open=settings]").click()
-  await expect(field("threshold")).toHaveValue("4")
-  await expect(field("autostart")).toBeChecked()
-  await field("autostart").uncheck()
-  await page.keyboard.press("Escape")
-  await page.reload()
-  await waitReady(page)
-  await expect
-    .poll(() => monitorCommands(page))
-    .toEqual([configure({ ...saved, notify_magnitude: 4, autostart: false })])
-  await page.waitForTimeout(200)
-  expect(await monitorTypes(page)).toEqual(["monitor_configure"])
 })
 
 test("the 自動 list: newest first, status chips, unread dots and the tab badge, withdrawn muted", async ({
@@ -494,20 +532,30 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
 }) => {
   mkdirSync(shots, { recursive: true })
   await openShell(page, { locale: "zh-TW", width: 1280, height: 800 })
-  const badge = leftTab(page, "events").locator("[data-auto-badge]")
+  // The monitor turning on brings up 定位 (App.tsx, monitorLayoutPatch).
   await pushMonitor(page)
+  // In the live window 定位 (the 自動 list) is the right column's only tab
+  // until an event is open; with one open, its 事件 tab takes the list away.
+  await pushEvent(page, {
+    revision: 1,
+    picks: [pick("TW.NACB..BHZ", "P", AT + 4)],
+  })
+  await rightTab(page, "event")
+  const badge = page.locator(
+    "[data-event-panel] [data-right-tab=locate] [data-auto-badge]"
+  )
   await pushAuto(page, MIXED)
   // The withdrawn event is not counted.
   await expect(badge).toHaveText("3")
 
-  await leftTab(page, "events").click()
+  await rightTab(page, "locate")
   const section = page.locator("[data-section=auto]")
   await expect(section).toBeVisible()
   await expect(badge).toHaveCount(0)
   expect(await rowIds(page)).toEqual(["qn-a", "qn-d", "qn-b", "qn-c"])
   // The first section of the tab, its header with the monitor state.
   const first = await page
-    .locator("[data-panel=events] [data-section]")
+    .locator("[data-panel=locate] [data-section]")
     .first()
     .getAttribute("data-section")
   expect(first).toBe("auto")
@@ -535,8 +583,19 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   await expect(row("qn-b").locator("[data-auto-chip]")).toHaveText("定案")
   await expect(row("qn-c").locator("[data-auto-chip]")).toHaveText("撤銷")
   await expect(row("qn-c")).toHaveAttribute("data-status", "withdrawn")
+  // The muting sits on the row's wrapper (with its share and delete buttons).
   const opacity = (id: string) =>
-    row(id).evaluate((node) => Number(getComputedStyle(node).opacity))
+    row(id).evaluate((node) => {
+      let value = 1
+      for (
+        let at: Element | null = node;
+        at && !at.matches("[data-section]");
+        at = at.parentElement
+      ) {
+        value *= Number(getComputedStyle(at).opacity)
+      }
+      return value
+    })
   expect(await opacity("qn-c")).toBeLessThan(0.75)
   expect(await opacity("qn-a")).toBe(1)
 
@@ -546,13 +605,13 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   await page.screenshot({ path: `${shots}/auto-list.png` })
 
   // Viewed: coming back shows no dots.
-  await leftTab(page, "channels").click()
+  await rightTab(page, "event")
   await expect(badge).toHaveCount(0)
-  await leftTab(page, "events").click()
+  await rightTab(page, "locate")
   expect(await unreadIds(page)).toEqual([])
 
   // A change and a new event while the tab is away.
-  await leftTab(page, "channels").click()
+  await rightTab(page, "event")
   const changed = auto("qn-a", {
     revision: 4,
     magnitude: { value: 3.6, type: "ML" },
@@ -570,7 +629,7 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   const kept = [mixed("qn-d"), mixed("qn-b"), mixed("qn-c")]
   await pushAuto(page, [fresh, changed, ...kept])
   await expect(badge).toHaveText("2")
-  await leftTab(page, "events").click()
+  await rightTab(page, "locate")
   await expect(badge).toHaveCount(0)
   expect(await unreadIds(page)).toEqual(["qn-e", "qn-a"])
   await expect(row("qn-a").locator("[data-auto-chip]")).toHaveText("更新中 r4")
@@ -605,8 +664,19 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   const empty = section.locator("[data-auto-empty]")
   await expect(empty).toContainText("尚無自動事件")
   await expect(empty).not.toContainText("自動監測")
+  await expect(empty.locator("[data-auto-start]")).toHaveCount(0)
+  // The monitor turning off folds the right column; unfolded, the list says
+  // how to start, and its Start button starts.
+  const panel = page.locator("[data-event-panel]")
   await pushMonitor(page, { state: "stopped" })
+  await expect(panel).toHaveAttribute("data-panel-collapsed", "true")
+  await panel.locator("[data-right-tab=locate]").click()
+  await expect(panel).toHaveAttribute("data-panel-collapsed", "false")
   await expect(empty).toContainText("在上方列的「自動監測」按開始")
+  await empty.locator("[data-auto-start]").click()
+  await expect
+    .poll(async () => (await monitorCommands(page)).at(-1))
+    .toEqual({ type: "monitor_start" })
 })
 
 test("a row opens the automatic event at once, also when the current event is dirty", async ({
@@ -615,7 +685,7 @@ test("a row opens the automatic event at once, also when the current event is di
   await openShell(page, { locale: "zh-TW" })
   await pushMonitor(page)
   await pushAuto(page, MIXED)
-  await leftTab(page, "events").click()
+  await rightTab(page, "locate")
   const row = (id: string) => page.locator(`[data-auto=${id}]`)
   const autoOpens = async () =>
     (await commands(page)).filter((cmd) => cmd.type === "open_auto_event")
@@ -697,9 +767,8 @@ test("a row opens the automatic event at once, also when the current event is di
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({ kind: "fixed", t0: AT - 3630, t1: AT - 3450 })
-  const list = page.locator("[data-event-panel] [data-event-row]")
-  await expect(list).toHaveCount(2)
-  await expect(list.nth(0)).toHaveAttribute("data-dirty", "true")
+  // The live window has no event list (清單 is manual only), so the edited
+  // e1 kept in the workspace is not shown here.
 
   // A new event (or any other open) clears it, and no row stays marked.
   await pushEvent(page, { revision: 10, auto_id: null })
@@ -795,7 +864,10 @@ test("the map draws the last 24 h of automatic events, withdrawn hidden, and a c
       },
     }),
   ])
-  await topTab(page, "map").click()
+  const mapTab = page.locator("[data-left-panel] [data-tab=map]")
+  await mapTab.click()
+  await expect(mapTab).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator("[data-map] canvas")).toBeVisible()
   await page.waitForFunction(
     () => window.__QN_MAP?.isStyleLoaded() === true,
     null,

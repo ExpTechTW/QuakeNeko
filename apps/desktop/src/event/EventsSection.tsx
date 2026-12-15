@@ -42,7 +42,7 @@ import {
   type EventListRow,
   type UnassociatedRow,
 } from "./list.ts"
-import type { Section, Translate } from "./panel.ts"
+import { formatPickMethod, type Section, type Translate } from "./panel.ts"
 import { useFocusPick } from "./PicksSection.tsx"
 
 const CHIP_TEXT: Record<EventChip, string> = {
@@ -658,7 +658,7 @@ function UnassociatedTable({
                   {clockMs(row.time, offsetSeconds)}
                 </td>
                 <td className="truncate px-1 font-sans text-muted-foreground">
-                  {row.method}
+                  {formatPickMethod(row.method, t)}
                 </td>
                 <td className="truncate px-1 text-right">
                   {probabilityText(row.probability)}

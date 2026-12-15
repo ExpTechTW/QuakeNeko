@@ -19,6 +19,7 @@ import { ChoiceMenu } from "./controls.tsx"
 import { UnassociatedTray } from "./EventsSection.tsx"
 import { clockMs, signed } from "./format.ts"
 import {
+  formatPickMethod,
   isManual,
   isPhase,
   METHODS,
@@ -92,7 +93,13 @@ export function PicksTabView({
               <ChoiceMenu
                 data="method"
                 value={method}
-                choices={METHODS}
+                choices={METHODS.map((item) => ({
+                  value: item.value,
+                  label:
+                    item.value === "phasenet"
+                      ? t("event.method_ai")
+                      : item.label,
+                }))}
                 disabled={locked}
                 title={t("inspector.auto_method")}
                 onChange={(value) => actions.setPrefs({ method: value })}
@@ -253,7 +260,7 @@ function PickTableRow({
       )}
       title={
         automatic
-          ? `${row.nslc} · ${t("inspector.pick_auto")} (${row.method} ${probabilityText(row.probability)})`
+          ? `${row.nslc} · ${t("inspector.pick_auto")} (${formatPickMethod(row.method, t)} ${probabilityText(row.probability)})`
           : row.nslc
       }
       onClick={onFocus}

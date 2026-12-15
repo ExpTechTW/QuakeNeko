@@ -1,6 +1,13 @@
 import { expect, it } from "vitest"
 
-import { jobFraction, jobText, shownProgress, stageHandover } from "./job.ts"
+import {
+  formatEta,
+  historyProgressDisplay,
+  jobFraction,
+  jobText,
+  shownProgress,
+  stageHandover,
+} from "./job.ts"
 
 const en: Record<string, string> = {
   "job.loading": "Loading waveforms",
@@ -11,6 +18,13 @@ const en: Record<string, string> = {
   "job.magnitudes": "Computing magnitudes",
   "job.stations": "{done} / {total} stations",
   "job.channels": "{done} / {total} channels",
+  "history.loading": "Fetching historical waveforms from FDSN…",
+  "history.stage_discovering": "Querying station & channel list…",
+  "history.stage_responses": "Fetching instrument responses…",
+  "history.stage_fallback": "Trying other sources for missing stations…",
+  "history.eta_soon": "Almost done",
+  "history.eta_seconds": "~{s}s remaining",
+  "history.eta_minutes": "~{m}m {s}s remaining",
 }
 
 const t = (key: string) => en[key] ?? key
@@ -124,5 +138,67 @@ it("hands over at once when nothing was counted or the job stopped short", () =>
   expect(stageHandover(null, partial, null, 1000, 400)).toEqual({
     progress: null,
     until: null,
+  })
+})
+
+it("formats history fetch progress and estimated remaining time", () => {
+  expect(formatEta(null, t)).toBeNull()
+  expect(formatEta(-1, t)).toBeNull()
+  expect(formatEta(0.4, t)).toBe("Almost done")
+  expect(formatEta(11.2, t)).toBe("~12s remaining")
+  expect(formatEta(75.1, t)).toBe("~1m 16s remaining")
+
+  expect(
+    historyProgressDisplay(
+      { stage: "discovering", done: 0, total: 0, eta_s: null },
+      t
+    )
+  ).toEqual({
+    stageLabel: "Querying station & channel list…",
+    fraction: null,
+    percent: null,
+    done: 0,
+    total: 0,
+    etaLabel: null,
+  })
+  expect(
+    historyProgressDisplay(
+      { stage: "waveforms", done: 30, total: 120, eta_s: 14.3 },
+      t
+    )
+  ).toEqual({
+    stageLabel: "Fetching historical waveforms from FDSN…",
+    fraction: 0.25,
+    percent: 25,
+    done: 30,
+    total: 120,
+    etaLabel: "~15s remaining",
+  })
+  expect(
+    historyProgressDisplay(
+      { stage: "responses", done: 118, total: 120, eta_s: 0.5 },
+      t
+    )
+  ).toEqual({
+    stageLabel: "Fetching instrument responses…",
+    fraction: 118 / 120,
+    percent: 98,
+    done: 118,
+    total: 120,
+    etaLabel: "Almost done",
+  })
+  // Other sources for stations left without data: the engine's real counts.
+  expect(
+    historyProgressDisplay(
+      { stage: "fallback", done: 120, total: 126, eta_s: null },
+      t
+    )
+  ).toEqual({
+    stageLabel: "Trying other sources for missing stations…",
+    fraction: 120 / 126,
+    percent: 95,
+    done: 120,
+    total: 126,
+    etaLabel: null,
   })
 })

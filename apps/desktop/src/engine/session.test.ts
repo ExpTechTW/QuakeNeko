@@ -299,4 +299,23 @@ it("stores live monitor scan read heads and picks", () => {
   expect(state.monitorCircles).toEqual(circles)
   state = reduceNotice(state, { type: "monitor_circles", circles: null })
   expect(state.monitorCircles).toBeNull()
+
+  state = reduceNotice(state, {
+    type: "station_qc",
+    issues: [
+      { station: "TW.ETLH", reason: "baseline_drift" },
+      { station: "TW.EHYH", reason: "dead_channel" },
+    ],
+    channels: [{ nslc: "HK.HKPS..HNZ", reason: "dead_channel" }],
+  })
+  expect(state.stationQc).toEqual({
+    "TW.ETLH": "baseline_drift",
+    "TW.EHYH": "dead_channel",
+  })
+  expect(state.channelQc).toEqual({
+    "HK.HKPS..HNZ": "dead_channel",
+  })
+  state = reduceNotice(state, { type: "station_qc", issues: [], channels: [] })
+  expect(state.stationQc).toEqual({})
+  expect(state.channelQc).toEqual({})
 })

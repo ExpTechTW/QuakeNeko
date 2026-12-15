@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,7 +32,7 @@ use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
-use qn_pipeline::magnitude::compute_magnitudes_with_cmt;
+use qn_pipeline::magnitude::{MagnitudeDiagnostic, compute_magnitudes_full};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel, TableProgress};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
@@ -47,6 +47,9 @@ use crate::event::{
 };
 use crate::frame::ArrivalMark;
 use crate::helicorder::{HelicorderSpec, Helicorders};
+use crate::history::{
+    Answer, Answers, HistoryAttempt, HistoryFallbackSource, HistoryReport, Ledger, SourceKey,
+};
 use crate::monitor::{
     AutoEventItem, CycleData, CycleJob, CycleKind, InFlight, MonitorCirclesView, MonitorJob,
     MonitorOutcome, MonitorPickItem, MonitorRuntime, MonitorScanView, MonitorSettings, MonitorView,
@@ -360,8 +363,14 @@ pub struct HistorySourceCatalog {
 }
 
 /// One source and its selected channels for a multi-source historical fetch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryFetchTarget {
+    /// The page's source id (e.g. `earthscope-tw-fdsn`), for the report and logs.
+    #[serde(default)]
+    pub id: String,
+    /// The source's display name, for the report.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub protocol: SourceProtocol,
     pub endpoint: String,
@@ -917,19 +926,366 @@ pub fn probe_history_region(
     })
 }
 
+struct TargetProgress {
+    stage: &'static str,
+    /// A source tried for stations their chosen source could not serve.
+    fallback: bool,
+    started: Instant,
+    work_started: Option<Instant>,
+    last_advance: Option<Instant>,
+    advances: u32,
+    done: u32,
+    total: u32,
+    finished: bool,
+}
+
+impl TargetProgress {
+    fn new(now: Instant) -> Self {
+        Self {
+            stage: "discovering",
+            fallback: false,
+            started: now,
+            work_started: None,
+            last_advance: None,
+            advances: 0,
+            done: 0,
+            total: 0,
+            finished: false,
+        }
+    }
+
+    fn eta_at(&self, now: Instant) -> Option<f64> {
+        if self.finished {
+            return Some(0.0);
+        }
+        if self.total == 0 {
+            return None;
+        }
+        if self.done >= self.total {
+            return Some(0.0);
+        }
+        if self.done == 0 {
+            return None;
+        }
+        let origin = self.work_started.unwrap_or(self.started);
+        let elapsed = now.duration_since(origin).as_secs_f64();
+        if elapsed < 0.25 {
+            return None;
+        }
+        let remaining = f64::from(self.total - self.done);
+        let since_last = self
+            .last_advance
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        let elapsed_at_last = (elapsed - since_last).max(0.05);
+        let base_eta = remaining / (f64::from(self.done) / elapsed_at_last);
+        let avg_step = elapsed_at_last / f64::from(self.advances.max(1));
+        let eta = if since_last <= avg_step {
+            (base_eta - since_last).max(1.0)
+        } else {
+            remaining / (f64::from(self.done) / elapsed)
+        };
+        Some(eta.clamp(0.0, 3600.0))
+    }
+}
+
+struct HistoryProgressState {
+    started: Instant,
+    targets: Vec<TargetProgress>,
+    last_emit: Instant,
+}
+
+impl HistoryProgressState {
+    fn stage_rank(stage: &str) -> u8 {
+        match stage {
+            "discovering" => 0,
+            "waveforms" => 1,
+            "responses" => 2,
+            _ => 1,
+        }
+    }
+
+    fn ensure_target(&mut self, idx: usize, now: Instant) -> &mut TargetProgress {
+        while self.targets.len() <= idx {
+            self.targets.push(TargetProgress::new(now));
+        }
+        &mut self.targets[idx]
+    }
+
+    fn snapshot(&self, now: Instant) -> HistoryProgressView {
+        let elapsed_s = now.duration_since(self.started).as_secs_f64();
+        let mut done: u32 = 0;
+        let mut total: u32 = 0;
+        let mut active_stage: Option<&'static str> = None;
+        let mut fallback_stage: &'static str = "discovering";
+        let mut any_unfinished = false;
+        let mut retrying = false;
+        let mut any_unknown_eta = false;
+        let mut max_eta: f64 = 0.0;
+
+        for t in &self.targets {
+            done = done.saturating_add(t.done);
+            total = total.saturating_add(t.total);
+            if Self::stage_rank(t.stage) > Self::stage_rank(fallback_stage) {
+                fallback_stage = t.stage;
+            }
+            if !t.finished {
+                any_unfinished = true;
+                retrying |= t.fallback;
+                active_stage = Some(match active_stage {
+                    Some(cur) if Self::stage_rank(cur) <= Self::stage_rank(t.stage) => cur,
+                    _ => t.stage,
+                });
+                match t.eta_at(now) {
+                    Some(eta) => {
+                        if eta > max_eta {
+                            max_eta = eta;
+                        }
+                    }
+                    None => {
+                        any_unknown_eta = true;
+                    }
+                }
+            }
+        }
+
+        // Fallback sources run only after every chosen source finished.
+        let stage = if retrying {
+            "fallback"
+        } else {
+            active_stage.unwrap_or(fallback_stage)
+        };
+        let eta_s = if !any_unfinished && total > 0 {
+            Some(0.0)
+        } else if any_unfinished && !any_unknown_eta {
+            Some(max_eta.clamp(0.0, 3600.0))
+        } else {
+            None
+        };
+        HistoryProgressView {
+            stage: stage.into(),
+            done,
+            total,
+            elapsed_s,
+            eta_s,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HistoryProgressTracker {
+    seq: u64,
+    t0: Epoch,
+    t1: Epoch,
+    tx: Sender<JobOut>,
+    inner: Arc<std::sync::Mutex<HistoryProgressState>>,
+}
+
+impl HistoryProgressTracker {
+    fn new(seq: u64, t0: Epoch, t1: Epoch, tx: Sender<JobOut>) -> Self {
+        let now = Instant::now();
+        let tracker = Self {
+            seq,
+            t0,
+            t1,
+            tx,
+            inner: Arc::new(std::sync::Mutex::new(HistoryProgressState {
+                started: now,
+                targets: Vec::new(),
+                last_emit: now - Duration::from_secs(1),
+            })),
+        };
+        tracker.emit_locked(true);
+        tracker
+    }
+
+    fn init_targets(&self, count: usize) {
+        if let Ok(mut st) = self.inner.lock() {
+            let now = Instant::now();
+            st.targets = (0..count).map(|_| TargetProgress::new(now)).collect();
+            drop(st);
+            self.emit_locked(true);
+        }
+    }
+
+    /// Adds `count` fallback targets after the existing ones and returns
+    /// the index of the first.
+    fn add_fallback_targets(&self, count: usize) -> usize {
+        let Ok(mut st) = self.inner.lock() else {
+            return 0;
+        };
+        let now = Instant::now();
+        let base = st.targets.len();
+        st.targets.extend((0..count).map(|_| TargetProgress {
+            fallback: true,
+            ..TargetProgress::new(now)
+        }));
+        drop(st);
+        self.emit_locked(true);
+        base
+    }
+
+    fn add_work(&self, target_idx: usize, stage: &'static str, units: u32) {
+        if let Ok(mut st) = self.inner.lock() {
+            let now = Instant::now();
+            let t = st.ensure_target(target_idx, now);
+            let changed =
+                HistoryProgressState::stage_rank(stage) > HistoryProgressState::stage_rank(t.stage);
+            if changed {
+                t.stage = stage;
+            }
+            if t.work_started.is_none() && units > 0 {
+                t.work_started = Some(now);
+            }
+            t.total = t.total.saturating_add(units);
+            drop(st);
+            self.emit_locked(changed || units > 0);
+        }
+    }
+
+    fn advance(&self, target_idx: usize, stage: &'static str, delta: u32) {
+        if let Ok(mut st) = self.inner.lock() {
+            let now = Instant::now();
+            let t = st.ensure_target(target_idx, now);
+            let changed =
+                HistoryProgressState::stage_rank(stage) > HistoryProgressState::stage_rank(t.stage);
+            if changed {
+                t.stage = stage;
+            }
+            if t.work_started.is_none() {
+                t.work_started = Some(now);
+            }
+            t.done = t
+                .done
+                .saturating_add(delta)
+                .min(t.total.max(t.done + delta));
+            if delta > 0 {
+                t.last_advance = Some(now);
+                t.advances = t.advances.saturating_add(1);
+            }
+            let finished = t.total > 0 && t.done >= t.total;
+            drop(st);
+            self.emit_locked(changed || finished);
+        }
+    }
+
+    fn finish_target(&self, target_idx: usize) {
+        if let Ok(mut st) = self.inner.lock() {
+            let now = Instant::now();
+            let t = st.ensure_target(target_idx, now);
+            t.finished = true;
+            if t.done < t.total {
+                t.done = t.total;
+            }
+            drop(st);
+            self.emit_locked(true);
+        }
+    }
+
+    /// Periodic 1 s heartbeat so elapsed time and ETA recalculate continuously
+    /// even while a slow FDSN HTTP chunk is in flight.
+    fn tick(&self) {
+        self.emit_locked(true);
+    }
+
+    fn emit_locked(&self, force: bool) {
+        let Ok(mut st) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !force && now.duration_since(st.last_emit) < Duration::from_millis(100) {
+            return;
+        }
+        st.last_emit = now;
+        let progress = st.snapshot(now);
+        let _ = self.tx.send(JobOut::HistoryProgress {
+            seq: self.seq,
+            t0: self.t0,
+            t1: self.t1,
+            progress,
+        });
+    }
+}
+
+/// What one history source returned: traces, station metadata, and one
+/// attempt per station it was asked for, in code order.
+struct TargetFetch {
+    traces: Result<Vec<Trace>, String>,
+    stations: Vec<Station>,
+    attempts: Vec<(StationId, HistoryAttempt)>,
+}
+
+/// The id a history source goes by in log lines: its page id, else its
+/// endpoint without credentials.
+fn history_source_label(target: &HistoryFetchTarget) -> String {
+    if target.id.trim().is_empty() {
+        crate::history::redact_url(&target.endpoint)
+    } else {
+        target.id.trim().to_string()
+    }
+}
+
 fn fetch_one_history_target(
+    target_idx: usize,
     target: &HistoryFetchTarget,
     timeout: Duration,
     t0: Epoch,
     t1: Epoch,
+    tracker: Option<&HistoryProgressTracker>,
+) -> TargetFetch {
+    let mut answers = Answers::default();
+    let (traces, stations) =
+        fetch_history_waveforms(target_idx, target, timeout, t0, t1, tracker, &mut answers);
+    let with_samples = match &traces {
+        Ok(list) => crate::history::stations_with_samples(list, t0, t1),
+        Err(_) => BTreeSet::new(),
+    };
+    let early_error = traces.as_ref().err().map(String::as_str);
+    let requested: BTreeSet<StationId> = target.channels.iter().map(Nslc::station_id).collect();
+    let label = history_source_label(target);
+    let name = if target.name.trim().is_empty() {
+        label.as_str()
+    } else {
+        target.name.trim()
+    };
+    let attempts = requested
+        .into_iter()
+        .map(|sid| {
+            let attempt = answers.attempt(
+                &sid,
+                with_samples.contains(&sid),
+                (&label, name),
+                early_error,
+            );
+            (sid, attempt)
+        })
+        .collect();
+    TargetFetch {
+        traces,
+        stations,
+        attempts,
+    }
+}
+
+/// Fetches one source's waveforms for a history window and notes in
+/// `answers` what each requested station got.
+fn fetch_history_waveforms(
+    target_idx: usize,
+    target: &HistoryFetchTarget,
+    timeout: Duration,
+    t0: Epoch,
+    t1: Epoch,
+    tracker: Option<&HistoryProgressTracker>,
+    answers: &mut Answers,
 ) -> (Result<Vec<Trace>, String>, Vec<Station>) {
     const HISTORY_MARGIN_S: f64 = 30.0;
     const FDSN_DATASELECT_CHUNK: usize = 6;
+    const FDSN_DATASELECT_CONCURRENCY: usize = 4;
 
     let endpoint = target.endpoint.trim();
     if endpoint.is_empty() {
         return (Err("empty history source endpoint".into()), Vec::new());
     }
+    let source = history_source_label(target);
     let sf = StreamFilter::parse(&target.filter);
     match target.protocol {
         SourceProtocol::Winston | SourceProtocol::Earthworm => {
@@ -957,12 +1313,27 @@ fn fetch_one_history_target(
                     Err(_) => sf.exact_nslcs(),
                 }
             };
+            if let Some(tr) = tracker {
+                tr.add_work(target_idx, "waveforms", list.len() as u32);
+            }
             let mut all = Vec::new();
             let mut last_err = None;
             for n in &list {
                 match client.get_raw(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S) {
-                    Ok(mut traces) => all.append(&mut traces),
-                    Err(err) => last_err = Some(err.to_string()),
+                    Ok(mut traces) => {
+                        all.append(&mut traces);
+                        answers.note(n.station_id(), Answer::Status(200));
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "history: source {source}: wave server request for {n} failed: {err}"
+                        );
+                        answers.note(n.station_id(), Answer::from_text(&err.to_string()));
+                        last_err = Some(err.to_string());
+                    }
+                }
+                if let Some(tr) = tracker {
+                    tr.advance(target_idx, "waveforms", 1);
                 }
             }
             let traces = if all.is_empty() {
@@ -1014,7 +1385,29 @@ fn fetch_one_history_target(
                         end: Some(t1 + HISTORY_MARGIN_S),
                         ..StationQuery::default()
                     };
-                    let mut found = client.stations(&q_window).unwrap_or_default();
+                    // The last lookup error stands only when no later
+                    // lookup answered.
+                    let mut lookup_err: Option<qn_net::FdsnError> = None;
+                    let mut lookup = |q: &StationQuery| match client.stations(q) {
+                        Ok(found) => {
+                            lookup_err = None;
+                            found
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "history: source {source}: GET {} failed for {}: {err}",
+                                crate::history::redact_url(&client.station_url(
+                                    q,
+                                    qn_net::Level::Channel,
+                                    "text"
+                                )),
+                                crate::history::station_list(&wildcards),
+                            );
+                            lookup_err = Some(err);
+                            Vec::new()
+                        }
+                    };
+                    let mut found = lookup(&q_window);
                     if found.is_empty() {
                         let q_any = StationQuery {
                             network: Some(nets.join(",")),
@@ -1022,16 +1415,24 @@ fn fetch_one_history_target(
                             channel: Some("BH?,HH?,SH?,EH?".into()),
                             ..StationQuery::default()
                         };
-                        found = client.stations(&q_any).unwrap_or_default();
+                        found = lookup(&q_any);
                     }
                     let mid = 0.5 * (t0 + t1);
                     let active = keep_latest_station_epochs(found, mid);
-                    for st in &active {
-                        if !wildcards.contains(&st.id) {
-                            continue;
+                    for sid in &wildcards {
+                        let mut resolved = false;
+                        for st in active.iter().filter(|st| st.id == *sid) {
+                            for ch in &st.channels {
+                                concrete.push(Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha));
+                                resolved = true;
+                            }
                         }
-                        for ch in &st.channels {
-                            concrete.push(Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha));
+                        if !resolved {
+                            let answer = match &lookup_err {
+                                Some(err) => Answer::from_fdsn(err),
+                                None => Answer::NoChannels,
+                            };
+                            answers.note(sid.clone(), answer);
                         }
                     }
                     stations.extend(active);
@@ -1071,12 +1472,84 @@ fn fetch_one_history_target(
                 .iter()
                 .map(|n| DataRequest::from_nslc(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S))
                 .collect();
+            if let Some(tr) = tracker {
+                tr.add_work(target_idx, "waveforms", reqs.len() as u32);
+            }
+            let chunks: Vec<&[DataRequest]> = reqs.chunks(FDSN_DATASELECT_CHUNK).collect();
+            let workers = chunks.len().clamp(1, FDSN_DATASELECT_CONCURRENCY);
             let mut all_traces = Vec::new();
             let mut last_err = None;
-            for chunk in reqs.chunks(FDSN_DATASELECT_CHUNK) {
-                match client.dataselect(chunk) {
-                    Ok(mut traces) => all_traces.append(&mut traces),
-                    Err(err) => last_err = Some(err.to_string()),
+            if workers <= 1 {
+                for chunk in chunks {
+                    let mut got = Vec::new();
+                    let err =
+                        crate::history::fetch_chunk(&client, &source, chunk, &mut got, answers);
+                    all_traces.append(&mut got);
+                    if err.is_some() {
+                        last_err = err;
+                    }
+                    if let Some(tr) = tracker {
+                        tr.advance(target_idx, "waveforms", chunk.len() as u32);
+                    }
+                }
+            } else {
+                let next_idx = AtomicUsize::new(0);
+                type Part = (Vec<Trace>, Option<String>, Answers);
+                let part_results: Vec<Part> = std::thread::scope(|scope| {
+                    let next_idx = &next_idx;
+                    let chunks = &chunks;
+                    let client = &client;
+                    let source = &source;
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            scope.spawn(move || {
+                                let mut local_traces = Vec::new();
+                                let mut local_err = None;
+                                let mut local_answers = Answers::default();
+                                loop {
+                                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                                    let Some(chunk) = chunks.get(i) else {
+                                        break;
+                                    };
+                                    let mut got = Vec::new();
+                                    let err = crate::history::fetch_chunk(
+                                        client,
+                                        source,
+                                        chunk,
+                                        &mut got,
+                                        &mut local_answers,
+                                    );
+                                    local_traces.append(&mut got);
+                                    if err.is_some() {
+                                        local_err = err;
+                                    }
+                                    if let Some(tr) = tracker {
+                                        tr.advance(target_idx, "waveforms", chunk.len() as u32);
+                                    }
+                                }
+                                (local_traces, local_err, local_answers)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                (
+                                    Vec::new(),
+                                    Some("history fetch worker panicked".into()),
+                                    Answers::default(),
+                                )
+                            })
+                        })
+                        .collect()
+                });
+                for (mut traces, err, part_answers) in part_results {
+                    all_traces.append(&mut traces);
+                    answers.merge(part_answers);
+                    if err.is_some() {
+                        last_err = err;
+                    }
                 }
             }
             let traces = if all_traces.is_empty() {
@@ -1093,39 +1566,316 @@ fn fetch_one_history_target(
                 let now = now_unix_secs() as f64;
                 stations = keep_latest_station_epochs(client.stations(&q).unwrap_or_default(), now);
             }
+            if let Ok(ref fetched_traces) = traces
+                && !fetched_traces.is_empty()
+            {
+                let mut trace_nslcs: Vec<Nslc> =
+                    fetched_traces.iter().map(|tr| tr.nslc.clone()).collect();
+                sort_unique(&mut trace_nslcs);
+                let resp_stations = fetch_and_cache_fdsn_responses(
+                    target_idx,
+                    &client,
+                    endpoint,
+                    &trace_nslcs,
+                    t0 - HISTORY_MARGIN_S,
+                    t1 + HISTORY_MARGIN_S,
+                    tracker,
+                );
+                merge_station_responses(&mut stations, resp_stations);
+            }
             (traces, stations)
         }
     }
 }
 
+/// Queries FDSN `level=response` StationXML for any channels in `channels`
+/// that do not yet have an active epoch in the local SQLite response store at
+/// `0.5 * (t0 + t1)`, caches all multi-stage epochs into SQLite (without
+/// overwriting user-imported epochs), and returns parsed `Station` PAZ metadata.
+fn fetch_and_cache_fdsn_responses(
+    target_idx: usize,
+    client: &FdsnClient,
+    endpoint: &str,
+    channels: &[Nslc],
+    t0: Epoch,
+    t1: Epoch,
+    tracker: Option<&HistoryProgressTracker>,
+) -> Vec<Station> {
+    const RESP_STATION_CHUNK: usize = 12;
+    const RESP_BATCH_WEIGHT: u32 = 2;
+    if channels.is_empty() {
+        return Vec::new();
+    }
+    let t_mid = 0.5 * (t0 + t1);
+    let missing: Vec<&Nslc> = channels
+        .iter()
+        .filter(|n| !crate::responses::has_response_at(n, t_mid))
+        .collect();
+    if missing.is_empty() {
+        return Vec::new();
+    }
+
+    // Group missing channels by (net, sta) so StationXML queries stay tight and fast.
+    let mut by_sta: BTreeMap<StationId, Vec<&Nslc>> = BTreeMap::new();
+    for n in missing {
+        by_sta.entry(n.station_id()).or_default().push(n);
+    }
+    let sta_entries: Vec<(StationId, Vec<&Nslc>)> = by_sta.into_iter().collect();
+    let batch_count = sta_entries.len().div_ceil(RESP_STATION_CHUNK) as u32;
+    if let Some(tr) = tracker {
+        tr.add_work(
+            target_idx,
+            "responses",
+            batch_count.saturating_mul(RESP_BATCH_WEIGHT),
+        );
+    }
+    let source_label = format!("FDSN ({endpoint})");
+    let mut out_stations = Vec::new();
+
+    for (batch_idx, chunk) in sta_entries.chunks(RESP_STATION_CHUNK).enumerate() {
+        let mut nets: Vec<String> = chunk.iter().map(|(sid, _)| sid.net.clone()).collect();
+        nets.sort();
+        nets.dedup();
+        let mut stas: Vec<String> = chunk.iter().map(|(sid, _)| sid.sta.clone()).collect();
+        stas.sort();
+        stas.dedup();
+        let mut chas: Vec<String> = chunk
+            .iter()
+            .flat_map(|(_, list)| list.iter().map(|n| n.cha.clone()))
+            .collect();
+        chas.sort();
+        chas.dedup();
+
+        let q = StationQuery {
+            network: Some(nets.join(",")),
+            station: Some(stas.join(",")),
+            channel: Some(chas.join(",")),
+            start: Some(t0),
+            end: Some(t1),
+            ..StationQuery::default()
+        };
+        match client.responses_xml(&q) {
+            Ok(Some(xml)) if !xml.trim().is_empty() => {
+                match crate::responses::import_stationxml_str(&xml, &source_label) {
+                    Ok(added) if added > 0 => {
+                        log::info!(
+                            "responses: cached {added} FDSN StationXML epoch(s) from {endpoint}"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        log::warn!(
+                            "responses: failed to parse FDSN StationXML from {endpoint}: {err}"
+                        );
+                    }
+                }
+                if let Ok(parsed_stas) = qn_net::parse_station_xml(&xml) {
+                    out_stations.extend(keep_latest_station_epochs(parsed_stas, t_mid));
+                }
+            }
+            Ok(_) => {}
+            Err(qn_net::FdsnError::Http {
+                status: status @ (400 | 405 | 501),
+                message,
+            }) => {
+                log::info!(
+                    "responses: {endpoint} does not support StationXML level=response (HTTP {status}: {message}); skipping remaining batches"
+                );
+                if let Some(tr) = tracker {
+                    let remaining_batches = batch_count.saturating_sub(batch_idx as u32);
+                    tr.advance(
+                        target_idx,
+                        "responses",
+                        remaining_batches.saturating_mul(RESP_BATCH_WEIGHT),
+                    );
+                }
+                break;
+            }
+            Err(err) => {
+                log::warn!("responses: FDSN level=response query failed on {endpoint}: {err}");
+            }
+        }
+        if let Some(tr) = tracker {
+            tr.advance(target_idx, "responses", RESP_BATCH_WEIGHT);
+        }
+    }
+    out_stations
+}
+
+/// Fetches missing FDSN `level=response` StationXML for `channels` across
+/// `endpoints` (in priority order) and caches them into SQLite `responses.db`.
+/// Returns how many new response epochs were stored.
+pub fn fetch_fdsn_responses_for_channels(
+    endpoints: &[String],
+    channels: &[Nslc],
+    t0: Epoch,
+    t1: Epoch,
+) -> usize {
+    if endpoints.is_empty() || channels.is_empty() {
+        return 0;
+    }
+    let t_mid = 0.5 * (t0 + t1);
+    let before = crate::responses::responses_summary().epoch_count;
+    for endpoint in endpoints {
+        let ep = endpoint.trim();
+        if ep.is_empty() || validate_http_base_url(ep).is_err() {
+            continue;
+        }
+        let remaining: Vec<Nslc> = channels
+            .iter()
+            .filter(|n| !crate::responses::has_response_at(n, t_mid))
+            .cloned()
+            .collect();
+        if remaining.is_empty() {
+            break;
+        }
+        let client = FdsnClient::new(ep).with_timeout(Duration::from_secs(15));
+        let _ = fetch_and_cache_fdsn_responses(0, &client, ep, &remaining, t0, t1, None);
+    }
+    crate::responses::responses_summary()
+        .epoch_count
+        .saturating_sub(before)
+}
+
+fn merge_station_responses(target: &mut Vec<Station>, incoming: Vec<Station>) {
+    for st in incoming {
+        if let Some(existing) = target.iter_mut().find(|s| s.id == st.id) {
+            if (!existing.lat.is_finite() || !existing.lon.is_finite())
+                && st.lat.is_finite()
+                && st.lon.is_finite()
+            {
+                existing.lat = st.lat;
+                existing.lon = st.lon;
+                existing.elev_m = st.elev_m;
+            }
+            if existing.name.is_empty() {
+                existing.name = st.name;
+            }
+            for ch in st.channels {
+                if let Some(ex_ch) = existing
+                    .channels
+                    .iter_mut()
+                    .find(|c| c.loc == ch.loc && c.cha == ch.cha)
+                {
+                    if ex_ch.paz.is_none() && ch.paz.is_some() {
+                        ex_ch.paz = ch.paz;
+                        ex_ch.sensitivity = ch.sensitivity;
+                        ex_ch.sensitivity_freq = ch.sensitivity_freq;
+                        ex_ch.units = ch.units;
+                    }
+                } else {
+                    existing.channels.push(ch);
+                }
+            }
+        } else {
+            target.push(st);
+        }
+    }
+}
+
+/// Fetches every history target in parallel (one thread per source, each
+/// with its own bounded dataselect workers), then retries the stations that
+/// got no samples on the fallback sources, one round per source in page
+/// order. Returns the traces, station metadata, and the per-station report
+/// (`None` when the targets named no channels).
 fn fetch_history_targets(
     targets: &[HistoryFetchTarget],
+    fallbacks: &[HistoryFallbackSource],
     timeout: Duration,
     t0: Epoch,
     t1: Epoch,
-) -> (Result<Vec<Trace>, String>, Vec<Station>) {
-    let results = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .map(|target| scope.spawn(move || fetch_one_history_target(target, timeout, t0, t1)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| (Err("history fetch panicked".into()), Vec::new()))
+    tracker: Option<&HistoryProgressTracker>,
+) -> (
+    Result<Vec<Trace>, String>,
+    Vec<Station>,
+    Option<HistoryReport>,
+) {
+    if let Some(tr) = tracker {
+        tr.init_targets(targets.len());
+    }
+    let stop_flag = Mutex::new(false);
+    let stop_cv = std::sync::Condvar::new();
+    let (results, ledger) = std::thread::scope(|scope| {
+        let heartbeat = tracker.map(|tr| {
+            let stop_flag = &stop_flag;
+            let stop_cv = &stop_cv;
+            scope.spawn(move || {
+                let mut stopped = stop_flag.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let (guard, _) = stop_cv
+                        .wait_timeout(stopped, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    tr.tick();
+                }
             })
-            .collect::<Vec<_>>()
+        });
+        let mut ledger = Ledger::default();
+        let mut results = run_history_targets(targets, 0, timeout, t0, t1, tracker);
+        for (target, fetch) in targets.iter().zip(&results) {
+            let key = SourceKey::new(&target.id, &target.endpoint);
+            for (sid, attempt) in &fetch.attempts {
+                ledger.record(sid.clone(), key.clone(), attempt.clone(), false);
+            }
+        }
+        loop {
+            let plan = ledger.plan_round(fallbacks);
+            if plan.is_empty() {
+                break;
+            }
+            let round: Vec<HistoryFetchTarget> = plan
+                .iter()
+                .map(|(idx, sids)| {
+                    let source = &fallbacks[*idx];
+                    HistoryFetchTarget {
+                        id: source.id.clone(),
+                        name: source.name.clone(),
+                        protocol: SourceProtocol::Fdsn,
+                        endpoint: source.endpoint.clone(),
+                        filter: String::new(),
+                        channels: sids
+                            .iter()
+                            .map(|sid| Nslc::new(&sid.net, &sid.sta, "*", "*"))
+                            .collect(),
+                    }
+                })
+                .collect();
+            let base = tracker.map_or(0, |tr| tr.add_fallback_targets(round.len()));
+            let fetched = run_history_targets(&round, base, timeout, t0, t1, tracker);
+            for (target, fetch) in round.iter().zip(&fetched) {
+                let key = SourceKey::new(&target.id, &target.endpoint);
+                for (sid, attempt) in &fetch.attempts {
+                    ledger.record(sid.clone(), key.clone(), attempt.clone(), true);
+                }
+            }
+            results.extend(fetched);
+        }
+        {
+            let mut stopped = stop_flag.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            stop_cv.notify_all();
+        }
+        if let Some(hb) = heartbeat {
+            let _ = hb.join();
+        }
+        (results, ledger)
     });
+    let report = (!ledger.is_empty()).then(|| ledger.report());
+    if let Some(report) = &report {
+        log::info!("{}", report.summary_line());
+    }
     let mut all_traces = Vec::new();
     let mut stations_by_id: BTreeMap<StationId, Station> = BTreeMap::new();
     let mut errors = Vec::new();
-    for (res, stas) in results {
-        match res {
+    for fetch in results {
+        match fetch.traces {
             Ok(mut list) => all_traces.append(&mut list),
             Err(err) => errors.push(err),
         }
-        for st in stas {
+        for st in fetch.stations {
             stations_by_id
                 .entry(st.id.clone())
                 .and_modify(|existing| {
@@ -1141,11 +1891,18 @@ fn fetch_history_targets(
                         existing.name = st.name.clone();
                     }
                     for ch in &st.channels {
-                        if !existing
+                        if let Some(ex_ch) = existing
                             .channels
-                            .iter()
-                            .any(|c| c.loc == ch.loc && c.cha == ch.cha)
+                            .iter_mut()
+                            .find(|c| c.loc == ch.loc && c.cha == ch.cha)
                         {
+                            if ex_ch.paz.is_none() && ch.paz.is_some() {
+                                ex_ch.paz = ch.paz.clone();
+                                ex_ch.sensitivity = ch.sensitivity;
+                                ex_ch.sensitivity_freq = ch.sensitivity_freq;
+                                ex_ch.units = ch.units.clone();
+                            }
+                        } else {
                             existing.channels.push(ch.clone());
                         }
                     }
@@ -1158,7 +1915,67 @@ fn fetch_history_targets(
     } else {
         Ok(all_traces)
     };
-    (traces, stations_by_id.into_values().collect())
+    (traces, stations_by_id.into_values().collect(), report)
+}
+
+/// Runs `targets` in parallel, one thread each; progress indices start at
+/// `base`.
+fn run_history_targets(
+    targets: &[HistoryFetchTarget],
+    base: usize,
+    timeout: Duration,
+    t0: Epoch,
+    t1: Epoch,
+    tracker: Option<&HistoryProgressTracker>,
+) -> Vec<TargetFetch> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let target_idx = base + i;
+                scope.spawn(move || {
+                    let out =
+                        fetch_one_history_target(target_idx, target, timeout, t0, t1, tracker);
+                    if let Some(tr) = tracker {
+                        tr.finish_target(target_idx);
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .zip(targets)
+            .map(|(h, target)| {
+                h.join().unwrap_or_else(|_| {
+                    let err = "history fetch panicked".to_string();
+                    let label = history_source_label(target);
+                    let mut sids: Vec<StationId> =
+                        target.channels.iter().map(Nslc::station_id).collect();
+                    sids.sort();
+                    sids.dedup();
+                    let attempts = sids
+                        .into_iter()
+                        .map(|sid| {
+                            let attempt = Answers::default().attempt(
+                                &sid,
+                                false,
+                                (&label, &target.name),
+                                Some(&err),
+                            );
+                            (sid, attempt)
+                        })
+                        .collect();
+                    TargetFetch {
+                        traces: Err(err),
+                        stations: Vec::new(),
+                        attempts,
+                    }
+                })
+            })
+            .collect()
+    })
 }
 
 fn validate_http_base_url(url: &str) -> Result<(), String> {
@@ -1743,7 +2560,16 @@ pub enum EngineCommand {
         t1: Epoch,
         channels: Vec<Nslc>,
         targets: Vec<HistoryFetchTarget>,
+        /// Other enabled FDSN sources, in page order, tried for stations
+        /// their chosen source gave no samples.
+        fallback_sources: Vec<HistoryFallbackSource>,
         fallback_stations: Vec<Station>,
+    },
+    /// Re-enrich loaded stations from the local instrument response database
+    /// after responses were imported, deleted, or cleared, and recalculate
+    /// magnitudes if the current event already has an origin.
+    RefreshResponses {
+        clear_missing: bool,
     },
     Shutdown,
 }
@@ -1826,6 +2652,17 @@ pub struct MseedLoadedView {
     pub traces: usize,
 }
 
+/// Live progress snapshot emitted during a historical waveform fetch.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HistoryProgressView {
+    /// Current stage: `discovering`, `waveforms`, or `responses`.
+    pub stage: String,
+    pub done: u32,
+    pub total: u32,
+    pub elapsed_s: f64,
+    pub eta_s: Option<f64>,
+}
+
 /// Historical FDSN fetch state in History mode.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HistoryView {
@@ -1836,6 +2673,126 @@ pub struct HistoryView {
     pub channels: Vec<Nslc>,
     pub traces: usize,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<HistoryProgressView>,
+    /// Per-station outcome of the finished fetch (`ready` or `error`):
+    /// stations without samples, and those loaded from a fallback source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<HistoryReport>,
+}
+
+/// Detailed data-source metadata for one channel.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChannelSourceInfo {
+    /// `"live"`, `"file"`, or `"history"`.
+    pub mode: String,
+    pub name: String,
+    pub protocol: String,
+    pub endpoint: String,
+    pub files: Vec<String>,
+    pub latency_s: Option<f64>,
+}
+
+/// Detailed ring-buffer and coverage statistics for one channel.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChannelBufferInfo {
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub duration_s: f64,
+    pub segments: usize,
+    pub gaps: usize,
+    pub samples: usize,
+    pub inspect_t0: Option<f64>,
+    pub inspect_t1: Option<f64>,
+}
+
+/// Detailed instrument response metadata for one channel at the inspected timestamp.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChannelResponseDetails {
+    /// `"matched_db"`, `"matched_metadata"`, `"out_of_range"`, or `"missing"`.
+    pub status: String,
+    pub format: String,
+    pub source_file: String,
+    pub sensitivity: Option<f64>,
+    pub sensitivity_freq: Option<f64>,
+    pub input_units: String,
+    pub epoch_start: Option<f64>,
+    pub epoch_end: Option<f64>,
+    pub stage_count: usize,
+    pub has_paz: bool,
+    pub zeros_count: usize,
+    pub poles_count: usize,
+    pub normalization_a0: Option<f64>,
+    pub available_epochs: Vec<crate::responses::ResponseEpochSpan>,
+}
+
+/// One pick on this station in the current workspace event.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChannelEventPickInfo {
+    pub phase: String,
+    pub time: f64,
+    pub nslc: String,
+    pub method: String,
+    pub weight: u8,
+    pub residual: Option<f64>,
+    pub used: bool,
+}
+
+/// Current workspace event participation for this channel's station.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChannelEventInfo {
+    pub has_origin: bool,
+    pub dist_km: Option<f64>,
+    pub azimuth_deg: Option<f64>,
+    pub used_in_locate: bool,
+    pub used_in_magnitudes: Vec<String>,
+    pub picks: Vec<ChannelEventPickInfo>,
+}
+
+/// Comprehensive diagnostic report for one channel (shown via right-click -> Channel Details).
+#[derive(Clone, Debug, Serialize)]
+pub struct ChannelDetailsReport {
+    pub nslc: String,
+    pub net: String,
+    pub sta: String,
+    pub loc: String,
+    pub cha: String,
+    pub station_name: String,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub elev_m: Option<f64>,
+    pub sample_rate: Option<f64>,
+    pub azimuth: Option<f64>,
+    pub dip: Option<f64>,
+    pub sibling_channels: Vec<String>,
+    pub source: ChannelSourceInfo,
+    pub buffer: ChannelBufferInfo,
+    /// `"pass"`, `"dead_channel"`, `"clipped"`, `"baseline_drift"`, or `"no_data"`.
+    pub qc_status: String,
+    /// Station-level QC issue (if flagged via the station's vertical channel).
+    pub station_qc_issue: Option<String>,
+    pub qc: Option<qn_pipeline::qc::QcMetrics>,
+    pub response: ChannelResponseDetails,
+    pub event: ChannelEventInfo,
+}
+
+/// One station flagged by basic waveform quality control (excluded from picking,
+/// location, and magnitude estimation when all vertical channels fail QC).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StationQcIssue {
+    /// `NET.STA` station code.
+    pub station: String,
+    /// Machine-readable issue code (`"dead_channel"`, `"clipped"`, `"baseline_drift"`).
+    pub reason: String,
+}
+
+/// One individual channel (`NET.STA.LOC.CHA`) flagged by basic waveform QC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelQcIssue {
+    /// Full `NET.STA.LOC.CHA` channel identifier.
+    pub nslc: String,
+    /// Machine-readable issue code (`"dead_channel"`, `"clipped"`, `"baseline_drift"`).
+    pub reason: String,
 }
 
 /// What the engine tells the app. `DataChanged` and `CoverageChanged` are
@@ -1885,6 +2842,11 @@ pub enum EngineEvent {
     MseedLoaded(MseedLoadedView),
     /// Historical FDSN fetch state changed in History mode.
     HistoryState(HistoryView),
+    /// Stations and channels failing basic waveform QC.
+    StationQc {
+        stations: Vec<StationQcIssue>,
+        channels: Vec<ChannelQcIssue>,
+    },
     Stats(LinkStats),
     /// A failure worth logging. Repeated failures inside [`EngineConfig::problem_interval`]
     /// are counted and folded into the next line.
@@ -2126,6 +3088,37 @@ impl EngineHandle {
             .map_err(|_| "channel analysis timed out".to_string())?
     }
 
+    /// Returns a comprehensive diagnostic report for one channel: station metadata,
+    /// source/buffer coverage, quantitative QC metrics, instrument response details,
+    /// and current event participation.
+    pub fn inspect_channel(
+        &self,
+        nslc: Nslc,
+        t0: Option<Epoch>,
+        t1: Option<Epoch>,
+    ) -> Result<ChannelDetailsReport, String> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(Msg::InspectChannel {
+                nslc,
+                t0,
+                t1,
+                reply,
+            })
+            .map_err(|_| "engine has stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "channel inspection timed out".to_string())
+    }
+
+    /// Returns the FDSN HTTP base URLs of active sources in priority order.
+    pub fn active_fdsn_endpoints(&self) -> Vec<String> {
+        let (reply, rx) = bounded(1);
+        if self.tx.send(Msg::ActiveFdsnEndpoints { reply }).is_err() {
+            return Vec::new();
+        }
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+    }
+
     pub fn shutdown(&self) {
         let (ack, _rx) = bounded(1);
         let _ = self.tx.send(Msg::Cmd(EngineCommand::Shutdown, ack));
@@ -2303,6 +3296,15 @@ enum Msg {
         calibration: crate::channel_analysis::CalibrationMode,
         reply: Sender<Result<crate::channel_analysis::ChannelAnalysisReport, String>>,
     },
+    InspectChannel {
+        nslc: Nslc,
+        t0: Option<Epoch>,
+        t1: Option<Epoch>,
+        reply: Sender<ChannelDetailsReport>,
+    },
+    ActiveFdsnEndpoints {
+        reply: Sender<Vec<String>>,
+    },
 }
 
 const MAX_AUTO_DISCOVER_CHANNELS: usize = 120;
@@ -2373,6 +3375,7 @@ enum Job {
     HistoryFetch {
         seq: u64,
         targets: Vec<HistoryFetchTarget>,
+        fallback_sources: Vec<HistoryFallbackSource>,
         timeout: Duration,
         t0: Epoch,
         t1: Epoch,
@@ -2407,6 +3410,7 @@ struct PickJob {
     model: ResolvedModel,
     /// The workspace when the job started; nothing can change it meanwhile.
     workspace: Workspace,
+    data_dir: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     delay: Duration,
     step_delay: Duration,
@@ -2443,6 +3447,7 @@ enum AnalysisResult {
     Locate(Result<Box<Located>, MessageView>),
     Magnitudes {
         magnitudes: Vec<Magnitude>,
+        diagnostics: Vec<MagnitudeDiagnostic>,
         cmt: Option<CmtSolution>,
     },
 }
@@ -2452,6 +3457,7 @@ struct Located {
     arrivals: Vec<(String, ArrivalMark)>,
     fallback_1d: bool,
     magnitudes: Vec<Magnitude>,
+    diagnostics: Vec<MagnitudeDiagnostic>,
     cmt: Option<CmtSolution>,
 }
 
@@ -2489,6 +3495,12 @@ enum JobOut {
         id: u64,
         result: Result<Vec<EventSummary>, String>,
     },
+    HistoryProgress {
+        seq: u64,
+        t0: Epoch,
+        t1: Epoch,
+        progress: HistoryProgressView,
+    },
     HistoryFetch {
         seq: u64,
         t0: Epoch,
@@ -2496,6 +3508,7 @@ enum JobOut {
         traces: Result<Vec<Trace>, String>,
         stations: Vec<Station>,
         fallback_stations: Vec<Station>,
+        report: Option<HistoryReport>,
     },
 }
 
@@ -3027,7 +4040,14 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                                 .iter()
                                 .map(|n| DataRequest::from_nslc(n, t0, t1))
                                 .collect();
-                            c.dataselect(&reqs).map_err(|e| e.to_string())
+                            let mut got = Vec::new();
+                            let mut errs = Vec::new();
+                            crate::monitor::fetch_chunk_adaptive(&c, &reqs, &mut got, &mut errs);
+                            if !got.is_empty() || errs.is_empty() {
+                                Ok(got)
+                            } else {
+                                Err(errs.join("; "))
+                            }
                         }
                         ArchiveClient::WaveServer(c) => {
                             let mut got = Vec::new();
@@ -3172,12 +4192,21 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
             Job::HistoryFetch {
                 seq,
                 targets,
+                fallback_sources,
                 timeout,
                 t0,
                 t1,
                 fallback_stations,
             } => {
-                let (traces, stations) = fetch_history_targets(&targets, timeout, t0, t1);
+                let tracker = HistoryProgressTracker::new(seq, t0, t1, tx.clone());
+                let (traces, stations, report) = fetch_history_targets(
+                    &targets,
+                    &fallback_sources,
+                    timeout,
+                    t0,
+                    t1,
+                    Some(&tracker),
+                );
                 JobOut::HistoryFetch {
                     seq,
                     t0,
@@ -3185,6 +4214,7 @@ fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                     traces,
                     stations,
                     fallback_stations,
+                    report,
                 }
             }
         };
@@ -3349,6 +4379,10 @@ struct Actor {
     discover_cancel: Arc<AtomicBool>,
     generation: u64,
     subscribed: Vec<Nslc>,
+    /// User-added live stream subscriptions (from `EngineCommand::Subscribe`)
+    /// preserved across SeedLink discovery and source reconnects until
+    /// explicitly removed via `EngineCommand::Unsubscribe`.
+    extra_subscribed: Vec<Nslc>,
     /// Full catalog of data streams discovered via `INFO STREAMS` across
     /// connected SeedLink servers, searchable on demand without subscribing all.
     available_streams: Vec<Nslc>,
@@ -3394,6 +4428,9 @@ struct Actor {
     offline_span: Option<(Epoch, Epoch)>,
     offline_traces: usize,
     history_seq: u64,
+    last_station_qc: Vec<StationQcIssue>,
+    last_channel_qc: Vec<ChannelQcIssue>,
+    last_qc_scan_now: Option<Epoch>,
 }
 
 impl Actor {
@@ -3435,6 +4472,7 @@ impl Actor {
             discover_cancel: Arc::new(AtomicBool::new(false)),
             generation: 0,
             subscribed: Vec::new(),
+            extra_subscribed: Vec::new(),
             available_streams: Vec::new(),
             host_available_streams: HashMap::new(),
             phase: LinkPhase::Disconnected,
@@ -3468,6 +4506,9 @@ impl Actor {
             offline_span: None,
             offline_traces: 0,
             history_seq: 0,
+            last_station_qc: Vec::new(),
+            last_channel_qc: Vec::new(),
+            last_qc_scan_now: None,
         }
     }
 
@@ -3658,6 +4699,29 @@ impl Actor {
                 );
                 let _ = reply.send(res);
             }
+            Msg::InspectChannel {
+                nslc,
+                t0,
+                t1,
+                reply,
+            } => {
+                let _ = reply.send(self.inspect_channel_details(&nslc, t0, t1));
+            }
+            Msg::ActiveFdsnEndpoints { reply } => {
+                let mut urls = Vec::new();
+                for src in &self.sources {
+                    if !src.config.fdsn_enabled() {
+                        continue;
+                    }
+                    if let Some(raw) = src.config.effective_fdsn() {
+                        let u = raw.trim().to_string();
+                        if !u.is_empty() && !urls.contains(&u) {
+                            urls.push(u);
+                        }
+                    }
+                }
+                let _ = reply.send(urls);
+            }
         }
     }
 
@@ -3796,12 +4860,14 @@ impl Actor {
             EngineCommand::SetViewport(spec) => {
                 if self.viewports.set(spec) {
                     self.refresh_viewports(self.effective_now());
+                    self.ensure_viewport_stations();
                     self.emit_frames();
                 }
             }
             EngineCommand::SetHelicorder(spec) => {
                 if self.helicorders.set(spec) {
                     self.refresh_viewports(self.effective_now());
+                    self.ensure_viewport_stations();
                     self.emit_frames();
                 }
             }
@@ -3916,6 +4982,7 @@ impl Actor {
                 t1,
                 channels,
                 targets,
+                fallback_sources,
                 fallback_stations,
             } => self.fetch_history(
                 fdsn_url,
@@ -3925,8 +4992,12 @@ impl Actor {
                 t1,
                 channels,
                 targets,
+                fallback_sources,
                 fallback_stations,
             ),
+            EngineCommand::RefreshResponses { clear_missing } => {
+                self.refresh_responses(clear_missing);
+            }
             EngineCommand::Shutdown => self.quit = true,
         }
     }
@@ -4279,10 +5350,34 @@ impl Actor {
         self.store.set_offline(true);
         self.store.set_live(Vec::<Nslc>::new());
 
+        let mut expanded_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
+        for path in paths {
+            if path.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&path) {
+                    let mut children: Vec<PathBuf> = rd
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && !p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|n| n.starts_with('.'))
+                        })
+                        .collect();
+                    children.sort();
+                    expanded_paths.extend(children);
+                }
+            } else {
+                expanded_paths.push(path);
+            }
+        }
+
         let mut decoded: Vec<Trace> = Vec::new();
         let mut decoded_stations: Vec<Station> = Vec::new();
         let mut loaded_names: Vec<String> = Vec::new();
-        for path in &paths {
+        let mut loaded_formats: Vec<&'static str> = Vec::new();
+        for path in &expanded_paths {
             let label = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -4293,6 +5388,9 @@ impl Actor {
                         decoded.extend(loaded.traces);
                         decoded_stations.extend(loaded.stations);
                         loaded_names.push(label);
+                        if !loaded_formats.contains(&loaded.format) {
+                            loaded_formats.push(loaded.format);
+                        }
                     }
                     Ok(_) => self.problem(format!("{label}: no waveform records")),
                     Err(err) => self.problem(format!("{label}: {err}")),
@@ -4303,6 +5401,13 @@ impl Actor {
         if decoded.is_empty() {
             return;
         }
+        log::info!(
+            target: "qn_engine::service",
+            "waveform import: loaded {} file(s) [{}] -> {} trace(s)",
+            loaded_names.len(),
+            loaded_formats.join(", "),
+            decoded.len(),
+        );
 
         if !append {
             self.abandon_job();
@@ -4358,6 +5463,7 @@ impl Actor {
         hints.extend(self.stations.clone());
         hints.extend(fallback_stations);
         self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
+        enrich_stations_from_response_db(&mut self.stations, 0.5 * (min_t + max_t));
         self.stations_pending = false;
         self.coverage_dirty = true;
         self.auto_queue_tables();
@@ -4382,6 +5488,7 @@ impl Actor {
             t1: max_t,
             traces: self.offline_traces,
         }));
+        self.refresh_station_qc(true);
         if !append {
             self.event_replaced();
         } else {
@@ -4400,6 +5507,7 @@ impl Actor {
         t1: Epoch,
         channels: Vec<Nslc>,
         targets: Vec<HistoryFetchTarget>,
+        fallback_sources: Vec<HistoryFallbackSource>,
         fallback_stations: Vec<Station>,
     ) {
         const HISTORY_MAX_S: f64 = 6.0 * 3600.0;
@@ -4412,6 +5520,8 @@ impl Actor {
                 channels: Vec::new(),
                 traces: 0,
                 error: Some("invalid time range".into()),
+                progress: None,
+                report: None,
             }));
             return;
         }
@@ -4423,6 +5533,8 @@ impl Actor {
                 channels: Vec::new(),
                 traces: 0,
                 error: Some("time span exceeds 6 hours".into()),
+                progress: None,
+                report: None,
             }));
             return;
         }
@@ -4434,6 +5546,8 @@ impl Actor {
                 channels: Vec::new(),
                 traces: 0,
                 error: Some("no stations selected".into()),
+                progress: None,
+                report: None,
             }));
             return;
         }
@@ -4457,6 +5571,7 @@ impl Actor {
                 endpoint,
                 filter,
                 channels,
+                ..HistoryFetchTarget::default()
             }]
         };
         let timeout = self.cfg.fdsn_timeout.max(Duration::from_secs(60));
@@ -4470,12 +5585,21 @@ impl Actor {
             channels: Vec::new(),
             traces: 0,
             error: None,
+            progress: Some(HistoryProgressView {
+                stage: "discovering".into(),
+                done: 0,
+                total: 0,
+                elapsed_s: 0.0,
+                eta_s: None,
+            }),
+            report: None,
         }));
         if self
             .jobs
             .send(Job::HistoryFetch {
                 seq,
                 targets: resolved_targets,
+                fallback_sources,
                 timeout,
                 t0,
                 t1,
@@ -4490,10 +5614,35 @@ impl Actor {
                 channels: Vec::new(),
                 traces: 0,
                 error: Some("archive workers have stopped".into()),
+                progress: None,
+                report: None,
             }));
         }
     }
 
+    fn on_history_progress(
+        &mut self,
+        seq: u64,
+        t0: Epoch,
+        t1: Epoch,
+        progress: HistoryProgressView,
+    ) {
+        if seq != self.history_seq {
+            return;
+        }
+        self.emit(EngineEvent::HistoryState(HistoryView {
+            state: "loading".into(),
+            t0: Some(t0),
+            t1: Some(t1),
+            channels: Vec::new(),
+            traces: 0,
+            error: None,
+            progress: Some(progress),
+            report: None,
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn on_history_fetch(
         &mut self,
         seq: u64,
@@ -4502,6 +5651,7 @@ impl Actor {
         traces: Result<Vec<Trace>, String>,
         fetched_stations: Vec<Station>,
         fallback_stations: Vec<Station>,
+        report: Option<HistoryReport>,
     ) {
         if seq != self.history_seq {
             return;
@@ -4516,6 +5666,8 @@ impl Actor {
                     channels: Vec::new(),
                     traces: 0,
                     error: Some("no waveform data available in this time range".into()),
+                    progress: None,
+                    report,
                 }));
                 return;
             }
@@ -4528,6 +5680,8 @@ impl Actor {
                     channels: Vec::new(),
                     traces: 0,
                     error: Some(err),
+                    progress: None,
+                    report,
                 }));
                 return;
             }
@@ -4566,6 +5720,7 @@ impl Actor {
         let mut hints = fetched_stations;
         hints.extend(fallback_stations);
         self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
+        enrich_stations_from_response_db(&mut self.stations, 0.5 * (t0 + t1));
         self.stations_pending = false;
         self.coverage_dirty = true;
         self.auto_queue_tables();
@@ -4590,7 +5745,10 @@ impl Actor {
             channels: self.subscribed.clone(),
             traces: self.offline_traces,
             error: None,
+            progress: None,
+            report,
         }));
+        self.refresh_station_qc(true);
         self.event_replaced();
     }
 
@@ -4606,6 +5764,15 @@ impl Actor {
         self.host_available_streams.clear();
         self.stations.clear();
         self.coords_enriched.clear();
+        if !self.last_station_qc.is_empty() || !self.last_channel_qc.is_empty() {
+            self.last_station_qc.clear();
+            self.last_channel_qc.clear();
+            self.emit(EngineEvent::StationQc {
+                stations: Vec::new(),
+                channels: Vec::new(),
+            });
+        }
+        self.last_qc_scan_now = None;
         self.store.reset_fetch_ledger();
         self.store.set_live(Vec::<Nslc>::new());
         self.coverage_dirty = true;
@@ -4627,6 +5794,11 @@ impl Actor {
     }
 
     fn subscribe(&mut self, nslcs: Vec<Nslc>) {
+        if nslcs.is_empty() {
+            return;
+        }
+        self.extra_subscribed.extend(nslcs.iter().cloned());
+        sort_unique(&mut self.extra_subscribed);
         let Some(fallback_idx) = self
             .sources
             .iter()
@@ -4635,9 +5807,13 @@ impl Actor {
         else {
             return;
         };
+        let any_seedlink_discovering = self
+            .sources
+            .iter()
+            .any(|s| s.config.seedlink_enabled() && s.discover_pending);
         let mut added_by_source: BTreeMap<usize, Vec<Nslc>> = BTreeMap::new();
         for n in nslcs {
-            let target_idx = self
+            let matched_idx = self
                 .sources
                 .iter()
                 .enumerate()
@@ -4650,19 +5826,29 @@ impl Actor {
                         .get(&key)
                         .is_some_and(|list| list.binary_search(&n).is_ok())
                 })
-                .map(|(idx, _)| idx)
-                .unwrap_or(fallback_idx);
+                .map(|(idx, _)| idx);
+            let target_idx = match matched_idx {
+                Some(idx) => idx,
+                // While initial SeedLink discovery is still in flight, keep the
+                // subscription queued in `extra_subscribed` so
+                // `on_discover_seedlink_host` routes it to the right host once
+                // `INFO STREAMS` completes.
+                None if any_seedlink_discovering => continue,
+                None => fallback_idx,
+            };
             if !self.sources[target_idx].subscribed.contains(&n) {
                 self.sources[target_idx].subscribed.push(n.clone());
                 added_by_source.entry(target_idx).or_default().push(n);
             }
         }
         if added_by_source.is_empty() {
+            self.ensure_viewport_stations();
             return;
         }
+        let known: Vec<Station> = self.known_stations.values().cloned().collect();
         let mut hosts_to_restart: BTreeSet<String> = BTreeSet::new();
         let mut fetch_targets: Vec<usize> = Vec::new();
-        for (target_idx, added) in added_by_source {
+        for (target_idx, _added) in added_by_source {
             sort_unique(&mut self.sources[target_idx].subscribed);
             if self.sources[target_idx].config.seedlink_enabled() {
                 let key = normalize_host_key(&self.sources[target_idx].config.effective_host());
@@ -4671,11 +5857,10 @@ impl Actor {
                 }
             }
             // Ensure newly subscribed stations/channels appear immediately in
-            // the channel tree and map while StationXML loads asynchronously.
-            let synth = build_offline_stations(&added, &HashMap::new(), &[]);
-            if !synth.is_empty() {
-                self.sources[target_idx].stations.extend(synth);
-            }
+            // the channel tree and map while FDSN metadata loads asynchronously.
+            let cur = std::mem::take(&mut self.sources[target_idx].stations);
+            let sub = self.sources[target_idx].subscribed.clone();
+            self.sources[target_idx].stations = merge_subscribed_stations(cur, &sub, &known);
             fetch_targets.push(target_idx);
         }
         self.rebuild_subscribed();
@@ -4701,6 +5886,7 @@ impl Actor {
         if nslcs.is_empty() {
             return;
         }
+        self.extra_subscribed.retain(|n| !nslcs.contains(n));
         if self.sources.is_empty() {
             if !self.offline_mode {
                 return;
@@ -4814,6 +6000,12 @@ impl Actor {
                 result,
             } => self.on_poll_source(generation, source_idx, result),
             JobOut::Catalog { id, result } => self.on_catalog(id, result),
+            JobOut::HistoryProgress {
+                seq,
+                t0,
+                t1,
+                progress,
+            } => self.on_history_progress(seq, t0, t1, progress),
             JobOut::HistoryFetch {
                 seq,
                 t0,
@@ -4821,7 +6013,8 @@ impl Actor {
                 traces,
                 stations,
                 fallback_stations,
-            } => self.on_history_fetch(seq, t0, t1, traces, stations, fallback_stations),
+                report,
+            } => self.on_history_fetch(seq, t0, t1, traces, stations, fallback_stations, report),
         }
     }
 
@@ -4993,10 +6186,11 @@ impl Actor {
         if !all_streams.is_empty() {
             self.host_available_streams
                 .insert(host_key.clone(), all_streams.clone());
-            self.available_streams.extend(all_streams);
+            self.available_streams.extend(all_streams.iter().cloned());
             sort_unique(&mut self.available_streams);
         }
         let mut fetch_stations = Vec::new();
+        let mut first_ok_idx: Option<usize> = None;
         for item in results {
             let idx = item.source_idx;
             if idx >= self.sources.len() {
@@ -5013,6 +6207,9 @@ impl Actor {
                 self.problem(err);
                 continue;
             }
+            if first_ok_idx.is_none() {
+                first_ok_idx = Some(idx);
+            }
             let mut streams = item.streams;
             sort_unique(&mut streams);
             self.sources[idx].subscribed = streams;
@@ -5025,6 +6222,37 @@ impl Actor {
             fetch_stations.push(idx);
         }
 
+        // Re-apply user-pinned subscriptions that this SeedLink host advertises
+        // so startup/persisted subscriptions survive async `INFO STREAMS`.
+        if !self.extra_subscribed.is_empty()
+            && !all_streams.is_empty()
+            && let Some(target_idx) = fetch_stations.first().copied().or(first_ok_idx)
+        {
+            let mut extra_added = false;
+            for n in &self.extra_subscribed {
+                if all_streams.binary_search(n).is_err() {
+                    continue;
+                }
+                let already = self.sources.iter().any(|src| {
+                    src.config.seedlink_enabled()
+                        && normalize_host_key(&src.config.effective_host()) == host_key
+                        && src.subscribed.binary_search(n).is_ok()
+                });
+                if !already {
+                    self.sources[target_idx].subscribed.push(n.clone());
+                    extra_added = true;
+                }
+            }
+            if extra_added {
+                sort_unique(&mut self.sources[target_idx].subscribed);
+                if !fetch_stations.contains(&target_idx) {
+                    self.sources[target_idx].phase = LinkPhase::Connecting;
+                    self.sources[target_idx].detail.clear();
+                    fetch_stations.push(target_idx);
+                }
+            }
+        }
+
         self.rebuild_subscribed();
         if let Some(link) = self.host_links.get_mut(&host_key)
             && reused_conn.is_some()
@@ -5034,7 +6262,15 @@ impl Actor {
         self.sync_host_link(&host_key, false);
 
         for idx in fetch_stations {
-            if self.sources[idx].stations.is_empty() {
+            let missing_meta = self.sources[idx].stations.is_empty()
+                || self.sources[idx].subscribed.iter().any(|n| {
+                    let sid = n.station_id();
+                    !self.sources[idx]
+                        .stations
+                        .iter()
+                        .any(|st| st.id == sid && st.lat.is_finite() && st.lon.is_finite())
+                });
+            if missing_meta {
                 self.fetch_source_stations(idx);
             } else {
                 self.sources[idx].stations_pending = false;
@@ -5079,7 +6315,7 @@ impl Actor {
                         let t1 = piece.end_exclusive();
                         self.viewports.note_samples(&nslc, t0, t1);
                         self.helicorders.note_samples(&nslc, t0, t1);
-                        if self.monitor.observe_live(piece) {
+                        if self.monitor.observe_live(piece, now) {
                             sta_triggered = true;
                         }
                     }
@@ -5132,7 +6368,7 @@ impl Actor {
                     let t1 = piece.end_exclusive();
                     self.viewports.note_samples(&nslc, t0, t1);
                     self.helicorders.note_samples(&nslc, t0, t1);
-                    if self.monitor.observe_live(piece) {
+                    if self.monitor.observe_live(piece, now) {
                         triggered = true;
                     }
                 }
@@ -5269,6 +6505,15 @@ impl Actor {
             self.last_stats_now = Some(now);
             self.emit_stats(now);
         }
+        if !self.offline_mode
+            && had_data
+            && self
+                .last_qc_scan_now
+                .is_none_or(|prev| (now - prev).abs() >= 10.0)
+        {
+            self.last_qc_scan_now = Some(now);
+            self.refresh_station_qc(false);
+        }
         // Bound long-running live RAM usage: evict oldest out-of-view samples
         // every 30 s when the store exceeds 512 MiB.
         if self
@@ -5285,6 +6530,482 @@ impl Actor {
             self.poll_catalog(false);
             self.pump_monitor();
             self.emit_monitor_view(false);
+        }
+    }
+
+    fn refresh_station_qc(&mut self, force_emit: bool) {
+        let now = self.effective_now();
+        let (t0, t1) = if self.offline_mode {
+            let Some((s0, s1)) = self.offline_span else {
+                return;
+            };
+            if s1 - s0 > 600.0 {
+                let mid = 0.5 * (s0 + s1);
+                ((mid - 300.0).max(s0), (mid + 300.0).min(s1))
+            } else {
+                (s0, s1)
+            }
+        } else {
+            (now - 180.0, now)
+        };
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return;
+        }
+        let mut traces = Vec::new();
+        for nslc in &self.subscribed {
+            if let Some(buffer) = self.store.buffer(nslc) {
+                traces.extend(buffer.extract(t0, t1));
+            }
+        }
+        let flagged_stations = qn_pipeline::qc::scan_station_qc(&traces);
+        let flagged_channels = qn_pipeline::qc::scan_channel_qc(&traces);
+        let issues: Vec<StationQcIssue> = flagged_stations
+            .into_iter()
+            .map(|(sid, issue)| StationQcIssue {
+                station: sid.to_string(),
+                reason: issue.code().to_string(),
+            })
+            .collect();
+        let channels: Vec<ChannelQcIssue> = flagged_channels
+            .into_iter()
+            .map(|(nslc, issue)| ChannelQcIssue {
+                nslc: nslc.to_string(),
+                reason: issue.code().to_string(),
+            })
+            .collect();
+        if force_emit || issues != self.last_station_qc || channels != self.last_channel_qc {
+            self.last_station_qc = issues.clone();
+            self.last_channel_qc = channels.clone();
+            self.emit(EngineEvent::StationQc {
+                stations: issues,
+                channels,
+            });
+        }
+    }
+
+    fn refresh_responses(&mut self, clear_missing: bool) {
+        let epoch_s = if self.offline_mode
+            && let Some((t0, t1)) = self.offline_span
+            && t0.is_finite()
+            && t1.is_finite()
+        {
+            0.5 * (t0 + t1)
+        } else if let Some(origin) = self.session.event().origin.as_ref()
+            && origin.hypo.time.is_finite()
+        {
+            origin.hypo.time
+        } else {
+            self.effective_now()
+        };
+        if clear_missing && self.offline_mode {
+            for st in &mut self.stations {
+                for ch in &mut st.channels {
+                    if ch.paz.is_none() {
+                        ch.sensitivity = None;
+                        ch.sensitivity_freq = None;
+                    }
+                }
+            }
+        }
+        enrich_stations_from_response_db(&mut self.stations, epoch_s);
+        if !self.offline_mode {
+            for src in &mut self.sources {
+                enrich_stations_from_response_db(&mut src.stations, epoch_s);
+            }
+            for st in self.known_stations.values_mut() {
+                enrich_stations_from_response_db(std::slice::from_mut(st), epoch_s);
+            }
+        }
+        self.emit(EngineEvent::StationsUpdated {
+            stations: self.stations.clone(),
+        });
+        if self.session.event().origin.is_some() && !self.session.is_busy() {
+            self.compute_magnitudes();
+        }
+    }
+
+    fn inspect_channel_details(
+        &self,
+        nslc: &Nslc,
+        req_t0: Option<Epoch>,
+        req_t1: Option<Epoch>,
+    ) -> ChannelDetailsReport {
+        let now = self.effective_now();
+        let sid = nslc.station_id();
+        let station = self.stations.iter().find(|s| s.id == sid);
+        let ch_info = station.and_then(|s| s.channel(nslc, Some(now)));
+
+        let mut sibling_channels: Vec<String> = self
+            .subscribed
+            .iter()
+            .filter(|n| n.station_id() == sid)
+            .map(ToString::to_string)
+            .collect();
+        if let Some(st) = station {
+            for ch in &st.channels {
+                let key = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha).to_string();
+                if !sibling_channels.contains(&key) {
+                    sibling_channels.push(key);
+                }
+            }
+        }
+        sibling_channels.sort();
+        sibling_channels.dedup();
+
+        // Buffer & coverage stats
+        let (buf_start, buf_end, segments, gaps, samples, buf_rate) =
+            if let Some(buf) = self.store.buffer(nslc) {
+                let segs = buf.segments();
+                let n_seg = segs.len();
+                let n_samples: usize = segs.iter().map(|s| s.data.len()).sum();
+                let rate = segs
+                    .last()
+                    .map(|s| s.rate)
+                    .filter(|r| r.is_finite() && *r > 0.0);
+                let start = buf.start().filter(|t| t.is_finite());
+                let end = buf.end().filter(|t| t.is_finite());
+                (start, end, n_seg, n_seg.saturating_sub(1), n_samples, rate)
+            } else {
+                (None, None, 0, 0, 0, None)
+            };
+        let buf_duration_s = match (buf_start, buf_end) {
+            (Some(a), Some(b)) if b > a => b - a,
+            _ => 0.0,
+        };
+
+        // Choose inspection window for QC & response lookup
+        let (inspect_t0, inspect_t1) = match (req_t0, req_t1) {
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && b > a => {
+                if b - a > 600.0 {
+                    let mid = 0.5 * (a + b);
+                    (Some((mid - 300.0).max(a)), Some((mid + 300.0).min(b)))
+                } else {
+                    (Some(a), Some(b))
+                }
+            }
+            _ => match (buf_start, buf_end) {
+                (Some(a), Some(b)) if b > a => {
+                    if b - a > 600.0 {
+                        let mid = 0.5 * (a + b);
+                        (Some((mid - 300.0).max(a)), Some((mid + 300.0).min(b)))
+                    } else {
+                        (Some(a), Some(b))
+                    }
+                }
+                _ => (None, None),
+            },
+        };
+
+        // Run quantitative QC on the longest contiguous trace in the inspected window
+        let qc = match (self.store.buffer(nslc), inspect_t0, inspect_t1) {
+            (Some(buf), Some(a), Some(b)) => {
+                let extracted = buf.extract(a, b);
+                extracted
+                    .iter()
+                    .max_by_key(|tr| tr.data.len())
+                    .map(qn_pipeline::qc::inspect_trace_qc)
+            }
+            _ => None,
+        };
+        let qc_status = match &qc {
+            None => "no_data".to_string(),
+            Some(m) if m.finite_count == 0 => "no_data".to_string(),
+            Some(m) => m
+                .issue
+                .map_or_else(|| "pass".to_string(), |i| i.code().to_string()),
+        };
+        let sid_str = sid.to_string();
+        let station_qc_issue = self
+            .last_station_qc
+            .iter()
+            .find(|item| item.station == sid_str)
+            .map(|item| item.reason.clone());
+
+        // Source info
+        let source = if self.offline_mode {
+            if !self.offline_files.is_empty() {
+                ChannelSourceInfo {
+                    mode: "file".into(),
+                    name: self.offline_files.join(", "),
+                    protocol: "file".into(),
+                    endpoint: String::new(),
+                    files: self.offline_files.clone(),
+                    latency_s: None,
+                }
+            } else {
+                ChannelSourceInfo {
+                    mode: "history".into(),
+                    name: "FDSN / WaveServer".into(),
+                    protocol: "fdsn".into(),
+                    endpoint: String::new(),
+                    files: Vec::new(),
+                    latency_s: None,
+                }
+            }
+        } else {
+            let matched_src = self
+                .sources
+                .iter()
+                .find(|src| src.subscribed.contains(nslc))
+                .or_else(|| {
+                    self.sources
+                        .iter()
+                        .find(|src| src.stations.iter().any(|st| st.id == sid))
+                });
+            let latency_s = buf_end.and_then(|end| {
+                let lat = now - end;
+                lat.is_finite().then_some(lat.max(0.0))
+            });
+            match matched_src {
+                Some(src) => {
+                    let protocol = match src.config.protocol {
+                        SourceProtocol::Seedlink => "seedlink",
+                        SourceProtocol::Fdsn => "fdsn",
+                        SourceProtocol::Winston => "winston",
+                        SourceProtocol::Earthworm => "earthworm",
+                    };
+                    let endpoint = match src.config.protocol {
+                        SourceProtocol::Fdsn => src
+                            .config
+                            .effective_fdsn()
+                            .unwrap_or_else(|| src.config.endpoint.trim())
+                            .to_string(),
+                        _ => {
+                            let host = src.config.effective_host();
+                            if host.is_empty() {
+                                src.config.effective_fdsn().unwrap_or_default().to_string()
+                            } else {
+                                host
+                            }
+                        }
+                    };
+                    ChannelSourceInfo {
+                        mode: "live".into(),
+                        name: src.config.name.clone(),
+                        protocol: protocol.into(),
+                        endpoint,
+                        files: Vec::new(),
+                        latency_s,
+                    }
+                }
+                None => ChannelSourceInfo {
+                    mode: "live".into(),
+                    name: self.aggregate_source_name().unwrap_or_default(),
+                    protocol: "seedlink".into(),
+                    endpoint: String::new(),
+                    files: Vec::new(),
+                    latency_s,
+                },
+            }
+        };
+
+        // Response details at reference epoch (origin time if finite, else midpoint of window, else now)
+        let mid_window = match (inspect_t0, inspect_t1) {
+            (Some(a), Some(b)) => Some(0.5 * (a + b)),
+            _ => None,
+        };
+        let ref_epoch = self
+            .session
+            .event()
+            .origin
+            .as_ref()
+            .map(|o| o.hypo.time)
+            .filter(|t| t.is_finite())
+            .or(mid_window)
+            .unwrap_or(now);
+
+        let response = match crate::responses::lookup_response(nslc, ref_epoch) {
+            crate::responses::ResponseLookup::Matched(ep) => {
+                let sens = ep.overall_sensitivity();
+                let mut zeros_count = 0usize;
+                let mut poles_count = 0usize;
+                let mut norm_a0 = None;
+                let mut has_paz = false;
+                for stg in &ep.stages {
+                    if let Some(qn_dsp::RespFilter::Paz(p)) = &stg.filter {
+                        has_paz = true;
+                        zeros_count += p.zeros.len();
+                        poles_count += p.poles.len();
+                        if norm_a0.is_none() && p.a0.is_finite() {
+                            norm_a0 = Some(p.a0);
+                        }
+                    }
+                }
+                ChannelResponseDetails {
+                    status: "matched_db".into(),
+                    format: ep.format.clone(),
+                    source_file: ep.source_file.clone(),
+                    sensitivity: (sens.is_finite() && sens != 0.0).then_some(sens),
+                    sensitivity_freq: ep.sensitivity.map(|(_, f)| f).filter(|f| f.is_finite()),
+                    input_units: ep.input_units().to_string(),
+                    epoch_start: ep.start.is_finite().then_some(ep.start),
+                    epoch_end: ep.end.filter(|e| e.is_finite()),
+                    stage_count: ep.stages.len(),
+                    has_paz,
+                    zeros_count,
+                    poles_count,
+                    normalization_a0: norm_a0,
+                    available_epochs: Vec::new(),
+                }
+            }
+            crate::responses::ResponseLookup::OutOfRange(spans) => {
+                if let Some(ch) = ch_info
+                    && (ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0)
+                        || ch.paz.is_some())
+                {
+                    response_from_channel_info(ch)
+                } else {
+                    ChannelResponseDetails {
+                        status: "out_of_range".into(),
+                        format: String::new(),
+                        source_file: String::new(),
+                        sensitivity: None,
+                        sensitivity_freq: None,
+                        input_units: String::new(),
+                        epoch_start: None,
+                        epoch_end: None,
+                        stage_count: 0,
+                        has_paz: false,
+                        zeros_count: 0,
+                        poles_count: 0,
+                        normalization_a0: None,
+                        available_epochs: spans,
+                    }
+                }
+            }
+            crate::responses::ResponseLookup::NotFound => {
+                if let Some(ch) = ch_info
+                    && (ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0)
+                        || ch.paz.is_some())
+                {
+                    response_from_channel_info(ch)
+                } else {
+                    ChannelResponseDetails {
+                        status: "missing".into(),
+                        format: String::new(),
+                        source_file: String::new(),
+                        sensitivity: None,
+                        sensitivity_freq: None,
+                        input_units: String::new(),
+                        epoch_start: None,
+                        epoch_end: None,
+                        stage_count: 0,
+                        has_paz: false,
+                        zeros_count: 0,
+                        poles_count: 0,
+                        normalization_a0: None,
+                        available_epochs: Vec::new(),
+                    }
+                }
+            }
+        };
+
+        // Current event participation
+        let view = self.session.view();
+        let (has_origin, dist_km, azimuth_deg, used_in_locate, used_in_magnitudes, picks) =
+            if let Some(origin) = view.origin.as_ref() {
+                let (d_km, az_deg) = match (
+                    origin.lat,
+                    origin.lon,
+                    station.map(|s| s.lat).filter(|v| v.is_finite()),
+                    station.map(|s| s.lon).filter(|v| v.is_finite()),
+                ) {
+                    (Some(olat), Some(olon), Some(slat), Some(slon)) => {
+                        let (d, az, _) = qn_core::geo::distance_azimuth(olat, olon, slat, slon);
+                        (d.is_finite().then_some(d), az.is_finite().then_some(az))
+                    }
+                    _ => (None, None),
+                };
+                let used_loc = origin
+                    .arrivals
+                    .iter()
+                    .any(|a| a.used && Nslc::parse(&a.nslc).is_some_and(|n| n.station_id() == sid));
+                let used_mags: Vec<String> = view
+                    .magnitudes
+                    .iter()
+                    .filter(|m| m.value.is_some() && m.stations.contains(&sid_str))
+                    .map(|m| m.mag_type.clone())
+                    .collect();
+                let mut sta_picks = Vec::new();
+                for p in &view.picks {
+                    if Nslc::parse(&p.nslc).is_some_and(|n| n.station_id() == sid) {
+                        let arr = origin.arrivals.iter().find(|a| {
+                            a.phase.as_deref() == Some(p.phase.as_str())
+                                && Nslc::parse(&a.nslc).is_some_and(|n| n.station_id() == sid)
+                        });
+                        sta_picks.push(ChannelEventPickInfo {
+                            phase: p.phase.clone(),
+                            time: p.time,
+                            nslc: p.nslc.clone(),
+                            method: p.method.clone(),
+                            weight: p.weight,
+                            residual: arr.and_then(|a| a.residual),
+                            used: arr.is_some_and(|a| a.used),
+                        });
+                    }
+                }
+                (true, d_km, az_deg, used_loc, used_mags, sta_picks)
+            } else {
+                let sta_picks: Vec<ChannelEventPickInfo> = view
+                    .picks
+                    .iter()
+                    .filter(|p| Nslc::parse(&p.nslc).is_some_and(|n| n.station_id() == sid))
+                    .map(|p| ChannelEventPickInfo {
+                        phase: p.phase.clone(),
+                        time: p.time,
+                        nslc: p.nslc.clone(),
+                        method: p.method.clone(),
+                        weight: p.weight,
+                        residual: None,
+                        used: false,
+                    })
+                    .collect();
+                (false, None, None, false, Vec::new(), sta_picks)
+            };
+
+        let sample_rate = buf_rate.or_else(|| {
+            ch_info
+                .map(|c| c.rate)
+                .filter(|r| r.is_finite() && *r > 0.0)
+        });
+
+        ChannelDetailsReport {
+            nslc: nslc.to_string(),
+            net: nslc.net.clone(),
+            sta: nslc.sta.clone(),
+            loc: nslc.loc.clone(),
+            cha: nslc.cha.clone(),
+            station_name: station.map(|s| s.name.clone()).unwrap_or_default(),
+            lat: station.map(|s| s.lat).filter(|v| v.is_finite()),
+            lon: station.map(|s| s.lon).filter(|v| v.is_finite()),
+            elev_m: station.map(|s| s.elev_m).filter(|v| v.is_finite()),
+            sample_rate,
+            azimuth: ch_info.map(|c| c.azimuth).filter(|v| v.is_finite()),
+            dip: ch_info.map(|c| c.dip).filter(|v| v.is_finite()),
+            sibling_channels,
+            source,
+            buffer: ChannelBufferInfo {
+                start: buf_start,
+                end: buf_end,
+                duration_s: buf_duration_s,
+                segments,
+                gaps,
+                samples,
+                inspect_t0,
+                inspect_t1,
+            },
+            qc_status,
+            station_qc_issue,
+            qc,
+            response,
+            event: ChannelEventInfo {
+                has_origin,
+                dist_km,
+                azimuth_deg,
+                used_in_locate,
+                used_in_magnitudes,
+                picks,
+            },
         }
     }
 
@@ -5402,8 +7123,21 @@ impl Actor {
             .any(|s| s.fdsn_client.is_some() || s.ws_client.is_some())
     }
 
-    fn primary_fdsn_client(&self) -> Option<FdsnClient> {
-        self.sources.iter().find_map(|s| s.fdsn_client.clone())
+    /// All enabled FDSN archive clients in configured source priority order,
+    /// deduplicated by endpoint URL.
+    fn monitor_fdsn_clients(&self) -> Vec<FdsnClient> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for s in &self.sources {
+            let Some(client) = s.fdsn_client.clone() else {
+                continue;
+            };
+            let key = s.config.effective_fdsn().unwrap_or("").trim().to_string();
+            if seen.insert(key) {
+                out.push(client);
+            }
+        }
+        out
     }
 
     /// Ordered archive clients to query for `nslcs`: matching sources in priority
@@ -5478,6 +7212,29 @@ impl Actor {
         }
     }
 
+    fn ensure_viewport_stations(&mut self) {
+        if self.offline_mode || self.sources.is_empty() || self.viewport_windows.is_empty() {
+            return;
+        }
+        let resolvable_missing = self.viewport_windows.iter().any(|w| {
+            let sid = w.nslc.station_id();
+            let already_located = self
+                .stations
+                .iter()
+                .any(|st| st.id == sid && st.lat.is_finite() && st.lon.is_finite());
+            if already_located {
+                return false;
+            }
+            self.known_stations
+                .get(&sid)
+                .is_some_and(|st| st.lat.is_finite() && st.lon.is_finite())
+                || qn_net::lookup_global_station(&sid).is_some()
+        });
+        if resolvable_missing {
+            self.rebuild_stations();
+        }
+    }
+
     fn rebuild_stations(&mut self) {
         let now = self.clock.now();
         let mut by_id: std::collections::BTreeMap<StationId, Station> =
@@ -5529,6 +7286,26 @@ impl Actor {
                     .or_insert_with(|| st.clone());
             }
         }
+        let mut watchable_streams = self.subscribed.clone();
+        if !self.sources.is_empty() && !self.viewport_windows.is_empty() {
+            let mut missing_vp: Vec<Nslc> = Vec::new();
+            for win in &self.viewport_windows {
+                watchable_streams.push(win.nslc.clone());
+                if !by_id.contains_key(&win.nslc.station_id()) {
+                    missing_vp.push(win.nslc.clone());
+                }
+            }
+            sort_unique(&mut watchable_streams);
+            sort_unique(&mut missing_vp);
+            if !missing_vp.is_empty() {
+                let known: Vec<Station> = self.known_stations.values().cloned().collect();
+                for st in build_offline_stations(&missing_vp, &HashMap::new(), &known) {
+                    if st.lat.is_finite() && st.lon.is_finite() {
+                        by_id.entry(st.id.clone()).or_insert(st);
+                    }
+                }
+            }
+        }
         let mut merged: Vec<Station> = by_id.into_values().collect();
         // Lowest-priority baseline: fill missing coords/names from the local
         // global station catalog without ever overriding configured FDSN data.
@@ -5548,9 +7325,10 @@ impl Actor {
                 }
             }
         }
+        enrich_stations_from_response_db(&mut merged, now);
         self.stations = merged.clone();
         self.auto_queue_tables();
-        let watchable = watchable_stations(merged, &self.subscribed, now);
+        let watchable = watchable_stations(merged, &watchable_streams, now);
         self.emit(EngineEvent::StationsUpdated {
             stations: watchable,
         });
@@ -7242,6 +9020,7 @@ impl Actor {
                     located.arrivals,
                     located.fallback_1d,
                     located.magnitudes,
+                    located.diagnostics,
                     located.cmt,
                 );
                 self.viewports.note_event();
@@ -7252,9 +9031,13 @@ impl Actor {
                 self.session.fail(message);
                 self.emit_event();
             }
-            AnalysisResult::Magnitudes { magnitudes, cmt } => {
+            AnalysisResult::Magnitudes {
+                magnitudes,
+                diagnostics,
+                cmt,
+            } => {
                 self.session
-                    .set_magnitudes_and_cmt_for(&target, magnitudes, cmt);
+                    .set_magnitudes_and_cmt_for(&target, magnitudes, diagnostics, cmt);
                 if !missing.is_empty() {
                     self.session.note(missing_message(&missing));
                 }
@@ -7343,6 +9126,7 @@ impl Actor {
         let channels = self.session.channels().to_vec();
         let stations = self.stations.clone();
         let workspace = self.session.workspace().clone();
+        let data_dir = self.cfg.data_dir.clone();
         let delay = self.cfg.job_delay;
         let step_delay = self.cfg.step_delay;
         self.session.mark_pending("picking");
@@ -7362,6 +9146,7 @@ impl Actor {
             stations,
             model,
             workspace,
+            data_dir,
             cancel: Arc::clone(&cancel),
             delay,
             step_delay,
@@ -7435,16 +9220,23 @@ impl Actor {
         self.launch(id, cancel, Vec::new(), job);
     }
 
-    /// Waveforms for computing magnitudes alongside a locate job: uses the
-    /// active event scope when present, falling back to `[first_pick-60, last_pick+120]`
-    /// over all subscribed channels of picked stations.
+    /// Waveforms for computing magnitudes & CMT: in offline file/history mode,
+    /// extracts `[t0 - 120, t1 + 180]` across all loaded stations so regional
+    /// broadband stations (≥ 50 km) are available for CMT; otherwise uses the
+    /// active event scope or falls back to picked stations.
     fn locate_traces(&self, event: &Event) -> Vec<Trace> {
-        let traces = self.window_traces();
-        if !traces.is_empty() {
-            return traces;
-        }
-        let mut first = f64::INFINITY;
-        let mut last = f64::NEG_INFINITY;
+        let mut first = event
+            .origin
+            .as_ref()
+            .map(|o| o.hypo.time)
+            .filter(|t| t.is_finite())
+            .unwrap_or(f64::INFINITY);
+        let mut last = event
+            .origin
+            .as_ref()
+            .map(|o| o.hypo.time)
+            .filter(|t| t.is_finite())
+            .unwrap_or(f64::NEG_INFINITY);
         let mut sta_ids: Vec<StationId> = Vec::new();
         for pick in &event.picks {
             if pick.time.is_finite() {
@@ -7456,10 +9248,26 @@ impl Actor {
                 sta_ids.push(sid);
             }
         }
+        if self.offline_mode && first.is_finite() && last.is_finite() {
+            let (t0, t1) = (first - 120.0, last + 180.0);
+            let mut out = Vec::new();
+            for nslc in &self.subscribed {
+                if let Some(buffer) = self.store.buffer(nslc) {
+                    out.extend(buffer.extract(t0, t1));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        let traces = self.window_traces();
+        if !traces.is_empty() {
+            return traces;
+        }
         if !first.is_finite() || !last.is_finite() || sta_ids.is_empty() {
             return Vec::new();
         }
-        let (t0, t1) = (first - 60.0, last + 120.0);
+        let (t0, t1) = (first - 120.0, last + 180.0);
         let mut out = Vec::new();
         for nslc in &self.subscribed {
             if sta_ids.contains(&nslc.station_id())
@@ -7487,7 +9295,7 @@ impl Actor {
         };
         let event = self.session.event().clone();
         let stations = self.stations.clone();
-        let traces = self.window_traces();
+        let traces = self.locate_traces(&event);
         let delay = self.cfg.job_delay;
         self.session.mark_pending("magnitudes");
         self.update_progress("magnitudes", 0, 0);
@@ -7826,23 +9634,22 @@ impl Actor {
             instruments,
             (t0, t1, speed),
         );
-        let failed = match self.primary_fdsn_client() {
-            None => Some("no source is connected".to_string()),
-            Some(_) if replay.instruments.is_empty() => {
-                Some("the source has no 3-component monitor stations".to_string())
-            }
-            Some(client) => {
-                let chunks = replay_requests(&replay.instruments, t0, t1, replay.window_s);
-                let job = MonitorJob::Fetch {
-                    generation,
-                    client: Box::new(client),
-                    chunks,
-                };
-                self.monitor_tx
-                    .send(job)
-                    .err()
-                    .map(|_| "the monitor worker has stopped".to_string())
-            }
+        let fdsn_clients = self.monitor_fdsn_clients();
+        let failed = if fdsn_clients.is_empty() {
+            Some("no source is connected".to_string())
+        } else if replay.instruments.is_empty() {
+            Some("the source has no 3-component monitor stations".to_string())
+        } else {
+            let chunks = replay_requests(&replay.instruments, t0, t1, replay.window_s);
+            let job = MonitorJob::Fetch {
+                generation,
+                clients: fdsn_clients,
+                chunks,
+            };
+            self.monitor_tx
+                .send(job)
+                .err()
+                .map(|_| "the monitor worker has stopped".to_string())
         };
         if let Some(text) = failed {
             replay.phase = ReplayPhase::Done;
@@ -7911,17 +9718,18 @@ impl Actor {
         // Once per connection, pull the recent `window_s` (1 h) of 3-C data
         // from FDSN so the very first auto-locate immediately covers the last
         // hour instead of waiting for live SeedLink packets to accumulate.
+        let fdsn_clients = self.monitor_fdsn_clients();
         if !self.monitor.backfilled
             && !self.monitor.backfilling
             && !instruments.is_empty()
-            && let Some(client) = self.primary_fdsn_client()
+            && !fdsn_clients.is_empty()
         {
             self.monitor.backfill_seq = self.monitor.backfill_seq.wrapping_add(1);
             let generation = self.monitor.backfill_seq;
             let chunks = replay_requests(&instruments, now, now, self.monitor.settings.window_s);
             let job = MonitorJob::Backfill {
                 generation,
-                client: Box::new(client),
+                clients: fdsn_clients,
                 chunks,
             };
             if self.monitor_tx.send(job).is_ok() {
@@ -7942,7 +9750,12 @@ impl Actor {
             self.store.buffer(n)
         });
         let data = CycleData::measure(&instruments, &traces, now);
-        self.monitor.sta_pending = false;
+        // A trigger whose picks are not committed yet stays pending for its
+        // own cycle.
+        if self.monitor.sta_due_at.is_none_or(|t| now >= t) {
+            self.monitor.sta_pending = false;
+            self.monitor.sta_due_at = None;
+        }
         self.launch_cycle(CycleKind::Live, monitor, now, traces, data);
     }
 
@@ -8091,8 +9904,11 @@ impl Actor {
         self.monitor.backfilled = true;
         self.monitor.backfill_attempts = 0;
         if !traces.is_empty() {
+            let trace_count = traces.len();
+            let mut ch_set = BTreeSet::new();
             for trace in traces {
                 let nslc = trace.nslc.clone();
+                ch_set.insert(nslc.clone());
                 let t0 = trace.start;
                 let t1 = trace.end_exclusive();
                 self.viewports.note_samples(&nslc, t0, t1);
@@ -8100,6 +9916,10 @@ impl Actor {
                 self.store.insert_live(trace, now);
                 self.dirty.insert(nslc);
             }
+            log::info!(
+                "monitor startup backfill loaded {trace_count} trace(s) across {} channel(s)",
+                ch_set.len()
+            );
             self.coverage_dirty = true;
             let instruments = monitor_instruments(&self.subscribed, &self.monitor.settings);
             self.monitor
@@ -8433,84 +10253,27 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
         finish(tx, job.id, AnalysisResult::Cancelled);
         return;
     }
-    let orig_workspace = job.workspace;
-    let mut workspace = orig_workspace.clone();
+    let mut workspace = job.workspace;
     let window = AutoWindow {
         t0: job.window.0,
         t1: job.window.1,
         channels: job.channels,
     };
-    let locate = AutoLocateConfig::for_network(instruments.len());
+    let locate = AutoLocateConfig::default();
     let magnitude = MagnitudeConfig::default();
+    let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
     let ctx = AutoContext {
         stations: &index,
         model: &job.model,
         traces: &job.traces,
         locate: &locate,
         magnitude: Some(&magnitude),
+        gf_store: gf_store.as_deref(),
         curves: None,
         cancel: Some(&job.cancel),
     };
     let mut progress = |stage: &str, done: u32, total: u32| report(tx, id, stage, done, total);
-    let mut result = integrate(&mut workspace, picked.picks, &window, &ctx, &mut progress);
-    // Microseism fallback: on sparse networks (≤ 12 stations) when strong
-    // 1–2 Hz ocean microseism flattens a local earthquake under the default
-    // 1 Hz high-pass, re-run PhaseNet at 1.5 Hz / 0.2 threshold with a tight
-    // RMS gate (0.6 s, ≥ 5 phases, ≥ 3 stations) so real events are recovered
-    // without false positives on quiet noise.
-    if let Ok(Some(ref summary)) = result
-        && summary.events == 0
-        && instruments.len() <= 12
-        && !job.cancel.load(Ordering::SeqCst)
-        && let Picker::PhaseNet(pn) = picker.as_ref()
-    {
-        let fb_cfg = PhaseNetConfig {
-            high_pass_hz: 1.5,
-            p_threshold: 0.2,
-            s_threshold: 0.2,
-            ..pn.config().clone()
-        };
-        if let Ok(fb_pn) = pn.with_config(fb_cfg) {
-            let fb_picker = Picker::from(fb_pn);
-            let fb_picked = auto_pick_with(
-                &fb_picker,
-                &instruments,
-                Some(&index),
-                None,
-                &AutoPickConfig {
-                    keep_curves: true,
-                    ..AutoPickConfig::default()
-                },
-                &PickControl {
-                    cancel: Some(&job.cancel),
-                    ..PickControl::default()
-                },
-            );
-            if !fb_picked.cancelled && !job.cancel.load(Ordering::SeqCst) {
-                let mut fb_locate = AutoLocateConfig::for_network(instruments.len());
-                fb_locate.assoc.min_prob = 0.2;
-                fb_locate.gate.max_rms = 0.6;
-                let fb_curves = fb_picked.curves();
-                let mut fb_ws = orig_workspace;
-                let fb_ctx = AutoContext {
-                    stations: &index,
-                    model: &job.model,
-                    traces: &job.traces,
-                    locate: &fb_locate,
-                    magnitude: Some(&magnitude),
-                    curves: (!fb_curves.is_empty()).then_some(fb_curves.as_slice()),
-                    cancel: Some(&job.cancel),
-                };
-                if let Ok(Some(fb_summary)) =
-                    integrate(&mut fb_ws, fb_picked.picks, &window, &fb_ctx, &mut progress)
-                    && fb_summary.events > 0
-                {
-                    workspace = fb_ws;
-                    result = Ok(Some(fb_summary));
-                }
-            }
-        }
-    }
+    let result = integrate(&mut workspace, picked.picks, &window, &ctx, &mut progress);
     if job.cancel.load(Ordering::SeqCst) {
         finish(tx, id, AnalysisResult::Cancelled);
         return;
@@ -8561,25 +10324,27 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     )
                 })
                 .collect();
-            let (magnitudes, cmt) = if !job.traces.is_empty() && !job.cancel.load(Ordering::SeqCst)
-            {
-                let mut located_event = job.event;
-                located_event.origin = Some(origin.clone());
-                let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
-                compute_magnitudes_with_cmt(
-                    &located_event,
-                    &job.stations,
-                    &job.traces,
-                    job.mag_model
-                        .as_ref()
-                        .map(|m| m as &dyn qn_velocity::TravelTimeModel),
-                    &[],
-                    &MagnitudeConfig::default(),
-                    gf_store.as_deref(),
-                )
-            } else {
-                (Vec::new(), None)
-            };
+            let (magnitudes, diagnostics, cmt) =
+                if !job.traces.is_empty() && !job.cancel.load(Ordering::SeqCst) {
+                    let mut located_event = job.event;
+                    located_event.origin = Some(origin.clone());
+                    let mut mag_stations = job.stations;
+                    enrich_stations_from_response_db(&mut mag_stations, origin.hypo.time);
+                    let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
+                    compute_magnitudes_full(
+                        &located_event,
+                        &mag_stations,
+                        &job.traces,
+                        job.mag_model
+                            .as_ref()
+                            .map(|m| m as &dyn qn_velocity::TravelTimeModel),
+                        &[],
+                        &MagnitudeConfig::default(),
+                        gf_store.as_deref(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), None)
+                };
             if job.cancel.load(Ordering::SeqCst) {
                 finish(tx, job.id, AnalysisResult::Cancelled);
                 return;
@@ -8592,6 +10357,7 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     arrivals,
                     fallback_1d: job.fallback_1d,
                     magnitudes,
+                    diagnostics,
                     cmt,
                 }))),
             );
@@ -8605,10 +10371,14 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         finish(tx, job.id, AnalysisResult::Cancelled);
         return;
     }
+    let mut stations = job.stations;
+    if let Some(origin) = job.event.origin.as_ref() {
+        enrich_stations_from_response_db(&mut stations, origin.hypo.time);
+    }
     let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
-    let (magnitudes, cmt) = compute_magnitudes_with_cmt(
+    let (magnitudes, diagnostics, cmt) = compute_magnitudes_full(
         &job.event,
-        &job.stations,
+        &stations,
         &job.traces,
         Some(&job.model),
         &[],
@@ -8619,7 +10389,15 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         finish(tx, job.id, AnalysisResult::Cancelled);
         return;
     }
-    finish(tx, job.id, AnalysisResult::Magnitudes { magnitudes, cmt });
+    finish(
+        tx,
+        job.id,
+        AnalysisResult::Magnitudes {
+            magnitudes,
+            diagnostics,
+            cmt,
+        },
+    );
 }
 
 fn as_u32(n: usize) -> u32 {
@@ -8726,9 +10504,107 @@ fn sort_unique(nslcs: &mut Vec<Nslc>) {
     nslcs.dedup();
 }
 
+fn response_from_channel_info(ch: &ChannelInfo) -> ChannelResponseDetails {
+    let units = match &ch.units {
+        qn_core::ResponseUnits::Velocity => "M/S".to_string(),
+        qn_core::ResponseUnits::Acceleration => "M/S**2".to_string(),
+        qn_core::ResponseUnits::Displacement => "M".to_string(),
+        qn_core::ResponseUnits::Other(s) => s.clone(),
+    };
+    let (has_paz, zeros_count, poles_count, normalization_a0, sens, sens_freq) = match &ch.paz {
+        Some(p) => (
+            true,
+            p.zeros.len(),
+            p.poles.len(),
+            p.normalization.is_finite().then_some(p.normalization),
+            ch.sensitivity
+                .or(Some(p.sensitivity))
+                .filter(|v| v.is_finite() && *v != 0.0),
+            ch.sensitivity_freq
+                .or(Some(p.sensitivity_freq))
+                .filter(|v| v.is_finite()),
+        ),
+        None => (
+            false,
+            0,
+            0,
+            None,
+            ch.sensitivity.filter(|v| v.is_finite() && *v != 0.0),
+            ch.sensitivity_freq.filter(|v| v.is_finite()),
+        ),
+    };
+    ChannelResponseDetails {
+        status: "matched_metadata".into(),
+        format: "StationXML".into(),
+        source_file: String::new(),
+        sensitivity: sens,
+        sensitivity_freq: sens_freq,
+        input_units: units,
+        epoch_start: ch.start.filter(|v| v.is_finite()),
+        epoch_end: ch.end.filter(|v| v.is_finite()),
+        stage_count: if has_paz { 1 } else { 0 },
+        has_paz,
+        zeros_count,
+        poles_count,
+        normalization_a0,
+        available_epochs: Vec::new(),
+    }
+}
+
 /// Builds station metadata for offline MiniSEED channels from live fallback
 /// stations, bundled `GDMSstations.csv`, and placeholder stations for unknown
 /// codes so every imported channel renders and is selectable.
+fn enrich_stations_from_response_db(stations: &mut [Station], epoch_s: Epoch) {
+    if !epoch_s.is_finite() {
+        return;
+    }
+    for st in stations.iter_mut() {
+        for ch in st.channels.iter_mut() {
+            let has_sens = ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0);
+            if has_sens || ch.paz.is_some() {
+                continue;
+            }
+            let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
+            if let crate::responses::ResponseLookup::Matched(epoch) =
+                crate::responses::lookup_response(&nslc, epoch_s)
+            {
+                let sens = epoch.overall_sensitivity();
+                if sens.is_finite() && sens != 0.0 {
+                    ch.sensitivity = Some(sens);
+                    ch.sensitivity_freq = epoch.sensitivity.map(|(_, f)| f).or(Some(1.0));
+                    let u = epoch.input_units().trim().to_ascii_uppercase();
+                    let u_head = u.split(['-', '(']).next().unwrap_or(&u).trim();
+                    if u.contains("M/S**2")
+                        || u.contains("M/S^2")
+                        || u.contains("M/S2")
+                        || u.contains("M/S/S")
+                        || u.contains("M/SEC**2")
+                        || u.contains("CM/S**2")
+                        || u.contains("CM/S2")
+                        || u.contains("ACCELERATION")
+                        || u_head == "GAL"
+                    {
+                        ch.units = qn_core::ResponseUnits::Acceleration;
+                    } else if u_head == "M/S"
+                        || u_head == "M/SEC"
+                        || u_head == "NM/S"
+                        || u_head == "CM/S"
+                        || u.contains("VELOCITY")
+                    {
+                        ch.units = qn_core::ResponseUnits::Velocity;
+                    } else if u_head == "M"
+                        || u_head == "NM"
+                        || u_head == "CM"
+                        || u.contains("DISPLACEMENT")
+                    {
+                        ch.units = qn_core::ResponseUnits::Displacement;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_offline_stations(
     channels: &[Nslc],
     rates: &HashMap<Nslc, f64>,
@@ -8785,14 +10661,18 @@ fn build_offline_stations(
                 .flat_map(|s| s.channels.iter())
                 .find(|c| c.loc == nslc.loc && c.cha == nslc.cha)
                 .cloned();
-            entry
-                .channels
-                .push(hinted_ch.unwrap_or_else(|| ChannelInfo {
+            entry.channels.push(hinted_ch.unwrap_or_else(|| {
+                let azimuth = if nslc.cha.ends_with('E') { 90.0 } else { 0.0 };
+                let dip = if nslc.cha.ends_with('Z') { -90.0 } else { 0.0 };
+                ChannelInfo {
                     loc: nslc.loc.clone(),
                     cha: nslc.cha.clone(),
                     rate,
+                    azimuth,
+                    dip,
                     ..ChannelInfo::default()
-                }));
+                }
+            }));
         }
     }
     by_sta.into_values().collect()
@@ -9527,5 +11407,91 @@ mod tests {
         assert!(picked.iter().any(|n| n.net == "IU" && n.sta == "MAJO"));
         assert!(!picked.iter().any(|n| n.net == "1E"));
         assert!(!picked.iter().any(|n| n.sta == "ANMO"));
+    }
+
+    #[test]
+    fn history_progress_tracks_per_target_stage_and_recalculates_eta_when_stalled() {
+        let t0 = Instant::now();
+        let mut st = HistoryProgressState {
+            started: t0,
+            targets: vec![TargetProgress::new(t0), TargetProgress::new(t0)],
+            last_emit: t0,
+        };
+        // Fast source (0): 53 waveform channels + 4 response units, finishes in 2s.
+        st.targets[0].stage = "responses";
+        st.targets[0].work_started = Some(t0);
+        st.targets[0].total = 57;
+        st.targets[0].done = 57;
+        st.targets[0].advances = 10;
+        st.targets[0].last_advance = Some(t0 + Duration::from_secs(2));
+        st.targets[0].finished = true;
+
+        // Slow source (1): 94 waveform channels, still waiting on its first chunk.
+        st.targets[1].stage = "waveforms";
+        st.targets[1].work_started = Some(t0);
+        st.targets[1].total = 94;
+        st.targets[1].done = 0;
+
+        let snap0 = st.snapshot(t0 + Duration::from_secs(2));
+        assert_eq!(
+            snap0.stage, "waveforms",
+            "unfinished waveforms must not display as responses"
+        );
+        assert_eq!(snap0.done, 57);
+        assert_eq!(snap0.total, 151);
+        assert_eq!(
+            snap0.eta_s, None,
+            "must not extrapolate fast source speed onto slow source with zero progress"
+        );
+
+        // Slow source completes first chunk (6/94) at t = 3s (avg_step = 3s, base_eta = 88/2 = 44s).
+        st.targets[1].done = 6;
+        st.targets[1].advances = 1;
+        st.targets[1].last_advance = Some(t0 + Duration::from_secs(3));
+        let snap1 = st.snapshot(t0 + Duration::from_secs(3));
+        assert!((snap1.eta_s.unwrap() - 44.0).abs() < 0.2);
+
+        // 1s later (within avg_step = 3s): counts down smoothly to ~43s.
+        let snap2 = st.snapshot(t0 + Duration::from_secs(4));
+        assert!((snap2.eta_s.unwrap() - 43.0).abs() < 0.2);
+
+        // 12s later (stalled well past avg_step): ETA dynamically revises upward (~220s), never frozen!
+        let snap3 = st.snapshot(t0 + Duration::from_secs(15));
+        assert!(snap3.eta_s.unwrap() > 150.0);
+        let snap4 = st.snapshot(t0 + Duration::from_secs(16));
+        assert!(snap4.eta_s.unwrap() > snap3.eta_s.unwrap());
+    }
+
+    #[test]
+    fn history_progress_shows_the_fallback_stage_while_a_fallback_source_runs() {
+        let t0 = Instant::now();
+        let mut st = HistoryProgressState {
+            started: t0,
+            targets: vec![TargetProgress::new(t0)],
+            last_emit: t0,
+        };
+        st.targets[0].stage = "responses";
+        st.targets[0].total = 10;
+        st.targets[0].done = 10;
+        st.targets[0].finished = true;
+        assert_eq!(st.snapshot(t0).stage, "responses");
+
+        st.targets.push(TargetProgress {
+            fallback: true,
+            ..TargetProgress::new(t0)
+        });
+        st.targets[1].stage = "waveforms";
+        st.targets[1].total = 3;
+        let snap = st.snapshot(t0);
+        assert_eq!(snap.stage, "fallback");
+        assert_eq!(
+            (snap.done, snap.total),
+            (10, 13),
+            "real counts, both sources"
+        );
+
+        st.targets[1].done = 3;
+        st.targets[1].finished = true;
+        assert_ne!(st.snapshot(t0).stage, "fallback");
     }
 }

@@ -470,7 +470,15 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
                             }
                         }
                     }
+                    let text = |key: &str| {
+                        item.get(key)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
                     targets.push(qn_engine::HistoryFetchTarget {
+                        id: text("id"),
+                        name: text("name"),
                         protocol,
                         endpoint,
                         filter,
@@ -478,8 +486,25 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
                     });
                 }
             }
+            let fallback_sources: Vec<qn_engine::HistoryFallbackSource> = args
+                .get("fallbacks")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|err| err.to_string())?
+                .unwrap_or_default();
             let fallback = shell.stations_snapshot();
-            shell.fetch_history(fdsn_url, protocol, filter, t0, t1, targets, fallback)?;
+            shell.fetch_history(
+                fdsn_url,
+                protocol,
+                filter,
+                t0,
+                t1,
+                targets,
+                fallback_sources,
+                fallback,
+            )?;
             Ok(Value::Null)
         }
         "pick_mseed_files" => Err("pick_mseed_files is only available in the desktop app".into()),
@@ -503,6 +528,13 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             Ok(Value::Null)
         }
         "engine_info" => Ok(Value::String(shell.engine_info().to_owned())),
+        "inspect_channel" => {
+            let nslc: String = argument(args, "nslc")?;
+            let t0: Option<f64> = optional(args, "t0")?;
+            let t1: Option<f64> = optional(args, "t1")?;
+            let report = shell.inspect_channel(nslc, t0, t1)?;
+            serde_json::to_value(report).map_err(|err| err.to_string())
+        }
         // The windowed app exits. This process keeps serving until it is killed.
         "quit" => Ok(Value::Null),
         other => Err(format!("unknown command {other}")),

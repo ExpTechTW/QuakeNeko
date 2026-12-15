@@ -15,9 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use qn_core::{
-    CmtSolution, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase, Pick,
-    PickSource, Polarity, StationId,
+    CmtSolution, Detection, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase,
+    Pick, PickSource, Polarity, StationId,
 };
+use qn_pipeline::magnitude::MagnitudeDiagnostic;
 
 use crate::event::{EditResult, Reference};
 use crate::frame::ArrivalMark;
@@ -47,7 +48,10 @@ pub struct WsEvent {
     pub comment: String,
     pub origin: Option<Origin>,
     pub magnitudes: Vec<Magnitude>,
+    pub magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
     pub cmt: Option<CmtSolution>,
+    /// The automatic association's verdict, when auto-pick made it.
+    pub detection: Option<Detection>,
     /// Predicted arrivals of the origin, for the wave rows.
     pub arrivals: Vec<(String, ArrivalMark)>,
     /// The 3-D model was solved on its 1-D fallback.
@@ -227,6 +231,7 @@ impl Workspace {
             magnitudes: event.magnitudes.clone(),
             cmt: event.cmt.clone(),
             comment: event.comment.clone(),
+            detection: event.detection.clone(),
         })
     }
 

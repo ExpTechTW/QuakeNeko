@@ -39,8 +39,9 @@ mod text;
 pub mod waveserver;
 
 pub use fdsn::{
-    Area, DataRequest, EARTHSCOPE_FDSN, EventQuery, EventSummary, FdsnClient, FdsnError, IRIS_FDSN,
-    Level, OrderBy, StationQuery, USER_AGENT, USGS_FDSN, dataselect_body, encode_query_value,
+    Area, DataRequest, DataselectReply, EARTHSCOPE_FDSN, EventQuery, EventSummary, FdsnClient,
+    FdsnError, IRIS_FDSN, Level, OrderBy, StationQuery, USER_AGENT, USGS_FDSN, dataselect_body,
+    encode_query_value,
 };
 pub use global_stations::{
     GLOBAL_STATIONS_FILENAME, GLOBAL_STATIONS_URL, GlobalStationCatalog, GlobalStationEntry,

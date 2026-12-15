@@ -261,7 +261,21 @@ pub fn auto_pick_with(
                     callback(station, t);
                 }
             };
-            let one = pick_one(picker, inst, distance(inst), cfg, &on_position);
+            let rate_supported =
+                !matches!(picker, Picker::PhaseNet(_)) || inst.components.z.rate >= 20.0;
+            let one = if rate_supported && let Some(issue) = crate::qc::check_instrument_qc(inst) {
+                StationPicks {
+                    station: inst.station.clone(),
+                    instrument: inst.id(),
+                    picks: Vec::new(),
+                    error: Some(format!("QC excluded: {}", issue.label())),
+                    distance_km: distance(inst),
+                    seconds: 0.0,
+                    curves: None,
+                }
+            } else {
+                pick_one(picker, inst, distance(inst), cfg, &on_position)
+            };
             match (&one.error, control.on_finish, control.on_failure) {
                 (Some(error), _, Some(callback)) => callback(station, error),
                 (None, Some(callback), _) => callback(station),

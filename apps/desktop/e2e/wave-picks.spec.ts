@@ -1,11 +1,6 @@
-import { readFileSync } from "node:fs"
-import { dirname, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
-
 import { expect, test, type Page } from "@playwright/test"
 
 import type { EventCommand } from "../src/engine/client.ts"
-import { decodeFrame } from "../src/engine/frame.ts"
 import {
   BHZ,
   buildFrame,
@@ -32,12 +27,9 @@ import {
 // docs/DESIGN.md, "Wave pane" and "Workspace": one-shot P/S, the pick keys on
 // the hovered or selected pick, selecting and dragging a pick, how the
 // workspace's picks (current event, other events, unassociated) and the
-// current event's arrivals are drawn, and the pick menu.
+// current event's arrivals are drawn, and the pick menu. Picks are edited in
+// the manual window (79ac7c9), so most tests open it.
 
-const here = dirname(fileURLToPath(import.meta.url))
-const NOW = decodeFrame(
-  readFileSync(resolve(here, "fixtures/live-120s.bin"))
-).now
 const SPAN = 120
 const WINDOW = { t0: 0, t1: SPAN }
 const NACB = { net: "TW", sta: "NACB", loc: "", cha: "BHZ" }
@@ -83,12 +75,21 @@ const EDITS: EventCommand["type"][] = [
   "unassociate_pick",
 ]
 
+/**
+ * The fixed 0–120 s window with `rows`. Picks are edited in the manual
+ * window only; `manual = false` opens the live window, which draws them too.
+ */
 async function openPicks(
   page: Page,
   rows: (string | FrameRow)[],
-  locale = "en"
+  locale = "en",
+  manual = true
 ) {
-  await openWave(page, { locale, query: `&fixed&span=${SPAN}` })
+  await openWave(page, {
+    locale,
+    query: `&fixed&span=${SPAN}`,
+    manual: manual ? WINDOW : undefined,
+  })
   await pushFrame(page, buildFrame({ t0: 0, t1: SPAN, rows }))
   await expect
     .poll(async () => shownWindow(page))
@@ -159,8 +160,8 @@ test("P and S arm one placement; the next click places it, Esc disarms", async (
     "title",
     "The next click on a row places this phase (Esc cancels) (P)"
   )
-  await expect(p).toHaveCSS("color", "rgb(255, 91, 80)")
-  await expect(s).toHaveCSS("color", "rgb(53, 201, 161)")
+  await expect(p).toHaveCSS("color", "rgb(56, 189, 248)")
+  await expect(s).toHaveCSS("color", "rgb(255, 91, 80)")
   await expect(p).toHaveAttribute("aria-pressed", "false")
 
   await p.click()
@@ -192,7 +193,7 @@ test("P and S arm one placement; the next click places it, Esc disarms", async (
   await expect(letter).toHaveCount(0)
   expect(await selectedRows(page)).toEqual([])
   await page.mouse.click(x, y)
-  expect(await selectedRows(page)).toEqual(["TW.TPUB..BHZ"])
+  await expect.poll(() => selectedRows(page)).toEqual(["TW.TPUB..BHZ"])
   expect(await sent(page, "place_pick")).toHaveLength(1)
 
   // Esc disarms first and leaves the selection; the next Esc clears it.
@@ -216,21 +217,19 @@ test("P and S arm one placement; the next click places it, Esc disarms", async (
   expect(await shownWindow(page)).toEqual({ kind: "fixed", ...WINDOW })
 })
 
-test("P and S keys place at the pointer; while live the window freezes first", async ({
+// Picks are edited in the manual window only (79ac7c9 splits the live and
+// manual windows), so there is no live window to freeze any more.
+test("P and S keys place at the pointer; the window stays put", async ({
   page,
 }) => {
-  await openWave(page)
+  await openPicks(page, BHZ)
   const plot = await plotBox(page)
   const x = Math.round(plot.x + plot.width * 0.7)
   await page.mouse.move(x, await rowMidY(page, 1))
   await page.keyboard.press("p")
   await expect.poll(() => sent(page, "place_pick")).toHaveLength(1)
-  await expect.poll(async () => (await shownWindow(page))?.kind).toBe("fixed")
   const frozen = await fixedWindow(page)
-  expect(frozen.t1 - frozen.t0).toBeCloseTo(300, 6)
-  expect(frozen.t1).toBeGreaterThan(NOW)
-  expect(frozen.t1).toBeLessThan(NOW + 60)
-  await expect(page.locator("[data-go-live]")).toBeVisible()
+  expect(frozen).toEqual({ kind: "fixed", ...WINDOW })
   const first = await lastSent(page, "place_pick")
   if (first?.type !== "place_pick") {
     throw new Error("no place_pick")
@@ -250,7 +249,7 @@ test("P and S keys place at the pointer; while live the window freezes first", a
   expect(second.nslc).toEqual({ net: "TW", sta: "SSLB", loc: "", cha: "BHZ" })
   expect(second.phase).toBe("S")
   expect(Math.abs(second.time - timeAt(plot, frozen, x2))).toBeLessThanOrEqual(
-    300 / plot.width
+    SPAN / plot.width
   )
   // Placing on a fixed window leaves it alone.
   expect(await fixedWindow(page)).toEqual(frozen)
@@ -261,21 +260,6 @@ test("P and S keys place at the pointer; while live the window freezes first", a
   await page.keyboard.press("s")
   await page.waitForTimeout(200)
   expect(await sent(page, "place_pick")).toHaveLength(2)
-
-  // The one-shot buttons freeze a live window the same way.
-  await page.keyboard.press("End")
-  await expect(page.locator("[data-live]")).toBeVisible()
-  await page.locator("[data-pick-tool=S]").click()
-  await page.mouse.click(x, await rowMidY(page, 4))
-  await expect.poll(() => sent(page, "place_pick")).toHaveLength(3)
-  await expect(page.locator("[data-go-live]")).toBeVisible()
-  await expect.poll(async () => (await shownWindow(page))?.kind).toBe("fixed")
-  const third = await lastSent(page, "place_pick")
-  if (third?.type !== "place_pick") {
-    throw new Error("no place_pick")
-  }
-  expect(third.nslc.sta).toBe("TWGB")
-  expect(third.phase).toBe("S")
 })
 
 test("the pick within 8 px is hovered, and C D N, 0–4, U A, X Delete act on it", async ({
@@ -483,14 +467,14 @@ test("a pick shows on every row of its station: filled where it was made, outlin
       .locator(`[data-pick=${phase}]`)
       .nth(row - 1)
       .locator("[data-pick-label]")
-  await expect(label(2, "P")).toHaveCSS("background-color", "rgb(255, 91, 80)")
-  await expect(label(1, "S")).toHaveCSS("background-color", "rgb(53, 201, 161)")
-  await expect(label(1, "P")).toHaveCSS("color", "rgb(255, 91, 80)")
+  await expect(label(2, "P")).toHaveCSS("background-color", "rgb(56, 189, 248)")
+  await expect(label(1, "S")).toHaveCSS("background-color", "rgb(255, 91, 80)")
+  await expect(label(1, "P")).toHaveCSS("color", "rgb(56, 189, 248)")
   await expect(label(1, "P")).not.toHaveCSS(
     "background-color",
-    "rgb(255, 91, 80)"
+    "rgb(56, 189, 248)"
   )
-  await expect(label(3, "S")).toHaveCSS("color", "rgb(53, 201, 161)")
+  await expect(label(3, "S")).toHaveCSS("color", "rgb(255, 91, 80)")
 
   // The hovered pick is the station's pick: every component draws it filled.
   const plot = await plotBox(page)
@@ -504,7 +488,7 @@ test("a pick shows on every row of its station: filled where it was made, outlin
   for (const row of [1, 2, 3]) {
     await expect(label(row, "P")).toHaveCSS(
       "background-color",
-      "rgb(255, 91, 80)"
+      "rgb(56, 189, 248)"
     )
   }
   // The keys edit the pick itself, whichever row the pointer is on.
@@ -530,7 +514,9 @@ test("a pick shows on every row of its station: filled where it was made, outlin
 test("other events' picks are faded with their number, unassociated ones dashed grey, and the current event's win the pointer", async ({
   page,
 }) => {
-  await openPicks(page, stationRows())
+  // The live window: it draws the workspace's picks and keeps the display
+  // choice (the manual window does not store its workspace).
+  await openPicks(page, stationRows(), "en", false)
   const own = pick("TW.NACB..BHZ", "P", 30)
   const theirs = pick("TW.NACB..BHZ", "P", 50, {
     event_id: "e2",
@@ -583,7 +569,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   )
   await expect(other.locator("[data-pick-line]")).toHaveCSS(
     "background-color",
-    "rgb(255, 91, 80)"
+    "rgb(56, 189, 248)"
   )
   const grey = await cssColor(page, "--muted-foreground")
   const unassociated = marker(page, loose.id)
@@ -663,7 +649,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await expect(page.locator("[data-pick]")).toHaveCount(10)
 })
 
-test("arrivals are dashed, lose their label next to a pick, and fade to 40% when stale", async ({
+test("arrivals are dashed in their own colours, labelled ~P / ~S, lose their label next to a pick, and fade to 45% when stale", async ({
   page,
 }) => {
   await openPicks(page, stationRows())
@@ -675,12 +661,14 @@ test("arrivals are dashed, lose their label next to a pick, and fade to 40% when
   await expect(arrivals).toHaveCount(3)
   const sslbP = page.locator("[data-arrival=P]").nth(1)
   await expect(sslbP).toHaveCSS("border-left-style", "dashed")
-  await expect(sslbP).toHaveCSS("border-left-color", "rgb(255, 91, 80)")
+  // Predicted arrivals have their own colours (dark theme's
+  // --phase-p-pred / --phase-s-pred), never the picks'.
+  await expect(sslbP).toHaveCSS("border-left-color", "rgb(251, 191, 36)")
   await expect(page.locator("[data-arrival=S]")).toHaveCSS(
     "border-left-color",
-    "rgb(53, 201, 161)"
+    "rgb(192, 132, 252)"
   )
-  await expect(sslbP).toHaveText("P")
+  await expect(sslbP).toHaveText("~P")
   await expect(sslbP).toHaveAttribute("data-stale", "false")
   await expect(sslbP).toHaveCSS("opacity", "0.9")
   // 0.5 s from the P pick on NACB: the line stays, its label goes.
@@ -696,7 +684,7 @@ test("arrivals are dashed, lose their label next to a pick, and fade to 40% when
   )
   for (const item of await arrivals.all()) {
     await expect(item).toHaveAttribute("data-stale", "true")
-    await expect(item).toHaveCSS("opacity", "0.4")
+    await expect(item).toHaveCSS("opacity", "0.45")
   }
 })
 
@@ -948,11 +936,14 @@ test("the pick and row menus read as docs/DESIGN.md says in zh-TW", async ({
   await page.mouse.click(xAt(plot, WINDOW, 105), y, { button: "right" })
   const rowMenu = page.locator("[data-row-menu]")
   await expect(rowMenu.locator("[data-menu]")).toHaveText([
+    "通道設定…",
     "檢視",
+    "套用此檢視至全部通道",
     "在此標 P",
     "在此標 S",
     "上移",
     "下移",
+    "進階地動與震度分析（新視窗）",
     "在連續記錄圖顯示",
     "在地圖上顯示",
     "移除此列",

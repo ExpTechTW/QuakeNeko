@@ -43,6 +43,8 @@ import {
   fitTrigger,
   FOCUS_MIN_KM,
   focusBounds,
+  locateStations,
+  magnitudeStations,
   shownStations,
   starPoints,
   stationBounds,
@@ -209,7 +211,20 @@ function placeStationCodes(
     el.style.lineHeight = "1"
     el.style.whiteSpace = "nowrap"
     const ink = OVERLAY_COLORS[theme]
-    el.style.color = feature.properties.shown ? ink.accent : ink.foreground
+    const status = feature.properties.status
+    el.style.color =
+      status === "anomaly"
+        ? ink.danger
+        : status === "mag"
+          ? ink.mag
+          : status === "used"
+            ? ink.accent
+            : ink.muted
+    if (status === "mag" || status === "anomaly") {
+      el.style.fontWeight = "600"
+    } else if (status === "unused") {
+      el.style.opacity = "0.7"
+    }
     el.style.textShadow = `0 0 2px ${ink.background}, 0 0 2px ${ink.background}, 0 1px 1px ${ink.background}`
     return new Marker({ element: el, anchor: "left", offset: [8, 0] })
       .setLngLat(feature.geometry.coordinates)
@@ -320,6 +335,7 @@ export function MapStage({
   const catalogItems = useSessionSelector((state) => state.catalog?.items)
   const autoItems = useSessionSelector((state) => state.autoEvents)
   const monitorCircles = useSessionSelector((state) => state.monitorCircles)
+  const stationQc = useSessionSelector((state) => state.stationQc)
   // During a replay the window follows the replay clock; bucket to whole
   // minutes so 1 Hz stats ticks do not re-render the map.
   const autoClock = useSessionSelector((state) => {
@@ -382,9 +398,18 @@ export function MapStage({
   const loadedId = event?.reference?.catalog_id ?? null
   const origin = event?.origin ?? null
   const reference = event?.reference ?? null
+  const locateUsed = useMemo(
+    () => locateStations(event, monitorCircles),
+    [event, monitorCircles]
+  )
+  const magUsed = useMemo(
+    () => magnitudeStations(event, monitorCircles),
+    [event, monitorCircles]
+  )
+  const hasActiveEvent = locateUsed.size > 0 || magUsed.size > 0
   const stationData = useMemo(
-    () => stationCollection(stations, shown),
-    [stations, shown]
+    () => stationCollection(stations, shown, magUsed, locateUsed, stationQc),
+    [stations, shown, magUsed, locateUsed, stationQc]
   )
   const catalogData = useMemo(
     () =>
@@ -939,6 +964,25 @@ export function MapStage({
                       <span className="text-muted-foreground"> {tip.name}</span>
                     ) : null}
                   </span>
+                  {stationQc[tip.code] ? (
+                    <span className="text-[11px] font-medium text-danger">
+                      {t("map.station_anomaly")}
+                      {" · "}
+                      {t(`qc.reason_${stationQc[tip.code]}`)}
+                    </span>
+                  ) : magUsed.has(tip.code) ? (
+                    <span className="text-[11px] font-medium text-live">
+                      {t("map.station_mag_used")}
+                    </span>
+                  ) : locateUsed.has(tip.code) ? (
+                    <span className="text-[11px] font-medium text-accent">
+                      {t("map.station_locate_used")}
+                    </span>
+                  ) : hasActiveEvent ? (
+                    <span className="text-[11px] text-muted-foreground">
+                      {t("map.station_unused")}
+                    </span>
+                  ) : null}
                   <span className="font-mono text-muted-foreground">
                     {tip.channels || t("map.no_channels")}
                   </span>
@@ -1013,8 +1057,31 @@ export function MapStage({
             {legendOpen ? (
               <div className="flex flex-col gap-1 rounded-[3px] border bg-popover/90 px-2 py-1.5 text-[11px] text-popover-foreground backdrop-blur-xs">
                 <span className="flex items-center gap-1.5">
+                  <span
+                    className="inline-block size-2.5 rounded-full ring-2 ring-live/50"
+                    style={{ backgroundColor: OVERLAY_COLORS[theme].mag }}
+                  />
+                  {t("map.legend_station_mag")}
+                </span>
+                <span className="flex items-center gap-1.5">
                   <span className="inline-block size-2 rounded-full bg-accent" />
-                  {t("map.legend_station")}
+                  {hasActiveEvent
+                    ? t("map.legend_station_used")
+                    : t("map.legend_station")}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="inline-block size-2 rounded-full opacity-65"
+                    style={{ backgroundColor: OVERLAY_COLORS[theme].unused }}
+                  />
+                  {t("map.legend_station_unused")}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span
+                    className="inline-block size-2.5 rounded-full ring-2 ring-danger/50"
+                    style={{ backgroundColor: OVERLAY_COLORS[theme].danger }}
+                  />
+                  {t("map.legend_station_anomaly")}
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="inline-block text-[11px] leading-none text-accent">

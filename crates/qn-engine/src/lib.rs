@@ -9,6 +9,7 @@ pub mod channel_analysis;
 mod event;
 mod frame;
 mod helicorder;
+mod history;
 mod monitor;
 pub mod pyramid;
 pub mod responses;
@@ -32,11 +33,11 @@ pub use channel_analysis::{
     analyze_channel_from_store,
 };
 pub use event::{
-    AutoOutcome, AutoSummary, ChannelFill, CmtView, EditResult, EventMagnitude, EventSession,
-    EventView, FocalPlaneView, MessageView, PickItem, PickMethod, ProgressRow, ProgressView,
-    Reference, RowState, RowUpdate, SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S, SavedState, Scope,
-    ScopeView, WindowData, WorkspaceEvent, classify_window, file_safe_id, nearest_station_channels,
-    origin_unreliable, settled_count, with_all_components,
+    AutoOutcome, AutoSummary, ChannelFill, CmtFitView, CmtView, EditResult, EventMagnitude,
+    EventSession, EventView, FocalPlaneView, MessageView, PickItem, PickMethod, ProgressRow,
+    ProgressView, Reference, RowState, RowUpdate, SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S, SavedState,
+    Scope, ScopeView, WindowData, WorkspaceEvent, classify_window, file_safe_id,
+    nearest_station_channels, origin_unreliable, settled_count, with_all_components,
 };
 pub use frame::{
     AxisTick, FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta,
@@ -44,6 +45,9 @@ pub use frame::{
     frame_viewport_id,
 };
 pub use helicorder::HelicorderSpec;
+pub use history::{
+    HistoryAttempt, HistoryFallbackSource, HistoryOutcome, HistoryReport, HistoryStationReport,
+};
 pub use monitor::{
     AUTO_EVENTS_KEEP_S, ArrivalCircleItem, AutoEventItem, AutoMagnitude, AutoOrigin,
     MONITOR_MIN_INTERVAL_S, MONITOR_MIN_STATIONS, MonitorCirclesView, MonitorInstrument,
@@ -57,9 +61,9 @@ pub use qn_report::Theme as ReportTheme;
 pub use responses::{
     RESPONSES_DB_FILENAME, ResponseEpochEntry, ResponseEpochSpan, ResponseImportStats,
     ResponseInventorySummary, ResponseLookup, ResponseStore, clear_responses,
-    delete_response_epoch, import_response_paths, init_responses_db, lookup_response,
-    parse_seed_resp, parse_seiscomp_xml, parse_stationxml_responses, query_responses,
-    responses_summary,
+    delete_response_epoch, has_response_at, import_response_paths, import_stationxml_str,
+    init_responses_db, lookup_response, parse_seed_resp, parse_seiscomp_xml,
+    parse_stationxml_responses, query_responses, responses_summary,
 };
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
 pub use spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO_WINDOW_S};
@@ -70,12 +74,15 @@ pub use viewport::{
 pub use workspace::{SAME_PICK_S, Workspace, WsEvent, WsPick};
 
 pub use service::{
-    AvailableServerStation, CatalogItem, CatalogView, ChannelLatency, DataSourceConfig, Engine,
-    EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle, EngineStopped,
-    HistoryFetchTarget, HistorySourceCatalog, HistorySourceQuery, HistoryView, Inspect, LinkPhase,
-    LinkStats, ManualClock, MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, SourceProtocol,
-    SourceStatusView, SourceTestResult, is_taiwan_stream, list_history_stations,
-    probe_history_region, taiwan_bhz, taiwan_fallback_streams, test_source_connection,
+    AvailableServerStation, CatalogItem, CatalogView, ChannelBufferInfo, ChannelDetailsReport,
+    ChannelEventInfo, ChannelEventPickInfo, ChannelLatency, ChannelQcIssue, ChannelResponseDetails,
+    ChannelSourceInfo, DataSourceConfig, Engine, EngineClock, EngineCommand, EngineConfig,
+    EngineEvent, EngineHandle, EngineStopped, HistoryFetchTarget, HistoryProgressView,
+    HistorySourceCatalog, HistorySourceQuery, HistoryView, Inspect, LinkPhase, LinkStats,
+    ManualClock, MseedLoadedView, SCOPE_VIEWPORT, SourceConfig, SourceProtocol, SourceStatusView,
+    SourceTestResult, StationQcIssue, fetch_fdsn_responses_for_channels, is_taiwan_stream,
+    list_history_stations, probe_history_region, taiwan_bhz, taiwan_fallback_streams,
+    test_source_connection,
 };
 pub use store::{
     ChannelStore, Coverage, CoverageSpan, FetchError, FetchLimits, FetchRequest, ViewerId,

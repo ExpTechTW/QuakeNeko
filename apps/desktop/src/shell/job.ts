@@ -111,3 +111,61 @@ export function stageHandover(
   }
   return { progress: { ...drawn, done: drawn.total }, until }
 }
+
+export interface HistoryProgressDisplay {
+  stageLabel: string
+  fraction: number | null
+  percent: number | null
+  done: number
+  total: number
+  etaLabel: string | null
+}
+
+/** Formats an estimated remaining duration in seconds into a short localized label. */
+export function formatEta(
+  etaS: number | null | undefined,
+  t: (key: string) => string
+): string | null {
+  if (typeof etaS !== "number" || !Number.isFinite(etaS) || etaS < 0) {
+    return null
+  }
+  const secs = Math.ceil(etaS)
+  if (secs <= 1) {
+    return t("history.eta_soon")
+  }
+  if (secs < 60) {
+    return fill(t("history.eta_seconds"), { s: String(secs) })
+  }
+  const m = Math.floor(secs / 60)
+  const s = secs % 60
+  return fill(t("history.eta_minutes"), { m: String(m), s: String(s) })
+}
+
+export function historyProgressDisplay(
+  progress:
+    | {
+        stage: string
+        done: number
+        total: number
+        eta_s: number | null
+      }
+    | null
+    | undefined,
+  t: (key: string) => string
+): HistoryProgressDisplay {
+  const stage = progress?.stage ?? "waveforms"
+  const stageLabel =
+    stage === "discovering"
+      ? t("history.stage_discovering")
+      : stage === "responses"
+        ? t("history.stage_responses")
+        : stage === "fallback"
+          ? t("history.stage_fallback")
+          : t("history.loading")
+  const done = progress?.done ?? 0
+  const total = progress?.total ?? 0
+  const fraction = jobFraction(done, total)
+  const percent = fraction !== null ? Math.round(fraction * 100) : null
+  const etaLabel = formatEta(progress?.eta_s ?? null, t)
+  return { stageLabel, fraction, percent, done, total, etaLabel }
+}

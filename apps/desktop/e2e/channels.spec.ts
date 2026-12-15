@@ -2,17 +2,15 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import type { Station } from "../src/engine/client.ts"
+import type { MockEngine, Station } from "../src/engine/client.ts"
 import {
   assertShellLayout,
   DEFAULT_ROWS,
-  heliChannel,
   openShell,
   pushStations,
   SHOTS,
   SIZES,
   THEMES,
-  topTab,
   viewportRows,
 } from "./helpers-shell.ts"
 
@@ -77,12 +75,51 @@ const station = (page: Page, id: string) =>
   page.locator(`[data-station="${id}"]`)
 const stationRow = (page: Page, id: string) =>
   station(page, id).locator("[data-station-row]")
+// The left panel opens on its 地圖 tab; 頻道 is the other tab on its bar.
+const leftTab = (page: Page, tab: "channels" | "map") =>
+  page.locator(`[data-left-panel] [data-tab=${tab}]`)
+
+async function showChannelsTab(page: Page) {
+  await leftTab(page, "channels").click()
+  await expect(leftTab(page, "channels")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect(page.locator("[data-panel=channels]")).toBeVisible()
+}
+
+/**
+ * Replaces the mock engine's `openHelicorderWindow` (a no-op) with one that
+ * records the NSLC each call asks for.
+ */
+async function recordHelicorderWindows(page: Page) {
+  await page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    if (!engine) {
+      return
+    }
+    const calls: string[] = []
+    ;(window as unknown as { __qnHeliWindows: string[] }).__qnHeliWindows =
+      calls
+    engine.openHelicorderWindow = (nslc?: string) => {
+      calls.push(nslc ?? "")
+      return Promise.resolve()
+    }
+  })
+}
+
+const helicorderWindows = (page: Page) =>
+  page.evaluate(
+    () =>
+      (window as unknown as { __qnHeliWindows?: string[] }).__qnHeliWindows ??
+      []
+  )
 
 async function openChannels(page: Page, locale: "en" | "zh-TW" = "en") {
   await openShell(page, { locale })
   await expect.poll(() => viewportRows(page)).toEqual(DEFAULT_ROWS)
   await pushStations(page, STATIONS)
-  await expect(page.locator("[data-panel=channels]")).toBeVisible()
+  await showChannelsTab(page)
 }
 
 test("the tree shows networks, stations and one line per instrument", async ({
@@ -164,9 +201,14 @@ test("a chip toggles its channel as a wave row", async ({ page }) => {
   await openChannels(page)
   const bhn = chip(page, "TW.NACB..BHN")
   await bhn.click()
+  // A new row joins its station's rows (Z N E order), not the end.
   await expect
     .poll(() => viewportRows(page))
-    .toEqual([...DEFAULT_ROWS, "TW.NACB..BHN"])
+    .toEqual(
+      DEFAULT_ROWS.flatMap((nslc) =>
+        nslc === "TW.NACB..BHZ" ? [nslc, "TW.NACB..BHN"] : [nslc]
+      )
+    )
   await expect(bhn).toHaveAttribute("aria-pressed", "true")
   await expect(bhn).toHaveAttribute(
     "aria-label",
@@ -183,7 +225,11 @@ test("a chip toggles its channel as a wave row", async ({ page }) => {
   await chip(page, "TW.NACB..BHZ").click()
   await expect
     .poll(() => viewportRows(page))
-    .toEqual([...withoutBhz, "TW.NACB.00.HHZ"])
+    .toEqual(
+      DEFAULT_ROWS.map((nslc) =>
+        nslc === "TW.NACB..BHZ" ? "TW.NACB.00.HHZ" : nslc
+      )
+    )
   await expect(dot).toHaveCount(1)
   await chip(page, "TW.NACB.00.HHZ").click()
   await expect.poll(() => viewportRows(page)).toEqual(withoutBhz)
@@ -242,6 +288,7 @@ test("the station menu adds, removes, and shows the station elsewhere", async ({
   page,
 }) => {
   await openChannels(page, "zh-TW")
+  await recordHelicorderWindows(page)
   const menu = page.locator("[data-station-menu]")
   const item = (id: string) => menu.locator(`[data-menu=${id}]`)
 
@@ -251,12 +298,18 @@ test("the station menu adds, removes, and shows the station elsewhere", async ({
   const labels = await menu
     .getByRole("menuitem")
     .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim()))
+  // TW.LONG has two instruments (BH, 10 HN): one analysis item per
+  // instrument. The harness has no live source, so the last item removes the
+  // station from the workspace instead of unsubscribing it.
   expect(labels).toEqual([
     "加入垂直分量",
     "加入三分量",
-    "全部移除",
+    "從波形列移除",
+    "進階地動與震度分析（BH）",
+    "進階地動與震度分析（10 HN）",
     "在連續記錄圖顯示",
     "在地圖上顯示",
+    "從工作區移除此測站",
   ])
   await expect(item("remove-all")).toHaveAttribute("data-disabled", "")
   await item("add-three").click()
@@ -275,30 +328,29 @@ test("the station menu adds, removes, and shows the station elsewhere", async ({
     .poll(() => viewportRows(page))
     .toEqual([...DEFAULT_ROWS, "TW.LONG..BHZ"])
 
-  // 在地圖上顯示 switches the top pane to the map; 在連續記錄圖顯示 back.
-  await stationRow(page, "IU.TATO").click({ button: "right" })
-  await item("map").click()
-  await expect(topTab(page, "map")).toHaveAttribute("aria-pressed", "true")
-  await expect(page.locator("[data-map] canvas")).toBeVisible()
-
+  // 在連續記錄圖顯示 opens a helicorder window on the station's (first)
+  // vertical; the main window keeps its 頻道 tab and has no helicorder.
   await stationRow(page, "TW.KMNB").click({ button: "right" })
   await item("helicorder").click()
-  await expect(topTab(page, "helicorder")).toHaveAttribute(
+  await expect(menu).toHaveCount(0)
+  await expect.poll(() => helicorderWindows(page)).toEqual(["TW.KMNB..BHZ"])
+  await stationRow(page, "TW.NACB").click({ button: "right" })
+  await item("helicorder").click()
+  await expect
+    .poll(() => helicorderWindows(page))
+    .toEqual(["TW.KMNB..BHZ", "TW.NACB..BHZ"])
+  await expect(leftTab(page, "channels")).toHaveAttribute(
     "aria-pressed",
     "true"
   )
-  await expect(page.locator("[data-heli]")).toBeVisible()
-  await expect.poll(() => heliChannel(page)).toBe("TW.KMNB..BHZ")
-})
-
-test("the station menu expands a folded top pane", async ({ page }) => {
-  await openChannels(page)
-  await page.locator("[data-top-collapse]").click()
   await expect(page.locator("[data-heli]")).toHaveCount(0)
-  await stationRow(page, "TW.NACB").click({ button: "right" })
-  await page.locator("[data-station-menu] [data-menu=helicorder]").click()
-  await expect(page.locator("[data-heli]")).toBeVisible()
-  await expect.poll(() => heliChannel(page)).toBe("TW.NACB..BHZ")
+
+  // 在地圖上顯示 switches the left panel to its map tab.
+  await stationRow(page, "IU.TATO").click({ button: "right" })
+  await item("map").click()
+  await expect(leftTab(page, "map")).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator("[data-panel=map] [data-map] canvas")).toBeVisible()
+  await expect(page.locator("[data-panel=channels]")).toHaveCount(0)
 })
 
 test("search matches NET.STA, the station name and channel codes", async ({
@@ -333,6 +385,7 @@ test("before the station list arrives the tab says why it is empty", async ({
   page,
 }) => {
   await openShell(page)
+  await showChannelsTab(page)
   await expect(page.locator("[data-panel=channels]")).toContainText(
     "No stations yet. Connect to a source or refresh stations."
   )
@@ -344,6 +397,7 @@ for (const size of SIZES) {
       mkdirSync(shots, { recursive: true })
       await openShell(page, { ...size, theme, locale: "zh-TW" })
       await pushStations(page, STATIONS)
+      await showChannelsTab(page)
       await stationRow(page, "TW.LONG").click()
       await expect(chip(page, "TW.LONG.10.HNZ")).toBeVisible()
       await assertShellLayout(page)

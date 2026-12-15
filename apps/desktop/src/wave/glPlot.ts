@@ -627,10 +627,48 @@ export class GlPlot implements PlotRenderer {
 
   /** Uploads a payload, or keeps the previous texture when the frame withholds it. */
   private syncSpectros(frame: Frame): void {
-    while (this.spectros.length > frame.rows.length) {
-      const index = this.spectros.length - 1
-      this.dropSpectro(index)
-      this.spectros.pop()
+    if (!frame.helicorder) {
+      // Match existing GPU textures by channel label so reordering rows never
+      // discards live textures when a follow-up frame withholds payloads.
+      const byLabel = new Map<string, SpectroSlot>()
+      for (const slot of this.spectros) {
+        if (!slot) {
+          continue
+        }
+        const prev = byLabel.get(slot.label)
+        if (prev && !this.gl.isContextLost()) {
+          this.gl.deleteTexture(prev.texture)
+        }
+        byLabel.set(slot.label, slot)
+      }
+      const next: (SpectroSlot | null)[] = Array.from(
+        { length: frame.rows.length },
+        () => null
+      )
+      for (let index = 0; index < frame.rows.length; index += 1) {
+        const row = frame.rows[index]
+        if (!row || row.mode !== "spectrogram") {
+          continue
+        }
+        const existing = byLabel.get(row.label)
+        if (existing) {
+          next[index] = existing
+          byLabel.delete(row.label)
+        }
+      }
+      if (!this.gl.isContextLost()) {
+        for (const unused of byLabel.values()) {
+          this.gl.deleteTexture(unused.texture)
+        }
+      }
+      this.spectros.length = 0
+      this.spectros.push(...next)
+    } else {
+      while (this.spectros.length > frame.rows.length) {
+        const index = this.spectros.length - 1
+        this.dropSpectro(index)
+        this.spectros.pop()
+      }
     }
     for (let index = 0; index < frame.rows.length; index += 1) {
       const row = frame.rows[index]

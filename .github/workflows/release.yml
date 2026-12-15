@@ -220,15 +220,42 @@ jobs:
           QN_SEMVER: ${{ needs.version.outputs.semver }}
         run: bash tool/release/version.sh --write
 
+      - name: Check macOS signing configuration
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HAS_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          HAS_CERT_PW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_APPLE_PW: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD != '' }}
+          HAS_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+        run: |
+          missing=()
+          [ "$HAS_CERT" = true ] || missing+=(APPLE_CERTIFICATE)
+          [ "$HAS_CERT_PW" = true ] || missing+=(APPLE_CERTIFICATE_PASSWORD)
+          [ "$HAS_APPLE_ID" = true ] || missing+=(APPLE_ID)
+          [ "$HAS_APPLE_PW" = true ] || missing+=(APPLE_APP_SPECIFIC_PASSWORD)
+          [ "$HAS_TEAM_ID" = true ] || missing+=(APPLE_TEAM_ID)
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "macOS Developer ID signing and Apple notarization enabled"
+          else
+            echo "::warning::macOS signing/notarization secrets missing (${missing[*]}) — building unsigned. Grant ExpTechTW org secret access to this repository or add them as repo secrets."
+          fi
+
       - name: Build & upload (tauri-action)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Tauri updater signing (add TAURI_SIGNING_PRIVATE_KEY_PASSWORD if key is encrypted,
-          # and APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY /
-          # APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID once Apple Developer signing is configured;
-          # do NOT pass empty APPLE_CERTIFICATE="" as Tauri 2.12+ attempts pkcs12 import on it).
+          # macOS signing / notarization (matches TREM-Lite; scripts/tauri.mjs strips empty vars so forks/unconfigured repos still build)
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Tauri updater signing
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
           releaseId: ${{ needs.version.outputs.release_id }}

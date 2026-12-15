@@ -1,7 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react"
 
 import type { Frame } from "@/engine/frame.ts"
-import { useWorkspace } from "@/state/provider.tsx"
+import { useFrameStore, useWorkspace } from "@/state/provider.tsx"
 import {
   Canvas2dPlot,
   createPlot,
@@ -56,11 +56,13 @@ export function WaveCanvas({
   /** Plot width in device pixels and in CSS pixels, measured together. */
   onWidth: (devicePx: number, cssPx: number) => void
 }) {
+  const frames = useFrameStore()
   const hardwareAcceleration = useWorkspace(
     (state) => state.prefs.hardwareAcceleration
   )
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const plotRef = useRef<PlotRenderer | null>(null)
+  const framesRef = useRef(frames)
   const frameRef = useRef(frame)
   const modeRef = useRef(mode)
   const paletteRef = useRef(spectroPalette)
@@ -75,6 +77,7 @@ export function WaveCanvas({
   const widthRef = useRef(0)
   const cssRef = useRef(0)
   const paintRef = useRef<() => void>(() => {})
+  framesRef.current = frames
   frameRef.current = frame
   modeRef.current = mode
   paletteRef.current = spectroPalette
@@ -148,6 +151,10 @@ export function WaveCanvas({
       if (syncedRef.current !== current) {
         drawing.sync(current)
         syncedRef.current = current
+        framesRef.current.markSynced(
+          modeRef.current === "helicorder" ? "heli" : "wave",
+          current
+        )
       }
       let drew = false
       if (modeRef.current === "helicorder") {

@@ -9,9 +9,25 @@
 
 use qn_core::traveltime::TravelTimeModel;
 use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Station, Trace};
+pub use qn_magnitude::MagnitudeDiagnostic;
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
 
 use crate::resp::RespSet;
+
+/// Filters out traces that failed basic waveform QC (per-channel or when all
+/// vertical channels on a station fail).
+fn qc_clean_traces(traces: &[Trace]) -> Vec<Trace> {
+    let bad_sta = crate::qc::scan_station_qc(traces);
+    let bad_ch = crate::qc::scan_channel_qc(traces);
+    if bad_sta.is_empty() && bad_ch.is_empty() {
+        return traces.to_vec();
+    }
+    traces
+        .iter()
+        .filter(|tr| !bad_sta.contains_key(&tr.nslc.station_id()) && !bad_ch.contains_key(&tr.nslc))
+        .cloned()
+        .collect()
+}
 
 /// The other events' hypocentres, for the measurement windows: each window
 /// ends 1 s before the next event (within two minutes) reaches the station.
@@ -32,6 +48,9 @@ pub fn other_hypocenters<'a>(
 /// `stations` carry coordinates and responses; `model` predicts the P and S
 /// windows (`None`: from the picks and a straight-ray 6 km/s model);
 /// `others` are the other located events' hypocentres.
+///
+/// Stations failing basic waveform QC are excluded automatically before
+/// measurement.
 pub fn magnitude_report(
     event: &Event,
     stations: &[Station],
@@ -40,10 +59,11 @@ pub fn magnitude_report(
     others: &[Hypocenter],
     cfg: &MagnitudeConfig,
 ) -> MagnitudeReport {
+    let clean = qc_clean_traces(traces);
     let input = MagnitudeInput {
         event,
         stations,
-        traces,
+        traces: &clean,
         travel_times: model,
         later_events: others,
     };
@@ -74,16 +94,39 @@ pub fn compute_magnitudes_with_cmt(
     cfg: &MagnitudeConfig,
     gf_store: Option<&GfStore>,
 ) -> (Vec<Magnitude>, Option<CmtSolution>) {
+    let (mags, _, cmt) =
+        compute_magnitudes_full(event, stations, traces, model, others, cfg, gf_store);
+    (mags, cmt)
+}
+
+/// Computes every configured magnitude, diagnostics for any magnitude that
+/// could not be determined, and optional CMT (`Mw*`), automatically excluding
+/// stations that fail basic waveform QC.
+pub fn compute_magnitudes_full(
+    event: &Event,
+    stations: &[Station],
+    traces: &[Trace],
+    model: Option<&dyn TravelTimeModel>,
+    others: &[Hypocenter],
+    cfg: &MagnitudeConfig,
+    gf_store: Option<&GfStore>,
+) -> (
+    Vec<Magnitude>,
+    Vec<MagnitudeDiagnostic>,
+    Option<CmtSolution>,
+) {
+    let clean = qc_clean_traces(traces);
     let input = MagnitudeInput {
         event,
         stations,
-        traces,
+        traces: &clean,
         travel_times: model,
         later_events: others,
     };
     let report = qn_magnitude::compute_report_with_cmt(&input, cfg, gf_store);
+    let diagnostics = report.diagnostics(cfg, gf_store.is_some(), !clean.is_empty());
     let cmt = report.cmt_solution();
-    (report.magnitudes(), cmt)
+    (report.magnitudes(), diagnostics, cmt)
 }
 
 /// Copies of `stations` with their RESP epochs attached.

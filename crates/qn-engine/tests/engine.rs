@@ -2138,14 +2138,17 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|Current|2.0E9|0.02|m/s|20.0|2020-01-01
                 endpoint: fdsn_a.url.clone(),
                 filter: String::new(),
                 channels: vec![tao1.clone()],
+                ..Default::default()
             },
             qn_engine::HistoryFetchTarget {
                 protocol: SourceProtocol::Fdsn,
                 endpoint: fdsn_b.url.clone(),
                 filter: String::new(),
                 channels: vec![nacb.clone()],
+                ..Default::default()
             },
         ],
+        fallback_sources: Vec::new(),
         fallback_stations: Vec::new(),
     })
     .unwrap();
@@ -2164,6 +2167,478 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|Current|2.0E9|0.02|m/s|20.0|2020-01-01
     assert!(
         ready_channels.contains(&tao1) && ready_channels.contains(&nacb),
         "expected both multi-source channels in history ready state, got {ready_channels:?}"
+    );
+    eng.shutdown();
+}
+
+const STATION_HEADER: &str = "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n";
+
+fn history_target(id: &str, url: &str, channels: Vec<Nslc>) -> qn_engine::HistoryFetchTarget {
+    qn_engine::HistoryFetchTarget {
+        id: id.into(),
+        name: format!("{id} (FDSN)"),
+        protocol: SourceProtocol::Fdsn,
+        endpoint: url.into(),
+        filter: String::new(),
+        channels,
+    }
+}
+
+fn history_fallback(id: &str, url: &str) -> qn_engine::HistoryFallbackSource {
+    qn_engine::HistoryFallbackSource {
+        id: id.into(),
+        name: format!("{id} (FDSN)"),
+        endpoint: url.into(),
+    }
+}
+
+/// The last finished (`ready` or `error`) history view.
+fn finished_history(eng: &qn_engine::EngineHandle) -> qn_engine::HistoryView {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::HistoryState(view)) =
+            eng.events().recv_timeout(Duration::from_millis(50))
+            && (view.state == "ready" || view.state == "error")
+        {
+            return view;
+        }
+    }
+    panic!("history fetch did not finish");
+}
+
+#[test]
+fn history_reports_missing_stations_and_falls_back_in_source_order() {
+    use qn_engine::HistoryOutcome;
+
+    let tao1 = Nslc::new("ET", "TAO1", "00", "SHZ");
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+    let now = 1_797_219_000.0_f64;
+    let t0 = now - 600.0;
+    let t1 = now - 300.0;
+    let mseed = common::encode_traces(&[
+        Trace::new(tao1.clone(), t0, 20.0, vec![5.0; 200]),
+        Trace::new(nacb.clone(), t0, 20.0, vec![7.0; 200]),
+    ]);
+
+    // Chosen for TW.NACB: every request fails with HTTP 500.
+    let broken = MockHttp::spawn(Arc::new(|_| HttpReply::text(500, "Internal error")));
+    // Chosen for TW.YULB: no data for anything.
+    let empty = MockHttp::spawn(Arc::new(|_| HttpReply::empty(204)));
+    // Chosen for ET.TAO1; lists TW.NACB too, but not TW.YULB.
+    let good = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("level=response") {
+            HttpReply::empty(204)
+        } else if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                &format!(
+                    "{STATION_HEADER}\
+ET|TAO1|00|SHZ|24.9293|121.3168|81|0|0|-90|AnyShake||||20|2020-01-01T00:00:00|\n\
+TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T00:00:00|\n"
+                ),
+            )
+        } else {
+            HttpReply::bytes(200, "application/vnd.fdsn.mseed", mseed.clone())
+        }
+    }));
+    // Refused at once: a transport failure.
+    let dead = "http://127.0.0.1:1";
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    eng.send(EngineCommand::FetchHistory {
+        fdsn_url: None,
+        protocol: None,
+        filter: None,
+        t0,
+        t1,
+        channels: Vec::new(),
+        targets: vec![
+            history_target("broken", &broken.url, vec![nacb.clone()]),
+            history_target("empty", &empty.url, vec![yulb.clone()]),
+            history_target("good", &good.url, vec![tao1.clone()]),
+        ],
+        // Page order. `broken` is also the chosen source of TW.NACB, so
+        // TW.NACB skips it; TW.YULB tries it first.
+        fallback_sources: vec![
+            history_fallback("broken", &broken.url),
+            history_fallback("dead", dead),
+            history_fallback("good", &good.url),
+        ],
+        fallback_stations: Vec::new(),
+    })
+    .unwrap();
+
+    let view = finished_history(&eng);
+    assert_eq!(view.state, "ready", "{:?}", view.error);
+    assert!(view.channels.contains(&tao1) && view.channels.contains(&nacb));
+    assert!(!view.channels.contains(&yulb));
+    let report = view.report.expect("a finished fetch carries its report");
+    assert_eq!(
+        (
+            report.requested,
+            report.loaded,
+            report.via_fallback,
+            report.missing
+        ),
+        (3, 2, 1, 1)
+    );
+    assert_eq!(report.stations.len(), 2, "ET.TAO1 came from its own source");
+
+    let nacb_report = &report.stations[0];
+    assert_eq!(nacb_report.station, nacb.station_id());
+    assert_eq!(nacb_report.loaded_from.as_deref(), Some("good (FDSN)"));
+    let steps: Vec<(&str, HistoryOutcome, Option<u16>)> = nacb_report
+        .attempts
+        .iter()
+        .map(|a| (a.source_id.as_str(), a.outcome, a.status))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("broken", HistoryOutcome::Http, Some(500)),
+            ("dead", HistoryOutcome::Transport, None),
+            ("good", HistoryOutcome::Ok, None),
+        ]
+    );
+    assert_eq!(nacb_report.attempts[0].detail, "Internal error");
+    assert_eq!(nacb_report.attempts[0].source_name, "broken (FDSN)");
+
+    let yulb_report = &report.stations[1];
+    assert_eq!(yulb_report.station, yulb.station_id());
+    assert_eq!(yulb_report.loaded_from, None);
+    let steps: Vec<(&str, HistoryOutcome, Option<u16>)> = yulb_report
+        .attempts
+        .iter()
+        .map(|a| (a.source_id.as_str(), a.outcome, a.status))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("empty", HistoryOutcome::NoData, Some(204)),
+            ("broken", HistoryOutcome::Http, Some(500)),
+            ("dead", HistoryOutcome::Transport, None),
+            ("good", HistoryOutcome::NoChannels, None),
+        ]
+    );
+
+    // Stations that already had data are not fetched again.
+    let all: Vec<common::HttpRequest> = [&good, &broken, &empty]
+        .iter()
+        .flat_map(|server| server.requests())
+        .collect();
+    let tao1_data = all
+        .iter()
+        .filter(|r| r.method == "POST" && r.body_text().contains("TAO1"))
+        .count();
+    assert_eq!(tao1_data, 1, "ET.TAO1 waveforms are asked for once");
+    assert!(
+        broken
+            .requests()
+            .iter()
+            .chain(empty.requests().iter())
+            .all(|r| !r.target.contains("TAO1") && !r.body_text().contains("TAO1")),
+        "no fallback source is asked for ET.TAO1"
+    );
+    eng.shutdown();
+}
+
+/// A station chosen from an unreachable source is fetched from EarthScope.
+/// Needs the network (EarthScope only), so it is ignored by default; run
+/// with `cargo test -p qn-engine --test engine earthscope -- --ignored`.
+#[test]
+#[ignore = "needs the network: EarthScope FDSN"]
+fn history_falls_back_to_earthscope_for_an_unreachable_source() {
+    use qn_core::time::from_ymdhms;
+    use qn_engine::HistoryOutcome;
+
+    let t0 = from_ymdhms(2026, 12, 14, 1, 0, 0.0);
+    let t1 = from_ymdhms(2026, 12, 14, 2, 0, 0.0);
+    let nacb = Nslc::new("TW", "NACB", "*", "*");
+    let mut cfg = test_config();
+    cfg.fdsn_timeout = Duration::from_secs(60);
+    let eng = Engine::spawn(cfg, clock(t1 + 86_400.0));
+    eng.send(EngineCommand::FetchHistory {
+        fdsn_url: None,
+        protocol: None,
+        filter: None,
+        t0,
+        t1,
+        channels: Vec::new(),
+        targets: vec![history_target("fake", "http://127.0.0.1:1", vec![nacb])],
+        fallback_sources: vec![
+            history_fallback("fake", "http://127.0.0.1:1"),
+            history_fallback("earthscope-tw-fdsn", qn_net::EARTHSCOPE_FDSN),
+        ],
+        fallback_stations: Vec::new(),
+    })
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let view = loop {
+        assert!(Instant::now() < deadline, "history fetch did not finish");
+        if let Ok(EngineEvent::HistoryState(view)) =
+            eng.events().recv_timeout(Duration::from_millis(200))
+            && (view.state == "ready" || view.state == "error")
+        {
+            break view;
+        }
+    };
+    let report = view.report.clone().expect("report");
+    println!("state={} channels={:?}", view.state, view.channels);
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    assert_eq!(view.state, "ready", "{:?}", view.error);
+    assert!(
+        view.channels
+            .iter()
+            .all(|n| n.net == "TW" && n.sta == "NACB")
+    );
+    assert_eq!(
+        (report.loaded, report.via_fallback, report.missing),
+        (1, 1, 0)
+    );
+    let steps: Vec<(&str, HistoryOutcome)> = report.stations[0]
+        .attempts
+        .iter()
+        .map(|a| (a.source_id.as_str(), a.outcome))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("fake", HistoryOutcome::Transport),
+            ("earthscope-tw-fdsn", HistoryOutcome::Ok),
+        ]
+    );
+    eng.shutdown();
+}
+
+#[test]
+fn history_error_carries_the_report_when_no_station_loads() {
+    let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+    let now = 1_797_219_000.0_f64;
+    let empty = MockHttp::spawn(Arc::new(|_| HttpReply::empty(204)));
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    eng.send(EngineCommand::FetchHistory {
+        fdsn_url: None,
+        protocol: None,
+        filter: None,
+        t0: now - 600.0,
+        t1: now - 300.0,
+        channels: Vec::new(),
+        targets: vec![history_target("empty", &empty.url, vec![yulb.clone()])],
+        fallback_sources: Vec::new(),
+        fallback_stations: Vec::new(),
+    })
+    .unwrap();
+
+    let view = finished_history(&eng);
+    assert_eq!(view.state, "error");
+    let report = view.report.expect("the error view carries the report");
+    assert_eq!((report.requested, report.loaded, report.missing), (1, 0, 1));
+    assert_eq!(report.stations[0].station, yulb.station_id());
+    assert_eq!(
+        report.stations[0].attempts[0].outcome,
+        qn_engine::HistoryOutcome::NoData
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["stations"][0]["attempts"][0]["outcome"], "no_data");
+    assert_eq!(json["stations"][0]["attempts"][0]["status"], 204);
+    eng.shutdown();
+}
+
+#[test]
+fn startup_subscribe_survives_async_seedlink_discovery_and_fetches_station_coords() {
+    const XML: &str = r#"<?xml version="1.0"?>
+<seedlink software="mock" organization="test">
+  <station name="NACB" network="TW">
+    <stream location="" seedname="BHZ" type="D"/>
+  </station>
+  <station name="YOJ" network="JP">
+    <stream location="" seedname="BHE" type="D"/>
+    <stream location="" seedname="BHN" type="D"/>
+    <stream location="" seedname="BHZ" type="D"/>
+  </station>
+  <station name="ISG" network="PS">
+    <stream location="" seedname="BHZ" type="D"/>
+  </station>
+</seedlink>"#;
+
+    let sl = MockSeedlink::spawn(Some(Ok(XML.into())), Vec::new());
+    let fdsn = MockHttp::spawn(Arc::new(|req| {
+        if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T00:00:00|\n\
+JP|YOJ||BHE|24.4672|123.0113|32|0|90|0|STS-2|1.0E9|8.0|m/s|20.0|1996-10-14T00:00:00|\n\
+JP|YOJ||BHN|24.4672|123.0113|32|0|0|0|STS-2|1.0E9|8.0|m/s|20.0|1996-10-14T00:00:00|\n\
+JP|YOJ||BHZ|24.4672|123.0113|32|0|0|-90|STS-2|1.0E9|8.0|m/s|20.0|1996-10-14T00:00:00|\n\
+PS|ISG||BHZ|24.3793|124.2347|27|0|0|-90|STS-1|1.0E9|0.02|m/s|20.0|2005-02-24T00:00:00|\n",
+            )
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+
+    let eng = Engine::spawn(test_config(), clock(1_800_000_000.0));
+    let events = eng.events();
+    let src = DataSourceConfig {
+        id: "exptech-studio".into(),
+        name: "ExpTech Studio".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        endpoint: sl.addr.clone(),
+        fdsn: fdsn.url.clone(),
+        discover_taiwan: false,
+        filter: "TW.*.*.BH?".into(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: true,
+        streams: Vec::new(),
+    };
+    let yoj_z = Nslc::new("JP", "YOJ", "", "BHZ");
+    let isg_z = Nslc::new("PS", "ISG", "", "BHZ");
+    let ghost = Nslc::new("XX", "OFFLINE", "", "BHZ");
+
+    // Simulate app startup: ConnectSources followed immediately by persisted
+    // Subscribe while INFO STREAMS discovery is still pending.
+    eng.send(EngineCommand::ConnectSources(vec![src.clone()]))
+        .unwrap();
+    eng.send(EngineCommand::Subscribe(vec![
+        yoj_z.clone(),
+        isg_z.clone(),
+        ghost.clone(),
+    ]))
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let sub = eng.inspect().unwrap().subscribed;
+            sub.contains(&Nslc::new("TW", "NACB", "", "BHZ"))
+                && sub.contains(&yoj_z)
+                && sub.contains(&isg_z)
+                && !sub.contains(&ghost)
+        }),
+        "expected persisted advertised channels to survive discovery without attaching non-advertised streams; got {:?}",
+        eng.inspect().unwrap().subscribed
+    );
+
+    let got_coords = recv_matching(&events, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            EngineEvent::StationsUpdated { stations }
+                if stations.iter().any(|s| s.id == yoj_z.station_id() && (s.lat - 24.4672).abs() < 1e-3)
+                    && stations.iter().any(|s| s.id == isg_z.station_id() && (s.lat - 24.3793).abs() < 1e-3)
+        )
+    });
+    assert!(
+        got_coords.is_some(),
+        "StationsUpdated must include finite coordinates for persisted JP.YOJ and PS.ISG"
+    );
+
+    // Unsubscribing removes it from extra_subscribed so a subsequent reconnect does not bring it back.
+    eng.send(EngineCommand::Unsubscribe(vec![isg_z.clone()]))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        !eng.inspect().unwrap().subscribed.contains(&isg_z)
+    }));
+    let sl2 = MockSeedlink::spawn(Some(Ok(XML.into())), Vec::new());
+    let mut src2 = src;
+    src2.endpoint = sl2.addr.clone();
+    eng.send(EngineCommand::ReconnectSources(vec![src2]))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        let sub = eng.inspect().unwrap().subscribed;
+        sub.contains(&Nslc::new("TW", "NACB", "", "BHZ"))
+            && sub.contains(&yoj_z)
+            && !sub.contains(&isg_z)
+    }));
+
+    eng.shutdown();
+}
+
+#[test]
+fn viewport_stations_receive_global_catalog_coordinates_even_when_unsubscribed() {
+    let cat = qn_net::GlobalStationCatalog::parse_tsv(
+        "#net\tsta\tlat\tlon\telev\tname\tactive\tend\n\
+JP\tYOJ\t24.4672\t123.0113\t32\tYonagunijima Island\t1\t\n\
+HK\tHKPS\t22.2776\t114.1415\t196.3\tPo Shan, Hong Kong\t1\t\n",
+    );
+    qn_net::set_global_catalog(Arc::new(cat));
+
+    let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+    let yoj = Nslc::new("JP", "YOJ", "", "BHZ");
+    let hkps = Nslc::new("HK", "HKPS", "", "BHZ");
+
+    let sl = MockSeedlink::spawn(None, Vec::new());
+    let fdsn = MockHttp::spawn(Arc::new(|req| {
+        if req.target.contains("/fdsnws/station/") {
+            HttpReply::text(
+                200,
+                "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T00:00:00|\n",
+            )
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+
+    let eng = Engine::spawn(test_config(), clock(1_800_000_000.0));
+    let events = eng.events();
+    eng.send(EngineCommand::ConnectSources(vec![DataSourceConfig {
+        id: "exptech".into(),
+        name: "ExpTech".into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        endpoint: sl.addr.clone(),
+        fdsn: fdsn.url.clone(),
+        discover_taiwan: false,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: true,
+        streams: vec![nacb.clone()],
+    }]))
+    .unwrap();
+
+    // Viewport shows persisted rows (JP.YOJ, HK.HKPS) that are not in `subscribed`.
+    eng.send(EngineCommand::SetViewport(ViewportSpec {
+        id: "main".into(),
+        rows: vec![
+            RowSpec {
+                nslc: nacb.clone(),
+                kind: RowKind::Wave,
+                spectro_window_s: None,
+            },
+            RowSpec {
+                nslc: yoj.clone(),
+                kind: RowKind::Wave,
+                spectro_window_s: None,
+            },
+            RowSpec {
+                nslc: hkps.clone(),
+                kind: RowKind::Wave,
+                spectro_window_s: None,
+            },
+        ],
+        window: TimeWindow::Live { span_s: 600.0 },
+        px_width: 800.0,
+        display: DisplayOptions::default(),
+    }))
+    .unwrap();
+
+    let got_vp_coords = recv_matching(&events, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            EngineEvent::StationsUpdated { stations }
+                if stations.iter().any(|s| s.id == yoj.station_id() && (s.lat - 24.4672).abs() < 1e-3)
+                    && stations.iter().any(|s| s.id == hkps.station_id() && (s.lat - 22.2776).abs() < 1e-3)
+        )
+    });
+    assert!(
+        got_vp_coords.is_some(),
+        "StationsUpdated must resolve global-catalog coordinates for visible viewport stations"
     );
     eng.shutdown();
 }

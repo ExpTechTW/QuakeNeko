@@ -5,6 +5,7 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type { EventView } from "@/engine/client.ts"
 import { fixed, preferredMagnitude } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
+import { historyProgressDisplay } from "@/shell/job.ts"
 import { clockMs, sMinusP } from "@/state/readout.ts"
 import {
   useActions,
@@ -94,7 +95,17 @@ export function StatusBar() {
       ) : (
         <span data-ui="label" className="shrink-0">
           {history?.state === "loading"
-            ? t("history.loading")
+            ? (() => {
+                const info = historyProgressDisplay(history.progress, t)
+                const parts = [info.stageLabel]
+                if (info.percent !== null) {
+                  parts.push(`${info.percent}%`)
+                }
+                if (info.etaLabel) {
+                  parts.push(info.etaLabel)
+                }
+                return parts.join(" · ")
+              })()
             : history?.state === "ready"
               ? fill(t("history.loaded_summary"), {
                   channels: String(history.channels.length),

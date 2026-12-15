@@ -321,8 +321,8 @@ impl<'de> VariantAccess<'de> for NanDe<'_> {
 mod tests {
     use super::*;
     use qn_core::{
-        Arrival, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase, Pick, PickSource, Polarity,
-        StationId, StationMagnitude,
+        Arrival, Detection, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase, Pick, PickSource,
+        Polarity, SilentStation, StationId, StationMagnitude,
     };
 
     fn sample() -> Event {
@@ -396,6 +396,7 @@ mod tests {
             }],
             cmt: None,
             comment: "test \"quoted\" ünïcode".into(),
+            detection: None,
         }
     }
 
@@ -442,6 +443,54 @@ mod tests {
         let two = events_to_json(&[e.clone(), Event::default()]).unwrap();
         assert_eq!(events_from_json(&two).unwrap().len(), 2);
         assert!(event_from_json(&two).is_err());
+    }
+
+    /// The likelihood's verdict (LLR, magnitude estimate, silent stations)
+    /// round-trips, a NaN LLR as null; files written before it (no
+    /// `detection`) read back with none, and an event without one writes no
+    /// such field.
+    #[test]
+    fn detection_round_trips_and_old_files_parse() {
+        let mut e = sample();
+        e.detection = Some(Detection {
+            llr: 12.345_678,
+            magnitude: Some(3.21),
+            silent: vec![
+                SilentStation {
+                    station: "TW.NACB".into(),
+                    pdet: 0.97,
+                },
+                SilentStation {
+                    station: "IU.TATO".into(),
+                    pdet: 0.031,
+                },
+            ],
+        });
+        let text = event_to_json(&e).unwrap();
+        assert!(text.contains("\"llr\": 12.345678"));
+        assert!(text.contains("\"station\": \"TW.NACB\""));
+        let back = event_from_json(&text).unwrap();
+        assert_eq!(back.detection, e.detection);
+        same(&e, &back);
+        // Without magnitude or silent stations, those fields are left out.
+        e.detection = Some(Detection {
+            llr: f64::NAN,
+            magnitude: None,
+            silent: Vec::new(),
+        });
+        let text = event_to_json(&e).unwrap();
+        assert!(text.contains("\"llr\": null"));
+        assert!(!text.contains("\"silent\"") && !text.contains("\"magnitude\": null"));
+        let d = event_from_json(&text).unwrap().detection.unwrap();
+        assert!(d.llr.is_nan() && d.magnitude.is_none() && d.silent.is_empty());
+        // An old file: no detection.
+        e.detection = None;
+        let text = event_to_json(&e).unwrap();
+        assert!(!text.contains("detection"));
+        let mut v: Value = serde_json::from_str(&text).unwrap();
+        assert!(v["events"][0].get("detection").is_none());
+        v["events"][0]["comment"] = Value::String("written before the likelihood".into());
+        assert_eq!(event_from_json(&v.to_string()).unwrap().detection, None);
     }
 
     #[test]

@@ -9,6 +9,9 @@
 //! times. The node explaining the most probability-weighted arrivals —
 //! each pick's probability discounted by its misfit, half at the tolerance's
 //! edge, and only the best pick per station and phase — is the candidate.
+//! With [`AssocConfig::site_radius_km`] set, co-located stations are one
+//! site: the best pick per site and phase votes, and the station minima
+//! count sites.
 //!
 //! Candidates are taken best first, not in time order: every eligible seed
 //! is searched once (in parallel), the best-scoring candidate is offered to
@@ -74,6 +77,16 @@ pub struct AssocConfig {
     pub min_sta: usize,
     /// Picks below this probability neither seed nor vote. Default 0.5.
     pub min_prob: f64,
+    /// Stations closer than this horizontally, km (and within
+    /// [`Self::site_elev_m`] in elevation), are one site
+    /// ([`crate::stations::site_groups`]): per node a site votes once per
+    /// phase (its best vote) and counts once toward `min_p` and `min_sta`.
+    /// 0 (the default, gdms-eq's grid): every station is its own site. The
+    /// automatic pipeline sets [`crate::stations::SITE_RADIUS_KM`].
+    pub site_radius_km: f64,
+    /// Largest elevation difference within one site, m. Default 100
+    /// ([`crate::stations::SITE_ELEV_M`]).
+    pub site_elev_m: f64,
 }
 
 impl Default for AssocConfig {
@@ -95,6 +108,8 @@ impl Default for AssocConfig {
             min_picks: 6,
             min_sta: 4,
             min_prob: 0.5,
+            site_radius_km: 0.0,
+            site_elev_m: crate::stations::SITE_ELEV_M,
         }
     }
 }
@@ -129,6 +144,8 @@ impl AssocConfig {
             min_picks: cnt(self.min_picks, d.min_picks),
             min_sta: cnt(self.min_sta, d.min_sta),
             min_prob: pos(self.min_prob, d.min_prob),
+            site_radius_km: pos(self.site_radius_km, d.site_radius_km),
+            site_elev_m: pos(self.site_elev_m, d.site_elev_m),
         }
     }
 
@@ -236,16 +253,26 @@ pub struct AssocGrid {
     tt_s: Vec<f32>,
     /// Per station: ascending node indices whose P travel time is ≤ `cfg.seed_reach`.
     reachable: Vec<Vec<u32>>,
+    /// Per station: its site, the lowest station index of its site
+    /// ([`AssocConfig::site_radius_km`]; itself when sites are off).
+    site: Vec<usize>,
 }
 
 /// The most node × station entries a grid may hold.
 pub const MAX_GRID_ENTRIES: usize = 200_000_000;
 
+/// The 1-D travel-time table's reach, km (gdms-eq `NewTable(900, …)`).
+/// A node farther than this from a station has no time to it (the table
+/// would clamp to its last column): the station's picks cannot match it.
+pub const TABLE_MAX_KM: f64 = 900.0;
+
 impl AssocGrid {
     /// Tabulates P and S times from every node to every station: `model`
-    /// through a table to 900 km and the last depth + 5 km (1 km × 0.5 km
-    /// spacing, gdms-eq `NewTable(900, 1, maxZ, 0.5)`), replaced by
+    /// through a table to [`TABLE_MAX_KM`] and the last depth + 5 km (1 km ×
+    /// 0.5 km spacing, gdms-eq `NewTable(900, 1, maxZ, 0.5)`), replaced by
     /// `tables` where a station has its own 3-D table covering the node.
+    /// Beyond the table (and without a 3-D time) the time is infinite: the
+    /// node neither seeds from nor matches that station.
     ///
     /// Errors on an unusable grid (inverted box, non-finite depths, too many
     /// nodes × stations) or station coordinates.
@@ -307,7 +334,7 @@ impl AssocGrid {
             lat += cfg.step;
         }
         let max_z = cfg.depths.last().copied().unwrap_or(0.0) + 5.0;
-        let tab = model.table(900.0, 1.0, max_z.max(1.0), 0.5)?;
+        let tab = model.table(TABLE_MAX_KM, 1.0, max_z.max(1.0), 0.5)?;
         let n_sta = stations.len();
         let n_z = cfg.depths.len();
         let mut tt_p = vec![0f32; nodes.len() * n_sta];
@@ -335,8 +362,16 @@ impl AssocGrid {
                                 None => (None, None),
                             };
                             let z = z0 + s.elev_km;
-                            cp[off] = p3.unwrap_or_else(|| tab.lookup(Phase::P, d, z)) as f32;
-                            cs[off] = s3.unwrap_or_else(|| tab.lookup(Phase::S, d, z)) as f32;
+                            let far = d > TABLE_MAX_KM;
+                            let one_d = |phase| {
+                                if far {
+                                    f64::INFINITY
+                                } else {
+                                    tab.lookup(phase, d, z)
+                                }
+                            };
+                            cp[off] = p3.unwrap_or_else(|| one_d(Phase::P)) as f32;
+                            cs[off] = s3.unwrap_or_else(|| one_d(Phase::S)) as f32;
                         }
                     }
                 });
@@ -354,6 +389,11 @@ impl AssocGrid {
                 v
             })
             .collect();
+        let positions: Vec<(f64, f64, f64)> = stations
+            .iter()
+            .map(|s| (s.lat, s.lon, s.elev_km * 1000.0))
+            .collect();
+        let site = crate::stations::site_groups(&positions, cfg.site_radius_km, cfg.site_elev_m);
         Ok(Self {
             cfg,
             nodes,
@@ -361,7 +401,14 @@ impl AssocGrid {
             tt_p,
             tt_s,
             reachable,
+            site,
         })
+    }
+
+    /// Each station's site: the lowest station index of its site (itself
+    /// when [`AssocConfig::site_radius_km`] is 0 or it has no neighbour).
+    pub fn sites(&self) -> &[usize] {
+        &self.site
     }
 
     /// The number of grid nodes.
@@ -471,6 +518,7 @@ impl AssocGrid {
     }
 
     /// The free picks that could share an origin with the seed, searched.
+    /// Stations are counted by site.
     fn try_seed(
         &self,
         picks: &[AssocPick],
@@ -493,12 +541,13 @@ impl AssocGrid {
                 continue;
             }
             sc.cand.push(k);
-            if sc.seen_any[p.sta] != sc.mark {
-                sc.seen_any[p.sta] = sc.mark;
+            let site = self.site[p.sta];
+            if sc.seen_any[site] != sc.mark {
+                sc.seen_any[site] = sc.mark;
                 all_stations += 1;
             }
-            if p.phase == Phase::P && sc.seen_p[p.sta] != sc.mark {
-                sc.seen_p[p.sta] = sc.mark;
+            if p.phase == Phase::P && sc.seen_p[site] != sc.mark {
+                sc.seen_p[site] = sc.mark;
                 p_stations += 1;
             }
         }
@@ -509,6 +558,9 @@ impl AssocGrid {
     }
 
     /// Scans the grid for the seed and returns the best-supported candidate.
+    /// Votes and station counts are per site (the best vote of a site's
+    /// stations per phase); the candidate keeps the closest pick of every
+    /// station and phase.
     fn search(&self, picks: &[AssocPick], si: usize, sc: &mut Scratch) -> Option<Candidate> {
         let cfg = &self.cfg;
         let seed = picks[si];
@@ -525,8 +577,10 @@ impl AssocGrid {
         sc.touch.clear();
         for &ci in &sc.cand {
             let p = picks[ci];
+            let site = self.site[p.sta];
             let fp = FlatPick {
                 sta: p.sta,
+                site,
                 t: p.t,
                 prob: p.prob,
             };
@@ -534,12 +588,12 @@ impl AssocGrid {
                 Phase::P => sc.cand_p.push(fp),
                 Phase::S => {
                     sc.cand_s.push(fp);
-                    if sc.stamp[p.sta] != sm {
-                        sc.stamp[p.sta] = sm;
-                        sc.bs[p.sta] = p.prob;
-                        sc.touch.push(p.sta);
+                    if sc.stamp[site] != sm {
+                        sc.stamp[site] = sm;
+                        sc.bs[site] = p.prob;
+                        sc.touch.push(site);
                     } else {
-                        sc.bs[p.sta] = go_max(sc.bs[p.sta], p.prob);
+                        sc.bs[site] = go_max(sc.bs[site], p.prob);
                     }
                 }
             }
@@ -565,14 +619,14 @@ impl AssocGrid {
                 if tt > max_tt || r > tol_p {
                     continue;
                 }
-                if sc.stamp[fp.sta] != mark {
-                    sc.stamp[fp.sta] = mark;
-                    sc.bp[fp.sta] = 0.0;
-                    sc.bs[fp.sta] = 0.0;
-                    sc.touch.push(fp.sta);
+                if sc.stamp[fp.site] != mark {
+                    sc.stamp[fp.site] = mark;
+                    sc.bp[fp.site] = 0.0;
+                    sc.bs[fp.site] = 0.0;
+                    sc.touch.push(fp.site);
                 }
                 let v = fp.prob * (1.0 - r * half_inv_tol_p);
-                sc.bp[fp.sta] = go_max(sc.bp[fp.sta], v);
+                sc.bp[fp.site] = go_max(sc.bp[fp.site], v);
             }
             if b_score >= 0.0 {
                 let p_score: f64 = sc.touch.iter().map(|&s| sc.bp[s]).sum();
@@ -587,14 +641,14 @@ impl AssocGrid {
                 if tt > max_tt || r > tol_s {
                     continue;
                 }
-                if sc.stamp[fp.sta] != mark {
-                    sc.stamp[fp.sta] = mark;
-                    sc.bp[fp.sta] = 0.0;
-                    sc.bs[fp.sta] = 0.0;
-                    sc.touch.push(fp.sta);
+                if sc.stamp[fp.site] != mark {
+                    sc.stamp[fp.site] = mark;
+                    sc.bp[fp.site] = 0.0;
+                    sc.bs[fp.site] = 0.0;
+                    sc.touch.push(fp.site);
                 }
                 let v = fp.prob * (1.0 - r * half_inv_tol_s);
-                sc.bs[fp.sta] = go_max(sc.bs[fp.sta], v);
+                sc.bs[fp.site] = go_max(sc.bs[fp.site], v);
             }
             let (mut score, mut np, mut ns) = (0.0, 0, 0);
             for &s in &sc.touch {
@@ -655,7 +709,10 @@ fn go_max(a: f64, b: f64) -> f64 {
 
 #[derive(Clone, Copy)]
 struct FlatPick {
+    /// The station (its travel times).
     sta: usize,
+    /// Its site (where it votes).
+    site: usize,
     t: f64,
     prob: f64,
 }
@@ -1001,6 +1058,121 @@ mod tests {
         // no stations: a grid that associates nothing
         let g = AssocGrid::new(&m, &[], &small_cfg(), None).unwrap();
         assert!(g.run(&[], |_| None).unwrap().is_empty());
+    }
+
+    /// A station farther than the table's 900 km from a node has no time
+    /// to it (the table would clamp to its 900 km column, so its picks
+    /// would match a node any distance away): the node neither seeds from
+    /// nor matches that station. Nearer nodes keep the table's times.
+    #[test]
+    fn nodes_beyond_the_table_have_no_time_to_a_station() {
+        let m = model();
+        let mut sts = net();
+        // 830–1000 km north of the grid.
+        sts.push(AssocStation {
+            code: "FAR".into(),
+            lat: 32.0,
+            lon: 121.0,
+            elev_km: 0.0,
+        });
+        let g = AssocGrid::new(&m, &sts, &small_cfg(), None).unwrap();
+        let (mut beyond, mut within) = (0, 0);
+        for (ni, n) in g.nodes.iter().enumerate() {
+            let d = dist_km(n.lat, n.lon, 32.0, 121.0);
+            let (tp, ts) = g.travel_times(ni, 6).unwrap();
+            if d > TABLE_MAX_KM {
+                beyond += 1;
+                assert!(tp.is_infinite() && ts.is_infinite(), "{n:?} {d}");
+            } else {
+                within += 1;
+                let want = m.travel(Phase::P, d, n.z, 0.0).time;
+                assert!((f64::from(tp) - want).abs() < 0.5, "{n:?} {d} {tp} {want}");
+                assert!(ts > tp);
+            }
+        }
+        assert!(beyond > 0 && within > 0);
+        assert!(g.reachable[6].is_empty());
+        // An event in the grid's south: its picks at the six near stations
+        // and a P at FAR at the time its table would clamp to make one
+        // candidate, without FAR's pick.
+        let mut picks = event_picks(&m, &sts[..6], 23.2, 121.2, 10.0, 100.0);
+        let clamped = 100.0 + m.travel(Phase::P, TABLE_MAX_KM, 10.0, 0.0).time;
+        picks.push(AssocPick {
+            sta: 6,
+            phase: Phase::P,
+            t: clamped,
+            prob: 0.9,
+        });
+        picks.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let got = g.run(&picks, |c| Some((c.picks.clone(), vec![]))).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].picks.len(), 12);
+        assert!(got[0].picks.iter().all(|&i| picks[i].sta != 6));
+    }
+
+    /// With sites on, a station 0.2 km from another is the same site: a
+    /// node counts the pair once toward `min_sta`, `min_p` and the phase
+    /// count, and takes the pair's best vote once per phase; the candidate
+    /// still keeps both stations' picks. Off (gdms-eq's default) they
+    /// count twice.
+    #[test]
+    fn co_located_stations_vote_and_count_once() {
+        let m = model();
+        let mut sts: Vec<AssocStation> = net()[..2].to_vec();
+        sts.push(AssocStation {
+            code: "S0b".into(),
+            lat: 23.5018,
+            lon: 121.0,
+            elev_km: 0.0,
+        });
+        let sorted = |mut v: Vec<AssocPick>| {
+            v.sort_by(|a, b| a.t.total_cmp(&b.t));
+            v
+        };
+        let take = |c: &Candidate| Some((c.picks.clone(), vec![]));
+        let cfg = AssocConfig {
+            min_p: 3,
+            min_picks: 6,
+            min_sta: 3,
+            ..small_cfg()
+        };
+        let on_cfg = AssocConfig {
+            site_radius_km: 1.0,
+            ..cfg.clone()
+        };
+        let picks = sorted(event_picks(&m, &sts, 23.7, 121.2, 10.0, 100.0));
+        let off = AssocGrid::new(&m, &sts, &cfg, None).unwrap();
+        assert_eq!(off.sites(), &[0, 1, 2]);
+        assert_eq!(off.run(&picks, take).unwrap().len(), 1);
+        let on = AssocGrid::new(&m, &sts, &on_cfg, None).unwrap();
+        assert_eq!(on.sites(), &[0, 1, 0]);
+        assert!(on.run(&picks, take).unwrap().is_empty(), "two sites");
+        // With a third site the event is found; the pair votes once.
+        sts.push(net()[2].clone());
+        let picks = sorted(event_picks(&m, &sts, 23.7, 121.2, 10.0, 100.0));
+        let off = AssocGrid::new(&m, &sts, &cfg, None).unwrap();
+        let on = AssocGrid::new(&m, &sts, &on_cfg, None).unwrap();
+        let (a, b) = (
+            on.run(&picks, take).unwrap(),
+            off.run(&picks, take).unwrap(),
+        );
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(a[0].picks.len(), 8, "every station's P and S");
+        assert!(a[0].score <= 3.0 * 2.0 * 0.9 + 1e-9, "{}", a[0].score);
+        assert!(
+            a[0].score < b[0].score - 1.0,
+            "{} {}",
+            a[0].score,
+            b[0].score
+        );
+        // `effective` keeps 0 (off) and fills a NaN radius with it.
+        assert_eq!(AssocConfig::default().site_radius_km, 0.0);
+        let nan = AssocConfig {
+            site_radius_km: f64::NAN,
+            ..AssocConfig::default()
+        };
+        assert_eq!(nan.effective().site_radius_km, 0.0);
+        assert_eq!(on_cfg.effective().site_radius_km, 1.0);
     }
 
     #[test]

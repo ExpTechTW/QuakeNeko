@@ -1178,7 +1178,10 @@ fn event_20261108_1350_through_engine_commands() {
     assert!((21.0..=26.5).contains(&lat), "lat {lat}");
     assert!((119.0..=123.0).contains(&lon), "lon {lon}");
     assert!(origin.erh_km.is_some() && origin.erz_km.is_some());
-    assert!(origin.n_stations >= 5);
+    // Four stations since the SNR gate (docs/ASSOCIATION.md): NACB's only P
+    // (p 0.63) has a 1–8 Hz SNR of 1.5 and is no longer picked; the other
+    // five stations' picks are as before, and the location keeps four.
+    assert!(origin.n_stations >= 4);
     assert!(!origin.unreliable);
     let json = serde_json::to_string(&located).unwrap();
     assert!(!json.contains("NaN"));

@@ -99,6 +99,11 @@ pub struct Pick {
     pub source: PickSource,
     /// Model probability for ML picks (0–1).
     pub probability: Option<f32>,
+    /// Signal-to-noise ratio the automatic picker measured at the pick
+    /// (PhaseNet: 1–8 Hz RMS of the 3 s after over the 9.5 s before; STA/LTA:
+    /// its own onset SNR). `None` for manual picks, which are never gated on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr: Option<f32>,
 }
 
 /// Uncertainty bounds (s) for HYPO71 weight codes 0, 1, 2, 3; beyond the last is 4.
@@ -116,6 +121,7 @@ impl Pick {
             onset: Onset::Impulsive,
             source: PickSource::Manual,
             probability: None,
+            snr: None,
         }
     }
 
@@ -207,7 +213,23 @@ mod tests {
         p.source = PickSource::Ml("PhaseNet ETHZ".into());
         p.probability = Some(0.9);
         let s = serde_json::to_string(&p).unwrap();
+        assert!(!s.contains("snr"), "no SNR, no field: {s}");
         let q: Pick = serde_json::from_str(&s).unwrap();
         assert_eq!(p, q);
+        p.snr = Some(3.5);
+        let s = serde_json::to_string(&p).unwrap();
+        let q: Pick = serde_json::from_str(&s).unwrap();
+        assert_eq!(q.snr, Some(3.5));
+        assert_eq!(p, q);
+    }
+
+    #[test]
+    fn pick_json_without_snr_still_parses() {
+        let old = r#"{"nslc":{"net":"TW","sta":"NACB","loc":"","cha":"HHZ"},"phase":"P",
+            "time":1.5,"uncertainty":0.05,"weight":0,"polarity":"Unknown",
+            "onset":"Impulsive","source":"Manual","probability":null}"#;
+        let p: Pick = serde_json::from_str(old).unwrap();
+        assert_eq!(p.snr, None);
+        assert_eq!(p.time, 1.5);
     }
 }

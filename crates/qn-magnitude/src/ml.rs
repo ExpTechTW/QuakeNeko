@@ -215,6 +215,9 @@ pub fn measure_ml_one(
             .ok_or_else(|| format!("wave: {}{name} missing", instr.band()))?;
         cuts.push((cut(&c.trace, read_from, sig_to), c.response.clone()));
     }
+    if cuts.iter().any(|(_, r)| r.is_none()) {
+        return Err("no RESP epoch".into());
+    }
     let segments = cuts
         .iter()
         .map(|(t, _)| finite_runs(&t.data))
@@ -228,9 +231,6 @@ pub fn measure_ml_one(
         .any(|(t, _)| t.start > noise_from + 1e-6 || t.end_exclusive() < sig_to - 1e-6)
     {
         return Err("record does not cover noise and signal windows".into());
-    }
-    if cuts.iter().any(|(_, r)| r.is_none()) {
-        return Err("no RESP epoch".into());
     }
     let wa_cfg = WoodAnderson {
         gain: cfg.wa_gain,

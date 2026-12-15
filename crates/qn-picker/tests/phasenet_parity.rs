@@ -54,9 +54,11 @@ fn model_matches_onnxruntime() {
 fn compare_curves(sta: &str, setting: &str) {
     let (tc, meta) = station(sta);
     let set = &meta["settings"][setting];
+    // SeisBench's classify ran at gdms-eq's thresholds (0.3 / 0.3) with no
+    // gate: compare the same settings.
     let cfg = PhaseNetConfig {
         high_pass_hz: set["high_pass_hz"].as_f64().expect("hp"),
-        ..Default::default()
+        ..gdms_eq_picking()
     };
     let net = PhaseNet::from_onnx_bytes(model_bytes(), cfg).expect("model");
     let out = net.run(&tc).expect("run");
@@ -92,7 +94,7 @@ fn compare_curves(sta: &str, setting: &str) {
 
     // Picks: every SeisBench classify pick away from the record ends has a
     // Rust pick of the same phase within PICK_TOL_S, and vice versa.
-    let edge = net.config().edge_s;
+    let edge = 2.0;
     let (t0, t1) = (tc.z.start + edge, tc.z.end() - edge);
     let want: Vec<(Phase, f64, f64)> = set["picks"]
         .as_array()

@@ -53,6 +53,18 @@ pub fn phasenet() -> &'static PhaseNet {
     })
 }
 
+/// gdms-eq's picking: thresholds 0.3 / 0.3, no SNR gate, no S-near-P rule
+/// (what the SeisBench `classify` fixtures were made with).
+pub fn gdms_eq_picking() -> PhaseNetConfig {
+    PhaseNetConfig {
+        p_threshold: 0.3,
+        s_threshold: 0.3,
+        min_snr: 0.0,
+        s_near_p_s: 0.0,
+        ..PhaseNetConfig::default()
+    }
+}
+
 /// SplitMix64 with a Box–Muller normal: reproducible noise without a crate.
 pub struct Rng(u64);
 

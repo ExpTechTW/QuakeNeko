@@ -12,10 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
     DataSourceConfig, DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig,
-    EngineEvent, EngineHandle, ExportFormat, HelicorderSpec, HistoryFetchTarget,
-    HistorySourceCatalog, HistorySourceQuery, LinkPhase, MonitorSettings, PickMethod, RowKind,
-    RowSpec, SourceConfig, SourceProtocol, SourceTestResult, TimeWindow, ViewportSpec,
-    decode_frame, list_history_stations as engine_list_history_stations,
+    EngineEvent, EngineHandle, ExportFormat, HelicorderSpec, HistoryFallbackSource,
+    HistoryFetchTarget, HistorySourceCatalog, HistorySourceQuery, LinkPhase, MonitorSettings,
+    PickMethod, RowKind, RowSpec, SourceConfig, SourceProtocol, SourceTestResult, TimeWindow,
+    ViewportSpec, decode_frame, list_history_stations as engine_list_history_stations,
     probe_history_region as engine_probe_history_region, taiwan_bhz, test_source_connection,
     validate_replay,
 };
@@ -97,6 +97,7 @@ struct Shell {
     monitor_circles_notice: Mutex<Option<Value>>,
     mseed_notice: Mutex<Option<Value>>,
     history_notice: Mutex<Option<Value>>,
+    qc_notice: Mutex<Option<Value>>,
     received: AtomicU64,
     drawn: AtomicU64,
     forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -306,6 +307,11 @@ fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "type": "history",
             "history": history,
         })),
+        EngineEvent::StationQc { stations, channels } => Some(json!({
+            "type": "station_qc",
+            "issues": stations,
+            "channels": channels,
+        })),
     }
 }
 
@@ -396,6 +402,7 @@ fn publish_notice(shell: &Shell, notice: Value) {
         Some("monitor_circles") => *lock(&shell.monitor_circles_notice) = Some(notice.clone()),
         Some("mseed_loaded") => *lock(&shell.mseed_notice) = Some(notice.clone()),
         Some("history") => *lock(&shell.history_notice) = Some(notice.clone()),
+        Some("station_qc") => *lock(&shell.qc_notice) = Some(notice.clone()),
         _ => {}
     }
     // An alert is said once: a page that subscribes later must not raise it again.
@@ -554,6 +561,7 @@ impl Shell {
             monitor_circles_notice: Mutex::new(None),
             mseed_notice: Mutex::new(None),
             history_notice: Mutex::new(None),
+            qc_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -692,7 +700,44 @@ impl Shell {
     ) -> Result<qn_engine::ChannelAnalysisReport, String> {
         let parsed =
             qn_core::Nslc::parse(&nslc).ok_or_else(|| format!("invalid channel code {nslc:?}"))?;
-        self.engine.analyze_channel(parsed, t0, t1, calibration)
+        let report = self
+            .engine
+            .analyze_channel(parsed.clone(), t0, t1, calibration)?;
+        // In Auto mode, if any present component lacks a local response, try fetching
+        // FDSN `level=response` StationXML from active FDSN sources (off the actor thread)
+        // and cache it in SQLite before re-running analysis once.
+        if calibration == qn_engine::CalibrationMode::Auto && !report.calibrated {
+            let missing: Vec<qn_core::Nslc> = report
+                .components
+                .iter()
+                .filter(|c| matches!(c.status.as_str(), "missing" | "out_of_range"))
+                .filter_map(|c| qn_core::Nslc::parse(&c.nslc))
+                .collect();
+            if !missing.is_empty() {
+                let endpoints = self.engine.active_fdsn_endpoints();
+                let fetched = qn_engine::fetch_fdsn_responses_for_channels(
+                    &endpoints,
+                    &missing,
+                    report.start_epoch,
+                    report.end_epoch,
+                );
+                if fetched > 0 {
+                    return self.engine.analyze_channel(parsed, t0, t1, calibration);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn inspect_channel(
+        &self,
+        nslc: String,
+        t0: Option<f64>,
+        t1: Option<f64>,
+    ) -> Result<qn_engine::ChannelDetailsReport, String> {
+        let parsed =
+            qn_core::Nslc::parse(&nslc).ok_or_else(|| format!("invalid channel code {nslc:?}"))?;
+        self.engine.inspect_channel(parsed, t0, t1)
     }
 
     pub(crate) fn render_report_png(
@@ -737,6 +782,7 @@ impl Shell {
         t0: f64,
         t1: f64,
         targets: Vec<HistoryFetchTarget>,
+        fallback_sources: Vec<HistoryFallbackSource>,
         fallback_stations: Vec<qn_core::Station>,
     ) -> Result<(), String> {
         self.send(EngineCommand::FetchHistory {
@@ -747,6 +793,7 @@ impl Shell {
             t1,
             channels: Vec::new(),
             targets,
+            fallback_sources,
             fallback_stations,
         })
     }
@@ -2041,6 +2088,16 @@ impl ShellHub {
             .map(|d| d.join(qn_engine::RESPONSES_DB_FILENAME))
     }
 
+    fn refresh_responses_all(&self, clear_missing: bool) {
+        let _ = self
+            .live
+            .send(EngineCommand::RefreshResponses { clear_missing });
+        let shells: Vec<Arc<Shell>> = lock(&self.files).values().cloned().collect();
+        for shell in shells {
+            let _ = shell.send(EngineCommand::RefreshResponses { clear_missing });
+        }
+    }
+
     fn register_analysis(&self, caller_label: &str) -> Result<(String, String), String> {
         let owner = self.owner_for(caller_label);
         let _ = self.shell_for(&owner)?;
@@ -2145,10 +2202,20 @@ impl ShellHub {
         t0: f64,
         t1: f64,
         targets: Vec<HistoryFetchTarget>,
+        fallback_sources: Vec<HistoryFallbackSource>,
     ) -> Result<(), String> {
         let shell = self.shell_for(label)?;
         let fallback = self.live.stations_snapshot();
-        shell.fetch_history(fdsn_url, protocol, filter, t0, t1, targets, fallback)
+        shell.fetch_history(
+            fdsn_url,
+            protocol,
+            filter,
+            t0,
+            t1,
+            targets,
+            fallback_sources,
+            fallback,
+        )
     }
 
     fn shutdown_all(&self) {
@@ -2719,6 +2786,20 @@ async fn analyze_channel(
 }
 
 #[tauri::command]
+async fn inspect_channel(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    nslc: String,
+    t0: Option<f64>,
+    t1: Option<f64>,
+) -> Result<qn_engine::ChannelDetailsReport, String> {
+    let shell = hub.shell_for(window.label())?;
+    tauri::async_runtime::spawn_blocking(move || shell.inspect_channel(nslc, t0, t1))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 fn open_responses_dir(hub: tauri::State<'_, Arc<ShellHub>>) -> Result<(), String> {
     let dir = hub.responses_storage_dir()?;
     std::fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
@@ -2748,9 +2829,13 @@ async fn import_response_files(
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
     let db_path = hub.responses_db_path()?;
     let srcs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    tauri::async_runtime::spawn_blocking(move || qn_engine::import_response_paths(&db_path, &srcs))
-        .await
-        .map_err(|err| err.to_string())?
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        qn_engine::import_response_paths(&db_path, &srcs)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    hub.refresh_responses_all(false);
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -2758,7 +2843,7 @@ async fn pick_and_import_response_files(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
     let db_path = hub.responses_db_path()?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let picked = rfd::FileDialog::new()
             .set_title("Import Response Files (RESP / SeisComP XML / StationXML)")
             .pick_files();
@@ -2771,7 +2856,11 @@ async fn pick_and_import_response_files(
         qn_engine::import_response_paths(&db_path, &paths).map(Some)
     })
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())??;
+    if result.is_some() {
+        hub.refresh_responses_all(false);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -2779,7 +2868,7 @@ async fn pick_and_import_response_folders(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
     let db_path = hub.responses_db_path()?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let picked = rfd::FileDialog::new()
             .set_title("Import Response Folders (RESP / SeisComP XML / StationXML)")
             .pick_folders();
@@ -2792,7 +2881,11 @@ async fn pick_and_import_response_folders(
         qn_engine::import_response_paths(&db_path, &paths).map(Some)
     })
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())??;
+    if result.is_some() {
+        hub.refresh_responses_all(false);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -2816,24 +2909,31 @@ async fn query_responses(
 
 #[tauri::command]
 async fn delete_response_epoch(
+    hub: tauri::State<'_, Arc<ShellHub>>,
     net: String,
     sta: String,
     loc: String,
     cha: String,
     start_ms: i64,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let summary = tauri::async_runtime::spawn_blocking(move || {
         qn_engine::delete_response_epoch(&net, &sta, &loc, &cha, start_ms)
     })
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())??;
+    hub.refresh_responses_all(true);
+    Ok(summary)
 }
 
 #[tauri::command]
-async fn clear_responses() -> Result<qn_engine::ResponseInventorySummary, String> {
-    tauri::async_runtime::spawn_blocking(qn_engine::clear_responses)
+async fn clear_responses(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    let summary = tauri::async_runtime::spawn_blocking(qn_engine::clear_responses)
         .await
-        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())??;
+    hub.refresh_responses_all(true);
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -2854,6 +2954,10 @@ async fn open_history_window(
 
 #[derive(Deserialize)]
 struct HistoryTargetInput {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     protocol: SourceProtocol,
     endpoint: String,
@@ -2877,6 +2981,8 @@ fn parse_history_targets(
             parsed.push(n);
         }
         out.push(HistoryFetchTarget {
+            id: item.id,
+            name: item.name,
             protocol: item.protocol,
             endpoint: item.endpoint,
             filter: item.filter,
@@ -2969,6 +3075,7 @@ fn fetch_history(
     protocol: Option<SourceProtocol>,
     filter: Option<String>,
     targets: Option<Vec<HistoryTargetInput>>,
+    fallbacks: Option<Vec<HistoryFallbackSource>>,
 ) -> Result<(), String> {
     let parsed_targets = parse_history_targets(targets)?;
     hub.fetch_history(
@@ -2979,6 +3086,7 @@ fn fetch_history(
         t0,
         t1,
         parsed_targets,
+        fallbacks.unwrap_or_default(),
     )
 }
 
@@ -2991,6 +3099,16 @@ async fn pick_mseed_files(
 ) -> Result<usize, String> {
     let (tx, rx) = mpsc::channel::<Option<Vec<PathBuf>>>();
     app.run_on_main_thread(move || {
+        // On macOS, `rfd` calls deprecated `NSOpenPanel.setAllowedFileTypes:` with every
+        // filter extension flattened together, which can disable/gray out `.csv` or custom
+        // seismological files (`.mseed`, `.sac`, etc.) when mixed with unregistered extensions.
+        // Leave macOS unfiltered (same as `pick_and_import_response_files`), while keeping
+        // convenient format filters on Windows and Linux.
+        #[cfg(target_os = "macos")]
+        let picked = rfd::FileDialog::new()
+            .set_title("Open Seismic Waveform")
+            .pick_files();
+        #[cfg(not(target_os = "macos"))]
         let picked = rfd::FileDialog::new()
             .set_title("Open Seismic Waveform")
             .add_filter(
@@ -3007,6 +3125,7 @@ async fn pick_mseed_files(
                 "ASCII / TXT / CSV",
                 &["txt", "csv", "tsv", "asc", "ascii", "dat"],
             )
+            .add_filter("All Files", &["*"])
             .pick_files();
         let _ = tx.send(picked);
     })
@@ -3199,6 +3318,7 @@ fn retained_notices(shell: &Shell) -> Vec<Value> {
         lock(&shell.monitor_circles_notice).clone(),
         lock(&shell.mseed_notice).clone(),
         lock(&shell.history_notice).clone(),
+        lock(&shell.qc_notice).clone(),
         lock(&shell.problem_notice).clone(),
         lock(&shell.event_notice).clone(),
     ]
@@ -3568,6 +3688,7 @@ pub fn run() {
             open_helicorder_window,
             open_analysis_window,
             analyze_channel,
+            inspect_channel,
             open_responses_dir,
             get_responses_summary,
             import_response_files,
@@ -3725,6 +3846,7 @@ mod tests {
             monitor_circles_notice: Mutex::new(None),
             mseed_notice: Mutex::new(None),
             history_notice: Mutex::new(None),
+            qc_notice: Mutex::new(None),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -4187,11 +4309,16 @@ mod tests {
                     residual: Some(0.12),
                     radius_km: 64.7,
                 }],
+                magnitude_stations: vec!["TW.YULB".into()],
             })),
         )
         .expect("circles notice");
         assert_eq!(circles["type"], "monitor_circles");
         assert_eq!(circles["circles"]["event_id"], "20261213055907");
+        assert_eq!(
+            circles["circles"]["magnitude_stations"],
+            serde_json::json!(["TW.YULB"])
+        );
         assert_eq!(circles["circles"]["circles"][0]["radius_km"], 64.7);
         publish_notice(&shell, circles.clone());
         assert_eq!(lock(&shell.monitor_circles_notice).as_ref(), Some(&circles));

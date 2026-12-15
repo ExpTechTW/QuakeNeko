@@ -1,6 +1,7 @@
 import { ContextMenu } from "@base-ui/react/context-menu"
 
 import type { Station } from "@/engine/client.ts"
+import { removeSavedSubscriptions } from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   useActions,
@@ -80,6 +81,7 @@ export function StationMenuItems({
     void engine
       .unsubscribeChannels(nslcs)
       .then(() => {
+        removeSavedSubscriptions(nslcs)
         if (shownToDrop.length > 0) {
           actions.removeRows(shownToDrop)
         }

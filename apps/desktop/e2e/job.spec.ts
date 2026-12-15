@@ -6,6 +6,7 @@ import {
   assertWaveLayout,
   BHZ,
   buildFrame,
+  eventItem,
   eventView,
   fixedWindow,
   openWave,
@@ -105,6 +106,21 @@ async function fraction(page: Page): Promise<number> {
   return fill.width / track.width
 }
 
+/** Opens a sub-tab of the right column's 事件 tab. */
+async function subTab(page: Page, tab: "picks" | "events") {
+  const panel = page.locator("[data-event-panel]")
+  const right = panel.locator("[data-right-tab=event]")
+  if ((await right.getAttribute("aria-pressed")) !== "true") {
+    await right.click()
+  }
+  await expect(right).toHaveAttribute("aria-pressed", "true")
+  const button = panel.locator(`[data-event-subtab=${tab}]`)
+  if ((await button.getAttribute("aria-selected")) !== "true") {
+    await button.click()
+  }
+  await expect(button).toHaveAttribute("aria-selected", "true")
+}
+
 async function rowsHeight(page: Page): Promise<number> {
   return page.locator("[data-wave-rows]").evaluate((el) => el.clientHeight)
 }
@@ -179,16 +195,22 @@ test("Cancel sends cancel_job", async ({ page }) => {
 test("a running job locks pick edits and leaves time navigation alone", async ({
   page,
 }) => {
-  await openWave(page, { query: "&fixed&span=120" })
+  // Picks are edited in the manual window only.
+  await openWave(page, {
+    query: "&fixed&span=120",
+    manual: { t0: 0, t1: 120 },
+  })
   await pushFrame(page, buildFrame({ t0: 0, t1: 120, rows: BHZ }))
   const picks = [pick("TW.NACB..BHZ", "P", 30, { polarity: "up", weight: 1 })]
-  await pushEvent(page, eventView({ picks }))
+  // A second workspace event, so the 事件 tab's 清單 sub-tab shows.
+  const events = [eventItem("e2", 2)]
+  await pushEvent(page, eventView({ picks, events }))
   await expect(page.locator("[data-pick=P]")).toHaveCount(1)
   const p = page.locator("[data-pick-tool=P]")
   const s = page.locator("[data-pick-tool=S]")
   await expect(p).toBeEnabled()
 
-  await pushEvent(page, { ...running("picking", 5, 8), picks })
+  await pushEvent(page, { ...running("picking", 5, 8, { events }), picks })
   await expect(p).toBeDisabled()
   await expect(s).toBeDisabled()
   await expect(p.locator("xpath=../..")).toHaveAttribute(
@@ -203,17 +225,45 @@ test("a running job locks pick edits and leaves time navigation alone", async ({
     BHZ.length
   )
   await allDimmed(page)
-  // Every event action waits, except a new event: it cancels the job.
+  // Every event action waits, except a new event: it cancels the job. The
+  // actions sit in the 事件 tab: undo/redo on 挑選, the event steps and New
+  // on 清單, the rest in the event menu.
   const actions = page.locator(
     "[data-event-panel] [data-action]:not([data-action=new-event])"
   )
-  expect(await actions.count()).toBeGreaterThan(2)
-  for (const action of await actions.all()) {
-    await expect(action).toBeDisabled()
+  let waiting = 0
+  for (const tab of ["picks", "events"] as const) {
+    await subTab(page, tab)
+    waiting += await actions.count()
+    for (const action of await actions.all()) {
+      await expect(action).toBeDisabled()
+    }
   }
+  expect(waiting).toBeGreaterThan(2)
   await expect(
     page.locator("[data-event-panel] [data-action=new-event]")
   ).toBeEnabled()
+  await page.locator("[data-event-panel] [data-event-menu]").click()
+  const eventMenu = page.locator("[data-event-menu-popup]")
+  await expect(eventMenu).toBeVisible()
+  for (const item of [
+    "save",
+    "export",
+    "recompute-magnitude",
+    "remove-keep",
+    "remove-all",
+    "clear-workspace",
+  ]) {
+    await expect(eventMenu.locator(`[data-menu=${item}]`)).toHaveAttribute(
+      "data-disabled",
+      ""
+    )
+  }
+  await expect(eventMenu.locator("[data-menu=new]")).not.toHaveAttribute(
+    "data-disabled"
+  )
+  await page.keyboard.press("Escape")
+  await expect(eventMenu).toHaveCount(0)
 
   const window = { t0: 0, t1: 120 }
   const plot = await plotBox(page)
@@ -311,7 +361,12 @@ test("a running job locks pick edits and leaves time navigation alone", async ({
 test("the result shows for a moment, the bar collapses, and the message stays in the event panel", async ({
   page,
 }) => {
-  await openWave(page)
+  // The live window's 事件 tab only shows an opened event; the manual
+  // window's always shows the event, message banner included.
+  await openWave(page, {
+    query: "&fixed&span=120",
+    manual: { t0: 0, t1: 120 },
+  })
   await pushEvent(page, running("magnitudes", 1, 2))
   await expect(page.locator("[data-job-stage]")).toHaveText(
     "Computing magnitudes"
@@ -330,6 +385,9 @@ test("the result shows for a moment, the bar collapses, and the message stays in
   await page.waitForTimeout(2000)
   await expect(message).toBeVisible()
   await expect(page.locator("[data-job-bar]")).toHaveCount(0, { timeout: 4000 })
+  await expect(
+    page.locator("[data-event-panel] [data-right-tab=event]")
+  ).toHaveAttribute("aria-pressed", "true")
   await expect(
     page.locator("[data-event-panel] [data-event-message='event.cancelled']")
   ).toHaveText("Cancelled. Picks and the origin are unchanged.")
@@ -762,5 +820,5 @@ test("job bar screenshots in zh-TW", async ({ page }) => {
   )
   await barSettled(page)
   await page.screenshot({ path: `${shots}/message-zh-dark.png` })
-  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 300 })
+  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 600 })
 })

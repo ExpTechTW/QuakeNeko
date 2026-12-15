@@ -34,6 +34,9 @@ const recorded = decodeFrame(
 const NOW = recorded.now
 // The clock keeps running while a test does; no test here takes a minute.
 const SLACK = 60
+// The live window opens on 10 minutes (DEFAULT_LIVE_SPAN_S); ◀ ▶ pan by 20%.
+const LIVE = 600
+const STEP = LIVE / 5
 
 /** Waits until the engine is asked for a different window, and returns it. */
 async function nextWindow(page: Page, previous: TimeWindow | undefined) {
@@ -91,30 +94,30 @@ test("◀ and ▶ pan by 20%, ▶ waits while live, and a pan stops at now", asy
 
   await back.click()
   const a = await waitFixed(page)
-  expect(a.t1 - a.t0).toBeCloseTo(300, 6)
-  expect(a.t1 - (NOW - 60)).toBeGreaterThanOrEqual(0)
-  expect(a.t1 - (NOW - 60)).toBeLessThan(SLACK)
+  expect(a.t1 - a.t0).toBeCloseTo(LIVE, 6)
+  expect(a.t1 - (NOW - STEP)).toBeGreaterThanOrEqual(0)
+  expect(a.t1 - (NOW - STEP)).toBeLessThan(SLACK)
   await expect(page.locator("[data-live]")).toHaveCount(0)
   await expect(page.locator("[data-go-live]")).toHaveText("Back to live")
   await expect(forward).toBeEnabled()
 
   await back.click()
   const b = (await nextWindow(page, a)) as typeof a
-  expect(b.t0 - a.t0).toBeCloseTo(-60, 6)
-  expect(b.t1 - a.t1).toBeCloseTo(-60, 6)
+  expect(b.t0 - a.t0).toBeCloseTo(-STEP, 6)
+  expect(b.t1 - a.t1).toBeCloseTo(-STEP, 6)
 
   await forward.click()
   const c = (await nextWindow(page, b)) as typeof a
   expect(c.t0).toBeCloseTo(a.t0, 6)
   await forward.click()
   const d = (await nextWindow(page, c)) as typeof a
-  expect(d.t1 - c.t1).toBeCloseTo(60, 6)
+  expect(d.t1 - c.t1).toBeCloseTo(STEP, 6)
 
   // d ends where now was a moment ago: one more step would end in the future.
   await forward.click()
   const e = (await nextWindow(page, d)) as typeof a
   expect(e.kind).toBe("fixed")
-  expect(e.t1 - e.t0).toBeCloseTo(300, 6)
+  expect(e.t1 - e.t0).toBeCloseTo(LIVE, 6)
   expect(e.t1 - d.t1).toBeGreaterThan(0)
   expect(e.t1 - d.t1).toBeLessThan(30)
 
@@ -122,7 +125,7 @@ test("◀ and ▶ pan by 20%, ▶ waits while live, and a pan stops at now", asy
   await page.locator(PLOT).hover()
   await page.keyboard.press("ArrowLeft")
   const f = (await nextWindow(page, e)) as typeof a
-  expect(f.t0 - e.t0).toBeCloseTo(-60, 6)
+  expect(f.t0 - e.t0).toBeCloseTo(-STEP, 6)
   await page.keyboard.press("ArrowRight")
   const g = (await nextWindow(page, f)) as typeof a
   expect(g.t0).toBeCloseTo(e.t0, 6)
@@ -133,7 +136,7 @@ test("the span menu lists the presets; − and + step by two", async ({
 }) => {
   await openWave(page)
   const span = page.locator("[data-span]")
-  await expect(span).toHaveText("5 min")
+  await expect(span).toHaveText("10 min")
   await expect(span).toHaveAttribute("title", "Time span")
   await span.click()
   await expect(
@@ -150,7 +153,7 @@ test("the span menu lists the presets; − and + step by two", async ({
     "2 h",
     "6 h",
   ])
-  await expect(page.locator("[data-span-preset='300']")).toHaveAttribute(
+  await expect(page.locator("[data-span-preset='600']")).toHaveAttribute(
     "aria-checked",
     "true"
   )
@@ -255,12 +258,12 @@ test("⟲ and Backspace step back through the window history", async ({
   await waitLive(page, 60)
   await expect(page.locator("[data-live]")).toBeVisible()
   await page.keyboard.press("Backspace")
-  await waitLive(page, 300)
+  await waitLive(page, LIVE)
   await expect(history).toBeDisabled()
   // Nothing left: another Backspace changes nothing.
   await page.keyboard.press("Backspace")
   await page.waitForTimeout(200)
-  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 300 })
+  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: LIVE })
 })
 
 test("回到即時 and End follow now again; Backspace returns to the fixed window", async ({
@@ -280,14 +283,14 @@ test("回到即時 and End follow now again; Backspace returns to the fixed wind
   await expect(goLive).toHaveText("回到即時")
   await expect(goLive).toHaveAttribute("title", "回到即時（End）")
   await goLive.click()
-  await waitLive(page, 300)
+  await waitLive(page, LIVE)
   await expect(page.locator("[data-live]")).toHaveText("即時")
   await page.keyboard.press("Backspace")
   expect(await waitFixed(page)).toEqual(fixed)
 
   await page.locator(PLOT).hover()
   await page.keyboard.press("End")
-  await waitLive(page, 300)
+  await waitLive(page, LIVE)
   await page.keyboard.press("Backspace")
   expect(await waitFixed(page)).toEqual(fixed)
 })
@@ -302,14 +305,14 @@ test("the history keeps the last 50 windows", async ({ page }) => {
   }
   await expect
     .poll(async () => (await fixedWindow(page)).t0 - first.t0)
-    .toBeCloseTo(-54 * 60, 4)
+    .toBeCloseTo(-54 * STEP, 4)
   for (let i = 0; i < 50; i += 1) {
     await page.keyboard.press("Backspace")
   }
   await expect(page.locator("[data-history-back]")).toBeDisabled()
   await expect
     .poll(async () => (await fixedWindow(page)).t0 - first.t0)
-    .toBeCloseTo(-4 * 60, 4)
+    .toBeCloseTo(-4 * STEP, 4)
 })
 
 test("a left drag box-zooms to the band, either direction", async ({
@@ -440,8 +443,10 @@ test("a box zoom over the live edge never ends in the future", async ({
   )
   const zoomed = await waitFixed(page)
   expect(zoomed.t1).toBeLessThan(NOW - 120 + SLACK)
-  expect(zoomed.t1 - zoomed.t0).toBeGreaterThan(150 - (300 / plot.width) * 3)
-  expect(zoomed.t1 - zoomed.t0).toBeLessThan(150 + (300 / plot.width) * 3)
+  expect(zoomed.t1 - zoomed.t0).toBeGreaterThan(
+    LIVE / 2 - (LIVE / plot.width) * 3
+  )
+  expect(zoomed.t1 - zoomed.t0).toBeLessThan(LIVE / 2 + (LIVE / plot.width) * 3)
 })
 
 test("⌥-drag pans freely and is clamped to now on release", async ({
@@ -454,7 +459,7 @@ test("⌥-drag pans freely and is clamped to now on release", async ({
   const y = await rowMidY(page, 4)
   const from = Math.round(plot.x + plot.width * 0.8)
   const to = Math.round(plot.x + plot.width * 0.2)
-  const shift = ((from - to) / plot.width) * 300
+  const shift = ((from - to) / plot.width) * LIVE
 
   await page.keyboard.down("Alt")
   await page.mouse.move(from, y)
@@ -471,10 +476,10 @@ test("⌥-drag pans freely and is clamped to now on release", async ({
   await page.keyboard.up("Alt")
   await expect
     .poll(async () => (await fixedWindow(page)).t1 - start.t1)
-    .toBeLessThan(60 + 30)
+    .toBeLessThan(STEP + 30)
   const released = await fixedWindow(page)
-  expect(released.t1 - start.t1).toBeGreaterThanOrEqual(60)
-  expect(released.t1 - released.t0).toBeCloseTo(300, 6)
+  expect(released.t1 - start.t1).toBeGreaterThanOrEqual(STEP)
+  expect(released.t1 - released.t0).toBeCloseTo(LIVE, 6)
   expect(await selectedRows(page)).toEqual([])
 })
 
@@ -533,7 +538,7 @@ test("a live window only pans into the past", async ({ page }) => {
   const right = plot.x + plot.width * 0.8
   await drag(page, { x: right, y }, { x: left, y }, { hold: "Alt" })
   await page.waitForTimeout(200)
-  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 300 })
+  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: LIVE })
   await expect(page.locator("[data-live]")).toBeVisible()
 
   await drag(page, { x: left, y }, { x: right, y }, { hold: "Alt" })
@@ -584,17 +589,20 @@ test("a live window ignores a wheel toward the future", async ({ page }) => {
   await page.mouse.move(plot.x + plot.width / 2, await rowMidY(page, 2))
   await page.mouse.wheel(150, 0)
   await page.waitForTimeout(500)
-  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 300 })
+  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: LIVE })
   await page.mouse.wheel(-150, 0)
   const fixed = await waitFixed(page)
-  expect(fixed.t1 - fixed.t0).toBeCloseTo(300, 6)
+  expect(fixed.t1 - fixed.t0).toBeCloseTo(LIVE, 6)
   expect(fixed.t1).toBeLessThan(NOW + SLACK)
 })
 
+// The main window has no top pane any more (the helicorder has its own
+// window), so eight rows overflow only on a window just above the compact
+// threshold (COMPACT_MIN_HEIGHT, 440 px).
 test("rows keep 48 px and scroll with the vertical wheel when they overflow", async ({
   page,
 }) => {
-  await openWave(page, { height: 640 })
+  await openWave(page, { height: 460 })
   const rows = page.locator("[data-wave-rows]")
   await expect(rows).toHaveAttribute("data-scroll", "true")
   const heights = await page
@@ -610,7 +618,7 @@ test("rows keep 48 px and scroll with the vertical wheel when they overflow", as
     .poll(async () => shownWindow(page))
     .toEqual({
       kind: "live",
-      span_s: 300,
+      span_s: LIVE,
     })
   const firstTop = await rowMidY(page, 0)
   const plot = await plotBox(page)
@@ -622,7 +630,7 @@ test("rows keep 48 px and scroll with the vertical wheel when they overflow", as
   const scrolled = await rows.evaluate((el) => el.scrollTop)
   expect(firstTop - (await rowMidY(page, 0))).toBeCloseTo(scrolled, 0)
   await page.waitForTimeout(300)
-  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 300 })
+  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: LIVE })
 })
 
 test("rows that fit share the height and the vertical wheel does nothing", async ({
@@ -646,7 +654,7 @@ test("rows that fit share the height and the vertical wheel does nothing", async
   await page.mouse.wheel(0, 200)
   await page.waitForTimeout(300)
   expect(await rows.evaluate((el) => el.scrollTop)).toBe(0)
-  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 300 })
+  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: LIVE })
 })
 
 // ---------------------------------------------------------------- time axis
@@ -725,7 +733,7 @@ test("the recorded frame's time labels keep apart at 1280 px with a 5-minute win
 }) => {
   // The harness draws a 120 s recording whose labels come every 5 s into the
   // live 5-minute window: far more labels than fit.
-  await openWave(page, { width: 1280 })
+  await openWave(page, { width: 1280, query: "&span=300" })
   await expect(
     page.locator("[data-pane=wave] [data-tick]").first()
   ).toBeVisible()

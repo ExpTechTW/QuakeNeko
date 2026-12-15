@@ -774,10 +774,15 @@ fn a_source_a_minute_behind_with_staggered_components_stays_live_and_picks() {
             assert!((66.0..=99.0).contains(&lag), "cycle {k}: lag {lag}");
         }
     }
-    // Picking keeps up with the records: picks grow over several cycles.
+    // Picking keeps up with the records. PhaseNet commits a grid window
+    // once it and the 3 s after it are in, and the instruments' data end
+    // with their E records (25 s each): the windows holding the M5's
+    // arrivals commit when the records to +100 s and +120 s arrive, so the
+    // picks grow in two cycles (measured 0 → 33 → 35; three or more while
+    // every cycle re-ran the newest 30 s).
     let picks: Vec<usize> = cycles.iter().map(|v| v.picks_10m).collect();
     let growing = picks.windows(2).filter(|w| w[1] > w[0]).count();
-    assert!(growing >= 3, "picks per cycle {picks:?}");
+    assert!(growing >= 2, "picks per cycle {picks:?}");
     assert!(*picks.last().unwrap() > 20, "picks per cycle {picks:?}");
 
     // The M5 is found and final by 18:24:45 (240 s after its origin, about
@@ -851,6 +856,7 @@ fn auto_event(id: &str, origin: f64, status: EventStatus, stations: &[&str]) -> 
             }],
             cmt: None,
             comment: String::new(),
+            detection: None,
         },
         revisions: Vec::new(),
     }
@@ -1055,8 +1061,12 @@ fn startup_restores_without_alerting_a_new_window_applies_live_and_auto_events_o
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An STA/LTA coincidence wakes auto-locate before the next periodic cycle,
+/// but not before the data reach the time the live PhaseNet commits the
+/// trigger's picks (a cycle any earlier could not see them), and never
+/// within 5 s of the last cycle; that cycle defers the next periodic one.
 #[test]
-fn sta_trigger_wakes_after_5s_and_defers_next_30s_periodic_cycle() {
+fn sta_trigger_wakes_once_its_picks_can_commit_and_defers_next_30s_periodic_cycle() {
     let codes = ["AAA", "BBB", "CCC", "DDD"];
     let channels: Vec<Nslc> = codes.iter().flat_map(|c| bh(c)).collect();
     // 25 s of quiet baseline so STA/LTA is warmed up on start.
@@ -1131,43 +1141,56 @@ fn sta_trigger_wakes_after_5s_and_defers_next_30s_periodic_cycle() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // At NOW + 4 s (< 5 s min interval), the STA trigger must NOT fire yet.
-    clock.set(NOW + 4.0);
-    std::thread::sleep(Duration::from_millis(120));
-    while let Ok(ev) = rx.try_recv() {
-        if let EngineEvent::Monitor(v) = ev {
-            assert_eq!(v.last_cycle_at, Some(NOW), "must respect 5 s min interval");
+    // The trigger (NOW + 2 s) can be committed once the data reach the end
+    // of PhaseNet's 15.01 s grid window holding it plus 3 s: NOW + 28.53 s.
+    // The packets arrived (engine clock NOW) ending between NOW + 2 s and
+    // NOW + 6 s, so the cycle is due between NOW + 22.5 s and NOW + 26.6 s.
+    let stride = 15.01;
+    let commit = ((NOW + 2.0) / stride).floor() * stride + 30.0 + 3.0;
+    assert!((commit - NOW - 28.53).abs() < 0.01);
+    let quiet_until = |t: f64, why: &str| {
+        clock.set(t);
+        std::thread::sleep(Duration::from_millis(120));
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::Monitor(v) = ev {
+                assert_eq!(v.last_cycle_at, Some(NOW), "{why}");
+            }
         }
-    }
+    };
+    // At NOW + 4 s (< 5 s min interval), the STA trigger must NOT fire yet.
+    quiet_until(NOW + 4.0, "must respect 5 s min interval");
+    // At NOW + 6 s and NOW + 20 s PhaseNet could not commit the trigger yet.
+    quiet_until(NOW + 6.0, "the trigger's picks are not committed yet");
+    quiet_until(NOW + 20.0, "the trigger's picks are not committed yet");
 
-    // At NOW + 6 s (>= 5 s min interval), STA trigger wakes auto-locate early!
-    clock.set(NOW + 6.0);
+    // At NOW + 27 s, before the periodic NOW + 30 s, the trigger's cycle runs.
+    clock.set(NOW + 27.0);
     collect_until(
         &rx,
         Duration::from_secs(60),
-        |e| matches!(e, EngineEvent::Monitor(v) if v.last_cycle_at == Some(NOW + 6.0)),
+        |e| matches!(e, EngineEvent::Monitor(v) if v.last_cycle_at == Some(NOW + 27.0)),
     );
 
-    // Because that cycle finished at NOW + 6 s, the next periodic 30 s cycle is
-    // pushed back to NOW + 36 s (so NOW + 31 s must NOT fire).
+    // Because that cycle finished at NOW + 27 s, the next periodic 30 s cycle
+    // is pushed back to NOW + 57 s (so NOW + 31 s must NOT fire).
     clock.set(NOW + 31.0);
     std::thread::sleep(Duration::from_millis(120));
     while let Ok(ev) = rx.try_recv() {
         if let EngineEvent::Monitor(v) = ev {
             assert_eq!(
                 v.last_cycle_at,
-                Some(NOW + 6.0),
+                Some(NOW + 27.0),
                 "completion must defer next periodic run by 30 s"
             );
         }
     }
 
-    // At NOW + 36 s, the periodic 30 s 1-hour cycle runs!
-    clock.set(NOW + 36.0);
+    // At NOW + 57 s, the periodic 30 s cycle runs!
+    clock.set(NOW + 57.0);
     collect_until(
         &rx,
         Duration::from_secs(60),
-        |e| matches!(e, EngineEvent::Monitor(v) if v.last_cycle_at == Some(NOW + 36.0)),
+        |e| matches!(e, EngineEvent::Monitor(v) if v.last_cycle_at == Some(NOW + 57.0)),
     );
 
     eng.shutdown();
@@ -1662,6 +1685,7 @@ fn history_fetch_pulls_fdsn_waveforms_and_runs_autopick() {
         channels: channels.clone(),
         fallback_stations: Vec::new(),
         targets: Vec::new(),
+        fallback_sources: Vec::new(),
     })
     .unwrap();
 
@@ -1697,5 +1721,78 @@ fn history_fetch_pulls_fdsn_waveforms_and_runs_autopick() {
     let picked = wait_event(&rx, |v| v.pending.is_none() && !v.picks.is_empty());
     assert!(picked.picks.len() >= 15, "picks: {}", picked.picks.len());
     assert!(picked.origin.is_some(), "history M5 origin should locate");
+    eng.shutdown();
+}
+
+#[test]
+fn offline_jma_csv_import_renders_and_analyzes() {
+    let fixture = PathBuf::from("/Users/yuyu1015/Downloads/acc20240808000195028.csv");
+    if !fixture.exists() {
+        return;
+    }
+    let clock = Arc::new(ManualClock::new(1_797_300_000.0));
+    let mut cfg = test_config(None);
+    cfg.offline = true;
+    let eng = Engine::spawn(cfg, clock as Arc<dyn EngineClock>);
+    let rx = eng.events();
+
+    eng.send(EngineCommand::LoadMseed {
+        paths: vec![fixture],
+        append: false,
+        fallback_stations: Vec::new(),
+    })
+    .unwrap();
+
+    let loaded_events = collect_until(&rx, Duration::from_secs(10), |e| {
+        matches!(e, EngineEvent::MseedLoaded(_))
+    });
+    let mseed = loaded_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MseedLoaded(v) => Some(v.clone()),
+            _ => None,
+        })
+        .expect("MseedLoaded emitted for JMA CSV");
+    assert_eq!(mseed.channels.len(), 3);
+    assert!(mseed.t1 > mseed.t0);
+
+    eng.send(EngineCommand::SetViewport(qn_engine::ViewportSpec {
+        id: "main".into(),
+        rows: vec![qn_engine::RowSpec {
+            nslc: Nslc::new("JP", "95028", "", "HNZ"),
+            kind: qn_engine::RowKind::Wave,
+            spectro_window_s: None,
+        }],
+        window: qn_engine::TimeWindow::Fixed {
+            t0: mseed.t0,
+            t1: mseed.t1,
+        },
+        px_width: 1000.0,
+        display: qn_engine::DisplayOptions::default(),
+    }))
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut frame_bytes = None;
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::Frame(b)) = rx.recv_timeout(Duration::from_millis(50)) {
+            frame_bytes = Some(b);
+            break;
+        }
+    }
+    let frame_bytes = frame_bytes.expect("Frame emitted after SetViewport");
+    let (meta, _) = qn_engine::decode_frame(&frame_bytes).expect("decode frame");
+    assert_eq!(meta.rows.len(), 1);
+    assert!(meta.rows[0].count > 0);
+
+    let report = eng
+        .analyze_channel(
+            Nslc::new("JP", "95028", "", "HNZ"),
+            Some(mseed.t0),
+            Some(mseed.t1),
+            qn_engine::CalibrationMode::Auto,
+        )
+        .expect("analyze_channel succeeds");
+    assert!(report.calibrated);
+    assert!(report.analysis.is_some());
     eng.shutdown();
 }

@@ -17,8 +17,8 @@ use parking_lot::Mutex;
 use qn_core::geo::{azimuthal_gap, destination, distance_azimuth};
 use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{
-    CmtSolution, Epoch, FocalPlane, MagType, Magnitude, Phase, ResponseUnits, StationId,
-    StationMagnitude,
+    CmtSolution, CmtWaveformFit, Epoch, FocalPlane, MagType, Magnitude, Phase, ResponseUnits,
+    StationId, StationMagnitude,
 };
 use qn_dsp::{Band, GroundMotion, Sos, butter, remove_response_band, sosfilt, sosfiltfilt};
 use rayon::prelude::*;
@@ -568,9 +568,85 @@ pub struct CmtResult {
     pub fits: Vec<CmtFit>,
 }
 
+/// Structured explanation for why CMT focal-mechanism / waveform-fit inversion
+/// did not produce a solution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CmtFailure {
+    /// Machine-readable reason code for UI localization.
+    pub reason: String,
+    /// Optional human/numeric context (e.g. `"Mw* 4.8 vs ML 3.1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Qualifying broadband stations found before failing.
+    pub n_valid: usize,
+    /// Minimum qualifying stations required.
+    pub min_stations: usize,
+}
+
+fn downsample_fit_trace(xs: &[f64], max_pts: usize) -> Vec<f32> {
+    if xs.is_empty() || max_pts == 0 {
+        return Vec::new();
+    }
+    if xs.len() <= max_pts {
+        return xs.iter().map(|&v| v as f32).collect();
+    }
+    let last = (xs.len() - 1) as f64;
+    let denom = (max_pts - 1).max(1) as f64;
+    (0..max_pts)
+        .map(|k| {
+            let pos = k as f64 * last / denom;
+            let i0 = pos.floor() as usize;
+            let i1 = (i0 + 1).min(xs.len() - 1);
+            let frac = pos - i0 as f64;
+            ((1.0 - frac) * xs[i0] + frac * xs[i1]) as f32
+        })
+        .collect()
+}
+
 impl CmtResult {
     /// Converts into a [`CmtSolution`] suitable for `qn_core::Event`.
     pub fn to_solution(&self) -> CmtSolution {
+        const MAX_FIT_SAMPLES: usize = 120;
+        let fits = self
+            .fits
+            .iter()
+            .map(|ft| CmtWaveformFit {
+                station: ft.station.clone(),
+                loc: ft.loc.clone(),
+                dist_km: ft.dist_km,
+                az_deg: ft.az_deg,
+                shift_s: ft.shift_s,
+                window_from_s: ft.window_from_s,
+                window_len_s: ft.window_len_s,
+                cc: [
+                    ft.cc[0].is_finite().then_some(ft.cc[0]),
+                    ft.cc[1].is_finite().then_some(ft.cc[1]),
+                    ft.cc[2].is_finite().then_some(ft.cc[2]),
+                ],
+                obs: [
+                    ft.obs[0]
+                        .as_deref()
+                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
+                    ft.obs[1]
+                        .as_deref()
+                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
+                    ft.obs[2]
+                        .as_deref()
+                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
+                ],
+                syn: [
+                    ft.syn[0]
+                        .as_deref()
+                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
+                    ft.syn[1]
+                        .as_deref()
+                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
+                    ft.syn[2]
+                        .as_deref()
+                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
+                ],
+            })
+            .collect();
         CmtSolution {
             lat: self.lat,
             lon: self.lon,
@@ -589,6 +665,7 @@ impl CmtResult {
             band_lo: self.band.lo,
             band_hi: self.band.hi,
             quality: self.quality,
+            fits,
         }
     }
 
@@ -1424,6 +1501,22 @@ fn to_displacement(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepSkip {
+    NoResponse,
+    ShortWindow,
+    LowSnr,
+}
+
+#[derive(Default)]
+struct GatherStats {
+    broadband_total: usize,
+    in_range: usize,
+    no_response: usize,
+    short_window: usize,
+    low_snr: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_instrument(
     inst: &Instrument3C,
@@ -1434,7 +1527,7 @@ fn prepare_instrument(
     band: CmtBand,
     window_s: f64,
     deltat: f64,
-) -> Option<CmtInput> {
+) -> Result<CmtInput, PrepSkip> {
     let n = ((SPAN_BEFORE + SPAN_AFTER) / deltat).round() as usize;
     let t0 = origin - SPAN_BEFORE;
     let sos = sos_band(band, 1.0 / deltat);
@@ -1467,12 +1560,23 @@ fn prepare_instrument(
     let mut z_only = inst.borehole;
     let (az_n, az_e) = match (ch_n, ch_e) {
         (Some(cn), Some(ce)) => {
-            let diff = (ce.azimuth - cn.azimuth).rem_euclid(360.0);
+            // Default offline ChannelInfo leaves azimuth = 0 for both N and E;
+            // treat standard *N/*E pairs with unset azimuths as (0°, 90°).
+            let (an, ae) = if cn.azimuth == 0.0
+                && ce.azimuth == 0.0
+                && cn.cha.ends_with('N')
+                && ce.cha.ends_with('E')
+            {
+                (0.0, 90.0)
+            } else {
+                (cn.azimuth, ce.azimuth)
+            };
+            let diff = (ae - an).rem_euclid(360.0);
             let orth = (diff - 90.0).abs().min((diff - 270.0).abs());
             if orth > 2.0 {
                 z_only = true;
             }
-            (cn.azimuth, ce.azimuth)
+            (an, ae)
         }
         _ => {
             z_only = true;
@@ -1496,6 +1600,8 @@ fn prepare_instrument(
     let mut ys: [Option<Vec<f64>>; 3] = [None, None, None];
     let mut cs: [Option<Vec<f64>>; 3] = [None, None, None];
     let mut rec_from = f64::NEG_INFINITY;
+    let mut had_resp = false;
+    let mut had_window = false;
 
     for (c, spec) in comp_specs.into_iter().enumerate() {
         let Some((comp, ch_info)) = spec else {
@@ -1504,6 +1610,7 @@ fn prepare_instrument(
         let Some(resp) = &comp.response else {
             continue;
         };
+        had_resp = true;
         let trace = &comp.trace;
         if !trace.rate.is_finite() || trace.rate <= 0.0 {
             continue;
@@ -1518,6 +1625,7 @@ fn prepare_instrument(
         if seg.data.len() < 32 || finite_runs(&seg.data) != 1 {
             continue;
         }
+        had_window = true;
         let samples: Vec<f64> = seg.data.iter().map(|&v| f64::from(v)).collect();
         let actual_start = seg.start;
         let Some(disp) =
@@ -1609,10 +1717,16 @@ fn prepare_instrument(
     }
 
     if used == 0 {
-        return None;
+        return Err(if !had_resp {
+            PrepSkip::NoResponse
+        } else if !had_window {
+            PrepSkip::ShortWindow
+        } else {
+            PrepSkip::LowSnr
+        });
     }
 
-    Some(CmtInput {
+    Ok(CmtInput {
         station: station.id.clone(),
         loc: loc.to_string(),
         lat: station.lat,
@@ -1632,9 +1746,11 @@ fn gather_inputs(
     borehole_locations: &[String],
     band: CmtBand,
     window_s: f64,
-) -> Vec<CmtInput> {
+    min_dist_km: f64,
+) -> (Vec<CmtInput>, GatherStats) {
+    let mut stats = GatherStats::default();
     let Some(origin) = &input.event.origin else {
-        return Vec::new();
+        return (Vec::new(), stats);
     };
     let h = origin.hypo;
     let src = Source {
@@ -1650,10 +1766,19 @@ fn gather_inputs(
         let Some(instruments) = groups.get(&station.id) else {
             continue;
         };
-        let (dist_km, _, _) = distance_azimuth(h.lat, h.lon, station.lat, station.lon);
-        if dist_km < 5.0 || dist_km > max_dist_km {
+        let broadband: Vec<&Instrument3C> = instruments
+            .iter()
+            .filter(|inst| inst.band() == "HH" || inst.band() == "BH")
+            .collect();
+        if broadband.is_empty() {
             continue;
         }
+        stats.broadband_total += 1;
+        let (dist_km, _, _) = distance_azimuth(h.lat, h.lon, station.lat, station.lon);
+        if dist_km < min_dist_km.max(5.0) || dist_km > max_dist_km {
+            continue;
+        }
+        stats.in_range += 1;
         let recv = Receiver {
             id: station.id.to_string(),
             lat: station.lat,
@@ -1666,11 +1791,10 @@ fn gather_inputs(
             .map(|tt| tt.time)
             .unwrap_or_else(|| dist_km.hypot(h.depth_km) / 6.0);
 
-        for inst in instruments {
-            if inst.band() != "HH" && inst.band() != "BH" {
-                continue;
-            }
-            if let Some(prepared) = prepare_instrument(
+        let mut sta_skip: Option<PrepSkip> = None;
+        let mut sta_ok = false;
+        for inst in broadband {
+            match prepare_instrument(
                 inst,
                 station,
                 h.time,
@@ -1680,11 +1804,139 @@ fn gather_inputs(
                 window_s,
                 store.deltat,
             ) {
-                out.push(prepared);
+                Ok(prepared) => {
+                    out.push(prepared);
+                    sta_ok = true;
+                }
+                Err(skip) => {
+                    // Prefer the furthest stage reached if a station has multiple broadband sensors.
+                    sta_skip = Some(match (sta_skip, skip) {
+                        (Some(PrepSkip::LowSnr), _) | (_, PrepSkip::LowSnr) => PrepSkip::LowSnr,
+                        (Some(PrepSkip::ShortWindow), _) | (_, PrepSkip::ShortWindow) => {
+                            PrepSkip::ShortWindow
+                        }
+                        _ => PrepSkip::NoResponse,
+                    });
+                }
+            }
+        }
+        if !sta_ok && let Some(skip) = sta_skip {
+            match skip {
+                PrepSkip::NoResponse => stats.no_response += 1,
+                PrepSkip::ShortWindow => stats.short_window += 1,
+                PrepSkip::LowSnr => stats.low_snr += 1,
             }
         }
     }
-    out
+    (out, stats)
+}
+
+/// High-level CMT inversion returning either the [`CmtResult`] or a structured
+/// [`CmtFailure`] explaining why focal mechanism / waveform fitting could not
+/// be determined.
+pub fn measure_cmt_diagnosed(
+    store: &GfStore,
+    input: &MagnitudeInput<'_>,
+    borehole_locations: &[String],
+    reference_mags: &[(&str, f64)],
+) -> Result<CmtResult, CmtFailure> {
+    let Some(origin) = input.event.origin.as_ref() else {
+        return Err(CmtFailure {
+            reason: "no_origin".into(),
+            detail: None,
+            n_valid: 0,
+            min_stations: 3,
+        });
+    };
+    if input.traces.is_empty() {
+        return Err(CmtFailure {
+            reason: "no_waveforms".into(),
+            detail: None,
+            n_valid: 0,
+            min_stations: 3,
+        });
+    }
+    let h = origin.hypo;
+    let ref_mag = reference_mags
+        .iter()
+        .map(|&(_, v)| v)
+        .find(|v| v.is_finite())
+        .unwrap_or(0.0);
+
+    let (mut band, cfg) = standard_band_and_config(ref_mag);
+    let (mut ins, mut stats) = gather_inputs(
+        store,
+        input,
+        borehole_locations,
+        band,
+        cfg.window_s,
+        cfg.min_dist_km,
+    );
+    if ins.len() < 8 && band.lo < HIGHER_BAND.lo {
+        let (hi, hi_stats) = gather_inputs(
+            store,
+            input,
+            borehole_locations,
+            HIGHER_BAND,
+            cfg.window_s,
+            cfg.min_dist_km,
+        );
+        if hi.len() > ins.len() {
+            ins = hi;
+            stats = hi_stats;
+            band = HIGHER_BAND;
+        }
+    }
+    if ins.len() < 3 {
+        let max_km = (store.max_dist_m() / 1000.0 - 3.0).round() as i32;
+        let min_km = cfg.min_dist_km.max(5.0).round() as i32;
+        let (reason, detail) = if stats.broadband_total == 0 {
+            ("no_broadband", None)
+        } else if stats.in_range < 3
+            && stats.no_response == 0
+            && stats.short_window == 0
+            && stats.low_snr == 0
+        {
+            ("out_of_range", Some(format!("{min_km}–{max_km} km")))
+        } else if stats.no_response >= stats.short_window
+            && stats.no_response >= stats.low_snr
+            && stats.no_response > 0
+        {
+            ("no_response", None)
+        } else if stats.short_window >= stats.low_snr && stats.short_window > 0 {
+            ("insufficient_window", None)
+        } else if stats.low_snr > 0 {
+            ("low_snr", Some(format!("{:.2}–{:.2} Hz", band.lo, band.hi)))
+        } else if stats.in_range < 3 {
+            ("out_of_range", Some(format!("{min_km}–{max_km} km")))
+        } else {
+            ("too_few_stations", None)
+        };
+        return Err(CmtFailure {
+            reason: reason.into(),
+            detail,
+            n_valid: ins.len(),
+            min_stations: 3,
+        });
+    }
+
+    let Some(result) = invert(store, &ins, h.lat, h.lon, h.depth_km, band, &cfg) else {
+        return Err(CmtFailure {
+            reason: "inversion_failed".into(),
+            detail: None,
+            n_valid: ins.len(),
+            min_stations: 3,
+        });
+    };
+    if let Err(msg) = mw_star_agrees(result.mw, reference_mags) {
+        return Err(CmtFailure {
+            reason: "mag_disagreement".into(),
+            detail: Some(msg),
+            n_valid: result.n_sta,
+            min_stations: 3,
+        });
+    }
+    Ok(result)
 }
 
 /// High-level CMT inversion for a located event (gdms-eq `GatherFor` + `Invert` + `MwStarAgrees`).
@@ -1694,32 +1946,7 @@ pub fn measure_cmt(
     borehole_locations: &[String],
     reference_mags: &[(&str, f64)],
 ) -> Option<CmtResult> {
-    let origin = input.event.origin.as_ref()?;
-    let h = origin.hypo;
-    let ref_mag = reference_mags
-        .iter()
-        .map(|&(_, v)| v)
-        .find(|v| v.is_finite())
-        .unwrap_or(0.0);
-
-    let (mut band, cfg) = standard_band_and_config(ref_mag);
-    let mut ins = gather_inputs(store, input, borehole_locations, band, cfg.window_s);
-    if ins.len() < 8 && band.lo < HIGHER_BAND.lo {
-        let hi = gather_inputs(store, input, borehole_locations, HIGHER_BAND, cfg.window_s);
-        if hi.len() > ins.len() {
-            ins = hi;
-            band = HIGHER_BAND;
-        }
-    }
-    if ins.len() < 3 {
-        return None;
-    }
-
-    let result = invert(store, &ins, h.lat, h.lon, h.depth_km, band, &cfg)?;
-    if mw_star_agrees(result.mw, reference_mags).is_err() {
-        return None;
-    }
-    Some(result)
+    measure_cmt_diagnosed(store, input, borehole_locations, reference_mags).ok()
 }
 
 // ---------------------------------------------------------------- binary helpers

@@ -124,6 +124,25 @@ pub struct FocalPlane {
     pub rake: f64,
 }
 
+/// One station's observed vs synthetic CMT waveforms (component order `[N, E, Z]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CmtWaveformFit {
+    pub station: StationId,
+    #[serde(default)]
+    pub loc: String,
+    pub dist_km: f64,
+    pub az_deg: f64,
+    pub shift_s: f64,
+    pub window_from_s: f64,
+    pub window_len_s: f64,
+    /// Per-component correlation coefficient (`[N, E, Z]`).
+    pub cc: [Option<f64>; 3],
+    /// Downsampled observed displacement traces (`[N, E, Z]`).
+    pub obs: [Option<Vec<f32>>; 3],
+    /// Downsampled synthetic displacement traces (`[N, E, Z]`).
+    pub syn: [Option<Vec<f32>>; 3],
+}
+
 /// Centroid moment tensor solution (gdms-eq `cmt.Result`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CmtSolution {
@@ -152,6 +171,9 @@ pub struct CmtSolution {
     pub band_hi: f64,
     /// AQUA-style quality grade `A`–`D`.
     pub quality: char,
+    /// Per-station observed vs synthetic waveform fits (nearest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fits: Vec<CmtWaveformFit>,
 }
 
 /// One station's (or channel's) magnitude reading.
@@ -201,6 +223,43 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmt: Option<CmtSolution>,
     pub comment: String,
+    /// Why the automatic association took it for an earthquake
+    /// (`docs/ASSOCIATION.md`); `None` for manual and older events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detection: Option<Detection>,
+}
+
+/// A counting station that did not pick the P, and how likely it was to.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SilentStation {
+    /// `NET.STA`.
+    pub station: String,
+    /// The probability that it would have picked the P (`Pdet`).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub pdet: f64,
+}
+
+/// The likelihood-ratio verdict of an automatic association
+/// (`docs/ASSOCIATION.md`): its log-likelihood ratio, the magnitude it
+/// assumed, and the stations that should have picked the P and did not.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Detection {
+    /// Log-likelihood ratio (natural log, Occam factor included).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub llr: f64,
+    /// The magnitude estimate `M` (median station Mpd of the P picks with
+    /// a Pd), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnitude: Option<f64>,
+    /// Silent counting stations, largest `Pdet` first (at most
+    /// [`Detection::MAX_SILENT`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silent: Vec<SilentStation>,
+}
+
+impl Detection {
+    /// How many silent stations are kept.
+    pub const MAX_SILENT: usize = 5;
 }
 
 impl Event {

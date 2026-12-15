@@ -32,12 +32,14 @@ pub mod pd;
 pub mod scale;
 
 pub use cmt::{
-    CmtBand, CmtConfig, CmtFit, CmtInput, CmtResult, GfStore, HIGHER_BAND, MAX_MW_STAR_OFF,
-    MomentTensor, auxiliary_plane, decompose_mt, double_couple, invert as invert_cmt, measure_cmt,
-    mw_star_agrees, standard_band_and_config, standard_vr, synthetic,
+    CmtBand, CmtConfig, CmtFailure, CmtFit, CmtInput, CmtResult, GfStore, HIGHER_BAND,
+    MAX_MW_STAR_OFF, MomentTensor, auxiliary_plane, decompose_mt, double_couple,
+    invert as invert_cmt, measure_cmt, measure_cmt_diagnosed, mw_star_agrees,
+    standard_band_and_config, standard_vr, synthetic,
 };
 pub use compute::{
-    MagnitudeInput, MagnitudeReport, compute_all, compute_report, compute_report_with_cmt,
+    MagnitudeDiagnostic, MagnitudeInput, MagnitudeReport, compute_all, compute_report,
+    compute_report_with_cmt,
 };
 pub use config::{HorizontalCombination, MagnitudeConfig, MdConfig, MlConfig, MwConfig, PdConfig};
 pub use error::MagnitudeError;

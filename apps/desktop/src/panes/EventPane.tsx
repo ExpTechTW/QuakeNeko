@@ -22,7 +22,11 @@ import {
   LocateDetailsCard,
   OriginHeroCard,
 } from "@/event/LocateSection.tsx"
-import { MagnitudeCard } from "@/event/MagnitudeSection.tsx"
+import {
+  FocalMechanismCard,
+  MagnitudeCard,
+  WaveformFitCard,
+} from "@/event/MagnitudeSection.tsx"
 import {
   disabledReason,
   headerChip,
@@ -386,6 +390,8 @@ export function EventPane() {
           className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"
         >
           <MagnitudeCard event={view} t={t} />
+          <FocalMechanismCard event={view} t={t} />
+          <WaveformFitCard event={view} t={t} />
           <LocateDetailsCard
             event={view}
             t={t}

@@ -17,18 +17,27 @@
 //! 3. windows of 3001 samples overlapping by 1500 plus a final end-aligned one,
 //!    blinded 250 samples at each edge, averaged per sample (SeisBench
 //!    `annotate`, stacking "avg");
-//! 4. picks: `trigger_onset(thr, thr/2)` on each curve, the peak of each
-//!    triggered run refined to sub-sample by a parabola, picks within
-//!    `edge_s` of a segment's ends dropped.
+//! 4. picks: `trigger_onset(thr, thr/2)` on each curve (P 0.5, S 0.4), the
+//!    peak of each triggered run refined to sub-sample by a parabola.
 //!
-//! QuakeNeko adds a timing uncertainty (half width at half maximum of the
-//! probability peak) and the HYPO71 weight code from the probability, as
-//! gdms-eq's pipeline assigns it; P picks get gdms-eq's first-motion reading.
+//! QuakeNeko then gates the peaks (docs/ASSOCIATION.md, "Picks feeding the
+//! associator"): a pick needs a 1–8 Hz SNR of at least `min_snr` (2; see
+//! [`crate::snr`]), and of an S and a P of the same station within
+//! `s_near_p_s` (1 s) only the more probable is kept. It adds a timing
+//! uncertainty (half width at half maximum of the probability peak), the SNR
+//! and the HYPO71 weight code from the probability, as gdms-eq's pipeline
+//! assigns it; P picks get gdms-eq's first-motion reading.
+//!
+//! [`PhaseNet::pick_stream`] (in [`crate::stream`]) is the live counterpart:
+//! the same model, preprocessing and gates on an absolute window grid, so that
+//! its picks do not depend on how often it is called.
 
 use crate::dsp::{butter_highpass, detrend, resample, sosfilt};
 use crate::error::{PickerError, Result};
-use crate::input::{Horizontals, Segment3, ThreeComponent, align, same_rate};
+pub(crate) use crate::input::Horizontals;
+use crate::input::{Segment3, ThreeComponent, align, same_rate};
 use crate::polarity::first_motion;
+use crate::snr::arrival_snr;
 use crate::trigger::{half_width, peaks};
 use qn_core::{Epoch, Onset, Phase, Pick, PickSource, Polarity};
 use serde::{Deserialize, Serialize};
@@ -49,21 +58,28 @@ pub enum Stacking {
 }
 
 /// PhaseNet settings. The defaults are gdms-eq's service settings (`ETHZ100`
-/// behind a 1 Hz high-pass, thresholds 0.3).
+/// behind a 1 Hz high-pass) with QuakeNeko's thresholds and gates: P 0.5,
+/// S 0.4, SNR ≥ 2, one pick per transient (docs/ASSOCIATION.md). gdms-eq's
+/// own thresholds were 0.3 / 0.3 with no gate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhaseNetConfig {
     /// Causal 4-pole Butterworth high-pass corner, Hz, applied after
     /// detrending; 0 disables it (how SeisBench runs the model). Default 1.
     pub high_pass_hz: f64,
-    /// P trigger threshold on the probability curve (off at half). Default 0.3.
+    /// P trigger threshold on the probability curve (off at half). Default 0.5.
     pub p_threshold: f64,
-    /// S trigger threshold (off at half). Default 0.3.
+    /// S trigger threshold (off at half). Default 0.4.
     pub s_threshold: f64,
-    /// Picks this close (s) to either end of a gap-free segment are dropped:
-    /// the filter and the window blinding leave the model half-blind there.
-    /// Default 2.
-    pub edge_s: f64,
+    /// The lowest pick SNR kept ([`crate::snr::arrival_snr`]: 1–8 Hz RMS of
+    /// the 3 s after the pick over the 9.5 s before it, P on Z, S on the
+    /// horizontals). A pick whose SNR cannot be measured is dropped too.
+    /// 0 keeps every pick. Default 2.
+    pub min_snr: f64,
+    /// An S and a P of the same station this close (s) are one transient
+    /// read twice: the less probable is dropped (on a tie the P stays). 0
+    /// keeps both. Default 1.
+    pub s_near_p_s: f64,
     /// Samples blinded at each window edge. Default 250 (the model's own).
     pub blinding: usize,
     /// Samples successive windows share; the stride is `window − overlap`.
@@ -90,9 +106,10 @@ impl Default for PhaseNetConfig {
     fn default() -> Self {
         Self {
             high_pass_hz: 1.0,
-            p_threshold: 0.3,
-            s_threshold: 0.3,
-            edge_s: 2.0,
+            p_threshold: 0.5,
+            s_threshold: 0.4,
+            min_snr: 2.0,
+            s_near_p_s: 1.0,
             blinding: 250,
             overlap: 1500,
             stacking: Stacking::Avg,
@@ -124,8 +141,10 @@ impl PhaseNetConfig {
                 return bad(format!("{name} {t} is not in (0, 1]"));
             }
         }
-        if !(self.edge_s >= 0.0 && self.edge_s.is_finite()) {
-            return bad(format!("edge_s {} must be finite and ≥ 0", self.edge_s));
+        for (name, v) in [("min_snr", self.min_snr), ("s_near_p_s", self.s_near_p_s)] {
+            if !(v >= 0.0 && v.is_finite()) {
+                return bad(format!("{name} {v} must be finite and ≥ 0"));
+            }
         }
         if !(self.high_pass_hz >= 0.0 && self.high_pass_hz < PhaseNet::RATE / 2.0) {
             return bad(format!(
@@ -413,7 +432,7 @@ impl PhaseNet {
     }
 
     /// Runs `nb ≤ batch_size` windows.
-    fn infer(&self, input: &[f32], nb: usize) -> Result<Vec<f32>> {
+    pub(crate) fn infer(&self, input: &[f32], nb: usize) -> Result<Vec<f32>> {
         let mut out = Vec::with_capacity(input.len());
         self.infer_with(input, nb, |_, v| out.extend_from_slice(v))?;
         Ok(out)
@@ -471,7 +490,6 @@ impl PhaseNet {
         let mut stats = RunStats::default();
         let mut picks = Vec::new();
         let horiz = tc.horizontals();
-        let keep_s = horiz != Horizontals::None || self.config.vertical_only_s;
         let mut furthest = f64::NEG_INFINITY;
         for seg in &aligned.segments {
             let Some(prep) = self.prepare(seg, aligned.rate, resampled, horiz) else {
@@ -500,7 +518,7 @@ impl PhaseNet {
                     }
                 }
             }
-            self.segment_picks(tc, seg, aligned.rate, mrate, &sc, keep_s, &mut picks);
+            self.segment_picks(tc, seg, aligned.rate, mrate, &sc, horiz, &mut picks);
         }
         picks.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.phase.cmp(&b.phase)));
         Ok(PhaseNetOutput {
@@ -539,6 +557,25 @@ impl PhaseNet {
         resampled: bool,
         horiz: Horizontals,
     ) -> Option<[Vec<f32>; 3]> {
+        self.prepare_span(
+            [&seg.z, &seg.n, &seg.e],
+            rate,
+            resampled,
+            horiz,
+            self.window,
+        )
+    }
+
+    /// [`prepare`](Self::prepare) on raw slices `[z, n, e]` (one gap-free
+    /// span): `None` when the span is shorter than `min_len` model samples.
+    pub(crate) fn prepare_span(
+        &self,
+        raw: [&[f64]; 3],
+        rate: f64,
+        resampled: bool,
+        horiz: Horizontals,
+        min_len: usize,
+    ) -> Option<[Vec<f32>; 3]> {
         let hp = (self.config.high_pass_hz > 0.0)
             .then(|| butter_highpass(4, self.config.high_pass_hz, Self::RATE));
         let one = |src: &[f64]| -> Option<Vec<f32>> {
@@ -547,7 +584,7 @@ impl PhaseNet {
             if resampled {
                 x = resample(&x, rate, Self::RATE);
             }
-            if x.len() < self.window {
+            if x.len() < min_len {
                 return None;
             }
             if let Some(sos) = &hp {
@@ -555,15 +592,15 @@ impl PhaseNet {
             }
             Some(x.into_iter().map(|v| v as f32).collect())
         };
-        let z = one(&seg.z)?;
+        let z = one(raw[0])?;
         // Deduplicate preprocessing when missing components were aliased in `align`.
         match horiz {
             Horizontals::None => Some([z.clone(), z.clone(), z]),
             Horizontals::One => {
-                let h = one(&seg.n)?;
+                let h = one(raw[1])?;
                 Some([z, h.clone(), h])
             }
-            Horizontals::Both => Some([z, one(&seg.n)?, one(&seg.e)?]),
+            Horizontals::Both => Some([z, one(raw[1])?, one(raw[2])?]),
         }
     }
 
@@ -640,8 +677,8 @@ impl PhaseNet {
         })
     }
 
-    /// gdms-eq `PickInstrument` for one segment, plus uncertainty, weight and
-    /// first motion.
+    /// gdms-eq `PickInstrument` for one segment, plus the gates, uncertainty,
+    /// weight and first motion.
     #[allow(clippy::too_many_arguments)]
     fn segment_picks(
         &self,
@@ -650,51 +687,155 @@ impl PhaseNet {
         rate: f64,
         mrate: f64,
         sc: &SegmentCurves,
-        keep_s: bool,
+        horiz: Horizontals,
         out: &mut Vec<Pick>,
     ) {
-        let edge = self.config.edge_s * mrate;
-        let n = sc.p.len() as f64;
-        let phases = [
-            (Phase::P, &sc.p, self.config.p_threshold),
-            (Phase::S, &sc.s, self.config.s_threshold),
-        ];
-        for (phase, curve, thr) in phases {
-            if phase == Phase::S && !keep_s {
-                continue;
-            }
+        let mut found = Vec::new();
+        for (phase, curve, thr) in self.phase_curves(&sc.p, &sc.s, horiz) {
             for pk in peaks(curve, thr) {
-                if pk.idx < edge || pk.idx > n - 1.0 - edge {
-                    continue;
-                }
-                let time = seg.start + pk.idx / mrate;
                 let width = half_width(curve, pk.sample).unwrap_or(1.0);
-                let uncertainty = (width / mrate).max(0.01);
-                let (polarity, onset) = if phase == Phase::P && self.config.polarity {
-                    let k = ((time - seg.start) * rate).round().max(0.0) as usize;
-                    let fm = first_motion(&seg.z, rate, k);
-                    (fm.polarity, fm.onset)
-                } else {
-                    (Polarity::Unknown, Onset::Emergent)
-                };
-                let nslc = match phase {
-                    Phase::P => tc.z.nslc.clone(),
-                    Phase::S => tc.s_nslc().clone(),
-                };
-                out.push(Pick {
-                    nslc,
+                found.push(Candidate {
                     phase,
-                    time,
-                    uncertainty,
-                    weight: self.config.weight_for(pk.prob),
-                    polarity,
-                    onset,
-                    source: PickSource::Ml(Self::MODEL_NAME.into()),
-                    probability: Some(pk.prob as f32),
+                    time: seg.start + pk.idx / mrate,
+                    prob: pk.prob,
+                    uncertainty: (width / mrate).max(0.01),
                 });
             }
         }
+        self.finish_picks(tc, seg, rate, horiz, found, out);
     }
+
+    /// The curves picks are read on, with their thresholds: P, and S unless
+    /// the station has no horizontal (and `vertical_only_s` is off).
+    pub(crate) fn phase_curves<'a>(
+        &self,
+        p: &'a [f64],
+        s: &'a [f64],
+        horiz: Horizontals,
+    ) -> Vec<(Phase, &'a [f64], f64)> {
+        let mut v = vec![(Phase::P, p, self.config.p_threshold)];
+        if horiz != Horizontals::None || self.config.vertical_only_s {
+            v.push((Phase::S, s, self.config.s_threshold));
+        }
+        v
+    }
+
+    /// The gates every PhaseNet pick passes, then the picks themselves:
+    /// candidates below `min_snr` (or whose SNR cannot be measured on the raw
+    /// segment `seg`) are dropped, then of an S and a P within `s_near_p_s`
+    /// the less probable. P picks get their first motion.
+    pub(crate) fn finish_picks(
+        &self,
+        tc: &ThreeComponent,
+        seg: &Segment3,
+        rate: f64,
+        horiz: Horizontals,
+        found: Vec<Candidate>,
+        out: &mut Vec<Pick>,
+    ) {
+        let kept = gate(
+            found,
+            seg,
+            rate,
+            horiz,
+            self.config.min_snr,
+            self.config.s_near_p_s,
+        );
+        for (c, snr) in kept {
+            let (polarity, onset) = if c.phase == Phase::P && self.config.polarity {
+                let k = ((c.time - seg.start) * rate).round().max(0.0) as usize;
+                let fm = first_motion(&seg.z, rate, k);
+                (fm.polarity, fm.onset)
+            } else {
+                (Polarity::Unknown, Onset::Emergent)
+            };
+            let nslc = match c.phase {
+                Phase::P => tc.z.nslc.clone(),
+                Phase::S => tc.s_nslc().clone(),
+            };
+            out.push(Pick {
+                nslc,
+                phase: c.phase,
+                time: c.time,
+                uncertainty: c.uncertainty,
+                weight: self.config.weight_for(c.prob),
+                polarity,
+                onset,
+                source: PickSource::Ml(Self::MODEL_NAME.into()),
+                probability: Some(c.prob as f32),
+                snr: snr.map(|v| v as f32),
+            });
+        }
+    }
+}
+
+/// A probability peak before the gates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Candidate {
+    pub phase: Phase,
+    pub time: Epoch,
+    pub prob: f64,
+    /// Half width at half maximum, s.
+    pub uncertainty: f64,
+}
+
+/// The SNR gate (`min_snr` ≤ 0: none) and then the S-near-P rule over
+/// `found`, each kept candidate with its SNR.
+pub(crate) fn gate(
+    found: Vec<Candidate>,
+    seg: &Segment3,
+    rate: f64,
+    horiz: Horizontals,
+    min_snr: f64,
+    s_near_p_s: f64,
+) -> Vec<(Candidate, Option<f64>)> {
+    let mut kept: Vec<(Candidate, Option<f64>)> = found
+        .into_iter()
+        .map(|c| (c, snr_on(seg, rate, horiz, c.phase, c.time)))
+        .filter(|(_, snr)| min_snr <= 0.0 || snr.is_some_and(|v| v >= min_snr))
+        .collect();
+    one_pick_per_transient(&mut kept, s_near_p_s);
+    kept
+}
+
+/// The SNR of a `phase` arrival at `time` on a raw segment: P on Z; S on
+/// both horizontals (the one there is, or Z on a vertical-only station).
+fn snr_on(seg: &Segment3, rate: f64, horiz: Horizontals, phase: Phase, time: Epoch) -> Option<f64> {
+    let chans: Vec<&[f64]> = match (phase, horiz) {
+        (Phase::P, _) | (Phase::S, Horizontals::None) => vec![&seg.z],
+        (Phase::S, Horizontals::One) => vec![&seg.n],
+        (Phase::S, Horizontals::Both) => vec![&seg.n, &seg.e],
+    };
+    arrival_snr(&chans, seg.start, rate, time)
+}
+
+/// Of each S and P within `within_s` of each other, drops the less probable
+/// (the S on a tie). Every pair is judged on the probabilities alone, so the
+/// result does not depend on the order. `within_s` ≤ 0 keeps everything.
+pub(crate) fn one_pick_per_transient<T>(picks: &mut Vec<(Candidate, T)>, within_s: f64) {
+    if within_s <= 0.0 {
+        return;
+    }
+    let mut drop = vec![false; picks.len()];
+    for (i, (p, _)) in picks.iter().enumerate() {
+        if p.phase != Phase::P {
+            continue;
+        }
+        for (j, (s, _)) in picks.iter().enumerate() {
+            if s.phase == Phase::S && (s.time - p.time).abs() <= within_s {
+                if s.prob > p.prob {
+                    drop[i] = true;
+                } else {
+                    drop[j] = true;
+                }
+            }
+        }
+    }
+    let mut k = 0;
+    picks.retain(|_| {
+        k += 1;
+        !drop[k - 1]
+    });
 }
 
 fn run_plan_with(
@@ -770,8 +911,9 @@ mod tests {
             Box::new(|c| c.p_threshold = 0.0),
             Box::new(|c| c.s_threshold = 1.5),
             Box::new(|c| c.p_threshold = f64::NAN),
-            Box::new(|c| c.edge_s = -1.0),
-            Box::new(|c| c.edge_s = f64::INFINITY),
+            Box::new(|c| c.min_snr = -1.0),
+            Box::new(|c| c.min_snr = f64::INFINITY),
+            Box::new(|c| c.s_near_p_s = f64::NAN),
             Box::new(|c| c.high_pass_hz = -1.0),
             Box::new(|c| c.high_pass_hz = 50.0),
             Box::new(|c| c.batch_size = 0),
@@ -810,9 +952,120 @@ mod tests {
         assert_eq!(back, c);
         let d: PhaseNetConfig = serde_json::from_str("{}").expect("de");
         assert_eq!(d, PhaseNetConfig::default());
-        let p: PhaseNetConfig = serde_json::from_str(r#"{"p_threshold":0.5}"#).expect("de");
-        assert_eq!(p.p_threshold, 0.5);
-        assert_eq!(p.s_threshold, 0.3);
+        let p: PhaseNetConfig = serde_json::from_str(r#"{"p_threshold":0.6}"#).expect("de");
+        assert_eq!(p.p_threshold, 0.6);
+        assert_eq!(p.s_threshold, 0.4);
+        // A config saved with the removed `edge_s` still reads.
+        let old: PhaseNetConfig = serde_json::from_str(r#"{"edge_s":2.0}"#).expect("de");
+        assert_eq!(old, PhaseNetConfig::default());
+    }
+
+    #[test]
+    fn defaults_are_the_association_thresholds_and_gates() {
+        let c = PhaseNetConfig::default();
+        assert_eq!((c.p_threshold, c.s_threshold), (0.5, 0.4));
+        assert_eq!((c.min_snr, c.s_near_p_s), (2.0, 1.0));
+    }
+
+    fn cand(phase: Phase, time: f64, prob: f64) -> (Candidate, ()) {
+        (
+            Candidate {
+                phase,
+                time,
+                prob,
+                uncertainty: 0.1,
+            },
+            (),
+        )
+    }
+
+    #[test]
+    fn the_snr_gate_drops_an_arrival_at_1_5_and_keeps_one_at_3() {
+        // Two P arrivals of the SNR test record, one per segment, read at
+        // SNR 1.5 and 3: only the second passes the default gate of 2, and it
+        // carries its SNR. With the gate off both stay.
+        let seg = |snr: f64| {
+            let z = crate::snr::tests::arrival(snr);
+            Segment3 {
+                offset: 0,
+                start: 0.0,
+                n: z.clone(),
+                e: z.clone(),
+                z,
+            }
+        };
+        let p = |time| Candidate {
+            phase: Phase::P,
+            time,
+            prob: 0.9,
+            uncertainty: 0.05,
+        };
+        let c = PhaseNetConfig::default();
+        let weak = gate(
+            vec![p(30.0)],
+            &seg(1.5),
+            100.0,
+            Horizontals::Both,
+            c.min_snr,
+            1.0,
+        );
+        assert!(weak.is_empty(), "{weak:?}");
+        let strong = gate(
+            vec![p(30.0)],
+            &seg(3.0),
+            100.0,
+            Horizontals::Both,
+            c.min_snr,
+            1.0,
+        );
+        assert_eq!(strong.len(), 1);
+        let snr = strong[0].1.expect("snr");
+        assert!((snr - 3.0).abs() < 0.06, "{snr}");
+        let off = gate(vec![p(30.0)], &seg(1.5), 100.0, Horizontals::Both, 0.0, 1.0);
+        assert_eq!(off.len(), 1);
+        assert!((off[0].1.expect("snr") - 1.5).abs() < 0.03);
+        // An SNR that cannot be measured (1 s from the start) fails the gate.
+        let edge = gate(vec![p(1.0)], &seg(3.0), 100.0, Horizontals::Both, 2.0, 1.0);
+        assert!(edge.is_empty());
+    }
+
+    #[test]
+    fn an_s_within_a_second_of_a_p_keeps_the_more_probable() {
+        let mut v = vec![
+            cand(Phase::P, 10.0, 0.6),
+            cand(Phase::S, 10.8, 0.9), // beats the P at 10.0
+            cand(Phase::P, 20.0, 0.8),
+            cand(Phase::S, 19.5, 0.5), // loses to the P at 20.0
+            cand(Phase::P, 30.0, 0.7),
+            cand(Phase::S, 31.2, 0.95), // 1.2 s away: both stay
+            cand(Phase::P, 40.0, 0.7),
+            cand(Phase::S, 41.0, 0.7), // exactly 1 s, a tie: the P stays
+        ];
+        one_pick_per_transient(&mut v, 1.0);
+        let got: Vec<(Phase, f64)> = v.iter().map(|(c, _)| (c.phase, c.time)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (Phase::S, 10.8),
+                (Phase::P, 20.0),
+                (Phase::P, 30.0),
+                (Phase::S, 31.2),
+                (Phase::P, 40.0),
+            ]
+        );
+        // Order does not matter.
+        let mut r = vec![
+            cand(Phase::S, 10.8, 0.9),
+            cand(Phase::P, 10.0, 0.6),
+            cand(Phase::S, 9.5, 0.3),
+        ];
+        one_pick_per_transient(&mut r, 1.0);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0.time, 10.8);
+        // 0 turns the rule off.
+        let mut off = vec![cand(Phase::P, 10.0, 0.6), cand(Phase::S, 10.1, 0.9)];
+        one_pick_per_transient(&mut off, 0.0);
+        assert_eq!(off.len(), 2);
     }
 
     #[test]

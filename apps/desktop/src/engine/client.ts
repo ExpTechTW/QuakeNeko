@@ -36,10 +36,24 @@ export interface GlobalStationEntry {
 }
 
 export interface HistoryFetchTarget {
+  /** The page's source id (`earthscope-tw-fdsn`), for the report and logs. */
+  id?: string
+  /** The source's display name, for the report. */
+  name?: string
   protocol: SourceProtocol
   endpoint: string
   filter?: string
   channels: string[]
+}
+
+/**
+ * Another enabled FDSN source, in the page's order, that the engine tries
+ * for stations their chosen source gave no samples.
+ */
+export interface HistoryFallbackSource {
+  id: string
+  name: string
+  endpoint: string
 }
 
 export interface HistoryFetchOptions {
@@ -47,6 +61,7 @@ export interface HistoryFetchOptions {
   protocol?: SourceProtocol
   filter?: string
   targets?: HistoryFetchTarget[]
+  fallbacks?: HistoryFallbackSource[]
 }
 
 export interface HistoryRegionProbeParams {
@@ -140,6 +155,8 @@ export const HELICORDER_ID = "helicorder"
 export interface StationChannel {
   loc: string
   cha: string
+  sensitivity?: number | null
+  paz?: unknown | null
 }
 
 export interface Station {
@@ -290,6 +307,147 @@ export interface FocalPlaneView {
   rake: number
 }
 
+export interface MagnitudeDiagnosticView {
+  mag_type: string
+  reason: string
+  detail?: string | null
+  n_valid: number
+  min_stations: number
+}
+
+export interface QcMetrics {
+  issue: "dead_channel" | "clipped" | "baseline_drift" | null
+  sample_count: number
+  finite_count: number
+  sample_rate: number
+  duration_s: number
+  min: number | null
+  max: number | null
+  mean: number | null
+  rms: number | null
+  peak_to_peak: number | null
+  all_integer: boolean
+  same_consecutive_pct: number
+  clipped_pct: number
+  local_ac_2s: number | null
+  baseline_iqr_2s: number | null
+  baseline_p95_2s: number | null
+  baseline_p95_10s: number | null
+  drift_iqr_ratio: number | null
+  drift_p95_ratio: number | null
+  drift_10s_ratio: number | null
+}
+
+export interface ChannelSourceInfo {
+  mode: "live" | "file" | "history" | string
+  name: string
+  protocol: string
+  endpoint: string
+  files: string[]
+  latency_s: number | null
+}
+
+export interface ChannelBufferInfo {
+  start: number | null
+  end: number | null
+  duration_s: number
+  segments: number
+  gaps: number
+  samples: number
+  inspect_t0: number | null
+  inspect_t1: number | null
+}
+
+export interface ChannelResponseDetails {
+  status: "matched_db" | "matched_metadata" | "out_of_range" | "missing" | string
+  format: string
+  source_file: string
+  sensitivity: number | null
+  sensitivity_freq: number | null
+  input_units: string
+  epoch_start: number | null
+  epoch_end: number | null
+  stage_count: number
+  has_paz: boolean
+  zeros_count: number
+  poles_count: number
+  normalization_a0: number | null
+  available_epochs: {
+    start: number
+    end: number | null
+    source_file: string
+    format: string
+  }[]
+}
+
+export interface ChannelEventPickInfo {
+  phase: string
+  time: number
+  nslc: string
+  method: string
+  weight: number
+  residual: number | null
+  used: boolean
+}
+
+export interface ChannelEventInfo {
+  has_origin: boolean
+  dist_km: number | null
+  azimuth_deg: number | null
+  used_in_locate: boolean
+  used_in_magnitudes: string[]
+  picks: ChannelEventPickInfo[]
+}
+
+export interface ChannelDetailsReport {
+  nslc: string
+  net: string
+  sta: string
+  loc: string
+  cha: string
+  station_name: string
+  lat: number | null
+  lon: number | null
+  elev_m: number | null
+  sample_rate: number | null
+  azimuth: number | null
+  dip: number | null
+  sibling_channels: string[]
+  source: ChannelSourceInfo
+  buffer: ChannelBufferInfo
+  qc_status: "pass" | "dead_channel" | "clipped" | "baseline_drift" | "no_data" | string
+  station_qc_issue: string | null
+  qc: QcMetrics | null
+  response: ChannelResponseDetails
+  event: ChannelEventInfo
+}
+
+export interface CmtFitView {
+  station: string
+  loc: string
+  dist_km: number
+  az_deg: number
+  shift_s: number
+  window_from_s: number
+  window_len_s: number
+  /** Per-component correlation coefficient (`[N, E, Z]`). */
+  cc: [number | null, number | null, number | null]
+  /** Downsampled observed displacement traces (`[N, E, Z]`). */
+  obs: [number[] | null, number[] | null, number[] | null]
+  /** Downsampled synthetic displacement traces (`[N, E, Z]`). */
+  syn: [number[] | null, number[] | null, number[] | null]
+}
+
+export interface StationQcIssue {
+  station: string
+  reason: string
+}
+
+export interface ChannelQcIssue {
+  nslc: string
+  reason: string
+}
+
 export interface CmtView {
   lat: number
   lon: number
@@ -308,6 +466,7 @@ export interface CmtView {
   band_lo: number
   band_hi: number
   quality: string
+  fits?: CmtFitView[]
 }
 
 /** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
@@ -416,7 +575,11 @@ export interface EventView {
     value: number | null
     uncertainty: number | null
     n_used: number
+    /** Deduplicated `NET.STA` codes of stations used in this magnitude. */
+    stations?: string[]
   }[]
+  /** Diagnostics explaining why uncomputed magnitudes could not be determined. */
+  magnitude_diagnostics?: MagnitudeDiagnosticView[]
   cmt?: CmtView | null
   prerequisites: {
     locate: MessageView | null
@@ -499,6 +662,8 @@ export type EngineNotice =
   | { type: "history"; history: HistoryView }
   /** Per-source live connection statuses across all configured sources. */
   | { type: "sources"; sources: SourceStatusView[] }
+  /** Stations & channels flagged by basic waveform QC. */
+  | { type: "station_qc"; issues: StationQcIssue[]; channels?: ChannelQcIssue[] }
 
 /**
  * The auto monitor's settings (docs/DESIGN.md, "Auto monitor"). The page
@@ -604,6 +769,8 @@ export interface MonitorCirclesView {
   depth_km: number
   erh_km: number | null
   circles: ArrivalCircleItem[]
+  /** Deduplicated `NET.STA` codes of stations used in the preferred magnitude. */
+  magnitude_stations?: string[]
 }
 
 /** Summary of waveform files currently loaded in offline file mode. */
@@ -615,6 +782,60 @@ export interface MseedLoadedView {
   traces: number
 }
 
+/** Live progress snapshot emitted during a historical waveform fetch. */
+export interface HistoryProgressView {
+  /** `fallback` while other sources are tried for stations left without data. */
+  stage: "discovering" | "waveforms" | "responses" | "fallback" | string
+  done: number
+  total: number
+  elapsed_s: number
+  eta_s: number | null
+}
+
+/**
+ * What one source gave one station: samples in the window (`ok`), HTTP
+ * 204/404 (`no_data`), another HTTP status (`http`), a transport failure or
+ * timeout, data outside the window (`empty`), no channels in the station
+ * service (`no_channels`), or another error.
+ */
+export type HistoryOutcome =
+  | "ok"
+  | "no_data"
+  | "http"
+  | "transport"
+  | "timeout"
+  | "empty"
+  | "no_channels"
+  | "error"
+
+/** One source tried for one station. */
+export interface HistoryAttemptView {
+  source_id: string
+  source_name: string
+  outcome: HistoryOutcome
+  status: number | null
+  detail: string
+}
+
+/** A station its chosen source gave no samples. */
+export interface HistoryStationReportView {
+  station: { net: string; sta: string }
+  /** Sources in the order tried; the last is `ok` when one delivered. */
+  attempts: HistoryAttemptView[]
+  /** The fallback source that delivered; `null` when none did. */
+  loaded_from: string | null
+}
+
+/** Per-station outcome of a finished history fetch. */
+export interface HistoryReportView {
+  requested: number
+  loaded: number
+  via_fallback: number
+  missing: number
+  /** Stations loaded via fallback or missing, by code. */
+  stations: HistoryStationReportView[]
+}
+
 /** State of an on-demand historical FDSN fetch in History mode. */
 export interface HistoryView {
   state: "idle" | "loading" | "ready" | "error"
@@ -623,6 +844,9 @@ export interface HistoryView {
   channels: Nslc[]
   traces: number
   error: string | null
+  progress?: HistoryProgressView | null
+  /** Set on `ready` and `error` when stations were selected. */
+  report?: HistoryReportView | null
 }
 
 /** One automatic event. Missing numbers arrive as JSON null. */
@@ -922,6 +1146,10 @@ export interface EngineClient {
     nslc: string,
     opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
   ): Promise<ChannelAnalysisReport>
+  inspectChannel(
+    nslc: string,
+    opts?: { t0?: number; t1?: number }
+  ): Promise<ChannelDetailsReport>
   openResponsesDir(): Promise<void>
   getResponsesSummary(): Promise<ResponseInventorySummary>
   importResponseFiles(paths: string[]): Promise<ResponseInventorySummary>
@@ -1133,6 +1361,17 @@ export class TauriEngine implements EngineClient {
     })
   }
 
+  inspectChannel(
+    nslc: string,
+    opts?: { t0?: number; t1?: number }
+  ): Promise<ChannelDetailsReport> {
+    return invoke("inspect_channel", {
+      nslc,
+      t0: opts?.t0 ?? null,
+      t1: opts?.t1 ?? null,
+    })
+  }
+
   openResponsesDir(): Promise<void> {
     return invoke("open_responses_dir")
   }
@@ -1257,6 +1496,7 @@ export class TauriEngine implements EngineClient {
       protocol: resolved.protocol ?? null,
       filter: resolved.filter ?? null,
       targets: resolved.targets ?? null,
+      fallbacks: resolved.fallbacks ?? null,
     })
   }
 
@@ -1290,6 +1530,8 @@ export class MockEngine implements EngineClient {
     fdsnUrl?: string
     protocol?: SourceProtocol
     filter?: string
+    targets?: HistoryFetchTarget[]
+    fallbacks?: HistoryFallbackSource[]
   }[] = []
   readonly connectedSources: DataSourceConfig[][] = []
   readonly testedSources: DataSourceConfig[] = []
@@ -1432,6 +1674,13 @@ export class MockEngine implements EngineClient {
     _opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
   ): Promise<ChannelAnalysisReport> {
     return Promise.reject(new Error("analyzeChannel not available in fake engine"))
+  }
+
+  inspectChannel(
+    _nslc: string,
+    _opts?: { t0?: number; t1?: number }
+  ): Promise<ChannelDetailsReport> {
+    return Promise.reject(new Error("inspectChannel not available in fake engine"))
   }
 
   openResponsesDir(): Promise<void> {
@@ -1580,6 +1829,8 @@ export class MockEngine implements EngineClient {
       fdsnUrl: resolved.fdsnUrl,
       protocol: resolved.protocol,
       filter: resolved.filter,
+      targets: resolved.targets,
+      fallbacks: resolved.fallbacks,
     })
     return Promise.resolve()
   }

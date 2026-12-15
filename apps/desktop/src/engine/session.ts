@@ -26,6 +26,11 @@ export interface SessionState {
   medianLatencyS: number | null
   now: number | null
   ntp: NtpStatus
+  /**
+   * Normalized NSLC keys (`NET.STA.LOC.CHA`) with live data within the monitor's
+   * live grace window (180 s). Null until the first `stats` notice arrives.
+   */
+  liveChannels: ReadonlySet<string> | null
   stations: Station[]
   problems: string[]
   catalog: CatalogView | null
@@ -41,6 +46,10 @@ export interface SessionState {
   monitorPicks: MonitorPickItem[]
   /** gdms-eq arrival location circles for the newest active automatic event. */
   monitorCircles: MonitorCirclesView | null
+  /** Stations flagged as anomalous by basic waveform QC (`NET.STA` -> issue code). */
+  stationQc: Readonly<Record<string, string>>
+  /** Individual channels flagged as anomalous by basic waveform QC (`NET.STA.LOC.CHA` -> issue code). */
+  channelQc: Readonly<Record<string, string>>
 }
 
 export const initialSession: SessionState = {
@@ -51,6 +60,7 @@ export const initialSession: SessionState = {
   medianLatencyS: null,
   now: null,
   ntp: { server: "", synced: false, offset_s: 0 },
+  liveChannels: null,
   stations: [],
   problems: [],
   catalog: null,
@@ -60,6 +70,34 @@ export const initialSession: SessionState = {
   monitorScan: null,
   monitorPicks: [],
   monitorCircles: null,
+  stationQc: {},
+  channelQc: {},
+}
+
+const LIVE_CHANNEL_GRACE_S = 180
+
+function normChannelLoc(raw: string): string {
+  const trimmed = raw.trim()
+  return trimmed === "--" || trimmed === "??" ? "" : trimmed.toUpperCase()
+}
+
+export function liveChannelKey(nslc: Nslc): string {
+  return `${nslc.net.trim().toUpperCase()}.${nslc.sta.trim().toUpperCase()}.${normChannelLoc(nslc.loc)}.${nslc.cha.trim().toUpperCase()}`
+}
+
+function sameStringSet(
+  a: ReadonlySet<string> | null,
+  b: ReadonlySet<string>
+): boolean {
+  if (a === null || a.size !== b.size) {
+    return false
+  }
+  for (const item of b) {
+    if (!a.has(item)) {
+      return false
+    }
+  }
+  return true
 }
 
 export function reduceNotice(
@@ -74,14 +112,28 @@ export function reduceNotice(
         detail: event.detail,
         source: event.source,
       }
-    case "stats":
+    case "stats": {
+      const nextLive = new Set<string>()
+      for (const item of event.latency) {
+        if (
+          Number.isFinite(item.latency_s) &&
+          item.latency_s <= LIVE_CHANNEL_GRACE_S
+        ) {
+          nextLive.add(liveChannelKey(item.nslc))
+        }
+      }
+      const liveChannels = sameStringSet(state.liveChannels, nextLive)
+        ? state.liveChannels
+        : nextLive
       return {
         ...state,
         packetsPerS: event.packets_per_s,
         medianLatencyS: event.median_latency_s,
         now: event.now,
         ntp: event.ntp,
+        liveChannels,
       }
+    }
     case "stations":
       return { ...state, stations: event.stations }
     case "problem":
@@ -103,6 +155,17 @@ export function reduceNotice(
       return { ...state, monitorPicks: event.picks }
     case "monitor_circles":
       return { ...state, monitorCircles: event.circles }
+    case "station_qc": {
+      const next: Record<string, string> = {}
+      for (const item of event.issues) {
+        next[item.station] = item.reason
+      }
+      const nextCh: Record<string, string> = {}
+      for (const item of event.channels ?? []) {
+        nextCh[item.nslc] = item.reason
+      }
+      return { ...state, stationQc: next, channelQc: nextCh }
+    }
     default:
       return state
   }

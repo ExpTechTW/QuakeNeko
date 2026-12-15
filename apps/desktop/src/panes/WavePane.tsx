@@ -5,10 +5,12 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventView, RowSpec } from "@/engine/client.ts"
+import { reportToEngine } from "@/engine/report.ts"
 import { localStamp } from "@/event/format.ts"
 import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
+import { historyProgressDisplay } from "@/shell/job.ts"
 import { getKeybindingOverrides } from "@/state/keybindings.ts"
 import {
   useActions,
@@ -69,6 +71,9 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
+  const lastProblem = useSessionSelector((state) =>
+    state.problems.length > 0 ? state.problems[state.problems.length - 1] : null
+  )
   const eventRef = useRef(event)
   eventRef.current = event
   // Measured together, so the axis width never mixes two devicePixelRatios
@@ -265,12 +270,51 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
           className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center"
         >
           {history?.state === "loading" ? (
-            <>
-              <Spinner className="size-5 text-accent" />
-              <p className="text-[13px] font-medium text-foreground">
-                {t("history.loading")}
-              </p>
-            </>
+            (() => {
+              const info = historyProgressDisplay(history.progress, t)
+              return (
+                <div
+                  data-history-progress
+                  className="flex w-72 max-w-full flex-col items-center gap-2.5"
+                >
+                  <div className="flex items-center gap-2">
+                    <Spinner className="size-4 text-accent" />
+                    <p className="text-[13px] font-medium text-foreground">
+                      {info.stageLabel}
+                    </p>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={info.percent ?? undefined}
+                    className="relative h-1.5 w-full overflow-hidden rounded-full bg-border"
+                  >
+                    {info.fraction !== null ? (
+                      <div
+                        className="h-full rounded-full bg-accent transition-[width] duration-150 ease-out"
+                        style={{ width: `${Math.round(info.fraction * 100)}%` }}
+                      />
+                    ) : (
+                      <div className="h-full w-1/3 animate-pulse rounded-full bg-accent/80" />
+                    )}
+                  </div>
+                  <div className="flex w-full items-center justify-between gap-2 font-mono text-[11px] text-muted-foreground tabular-nums">
+                    <span>
+                      {info.percent !== null
+                        ? `${info.percent}% (${info.done}/${info.total})`
+                        : t("history.eta_estimating")}
+                    </span>
+                    <span>
+                      {info.etaLabel ??
+                        (info.percent !== null
+                          ? t("history.eta_estimating")
+                          : "")}
+                    </span>
+                  </div>
+                </div>
+              )
+            })()
           ) : (
             <>
               <HistoryIcon className="size-6 text-muted-foreground" />
@@ -284,6 +328,10 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                 <p className="max-w-md text-[11px] text-danger">
                   {history.error}
                 </p>
+              ) : lastProblem ? (
+                <p className="max-w-md text-[11px] text-danger">
+                  {lastProblem}
+                </p>
               ) : null}
               <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                 <Button
@@ -293,7 +341,9 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                   variant="default"
                   className="h-7 gap-1.5 px-3 text-[12px]"
                   onClick={() => {
-                    void engine.pickMseedFiles(false).catch(() => undefined)
+                    void engine.pickMseedFiles(false).catch((error: unknown) => {
+                      reportToEngine("error", `pickMseedFiles: ${String(error)}`)
+                    })
                   }}
                 >
                   <FileUpIcon className="size-3.5" />

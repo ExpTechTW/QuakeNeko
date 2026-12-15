@@ -7,6 +7,9 @@
 //!   monitor with PhaseNet and TW-H14 1-D + station terms, as `e2e_gdms`
 //!   runs the batch pipeline: one event, stable id, final at the end, at the
 //!   batch pipeline's hypocentre.
+//! - The same M5 at 5 s and 30 s cycles: the same picks (PhaseNet streams on
+//!   an absolute grid); none within 5 s of a cut start or after a gap; time
+//!   going backwards restarts the stream on the same grid.
 //! - Synthetic noise (seeded) through PhaseNet: no event.
 //! - A synthetic quake through STA/LTA: one event near the truth; cursors
 //!   that restart on gaps and when time goes backwards; too few stations.
@@ -17,7 +20,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
-use qn_core::{Event, MagType, Station, Trace};
+use qn_core::{Event, MagType, Pick, Station, Trace};
 use qn_magnitude::{MagnitudeConfig, MlConfig};
 use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
@@ -128,6 +131,9 @@ fn replay(
             r.took.as_secs_f64() * 1e3,
             changes.join(", ")
         );
+        for j in &r.judged {
+            eprintln!("      {}", j.summary());
+        }
         out.push((now, r));
         k += 1;
     }
@@ -172,18 +178,20 @@ fn check_ids(monitor: &Monitor, changes: &[(f64, EventChange)]) {
 /// The M5.0 replayed every 15 s from the fixture's start (18:20:00) to
 /// +330 s: the data end at +120 s, and the monitor keeps cycling on what it
 /// has until its origin has left the 240 s window. Exactly one event and no
-/// withdrawn ghost: created at +60 s (when enough stations had their P),
-/// updated at +75, +90, +105 and +120 s as the arrivals came in (r5), final
-/// at +285 s, and the three cycles after that change nothing. Its id (from
+/// withdrawn ghost. PhaseNet streams on its grid and commits a window plus
+/// 3 s behind the data, so the picks come one window later than when every
+/// cycle re-ran the newest 30 s: created at +90 s (was +60 s), updated at
+/// +105 s (r2) and final in the same cycle, once it had been matched twice
+/// and the S waves (+ margin) had passed every online station. Its id (from
 /// its first origin time) stays through every revision.
 ///
 /// Against `process_window` over the whole 120 s (same picker, model,
-/// stations and magnitudes): the monitor's PhaseNet windows fall elsewhere
-/// (each cycle restarts 30 s before the cursor), so its picks differ
-/// slightly and it keeps one more P (23 P 11 S against 22 P 11 S).
-/// Measured: Δlat 0.0011°, Δlon 0.0061° (0.63 km), Δdepth 0.36 km, Δt0
-/// 0.051 s; ML 5.206 against 5.181 (both from the whole record: the last
-/// update is the last cycle with data).
+/// stations and magnitudes): the monitor's grid windows fall elsewhere, so
+/// its picks differ slightly and it keeps one more P (22 P 9 S against
+/// 21 P 9 S). Measured: Δlat 0.0058°, Δlon 0.0091° (1.13 km), Δdepth
+/// 0.02 km, Δt0 0.121 s; ML 5.198 against 5.180 (it was 0.63 km, Δt0
+/// 0.051 s with 23 P 11 S against 22 P 11 S before the 0.5/0.4 thresholds,
+/// the SNR gate and the grid).
 #[test]
 fn gdms_m5_replay_matches_the_batch_pipeline() {
     let (w0, w1) = window();
@@ -221,14 +229,19 @@ fn gdms_m5_replay_matches_the_batch_pipeline() {
     );
     assert!(steps.iter().all(|(_, r)| !r.no_data && r.instruments == 23));
     assert_eq!(steps[0].1.instruments_picked, 0, "15 s: less than a window");
-    // Every instrument is picked on every cycle with new data (to +120 s).
+    // Every instrument runs a new grid window on every cycle that completes
+    // one (with the 3 s tail after it). The grid's windows start at
+    // +31.12, +46.13, +61.14, +76.15 s (k·15.01 s; the first one 20 s of
+    // pre-roll into the data) and complete at +64.13, +79.14, +94.15 and
+    // +109.16 s; the one at +91.16 s would need data to +124.17 s.
     for (now, r) in &steps {
-        let expect = if *now - w0 >= 30.0 && *now <= w1 + 0.01 {
+        let since = (*now - w0).round() as i64;
+        let expect = if [75, 90, 105, 120].contains(&since) {
             23
         } else {
             0
         };
-        assert_eq!(r.instruments_picked, expect, "at +{:.0} s", now - w0);
+        assert_eq!(r.instruments_picked, expect, "at +{since} s");
     }
 
     let events: Vec<&AutoEvent> = monitor
@@ -564,12 +577,158 @@ fn cursors_gaps_time_going_back_and_too_few_stations() {
     assert!(monitor.step(f64::NAN, &[], &idx, &picker, &model).is_err());
 }
 
+/// Every pick in `monitor`'s pool, as `(station, phase, time)`, sorted.
+fn pool_picks(monitor: &Monitor) -> Vec<(String, String, f64)> {
+    let mut v: Vec<(String, String, f64)> = monitor
+        .pool()
+        .picks()
+        .iter()
+        .map(|p: &Pick| (p.nslc.sta.clone(), format!("{:?}", p.phase), p.time))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
+    v
+}
+
+/// The M5 replayed at 5 s and at 30 s cycles (and 13 s, off both grids)
+/// gives the same picks to 0.01 s: PhaseNet's windows lie on an absolute
+/// grid and a pick is committed only once its window and the 3 s after it
+/// are in, whenever the cycle comes. (When every cycle re-ran its newest
+/// 30 s, a 5 s cadence made about twice the picks of a 30 s one.)
 #[test]
-fn sparse_network_staggered_fallback_and_quiet_cycles_keep_event_alive() {
-    // Use 6 stations from the real GDMS M5 fixture and add strong 1.1 Hz ocean
-    // microseism so Pass 1 (1.0 Hz / 0.3) suppresses arrivals while Pass 2
-    // (1.5 Hz / 0.2, persistent fb_pool) recovers them even across staggered
-    // arrivals and keeps the event alive across subsequent quiet cycles.
+fn phasenet_picks_do_not_depend_on_the_cycle() {
+    let (w0, _) = window();
+    let tr = fixture_traces();
+    let idx = gdms_index();
+    let pn = phasenet();
+    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let run = |step_s: f64| {
+        let mut monitor = Monitor::new(MonitorConfig {
+            step_s,
+            ..MonitorConfig::default()
+        })
+        .unwrap();
+        eprintln!("M5 every {step_s} s:");
+        replay(&mut monitor, &tr, (w0, w0 + 150.0), &idx, &pn, &model);
+        pool_picks(&monitor)
+    };
+    let thirty = run(30.0);
+    assert!(thirty.len() >= 25, "{thirty:?}");
+    for step_s in [5.0, 13.0] {
+        let other = run(step_s);
+        assert_eq!(
+            other.len(),
+            thirty.len(),
+            "{step_s} s: {other:?}\n30 s: {thirty:?}"
+        );
+        for (a, b) in other.iter().zip(&thirty) {
+            assert!(
+                a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() <= 0.01,
+                "{step_s} s: {a:?} against 30 s: {b:?}"
+            );
+        }
+    }
+}
+
+/// Two synthetic quakes (+100 s and +200 s) at 14 stations; the data stop
+/// at +80 s and start again at +106 s, inside the first quake's arrivals.
+/// The stream restarts at each start of data and its first window begins
+/// 20 s into it, so nothing is picked within 5 s of a cut start (nor in the
+/// first 20 s after the gap), while the second quake is picked whole. (When
+/// every cycle re-ran its newest data, a cut start inside a coda made a pick
+/// right at it.)
+#[test]
+fn phasenet_picks_nothing_near_a_cut_start_or_after_a_gap() {
+    let (sts, idx) = network();
+    let m = h14();
+    let t0 = 1_800_000_000.0;
+    let quake = |time: f64| Quake {
+        lat: 23.85,
+        lon: 121.45,
+        depth_km: 12.0,
+        time,
+        amp: 3000.0,
+    };
+    let quakes = [quake(t0 + 100.0), quake(t0 + 200.0)];
+    let traces = records(&m, &sts, &quakes, t0, 330.0, 31);
+    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let pn = phasenet();
+    let (hole0, hole1) = (t0 + 80.0, t0 + 106.0);
+    let cut: Vec<Trace> = traces
+        .iter()
+        .flat_map(|t| [t.slice(t0, hole0), t.slice(hole1, t0 + 330.0)])
+        .flatten()
+        .collect();
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    for k in 1..=22 {
+        let now = t0 + 15.0 * k as f64;
+        let live: Vec<Trace> = cut.iter().filter_map(|t| t.slice(t0, now)).collect();
+        monitor.step(now, &live, &idx, &pn, &model).unwrap();
+    }
+    let picks = pool_picks(&monitor);
+    for (sta, phase, t) in &picks {
+        assert!(*t >= t0 + 5.0, "{sta} {phase} at +{:.2} s", t - t0);
+        assert!(
+            *t < hole0 || *t >= hole1 + 20.0,
+            "{sta} {phase} at +{:.2} s, within 20 s of the restart at +106 s",
+            t - t0
+        );
+    }
+    // The second quake: a P at 13 of the 14 stations (not at LAY, the
+    // farthest).
+    let second: BTreeSet<&str> = picks
+        .iter()
+        .filter(|(_, phase, t)| phase == "P" && *t > t0 + 200.0 && *t < t0 + 230.0)
+        .map(|(sta, _, _)| sta.as_str())
+        .collect();
+    assert!(second.len() >= sts.len() - 1, "{picks:?}");
+}
+
+/// A replay that starts over (time goes backwards) restarts every
+/// instrument's stream: it runs its windows again on the same grid and
+/// makes the same picks, so nothing new reaches the pool.
+#[test]
+fn phasenet_time_going_backwards_restarts_on_the_same_grid() {
+    let (w0, _) = window();
+    let tr = fixture_traces();
+    let idx = gdms_index();
+    let pn = phasenet();
+    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    let r = monitor
+        .step(w0 + 120.0, &live(&tr, w0 + 120.0, 270.0), &idx, &pn, &model)
+        .unwrap();
+    assert_eq!(r.instruments_picked, 23);
+    let before = pool_picks(&monitor);
+    assert!(!before.is_empty());
+    // The same data again: nothing new.
+    let r = monitor
+        .step(w0 + 135.0, &live(&tr, w0 + 120.0, 270.0), &idx, &pn, &model)
+        .unwrap();
+    assert_eq!((r.instruments_picked, r.picks_added), (0, 0));
+    // Back to +80 s, before the commit point (+91.16 s): every stream
+    // restarts and re-picks the same arrivals up to +61.14 s.
+    let r = monitor
+        .step(w0 + 80.0, &live(&tr, w0 + 80.0, 270.0), &idx, &pn, &model)
+        .unwrap();
+    assert_eq!((r.instruments_picked, r.picks_added), (23, 0));
+    assert_eq!(pool_picks(&monitor), before);
+    // Forward again to +120 s: the rest comes back, nothing new either.
+    let r = monitor
+        .step(w0 + 120.0, &live(&tr, w0 + 120.0, 270.0), &idx, &pn, &model)
+        .unwrap();
+    assert_eq!((r.instruments_picked, r.picks_added), (23, 0));
+    assert_eq!(pool_picks(&monitor), before);
+}
+
+/// Six stations of the M5 (a sparse network: 3-station associations): two
+/// deliver their data a cycle before the other four. The picks of both
+/// cycles meet in the pool and make one event, and the quiet cycles after
+/// (no new data, nothing picked) never withdraw it; it finalizes once the
+/// waves have passed every online station. (This used to exercise the
+/// sparse-network 1.5 Hz / 0.2 fallback pass over added 1.05 Hz microseism;
+/// the fallback is gone, docs/ASSOCIATION.md decision 2.)
+#[test]
+fn sparse_network_staggered_arrivals_and_quiet_cycles_keep_event_alive() {
     let tr = fixture_traces();
     let idx = gdms_index();
     let keep_sta: [&str; 6] = ["EGC", "ESL", "ETM", "HWA", "SHUL", "TWD"];
@@ -595,23 +754,6 @@ fn sparse_network_staggered_fallback_and_quiet_cycles_keep_event_alive() {
         distinct = all_sta;
     }
     assert!(distinct.len() >= 5 && distinct.len() <= 12);
-
-    // Inject moderate 1.05 Hz microseism into the traces so Pass 1 has weaker
-    // probabilities and Pass 2 (1.5 Hz / 0.2) is exercised.
-    for t in &mut sparse {
-        let rms = (t
-            .data
-            .iter()
-            .map(|&v| f64::from(v) * f64::from(v))
-            .sum::<f64>()
-            / t.data.len().max(1) as f64)
-            .sqrt();
-        let amp = (rms * 1.5).max(1.0);
-        for (i, sample) in t.data.iter_mut().enumerate() {
-            let sec = i as f64 / t.rate;
-            *sample += (amp * (2.0 * std::f64::consts::PI * 1.05 * sec).sin()) as f32;
-        }
-    }
 
     let w0 = sparse.iter().map(|t| t.start).fold(f64::INFINITY, f64::min);
     let w1 = sparse
@@ -652,8 +794,8 @@ fn sparse_network_staggered_fallback_and_quiet_cycles_keep_event_alive() {
         "2 stations alone cannot locate yet"
     );
 
-    // Cycle 2: remaining stations arrive 30 s later; persistent fb_pool + pool
-    // combine Cycle 1's stations with Cycle 2's stations to locate the event!
+    // Cycle 2: the other stations arrive 30 s later; the pool combines Cycle
+    // 1's picks with Cycle 2's to locate the event.
     let r2 = monitor.step(w1 + 30.0, &sparse, &idx, &pn, &model).unwrap();
     assert!(!r2.no_data);
     let active_after_2: Vec<&AutoEvent> = monitor
@@ -668,7 +810,7 @@ fn sparse_network_staggered_fallback_and_quiet_cycles_keep_event_alive() {
         monitor.events()
     );
 
-    // Cycles 3, 4, 5: three quiet cycles with ZERO new data (to_pick is empty).
+    // Cycles 3, 4, 5: three quiet cycles with no new data (no new window).
     // The event MUST NEVER be withdrawn; once steady (streak >= 2) and all
     // online stations' theoretical P/S waves have passed, it finalizes cleanly.
     for k in 2..=4 {
@@ -684,7 +826,7 @@ fn sparse_network_staggered_fallback_and_quiet_cycles_keep_event_alive() {
         assert_eq!(
             withdrawn,
             0,
-            "quiet cycle {k} must never withdraw the fallback event: {:#?}",
+            "quiet cycle {k} must never withdraw the event: {:#?}",
             monitor.events()
         );
         let active = monitor
@@ -717,11 +859,13 @@ fn wave_passage_waits_for_online_stations_and_ignores_offline_ones() {
     };
     let mut monitor = Monitor::new(cfg).unwrap();
 
-    // First cut at +65 s: near stations have P/S so the event is created, while
+    // First cut at +80 s: near stations have P/S so the event is created, while
     // farther online stations have not yet received theoretical S + 15 s.
-    let early: Vec<Trace> = tr.iter().filter_map(|t| t.slice(w0, w0 + 65.0)).collect();
-    monitor.step(w0 + 65.0, &early, &idx, &pn, &model).unwrap();
-    monitor.step(w0 + 70.0, &early, &idx, &pn, &model).unwrap();
+    // (+65 s before PhaseNet streamed on a grid: data to +80 s commit the
+    // picks to +61.14 s, data to +65 s only to +46.13 s, before the first P.)
+    let early: Vec<Trace> = tr.iter().filter_map(|t| t.slice(w0, w0 + 80.0)).collect();
+    monitor.step(w0 + 80.0, &early, &idx, &pn, &model).unwrap();
+    monitor.step(w0 + 85.0, &early, &idx, &pn, &model).unwrap();
     assert_eq!(monitor.events().len(), 1);
     assert_eq!(
         monitor.events()[0].status,

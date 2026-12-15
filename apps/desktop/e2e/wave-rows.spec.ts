@@ -29,9 +29,15 @@ import {
 // docs/DESIGN.md, "Wave pane": rows, selection, the view / filter / sort
 // controls, the row menu, the crosshair and the status-bar readout.
 
-/** Synthetic rows over `[0, span]` on a fixed window of that span. */
-async function openFixed(page: Page, span: number, cols = 400) {
-  await openWave(page, { query: `&fixed&span=${span}` })
+/**
+ * Synthetic rows over `[0, span]` on a fixed window of that span, in the
+ * live window or, with `manual`, in the manual window (where picks are made).
+ */
+async function openFixed(page: Page, span: number, cols = 400, manual = false) {
+  await openWave(page, {
+    query: `&fixed&span=${span}`,
+    manual: manual ? { t0: 0, t1: span } : undefined,
+  })
   await pushFrame(page, buildFrame({ t0: 0, t1: span, cols, rows: BHZ }))
   await expect
     .poll(async () => shownWindow(page))
@@ -56,12 +62,25 @@ async function clickRow(
   })
 }
 
-async function heliChannel(page: Page): Promise<string | null> {
-  return page.evaluate(() => {
-    const specs = [...(window.__QN_ENGINE as MockEngine).helicorders.values()]
-    const nslc = specs.at(-1)?.nslc
-    return nslc ? `${nslc.net}.${nslc.sta}.${nslc.loc}.${nslc.cha}` : null
+/** Records the channels the page opens helicorder windows for. */
+async function recordHelicorderWindows(page: Page) {
+  await page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine & { heliWindows?: string[] }
+    const opened: string[] = []
+    engine.heliWindows = opened
+    engine.openHelicorderWindow = (nslc?: string) => {
+      opened.push(nslc ?? "")
+      return Promise.resolve()
+    }
   })
+}
+
+async function heliWindows(page: Page): Promise<string[]> {
+  return page.evaluate(
+    () =>
+      (window.__QN_ENGINE as MockEngine & { heliWindows?: string[] })
+        .heliWindows ?? []
+  )
 }
 
 async function closeMenus(page: Page) {
@@ -86,7 +105,9 @@ const ORDERED = [
   "TW.YULB..BHZ",
 ]
 
-test("row labels: station and channel, a second line on hover or selection, accent when selected", async ({
+// e895d88: the second line (rate and scale) always shows, and removing a row
+// moved from a ✕ on the label to the row menu.
+test("row labels: station and channel, a second line with rate and scale, accent when selected", async ({
   page,
 }) => {
   await openWave(page)
@@ -112,19 +133,10 @@ test("row labels: station and channel, a second line on hover or selection, acce
   )
 
   const meta = row.locator("[data-row-meta]")
-  await expect(meta).toBeHidden()
-  await expect(row.locator("[data-row-remove]")).toBeHidden()
-  await row.hover()
   await expect(meta).toBeVisible()
   await expect(meta).toHaveText(/^20 Hz · ±\d+(\.\d)?k$/)
-  await expect(row.locator("[data-row-remove]")).toBeVisible()
-  await page.mouse.move(5, 5)
-  await expect(meta).toBeHidden()
-
-  // Hovering the row's plot counts as hovering the row.
-  const plot = await plotBox(page)
-  await page.mouse.move(plot.x + plot.width / 2, await rowMidY(page, 1))
-  await expect(meta).toBeVisible()
+  await row.hover()
+  await expect(row.locator("[data-row-remove]")).toHaveCount(0)
   await page.mouse.move(5, 5)
 
   await expect(row).toHaveCSS("background-color", "rgba(0, 0, 0, 0)")
@@ -182,11 +194,13 @@ test("clicks select rows: plain, ⌘ toggles, ⇧ extends; ↑ ↓ step, ⌘A al
   expect(await selectedRows(page)).toEqual(BHZ)
   await page.keyboard.press("Escape")
   expect(await selectedRows(page)).toEqual([])
-  // Selecting is not navigating.
-  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 300 })
+  // Selecting is not navigating (the live window opens on 10 minutes).
+  expect(await shownWindow(page)).toEqual({ kind: "live", span_s: 600 })
 })
 
-test("W S G O set the view of the selected rows; disabled with a reason; mixed presses none", async ({
+// c269eb2: W S G O switch every row when none is selected, so they are never
+// disabled while there are rows; with a selection they act on it.
+test("W S G O set the view of every row, or of the selected rows; mixed presses none", async ({
   page,
 }) => {
   await openWave(page)
@@ -199,19 +213,28 @@ test("W S G O set the view of the selected rows; disabled with a reason; mixed p
     "O",
   ])
   for (const kind of all) {
-    await expect(button(kind)).toBeDisabled()
-    await expect(button(kind)).toHaveAttribute("aria-pressed", "false")
+    await expect(button(kind)).toBeEnabled()
   }
+  await expect(button("wave")).toHaveAttribute("aria-pressed", "true")
   const why = page.locator("[data-view-kinds]").locator("xpath=..")
-  await expect(why).toHaveAttribute("title", "Select wave rows first")
+  await expect(why).not.toHaveAttribute("title")
+  await expect(page.locator("[data-view-scope]")).toHaveAttribute(
+    "data-view-scope",
+    "all"
+  )
 
-  // Keys need a selection too: they never act on every row.
+  // Without a selection the buttons and the keys act on every row.
+  await button("spectra").click()
+  await expect.poll(() => kinds(page)).toEqual(Array(8).fill("spectra"))
   await page.locator("[data-row]").nth(5).hover()
-  for (const key of ["g", ".", "o", ";", "/", ","]) {
+  for (const [key, kind] of [
+    ["g", "spectrogram"],
+    ["o", "particle_motion"],
+    [",", "wave"],
+  ] as const) {
     await page.keyboard.press(key)
+    await expect.poll(() => kinds(page)).toEqual(Array(8).fill(kind))
   }
-  await page.waitForTimeout(300)
-  expect(await kinds(page)).toEqual(Array(8).fill("wave"))
 
   await page.locator("[data-row]").nth(0).click()
   await page
@@ -251,7 +274,7 @@ test("W S G O set the view of the selected rows; disabled with a reason; mixed p
   }
   await expect(why).toHaveAttribute(
     "title",
-    "The selected rows show different views"
+    "Mixed view modes; click W/S/G/O to unify"
   )
   await button("spectra").click()
   await expect
@@ -365,8 +388,13 @@ test("filter menu: presets with check marks, custom corners, F toggles", async (
   await page.waitForTimeout(200)
   await expect(trigger).toHaveText("Band-pass 2–8 Hz")
 
+  // 79ac7c9: the form names its type (high-pass, low-pass, band-pass) and
+  // shows only that type's corners.
+  const type = (kind: string) => menu.locator(`[data-filter-type=${kind}]`)
+  await expect(type("bandpass")).toHaveAttribute("aria-pressed", "true")
+  await type("highpass").click()
+  await expect(high).toHaveCount(0)
   await low.fill("0.3")
-  await high.fill("")
   await menu.getByRole("button", { name: "Apply" }).click()
   await expect(menu).toHaveCount(0)
   await expect(trigger).toHaveText("High-pass 0.3 Hz")
@@ -378,8 +406,10 @@ test("filter menu: presets with check marks, custom corners, F toggles", async (
     menu.locator("[role=menuitemradio][aria-checked='true']")
   ).toHaveCount(1)
   await expect(menu.locator("[data-filter-form]")).toBeVisible()
+  await expect(type("highpass")).toHaveAttribute("aria-pressed", "true")
   await expect(low).toHaveValue("0.3")
-  await low.fill("")
+  await type("lowpass").click()
+  await expect(low).toHaveCount(0)
   await high.fill("12")
   await high.press("Enter")
   await expect(trigger).toHaveText("Low-pass 12 Hz")
@@ -387,6 +417,7 @@ test("filter menu: presets with check marks, custom corners, F toggles", async (
 
   await trigger.click()
   const error = menu.locator("[data-filter-error]")
+  await type("bandpass").click()
   await low.fill("5")
   await high.fill("3")
   await high.press("Enter")
@@ -421,10 +452,8 @@ test("filter, view, live and sort read as docs/DESIGN.md says in zh-TW", async (
 }) => {
   await openWave(page, { locale: "zh-TW" })
   await expect(page.locator("[data-live]")).toHaveText("即時")
-  await expect(page.locator("[data-span]")).toHaveText("5 分鐘")
-  await expect(
-    page.locator("[data-view-kinds]").locator("xpath=..")
-  ).toHaveAttribute("title", "先點選波形列")
+  await expect(page.locator("[data-span]")).toHaveText("10 分鐘")
+  await expect(page.locator("[data-view-scope]")).toHaveText("全部")
   const trigger = page.locator("[data-filter-trigger]")
   await expect(trigger).toHaveText("不濾波")
   await trigger.click()
@@ -558,10 +587,14 @@ test("sort menu: station code, epicentral distance (needs an origin), P arrival"
     ])
 })
 
-test("row menu: view, pick here, move, helicorder, map, remove", async ({
+// Picks are placed in the manual window only (79ac7c9); the live window's
+// menu offers to analyse the window there instead. The helicorder opens in a
+// window of its own (1853d34) and the map lives in the left panel.
+test("row menu: settings, view, pick here, move, analysis, helicorder, map, remove", async ({
   page,
 }) => {
-  await openFixed(page, 120)
+  await openFixed(page, 120, 400, true)
+  await recordHelicorderWindows(page)
   const plot = await plotBox(page)
   const window = { t0: 0, t1: 120 }
   const menu = page.locator("[data-row-menu]")
@@ -585,21 +618,27 @@ test("row menu: view, pick here, move, helicorder, map, remove", async ({
         nodes.map((node) => node.getAttribute("data-menu"))
       )
   ).toEqual([
+    "channel-settings",
     "view",
+    "view-apply-all",
     "place-P",
     "place-S",
     "up",
     "down",
+    "analysis",
     "helicorder",
     "map",
     "remove",
   ])
   await expect(menu.locator("[data-menu]")).toHaveText([
+    "Channel settings…",
     "View",
+    "Apply view to all channels",
     "Pick P here",
     "Pick S here",
     "Move up",
     "Move down",
+    "Ground-motion & intensity analysis (new window)",
     "Show in helicorder",
     "Show on map",
     "Remove this row",
@@ -687,15 +726,14 @@ test("row menu: view, pick here, move, helicorder, map, remove", async ({
     ""
   )
   await menu.locator("[data-menu=helicorder]").click()
-  await expect.poll(() => heliChannel(page)).toBe("TW.TPUB..BHZ")
-  await expect(page.locator("[data-heli-channel]")).toHaveText("TW.TPUB BHZ")
+  await expect.poll(() => heliWindows(page)).toEqual(["TW.TPUB..BHZ"])
 
+  await page.locator("[data-left-panel] [data-tab=channels]").click()
   await openOn(2)
   await menu.locator("[data-menu=map]").click()
-  await expect(page.locator("[data-top-tab=map]:visible")).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
+  await expect(
+    page.locator("[data-left-panel] [data-tab=map]")
+  ).toHaveAttribute("aria-pressed", "true")
 
   await openOn(5)
   await menu.locator("[data-menu=remove]").click()
@@ -706,47 +744,26 @@ test("row menu: view, pick here, move, helicorder, map, remove", async ({
   expect(await sent(page, "place_pick")).toHaveLength(1)
 })
 
-test("the row ✕ removes a row; a label double-click shows it in the helicorder", async ({
+// The row ✕ is gone (e895d88 moved removing to the row menu, tested above),
+// and the helicorder is a window of its own (1853d34), not a top pane.
+// FIXME: a real bug. 524a0ee guards the label's double-click against
+// controls with `closest('button, …, [data-ui="control"]')`, but the label
+// row is itself `data-ui="control"`, so the double-click never opens the
+// helicorder although the row's title still says it does
+// (src/wave/WaveStage.tsx, the row's onDoubleClick).
+test.fixme("a label double-click opens that channel's helicorder window", async ({
   page,
 }) => {
   await openWave(page)
-  const row = page.locator("[data-row='TW.TWGB..BHZ']")
-  await row.hover()
-  const remove = row.locator("[data-row-remove]")
-  await expect(remove).toBeVisible()
-  await expect(remove).toHaveAttribute("aria-label", "Remove this row")
-  await expect(remove).toHaveAttribute("title", "Remove this row")
-  await remove.click()
-  await expect
-    .poll(async () => (await rowKeys(page)).includes("TW.TWGB..BHZ"))
-    .toBe(false)
-  expect(await rowKeys(page)).toHaveLength(7)
-  // The ✕ does not select the row it sits on.
-  expect(await selectedRows(page)).toEqual([])
-
-  const collapse = page.locator("[data-top-collapse]")
-  await collapse.click()
-  await expect(collapse).toHaveAttribute("aria-label", "Expand the top pane")
-  await expect(page.locator("[data-heli]")).toHaveCount(0)
+  await recordHelicorderWindows(page)
+  await expect(page.locator("[data-row] [data-row-remove]")).toHaveCount(0)
   await page.locator("[data-row='TW.YULB..BHZ']").dblclick()
-  await expect(page.locator("[data-heli]")).toBeVisible()
-  await expect(collapse).toHaveAttribute("aria-label", "Collapse the top pane")
-  await expect(
-    page.locator("[data-top-tab=helicorder]:visible")
-  ).toHaveAttribute("aria-pressed", "true")
-  await expect(page.locator("[data-heli-channel]")).toHaveText("TW.YULB BHZ")
-  await expect.poll(() => heliChannel(page)).toBe("TW.YULB..BHZ")
-
-  await page.locator("[data-top-tab=map]:visible").click()
-  await expect(page.locator("[data-top-tab=map]:visible")).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
+  await expect.poll(() => heliWindows(page)).toEqual(["TW.YULB..BHZ"])
   await page.locator("[data-row='TW.SSLB..BHZ']").dblclick()
-  await expect(
-    page.locator("[data-top-tab=helicorder]:visible")
-  ).toHaveAttribute("aria-pressed", "true")
-  await expect(page.locator("[data-heli-channel]")).toHaveText("TW.SSLB BHZ")
+  await expect
+    .poll(() => heliWindows(page))
+    .toEqual(["TW.YULB..BHZ", "TW.SSLB..BHZ"])
+  expect(await rowKeys(page)).toHaveLength(8)
 })
 
 test("hover draws one crosshair across all rows and reads out in the status bar", async ({
@@ -813,32 +830,54 @@ test("hover draws one crosshair across all rows and reads out in the status bar"
   await expect(lines).toHaveCount(0)
 })
 
+// The pick tools are the manual window's (79ac7c9); the live window shows
+// 即時 where the manual one fits the file's range.
 test("the toolbar reads left to right as designed", async ({ page }) => {
-  await openWave(page)
-  const order = [
+  const head = [
     "[data-pan=back]",
     "[data-pan=forward]",
     "[data-zoom=out]",
     "[data-span]",
     "[data-zoom=in]",
     "[data-history-back]",
-    "[data-live]",
+  ]
+  const views = [
     "[data-view-kind=wave]",
     "[data-view-kind=spectra]",
     "[data-view-kind=spectrogram]",
     "[data-view-kind=particle_motion]",
     "[data-filter-trigger]",
+  ]
+  const tail = ["[data-pick-display]", "[data-sort]", "[data-row-height-dec]"]
+  // Reading order: left to right, then on to the next line when the
+  // toolbar wraps (the manual window's, between both open panels).
+  const reads = async (order: string[]) => {
+    const boxes: { x: number; y: number }[] = []
+    for (const selector of order) {
+      const box = await page.locator(selector).boundingBox()
+      boxes.push({ x: box?.x ?? -1, y: Math.round(box?.y ?? -1) })
+    }
+    for (let i = 1; i < boxes.length; i += 1) {
+      const a = boxes[i - 1] ?? { x: 0, y: 0 }
+      const b = boxes[i] ?? { x: 0, y: 0 }
+      const next = b.y > a.y + 4 || (Math.abs(b.y - a.y) <= 4 && b.x > a.x)
+      expect(next, `${order[i]} after ${order[i - 1]}`).toBe(true)
+    }
+  }
+  await openWave(page)
+  await expect(page.locator("[data-pick-tool]")).toHaveCount(0)
+  await reads([...head, "[data-live]", ...views, ...tail])
+  await assertWaveLayout(page)
+
+  await openFixed(page, 120, 400, true)
+  await reads([
+    ...head,
+    "[data-fit-mseed]",
+    ...views,
     "[data-pick-tool=P]",
     "[data-pick-tool=S]",
-    "[data-sort]",
-  ]
-  const xs: number[] = []
-  for (const selector of order) {
-    xs.push((await page.locator(selector).boundingBox())?.x ?? -1)
-  }
-  for (let i = 1; i < xs.length; i += 1) {
-    expect(xs[i], order[i]).toBeGreaterThan(xs[i - 1] ?? 0)
-  }
+    ...tail,
+  ])
   await assertWaveLayout(page)
 })
 

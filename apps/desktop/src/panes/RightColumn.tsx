@@ -115,7 +115,12 @@ export function RightColumn() {
             aria-label={t(label)}
             title={t(label)}
             className="relative"
-            onClick={() => actions.setEventPanel({ tab: id, collapsed: false })}
+            onClick={() => {
+              actions.setEventPanel({ tab: id, collapsed: false })
+              if (id === "locate") {
+                actions.showOnMap()
+              }
+            }}
           >
             <Icon className="size-3.5 text-muted-foreground" />
             {id === "locate" && autoUnread > 0 ? (
@@ -190,7 +195,12 @@ export function RightColumn() {
             size="xs"
             variant={activeTab === id ? "secondary" : "ghost"}
             aria-pressed={activeTab === id}
-            onClick={() => actions.setEventPanel({ tab: id, collapsed: false })}
+            onClick={() => {
+              actions.setEventPanel({ tab: id, collapsed: false })
+              if (id === "locate") {
+                actions.showOnMap()
+              }
+            }}
           >
             {t(label)}
             {id === "locate" && autoUnread > 0 ? (

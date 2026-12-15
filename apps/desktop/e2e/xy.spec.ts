@@ -189,16 +189,27 @@ function crowdedFrame(): Buffer {
   )
 }
 
+/** The fixed window, in the live window or (`manual`) the manual one. */
 async function openXy(
   page: Page,
-  options: { theme?: "dark" | "light"; width?: number; height?: number } = {}
+  options: {
+    theme?: "dark" | "light"
+    width?: number
+    height?: number
+    manual?: boolean
+  } = {}
 ) {
-  await openWave(page, { ...options, query: `&fixed&span=${SPAN}` })
+  const { manual, ...size } = options
+  await openWave(page, {
+    ...size,
+    query: `&fixed&span=${SPAN}`,
+    manual: manual ? { t0: WINDOW.t0, t1: WINDOW.t1 } : undefined,
+  })
   await expect.poll(() => shownWindow(page)).toEqual(WINDOW)
 }
 
-async function openDrawn(page: Page, height = 800) {
-  await openXy(page, { height })
+async function openDrawn(page: Page, height = 800, manual = false) {
+  await openXy(page, { height, manual })
   await pushFrame(page, drawFrame())
   await expect(
     page.locator("[data-xy-tick='x']").filter({ hasText: "100" })
@@ -340,7 +351,7 @@ async function closeMenus(page: Page) {
   await expect(page.locator("[role=menu]")).toHaveCount(0)
 }
 
-test("the view radio, the view keys on the selection, and a right-click on the row under the pointer", async ({
+test("the view radio, the view keys on every row or the selection, and a right-click on the row under the pointer", async ({
   page,
 }) => {
   await openXy(page)
@@ -366,13 +377,12 @@ test("the view radio, the view keys on the selection, and a right-click on the r
   await closeMenus(page)
   await expect(radios).toHaveCount(0)
 
-  // The view keys act on the selection only: nothing happens without one.
+  // Without a selection the view keys act on every row (c269eb2).
   await page.mouse.move((await plotBox(page)).x + 200, await rowMidY(page, 4))
-  for (const key of [".", ";", "g", "o"]) {
-    await page.keyboard.press(key)
-  }
-  await page.waitForTimeout(150)
-  expect(await kinds(page)).toEqual(allWave)
+  await page.keyboard.press(".")
+  await expect.poll(() => kinds(page)).toEqual(allWave.map(() => "spectra"))
+  await page.keyboard.press(",")
+  await expect.poll(() => kinds(page)).toEqual(allWave)
 
   await page.locator("[data-row]").first().click()
   await page.keyboard.press(".")
@@ -500,8 +510,9 @@ test("spectra and particle rows draw, redraw and read out x and y", async ({
   expect(errors).toEqual([])
 })
 
+// Picks are placed in the manual window only (79ac7c9).
 test("spectra and particle rows refuse time actions", async ({ page }) => {
-  await openDrawn(page)
+  await openDrawn(page, 800, true)
   const box = await plotBox(page)
   const plot = page.locator(PLOT)
   const spectraY = await rowMidY(page, 1)
@@ -682,8 +693,9 @@ test("a spectra row at the 48 px minimum still draws its spectrum", async ({
 }) => {
   // XY_INSET keeps 22 + 32 px for titles and ticks, more than a 48 px row, so
   // a short spectra row uses the compact layout: the plot fills the space
-  // between the axis titles and drops its x tick labels.
-  await openXy(page)
+  // between the axis titles and drops its x tick labels. Without the old top
+  // pane the rows are that short only on a window about 540 px high.
+  await openXy(page, { height: 540 })
   await pushFrame(page, crowdedFrame())
   await expect(
     page.locator("[data-xy-title='x']").filter({ hasText: "East" }).first()

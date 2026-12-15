@@ -7,9 +7,11 @@ import {
   componentRank,
   distanceKm,
   epicentreOf,
+  evaluateChannelStatus,
   labelCaption,
   ROW_MIN_PX,
   rowAtY,
+  rowCoverageFlags,
   rowLayout,
   sameOrder,
   sortRows,
@@ -267,4 +269,237 @@ it("moves the most severe caption that does not fit to the label", () => {
       { caption: "empty", fits: false },
     ])
   ).toBe("failed")
+})
+
+it("classifies live and manual row indicator states", () => {
+  const noCoords: Station = {
+    id: { net: "ET", sta: "X01" },
+    name: "X01",
+    channels: [{ loc: "", cha: "SHZ" }],
+  }
+  const full3cNoResp: Station = {
+    id: { net: "ET", sta: "NAN1" },
+    name: "NAN1",
+    lat: 23.9,
+    lon: 120.9,
+    channels: [
+      { loc: "", cha: "SHZ" },
+      { loc: "", cha: "SHN" },
+      { loc: "", cha: "SHE" },
+    ],
+  }
+  const full3cCalibrated: Station = {
+    id: { net: "IU", sta: "TATO" },
+    name: "Taipei",
+    lat: 24.97,
+    lon: 121.5,
+    channels: [
+      { loc: "00", cha: "BHZ", sensitivity: 6e8 },
+      { loc: "00", cha: "BH1", sensitivity: 6e8 },
+      { loc: "00", cha: "BH2", sensitivity: 6e8 },
+    ],
+  }
+  const liveAll = new Set([
+    "ET.NAN1..SHZ",
+    "ET.NAN1..SHN",
+    "ET.NAN1..SHE",
+    "IU.TATO.00.BHZ",
+    "IU.TATO.00.BH1",
+    "IU.TATO.00.BH2",
+  ])
+  const liveOnlyZ = new Set(["IU.TATO.00.BHZ"])
+
+  const base = {
+    qcReason: null,
+    rate: 100,
+    noData: false,
+    hasGaps: false,
+    latencyS: 5,
+  }
+
+  // 1. QC anomaly beats everything.
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "live",
+      station: full3cCalibrated,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: liveAll,
+      qcReason: "baseline_drift",
+    }).primary
+  ).toBe("anomaly")
+
+  // 2. Missing geographic info -> no_location in both modes.
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "live",
+      station: noCoords,
+      nslc: "ET.X01..SHZ",
+      liveChannels: liveAll,
+    }).primary
+  ).toBe("no_location")
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "manual",
+      station: noCoords,
+      nslc: "ET.X01..SHZ",
+      liveChannels: null,
+    }).primary
+  ).toBe("no_location")
+
+  // 3. No waveform data.
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "manual",
+      station: full3cCalibrated,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: null,
+      noData: true,
+    }).primary
+  ).toBe("no_data")
+
+  // 4. Incomplete data (gaps only; live latency without gaps is still ready).
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "live",
+      station: full3cCalibrated,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: liveAll,
+      latencyS: 75,
+    }).primary
+  ).toBe("ready")
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "manual",
+      station: full3cCalibrated,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: null,
+      hasGaps: true,
+    }).primary
+  ).toBe("incomplete_data")
+
+  // 5. Missing channels (both live and manual check 3-C completeness).
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "live",
+      station: full3cCalibrated,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: liveOnlyZ,
+    }).primary
+  ).toBe("missing_channels")
+
+  // 6. Missing response (unified in both live & manual modes!).
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "live",
+      station: full3cNoResp,
+      nslc: "ET.NAN1..SHZ",
+      liveChannels: liveAll,
+    }).primary
+  ).toBe("missing_response")
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "manual",
+      station: full3cNoResp,
+      nslc: "ET.NAN1..SHZ",
+      liveChannels: null,
+    }).primary
+  ).toBe("missing_response")
+
+  // 7. Low sample rate (< 20 Hz).
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "manual",
+      station: full3cCalibrated,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: null,
+      rate: 1,
+    }).primary
+  ).toBe("low_sample_rate")
+
+  // 8. Fully ready in both live and manual modes.
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "live",
+      station: full3cCalibrated,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: liveAll,
+    })
+  ).toMatchObject({ primary: "ready", issues: [] })
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "manual",
+      station: full3cCalibrated,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: null,
+    })
+  ).toMatchObject({ primary: "ready", issues: [] })
+
+  // Multiple simultaneous issues are all captured in priority order.
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "live",
+      station: full3cNoResp,
+      nslc: "ET.NAN1..SHZ",
+      liveChannels: new Set(["ET.NAN1..SHZ"]),
+      hasGaps: true,
+      rate: 10,
+    }).issues
+  ).toEqual([
+    "incomplete_data",
+    "missing_channels",
+    "missing_response",
+    "low_sample_rate",
+  ])
+
+  // Coverage helper distinguishes continuous live tail vs gap vs no data.
+  expect(
+    rowCoverageFlags(
+      {
+        coverage: [
+          { state: "held", t0: 0, t1: 590 },
+          { state: "awaiting", t0: 590, t1: 600 },
+        ],
+        count: 500,
+        rate: 20,
+      },
+      false
+    )
+  ).toEqual({ noData: false, hasGaps: false })
+  expect(
+    rowCoverageFlags(
+      {
+        coverage: [
+          { state: "held", t0: 0, t1: 200 },
+          { state: "empty", t0: 200, t1: 260 },
+          { state: "held", t0: 260, t1: 600 },
+        ],
+        count: 500,
+        rate: 20,
+      },
+      false
+    )
+  ).toEqual({ noData: false, hasGaps: true })
+  expect(
+    rowCoverageFlags(
+      {
+        coverage: [{ state: "awaiting", t0: 0, t1: 600 }],
+        count: 0,
+        rate: 0,
+      },
+      false
+    )
+  ).toEqual({ noData: true, hasGaps: false })
 })

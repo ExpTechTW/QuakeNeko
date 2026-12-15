@@ -63,8 +63,13 @@ const PICK_LEAD_S: f64 = 30.0;
 const DATA_MARGIN_S: f64 = 30.0;
 /// The `monitor` notice is sent at most this often.
 pub(crate) const VIEW_INTERVAL: Duration = Duration::from_secs(1);
-/// Replay data are fetched in requests of at most this many channels.
+/// Replay / startup backfill data start at up to 90 channels per request
+/// (1 HTTP round-trip on standard FDSN servers); if a relay enforces a record
+/// cap and rejects with HTTP 413, [`fetch_chunk_adaptive`] automatically splits
+/// the chunk in half until every sub-request succeeds.
 const REPLAY_CHUNK: usize = 90;
+/// Minimum time slice (s) when adaptively bisecting an HTTP 413 dataselect request.
+const MIN_SPLIT_WINDOW_S: f64 = 60.0;
 /// The longest replay window, s.
 const REPLAY_MAX_S: f64 = 6.0 * 3600.0;
 /// A replay stops at the latest this many steps after `t1 + window_s`.
@@ -270,6 +275,9 @@ pub struct MonitorCirclesView {
     pub depth_km: f64,
     pub erh_km: Option<f64>,
     pub circles: Vec<ArrivalCircleItem>,
+    /// Deduplicated `NET.STA` codes of stations used in the preferred magnitude.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnitude_stations: Vec<String>,
 }
 
 /// How far back the map draws automatic events' location circles (24 h).
@@ -351,6 +359,23 @@ pub(crate) fn monitor_circles(
             .cmp(&rank(&b.phase))
             .then_with(|| a.station.cmp(&b.station))
     });
+    let preferred_mag = event
+        .event
+        .magnitudes
+        .iter()
+        .find(|m| m.mag_type == MagType::ML && m.value.is_finite())
+        .or_else(|| event.event.magnitudes.iter().find(|m| m.value.is_finite()));
+    let mut magnitude_stations: Vec<String> = preferred_mag
+        .map(|m| {
+            m.station_magnitudes
+                .iter()
+                .filter(|sm| sm.used)
+                .map(|sm| sm.station.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    magnitude_stations.sort();
+    magnitude_stations.dedup();
     Some(MonitorCirclesView {
         event_id: event.id.clone(),
         lat: origin.hypo.lat,
@@ -358,6 +383,7 @@ pub(crate) fn monitor_circles(
         depth_km: origin.hypo.depth_km,
         erh_km: finite(origin.erh_km).filter(|&v| v > 0.0),
         circles,
+        magnitude_stations,
     })
 }
 
@@ -858,16 +884,16 @@ pub(crate) struct CycleJob {
 
 pub(crate) enum MonitorJob {
     Cycle(Box<CycleJob>),
-    /// Archived data for a replay, one request per chunk.
+    /// Archived data for a replay, one request per chunk across active FDSN clients.
     Fetch {
         generation: u64,
-        client: Box<FdsnClient>,
+        clients: Vec<FdsnClient>,
         chunks: Vec<Vec<DataRequest>>,
     },
-    /// Initial 1-hour FDSN backfill when the live monitor starts.
+    /// Initial FDSN backfill when the live monitor starts, with multi-source fallback.
     Backfill {
         generation: u64,
-        client: Box<FdsnClient>,
+        clients: Vec<FdsnClient>,
         chunks: Vec<Vec<DataRequest>>,
     },
 }
@@ -904,10 +930,10 @@ pub(crate) fn monitor_worker(rx: Receiver<MonitorJob>, tx: Sender<MonitorOutcome
             MonitorJob::Cycle(job) => run_cycle(*job, &tx),
             MonitorJob::Fetch {
                 generation,
-                client,
+                clients,
                 chunks,
             } => {
-                let (traces, failures) = fetch_chunks(&client, chunks);
+                let (traces, failures) = fetch_chunks_multi(&clients, chunks);
                 MonitorOutcome::Fetched {
                     generation,
                     traces,
@@ -916,10 +942,10 @@ pub(crate) fn monitor_worker(rx: Receiver<MonitorJob>, tx: Sender<MonitorOutcome
             }
             MonitorJob::Backfill {
                 generation,
-                client,
+                clients,
                 chunks,
             } => {
-                let (traces, failures) = fetch_chunks(&client, chunks);
+                let (traces, failures) = fetch_chunks_multi(&clients, chunks);
                 MonitorOutcome::Backfilled {
                     generation,
                     traces,
@@ -1074,22 +1100,79 @@ fn run_cycle(job: CycleJob, tx: &Sender<MonitorOutcome>) -> MonitorOutcome {
     }
 }
 
-fn fetch_chunks(client: &FdsnClient, chunks: Vec<Vec<DataRequest>>) -> (Vec<Trace>, Vec<String>) {
+fn matches_chunk_req(r: &DataRequest, n: &Nslc) -> bool {
+    r.net == n.net && r.sta == n.sta && r.loc == n.loc && r.cha == n.cha
+}
+
+pub(crate) fn fetch_chunk_adaptive(
+    client: &FdsnClient,
+    chunk: &[DataRequest],
+    traces: &mut Vec<Trace>,
+    failures: &mut Vec<String>,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    match client.dataselect(chunk) {
+        // Keep only what this chunk asked for, so overlapping replies
+        // cannot double a channel.
+        Ok(got) => traces.extend(
+            got.into_iter()
+                .filter(|t| chunk.iter().any(|r| matches_chunk_req(r, &t.nslc))),
+        ),
+        Err(qn_net::FdsnError::Http { status: 413, .. }) if chunk.len() > 1 => {
+            let mid = chunk.len() / 2;
+            fetch_chunk_adaptive(client, &chunk[..mid], traces, failures);
+            fetch_chunk_adaptive(client, &chunk[mid..], traces, failures);
+        }
+        Err(qn_net::FdsnError::Http { status: 413, .. })
+            if chunk.len() == 1 && (chunk[0].end - chunk[0].start) > MIN_SPLIT_WINDOW_S =>
+        {
+            let r = &chunk[0];
+            let mid = r.start + (r.end - r.start) * 0.5;
+            let first = DataRequest {
+                end: mid,
+                ..r.clone()
+            };
+            let second = DataRequest {
+                start: mid,
+                ..r.clone()
+            };
+            fetch_chunk_adaptive(client, &[first], traces, failures);
+            fetch_chunk_adaptive(client, &[second], traces, failures);
+        }
+        Err(err) => failures.push(err.to_string()),
+    }
+}
+
+fn fetch_chunks_multi(
+    clients: &[FdsnClient],
+    chunks: Vec<Vec<DataRequest>>,
+) -> (Vec<Trace>, Vec<String>) {
     let mut traces = Vec::new();
     let mut failures = Vec::new();
     for chunk in chunks {
-        match client.dataselect(&chunk) {
-            // Keep only what this chunk asked for, so overlapping replies
-            // cannot double a channel.
-            Ok(got) => traces.extend(got.into_iter().filter(|t| {
-                chunk.iter().any(|r| {
-                    r.net == t.nslc.net
-                        && r.sta == t.nslc.sta
-                        && r.loc == t.nslc.loc
-                        && r.cha == t.nslc.cha
-                })
-            })),
-            Err(err) => failures.push(err.to_string()),
+        let mut remaining = chunk;
+        let mut last_errs = Vec::new();
+        for client in clients {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut got = Vec::new();
+            let mut errs = Vec::new();
+            fetch_chunk_adaptive(client, &remaining, &mut got, &mut errs);
+            if !got.is_empty() {
+                remaining.retain(|r| !got.iter().any(|t| matches_chunk_req(r, &t.nslc)));
+                traces.extend(got);
+            }
+            if errs.is_empty() {
+                last_errs.clear();
+            } else {
+                last_errs = errs;
+            }
+        }
+        if !remaining.is_empty() {
+            failures.extend(last_errs);
         }
     }
     (traces, failures)
@@ -1216,13 +1299,17 @@ impl StaChannel {
 
 /// Lightweight streaming vertical-channel STA/LTA coincidence detector.
 /// Watches incoming SeedLink packets with near-zero CPU cost and wakes full
-/// PhaseNet auto-locate immediately when ≥ 2 stations trigger within 30 s.
+/// PhaseNet auto-locate when ≥ 2 stations trigger within 30 s (once the
+/// data reach the time PhaseNet commits the trigger, see
+/// [`MonitorRuntime::observe_live`]).
 #[derive(Default)]
 pub(crate) struct LiveStaDetector {
     channels: HashMap<Nslc, StaChannel>,
     /// Latest trigger data-time per `NET.STA` station.
     recent: HashMap<String, Epoch>,
     max_trigger_t: Epoch,
+    /// The trigger data-time of the last coincidence that fired.
+    pub fired_at: Option<Epoch>,
 }
 
 impl LiveStaDetector {
@@ -1230,6 +1317,7 @@ impl LiveStaDetector {
         self.channels.clear();
         self.recent.clear();
         self.max_trigger_t = f64::NEG_INFINITY;
+        self.fired_at = None;
     }
 
     /// Primes each monitor station's vertical channel from the store's recent
@@ -1302,8 +1390,23 @@ impl LiveStaDetector {
             .values()
             .filter(|&&t| (t - trig_t).abs() <= STA_COINCIDENCE_S)
             .count();
-        coincident >= STA_MIN_STATIONS
+        let fired = coincident >= STA_MIN_STATIONS;
+        if fired {
+            self.fired_at = Some(trig_t);
+        }
+        fired
     }
+}
+
+/// When the live monitor's PhaseNet (the bundled 3001-sample model at the
+/// default overlap) can commit a pick at data time `t` on continuous data:
+/// [`PhaseNet::stream_commit_time`] without a loaded model.
+pub(crate) fn phasenet_commit_time(t: Epoch) -> Epoch {
+    const WINDOW: usize = 3001;
+    let stride = (WINDOW - PhaseNetConfig::default().overlap) as f64 / PhaseNet::RATE;
+    (t / stride).floor() * stride
+        + (WINDOW - 1) as f64 / PhaseNet::RATE
+        + qn_picker::stream::STREAM_COMMIT_TAIL_S
 }
 
 // ------------------------------------------------------------- state
@@ -1378,9 +1481,11 @@ impl Track {
     }
 
     /// Logs a finished cycle (`debug` on `qn_engine::monitor`): what the
-    /// pipeline did, how far behind `now` the data were, and how far each
+    /// pipeline did, how far behind `now` the data were, how far each
     /// station's common end (its picker cursor once picked) moved since the
-    /// last cycle. Remembers the ends for the next one.
+    /// last cycle, and every located candidate with its likelihood verdict
+    /// (LLR, magnitude estimate, top silent stations with their `Pdet`).
+    /// Remembers the ends for the next one.
     pub fn log_cycle(&mut self, label: &str, now: Epoch, report: &StepReport, data: &CycleData) {
         if log::log_enabled!(target: "qn_engine::monitor", log::Level::Debug) {
             let lags: Vec<f64> = data.ends.iter().map(|(_, end)| now - end).collect();
@@ -1419,6 +1524,13 @@ impl Track {
                 "{label} ends behind now (+advance since the last cycle), s: {}",
                 stations.join(", ")
             );
+            for judgement in &report.judged {
+                log::debug!(
+                    target: "qn_engine::monitor",
+                    "{label} candidate {}",
+                    judgement.summary()
+                );
+            }
         }
         self.ends = data.ends.iter().cloned().collect();
     }
@@ -1597,6 +1709,10 @@ pub(crate) struct MonitorRuntime {
     pub earliest_trigger_at: Option<Epoch>,
     /// A streaming STA/LTA coincidence fired and awaits auto-locate.
     pub sta_pending: bool,
+    /// Engine time from which the triggered cycle is due: when the data
+    /// will have reached the time PhaseNet commits the trigger's picks
+    /// ([`phasenet_commit_time`]); a cycle any earlier would not see them.
+    pub sta_due_at: Option<Epoch>,
     /// Streaming vertical-channel STA/LTA detector over live SeedLink packets.
     pub sta: LiveStaDetector,
     /// Whether the startup FDSN backfill for the current source completed.
@@ -1629,6 +1745,7 @@ impl MonitorRuntime {
             next_periodic_at: None,
             earliest_trigger_at: None,
             sta_pending: false,
+            sta_due_at: None,
             sta: LiveStaDetector::default(),
             backfilled: false,
             backfilling: false,
@@ -1651,6 +1768,7 @@ impl MonitorRuntime {
         self.next_periodic_at = None;
         self.earliest_trigger_at = None;
         self.sta_pending = false;
+        self.sta_due_at = None;
     }
 
     /// Resets startup backfill tracking (used when connecting to a new source).
@@ -1661,15 +1779,30 @@ impl MonitorRuntime {
         self.backfill_attempts = 0;
     }
 
-    /// Feeds a live packet to the STA/LTA trigger; sets `sta_pending` on
-    /// multi-station coincidence.
-    pub fn observe_live(&mut self, trace: &Trace) -> bool {
+    /// Feeds a live packet (arrived at engine time `now`) to the STA/LTA
+    /// trigger; sets `sta_pending` on multi-station coincidence, due once
+    /// the data reach the trigger's PhaseNet commit time: `now` plus how far
+    /// that lies past this packet's end (the earliest pending trigger
+    /// wins).
+    pub fn observe_live(&mut self, trace: &Trace, now: Epoch) -> bool {
         if !self.running || self.replay.is_some() {
             return false;
         }
         let station = format!("{}.{}", trace.nslc.net, trace.nslc.sta);
         let excluded = self.settings.excludes(&station);
         if self.sta.observe(trace, excluded) {
+            let wait = self
+                .sta
+                .fired_at
+                .map(|t| phasenet_commit_time(t) - trace.end_exclusive())
+                .filter(|w| w.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0);
+            let due = now + wait;
+            self.sta_due_at = Some(match self.sta_due_at {
+                Some(t) if self.sta_pending && t <= due => t,
+                _ => due,
+            });
             self.sta_pending = true;
             return true;
         }
@@ -1679,8 +1812,9 @@ impl MonitorRuntime {
     /// Whether a live auto-locate cycle should start at `now`:
     /// - immediately on the first cycle after start (`next_periodic_at` is `None`);
     /// - every `step_s` (default 30 s) after the previous cycle finished;
-    /// - earlier when STA/LTA triggered (`sta_pending`), respecting the
-    ///   minimum 5 s interval (`earliest_trigger_at`).
+    /// - earlier when STA/LTA triggered (`sta_pending`), once its data are
+    ///   in (`sta_due_at`), respecting the minimum 5 s interval
+    ///   (`earliest_trigger_at`).
     pub fn live_due(&self, now: Epoch) -> bool {
         if !self.running || self.in_flight.is_some() || self.backfilling || !now.is_finite() {
             return false;
@@ -1688,7 +1822,11 @@ impl MonitorRuntime {
         match self.next_periodic_at {
             None => true,
             Some(periodic) if now >= periodic => true,
-            Some(_) => self.sta_pending && self.earliest_trigger_at.is_none_or(|t| now >= t),
+            Some(_) => {
+                self.sta_pending
+                    && self.earliest_trigger_at.is_none_or(|t| now >= t)
+                    && self.sta_due_at.is_none_or(|t| now >= t)
+            }
         }
     }
 
@@ -1964,6 +2102,7 @@ mod tests {
                 magnitudes: vec![magnitude(MagType::Mw, 3.9), magnitude(MagType::ML, 3.4)],
                 cmt: None,
                 comment: String::new(),
+                detection: None,
             },
             revisions: Vec::new(),
         }
@@ -2521,5 +2660,180 @@ mod tests {
         assert!(!det.observe(&with_burst("BBB", 1020.0, 10.0, 1024.0, 12), true));
         // Non-excluded second station within 30 s triggers coincidence!
         assert!(det.observe(&with_burst("CCC", 1020.0, 10.0, 1025.0, 13), false));
+        let fired = det.fired_at.expect("the coincidence's trigger time");
+        assert!((1024.5..1026.0).contains(&fired), "{fired}");
+
+        // In the runtime the triggered cycle waits until the data reach the
+        // trigger's PhaseNet commit time: `now` plus how far it lies past the
+        // packet's end.
+        let mut rt = MonitorRuntime::new();
+        rt.running = true;
+        rt.note_live_finished(900.0);
+        for (k, sta) in ["AAA", "CCC"].iter().enumerate() {
+            assert!(!rt.observe_live(&quiet(sta, 1000.0, 20.0, k as u64 + 1), 2000.0));
+        }
+        assert!(!rt.observe_live(&with_burst("AAA", 1020.0, 10.0, 1022.0, 11), 2000.0));
+        let burst = with_burst("CCC", 1020.0, 10.0, 1025.0, 13);
+        assert!(rt.observe_live(&burst, 2000.0));
+        let trig = rt.sta.fired_at.unwrap();
+        let due = 2000.0 + phasenet_commit_time(trig) - burst.end_exclusive();
+        assert!(due > 2000.0);
+        assert_eq!(rt.sta_due_at, Some(due));
+        assert!(rt.sta_pending);
+        // Periodic cycle long past: still due at its time; the trigger only
+        // makes the cycle earlier than the next periodic one.
+        rt.note_live_finished(1995.0);
+        assert!(!rt.live_due(due - 0.1));
+        assert!(rt.live_due(due));
+        rt.reset_schedule();
+        assert_eq!(rt.sta_due_at, None);
+    }
+
+    /// The runtime's commit time is the bundled model's own
+    /// ([`PhaseNet::stream_commit_time`]).
+    #[test]
+    fn phasenet_commit_time_matches_the_bundled_model() {
+        let net =
+            PhaseNet::from_onnx_bytes(crate::assets::PHASENET_ONNX, PhaseNetConfig::default())
+                .expect("the bundled PhaseNet");
+        for t in [0.0, 1.0, 15.0, 15.01, 1_797_292_584.25, 1_797_292_599.99] {
+            assert!(
+                (phasenet_commit_time(t) - net.stream_commit_time(t)).abs() < 1e-6,
+                "{t}"
+            );
+            assert!(phasenet_commit_time(t) >= t + 15.0);
+        }
+    }
+
+    #[test]
+    fn fetch_chunks_multi_splits_on_http_413_and_falls_back_to_secondary_source() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let make_mseed = |sta: &str| {
+            let tr = Trace::new(Nslc::new("TW", sta, "", "BHZ"), 1000.0, 20.0, vec![1.0; 40]);
+            qn_mseed::write_traces(&[tr], qn_mseed::Encoding::Float32, 512).unwrap()
+        };
+
+        let read_http_body = |stream: &mut std::net::TcpStream| -> String {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            header_end
+                .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+                .unwrap_or_default()
+        };
+
+        // Primary mock FDSN: rejects any POST body with > 2 channel lines with HTTP 413
+        // (simulating fdsn.exptech.dev's 100k-record cap), and only serves S01 & S02.
+        let primary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_413s = Arc::new(AtomicUsize::new(0));
+        let p413 = Arc::clone(&primary_413s);
+        let p_bytes_1 = make_mseed("S01");
+        let p_bytes_2 = make_mseed("S02");
+        let primary_thread = std::thread::spawn(move || {
+            for stream in primary_listener.incoming().flatten() {
+                let mut stream = stream;
+                let body = read_http_body(&mut stream);
+                let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+                if lines.len() > 2 {
+                    p413.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntoo large";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let mut payload = Vec::new();
+                    if lines.iter().any(|l| l.contains(" S01 ")) {
+                        payload.extend_from_slice(&p_bytes_1);
+                    }
+                    if lines.iter().any(|l| l.contains(" S02 ")) {
+                        payload.extend_from_slice(&p_bytes_2);
+                    }
+                    if payload.is_empty() {
+                        let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.fdsn.mseed\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&payload);
+                    }
+                }
+            }
+        });
+
+        // Secondary mock FDSN (e.g. EarthScope): serves S03 & S04.
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let s_bytes_3 = make_mseed("S03");
+        let s_bytes_4 = make_mseed("S04");
+        let secondary_thread = std::thread::spawn(move || {
+            for stream in secondary_listener.incoming().flatten() {
+                let mut stream = stream;
+                let body = read_http_body(&mut stream);
+                let mut payload = Vec::new();
+                if body.contains(" S03 ") {
+                    payload.extend_from_slice(&s_bytes_3);
+                }
+                if body.contains(" S04 ") {
+                    payload.extend_from_slice(&s_bytes_4);
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.fdsn.mseed\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&payload);
+            }
+        });
+
+        let c1 = FdsnClient::new(&format!("http://{primary_addr}"));
+        let c2 = FdsnClient::new(&format!("http://{secondary_addr}"));
+        let chunk: Vec<DataRequest> = ["S01", "S02", "S03", "S04"]
+            .into_iter()
+            .map(|sta| DataRequest::from_nslc(&Nslc::new("TW", sta, "", "BHZ"), 1000.0, 1002.0))
+            .collect();
+        let (traces, failures) = fetch_chunks_multi(&[c1, c2], vec![chunk]);
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+        assert!(
+            primary_413s.load(Ordering::SeqCst) >= 1,
+            "primary should have rejected initial 4-channel batch with HTTP 413"
+        );
+        let mut got_stas: Vec<String> = traces.iter().map(|t| t.nslc.sta.clone()).collect();
+        got_stas.sort();
+        assert_eq!(got_stas, vec!["S01", "S02", "S03", "S04"]);
+        drop(primary_thread);
+        drop(secondary_thread);
     }
 }

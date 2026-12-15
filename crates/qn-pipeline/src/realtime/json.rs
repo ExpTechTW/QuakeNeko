@@ -87,7 +87,7 @@ pub fn parse_auto_event_json(text: &str) -> Result<AutoEvent> {
 mod tests {
     use super::*;
     use crate::event_json::event_to_json;
-    use qn_core::{Hypocenter, Nslc, Origin, Phase, Pick};
+    use qn_core::{Detection, Hypocenter, Nslc, Origin, Phase, Pick, SilentStation};
 
     fn auto() -> AutoEvent {
         let t0 = 1_790_000_000.123_456_7;
@@ -118,6 +118,7 @@ mod tests {
                 magnitudes: Vec::new(),
                 cmt: None,
                 comment: String::new(),
+                detection: None,
             },
         }
     }
@@ -159,6 +160,29 @@ mod tests {
                 s
             );
         }
+    }
+
+    /// The monitor's files carry the likelihood's verdict bit-exactly; files
+    /// written before it read back without one.
+    #[test]
+    fn detection_round_trips() {
+        let mut a = auto();
+        a.event.detection = Some(Detection {
+            llr: 8.765_432_1,
+            magnitude: Some(2.62),
+            silent: vec![SilentStation {
+                station: "TW.KMNB".into(),
+                pdet: 0.004_5,
+            }],
+        });
+        let text = auto_event_json(&a).unwrap();
+        assert!(text.contains("\"detection\""));
+        let b = parse_auto_event_json(&text).unwrap();
+        assert_eq!(b.event.detection, a.event.detection);
+        assert_eq!(auto_event_json(&b).unwrap(), text);
+        let old = auto_event_json(&auto()).unwrap();
+        assert!(!old.contains("detection"));
+        assert_eq!(parse_auto_event_json(&old).unwrap().event.detection, None);
     }
 
     #[test]

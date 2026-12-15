@@ -75,7 +75,11 @@ export function reducePage(
     }
   }
   if (notice.type === "mseed_loaded") {
-    return { ...base, mseed: notice.mseed }
+    return {
+      ...base,
+      mseed: notice.mseed,
+      history: base.history?.state === "error" ? null : base.history,
+    }
   }
   if (notice.type === "history") {
     return { ...base, history: notice.history }

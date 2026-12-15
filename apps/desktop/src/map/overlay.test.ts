@@ -20,6 +20,8 @@ import {
   fitTrigger,
   focusBounds,
   FOCUS_MIN_KM,
+  locateStations,
+  magnitudeStations,
   shownStations,
   starPoints,
   stationBounds,
@@ -122,18 +124,119 @@ it("fills stations that have a wave row and outlines the rest", () => {
   expect(collection.features).toEqual([
     {
       type: "Feature",
-      geometry: { type: "Point", coordinates: [121.6, 24.17] },
-      properties: { code: "TW.NACB", shown: true },
+      geometry: { type: "Point", coordinates: [121.76, 24.67] },
+      properties: {
+        code: "TW.YHNB",
+        shown: false,
+        mag: false,
+        anomaly: false,
+        status: "unused",
+      },
     },
     {
       type: "Feature",
-      geometry: { type: "Point", coordinates: [121.76, 24.67] },
-      properties: { code: "TW.YHNB", shown: false },
+      geometry: { type: "Point", coordinates: [121.6, 24.17] },
+      properties: {
+        code: "TW.NACB",
+        shown: true,
+        mag: false,
+        anomaly: false,
+        status: "used",
+      },
     },
   ])
   expect(
     stationCollection([NACB]).features.map((item) => item.properties.shown)
   ).toEqual([false])
+
+  // With an active event: unused -> grey, locate-used -> amber, mag -> green, QC anomaly -> red (top).
+  const withEvent = stationCollection(
+    [NACB, YHNB, KMNB],
+    new Set(["TW.NACB", "TW.YHNB", "TW.KMNB"]),
+    new Set(["TW.YHNB"]),
+    new Set(["TW.NACB", "TW.YHNB"]),
+    { "TW.KMNB": "baseline_drift" }
+  )
+  expect(withEvent.features.map((f) => f.properties)).toEqual([
+    {
+      code: "TW.NACB",
+      shown: true,
+      mag: false,
+      anomaly: false,
+      status: "used",
+    },
+    {
+      code: "TW.YHNB",
+      shown: true,
+      mag: true,
+      anomaly: false,
+      status: "mag",
+    },
+    {
+      code: "TW.KMNB",
+      shown: true,
+      mag: false,
+      anomaly: true,
+      status: "anomaly",
+    },
+  ])
+  // Unused stations stay grey even if shown as wave rows once an event is active.
+  const unusedWithEvent = stationCollection(
+    [NACB, YHNB],
+    new Set(["TW.NACB", "TW.YHNB"]),
+    new Set(["TW.YHNB"])
+  )
+  expect(unusedWithEvent.features.map((f) => f.properties.status)).toEqual([
+    "unused",
+    "mag",
+  ])
+  const ev = {
+    ...emptyEventView(),
+    origin: located({
+      arrivals: [
+        {
+          nslc: "TW.NACB..BHZ",
+          phase: "P",
+          distance_km: 10,
+          azimuth: 0,
+          residual: 0.1,
+          weight: 1,
+          used: true,
+        },
+        {
+          nslc: "TW.KMNB..BHZ",
+          phase: "P",
+          distance_km: 200,
+          azimuth: 270,
+          residual: 4.5,
+          weight: 0,
+          used: false,
+        },
+      ],
+    }),
+    magnitudes: [
+      {
+        mag_type: "ML",
+        value: 2.6,
+        uncertainty: 0.2,
+        n_used: 2,
+        stations: ["TW.NACB", "TW.YULB"],
+      },
+    ],
+  }
+  expect([...locateStations(ev, null)]).toEqual(["TW.NACB"])
+  expect([...magnitudeStations(ev, null)]).toEqual(["TW.NACB", "TW.YULB"])
+  expect([
+    ...magnitudeStations(null, {
+      event_id: "auto-1",
+      lat: 23.7,
+      lon: 121.8,
+      depth_km: 20,
+      erh_km: 5,
+      circles: [],
+      magnitude_stations: ["TW.SSLB"],
+    }),
+  ]).toEqual(["TW.SSLB"])
 })
 
 it("toggles the vertical channel on click, else the first channel", () => {

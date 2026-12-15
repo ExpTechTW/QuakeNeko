@@ -1,0 +1,304 @@
+import { expect, test, type Page } from "@playwright/test"
+
+import type { HistoryView, MockEngine } from "../src/engine/client.ts"
+import {
+  DEFAULT_EXPTECH_SOURCE,
+  DEFAULT_TAIWAN_SOURCE,
+  SOURCES_STORAGE_KEY,
+  type DataSourceConfig,
+} from "../src/engine/sources.ts"
+import { blockExternal, FIXTURE_NOW, pushNotice } from "./helpers-shell.ts"
+
+// The manual window's history fetch (撈取歷史). docs/DESIGN.md principle 7:
+// only true state. When a fetch finishes, every selected station that got no
+// samples, and every station loaded from another source, is reported next to
+// "歷史波形 · N 頻道", with station → source → reason in a popover.
+
+const BACKUP: DataSourceConfig = {
+  id: "backup",
+  name: "Backup",
+  protocol: "fdsn",
+  enabled: true,
+  auto_connect: false,
+  endpoint: "https://fdsn.backup.example",
+  fdsn: "",
+  discover_taiwan: false,
+  filter: "",
+  poll_secs: 10,
+  use_seedlink: false,
+  use_fdsn: true,
+}
+
+async function openHistory(page: Page): Promise<void> {
+  await blockExternal(page)
+  await page.addInitScript(
+    (entries) => {
+      for (const [key, value] of Object.entries(entries)) {
+        localStorage.setItem(key, value)
+      }
+    },
+    {
+      [SOURCES_STORAGE_KEY]: JSON.stringify([
+        { ...DEFAULT_EXPTECH_SOURCE, enabled: false },
+        DEFAULT_TAIWAN_SOURCE,
+        BACKUP,
+      ]),
+      "qn.history.selection.v1": JSON.stringify([
+        "earthscope-tw-fdsn|TW.NACB",
+        "backup|TW.YULB",
+      ]),
+    }
+  )
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto("/harness.html?mode=manual&locale=zh-TW&theme=dark")
+  await expect(page.locator("[data-history-fetch]")).toBeVisible({
+    timeout: 15_000,
+  })
+  await expect(page.locator("[data-clock=utc]")).not.toContainText("—", {
+    timeout: 15_000,
+  })
+}
+
+const T0 = FIXTURE_NOW - 3600
+const T1 = FIXTURE_NOW - 600
+
+function readyView(extra: Partial<HistoryView> = {}): HistoryView {
+  return {
+    state: "ready",
+    t0: T0,
+    t1: T1,
+    channels: ["BHE", "BHN", "BHZ"].map((cha) => ({
+      net: "TW",
+      sta: "NACB",
+      loc: "",
+      cha,
+    })),
+    traces: 3,
+    error: null,
+    progress: null,
+    report: {
+      requested: 3,
+      loaded: 2,
+      via_fallback: 1,
+      missing: 1,
+      stations: [
+        {
+          station: { net: "TW", sta: "NACB" },
+          attempts: [
+            {
+              source_id: "earthscope-tw-fdsn",
+              source_name: "EarthScope (FDSN)",
+              outcome: "http",
+              status: 500,
+              detail: "Internal error",
+            },
+            {
+              source_id: "backup",
+              source_name: "Backup (FDSN)",
+              outcome: "ok",
+              status: null,
+              detail: "",
+            },
+          ],
+          loaded_from: "Backup (FDSN)",
+        },
+        {
+          station: { net: "TW", sta: "YULB" },
+          attempts: [
+            {
+              source_id: "backup",
+              source_name: "Backup (FDSN)",
+              outcome: "no_data",
+              status: 204,
+              detail: "",
+            },
+            {
+              source_id: "earthscope-tw-fdsn",
+              source_name: "EarthScope (FDSN)",
+              outcome: "timeout",
+              status: null,
+              detail: "transport error: timeout: global",
+            },
+          ],
+          loaded_from: null,
+        },
+      ],
+    },
+    ...extra,
+  }
+}
+
+test("a fetch names each source and passes the enabled FDSN sources as fallbacks", async ({
+  page,
+}) => {
+  await openHistory(page)
+  // The catalogue's "pick this time" hook sets the window (and opens the
+  // station picker, closed again here).
+  await page.evaluate(
+    ({ t0, t1 }) =>
+      window.dispatchEvent(
+        new CustomEvent("qn:history-pick-time", { detail: { t0, t1 } })
+      ),
+    { t0: T0, t1: T1 }
+  )
+  await expect(page.locator("[data-history-stations-popover]")).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.locator("[data-history-stations-popover]")).toBeHidden()
+  await page.locator("[data-history-fetch]").click()
+  const fetches = await page.evaluate(
+    () => (window.__QN_ENGINE as MockEngine).historyFetches
+  )
+  expect(fetches).toHaveLength(1)
+  expect(fetches[0].targets).toEqual([
+    {
+      id: "earthscope-tw-fdsn",
+      name: "EarthScope (FDSN)",
+      protocol: "fdsn",
+      endpoint: "https://service.earthscope.org",
+      filter: DEFAULT_TAIWAN_SOURCE.filter,
+      channels: ["TW.NACB.*.*"],
+    },
+    {
+      id: "backup",
+      name: "Backup (FDSN)",
+      protocol: "fdsn",
+      endpoint: "https://fdsn.backup.example",
+      filter: "",
+      channels: ["TW.YULB.*.*"],
+    },
+  ])
+  // Configured order; the disabled ExpTech source is left out.
+  expect(fetches[0].fallbacks).toEqual([
+    {
+      id: "earthscope-tw-fdsn",
+      name: "EarthScope (FDSN)",
+      endpoint: "https://service.earthscope.org",
+    },
+    {
+      id: "backup",
+      name: "Backup (FDSN)",
+      endpoint: "https://fdsn.backup.example",
+    },
+  ])
+})
+
+test("the fallback stage shows while other sources are tried", async ({
+  page,
+}) => {
+  await openHistory(page)
+  await pushNotice(page, {
+    type: "history",
+    history: {
+      state: "loading",
+      t0: T0,
+      t1: T1,
+      channels: [],
+      traces: 0,
+      error: null,
+      progress: {
+        stage: "fallback",
+        done: 120,
+        total: 126,
+        elapsed_s: 9,
+        eta_s: null,
+      },
+    },
+  })
+  await expect(page.locator("[data-history-progress]")).toContainText(
+    "正在改由其他來源撈取無資料的測站…"
+  )
+  await expect(page.locator("[data-history-fetch]")).toContainText("95%")
+})
+
+test("missing and fallback stations show next to the summary, with reasons", async ({
+  page,
+}) => {
+  await openHistory(page)
+  await pushNotice(page, { type: "history", history: readyView() })
+
+  await expect(page.locator("[data-history-summary]")).toHaveText(
+    "歷史波形 · 3 頻道"
+  )
+  const missing = page.locator("[data-history-report-missing]")
+  await expect(missing).toHaveText("· 1 站無資料")
+  await expect(missing).toHaveClass(/text-danger/)
+  await expect(page.locator("[data-history-report-fallback]")).toHaveText(
+    "· 1 站改由其他來源取得"
+  )
+
+  await page.locator("[data-history-report]").click()
+  const popover = page.locator("[data-history-report-popover]")
+  await expect(popover).toBeVisible()
+  await expect(popover).toContainText("撈取結果 · 2/3 站有資料")
+  const rows = popover.locator("[data-history-report-row]")
+  await expect(rows).toHaveCount(2)
+  // Stations without data first.
+  await expect(rows.nth(0)).toHaveAttribute(
+    "data-history-report-row",
+    "TW.YULB"
+  )
+  await expect(rows.nth(0)).toContainText("無資料")
+  await expect(rows.nth(0)).toContainText("Backup (FDSN)")
+  await expect(rows.nth(0)).toContainText("無資料（HTTP 204）")
+  await expect(rows.nth(0)).toContainText("EarthScope (FDSN)")
+  await expect(rows.nth(0)).toContainText("逾時")
+  await expect(rows.nth(1)).toHaveAttribute(
+    "data-history-report-row",
+    "TW.NACB"
+  )
+  await expect(rows.nth(1)).toContainText("改由 Backup (FDSN) 取得")
+  await expect(rows.nth(1)).toContainText("HTTP 500")
+  await expect(rows.nth(1)).toContainText("Internal error")
+
+  await page.keyboard.press("Escape")
+  await expect(popover).toBeHidden()
+
+  // Every station from its own source: nothing to report.
+  await pushNotice(page, {
+    type: "history",
+    history: readyView({
+      report: {
+        requested: 1,
+        loaded: 1,
+        via_fallback: 0,
+        missing: 0,
+        stations: [],
+      },
+    }),
+  })
+  await expect(page.locator("[data-history-summary]")).toBeVisible()
+  await expect(page.locator("[data-history-report]")).toHaveCount(0)
+})
+
+test("a fetch where no station loads keeps the error and the report", async ({
+  page,
+}) => {
+  await openHistory(page)
+  const failed = readyView()
+  await pushNotice(page, {
+    type: "history",
+    history: {
+      ...failed,
+      state: "error",
+      channels: [],
+      traces: 0,
+      error: "no waveform data available in this time range",
+      report: failed.report
+        ? {
+            ...failed.report,
+            loaded: 0,
+            via_fallback: 0,
+            missing: 1,
+            stations: failed.report.stations.slice(1),
+          }
+        : null,
+    },
+  })
+  await expect(page.locator("[data-history-error]")).toHaveText(
+    "no waveform data available in this time range"
+  )
+  await expect(page.locator("[data-history-report-missing]")).toHaveText(
+    "· 1 站無資料"
+  )
+  await expect(page.locator("[data-history-report-fallback]")).toHaveCount(0)
+})

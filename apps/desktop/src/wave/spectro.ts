@@ -192,6 +192,7 @@ export function spectroSourceRows(
 
 /** Last spectrogram payload kept for the crosshair. Later frames may withhold it. */
 export interface SpectroCopy {
+  label?: string
   k0: number
   dt: number
   cols: number
@@ -205,13 +206,20 @@ export interface SpectroCopy {
 
 /**
  * Keeps a CPU copy of each spectrogram row. A frame with `hasPayload` replaces
- * that row's copy. A frame that withholds the payload keeps it. A row that is
- * no longer a spectrogram, or that has gone away, drops its copy.
+ * that row's copy. A frame that withholds the payload keeps it (matched by row
+ * label across reorders). A row that is no longer a spectrogram, or that has
+ * gone away, drops its copy.
  */
 export function rememberSpectro(
   previous: readonly (SpectroCopy | null)[],
   rows: readonly Row[]
 ): (SpectroCopy | null)[] {
+  const byLabel = new Map<string, SpectroCopy>()
+  for (const copy of previous) {
+    if (copy?.label) {
+      byLabel.set(copy.label, copy)
+    }
+  }
   const next: (SpectroCopy | null)[] = []
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index]
@@ -229,6 +237,7 @@ export function rememberSpectro(
       row.samples.length >= count
     ) {
       next.push({
+        label: row.label,
         k0: grid.k0,
         dt: grid.dt,
         cols: grid.cols,
@@ -240,10 +249,19 @@ export function rememberSpectro(
       })
       continue
     }
-    const kept = previous[index] ?? null
+    const prevAtIndex = previous[index] ?? null
+    const kept =
+      byLabel.get(row.label) ??
+      (prevAtIndex && prevAtIndex.label === undefined ? prevAtIndex : null)
     next.push(
       kept
-        ? { ...kept, fMin: grid.fMin, fMax: grid.fMax, fNyq: grid.fNyq }
+        ? {
+            ...kept,
+            label: row.label,
+            fMin: grid.fMin,
+            fMax: grid.fMax,
+            fNyq: grid.fNyq,
+          }
         : null
     )
   }

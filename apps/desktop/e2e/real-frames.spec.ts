@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url"
 
 import { expect, test, type Page } from "@playwright/test"
 
+import type { MockEngine } from "../src/engine/client.ts"
 import {
   bandColours,
   bandInk,
-  goToTime,
   openWave,
   PLOT,
   pushClock,
@@ -38,6 +38,35 @@ async function shoot(page: Page, name: string) {
   await page.screenshot({ path: `${shots}/${name}.png` })
 }
 
+/**
+ * Opens the helicorder window's page (`?mode=helicorder`, the page
+ * src/main.tsx opens for `engine.openHelicorderWindow`) on the recorded
+ * channel, and waits until the harness has pushed its own clock and frame.
+ */
+async function openHeliWindow(page: Page, theme: "dark" | "light") {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.route(
+    (url) => url.hostname !== "127.0.0.1" && url.hostname !== "localhost",
+    (route) => route.abort()
+  )
+  await page.goto(
+    `/harness.html?theme=${theme}&locale=en&readback=1&mode=helicorder&nslc=TW.NACB..BHZ`
+  )
+  await page.waitForFunction(
+    () => {
+      const engine = window.__QN_ENGINE as MockEngine | undefined
+      return (
+        engine !== undefined &&
+        engine["lastFrame"] !== null &&
+        engine["notices"].some((notice) => notice.type === "stats")
+      )
+    },
+    null,
+    { timeout: 20_000 }
+  )
+  await expect(page.locator("[data-heli]")).toBeVisible()
+}
+
 function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b)
   return sorted[Math.floor(sorted.length / 2)] ?? 0
@@ -47,11 +76,11 @@ for (const theme of ["dark", "light"] as const) {
   test(`a real helicorder frame draws every line (${theme})`, async ({
     page,
   }) => {
-    await openWave(page, { theme })
-    await expect(
-      page.locator("[data-top-tab=helicorder]:visible")
-    ).toHaveAttribute("aria-pressed", "true")
-    await pushFrame(page, fixture("heli-6h.bin"))
+    // The helicorder is its own window now.
+    const frame = fixture("heli-6h.bin")
+    await openHeliWindow(page, theme)
+    await pushClock(page, header(frame).now)
+    await pushFrame(page, frame)
     await expect
       .poll(
         async () =>
@@ -77,9 +106,14 @@ for (const theme of ["dark", "light"] as const) {
   }) => {
     const frame = fixture("spectro-30m.bin")
     const { now, t0, t1 } = header(frame)
-    await openWave(page, { theme, query: `&fixed&span=${t1 - t0}` })
+    // The live window has no go-to-time field any more (TopBar.tsx shows the
+    // time picker in the manual window only): a file loaded over the frame's
+    // window puts the manual window's wave pane on it.
+    await openWave(page, {
+      theme,
+      manual: { t0, t1, channels: ["TW.NACB..BHZ"] },
+    })
     await pushClock(page, now)
-    await goToTime(page, (t0 + t1) / 2)
     await expect
       .poll(async () => {
         const shown = await shownWindow(page)

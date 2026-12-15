@@ -9,6 +9,7 @@ import { BridgeEngine } from "@/engine/bridge.ts"
 import { MockEngine } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { isLocale, type Locale } from "@/i18n/index.ts"
+import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
 import { WorkspaceProvider } from "@/state/provider.tsx"
 import type { WorkspaceState } from "@/state/workspace.ts"
 import archiveUrl from "../e2e/fixtures/archive-3h.bin?url"
@@ -23,6 +24,16 @@ const fixtureUrl = params.get("frame") === "3h" ? archiveUrl : liveUrl
 if (params.has("readback")) {
   window.__QN_READBACK = true
 }
+
+// `?mode=manual` opens the manual (history / file) window's page.
+const mode = params.get("mode") === "manual" ? "manual" : undefined
+
+// `?mode=helicorder` opens the helicorder window's page the way src/main.tsx
+// does; `&nslc=NET.STA.LOC.CHA` is its initial channel and `&source=manual`
+// opens it from a manual window.
+const helicorder = params.get("mode") === "helicorder"
+const heliNslc = params.get("nslc")
+const heliSource = params.get("source") === "manual" ? "manual" : "live"
 
 // `?rows=0` starts without wave rows; `?span=<s>` sets the window length and
 // `?fixed` starts on a fixed window instead of live.
@@ -55,9 +66,20 @@ createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ThemeProvider defaultTheme={theme}>
       <TimeZoneProvider>
-        <WorkspaceProvider engine={engine} locale={locale} initial={initial}>
-          <App />
-        </WorkspaceProvider>
+        {helicorder ? (
+          <WorkspaceProvider engine={engine} mode="helicorder" locale={locale}>
+            <HelicorderWindow initialNslc={heliNslc} sourceMode={heliSource} />
+          </WorkspaceProvider>
+        ) : (
+          <WorkspaceProvider
+            engine={engine}
+            mode={mode}
+            locale={locale}
+            initial={initial}
+          >
+            <App />
+          </WorkspaceProvider>
+        )}
       </TimeZoneProvider>
     </ThemeProvider>
   </StrictMode>

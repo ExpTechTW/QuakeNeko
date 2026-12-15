@@ -606,6 +606,37 @@ export function WaveToolbar() {
       <RowHeightControl />
       <Separator />
       <ChannelPresetMenu variant="ghost" align="start" testId="toolbar" />
+      {mode === "manual" ||
+      (event !== null &&
+        (event.origin !== null || event.picks.length > 0)) ? (
+        <div
+          data-ui="label"
+          data-wave-legend
+          title={t("wave.legend_tip")}
+          className="ml-auto flex shrink-0 items-center gap-2 rounded-[3px] border border-border/60 bg-raised/50 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+        >
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2.5 w-[2px] rounded-[1px] bg-phase-p" />
+            <span className="font-semibold text-phase-p">P</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2.5 w-[2px] rounded-[1px] bg-phase-s" />
+            <span className="font-semibold text-phase-s">S</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2.5 border-l-2 border-dashed border-phase-p-pred" />
+            <span className="font-sans text-phase-p-pred">
+              {t("wave.legend_pred_p")}
+            </span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2.5 border-l-2 border-dashed border-phase-s-pred" />
+            <span className="font-sans text-phase-s-pred">
+              {t("wave.legend_pred_s")}
+            </span>
+          </span>
+        </div>
+      ) : null}
     </div>
   )
 }

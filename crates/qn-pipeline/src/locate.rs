@@ -15,6 +15,8 @@
 //! picks, PhaseNet probability curves (the highest peak in the window,
 //! however weak), or Maeda's AIC on the vertical near the predicted P.
 
+use std::collections::BTreeMap;
+
 use qn_core::traveltime::{Source, TravelTimeModel};
 use qn_core::{
     Epoch, Event, Hypocenter, Onset, Origin, Phase, Pick, PickSource, Polarity, StationId,
@@ -28,12 +30,49 @@ use crate::autopick::StationCurves;
 use crate::error::Result;
 use crate::grouping::Instrument;
 use crate::models::{ModelChoice, ModelRegistry};
-use crate::stations::{StationIndex, receiver_of};
+use crate::stations::{SITE_ELEV_M, SITE_RADIUS_KM, Sites, StationIndex, receiver_of};
+
+/// Picks of one phase at one site ([`crate::stations::Sites`]: the same
+/// station, or co-located stations such as G.INU and PS.INU) this close
+/// together are one arrival read twice, s: the locator weighs it once
+/// ([`observations`]).
+pub const DUPLICATE_EQUATION_S: f64 = 0.05;
 
 /// The locator's observations for `picks`: one per pick on a station
 /// `stations` knows (others are left out), with `pick_index` into `picks`.
+///
+/// Exact duplicate equations are dropped: of picks of one phase at one site
+/// ([`SITE_RADIUS_KM`], [`SITE_ELEV_M`]) within [`DUPLICATE_EQUATION_S`] of
+/// each other, the one with the highest weight (then the first) keeps it
+/// and the others get weight 0 (reported with a residual, not used). A
+/// vault listed under two network codes then counts once; the picks
+/// themselves are untouched.
 pub fn observations(picks: &[Pick], stations: &StationIndex) -> Vec<Observation> {
-    observations_from_picks(picks, |id| stations.receiver(id))
+    let mut obs = observations_from_picks(picks, |id| stations.receiver(id));
+    let sites = Sites::new(
+        picks
+            .iter()
+            .filter_map(|p| stations.get(&p.nslc.station_id())),
+        SITE_RADIUS_KM,
+        SITE_ELEV_M,
+    );
+    let mut order: Vec<usize> = (0..obs.len())
+        .filter(|&k| obs[k].weight > 0.0 && obs[k].time.is_finite())
+        .collect();
+    // Highest weight first; ties keep their order.
+    order.sort_by(|&a, &b| obs[b].weight.total_cmp(&obs[a].weight));
+    let mut kept: BTreeMap<(StationId, Phase), Vec<Epoch>> = BTreeMap::new();
+    for k in order {
+        let key = (sites.site(&obs[k].nslc.station_id()), obs[k].phase);
+        let times = kept.entry(key).or_default();
+        let t = obs[k].time;
+        if times.iter().any(|&u| (u - t).abs() <= DUPLICATE_EQUATION_S) {
+            obs[k].weight = 0.0;
+        } else {
+            times.push(t);
+        }
+    }
+    obs
 }
 
 /// Locates `event` from its picks in `model`. `start` is the starting
@@ -337,6 +376,7 @@ fn from_curves(curves: &[StationCurves], p: &Predicted, cfg: &RescanConfig) -> O
         onset: Onset::Emergent,
         source: PickSource::Ml(PhaseNet::MODEL_NAME.to_owned()),
         probability: Some(bv),
+        snr: None,
     })
 }
 
@@ -390,6 +430,7 @@ fn from_waveforms(insts: &[Instrument], p: &Predicted, cfg: &RescanConfig) -> Op
         onset: Onset::Emergent,
         source: PickSource::StaLta,
         probability: None,
+        snr: snr.is_finite().then_some(snr as f32),
     })
 }
 
@@ -557,6 +598,37 @@ mod tests {
         assert_eq!(obs.len(), 10);
         assert_eq!(obs[0].receiver.id, "TW.S0");
         assert_eq!(obs[9].pick_index, 9);
+        assert!(obs.iter().all(|o| o.weight == 1.0));
+    }
+
+    /// The same arrival read at two stations of one site (0.2 km apart, as
+    /// G.INU and PS.INU) or twice at one station is one equation: the
+    /// copies within 0.05 s get weight 0, the better-weighted pick keeps
+    /// its weight. 0.1 s apart, other phases, other sites stay.
+    #[test]
+    fn duplicate_equations_of_one_site_count_once() {
+        let mut idx = net();
+        let s0 = idx
+            .get(&qn_core::StationId::new("TW", "S0"))
+            .unwrap()
+            .clone();
+        idx.insert(Station::new("PS", "S0", s0.lat + 0.0018, s0.lon, s0.elev_m));
+        let pick = |net: &str, sta: &str, phase, t: f64, weight: u8| {
+            let mut p = Pick::manual(Nslc::new(net, sta, "", "HHZ"), phase, t);
+            p.weight = weight;
+            p
+        };
+        let p = vec![
+            pick("TW", "S0", Phase::P, 10.00, 1), // 0: the copy below is better
+            pick("PS", "S0", Phase::P, 10.03, 0), // 1: keeps its weight
+            pick("PS", "S0", Phase::S, 15.00, 0), // 2: the only S
+            pick("TW", "S1", Phase::P, 12.00, 0), // 3
+            pick("TW", "S1", Phase::P, 12.04, 0), // 4: the same pick twice
+            pick("TW", "S2", Phase::P, 13.00, 0), // 5
+            pick("TW", "S2", Phase::P, 13.10, 0), // 6: 0.1 s apart: stays
+        ];
+        let w: Vec<f64> = observations(&p, &idx).iter().map(|o| o.weight).collect();
+        assert_eq!(w, vec![0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]);
     }
 
     #[test]

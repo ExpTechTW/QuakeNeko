@@ -513,6 +513,7 @@ impl StaLtaPicker {
             onset,
             source: PickSource::StaLta,
             probability: None,
+            snr: Some(snr as f32),
         }
     }
 }

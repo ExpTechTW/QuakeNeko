@@ -2,15 +2,15 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
+import type { MockEngine } from "../src/engine/client.ts"
 import {
+  blockExternal,
   clock,
   encodeFrame,
   event,
   heliView,
-  mainView,
   openApp,
   origin,
-  persisted,
   pushEvent,
   pushFrame,
   pushStations,
@@ -19,13 +19,14 @@ import {
   setClock,
   shotsDir,
   SIZES,
-  type OpenOptions,
 } from "./helpers-event.ts"
 import { assertLayout } from "./overlap.ts"
 
 /**
- * 連續記錄圖 (docs/DESIGN.md, "Top pane"): toolbar, click and drag to the wave
- * window, the wave window band, event ticks, keys, wheel, empty state.
+ * 連續記錄圖 window (`?mode=helicorder`, the page src/main.tsx opens for
+ * `engine.openHelicorderWindow`): toolbar, click and double-click to pick a
+ * window for the manual window, the picked window's band, event ticks, keys,
+ * wheel, empty state.
  */
 
 const START = 1_699_999_200
@@ -37,8 +38,10 @@ const NOW_OFFSET = 300
 /** The engine clock while the helicorder frame is shown. */
 const NOW = START + NOW_LINE * LINE_S + NOW_OFFSET
 const SPAN_S = LINES * LINE_S
-/** The wave window the tests start with (`?span=120`, live). */
-const WAVE_SPAN = 120
+/** A click picks this window: 60 s before the time to 240 s after it. */
+const PICK_BEFORE = 60
+const PICK_SPAN = 300
+const CHANNEL = "TW.KMNB..BHZ"
 const BIG = { width: 1600, height: 1000 }
 
 const shots = shotsDir("shots-heli")
@@ -112,10 +115,48 @@ function timeAt(line: number, fraction: number): number {
   return START + line * LINE_S + fraction * LINE_S
 }
 
-/** Opens the app with a live 120 s wave window and the helicorder frame drawn. */
-async function openHeli(page: Page, options: OpenOptions = {}) {
-  await openApp(page, { size: BIG, query: `span=${WAVE_SPAN}`, ...options })
+interface HeliWindowOptions {
+  theme?: "dark" | "light"
+  size?: { width: number; height: number }
+  /** The window's initial channel (`&nslc=`); null opens it without one. */
+  nslc?: string | null
+}
+
+/**
+ * Opens the helicorder window's page and waits until the harness has pushed
+ * its own clock and frame.
+ */
+async function openHeliWindow(page: Page, options: HeliWindowOptions = {}) {
+  await blockExternal(page)
+  await page.setViewportSize(options.size ?? BIG)
+  const nslc = options.nslc === undefined ? CHANNEL : options.nslc
+  const query = [
+    `theme=${options.theme ?? "dark"}`,
+    "locale=zh-TW",
+    "frame=live",
+    "readback=1",
+    "mode=helicorder",
+    ...(nslc ? [`nslc=${nslc}`] : []),
+  ].join("&")
+  await page.goto(`/harness.html?${query}`)
+  await page.waitForFunction(
+    () => {
+      const engine = window.__QN_ENGINE as MockEngine | undefined
+      return (
+        engine !== undefined &&
+        engine["lastFrame"] !== null &&
+        engine["notices"].some((notice) => notice.type === "stats")
+      )
+    },
+    null,
+    { timeout: 20_000 }
+  )
   await expect(page.locator("[data-heli]")).toBeVisible()
+}
+
+/** Opens the helicorder window on `TW.KMNB..BHZ` with the helicorder frame drawn. */
+async function openHeli(page: Page, options: HeliWindowOptions = {}) {
+  await openHeliWindow(page, options)
   await setClock(page, NOW)
   await pushFrame(page, HELI_FRAME)
   await expect(page.locator("[data-heli]")).not.toHaveAttribute(
@@ -124,6 +165,39 @@ async function openHeli(page: Page, options: OpenOptions = {}) {
   )
   await expect(page.locator("[data-heli] [data-plot]")).toBeVisible()
 }
+
+/**
+ * Replaces the mock engine's `openManualWindow` with one that records the
+ * options each call passes.
+ */
+async function recordManualWindows(page: Page) {
+  await page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    if (!engine) {
+      return
+    }
+    const calls: unknown[] = []
+    ;(window as unknown as { __qnManualWindows: unknown[] }).__qnManualWindows =
+      calls
+    engine.openManualWindow = (opts) => {
+      calls.push(opts ?? null)
+      return Promise.resolve()
+    }
+  })
+}
+
+interface ManualWindow {
+  tab?: string
+  t0?: number
+  t1?: number
+}
+
+const manualWindows = (page: Page) =>
+  page.evaluate(
+    () =>
+      ((window as unknown as { __qnManualWindows?: unknown[] })
+        .__qnManualWindows ?? []) as ManualWindow[]
+  )
 
 async function plotBox(page: Page) {
   const box = await page.locator("[data-heli] [data-plot]").boundingBox()
@@ -145,14 +219,6 @@ async function pointAt(page: Page, line: number, fraction: number) {
 async function pixelSeconds(page: Page): Promise<number> {
   const box = await plotBox(page)
   return LINE_S / box.width
-}
-
-async function fixedWindow(page: Page): Promise<{ t0: number; t1: number }> {
-  const view = await mainView(page)
-  if (!view || view.window.kind !== "fixed") {
-    throw new Error(`wave window is not fixed: ${JSON.stringify(view?.window)}`)
-  }
-  return view.window
 }
 
 async function bands(page: Page) {
@@ -218,14 +284,14 @@ async function traceInk(page: Page): Promise<string> {
   )
 }
 
-test("the toolbar sends channel, line length, span and filter, and remembers them", async ({
+test("the toolbar sends channel, line length, span and filter", async ({
   page,
 }) => {
   await openHeli(page)
   await expect
     .poll(() => heliView(page), { timeout: 15_000 })
     .toMatchObject({
-      nslc: "TW.KMNB..BHZ",
+      nslc: CHANNEL,
       line_s: 900,
       lines: 48,
       end: null,
@@ -239,7 +305,6 @@ test("the toolbar sends channel, line length, span and filter, and remembers the
   ).toBeLessThan(1.5)
 
   await expect(page.locator("[data-heli-channel]")).toHaveText("TW.KMNB BHZ")
-  await expect(page.locator("[data-heli-follow]")).toBeChecked()
   await expect(page.locator("[data-heli-choice=line]")).toHaveText("15 分鐘")
   await expect(page.locator("[data-heli-choice=span]")).toHaveText("12 小時")
   await expect(page.locator("[data-heli-filter]")).toHaveText("不濾波")
@@ -248,7 +313,6 @@ test("the toolbar sends channel, line length, span and filter, and remembers the
   await page.locator("[data-heli-channel]").click()
   await page.locator('[data-heli-channel-item="TW.NACB..BHN"]').click()
   await expect(page.locator("[data-heli-channel]")).toHaveText("TW.NACB BHN")
-  await expect(page.locator("[data-heli-follow]")).not.toBeChecked()
   await expect
     .poll(() => heliView(page))
     .toMatchObject({ nslc: "TW.NACB..BHN" })
@@ -278,66 +342,10 @@ test("the toolbar sends channel, line length, span and filter, and remembers the
   await expect
     .poll(() => heliView(page))
     .toMatchObject({
-      filter: { kind: "bandpass", low_hz: 1, high_hz: 10 },
-    })
-  // The helicorder filter is its own: the wave pane stays unfiltered.
-  expect((await mainView(page))?.filter).toEqual({ kind: "none" })
-
-  expect((await persisted(page)).heli).toEqual({
-    nslc: "TW.NACB..BHN",
-    follow: false,
-    line_s: 1800,
-    span_h: 6,
-    filter: { kind: "bandpass", low_hz: 1, high_hz: 10 },
-  })
-  await page.reload()
-  await expect(page.locator("[data-heli-channel]")).toHaveText("TW.NACB BHN")
-  await expect
-    .poll(() => heliView(page), { timeout: 15_000 })
-    .toMatchObject({
       nslc: "TW.NACB..BHN",
       line_s: 1800,
       lines: 12,
-      end: null,
       filter: { kind: "bandpass", low_hz: 1, high_hz: 10 },
-    })
-})
-
-test("following the selection shows the first selected wave row", async ({
-  page,
-}) => {
-  await openHeli(page)
-  await expect
-    .poll(() => heliView(page))
-    .toMatchObject({
-      nslc: "TW.KMNB..BHZ",
-    })
-  await page.locator('[data-row="TW.NACB..BHZ"]').click()
-  await expect
-    .poll(() => heliView(page))
-    .toMatchObject({
-      nslc: "TW.NACB..BHZ",
-    })
-  await expect(page.locator("[data-heli-channel]")).toHaveText("TW.NACB BHZ")
-  await page.locator('[data-row="TW.YULB..BHZ"]').click()
-  await expect
-    .poll(() => heliView(page))
-    .toMatchObject({
-      nslc: "TW.YULB..BHZ",
-    })
-
-  // Turning follow off keeps the followed channel and stops following.
-  await page.locator("[data-heli-follow]").uncheck()
-  await page.locator('[data-row="TW.SSLB..BHZ"]').click()
-  await page.waitForTimeout(300)
-  expect((await heliView(page))?.nslc).toBe("TW.YULB..BHZ")
-  await expect(page.locator("[data-heli-channel]")).toHaveText("TW.YULB BHZ")
-
-  await page.locator("[data-heli-follow]").check()
-  await expect
-    .poll(() => heliView(page))
-    .toMatchObject({
-      nslc: "TW.SSLB..BHZ",
     })
 })
 
@@ -379,13 +387,9 @@ test("◀ ▶ scroll a quarter span through end, 現在 returns to now, and the 
   await expect.poll(() => heliView(page)).toMatchObject({ end: null })
   await expect(nowButton).toHaveCount(0)
 
-  // Keys go to the helicorder once the pointer is over it.
+  // The window sends its keys to the helicorder.
   const at = await pointAt(page, 10, 0.5)
   await page.mouse.move(at.x, at.y)
-  await expect(page.locator("[data-pane=top]")).toHaveAttribute(
-    "data-active",
-    "true"
-  )
   await page.keyboard.press("ArrowLeft")
   await expect
     .poll(async () => (await heliView(page))?.end ?? null)
@@ -403,27 +407,8 @@ test("◀ ▶ scroll a quarter span through end, 現在 returns to now, and the 
     .toBeCloseTo(keyed, 3)
   await page.keyboard.press("End")
   await expect.poll(() => heliView(page)).toMatchObject({ end: null })
-  // The helicorder's keys did not move the wave pane.
-  expect((await mainView(page))?.window).toEqual({
-    kind: "live",
-    span_s: WAVE_SPAN,
-  })
-
-  // Over the wave pane, ← pans the waves and leaves the helicorder alone.
-  const wave = await page.locator("[data-pane=wave] [data-plot]").boundingBox()
-  if (!wave) {
-    throw new Error("missing wave plot")
-  }
-  await page.mouse.move(wave.x + wave.width / 2, wave.y + wave.height / 2)
-  await expect(page.locator("[data-pane=wave]")).toHaveAttribute(
-    "data-active",
-    "true"
-  )
-  await page.keyboard.press("ArrowLeft")
-  await expect
-    .poll(async () => (await mainView(page))?.window.kind)
-    .toBe("fixed")
-  expect((await heliView(page))?.end).toBeNull()
+  // The keys scroll only: no window was picked.
+  await expect(page.locator("[data-heli-band]")).toHaveCount(0)
 })
 
 test("◀ then ▶ follows now again", async ({ page }) => {
@@ -438,124 +423,106 @@ test("◀ then ▶ follows now again", async ({ page }) => {
   await expect(page.locator("[data-heli-scroll=forward]")).toBeDisabled()
 })
 
-test("a click opens a fixed wave window with the time at 25%, keeps the top pane, and is undone by back", async ({
+test("a click picks a five-minute window drawn as a band, 分析 opens it in the manual window, and ✕ clears it", async ({
   page,
 }) => {
   await openHeli(page)
+  await recordManualWindows(page)
   const tolerance = (await pixelSeconds(page)) * 2
   const t = timeAt(20, 0.4)
+  await expect(page.locator("[data-heli-band]")).toHaveCount(0)
+  await expect(page.locator("[data-heli-analyze]")).toHaveCount(0)
+
   const at = await pointAt(page, 20, 0.4)
   await page.mouse.click(at.x, at.y)
-  await expect
-    .poll(async () => (await mainView(page))?.window.kind)
-    .toBe("fixed")
-  const window = await fixedWindow(page)
-  expect(window.t1 - window.t0).toBeCloseTo(WAVE_SPAN, 6)
-  expect(Math.abs(window.t0 + 0.25 * WAVE_SPAN - t)).toBeLessThan(tolerance)
+  const analyze = page.locator("[data-heli-analyze]")
+  await expect(analyze).toBeVisible()
+  // The button names the clicked time (whole seconds).
+  const label = (await analyze.textContent()) ?? ""
+  expect(label).toContain("在手動模式分析")
+  expect(
+    Math.abs(secondsOfDay(label) - secondsOfDay(clock(t))),
+    label
+  ).toBeLessThan(tolerance + 1)
+  // Clicking does not open the manual window yet.
+  expect(await manualWindows(page)).toEqual([])
 
-  await expect(page.locator("[data-heli]")).toBeVisible()
-  await expect(page.locator("[data-top-tab=helicorder]")).toHaveAttribute(
-    "aria-pressed",
-    "true"
-  )
-  await expect(page.locator("[data-go-live]")).toBeVisible()
-  await expect(page.locator("[data-live]")).toHaveCount(0)
+  await analyze.click()
+  await expect.poll(() => manualWindows(page)).toHaveLength(1)
+  const [picked] = await manualWindows(page)
+  expect(picked?.tab).toBe("history")
+  const t0 = picked?.t0 ?? Number.NaN
+  const t1 = picked?.t1 ?? Number.NaN
+  expect(t1 - t0).toBeCloseTo(PICK_SPAN, 6)
+  expect(Math.abs(t0 + PICK_BEFORE - t)).toBeLessThan(tolerance)
 
-  // The wave window is drawn back as one band on line 20.
+  // The picked window is drawn back as one band on line 20.
   await expect.poll(() => bands(page)).toHaveLength(1)
   const [band] = await bands(page)
   expect(band?.line).toBe(20)
-  const startPct = ((window.t0 - timeAt(20, 0)) / LINE_S) * 100
+  const startPct = ((t0 - timeAt(20, 0)) / LINE_S) * 100
   expect(Math.abs((band?.left ?? 0) - startPct)).toBeLessThan(0.05)
   expect(
-    Math.abs((band?.width ?? 0) - (WAVE_SPAN / LINE_S) * 100)
+    Math.abs((band?.width ?? 0) - (PICK_SPAN / LINE_S) * 100)
   ).toBeLessThan(0.05)
 
-  // The click went on the history: back returns to the live window.
-  await page.locator("[data-history-back]").click()
-  await expect
-    .poll(async () => (await mainView(page))?.window)
-    .toEqual({ kind: "live", span_s: WAVE_SPAN })
+  // ✕ drops the picked window.
+  await page
+    .locator("[data-heli]")
+    .getByRole("button", { name: "關閉" })
+    .click()
+  await expect(page.locator("[data-heli-band]")).toHaveCount(0)
+  await expect(analyze).toHaveCount(0)
 })
 
-test("a drag along the lines moves the wave window continuously without adding history", async ({
+test("a double click opens the manual window on the picked window", async ({
   page,
 }) => {
+  await openHeli(page)
+  await recordManualWindows(page)
+  const tolerance = (await pixelSeconds(page)) * 2
+  const t = timeAt(12, 0.6)
+  const at = await pointAt(page, 12, 0.6)
+  await page.mouse.dblclick(at.x, at.y)
+  await expect.poll(() => manualWindows(page)).toHaveLength(1)
+  const [picked] = await manualWindows(page)
+  expect(picked?.tab).toBe("history")
+  const t0 = picked?.t0 ?? Number.NaN
+  const t1 = picked?.t1 ?? Number.NaN
+  expect(t1 - t0).toBeCloseTo(PICK_SPAN, 6)
+  expect(Math.abs(t0 + PICK_BEFORE - t)).toBeLessThan(tolerance)
+  await expect
+    .poll(async () => (await bands(page)).map((b) => b.line))
+    .toEqual([12])
+})
+
+test("the picked window's band crosses line breaks", async ({ page }) => {
   await openHeli(page)
   const tolerance = (await pixelSeconds(page)) * 2
-  const from = await pointAt(page, 20, 0.2)
-  const mid = await pointAt(page, 20, 0.4)
-  const to = await pointAt(page, 21, 0.7)
-  await page.mouse.move(from.x, from.y)
-  await page.mouse.down()
-  await expect
-    .poll(async () => (await mainView(page))?.window.kind)
-    .toBe("fixed")
-  await page.mouse.move(mid.x, mid.y, { steps: 8 })
-  // Still dragging: the window already follows the pointer.
-  await expect
-    .poll(async () => {
-      const window = await fixedWindow(page)
-      return Math.abs(window.t0 + 0.25 * WAVE_SPAN - timeAt(20, 0.4))
-    })
-    .toBeLessThan(tolerance)
-  await page.mouse.move(to.x, to.y, { steps: 8 })
-  await page.mouse.up()
-  await expect
-    .poll(async () => {
-      const window = await fixedWindow(page)
-      return Math.abs(window.t0 + 0.25 * WAVE_SPAN - timeAt(21, 0.7))
-    })
-    .toBeLessThan(tolerance)
-  const window = await fixedWindow(page)
-  expect(window.t1 - window.t0).toBeCloseTo(WAVE_SPAN, 6)
-  await expect
-    .poll(async () => (await bands(page)).map((b) => b.line))
-    .toEqual([21])
-
-  // Only the press went on the history.
-  await page.locator("[data-history-back]").click()
-  await expect
-    .poll(async () => (await mainView(page))?.window)
-    .toEqual({ kind: "live", span_s: WAVE_SPAN })
-  await expect(page.locator("[data-history-back]")).toBeDisabled()
-})
-
-test("the wave window band follows a live window and crosses line breaks", async ({
-  page,
-}) => {
-  await openHeli(page)
-  // Live: the last 120 s before now, on the now line.
-  await expect
-    .poll(async () => (await bands(page)).map((b) => b.line))
-    .toEqual([NOW_LINE])
-  const [live] = await bands(page)
-  const liveStart = ((NOW_OFFSET - WAVE_SPAN) / LINE_S) * 100
-  expect(live?.left ?? 0).toBeGreaterThan(liveStart - 0.5)
-  expect(live?.left ?? 0).toBeLessThan(liveStart + 3)
-  expect(
-    Math.abs((live?.width ?? 0) - (WAVE_SPAN / LINE_S) * 100)
-  ).toBeLessThan(0.05)
+  // Following now draws no band: nothing is picked yet.
+  await expect(page.locator("[data-heli-band]")).toHaveCount(0)
 
   // A window that starts near the end of line 10 is drawn on 10 and 11.
+  const t = timeAt(10, 0.97)
   const at = await pointAt(page, 10, 0.97)
   await page.mouse.click(at.x, at.y)
   await expect
-    .poll(async () => (await mainView(page))?.window.kind)
-    .toBe("fixed")
-  await expect
     .poll(async () => (await bands(page)).map((b) => b.line))
     .toEqual([10, 11])
-  const window = await fixedWindow(page)
   const [head, tail] = await bands(page)
-  const headStart = ((window.t0 - timeAt(10, 0)) / LINE_S) * 100
-  expect(Math.abs((head?.left ?? 0) - headStart)).toBeLessThan(0.05)
+  const headStart = ((t - PICK_BEFORE - timeAt(10, 0)) / LINE_S) * 100
+  const pct = (tolerance / LINE_S) * 100
+  expect(Math.abs((head?.left ?? 0) - headStart)).toBeLessThan(pct)
   expect(Math.abs((head?.left ?? 0) + (head?.width ?? 0) - 100)).toBeLessThan(
     0.05
   )
   expect(tail?.left ?? -1).toBeCloseTo(0, 6)
-  const tailEnd = ((window.t1 - timeAt(11, 0)) / LINE_S) * 100
-  expect(Math.abs((tail?.width ?? 0) - tailEnd)).toBeLessThan(0.05)
+  // Together the two segments are the whole picked window.
+  expect(
+    Math.abs(
+      (head?.width ?? 0) + (tail?.width ?? 0) - (PICK_SPAN / LINE_S) * 100
+    )
+  ).toBeLessThan(0.05)
   await expect(page.locator("[data-heli-band]").first()).toBeVisible()
 })
 
@@ -606,17 +573,20 @@ test("hover shows the time in the status bar, and the wheel does nothing", async
 }) => {
   await openHeli(page)
   await expect.poll(() => heliView(page)).toMatchObject({ end: null })
-  const tolerance = (await pixelSeconds(page)) * 2
+  const readout = page.locator("footer .tabular-nums")
+  await expect(readout).toHaveCount(0)
+  await expect(page.locator("footer")).toContainText("單擊標記時段")
+  // The readout shows whole seconds.
+  const tolerance = (await pixelSeconds(page)) * 2 + 0.5
   const at = await pointAt(page, 5, 0.5)
   await page.mouse.move(at.x, at.y)
-  const readout = page.locator("[data-readout=status]")
   await expect(readout).toBeVisible()
   const text = (await readout.textContent()) ?? ""
+  expect(text).toContain("UTC+8")
   const expected = secondsOfDay(clock(timeAt(5, 0.5)))
   expect(Math.abs(secondsOfDay(text) - expected), text).toBeLessThan(tolerance)
 
   const heliBefore = await heliView(page)
-  const waveBefore = await mainView(page)
   await page.mouse.wheel(0, 400)
   await page.mouse.wheel(0, -400)
   await page.mouse.wheel(400, 0)
@@ -625,21 +595,31 @@ test("hover shows the time in the status bar, and the wheel does nothing", async
   await page.keyboard.up("Control")
   await page.waitForTimeout(400)
   expect(await heliView(page)).toEqual(heliBefore)
-  expect(await mainView(page)).toEqual(waveBefore)
   await expect(page.locator("[data-heli-now]")).toHaveCount(0)
+  await expect(page.locator("[data-heli-band]")).toHaveCount(0)
 })
 
-test("without a channel the helicorder asks for one", async ({ page }) => {
-  await openApp(page, { size: BIG, query: "rows=0" })
+test("without a channel the helicorder asks for one until stations arrive", async ({
+  page,
+}) => {
+  await openHeliWindow(page, { nslc: null })
   await expect(page.locator("[data-heli-empty]")).toHaveText("選一個頻道。")
   await expect(page.locator("[data-heli-channel]")).toHaveText("選頻道")
   await page.waitForTimeout(300)
   expect(await heliView(page)).toBeNull()
 
+  // The window falls back to the first vertical channel it is told about.
   await pushStations(page)
+  await expect(page.locator("[data-heli-empty]")).toHaveCount(0)
+  await expect(page.locator("[data-heli-channel]")).toHaveText("TW.KMNB BHZ")
+  await expect
+    .poll(() => heliView(page))
+    .toMatchObject({
+      nslc: "TW.KMNB..BHZ",
+    })
+
   await page.locator("[data-heli-channel]").click()
   await page.locator('[data-heli-channel-item="TW.NACB..BHZ"]').click()
-  await expect(page.locator("[data-heli-empty]")).toHaveCount(0)
   await expect(page.locator("[data-heli] [data-plot]")).toBeVisible()
   await expect
     .poll(() => heliView(page))
@@ -651,7 +631,8 @@ test("without a channel the helicorder asks for one", async ({ page }) => {
 test("the helicorder filter offers the wave pane's choices", async ({
   page,
 }) => {
-  await openHeli(page)
+  // The wave pane's filter lives in the main window.
+  await openApp(page, { size: BIG })
   await page.locator("[data-filter-trigger]").click()
   await expect(
     page.locator("[data-filter-menu] [data-filter]").first()
@@ -661,6 +642,8 @@ test("the helicorder filter offers the wave pane's choices", async ({
     .allTextContents()
   await page.keyboard.press("Escape")
   await expect(page.locator("[data-filter-menu]")).toHaveCount(0)
+
+  await openHeli(page)
   await page.locator("[data-heli-filter]").click()
   await expect(page.locator("[data-heli-filter-item]").first()).toBeVisible()
   const heli = await page
@@ -668,6 +651,7 @@ test("the helicorder filter offers the wave pane's choices", async ({
     .allTextContents()
   const names = (items: string[]) =>
     items.map((item) => item.replace("✓", "").trim())
+  expect(names(wave).length).toBeGreaterThan(1)
   expect(names(heli)).toEqual(names(wave))
 })
 

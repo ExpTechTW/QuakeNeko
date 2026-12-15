@@ -1,13 +1,129 @@
 //! Station metadata as the pipeline looks it up: by [`StationId`], and as
-//! the travel-time models' [`Receiver`]s.
+//! the travel-time models' [`Receiver`]s; co-located stations as one site
+//! ([`Sites`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use qn_core::traveltime::Receiver;
-use qn_core::{Station, StationId};
+use qn_core::{Phase, Pick, Station, StationId, geo};
 
 use crate::error::{PipelineError, Result};
+
+/// Stations closer than this horizontally are one site, km: the same vault
+/// listed under two network codes (G.INU and PS.INU, KG.TJN and PS.TJN,
+/// IU.TATO and TW.TATO), whose picks are the same arrivals. Association and
+/// the likelihood count each site once (`docs/ASSOCIATION.md`).
+pub const SITE_RADIUS_KM: f64 = 1.0;
+
+/// ... when their elevations differ by at most this, m: a borehole sensor
+/// hundreds of metres below a surface one records its own arrivals.
+pub const SITE_ELEV_M: f64 = 100.0;
+
+/// For each of `points` (latitude and longitude in degrees, elevation in
+/// m), the index of its site: the lowest index among the points linked to
+/// it by pairs within `radius_km` horizontally and `elev_m` vertically
+/// (linked transitively). A point with non-finite coordinates, and every
+/// point when `radius_km` is not positive, is its own site.
+pub fn site_groups(points: &[(f64, f64, f64)], radius_km: f64, elev_m: f64) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..points.len()).collect();
+    if radius_km.is_nan() || radius_km <= 0.0 {
+        return parent;
+    }
+    let mut order: Vec<usize> = (0..points.len())
+        .filter(|&i| points[i].0.is_finite() && points[i].1.is_finite())
+        .collect();
+    order.sort_by(|&a, &b| points[a].0.total_cmp(&points[b].0));
+    let reach_deg = radius_km / geo::KM_PER_DEG;
+    for (k, &i) in order.iter().enumerate() {
+        let (lat, lon, elev) = points[i];
+        for &j in &order[k + 1..] {
+            let (lat2, lon2, elev2) = points[j];
+            if lat2 - lat > reach_deg {
+                break;
+            }
+            if (elev - elev2).abs() <= elev_m && geo::distance_km(lat, lon, lat2, lon2) <= radius_km
+            {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                // The lower root stays: each root is its group's lowest index.
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    (0..points.len()).map(|i| root(&mut parent, i)).collect()
+}
+
+/// Co-located stations ([`SITE_RADIUS_KM`], [`SITE_ELEV_M`], or the radius
+/// and elevation given): each station's site, named by the lowest station
+/// id among its members. A station alone at its site, or unknown here, is
+/// its own site; [`Default`] makes every station its own site.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sites {
+    /// Stations that share their site with another, to the site's name.
+    shared: BTreeMap<StationId, StationId>,
+}
+
+impl Sites {
+    /// The sites of `stations` ([`site_groups`] over their positions).
+    pub fn new<'a>(
+        stations: impl IntoIterator<Item = &'a Station>,
+        radius_km: f64,
+        elev_m: f64,
+    ) -> Self {
+        let mut list: Vec<&Station> = stations.into_iter().collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list.dedup_by(|a, b| a.id == b.id);
+        let points: Vec<(f64, f64, f64)> = list.iter().map(|s| (s.lat, s.lon, s.elev_m)).collect();
+        let group = site_groups(&points, radius_km, elev_m);
+        let mut size = vec![0usize; list.len()];
+        for &g in &group {
+            size[g] += 1;
+        }
+        let shared = group
+            .iter()
+            .enumerate()
+            .filter(|&(_, &g)| size[g] > 1)
+            .map(|(i, &g)| (list[i].id.clone(), list[g].id.clone()))
+            .collect();
+        Self { shared }
+    }
+
+    /// The site of `station`: the lowest id among its site's stations.
+    pub fn site(&self, station: &StationId) -> StationId {
+        self.shared
+            .get(station)
+            .cloned()
+            .unwrap_or_else(|| station.clone())
+    }
+
+    /// Whether every station is its own site.
+    pub fn is_empty(&self) -> bool {
+        self.shared.is_empty()
+    }
+
+    /// The stations that share their site with another, and the site's
+    /// name, by station.
+    pub fn shared(&self) -> impl Iterator<Item = (&StationId, &StationId)> {
+        self.shared.iter()
+    }
+
+    /// The distinct (site, phase) pairs among `picks`: a phase picked on two
+    /// stations of one site counts once.
+    pub fn phases<'a>(&self, picks: impl IntoIterator<Item = &'a Pick>) -> usize {
+        picks
+            .into_iter()
+            .map(|p| (self.site(&p.nslc.station_id()), p.phase))
+            .collect::<BTreeSet<(StationId, Phase)>>()
+            .len()
+    }
+}
 
 /// The receiver id used for a station everywhere in the pipeline: `NET.STA`
 /// (the velocity crate's per-station data fall back to the bare code).
@@ -234,5 +350,60 @@ mod tests {
             .collect();
         assert_eq!(c.len(), 1);
         assert_eq!(receiver_id(&a), "TW.A");
+    }
+
+    /// Sites: the stations within 1 km and 100 m of each other, linked
+    /// transitively, named by their lowest id (G.INU and PS.INU 0.2 km
+    /// apart, KG.TJN and PS.TJN 0.4 km); a station 1.5 km away, a borehole
+    /// 300 m below, a far station, and everything at radius 0 stay alone.
+    #[test]
+    fn co_located_stations_are_one_site() {
+        let sts = [
+            Station::new("PS", "INU", 35.3482, 137.0285, 132.3),
+            Station::new("G", "INU", 35.35, 137.029, 132.0),
+            Station::new("KG", "TJN", 36.38052, 127.36174, 86.1),
+            Station::new("PS", "TJN", 36.3772, 127.3638, 60.0),
+            Station::new("XX", "NEAR", 35.3482, 137.045, 132.0), // 1.5 km east
+            Station::new("XX", "BORE", 35.35, 137.029, -170.0),  // 302 m below
+            Station::new("TW", "A", 23.5, 121.0, 0.0),
+            // A chain: B–C 0.8 km, C–D 0.8 km (B–D 1.6 km).
+            Station::new("TW", "B", 24.0, 121.0, 0.0),
+            Station::new("TW", "C", 24.0072, 121.0, 0.0),
+            Station::new("TW", "D", 24.0144, 121.0, 0.0),
+        ];
+        let s = Sites::new(&sts, SITE_RADIUS_KM, SITE_ELEV_M);
+        let id = |n: &str, c: &str| StationId::new(n, c);
+        assert_eq!(s.site(&id("PS", "INU")), id("G", "INU"));
+        assert_eq!(s.site(&id("G", "INU")), id("G", "INU"));
+        assert_eq!(s.site(&id("PS", "TJN")), id("KG", "TJN"));
+        for alone in [
+            id("XX", "NEAR"),
+            id("XX", "BORE"),
+            id("TW", "A"),
+            id("ZZ", "Q"),
+        ] {
+            assert_eq!(s.site(&alone), alone);
+        }
+        for chained in ["B", "C", "D"] {
+            assert_eq!(s.site(&id("TW", chained)), id("TW", "B"));
+        }
+        assert_eq!(s.shared().count(), 7);
+        assert!(!s.is_empty());
+        assert!(Sites::new(&sts, 0.0, SITE_ELEV_M).is_empty());
+        assert!(Sites::new(&sts, f64::NAN, SITE_ELEV_M).is_empty());
+        assert!(Sites::default().is_empty());
+        // The groups by index, and a point without coordinates.
+        let pts = [
+            (35.35, 137.029, 0.0),
+            (f64::NAN, 137.0, 0.0),
+            (35.3482, 137.0285, 0.0),
+        ];
+        assert_eq!(site_groups(&pts, 1.0, 100.0), vec![0, 1, 0]);
+        // One phase on both stations of a site counts once.
+        let p =
+            |net: &str, phase| Pick::manual(qn_core::Nslc::new(net, "INU", "", "HHZ"), phase, 1.0);
+        let picks = [p("G", Phase::P), p("PS", Phase::P), p("PS", Phase::S)];
+        assert_eq!(s.phases(&picks), 2);
+        assert_eq!(Sites::default().phases(&picks), 3);
     }
 }

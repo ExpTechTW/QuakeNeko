@@ -142,6 +142,8 @@ it("ends every style with the catalogue, event and station overlays", () => {
         "arrival-erh",
         "origin-erh",
         "origin-erh-line",
+        "stations-mag-ring",
+        "stations-anomaly-ring",
         "stations",
         "reference",
         "origin",
@@ -162,7 +164,21 @@ it("draws rows in the accent, the origin as the star image, the reference hollow
     const layer = (id: string) => style.layers.find((item) => item.id === id)
     const ink = OVERLAY_COLORS[theme]
     expect(JSON.stringify(layer("stations"))).toContain(ink.accent)
-    expect(JSON.stringify(layer("stations"))).toContain(ink.muted)
+    expect(JSON.stringify(layer("stations"))).toContain(ink.mag)
+    expect(JSON.stringify(layer("stations"))).toContain(ink.danger)
+    expect(JSON.stringify(layer("stations"))).toContain(ink.unused)
+    expect(layer("stations-mag-ring")).toMatchObject({
+      type: "circle",
+      source: "stations",
+      filter: ["==", ["get", "mag"], true],
+      paint: { "circle-stroke-color": ink.mag },
+    })
+    expect(layer("stations-anomaly-ring")).toMatchObject({
+      type: "circle",
+      source: "stations",
+      filter: ["==", ["get", "anomaly"], true],
+      paint: { "circle-stroke-color": ink.danger },
+    })
     expect(layer("catalog-loaded")).toMatchObject({
       filter: ["==", ["get", "loaded"], true],
       paint: { "circle-stroke-color": ink.accent },

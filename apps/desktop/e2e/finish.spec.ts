@@ -2,10 +2,10 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
+import type { MockEngine } from "../src/engine/client.ts"
 import {
   assertShellLayout,
   FIXTURE_NOW,
-  leftTab,
   LOCALES,
   openShell,
   origin,
@@ -17,7 +17,7 @@ import {
   SHOTS,
 } from "./helpers-shell.ts"
 
-// The status bar (docs/DESIGN.md "Status bar") and the Log tab it opens:
+// The status bar (docs/DESIGN.md "Status bar") and the Log window it opens:
 // cursor readout, S−P, event summary, problems badge, link stats, clocks, NTP.
 
 const shots = `${SHOTS}/shots-status-v2`
@@ -115,12 +115,22 @@ test("the event summary shows magnitude, origin and quality, or —", async ({
   await expect(summary).toHaveText("—")
 })
 
-test("the problems badge counts engine problems and opens the Log", async ({
+/** How often the page asked the engine to open the Log window (or folder). */
+async function logOpens(page: Page): Promise<number> {
+  return page.evaluate(
+    () => (window.__QN_ENGINE as MockEngine | undefined)?.logDirOpened ?? 0
+  )
+}
+
+test("the problems badge counts engine problems and opens the Log window", async ({
   page,
 }) => {
   await openShell(page)
   const badge = page.locator("[data-problems]")
-  const unread = leftTab(page, "log").locator("[data-unread]")
+  // The Log is its own window now, opened from the badge or the top bar's
+  // Log button, which keeps a dot while problems are unread.
+  const logButton = page.locator("[data-open=log]")
+  const unread = logButton.locator("[data-log-unread]")
   await expect(badge).toHaveCount(0)
   await expect(unread).toHaveCount(0)
 
@@ -128,36 +138,23 @@ test("the problems badge counts engine problems and opens the Log", async ({
   await pushProblem(page, "seedlink: connection reset")
   await expect(badge).toHaveText("2")
   await expect(badge).toHaveClass(/text-danger/)
-  await expect(unread).toHaveText("2")
+  await expect(unread).toBeVisible()
   await expect(unread).toHaveClass(/bg-danger/)
 
-  // The collapsed strip keeps a dot on the Log icon.
-  const left = page.locator("[data-left-panel]")
-  await left.locator("[data-panel-toggle]").click()
-  await expect(left.locator("[data-tab=log] .bg-danger")).toHaveCount(1)
-
+  const before = await logOpens(page)
   await badge.click()
-  await expect(left).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(leftTab(page, "log")).toHaveAttribute("aria-pressed", "true")
-  const lines = page.locator("[data-log-line]")
-  await expect(lines).toHaveText([
-    "seedlink: connection reset",
-    "fdsn: station service timed out",
-  ])
+  await expect.poll(() => logOpens(page)).toBe(before + 1)
   await expect(unread).toHaveCount(0)
   await expect(badge).toHaveText("2")
 
-  // Read while the Log is open; unread again once it is not.
+  // A later problem is unread again; the Log button reads it too.
   await pushProblem(page, "catalog: USGS answered 503")
-  await expect(lines).toHaveCount(3)
-  await expect(lines.first()).toHaveText("catalog: USGS answered 503")
+  await expect(unread).toBeVisible()
+  await expect(badge).toHaveText("3")
+  await logButton.click()
+  await expect.poll(() => logOpens(page)).toBe(before + 2)
   await expect(unread).toHaveCount(0)
-  await leftTab(page, "channels").click()
-  await pushProblem(page, "fdsn: dataselect failed")
-  await expect(unread).toHaveText("1")
-  await expect(badge).toHaveText("4")
-  await leftTab(page, "log").click()
-  await expect(unread).toHaveCount(0)
+  await expect(badge).toHaveText("3")
 })
 
 test("link stats, both clocks and the NTP LED come from the engine", async ({

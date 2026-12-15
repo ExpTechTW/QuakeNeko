@@ -2,18 +2,24 @@ import { describe, expect, it } from "vitest"
 
 import {
   activeSourcesSignature,
+  addSavedSubscriptions,
   DEFAULT_EXPTECH_SOURCE,
   DEFAULT_SOURCES,
   DEFAULT_TAIWAN_SOURCE,
+  historyFallbacksOf,
   historySourcesOf,
+  inferSubscriptionsFromRows,
   isBuiltinSource,
   isDefaultSingleTaiwan,
   normalizeSource,
+  readSavedSubscriptions,
   readSources,
+  removeSavedSubscriptions,
   reorderEnabledSources,
   SOURCES_STORAGE_KEY,
   startupSourcesOf,
   toggleSourceTransport,
+  writeSavedSubscriptions,
   writeSources,
   type DataSourceConfig,
 } from "./sources.ts"
@@ -170,6 +176,75 @@ describe("sources config", () => {
     ])
   })
 
+  it("lists enabled FDSN sources in configured order as history fallbacks", () => {
+    const base = DEFAULT_TAIWAN_SOURCE
+    const list: DataSourceConfig[] = [
+      { ...DEFAULT_EXPTECH_SOURCE },
+      {
+        ...base,
+        id: "off",
+        name: "Off",
+        enabled: false,
+        fdsn: "https://off.example",
+      },
+      {
+        ...base,
+        id: "sl-only",
+        name: "SL only",
+        use_fdsn: false,
+        fdsn: "https://sl.example",
+      },
+      {
+        ...base,
+        id: "geofon",
+        name: "GEOFON",
+        protocol: "fdsn",
+        endpoint: " https://geofon.example/ ",
+        fdsn: "",
+        use_seedlink: false,
+      },
+      { ...base },
+      // Same FDSN as EarthScope with a trailing slash: kept once.
+      {
+        ...base,
+        id: "earthscope-copy",
+        fdsn: "https://SERVICE.earthscope.org/",
+      },
+      {
+        ...base,
+        id: "ws",
+        name: "Winston",
+        protocol: "winston",
+        endpoint: "127.0.0.1:16022",
+        fdsn: "",
+        use_seedlink: false,
+        use_fdsn: false,
+      },
+    ]
+    expect(historyFallbacksOf(list)).toEqual([
+      {
+        id: "exptech-studio-fdsn",
+        name: "ExpTech Studio (FDSN)",
+        endpoint: "https://fdsn.exptech.dev",
+      },
+      {
+        id: "geofon",
+        name: "GEOFON (FDSN)",
+        endpoint: "https://geofon.example/",
+      },
+      {
+        id: "earthscope-tw-fdsn",
+        name: "EarthScope (FDSN)",
+        endpoint: "https://service.earthscope.org",
+      },
+    ])
+    // The ids match the history picker's, so a station's chosen source is
+    // recognised in the fallback list.
+    const pickerIds = historySourcesOf(list).map((h) => h.id)
+    expect(pickerIds).toContain("exptech-studio-fdsn")
+    expect(pickerIds).toContain("earthscope-tw-fdsn")
+  })
+
   it("toggles SeedLink/FDSN independently without ever turning both off", () => {
     const both = DEFAULT_EXPTECH_SOURCE
     expect(both.use_seedlink).toBe(true)
@@ -233,5 +308,74 @@ describe("sources config", () => {
     expect(activeSourcesSignature(tweakedDisabled)).toBe(
       activeSourcesSignature(base)
     )
+  })
+
+  it("persists, removes, and infers live channel subscriptions from legacy rows", () => {
+    const store = memStorage()
+    expect(readSavedSubscriptions(store)).toBeNull()
+
+    addSavedSubscriptions(
+      ["JP.YOJ.--.BHZ", "JP.YOJ..BHE", "JP.YOJ..BHZ", "bad"],
+      store
+    )
+    expect(readSavedSubscriptions(store)).toEqual([
+      "JP.YOJ..BHE",
+      "JP.YOJ..BHZ",
+    ])
+
+    removeSavedSubscriptions(["JP.YOJ..BHE"], store)
+    expect(readSavedSubscriptions(store)).toEqual(["JP.YOJ..BHZ"])
+
+    writeSavedSubscriptions([], store)
+    expect(readSavedSubscriptions(store)).toEqual([])
+
+    const inferred = inferSubscriptionsFromRows(
+      [
+        "TW.NACB..BHZ",
+        "JP.YOJ..BHZ",
+        "HK.HKPS..BHZ",
+        "HK.HKPS.00.BHZ",
+        "ES.OFFLINE.00.SNZ",
+      ],
+      [
+        {
+          net: "TW",
+          sta: "NACB",
+          channels: ["TW.NACB..BHE", "TW.NACB..BHN", "TW.NACB..BHZ"],
+          subscribed: true,
+        },
+        {
+          net: "JP",
+          sta: "YOJ",
+          channels: ["JP.YOJ..BHE", "JP.YOJ..BHN", "JP.YOJ..BHZ"],
+          subscribed: false,
+        },
+        {
+          net: "HK",
+          sta: "HKPS",
+          channels: [
+            "HK.HKPS..BHE",
+            "HK.HKPS..BHN",
+            "HK.HKPS..BHZ",
+            "HK.HKPS..HHZ",
+            "HK.HKPS.00.BHE",
+            "HK.HKPS.00.BHN",
+            "HK.HKPS.00.BHZ",
+          ],
+          subscribed: false,
+        },
+      ]
+    )
+    expect(inferred).toEqual([
+      "HK.HKPS..BHE",
+      "HK.HKPS..BHN",
+      "HK.HKPS..BHZ",
+      "HK.HKPS.00.BHE",
+      "HK.HKPS.00.BHN",
+      "HK.HKPS.00.BHZ",
+      "JP.YOJ..BHE",
+      "JP.YOJ..BHN",
+      "JP.YOJ..BHZ",
+    ])
   })
 })

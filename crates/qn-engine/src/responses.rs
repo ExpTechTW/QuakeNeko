@@ -115,6 +115,26 @@ fn normalize_loc(raw: &str) -> String {
     }
 }
 
+/// Maps orthogonal horizontal component suffixes `N <-> 1` and `E <-> 2` so
+/// waveforms labeled `HHN/HHE` still match `HH1/HH2` responses (and vice versa).
+fn horizontal_alias(cha: &str) -> Option<String> {
+    let bytes = cha.as_bytes();
+    if bytes.len() != 3 {
+        return None;
+    }
+    let alt = match bytes[2] {
+        b'N' => '1',
+        b'1' => 'N',
+        b'E' => '2',
+        b'2' => 'E',
+        _ => return None,
+    };
+    let mut out = String::with_capacity(3);
+    out.push_str(&cha[..2]);
+    out.push(alt);
+    Some(out)
+}
+
 fn epoch_to_ms(sec: f64) -> i64 {
     (sec * 1000.0).round() as i64
 }
@@ -314,6 +334,95 @@ impl ResponseStore {
         Ok(self.summary())
     }
 
+    /// Inserts parsed epochs into SQLite. When `overwrite` is `false` (used for
+    /// automatic FDSN StationXML caching), existing user-imported epochs with the
+    /// same `(net, sta, loc, cha, start_ms)` are preserved.
+    pub fn insert_epochs(&self, epochs: Vec<RespEpoch>, overwrite: bool) -> Result<usize, String> {
+        if epochs.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix_s();
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "response db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin response insert transaction: {e}"))?;
+        let sql = if overwrite {
+            "INSERT INTO response_epochs (\
+                net, sta, loc, cha, start_ms, end_ms, start_s, end_s, \
+                format, source_file, stage_count, sensitivity, input_units, \
+                epoch_json, updated_at\
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+             ON CONFLICT(net, sta, loc, cha, start_ms) DO UPDATE SET \
+                end_ms = excluded.end_ms, \
+                start_s = excluded.start_s, \
+                end_s = excluded.end_s, \
+                format = excluded.format, \
+                source_file = excluded.source_file, \
+                stage_count = excluded.stage_count, \
+                sensitivity = excluded.sensitivity, \
+                input_units = excluded.input_units, \
+                epoch_json = excluded.epoch_json, \
+                updated_at = excluded.updated_at"
+        } else {
+            "INSERT OR IGNORE INTO response_epochs (\
+                net, sta, loc, cha, start_ms, end_ms, start_s, end_s, \
+                format, source_file, stage_count, sensitivity, input_units, \
+                epoch_json, updated_at\
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+        };
+        let mut written = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(sql)
+                .map_err(|e| format!("prepare insert response epoch: {e}"))?;
+            for mut ep in epochs {
+                let key = ChannelKey::from_parts(&ep.net, &ep.sta, &ep.loc, &ep.cha);
+                ep.net = key.net;
+                ep.sta = key.sta;
+                ep.loc = key.loc;
+                ep.cha = key.cha;
+                let start_ms = epoch_to_ms(ep.start);
+                let end_ms = ep.end.map(epoch_to_ms);
+                let sens = ep.overall_sensitivity();
+                let sensitivity = (sens.is_finite() && sens != 0.0).then_some(sens);
+                let input_units = ep
+                    .stages
+                    .first()
+                    .map(|s| s.input_units.clone())
+                    .unwrap_or_default();
+                let Ok(json) = serde_json::to_string(&ep) else {
+                    continue;
+                };
+                let changed = stmt
+                    .execute(params![
+                        ep.net,
+                        ep.sta,
+                        ep.loc,
+                        ep.cha,
+                        start_ms,
+                        end_ms,
+                        ep.start,
+                        ep.end,
+                        ep.format,
+                        ep.source_file,
+                        ep.stages.len() as i64,
+                        sensitivity,
+                        input_units,
+                        json,
+                        now
+                    ])
+                    .map_err(|e| format!("insert response epoch: {e}"))?;
+                written += changed;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("commit response insert transaction: {e}"))?;
+        Ok(written)
+    }
+
     /// Looks up the active response epoch for `(nslc, epoch_s)`.
     pub fn lookup(&self, nslc: &Nslc, epoch_s: f64) -> ResponseLookup {
         let key = ChannelKey::from_nslc(nslc);
@@ -321,33 +430,58 @@ impl ResponseStore {
             return ResponseLookup::NotFound;
         };
 
-        if let Some(found) = lookup_for_key(&conn, &key, epoch_s) {
+        let try_with_loc_fallback = |k: &ChannelKey| -> Option<ResponseLookup> {
+            if let Some(found) = lookup_for_key(&conn, k, epoch_s) {
+                return Some(found);
+            }
+            // Loc fallback when waveform has "" or "00": prefer "00" if waveform is ""
+            // and "00" exists, otherwise use the sole distinct loc in the DB.
+            if k.loc.is_empty() || k.loc == "00" {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT DISTINCT loc FROM response_epochs \
+                         WHERE net = ?1 AND sta = ?2 AND cha = ?3 AND loc != ?4 LIMIT 4",
+                    )
+                    .ok()?;
+                let locs: Vec<String> = stmt
+                    .query_map(params![k.net, k.sta, k.cha, k.loc], |r| r.get(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                    .unwrap_or_default();
+                let picked_loc = if k.loc.is_empty() && locs.iter().any(|l| l == "00") {
+                    Some("00".to_string())
+                } else if locs.len() == 1 {
+                    Some(locs[0].clone())
+                } else {
+                    None
+                };
+                if let Some(loc) = picked_loc {
+                    let fallback = ChannelKey { loc, ..k.clone() };
+                    if let Some(found) = lookup_for_key(&conn, &fallback, epoch_s) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        };
+
+        if let Some(found) = try_with_loc_fallback(&key) {
             return found;
         }
 
-        // Unambiguous loc fallback when waveform has "" and DB has "00" (or vice versa).
-        if key.loc.is_empty() || key.loc == "00" {
-            let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT DISTINCT loc FROM response_epochs \
-                 WHERE net = ?1 AND sta = ?2 AND cha = ?3 AND loc != ?4 LIMIT 2",
-            ) else {
-                return ResponseLookup::NotFound;
+        // Horizontal component alias fallback (N <-> 1, E <-> 2) for sensors whose
+        // RESP files label orthogonal horizontals as 1/2 while waveforms use N/E
+        // (or vice versa, e.g. CWASN HH1/HH2 vs HHN/HHE).
+        if let Some(alt_cha) = horizontal_alias(&key.cha) {
+            let alt = ChannelKey {
+                cha: alt_cha,
+                ..key
             };
-            let locs: Vec<String> = stmt
-                .query_map(params![key.net, key.sta, key.cha, key.loc], |r| r.get(0))
-                .ok()
-                .map(|rows| rows.flatten().collect())
-                .unwrap_or_default();
-            if locs.len() == 1 {
-                let fallback = ChannelKey {
-                    loc: locs[0].clone(),
-                    ..key
-                };
-                if let Some(found) = lookup_for_key(&conn, &fallback, epoch_s) {
-                    return found;
-                }
+            if let Some(found) = try_with_loc_fallback(&alt) {
+                return found;
             }
         }
+
         ResponseLookup::NotFound
     }
 
@@ -668,6 +802,24 @@ pub fn lookup_response(nslc: &Nslc, epoch_s: f64) -> ResponseLookup {
     active_store()
         .map(|s| s.lookup(nslc, epoch_s))
         .unwrap_or(ResponseLookup::NotFound)
+}
+
+/// Returns true if SQLite already holds an active response epoch for `(nslc, epoch_s)`.
+pub fn has_response_at(nslc: &Nslc, epoch_s: f64) -> bool {
+    matches!(lookup_response(nslc, epoch_s), ResponseLookup::Matched(_))
+}
+
+/// Parses an FDSN StationXML (`level=response`) payload and caches any new
+/// multi-stage epochs into SQLite without overwriting manually imported epochs.
+pub fn import_stationxml_str(xml: &str, source_label: &str) -> Result<usize, String> {
+    let epochs = parse_stationxml_responses(xml, source_label)?;
+    if epochs.is_empty() {
+        return Ok(0);
+    }
+    let Some(store) = active_store() else {
+        return Ok(0);
+    };
+    store.insert_epochs(epochs, false)
 }
 
 /// Returns the summary of the SQLite response store.
@@ -1961,6 +2113,37 @@ B058F05     Frequency of sensitivity:              1.0
             .delete_epoch("TW", "ALS", "10", "HHZ", rows[0].start_ms)
             .unwrap();
         assert_eq!(s3.epoch_count, 0);
+
+        // insert_epochs with overwrite = false adds new epochs without overwriting existing ones
+        let fdsn_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Network code="IU">
+    <Station code="TATO">
+      <Channel code="BHZ" locationCode="00" startDate="2015-01-01T00:00:00Z">
+        <Response>
+          <InstrumentSensitivity>
+            <Value>123456.0</Value>
+            <Frequency>1.0</Frequency>
+            <InputUnits><Name>M/S</Name></InputUnits>
+            <OutputUnits><Name>COUNTS</Name></OutputUnits>
+          </InstrumentSensitivity>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+        let parsed = parse_stationxml_responses(fdsn_xml, "FDSN (test)").unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(store.insert_epochs(parsed.clone(), false).unwrap(), 1);
+        // Re-inserting same epoch with overwrite=false is ignored (0 rows written)
+        let mut modified = parsed;
+        modified[0].source_file = "FDSN (other)".into();
+        assert_eq!(store.insert_epochs(modified, false).unwrap(), 0);
+        let tato = Nslc::new("IU", "TATO", "00", "BHZ");
+        match store.lookup(&tato, t_2020) {
+            ResponseLookup::Matched(ep) => assert_eq!(ep.source_file, "FDSN (test)"),
+            other => panic!("expected FDSN StationXML Matched, got {other:?}"),
+        }
 
         // Clear
         let s4 = store.clear().unwrap();

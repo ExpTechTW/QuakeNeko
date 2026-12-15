@@ -261,6 +261,45 @@ fn dataselect_end_to_end() {
 }
 
 #[test]
+fn dataselect_reply_keeps_the_status() {
+    let mseed = fixture("fdsn/anmo_bhz_4rec.mseed");
+    let (base, server) = http_server(vec![
+        Reply::ok("application/vnd.fdsn.mseed", mseed.clone()),
+        Reply::status(204, ""),
+        Reply::status(404, "Error 404: No data matched selection"),
+        Reply::ok("application/vnd.fdsn.mseed", Vec::<u8>::new()),
+        Reply::status(500, "Internal error"),
+    ]);
+    let c = client(&base);
+    let t0 = from_ymdhms(2024, 4, 2, 23, 58, 0.0);
+    let reqs = [DataRequest::from_nslc(
+        &Nslc::new("IU", "ANMO", "00", "BHZ"),
+        t0,
+        t0 + 10.0,
+    )];
+    let got = c.dataselect_reply(&reqs).unwrap();
+    assert_eq!(got.status, 200);
+    assert_eq!(got.traces, qn_mseed::read_traces(&mseed).unwrap());
+    let none = c.dataselect_reply(&reqs).unwrap();
+    assert_eq!((none.status, none.traces.len()), (204, 0));
+    let missing = c.dataselect_reply(&reqs).unwrap();
+    assert_eq!((missing.status, missing.traces.len()), (404, 0));
+    let empty = c.dataselect_reply(&reqs).unwrap();
+    assert_eq!((empty.status, empty.traces.len()), (200, 0), "empty 200");
+    assert_eq!(
+        c.dataselect_reply(&reqs),
+        Err(FdsnError::Http {
+            status: 500,
+            message: "Internal error".into()
+        })
+    );
+    // An empty list sends nothing.
+    let nothing = c.dataselect_reply(&[]).unwrap();
+    assert_eq!((nothing.status, nothing.traces.len()), (204, 0));
+    assert_eq!(server.join().unwrap().len(), 5);
+}
+
+#[test]
 fn http_statuses() {
     let (base, server) = http_server(vec![
         Reply::status(204, ""),

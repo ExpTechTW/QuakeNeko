@@ -75,8 +75,36 @@ export class Canvas2dPlot implements PlotRenderer {
   }
 
   sync(frame: Frame): void {
-    while (this.spectros.length > frame.rows.length) {
-      this.spectros.pop()
+    if (!frame.helicorder) {
+      // Match existing spectrogram caches by channel label so reordering rows
+      // preserves cached grids when a follow-up frame withholds payloads.
+      const byLabel = new Map<string, Spectro2dSlot>()
+      for (const slot of this.spectros) {
+        if (slot) {
+          byLabel.set(slot.label, slot)
+        }
+      }
+      const next: (Spectro2dSlot | null)[] = Array.from(
+        { length: frame.rows.length },
+        () => null
+      )
+      for (let index = 0; index < frame.rows.length; index += 1) {
+        const row = frame.rows[index]
+        if (!row || row.mode !== "spectrogram") {
+          continue
+        }
+        const existing = byLabel.get(row.label)
+        if (existing) {
+          next[index] = existing
+          byLabel.delete(row.label)
+        }
+      }
+      this.spectros.length = 0
+      this.spectros.push(...next)
+    } else {
+      while (this.spectros.length > frame.rows.length) {
+        this.spectros.pop()
+      }
     }
     for (let index = 0; index < frame.rows.length; index += 1) {
       const row = frame.rows[index]

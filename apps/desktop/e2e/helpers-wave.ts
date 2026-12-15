@@ -47,6 +47,19 @@ export interface OpenOptions {
   query?: string
   width?: number
   height?: number
+  /**
+   * Opens the manual window (`?mode=manual`), the only place picks are
+   * edited, with a file loaded over `t0`–`t1` (a `mseed_loaded` notice), so
+   * its wave pane shows rows on that fixed window. See `openManual`.
+   */
+  manual?: ManualFile
+}
+
+/** The file `openManual` loads: its window and channels (default `BHZ`). */
+export interface ManualFile {
+  t0: number
+  t1: number
+  channels?: string[]
 }
 
 /**
@@ -65,9 +78,13 @@ export async function openWave(page: Page, options: OpenOptions = {}) {
   )
   const theme = options.theme ?? "dark"
   const locale = options.locale ?? "en"
+  const mode = options.manual ? "&mode=manual" : ""
   await page.goto(
-    `/harness.html?theme=${theme}&locale=${locale}&readback=1${options.query ?? ""}`
+    `/harness.html?theme=${theme}&locale=${locale}&readback=1${mode}${options.query ?? ""}`
   )
+  if (options.manual) {
+    await openManual(page, options.manual)
+  }
   await expect(page.locator("[data-row='TW.NACB..BHZ']").first()).toBeVisible({
     timeout: 15_000,
   })
@@ -80,6 +97,47 @@ export async function openWave(page: Page, options: OpenOptions = {}) {
       )
     )
     .toBe(true)
+  if (options.manual) {
+    // Loading a file selects its first row; start with none, as the live
+    // window does.
+    await page.keyboard.press("Escape")
+    await expect(page.locator("[data-row][data-selected='true']")).toHaveCount(
+      0
+    )
+  }
+}
+
+/**
+ * The manual window's wave pane is empty until a file or a history fetch is
+ * loaded. Loads one over `t0`–`t1` (the window becomes that fixed window, and
+ * the file's vertical channels the rows a click can select) and opens the
+ * event panel, which starts folded there, so the plot keeps its
+ * width when the first pick unfolds it.
+ */
+async function openManual(page: Page, file: ManualFile) {
+  await expect(page.locator("[data-manual-empty]")).toBeVisible({
+    timeout: 15_000,
+  })
+  // The page makes a row of each vertical channel of the file: with the
+  // default BHZ, the same rows as the live window's default.
+  const channels = (file.channels ?? BHZ).map((label) => {
+    const [net = "", sta = "", loc = "", cha = ""] = label.split(".")
+    return { net, sta, loc, cha }
+  })
+  await pushNotice(page, {
+    type: "mseed_loaded",
+    mseed: {
+      files: ["e2e.mseed"],
+      channels,
+      t0: file.t0,
+      t1: file.t1,
+      traces: channels.length,
+    },
+  })
+  const panel = page.locator("[data-event-panel]")
+  await expect(panel).toHaveAttribute("data-panel-collapsed", "true")
+  await panel.locator("[data-event-toggle]").click()
+  await expect(panel).toHaveAttribute("data-panel-collapsed", "false")
 }
 
 /**

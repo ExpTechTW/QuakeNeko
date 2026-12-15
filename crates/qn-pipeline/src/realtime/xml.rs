@@ -1557,6 +1557,7 @@ pub fn parse_auto_event_xml(text: &str) -> Result<AutoEvent> {
                                 onset: pb.onset,
                                 source: pb.source.unwrap_or(PickSource::Manual),
                                 probability: pb.probability,
+                                snr: None,
                             });
                         }
                     }
@@ -1943,6 +1944,7 @@ pub fn parse_auto_event_xml(text: &str) -> Result<AutoEvent> {
             magnitudes,
             cmt: None,
             comment,
+            detection: None,
         },
         revisions,
     })
@@ -1964,6 +1966,7 @@ mod tests {
             onset: Onset::Impulsive,
             source: PickSource::Ml("PhaseNet".into()),
             probability: Some(0.92),
+            snr: None,
         };
         let p2 = Pick {
             nslc: Nslc::new("TW", "YULB", "", "BHN"),
@@ -1975,6 +1978,7 @@ mod tests {
             onset: Onset::Emergent,
             source: PickSource::Ml("PhaseNet".into()),
             probability: Some(0.84),
+            snr: None,
         };
 
         let orig1 = Origin {
@@ -2087,6 +2091,7 @@ mod tests {
                 magnitudes: vec![mag2.clone()],
                 cmt: None,
                 comment: "auto monitor & <test>".into(),
+                detection: None,
             },
             revisions: vec![
                 RevisionRecord {

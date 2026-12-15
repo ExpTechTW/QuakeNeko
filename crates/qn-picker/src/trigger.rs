@@ -228,37 +228,71 @@ pub(crate) struct Peak {
 /// maximum, refined to sub-sample by a parabola through the peak and its
 /// neighbours when the curvature there is negative.
 pub(crate) fn peaks(curve: &[f64], thr: f64) -> Vec<Peak> {
+    trigger_onset(curve, thr, thr / 2.0)
+        .into_iter()
+        .filter_map(|(on, off)| peak_of(curve, on, off))
+        .collect()
+}
+
+/// The maximum of `curve[on..=off]` (the first of equal ones), refined to
+/// sub-sample by a parabola through it and its neighbours when the curvature
+/// there is negative — the peak [`peaks`] takes of each triggered run.
+pub(crate) fn peak_of(curve: &[f64], on: usize, off: usize) -> Option<Peak> {
+    let mut best = f64::NEG_INFINITY;
+    let mut bi = None;
+    for (k, &v) in curve
+        .iter()
+        .enumerate()
+        .take(off.saturating_add(1))
+        .skip(on)
+    {
+        if v > best {
+            best = v;
+            bi = Some(k);
+        }
+    }
+    let bi = bi?;
+    let mut idx = bi as f64;
+    if bi > 0 && bi + 1 < curve.len() {
+        let (y0, y1, y2) = (curve[bi - 1], curve[bi], curve[bi + 1]);
+        let d = y0 - 2.0 * y1 + y2;
+        if d < 0.0 {
+            idx += 0.5 * (y0 - y2) / d;
+        }
+    }
+    Some(Peak {
+        idx,
+        prob: best,
+        sample: bi,
+    })
+}
+
+/// The runs of `trigger_onset(curve, thr, thr/2)` that start at or after
+/// `from`, with the trigger off at `from`: `(on, Some(off))` for a run that
+/// has ended (inclusive), `(on, None)` for one still on at the end of the
+/// curve. A run switches on at the first sample above `thr` and off at the
+/// first sample at or below `thr/2` (or NaN), as in [`trigger_onset`].
+pub(crate) fn runs_from(curve: &[f64], from: usize, thr: f64) -> Vec<(usize, Option<usize>)> {
+    let off_thr = thr / 2.0;
     let mut out = Vec::new();
-    for (on, off) in trigger_onset(curve, thr, thr / 2.0) {
-        let mut best = f64::NEG_INFINITY;
-        let mut bi = None;
-        for (k, &v) in curve
-            .iter()
-            .enumerate()
-            .take(off.saturating_add(1))
-            .skip(on)
-        {
-            if v > best {
-                best = v;
-                bi = Some(k);
+    let mut start: Option<usize> = None;
+    for (i, &v) in curve.iter().enumerate().skip(from) {
+        match start {
+            None => {
+                if v > thr {
+                    start = Some(i);
+                }
+            }
+            Some(s) => {
+                if v <= off_thr || v.is_nan() {
+                    out.push((s, Some(i - 1)));
+                    start = None;
+                }
             }
         }
-        let Some(bi) = bi else {
-            continue;
-        };
-        let mut idx = bi as f64;
-        if bi > 0 && bi + 1 < curve.len() {
-            let (y0, y1, y2) = (curve[bi - 1], curve[bi], curve[bi + 1]);
-            let d = y0 - 2.0 * y1 + y2;
-            if d < 0.0 {
-                idx += 0.5 * (y0 - y2) / d;
-            }
-        }
-        out.push(Peak {
-            idx,
-            prob: best,
-            sample: bi,
-        });
+    }
+    if let Some(s) = start {
+        out.push((s, None));
     }
     out
 }
@@ -268,11 +302,18 @@ pub(crate) fn peaks(curve: &[f64], thr: f64) -> Vec<Peak> {
 /// when the other runs into NaN or the end of the curve; `None` when neither
 /// side crosses.
 pub(crate) fn half_width(curve: &[f64], bi: usize) -> Option<f64> {
+    half_width_from(curve, bi, 0)
+}
+
+/// [`half_width`] with the curve taken to begin at `lo` (≤ `bi`): the left
+/// side never looks before it, so the result does not depend on what comes
+/// earlier.
+pub(crate) fn half_width_from(curve: &[f64], bi: usize, lo: usize) -> Option<f64> {
     let top = *curve.get(bi)?;
     let half = top / 2.0;
     let mut left = None;
     let mut j = bi;
-    while j > 0 {
+    while j > lo {
         let (a, b) = (curve[j - 1], curve[j]);
         if a.is_nan() {
             break;
@@ -484,6 +525,52 @@ mod tests {
             p.iter().map(|p| p.idx).collect::<Vec<_>>(),
             vec![0.0, 4.0, 8.5]
         );
+    }
+
+    #[test]
+    fn runs_from_an_offset_and_open_runs() {
+        let c = [0.0, 0.5, 0.6, 0.2, 0.1, 0.7, 0.4, 0.4, 0.0, 0.5, 0.5];
+        // From 0, the same runs as trigger_onset, the last one still on.
+        assert_eq!(
+            runs_from(&c, 0, 0.3),
+            vec![(1, Some(3)), (5, Some(7)), (9, None)]
+        );
+        assert_eq!(
+            trigger_onset(&c[..9], 0.3, 0.15),
+            vec![(1, 3), (5, 7)],
+            "the closed runs agree"
+        );
+        // Starting off at 2 (inside the first run): 0.6 at 2 is above 0.3.
+        assert_eq!(runs_from(&c, 2, 0.3)[0], (2, Some(3)));
+        // Starting off at 6: 0.4 is above 0.3 too.
+        assert_eq!(runs_from(&c, 6, 0.3)[0], (6, Some(7)));
+        // A dip to 0.2 stays on (above 0.15); NaN ends a run.
+        assert_eq!(
+            runs_from(&[0.0, 0.5, 0.2, 0.5, 0.0], 0, 0.3),
+            vec![(1, Some(3))]
+        );
+        assert_eq!(
+            runs_from(&[0.5, f64::NAN, 0.5], 0, 0.3),
+            vec![(0, Some(0)), (2, None)]
+        );
+        assert!(runs_from(&c, 20, 0.3).is_empty());
+        // peak_of is the peaks() peak of a run.
+        let p = peak_of(&c, 5, 7).unwrap();
+        assert_eq!((p.sample, p.prob), (5, 0.7));
+        assert!(peak_of(&c, 20, 30).is_none());
+    }
+
+    #[test]
+    fn half_width_from_does_not_look_before_its_start() {
+        // Half of 1.0 is crossed between samples 1 and 2 on the left (at
+        // 1.167) and between 4 and 5 on the right (at 4.25).
+        let c = [0.0, 0.48, 0.6, 1.0, 0.6, 0.2];
+        let full = half_width(&c, 3).unwrap();
+        assert!((full - (1.8333 + 1.25) / 2.0).abs() < 1e-3, "{full}");
+        assert_eq!(half_width_from(&c, 3, 1), Some(full));
+        // Begun at 2, the left crossing is out of reach: the right side only.
+        let from2 = half_width_from(&c, 3, 2).unwrap();
+        assert!((from2 - 1.25).abs() < 1e-9, "{from2}");
     }
 
     #[test]

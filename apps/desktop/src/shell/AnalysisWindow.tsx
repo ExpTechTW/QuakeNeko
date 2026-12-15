@@ -6,7 +6,6 @@ import {
   AlertTriangleIcon,
   CheckCircle2Icon,
   FolderInputIcon,
-  FolderOpenIcon,
   ImageIcon,
   UploadIcon,
 } from "lucide-react"
@@ -1163,24 +1162,7 @@ export function AnalysisWindow({
                   <FolderInputIcon className="size-3.5" />
                   {t("responses.import_folder")}
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="gap-1.5"
-                  onClick={() =>
-                    void engine.openResponsesDir().catch(() => undefined)
-                  }
-                >
-                  <FolderOpenIcon className="size-3.5" />
-                  {t("responses.open_dir")}
-                </Button>
               </div>
-              {respSummary?.db_path ? (
-                <p className="font-mono text-[10px] break-all text-muted-foreground">
-                  {respSummary.db_path}
-                </p>
-              ) : null}
             </div>
 
             <p className="text-center text-[11px] text-muted-foreground">

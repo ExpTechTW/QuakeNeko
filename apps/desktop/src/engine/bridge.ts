@@ -2,6 +2,7 @@ import type {
   AvailableServerStation,
   CalibrationMode,
   ChannelAnalysisReport,
+  ChannelDetailsReport,
   DataSourceConfig,
   EngineClient,
   EngineNotice,
@@ -284,6 +285,18 @@ export class BridgeEngine implements EngineClient {
     return value as ChannelAnalysisReport
   }
 
+  async inspectChannel(
+    nslc: string,
+    opts?: { t0?: number; t1?: number }
+  ): Promise<ChannelDetailsReport> {
+    const value = await this.request("inspect_channel", {
+      nslc,
+      t0: opts?.t0 ?? null,
+      t1: opts?.t1 ?? null,
+    })
+    return value as ChannelDetailsReport
+  }
+
   openResponsesDir(): Promise<void> {
     return this.call("open_responses_dir", {})
   }
@@ -418,6 +431,7 @@ export class BridgeEngine implements EngineClient {
       protocol: resolved.protocol ?? null,
       filter: resolved.filter ?? null,
       targets: resolved.targets ?? null,
+      fallbacks: resolved.fallbacks ?? null,
     })
   }
 

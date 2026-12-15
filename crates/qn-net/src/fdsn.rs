@@ -209,6 +209,18 @@ impl DataRequest {
     }
 }
 
+/// A dataselect answer together with the HTTP status it came with, so a
+/// caller can tell "no data" (204 or 404) from an empty 200.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataselectReply {
+    /// HTTP status: 200 (also for a body served from the ETag cache after
+    /// a 304), 204 or 404 for "no data". An empty request list sends nothing
+    /// and reports 204.
+    pub status: u16,
+    /// Decoded traces, merged per stream; empty unless `status` is 200.
+    pub traces: Vec<Trace>,
+}
+
 /// One event from `format=text`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EventSummary {
@@ -502,21 +514,43 @@ impl FdsnClient {
         }
     }
 
+    /// Raw StationXML document from `fdsnws-station` (`level=response`, `format=xml`).
+    pub fn responses_xml(&self, q: &StationQuery) -> Result<Option<String>, FdsnError> {
+        check_window(q.start, q.end)?;
+        check_area(q.area.as_ref())?;
+        Ok(self
+            .get(&self.station_url(q, Level::Response, "xml"), META_LIMIT)?
+            .map(decode_text))
+    }
+
     /// Stations, channels and responses from StationXML (`level=response`):
     /// sensitivity, units and the first analogue poles-and-zeros stage.
     pub fn responses(&self, q: &StationQuery) -> Result<Vec<Station>, FdsnError> {
-        check_window(q.start, q.end)?;
-        check_area(q.area.as_ref())?;
-        match self.get(&self.station_url(q, Level::Response, "xml"), META_LIMIT)? {
-            Some(body) => stationxml::parse_station_xml(&decode_text(body)),
+        match self.responses_xml(q)? {
+            Some(xml) => stationxml::parse_station_xml(&xml),
             None => Ok(Vec::new()),
         }
     }
 
     /// Raw miniSEED for a bulk request (empty when there is no data).
     pub fn dataselect_raw(&self, reqs: &[DataRequest]) -> Result<Vec<u8>, FdsnError> {
+        Ok(self.dataselect_status(reqs)?.1.unwrap_or_default())
+    }
+
+    /// Waveforms for a bulk request with the HTTP status of the answer.
+    pub fn dataselect_reply(&self, reqs: &[DataRequest]) -> Result<DataselectReply, FdsnError> {
+        let (status, body) = self.dataselect_status(reqs)?;
+        let traces = match body {
+            Some(raw) => qn_mseed::read_traces(&raw)?,
+            None => Vec::new(),
+        };
+        Ok(DataselectReply { status, traces })
+    }
+
+    /// Sends a bulk dataselect POST; the body is `None` for "no data".
+    fn dataselect_status(&self, reqs: &[DataRequest]) -> Result<(u16, Option<Vec<u8>>), FdsnError> {
         if reqs.is_empty() {
-            return Ok(Vec::new());
+            return Ok((204, None));
         }
         for r in reqs {
             check_window(Some(r.start), Some(r.end))?;
@@ -548,14 +582,13 @@ impl FdsnClient {
             req = req.header("If-None-Match", etag);
         }
         let resp = req.send(&body);
-        Ok(finish(
+        finish_with_status(
             resp,
             DATA_LIMIT,
             &self.etags,
             cache_key,
             cached.map(|(_, b)| b),
-        )?
-        .unwrap_or_default())
+        )
     }
 
     /// Waveforms for a bulk request, decoded and merged per stream.
@@ -606,6 +639,18 @@ fn finish(
     cache_key: String,
     cached_body: Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>, FdsnError> {
+    finish_with_status(resp, limit, etags, cache_key, cached_body).map(|(_, body)| body)
+}
+
+/// [`finish`] that also returns the HTTP status. A body served from the
+/// ETag cache after a 304 reports 200.
+fn finish_with_status(
+    resp: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    limit: u64,
+    etags: &Mutex<EtagCache>,
+    cache_key: String,
+    cached_body: Option<Vec<u8>>,
+) -> Result<(u16, Option<Vec<u8>>), FdsnError> {
     let mut resp = resp.map_err(|e| FdsnError::Transport(e.to_string()))?;
     let status = resp.status().as_u16();
     let etag = resp
@@ -624,9 +669,9 @@ fn finish(
                     body.clone(),
                 );
             }
-            return Ok(Some(body));
+            return Ok((200, Some(body)));
         }
-        return Ok(None);
+        return Ok((status, None));
     }
     let body = resp
         .body_mut()
@@ -644,9 +689,9 @@ fn finish(
                     bytes.clone(),
                 );
             }
-            Ok(Some(bytes))
+            Ok((status, Some(bytes)))
         }
-        204 | 404 => Ok(None),
+        204 | 404 => Ok((status, None)),
         _ => {
             let text = decode_text(body.unwrap_or_default());
             let mut message = text.trim().to_string();

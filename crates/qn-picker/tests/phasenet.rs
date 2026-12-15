@@ -277,7 +277,8 @@ fn nan_gap_splits_the_record() {
     assert!((out.stats.seconds - 125.0).abs() < 1e-9);
     assert!(out.curves.p[6000..6500].iter().all(|v| v.is_nan()));
     let (g0, g1) = (T0 + 60.0, T0 + 65.0);
-    let edge = phasenet().config().edge_s;
+    // The blinding keeps picks 2.5 s clear of the gap.
+    let edge = 2.5;
     for p in &out.picks {
         assert!(
             !(p.time > g0 - edge && p.time < g1 + edge),

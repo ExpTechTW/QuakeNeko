@@ -28,6 +28,10 @@ import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { AvailableServerStation } from "@/engine/client.ts"
+import {
+  addSavedSubscriptions,
+  removeSavedSubscriptions,
+} from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
 import { mapStyle, type MapTheme } from "@/map/style.ts"
 import { useActions, useEngine, useLocale } from "@/state/provider.tsx"
@@ -661,10 +665,12 @@ export function ServerStationsModal({
       }
       if (toUnsubscribe.length > 0) {
         await engine.unsubscribeChannels(toUnsubscribe)
+        removeSavedSubscriptions(toUnsubscribe)
         actions.removeRows(toUnsubscribe)
       }
       if (toSubscribe.length > 0) {
         await engine.subscribeChannels(toSubscribe)
+        addSavedSubscriptions(toSubscribe)
         if (toShowRows.length > 0) {
           actions.addRows(toShowRows)
         }

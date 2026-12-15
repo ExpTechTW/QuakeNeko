@@ -69,7 +69,9 @@ pub fn read_waveform_file(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, 
     if ext == "su" {
         return read_su(path, bytes);
     }
-    if let Ok(loaded) = read_segy(path, bytes) {
+    if !matches!(ext.as_str(), "csv" | "tsv" | "txt" | "asc" | "ascii")
+        && let Ok(loaded) = read_segy(path, bytes)
+    {
         return Ok(loaded);
     }
 
@@ -1098,11 +1100,27 @@ fn parse_jma_timestamp(raw: &str) -> Option<Epoch> {
     let hour: u32 = tokens[3].parse().ok()?;
     let minute: u32 = tokens[4].parse().ok()?;
     let sec_f: f64 = tokens[5].parse().ok()?;
-    if !sec_f.is_finite() || sec_f < 0.0 || sec_f >= 61.0 {
+    if !sec_f.is_finite() || !(0.0..61.0).contains(&sec_f) {
         return None;
     }
     let sec_whole = (sec_f.floor() as u32).min(59);
-    let frac_s = sec_f - sec_whole as f64;
+    let mut frac_s = sec_f - sec_whole as f64;
+    // Older JMA local-gov CSVs (e.g. 2004 Niigata `2004 10 23 17 55 50 00`) include
+    // a 7th integer token for centiseconds (2 digits) or milliseconds (3 digits).
+    if frac_s == 0.0
+        && !tokens[5].contains('.')
+        && let Some(sub) = tokens.get(6)
+        && !sub.is_empty()
+        && sub.len() <= 6
+        && sub.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(sub_val) = sub.parse::<f64>()
+    {
+        let scale = 10f64.powi(sub.len() as i32);
+        let sub_s = sub_val / scale;
+        if (0.0..1.0).contains(&sub_s) {
+            frac_s = sub_s;
+        }
+    }
     let date = NaiveDate::from_ymd_opt(year, month, day)?;
     let time = NaiveTime::from_hms_opt(hour, minute, sec_whole)?;
     let ndt = NaiveDateTime::new(date, time);
@@ -1114,12 +1132,18 @@ fn parse_jma_timestamp(raw: &str) -> Option<Epoch> {
     })
 }
 
-fn parse_jma_site_field(raw: &str) -> (Option<String>, Option<String>, Option<f64>, Option<f64>) {
-    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-    let first = parts
-        .first()
-        .copied()
+/// Parses the JMA `SITE CODE=` value into `(site_code, site_name)`.
+///
+/// Real JMA CSVs append comma-separated earthquake metadata after the station
+/// name (epicenter lat/lon, depth, Mj, Excel serial date, travel times) — those
+/// are NOT station coordinates, so they are ignored here (`LAT.` / `LON.` lines
+/// carry the actual station coordinates).
+fn parse_jma_site_field(raw: &str) -> (Option<String>, Option<String>) {
+    let first = raw
+        .split(',')
+        .next()
         .unwrap_or("")
+        .trim()
         .trim_matches('"')
         .trim();
     // Split ASCII alphanumeric code prefix (e.g. `54032 登米市登米町`, `93025能登町宇出津`, `9CF神戸海洋気象台`).
@@ -1131,9 +1155,41 @@ fn parse_jma_site_field(raw: &str) -> (Option<String>, Option<String>, Option<f6
     let name = first[code_end..].trim();
     let site_code = (!code.is_empty()).then(|| code.to_ascii_uppercase());
     let site_name = (!name.is_empty()).then(|| name.to_string());
-    let mesh_lat = parts.get(1).and_then(|s| parse_jma_coord(s, true));
-    let mesh_lon = parts.get(2).and_then(|s| parse_jma_coord(s, false));
-    (site_code, site_name, mesh_lat, mesh_lon)
+    (site_code, site_name)
+}
+
+/// Extracts the JMA station code from standard JMA CSV filenames when the header
+/// `SITE CODE=` line only carries the Japanese station name (e.g. JMA LPGM
+/// `acc.zip` files like `4021820240101161100_acc.csv` -> `40218`, or
+/// `acc20240808000195028.csv` -> `95028`, or `EA231755_65042.csv` -> `65042`).
+fn infer_jma_station_code_from_path(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    let lower = stem.to_ascii_lowercase();
+    // Pattern 1: `acc<YYYYMMDD><4-digit seq><5-char station code>` (17+ chars after `acc`)
+    if let Some(rest) = lower.strip_prefix("acc")
+        && rest.len() >= 17
+        && rest[..12].bytes().all(|b| b.is_ascii_digit())
+    {
+        let code = &stem[stem.len() - 5..];
+        if code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Some(code.to_ascii_uppercase());
+        }
+    }
+    // Pattern 2: `<5-digit code><14-digit YYYYMMDDHHMMSS>_acc` (JMA LPGM acc.zip)
+    if let Some(prefix) = lower.strip_suffix("_acc")
+        && prefix.len() == 19
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(prefix[..5].to_string());
+    }
+    // Pattern 3: `<prefix>_<5-digit code>` (e.g. `EA231755_65042`)
+    if let Some((_, suffix)) = stem.rsplit_once('_')
+        && (3..=5).contains(&suffix.len())
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Some(suffix.to_ascii_uppercase());
+    }
+    None
 }
 
 fn looks_like_jma_csv(lines: &[String]) -> bool {
@@ -1195,8 +1251,6 @@ fn try_read_jma_csv(path: &Path, text: &str) -> Option<LoadedWaveforms> {
     let mut site_name: Option<String> = None;
     let mut lat: Option<f64> = None;
     let mut lon: Option<f64> = None;
-    let mut mesh_lat: Option<f64> = None;
-    let mut mesh_lon: Option<f64> = None;
     let mut elev_m: f64 = 0.0;
     let mut sample_rate: Option<f64> = None;
     let mut unit_to_gal: f64 = 1.0;
@@ -1220,18 +1274,12 @@ fn try_read_jma_csv(path: &Path, text: &str) -> Option<LoadedWaveforms> {
             let val = v.trim();
             match kn.as_str() {
                 "SITECODE" | "STATIONCODE" | "SITE" | "OBSERVATIONSITE" | "観測点コード" => {
-                    let (c, n, ml, mo) = parse_jma_site_field(val);
+                    let (c, n) = parse_jma_site_field(val);
                     if c.is_some() {
                         site_code = c;
                     }
                     if n.is_some() {
                         site_name = n;
-                    }
-                    if ml.is_some() {
-                        mesh_lat = ml;
-                    }
-                    if mo.is_some() {
-                        mesh_lon = mo;
                     }
                 }
                 "SITENAME" | "STATIONNAME" | "観測点名" | "観測点" => {
@@ -1395,6 +1443,7 @@ fn try_read_jma_csv(path: &Path, text: &str) -> Option<LoadedWaveforms> {
 
     let sta = site_code
         .filter(|s| !s.is_empty())
+        .or_else(|| infer_jma_station_code_from_path(path))
         .unwrap_or_else(|| fallback.sta.clone());
     let net = "JP";
     let loc = "";
@@ -1429,8 +1478,12 @@ fn try_read_jma_csv(path: &Path, text: &str) -> Option<LoadedWaveforms> {
         channels.push(precalibrated_gal_channel(loc, "HNZ", rate, 0.0, -90.0));
     }
 
-    let st_lat = lat.or(mesh_lat).unwrap_or(f64::NAN);
-    let st_lon = lon.or(mesh_lon).unwrap_or(f64::NAN);
+    // Older JMA archives (e.g. 2001 Geiyo) encode unknown station coordinates as `0.0000, 0.0000`.
+    let (st_lat, st_lon) = match (lat, lon) {
+        (Some(la), Some(lo)) if la.abs() < 1e-6 && lo.abs() < 1e-6 => (f64::NAN, f64::NAN),
+        (Some(la), Some(lo)) => (la, lo),
+        _ => (f64::NAN, f64::NAN),
+    };
     let mut station = Station::new(net, &sta, st_lat, st_lon, elev_m);
     if let Some(name) = site_name {
         station.name = name;
@@ -2336,5 +2389,128 @@ TIME,N-S,E-W,U-D
         assert_eq!(loaded.stations.len(), 1);
         assert!((loaded.stations[0].lat - 32.79).abs() < 1e-6);
         assert!(loaded.stations[0].channels.iter().all(|c| c.paz.is_some()));
+    }
+
+    #[test]
+    fn reads_jma_website_all_era_variants() {
+        // 1. 2024 Hyuganada exact header layout (Shift_JIS, epicenter metadata on line 1)
+        let hyuga_utf8 = "\
+SITE CODE= 95028日南市南郷町南町        ,31.7382,131.7232, 31.22,7.1,45512.6964767,  8.19, 14.02
+ LAT.=   31.5337
+ LON.=  131.3717
+ SAMPLING RATE= 100Hz
+ UNIT  = gal(cm/s/s)
+INITIAL TIME = 2024 08 08 16 42 50
+ NS,EW,UD
+0.011,0.074,0.196
+0.039,0.147,0.148
+";
+        let (hyuga_sjis, _, err) = encoding_rs::SHIFT_JIS.encode(hyuga_utf8);
+        assert!(!err);
+        let loaded =
+            read_waveform_file(Path::new("acc20240808000195028.csv"), &hyuga_sjis).expect("hyuga");
+        assert_eq!(loaded.format, "JMA CSV");
+        assert_eq!(loaded.traces.len(), 3);
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("JP", "95028", "", "HNN"));
+        assert_eq!(loaded.stations[0].name, "日南市南郷町南町");
+        // Must use station LAT./LON. (31.5337, 131.3717), not epicenter (31.7382, 131.7232).
+        assert!((loaded.stations[0].lat - 31.5337).abs() < 1e-6);
+        assert!((loaded.stations[0].lon - 131.3717).abs() < 1e-6);
+
+        // 2. JMA LPGM acc.zip variant: `SITE CODE=` has only Japanese name, `LAT=`/`LON=` no dot
+        let lpgm = "\
+SITE CODE= 河北町吉田
+LAT=  38.4455
+LON= 140.3143
+SAMPLING RATE= 100Hz
+UNIT  = gal(cm/s/s)
+INITIAL TIME= 2024 01 01 16 11 00
+NS, EW, UD
+    0.004,    0.049,    0.002
+   -0.008,    0.035,   -0.002
+";
+        let (lpgm_sjis, _, err) = encoding_rs::SHIFT_JIS.encode(lpgm);
+        assert!(!err);
+        let loaded = read_waveform_file(Path::new("4021820240101161100_acc.csv"), &lpgm_sjis)
+            .expect("lpgm acc.zip");
+        assert_eq!(loaded.format, "JMA CSV");
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("JP", "40218", "", "HNN"));
+        assert_eq!(loaded.stations[0].name, "河北町吉田");
+        assert!((loaded.stations[0].lat - 38.4455).abs() < 1e-6);
+
+        // 3. 2004 Niigata local-gov variant: whitespace-delimited + 7-token timestamp (centiseconds)
+        let niigata = "\
+ SITE CODE= 65042 川口町川口                
+ LAT.=    37.2675
+ LON.=   138.8644
+ SAMPLING RATE= 100Hz 
+ UNIT  = gal(cm/s/s) 
+INITIAL TIME = 2004 10 23 17 55 50 25
+      NS        EW        UD 
+   -0.002    -0.004     0.007
+    0.004    -0.008     0.004
+";
+        let loaded = read_waveform_file(Path::new("EA231755_65042.csv"), niigata.as_bytes())
+            .expect("niigata 2004");
+        assert_eq!(loaded.format, "JMA CSV");
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("JP", "65042", "", "HNN"));
+        let expected_utc = Utc
+            .with_ymd_and_hms(2004, 10, 23, 8, 55, 50)
+            .unwrap()
+            .timestamp() as f64
+            + 0.25;
+        assert!((loaded.traces[0].start - expected_utc).abs() < 1e-6);
+        assert_eq!(loaded.traces[2].data, vec![0.007, 0.004]);
+
+        // 4. 2001 Geiyo zero-coord placeholder: LAT.= 0.0000 / LON.= 0.0000 must stay NaN (not epicenter!)
+        let geiyo = "\
+SITE CODE= 972北広島町有田（旧）        ,34.1317,132.6933, 46,6.7,36974.6443808, 11.71, 20.17
+ LAT.=    0.0000
+ LON.=    0.0000
+ SAMPLING RATE= 100Hz 
+ UNIT  = gal(cm/s/s) 
+INITIAL TIME = 2001 03 24 15 27 50
+ NS,EW,UD
+0.086,-0.026,-0.026
+";
+        let loaded =
+            read_waveform_file(Path::new("B3249721.csv"), geiyo.as_bytes()).expect("geiyo 2001");
+        assert_eq!(loaded.format, "JMA CSV");
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("JP", "972", "", "HNN"));
+        assert!(loaded.stations[0].lat.is_nan());
+        assert!(loaded.stations[0].lon.is_nan());
+
+        // 5. 2003 Tokachi single-digit month/hour + whitespace data
+        let tokachi = "\
+SITE CODE= 51567 幕別町本町 
+LAT.= 42.9082 
+LON.= 143.3563 
+SAMPLING RATE= 100Hz 
+UNIT  = gal(cm/s/s) 
+INITIAL TIME = 2003 9 26 4 50 19 
+          NS            EW            UD 
+    0.000000      0.000000      0.000000   
+    0.100000     -0.200000      0.300000   
+";
+        let loaded = read_waveform_file(Path::new("D9260450_51567.csv"), tokachi.as_bytes())
+            .expect("tokachi 2003");
+        assert_eq!(loaded.format, "JMA CSV");
+        assert_eq!(loaded.traces[0].nslc, Nslc::new("JP", "51567", "", "HNN"));
+        assert_eq!(loaded.traces[1].data, vec![0.0, -0.2]);
+    }
+
+    #[test]
+    fn reads_real_jma_hyuganada_csv() {
+        let p = Path::new("/Users/yuyu1015/Downloads/acc20240808000195028.csv");
+        if p.exists() {
+            let bytes = std::fs::read(p).expect("read local file");
+            let loaded = read_waveform_file(p, &bytes).expect("decode real jma csv");
+            assert_eq!(loaded.format, "JMA CSV");
+            assert_eq!(loaded.traces.len(), 3);
+            assert_eq!(loaded.traces[0].data.len(), 30_000);
+            assert_eq!(loaded.stations[0].name, "日南市南郷町南町");
+            assert!((loaded.stations[0].lat - 31.5337).abs() < 1e-6);
+            assert!((loaded.stations[0].lon - 131.3717).abs() < 1e-6);
+        }
     }
 }

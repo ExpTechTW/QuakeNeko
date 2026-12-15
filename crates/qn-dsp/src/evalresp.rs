@@ -263,7 +263,8 @@ fn prepare_fir(mut symmetry: FirSymmetry, source: &[f64]) -> PreparedFilter {
     let nc = coeffs.len();
     if symmetry == FirSymmetry::Asym && nc > 0 {
         let sum: f64 = coeffs.iter().sum();
-        if sum != 0.0 && (sum < 1.0 - FIR_NORM_TOL || sum > 1.0 + FIR_NORM_TOL) {
+        if sum != 0.0 && !sum.is_nan() && !(1.0 - FIR_NORM_TOL..=1.0 + FIR_NORM_TOL).contains(&sum)
+        {
             for c in &mut coeffs {
                 *c /= sum;
             }
