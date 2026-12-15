@@ -5,6 +5,8 @@ import type {
   ConfigView,
   DisplaySettings,
   EngineClient,
+  GeneralSettings,
+  MapSettings,
 } from "@/engine/client.ts"
 import { normalizeNslcKey } from "@/engine/nslc.ts"
 import { reportToEngine } from "@/engine/report.ts"
@@ -26,11 +28,12 @@ import { fromSection, type ChannelPrefsPrefs } from "./sections.ts"
 import { clampSpan } from "./workspace.ts"
 
 /**
- * The `locate`, `display` and `channel_prefs` sections, which the engine
- * keeps for every window (docs/STATE.md P12, decision C6). Readers take the
- * sections with `useSection`; writers send `set` and `channel_prefs_set`
- * through `prefsActions`, normalised as the page always normalised them, and
- * every window draws what the engine sends back.
+ * The `locate`, `display` and `channel_prefs` sections (docs/STATE.md P12,
+ * decision C6), and `general` and `map` (P18), which the engine keeps for
+ * every window. Readers take the sections with `useSection` (`general` with
+ * `useGeneral`); writers send `set` and `channel_prefs_set` through
+ * `prefsActions`, normalised as the page always normalised them, and every
+ * window draws what the engine sends back.
  */
 
 export type LocateSettings = ConfigView["locate"]
@@ -174,6 +177,37 @@ export function displayPatch(
   return Object.keys(out).length > 0 ? out : null
 }
 
+/** The fields of `patch` that differ from `current`; null when none does. */
+function changedFields<T extends object>(
+  current: T,
+  patch: Partial<T>
+): Partial<T> | null {
+  const out: Partial<T> = {}
+  for (const key of Object.keys(patch) as (keyof T)[]) {
+    const value = patch[key]
+    if (value !== undefined && value !== current[key]) {
+      out[key] = value
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+/** The fields of `patch` that change `general`; null when none does. */
+export function generalPatch(
+  current: GeneralSettings,
+  patch: Partial<GeneralSettings>
+): Partial<GeneralSettings> | null {
+  return changedFields(current, patch)
+}
+
+/** The fields of `patch` that change `map`; null when none does. */
+export function mapPatch(
+  current: MapSettings,
+  patch: Partial<MapSettings>
+): Partial<MapSettings> | null {
+  return changedFields(current, patch)
+}
+
 /** A change of one channel's overrides: a value sets it, `null` clears it. */
 export interface ChannelPrefsChange {
   spectro_db?: SpectroDbRange | null
@@ -236,6 +270,9 @@ export function channelPrefsPatch(
  * rejects.
  */
 export interface PrefsActions {
+  /** Theme, locale, timezone and the shell's toggles, for every window. */
+  setGeneral(patch: Partial<GeneralSettings>): Promise<void>
+  setMap(patch: Partial<MapSettings>): Promise<void>
   setLocate(patch: Partial<LocateSettings>): Promise<void>
   setDisplay(patch: Partial<DisplaySettings>): Promise<void>
   /** `nslc` is a page key (`NET.STA..CHA` for an empty location). */
@@ -258,6 +295,18 @@ export function prefsActions(
       }
     )
   return {
+    setGeneral: (patch) => {
+      const changed = generalPatch(view().general, patch)
+      return changed
+        ? settle("general settings", config.set("general", changed))
+        : Promise.resolve()
+    },
+    setMap: (patch) => {
+      const changed = mapPatch(view().map, patch)
+      return changed
+        ? settle("map settings", config.set("map", changed))
+        : Promise.resolve()
+    },
     setLocate: (patch) => {
       const changed = locatePatch(view().locate, patch)
       return changed
@@ -302,4 +351,21 @@ export function usePrefsActions(): PrefsActions {
     throw new Error("usePrefsActions must be used inside WorkspaceProvider")
   }
   return actions
+}
+
+/**
+ * Sets fields of `general` through the window's engine. Outside a
+ * `WorkspaceProvider` (the log window) there is none, and it does nothing.
+ */
+export function useSetGeneral(): (patch: Partial<GeneralSettings>) => void {
+  const engine = useContext(EngineContext)
+  return useMemo(() => {
+    if (engine === null) {
+      return () => undefined
+    }
+    const actions = prefsActions(engine)
+    return (patch: Partial<GeneralSettings>) => {
+      void actions.setGeneral(patch)
+    }
+  }, [engine])
 }

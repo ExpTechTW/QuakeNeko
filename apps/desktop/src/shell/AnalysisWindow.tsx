@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { isTauri } from "@tauri-apps/api/core"
 import { getCurrentWebview } from "@tauri-apps/api/webview"
 import { getCurrentWindow } from "@tauri-apps/api/window"
@@ -21,8 +21,12 @@ import type {
   EngineClient,
 } from "@/engine/client.ts"
 import { localClock, localStamp } from "@/event/format.ts"
-import { fill, readLocale, translate } from "@/i18n/index.ts"
-import { attachConfigMirror, useResponsesSummary } from "@/state/config.ts"
+import { fill, translate } from "@/i18n/index.ts"
+import {
+  attachConfigMirror,
+  useGeneral,
+  useResponsesSummary,
+} from "@/state/config.ts"
 import { noticeHub } from "@/state/hub.ts"
 import { cn } from "cn"
 import {
@@ -145,7 +149,8 @@ export function AnalysisWindow({
   initialT0: number | null
   initialT1: number | null
 }) {
-  const locale = useMemo(() => readLocale(), [])
+  // The engine's `general`: a language chosen in any window shows here too (X3).
+  const { locale } = useGeneral()
   const t = useCallback((key: string) => translate(locale, key), [locale])
   const { offsetSeconds, zone } = useTimeZone()
   const dark = useIsDark()

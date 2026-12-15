@@ -14,9 +14,7 @@ import {
   type StoreShape,
   type WorkspaceLayout,
 } from "./sections.ts"
-import { defaultWorkspace } from "./workspace.ts"
-
-const ws = defaultWorkspace()
+import { DEFAULT_MAP } from "./legacy/map.section.ts"
 
 const general: GeneralPrefs = {
   locale: "ja",
@@ -83,7 +81,7 @@ const pages: { [K in CaseSection]: PageShape<K> } = {
   locate,
   display,
   channel_prefs: channelPrefs,
-  map: { ...ws.map, base: "terrain", showLabels: false },
+  map: { ...DEFAULT_MAP, base: "terrain", showLabels: false },
   keybindings,
   workspace: layout,
 }
@@ -144,9 +142,9 @@ it("gives the store's field names", () => {
   ])
   expect(toSection("map", pages.map)).toEqual({
     base: "terrain",
-    show_catalog: ws.map.showCatalog,
+    show_catalog: DEFAULT_MAP.showCatalog,
     show_labels: false,
-    show_circles: ws.map.showCircles,
+    show_circles: DEFAULT_MAP.showCircles,
   })
   expect(Object.keys(toSection("workspace", layout))).toEqual([
     "rows",
@@ -197,7 +195,7 @@ it("keeps missing fields missing and drops unknown ones", () => {
   const withExtras = {
     ...layout,
     top: { tab: "map", collapsed: false, fraction: 0.4 },
-    prefs: ws.prefs,
+    prefs: { runInBackground: true, hardwareAcceleration: true },
   } as WorkspaceLayout
   expect(toSection("workspace", withExtras)).toEqual(
     toSection("workspace", layout)

@@ -1,7 +1,11 @@
 import type { AvailableServerStation, EngineClient } from "@/engine/client.ts"
 import { normalizeNslcKey } from "@/engine/nslc.ts"
 import type { NoticeHub } from "../hub.ts"
-import { loadWorkspace, type KeyValueStore } from "../workspace.ts"
+import {
+  readLayout,
+  readLegacyWorkspace,
+  type KeyValueStore,
+} from "../workspace.ts"
 import type { LegacySection } from "./index.ts"
 
 /**
@@ -222,7 +226,9 @@ export function connectRowInference(
         if (stopped || available.length === 0) {
           return undefined
         }
-        const rows = loadWorkspace(store).rows.map((row) => row.nslc)
+        const rows = readLayout(readLegacyWorkspace(store)).rows.map(
+          (row) => row.nslc
+        )
         const pins = inferSubscriptionsFromRows(rows, available)
         writeSavedSubscriptions(pins, store)
         return pins.length > 0 ? engine.subscribeChannels(pins) : undefined

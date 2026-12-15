@@ -931,7 +931,8 @@ export function defaultConfigView(): ConfigView {
     general: {
       locale: "zh-TW",
       timezone: "taipei",
-      theme: "system",
+      // The look of builds before the settings store.
+      theme: "dark",
       run_in_background: true,
       hardware_acceleration: true,
     },
@@ -2047,22 +2048,59 @@ export class MockEngine implements EngineClient {
           return Promise.resolve(view)
         }
         const committed = this.commitConfig(next, imported)
-        if (imported.includes("monitor") && !this.manual) {
-          this.runMonitorStartup(committed.monitor)
-        }
-        if (imported.includes("sources") && this.appliedSignature === null) {
-          // The engine's source startup (docs/STATE.md P9): it runs once,
-          // after the import, and records the sources as applied.
-          this.runSources(
-            committed.sources
-              .filter((s) => s.enabled && s.auto_connect)
-              .map((s) => s.id)
-          )
-          this.appliedSignature = activeSignature(committed.sources)
-        }
+        this.runStartup(committed, imported)
         return Promise.resolve(committed)
       }
     }
+  }
+
+  /**
+   * The engine's startup steps once `sections` are in the store: the source
+   * startup (docs/STATE.md P9), which records the sources as applied, and
+   * the monitor's (P11). Each runs once.
+   */
+  private runStartup(view: ConfigView, sections: readonly SectionName[]): void {
+    if (sections.includes("monitor") && !this.manual) {
+      this.runMonitorStartup(view.monitor)
+    }
+    if (sections.includes("sources") && this.appliedSignature === null) {
+      this.runSources(
+        view.sources.filter((s) => s.enabled && s.auto_connect).map((s) => s.id)
+      )
+      this.appliedSignature = activeSignature(view.sources)
+    }
+  }
+
+  /** Called after every change of the settings store. */
+  onStoreChange: (() => void) | null = null
+
+  /**
+   * The settings store as it outlives a window (the browser harness keeps
+   * it across reloads when a test asks it to).
+   */
+  storeSnapshot(): { view: ConfigView; workspace: Record<string, unknown> } {
+    return structuredClone({
+      view: this.configView,
+      workspace: this.configWorkspace,
+    })
+  }
+
+  /**
+   * Starts from a store another page left, as a new engine opens the
+   * app's store, and runs the startup steps of what it already holds.
+   */
+  restoreStore(saved: {
+    view: ConfigView
+    workspace: Record<string, unknown>
+  }): void {
+    this.configView = structuredClone(saved.view)
+    this.configWorkspace = structuredClone(saved.workspace)
+    this.runStartup(
+      this.configView,
+      LEGACY_SECTIONS.filter(
+        (s) => !this.configView.legacy_pending.includes(s)
+      )
+    )
   }
 
   /**
@@ -2104,6 +2142,7 @@ export class MockEngine implements EngineClient {
     }
     const view = { ...next, revision, section_revisions: sectionRevisions }
     this.configView = view
+    this.onStoreChange?.()
     if (sections.some((s) => s !== "workspace" && s !== "window")) {
       this.pushEvent({ type: "config", config: view })
     }

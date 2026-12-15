@@ -1,49 +1,13 @@
 import * as React from "react"
 
-type Theme = "dark" | "light" | "system"
+import type { GeneralSettings } from "@/engine/client.ts"
+import { useGeneral } from "@/state/config.ts"
+import { useSetGeneral } from "@/state/prefs.ts"
+
+export type Theme = GeneralSettings["theme"]
 type ResolvedTheme = "dark" | "light"
 
-type ThemeProviderProps = {
-  children: React.ReactNode
-  defaultTheme?: Theme
-  storageKey?: string
-  disableTransitionOnChange?: boolean
-}
-
-type ThemeProviderState = {
-  theme: Theme
-  setTheme: (theme: Theme) => void
-}
-
 const COLOR_SCHEME_QUERY = "(prefers-color-scheme: dark)"
-const THEME_VALUES: Theme[] = ["dark", "light", "system"]
-
-const ThemeProviderContext: React.Context<ThemeProviderState | undefined> =
-  (() => {
-    if (import.meta.env.DEV) {
-      const bag = globalThis as Record<string, unknown>
-      const existing = bag.__QN_THEME_CTX__ as
-        | React.Context<ThemeProviderState | undefined>
-        | undefined
-      if (existing) {
-        return existing
-      }
-      const created = React.createContext<ThemeProviderState | undefined>(
-        undefined
-      )
-      bag.__QN_THEME_CTX__ = created
-      return created
-    }
-    return React.createContext<ThemeProviderState | undefined>(undefined)
-  })()
-
-function isTheme(value: string | null): value is Theme {
-  if (value === null) {
-    return false
-  }
-
-  return THEME_VALUES.includes(value as Theme)
-}
 
 function getSystemTheme(): ResolvedTheme {
   if (window.matchMedia(COLOR_SCHEME_QUERY).matches) {
@@ -72,48 +36,24 @@ function disableTransitionsTemporarily() {
   }
 }
 
-export function ThemeProvider({
-  children,
-  defaultTheme = "system",
-  storageKey = "theme",
-  disableTransitionOnChange = true,
-  ...props
-}: ThemeProviderProps) {
-  const [theme, setThemeState] = React.useState<Theme>(() => {
-    const storedTheme = localStorage.getItem(storageKey)
-    if (isTheme(storedTheme)) {
-      return storedTheme
-    }
+function applyTheme(theme: Theme) {
+  const root = document.documentElement
+  const resolvedTheme = theme === "system" ? getSystemTheme() : theme
+  const restoreTransitions = disableTransitionsTemporarily()
 
-    return defaultTheme
-  })
+  root.classList.remove("light", "dark")
+  root.classList.add(resolvedTheme)
 
-  const setTheme = React.useCallback(
-    (nextTheme: Theme) => {
-      localStorage.setItem(storageKey, nextTheme)
-      setThemeState(nextTheme)
-    },
-    [storageKey]
-  )
+  restoreTransitions()
+}
 
-  const applyTheme = React.useCallback(
-    (nextTheme: Theme) => {
-      const root = document.documentElement
-      const resolvedTheme =
-        nextTheme === "system" ? getSystemTheme() : nextTheme
-      const restoreTransitions = disableTransitionOnChange
-        ? disableTransitionsTemporarily()
-        : null
-
-      root.classList.remove("light", "dark")
-      root.classList.add(resolvedTheme)
-
-      if (restoreTransitions) {
-        restoreTransitions()
-      }
-    },
-    [disableTransitionOnChange]
-  )
+/**
+ * Puts the theme class on the document: `general.theme` from the engine's
+ * store, shared by every window (docs/STATE.md P18), or the boot cache's
+ * until the store's view arrives. `system` follows the OS while it is set.
+ */
+export function ThemeProvider({ children }: { children: React.ReactNode }) {
+  const { theme } = useGeneral()
 
   React.useEffect(() => {
     applyTheme(theme)
@@ -132,54 +72,23 @@ export function ThemeProvider({
     return () => {
       mediaQuery.removeEventListener("change", handleChange)
     }
-  }, [theme, applyTheme])
+  }, [theme])
 
-  React.useEffect(() => {
-    const handleStorageChange = (event: StorageEvent) => {
-      if (event.storageArea !== localStorage) {
-        return
-      }
-
-      if (event.key !== storageKey) {
-        return
-      }
-
-      if (isTheme(event.newValue)) {
-        setThemeState(event.newValue)
-        return
-      }
-
-      setThemeState(defaultTheme)
-    }
-
-    window.addEventListener("storage", handleStorageChange)
-
-    return () => {
-      window.removeEventListener("storage", handleStorageChange)
-    }
-  }, [defaultTheme, storageKey])
-
-  const value = React.useMemo(
-    () => ({
-      theme,
-      setTheme,
-    }),
-    [theme, setTheme]
-  )
-
-  return (
-    <ThemeProviderContext.Provider {...props} value={value}>
-      {children}
-    </ThemeProviderContext.Provider>
-  )
+  return <>{children}</>
 }
 
-export const useTheme = () => {
-  const context = React.useContext(ThemeProviderContext)
-
-  if (context === undefined) {
-    throw new Error("useTheme must be used within a ThemeProvider")
-  }
-
-  return context
+/** The theme, and a setter that stores it for every window. */
+export function useTheme(): {
+  theme: Theme
+  setTheme: (theme: Theme) => void
+} {
+  const { theme } = useGeneral()
+  const setGeneral = useSetGeneral()
+  return React.useMemo(
+    () => ({
+      theme,
+      setTheme: (next: Theme) => setGeneral({ theme: next }),
+    }),
+    [theme, setGeneral]
+  )
 }

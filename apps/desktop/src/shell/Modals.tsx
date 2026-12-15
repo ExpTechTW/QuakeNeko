@@ -34,14 +34,12 @@ import {
   findConflict,
   formatCombo,
   isCustomised,
+  keybindingActions,
   recordCombo,
-  resetAllKeybindings,
-  resetKeybinding,
-  setKeybinding,
   useKeybindings,
   type BindingId,
 } from "@/state/keybindings.ts"
-import { configActions, useConfig } from "@/state/config.ts"
+import { configActions, useConfig, useGeneral } from "@/state/config.ts"
 import { isMac, keyCap, type ShortcutGroup } from "@/state/keys.ts"
 import { usePrefsActions } from "@/state/prefs.ts"
 import { useAppUpdater, versionLabel } from "@/state/updater.ts"
@@ -61,11 +59,7 @@ import {
 } from "@/state/workspace.ts"
 import type { AutoEventItem, EventCommand } from "@/engine/client.ts"
 import { dirtyNumbers } from "@/event/list.ts"
-import {
-  getHardwareAcceleration,
-  restartApp,
-  setHardwareAcceleration,
-} from "@/monitor/alert.ts"
+import { getHardwareAcceleration, restartApp } from "@/monitor/alert.ts"
 import {
   depthText,
   magnitudeBadge,
@@ -197,10 +191,10 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
   const spectroPalette = useConfig((view) => view.display.spectro_palette)
   const startupSpanS = useConfig((view) => view.display.startup_span_s)
   const prefs = usePrefsActions()
-  const runInBackground = useWorkspace((state) => state.prefs.runInBackground)
-  const hardwareAcceleration = useWorkspace(
-    (state) => state.prefs.hardwareAcceleration
-  )
+  // Both are the engine's `general` (docs/STATE.md P17, P18): the shell
+  // follows `run_in_background` at once and reads `hardware_acceleration`
+  // at the next launch.
+  const general = useGeneral()
   const waveWindow = useWorkspace((state) => state.window)
   // The server the user chose (null: the built-in one), from the settings,
   // and the one the shared clock uses, from the stats.
@@ -215,23 +209,25 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
   const config = useMemo(() => configActions(engine), [engine])
   const updater = useAppUpdater()
   const [tab, setTab] = useState<SettingsTab>(initialTab)
-  const [gpuRestartRequired, setGpuRestartRequired] = useState(false)
+  // What the process started with: a stored choice that differs from it
+  // applies after a restart. Null outside the desktop shell.
+  const [gpuActive, setGpuActive] = useState<boolean | null>(null)
+  const gpuRestartRequired =
+    gpuActive !== null && general.hardware_acceleration !== gpuActive
   useEffect(() => {
     setTab(initialTab)
   }, [initialTab])
   useEffect(() => {
     let active = true
     void getHardwareAcceleration().then((status) => {
-      if (!active || !status) {
-        return
+      if (active && status) {
+        setGpuActive(status.active)
       }
-      setGpuRestartRequired(status.restart_required)
-      actions.setPrefs({ hardwareAcceleration: status.enabled })
     })
     return () => {
       active = false
     }
-  }, [actions])
+  }, [])
   const [logFolder, setLogFolder] = useState<string | null>(null)
   useEffect(() => {
     let active = true
@@ -329,9 +325,11 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
                   type="checkbox"
                   data-ui="control"
                   data-setting-background-run
-                  checked={runInBackground}
+                  checked={general.run_in_background}
                   onChange={(ev) =>
-                    actions.setPrefs({ runInBackground: ev.target.checked })
+                    void prefs.setGeneral({
+                      run_in_background: ev.target.checked,
+                    })
                   }
                   className="size-3.5 accent-accent"
                 />
@@ -346,16 +344,12 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
                   type="checkbox"
                   data-ui="control"
                   data-setting-hardware-acceleration
-                  checked={hardwareAcceleration}
-                  onChange={(ev) => {
-                    const next = ev.target.checked
-                    actions.setPrefs({ hardwareAcceleration: next })
-                    void setHardwareAcceleration(next).then((status) => {
-                      if (status) {
-                        setGpuRestartRequired(status.restart_required)
-                      }
+                  checked={general.hardware_acceleration}
+                  onChange={(ev) =>
+                    void prefs.setGeneral({
+                      hardware_acceleration: ev.target.checked,
                     })
-                  }}
+                  }
                   className="size-3.5 accent-accent"
                 />
                 <span>{t("settings.hardware_acceleration_label")}</span>
@@ -773,6 +767,8 @@ function ShortcutsSection() {
   const { t } = useLocale()
   const mac = isMac()
   const overrides = useKeybindings()
+  const engine = useEngine()
+  const keybindings = useMemo(() => keybindingActions(engine), [engine])
   const [recordingId, setRecordingId] = useState<BindingId | null>(null)
   const [conflict, setConflict] = useState<string | null>(null)
   const customCount = Object.keys(overrides).length
@@ -803,13 +799,13 @@ function ShortcutsSection() {
         )
         return
       }
-      setKeybinding(recordingId, combo)
+      void keybindings.set(recordingId, combo)
       setRecordingId(null)
       setConflict(null)
     }
     window.addEventListener("keydown", onKeyDown, true)
     return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [mac, overrides, recordingId, t])
+  }, [keybindings, mac, overrides, recordingId, t])
 
   return (
     <div data-shortcuts-section className="flex flex-col gap-2.5">
@@ -825,7 +821,7 @@ function ShortcutsSection() {
           disabled={customCount === 0}
           className="shrink-0 gap-1"
           onClick={() => {
-            resetAllKeybindings()
+            void keybindings.resetAll()
             setRecordingId(null)
             setConflict(null)
           }}
@@ -925,7 +921,7 @@ function ShortcutsSection() {
                           aria-label={t("keys.reset_one")}
                           title={t("keys.reset_one")}
                           onClick={() => {
-                            resetKeybinding(item.id)
+                            void keybindings.reset(item.id)
                             setConflict(null)
                             if (recordingId === item.id) {
                               setRecordingId(null)

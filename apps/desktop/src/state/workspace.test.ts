@@ -5,12 +5,16 @@ import {
   commandFor,
   defaultWorkspace,
   DEFAULT_LAST_FILTER,
+  defaultLayout,
   HISTORY_MAX,
+  layoutOf,
   LEGACY_PREF_KEYS,
-  loadWorkspace,
   nslcKey,
+  readLayout,
   readLegacyPrefs,
+  readLegacyWorkspace,
   STORAGE_KEY,
+  withLayout,
   stationOf,
   toNslc,
   windowEdges,
@@ -57,11 +61,6 @@ describe("defaults", () => {
     ])
     expect(state.window).toEqual({ kind: "live", span_s: 600 })
     expect(state.filter).toEqual({ kind: "none" })
-    expect(state.top).toEqual({
-      tab: "helicorder",
-      collapsed: false,
-      fraction: 0.4,
-    })
     expect(state.modal).toBeNull()
   })
 
@@ -407,9 +406,6 @@ describe("filter", () => {
 describe("panels and transient state", () => {
   it("setters merge and return the same state when nothing changes", () => {
     const state = defaultWorkspace()
-    expect(a.setTop(state, { tab: "helicorder" })).toBe(state)
-    expect(a.setTop(state, { fraction: 2 }).top.fraction).toBe(0.85)
-    expect(a.setTop(state, { fraction: 0 }).top.fraction).toBe(0.15)
     expect(a.setLeft(state, { tab: "log" }).left).toEqual({
       tab: "log",
       collapsed: false,
@@ -423,11 +419,6 @@ describe("panels and transient state", () => {
     })
     expect(a.setEventPanel(panel, { open: { locate: false } })).toBe(panel)
     expect(a.setHeli(state, { follow: false }).heli.follow).toBe(false)
-    expect(a.setMap(state, { base: "terrain" }).map.base).toBe("terrain")
-    expect(
-      a.setPrefs(state, { runInBackground: false }).prefs.runInBackground
-    ).toBe(false)
-    expect(a.setPrefs(state, { runInBackground: true })).toBe(state)
     expect(a.setArmed(state, null)).toBe(state)
     expect(a.setArmed(state, "P").armed).toBe("P")
     expect(a.setActivePane(state, "wave")).toBe(state)
@@ -451,18 +442,12 @@ describe("panels and transient state", () => {
     expect(a.closeModal(sheet).modal).toBeNull()
   })
 
-  it("showInHelicorder and showOnMap switch and expand their panels", () => {
-    const collapsed = a.setLeft(
-      a.setTop(defaultWorkspace(), {
-        collapsed: true,
-        tab: "map",
-      }),
-      { tab: "channels", collapsed: true }
-    )
-    const heli = a.showInHelicorder(collapsed, "A.B..Z")
-    expect(heli.top).toMatchObject({ tab: "helicorder", collapsed: false })
-    expect(heli.heli).toMatchObject({ nslc: "A.B..Z", follow: false })
-    const map = a.showOnMap(heli, { lat: 24, lon: 121 })
+  it("showOnMap switches and expands the map tab", () => {
+    const collapsed = a.setLeft(defaultWorkspace(), {
+      tab: "channels",
+      collapsed: true,
+    })
+    const map = a.showOnMap(collapsed, { lat: 24, lon: 121 })
     expect(map.left).toEqual({ tab: "map", collapsed: false })
     expect(map.mapFocus).toEqual({ lat: 24, lon: 121, seq: 1 })
     expect(a.showOnMap(map, { lat: 24, lon: 121 }).mapFocus?.seq).toBe(2)
@@ -488,13 +473,12 @@ describe("panels and transient state", () => {
   })
 
   it("saves user channels on event open, keeps them across event hops, and restores on exit", () => {
-    const storage = memoryStorage()
     const base = defaultWorkspace()
     const customRows = [
       { nslc: "TW.NACB..BHZ", kind: "wave" as const },
       { nslc: "TW.YULB..BHZ", kind: "spectrogram" as const },
     ]
-    const store = new WorkspaceStore({ ...base, rows: customRows }, storage)
+    const store = new WorkspaceStore({ ...base, rows: customRows })
     store.actions.setWindow({ kind: "fixed", t0: 100, t1: 300 }, { push: true })
 
     // Opening Event A captures customRows once.
@@ -510,8 +494,8 @@ describe("panels and transient state", () => {
     expect(store.getState().rows.map((r) => r.nslc)).toEqual(["TW.TWGB..BHZ"])
     expect(store.getState().savedRows).toEqual(customRows)
 
-    // Persisted workspace still holds customRows instead of the temporary event rows.
-    expect(loadWorkspace(storage).rows).toEqual(customRows)
+    // The persisted layout still holds customRows instead of the temporary event rows.
+    expect(layoutOf(store.getState(), 600).rows).toEqual(customRows)
 
     // Going back to live restores customRows with their exact per-row view kinds.
     store.actions.goLive()
@@ -521,16 +505,16 @@ describe("panels and transient state", () => {
   })
 
   it("exiting an event restores the exact pre-event spectrogram live span", () => {
-    const storage = memoryStorage()
     const base = defaultWorkspace()
     const customRows = [
       { nslc: "TW.NACB..BHZ", kind: "spectrogram" as const },
       { nslc: "TW.YULB..BHZ", kind: "spectrogram" as const },
     ]
-    const store = new WorkspaceStore(
-      { ...base, rows: customRows, window: { kind: "live", span_s: 3600 } },
-      storage
-    )
+    const store = new WorkspaceStore({
+      ...base,
+      rows: customRows,
+      window: { kind: "live", span_s: 3600 },
+    })
 
     // Opening Event A fixes the window to a short 150s event scope.
     store.actions.enterEventWindow(
@@ -611,159 +595,119 @@ describe("automatic events", () => {
     expect(a.markAutoSeen(seen, [{ id: "a", revision: 2 }])).toBe(seen)
   })
 
-  it("persists what was seen", () => {
-    const storage = memoryStorage()
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
+  it("what was seen is part of the layout", () => {
+    const store = new WorkspaceStore(defaultWorkspace())
     store.actions.markAutoSeen([{ id: "a", revision: 3 }])
-    expect(loadWorkspace(storage).autoSeen).toEqual({ a: 3 })
-    const broken = loadWorkspace(
-      memoryStorage({ [STORAGE_KEY]: JSON.stringify({ autoSeen: [1, 2] }) })
-    )
-    expect(broken.autoSeen).toEqual({})
+    const layout = layoutOf(store.getState(), 600)
+    expect(layout.autoSeen).toEqual({ a: 3 })
+    expect(readLayout(layout).autoSeen).toEqual({ a: 3 })
+    expect(readLayout({ autoSeen: [1, 2] }).autoSeen).toEqual({})
   })
 })
 
-describe("persistence", () => {
-  it("missing or broken storage gives defaults", () => {
-    expect(loadWorkspace(null)).toEqual(defaultWorkspace())
-    expect(
-      loadWorkspace(memoryStorage({ [STORAGE_KEY]: "{not json" }))
-    ).toEqual(defaultWorkspace())
-    expect(loadWorkspace(memoryStorage({ [STORAGE_KEY]: "[1,2]" }))).toEqual(
-      defaultWorkspace()
-    )
-    const throwing = {
-      getItem(): string | null {
-        throw new Error("blocked")
-      },
-      setItem() {
-        throw new Error("blocked")
-      },
-    }
-    expect(loadWorkspace(throwing)).toEqual(defaultWorkspace())
+describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
+  it("the dead top slice, the map and the shell prefs are gone from the state", () => {
+    const state = defaultWorkspace()
+    expect(Object.keys(state)).not.toContain("top")
+    expect(Object.keys(state)).not.toContain("map")
+    expect(Object.keys(state)).not.toContain("prefs")
+    expect(Object.keys(a)).not.toContain("setTop")
+    expect(Object.keys(a)).not.toContain("setMap")
+    expect(Object.keys(a)).not.toContain("setPrefs")
+  })
+
+  it("a missing or broken layout gives the defaults", () => {
+    const base = defaultLayout()
+    expect(readLayout(null)).toEqual(base)
+    expect(readLayout([1, 2])).toEqual(base)
+    expect(readLayout("{not json")).toEqual(base)
+    expect(layoutOf(defaultWorkspace(), 600)).toEqual(base)
   })
 
   it("each broken field falls back on its own", () => {
-    const stored = {
+    const layout = readLayout({
       rows: [{ nslc: "A.B..Z", kind: "spectra" }],
       liveSpan: "long",
       filter: { kind: "bandpass", low_hz: 5, high_hz: 1 },
       top: { tab: "map", collapsed: "yes", fraction: 0.6 },
       heli: { nslc: "bad", follow: false, line_s: 7, span_h: 24 },
-      map: { base: "satellite", showLabels: false },
-    }
-    const state = loadWorkspace(
-      memoryStorage({ [STORAGE_KEY]: JSON.stringify(stored) })
-    )
-    expect(state.rows).toEqual([{ nslc: "A.B..Z", kind: "spectra" }])
-    expect(state.window).toEqual({ kind: "live", span_s: 600 })
-    expect(state.filter).toEqual({ kind: "none" })
-    expect(state.top).toEqual({ tab: "map", collapsed: false, fraction: 0.6 })
-    expect(state.heli).toMatchObject({
+      eventPanel: { open: { events: "no" } },
+    })
+    expect(layout.rows).toEqual([{ nslc: "A.B..Z", kind: "spectra" }])
+    expect(layout.liveSpan).toBe(600)
+    expect(layout.filter).toEqual({ kind: "none" })
+    expect(layout.heli).toEqual({
       nslc: null,
       follow: false,
       line_s: 900,
       span_h: 24,
-      end: null,
+      filter: { kind: "none" },
+      kind: "wave",
     })
-    expect(state.map).toEqual({
-      base: "standard",
-      showCatalog: true,
-      showLabels: false,
-      showCircles: true,
-    })
+    expect(layout.eventPanel.open.events).toBe(true)
+    expect(Object.keys(layout)).not.toContain("top")
   })
 
-  it("the store writes persisted fields and reads them back", () => {
-    const storage = memoryStorage()
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setAllKind("spectrogram")
-    store.actions.addRows(["X.Y..BHZ"])
-    store.actions.setFilter({ kind: "highpass", low_hz: 2 })
-    store.actions.setTop({ tab: "map", fraction: 0.3 })
-    store.actions.setWindow({ kind: "live", span_s: 300 })
-    store.actions.setWindow({ kind: "fixed", t0: 1, t1: 2 })
-    store.actions.setHeli({ end: 123 })
-    const back = loadWorkspace(storage)
-    expect(back.rows.at(-1)).toEqual({ nslc: "X.Y..BHZ", kind: "spectrogram" })
-    expect(back.rows.every((row) => row.kind === "spectrogram")).toBe(true)
-    expect(back.filter).toEqual({ kind: "highpass", low_hz: 2 })
-    expect(back.lastFilter).toEqual({ kind: "highpass", low_hz: 2 })
-    expect(back.top).toEqual({ tab: "map", collapsed: false, fraction: 0.3 })
-    // It opens on the default span; the engine's `display.startup_span_s`
-    // replaces it once the view arrives (docs/STATE.md P12).
-    expect(back.window).toEqual({ kind: "live", span_s: 600 })
-    expect(back.heli.end).toBeNull()
-    expect(back.selection).toEqual([])
-
-    // Per-channel persisted views are preserved across reloads.
-    const mixed = loadWorkspace(
-      memoryStorage({
-        [STORAGE_KEY]: JSON.stringify({
-          rows: [
-            { nslc: "A.B..Z", kind: "wave" },
-            { nslc: "A.C..Z", kind: "spectrogram" },
-            { nslc: "A.D..Z", kind: "spectrogram" },
-          ],
-        }),
-      })
-    )
-    expect(mixed.rows.map((row) => row.kind)).toEqual([
+  it("migrates legacy left.tab values and keeps per-row views", () => {
+    const layout = readLayout({
+      left: { tab: "events", collapsed: false },
+      eventPanel: { tab: "bogus", collapsed: false },
+      rows: [
+        { nslc: "A.B..Z", kind: "wave" },
+        { nslc: "A.C..Z", kind: "spectrogram" },
+        { nslc: "A.D..Z", kind: "spectrogram" },
+      ],
+    })
+    expect(layout.left).toEqual({ tab: "map", collapsed: false })
+    expect(layout.eventPanel.tab).toBe("locate")
+    expect(layout.rows.map((row) => row.kind)).toEqual([
       "wave",
       "spectrogram",
       "spectrogram",
     ])
   })
 
-  it("persists the event list fold, never the selected pick", () => {
-    const storage = memoryStorage()
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setEventPanel({ open: { events: false } })
+  it("the layout of a state reads back into the same state, never the transient parts", () => {
+    const store = new WorkspaceStore(defaultWorkspace())
+    store.actions.setAllKind("spectrogram")
+    store.actions.addRows(["X.Y..BHZ"])
+    store.actions.setFilter({ kind: "highpass", low_hz: 2 })
+    store.actions.setEventPanel({ tab: "event", open: { events: false } })
+    store.actions.setLeft({ tab: "channels" })
+    store.actions.setHeli({ end: 123, line_s: 600 })
     store.actions.setSelectedPick("p9")
-    const back = loadWorkspace(storage)
+    store.actions.select("X.Y..BHZ", "only")
+    const layout = layoutOf(store.getState(), 300)
+    expect(layout.liveSpan).toBe(300)
+    expect(layout.heli).not.toHaveProperty("end")
+    expect(readLayout(JSON.parse(JSON.stringify(layout)))).toEqual(layout)
+
+    const back = withLayout(defaultWorkspace(), layout)
+    expect(back.rows.at(-1)).toEqual({ nslc: "X.Y..BHZ", kind: "spectrogram" })
+    expect(back.rows.every((row) => row.kind === "spectrogram")).toBe(true)
+    expect(back.filter).toEqual({ kind: "highpass", low_hz: 2 })
+    expect(back.lastFilter).toEqual({ kind: "highpass", low_hz: 2 })
     expect(back.eventPanel.open.events).toBe(false)
-    expect(back.eventPanel.open.picks).toBe(true)
-    expect(back.selectedPick).toBeNull()
-    const broken = loadWorkspace(
-      memoryStorage({
-        [STORAGE_KEY]: JSON.stringify({
-          eventPanel: { open: { events: "no" } },
-        }),
-      })
-    )
-    expect(broken.eventPanel.open.events).toBe(true)
-  })
-
-  it("persists left and right column tabs, and migrates legacy left.tab values", () => {
-    const storage = memoryStorage()
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setLeft({ tab: "channels", collapsed: false })
-    store.actions.setEventPanel({ tab: "event", collapsed: true })
-    const back = loadWorkspace(storage)
     expect(back.left).toEqual({ tab: "channels", collapsed: false })
-    expect(back.eventPanel.tab).toBe("event")
-    expect(back.eventPanel.collapsed).toBe(true)
-
-    const legacyEvents = loadWorkspace(
-      memoryStorage({
-        [STORAGE_KEY]: JSON.stringify({
-          left: { tab: "events", collapsed: false },
-          eventPanel: { tab: "bogus", collapsed: false },
-        }),
-      })
-    )
-    expect(legacyEvents.left).toEqual({ tab: "map", collapsed: false })
-    expect(legacyEvents.eventPanel.tab).toBe("locate")
+    expect(back.heli).toMatchObject({ line_s: 600, end: null })
+    expect(back.window).toEqual({ kind: "live", span_s: 600 })
+    expect(back.selectedPick).toBeNull()
+    expect(back.selection).toEqual([])
   })
 
-  it("transient changes do not write", () => {
-    const storage = memoryStorage()
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setCursor({ t: 1, nslc: null })
-    store.actions.setSelectedPick("p1")
-    store.actions.openModal({ kind: "settings" })
-    store.actions.setActivePane("top")
-    expect(storage.writes).toBe(0)
+  it("withLayout replaces only the slices it is given, and drops a selection of rows that are gone", () => {
+    const state = a.select(withRows("A.B..Z", "A.C..Z"), "A.C..Z", "only")
+    const layout = {
+      ...defaultLayout(),
+      rows: [{ nslc: "A.B..Z", kind: "wave" as const }],
+    }
+    const left = withLayout(state, layout, ["left"])
+    expect(left.rows).toBe(state.rows)
+    expect(left.selection).toEqual(["A.C..Z"])
+    const rows = withLayout(state, layout, ["rows"])
+    expect(rows.rows).toEqual(layout.rows)
+    expect(rows.selection).toEqual([])
+    expect(rows.anchor).toBeNull()
   })
 
   it("subscribers hear real changes only", () => {
@@ -830,75 +774,48 @@ const OLD_PAYLOAD = {
   autoSeen: { "auto-1": 2 },
 }
 
-describe("prefs the engine keeps (docs/STATE.md P12)", () => {
-  it("the locate, display and per-channel fields are gone from the prefs and from what is written", () => {
-    expect(defaultWorkspace().prefs).toEqual({
-      runInBackground: true,
-      hardwareAcceleration: true,
+describe("an old qn.workspace.v2 payload", () => {
+  it("its layout reads field by field; top, map and prefs are not part of it", () => {
+    const layout = readLayout(OLD_PAYLOAD)
+    expect(layout).toEqual({
+      rows: OLD_PAYLOAD.rows,
+      liveSpan: 300,
+      filter: OLD_PAYLOAD.filter,
+      lastFilter: OLD_PAYLOAD.lastFilter,
+      left: OLD_PAYLOAD.left,
+      eventPanel: OLD_PAYLOAD.eventPanel,
+      heli: OLD_PAYLOAD.heli,
+      autoSeen: OLD_PAYLOAD.autoSeen,
     })
-    const storage = memoryStorage()
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setPrefs({ runInBackground: false })
-    const written = JSON.parse(storage.data.get(STORAGE_KEY) ?? "{}") as {
-      prefs: Record<string, unknown>
-    }
-    expect(written.prefs).toEqual({
-      runInBackground: false,
-      hardwareAcceleration: true,
-    })
-    expect(Object.keys(a)).not.toContain("setChannelSpectroDb")
-    expect(Object.keys(a)).not.toContain("setChannelSpectroWindow")
   })
 
-  it("an old payload still loads: every other field is read, the moved prefs are not", () => {
-    const state = loadWorkspace(
-      memoryStorage({ [STORAGE_KEY]: JSON.stringify(OLD_PAYLOAD) })
-    )
-    expect(state.rows).toEqual(OLD_PAYLOAD.rows)
-    expect(state.filter).toEqual(OLD_PAYLOAD.filter)
-    expect(state.lastFilter).toEqual(OLD_PAYLOAD.lastFilter)
-    expect(state.top).toEqual(OLD_PAYLOAD.top)
-    expect(state.left).toEqual(OLD_PAYLOAD.left)
-    expect(state.eventPanel).toEqual(OLD_PAYLOAD.eventPanel)
-    expect(state.heli).toEqual({ ...OLD_PAYLOAD.heli, end: null })
-    expect(state.map).toEqual(OLD_PAYLOAD.map)
-    expect(state.autoSeen).toEqual(OLD_PAYLOAD.autoSeen)
-    expect(state.prefs).toEqual({
-      runInBackground: false,
-      hardwareAcceleration: false,
-    })
-    // The startup span is the engine's now: the default until it arrives.
-    expect(state.window).toEqual({ kind: "live", span_s: 600 })
-  })
-
-  it("keeps the moved prefs in storage as they were, for the legacy import (decision C7)", () => {
+  it("the legacy readers find it as it was stored (decision C7)", () => {
     const storage = memoryStorage({
       [STORAGE_KEY]: JSON.stringify(OLD_PAYLOAD),
     })
+    expect(readLegacyWorkspace(storage)).toEqual(OLD_PAYLOAD)
     const moved = Object.fromEntries(
       LEGACY_PREF_KEYS.map((key) => [key, OLD_PAYLOAD.prefs[key]])
     )
     expect(readLegacyPrefs(storage)).toEqual(moved)
-    const store = new WorkspaceStore(loadWorkspace(storage), storage)
-    store.actions.setPrefs({ hardwareAcceleration: true })
-    store.actions.setLeft({ collapsed: false })
-    expect(storage.writes).toBe(2)
-    const written = JSON.parse(storage.data.get(STORAGE_KEY) ?? "{}") as {
-      prefs: Record<string, unknown>
-      left: unknown
-    }
-    expect(written.left).toEqual({ tab: "channels", collapsed: false })
-    expect(written.prefs).toEqual({
-      ...moved,
-      runInBackground: false,
-      hardwareAcceleration: true,
-    })
-    expect(readLegacyPrefs(storage)).toEqual(moved)
+    expect(storage.writes).toBe(0)
     // Nothing stored, or storage that throws, has no legacy prefs.
+    const throwing = {
+      getItem(): string | null {
+        throw new Error("blocked")
+      },
+      setItem() {
+        throw new Error("blocked")
+      },
+    }
+    expect(readLegacyWorkspace(throwing)).toBeNull()
     expect(readLegacyPrefs(memoryStorage())).toEqual({})
     expect(readLegacyPrefs(null)).toEqual({})
     expect(readLegacyPrefs(memoryStorage({ [STORAGE_KEY]: "{oops" }))).toEqual(
       {}
     )
+    expect(
+      readLegacyWorkspace(memoryStorage({ [STORAGE_KEY]: "[1]" }))
+    ).toBeNull()
   })
 })

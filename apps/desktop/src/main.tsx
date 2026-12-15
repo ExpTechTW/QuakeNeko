@@ -4,12 +4,13 @@ import { createRoot } from "react-dom/client"
 import "./index.css"
 import App from "./App.tsx"
 import { ThemeProvider } from "@/components/theme-provider.tsx"
-import { TimeZoneProvider } from "@/components/timezone-provider.tsx"
 import { TauriEngine } from "@/engine/client.ts"
 import { installErrorReporting, reportToEngine } from "@/engine/report.ts"
 import { AnalysisWindow } from "@/shell/AnalysisWindow.tsx"
 import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
 import { LogWindow } from "@/shell/LogWindow.tsx"
+import { attachConfigMirror } from "@/state/config.ts"
+import { noticeHub } from "@/state/hub.ts"
 import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
 
 installErrorReporting()
@@ -77,10 +78,16 @@ const modeParam =
   new URLSearchParams(window.location.search).get("mode")
 
 if (modeParam === "log") {
+  // The log window draws nothing of the engine's but its `general`: its
+  // theme and language follow a change made in any window (docs/STATE.md
+  // P18), starting from the boot cache.
+  const hub = noticeHub(new TauriEngine())
+  attachConfigMirror(hub)
+  void hub.start().catch(() => undefined)
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <ErrorBoundary>
-        <ThemeProvider defaultTheme="dark">
+        <ThemeProvider>
           <LogWindow />
         </ThemeProvider>
       </ErrorBoundary>
@@ -97,15 +104,13 @@ if (modeParam === "log") {
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <ErrorBoundary>
-        <ThemeProvider defaultTheme="dark">
-          <TimeZoneProvider>
-            <AnalysisWindow
-              engine={engine}
-              nslc={targetNslc}
-              initialT0={initialT0}
-              initialT1={initialT1}
-            />
-          </TimeZoneProvider>
+        <ThemeProvider>
+          <AnalysisWindow
+            engine={engine}
+            nslc={targetNslc}
+            initialT0={initialT0}
+            initialT1={initialT1}
+          />
         </ThemeProvider>
       </ErrorBoundary>
     </StrictMode>
@@ -119,16 +124,14 @@ if (modeParam === "log") {
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <ErrorBoundary>
-        <ThemeProvider defaultTheme="dark">
-          <TimeZoneProvider>
-            <WorkspaceProvider engine={engine} mode="helicorder">
-              <HelicorderWindow
-                initialNslc={initialNslc}
-                sourceMode={sourceMode}
-                viewportId={viewportId}
-              />
-            </WorkspaceProvider>
-          </TimeZoneProvider>
+        <ThemeProvider>
+          <WorkspaceProvider engine={engine} mode="helicorder">
+            <HelicorderWindow
+              initialNslc={initialNslc}
+              sourceMode={sourceMode}
+              viewportId={viewportId}
+            />
+          </WorkspaceProvider>
         </ThemeProvider>
       </ErrorBoundary>
     </StrictMode>
@@ -144,12 +147,10 @@ if (modeParam === "log") {
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <ErrorBoundary>
-        <ThemeProvider defaultTheme="dark">
-          <TimeZoneProvider>
-            <WorkspaceProvider engine={engine} mode={mode}>
-              <App />
-            </WorkspaceProvider>
-          </TimeZoneProvider>
+        <ThemeProvider>
+          <WorkspaceProvider engine={engine} mode={mode}>
+            <App />
+          </WorkspaceProvider>
         </ThemeProvider>
       </ErrorBoundary>
     </StrictMode>

@@ -18,7 +18,6 @@ import {
   notice,
   openApp,
   origin,
-  persisted,
   pick,
   pushCatalog,
   pushEvent,
@@ -31,6 +30,13 @@ import {
   stationList,
   type OpenOptions,
 } from "./helpers-event.ts"
+import {
+  keepStoreAcrossReloads,
+  settingsSent,
+  storeSettings,
+  storedLayout,
+  storedSettings,
+} from "./helpers-prefs.ts"
 import { assertLayout } from "./overlap.ts"
 
 /**
@@ -421,6 +427,8 @@ async function closeUp(page: Page) {
 test("the base is one segmented control in the toolbar, bound to the store and remembered", async ({
   page,
 }) => {
+  // The map toggles are the engine's `map` section (docs/STATE.md P18).
+  await keepStoreAcrossReloads(page)
   await openMap(page)
   const pressed = page.locator("[data-base][aria-pressed=true]")
   await expect(pressed).toHaveCount(1)
@@ -440,14 +448,19 @@ test("the base is one segmented control in the toolbar, bound to the store and r
   )
   await expect.poll(sources).toContain("terrain")
   await expect.poll(sources).not.toContain("gsi")
-  expect((await persisted(page)).map?.base).toBe("terrain")
+  expect((await storedSettings(page)).map.base).toBe("terrain")
 
   await page.locator("[data-base=streets]").click()
   await page.locator("[data-base=streets]").click()
   await expect(pressed).toHaveCount(1)
   await expect.poll(sources).toContain("gsi")
   await expect.poll(sources).not.toContain("terrain")
-  expect((await persisted(page)).map?.base).toBe("streets")
+  expect((await storedSettings(page)).map.base).toBe("streets")
+  // The second click on the pressed base sends nothing.
+  expect(await settingsSent(page, "map")).toEqual([
+    { base: "terrain" },
+    { base: "streets" },
+  ])
 
   // Every toolbar control sits above the map; nothing floats over it but
   // the legend, which is drawn in the map's corner on purpose.
@@ -522,6 +535,7 @@ test("全部測站 fits every station; 事件 waits for an origin or reference a
 test("目錄地震 and 測站代碼 toggle the overlays and are remembered", async ({
   page,
 }) => {
+  await keepStoreAcrossReloads(page)
   await openMap(page)
   await expect
     .poll(() => renderedIds(page, "catalog"))
@@ -536,11 +550,11 @@ test("目錄地震 and 測站代碼 toggle the overlays and are remembered", asy
   // The stations themselves stay.
   expect(await renderedCount(page, "stations")).toBeGreaterThan(0)
   // 定位圓 (showCircles) is not touched and stays on.
-  expect((await persisted(page)).map).toEqual({
+  expect((await storedSettings(page)).map).toEqual({
     base: "standard",
-    showCatalog: false,
-    showCircles: true,
-    showLabels: false,
+    show_catalog: false,
+    show_circles: true,
+    show_labels: false,
   })
 
   await page.reload()
@@ -556,6 +570,15 @@ test("目錄地震 and 測站代碼 toggle the overlays and are remembered", asy
   await page.locator("[data-map-toggle=labels]").check()
   await expect.poll(() => renderedCount(page, "catalog")).toBe(3)
   await expect(page.locator("[data-station-code]")).toHaveCount(SPOTS.length)
+
+  // Another window turns the codes off again: this one follows at once.
+  await storeSettings(page, {
+    type: "set",
+    section: "map",
+    patch: { show_labels: false },
+  })
+  await expect(page.locator("[data-map-toggle=labels]")).not.toBeChecked()
+  await expect(page.locator("[data-station-code]")).toHaveCount(0)
 })
 
 test("a station dot is filled while it has a wave row, and a click toggles its vertical channel", async ({
@@ -1308,7 +1331,7 @@ test("a station click fills an empty wave pane", async ({ page }) => {
   const nacb = await stationPoint(page, "NACB")
   await clickMap(page, nacb)
   await expect
-    .poll(async () => (await persisted(page)).rows)
+    .poll(async () => (await storedLayout(page))?.rows)
     .toEqual([{ nslc: "TW.NACB..BHZ", kind: "wave" }])
   await expect
     .poll(async () => (await mainView(page))?.rows)

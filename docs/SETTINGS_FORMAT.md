@@ -123,7 +123,7 @@ removed is never reused for something else.
 App-wide appearance and shell behaviour.
 
 ```json
-{ "locale": "zh-TW", "timezone": "taipei", "theme": "system",
+{ "locale": "zh-TW", "timezone": "taipei", "theme": "dark",
   "run_in_background": true, "hardware_acceleration": true }
 ```
 
@@ -131,9 +131,11 @@ App-wide appearance and shell behaviour.
 |---|---|---|---|
 | `locale` | string | `"zh-TW"` | one of `zh-TW`, `zh-CN`, `en`, `ja` |
 | `timezone` | string | `"taipei"` | `taipei` or `utc`: the display timezone of every time label |
-| `theme` | string | `"system"` | `system`, `light` or `dark` |
+| `theme` | string | `"dark"` | `system`, `light` or `dark` |
 | `run_in_background` | boolean | as `defaultWorkspace()` | closing the main window hides it in the tray |
 | `hardware_acceleration` | boolean | `true` | GPU for the webview, waveforms and map. Applies at the next launch |
+
+`dark` matches the look of builds before the settings store.
 
 ### 4.2 `time`
 

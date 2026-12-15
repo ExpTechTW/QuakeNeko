@@ -4,12 +4,12 @@ import { createRoot } from "react-dom/client"
 import "./index.css"
 import App from "./App.tsx"
 import { ThemeProvider } from "@/components/theme-provider.tsx"
-import { TimeZoneProvider } from "@/components/timezone-provider.tsx"
 import { BridgeEngine } from "@/engine/bridge.ts"
 import { MockEngine } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { isLocale, type Locale } from "@/i18n/index.ts"
 import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
+import generalLegacy from "@/state/legacy/general.section.ts"
 import { WorkspaceProvider } from "@/state/provider.tsx"
 import type { WorkspaceState } from "@/state/workspace.ts"
 import archiveUrl from "../e2e/fixtures/archive-3h.bin?url"
@@ -61,9 +61,50 @@ window.__QN_EXPOSE_MAP = true
 const bridge = params.get("bridge")
 const engine = bridge ? new BridgeEngine(bridge) : new MockEngine()
 window.__QN_ENGINE = engine
+/**
+ * The app's settings store outlives its windows; the mock's lives in the
+ * page. A test that wants a reload to find what the page stored sets
+ * `sessionStorage["qn.e2e.keepStore"]` (e2e/helpers-prefs.ts), and the store
+ * is kept in `sessionStorage` for the rest of the tab.
+ */
+const KEEP_STORE = "qn.e2e.keepStore"
+const KEPT_STORE = "qn.e2e.store"
+
 if (engine instanceof MockEngine) {
   // A manual window's engine edits its dataset and never the settings.
   engine.manual = mode === "manual" || (helicorder && heliSource === "manual")
+  const kept =
+    sessionStorage.getItem(KEEP_STORE) === "1"
+      ? sessionStorage.getItem(KEPT_STORE)
+      : null
+  if (kept !== null) {
+    engine.restoreStore(
+      JSON.parse(kept) as Parameters<MockEngine["restoreStore"]>[0]
+    )
+  } else {
+    // The page draws with the store's `general` (docs/STATE.md P18): the
+    // URL's theme and language, the rest imported from localStorage as the
+    // page's own legacy import would.
+    void engine.config({
+      type: "import_legacy",
+      sections: [
+        {
+          section: "general",
+          data: { ...generalLegacy.collect(localStorage), theme, locale },
+        },
+      ],
+    })
+  }
+  if (sessionStorage.getItem(KEEP_STORE) === "1") {
+    const engineRef = engine
+    engine.onStoreChange = () => {
+      sessionStorage.setItem(
+        KEPT_STORE,
+        JSON.stringify(engineRef.storeSnapshot())
+      )
+    }
+    engine.onStoreChange()
+  }
   // The shell sends every page the retained settings view and responses
   // summary when it subscribes; the legacy import and the source startup
   // follow from the view.
@@ -73,23 +114,16 @@ if (engine instanceof MockEngine) {
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <ThemeProvider defaultTheme={theme}>
-      <TimeZoneProvider>
-        {helicorder ? (
-          <WorkspaceProvider engine={engine} mode="helicorder" locale={locale}>
-            <HelicorderWindow initialNslc={heliNslc} sourceMode={heliSource} />
-          </WorkspaceProvider>
-        ) : (
-          <WorkspaceProvider
-            engine={engine}
-            mode={mode}
-            locale={locale}
-            initial={initial}
-          >
-            <App />
-          </WorkspaceProvider>
-        )}
-      </TimeZoneProvider>
+    <ThemeProvider>
+      {helicorder ? (
+        <WorkspaceProvider engine={engine} mode="helicorder">
+          <HelicorderWindow initialNslc={heliNslc} sourceMode={heliSource} />
+        </WorkspaceProvider>
+      ) : (
+        <WorkspaceProvider engine={engine} mode={mode} initial={initial}>
+          <App />
+        </WorkspaceProvider>
+      )}
     </ThemeProvider>
   </StrictMode>
 )

@@ -1,17 +1,21 @@
 import { describe, expect, it } from "vitest"
 
+import { defaultConfigView, MockEngine } from "@/engine/client.ts"
 import { waveKeyAction } from "@/wave/keys.ts"
+import { attachConfigMirror, ConfigMirror } from "./config.ts"
+import { NoticeHub } from "./hub.ts"
 import {
   BINDINGS,
-  KEYBINDINGS_STORAGE_KEY,
   activeCombos,
+  cleanOverrides,
   findConflict,
   formatBinding,
   formatCombo,
+  getKeybindingOverrides,
+  keybindingActions,
   matchesCombo,
-  readKeybindingOverrides,
+  overridesOf,
   recordCombo,
-  writeKeybindingOverrides,
   type KeybindingOverrides,
 } from "./keybindings.ts"
 import { globalKeyOf, type KeyLike } from "./keys.ts"
@@ -24,19 +28,6 @@ function key(value: string, mods: Partial<KeyLike> = {}): KeyLike {
     shiftKey: false,
     altKey: false,
     ...mods,
-  }
-}
-
-function memoryStorage() {
-  const map = new Map<string, string>()
-  return {
-    getItem: (k: string) => map.get(k) ?? null,
-    setItem: (k: string, v: string) => {
-      map.set(k, v)
-    },
-    removeItem: (k: string) => {
-      map.delete(k)
-    },
   }
 }
 
@@ -112,33 +103,84 @@ describe("custom overrides & conflict detection", () => {
     ).toBeNull()
   })
 
-  it("round-trips overrides through storage and ignores corrupt entries", () => {
-    const store = memoryStorage()
-    const overrides: KeybindingOverrides = {
-      "global.settings": { key: "F9" },
-      "wave.filter": { key: "b", shift: true },
-    }
-    writeKeybindingOverrides(overrides, store)
-    expect(readKeybindingOverrides(store)).toEqual(overrides)
-
-    // Clearing removes storage key cleanly
-    writeKeybindingOverrides({}, store)
-    expect(store.getItem(KEYBINDINGS_STORAGE_KEY)).toBeNull()
-    expect(readKeybindingOverrides(store)).toEqual({})
-
-    // Corrupt / unknown entries are silently skipped
-    store.setItem(
-      KEYBINDINGS_STORAGE_KEY,
-      JSON.stringify({
+  it("drops unknown ids and invalid combinations", () => {
+    expect(
+      cleanOverrides({
         "unknown.id": { key: "x" },
         "global.save": { key: "Escape" },
-        "global.goto": { key: "j", mod: true },
+        "global.undo": { key: "z", mod: "yes" },
+        "global.goto": { key: "j", mod: true, shift: false, extra: 1 },
       })
-    )
-    expect(readKeybindingOverrides(store)).toEqual({
-      "global.goto": { key: "j", mod: true },
-    })
+    ).toEqual({ "global.goto": { key: "j", mod: true } })
+    expect(cleanOverrides(null)).toEqual({})
+    expect(cleanOverrides(["global.goto"])).toEqual({})
     expect(activeCombos("global.save", {})).toHaveLength(1)
     expect(BINDINGS.every((b) => b.label.startsWith("keys."))).toBe(true)
+  })
+})
+
+describe("the keybindings section (docs/STATE.md P18)", () => {
+  it("reads the stored section and keeps its object until it changes", () => {
+    const section = {
+      overrides: {
+        "wave.filter": { key: "b", shift: true },
+        "wave.zoom_in": { key: "=", mod: true, any_shift: true },
+        "no.such": { key: "x" },
+      },
+    } as unknown as ReturnType<typeof defaultConfigView>["keybindings"]
+    const page = overridesOf(section)
+    expect(page).toEqual({
+      "wave.filter": { key: "b", shift: true },
+      "wave.zoom_in": { key: "=", mod: true },
+    })
+    expect(overridesOf(section)).toBe(page)
+    expect(overridesOf(defaultConfigView().keybindings)).toEqual({})
+  })
+
+  it("stores a change for every window; the sole default clears it", async () => {
+    const engine = new MockEngine()
+    const mine = new ConfigMirror(() => null)
+    const other = new ConfigMirror(() => null)
+    attachConfigMirror(new NoticeHub(engine), mine)
+    const otherHub = new NoticeHub(engine)
+    attachConfigMirror(otherHub, other)
+    engine.publishConfig()
+    await otherHub.start()
+    const actions = keybindingActions(engine, mine)
+
+    await actions.set("wave.filter", { key: "b", shift: true })
+    await actions.set("global.goto", { key: "j", mod: true })
+    const sets = () =>
+      engine.configCommands.flatMap((cmd) =>
+        cmd.type === "set" && cmd.section === "keybindings" ? [cmd.patch] : []
+      )
+    expect(sets()).toEqual([
+      { overrides: { "wave.filter": { key: "b", shift: true } } },
+      {
+        overrides: {
+          "wave.filter": { key: "b", shift: true },
+          "global.goto": { key: "j", mod: true },
+        },
+      },
+    ])
+    // Another window sees the overrides in its own mirror.
+    const expected: KeybindingOverrides = {
+      "wave.filter": { key: "b", shift: true },
+      "global.goto": { key: "j", mod: true },
+    }
+    expect(getKeybindingOverrides(other)).toEqual(expected)
+
+    // Setting what is already set sends nothing; the sole default clears.
+    await actions.set("wave.filter", { key: "b", shift: true })
+    expect(sets()).toHaveLength(2)
+    await actions.set("wave.filter", { key: "f", anyShift: true })
+    expect(getKeybindingOverrides(other)).toEqual({
+      "global.goto": { key: "j", mod: true },
+    })
+    await actions.reset("global.goto")
+    expect(getKeybindingOverrides(other)).toEqual({})
+    await actions.reset("global.goto")
+    await actions.resetAll()
+    expect(sets()).toHaveLength(4)
   })
 })

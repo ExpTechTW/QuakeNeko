@@ -374,23 +374,6 @@ export async function displayOffset(
   }, which)
 }
 
-/** The persisted workspace (`qn.workspace.v2`), parsed, or null. */
-export async function storedWorkspace(
-  page: Page
-): Promise<Record<string, unknown> | null> {
-  return page.evaluate(() => {
-    const text = localStorage.getItem("qn.workspace.v2")
-    if (text === null) {
-      return null
-    }
-    try {
-      return JSON.parse(text) as Record<string, unknown>
-    } catch {
-      return null
-    }
-  })
-}
-
 /** Epoch seconds of a wall-clock time in a zone `offset` seconds east of UTC. */
 export function zoned(
   offset: number,

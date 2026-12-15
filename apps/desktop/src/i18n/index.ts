@@ -34,17 +34,3 @@ export function fill(
 export function localeKeys(locale: Locale): string[] {
   return Object.keys(DICTS[locale]).sort()
 }
-
-const LOCALE_KEY = "locale"
-
-export function readLocale(): Locale {
-  const stored = localStorage.getItem(LOCALE_KEY)
-  if (isLocale(stored)) {
-    return stored
-  }
-  return "zh-TW"
-}
-
-export function writeLocale(locale: Locale): void {
-  localStorage.setItem(LOCALE_KEY, locale)
-}

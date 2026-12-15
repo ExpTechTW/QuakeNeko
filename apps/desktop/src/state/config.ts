@@ -120,9 +120,18 @@ export function mergeView(
 /** The first-paint cache (docs/STATE.md 3.6). A cache, never an owner. */
 export const BOOT_CACHE_KEY = "qn.boot.v1"
 
+/** The part of `general` the cache keeps: what the first frame draws with. */
+export type BootGeneral = Pick<GeneralSettings, "locale" | "timezone" | "theme">
+
 export interface BootCache {
   revision: number
-  general: Pick<GeneralSettings, "locale" | "timezone" | "theme">
+  general: BootGeneral
+  /**
+   * Set once `general` is the store's own (P18 on). Builds before wrote the
+   * cache while `general` still waited for its legacy import, so its
+   * `general` held the defaults of their day, not the user's look.
+   */
+  from_store?: true
   /** Written by the main window from its workspace replies. */
   workspace?: Record<string, unknown>
 }
@@ -131,34 +140,163 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-/** Writes the cache from `view`, keeping the workspace already in it. */
-export function writeBootCache(
+const LOCALES: readonly GeneralSettings["locale"][] = [
+  "zh-TW",
+  "zh-CN",
+  "en",
+  "ja",
+]
+const TIMEZONES: readonly GeneralSettings["timezone"][] = ["taipei", "utc"]
+const THEMES: readonly GeneralSettings["theme"][] = ["system", "light", "dark"]
+
+function oneOf<T extends string>(
+  value: unknown,
+  choices: readonly T[],
+  fallback: T
+): T {
+  return choices.includes(value as T) ? (value as T) : fallback
+}
+
+/**
+ * Where the providers kept the look before the store (docs/STATE.md P18):
+ * read by `legacy/general.section.ts` for the import, and here for the
+ * first frame until the store's `general` is cached. Goes with the legacy
+ * folder (P21).
+ */
+export const LEGACY_LOOK_KEYS = {
+  theme: "theme",
+  locale: "locale",
+  timezone: "timezone",
+} as const
+
+/**
+ * The look as the old keys hold it, each falling back to the store's
+ * default on its own: what the legacy import of `general` will store.
+ */
+export function readLegacyLook(storage: KeyValueStore | null): BootGeneral {
+  const read = (key: string): string | null => {
+    try {
+      return storage?.getItem(key) ?? null
+    } catch {
+      return null
+    }
+  }
+  const fallback = defaultConfigView().general
+  return {
+    locale: oneOf(read(LEGACY_LOOK_KEYS.locale), LOCALES, fallback.locale),
+    timezone: oneOf(
+      read(LEGACY_LOOK_KEYS.timezone),
+      TIMEZONES,
+      fallback.timezone
+    ),
+    theme: oneOf(read(LEGACY_LOOK_KEYS.theme), THEMES, fallback.theme),
+  }
+}
+
+/**
+ * The cache as `storage` holds it, or null when it is missing or broken. A
+ * field of `general` that is not valid falls back to the store's default.
+ * A cache from before the store owned `general` (no `from_store`) keeps its
+ * workspace, and its look is read from the old keys instead, so the first
+ * start of this build draws what the legacy import will store.
+ */
+export function readBootCache(storage: KeyValueStore | null): BootCache | null {
+  let raw: unknown = null
+  try {
+    raw = JSON.parse(storage?.getItem(BOOT_CACHE_KEY) ?? "")
+  } catch {
+    return null
+  }
+  if (!isRecord(raw)) {
+    return null
+  }
+  const fallback = defaultConfigView().general
+  const owned = raw.from_store === true
+  const general = isRecord(raw.general) ? raw.general : {}
+  return {
+    revision:
+      typeof raw.revision === "number" && Number.isFinite(raw.revision)
+        ? raw.revision
+        : 0,
+    general: owned
+      ? {
+          locale: oneOf(general.locale, LOCALES, fallback.locale),
+          timezone: oneOf(general.timezone, TIMEZONES, fallback.timezone),
+          theme: oneOf(general.theme, THEMES, fallback.theme),
+        }
+      : readLegacyLook(storage),
+    ...(owned ? { from_store: true as const } : {}),
+    ...(isRecord(raw.workspace) ? { workspace: raw.workspace } : {}),
+  }
+}
+
+/**
+ * Rewrites the cache with `change`, which gets the cache as it is (null
+ * when missing or broken) and returns the new one, or null to leave it.
+ */
+export function updateBootCache(
   storage: KeyValueStore | null,
-  view: ConfigView
+  change: (old: BootCache | null) => BootCache | null
 ): void {
   if (!storage) {
     return
   }
   try {
-    let workspace: Record<string, unknown> | undefined
-    try {
-      const old: unknown = JSON.parse(storage.getItem(BOOT_CACHE_KEY) ?? "")
-      if (isRecord(old) && isRecord(old.workspace)) {
-        workspace = old.workspace
-      }
-    } catch {
-      workspace = undefined
+    const next = change(readBootCache(storage))
+    if (next !== null) {
+      storage.setItem(BOOT_CACHE_KEY, JSON.stringify(next))
     }
-    const { locale, timezone, theme } = view.general
-    const cache: BootCache = {
-      revision: view.revision,
-      general: { locale, timezone, theme },
-      ...(workspace ? { workspace } : {}),
-    }
-    storage.setItem(BOOT_CACHE_KEY, JSON.stringify(cache))
   } catch {
     // A full or blocked storage only costs the first frame's theme.
   }
+}
+
+/**
+ * Writes the cache from `view`, keeping the workspace already in it. Not
+ * while `general` waits for its legacy import: the view then holds the
+ * defaults, not the user's choice.
+ */
+export function writeBootCache(
+  storage: KeyValueStore | null,
+  view: ConfigView
+): void {
+  if (view.legacy_pending.includes("general")) {
+    return
+  }
+  updateBootCache(storage, (old) => {
+    const { locale, timezone, theme } = view.general
+    return {
+      revision: view.revision,
+      general: { locale, timezone, theme },
+      from_store: true,
+      ...(old?.workspace ? { workspace: old.workspace } : {}),
+    }
+  })
+}
+
+/**
+ * Writes the main window's `workspace` (a section document) into the cache,
+ * keeping the rest; `view` fills a cache that is not there yet.
+ */
+export function writeBootWorkspace(
+  storage: KeyValueStore | null,
+  workspace: Record<string, unknown>,
+  view: ConfigView
+): void {
+  updateBootCache(storage, (old) => {
+    const { locale, timezone, theme } = view.general
+    const pending = view.legacy_pending.includes("general")
+    return {
+      ...(old ?? {
+        revision: view.revision,
+        general: pending
+          ? readLegacyLook(storage)
+          : { locale, timezone, theme },
+        ...(pending ? {} : { from_store: true as const }),
+      }),
+      workspace,
+    }
+  })
 }
 
 function browserStorage(): KeyValueStore | null {
@@ -184,9 +322,28 @@ export class ConfigMirror {
   }
   private readonly listeners = new Set<() => void>()
   private readonly storage: () => KeyValueStore | null
+  /** The boot cache as this webview found it at startup (docs/STATE.md 3.6). */
+  readonly boot: BootCache | null
+  /**
+   * `general` until the engine's first view: the cached locale, timezone
+   * and theme over the store's defaults. One object, so selectors keep it.
+   */
+  readonly bootGeneral: GeneralSettings
 
   constructor(storage: () => KeyValueStore | null = browserStorage) {
     this.storage = storage
+    this.boot = readBootCache(storage())
+    // No cache yet (the first start since the store): the old keys, which
+    // the legacy import is about to store.
+    this.bootGeneral = {
+      ...defaultConfigView().general,
+      ...(this.boot?.general ?? readLegacyLook(storage())),
+    }
+  }
+
+  /** The storage the boot cache lives in. */
+  bootStorage(): KeyValueStore | null {
+    return this.storage()
   }
 
   getState = (): ConfigState => this.state
@@ -307,6 +464,28 @@ export function useSection<K extends ViewSection>(
   mirror: ConfigMirror = configMirror
 ): ConfigView[K] {
   return useConfig((view) => view[name], mirror)
+}
+
+/**
+ * The `general` the page draws with: the engine's once its first view came,
+ * the boot cache's until then (docs/STATE.md 3.6). The engine's view wins
+ * whatever the cache held, except while its `general` still waits for the
+ * legacy import: it then holds the defaults, not the user's look.
+ */
+export function generalOf(
+  state: ConfigState,
+  boot: GeneralSettings
+): GeneralSettings {
+  return state.ready && !state.view.legacy_pending.includes("general")
+    ? state.view.general
+    : boot
+}
+
+/** `general` (see `generalOf`); it keeps its object until it changes. */
+export function useGeneral(
+  mirror: ConfigMirror = configMirror
+): GeneralSettings {
+  return useConfigState((state) => generalOf(state, mirror.bootGeneral), mirror)
 }
 
 /**

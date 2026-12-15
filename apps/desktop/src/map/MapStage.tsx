@@ -27,6 +27,8 @@ import {
   useSessionSelector,
   useWorkspace,
 } from "@/state/provider.tsx"
+import { useGeneral, useSection } from "@/state/config.ts"
+import { usePrefsActions } from "@/state/prefs.ts"
 import type { MapBase } from "@/state/workspace.ts"
 import {
   arrivalCirclesCollection,
@@ -442,12 +444,13 @@ export function MapStage({
       ? Math.floor(c / AUTO_CLOCK_STEP_S) * AUTO_CLOCK_STEP_S
       : Number.NaN
   })
-  const settings = useWorkspace((state) => state.map)
+  // The engine's `map` and `general` sections, the same in every window
+  // (docs/STATE.md P18).
+  const settings = useSection("map")
+  const prefs = usePrefsActions()
   const rows = useWorkspace((state) => state.rows)
   const focus = useWorkspace((state) => state.mapFocus)
-  const hardwareAcceleration = useWorkspace(
-    (state) => state.prefs.hardwareAcceleration
-  )
+  const hardwareAcceleration = useGeneral().hardware_acceleration
   const hardwareAccelRef = useRef(hardwareAcceleration)
   hardwareAccelRef.current = hardwareAcceleration
   const locked = event?.pending != null
@@ -511,10 +514,10 @@ export function MapStage({
   const catalogData = useMemo(
     () =>
       catalogCollection(
-        settings.showCatalog ? (catalogItems ?? []) : [],
+        settings.show_catalog ? (catalogItems ?? []) : [],
         loadedId
       ),
-    [catalogItems, loadedId, settings.showCatalog]
+    [catalogItems, loadedId, settings.show_catalog]
   )
   const originData = useMemo(
     () => eventCollection({ origin, reference }),
@@ -526,9 +529,9 @@ export function MapStage({
         origin,
         byCode,
         monitorCircles,
-        settings.showCircles
+        settings.show_circles
       ),
-    [origin, byCode, monitorCircles, settings.showCircles]
+    [origin, byCode, monitorCircles, settings.show_circles]
   )
   const overlays = useMemo<Overlays>(
     () => ({
@@ -554,13 +557,13 @@ export function MapStage({
   const workspaceRef = useRef(workspaceData)
   workspaceRef.current = workspaceData
   const themeRef = useRef(theme)
-  const labelsRef = useRef(settings.showLabels)
+  const labelsRef = useRef(settings.show_labels)
   const styleKey = useRef(`${settings.base}:${theme}`)
   const styleRef = useRef(resolvedStyle)
   const clickRef = useRef<(hit: Hit) => void>(() => {})
   overlaysRef.current = overlays
   themeRef.current = theme
-  labelsRef.current = settings.showLabels
+  labelsRef.current = settings.show_labels
   styleRef.current = resolvedStyle
   clickRef.current = (hit) => {
     if (hit.kind === "station") {
@@ -766,7 +769,7 @@ export function MapStage({
     }
     writeRef.current(map, "stations", stationData)
     placeCodesRef.current(map)
-  }, [stationData, settings.showLabels, theme, mapInstance, visible])
+  }, [stationData, settings.show_labels, theme, mapInstance, visible])
 
   useEffect(() => {
     const map = mapRef.current
@@ -975,7 +978,7 @@ export function MapStage({
               variant={settings.base === item ? "secondary" : "ghost"}
               aria-pressed={settings.base === item}
               className="h-5"
-              onClick={() => actions.setMap({ base: item })}
+              onClick={() => void prefs.setMap({ base: item })}
             >
               {t(`map.base_${item}`)}
             </Button>
@@ -1009,23 +1012,23 @@ export function MapStage({
         </span>
         <Toggle
           data="circles"
-          checked={settings.showCircles}
+          checked={settings.show_circles}
           label={t("map.show_circles")}
-          onChange={(showCircles) => actions.setMap({ showCircles })}
+          onChange={(show) => void prefs.setMap({ show_circles: show })}
         />
         {mode === "live" ? (
           <Toggle
             data="catalog"
-            checked={settings.showCatalog}
+            checked={settings.show_catalog}
             label={t("map.show_catalog")}
-            onChange={(showCatalog) => actions.setMap({ showCatalog })}
+            onChange={(show) => void prefs.setMap({ show_catalog: show })}
           />
         ) : null}
         <Toggle
           data="labels"
-          checked={settings.showLabels}
+          checked={settings.show_labels}
           label={t("map.show_labels")}
-          onChange={(showLabels) => actions.setMap({ showLabels })}
+          onChange={(show) => void prefs.setMap({ show_labels: show })}
         />
         {toolbarEnd ? (
           <>

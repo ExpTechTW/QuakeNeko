@@ -14,7 +14,8 @@ import {
 
 import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { Button } from "@/components/ui/button.tsx"
-import { readLocale, translate } from "@/i18n/index.ts"
+import { translate } from "@/i18n/index.ts"
+import { useGeneral } from "@/state/config.ts"
 import { cn } from "cn"
 
 export type LogLevel = "error" | "warn" | "info" | "debug" | "trace"
@@ -152,7 +153,9 @@ function formatLine(entry: LogEntry): string {
  * Receives initial snapshot via `log_entries` and live entries via `"log-entry"`.
  */
 export function LogWindow() {
-  const locale = readLocale()
+  // The engine's language, from the boot cache until its view arrives
+  // (src/main.tsx attaches this window's settings mirror).
+  const { locale } = useGeneral()
   const t = (key: string) => translate(locale, key)
   const [entries, setEntries] = useState<LogEntry[]>([])
   const [filter, setFilter] = useState<FilterLevel>("all")

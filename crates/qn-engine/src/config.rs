@@ -630,13 +630,14 @@ impl DisplayTimeZone {
     }
 }
 
-/// `general.theme`.
+/// `general.theme`. Dark by default: the look of builds before the
+/// settings store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
-    #[default]
     System,
     Light,
+    #[default]
     Dark,
 }
 

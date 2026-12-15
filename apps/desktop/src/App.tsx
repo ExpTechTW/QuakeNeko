@@ -2,7 +2,6 @@ import { memo, useEffect, useRef } from "react"
 
 import { useAutoLocate } from "@/event/useAutoLocate.ts"
 import { useEventLoad } from "@/event/useEventLoad.ts"
-import { syncBackgroundRun } from "@/monitor/alert.ts"
 import { monitorActive } from "@/monitor/format.ts"
 import { RightColumn as RightColumnPane } from "@/panes/RightColumn.tsx"
 import { WavePane as WavePaneView } from "@/panes/WavePane.tsx"
@@ -18,7 +17,6 @@ import {
   useActions,
   useAppMode,
   useSessionSelector,
-  useWorkspace,
 } from "@/state/provider.tsx"
 
 // App's children take no props (WavePane only `compact`) and read what they
@@ -110,17 +108,10 @@ export function App() {
   const mode = useAppMode()
   const actions = useActions()
   const compact = useCompactViewport()
-  const runInBackground = useWorkspace((state) => state.prefs.runInBackground)
   const monitorState = useSessionSelector(
     (state) => state.monitor?.state ?? null
   )
   const prevMonitorActive = useRef<boolean | null>(null)
-
-  useEffect(() => {
-    if (mode === "live") {
-      syncBackgroundRun(runInBackground)
-    }
-  }, [mode, runInBackground])
 
   useEffect(() => {
     if (mode !== "live" || monitorState === null) {

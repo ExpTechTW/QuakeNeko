@@ -11,7 +11,9 @@ import { ConfigMirror, useSection, type ConfigState } from "./config.ts"
 import {
   channelPrefsPatch,
   displayPatch,
+  generalPatch,
   locatePatch,
+  mapPatch,
   pageChannelPrefs,
   prefsActions,
   startupSpanOf,
@@ -202,6 +204,44 @@ describe("patches", () => {
     expect(
       channelPrefsPatch(view, "not a channel", { spectro_window_s: 2 })
     ).toBeNull()
+  })
+})
+
+describe("general and map (docs/STATE.md P18)", () => {
+  it("patches hold only what changes", () => {
+    const view = defaultConfigView()
+    expect(generalPatch(view.general, { theme: "dark" })).toBeNull()
+    expect(generalPatch(view.general, {})).toBeNull()
+    expect(
+      generalPatch(view.general, { theme: "light", locale: "zh-TW" })
+    ).toEqual({ theme: "light" })
+    expect(mapPatch(view.map, { show_labels: true })).toBeNull()
+    expect(mapPatch(view.map, { base: "terrain", show_catalog: true })).toEqual(
+      { base: "terrain" }
+    )
+  })
+
+  it("setGeneral and setMap send one set of what changes", async () => {
+    const { engine, mirror, actions } = await setup()
+    await actions.setGeneral({ theme: "light", run_in_background: true })
+    await actions.setGeneral({ theme: "light" })
+    await actions.setGeneral({ hardware_acceleration: false })
+    await actions.setMap({ show_circles: false, base: "standard" })
+    expect(engine.configCommands.slice(1)).toEqual([
+      { type: "set", section: "general", patch: { theme: "light" } },
+      {
+        type: "set",
+        section: "general",
+        patch: { hardware_acceleration: false },
+      },
+      { type: "set", section: "map", patch: { show_circles: false } },
+    ])
+    const held = mirror.getState().view
+    expect(held.general).toMatchObject({
+      theme: "light",
+      hardware_acceleration: false,
+    })
+    expect(held.map.show_circles).toBe(false)
   })
 })
 

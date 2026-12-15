@@ -77,42 +77,22 @@ export function focusMainWindow(critical = false): void {
   void invoke("window_request_attention", { critical }).catch(() => undefined)
 }
 
-/** Syncs the background-running (close-to-tray) preference to the Tauri shell. */
-export function syncBackgroundRun(enabled: boolean): void {
-  if (!isTauri()) {
-    return
-  }
-  void invoke("set_background_run", { enabled }).catch(() => undefined)
-}
-
 export interface HardwareAccelerationStatus {
   enabled: boolean
   active: boolean
   restart_required: boolean
 }
 
+/**
+ * The stored preference and what the process started with. The Settings
+ * toggle writes `general.hardware_acceleration` itself (docs/STATE.md P18).
+ */
 export async function getHardwareAcceleration(): Promise<HardwareAccelerationStatus | null> {
   if (!isTauri()) {
     return null
   }
   try {
     return await invoke<HardwareAccelerationStatus>("get_hardware_acceleration")
-  } catch {
-    return null
-  }
-}
-
-export async function setHardwareAcceleration(
-  enabled: boolean
-): Promise<HardwareAccelerationStatus | null> {
-  if (!isTauri()) {
-    return null
-  }
-  try {
-    return await invoke<HardwareAccelerationStatus>(
-      "set_hardware_acceleration",
-      { enabled }
-    )
   } catch {
     return null
   }

@@ -260,7 +260,18 @@ test("entries streamed one task at a time draw at most once per frame", async ({
 test("the snapshot and Clear replace what was streamed before them, also entries not drawn yet", async ({
   page,
 }) => {
-  await page.addInitScript(() => localStorage.setItem("locale", "en"))
+  // The window's language is the engine's `general.locale`; before (or
+  // without) a view it draws with the boot cache (docs/STATE.md P18).
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      "qn.boot.v1",
+      JSON.stringify({
+        revision: 1,
+        general: { locale: "en", timezone: "taipei", theme: "dark" },
+        from_store: true,
+      })
+    )
+  )
   await openLog(page, range(1, 5).map(entry), true)
   const rows = page.locator("[data-scroll] [data-log-entry]")
   await expect

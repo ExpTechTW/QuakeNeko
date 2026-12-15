@@ -769,8 +769,8 @@ fn the_first_import_legacy_of_a_section_wins() {
     let cs = store();
     let report = cs
         .import_legacy(vec![
-            legacy("general", json!({ "theme": "dark" })),
             legacy("general", json!({ "theme": "light" })),
+            legacy("general", json!({ "theme": "system" })),
             legacy("monitor", json!({ "step_s": 0 })),
             legacy("window", json!({ "windows": {} })),
         ])
@@ -789,7 +789,7 @@ fn the_first_import_legacy_of_a_section_wins() {
             (ProblemCode::InvalidValue, Some("monitor")),
         ]
     );
-    assert_eq!(report.view.general.theme, Theme::Dark);
+    assert_eq!(report.view.general.theme, Theme::Light);
     assert!(!report.view.legacy_pending.contains(&"general".to_owned()));
     assert!(
         report.view.legacy_pending.contains(&"monitor".to_owned()),
@@ -800,12 +800,12 @@ fn the_first_import_legacy_of_a_section_wins() {
     let report = cs
         .apply(ConfigCommand::ImportLegacy {
             sections: vec![
-                legacy("general", json!({ "theme": "light" })),
+                legacy("general", json!({ "theme": "system" })),
                 legacy("monitor", json!({ "step_s": 45 })),
             ],
         })
         .expect("second import");
-    assert_eq!(report.general.theme, Theme::Dark);
+    assert_eq!(report.general.theme, Theme::Light);
     assert!((report.monitor.step_s - 45.0).abs() < 1e-12);
     let again = cs
         .import_legacy(vec![legacy("monitor", json!({ "step_s": 60 }))])
@@ -864,7 +864,7 @@ fn the_all_keys_fixture_imports_into_every_section() {
     let v = cs.view_with(true).expect("view");
     assert_same(
         &serde_json::to_value(&v.general).expect("json"),
-        &json!({ "locale": "ja", "timezone": "utc", "theme": "dark", "run_in_background": false, "hardware_acceleration": true }),
+        &json!({ "locale": "ja", "timezone": "utc", "theme": "light", "run_in_background": false, "hardware_acceleration": true }),
         "general",
     );
     assert_eq!(v.time.ntp_server.as_deref(), Some("time.google.com"));
@@ -1474,7 +1474,7 @@ fn the_settings_v1_all_fixture_round_trips() {
     for s in &back.sections {
         let mut data = s.data.clone();
         match s.name.as_str() {
-            "general" => data["theme"] = json!("light"),
+            "general" => data["theme"] = json!("system"),
             "monitor" => data["step_s"] = json!(0),
             _ => {}
         }
@@ -1627,7 +1627,7 @@ fn legacy_general_keeps_the_hardware_acceleration_the_shell_stored() {
     let report = cs
         .import_legacy(vec![LegacySection {
             section: "general".into(),
-            data: json!({ "locale": "ja", "theme": "dark", "run_in_background": false,
+            data: json!({ "locale": "ja", "theme": "light", "run_in_background": false,
                           "hardware_acceleration": true }),
         }])
         .expect("legacy");
@@ -1636,7 +1636,7 @@ fn legacy_general_keeps_the_hardware_acceleration_the_shell_stored() {
     assert!(!g.hardware_acceleration, "the shell's value is kept");
     assert!(!g.run_in_background, "the page's value");
     assert_eq!(enum_text(&g.locale), "ja");
-    assert_eq!(g.theme, Theme::Dark);
+    assert_eq!(g.theme, Theme::Light);
 
     // With nothing stored before, the page's value is taken.
     let fresh = store();

@@ -8,6 +8,7 @@ import {
 } from "@/engine/client.ts"
 import { nslcKey, toNslc } from "@/engine/nslc.ts"
 import { markSeen, readSeen, type AutoSeen } from "@/monitor/unread.ts"
+import type { WorkspaceLayout } from "./sections.ts"
 
 // The NSLC helpers live in `engine/nslc.ts`; re-exported for existing importers.
 export { nslcKey, stationOf, toNslc } from "@/engine/nslc.ts"
@@ -22,7 +23,6 @@ export { nslcKey, stationOf, toNslc } from "@/engine/nslc.ts"
 export type PaneId = "wave" | "top"
 export type Phase = "P" | "S"
 export type SelectMode = "only" | "toggle" | "range"
-export type TopTab = "helicorder" | "map"
 export type LeftTab = "map" | "channels" | "log"
 export type RightTab = "locate" | "event"
 export type MapBase = "standard" | "terrain" | "streets"
@@ -75,13 +75,6 @@ export type Modal =
   | { kind: "delete_auto"; event: AutoEventItem }
   | { kind: "share_report"; waitAutoId?: string }
 
-export interface TopState {
-  tab: TopTab
-  collapsed: boolean
-  /** Share of the centre column the top pane takes. */
-  fraction: number
-}
-
 export interface LeftState {
   tab: LeftTab
   collapsed: boolean
@@ -105,6 +98,10 @@ export interface HeliState {
   kind: RowKind
 }
 
+/**
+ * The map's base and layer toggles in the page's camelCase: the engine's
+ * `map` section (docs/STATE.md P18) as `qn.workspace.v2` kept it.
+ */
 export interface MapState {
   base: MapBase
   showCatalog: boolean
@@ -115,19 +112,6 @@ export interface MapState {
 
 /** Which picks the wave rows draw (docs/DESIGN.md, "Workspace"). */
 export type PickDisplay = "current" | "all"
-
-/**
- * The page's own preferences. The pick method, velocity model, station
- * terms, display and per-channel spectrogram settings are the engine's
- * `locate`, `display` and `channel_prefs` sections (docs/STATE.md P12): read
- * them with `useSection` and change them through `state/prefs.ts`.
- */
-export interface Prefs {
-  /** Closing the main window hides it into the system tray instead of exiting. */
-  runInBackground: boolean
-  /** Use GPU hardware acceleration for WebView, WebGL2 waveforms, and MapLibre. Default true. */
-  hardwareAcceleration: boolean
-}
 
 export interface Cursor {
   t: number
@@ -158,12 +142,9 @@ export interface WorkspaceState {
   lastFilter: WaveFilter
   armed: Phase | null
   activePane: PaneId
-  top: TopState
   left: LeftState
   eventPanel: EventPanelState
   heli: HeliState
-  map: MapState
-  prefs: Prefs
   cursor: Cursor | null
   /**
    * The selected pick (a `PickItem.id`): ringed on the rows, marked in the
@@ -191,8 +172,6 @@ export const DEFAULT_LIVE_SPAN_S = 600
 export const STARTUP_SPAN_PRESETS = [
   60, 180, 300, 600, 900, 1800, 3600, 7200,
 ] as const
-export const TOP_MIN_FRACTION = 0.15
-export const TOP_MAX_FRACTION = 0.85
 export const LINE_SECONDS = [300, 600, 900, 1800, 3600]
 export const SPAN_HOURS = [2, 6, 12, 24, 48]
 
@@ -223,7 +202,6 @@ export function defaultWorkspace(): WorkspaceState {
     lastFilter: DEFAULT_LAST_FILTER,
     armed: null,
     activePane: "wave",
-    top: { tab: "helicorder", collapsed: false, fraction: 0.4 },
     left: { tab: "map", collapsed: false },
     eventPanel: {
       tab: "locate",
@@ -238,16 +216,6 @@ export function defaultWorkspace(): WorkspaceState {
       end: null,
       filter: NO_FILTER,
       kind: "wave",
-    },
-    map: {
-      base: "standard",
-      showCatalog: true,
-      showLabels: true,
-      showCircles: true,
-    },
-    prefs: {
-      runInBackground: true,
-      hardwareAcceleration: true,
     },
     cursor: null,
     selectedPick: null,
@@ -894,23 +862,6 @@ function setActivePane(state: WorkspaceState, pane: PaneId): WorkspaceState {
   return withSlice(state, "activePane", pane)
 }
 
-function setTop(
-  state: WorkspaceState,
-  patch: Partial<TopState>
-): WorkspaceState {
-  const fixedPatch =
-    patch.fraction === undefined
-      ? patch
-      : {
-          ...patch,
-          fraction: Math.min(
-            TOP_MAX_FRACTION,
-            Math.max(TOP_MIN_FRACTION, patch.fraction)
-          ),
-        }
-  return withSlice(state, "top", merge(state.top, fixedPatch))
-}
-
 function setLeft(
   state: WorkspaceState,
   patch: Partial<LeftState>
@@ -942,20 +893,6 @@ function setHeli(
   patch: Partial<HeliState>
 ): WorkspaceState {
   return withSlice(state, "heli", merge(state.heli, patch))
-}
-
-function setMap(
-  state: WorkspaceState,
-  patch: Partial<MapState>
-): WorkspaceState {
-  return withSlice(state, "map", merge(state.map, patch))
-}
-
-function setPrefs(
-  state: WorkspaceState,
-  patch: Partial<Prefs>
-): WorkspaceState {
-  return withSlice(state, "prefs", merge(state.prefs, patch))
 }
 
 function setCursor(
@@ -1002,14 +939,6 @@ function openModal(state: WorkspaceState, modal: Modal): WorkspaceState {
 
 function closeModal(state: WorkspaceState): WorkspaceState {
   return withSlice(state, "modal", null)
-}
-
-/** Shows a channel in the helicorder: switches and expands the top pane. */
-function showInHelicorder(state: WorkspaceState, nslc: string): WorkspaceState {
-  return setTop(setHeli(state, { nslc, follow: false }), {
-    tab: "helicorder",
-    collapsed: false,
-  })
 }
 
 /** Flies the map camera to a point without changing which left tab is open. */
@@ -1074,19 +1003,15 @@ export const actions = {
   toggleFilter,
   setArmed,
   setActivePane,
-  setTop,
   setLeft,
   setEventPanel,
   setHeli,
-  setMap,
-  setPrefs,
   setCursor,
   setSelectedPick,
   setLogSeen,
   markAutoSeen,
   openModal,
   closeModal,
-  showInHelicorder,
   focusMap,
   resetMapFocus,
   showOnMap,
@@ -1133,9 +1058,9 @@ export type KeyValueStore = Pick<Storage, "getItem" | "setItem">
 /**
  * The `prefs` fields of `qn.workspace.v2` that the engine's `locate`,
  * `display` and `channel_prefs` sections took over (docs/STATE.md P12). The
- * page no longer reads them, but keeps them in the stored payload as they
- * were: the legacy import reads them (`state/legacy/*.section.ts`), and the
- * legacy keys stay until the cleanup (decision C7).
+ * page no longer writes `qn.workspace.v2`; the legacy import reads these
+ * (`state/legacy/*.section.ts`), and the key stays until the cleanup
+ * (decision C7).
  */
 export const LEGACY_PREF_KEYS = [
   "method",
@@ -1155,19 +1080,21 @@ export type LegacyPrefs = Partial<
   Record<(typeof LEGACY_PREF_KEYS)[number], unknown>
 >
 
-interface Persisted {
-  rows: WaveRow[]
-  liveSpan: number
-  filter: WaveFilter
-  lastFilter: WaveFilter
-  top: TopState
-  left: LeftState
-  eventPanel: EventPanelState
-  heli: Omit<HeliState, "end">
-  map: MapState
-  prefs: Prefs & LegacyPrefs
-  autoSeen: AutoSeen
-}
+/**
+ * The slices of the state that the `workspace` section keeps (docs/STATE.md
+ * P18, format 4.12), with the live span. Only the main window persists them.
+ */
+export const LAYOUT_SLICES = [
+  "rows",
+  "filter",
+  "lastFilter",
+  "left",
+  "eventPanel",
+  "heli",
+  "autoSeen",
+] as const
+
+export type LayoutSlice = (typeof LAYOUT_SLICES)[number]
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -1273,21 +1200,6 @@ function readOneOf<T extends string>(
   return choices.includes(value as T) ? (value as T) : fallback
 }
 
-function readTop(value: unknown, fallback: TopState): TopState {
-  if (!isRecord(value)) {
-    return fallback
-  }
-  const fraction =
-    typeof value.fraction === "number" && Number.isFinite(value.fraction)
-      ? Math.min(TOP_MAX_FRACTION, Math.max(TOP_MIN_FRACTION, value.fraction))
-      : fallback.fraction
-  return {
-    tab: readOneOf(value.tab, ["helicorder", "map"] as const, fallback.tab),
-    collapsed: readBool(value.collapsed, fallback.collapsed),
-    fraction,
-  }
-}
-
 function readLeft(value: unknown, fallback: LeftState): LeftState {
   if (!isRecord(value)) {
     return fallback
@@ -1341,45 +1253,22 @@ function readHeli(value: unknown, fallback: HeliState): HeliState {
   }
 }
 
-function readMap(value: unknown, fallback: MapState): MapState {
-  if (!isRecord(value)) {
-    return fallback
-  }
-  return {
-    base: readOneOf(
-      value.base,
-      ["standard", "terrain", "streets"] as const,
-      fallback.base
-    ),
-    showCatalog: readBool(value.showCatalog, fallback.showCatalog),
-    showLabels: readBool(value.showLabels, fallback.showLabels),
-    showCircles: readBool(value.showCircles, fallback.showCircles),
-  }
-}
-
-function readPrefs(value: unknown, fallback: Prefs): Prefs {
-  if (!isRecord(value)) {
-    return fallback
-  }
-  return {
-    runInBackground: readBool(value.runInBackground, fallback.runInBackground),
-    hardwareAcceleration: readBool(
-      value.hardwareAcceleration,
-      fallback.hardwareAcceleration
-    ),
+/** The stored `qn.workspace.v2` object, or null when it is missing or broken. */
+export function readLegacyWorkspace(
+  storage: KeyValueStore | null
+): Record<string, unknown> | null {
+  try {
+    const text = storage?.getItem(STORAGE_KEY) ?? null
+    const raw = text === null ? null : (JSON.parse(text) as unknown)
+    return isRecord(raw) ? raw : null
+  } catch {
+    return null
   }
 }
 
 /** The legacy `prefs` fields of the stored workspace, as they were stored. */
 export function readLegacyPrefs(storage: KeyValueStore | null): LegacyPrefs {
-  let raw: unknown = null
-  try {
-    const text = storage?.getItem(STORAGE_KEY) ?? null
-    raw = text === null ? null : (JSON.parse(text) as unknown)
-  } catch {
-    raw = null
-  }
-  const prefs = isRecord(raw) ? raw.prefs : null
+  const prefs = readLegacyWorkspace(storage)?.prefs
   const out: LegacyPrefs = {}
   if (isRecord(prefs)) {
     for (const key of LEGACY_PREF_KEYS) {
@@ -1391,106 +1280,131 @@ export function readLegacyPrefs(storage: KeyValueStore | null): LegacyPrefs {
   return out
 }
 
+/** The layout of a new main window: `defaultWorkspace()`'s. */
+export function defaultLayout(): WorkspaceLayout {
+  return layoutOf(defaultWorkspace(), DEFAULT_LIVE_SPAN_S)
+}
+
 /**
- * The persisted workspace, or defaults. Each field falls back on its own, so
- * one broken value does not reset the rest.
+ * A layout in the page's camelCase (a `workspace` section through
+ * `fromSection`, or the old `qn.workspace.v2` object), each field read with
+ * its own checks and falling back to its default on its own, so one broken
+ * value does not reset the rest. Unknown fields (the dead `top`) are
+ * ignored.
  */
-export function loadWorkspace(storage: KeyValueStore | null): WorkspaceState {
-  const base = defaultWorkspace()
-  let raw: unknown = null
-  try {
-    const text = storage?.getItem(STORAGE_KEY) ?? null
-    raw = text === null ? null : (JSON.parse(text) as unknown)
-  } catch {
-    raw = null
-  }
+export function readLayout(raw: unknown): WorkspaceLayout {
+  const base = defaultLayout()
   if (!isRecord(raw)) {
     return base
   }
-  const prefs = readPrefs(raw.prefs, base.prefs)
-  const filter = readFilter(raw.filter) ?? base.filter
   const lastFilter = readFilter(raw.lastFilter)
+  const heli = readHeli(raw.heli, { ...base.heli, end: null })
   return {
-    ...base,
     rows: groupStationRows(readRows(raw.rows) ?? base.rows),
-    // The engine's `display.startup_span_s` replaces the default once its
-    // view arrives (`startupSpanOf`, state/prefs.ts).
-    window: { kind: "live", span_s: DEFAULT_LIVE_SPAN_S },
-    filter,
+    liveSpan:
+      typeof raw.liveSpan === "number" && Number.isFinite(raw.liveSpan)
+        ? clampSpan(raw.liveSpan)
+        : base.liveSpan,
+    filter: readFilter(raw.filter) ?? base.filter,
     lastFilter:
       lastFilter && lastFilter.kind !== "none" ? lastFilter : base.lastFilter,
-    top: readTop(raw.top, base.top),
     left: readLeft(raw.left, base.left),
     eventPanel: readEventPanel(raw.eventPanel, base.eventPanel),
-    heli: readHeli(raw.heli, base.heli),
-    map: readMap(raw.map, base.map),
-    prefs,
+    heli: {
+      nslc: heli.nslc,
+      follow: heli.follow,
+      line_s: heli.line_s,
+      span_h: heli.span_h,
+      filter: heli.filter,
+      kind: heli.kind,
+    },
     autoSeen: readSeen(raw.autoSeen),
   }
 }
 
-function persistedOf(
+/** What `state` persists, with `liveSpan` the last live window's span. */
+export function layoutOf(
   state: WorkspaceState,
-  liveSpan: number,
-  legacyPrefs: LegacyPrefs
-): Persisted {
-  const heli = {
-    nslc: state.heli.nslc,
-    follow: state.heli.follow,
-    line_s: state.heli.line_s,
-    span_h: state.heli.span_h,
-    filter: state.heli.filter,
-    kind: state.heli.kind,
-  }
+  liveSpan: number
+): WorkspaceLayout {
   return {
     // Persist the user's pre-event channels when temporarily inspecting an event.
     rows: state.savedRows ?? state.rows,
     liveSpan,
     filter: state.filter,
     lastFilter: state.lastFilter,
-    top: state.top,
     left: state.left,
     eventPanel: state.eventPanel,
-    heli,
-    map: state.map,
-    prefs: { ...legacyPrefs, ...state.prefs },
+    heli: {
+      nslc: state.heli.nslc,
+      follow: state.heli.follow,
+      line_s: state.heli.line_s,
+      span_h: state.heli.span_h,
+      filter: state.heli.filter,
+      kind: state.heli.kind,
+    },
     autoSeen: state.autoSeen,
   }
 }
 
-const PERSISTED_SLICES = [
-  "rows",
-  "filter",
-  "lastFilter",
-  "top",
-  "left",
-  "eventPanel",
-  "heli",
-  "map",
-  "prefs",
-  "autoSeen",
-] as const
+/**
+ * `state` with the `slices` of `layout` (all by default). A selection of
+ * rows that are gone is dropped.
+ */
+export function withLayout(
+  state: WorkspaceState,
+  layout: WorkspaceLayout,
+  slices: readonly LayoutSlice[] = LAYOUT_SLICES
+): WorkspaceState {
+  const next: WorkspaceState = { ...state }
+  for (const slice of slices) {
+    switch (slice) {
+      case "rows":
+        next.rows = layout.rows
+        break
+      case "filter":
+        next.filter = layout.filter
+        break
+      case "lastFilter":
+        next.lastFilter = layout.lastFilter
+        break
+      case "left":
+        next.left = layout.left
+        break
+      case "eventPanel":
+        next.eventPanel = layout.eventPanel
+        break
+      case "heli":
+        next.heli = { ...layout.heli, end: null }
+        break
+      case "autoSeen":
+        next.autoSeen = layout.autoSeen
+        break
+    }
+  }
+  if (next.rows !== state.rows) {
+    const shown = new Set(next.rows.map((row) => row.nslc))
+    next.selection = state.selection.filter((nslc) => shown.has(nslc))
+    next.anchor =
+      state.anchor !== null && shown.has(state.anchor) ? state.anchor : null
+  }
+  return next
+}
 
 // ------------------------------------------------------------------ store
 
-/** The page store. `subscribe` and `getState` fit `useSyncExternalStore`. */
+/**
+ * The page store. `subscribe` and `getState` fit `useSyncExternalStore`.
+ * It keeps no storage: the main window persists its layout through the
+ * engine's store (`state/layout.ts`).
+ */
 export class WorkspaceStore {
   readonly actions: BoundActions
   private state: WorkspaceState
   private readonly listeners = new Set<() => void>()
-  private readonly storage: KeyValueStore | null
-  /** Written back unchanged with every save (`LEGACY_PREF_KEYS`). */
-  private readonly legacyPrefs: LegacyPrefs
-  private liveSpan: number
 
-  constructor(initial: WorkspaceState, storage: KeyValueStore | null = null) {
+  constructor(initial: WorkspaceState) {
     this.state = initial
-    this.storage = storage
-    this.legacyPrefs = readLegacyPrefs(storage)
-    this.liveSpan =
-      initial.window.kind === "live"
-        ? initial.window.span_s
-        : DEFAULT_LIVE_SPAN_S
     const bound: Record<string, (...args: never[]) => void> = {}
     for (const [name, action] of Object.entries(actions)) {
       const run = action as (
@@ -1520,31 +1434,8 @@ export class WorkspaceStore {
       return
     }
     this.state = next
-    this.persist(previous, next)
     for (const listener of this.listeners) {
       listener()
-    }
-  }
-
-  private persist(previous: WorkspaceState, next: WorkspaceState): void {
-    if (!this.storage) {
-      return
-    }
-    let changed = PERSISTED_SLICES.some((key) => previous[key] !== next[key])
-    if (next.window.kind === "live" && next.window.span_s !== this.liveSpan) {
-      this.liveSpan = next.window.span_s
-      changed = true
-    }
-    if (!changed) {
-      return
-    }
-    try {
-      this.storage.setItem(
-        STORAGE_KEY,
-        JSON.stringify(persistedOf(next, this.liveSpan, this.legacyPrefs))
-      )
-    } catch {
-      // Blocked or full storage keeps the state for this session only.
     }
   }
 }

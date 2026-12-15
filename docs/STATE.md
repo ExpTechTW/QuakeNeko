@@ -1090,7 +1090,10 @@ interface Problem { code: string; severity: "error" | "warning"; section?: Secti
   commands.
 
 **The first-paint cache `qn.boot.v1`**, the only localStorage key after P21.
-- **What it holds:** `{revision, general: {locale, timezone, theme}, workspace?}`.
+- **What it holds:** `{revision, general: {locale, timezone, theme}, from_store?, workspace?}`.
+  `from_store: true` marks a `general` copied from the store's own section (P18 on); a
+  cache without it predates the import of `general`, so its look is read from the old
+  `theme`, `locale` and `timezone` keys instead, which the import is about to store.
 - **Who writes it:** the mirror, on every `config`, and the main window, on its workspace
   replies.
 - **Who reads it:** each webview, once at startup, before the first notice arrives. It

@@ -10,7 +10,7 @@
         "hardware_acceleration": true,
         "locale": "zh-TW",
         "run_in_background": true,
-        "theme": "system",
+        "theme": "dark",
         "timezone": "taipei"
       }
     },

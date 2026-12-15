@@ -26,6 +26,7 @@ import {
   zoned,
 } from "./helpers-shell.ts"
 import { stationList } from "./helpers-event.ts"
+import { storedLayout } from "./helpers-prefs.ts"
 
 // The auto monitor's page side (docs/DESIGN.md, "Auto monitor"): the top bar
 // control and its popover, the settings and what they send, the 自動 list
@@ -735,14 +736,11 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   await page.waitForTimeout(100)
   await expect(badge).toHaveCount(0)
 
-  // The seen revisions persist with the workspace.
-  const stored = await page.evaluate(() => {
-    const text = localStorage.getItem("qn.workspace.v2")
-    return text
-      ? (JSON.parse(text) as { autoSeen?: Record<string, number> }).autoSeen
-      : null
-  })
-  expect(stored).toMatchObject({ "qn-a": 4, "qn-e": 1, "qn-f": 1 })
+  // The seen revisions persist with the workspace, in the engine's store
+  // (docs/STATE.md P18), 1 s after the last change.
+  await expect
+    .poll(async () => (await storedLayout(page))?.auto_seen)
+    .toMatchObject({ "qn-a": 4, "qn-e": 1, "qn-f": 1 })
 
   // Empty: say so, and how to start when the monitor is off.
   await pushAuto(page, [])

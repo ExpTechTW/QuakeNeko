@@ -2,7 +2,8 @@ import { useEffect, useRef, type RefObject } from "react"
 
 import type { Frame } from "@/engine/frame.ts"
 import { useDocumentVisible } from "@/lib/visibility.ts"
-import { useFrameStore, useWorkspace } from "@/state/provider.tsx"
+import { useGeneral } from "@/state/config.ts"
+import { useFrameStore } from "@/state/provider.tsx"
 import {
   Canvas2dPlot,
   createPlot,
@@ -63,9 +64,8 @@ export function WaveCanvas({
 }) {
   const frames = useFrameStore()
   const visible = useDocumentVisible()
-  const hardwareAcceleration = useWorkspace(
-    (state) => state.prefs.hardwareAcceleration
-  )
+  // The engine's `general` (docs/STATE.md P18), in every window.
+  const hardwareAcceleration = useGeneral().hardware_acceleration
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const plotRef = useRef<PlotRenderer | null>(null)
   const framesRef = useRef(frames)

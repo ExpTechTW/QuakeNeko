@@ -20,6 +20,12 @@ import {
   waitReady,
   zoned,
 } from "./helpers-shell.ts"
+import {
+  keepStoreAcrossReloads,
+  settingsSent,
+  storeSettings,
+  storedSettings,
+} from "./helpers-prefs.ts"
 import { openWave } from "./helpers-wave.ts"
 
 // Settings (docs/DESIGN.md "Modals", "Keyboard"): one dialog with a tab per
@@ -152,6 +158,9 @@ async function assertSettingsLayout(page: Page) {
 test("the display zone defaults to UTC+8, and UTC follows through every time shown", async ({
   page,
 }) => {
+  // The zone is the engine's `general.timezone` (docs/STATE.md P18), which
+  // outlives the page.
+  await keepStoreAcrossReloads(page)
   await openShell(page)
   await pushEvent(page, {
     revision: 1,
@@ -197,6 +206,7 @@ test("the display zone defaults to UTC+8, and UTC follows through every time sho
   await expect(zones).toHaveAttribute("data-timezone", "utc")
   await expect(utc).toHaveAttribute("aria-pressed", "true")
   await expect(taipei).toHaveAttribute("aria-pressed", "false")
+  expect(await settingsSent(page, "general")).toEqual([{ timezone: "utc" }])
   await closeModal(page)
 
   await expect.poll(() => displayOffset(page, "viewport")).toBe(0)
@@ -500,6 +510,73 @@ test("⚙ opens Settings on 一般: theme, language and the event folder", async
   await expect(settings.locator("[data-event-folder]")).toHaveText(
     "/Users/someone/Documents/QuakeNeko/events/a/rather/deep/folder/for/events"
   )
+})
+
+// docs/STATE.md P18: theme, language and both toggles are the engine's
+// `general`. Each click is one set{general} of what changed; a change made in
+// another window applies at once; the next session starts with it (X1, X2).
+test("一般 writes the engine's general, and follows a change from another window", async ({
+  page,
+}) => {
+  await keepStoreAcrossReloads(page)
+  await openShell(page)
+  const html = page.locator("html")
+  await page.locator("[data-open=settings]").click()
+  const settings = modal(page, "settings")
+  await expect(settings).toBeVisible()
+  const background = settings.locator("[data-setting-background-run]")
+  const gpu = settings.locator("[data-setting-hardware-acceleration]")
+  await expect(background).toBeChecked()
+  await expect(gpu).toBeChecked()
+
+  await settings.getByRole("button", { name: "Light", exact: true }).click()
+  await expect(html).toHaveClass(/\blight\b/)
+  await settings.getByRole("button", { name: "Light", exact: true }).click()
+  await background.uncheck()
+  await gpu.uncheck()
+  await expect(gpu).not.toBeChecked()
+  expect(await settingsSent(page, "general")).toEqual([
+    { theme: "light" },
+    { run_in_background: false },
+    { hardware_acceleration: false },
+  ])
+  // Outside the desktop shell nothing reports the running process, so no
+  // restart banner shows.
+  await expect(settings.locator("[data-gpu-restart]")).toHaveCount(0)
+  expect(
+    await page.evaluate(() => [
+      localStorage.getItem("theme"),
+      localStorage.getItem("locale"),
+      localStorage.getItem("timezone"),
+    ])
+  ).toEqual([null, null, null])
+
+  // Another window changes the look and the language.
+  await storeSettings(page, {
+    type: "set",
+    section: "general",
+    patch: { theme: "dark", locale: "ja", run_in_background: true },
+  })
+  await expect(html).toHaveClass(/\bdark\b/)
+  await expect(html).toHaveAttribute("lang", "ja")
+  await expect(
+    settings.getByRole("button", { name: "ダーク", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await expect(background).toBeChecked()
+
+  await page.reload()
+  await waitReady(page)
+  await expect(html).toHaveClass(/\bdark\b/)
+  await expect(html).toHaveAttribute("lang", "ja")
+  expect((await storedSettings(page)).general).toEqual({
+    locale: "ja",
+    timezone: "taipei",
+    theme: "dark",
+    run_in_background: true,
+    hardware_acceleration: false,
+  })
+  await page.locator("[data-open=settings]").click()
+  await expect(gpu).not.toBeChecked()
 })
 
 /** A response epoch of `XQ.<sta>.00.HHZ` from 2020, as the store lists it. */

@@ -76,3 +76,32 @@ export async function seedLegacyPrefs(
     { value: JSON.stringify({ ...workspace, prefs }) }
   )
 }
+
+/**
+ * Keeps the mock engine's store across reloads and navigations of this
+ * tab, as the app's store outlives its windows (src/harness.tsx). Call it
+ * before the first load.
+ */
+export async function keepStoreAcrossReloads(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("qn.e2e.keepStore", "1")
+  })
+}
+
+/**
+ * The main window's layout as the engine's store holds it: the `workspace`
+ * section in snake_case (docs/STATE.md P18), or null before anything was
+ * stored.
+ */
+export async function storedLayout(
+  page: Page
+): Promise<Record<string, unknown> | null> {
+  return page.evaluate(async () => {
+    const view = await (window.__QN_ENGINE as MockEngine).config({
+      type: "get",
+      include: ["workspace"],
+    })
+    const workspace = view.workspace ?? {}
+    return Object.keys(workspace).length > 0 ? workspace : null
+  })
+}

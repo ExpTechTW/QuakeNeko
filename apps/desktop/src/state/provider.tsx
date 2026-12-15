@@ -19,12 +19,7 @@ import { decodeFrame } from "@/engine/frame.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { alertRouter } from "@/engine/session.ts"
 import { configureCommand, sameMonitorSettings } from "@/monitor/settings.ts"
-import {
-  readLocale,
-  translate,
-  writeLocale,
-  type Locale,
-} from "@/i18n/index.ts"
+import { translate } from "@/i18n/index.ts"
 import {
   EngineContext,
   EventActionsContext,
@@ -41,22 +36,32 @@ import {
   type LocaleState,
   type MonitorState,
 } from "./contexts.ts"
-import { attachConfigMirror, configMirror, useSection } from "./config.ts"
+import {
+  attachConfigMirror,
+  configActions,
+  configMirror,
+  useGeneral,
+  useSection,
+} from "./config.ts"
 import { FrameStore, type FrameSlot } from "./frames.ts"
 import { noticeHub } from "./hub.ts"
 import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
+import { bootLayout, syncLayout } from "./layout.ts"
 import { connectLegacyImport } from "./legacy/index.ts"
 import { connectRowInference } from "./legacy/subscriptions.section.ts"
+import { readLegacyLayout } from "./legacy/workspace.section.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
-import { startupSpanOf } from "./prefs.ts"
+import { prefsActions, startupSpanOf } from "./prefs.ts"
+import type { WorkspaceLayout } from "./sections.ts"
 import { versionLabel } from "./updater.ts"
 import {
   activeRowKind,
   commandFor,
   defaultWorkspace,
   groupStationRows,
-  loadWorkspace,
+  LAYOUT_SLICES,
   nslcKey,
+  withLayout,
   WorkspaceStore,
   type BoundActions,
   type ConfirmAction,
@@ -137,10 +142,25 @@ export function losesEdits(
 
 function browserStorage(): KeyValueStore | null {
   try {
-    return localStorage
+    return typeof localStorage === "undefined" ? null : localStorage
   } catch {
     return null
   }
+}
+
+/**
+ * The layout the main window draws its first frame with, and a new
+ * helicorder window seeds its view from (docs/STATE.md 3.6): the boot
+ * cache's, written by the main window from the engine's replies. A webview
+ * that has none yet (the first start of this build) draws the layout the
+ * page kept in `qn.workspace.v2`, which the legacy import sends to the
+ * engine. Null when neither holds one.
+ */
+export function firstLayout(
+  boot = configMirror.boot,
+  storage: KeyValueStore | null = browserStorage()
+): WorkspaceLayout | null {
+  return bootLayout(boot) ?? readLegacyLayout(storage)
 }
 
 function need<T>(value: T | null, name: string): T {
@@ -153,13 +173,11 @@ function need<T>(value: T | null, name: string): T {
 export function WorkspaceProvider({
   engine,
   mode = "live",
-  locale: forcedLocale,
   initial,
   children,
 }: {
   engine: EngineClient
   mode?: AppMode
-  locale?: Locale
   /** Overrides on top of the persisted workspace (the browser harness uses it). */
   initial?: Partial<WorkspaceState>
   children: ReactNode
@@ -169,43 +187,33 @@ export function WorkspaceProvider({
   const [store] = useState(() => {
     if (mode === "manual") {
       const base = defaultWorkspace()
-      return new WorkspaceStore(
-        {
-          ...base,
-          rows: [],
-          top: { ...base.top, tab: "map", collapsed: false },
-          left: { ...base.left, tab: "channels", collapsed: true },
-          eventPanel: { ...base.eventPanel, tab: "event", collapsed: true },
-          ...initial,
-        },
-        null
-      )
+      return new WorkspaceStore({
+        ...base,
+        rows: [],
+        left: { ...base.left, tab: "channels", collapsed: true },
+        eventPanel: { ...base.eventPanel, tab: "event", collapsed: true },
+        ...initial,
+      })
     }
-    const storage = browserStorage()
+    const base = defaultWorkspace()
+    const layout = firstLayout()
     if (mode === "helicorder") {
-      const saved = loadWorkspace(storage)
-      const base = defaultWorkspace()
-      return new WorkspaceStore(
-        {
-          ...base,
-          rows: [],
-          // Only the shell's own prefs (hardware acceleration, run in
-          // background) are left here until the store keeps `general`.
-          prefs: saved.prefs,
-          heli: {
-            ...saved.heli,
-            follow: false,
-            ...initial?.heli,
-          },
-          ...initial,
+      // Its own view, seeded from the main window's; never persisted.
+      return new WorkspaceStore({
+        ...base,
+        rows: [],
+        heli: {
+          ...(layout ? { ...layout.heli, end: null } : base.heli),
+          follow: false,
+          ...initial?.heli,
         },
-        null
-      )
+        ...initial,
+      })
     }
-    return new WorkspaceStore(
-      { ...loadWorkspace(storage), ...initial },
-      storage
-    )
+    return new WorkspaceStore({
+      ...(layout ? withLayout(base, layout) : base),
+      ...initial,
+    })
   })
   // The main window opens live on the engine's `display.startup_span_s`
   // once its view holds that section; the harness may choose a window.
@@ -215,9 +223,12 @@ export function WorkspaceProvider({
   const [frames] = useState(() => new FrameStore())
   const [keys] = useState(() => new KeyRegistry())
   const [sessions] = useState(() => new SessionStore())
-  const [locale, setLocaleState] = useState<Locale>(
-    () => forcedLocale ?? readLocale()
-  )
+  // The engine's `general` (docs/STATE.md P18): every window shows the
+  // same language and follows a change made in any of them (X3).
+  const { locale } = useGeneral()
+  // The provider sits above its own EngineContext, so it writes through
+  // the `engine` prop rather than `useSetGeneral`.
+  const general = useMemo(() => prefsActions(engine), [engine])
   const intent = useRef<OpenAction | null>(null)
   const [load, setLoad] = useState<LoadSignal | null>(null)
   // The engine owns the monitor's settings (docs/STATE.md P11): every
@@ -233,12 +244,6 @@ export function WorkspaceProvider({
       }
     })
   )
-
-  useEffect(() => {
-    if (forcedLocale) {
-      setLocaleState(forcedLocale)
-    }
-  }, [forcedLocale])
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -443,6 +448,24 @@ export function WorkspaceProvider({
     }
   }, [engine, frames, mode, routeAlert, sessions, store])
 
+  // Only the main window persists its layout, through the engine's store.
+  // The slices the harness set itself stay as it set them.
+  const [keepSlices] = useState(() =>
+    LAYOUT_SLICES.filter(
+      (slice) => initial !== undefined && Object.hasOwn(initial, slice)
+    )
+  )
+  useEffect(() => {
+    if (mode !== "live") {
+      return undefined
+    }
+    return syncLayout({
+      store,
+      config: configActions(engine),
+      keep: keepSlices,
+    })
+  }, [engine, keepSlices, mode, store])
+
   useEffect(() => {
     if (!seedsStartupSpan) {
       return undefined
@@ -600,12 +623,11 @@ export function WorkspaceProvider({
     () => ({
       locale,
       setLocale: (next) => {
-        writeLocale(next)
-        setLocaleState(next)
+        void general.setGeneral({ locale: next })
       },
       t: (key) => translate(locale, key),
     }),
-    [locale]
+    [general, locale]
   )
 
   return (

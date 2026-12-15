@@ -28,7 +28,6 @@ import {
   pushStatus,
   SHOTS,
   SIZES,
-  storedWorkspace,
   TAIPEI,
   THEMES,
   viewportRows,
@@ -36,6 +35,13 @@ import {
   waitReady,
   zoned,
 } from "./helpers-shell.ts"
+import {
+  keepStoreAcrossReloads,
+  settingsSent,
+  storeSettings,
+  storedLayout,
+  storedSettings,
+} from "./helpers-prefs.ts"
 import { openWave } from "./helpers-wave.ts"
 
 // The v2 workbench (docs/DESIGN.md "Layout", "Top bar", "Keyboard",
@@ -899,6 +905,67 @@ test("⌘, and ⚙ open Settings on 一般, one modal at a time", async ({
   await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
 })
 
+// docs/STATE.md P18: the overrides are the engine's `keybindings` section.
+// A recorded key is one set{keybindings}; a change made in another window
+// (or an earlier session) applies at once, without a storage event.
+test("a recorded shortcut is stored in the engine, and one from another window applies at once", async ({
+  page,
+}) => {
+  await keepStoreAcrossReloads(page)
+  await openShell(page)
+  const overlays = page.locator("[data-overlay=modal]")
+  const settings = modal(page, "settings")
+  const pane = settings.locator("[data-settings-pane]")
+  await page.keyboard.press("?")
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
+  const record = settings.locator("[data-record-shortcut='global.shortcuts']")
+  await record.click()
+  await expect(record).toHaveAttribute("aria-pressed", "true")
+  await page.keyboard.press("k")
+  await expect(record).toHaveAttribute("aria-pressed", "false")
+  await expect(record.locator("kbd")).toHaveText(["K"])
+  expect(await settingsSent(page, "keybindings")).toEqual([
+    { overrides: { "global.shortcuts": { key: "k" } } },
+  ])
+  expect(await page.evaluate(() => localStorage.getItem("qn.keybindings.v1")))
+    .toBeNull()
+  await page.keyboard.press("Escape")
+  await expect(overlays).toHaveCount(0)
+  await page.keyboard.press("?")
+  await expect(overlays).toHaveCount(0)
+  await page.keyboard.press("k")
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
+  await page.keyboard.press("Escape")
+  await expect(overlays).toHaveCount(0)
+
+  // Another window rebinds it.
+  await storeSettings(page, {
+    type: "set",
+    section: "keybindings",
+    patch: { overrides: { "global.shortcuts": { key: "j" } } },
+  })
+  await page.keyboard.press("k")
+  await expect(overlays).toHaveCount(0)
+  await page.keyboard.press("j")
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
+  await expect(record.locator("kbd")).toHaveText(["J"])
+
+  // The next session starts with it.
+  await page.reload()
+  await waitReady(page)
+  await page.keyboard.press("j")
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
+
+  // Reset all clears the section; ? works again.
+  await settings.locator("[data-reset-all-shortcuts]").click()
+  await expect(record.locator("kbd")).toHaveText(["?"])
+  expect((await storedSettings(page)).keybindings).toEqual({ overrides: {} })
+  await page.keyboard.press("Escape")
+  await expect(overlays).toHaveCount(0)
+  await page.keyboard.press("?")
+  await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
+})
+
 test("keys do nothing while typing in a field", async ({ page }) => {
   await openShell(page)
   await showLeftTab(page, "channels")
@@ -1128,9 +1195,12 @@ test("the wave pane is the active pane and shows the accent bar", async ({
   await expect(page.locator("[data-active-bar]")).toHaveCount(1)
 })
 
-test("the workspace persists across a reload under qn.workspace.v2", async ({
+test("the workspace persists across a reload in the engine's store", async ({
   page,
 }) => {
+  // docs/STATE.md P18: the main window saves its layout with
+  // set{workspace}, 1 s after the last change, and loads it from the store.
+  await keepStoreAcrossReloads(page)
   await openShell(page)
   await pushStations(page, STATIONS)
   await showLeftTab(page, "channels")
@@ -1164,15 +1234,23 @@ test("the workspace persists across a reload under qn.workspace.v2", async ({
     .poll(async () => (await viewportWindow(page))?.kind)
     .toBe("fixed")
 
-  const stored = await storedWorkspace(page)
-  expect(stored).toMatchObject({
-    liveSpan: 1200,
-    left: { tab: "channels", collapsed: false },
-    eventPanel: { collapsed: true },
-    filter: BANDPASS,
-  })
+  await expect
+    .poll(() => storedLayout(page))
+    .toMatchObject({
+      live_span_s: 1200,
+      left: { tab: "channels", collapsed: false },
+      event_panel: { collapsed: true },
+      filter: BANDPASS,
+    })
+  const stored = await storedLayout(page)
   const kept = (stored?.rows ?? []) as { nslc: string }[]
   expect(kept.map((row) => row.nslc)).toEqual(rows)
+  expect(stored).not.toHaveProperty("liveSpan")
+  expect(stored).not.toHaveProperty("top")
+  // Nothing goes to the old key any more.
+  expect(
+    await page.evaluate(() => localStorage.getItem("qn.workspace.v2"))
+  ).toBeNull()
 
   await page.reload()
   await waitReady(page)

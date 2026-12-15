@@ -529,40 +529,6 @@ export async function heliView(page: Page): Promise<HeliView | null> {
   })
 }
 
-export interface Persisted {
-  rows?: { nslc: string; kind: string }[]
-  heli?: {
-    nslc: string | null
-    follow: boolean
-    line_s: number
-    span_h: number
-    filter: WaveFilter
-  }
-  map?: { base: string; showCatalog: boolean; showLabels: boolean }
-  /** The pick method, model and display are the engine's (docs/STATE.md P12). */
-  prefs?: {
-    runInBackground?: boolean
-    hardwareAcceleration?: boolean
-  }
-  eventPanel?: {
-    collapsed: boolean
-    open: {
-      events?: boolean
-      picks: boolean
-      locate: boolean
-      magnitude: boolean
-    }
-  }
-}
-
-/** The persisted workspace (`qn.workspace.v2`). */
-export async function persisted(page: Page): Promise<Persisted> {
-  const text = await page.evaluate(() =>
-    localStorage.getItem("qn.workspace.v2")
-  )
-  return text ? (JSON.parse(text) as Persisted) : {}
-}
-
 /** `HH:MM:SS.sss` at an offset from UTC, as the page writes times. */
 export function clock(epoch: number, offsetSeconds = 8 * 3600): string {
   const day = 86_400_000

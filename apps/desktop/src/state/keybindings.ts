@@ -1,7 +1,11 @@
 import { useSyncExternalStore } from "react"
 
+import type { ConfigView, EngineClient } from "@/engine/client.ts"
+import { reportToEngine } from "@/engine/report.ts"
+import { configActions, configMirror, type ConfigMirror } from "./config.ts"
 import type { KeyLike, ShortcutGroup } from "./keys.ts"
 import { keyCap } from "./keys.ts"
+import { fromSection, toSection, type StoreShape } from "./sections.ts"
 
 /**
  * One key combination (canonical `key` plus modifiers).
@@ -64,8 +68,6 @@ export interface BindingDef {
 }
 
 export type KeybindingOverrides = Partial<Record<BindingId, KeyCombo>>
-
-export const KEYBINDINGS_STORAGE_KEY = "qn.keybindings.v1"
 
 /** Every customisable shortcut across global, wave and helicorder scopes. */
 export const BINDINGS: BindingDef[] = [
@@ -467,17 +469,7 @@ export function formatBinding(
 }
 
 // ---------------------------------------------------------------------------
-// Reactive localStorage store
-
-type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">
-
-function browserStorage(): Store | null {
-  try {
-    return localStorage
-  } catch {
-    return null
-  }
-}
+// The `keybindings` section of the engine's store (docs/STATE.md P18)
 
 function isValidCombo(value: unknown): value is KeyCombo {
   if (!value || typeof value !== "object") {
@@ -502,132 +494,142 @@ function isValidCombo(value: unknown): value is KeyCombo {
   return true
 }
 
-export function readKeybindingOverrides(
-  storage: Store | null = browserStorage()
-): KeybindingOverrides {
-  if (!storage) {
+/**
+ * `raw` (binding id → combo) without unknown ids and invalid combinations,
+ * each combo reduced to its key and the modifiers that are on (format 4.11:
+ * the app validates the section when it loads it).
+ */
+export function cleanOverrides(raw: unknown): KeybindingOverrides {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return {}
   }
-  try {
-    const raw = storage.getItem(KEYBINDINGS_STORAGE_KEY)
-    if (!raw) {
-      return {}
-    }
-    const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== "object") {
-      return {}
-    }
-    const out: KeybindingOverrides = {}
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (BY_ID.has(k as BindingId) && isValidCombo(v)) {
-        const clean: KeyCombo = { key: v.key }
-        if (v.mod) {
-          clean.mod = true
-        }
-        if (v.shift) {
-          clean.shift = true
-        }
-        if (v.alt) {
-          clean.alt = true
-        }
-        out[k as BindingId] = clean
+  const out: KeybindingOverrides = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (BY_ID.has(k as BindingId) && isValidCombo(v)) {
+      const clean: KeyCombo = { key: v.key }
+      if (v.mod) {
+        clean.mod = true
       }
+      if (v.shift) {
+        clean.shift = true
+      }
+      if (v.alt) {
+        clean.alt = true
+      }
+      out[k as BindingId] = clean
     }
-    return out
-  } catch {
-    return {}
   }
+  return out
 }
 
-export function writeKeybindingOverrides(
-  overrides: KeybindingOverrides,
-  storage: Store | null = browserStorage()
-): void {
-  if (!storage) {
-    return
+const pageOverrides = new WeakMap<object, KeybindingOverrides>()
+
+/**
+ * The section's overrides as the page uses them (`cleanOverrides`). Cached
+ * per section object, so the map keeps its identity until the section
+ * changes.
+ */
+export function overridesOf(section: ConfigView["keybindings"]): KeybindingOverrides {
+  const cached = pageOverrides.get(section)
+  if (cached) {
+    return cached
   }
-  try {
-    if (Object.keys(overrides).length === 0) {
-      storage.removeItem(KEYBINDINGS_STORAGE_KEY)
-    } else {
-      storage.setItem(KEYBINDINGS_STORAGE_KEY, JSON.stringify(overrides))
-    }
-  } catch {
-    // Private/restricted storage keeps in-memory state.
-  }
+  const page = fromSection(
+    "keybindings",
+    section as Partial<StoreShape<"keybindings">>
+  )
+  const out = cleanOverrides(page.overrides)
+  pageOverrides.set(section, out)
+  return out
 }
 
-let cachedOverrides: KeybindingOverrides = readKeybindingOverrides()
-const listeners = new Set<() => void>()
-
-function emit(): void {
-  for (const fn of listeners) {
-    fn()
-  }
+/** The overrides every window uses now: the latest view of `mirror`. */
+export function getKeybindingOverrides(
+  mirror: ConfigMirror = configMirror
+): KeybindingOverrides {
+  return overridesOf(mirror.getState().view.keybindings)
 }
 
-if (typeof window !== "undefined") {
-  window.addEventListener("storage", (ev) => {
-    if (ev.key === KEYBINDINGS_STORAGE_KEY || ev.key === null) {
-      cachedOverrides = readKeybindingOverrides()
-      emit()
-    }
-  })
-}
-
-export function getKeybindingOverrides(): KeybindingOverrides {
-  return cachedOverrides
+/** The overrides; re-renders when another window changes them too. */
+export function useKeybindings(
+  mirror: ConfigMirror = configMirror
+): KeybindingOverrides {
+  const read = () => getKeybindingOverrides(mirror)
+  return useSyncExternalStore(mirror.subscribe, read, read)
 }
 
 /**
- * Sets a custom binding for `id`. If `combo` equals the primary default and the
- * action only has one default (or matches the first default), we clear the
- * override when it's identical to the sole default so reset state stays clean.
+ * `overrides` with `combo` for `id`. A combo equal to the sole default
+ * clears the override, so the reset state stays clean.
  */
-export function setKeybinding(id: BindingId, combo: KeyCombo): void {
+export function withKeybinding(
+  overrides: KeybindingOverrides,
+  id: BindingId,
+  combo: KeyCombo
+): KeybindingOverrides {
   const def = BY_ID.get(id)
-  const next: KeybindingOverrides = { ...cachedOverrides }
+  const next: KeybindingOverrides = { ...overrides }
   if (def && def.defaults.length === 1 && sameCombo(def.defaults[0], combo)) {
     delete next[id]
   } else {
     next[id] = combo
   }
-  cachedOverrides = next
-  writeKeybindingOverrides(next)
-  emit()
+  return next
 }
 
-export function resetKeybinding(id: BindingId): void {
-  if (!(id in cachedOverrides)) {
-    return
+/** Changes the overrides in the store; every window gets them back. */
+export interface KeybindingActions {
+  set(id: BindingId, combo: KeyCombo): Promise<void>
+  reset(id: BindingId): Promise<void>
+  resetAll(): Promise<void>
+}
+
+export function keybindingActions(
+  engine: EngineClient,
+  mirror: ConfigMirror = configMirror
+): KeybindingActions {
+  const config = configActions(engine, mirror)
+  const store = (next: KeybindingOverrides): Promise<void> =>
+    config
+      .set("keybindings", {
+        overrides: toSection("keybindings", { overrides: next }).overrides ?? {},
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => {
+          reportToEngine("error", `keybindings: ${String(error)}`)
+        }
+      )
+  return {
+    set: (id, combo) => {
+      const current = getKeybindingOverrides(mirror)
+      const next = withKeybinding(current, id, combo)
+      return sameOverrides(current, next) ? Promise.resolve() : store(next)
+    },
+    reset: (id) => {
+      const current = getKeybindingOverrides(mirror)
+      if (!(id in current)) {
+        return Promise.resolve()
+      }
+      const next: KeybindingOverrides = { ...current }
+      delete next[id]
+      return store(next)
+    },
+    resetAll: () =>
+      Object.keys(getKeybindingOverrides(mirror)).length === 0
+        ? Promise.resolve()
+        : store({}),
   }
-  const next: KeybindingOverrides = { ...cachedOverrides }
-  delete next[id]
-  cachedOverrides = next
-  writeKeybindingOverrides(next)
-  emit()
 }
 
-export function resetAllKeybindings(): void {
-  if (Object.keys(cachedOverrides).length === 0) {
-    return
-  }
-  cachedOverrides = {}
-  writeKeybindingOverrides(cachedOverrides)
-  emit()
-}
-
-export function subscribeKeybindings(listener: () => void): () => void {
-  listeners.add(listener)
-  return () => {
-    listeners.delete(listener)
-  }
-}
-
-export function useKeybindings(): KeybindingOverrides {
-  return useSyncExternalStore(
-    subscribeKeybindings,
-    getKeybindingOverrides,
-    getKeybindingOverrides
+function sameOverrides(a: KeybindingOverrides, b: KeybindingOverrides): boolean {
+  const ids = Object.keys(a) as BindingId[]
+  return (
+    ids.length === Object.keys(b).length &&
+    ids.every((id) => {
+      const x = a[id]
+      const y = b[id]
+      return x !== undefined && y !== undefined && sameCombo(x, y)
+    })
   )
 }
