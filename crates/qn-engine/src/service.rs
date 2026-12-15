@@ -414,7 +414,7 @@ fn is_global_fdsn_archive(endpoint: &str) -> bool {
 
 fn taiwan_broadband_station_query(now: Epoch) -> StationQuery {
     StationQuery {
-        channel: Some("BH?,HH?,SH?".into()),
+        channel: Some("BH?,HH?,SH?,HN?,SN?".into()),
         start: Some(now - 365.0 * 86_400.0),
         area: Some(Area::Rect {
             min_lat: 19.0,
@@ -759,7 +759,7 @@ fn probe_one_history_source(
             let mut last_err: Option<String> = None;
             for (r_min_lon, r_max_lon) in rects {
                 let mut q = StationQuery {
-                    channel: Some("BH?,HH?,SH?,EH?".into()),
+                    channel: Some("BH?,HH?,SH?,EH?,HN?,EN?,SN?".into()),
                     start: Some(t0),
                     end: Some(t1),
                     area: Some(Area::Rect {
@@ -1009,7 +1009,7 @@ fn fetch_one_history_target(
                     let q_window = StationQuery {
                         network: Some(nets.join(",")),
                         station: Some(stas.join(",")),
-                        channel: Some("BH?,HH?,SH?,EH?".into()),
+                        channel: Some("BH?,HH?,SH?,EH?,HN?,EN?,SN?".into()),
                         start: Some(t0 - HISTORY_MARGIN_S),
                         end: Some(t1 + HISTORY_MARGIN_S),
                         ..StationQuery::default()
@@ -1019,7 +1019,7 @@ fn fetch_one_history_target(
                         let q_any = StationQuery {
                             network: Some(nets.join(",")),
                             station: Some(stas.join(",")),
-                            channel: Some("BH?,HH?,SH?,EH?".into()),
+                            channel: Some("BH?,HH?,SH?,EH?,HN?,EN?,SN?".into()),
                             ..StationQuery::default()
                         };
                         found = client.stations(&q_any).unwrap_or_default();
