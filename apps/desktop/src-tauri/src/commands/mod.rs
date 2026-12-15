@@ -1,0 +1,8 @@
+//! Tauri commands, by area. `run` registers every one in `generate_handler!`.
+
+pub(crate) mod engine;
+pub(crate) mod files;
+pub(crate) mod history;
+pub(crate) mod logs;
+pub(crate) mod responses;
+pub(crate) mod windows;

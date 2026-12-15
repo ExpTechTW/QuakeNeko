@@ -1,0 +1,175 @@
+//! Event folders, report and PNG saving, and waveform file import.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc;
+
+use crate::hub::ShellHub;
+
+#[tauri::command]
+pub(crate) fn open_auto_events_dir(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.open_auto_events_dir()
+}
+
+#[tauri::command]
+pub(crate) fn open_saved_events_dir(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<(), String> {
+    hub.shell_for(window.label())?.open_saved_events_dir()
+}
+
+#[tauri::command]
+pub(crate) async fn render_report_png(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    theme: String,
+    tz_offset_secs: i32,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    let shell = hub.shell_for(window.label())?;
+    let png = tokio::task::spawn_blocking(move || shell.render_report_png(&theme, tz_offset_secs))
+        .await
+        .map_err(|err| format!("report task failed: {err}"))??;
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+#[tauri::command]
+pub(crate) async fn save_report_png(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    theme: String,
+    tz_offset_secs: i32,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let shell = hub.shell_for(window.label())?;
+    let png = tokio::task::spawn_blocking(move || shell.render_report_png(&theme, tz_offset_secs))
+        .await
+        .map_err(|err| format!("report task failed: {err}"))??;
+    let file_name = default_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "quakeneko-report.png".into());
+    let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+    app.run_on_main_thread(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Save Location Report Image")
+            .add_filter("PNG Image", &["png"])
+            .set_file_name(&file_name)
+            .save_file();
+        let _ = tx.send(picked);
+    })
+    .map_err(|err| err.to_string())?;
+    let Some(path) = rx.recv().map_err(|err| err.to_string())? else {
+        return Ok(None);
+    };
+    std::fs::write(&path, &png).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[tauri::command]
+pub(crate) async fn save_png_bytes(
+    app: tauri::AppHandle,
+    png_base64: String,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(png_base64.trim())
+        .map_err(|err| format!("invalid png base64: {err}"))?;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("payload is not a valid PNG image".into());
+    }
+    let file_name = default_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "quakeneko-analysis.png".into());
+    let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+    app.run_on_main_thread(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("Save Analysis Image")
+            .add_filter("PNG Image", &["png"])
+            .set_file_name(&file_name)
+            .save_file();
+        let _ = tx.send(picked);
+    })
+    .map_err(|err| err.to_string())?;
+    let Some(path) = rx.recv().map_err(|err| err.to_string())? else {
+        return Ok(None);
+    };
+    std::fs::write(&path, &png).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[tauri::command]
+pub(crate) async fn pick_mseed_files(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    append: Option<bool>,
+) -> Result<usize, String> {
+    let (tx, rx) = mpsc::channel::<Option<Vec<PathBuf>>>();
+    app.run_on_main_thread(move || {
+        // On macOS, `rfd` calls deprecated `NSOpenPanel.setAllowedFileTypes:` with every
+        // filter extension flattened together, which can disable/gray out `.csv` or custom
+        // seismological files (`.mseed`, `.sac`, etc.) when mixed with unregistered extensions.
+        // Leave macOS unfiltered (same as `pick_and_import_response_files`), while keeping
+        // convenient format filters on Windows and Linux.
+        #[cfg(target_os = "macos")]
+        let picked = rfd::FileDialog::new()
+            .set_title("Open Seismic Waveform")
+            .pick_files();
+        #[cfg(not(target_os = "macos"))]
+        let picked = rfd::FileDialog::new()
+            .set_title("Open Seismic Waveform")
+            .add_filter(
+                "Seismic Waveforms",
+                &[
+                    "mseed", "miniseed", "seed", "ms", "mseed2", "mseed3", "sac", "saca", "sgy",
+                    "segy", "su", "txt", "csv", "tsv", "asc", "ascii", "dat",
+                ],
+            )
+            .add_filter("MiniSEED", &["mseed", "miniseed", "seed", "ms"])
+            .add_filter("SAC", &["sac", "saca"])
+            .add_filter("SEG-Y / SU", &["sgy", "segy", "su"])
+            .add_filter(
+                "ASCII / TXT / CSV",
+                &["txt", "csv", "tsv", "asc", "ascii", "dat"],
+            )
+            .add_filter("All Files", &["*"])
+            .pick_files();
+        let _ = tx.send(picked);
+    })
+    .map_err(|err| err.to_string())?;
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|err| err.to_string())?;
+    let Some(paths) = picked else {
+        return Ok(0);
+    };
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    hub.import_mseed_paths(window.label(), paths, append.unwrap_or(false))
+}
+
+#[tauri::command]
+pub(crate) fn import_mseed_paths(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    paths: Vec<String>,
+    append: Option<bool>,
+) -> Result<usize, String> {
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    hub.import_mseed_paths(window.label(), paths, append.unwrap_or(false))
+}

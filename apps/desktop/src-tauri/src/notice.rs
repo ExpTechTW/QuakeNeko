@@ -1,0 +1,1001 @@
+//! Engine events to page notices and frames: forwarding, retention and replay.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
+
+use qn_engine::{EngineEvent, LinkPhase};
+use serde_json::{Value, json};
+use tauri::ipc::{Channel, InvokeResponseBody};
+
+use crate::lock;
+use crate::modes::Mode;
+use crate::nap;
+use crate::shell::{OutputItem, Shell};
+
+fn phase_name(phase: LinkPhase) -> &'static str {
+    match phase {
+        LinkPhase::Connecting => "connecting",
+        LinkPhase::Connected => "connected",
+        LinkPhase::Reconnecting => "reconnecting",
+        LinkPhase::Error => "error",
+        LinkPhase::Disconnected => "disconnected",
+    }
+}
+
+pub(crate) fn ntp_json(shell: &Shell) -> Value {
+    let guard = lock(&shell.clock);
+    match guard.as_ref() {
+        Some(handle) => {
+            let status = handle.clock.status();
+            json!({
+                "synced": status.synced,
+                "offset_s": status.offset_s,
+                "server": status.server,
+            })
+        }
+        None => json!({
+            "synced": false,
+            "offset_s": 0.0,
+            "server": "",
+        }),
+    }
+}
+
+pub(crate) fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
+    match event {
+        EngineEvent::Frame(_) => None,
+        EngineEvent::Status {
+            source,
+            phase,
+            detail,
+        } => Some(json!({
+            "type": "status",
+            "source": source,
+            "phase": phase_name(*phase),
+            "detail": detail,
+        })),
+        EngineEvent::SourcesStatus(sources) => Some(json!({
+            "type": "sources",
+            "sources": sources,
+        })),
+        EngineEvent::StationsUpdated { stations } => Some(json!({
+            "type": "stations",
+            "stations": stations,
+        })),
+        EngineEvent::DataChanged { nslcs, version } => Some(json!({
+            "type": "data_changed",
+            "nslcs": nslcs,
+            "version": version,
+        })),
+        EngineEvent::CoverageChanged => Some(json!({ "type": "coverage_changed" })),
+        EngineEvent::EventChanged(view) => Some(json!({
+            "type": "event",
+            "event": view,
+        })),
+        EngineEvent::Catalog(view) => Some(json!({
+            "type": "catalog",
+            "catalog": view,
+        })),
+        EngineEvent::SavedEvents(view) => Some(json!({
+            "type": "saved_events",
+            "dir": view.dir,
+            "items": view.items,
+        })),
+        EngineEvent::Stats(stats) => Some(json!({
+            "type": "stats",
+            "packets_per_s": stats.packets_per_s,
+            "median_latency_s": stats.median_latency_s,
+            "now": stats.now,
+            "ntp": ntp_json(shell),
+            "latency": stats.latency.iter().map(|item| json!({
+                "nslc": &item.nslc,
+                "latency_s": item.latency_s,
+            })).collect::<Vec<_>>(),
+        })),
+        EngineEvent::Problem { message } => {
+            log::warn!(target: "qn_engine::problem", "{message}");
+            Some(json!({
+                "type": "problem",
+                "message": message,
+            }))
+        }
+        EngineEvent::Monitor(view) => Some(json!({
+            "type": "monitor",
+            "monitor": view,
+        })),
+        EngineEvent::AutoEvents(items) => Some(json!({
+            "type": "auto_events",
+            "items": items,
+        })),
+        EngineEvent::MonitorAlert(item) => Some(json!({
+            "type": "monitor_alert",
+            "event": item,
+        })),
+        EngineEvent::MonitorScan(scan) => Some(json!({
+            "type": "monitor_scan",
+            "scan": scan,
+        })),
+        EngineEvent::MonitorPicks(picks) => Some(json!({
+            "type": "monitor_picks",
+            "picks": picks,
+        })),
+        EngineEvent::MonitorCircles(circles) => Some(json!({
+            "type": "monitor_circles",
+            "circles": circles,
+        })),
+        EngineEvent::MseedLoaded(mseed) => Some(json!({
+            "type": "mseed_loaded",
+            "mseed": mseed,
+        })),
+        EngineEvent::HistoryState(history) => Some(json!({
+            "type": "history",
+            "history": history,
+        })),
+        EngineEvent::StationQc { stations, channels } => Some(json!({
+            "type": "station_qc",
+            "issues": stations,
+            "channels": channels,
+        })),
+    }
+}
+
+/// The engine's own viewport for fetching the event's scope. Nothing draws it,
+/// so its frames stay out of the page and of the frame counts.
+pub(crate) const ANALYZE_VIEWPORT: &str = qn_engine::SCOPE_VIEWPORT;
+pub(crate) const HELICORDER_VIEWPORT: &str = "helicorder";
+
+pub(crate) fn is_helicorder_window(label: &str) -> bool {
+    label == HELICORDER_VIEWPORT || label.starts_with("helicorder-")
+}
+
+pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
+    let viewport = qn_engine::frame_viewport_id(&bytes);
+    let is_heli = viewport.as_deref().is_some_and(is_helicorder_window);
+    if count {
+        if let Some(vp) = viewport.as_deref() {
+            let internal = vp == ANALYZE_VIEWPORT;
+            if shell.mode != Mode::Normal || cfg!(test) {
+                lock(&shell.frames_by_id).insert(vp.to_string(), bytes.clone());
+            }
+            if internal {
+                return;
+            }
+        }
+        if is_heli {
+            if let Some(vp) = viewport.as_deref() {
+                lock(&shell.last_heli_frames).insert(vp.to_string(), bytes.clone());
+            }
+        } else {
+            *lock(&shell.last_frame) = bytes.clone();
+        }
+        shell.received.fetch_add(1, Ordering::Relaxed);
+    }
+    let targets: Vec<(String, Channel<InvokeResponseBody>)> = lock(&shell.frames)
+        .iter()
+        .filter(|(label, _)| {
+            if is_heli {
+                viewport.as_deref() == Some(label.as_str())
+            } else {
+                !is_helicorder_window(label)
+            }
+        })
+        .map(|(label, ch)| (label.clone(), ch.clone()))
+        .collect();
+    let output = lock(&shell.output).clone();
+    // Move the bytes when only one destination is set, so the windowed app
+    // does not copy a frame it is about to hand to the webview.
+    if targets.len() == 1 && output.is_none() {
+        let (label, channel) = &targets[0];
+        if channel.send(InvokeResponseBody::Raw(bytes)).is_err() {
+            lock(&shell.frames).remove(label);
+        }
+        return;
+    }
+    let mut dead = Vec::new();
+    for (label, channel) in targets {
+        if channel
+            .send(InvokeResponseBody::Raw(bytes.clone()))
+            .is_err()
+        {
+            dead.push(label);
+        }
+    }
+    if !dead.is_empty() {
+        let mut map = lock(&shell.frames);
+        for label in dead {
+            map.remove(&label);
+        }
+    }
+    if let Some(output) = output {
+        let _sent = output.tx.send(OutputItem::Frame(bytes));
+    }
+}
+
+pub(crate) fn publish_notice(shell: &Shell, notice: Value) {
+    match notice.get("type").and_then(Value::as_str) {
+        Some("event") => *lock(&shell.event_notice) = Some(notice.clone()),
+        Some("stations") => *lock(&shell.stations_notice) = Some(notice.clone()),
+        Some("problem") => *lock(&shell.problem_notice) = Some(notice.clone()),
+        Some("status") => *lock(&shell.status_notice) = Some(notice.clone()),
+        Some("sources") => *lock(&shell.sources_notice) = Some(notice.clone()),
+        Some("catalog") => *lock(&shell.catalog_notice) = Some(notice.clone()),
+        Some("saved_events") => *lock(&shell.saved_notice) = Some(notice.clone()),
+        Some("monitor") => *lock(&shell.monitor_notice) = Some(notice.clone()),
+        Some("auto_events") => *lock(&shell.auto_events_notice) = Some(notice.clone()),
+        Some("monitor_picks") => *lock(&shell.monitor_picks_notice) = Some(notice.clone()),
+        Some("monitor_circles") => *lock(&shell.monitor_circles_notice) = Some(notice.clone()),
+        Some("mseed_loaded") => *lock(&shell.mseed_notice) = Some(notice.clone()),
+        Some("history") => *lock(&shell.history_notice) = Some(notice.clone()),
+        Some("station_qc") => *lock(&shell.qc_notice) = Some(notice.clone()),
+        _ => {}
+    }
+    // An alert is said once: a page that subscribes later must not raise it again.
+    if notice.get("type").and_then(Value::as_str) != Some("monitor_alert") {
+        *lock(&shell.last_notice) = Some(notice.clone());
+    }
+    let targets: Vec<(String, Channel<Value>)> = lock(&shell.notices)
+        .iter()
+        .map(|(label, ch)| (label.clone(), ch.clone()))
+        .collect();
+    let output = lock(&shell.output).clone();
+    if targets.len() == 1 && output.is_none() {
+        let (label, channel) = &targets[0];
+        if channel.send(notice).is_err() {
+            lock(&shell.notices).remove(label);
+        }
+        return;
+    }
+    let mut dead = Vec::new();
+    for (label, channel) in targets {
+        if channel.send(notice.clone()).is_err() {
+            dead.push(label);
+        }
+    }
+    if !dead.is_empty() {
+        let mut map = lock(&shell.notices);
+        for label in dead {
+            map.remove(&label);
+        }
+    }
+    if let Some(output) = output {
+        let _sent = output.tx.send(OutputItem::Notice(notice));
+    }
+}
+
+pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
+    let events = shell.engine.events();
+    let shared = Arc::clone(shell);
+    let thread = thread::Builder::new()
+        .name("qn-frames".into())
+        .spawn(move || {
+            // Held here, beside the notices that start and stop the monitor.
+            let mut nap = nap::AppNap::default();
+            while let Ok(event) = events.recv() {
+                if shared.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let EngineEvent::Monitor(view) = &event {
+                    nap.hold(nap::wants_activity(view));
+                }
+                match event {
+                    EngineEvent::Frame(_) if shared.mode == Mode::Smoke => {}
+                    EngineEvent::Frame(bytes) => publish_frame(&shared, bytes, true),
+                    other => {
+                        if let Some(notice) = notice_json(&shared, &other) {
+                            publish_notice(&shared, notice);
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn frame forwarder");
+    *lock(&shell.forwarder) = Some(thread);
+}
+
+pub(crate) fn retained_notices(shell: &Shell) -> Vec<Value> {
+    [
+        lock(&shell.status_notice).clone(),
+        lock(&shell.sources_notice).clone(),
+        lock(&shell.stations_notice).clone(),
+        lock(&shell.catalog_notice).clone(),
+        lock(&shell.saved_notice).clone(),
+        lock(&shell.monitor_notice).clone(),
+        lock(&shell.auto_events_notice).clone(),
+        lock(&shell.monitor_picks_notice).clone(),
+        lock(&shell.monitor_circles_notice).clone(),
+        lock(&shell.mseed_notice).clone(),
+        lock(&shell.history_notice).clone(),
+        lock(&shell.qc_notice).clone(),
+        lock(&shell.problem_notice).clone(),
+        lock(&shell.event_notice).clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Sends the latest notice again for a page that just subscribed. The lock must be
+/// released first: `publish_notice` takes the same one, and a guard created in an
+/// `if let` scrutinee would live for the whole block.
+#[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
+pub(crate) fn replay_last_notice(shell: &Shell) {
+    let last = lock(&shell.last_notice).clone();
+    if let Some(notice) = last {
+        publish_notice(shell, notice);
+    }
+}
+
+/// The engine starts before the page subscribes, so what it has already
+/// announced is repeated to a client that has just attached.
+#[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
+pub(crate) fn replay_retained(shell: &Shell) {
+    for notice in retained_notices(shell) {
+        publish_notice(shell, notice);
+    }
+}
+
+/// A bridge client attaches after stats notices have replaced the status.
+/// The windowed page subscribes first, so this is not part of that replay.
+#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
+pub(crate) fn replay_status(shell: &Shell) {
+    let status = lock(&shell.status_notice).clone();
+    let Some(status) = status else {
+        return;
+    };
+    let last = lock(&shell.last_notice).clone();
+    if last.as_ref() == Some(&status) {
+        return;
+    }
+    publish_notice(shell, status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qn_engine::{
+        AutoEventItem, AutoMagnitude, AutoOrigin, CatalogItem, CatalogView, EventSession,
+        EventStatus, MonitorState, MonitorView, ReplayView, RowUpdate, SavedEvent, SavedEventsView,
+    };
+    use std::io::ErrorKind;
+    use std::net::UdpSocket;
+    use std::sync::mpsc;
+
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use qn_core::{Nslc, Phase};
+    use qn_engine::{
+        DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, HelicorderSpec, RowKind,
+    };
+    use qn_net::{NetClock, NetClockHandle};
+
+    use crate::modes::SMOKE_FRAME;
+    use crate::shell::OutputSink;
+
+    /// Local SNTP responder. Replies echo the client's transmit timestamp, so
+    /// the offset stays near zero and the test never leaves the machine.
+    struct NtpProbe {
+        addr: String,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl NtpProbe {
+        fn spawn() -> Self {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let addr = sock.local_addr().unwrap().to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop2 = Arc::clone(&stop);
+            let join = thread::spawn(move || {
+                let mut buf = [0u8; 128];
+                while !stop2.load(Ordering::SeqCst) {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            if n >= 48 {
+                                let mut packet = [0u8; 48];
+                                packet[0] = 0x24;
+                                packet[1] = 1;
+                                packet[12..16].copy_from_slice(b"LOCL");
+                                packet[24..32].copy_from_slice(&buf[40..48]);
+                                packet[32..40].copy_from_slice(&buf[40..48]);
+                                packet[40..48].copy_from_slice(&buf[40..48]);
+                                let _ = sock.send_to(&packet, src);
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || e.kind() == ErrorKind::TimedOut =>
+                        {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                join: Some(join),
+            }
+        }
+    }
+
+    impl Drop for NtpProbe {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.join.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// A shell that does not open SeedLink. The catalogue points at a closed
+    /// port so the actor's first fetch stays on the machine.
+    fn shell_with(mode: Mode, handle: Option<NetClockHandle>) -> Shell {
+        let clock: Arc<dyn EngineClock> = match &handle {
+            Some(handle) => handle.clock.clone(),
+            None => NetClock::system(),
+        };
+        let engine = Engine::spawn(
+            EngineConfig {
+                catalog_url: Some("http://127.0.0.1:1".into()),
+                ..EngineConfig::default()
+            },
+            clock,
+        );
+        Shell {
+            engine,
+            clock: Mutex::new(handle),
+            frames: Mutex::new(HashMap::new()),
+            notices: Mutex::new(HashMap::new()),
+            output: Mutex::new(None),
+            last_frame: Mutex::new(Vec::new()),
+            last_heli_frames: Mutex::new(HashMap::new()),
+            frames_by_id: Mutex::new(HashMap::new()),
+            last_notice: Mutex::new(None),
+            event_notice: Mutex::new(None),
+            stations_notice: Mutex::new(None),
+            problem_notice: Mutex::new(None),
+            status_notice: Mutex::new(None),
+            sources_notice: Mutex::new(None),
+            catalog_notice: Mutex::new(None),
+            saved_notice: Mutex::new(None),
+            monitor_notice: Mutex::new(None),
+            auto_events_notice: Mutex::new(None),
+            monitor_picks_notice: Mutex::new(None),
+            monitor_circles_notice: Mutex::new(None),
+            mseed_notice: Mutex::new(None),
+            history_notice: Mutex::new(None),
+            qc_notice: Mutex::new(None),
+            received: AtomicU64::new(0),
+            drawn: AtomicU64::new(0),
+            forwarder: Mutex::new(None),
+            events_dir: None,
+            mode,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn replaying_the_last_notice_does_not_deadlock() {
+        let shell = Arc::new(Shell::start(Mode::Smoke, None, None).expect("shell starts"));
+        *lock(&shell.last_notice) = Some(serde_json::json!({ "type": "status" }));
+        let (done, finished) = mpsc::channel();
+        let worker = Arc::clone(&shell);
+        thread::spawn(move || {
+            replay_last_notice(&worker);
+            let _sent = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "replaying the last notice deadlocked on its own mutex"
+        );
+        shell.shutdown();
+    }
+
+    fn auto_item() -> AutoEventItem {
+        AutoEventItem {
+            id: "20260928182045.10".into(),
+            status: EventStatus::Final,
+            revision: 5,
+            created_at: 1_790_619_660.0,
+            updated_at: 1_790_619_720.0,
+            origin: AutoOrigin {
+                time: 1_790_619_645.1,
+                lat: 23.74,
+                lon: 121.81,
+                depth_km: f64::NAN,
+                rms: None,
+                quality: Some("B".into()),
+            },
+            magnitude: Some(AutoMagnitude {
+                value: 5.1,
+                mag_type: "ML".into(),
+            }),
+            picks: 34,
+            stations: 23,
+            place: None,
+            path: Some("/tmp/events/auto/a.json".into()),
+        }
+    }
+
+    #[test]
+    fn monitor_notices_have_the_client_shapes() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let view = MonitorView {
+            state: MonitorState::NoData,
+            busy: false,
+            stations_live: 3,
+            stations_total: 70,
+            last_cycle_at: Some(10.0),
+            cycle_ms: Some(250.0),
+            lag_s: Some(12.5),
+            picks_10m: 4,
+            events_today: 1,
+            error: None,
+            replay: Some(ReplayView {
+                t0: 1.0,
+                t1: 2.0,
+                now: 1.5,
+            }),
+        };
+        let notice = notice_json(&shell, &EngineEvent::Monitor(view)).expect("monitor notice");
+        assert_eq!(notice["type"], "monitor");
+        let m = &notice["monitor"];
+        assert_eq!(m["state"], "no_data");
+        assert_eq!(m["busy"], false);
+        assert_eq!(m["stations_live"], 3);
+        assert_eq!(m["stations_total"], 70);
+        assert_eq!(m["last_cycle_at"], 10.0);
+        assert_eq!(m["cycle_ms"], 250.0);
+        assert_eq!(m["lag_s"], 12.5);
+        assert_eq!(m["picks_10m"], 4);
+        assert_eq!(m["events_today"], 1);
+        assert!(m["error"].is_null());
+        assert_eq!(m["replay"], json!({"t0": 1.0, "t1": 2.0, "now": 1.5}));
+        assert_eq!(m.as_object().unwrap().len(), 11);
+        publish_notice(&shell, notice.clone());
+        assert_eq!(lock(&shell.monitor_notice).as_ref(), Some(&notice));
+
+        let list = notice_json(&shell, &EngineEvent::AutoEvents(vec![auto_item()]))
+            .expect("auto events notice");
+        assert_eq!(list["type"], "auto_events");
+        let item = &list["items"][0];
+        assert_eq!(item["id"], "20260928182045.10");
+        assert_eq!(item["status"], "final");
+        assert_eq!(item["revision"], 5);
+        assert_eq!(item["origin"]["quality"], "B");
+        assert!(item["origin"]["depth_km"].is_null(), "NaN arrives as null");
+        assert!(item["origin"]["rms"].is_null());
+        assert_eq!(item["magnitude"], json!({"value": 5.1, "type": "ML"}));
+        assert_eq!(item["picks"], 34);
+        assert_eq!(item["stations"], 23);
+        assert!(item["place"].is_null());
+        assert_eq!(item["path"], "/tmp/events/auto/a.json");
+        assert_eq!(item.as_object().unwrap().len(), 11);
+        assert!(!list.to_string().contains("NaN"));
+        publish_notice(&shell, list.clone());
+        assert_eq!(lock(&shell.auto_events_notice).as_ref(), Some(&list));
+
+        // An alert goes out once and is never replayed to a late subscriber.
+        let alert =
+            notice_json(&shell, &EngineEvent::MonitorAlert(auto_item())).expect("alert notice");
+        assert_eq!(alert["type"], "monitor_alert");
+        assert_eq!(alert["event"], list["items"][0]);
+        publish_notice(&shell, alert);
+        assert_eq!(lock(&shell.last_notice).as_ref(), Some(&list));
+
+        // Live scan read-heads serialize cleanly and are transient (not retained).
+        let scan = notice_json(
+            &shell,
+            &EngineEvent::MonitorScan(Some(qn_engine::MonitorScanView {
+                t0: 100.0,
+                t1: 200.0,
+                rows: vec![qn_engine::ProgressRow {
+                    station: "TW.YULB".into(),
+                    state: qn_engine::RowState::Running,
+                    t: Some(150.0),
+                    error: None,
+                }],
+            })),
+        )
+        .expect("scan notice");
+        assert_eq!(scan["type"], "monitor_scan");
+        assert_eq!(scan["scan"]["t0"], 100.0);
+        assert_eq!(scan["scan"]["rows"][0]["station"], "TW.YULB");
+        assert_eq!(scan["scan"]["rows"][0]["t"], 150.0);
+        let cleared = notice_json(&shell, &EngineEvent::MonitorScan(None)).expect("scan clear");
+        assert_eq!(cleared["type"], "monitor_scan");
+        assert!(cleared["scan"].is_null());
+
+        // Auto-monitor P/S picks serialize cleanly and are retained for late subscribers.
+        let picks = notice_json(
+            &shell,
+            &EngineEvent::MonitorPicks(vec![qn_engine::MonitorPickItem {
+                id: "auto|TW.YULB..BHZ|P|150.000".into(),
+                nslc: "TW.YULB..BHZ".into(),
+                phase: "P".into(),
+                time: 150.0,
+                probability: Some(0.92),
+                method: "PhaseNet".into(),
+                auto_id: Some("20261213055907".into()),
+            }]),
+        )
+        .expect("picks notice");
+        assert_eq!(picks["type"], "monitor_picks");
+        assert_eq!(picks["picks"][0]["phase"], "P");
+        assert_eq!(picks["picks"][0]["auto_id"], "20261213055907");
+        publish_notice(&shell, picks.clone());
+        assert_eq!(lock(&shell.monitor_picks_notice).as_ref(), Some(&picks));
+
+        // gdms-eq arrival location circles serialize cleanly and are retained.
+        let circles = notice_json(
+            &shell,
+            &EngineEvent::MonitorCircles(Some(qn_engine::MonitorCirclesView {
+                event_id: "20261213055907".into(),
+                lat: 23.74,
+                lon: 121.81,
+                depth_km: 16.9,
+                erh_km: Some(0.7),
+                circles: vec![qn_engine::ArrivalCircleItem {
+                    station: "TW.YULB".into(),
+                    lat: 23.39,
+                    lon: 121.30,
+                    phase: "P".into(),
+                    distance_km: 64.0,
+                    residual: Some(0.12),
+                    radius_km: 64.7,
+                }],
+                magnitude_stations: vec!["TW.YULB".into()],
+            })),
+        )
+        .expect("circles notice");
+        assert_eq!(circles["type"], "monitor_circles");
+        assert_eq!(circles["circles"]["event_id"], "20261213055907");
+        assert_eq!(
+            circles["circles"]["magnitude_stations"],
+            serde_json::json!(["TW.YULB"])
+        );
+        assert_eq!(circles["circles"]["circles"][0]["radius_km"], 64.7);
+        publish_notice(&shell, circles.clone());
+        assert_eq!(lock(&shell.monitor_circles_notice).as_ref(), Some(&circles));
+        shell.shutdown();
+    }
+
+    #[test]
+    fn saved_events_notice_is_retained_and_replayed() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let notice = notice_json(
+            &shell,
+            &EngineEvent::SavedEvents(SavedEventsView {
+                dir: "/tmp/events".into(),
+                items: vec![SavedEvent {
+                    path: "20261108T135000Z_a.json".into(),
+                    name: "20261108T135000Z_a".into(),
+                    time: Some(10.0),
+                    magnitude: None,
+                    mag_type: None,
+                    n_picks: 3,
+                    located: false,
+                }],
+            }),
+        )
+        .expect("saved events notice");
+        assert_eq!(notice["type"], "saved_events");
+        assert_eq!(notice["dir"], "/tmp/events");
+        assert_eq!(notice["items"][0]["path"], "20261108T135000Z_a.json");
+        assert_eq!(notice["items"][0]["n_picks"], 3);
+        assert!(notice["items"][0]["magnitude"].is_null());
+        assert_eq!(notice["items"][0]["located"], false);
+        publish_notice(&shell, notice.clone());
+        assert_eq!(lock(&shell.saved_notice).as_ref(), Some(&notice));
+        shell.shutdown();
+    }
+
+    #[test]
+    fn catalog_notice_is_type_catalog() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let notice = notice_json(
+            &shell,
+            &EngineEvent::Catalog(CatalogView {
+                state: "ready".into(),
+                items: vec![CatalogItem {
+                    id: "a".into(),
+                    time: 10.0,
+                    lat: 23.0,
+                    lon: 121.0,
+                    depth_km: None,
+                    magnitude: None,
+                    mag_type: None,
+                    place: String::new(),
+                }],
+                fetched_at: None,
+                message: None,
+            }),
+        )
+        .expect("catalog notice");
+        assert_eq!(notice["type"], "catalog");
+        assert!(notice["catalog"]["items"][0]["depth_km"].is_null());
+        assert!(notice["catalog"]["items"][0]["magnitude"].is_null());
+        assert!(notice["catalog"]["items"][0]["mag_type"].is_null());
+        assert!(!notice.to_string().contains("NaN"));
+        shell.shutdown();
+    }
+
+    #[test]
+    fn event_notice_carries_the_read_head_rows() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let mut session = EventSession::default();
+        session.set_scope(Some(qn_engine::Scope {
+            t0: 100.0,
+            t1: 250.0,
+            channels: vec![
+                Nslc::new("TW", "NACB", "", "BHZ"),
+                Nslc::new("TW", "SSLB", "", "BHZ"),
+            ],
+        }));
+        session.mark_pending("picking");
+        session.set_progress("picking", 0, 2);
+        session.start_rows();
+        session.update_row("TW.NACB", RowUpdate::ReadTo(130.0));
+        session.update_row("TW.SSLB", RowUpdate::Failed("no data".into()));
+        let notice = notice_json(&shell, &EngineEvent::EventChanged(Box::new(session.view())))
+            .expect("event notice");
+        assert_eq!(notice["type"], "event");
+        assert_eq!(
+            notice["event"]["progress"]["rows"],
+            json!([
+                {"station": "TW.NACB", "state": "running", "t": 130.0, "error": null},
+                {"station": "TW.SSLB", "state": "failed", "t": null, "error": "no data"},
+            ])
+        );
+        assert_eq!(notice["event"]["auto_id"], Value::Null);
+        session.add_auto("20261108135028.15", Default::default());
+        let notice = notice_json(&shell, &EngineEvent::EventChanged(Box::new(session.view())))
+            .expect("event notice");
+        assert_eq!(notice["event"]["auto_id"], "20261108135028.15");
+        shell.shutdown();
+    }
+
+    /// The workspace half of `EventView` in `client.ts`: picks with ids and
+    /// their event, every event, the current id, the unassociated count.
+    #[test]
+    fn event_notice_carries_the_workspace() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let mut session = EventSession::default();
+        session.place(Nslc::new("TW", "NACB", "", "BHZ"), Phase::P, 100.0);
+        session.place(Nslc::new("TW", "SSLB", "", "BHZ"), Phase::S, 104.0);
+        session.unassociate_pick("p2");
+        let second = session.new_event();
+        let notice = notice_json(&shell, &EngineEvent::EventChanged(Box::new(session.view())))
+            .expect("event notice");
+        let event = &notice["event"];
+        assert_eq!(event["current_id"], second.as_str());
+        assert_eq!(event["unassociated"], 1);
+        assert_eq!(event["picks"], json!([]));
+        assert_eq!(
+            event["other_picks"][0],
+            json!({
+                "id": "p1",
+                "event_id": "e1",
+                "nslc": "TW.NACB..BHZ",
+                "phase": "P",
+                "time": 100.0,
+                "uncertainty": 0.05,
+                "weight": 0,
+                "polarity": "unknown",
+                "source": "Manual",
+                "method": "manual",
+                "probability": null,
+            })
+        );
+        assert_eq!(event["other_picks"][1]["event_id"], Value::Null);
+        assert_eq!(
+            event["events"],
+            json!([
+                {
+                    "id": "e1", "number": 1, "time": 100.0, "lat": null, "lon": null,
+                    "depth_km": null, "magnitude": null, "quality": null, "n_picks": 1,
+                    "n_stations": 1, "located": false, "origin_stale": false, "dirty": true,
+                    "edited": true, "unreliable": false, "reference": null, "auto_id": null, "path": null,
+                },
+                {
+                    "id": second, "number": 2, "time": null, "lat": null, "lon": null,
+                    "depth_km": null, "magnitude": null, "quality": null, "n_picks": 0,
+                    "n_stations": 0, "located": false, "origin_stale": false, "dirty": false,
+                    "edited": false, "unreliable": false, "reference": null, "auto_id": null, "path": null,
+                },
+            ])
+        );
+        assert!(event["rejected"].is_null() && event["associated"].is_null());
+        shell.shutdown();
+    }
+
+    #[test]
+    fn set_helicorder_parses() {
+        let spec: HelicorderSpec = serde_json::from_value(json!({
+            "id": "heli",
+            "nslc": {"net": "TW", "sta": "NACB", "loc": "", "cha": "BHZ"},
+            "line_s": 600.0,
+            "lines": 24,
+            "end": null,
+            "px_width": 800.0,
+            "display": {"utc_offset_secs": 28800}
+        }))
+        .unwrap();
+        assert_eq!(
+            spec,
+            HelicorderSpec {
+                id: "heli".into(),
+                nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+                line_s: 600.0,
+                lines: 24,
+                end: None,
+                px_width: 800.0,
+                display: DisplayOptions {
+                    utc_offset_secs: 28_800,
+                    ..DisplayOptions::default()
+                },
+                kind: RowKind::Wave,
+                spectro_window_s: None,
+            }
+        );
+        assert!(matches!(
+            EngineCommand::SetHelicorder(spec),
+            EngineCommand::SetHelicorder(_)
+        ));
+    }
+
+    #[test]
+    fn set_ntp_server_trims_and_rejects_empty_or_spaced_hosts() {
+        let smoke = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        assert!(smoke.set_ntp_server("").is_err());
+        assert!(smoke.set_ntp_server("   ").is_err());
+        assert!(smoke.set_ntp_server("time host").is_err());
+        assert!(smoke.set_ntp_server("  time host  ").is_err());
+        assert!(smoke.set_ntp_server("  ntp.example  ").is_ok());
+        assert_eq!(ntp_json(&smoke)["server"].as_str(), Some(""));
+        smoke.shutdown();
+
+        let first = NtpProbe::spawn();
+        let second = NtpProbe::spawn();
+        let handle = NetClock::spawn(first.addr.clone(), Duration::from_secs(3_600));
+        let clock = Arc::clone(&handle.clock);
+        let shell = shell_with(Mode::Normal, Some(handle));
+        assert_eq!(clock.status().server, first.addr);
+        assert!(shell.set_ntp_server("").is_err());
+        assert!(shell.set_ntp_server("\t").is_err());
+        assert!(shell.set_ntp_server("time host").is_err());
+        assert_eq!(clock.status().server, first.addr);
+        let spaced = format!("  {}  ", second.addr);
+        assert!(shell.set_ntp_server(&spaced).is_ok());
+        assert_eq!(clock.status().server, second.addr);
+        shell.shutdown();
+    }
+
+    #[test]
+    fn ntp_json_includes_the_server_in_use() {
+        let smoke = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        assert_eq!(
+            ntp_json(&smoke),
+            json!({"synced": false, "offset_s": 0.0, "server": ""})
+        );
+        smoke.shutdown();
+
+        let probe = NtpProbe::spawn();
+        let handle = NetClock::spawn(probe.addr.clone(), Duration::from_secs(3_600));
+        let clock = Arc::clone(&handle.clock);
+        let shell = shell_with(Mode::Normal, Some(handle));
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) && !clock.status().synced {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(clock.status().synced, "{:?}", clock.status());
+        let ntp = ntp_json(&shell);
+        assert_eq!(ntp["synced"].as_bool(), Some(true));
+        assert!(ntp["offset_s"].as_f64().is_some());
+        assert_eq!(ntp["server"].as_str(), Some(probe.addr.as_str()));
+        let mut keys: Vec<_> = ntp
+            .as_object()
+            .expect("ntp object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["offset_s", "server", "synced"]);
+        shell.shutdown();
+    }
+
+    fn next_item(rx: &mpsc::Receiver<OutputItem>) -> OutputItem {
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("output sink item")
+    }
+
+    #[test]
+    fn output_sink_receives_frames_notices_and_the_subscribe_replay() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        let status = json!({
+            "type": "status",
+            "source": "EarthScope",
+            "phase": "connected",
+            "detail": ""
+        });
+        let stats = json!({"type": "stats", "packets_per_s": 1.0});
+        publish_notice(&shell, status.clone());
+        publish_notice(&shell, stats.clone());
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stats));
+
+        shell.replay_frames();
+        replay_last_notice(&shell);
+        replay_status(&shell);
+        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == SMOKE_FRAME));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stats));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
+
+        replay_last_notice(&shell);
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
+        replay_status(&shell);
+        assert!(rx.try_recv().is_err(), "status was already the last notice");
+        shell.shutdown();
+    }
+
+    #[test]
+    fn the_engines_analyze_viewport_never_reaches_the_page() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        let meta = |viewport: &str| qn_engine::FrameMeta {
+            viewport: viewport.into(),
+            now: 0.0,
+            t0: 0.0,
+            t1: 1.0,
+            dt: 1.0,
+            k0: 0,
+            rows: Vec::new(),
+            ticks: Vec::new(),
+            helicorder: None,
+        };
+        let hidden = qn_engine::encode_frame(&meta(ANALYZE_VIEWPORT), &[]).expect("frame");
+        let shown = qn_engine::encode_frame(&meta("main"), &[]).expect("frame");
+        publish_frame(&shell, hidden.clone(), true);
+        publish_frame(&shell, shown.clone(), true);
+        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == shown));
+        assert!(
+            rx.try_recv().is_err(),
+            "the analyze frame was not forwarded"
+        );
+        assert_eq!(*lock(&shell.last_frame), shown);
+        assert_eq!(
+            lock(&shell.frames_by_id).get(ANALYZE_VIEWPORT),
+            Some(&hidden)
+        );
+        shell.shutdown();
+    }
+
+    #[test]
+    fn a_late_subscriber_gets_what_was_announced_before_it_attached() {
+        let shell = Shell::start(Mode::Smoke, None, None).expect("shell starts");
+        let stations = json!({"type": "stations", "stations": []});
+        let catalog = json!({"type": "catalog", "catalog": {"state": "ready"}});
+        let stats = json!({"type": "stats", "packets_per_s": 1.0});
+        publish_notice(&shell, stations.clone());
+        publish_notice(&shell, catalog.clone());
+        publish_notice(&shell, stats);
+
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        replay_retained(&shell);
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stations));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == catalog));
+        shell.shutdown();
+    }
+}

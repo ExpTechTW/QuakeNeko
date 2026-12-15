@@ -3,7 +3,7 @@
 //! One client at a time, on `127.0.0.1`. A text command is
 //! `{ "id", "cmd", "args" }` with the argument names `TauriEngine` uses.
 //! The reply is `{ "reply", "ok" }` or `{ "reply", "err" }`. Each notice is
-//! `{ "notice" }` around the value [`super::notice_json`] produced, and each
+//! `{ "notice" }` around the value [`crate::notice::notice_json`] produced, and each
 //! frame is a binary message of those exact bytes.
 
 use std::io::{self, ErrorKind, Write};
@@ -20,10 +20,9 @@ use serde_json::{Value, json};
 use tungstenite::protocol::WebSocket;
 use tungstenite::{Error, Message, accept};
 
-use super::{
-    Mode, OutputItem, OutputSink, Shell, replay_last_notice, replay_retained, replay_status,
-    spawn_forwarder,
-};
+use crate::modes::Mode;
+use crate::notice::{replay_last_notice, replay_retained, replay_status, spawn_forwarder};
+use crate::shell::{OutputItem, OutputSink, Shell};
 
 /// How often a blocked read returns so queued frames can be written.
 const POLL: Duration = Duration::from_millis(20);
@@ -310,7 +309,7 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             .map(|dir| Value::String(dir.display().to_string()))
             .unwrap_or(Value::Null)),
         "open_log_dir" => {
-            crate::open_log_dir()?;
+            crate::commands::logs::open_log_dir()?;
             Ok(Value::Null)
         }
         "open_log_window" => Err("open_log_window is only available in the desktop app".into()),
@@ -661,7 +660,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         match read_message(&mut socket) {
-            Message::Binary(bytes) => assert_eq!(&bytes[..], super::super::SMOKE_FRAME),
+            Message::Binary(bytes) => assert_eq!(&bytes[..], crate::modes::SMOKE_FRAME),
             other => panic!("expected the smoke frame, got {other}"),
         }
 
@@ -691,7 +690,7 @@ mod tests {
         assert!(value.get("ok").is_none());
 
         let notice = json!({"type": "problem", "message": "station metadata failed"});
-        super::super::publish_notice(&shell, notice.clone());
+        crate::notice::publish_notice(&shell, notice.clone());
         let value: Value = serde_json::from_str(&text_of(read_message(&mut socket))).unwrap();
         assert_eq!(value, json!({"notice": notice}));
 
