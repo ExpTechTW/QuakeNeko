@@ -22,10 +22,7 @@ import { alertRouter } from "@/engine/session.ts"
 import {
   inferSubscriptionsFromRows,
   readSavedSubscriptions,
-  readSources,
-  startupSourcesOf,
   writeSavedSubscriptions,
-  type DataSourceConfig,
 } from "@/engine/sources.ts"
 import {
   configureCommand,
@@ -148,31 +145,29 @@ export function losesEdits(
   )
 }
 
-const startedSources = new WeakSet<EngineClient>()
+/**
+ * Engines this webview sent its saved pins to. The engine connects the
+ * sources itself (docs/STATE.md P9); the pins (`qn.subscribed.v1`) stay
+ * page-driven until P10 and go out on the first `sources` notice, once the
+ * engine runs a source.
+ */
+const pinnedSubs = new WeakSet<EngineClient>()
 const migratedLegacySubs = new WeakSet<EngineClient>()
 
-/** Connects the persisted source list once per engine instance on startup. */
-function connectSourcesOnce(
-  engine: EngineClient,
-  sources: DataSourceConfig[]
-): Promise<void> {
-  if (startedSources.has(engine)) {
-    return Promise.resolve()
+/** Sends the saved pins once per engine. */
+function pinSavedSubscriptions(engine: EngineClient): void {
+  if (pinnedSubs.has(engine)) {
+    return
   }
-  startedSources.add(engine)
-  return engine
-    .connectSources(sources)
-    .then(() => {
-      const savedSubs = readSavedSubscriptions()
-      if (savedSubs && savedSubs.length > 0) {
-        return engine.subscribeChannels(savedSubs)
-      }
-      return undefined
-    })
-    .catch((error: unknown) => {
-      startedSources.delete(engine)
-      throw error
-    })
+  pinnedSubs.add(engine)
+  const saved = readSavedSubscriptions()
+  if (!saved || saved.length === 0) {
+    return
+  }
+  void engine.subscribeChannels(saved).catch((error: unknown) => {
+    pinnedSubs.delete(engine)
+    reportToEngine("error", `saved subscriptions: ${String(error)}`)
+  })
 }
 
 function browserStorage(): KeyValueStore | null {
@@ -457,6 +452,13 @@ export function WorkspaceProvider({
       if (
         mode === "live" &&
         notice.type === "sources" &&
+        notice.sources.length > 0
+      ) {
+        pinSavedSubscriptions(engine)
+      }
+      if (
+        mode === "live" &&
+        notice.type === "sources" &&
         !migratedLegacySubs.has(engine) &&
         readSavedSubscriptions() === null &&
         notice.sources.some((s) => (s.available_stations ?? 0) > 0)
@@ -490,16 +492,10 @@ export function WorkspaceProvider({
         if (cancelled || mode !== "live") {
           return
         }
-        const savedSources = readSources()
-        const startupSources = startupSourcesOf(savedSources)
-        if (startupSources.length > 0) {
-          void connectSourcesOnce(engine, startupSources).catch(
-            (error: unknown) =>
-              reportToEngine("error", `sources startup: ${String(error)}`)
-          )
-        }
-        // DESIGN.md "Auto monitor", Contract: configure at startup, then
-        // start when autostart is set. Once per engine.
+        // The engine connects the saved sources itself after the legacy
+        // import (docs/STATE.md P9). DESIGN.md "Auto monitor", Contract:
+        // configure at startup, then start when autostart is set. Once per
+        // engine.
         return startMonitorOnce(engine, monitorRef.current)
       })
       .catch((error: unknown) => {

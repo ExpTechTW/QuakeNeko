@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { expect, it } from "vitest"
 
 import {
+  BUILTIN_SOURCES,
   defaultConfigView,
   emptyEventView,
   MockEngine,
@@ -21,7 +22,6 @@ import {
   type WorkspaceEvent,
 } from "./client.ts"
 import { decodeFrame } from "./frame.ts"
-import { defaultSources } from "./sources.ts"
 
 it("replays frames and remembers the viewport", async () => {
   const engine = new MockEngine()
@@ -53,7 +53,7 @@ it("replays frames and remembers the viewport", async () => {
   const frame = decodeFrame(bytes)
   await engine.frameDrawn(frame)
   expect(engine.drawn).toHaveLength(1)
-  await engine.connectSources(defaultSources())
+  await engine.connectSources([...BUILTIN_SOURCES])
   expect(engine.connected).toBe(true)
   await engine.disconnect()
   expect(engine.connected).toBe(false)
@@ -989,4 +989,81 @@ it("MockEngine config() echoes each change as a notice with a new revision", asy
   })
   expect(late.at(-1)).toEqual(imported)
   expect(engine.configCommands).toHaveLength(11)
+})
+
+it("MockEngine runs the source commands as the engine does", async () => {
+  const engine = new MockEngine()
+  const local = {
+    ...BUILTIN_SOURCES[0]!,
+    id: "local",
+    name: "Local",
+    endpoint: "127.0.0.1:18000",
+    fdsn: "",
+    auto_connect: false,
+  }
+  // Nothing was applied yet: an edit does not wait for Apply.
+  let view = await engine.config({ type: "source_upsert", source: local })
+  expect(view.sources.map((s) => s.id)).toEqual([
+    "earthscope-tw",
+    "exptech-studio",
+    "local",
+  ])
+  expect(view.sources[2]?.streams).toEqual([])
+  expect(view.needs_apply).toBe(false)
+  expect(engine.connected).toBe(false)
+
+  // The import starts the sources with auto-connect, once.
+  const off = BUILTIN_SOURCES.map((s) => ({ ...s, enabled: false }))
+  view = await engine.config({
+    type: "import_legacy",
+    sections: [{ section: "sources", data: { sources: [...off, local] } }],
+  })
+  expect(engine.connected).toBe(false)
+  expect(view.needs_apply).toBe(false)
+  view = await engine.config({
+    type: "source_upsert",
+    source: { ...local, filter: "TW.*.*.BHZ" },
+  })
+  expect(view.needs_apply).toBe(true)
+  view = await engine.config({ type: "sources_apply" })
+  expect(view.needs_apply).toBe(false)
+  expect(engine.connected).toBe(true)
+  expect(engine.connectedSources.at(-1)?.map((s) => s.id)).toEqual(["local"])
+
+  // Connect and disconnect change no settings.
+  const revision = view.revision
+  view = await engine.config({ type: "source_disconnect", id: "local" })
+  expect(engine.connected).toBe(false)
+  view = await engine.config({ type: "source_connect", id: "local" })
+  expect(engine.connected).toBe(true)
+  await expect(
+    engine.config({ type: "source_connect", id: "earthscope-tw" })
+  ).rejects.toThrow("not an enabled source")
+  await engine.config({ type: "sources_disconnect_all" })
+  expect(engine.connected).toBe(false)
+  view = await engine.config({ type: "sources_connect_all" })
+  expect(engine.connected).toBe(true)
+  expect(view.revision).toBe(revision)
+
+  // Built-ins stay; others move and go.
+  await expect(
+    engine.config({ type: "source_remove", id: "exptech-studio" })
+  ).rejects.toThrow("built in")
+  view = await engine.config({
+    type: "source_move",
+    id: "local",
+    before: "earthscope-tw",
+  })
+  expect(view.sources.map((s) => s.id)).toEqual([
+    "local",
+    "earthscope-tw",
+    "exptech-studio",
+  ])
+  view = await engine.config({ type: "source_move", id: "local", before: null })
+  expect(view.sources.at(-1)?.id).toBe("local")
+  view = await engine.config({ type: "source_remove", id: "local" })
+  expect(view.sources.map((s) => s.id)).toEqual([
+    "earthscope-tw",
+    "exptech-studio",
+  ])
 })

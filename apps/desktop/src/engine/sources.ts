@@ -1,6 +1,8 @@
 /**
- * Configurable multi-source waveform definitions (SeedLink, FDSN Web Services,
- * Winston Wave Server, Earthworm WaveServerV) persisted in localStorage.
+ * Multi-source waveform definitions (SeedLink, FDSN Web Services, Winston
+ * Wave Server, Earthworm WaveServerV): the types, the presets and the
+ * helpers that edit a draft. The engine owns the configured list
+ * (`ConfigView.sources`, docs/STATE.md P9).
  */
 
 import { normalizeNslcKey } from "./nslc.ts"
@@ -70,53 +72,6 @@ export interface HistorySourceOption {
 
 export const SOURCES_STORAGE_KEY = "qn.sources.v1"
 export const SUBSCRIPTIONS_STORAGE_KEY = "qn.subscribed.v1"
-
-export const DEFAULT_TAIWAN_SOURCE: DataSourceConfig = {
-  id: "earthscope-tw",
-  name: "EarthScope",
-  protocol: "seedlink",
-  enabled: true,
-  auto_connect: true,
-  endpoint: "rtserve.earthscope.org:18000",
-  fdsn: "https://service.earthscope.org",
-  discover_taiwan: true,
-  filter: "TW.*.*.BH?, IU.TATO.00.BH?",
-  poll_secs: 10,
-  use_seedlink: true,
-  use_fdsn: true,
-}
-
-export const DEFAULT_EXPTECH_SOURCE: DataSourceConfig = {
-  id: "exptech-studio",
-  name: "ExpTech Studio",
-  protocol: "seedlink",
-  enabled: true,
-  auto_connect: true,
-  endpoint: "seedlink.exptech.dev:18000",
-  fdsn: "https://fdsn.exptech.dev",
-  discover_taiwan: false,
-  filter:
-    "ET.*.*.*, TW.*.*.BH?, IU.TATO.00.BH?, IU.MAJO.00.BH?, IU.GUMO.00.BH?, IU.INCN.00.BH?",
-  poll_secs: 10,
-  use_seedlink: true,
-  use_fdsn: true,
-}
-
-export const DEFAULT_SOURCES: readonly DataSourceConfig[] = [
-  DEFAULT_TAIWAN_SOURCE,
-  DEFAULT_EXPTECH_SOURCE,
-]
-
-const BUILTIN_SOURCE_IDS = new Set(DEFAULT_SOURCES.map((source) => source.id))
-
-/** Built-in default sources (EarthScope, ExpTech Studio) can be disabled but not deleted. */
-export function isBuiltinSource(source: Pick<DataSourceConfig, "id">): boolean {
-  return BUILTIN_SOURCE_IDS.has(source.id)
-}
-
-export function defaultSources(): DataSourceConfig[] {
-  return DEFAULT_SOURCES.map((source) => ({ ...source }))
-}
 
 export const SOURCE_PRESETS: readonly Omit<
   DataSourceConfig,
@@ -293,10 +248,10 @@ export function hasDualTransports(
  * Toggles SeedLink or FDSN on a dual-transport source without ever leaving both
  * off: turning off the last active transport flips to the other one.
  */
-export function toggleSourceTransport(
-  source: DataSourceConfig,
+export function toggleSourceTransport<T extends DataSourceConfig>(
+  source: T,
   target: "seedlink" | "fdsn"
-): DataSourceConfig {
+): T {
   if (!hasDualTransports(source)) {
     return source
   }
@@ -320,11 +275,11 @@ export function toggleSourceTransport(
  * Reorders `fromId` to the position of `toId` within the enabled subset,
  * preserving the relative positions of disabled sources.
  */
-export function reorderEnabledSources(
-  sources: readonly DataSourceConfig[],
+export function reorderEnabledSources<T extends DataSourceConfig>(
+  sources: readonly T[],
   fromId: string,
   toId: string
-): DataSourceConfig[] {
+): T[] {
   if (fromId === toId) {
     return [...sources]
   }
@@ -342,137 +297,13 @@ export function reorderEnabledSources(
   return sources.map((s) => (s.enabled ? nextEnabled[cursor++]! : s))
 }
 
-/**
- * Canonical signature of the active (enabled) sources and their priority order.
- * Changes to disabled sources or startup-only `auto_connect` flags do not alter
- * this signature, so they never falsely prompt "Apply & Reconnect".
- */
-export function activeSourcesSignature(
-  sources: readonly DataSourceConfig[]
-): string {
-  return JSON.stringify(
-    sources
-      .filter((s) => s.enabled)
-      .map((s) => ({
-        id: s.id,
-        protocol: s.protocol,
-        endpoint: s.endpoint,
-        fdsn: s.fdsn,
-        discover_taiwan: s.discover_taiwan,
-        filter: s.filter,
-        poll_secs: s.poll_secs,
-        use_seedlink: s.use_seedlink,
-        use_fdsn: s.use_fdsn,
-      }))
-  )
-}
-
-/** Returns only sources that are both enabled and marked for startup auto-connect. */
-export function startupSourcesOf(
-  sources: readonly DataSourceConfig[]
-): DataSourceConfig[] {
-  return sources.filter((source) => source.enabled && source.auto_connect)
-}
-
-/**
- * Guarantees both built-in default sources exist in the list (adopting an
- * existing manually-added entry with the same SeedLink endpoint so upgrades
- * never create duplicates).
- */
-export function ensureBuiltinSources(
-  list: DataSourceConfig[]
-): DataSourceConfig[] {
-  const out = list.map((item) => ({ ...item }))
-  for (const builtin of DEFAULT_SOURCES) {
-    if (out.some((item) => item.id === builtin.id)) {
-      continue
-    }
-    const targetEndpoint = builtin.endpoint.toLowerCase()
-    const matchIndex = out.findIndex(
-      (item) =>
-        !BUILTIN_SOURCE_IDS.has(item.id) &&
-        item.protocol === builtin.protocol &&
-        item.endpoint.toLowerCase() === targetEndpoint
-    )
-    if (matchIndex >= 0) {
-      out[matchIndex] = { ...out[matchIndex], id: builtin.id }
-    } else {
-      out.push({ ...builtin })
-    }
-  }
-  return out
-}
-
-export function readSources(
-  storage: Pick<Storage, "getItem"> | null = defaultStorage()
-): DataSourceConfig[] {
-  if (!storage) {
-    return defaultSources()
-  }
-  try {
-    const text = storage.getItem(SOURCES_STORAGE_KEY)
-    if (!text) {
-      return defaultSources()
-    }
-    const parsed: unknown = JSON.parse(text)
-    if (!Array.isArray(parsed)) {
-      return defaultSources()
-    }
-    const seen = new Set<string>()
-    const out: DataSourceConfig[] = []
-    for (let i = 0; i < parsed.length; i += 1) {
-      const item = parsed[i]
-      if (!item || typeof item !== "object") {
-        continue
-      }
-      const norm = normalizeSource(
-        item as Partial<DataSourceConfig>,
-        `src-${i + 1}`
-      )
-      if (!norm) {
-        continue
-      }
-      if (seen.has(norm.id)) {
-        norm.id = `${norm.id}-${i + 1}`
-      }
-      seen.add(norm.id)
-      out.push(norm)
-    }
-    return out.length > 0 ? ensureBuiltinSources(out) : defaultSources()
-  } catch {
-    return defaultSources()
-  }
-}
-
-export function writeSources(
-  sources: DataSourceConfig[],
-  storage: Pick<Storage, "setItem"> | null = defaultStorage()
-): void {
-  if (!storage) {
-    return
-  }
-  try {
-    storage.setItem(SOURCES_STORAGE_KEY, JSON.stringify(sources))
-  } catch {
-    // Ignore quota / private-mode storage errors.
-  }
-}
-
-/** True when the list is just the unmodified default Taiwan SeedLink source. */
-export function isDefaultSingleTaiwan(sources: DataSourceConfig[]): boolean {
-  if (sources.length !== 1) {
-    return false
-  }
-  const s = sources[0]
-  return (
-    s !== undefined &&
-    s.enabled &&
-    s.protocol === "seedlink" &&
-    s.endpoint === DEFAULT_TAIWAN_SOURCE.endpoint &&
-    s.fdsn === DEFAULT_TAIWAN_SOURCE.fdsn &&
-    s.discover_taiwan === DEFAULT_TAIWAN_SOURCE.discover_taiwan &&
-    s.filter === DEFAULT_TAIWAN_SOURCE.filter
-  )
+/** History's source when no configured source can be queried. */
+const EARTHSCOPE_HISTORY: HistorySourceOption = {
+  id: "earthscope-fdsn",
+  name: "EarthScope (FDSN)",
+  protocol: "fdsn",
+  endpoint: "https://service.earthscope.org",
+  filter: "TW.*.*.BH?, IU.TATO.00.BH?",
 }
 
 /**
@@ -481,7 +312,7 @@ export function isDefaultSingleTaiwan(sources: DataSourceConfig[]): boolean {
  * - SeedLink sources that have a paired `fdsn` base URL
  */
 export function historySourcesOf(
-  sources: DataSourceConfig[]
+  sources: readonly DataSourceConfig[]
 ): HistorySourceOption[] {
   const out: HistorySourceOption[] = []
   const seen = new Set<string>()
@@ -517,13 +348,7 @@ export function historySourcesOf(
     }
   }
   if (out.length === 0) {
-    out.push({
-      id: "earthscope-fdsn",
-      name: "EarthScope (FDSN)",
-      protocol: "fdsn",
-      endpoint: DEFAULT_TAIWAN_SOURCE.fdsn,
-      filter: DEFAULT_TAIWAN_SOURCE.filter,
-    })
+    out.push({ ...EARTHSCOPE_HISTORY })
   }
   return out
 }
@@ -536,7 +361,7 @@ export function historySourcesOf(
  * the station already tried. Duplicate endpoints keep the first.
  */
 export function historyFallbacksOf(
-  sources: DataSourceConfig[]
+  sources: readonly DataSourceConfig[]
 ): Pick<HistorySourceOption, "id" | "name" | "endpoint">[] {
   const out: Pick<HistorySourceOption, "id" | "name" | "endpoint">[] = []
   const seen = new Set<string>()

@@ -524,51 +524,7 @@ impl Actor {
     /// from secondary FDSN archives (e.g. EarthScope) when the primary relay only
     /// retains a short rolling window.
     pub(super) fn clients_for_nslcs(&self, nslcs: &[Nslc]) -> Vec<ArchiveClient> {
-        let mut matched: Vec<(String, ArchiveClient)> = Vec::new();
-        let mut fallback: Vec<(String, ArchiveClient)> = Vec::new();
-        let mut seen = BTreeSet::new();
-        for s in &self.sources {
-            let Some(client) = s.archive_client() else {
-                continue;
-            };
-            let endpoint_key = match &client {
-                ArchiveClient::Fdsn(_) => format!("fdsn:{}", s.config.fdsn.trim()),
-                ArchiveClient::WaveServer(_) => format!(
-                    "ws:{}",
-                    if s.config.endpoint.trim().is_empty() {
-                        s.config.fdsn.trim()
-                    } else {
-                        s.config.endpoint.trim()
-                    }
-                ),
-            };
-            let fdsn_only = s.config.is_fdsn_only();
-            let is_match = nslcs.iter().any(|nslc| {
-                let sid = nslc.station_id();
-                if fdsn_only {
-                    if !s.stations_pending && !s.stations.is_empty() {
-                        s.stations.iter().any(|st| st.id == sid)
-                    } else {
-                        let filter = StreamFilter::parse(&s.config.filter);
-                        filter.is_empty() || filter.matches(nslc)
-                    }
-                } else {
-                    s.subscribed.contains(nslc) || s.stations.iter().any(|st| st.id == sid)
-                }
-            });
-            if is_match {
-                matched.push((endpoint_key, client));
-            } else {
-                fallback.push((endpoint_key, client));
-            }
-        }
-        let mut out = Vec::with_capacity(matched.len() + fallback.len());
-        for (key, client) in matched.into_iter().chain(fallback) {
-            if seen.insert(key) {
-                out.push(client);
-            }
-        }
-        out
+        archive_clients(&self.sources, nslcs)
     }
 
     pub(super) fn aggregate_source_name(&self) -> Option<String> {
@@ -637,16 +593,148 @@ impl Actor {
     }
 
     pub(super) fn emit_all_status(&mut self) {
-        let views: Vec<SourceStatusView> = self
+        let mut views: Vec<SourceStatusView> = self
             .sources
             .iter()
             .map(|src| src.status_view(self.available_station_count_for_source(src)))
             .collect();
+        views.extend(
+            self.parked
+                .iter()
+                .filter(|p| !self.sources.iter().any(|s| s.config.id == p.id))
+                .cloned(),
+        );
         self.emit(EngineEvent::SourcesStatus(views));
         let (phase, detail) = self.aggregate_phase();
         self.phase = phase;
         if let Some(name) = self.aggregate_source_name() {
             self.emit_status(&name, detail);
         }
+    }
+}
+
+/// The endpoint an archive client of `config` talks to, for de-duplication:
+/// the FDSN base URL the client was built from, or the wave server's
+/// `host:port`. An FDSN source keeps its URL in `endpoint`, not in `fdsn`.
+fn archive_key(config: &DataSourceConfig, client: &ArchiveClient) -> String {
+    match client {
+        ArchiveClient::Fdsn(_) => format!("fdsn:{}", config.effective_fdsn().unwrap_or("")),
+        ArchiveClient::WaveServer(_) => {
+            format!("ws:{}", normalize_host_key(&config.effective_host()))
+        }
+    }
+}
+
+/// [`Actor::clients_for_nslcs`] over `sources`: the archive clients of the
+/// sources that serve `nslcs` first, then the others, one per endpoint.
+fn archive_clients(sources: &[ActiveSource], nslcs: &[Nslc]) -> Vec<ArchiveClient> {
+    let mut matched: Vec<(String, ArchiveClient)> = Vec::new();
+    let mut fallback: Vec<(String, ArchiveClient)> = Vec::new();
+    for s in sources {
+        let Some(client) = s.archive_client() else {
+            continue;
+        };
+        let endpoint_key = archive_key(&s.config, &client);
+        let fdsn_only = s.config.is_fdsn_only();
+        let is_match = nslcs.iter().any(|nslc| {
+            let sid = nslc.station_id();
+            if fdsn_only {
+                if !s.stations_pending && !s.stations.is_empty() {
+                    s.stations.iter().any(|st| st.id == sid)
+                } else {
+                    let filter = StreamFilter::parse(&s.config.filter);
+                    filter.is_empty() || filter.matches(nslc)
+                }
+            } else {
+                s.subscribed.contains(nslc) || s.stations.iter().any(|st| st.id == sid)
+            }
+        });
+        if is_match {
+            matched.push((endpoint_key, client));
+        } else {
+            fallback.push((endpoint_key, client));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(matched.len() + fallback.len());
+    for (key, client) in matched.into_iter().chain(fallback) {
+        if seen.insert(key) {
+            out.push(client);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fdsn_source(id: &str, endpoint: &str, streams: Vec<Nslc>) -> ActiveSource {
+        let config = DataSourceConfig {
+            id: id.into(),
+            name: id.into(),
+            protocol: SourceProtocol::Fdsn,
+            enabled: true,
+            auto_connect: true,
+            endpoint: endpoint.into(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: false,
+            use_fdsn: true,
+            streams: streams.clone(),
+        };
+        ActiveSource {
+            fdsn_client: config.effective_fdsn().map(FdsnClient::new),
+            config,
+            phase: LinkPhase::Connected,
+            detail: String::new(),
+            subscribed: streams,
+            discover_pending: false,
+            ws_client: None,
+            stations: Vec::new(),
+            stations_pending: false,
+            last_poll: None,
+            poll_in_flight: false,
+        }
+    }
+
+    fn urls(clients: &[ArchiveClient]) -> Vec<String> {
+        clients
+            .iter()
+            .map(|c| match c {
+                ArchiveClient::Fdsn(c) => c.base_url().to_string(),
+                ArchiveClient::WaveServer(_) => "wave server".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_fdsn_only_sources_stay_two_archive_clients() {
+        // FDSN sources keep their URL in `endpoint` and leave `fdsn` empty.
+        // Keyed by `fdsn`, the second one used to vanish.
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let first = fdsn_source("relay", "http://127.0.0.1:1/relay", vec![nacb.clone()]);
+        let second = fdsn_source("archive", "http://127.0.0.1:2/archive", Vec::new());
+        assert!(first.config.fdsn.is_empty() && second.config.fdsn.is_empty());
+        let clients = archive_clients(&[first, second], std::slice::from_ref(&nacb));
+        assert_eq!(
+            urls(&clients),
+            ["http://127.0.0.1:1/relay", "http://127.0.0.1:2/archive"]
+        );
+    }
+
+    #[test]
+    fn archive_clients_put_matching_sources_first_and_share_one_per_url() {
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let other = fdsn_source("other", "http://127.0.0.1:3/x", Vec::new());
+        let serving = fdsn_source("serving", "http://127.0.0.1:4/y", vec![nacb.clone()]);
+        let same_url = fdsn_source("again", "http://127.0.0.1:4/y", vec![nacb.clone()]);
+        let clients = archive_clients(&[other, serving, same_url], std::slice::from_ref(&nacb));
+        assert_eq!(
+            urls(&clients),
+            ["http://127.0.0.1:4/y", "http://127.0.0.1:3/x"]
+        );
     }
 }

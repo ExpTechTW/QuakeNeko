@@ -4,7 +4,7 @@ import type { KeyCombo } from "../state/keybindings.ts"
 import type { SpectroDbRange, SpectroPalette } from "../wave/spectro.ts"
 import type { Frame } from "./frame.ts"
 import { nslcKey, normLoc, stationKey, toNslc } from "./nslc.ts"
-import { defaultSources, historySourcesOf } from "./sources.ts"
+import { historySourcesOf } from "./sources.ts"
 import type {
   DataSourceConfig,
   HistorySourceOption,
@@ -781,7 +781,9 @@ export interface ConfigView {
 /**
  * `config_command{cmd}`. The reply is the new view; every window, the
  * caller included, also gets it as a `config` notice. Only the main window
- * may `set` the workspace. The source commands come later (docs/STATE.md P9).
+ * may `set` the workspace. The runtime source commands go to the live
+ * engine from any window and change no settings, except `sources_apply`,
+ * which records what it connected (docs/STATE.md P9).
  */
 export type ConfigCommand =
   | { type: "get"; include?: "workspace"[] }
@@ -799,8 +801,96 @@ export type ConfigCommand =
       spectro_db?: SpectroDbRange | null
       spectro_window_s?: number | null
     }
+  /** Adds a source, or replaces the one with the same id in its place. */
+  | { type: "source_upsert"; source: DataSourceConfig & { streams?: string[] } }
+  /** Refuses the built-ins (`builtin_ids`). */
+  | { type: "source_remove"; id: string }
+  /** Moves `id` before `before`; `null` moves it last. */
+  | { type: "source_move"; id: string; before: string | null }
+  /** Connects every enabled source with fresh stream lists; clears `needs_apply`. */
+  | { type: "sources_apply" }
+  /** Runtime only: the source as last applied (as saved when it is new). */
+  | { type: "source_connect"; id: string }
+  /** Runtime only: its status stays listed as `disconnected`. */
+  | { type: "source_disconnect"; id: string }
+  | { type: "sources_connect_all" }
+  | { type: "sources_disconnect_all" }
+  /** Fetches the source's station metadata again. */
+  | { type: "source_refresh_fdsn"; id: string }
   /** Empties the caches; the settings stay. */
   | { type: "clear_caches" }
+
+/**
+ * The built-in sources of a new store, as `defaults-v1.json`
+ * (`crates/qn-engine/tests/fixtures/settings`) holds them. The engine owns
+ * them; the MockEngine and tests use this copy.
+ */
+export const BUILTIN_SOURCES: readonly ConfigSource[] = [
+  {
+    id: "earthscope-tw",
+    name: "EarthScope",
+    protocol: "seedlink",
+    enabled: true,
+    auto_connect: true,
+    endpoint: "rtserve.earthscope.org:18000",
+    fdsn: "https://service.earthscope.org",
+    discover_taiwan: true,
+    filter: "TW.*.*.BH?, IU.TATO.00.BH?",
+    poll_secs: 10,
+    use_seedlink: true,
+    use_fdsn: true,
+    streams: [],
+  },
+  {
+    id: "exptech-studio",
+    name: "ExpTech Studio",
+    protocol: "seedlink",
+    enabled: true,
+    auto_connect: true,
+    endpoint: "seedlink.exptech.dev:18000",
+    fdsn: "https://fdsn.exptech.dev",
+    discover_taiwan: false,
+    filter:
+      "ET.*.*.*, TW.*.*.BH?, IU.TATO.00.BH?, IU.MAJO.00.BH?, IU.GUMO.00.BH?, IU.INCN.00.BH?",
+    poll_secs: 10,
+    use_seedlink: true,
+    use_fdsn: true,
+    streams: [],
+  },
+]
+
+/**
+ * What decides `needs_apply`: the enabled sources and their order, without
+ * names, `auto_connect` or streams (`qn_engine::sources::active_signature`).
+ */
+function activeSignature(sources: readonly DataSourceConfig[]): string {
+  return JSON.stringify(
+    sources
+      .filter((s) => s.enabled)
+      .map((s) => [
+        s.id,
+        s.protocol,
+        s.endpoint,
+        s.fdsn,
+        s.discover_taiwan,
+        s.filter,
+        s.poll_secs,
+        s.use_seedlink,
+        s.use_fdsn,
+      ])
+  )
+}
+
+/** `sources` with every built-in missing from it added at the end. */
+function withBuiltinSources(sources: readonly ConfigSource[]): ConfigSource[] {
+  const out = sources.map((s) => ({ ...s, streams: s.streams ?? [] }))
+  for (const builtin of BUILTIN_SOURCES) {
+    if (!out.some((s) => s.id === builtin.id)) {
+      out.push({ ...builtin, streams: [] })
+    }
+  }
+  return out
+}
 
 /** Sections the page imports once from localStorage. */
 const LEGACY_SECTIONS: readonly SectionName[] = [
@@ -834,7 +924,7 @@ const SET_SECTIONS: ReadonlySet<string> = new Set<SetSection>([
  * (`crates/qn-engine/tests/fixtures/settings`), nothing imported yet.
  */
 export function defaultConfigView(): ConfigView {
-  const sources = defaultSources().map((source) => ({
+  const sources = BUILTIN_SOURCES.map((source) => ({
     ...source,
     streams: [],
   }))
@@ -907,7 +997,7 @@ function withImported(
   switch (section) {
     case "sources": {
       const sources = Array.isArray(data.sources)
-        ? (data.sources as ConfigSource[])
+        ? withBuiltinSources(data.sources as ConfigSource[])
         : defaults.sources
       return { ...view, sources, history_sources: historySourcesOf(sources) }
     }
@@ -1754,6 +1844,7 @@ export class MockEngine implements EngineClient {
   readonly mseedImports: { paths: string[]; append: boolean }[] = []
   readonly configCommands: ConfigCommand[] = []
   rejectNtp = false
+  /** True while the mock runs at least one source. */
   connected = false
   quitRequested = false
   /** The mock event folder. Saving adds to it; tests may fill it directly. */
@@ -1766,6 +1857,10 @@ export class MockEngine implements EngineClient {
   /** The in-memory settings store behind `config()`. */
   private configView: ConfigView = defaultConfigView()
   private configWorkspace: Record<string, unknown> = {}
+  /** Ids of the sources the mock runs. */
+  private liveSources = new Set<string>()
+  /** `activeSignature` of the sources last applied; null before the first. */
+  private appliedSignature: string | null = null
   /**
    * Event-level fields of the workspace events, so a non-current event keeps
    * its origin, magnitudes and flags while another one is current. Filled from
@@ -1845,6 +1940,78 @@ export class MockEngine implements EngineClient {
           ])
         )
       }
+      case "source_upsert": {
+        const source: ConfigSource = {
+          ...cmd.source,
+          streams: cmd.source.streams ?? [],
+        }
+        if (source.id.trim() === "" || source.endpoint.trim() === "") {
+          return Promise.reject(new Error("invalid settings: source"))
+        }
+        const at = view.sources.findIndex((s) => s.id === source.id)
+        const sources =
+          at < 0
+            ? [...view.sources, source]
+            : view.sources.map((s, i) => (i === at ? source : s))
+        return Promise.resolve(this.commitSources(sources))
+      }
+      case "source_remove": {
+        if (view.builtin_ids.includes(cmd.id)) {
+          return Promise.reject(
+            new Error(`source "${cmd.id}" is built in and cannot be removed`)
+          )
+        }
+        if (!view.sources.some((s) => s.id === cmd.id)) {
+          return Promise.reject(new Error(`there is no source "${cmd.id}"`))
+        }
+        return Promise.resolve(
+          this.commitSources(view.sources.filter((s) => s.id !== cmd.id))
+        )
+      }
+      case "source_move": {
+        const moved = view.sources.find((s) => s.id === cmd.id)
+        if (!moved) {
+          return Promise.reject(new Error(`there is no source "${cmd.id}"`))
+        }
+        const rest = view.sources.filter((s) => s.id !== cmd.id)
+        const at =
+          cmd.before === null
+            ? -1
+            : rest.findIndex((s) => s.id === cmd.before)
+        const sources =
+          at < 0
+            ? [...rest, moved]
+            : [...rest.slice(0, at), moved, ...rest.slice(at)]
+        return Promise.resolve(this.commitSources(sources))
+      }
+      case "sources_apply": {
+        const enabled = view.sources.filter((s) => s.enabled)
+        this.connectedSources.push(enabled)
+        this.runSources(enabled.map((s) => s.id))
+        this.appliedSignature = activeSignature(view.sources)
+        return Promise.resolve(this.commitSources(view.sources))
+      }
+      case "source_connect": {
+        const source = view.sources.find((s) => s.id === cmd.id)
+        if (!source?.enabled) {
+          return Promise.reject(
+            new Error(`source "${cmd.id}" is not an enabled source`)
+          )
+        }
+        this.runSources([...this.liveSources, cmd.id])
+        return Promise.resolve(view)
+      }
+      case "source_disconnect":
+        this.runSources([...this.liveSources].filter((id) => id !== cmd.id))
+        return Promise.resolve(view)
+      case "sources_connect_all":
+        this.runSources(view.sources.filter((s) => s.enabled).map((s) => s.id))
+        return Promise.resolve(view)
+      case "sources_disconnect_all":
+        this.runSources([])
+        return Promise.resolve(view)
+      case "source_refresh_fdsn":
+        return Promise.resolve(view)
       case "import_legacy": {
         const imported: SectionName[] = []
         let next = view
@@ -1863,11 +2030,53 @@ export class MockEngine implements EngineClient {
           }
           imported.push(section)
         }
-        return Promise.resolve(
-          imported.length > 0 ? this.commitConfig(next, imported) : view
-        )
+        if (imported.length === 0) {
+          return Promise.resolve(view)
+        }
+        const committed = this.commitConfig(next, imported)
+        if (imported.includes("sources") && this.appliedSignature === null) {
+          // The engine's source startup (docs/STATE.md P9): it runs once,
+          // after the import, and records the sources as applied.
+          this.runSources(
+            committed.sources
+              .filter((s) => s.enabled && s.auto_connect)
+              .map((s) => s.id)
+          )
+          this.appliedSignature = activeSignature(committed.sources)
+        }
+        return Promise.resolve(committed)
       }
     }
+  }
+
+  /**
+   * Sends the current view as a `config` notice, retained for later
+   * subscribers, as the shell does for every window.
+   */
+  publishConfig(): void {
+    this.pushEvent({ type: "config", config: this.configView })
+  }
+
+  /** Stores `sources` and what derives from them, under a new revision. */
+  private commitSources(sources: ConfigSource[]): ConfigView {
+    const needsApply =
+      this.appliedSignature !== null &&
+      activeSignature(sources) !== this.appliedSignature
+    return this.commitConfig(
+      {
+        ...this.configView,
+        sources,
+        needs_apply: needsApply,
+        history_sources: historySourcesOf(sources),
+      },
+      ["sources"]
+    )
+  }
+
+  /** The mock runs exactly the sources `ids`. */
+  private runSources(ids: readonly string[]): void {
+    this.liveSources = new Set(ids)
+    this.connected = this.liveSources.size > 0
   }
 
   /** Store `next` under a new revision and echo it unless only the workspace changed. */
@@ -1898,7 +2107,7 @@ export class MockEngine implements EngineClient {
   }
 
   disconnect(): Promise<void> {
-    this.connected = false
+    this.runSources([])
     return Promise.resolve()
   }
 
@@ -2105,7 +2314,7 @@ export class MockEngine implements EngineClient {
     _refresh = false
   ): Promise<void> {
     this.connectedSources.push(sources)
-    this.connected = sources.some((s) => s.enabled)
+    this.runSources(sources.filter((s) => s.enabled).map((s) => s.id))
     return Promise.resolve()
   }
 

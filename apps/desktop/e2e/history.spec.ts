@@ -1,9 +1,11 @@
 import { expect, test, type Page } from "@playwright/test"
 
-import type { HistoryView, MockEngine } from "../src/engine/client.ts"
 import {
-  DEFAULT_EXPTECH_SOURCE,
-  DEFAULT_TAIWAN_SOURCE,
+  BUILTIN_SOURCES,
+  type HistoryView,
+  type MockEngine,
+} from "../src/engine/client.ts"
+import {
   SOURCES_STORAGE_KEY,
   type DataSourceConfig,
 } from "../src/engine/sources.ts"
@@ -18,6 +20,12 @@ import {
 // only true state. When a fetch finishes, every selected station that got no
 // samples, and every station loaded from another source, is reported next to
 // "歷史波形 · N 頻道", with station → source → reason in a popover.
+
+// The built-ins as the page used to save them in `qn.sources.v1`, which the
+// page imports into the engine once (docs/STATE.md P9).
+const [DEFAULT_TAIWAN_SOURCE, DEFAULT_EXPTECH_SOURCE] = BUILTIN_SOURCES.map(
+  ({ streams: _streams, ...source }): DataSourceConfig => source
+) as [DataSourceConfig, DataSourceConfig]
 
 const BACKUP: DataSourceConfig = {
   id: "backup",
@@ -137,6 +145,25 @@ test("a fetch names each source and passes the enabled FDSN sources as fallbacks
   page,
 }) => {
   await openHistory(page)
+  // The seeded `qn.sources.v1` reached the engine in the one-time import,
+  // and History reads the engine's list.
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window.__QN_ENGINE as MockEngine).configCommands.flatMap((cmd) =>
+          cmd.type === "import_legacy"
+            ? cmd.sections.flatMap((entry) =>
+                entry.section === "sources"
+                  ? ((entry.data.sources ?? []) as { id: string }[]).map(
+                      (source) => source.id
+                    )
+                  : []
+              )
+            : []
+        )
+      )
+    )
+    .toEqual(["exptech-studio", "earthscope-tw", "backup"])
   // The catalogue's "pick this time" hook sets the window (and opens the
   // station picker, closed again here).
   await page.evaluate(

@@ -34,11 +34,9 @@ import { stationId, stationNslcs } from "@/engine/nslc.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import {
   historyFallbacksOf,
-  historySourcesOf,
   protocolLabel,
-  readSources,
-  type DataSourceConfig,
   type HistorySourceOption,
+  type SourceStatusView,
 } from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
 import {
@@ -48,6 +46,12 @@ import {
 } from "@/shell/historyReport.ts"
 import { historyProgressDisplay } from "@/shell/job.ts"
 import { monitorActive } from "@/monitor/format.ts"
+import {
+  configActions,
+  useConfig,
+  useHistorySources,
+  useSourceRows,
+} from "@/state/config.ts"
 import { formatBinding, useKeybindings } from "@/state/keybindings.ts"
 import { isMac } from "@/state/keys.ts"
 import {
@@ -214,18 +218,19 @@ export function TopBar() {
   )
 }
 
-/** LED, source name(s) and link state; the menu controls each enabled source individually and opens source settings. */
+/**
+ * LED, source name(s) and link state; the menu controls each enabled source
+ * individually and opens source settings. It reads the engine's configured
+ * sources and their statuses, and sends source commands (docs/STATE.md P9).
+ */
 function SourceControl() {
   const { t } = useLocale()
   const actions = useActions()
-  const phase = useSessionSelector((state) => state.phase)
-  const source = useSessionSelector((state) => state.source)
-  const detail = useSessionSelector((state) => state.detail)
-  const sources = useSessionSelector((state) => state.sources)
   const engine = useEngine()
-  const [configured, setConfigured] = useState<DataSourceConfig[]>(() =>
-    readSources()
-  )
+  const { rows, status } = useSourceRows()
+  const phase = status?.phase ?? "starting"
+  const source = status?.source ?? ""
+  const detail = status?.detail ?? ""
   const up =
     phase === "connected" || phase === "connecting" || phase === "reconnecting"
   const failed = phase === "error"
@@ -236,70 +241,59 @@ function SourceControl() {
         ? phase
         : t(`source.${phase}`)
 
-  const liveById = new Map(sources.map((s) => [s.id, s]))
-  const enabledConfigured = configured.filter((s) => s.enabled)
-  const configuredIds = new Set(enabledConfigured.map((s) => s.id))
-  const menuRows = [
-    ...enabledConfigured.map((cfg) => ({
-      id: cfg.id,
-      name: cfg.name,
-      protocol:
-        cfg.protocol === "seedlink" &&
-        !cfg.use_seedlink &&
-        cfg.use_fdsn &&
-        cfg.fdsn.trim() !== ""
-          ? ("fdsn" as const)
-          : cfg.protocol,
-      cfg,
-      live: liveById.get(cfg.id),
-    })),
-    ...sources
-      .filter((s) => !configuredIds.has(s.id))
-      .map((live) => ({
-        id: live.id,
-        name: live.name,
-        protocol: live.protocol,
-        cfg: null as DataSourceConfig | null,
+  // The enabled configured sources, then sources the engine still runs
+  // that are not (or no longer) enabled in the settings.
+  const menuRows = rows.flatMap((row) => {
+    const live = row.status ?? undefined
+    const cfg = row.config?.enabled ? row.config : null
+    if (!cfg && !isRowActive(live)) {
+      return []
+    }
+    const protocol =
+      cfg &&
+      cfg.protocol === "seedlink" &&
+      !cfg.use_seedlink &&
+      cfg.use_fdsn &&
+      cfg.fdsn.trim() !== ""
+        ? ("fdsn" as const)
+        : (cfg?.protocol ?? live?.protocol ?? "seedlink")
+    return [
+      {
+        id: row.id,
+        name: cfg?.name ?? live?.name ?? row.id,
+        protocol,
+        cfg,
         live,
-      })),
-  ]
+      },
+    ]
+  })
 
-  function isRowActive(live?: (typeof sources)[number]): boolean {
+  function isRowActive(live?: SourceStatusView): boolean {
     return live !== undefined && live.phase !== "disconnected"
   }
 
-  function toggleOneSource(id: string, connect: boolean) {
-    const latest = readSources()
-    setConfigured(latest)
-    const activeIds = new Set(
-      sources.filter((s) => s.phase !== "disconnected").map((s) => s.id)
+  function command(name: string, run: Promise<unknown>) {
+    void run.catch((error: unknown) =>
+      reportToEngine("error", `${name}: ${String(error)}`)
     )
+  }
+
+  function toggleOneSource(id: string, connect: boolean) {
+    const config = configActions(engine)
     if (connect) {
-      activeIds.add(id)
+      command("source_connect", config.connectSource(id))
     } else {
-      activeIds.delete(id)
-    }
-    const next = latest.filter((s) => s.enabled && activeIds.has(s.id))
-    if (next.length === 0) {
-      void engine.disconnect().catch(() => undefined)
-    } else {
-      void engine.connectSources(next, false).catch(() => undefined)
+      command("source_disconnect", config.disconnectSource(id))
     }
   }
 
   const hasActive = menuRows.some((row) => isRowActive(row.live))
-  const hasDisconnected = enabledConfigured.some(
-    (cfg) => !isRowActive(liveById.get(cfg.id))
+  const hasDisconnected = menuRows.some(
+    (row) => row.cfg !== null && !isRowActive(row.live)
   )
 
   return (
-    <Menu.Root
-      onOpenChange={(open) => {
-        if (open) {
-          setConfigured(readSources())
-        }
-      }}
-    >
+    <Menu.Root>
       <Menu.Trigger
         data-ui="control"
         data-source-control
@@ -471,18 +465,12 @@ function SourceControl() {
               <Menu.Item
                 data-menu="connect"
                 className={MENU_ITEM}
-                onClick={() => {
-                  const latest = readSources()
-                  setConfigured(latest)
-                  const enabled = latest.filter((s) => s.enabled)
-                  if (enabled.length > 0) {
-                    void engine
-                      .connectSources(enabled, false)
-                      .catch(() => undefined)
-                  } else {
-                    actions.openModal({ kind: "settings", tab: "sources" })
-                  }
-                }}
+                onClick={() =>
+                  command(
+                    "sources_connect_all",
+                    configActions(engine).connectAllSources()
+                  )
+                }
               >
                 {menuRows.length > 1
                   ? t("sources.connect_all")
@@ -493,9 +481,12 @@ function SourceControl() {
               <Menu.Item
                 data-menu="disconnect"
                 className={MENU_ITEM}
-                onClick={() => {
-                  void engine.disconnect().catch(() => undefined)
-                }}
+                onClick={() =>
+                  command(
+                    "sources_disconnect_all",
+                    configActions(engine).disconnectAllSources()
+                  )
+                }
               >
                 {menuRows.length > 1
                   ? t("sources.disconnect_all")
@@ -1101,9 +1092,9 @@ function HistoryQueryBar({
   const engine = useEngine()
   const now = useEngineNow()
   const history = useSessionSelector((state) => state.history)
-  const [historySources, setHistorySources] = useState<HistorySourceOption[]>(
-    () => historySourcesOf(readSources())
-  )
+  // The engine's lists (decision C1); P13 moves the fallbacks into the engine.
+  const historySources = useHistorySources()
+  const configuredSources = useConfig((view) => view.sources)
   const [availableCatalogs, setAvailableCatalogs] = useState<
     Map<string, HistorySourceCatalog>
   >(() => new Map())
@@ -1315,7 +1306,7 @@ function HistoryQueryBar({
       void engine
         .fetchHistory(initialT0, initialT1, {
           targets: chosenTargets,
-          fallbacks: historyFallbacksOf(readSources()),
+          fallbacks: historyFallbacksOf(configuredSources),
         })
         .catch(() => {})
     } else {
@@ -1439,7 +1430,7 @@ function HistoryQueryBar({
     void engine
       .fetchHistory(t0, t1, {
         targets: chosenTargets,
-        fallbacks: historyFallbacksOf(readSources()),
+        fallbacks: historyFallbacksOf(configuredSources),
       })
       .catch(() => undefined)
   }
@@ -1461,15 +1452,6 @@ function HistoryQueryBar({
         open={pickerOpen}
         onOpenChange={(open) => {
           setPickerOpen(open)
-          if (open) {
-            const latest = historySourcesOf(readSources())
-            if (
-              latest.length !== historySources.length ||
-              latest.some((s, i) => s.id !== historySources[i]?.id)
-            ) {
-              setHistorySources(latest)
-            }
-          }
         }}
       >
         <Popover.Trigger
@@ -1565,8 +1547,6 @@ function HistoryQueryBar({
                   disabled={listProbing}
                   title={t("history.stations_refresh")}
                   onClick={() => {
-                    const latest = historySourcesOf(readSources())
-                    setHistorySources(latest)
                     setAvailableCatalogs(new Map())
                     setProbeRefreshToken((n) => n + 1)
                   }}

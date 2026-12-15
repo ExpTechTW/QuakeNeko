@@ -283,7 +283,9 @@ mod tests {
 
     use qn_core::Nslc;
     use qn_engine::config::ViewPart;
-    use qn_engine::{ClockSpec, ConfigCommand, ConfigStore, LinkPhase, MonitorSettings, Store};
+    use qn_engine::{
+        ClockSpec, ConfigCommand, ConfigStore, LegacySection, LinkPhase, MonitorSettings, Store,
+    };
     use qn_net::NetClock;
     use serde_json::{Value, json};
     use std::sync::mpsc;
@@ -522,12 +524,8 @@ mod tests {
 
         // A change from the manual window reaches both windows, and so does
         // one from main.
-        let view = run(
-            &hub.shared,
-            &label,
-            set("map", json!({"show_labels": false})),
-        )
-        .expect("set map");
+        let view =
+            run(&hub.live, &label, set("map", json!({"show_labels": false}))).expect("set map");
         assert!(!view.map.show_labels);
         for rx in [&main_rx, &file_rx] {
             let (config, _) = config_until(rx, view.revision);
@@ -535,7 +533,7 @@ mod tests {
             assert!(config.get("workspace").is_none(), "{config}");
         }
         let view = run(
-            &hub.shared,
+            &hub.live,
             "main",
             set("display", json!({"pick_display": "current"})),
         )
@@ -548,15 +546,15 @@ mod tests {
         // A workspace-only commit and emptying the caches send no notice;
         // the next settings change does.
         let workspace = run(
-            &hub.shared,
+            &hub.live,
             "main",
             set("workspace", json!({"live_span_s": 120})),
         )
         .expect("set workspace");
-        let cleared = run(&hub.shared, "main", ConfigCommand::ClearCaches).expect("clear caches");
+        let cleared = run(&hub.live, "main", ConfigCommand::ClearCaches).expect("clear caches");
         assert_eq!(cleared.revision, workspace.revision + 1);
         let view = run(
-            &hub.shared,
+            &hub.live,
             "main",
             ConfigCommand::ChannelPrefsSet {
                 nslc: "tw.nacb..bhz".into(),
@@ -586,8 +584,7 @@ mod tests {
         // The first view is retained before any page subscribes.
         assert_eq!(retained_revision(&hub.live), Some(first.revision));
 
-        let view =
-            run(&hub.shared, "main", set("map", json!({"base": "terrain"}))).expect("set map");
+        let view = run(&hub.live, "main", set("map", json!({"base": "terrain"}))).expect("set map");
         wait_for("the live shell to retain the new view", || {
             retained_revision(&hub.live) == Some(view.revision)
         });
@@ -666,16 +663,16 @@ mod tests {
         let patch = json!({"live_span_s": 120});
         let before = hub.shared.config.view().expect("view").revision;
         for caller in [label.as_str(), heli.as_str()] {
-            let err = run(&hub.shared, caller, set("workspace", patch.clone()))
+            let err = run(&hub.live, caller, set("workspace", patch.clone()))
                 .expect_err("only main writes the workspace");
             assert!(err.contains("main window"), "{err}");
         }
         assert_eq!(hub.shared.config.view().expect("view").revision, before);
 
-        let view = run(&hub.shared, "main", set("workspace", patch)).expect("main writes");
+        let view = run(&hub.live, "main", set("workspace", patch)).expect("main writes");
         assert_eq!(view.revision, before + 1);
         let got = run(
-            &hub.shared,
+            &hub.live,
             "main",
             ConfigCommand::Get {
                 include: vec![ViewPart::Workspace],
@@ -684,10 +681,9 @@ mod tests {
         .expect("get");
         assert_eq!(got.workspace.expect("workspace")["live_span_s"], json!(120));
 
-        // Other sections may be set from any window; the source commands
-        // come later (P9).
+        // Other sections may be set from any window.
         let view = run(
-            &hub.shared,
+            &hub.live,
             &label,
             set("stations", json!({"picker_mode": "list"})),
         )
@@ -696,8 +692,171 @@ mod tests {
             serde_json::to_value(&view.stations).expect("json")["picker_mode"],
             json!("list")
         );
-        let err = run(&hub.shared, "main", ConfigCommand::SourcesApply).expect_err("P9");
-        assert!(err.contains("sources_apply"), "{err}");
+        hub.shutdown_all();
+    }
+
+    /// The source status rows of the live shell's last `sources` notice.
+    fn source_phases(shell: &Shell) -> Vec<(String, String)> {
+        lock(&shell.sources_notice)
+            .as_ref()
+            .and_then(|notice| notice["sources"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|s| {
+                let text = |key: &str| s[key].as_str().unwrap_or_default().to_owned();
+                (text("id"), text("phase"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn source_commands_from_any_window_reach_the_live_engine() {
+        let live = Arc::new(shell_with(Mode::Normal, None));
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, None, None);
+        let (from, manual) = hub.create_manual_shell().expect("manual starts");
+
+        // The built-ins are switched off and point at a closed local port:
+        // nothing here leaves the machine.
+        let (fdsn, station_queries) = fdsn_stub();
+        let local = |id: &str, name: &str, enabled: bool, stream: &str| {
+            json!({
+                "id": id,
+                "name": name,
+                "protocol": "seedlink",
+                "enabled": enabled,
+                "auto_connect": enabled,
+                "endpoint": format!("127.0.0.1:{}", closed_port()),
+                "fdsn": if enabled { fdsn.clone() } else { String::new() },
+                "streams": [stream],
+            })
+        };
+        let mut sources = vec![
+            local(
+                qn_engine::sources::EARTHSCOPE_SOURCE_ID,
+                "off",
+                false,
+                "TW.A..HHZ",
+            ),
+            local(
+                qn_engine::sources::EXPTECH_SOURCE_ID,
+                "off",
+                false,
+                "TW.A..HHZ",
+            ),
+        ];
+        sources.push(local("p1", "P1 local", true, "TW.P1T..HHZ"));
+        let view = run(
+            &hub.live,
+            "main",
+            ConfigCommand::ImportLegacy {
+                sections: vec![LegacySection {
+                    section: "sources".into(),
+                    data: json!({ "sources": sources }),
+                }],
+            },
+        )
+        .expect("import");
+        for s in &view.sources {
+            assert!(
+                !s.enabled || s.endpoint.starts_with("127.0.0.1:"),
+                "{} reaches {}",
+                s.id,
+                s.endpoint
+            );
+        }
+        let p1 = vec![Nslc::parse("TW.P1T..HHZ").expect("code")];
+        let inspect = || hub.live.engine.inspect().expect("live inspect");
+
+        // Apply, from the manual window, connects the live engine and
+        // records the sources as applied.
+        let view = run(&hub.live, &from, ConfigCommand::SourcesApply).expect("apply");
+        assert!(!view.needs_apply);
+        assert_eq!(inspect().source, "P1 local");
+        assert_eq!(inspect().subscribed, p1);
+
+        // An edit is saved and waits for Apply; nothing reconnects.
+        let view = run(
+            &hub.live,
+            &from,
+            ConfigCommand::SourceUpsert {
+                source: local("p2", "P2 local", true, "TW.P2T..HHZ"),
+            },
+        )
+        .expect("upsert");
+        assert!(view.needs_apply);
+        assert_eq!(inspect().source, "P1 local");
+
+        // Per-source disconnect keeps the settings and a status row.
+        let view = run(
+            &hub.live,
+            &from,
+            ConfigCommand::SourceDisconnect { id: "p1".into() },
+        )
+        .expect("disconnect p1");
+        assert!(view.sources.iter().any(|s| s.id == "p1" && s.enabled));
+        assert_eq!(inspect().source, "");
+        wait_for("p1's disconnected row", || {
+            source_phases(&hub.live) == [("p1".to_owned(), "disconnected".to_owned())]
+        });
+
+        // Per-source connect: p1 as applied, p2 as saved.
+        run(
+            &hub.live,
+            &from,
+            ConfigCommand::SourceConnect { id: "p1".into() },
+        )
+        .expect("connect p1");
+        run(
+            &hub.live,
+            "main",
+            ConfigCommand::SourceConnect { id: "p2".into() },
+        )
+        .expect("connect p2");
+        assert_eq!(inspect().source, "P1 local +1");
+        let err = run(
+            &hub.live,
+            "main",
+            ConfigCommand::SourceConnect {
+                id: qn_engine::sources::EARTHSCOPE_SOURCE_ID.into(),
+            },
+        )
+        .expect_err("a disabled source");
+        assert!(err.contains("disabled"), "{err}");
+        let err = run(
+            &hub.live,
+            "main",
+            ConfigCommand::SourceConnect { id: "nope".into() },
+        )
+        .expect_err("an unknown source");
+        assert!(err.contains("no source"), "{err}");
+
+        // Refreshing p1's FDSN metadata queries the stub again.
+        wait_for("p1's station query", || {
+            station_queries.load(Ordering::SeqCst) >= 1
+        });
+        let before = station_queries.load(Ordering::SeqCst);
+        run(
+            &hub.live,
+            &from,
+            ConfigCommand::SourceRefreshFdsn { id: "p1".into() },
+        )
+        .expect("refresh");
+        wait_for("the refreshed station query", || {
+            station_queries.load(Ordering::SeqCst) > before
+        });
+
+        // Disconnect all, then connect all again.
+        run(&hub.live, &from, ConfigCommand::SourcesDisconnectAll).expect("disconnect all");
+        assert_eq!(inspect().phase, LinkPhase::Disconnected);
+        assert_eq!(inspect().source, "");
+        run(&hub.live, &from, ConfigCommand::SourcesConnectAll).expect("connect all");
+        assert_eq!(inspect().source, "P1 local +1");
+
+        // None of it reached the manual engine.
+        let untouched = manual.engine.inspect().expect("manual inspect");
+        assert_eq!(untouched.source, "");
+        assert!(untouched.subscribed.is_empty());
         hub.shutdown_all();
     }
 }

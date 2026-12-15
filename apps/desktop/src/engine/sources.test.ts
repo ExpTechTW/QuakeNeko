@@ -1,28 +1,23 @@
 import { describe, expect, it } from "vitest"
 
+import { BUILTIN_SOURCES } from "./client.ts"
 import {
-  activeSourcesSignature,
   addSavedSubscriptions,
-  DEFAULT_EXPTECH_SOURCE,
-  DEFAULT_SOURCES,
-  DEFAULT_TAIWAN_SOURCE,
   historyFallbacksOf,
   historySourcesOf,
   inferSubscriptionsFromRows,
-  isBuiltinSource,
-  isDefaultSingleTaiwan,
   normalizeSource,
   readSavedSubscriptions,
-  readSources,
   removeSavedSubscriptions,
   reorderEnabledSources,
-  SOURCES_STORAGE_KEY,
-  startupSourcesOf,
   toggleSourceTransport,
   writeSavedSubscriptions,
-  writeSources,
   type DataSourceConfig,
 } from "./sources.ts"
+
+const [DEFAULT_TAIWAN_SOURCE, DEFAULT_EXPTECH_SOURCE] = BUILTIN_SOURCES.map(
+  ({ streams: _streams, ...source }): DataSourceConfig => source
+) as [DataSourceConfig, DataSourceConfig]
 
 function memStorage(initial: Record<string, string> = {}) {
   const map = new Map(Object.entries(initial))
@@ -37,106 +32,6 @@ function memStorage(initial: Record<string, string> = {}) {
 }
 
 describe("sources config", () => {
-  it("defaults to EarthScope Taiwan + ExpTech Studio when storage is missing or invalid", () => {
-    expect(readSources(null)).toEqual([...DEFAULT_SOURCES])
-    expect(readSources(memStorage({ [SOURCES_STORAGE_KEY]: "{" }))).toEqual([
-      DEFAULT_TAIWAN_SOURCE,
-      DEFAULT_EXPTECH_SOURCE,
-    ])
-    expect(isBuiltinSource(DEFAULT_TAIWAN_SOURCE)).toBe(true)
-    expect(isBuiltinSource(DEFAULT_EXPTECH_SOURCE)).toBe(true)
-    expect(isDefaultSingleTaiwan([DEFAULT_TAIWAN_SOURCE])).toBe(true)
-    expect(isDefaultSingleTaiwan(readSources(null))).toBe(false)
-  })
-
-  it("adopts existing ExpTech Studio without duplicating and preserves disabled state", () => {
-    const storage = memStorage()
-    writeSources(
-      [
-        { ...DEFAULT_TAIWAN_SOURCE, enabled: false },
-        normalizeSource(
-          {
-            id: "src-manual-exptech",
-            name: "ExpTech Studio",
-            protocol: "seedlink",
-            endpoint: "seedlink.exptech.dev:18000",
-            fdsn: "https://fdsn.exptech.dev",
-          },
-          "src-manual-exptech"
-        )!,
-      ],
-      storage
-    )
-    const back = readSources(storage)
-    expect(back).toHaveLength(2)
-    expect(back[0]?.id).toBe("earthscope-tw")
-    expect(back[0]?.enabled).toBe(false)
-    expect(back[0]?.auto_connect).toBe(true)
-    expect(back[1]?.id).toBe("exptech-studio")
-    expect(back[1]?.fdsn).toBe("https://fdsn.exptech.dev")
-    expect(isBuiltinSource(back[1]!)).toBe(true)
-  })
-
-  it("persists auto_connect and filters startup sources by enabled && auto_connect", () => {
-    const storage = memStorage()
-    writeSources(
-      [
-        { ...DEFAULT_TAIWAN_SOURCE, enabled: true, auto_connect: true },
-        { ...DEFAULT_EXPTECH_SOURCE, enabled: true, auto_connect: false },
-        normalizeSource(
-          {
-            id: "disabled-auto",
-            name: "Disabled",
-            protocol: "seedlink",
-            enabled: false,
-            auto_connect: true,
-            endpoint: "127.0.0.1:18000",
-          },
-          "disabled-auto"
-        )!,
-      ],
-      storage
-    )
-    const back = readSources(storage)
-    expect(back[1]?.auto_connect).toBe(false)
-    expect(startupSourcesOf(back).map((s) => s.id)).toEqual(["earthscope-tw"])
-  })
-
-  it("round-trips multiple protocols, preserves built-ins, and clamps poll interval", () => {
-    const storage = memStorage()
-    const list: DataSourceConfig[] = [
-      DEFAULT_TAIWAN_SOURCE,
-      DEFAULT_EXPTECH_SOURCE,
-      normalizeSource(
-        {
-          id: "geofon",
-          name: "GEOFON",
-          protocol: "seedlink",
-          endpoint: "geofon.gfz-potsdam.de:18000",
-          fdsn: "https://geofon.gfz-potsdam.de",
-          filter: "GE.*.*.BHZ",
-        },
-        "geofon"
-      )!,
-      normalizeSource(
-        {
-          id: "wws",
-          name: "Local WWS",
-          protocol: "winston",
-          endpoint: "127.0.0.1:16022",
-          poll_secs: 1,
-        },
-        "wws"
-      )!,
-    ]
-    writeSources(list, storage)
-    const back = readSources(storage)
-    expect(back).toHaveLength(4)
-    expect(back[3]?.poll_secs).toBe(3)
-    expect(isBuiltinSource(back[2]!)).toBe(false)
-    expect(isDefaultSingleTaiwan(back)).toBe(false)
-  })
-
   it("extracts historical query sources from FDSN, WaveServer, and paired SeedLink", () => {
     const list: DataSourceConfig[] = [
       DEFAULT_TAIWAN_SOURCE,
@@ -270,7 +165,7 @@ describe("sources config", () => {
     expect(bothAgain.use_fdsn).toBe(true)
   })
 
-  it("reorders enabled sources for FDSN priority and ignores disabled/auto_connect in active signature", () => {
+  it("reorders enabled sources for FDSN priority and keeps disabled ones in place", () => {
     const base: DataSourceConfig[] = [
       DEFAULT_TAIWAN_SOURCE,
       DEFAULT_EXPTECH_SOURCE,
@@ -295,19 +190,12 @@ describe("sources config", () => {
       "earthscope-tw",
       "disabled-one",
     ])
-    expect(activeSourcesSignature(reordered)).not.toBe(
-      activeSourcesSignature(base)
-    )
-
-    // Editing a disabled source or toggling auto_connect does not alter active signature.
-    const tweakedDisabled = base.map((s) =>
-      s.id === "disabled-one"
-        ? { ...s, name: "Renamed", endpoint: "127.0.0.1:18001" }
-        : { ...s, auto_connect: false }
-    )
-    expect(activeSourcesSignature(tweakedDisabled)).toBe(
-      activeSourcesSignature(base)
-    )
+    // An unknown id, or a disabled source, leaves the order as it is.
+    expect(
+      reorderEnabledSources(base, "disabled-one", "earthscope-tw").map(
+        (s) => s.id
+      )
+    ).toEqual(["earthscope-tw", "exptech-studio", "disabled-one"])
   })
 
   it("persists, removes, and infers live channel subscriptions from legacy rows", () => {

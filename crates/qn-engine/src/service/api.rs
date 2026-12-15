@@ -70,6 +70,13 @@ pub struct EngineConfig {
     /// desktop shell gives every engine the same one. `None` in engine tests
     /// that do not need it.
     pub shared: Option<Arc<SharedState>>,
+    /// Run the source startup (docs/STATE.md 3.4, step 6): once in the
+    /// engine's life, connect the configured startup sources of `shared`
+    /// (enabled and `auto_connect`) and record them as applied. It waits
+    /// until the page has imported the `sources` section, or this long.
+    /// `None` (the default) never runs it; neither does an offline engine
+    /// or one without `shared`. A source command sent before it cancels it.
+    pub source_startup: Option<Duration>,
 }
 
 impl Default for EngineConfig {
@@ -96,6 +103,7 @@ impl Default for EngineConfig {
             job_delay: Duration::ZERO,
             step_delay: Duration::ZERO,
             shared: None,
+            source_startup: None,
         }
     }
 }
@@ -118,6 +126,24 @@ pub enum EngineCommand {
     /// Re-apply baseline coordinates/names once the local global station catalog finishes loading.
     ApplyGlobalCatalog,
     Disconnect,
+    /// Connect every enabled source of the settings store (`shared`), with a
+    /// fresh `INFO STREAMS`, and record them as applied, so `needs_apply`
+    /// clears (the "Apply" of Settings → Sources, docs/STATE.md P9).
+    ApplySources,
+    /// Add one configured, enabled source to the running set. A source that
+    /// was applied connects as applied; one added since, as configured. The
+    /// settings do not change.
+    ConnectSource {
+        id: String,
+    },
+    /// Drop one source from the running set. Its status stays listed, with
+    /// phase `disconnected`. The settings do not change.
+    DisconnectSource {
+        id: String,
+    },
+    /// Add every configured, enabled source that is not running, as
+    /// [`EngineCommand::ConnectSource`] does.
+    ConnectAllSources,
     /// Add channels to the subscription and restart SeedLink, resuming sequences.
     Subscribe(Vec<Nslc>),
     /// Drop channels from the subscription and restart SeedLink.

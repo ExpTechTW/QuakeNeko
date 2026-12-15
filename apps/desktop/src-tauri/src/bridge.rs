@@ -510,8 +510,7 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
         "engine_info" => Ok(Value::String(shell.engine_info().to_owned())),
         // One client, which stands for the main window.
         "config_command" => {
-            let view =
-                crate::commands::config::run(&shell.shared, MAIN_WINDOW, argument(args, "cmd")?)?;
+            let view = crate::commands::config::run(shell, MAIN_WINDOW, argument(args, "cmd")?)?;
             serde_json::to_value(view).map_err(|err| err.to_string())
         }
         "inspect_channel" => {

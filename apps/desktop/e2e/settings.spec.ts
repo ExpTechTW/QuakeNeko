@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import type { MockEngine } from "../src/engine/client.ts"
+import type { ConfigCommand, MockEngine } from "../src/engine/client.ts"
 import { NTP_HOST_KEY } from "../src/engine/ntp.ts"
 import {
   assertShellLayout,
@@ -290,6 +290,99 @@ test("startup leaves NTP alone when nothing was saved", async ({ page }) => {
   await openShell(page)
   await expect.poll(() => displayOffset(page, "viewport")).toBe(28_800)
   expect(await ntpServers(page)).toEqual([])
+})
+
+/** The source commands the page sent, oldest first. */
+async function sourceCommands(page: Page): Promise<ConfigCommand[]> {
+  return page.evaluate(() =>
+    (window.__QN_ENGINE as MockEngine).configCommands.filter((cmd) =>
+      cmd.type.startsWith("source")
+    )
+  )
+}
+
+test("資料來源 shows the engine's sources; each change is a command and Apply clears the highlight", async ({
+  page,
+}) => {
+  // docs/STATE.md P9: the engine owns the list. A change is saved at once
+  // and waits for Apply, which the engine computes (needs_apply).
+  await openShell(page)
+  await openSettingsTab(page, "sources")
+  const pane = modal(page, "settings").locator("[data-sources-settings]")
+  const apply = pane.locator("[data-sources-apply]")
+  await expect(pane.locator("[data-source-row]")).toHaveCount(2)
+  await expect(pane.locator("[data-source-builtin]")).toHaveCount(2)
+  // Built-ins cannot be deleted; no button offers it.
+  await expect(pane.locator("[data-source-delete]")).toHaveCount(0)
+  await expect(apply).toHaveAttribute("data-needs-apply", "false")
+
+  await pane.locator("[data-source-toggle=exptech-studio]").click()
+  await expect(
+    pane.locator("[data-source-row=exptech-studio]")
+  ).toHaveAttribute("data-source-enabled", "false")
+  await expect(apply).toHaveAttribute("data-needs-apply", "true")
+  expect((await sourceCommands(page)).at(-1)).toMatchObject({
+    type: "source_upsert",
+    source: { id: "exptech-studio", enabled: false, streams: [] },
+  })
+
+  // A preset is a new, removable source.
+  await pane.locator('[data-source-preset="Local SeedLink"]').click()
+  const added = pane.locator('[data-source-row^="src-local-seedlink-"]')
+  await expect(added).toHaveCount(1)
+  await added.locator("[data-source-delete]").click()
+  await expect(added).toHaveCount(0)
+  const [upsert, remove] = (await sourceCommands(page)).slice(-2)
+  expect(upsert).toMatchObject({
+    type: "source_upsert",
+    source: { name: "Local SeedLink", endpoint: "127.0.0.1:18000" },
+  })
+  expect(remove).toMatchObject({ type: "source_remove" })
+
+  await apply.click()
+  await expect(apply).toHaveAttribute("data-needs-apply", "false")
+  expect((await sourceCommands(page)).at(-1)).toEqual({
+    type: "sources_apply",
+  })
+})
+
+test("資料來源 lists the sources imported from qn.sources.v1, with the built-ins kept", async ({
+  page,
+}) => {
+  await openShell(page, {
+    storage: {
+      "qn.sources.v1": JSON.stringify([
+        {
+          id: "earthscope-tw",
+          name: "EarthScope",
+          protocol: "seedlink",
+          enabled: false,
+          endpoint: "rtserve.earthscope.org:18000",
+        },
+        {
+          id: "my local",
+          name: "My local",
+          protocol: "seedlink",
+          enabled: true,
+          auto_connect: false,
+          endpoint: "127.0.0.1:18000",
+        },
+      ]),
+    },
+  })
+  await openSettingsTab(page, "sources")
+  const pane = modal(page, "settings").locator("[data-sources-settings]")
+  // The id became one the engine accepts; ExpTech was added back.
+  await expect(
+    pane.locator("[data-sources-enabled-section] [data-source-row]")
+  ).toHaveText([/My local/, /ExpTech Studio/])
+  await expect(
+    pane.locator("[data-sources-disabled-section] [data-source-row]")
+  ).toHaveText([/EarthScope/])
+  await expect(pane.locator("[data-source-row=my-local]")).toHaveCount(1)
+  await expect(
+    pane.locator("[data-source-auto-toggle=my-local]")
+  ).toHaveAttribute("aria-checked", "false")
 })
 
 // FIXME: ⚙ (and ⌘,) open Settings on 一般, whose ResponsesSettingsSection

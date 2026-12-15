@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use qn_core::{Nslc, Trace};
 use qn_engine::{
-    Coverage, DataSourceConfig, DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig,
-    EngineEvent, FetchLimits, HelicorderSpec, LinkPhase, ManualClock, RowKind, RowSpec,
-    SourceConfig, SourceProtocol, TimeWindow, ViewportSpec, VisibleWindow, decode_frame,
-    is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
+    ClockSpec, ConfigCommand, Coverage, DataSourceConfig, DisplayOptions, Engine, EngineClock,
+    EngineCommand, EngineConfig, EngineEvent, FetchLimits, HelicorderSpec, LegacySection,
+    LinkPhase, ManualClock, RowKind, RowSpec, SharedState, SourceConfig, SourceProtocol,
+    SourceStatusView, TimeWindow, ViewportSpec, VisibleWindow, decode_frame, is_taiwan_stream,
+    taiwan_bhz, taiwan_fallback_streams,
 };
 
 use common::{
@@ -2631,5 +2632,391 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T0
         got_vp_coords.is_some(),
         "StationsUpdated must resolve global-catalog coordinates for visible viewport stations"
     );
+    eng.shutdown();
+}
+
+// ------------------------------------------- sources owned by the settings
+
+/// A SeedLink source at `addr` streaming `stream` (no discovery), as the
+/// `sources` section holds it.
+fn configured_seedlink(
+    id: &str,
+    addr: &str,
+    stream: &Nslc,
+    enabled: bool,
+    auto_connect: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "name": id,
+        "protocol": "seedlink",
+        "enabled": enabled,
+        "auto_connect": auto_connect,
+        "endpoint": addr,
+        "fdsn": "",
+        "streams": [stream.to_string()],
+    })
+}
+
+/// The `sources` section: the built-ins, switched off and pointed at a
+/// closed local port so no test can reach them, then `sources`.
+fn sources_section(sources: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut list: Vec<serde_json::Value> = qn_engine::sources::BUILTIN_SOURCE_IDS
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "protocol": "seedlink",
+                "enabled": false,
+                "auto_connect": false,
+                "endpoint": "127.0.0.1:1",
+                "fdsn": "",
+            })
+        })
+        .collect();
+    list.extend(sources);
+    serde_json::json!({ "sources": list })
+}
+
+/// The page's one-time import of `qn.sources.v1`.
+fn import_sources(shared: &SharedState, sources: Vec<serde_json::Value>) -> Vec<String> {
+    let report = shared
+        .config
+        .import_legacy(vec![LegacySection {
+            section: "sources".into(),
+            data: sources_section(sources),
+        }])
+        .expect("import the sources");
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    report.imported
+}
+
+/// Refuses a store with an enabled source off this machine: the startup
+/// step would connect it.
+fn assert_local_sources(shared: &SharedState) {
+    for s in shared.config.view().expect("view").sources {
+        assert!(
+            !s.enabled || s.endpoint.starts_with("127.0.0.1:"),
+            "source {} would reach {}",
+            s.id,
+            s.endpoint
+        );
+    }
+}
+
+/// An engine on `shared` that runs the source startup, waiting up to
+/// `wait` for the page's import.
+fn startup_engine(shared: &Arc<SharedState>, wait: Duration) -> qn_engine::EngineHandle {
+    assert_local_sources(shared);
+    Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(shared)),
+            source_startup: Some(wait),
+            ..test_config()
+        },
+        clock(1_700_000_000.0),
+    )
+}
+
+/// The ids and phases of the next `sources` notice that `pred` accepts.
+fn next_statuses(
+    events: &Receiver<EngineEvent>,
+    what: &str,
+    mut pred: impl FnMut(&[SourceStatusView]) -> bool,
+) -> Vec<(String, String)> {
+    match recv_matching(
+        events,
+        Duration::from_secs(5),
+        |ev| matches!(ev, EngineEvent::SourcesStatus(list) if pred(list)),
+    ) {
+        Some(EngineEvent::SourcesStatus(list)) => {
+            list.into_iter().map(|s| (s.id, s.phase)).collect()
+        }
+        _ => panic!("no sources notice with {what}"),
+    }
+}
+
+fn ids(list: &[SourceStatusView]) -> Vec<&str> {
+    list.iter().map(|s| s.id.as_str()).collect()
+}
+
+fn upsert(shared: &SharedState, source: serde_json::Value) -> qn_engine::ConfigView {
+    shared
+        .config
+        .apply(ConfigCommand::SourceUpsert { source })
+        .expect("source_upsert")
+}
+
+#[test]
+fn startup_connects_auto_connect_sources_from_config() {
+    let a = Nslc::new("TW", "NACB", "", "BHZ");
+    let b = Nslc::new("TW", "YULB", "", "BHZ");
+    let auto = MockSeedlink::spawn(None, Vec::new());
+    let by_hand = MockSeedlink::spawn(None, Vec::new());
+    let off = MockSeedlink::spawn(None, Vec::new());
+    let configured = |auto: &MockSeedlink, by_hand: &MockSeedlink, off: &MockSeedlink| {
+        vec![
+            configured_seedlink("auto", &auto.addr, &a, true, true),
+            configured_seedlink("by-hand", &by_hand.addr, &b, true, false),
+            configured_seedlink("off", &off.addr, &b, false, true),
+        ]
+    };
+
+    // Imported in an earlier session: the engine connects at once, only the
+    // enabled source with auto-connect.
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_sources(&shared, configured(&auto, &by_hand, &off));
+    let eng = startup_engine(&shared, Duration::from_secs(60));
+    let events = eng.events();
+    let seen = next_statuses(&events, "the auto source", |l| ids(l) == ["auto"]);
+    assert_eq!(seen[0].0, "auto");
+    assert!(wait_until(Duration::from_secs(5), || !auto
+        .sessions()
+        .is_empty()));
+    assert_eq!(eng.inspect().unwrap().source, "auto");
+    assert_eq!(eng.inspect().unwrap().subscribed, vec![a.clone()]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(by_hand.sessions().is_empty(), "auto_connect is off");
+    assert!(off.sessions().is_empty(), "the source is disabled");
+
+    // The configured list was recorded as applied: nothing waits for Apply
+    // until the settings change.
+    assert!(!shared.config.view().unwrap().needs_apply);
+    let edited = upsert(
+        &shared,
+        configured_seedlink("off", &off.addr, &b, true, true),
+    );
+    assert!(edited.needs_apply, "an edit after startup waits for Apply");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(off.sessions().is_empty(), "an edit connected before Apply");
+    eng.shutdown();
+
+    // Not imported yet: the engine waits for the page's import. The store
+    // still holds the built-ins here, so this engine skips the local check;
+    // the import below replaces them long before the 60 s wait ends.
+    let auto = MockSeedlink::spawn(None, Vec::new());
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    let eng = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(&shared)),
+            source_startup: Some(Duration::from_secs(60)),
+            ..test_config()
+        },
+        clock(1_700_000_000.0),
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(auto.sessions().is_empty(), "connected before the import");
+    assert_eq!(eng.inspect().unwrap().source, "");
+    import_sources(&shared, configured(&auto, &by_hand, &off));
+    assert_local_sources(&shared);
+    assert!(wait_until(Duration::from_secs(5), || !auto
+        .sessions()
+        .is_empty()));
+    assert_eq!(eng.inspect().unwrap().source, "auto");
+    eng.shutdown();
+
+    // No import at all (an old page, or a store from a newer build): the
+    // stored sources are connected after the wait.
+    let auto = MockSeedlink::spawn(None, Vec::new());
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    for source in sources_section(configured(&auto, &by_hand, &off))["sources"]
+        .as_array()
+        .expect("list")
+    {
+        upsert(&shared, source.clone());
+    }
+    assert!(
+        shared
+            .config
+            .view()
+            .unwrap()
+            .legacy_pending
+            .contains(&"sources".to_string())
+    );
+    let eng = startup_engine(&shared, Duration::from_millis(300));
+    assert!(wait_until(Duration::from_secs(5), || !auto
+        .sessions()
+        .is_empty()));
+    assert_eq!(eng.inspect().unwrap().source, "auto");
+    assert!(by_hand.sessions().is_empty());
+    eng.shutdown();
+}
+
+#[test]
+fn startup_runs_once_per_engine() {
+    let a = Nslc::new("TW", "NACB", "", "BHZ");
+    let first = MockSeedlink::spawn(None, Vec::new());
+    let later = MockSeedlink::spawn(None, Vec::new());
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    let sources = vec![configured_seedlink("first", &first.addr, &a, true, true)];
+    import_sources(&shared, sources.clone());
+    let eng = startup_engine(&shared, Duration::ZERO);
+    assert!(wait_until(Duration::from_secs(5), || first
+        .sessions()
+        .len()
+        == 1));
+
+    // A page that loads again imports again and edits the settings: the
+    // import is ignored, and nothing connects or reconnects (docs/STATE.md D7).
+    let report = shared
+        .config
+        .import_legacy(vec![LegacySection {
+            section: "sources".into(),
+            data: sources_section(Vec::new()),
+        }])
+        .expect("second import");
+    assert_eq!(report.ignored, ["sources"]);
+    upsert(
+        &shared,
+        configured_seedlink("later", &later.addr, &a, true, true),
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(first.sessions().len(), 1, "the startup ran again");
+    assert!(later.sessions().is_empty(), "the startup ran again");
+    assert_eq!(eng.inspect().unwrap().source, "first");
+
+    // An offline engine on the same settings never runs it.
+    let offline = Engine::spawn(
+        EngineConfig {
+            shared: Some(Arc::clone(&shared)),
+            source_startup: Some(Duration::ZERO),
+            offline: true,
+            ..test_config()
+        },
+        clock(1_700_000_000.0),
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(offline.inspect().unwrap().source, "");
+    assert!(later.sessions().is_empty());
+    assert_eq!(first.sessions().len(), 1);
+    offline.shutdown();
+    eng.shutdown();
+}
+
+#[test]
+fn disconnect_one_keeps_config_and_status_entry() {
+    let a = Nslc::new("TW", "NACB", "", "BHZ");
+    let b = Nslc::new("TW", "YULB", "", "BHZ");
+    let sl_a = MockSeedlink::spawn(None, Vec::new());
+    let sl_b = MockSeedlink::spawn(None, Vec::new());
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_sources(
+        &shared,
+        vec![
+            configured_seedlink("a", &sl_a.addr, &a, true, true),
+            configured_seedlink("b", &sl_b.addr, &b, true, true),
+        ],
+    );
+    let before = shared.config.view().unwrap();
+    let eng = startup_engine(&shared, Duration::ZERO);
+    let events = eng.events();
+    next_statuses(&events, "both sources", |l| ids(l) == ["a", "b"]);
+    assert!(wait_until(Duration::from_secs(5), || {
+        sl_a.sessions().len() == 1 && sl_b.sessions().len() == 1
+    }));
+
+    eng.send(EngineCommand::DisconnectSource { id: "b".into() })
+        .unwrap();
+    let seen = next_statuses(&events, "b disconnected", |l| {
+        l.iter().any(|s| s.id == "b" && s.phase == "disconnected")
+    });
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].0, "a");
+    assert_ne!(seen[0].1, "disconnected");
+    assert_eq!(seen[1], ("b".to_string(), "disconnected".to_string()));
+    let now = eng.inspect().unwrap();
+    assert_eq!(now.source, "a");
+    assert_eq!(now.subscribed, vec![a.clone()]);
+
+    // The settings are unchanged, and nothing waits for Apply.
+    let after = shared.config.view().unwrap();
+    assert_eq!(after.sources, before.sources);
+    assert!(!after.needs_apply);
+    // `a` kept its connection.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(sl_a.sessions().len(), 1);
+
+    // Connecting it again replaces the entry with its live status.
+    eng.send(EngineCommand::ConnectSource { id: "b".into() })
+        .unwrap();
+    let seen = next_statuses(&events, "b back", |l| {
+        l.len() == 2 && l.iter().all(|s| s.phase != "disconnected")
+    });
+    assert_eq!(
+        seen.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(wait_until(Duration::from_secs(5), || sl_b.sessions().len() == 2));
+    assert_eq!(eng.inspect().unwrap().source, "a +1");
+
+    // Disconnecting the last one leaves both entries.
+    eng.send(EngineCommand::DisconnectSource { id: "a".into() })
+        .unwrap();
+    eng.send(EngineCommand::DisconnectSource { id: "b".into() })
+        .unwrap();
+    let seen = next_statuses(&events, "both disconnected", |l| {
+        l.len() == 2 && l.iter().all(|s| s.phase == "disconnected")
+    });
+    assert_eq!(seen.len(), 2);
+    assert_eq!(eng.inspect().unwrap().phase, LinkPhase::Disconnected);
+    assert_eq!(shared.config.view().unwrap().sources, before.sources);
+    eng.shutdown();
+}
+
+#[test]
+fn apply_connects_enabled_and_clears_needs_apply() {
+    let a = Nslc::new("TW", "NACB", "", "BHZ");
+    let b = Nslc::new("TW", "YULB", "", "BHZ");
+    let c = Nslc::new("TW", "SSLB", "", "BHZ");
+    let sl_a = MockSeedlink::spawn(None, Vec::new());
+    let sl_b = MockSeedlink::spawn(None, Vec::new());
+    let sl_c = MockSeedlink::spawn(None, Vec::new());
+    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    import_sources(
+        &shared,
+        vec![
+            configured_seedlink("a", &sl_a.addr, &a, true, true),
+            configured_seedlink("b", &sl_b.addr, &b, true, false),
+        ],
+    );
+    let eng = startup_engine(&shared, Duration::ZERO);
+    assert!(wait_until(Duration::from_secs(5), || sl_a.sessions().len() == 1));
+    assert_eq!(eng.inspect().unwrap().source, "a");
+    assert!(!shared.config.view().unwrap().needs_apply);
+
+    // A new source is saved, not connected.
+    let view = upsert(
+        &shared,
+        configured_seedlink("c", &sl_c.addr, &c, true, false),
+    );
+    assert!(view.needs_apply);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(sl_c.sessions().is_empty(), "an edit connected before Apply");
+
+    // Apply connects every enabled source, auto-connect or not, and the
+    // engine records them as applied.
+    eng.send(EngineCommand::ApplySources).unwrap();
+    assert!(!shared.config.view().unwrap().needs_apply);
+    let now = eng.inspect().unwrap();
+    assert_eq!(now.source, "a +2");
+    assert_eq!(now.subscribed, {
+        let mut all = vec![a.clone(), b.clone(), c.clone()];
+        all.sort();
+        all
+    });
+    assert!(wait_until(Duration::from_secs(5), || {
+        !sl_b.sessions().is_empty() && !sl_c.sessions().is_empty()
+    }));
+
+    // Disabling one and applying drops it from the running set.
+    upsert(
+        &shared,
+        configured_seedlink("b", &sl_b.addr, &b, false, false),
+    );
+    assert!(shared.config.view().unwrap().needs_apply);
+    eng.send(EngineCommand::ApplySources).unwrap();
+    assert!(!shared.config.view().unwrap().needs_apply);
+    assert_eq!(eng.inspect().unwrap().source, "a +1");
     eng.shutdown();
 }

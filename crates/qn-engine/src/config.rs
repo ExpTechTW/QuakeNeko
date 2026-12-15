@@ -2500,6 +2500,13 @@ impl ConfigStore {
         })
     }
 
+    /// True once the page has imported `section` from its `localStorage`
+    /// (docs/STATE.md 3.4). The live engine's startup steps wait for it.
+    pub fn legacy_imported(&self, section: &str) -> Result<bool, StoreError> {
+        self.store
+            .read(|conn| Ok(read_meta(conn, &format!("{LEGACY_META_PREFIX}{section}"))?.is_some()))
+    }
+
     /// Record the signature of the sources the live engine connected
     /// (`sources::active_signature`), so `needs_apply` clears.
     pub fn record_applied(&self, signature: &str) -> Result<ConfigView, StoreError> {

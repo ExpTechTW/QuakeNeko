@@ -15,58 +15,33 @@ import {
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
+import type { ConfigSource } from "@/engine/client.ts"
+import { reportToEngine } from "@/engine/report.ts"
 import {
-  activeSourcesSignature,
-  defaultSources,
   hasDualTransports,
-  isBuiltinSource,
   normalizeSource,
   protocolLabel,
-  readSources,
   reorderEnabledSources,
   SOURCE_PRESETS,
   SOURCE_PROTOCOLS,
   toggleSourceTransport,
-  writeSources,
   type DataSourceConfig,
   type SourceProtocol,
   type SourceTestResult,
 } from "@/engine/sources.ts"
 import { fill } from "@/i18n/index.ts"
-import {
-  useEngine,
-  useLocale,
-  useSessionSelector,
-} from "@/state/provider.tsx"
+import { configActions, useConfig, useSourceRows } from "@/state/config.ts"
+import { useEngine, useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
-
-let draftSeq = 1
-function nextId(prefix: string): string {
-  draftSeq += 1
-  return `src-${prefix}-${Math.round(performance.now()).toString(36)}-${draftSeq}`
-}
-
-function emptyDraft(protocol: SourceProtocol = "seedlink"): DataSourceConfig {
-  return {
-    id: nextId("custom"),
-    name: "",
-    protocol,
-    enabled: true,
-    auto_connect: true,
-    endpoint:
-      protocol === "fdsn"
-        ? "https://"
-        : protocol === "seedlink"
-          ? "127.0.0.1:18000"
-          : "127.0.0.1:16022",
-    fdsn: "",
-    discover_taiwan: false,
-    filter: "",
-    poll_secs: protocol === "fdsn" ? 15 : 10,
-    use_seedlink: protocol === "seedlink",
-    use_fdsn: protocol === "fdsn",
-  }
-}
+import {
+  dropMove,
+  emptyDraft,
+  enabledInOrder,
+  needsProbe,
+  presetSource,
+  probeKey,
+  savedSource,
+} from "./sourceDraft.ts"
 
 function phaseDot(phase?: string): string {
   switch (phase) {
@@ -86,21 +61,23 @@ function phaseDot(phase?: string): string {
  * Multi-source data configuration panel inside Settings → 資料來源:
  * supports concurrent SeedLink, FDSN Web Services, Winston Wave Server,
  * and Earthworm WaveServerV sources with live status, presets, and test.
+ * The engine owns the list (`ConfigView.sources`); each change here is a
+ * command, and only the edit dialog and a drag in progress are local.
  */
 export function SourcesSettingsSection() {
   const { t } = useLocale()
   const engine = useEngine()
-  const liveStatuses = useSessionSelector((state) => state.sources)
-  const [sources, setSources] = useState<DataSourceConfig[]>(() =>
-    readSources()
-  )
-  const [appliedSig, setAppliedSig] = useState<string>(() =>
-    activeSourcesSignature(sources)
-  )
+  const actions = configActions(engine)
+  const { rows } = useSourceRows()
+  const sources = useConfig((view) => view.sources)
+  const builtinIds = useConfig((view) => view.builtin_ids)
+  const needsApply = useConfig((view) => view.needs_apply)
   const [draggingId, setDraggingId] = useState<string | null>(null)
+  /** The enabled ids in the order of the drag in progress. */
+  const [dragOrder, setDragOrder] = useState<string[] | null>(null)
   const rowRefs = useRef(new Map<string, HTMLDivElement>())
-  const sourcesRef = useRef(sources)
-  sourcesRef.current = sources
+  const dragOrderRef = useRef(dragOrder)
+  dragOrderRef.current = dragOrder
   const [editing, setEditing] = useState<DataSourceConfig | null>(null)
   const [isNew, setIsNew] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -111,57 +88,39 @@ export function SourcesSettingsSection() {
   const [originalKey, setOriginalKey] = useState<string | null>(null)
   const [applying, setApplying] = useState(false)
 
-  const dirty = activeSourcesSignature(sources) !== appliedSig
+  const statusById = new Map(
+    rows.flatMap((row) => (row.status ? [[row.id, row.status] as const] : []))
+  )
+  const isBuiltin = (src: Pick<DataSourceConfig, "id">) =>
+    builtinIds.includes(src.id)
 
-  function probeKey(src: DataSourceConfig): string {
-    return [
-      src.protocol,
-      src.endpoint,
-      src.fdsn,
-      src.filter,
-      src.discover_taiwan ? "1" : "0",
-      src.use_seedlink ? "1" : "0",
-      src.use_fdsn ? "1" : "0",
-    ].join("|")
+  /** Saves one source; the engine echoes the new list. */
+  function save(source: ConfigSource): Promise<boolean> {
+    return actions.upsertSource(source).then(
+      () => true,
+      (error: unknown) => {
+        reportToEngine("error", `source_upsert: ${String(error)}`)
+        return false
+      }
+    )
   }
 
-  const statusById = new Map(liveStatuses.map((s) => [s.id, s]))
-
-  function updateList(next: DataSourceConfig[]) {
-    writeSources(next)
-    setSources(next)
+  function remove(id: string) {
+    void actions
+      .removeSource(id)
+      .catch((error: unknown) =>
+        reportToEngine("error", `source_remove: ${String(error)}`)
+      )
   }
 
-  function applyAndConnect(list: DataSourceConfig[]) {
-    writeSources(list)
-    setAppliedSig(activeSourcesSignature(list))
+  function apply() {
     setApplying(true)
-    const enabled = list.filter((s) => s.enabled)
-    const req =
-      enabled.length === 0
-        ? engine.disconnect()
-        : engine.connectSources(list, true)
-    void req
-      .catch(() => undefined)
+    void actions
+      .applySources()
+      .catch((error: unknown) =>
+        reportToEngine("error", `sources_apply: ${String(error)}`)
+      )
       .finally(() => setApplying(false))
-  }
-
-  function addPreset(preset: (typeof SOURCE_PRESETS)[number]) {
-    const slug = preset.name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "")
-    const id = nextId(slug || "preset")
-    const item: DataSourceConfig = {
-      ...preset,
-      id,
-      enabled: true,
-      auto_connect: true,
-      use_seedlink: preset.protocol === "seedlink",
-      use_fdsn: preset.protocol === "fdsn" || preset.fdsn.trim() !== "",
-    }
-    const next = [...sources, item]
-    updateList(next)
   }
 
   async function probeSource(norm: DataSourceConfig): Promise<SourceTestResult> {
@@ -190,25 +149,27 @@ export function SourcesSettingsSection() {
     if (!editing || testing || saving) {
       return
     }
-    const norm = normalizeSource(editing, editing.id)
+    const norm = savedSource(editing, sources)
     if (!norm) {
       return
     }
     const key = probeKey(norm)
-    const paramsChanged = isNew || originalKey !== key
-    const needsProbe = paramsChanged || norm.enabled
-    if (needsProbe && !(testResult?.ok && verifiedKey === key)) {
-      setSaving(true)
+    setSaving(true)
+    if (
+      needsProbe(norm, isNew, originalKey) &&
+      !(testResult?.ok && verifiedKey === key)
+    ) {
       const res = await probeSource(norm)
-      setSaving(false)
       if (!res.ok) {
+        setSaving(false)
         return
       }
     }
-    const next = isNew
-      ? [...sources, norm]
-      : sources.map((s) => (s.id === norm.id ? norm : s))
-    updateList(next)
+    const saved = await save(norm)
+    setSaving(false)
+    if (!saved) {
+      return
+    }
     setEditing(null)
     setTestResult(null)
     setVerifiedKey(null)
@@ -238,7 +199,7 @@ export function SourcesSettingsSection() {
     setRefreshingFdsn(true)
     setTestResult(null)
     try {
-      await engine.refreshSourceFdsn(editing.id)
+      await actions.refreshSourceFdsn(editing.id)
       setTestResult({
         ok: true,
         protocol: editing.protocol,
@@ -581,11 +542,11 @@ export function SourcesSettingsSection() {
     )
   }
 
-  const enabledSources = sources.filter((src) => src.enabled)
+  const enabledSources = enabledInOrder(sources, dragOrder)
   const disabledSources = sources.filter((src) => !src.enabled)
 
   function handleDragMove(dragId: string, clientY: number) {
-    const curEnabled = sourcesRef.current.filter((s) => s.enabled)
+    const curEnabled = enabledInOrder(sources, dragOrderRef.current)
     const fromIdx = curEnabled.findIndex((s) => s.id === dragId)
     if (fromIdx < 0) {
       return
@@ -605,15 +566,34 @@ export function SourcesSettingsSection() {
         (fromIdx < i && clientY > midY) ||
         (fromIdx > i && clientY < midY)
       ) {
-        const next = reorderEnabledSources(sourcesRef.current, dragId, target.id)
-        sourcesRef.current = next
-        updateList(next)
+        const next = reorderEnabledSources(curEnabled, dragId, target.id).map(
+          (s) => s.id
+        )
+        dragOrderRef.current = next
+        setDragOrder(next)
         break
       }
     }
   }
 
-  function renderEnabledRow(src: DataSourceConfig, rank: number) {
+  /** Ends a drag: the new order becomes one `source_move`. */
+  function finishDrag(dragId: string) {
+    const order = dragOrderRef.current
+    setDraggingId(null)
+    const move = order ? dropMove(sources, order, dragId) : null
+    if (!move) {
+      setDragOrder(null)
+      return
+    }
+    void actions
+      .moveSource(move.id, move.before)
+      .catch((error: unknown) =>
+        reportToEngine("error", `source_move: ${String(error)}`)
+      )
+      .finally(() => setDragOrder(null))
+  }
+
+  function renderEnabledRow(src: ConfigSource, rank: number) {
     const live = statusById.get(src.id)
     const dual = hasDualTransports(src)
     const isDragging = draggingId === src.id
@@ -657,9 +637,12 @@ export function SourcesSettingsSection() {
               if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                 e.currentTarget.releasePointerCapture(e.pointerId)
               }
-              setDraggingId(null)
+              finishDrag(src.id)
             }}
-            onPointerCancel={() => setDraggingId(null)}
+            onPointerCancel={() => {
+              setDraggingId(null)
+              setDragOrder(null)
+            }}
           >
             <GripVerticalIcon className="size-3.5" />
             <span className="font-mono text-[9px] tabular-nums">
@@ -676,12 +659,7 @@ export function SourcesSettingsSection() {
           aria-label={t("sources.disable")}
           title={t("sources.disable")}
           className="size-5 shrink-0 text-muted-foreground hover:border-accent/50 hover:text-accent"
-          onClick={() => {
-            const next = sources.map((s) =>
-              s.id === src.id ? { ...s, enabled: false } : s
-            )
-            updateList(next)
-          }}
+          onClick={() => void save({ ...src, enabled: false })}
         >
           <MinusIcon className="size-3" />
         </Button>
@@ -701,7 +679,7 @@ export function SourcesSettingsSection() {
                 {protocolLabel(src.protocol)}
               </span>
             ) : null}
-            {isBuiltinSource(src) ? (
+            {isBuiltin(src) ? (
               <span
                 data-source-builtin={src.id}
                 className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/70 bg-panel px-1 text-[10px] text-muted-foreground"
@@ -756,12 +734,9 @@ export function SourcesSettingsSection() {
                 tone="live"
                 dataSourceId={src.id}
                 dataAttrName="seedlink"
-                onClick={() => {
-                  const next = sources.map((s) =>
-                    s.id === src.id ? toggleSourceTransport(s, "seedlink") : s
-                  )
-                  updateList(next)
-                }}
+                onClick={() =>
+                  void save(toggleSourceTransport(src, "seedlink"))
+                }
               />
               <TransportToggleButton
                 label="FDSN"
@@ -769,12 +744,7 @@ export function SourcesSettingsSection() {
                 tone="accent"
                 dataSourceId={src.id}
                 dataAttrName="fdsn"
-                onClick={() => {
-                  const next = sources.map((s) =>
-                    s.id === src.id ? toggleSourceTransport(s, "fdsn") : s
-                  )
-                  updateList(next)
-                }}
+                onClick={() => void save(toggleSourceTransport(src, "fdsn"))}
               />
             </div>
           ) : null}
@@ -795,12 +765,7 @@ export function SourcesSettingsSection() {
           data-ui="control"
           data-source-auto-toggle={src.id}
           title={t("sources.auto_connect_hint")}
-          onClick={() => {
-            const next = sources.map((s) =>
-              s.id === src.id ? { ...s, auto_connect: !s.auto_connect } : s
-            )
-            updateList(next)
-          }}
+          onClick={() => void save({ ...src, auto_connect: !src.auto_connect })}
           className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[3px] px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-panel/80 hover:text-foreground"
         >
           <span>{t("sources.auto_connect")}</span>
@@ -839,7 +804,7 @@ export function SourcesSettingsSection() {
           >
             <PencilIcon className="size-3" />
           </Button>
-          {!isBuiltinSource(src) ? (
+          {!isBuiltin(src) ? (
             <Button
               data-ui="control"
               data-source-delete={src.id}
@@ -847,13 +812,7 @@ export function SourcesSettingsSection() {
               variant="ghost"
               aria-label={t("sources.delete")}
               className="text-muted-foreground hover:text-danger"
-              onClick={() => {
-                if (isBuiltinSource(src)) {
-                  return
-                }
-                const next = sources.filter((s) => s.id !== src.id)
-                updateList(next.length > 0 ? next : defaultSources())
-              }}
+              onClick={() => remove(src.id)}
             >
               <Trash2Icon className="size-3" />
             </Button>
@@ -863,7 +822,7 @@ export function SourcesSettingsSection() {
     )
   }
 
-  function renderDisabledRow(src: DataSourceConfig) {
+  function renderDisabledRow(src: ConfigSource) {
     return (
       <div
         key={src.id}
@@ -879,12 +838,7 @@ export function SourcesSettingsSection() {
           aria-label={t("sources.enable")}
           title={t("sources.enable")}
           className="size-5 shrink-0 border-live/60 bg-live/15 text-live hover:border-live hover:bg-live/25 hover:text-live"
-          onClick={() => {
-            const next = sources.map((s) =>
-              s.id === src.id ? { ...s, enabled: true } : s
-            )
-            updateList(next)
-          }}
+          onClick={() => void save({ ...src, enabled: true })}
         >
           <PlusIcon className="size-3" />
         </Button>
@@ -895,7 +849,7 @@ export function SourcesSettingsSection() {
             <span className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/60 px-1 font-mono text-[10px] text-muted-foreground">
               {protocolLabel(src.protocol)}
             </span>
-            {isBuiltinSource(src) ? (
+            {isBuiltin(src) ? (
               <span
                 data-source-builtin={src.id}
                 className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/50 px-1 text-[10px] text-muted-foreground"
@@ -927,7 +881,7 @@ export function SourcesSettingsSection() {
           >
             <PencilIcon className="size-3" />
           </Button>
-          {!isBuiltinSource(src) ? (
+          {!isBuiltin(src) ? (
             <Button
               data-ui="control"
               data-source-delete={src.id}
@@ -935,13 +889,7 @@ export function SourcesSettingsSection() {
               variant="ghost"
               aria-label={t("sources.delete")}
               className="text-muted-foreground hover:text-danger"
-              onClick={() => {
-                if (isBuiltinSource(src)) {
-                  return
-                }
-                const next = sources.filter((s) => s.id !== src.id)
-                updateList(next.length > 0 ? next : defaultSources())
-              }}
+              onClick={() => remove(src.id)}
             >
               <Trash2Icon className="size-3" />
             </Button>
@@ -1020,7 +968,7 @@ export function SourcesSettingsSection() {
               size="xs"
               variant="outline"
               className="h-6 gap-1 px-1.5 text-[11px]"
-              onClick={() => addPreset(preset)}
+              onClick={() => void save(presetSource(preset))}
             >
               <PlusIcon className="size-2.5" />
               <span>{preset.name}</span>
@@ -1038,11 +986,12 @@ export function SourcesSettingsSection() {
         <Button
           data-ui="control"
           data-sources-apply
+          data-needs-apply={needsApply}
           size="xs"
-          variant={dirty ? "default" : "outline"}
+          variant={needsApply ? "default" : "outline"}
           disabled={applying}
           className="gap-1"
-          onClick={() => applyAndConnect(sources)}
+          onClick={apply}
         >
           {applying ? (
             <Spinner className="size-3" />

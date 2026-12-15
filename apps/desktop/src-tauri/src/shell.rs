@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use qn_engine::{
-    Engine, EngineCommand, EngineConfig, EngineHandle, SharedState, SourceConfig, decode_frame,
+    Engine, EngineCommand, EngineConfig, EngineHandle, SOURCE_STARTUP_TIMEOUT, SharedState,
+    SourceConfig, decode_frame,
 };
 use serde_json::Value;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -87,6 +89,14 @@ impl OutputSink {
     }
 }
 
+/// When the engine connects the saved sources (docs/STATE.md P9): only the
+/// desktop app's live engine does, after the page's legacy import or
+/// [`SOURCE_STARTUP_TIMEOUT`]. Manual windows are offline, the smoke check
+/// stays offline, and the other headless checks connect their own feed.
+fn source_startup(mode: Mode) -> Option<Duration> {
+    (mode == Mode::Normal).then_some(SOURCE_STARTUP_TIMEOUT)
+}
+
 impl Shell {
     /// Start one engine on the shared clock. Every shell of the process gets
     /// the same `shared` (docs/STATE.md D14: manual windows used to run on
@@ -104,6 +114,7 @@ impl Shell {
             offline: mode == Mode::Manual,
             auto_build_tables3d: !matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck),
             shared: Some(Arc::clone(&shared)),
+            source_startup: source_startup(mode),
             ..EngineConfig::default()
         };
         if matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck) {
@@ -115,11 +126,9 @@ impl Shell {
             config.catalog_url = Some(url);
         }
         let engine = Engine::spawn(config, clock);
-        // Headless CLI modes have no frontend to supply saved source configs,
-        // so connect the default Taiwan feed immediately. In `Mode::Normal`
-        // (desktop UI), the frontend calls `connect_sources` once on mount
-        // with the user's persisted sources, avoiding a duplicate SeedLink
-        // connection / `INFO STREAMS` round-trip at startup.
+        // Headless CLI modes connect the default Taiwan feed immediately. In
+        // `Mode::Normal` (desktop UI) the engine connects the saved sources
+        // itself, once the page has imported them (see `source_startup`).
         if matches!(mode, Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck) {
             engine
                 .send(EngineCommand::Connect(SourceConfig::taiwan()))
@@ -265,5 +274,24 @@ impl Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_desktop_live_engine_connects_the_saved_sources() {
+        assert_eq!(source_startup(Mode::Normal), Some(SOURCE_STARTUP_TIMEOUT));
+        for mode in [
+            Mode::Manual,
+            Mode::Smoke,
+            Mode::Realcheck(5),
+            Mode::Record,
+            Mode::Eventcheck,
+        ] {
+            assert_eq!(source_startup(mode), None, "{mode:?}");
+        }
     }
 }

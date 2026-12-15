@@ -11,7 +11,11 @@ import {
   type SectionName,
   type SetSection,
 } from "@/engine/client.ts"
-import type { HistorySourceOption, SourceStatusView } from "@/engine/sources.ts"
+import type {
+  DataSourceConfig,
+  HistorySourceOption,
+  SourceStatusView,
+} from "@/engine/sources.ts"
 import type { SpectroDbRange } from "@/wave/spectro.ts"
 import type { NoticeHub } from "./hub.ts"
 import type { KeyValueStore } from "./workspace.ts"
@@ -337,6 +341,21 @@ export interface ConfigActions {
     sections: { section: SectionName; data: Record<string, unknown> }[]
   ): Promise<ConfigView>
   clearCaches(): Promise<ConfigView>
+  /** Saves a source; it connects at the next Apply. */
+  upsertSource(
+    source: DataSourceConfig & { streams?: string[] }
+  ): Promise<ConfigView>
+  removeSource(id: string): Promise<ConfigView>
+  /** Moves `id` before `before`; `null` moves it last. */
+  moveSource(id: string, before: string | null): Promise<ConfigView>
+  /** Connects every enabled source; clears `needs_apply`. */
+  applySources(): Promise<ConfigView>
+  /** The live engine's sources; the settings stay. */
+  connectSource(id: string): Promise<ConfigView>
+  disconnectSource(id: string): Promise<ConfigView>
+  connectAllSources(): Promise<ConfigView>
+  disconnectAllSources(): Promise<ConfigView>
+  refreshSourceFdsn(id: string): Promise<ConfigView>
 }
 
 export function configActions(
@@ -355,5 +374,14 @@ export function configActions(
       run({ type: "channel_prefs_set", nslc, ...prefs }),
     importLegacy: (sections) => run({ type: "import_legacy", sections }),
     clearCaches: () => run({ type: "clear_caches" }),
+    upsertSource: (source) => run({ type: "source_upsert", source }),
+    removeSource: (id) => run({ type: "source_remove", id }),
+    moveSource: (id, before) => run({ type: "source_move", id, before }),
+    applySources: () => run({ type: "sources_apply" }),
+    connectSource: (id) => run({ type: "source_connect", id }),
+    disconnectSource: (id) => run({ type: "source_disconnect", id }),
+    connectAllSources: () => run({ type: "sources_connect_all" }),
+    disconnectAllSources: () => run({ type: "sources_disconnect_all" }),
+    refreshSourceFdsn: (id) => run({ type: "source_refresh_fdsn", id }),
   }
 }

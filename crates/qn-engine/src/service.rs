@@ -27,6 +27,7 @@ mod monitor_glue;
 mod offline;
 mod report;
 mod seedlink_hosts;
+mod source_config;
 mod source_test;
 mod stations_meta;
 mod streams;
@@ -44,6 +45,7 @@ pub use self::clock::{EngineClock, ManualClock};
 pub use self::handle::{Engine, EngineHandle};
 pub use self::history_fetch::fetch_fdsn_responses_for_channels;
 pub use self::history_probe::{HistoryFetchTarget, HistorySourceCatalog, probe_history_region};
+pub use self::source_config::SOURCE_STARTUP_TIMEOUT;
 pub use self::source_test::test_source_connection;
 pub use self::streams::{
     AvailableServerStation, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
@@ -75,6 +77,7 @@ use crate::viewport::Viewports;
 use self::analysis::{ActiveJob, AnalysisJob, AnalysisResult};
 use self::catalog::CatalogState;
 use self::jobs::{ArchiveClient, Job, JobOut};
+use self::source_config::SourceStartup;
 
 /// The engine's own viewport over the scope. It loads data; nothing draws it.
 pub const SCOPE_VIEWPORT: &str = "analyze";
@@ -262,6 +265,15 @@ struct Actor {
     last_stats_now: Option<Epoch>,
     last_evict_now: Option<Epoch>,
     sources: Vec<ActiveSource>,
+    /// The configured list as the last startup or Apply connected it. A
+    /// source connected by hand later uses its form here, so edits that wait
+    /// for Apply do not reach the connection (docs/STATE.md D4).
+    applied_sources: Vec<DataSourceConfig>,
+    /// Statuses of sources disconnected one by one, phase `disconnected`,
+    /// listed after the running ones until the source runs again.
+    parked: Vec<SourceStatusView>,
+    /// The source startup, until it has run (docs/STATE.md P9).
+    source_startup: Option<SourceStartup>,
     /// Multiplexed SeedLink connections keyed by normalized `host:port`.
     host_links: BTreeMap<String, HostSeedLink>,
     /// Cancellation flag shared by in-flight SeedLink `INFO STREAMS` jobs of
@@ -358,6 +370,9 @@ impl Actor {
             last_stats_now: None,
             last_evict_now: None,
             sources: Vec::new(),
+            applied_sources: Vec::new(),
+            parked: Vec::new(),
+            source_startup: None,
             host_links: BTreeMap::new(),
             discover_cancel: Arc::new(AtomicBool::new(false)),
             generation: 0,
@@ -422,6 +437,7 @@ impl Actor {
         if !self.cfg.offline {
             self.monitor_startup();
         }
+        self.arm_source_startup();
         let mut next_tick = Instant::now();
         while !self.quit {
             while let Ok(msg) = cmd_rx.try_recv() {
@@ -607,12 +623,28 @@ impl Actor {
 
     fn on_command(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::Connect(src) => self.connect_sources(vec![src.into()], false),
-            EngineCommand::ConnectSources(list) => self.connect_sources(list, false),
-            EngineCommand::ReconnectSources(list) => self.connect_sources(list, true),
+            EngineCommand::Connect(src) => {
+                self.take_over_sources();
+                self.connect_sources(vec![src.into()], false);
+            }
+            EngineCommand::ConnectSources(list) => {
+                self.take_over_sources();
+                self.connect_sources(list, false);
+            }
+            EngineCommand::ReconnectSources(list) => {
+                self.take_over_sources();
+                self.connect_sources(list, true);
+            }
             EngineCommand::RefreshSourceFdsn(id) => self.refresh_source_fdsn(&id),
             EngineCommand::ApplyGlobalCatalog => self.rebuild_stations(),
-            EngineCommand::Disconnect => self.disconnect(),
+            EngineCommand::Disconnect => {
+                self.take_over_sources();
+                self.disconnect();
+            }
+            EngineCommand::ApplySources => self.apply_sources(),
+            EngineCommand::ConnectSource { id } => self.connect_source(&id),
+            EngineCommand::DisconnectSource { id } => self.disconnect_source(&id),
+            EngineCommand::ConnectAllSources => self.connect_all_sources(),
             EngineCommand::Subscribe(nslcs) => self.subscribe(nslcs),
             EngineCommand::Unsubscribe(nslcs) => self.unsubscribe(&nslcs),
             EngineCommand::SetVisible(windows) => {
@@ -846,6 +878,7 @@ impl Actor {
     }
 
     fn on_tick(&mut self) {
+        self.poll_source_startup();
         let now = self.effective_now();
         self.refresh_viewports(now);
         if self.has_archive_client() {
@@ -1053,6 +1086,7 @@ mod tests {
         source!("service/offline.rs"),
         source!("service/report.rs"),
         source!("service/seedlink_hosts.rs"),
+        source!("service/source_config.rs"),
         source!("service/source_test.rs"),
         source!("service/stations_meta.rs"),
         source!("service/streams.rs"),

@@ -397,6 +397,16 @@ test("the source control shows the link state, the error in danger, and its menu
     page.evaluate(
       () => (window.__QN_ENGINE as MockEngine | undefined)?.connected ?? null
     )
+  // The menu sends source commands to the engine (docs/STATE.md P9).
+  const lastSourceCommand = () =>
+    page.evaluate(
+      () =>
+        (window.__QN_ENGINE as MockEngine).configCommands
+          .filter((cmd) => cmd.type.startsWith("source"))
+          .at(-1) ?? null
+    )
+  // The engine connected the saved sources at startup, after the import.
+  await expect.poll(connected).toBe(true)
   await expect(led).toHaveAttribute("data-state", "live")
   await expect(state).toHaveText("已連線")
   await expect(state).not.toHaveClass(/text-danger/)
@@ -432,7 +442,14 @@ test("the source control shows the link state, the error in danger, and its menu
   await expect(menu.locator("[data-topbar-source=exptech-studio]")).toHaveText(
     /已中斷/
   )
+  await menu.locator("[data-topbar-source-action=exptech-studio]").click()
+  await expect
+    .poll(lastSourceCommand)
+    .toEqual({ type: "source_connect", id: "exptech-studio" })
   await menu.locator("[data-menu=connect]").click()
+  await expect
+    .poll(lastSourceCommand)
+    .toEqual({ type: "sources_connect_all" })
   await expect.poll(connected).toBe(true)
   await expect(page.getByRole("menu")).toHaveCount(0)
 
@@ -447,8 +464,32 @@ test("the source control shows the link state, the error in danger, and its menu
   await expect(state).toHaveText("已連線")
   await control.click()
   await expect(menu.locator("[data-menu=connect]")).toHaveCount(0)
+  await menu.locator("[data-topbar-source-action=earthscope-tw]").click()
+  await expect
+    .poll(lastSourceCommand)
+    .toEqual({ type: "source_disconnect", id: "earthscope-tw" })
   await menu.locator("[data-menu=disconnect]").click()
+  await expect
+    .poll(lastSourceCommand)
+    .toEqual({ type: "sources_disconnect_all" })
   await expect.poll(connected).toBe(false)
+
+  // A source disconnected on its own keeps a row; one that is no longer
+  // configured and not running has none.
+  await pushNotice(page, {
+    type: "sources",
+    sources: [
+      sourceStatus("earthscope-tw", "EarthScope", "disconnected"),
+      sourceStatus("gone", "Gone", "disconnected"),
+    ],
+  })
+  await control.click()
+  await expect(menu.locator("[data-topbar-source=earthscope-tw]")).toHaveText(
+    /已中斷/
+  )
+  await expect(menu.locator("[data-topbar-source=gone]")).toHaveCount(0)
+  await expect(menu.locator("[data-menu=disconnect]")).toHaveCount(0)
+  await expect(menu.locator("[data-menu=connect]")).toHaveCount(1)
 })
 
 test("⌘G opens the manual window's time picker; a date and time, a clock time and the range jumps move the waves", async ({
