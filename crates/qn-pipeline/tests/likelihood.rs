@@ -1511,7 +1511,7 @@ fn measure_pd_is_pd_one() {
     };
     let site = |ts: Option<f64>| PdSite {
         station: sid("AAA"),
-        instruments: vec![],
+        instruments: &[],
         r_km: 20.0,
         tp: p,
         ts,

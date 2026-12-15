@@ -120,6 +120,58 @@ fn match_score(a: &Event, b: &Event, cfg: &MonitorConfig) -> Option<Score> {
     })
 }
 
+/// Bounds over a cycle's solutions that rule out, without pairing them,
+/// the events no solution can match (final events pile up; most are long
+/// out of the window).
+#[derive(Clone, Copy, Debug)]
+struct Reach {
+    /// The earliest non-NaN pick time of any solution (∞ for none).
+    first_pick: Epoch,
+    /// The earliest non-NaN origin time of any solution (∞ for none).
+    first_origin: Epoch,
+}
+
+impl Reach {
+    fn of(solutions: &[Event]) -> Self {
+        Self {
+            first_pick: solutions
+                .iter()
+                .flat_map(|s| &s.picks)
+                .map(|p| p.time)
+                .fold(f64::INFINITY, f64::min),
+            first_origin: solutions
+                .iter()
+                .map(origin_time)
+                .fold(f64::INFINITY, f64::min),
+        }
+    }
+
+    /// Whether [`match_score`] is `None` for `e` against every solution.
+    /// Conservative: `false` says nothing.
+    ///
+    /// - No shared pick: [`same_pick`] needs `|p − q| ≤ dedupe_s`. A NaN
+    ///   time never passes. For the others, `p ≥ first_pick` and
+    ///   `q ≤ last_pick` (the latest non-NaN pick of `e`), and rounding is
+    ///   monotone, so `p − q ≥ first_pick − last_pick > dedupe_s` (when the
+    ///   bound is not NaN, `p − q` is not either: that takes `p` and `q` the
+    ///   same infinity, which leaves the bound −∞ or NaN). With no shared
+    ///   pick the share is 0, below a positive `match_share`.
+    /// - Not near: that needs both origins and `|ts − te| ≤ match_dt_s`. A
+    ///   missing or NaN `te` never passes, nor does a NaN `ts`; for the
+    ///   others `ts − te ≥ first_origin − te > match_dt_s` the same way.
+    fn excludes(&self, e: &Event, cfg: &MonitorConfig) -> bool {
+        let last_pick = e
+            .picks
+            .iter()
+            .map(|p| p.time)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let te = origin_time(e);
+        cfg.match_share > 0.0
+            && self.first_pick - last_pick > cfg.dedupe_s
+            && (te.is_nan() || self.first_origin - te > cfg.match_dt_s)
+    }
+}
+
 /// Whether two solutions are identical: the same picks (channel, phase,
 /// time) and the same origin (hypocentre, RMS, phase counts), bit for bit.
 fn same_solution(a: &Event, b: &Event) -> bool {
@@ -305,10 +357,19 @@ impl Tracker {
         self.suppressed
             .retain(|e| !before(origin_time(&e.event), horizon));
         let n_events = self.events.len();
+        // Only the events some solution may match ([`Reach::excludes`]).
+        let candidates: Vec<usize> = if solutions.is_empty() {
+            Vec::new()
+        } else {
+            let reach = Reach::of(&solutions);
+            (0..n_events)
+                .filter(|&j| !reach.excludes(&self.events[j].event, cfg))
+                .collect()
+        };
         let mut pairs: Vec<(Score, usize, usize)> = Vec::new();
         for (i, s) in solutions.iter().enumerate() {
-            for (j, e) in self.events.iter().enumerate() {
-                if let Some(score) = match_score(s, &e.event, cfg) {
+            for &j in &candidates {
+                if let Some(score) = match_score(s, &self.events[j].event, cfg) {
                     pairs.push((score, i, j));
                 }
             }
@@ -892,6 +953,101 @@ mod tests {
         let ch = tr.track(T + 45.0, vec![d], &c, &mut no_measure());
         assert_eq!(ch[0].event.id, format!("{id}-3"));
         assert_eq!(ch[0].event.event.id, format!("{id}-3"));
+    }
+
+    /// [`Reach::excludes`] rules an event out only when [`match_score`] is
+    /// `None` against every solution: random solutions and events with
+    /// times on, one ulp inside and one ulp outside the bounds, NaN and
+    /// infinite times, missing origins and odd configurations.
+    #[test]
+    fn reach_excludes_only_events_no_solution_matches() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const OFFSETS: [f64; 12] = [
+            0.0, 0.5, -0.5, 0.25, 5.0, -5.0, 4.75, 5.5, -5.5, 10.0, 100.0, -100.0,
+        ];
+        fn time(next: &mut dyn FnMut(usize) -> usize) -> f64 {
+            match next(16) {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                _ => {
+                    let t = T + OFFSETS[next(OFFSETS.len())];
+                    match next(3) {
+                        0 => t,
+                        1 => t.next_up(),
+                        _ => t.next_down(),
+                    }
+                }
+            }
+        }
+        fn event(next: &mut dyn FnMut(usize) -> usize) -> Event {
+            let mut e = solution(T, 23.5, 121.0, &[]);
+            e.picks = (0..next(4))
+                .map(|_| {
+                    let phase = if next(2) == 0 { Phase::P } else { Phase::S };
+                    pick(["A", "B"][next(2)], phase, time(next))
+                })
+                .collect();
+            if next(4) == 0 {
+                e.origin = None;
+            } else if let Some(o) = &mut e.origin {
+                o.hypo.time = time(next);
+                o.hypo.lat = [23.5, 23.6, 30.0, f64::NAN][next(4)];
+            }
+            e
+        }
+        let (mut excluded, mut matched) = (0, 0);
+        for _ in 0..20_000 {
+            let cfg = MonitorConfig {
+                dedupe_s: [0.5, 0.0, 5.0, f64::NAN, f64::INFINITY][next(5)],
+                match_dt_s: [5.0, 0.5, 0.0, f64::NAN, f64::INFINITY][next(5)],
+                match_share: [0.5, 1.0, 1e-300, 0.0, f64::NAN][next(5)],
+                match_km: [50.0, 0.0, f64::NAN, f64::INFINITY][next(4)],
+                ..cfg()
+            };
+            let solutions: Vec<Event> = (0..next(4)).map(|_| event(&mut next)).collect();
+            let reach = Reach::of(&solutions);
+            for _ in 0..3 {
+                let e = event(&mut next);
+                let any = solutions.iter().any(|s| match_score(s, &e, &cfg).is_some());
+                if reach.excludes(&e, &cfg) {
+                    excluded += 1;
+                    assert!(!any, "excluded a match: {e:?} {solutions:?} {cfg:?}");
+                }
+                matched += usize::from(any);
+            }
+        }
+        assert!(excluded > 5_000 && matched > 5_000, "{excluded} {matched}");
+    }
+
+    #[test]
+    fn reach_excludes_old_events_and_keeps_current_ones() {
+        let cfg = cfg();
+        let solutions = [
+            solution(T, 23.5, 121.0, &STA[..4]),
+            solution(T + 20.0, 23.6, 121.1, &STA[4..]),
+        ];
+        let reach = Reach::of(&solutions);
+        assert!(reach.excludes(&solution(T - 3600.0, 23.5, 121.0, &STA[..4]), &cfg));
+        // Its last pick (T + 4.7) is 0.3 s before the solutions' first
+        // (T + 5), within dedupe_s: kept, though its origin is 6 s early.
+        assert!(!reach.excludes(&solution(T - 6.0, 30.0, 130.0, &STA[..4]), &cfg));
+        assert!(!reach.excludes(&solution(T - 4.0, 30.0, 130.0, &[]), &cfg));
+        assert!(reach.excludes(&solution(T - 6.0, 30.0, 130.0, &[]), &cfg));
+        let mut no_origin = solution(T - 3600.0, 23.5, 121.0, &STA[..4]);
+        no_origin.origin = None;
+        assert!(reach.excludes(&no_origin, &cfg));
+        let share_zero = MonitorConfig {
+            match_share: 0.0,
+            ..cfg
+        };
+        assert!(!reach.excludes(&no_origin, &share_zero));
     }
 
     #[test]

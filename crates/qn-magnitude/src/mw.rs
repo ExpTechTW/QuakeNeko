@@ -20,11 +20,11 @@ use std::f64::consts::{LOG10_E, PI};
 
 /// One station's view of the event (gdms-eq `moment.Site`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct MwSite {
+pub struct MwSite<'a> {
     /// The station.
     pub station: StationId,
     /// Instruments in preference order.
-    pub instruments: Vec<Instrument3C>,
+    pub instruments: &'a [Instrument3C],
     /// Hypocentral distance, km.
     pub r_km: f64,
     /// P arrival.
@@ -161,43 +161,6 @@ pub struct StationFit {
     pub t_star: f64,
     /// Sum of squared log10 residuals.
     pub cost: f64,
-}
-
-/// gdms-eq `fitStation`: `log10 A = log10 Ω₀ − log10(1 + (f/fc)²) − π f t*
-/// log10 e` solved for Ω₀ and `0 ≤ t* ≤ 0.2` by linear least squares.
-pub fn fit_station(f: &[f64], a: &[f64], fc: f64) -> StationFit {
-    let n = f.len().min(a.len());
-    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
-    let mut xs = Vec::with_capacity(n);
-    let mut ys = Vec::with_capacity(n);
-    for i in 0..n {
-        let r = f[i] / fc;
-        let y = a[i].log10() + (1.0 + r * r).log10();
-        let x = -PI * f[i] * LOG10_E;
-        sx += x;
-        sy += y;
-        sxx += x * x;
-        sxy += x * y;
-        xs.push(x);
-        ys.push(y);
-    }
-    let nf = n as f64;
-    let mut b = (nf * sxy - sx * sy) / (nf * sxx - sx * sx);
-    if b.is_nan() || b < 0.0 {
-        b = 0.0;
-    }
-    b = b.min(0.2);
-    let a0 = (sy - b * sx) / nf;
-    let cost = xs
-        .iter()
-        .zip(&ys)
-        .map(|(x, y)| (y - a0 - b * x).powi(2))
-        .sum();
-    StationFit {
-        omega0: 10f64.powf(a0),
-        t_star: b,
-        cost,
-    }
 }
 
 /// The tail of gdms-eq `measure`: a shared corner on the grid
@@ -342,7 +305,7 @@ pub fn apply_large_event_correction(res: &mut MwResult, cfg: &MwConfig) {
 /// the noise window, as long, ends 0.5 s before P. `Err` carries gdms-eq's
 /// reason string.
 pub fn station_spectrum(
-    site: &MwSite,
+    site: &MwSite<'_>,
     instr: &Instrument3C,
     cfg: &MwConfig,
 ) -> Result<DisplacementSpectrum, String> {
@@ -367,7 +330,7 @@ pub fn station_spectrum(
         let c = c
             .as_ref()
             .ok_or_else(|| format!("wave: {}{name} missing", instr.band()))?;
-        cuts.push((cut(&c.trace, noise_from, sig_to), c.response.clone()));
+        cuts.push((cut(&c.trace, noise_from, sig_to), c.response.as_ref()));
     }
     if cuts
         .iter()
@@ -385,8 +348,9 @@ pub fn station_spectrum(
     if noise_to - noise_from < 2.0 {
         return Err("no noise window before P".into());
     }
-    let mut sig: Vec<Vec<f64>> = Vec::with_capacity(2);
-    let mut noi: Vec<Vec<f64>> = Vec::with_capacity(2);
+    // Each component in ground units, and its signal and noise windows.
+    let mut xs: Vec<Vec<f64>> = Vec::with_capacity(2);
+    let mut spans = Vec::with_capacity(2);
     let mut vel = false;
     let mut fs = 0.0;
     for (tr, resp) in &cuts {
@@ -401,18 +365,28 @@ pub fn station_spectrum(
             }
             x.push(v / resp.sensitivity);
         }
-        let window = |t0: Epoch, t1: Epoch| -> Vec<f64> {
+        let window = |t0: Epoch, t1: Epoch| -> std::ops::Range<usize> {
             let i0 = index_of(t0, tr.start, fs).max(0) as usize;
             let i1 = (index_of(t1, tr.start, fs).max(0) as usize).min(x.len());
-            if i0 < i1 { x[i0..i1].to_vec() } else { vec![] }
+            if i0 < i1 { i0..i1 } else { 0..0 }
         };
-        sig.push(window(sig_from, sig_to));
-        noi.push(window(noise_from, noise_to));
+        spans.push((window(sig_from, sig_to), window(noise_from, noise_to)));
+        xs.push(x);
     }
-    let (s_n, df) = amplitude_spectrum(&sig[0], fs);
-    let (s_e, _) = amplitude_spectrum(&sig[1], fs);
-    let (n_n, dfn) = amplitude_spectrum(&noi[0], fs);
-    let (n_e, _) = amplitude_spectrum(&noi[1], fs);
+    let sig: Vec<&[f64]> = xs
+        .iter()
+        .zip(&spans)
+        .map(|(x, s)| &x[s.0.clone()])
+        .collect();
+    let noi: Vec<&[f64]> = xs
+        .iter()
+        .zip(&spans)
+        .map(|(x, s)| &x[s.1.clone()])
+        .collect();
+    let (s_n, df) = amplitude_spectrum(sig[0], fs);
+    let (s_e, _) = amplitude_spectrum(sig[1], fs);
+    let (n_n, dfn) = amplitude_spectrum(noi[0], fs);
+    let (n_e, _) = amplitude_spectrum(noi[1], fs);
     // Stationary noise's amplitude spectrum grows as √T.
     let n_scale = (sig[0].len() as f64 / noi[0].len().max(1) as f64).sqrt();
     let n_len = n_n.len().min(n_e.len());
@@ -473,7 +447,7 @@ pub fn station_spectrum(
 /// gdms-eq `moment.Measure`: the first usable spectrum at each site within
 /// `max_r`; fewer than `min_stations` give no Mw; then [`fit_event`] with
 /// `cfg.beta_km_s()` and [`apply_large_event_correction`].
-pub fn measure_mw(sites: &[MwSite], cfg: &MwConfig) -> MwResult {
+pub fn measure_mw(sites: &[MwSite<'_>], cfg: &MwConfig) -> MwResult {
     let cfg = cfg.with_defaults();
     let mut specs = Vec::new();
     let mut skipped = Vec::new();
@@ -482,7 +456,7 @@ pub fn measure_mw(sites: &[MwSite], cfg: &MwConfig) -> MwResult {
             continue;
         }
         let mut why = Vec::new();
-        for inst in &s.instruments {
+        for inst in s.instruments {
             match station_spectrum(s, inst, &cfg) {
                 Err(reason) => why.push(format!("{}: {reason}", inst.id)),
                 Ok(sp) => {
@@ -519,21 +493,6 @@ mod tests {
             lf += 0.1;
         }
         (f, a)
-    }
-
-    #[test]
-    fn exact_brune_is_recovered() {
-        let (f, a) = brune(1e-5, 3.0, 0.02);
-        let ft = fit_station(&f, &a, 3.0);
-        assert!((ft.omega0 / 1e-5 - 1.0).abs() < 1e-9);
-        assert!((ft.t_star - 0.02).abs() < 1e-9);
-        assert!(ft.cost < 1e-20);
-        // t* is clamped.
-        let (f, a) = brune(1e-5, 3.0, 0.5);
-        assert_eq!(fit_station(&f, &a, 3.0).t_star, 0.2);
-        let up: Vec<f64> = f.iter().map(|x| x * 1e-6).collect();
-        assert_eq!(fit_station(&f, &up, 3.0).t_star, 0.0);
-        assert!(fit_station(&[], &[], 3.0).omega0.is_nan());
     }
 
     #[test]

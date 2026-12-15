@@ -18,18 +18,6 @@ pub fn cumulative_trapezoid(x: &[f64], dt: f64) -> Vec<f64> {
     out
 }
 
-/// Running sum times `dt`: `y[i] = Σ_{k≤i} x[k]·dt`, accumulated as gdms-eq's
-/// Pd integration does (`sum += v / fs`, here `v · dt`).
-pub fn cumulative_sum(x: &[f64], dt: f64) -> Vec<f64> {
-    let mut acc = 0.0;
-    x.iter()
-        .map(|&v| {
-            acc += v * dt;
-            acc
-        })
-        .collect()
-}
-
 /// Derivative by central differences inside and one-sided differences at the
 /// ends, as `numpy.gradient(x, dt)`. Fewer than two samples give zeros.
 pub fn differentiate(x: &[f64], dt: f64) -> Vec<f64> {
@@ -57,7 +45,6 @@ mod tests {
             cumulative_trapezoid(&x, 0.5),
             vec![0.0, 0.25, 1.0, 2.25, 4.0]
         );
-        assert_eq!(cumulative_sum(&x, 0.5), vec![0.0, 0.5, 1.5, 3.0, 5.0]);
         assert!(cumulative_trapezoid(&[], 1.0).is_empty());
         assert_eq!(cumulative_trapezoid(&[3.0], 1.0), vec![0.0]);
     }

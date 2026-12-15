@@ -16,7 +16,6 @@ use crate::response::{GroundMotion, cos_band};
 use crate::spectrum::{irfft, next_pow2, rfft};
 use crate::window::taper_seconds;
 use num_complex::Complex64;
-use qn_core::{Paz, ResponseUnits};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -134,58 +133,14 @@ pub fn wood_anderson_mm(
     Ok(out)
 }
 
-/// The Wood-Anderson instrument as poles and zeros for ground
-/// **displacement** in: two zeros at 0, poles `−hω₀ ± iω₀√(1−h²)`, A0 = 1
-/// (the response tends to 1 above the natural frequency), sensitivity =
-/// magnification (m of trace per m of ground), quoted at 10 Hz. Unlike
-/// [`wood_anderson_mm`] it has the conventional positive sign.
-pub fn wood_anderson_paz(wa: &WoodAnderson) -> Paz {
-    let w0 = 2.0 * PI / wa.period;
-    let h = wa.damping;
-    let re = -h * w0;
-    let im = w0 * (1.0 - h * h).max(0.0).sqrt();
-    let poles = if h < 1.0 {
-        vec![Complex64::new(re, im), Complex64::new(re, -im)]
-    } else {
-        let d = w0 * (h * h - 1.0).sqrt();
-        vec![Complex64::new(re + d, 0.0), Complex64::new(re - d, 0.0)]
-    };
-    Paz {
-        zeros: vec![Complex64::new(0.0, 0.0); 2],
-        poles,
-        normalization: 1.0,
-        normalization_freq: 10.0,
-        sensitivity: wa.gain,
-        sensitivity_freq: 10.0,
-        input_units: ResponseUnits::Displacement,
-        hertz: false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn paz_matches_the_response_magnitude() {
+    fn static_magnification_at_high_frequency() {
         let wa = WoodAnderson::default();
-        let paz = wood_anderson_paz(&wa);
-        for f in [0.1, 1.0, 1.25, 5.0, 20.0] {
-            let a = paz.response(f).norm();
-            let b = wa.response(f, GroundMotion::Displacement).norm();
-            assert!((a - b).abs() / b < 1e-12, "{f}");
-        }
-        // Static magnification at high frequency, ObsPy's paz_wa poles.
         assert!((wa.response(1e4, GroundMotion::Displacement).norm() - 2800.0).abs() < 1e-2);
-        assert!(
-            (paz.poles[0] - Complex64::new(-std::f64::consts::TAU, 4.71238898038469)).norm()
-                < 1e-12
-        );
-        let over = wood_anderson_paz(&WoodAnderson {
-            damping: 1.5,
-            ..wa.clone()
-        });
-        assert!(over.poles.iter().all(|p| p.im == 0.0 && p.re < 0.0));
     }
 
     #[test]

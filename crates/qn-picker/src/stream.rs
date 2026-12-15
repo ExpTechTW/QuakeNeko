@@ -32,7 +32,7 @@ use qn_core::{Epoch, Pick};
 
 use crate::error::Result;
 use crate::input::{Segment3, ThreeComponent, align, same_rate};
-use crate::phasenet::{Candidate, Horizontals, PhaseNet, Stacking};
+use crate::phasenet::{Candidate, Horizontals, PhaseNet, finish_stack, stack_into};
 use crate::trigger::{half_width_from, peak_of, runs_from};
 
 /// Each window's preprocessing starts this long before it, s.
@@ -421,16 +421,17 @@ impl PhaseNet {
             for comp in &prep {
                 input.extend_from_slice(&comp[off..off + w as usize]);
             }
-            let pred = self.infer(&input, 1)?;
             let wu = w as usize;
-            t.windows.insert(
-                k,
-                Window {
-                    g0,
-                    p: pred[..wu].to_vec(),
-                    s: pred[wu..2 * wu].to_vec(),
-                },
-            );
+            let mut win = Window {
+                g0,
+                p: Vec::new(),
+                s: Vec::new(),
+            };
+            self.infer_with(&input, 1, |_, pred| {
+                win.p = pred[..wu].to_vec();
+                win.s = pred[wu..2 * wu].to_vec();
+            })?;
+            t.windows.insert(k, win);
             out.windows += 1;
             on_progress(t.time_of(g0 + w - 1));
         }
@@ -440,36 +441,21 @@ impl PhaseNet {
         let mut sum_s = vec![0.0f64; n];
         let mut cnt = vec![0u32; n];
         for win in t.windows.values() {
-            for i in blind..w - blind {
-                let g = win.g0 + i;
-                if g < lo || g >= hi {
-                    continue;
-                }
-                let (x, iu) = ((g - lo) as usize, i as usize);
-                let (vp, vs) = (f64::from(win.p[iu]), f64::from(win.s[iu]));
-                match self.config().stacking {
-                    Stacking::Avg => {
-                        sum_p[x] += vp;
-                        sum_s[x] += vs;
-                        cnt[x] += 1;
-                    }
-                    Stacking::Max => {
-                        sum_p[x] = sum_p[x].max(vp);
-                        sum_s[x] = sum_s[x].max(vs);
-                        cnt[x] = 1;
-                    }
-                }
+            // The window's unblinded samples that fall in [lo, hi).
+            let (i0, i1) = ((lo - win.g0).max(blind), (hi - win.g0).min(w - blind));
+            if i0 >= i1 {
+                continue;
             }
+            let (a, b) = ((win.g0 + i0 - lo) as usize, (win.g0 + i1 - lo) as usize);
+            let (i0, i1) = (i0 as usize, i1 as usize);
+            stack_into(
+                [&mut sum_p[a..b], &mut sum_s[a..b]],
+                &mut cnt[a..b],
+                [&win.p[i0..i1], &win.s[i0..i1]],
+                self.config().stacking,
+            );
         }
-        for ((p, s), &c) in sum_p.iter_mut().zip(sum_s.iter_mut()).zip(&cnt) {
-            if c == 0 {
-                *p = f64::NAN;
-                *s = f64::NAN;
-            } else {
-                *p /= f64::from(c);
-                *s /= f64::from(c);
-            }
-        }
+        finish_stack(&mut sum_p, &mut sum_s, &cnt);
         // Runs from the commit point, trigger off there; the commit point
         // pulled back before any run not closed (or whose peak is too close
         // to it for the S-near-P rule).

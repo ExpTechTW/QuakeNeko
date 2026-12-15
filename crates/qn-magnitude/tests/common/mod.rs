@@ -151,21 +151,31 @@ pub fn instruments(st: &Value) -> Vec<Instrument3C> {
         .collect()
 }
 
-pub struct Sites {
-    pub ml: Vec<MlSite>,
-    pub pd: Vec<PdSite>,
-    pub mw: Vec<MwSite>,
+pub struct Sites<'a> {
+    pub ml: Vec<MlSite<'a>>,
+    pub pd: Vec<PdSite<'a>>,
+    pub mw: Vec<MwSite<'a>>,
 }
 
-pub fn sites(fx: &Value) -> Sites {
+/// Every station's instruments ([`instruments`]), in the fixture's order:
+/// what [`sites`] borrows.
+pub fn station_instruments(fx: &Value) -> Vec<Vec<Instrument3C>> {
+    fx["stations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(instruments)
+        .collect()
+}
+
+pub fn sites<'a>(fx: &Value, insts: &'a [Vec<Instrument3C>]) -> Sites<'a> {
     let mut out = Sites {
         ml: vec![],
         pd: vec![],
         mw: vec![],
     };
-    for st in fx["stations"].as_array().unwrap() {
+    for (st, inst) in fx["stations"].as_array().unwrap().iter().zip(insts) {
         let id = StationId::new("TW", st["code"].as_str().unwrap());
-        let inst = instruments(st);
         let (delta, r, tp, ts) = (
             num(&st["delta"]),
             num(&st["r"]),
@@ -182,11 +192,11 @@ pub fn sites(fx: &Value) -> Sites {
             tp,
             ts,
             until,
-            instruments: inst.clone(),
+            instruments: inst,
         });
         out.pd.push(PdSite {
             station: id.clone(),
-            instruments: inst.clone(),
+            instruments: inst,
             r_km: r,
             tp: num(&st["tp_pick"]),
             ts: Some(ts),

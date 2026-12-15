@@ -1,9 +1,7 @@
-//! Instrument response: removal and simulation in the frequency domain
-//! (ObsPy's `remove_response` conventions, and gdms-eq's band-limited
-//! variant), scalar-sensitivity correction, and conversions between
-//! displacement, velocity and acceleration.
+//! Instrument response removal in the frequency domain (ObsPy's
+//! `remove_response` conventions, and gdms-eq's band-limited variant) and
+//! scalar-sensitivity correction.
 
-use crate::calculus::{cumulative_trapezoid, differentiate};
 use crate::detrend::{demean, detrend_linear};
 use crate::error::{DspError, Result, check_rate, invalid};
 use crate::spectrum::{irfft, next_pow2, rfft};
@@ -108,7 +106,7 @@ pub fn invert_spectrum_water_level(spec: &mut [Complex64], water_level_db: f64) 
     }
 }
 
-/// Options for [`remove_response`] and [`simulate`], ObsPy's
+/// Options for [`remove_response`], ObsPy's
 /// `Trace.remove_response` keywords.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -170,16 +168,9 @@ pub fn npts2nfft(npts: usize) -> usize {
     nfft
 }
 
-/// The shared path of [`remove_response`] and [`simulate`]: time-domain
-/// preparation, division by the response converted to `opts.output`, an
-/// optional extra factor per frequency, inverse transform.
-fn deconvolve(
-    x: &[f64],
-    fs: f64,
-    paz: &Paz,
-    opts: &RemoveResponseOptions,
-    extra: Option<&dyn Fn(f64) -> Complex64>,
-) -> Result<Vec<f64>> {
+/// [`remove_response`]'s work: time-domain preparation, division by the
+/// response converted to `opts.output`, inverse transform.
+fn deconvolve(x: &[f64], fs: f64, paz: &Paz, opts: &RemoveResponseOptions) -> Result<Vec<f64>> {
     check_rate("fs", fs)?;
     if x.is_empty() {
         return Err(DspError::EmptyInput);
@@ -253,11 +244,8 @@ fn deconvolve(
             }
         }
     }
-    for (k, (c, r)) in spec.iter_mut().zip(&resp).enumerate() {
+    for (c, r) in spec.iter_mut().zip(&resp) {
         *c *= r;
-        if let Some(e) = extra {
-            *c *= e(freq(k));
-        }
     }
     if let Some(last) = spec.last_mut() {
         *last = Complex64::new(last.norm(), 0.0);
@@ -304,28 +292,7 @@ pub fn remove_response(
     paz: &Paz,
     opts: &RemoveResponseOptions,
 ) -> Result<Vec<f64>> {
-    deconvolve(x, fs, paz, opts, None)
-}
-
-/// Replaces one instrument by another: removes `paz_remove` as
-/// [`remove_response`] does with `opts.output` set to `paz_simulate`'s input
-/// motion, then multiplies by `paz_simulate.response(f)` in the same pass.
-/// The output is in `paz_simulate`'s output units (e.g. a Wood-Anderson
-/// trace in m with [`crate::wood_anderson_paz`]).
-pub fn simulate(
-    x: &[f64],
-    fs: f64,
-    paz_remove: &Paz,
-    paz_simulate: &Paz,
-    opts: &RemoveResponseOptions,
-) -> Result<Vec<f64>> {
-    let output = GroundMotion::from_units(&paz_simulate.input_units)?;
-    let o = RemoveResponseOptions {
-        output,
-        ..opts.clone()
-    };
-    let sim = |f: f64| paz_simulate.response(f);
-    deconvolve(x, fs, paz_remove, &o, Some(&sim))
+    deconvolve(x, fs, paz, opts)
 }
 
 /// gdms-eq `dsp.RemoveResponse`, generalised to any input and output
@@ -396,22 +363,6 @@ pub fn remove_sensitivity(x: &mut [f64], sensitivity: f64) -> Result<()> {
     let inv = 1.0 / sensitivity;
     x.iter_mut().for_each(|v| *v *= inv);
     Ok(())
-}
-
-/// Converts between displacement, velocity and acceleration in the time
-/// domain: [`cumulative_trapezoid`] per integration, [`differentiate`] per
-/// derivative (`dt` = sample interval). No baseline handling: detrend or
-/// high-pass around it as needed.
-pub fn convert_motion(x: &[f64], dt: f64, from: GroundMotion, to: GroundMotion) -> Vec<f64> {
-    let mut y = x.to_vec();
-    let d = from.power_of_s() - to.power_of_s();
-    for _ in 0..d.max(0) {
-        y = cumulative_trapezoid(&y, dt);
-    }
-    for _ in 0..(-d).max(0) {
-        y = differentiate(&y, dt);
-    }
-    y
 }
 
 #[cfg(test)]
@@ -613,26 +564,5 @@ mod tests {
             let want = -w * (w * i as f64 / fs).sin();
             assert!((v - want).abs() < 1e-2 * w, "{i}");
         }
-    }
-
-    #[test]
-    fn convert_motion_round_trip() {
-        let dt = 0.01;
-        let x: Vec<f64> = (0..500).map(|i| (i as f64 * dt * 2.0).sin()).collect();
-        let v = convert_motion(
-            &x,
-            dt,
-            GroundMotion::Displacement,
-            GroundMotion::Acceleration,
-        );
-        let back = convert_motion(&v, dt, GroundMotion::Acceleration, GroundMotion::Velocity);
-        let d1 = differentiate(&x, dt);
-        for i in 5..495 {
-            assert!((back[i] - (d1[i] - d1[0])).abs() < 1e-2);
-        }
-        assert_eq!(
-            convert_motion(&x, dt, GroundMotion::Velocity, GroundMotion::Velocity),
-            x
-        );
     }
 }

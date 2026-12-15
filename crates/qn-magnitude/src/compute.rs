@@ -88,7 +88,7 @@ fn classify_skip_reason(skipped: &[String], has_traces: bool, empty_default: &st
     }
 }
 
-/// What [`compute_all`] reads.
+/// What [`compute_report`] reads.
 #[derive(Clone, Copy)]
 pub struct MagnitudeInput<'a> {
     /// The event: its origin (required) and picks.
@@ -447,7 +447,7 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
     let mut sites: Vec<Sta> = Vec::new();
     for s in input.stations.iter().filter(|s| detected.contains(&s.id)) {
         let delta = geo::distance_km(h.lat, h.lon, s.lat, s.lon);
-        let r = delta.hypot(h.depth_km + s.elev_km());
+        let r = geo::hypocentral_km(h.lat, h.lon, h.depth_km, s.lat, s.lon, s.elev_km());
         let rcv = receiver(s);
         let pick = pick_p.get(&s.id).copied();
         let (tp, ts) = match input.travel_times {
@@ -489,7 +489,7 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
                 tp: s.tp,
                 ts: s.ts,
                 until: s.until,
-                instruments: s.instruments.clone(),
+                instruments: &s.instruments,
             })
             .collect();
         let ml = measure_ml(&ml_sites, h.depth_km, h.lat, ml_cfg);
@@ -507,7 +507,7 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
             .iter()
             .map(|s| MwSite {
                 station: s.station.id.clone(),
-                instruments: s.instruments.clone(),
+                instruments: &s.instruments,
                 r_km: s.r,
                 tp: s.tp,
                 ts: s.ts,
@@ -522,7 +522,7 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
             .filter_map(|s| {
                 Some(PdSite {
                     station: s.station.id.clone(),
-                    instruments: s.instruments.clone(),
+                    instruments: &s.instruments,
                     r_km: s.r,
                     tp: s.pick_p?,
                     ts: Some(s.ts),
@@ -538,7 +538,7 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
             .iter()
             .map(|s| MdSite {
                 station: s.station.id.clone(),
-                instruments: s.instruments.clone(),
+                instruments: &s.instruments,
                 delta_km: s.delta,
                 tp: s.pick_p.unwrap_or(s.tp),
             })
@@ -574,13 +574,6 @@ pub fn compute_report_with_cmt(
         });
     }
     report
-}
-
-/// Every configured magnitude that could be determined for the event, in
-/// the order ML, ML*, Mw, Mw*, Mpd, Md ([`MagnitudeReport::magnitudes`]). Empty when
-/// the event has no origin.
-pub fn compute_all(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Vec<Magnitude> {
-    compute_report(input, cfg).magnitudes()
 }
 
 #[cfg(test)]

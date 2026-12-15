@@ -400,10 +400,7 @@ impl AssocGrid {
                         for (zi, &z0) in cfg.depths.iter().enumerate() {
                             let off = zi * n_sta + si;
                             let (p3, s3) = match proj {
-                                Some((st, (x, y))) => (
-                                    st.at_depth(Phase::P, x, y, z0),
-                                    st.at_depth(Phase::S, x, y, z0),
-                                ),
+                                Some((st, (x, y))) => st.at_depth_both(x, y, z0),
                                 None => (None, None),
                             };
                             let z = z0 + s.elev_km;

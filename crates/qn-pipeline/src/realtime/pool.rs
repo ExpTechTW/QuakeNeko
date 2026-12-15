@@ -99,14 +99,11 @@ impl PickPool {
         n
     }
 
-    /// Copies of the picks in `[t0, t1]`, by time.
-    pub fn within(&self, t0: Epoch, t1: Epoch) -> Vec<Pick> {
+    /// The picks in `[t0, t1]`, by time.
+    pub fn within(&self, t0: Epoch, t1: Epoch) -> &[Pick] {
         let lo = self.picks.partition_point(|q| q.time < t0);
-        self.picks[lo..]
-            .iter()
-            .take_while(|q| q.time <= t1)
-            .cloned()
-            .collect()
+        let n = self.picks[lo..].iter().take_while(|q| q.time <= t1).count();
+        &self.picks[lo..lo + n]
     }
 }
 

@@ -1,6 +1,5 @@
-//! Magnitudes of a located event: `qn_magnitude::compute_all` /
-//! `compute_report` (gdms-eq's `pipeline.measure`) fed from the pipeline's
-//! types.
+//! Magnitudes of a located event: `qn_magnitude::compute_report` (gdms-eq's
+//! `pipeline.measure`) fed from the pipeline's types.
 //!
 //! Responses: `qn_magnitude` reads each channel's overall sensitivity and
 //! input units from the stations' [`ChannelInfo`](qn_core::ChannelInfo)s.

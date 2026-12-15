@@ -1,7 +1,6 @@
 //! End-to-end analytic checks across modules: response removal recovers a
-//! known ground motion, simulation agrees with the gdms-eq Wood-Anderson
-//! port, and the streaming filter equals the batch one on a real-time-like
-//! packet stream with a gap.
+//! known ground motion, and the streaming filter equals the batch one on a
+//! real-time-like packet stream with a gap.
 
 use num_complex::Complex64;
 use qn_core::{Paz, ResponseUnits};
@@ -80,44 +79,6 @@ fn remove_response_recovers_velocity_and_displacement() {
             "acc {i}"
         );
     }
-}
-
-#[test]
-fn simulate_wood_anderson_agrees_with_gdms_port() {
-    let fs = 100.0;
-    let paz = sts2();
-    // A 3 Hz burst of ground velocity.
-    let ground: Vec<f64> = (0..4000)
-        .map(|i| {
-            let t = i as f64 / fs;
-            1e-5 * (2.0 * PI * 3.0 * t).sin() * (-((t - 20.0) / 3.0).powi(2)).exp()
-        })
-        .collect();
-    let counts: Vec<f64> = ground.iter().map(|v| v * paz.sensitivity).collect();
-    let wa_cfg = WoodAnderson::default();
-    let sim = simulate(
-        &counts,
-        fs,
-        &paz,
-        &wood_anderson_paz(&wa_cfg),
-        &RemoveResponseOptions::default(),
-    )
-    .unwrap();
-    let gd = wood_anderson_mm(&ground, fs, GroundMotion::Velocity, &wa_cfg).unwrap();
-    let peak = |x: &[f64]| x[1000..3000].iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    let (ps, pg) = (peak(&sim) * 1000.0, peak(&gd));
-    // STS-2 is flat at 3 Hz to well under 1 %; the conventions differ in sign only.
-    assert!(
-        (ps - pg).abs() / pg < 0.01,
-        "simulate {ps} mm vs gdms {pg} mm"
-    );
-    let i = (1000..3000)
-        .max_by(|&a, &b| gd[a].abs().total_cmp(&gd[b].abs()))
-        .unwrap();
-    assert!(
-        sim[i] * gd[i] < 0.0,
-        "gdms-eq's trace has the opposite sign"
-    );
 }
 
 #[test]

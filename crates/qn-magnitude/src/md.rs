@@ -8,7 +8,7 @@
 
 use crate::config::MdConfig;
 use crate::input::{Instrument3C, index_of};
-use crate::network::{NetworkRule, combine_values, spread};
+use crate::network::{combine_values, spread};
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude, Trace};
 use serde::{Deserialize, Serialize};
 
@@ -122,11 +122,11 @@ pub fn coda_duration(z: &Trace, tp: Epoch, cfg: &MdConfig) -> Option<f64> {
 
 /// One station's view of the event for Md.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MdSite {
+pub struct MdSite<'a> {
     /// The station.
     pub station: StationId,
     /// Instruments in preference order (the first with a vertical is used).
-    pub instruments: Vec<Instrument3C>,
+    pub instruments: &'a [Instrument3C],
     /// Epicentral distance, km.
     pub delta_km: f64,
     /// P arrival.
@@ -192,7 +192,7 @@ impl MdResult {
 
 /// Md at each site within `max_dist_km` from the first instrument with a
 /// vertical whose coda can be measured, combined by `cfg.combine`.
-pub fn measure_md(sites: &[MdSite], depth_km: f64, cfg: &MdConfig) -> MdResult {
+pub fn measure_md(sites: &[MdSite<'_>], depth_km: f64, cfg: &MdConfig) -> MdResult {
     let mut stations = Vec::new();
     let mut skipped = Vec::new();
     for s in sites.iter().filter(|s| s.delta_km <= cfg.max_dist_km) {
@@ -228,11 +228,7 @@ pub fn measure_md(sites: &[MdSite], depth_km: f64, cfg: &MdConfig) -> MdResult {
             uv.push(r.md);
         }
     }
-    let rule = NetworkRule {
-        combine: cfg.combine,
-        min_stations: cfg.min_stations,
-    };
-    let ok = uv.len() >= rule.min_stations.max(1) && md.is_finite();
+    let ok = uv.len() >= cfg.min_stations.max(1) && md.is_finite();
     MdResult {
         md: if ok { md } else { f64::NAN },
         sd: spread(&uv),
@@ -331,7 +327,7 @@ mod tests {
         };
         let site = MdSite {
             station: StationId::new("TW", "A"),
-            instruments: vec![inst],
+            instruments: std::slice::from_ref(&inst),
             delta_km: 20.0,
             tp: 60.0,
         };
@@ -345,7 +341,7 @@ mod tests {
             ..site.clone()
         };
         let nothing = MdSite {
-            instruments: vec![],
+            instruments: &[],
             station: StationId::new("TW", "B"),
             ..site.clone()
         };

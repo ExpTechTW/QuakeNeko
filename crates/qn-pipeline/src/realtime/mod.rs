@@ -47,8 +47,9 @@ mod pool;
 mod tracker;
 mod xml;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,7 +72,7 @@ use crate::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use crate::error::{PipelineError, Result};
 use crate::grouping::{GroupConfig, Instrument, group_traces};
 use crate::likelihood::EvidenceSource;
-use crate::magnitude::{compute_magnitudes, other_hypocenters};
+use crate::magnitude::{magnitudes_of_clean, other_hypocenters, qc_clean_traces};
 use crate::models::ResolvedModel;
 use crate::stations::{StationIndex, receiver_id};
 use crate::workflow::{AutoLocateConfig, Judgement, associate_and_judge};
@@ -407,23 +408,12 @@ pub struct Monitor {
 }
 
 /// Every maximal contiguous finite run of `t`, as `[start, end]` sample times.
+/// (Runs of a single sample have no extent and are left out.)
 fn finite_runs(t: &Trace) -> Vec<(Epoch, Epoch)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < t.data.len() {
-        if !t.data[i].is_finite() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < t.data.len() && t.data[i].is_finite() {
-            i += 1;
-        }
-        if i > start + 1 {
-            out.push((t.time_at(start), t.time_at(i - 1)));
-        }
-    }
-    out
+    qn_core::trace::finite_runs(&t.data)
+        .filter(|r| r.len() > 1)
+        .map(|r| (t.time_at(r.start), t.time_at(r.end - 1)))
+        .collect()
 }
 
 /// All maximal contiguous runs where every present component of `inst` has
@@ -474,9 +464,11 @@ fn cut(inst: &Instrument, t0: Epoch, t1: Epoch) -> Option<Instrument> {
     let n = c.n.as_ref().and_then(|t| t.slice(t0, t1));
     let e = c.e.as_ref().and_then(|t| t.slice(t0, t1));
     Some(Instrument {
+        station: inst.station.clone(),
+        location: inst.location.clone(),
+        band: inst.band.clone(),
         components: qn_picker::ThreeComponent::new(z, n, e),
         coverage: 1.0,
-        ..inst.clone()
     })
 }
 
@@ -628,13 +620,55 @@ impl Monitor {
                 "monitor time {now} is not finite"
             )));
         }
-        let cfg = &self.cfg;
 
-        // 1. Pick: PhaseNet streams each instrument on its grid; STA/LTA runs
-        //    over each instrument's unpicked data (tail growth and any
-        //    backfilled hole inside the window).
+        // 1. Pick.
+        let picked = self.pick(now, traces, stations, picker, control)?;
+        self.note_data(now, picked.first_data);
+
+        // 2. Events whose origin left the window are final.
+        let mut changes = self.tracker.finalize(now, &self.cfg);
+
+        // 3–4. Associate, locate, track, measure over the full window.
+        let no_data = picked.live < self.cfg.min_stations;
+        let mut judged = Vec::new();
+        if !no_data {
+            judged = self.associate_and_track(
+                now,
+                traces,
+                stations,
+                model,
+                picked.station_ends,
+                &mut changes,
+            )?;
+        }
+        Ok(StepReport {
+            changes,
+            instruments: picked.live,
+            instruments_picked: picked.instruments_picked,
+            picks_added: picked.picks_added,
+            pool: self.pool.len(),
+            took: started.elapsed(),
+            no_data,
+            judged,
+        })
+    }
+
+    /// Step 1 of a cycle: groups `traces` into instruments, picks each one's
+    /// new data and merges the picks into the pool. PhaseNet streams each
+    /// instrument on its grid; STA/LTA runs over each instrument's unpicked
+    /// data (tail growth and any backfilled hole inside the window).
+    fn pick(
+        &mut self,
+        now: Epoch,
+        traces: &[Trace],
+        stations: &StationIndex,
+        picker: &Picker,
+        control: Option<&PickControl<'_>>,
+    ) -> Result<PickPhase> {
+        let cfg = &self.cfg;
         let instruments = group_traces(traces, None, &cfg.group)?;
         let mut live = 0;
+        let mut first_data = f64::INFINITY;
         let mut seen = HashSet::new();
         let mut to_pick = Vec::new();
         let mut to_stream = Vec::new();
@@ -643,10 +677,11 @@ impl Monitor {
         let pool_horizon = now - cfg.pool_keep_s;
         for inst in &instruments {
             let segs = segments(inst);
-            if segs.is_empty() {
+            let Some(&(seg_start, _)) = segs.first() else {
                 continue;
-            }
+            };
             live += 1;
+            first_data = first_data.min(seg_start);
             if let Some(&(_, seg_end)) = segs.last()
                 && seg_end.is_finite()
             {
@@ -731,15 +766,22 @@ impl Monitor {
         }
         let picks_added = self.pool.merge(new_picks);
         self.pool.evict_before(pool_horizon);
-        // How long the pool has been filling: from the earliest data since
-        // the clock last went backwards or jumped past the pool's span.
-        let first_data = instruments
-            .iter()
-            .filter_map(|inst| segments(inst).first().map(|s| s.0))
-            .fold(f64::INFINITY, f64::min);
+        Ok(PickPhase {
+            live,
+            instruments_picked,
+            picks_added,
+            station_ends,
+            first_data,
+        })
+    }
+
+    /// Tracks how long the pool has been filling: from the earliest data
+    /// (`first_data`, infinite for none) since the clock last went backwards
+    /// or jumped past the pool's span.
+    fn note_data(&mut self, now: Epoch, first_data: Epoch) {
         let restarted = self
             .last_now
-            .is_none_or(|t| now < t || now - t > cfg.pool_keep_s);
+            .is_none_or(|t| now < t || now - t > self.cfg.pool_keep_s);
         if first_data.is_finite() {
             self.data_since = Some(match self.data_since {
                 Some(t) if !restarted => t.min(first_data),
@@ -749,146 +791,193 @@ impl Monitor {
             self.data_since = None;
         }
         self.last_now = Some(now);
+    }
 
-        // 2. Events whose origin left the window are final.
-        let mut changes = self.tracker.finalize(now, cfg);
-
-        // 3–4. Associate, locate, track, measure over the full window.
-        let no_data = live < cfg.min_stations;
+    /// Steps 3–4 of a cycle: associates and locates the pool's picks within
+    /// the window, tracks the solutions (measuring the events created and
+    /// updated), then finalizes the open events whose waves have passed
+    /// every online station (`station_ends`: each station's data end). The
+    /// changes go to `changes`; returns every judged candidate.
+    fn associate_and_track(
+        &mut self,
+        now: Epoch,
+        traces: &[Trace],
+        stations: &StationIndex,
+        model: &ResolvedModel,
+        station_ends: Vec<(StationId, Epoch)>,
+        changes: &mut Vec<EventChange>,
+    ) -> Result<Vec<Judgement>> {
+        let cfg = &self.cfg;
+        let locate_cfg = &cfg.locate;
+        let picks = self.pool.within(now - cfg.window_s, now);
         let mut judged = Vec::new();
-        if !no_data {
-            let locate_cfg = &cfg.locate;
-            let picks = self.pool.within(now - cfg.window_s, now);
-            let solutions = if picks.len() < locate_cfg.assoc.min_picks {
-                Vec::new()
-            } else {
-                // The likelihood's evidence: each station's runs of data and
-                // noise from this cycle's traces, the pool's pick rates over
-                // the time it has been filled (at most `pool_keep_s`; not
-                // longer, which would understate the rates of a pool that
-                // only started filling), and the window as the Occam
-                // factor's time range.
-                let rate_span = (now - self.data_since.unwrap_or(now))
-                    .clamp(cfg.step_s.min(cfg.pool_keep_s), cfg.pool_keep_s);
-                let evidence = EvidenceSource::from_traces(
-                    traces,
-                    stations,
-                    now,
-                    self.pool.picks(),
-                    rate_span,
-                    cfg.window_s,
-                    &locate_cfg.likelihood_config(),
-                );
-                let cached =
-                    cached_grid_for(&mut self.cached_grid, stations, model, &locate_cfg.assoc)?;
-                let out = associate_and_judge(
-                    &picks,
-                    stations,
-                    model,
-                    locate_cfg,
-                    None,
-                    Some(cached),
-                    Some(&evidence),
-                )?;
-                judged = out.judged;
-                out.events
-            };
-            let snapshot = solutions.clone();
-            let gf_path = self.gf_store_path.clone();
-            let gf_cache = &mut self.gf_store;
-            let mut measure = |e: &mut Event| {
-                if let Some(mc) = &cfg.magnitude {
-                    let others = other_hypocenters(e, &snapshot);
-                    e.magnitudes = compute_magnitudes(
-                        e,
-                        stations.stations(),
-                        traces,
-                        Some(model),
-                        &others,
-                        mc,
-                    );
-                    let max_mag = e
-                        .magnitudes
-                        .iter()
-                        .map(|m| m.value)
-                        .filter(|v| v.is_finite())
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    if max_mag >= 3.0 {
-                        if gf_cache.is_none()
-                            && let Some(path) = &gf_path
-                        {
-                            match GfStore::load(path) {
-                                Ok(store) => *gf_cache = Some(Arc::new(store)),
-                                Err(err) => {
-                                    log::warn!("cmt: failed to load {}: {err}", path.display());
-                                }
-                            }
-                        }
-                        if let Some(store) = gf_cache.as_deref() {
-                            let mw_v = e
-                                .magnitudes
-                                .iter()
-                                .find(|m| m.mag_type == qn_core::MagType::Mw)
-                                .map_or(f64::NAN, |m| m.value);
-                            let ml_v = e
-                                .magnitudes
-                                .iter()
-                                .find(|m| m.mag_type == qn_core::MagType::ML)
-                                .map_or(f64::NAN, |m| m.value);
-                            let mpd_v = e
-                                .magnitudes
-                                .iter()
-                                .find(|m| m.mag_type == qn_core::MagType::Mpd)
-                                .map_or(f64::NAN, |m| m.value);
-                            let input = MagnitudeInput {
-                                event: e,
-                                stations: stations.stations(),
-                                traces,
-                                travel_times: Some(model),
-                                later_events: &others,
-                            };
-                            if let Some(cmt) = measure_cmt(
-                                store,
-                                &input,
-                                &mc.borehole_locations,
-                                &[("Mw", mw_v), ("ML", ml_v), ("Mpd", mpd_v)],
-                            ) {
-                                if let Some(mag) = cmt.to_magnitude() {
-                                    e.magnitudes.push(mag);
-                                }
-                                e.cmt = Some(cmt.to_solution());
-                            }
-                        }
+        let solutions = if picks.len() < locate_cfg.assoc.min_picks {
+            Vec::new()
+        } else {
+            // The likelihood's evidence: each station's runs of data and
+            // noise from this cycle's traces, the pool's pick rates over the
+            // time it has been filled (at most `pool_keep_s`; not longer,
+            // which would understate the rates of a pool that only started
+            // filling), and the window as the Occam factor's time range.
+            let rate_span = (now - self.data_since.unwrap_or(now))
+                .clamp(cfg.step_s.min(cfg.pool_keep_s), cfg.pool_keep_s);
+            let evidence = EvidenceSource::from_traces(
+                traces,
+                stations,
+                now,
+                self.pool.picks(),
+                rate_span,
+                cfg.window_s,
+                &locate_cfg.likelihood_config(),
+            );
+            let cached =
+                cached_grid_for(&mut self.cached_grid, stations, model, &locate_cfg.assoc)?;
+            let out = associate_and_judge(
+                picks,
+                stations,
+                model,
+                locate_cfg,
+                None,
+                Some(cached),
+                Some(&evidence),
+            )?;
+            judged = out.judged;
+            out.events
+        };
+        let snapshot = solutions.clone();
+        let mut measure = cfg.magnitude.as_ref().map(|mc| Measure {
+            cfg: mc,
+            stations,
+            traces,
+            clean: None,
+            model,
+            solutions: &snapshot,
+            gf_path: self.gf_store_path.as_deref(),
+            gf_cache: &mut self.gf_store,
+        });
+        changes.extend(
+            self.tracker
+                .track(now, solutions, cfg, &mut |e: &mut Event| {
+                    if let Some(m) = &mut measure {
+                        m.event(e);
+                    }
+                }),
+        );
+        let max_end = station_ends
+            .iter()
+            .map(|(_, t)| *t)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if max_end.is_finite() {
+            let cutoff = max_end - ONLINE_GRACE_S;
+            let online_ends: Vec<(StationId, Epoch)> = station_ends
+                .into_iter()
+                .filter(|(_, t)| *t >= cutoff)
+                .collect();
+            let max_tt = locate_cfg.assoc.max_tt;
+            changes.extend(self.tracker.finalize_where(now, cfg, |ev| {
+                waves_passed(&ev.event, &online_ends, stations, model, max_tt)
+            }));
+        }
+        Ok(judged)
+    }
+}
+
+/// What the pick step of a cycle saw and did.
+struct PickPhase {
+    /// Instruments with data.
+    live: usize,
+    /// Instruments the picker ran on.
+    instruments_picked: usize,
+    /// Picks new to the pool.
+    picks_added: usize,
+    /// Each instrument's latest data end.
+    station_ends: Vec<(StationId, Epoch)>,
+    /// The earliest data of any instrument (infinite for none).
+    first_data: Epoch,
+}
+
+/// Measures the events a cycle creates or updates: their magnitudes, and
+/// from M 3 their CMT.
+struct Measure<'a> {
+    cfg: &'a MagnitudeConfig,
+    stations: &'a StationIndex,
+    /// The cycle's traces, raw (the CMT reads these).
+    traces: &'a [Trace],
+    /// `traces` through the waveform QC, cleaned for the first event.
+    clean: Option<Cow<'a, [Trace]>>,
+    model: &'a ResolvedModel,
+    /// The cycle's solutions: an event's windows end before the others.
+    solutions: &'a [Event],
+    gf_path: Option<&'a Path>,
+    gf_cache: &'a mut Option<Arc<GfStore>>,
+}
+
+impl Measure<'_> {
+    fn event(&mut self, e: &mut Event) {
+        let (stations, traces, model) = (self.stations, self.traces, self.model);
+        let others = other_hypocenters(e, self.solutions);
+        let clean = self.clean.get_or_insert_with(|| qc_clean_traces(traces));
+        e.magnitudes = magnitudes_of_clean(
+            e,
+            stations.stations(),
+            clean,
+            Some(model),
+            &others,
+            self.cfg,
+        );
+        let max_mag = e
+            .magnitudes
+            .iter()
+            .map(|m| m.value)
+            .filter(|v| v.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        if max_mag >= 3.0 {
+            if self.gf_cache.is_none()
+                && let Some(path) = self.gf_path
+            {
+                match GfStore::load(path) {
+                    Ok(store) => *self.gf_cache = Some(Arc::new(store)),
+                    Err(err) => {
+                        log::warn!("cmt: failed to load {}: {err}", path.display());
                     }
                 }
-            };
-            changes.extend(self.tracker.track(now, solutions, cfg, &mut measure));
-            let max_end = station_ends
-                .iter()
-                .map(|(_, t)| *t)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if max_end.is_finite() {
-                let cutoff = max_end - ONLINE_GRACE_S;
-                let online_ends: Vec<(StationId, Epoch)> = station_ends
-                    .into_iter()
-                    .filter(|(_, t)| *t >= cutoff)
-                    .collect();
-                let max_tt = locate_cfg.assoc.max_tt;
-                changes.extend(self.tracker.finalize_where(now, cfg, |ev| {
-                    waves_passed(&ev.event, &online_ends, stations, model, max_tt)
-                }));
+            }
+            if let Some(store) = self.gf_cache.as_deref() {
+                let mw_v = e
+                    .magnitudes
+                    .iter()
+                    .find(|m| m.mag_type == qn_core::MagType::Mw)
+                    .map_or(f64::NAN, |m| m.value);
+                let ml_v = e
+                    .magnitudes
+                    .iter()
+                    .find(|m| m.mag_type == qn_core::MagType::ML)
+                    .map_or(f64::NAN, |m| m.value);
+                let mpd_v = e
+                    .magnitudes
+                    .iter()
+                    .find(|m| m.mag_type == qn_core::MagType::Mpd)
+                    .map_or(f64::NAN, |m| m.value);
+                let input = MagnitudeInput {
+                    event: e,
+                    stations: stations.stations(),
+                    traces,
+                    travel_times: Some(model),
+                    later_events: &others,
+                };
+                if let Some(cmt) = measure_cmt(
+                    store,
+                    &input,
+                    &self.cfg.borehole_locations,
+                    &[("Mw", mw_v), ("ML", ml_v), ("Mpd", mpd_v)],
+                ) {
+                    if let Some(mag) = cmt.to_magnitude() {
+                        e.magnitudes.push(mag);
+                    }
+                    e.cmt = Some(cmt.to_solution());
+                }
             }
         }
-        Ok(StepReport {
-            changes,
-            instruments: live,
-            instruments_picked,
-            picks_added,
-            pool: self.pool.len(),
-            took: started.elapsed(),
-            no_data,
-            judged,
-        })
     }
 }
 

@@ -1,8 +1,7 @@
-//! Network magnitudes from station magnitudes: the combination rules of
+//! Combining station magnitudes into a network magnitude: the rules of
 //! gdms-eq (ML: mean of those within 0.5 of the median; Mpd: median of those
 //! within 0.5 of the median; Mw: median) and the usual alternatives.
 
-use qn_core::{MagType, Magnitude, StationMagnitude};
 use serde::{Deserialize, Serialize};
 
 /// How station magnitudes are combined.
@@ -31,41 +30,6 @@ pub enum Combine {
         /// Fraction dropped at each end, clamped to `[0, 0.5)`.
         fraction: f64,
     },
-}
-
-/// A combination rule and the fewest used stations that give a magnitude.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NetworkRule {
-    /// How to combine.
-    pub combine: Combine,
-    /// Fewer used stations than this (at least 1) give no magnitude.
-    pub min_stations: usize,
-}
-
-impl NetworkRule {
-    /// gdms-eq's ML rule: mean within 0.5 of the median, at least 2 stations.
-    pub fn gdms_ml() -> Self {
-        Self {
-            combine: Combine::MeanWithinMedian { tolerance: 0.5 },
-            min_stations: 2,
-        }
-    }
-
-    /// gdms-eq's Mpd rule: median within 0.5 of the median, at least 1 station.
-    pub fn gdms_mpd() -> Self {
-        Self {
-            combine: Combine::MedianWithinMedian { tolerance: 0.5 },
-            min_stations: 1,
-        }
-    }
-
-    /// gdms-eq's Mw rule: median of all, at least 2 stations.
-    pub fn gdms_mw() -> Self {
-        Self {
-            combine: Combine::Median,
-            min_stations: 2,
-        }
-    }
 }
 
 /// The median of the finite values (mean of the middle two for an even
@@ -162,65 +126,9 @@ pub fn combine_values(values: &[f64], combine: Combine) -> (Vec<bool>, f64) {
     }
 }
 
-/// Combines the station magnitudes of `mag_type` (others are ignored; `NaN`
-/// values are kept but never used) into a network magnitude. Returns `None`
-/// when fewer than `rule.min_stations` (at least 1) are used. The returned
-/// station magnitudes carry the `used` flags; the uncertainty is [`spread`]
-/// of the used values (`NaN` below two).
-pub fn network_magnitude(
-    mag_type: MagType,
-    stations: &[StationMagnitude],
-    rule: &NetworkRule,
-) -> Option<Magnitude> {
-    let mut sms: Vec<StationMagnitude> = stations
-        .iter()
-        .filter(|s| s.mag_type == mag_type)
-        .cloned()
-        .collect();
-    let finite: Vec<usize> = (0..sms.len())
-        .filter(|&i| sms[i].value.is_finite())
-        .collect();
-    let values: Vec<f64> = finite.iter().map(|&i| sms[i].value).collect();
-    let (used, value) = combine_values(&values, rule.combine);
-    sms.iter_mut().for_each(|s| s.used = false);
-    for (k, &i) in finite.iter().enumerate() {
-        sms[i].used = used[k];
-    }
-    let used_values: Vec<f64> = values
-        .iter()
-        .zip(&used)
-        .filter(|(_, u)| **u)
-        .map(|(v, _)| *v)
-        .collect();
-    if used_values.len() < rule.min_stations.max(1) || !value.is_finite() {
-        return None;
-    }
-    Some(Magnitude {
-        mag_type,
-        value,
-        uncertainty: spread(&used_values),
-        station_magnitudes: sms,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qn_core::StationId;
-
-    fn sm(t: MagType, v: f64) -> StationMagnitude {
-        StationMagnitude {
-            station: StationId::new("TW", "A"),
-            channel: "HH?".into(),
-            mag_type: t,
-            value: v,
-            amplitude: 1.0,
-            period: None,
-            distance_km: 10.0,
-            used: true,
-        }
-    }
-
     #[test]
     fn medians_and_spread() {
         assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
@@ -258,46 +166,10 @@ mod tests {
     }
 
     #[test]
-    fn network_magnitude_filters_types_and_nan() {
-        let st = vec![
-            sm(MagType::ML, 3.0),
-            sm(MagType::ML, 3.2),
-            sm(MagType::Mw, 9.0),
-            sm(MagType::ML, f64::NAN),
-            sm(MagType::ML, 4.5),
-        ];
-        let m = network_magnitude(MagType::ML, &st, &NetworkRule::gdms_ml()).unwrap();
-        assert_eq!(m.mag_type, MagType::ML);
-        assert_eq!(m.station_magnitudes.len(), 4);
-        assert!((m.value - 3.1).abs() < 1e-12);
-        assert_eq!(m.n_used(), 2);
-        assert!(!m.station_magnitudes[2].used && !m.station_magnitudes[3].used);
-        assert!((m.uncertainty - spread(&[3.0, 3.2])).abs() < 1e-12);
-        // Too few.
-        let rule = NetworkRule {
-            min_stations: 3,
-            ..NetworkRule::gdms_ml()
-        };
-        assert!(network_magnitude(MagType::ML, &st, &rule).is_none());
-        assert!(network_magnitude(MagType::Md, &st, &NetworkRule::gdms_mpd()).is_none());
-        let one = network_magnitude(
-            MagType::Mw,
-            &st,
-            &NetworkRule {
-                min_stations: 0,
-                ..NetworkRule::gdms_mw()
-            },
-        )
-        .unwrap();
-        assert_eq!(one.value, 9.0);
-        assert!(one.uncertainty.is_nan());
-    }
-
-    #[test]
     fn serde_names() {
-        let r = NetworkRule::gdms_ml();
-        let s = serde_json::to_string(&r).unwrap();
+        let c = Combine::MeanWithinMedian { tolerance: 0.5 };
+        let s = serde_json::to_string(&c).unwrap();
         assert!(s.contains("mean_within_median"));
-        assert_eq!(serde_json::from_str::<NetworkRule>(&s).unwrap(), r);
+        assert_eq!(serde_json::from_str::<Combine>(&s).unwrap(), c);
     }
 }

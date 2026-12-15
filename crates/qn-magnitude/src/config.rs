@@ -190,7 +190,7 @@ pub struct MwConfig {
     /// Density at the source, kg/m³ (2700).
     pub rho: f64,
     /// S velocity at the source, km/s; `None`: from the velocity model when
-    /// [`crate::compute_all`] has one, else 3.5.
+    /// [`crate::compute_report`] has one, else 3.5.
     pub beta: Option<f64>,
     /// Clip level, counts (8.0e6).
     pub clip_counts: f64,
@@ -297,7 +297,7 @@ impl Default for MdConfig {
     }
 }
 
-/// Which magnitudes [`crate::compute_all`] computes, and how.
+/// Which magnitudes [`crate::compute_report`] computes, and how.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MagnitudeConfig {

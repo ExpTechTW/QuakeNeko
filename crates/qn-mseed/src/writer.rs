@@ -8,6 +8,7 @@
 
 use crate::steim::{FRAME_LEN, encode_steim1, encode_steim2};
 use crate::{Encoding, MseedError};
+use qn_core::time::{civil_from_days, days_from_civil};
 use qn_core::{Epoch, Nslc, Trace};
 
 /// Options for [`write_trace`] and [`encode_int`].
@@ -58,23 +59,10 @@ fn wrap_seq(x: u64) -> u64 {
     }
 }
 
-fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
 /// Year and 1-based day of year for a count of days since 1970-01-01.
-fn year_doy(mut days: i64) -> (i64, i64) {
-    let mut y = 1970;
-    let len = |y| if is_leap(y) { 366 } else { 365 };
-    while days < 0 {
-        y -= 1;
-        days += len(y);
-    }
-    while days >= len(y) {
-        days -= len(y);
-        y += 1;
-    }
-    (y, days + 1)
+fn year_doy(days: i64) -> (i64, i64) {
+    let (y, _, _) = civil_from_days(days);
+    (y, days - days_from_civil(y, 1, 1) + 1)
 }
 
 /// BTIME bytes and the blockette 1001 microsecond offset for an epoch.
@@ -557,6 +545,30 @@ mod tests {
         assert_eq!(year_doy(365 + 365 + 365), (1972, 366));
         assert_eq!(year_doy(365 + 365 + 366), (1973, 1));
         assert_eq!(year_doy(-366), (1968, 366));
+    }
+
+    /// Verbatim copy of `year_doy` before it used qn-core's calendar.
+    fn old_year_doy(mut days: i64) -> (i64, i64) {
+        let is_leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let mut y = 1970;
+        let len = |y| if is_leap(y) { 366 } else { 365 };
+        while days < 0 {
+            y -= 1;
+            days += len(y);
+        }
+        while days >= len(y) {
+            days -= len(y);
+            y += 1;
+        }
+        (y, days + 1)
+    }
+
+    #[test]
+    fn year_doy_matches_the_day_by_day_walk() {
+        // 1641-08-26 to 2298-07-07: every day BTIME can carry and more.
+        for days in -120_000..=120_000 {
+            assert_eq!(year_doy(days), old_year_doy(days), "{days}");
+        }
     }
 
     #[test]

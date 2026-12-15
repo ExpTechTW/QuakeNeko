@@ -2,12 +2,8 @@
 
 use std::path::Path;
 
-use qn_core::Phase;
 use qn_velocity::registry::{SSST_FILE, STATION_TERMS_FILE};
-use qn_velocity::{
-    BuildParams, BundledModel, LayeredModel, Receiver, Source, TravelTimeModel, VelocityError,
-    load_3d, load_station_terms, table_cache,
-};
+use qn_velocity::{BuildParams, BundledModel, VelocityError, load_station_terms, table_cache};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/velocity");
 
@@ -74,27 +70,8 @@ fn grid_only_for_the_3d_model() {
 }
 
 #[test]
-fn load_3d_without_stations_is_the_1d_fallback() {
+fn table_cache_uses_the_given_directory() {
     let cache = std::env::temp_dir().join(format!("qn-velocity-registry-{}", std::process::id()));
-    let m = load_3d(dir(), &cache, &[], BuildParams::default()).unwrap();
-    assert_eq!(m.name(), "TW-PS-H14 3-D");
-    assert!(m.tables().is_empty());
-    let one: LayeredModel = BundledModel::TaiwanH14_1D.load_layered(dir()).unwrap();
-    let r = Receiver {
-        id: "TW.SSLB".into(),
-        lat: 23.7876,
-        lon: 120.954,
-        elev_km: 0.45,
-    };
-    let src = Source {
-        lat: 23.5,
-        lon: 121.2,
-        depth_km: 12.0,
-    };
-    assert_eq!(
-        m.travel_time(Phase::P, &src, &r),
-        one.travel_time(Phase::P, &src, &r)
-    );
     let c = table_cache(dir(), &cache, BuildParams::default()).unwrap();
     assert_eq!(c.dir(), cache.as_path());
     let _ = std::fs::remove_dir_all(&cache);

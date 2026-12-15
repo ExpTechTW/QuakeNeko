@@ -476,7 +476,7 @@ pub(crate) fn collect_monitor_picks(
             }
         }
         for p in m.pool().within(pool_t0, now) {
-            push(&p, None, pool_t0);
+            push(p, None, pool_t0);
         }
     }
     out.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| a.id.cmp(&b.id)));

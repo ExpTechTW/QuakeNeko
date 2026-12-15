@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 
+use qn_core::time::civil_from_days;
 use qn_core::{Epoch, Event, Onset, Phase, Pick, Polarity, StationId};
 use serde::{Deserialize, Serialize};
 
@@ -72,16 +73,7 @@ fn fortran_i(x: i64, w: usize) -> String {
 fn minute_fields(minute_epoch: i64) -> (i64, u32, u32, u32, u32) {
     let days = minute_epoch.div_euclid(1440);
     let mins = minute_epoch.rem_euclid(1440);
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (y, m, d) = civil_from_days(days);
     (y, m, d, (mins / 60) as u32, (mins % 60) as u32)
 }
 
@@ -409,6 +401,33 @@ mod tests {
         assert!(hypo71_summary_line(&Event::default()).is_err());
         e.origin.as_mut().unwrap().hypo.lat = f64::NAN;
         assert!(hypo71_summary_line(&e).is_err());
+    }
+
+    /// Verbatim copy of `minute_fields` before it used qn-core's calendar.
+    fn old_minute_fields(minute_epoch: i64) -> (i64, u32, u32, u32, u32) {
+        let days = minute_epoch.div_euclid(1440);
+        let mins = minute_epoch.rem_euclid(1440);
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        (y, m, d, (mins / 60) as u32, (mins % 60) as u32)
+    }
+
+    #[test]
+    fn minute_fields_match_the_inline_calendar() {
+        // Every day of 1700–2300 at a varying minute, then the whole range
+        // `centi` lets through (|t| ≤ 1e13 s) in coarse steps.
+        let dense = (-98_000_i64..=120_000).map(|d| d * 1440 + (d * 37).rem_euclid(1440));
+        let coarse = (-1_000_i64..=1_000).map(|k| k * 166_666_667 + k.rem_euclid(1440));
+        for m in dense.chain(coarse) {
+            assert_eq!(minute_fields(m), old_minute_fields(m), "{m}");
+        }
     }
 
     #[test]

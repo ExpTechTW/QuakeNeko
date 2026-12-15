@@ -39,9 +39,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use qn_core::trace::finite_runs;
 use qn_core::traveltime::{Source, TravelTimeModel};
 use qn_core::{Epoch, Hypocenter, Origin, Phase, Pick, StationId, Trace, geo};
-use qn_dsp::{Band, GroundMotion, Sos, butter, sosfilt};
+use qn_dsp::{Band, GroundMotion, butter, sosfilt};
+use qn_magnitude::pd::integrate;
 use qn_magnitude::{
     ChannelResponse, Component, Instrument3C, MPD_A, MPD_B, MPD_C, PdConfig, PdSite, cut, median,
     mpd_of, pd_one,
@@ -390,17 +392,6 @@ fn better_pick(qa: f64, a: &Pick, qb: f64, b: &Pick) -> bool {
     }
 }
 
-/// gdms-eq's `integrate` as `pd.rs` has it: running sum `v / fs`, then the
-/// causal high-pass.
-fn integrate(y: &mut [f64], fs: f64, hp: &[Sos]) {
-    let mut sum = 0.0;
-    for v in y.iter_mut() {
-        sum += *v / fs;
-        *v = sum;
-    }
-    sosfilt(hp, y);
-}
-
 /// The noise level of Pd at a station, metres: the median over 3 s windows of
 /// `z` (raw counts, `NaN` for gaps) of the peak |displacement|, with Pd's
 /// processing (scalar sensitivity, mean removed, the 0.5 Hz causal 2-pole
@@ -448,18 +439,9 @@ fn noise_level(
     let mut peaks = Vec::new();
     // Per window, the spread of the raw counts (max − min).
     let mut spreads = Vec::new();
-    let mut i = 0;
     let data = &z.data;
-    while i < data.len() {
-        if !data[i].is_finite() {
-            i += 1;
-            continue;
-        }
-        let a = i;
-        while i < data.len() && data[i].is_finite() {
-            i += 1;
-        }
-        let b = i;
+    for run in finite_runs(data) {
+        let (a, b) = (run.start, run.end);
         if b - a < n_settle + n_win {
             continue;
         }
@@ -522,7 +504,7 @@ pub fn measure_pd(
     let nslc = &seg.nslc;
     let site = PdSite {
         station: nslc.station_id(),
-        instruments: vec![],
+        instruments: &[],
         r_km: f64::NAN,
         tp: p_time,
         ts: s_time,
@@ -549,20 +531,9 @@ pub fn measure_pd(
 
 /// The finite runs of `t` as (first, last) sample times.
 fn runs_of(t: &Trace) -> Vec<(Epoch, Epoch)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < t.data.len() {
-        if !t.data[i].is_finite() {
-            i += 1;
-            continue;
-        }
-        let a = i;
-        while i < t.data.len() && t.data[i].is_finite() {
-            i += 1;
-        }
-        out.push((t.time_at(a), t.time_at(i - 1)));
-    }
-    out
+    finite_runs(&t.data)
+        .map(|r| (t.time_at(r.start), t.time_at(r.end - 1)))
+        .collect()
 }
 
 /// One station's vertical record (raw counts, `NaN` gaps) and response,
@@ -1073,8 +1044,14 @@ pub fn laplace_information(
         let Some(st) = tt.stations.get(&sid) else {
             continue;
         };
-        let r_km = geo::distance_km(hypo.lat, hypo.lon, st.lat, st.lon)
-            .hypot(hypo.depth_km + st.elev_km());
+        let r_km = geo::hypocentral_km(
+            hypo.lat,
+            hypo.lon,
+            hypo.depth_km,
+            st.lat,
+            st.lon,
+            st.elev_km(),
+        );
         // A NaN distance does not count either.
         if r_km.partial_cmp(&cfg.max_r_km).is_none_or(|o| o.is_gt()) {
             continue;
@@ -1217,8 +1194,14 @@ impl ModelTravelTimes<'_> {
         };
         let tp = time(Phase::P)?;
         let ts = if with_s { time(Phase::S) } else { None };
-        let delta = geo::distance_km(hypo.lat, hypo.lon, st.lat, st.lon);
-        let r_km = delta.hypot(hypo.depth_km + st.elev_km());
+        let r_km = geo::hypocentral_km(
+            hypo.lat,
+            hypo.lon,
+            hypo.depth_km,
+            st.lat,
+            st.lon,
+            st.elev_km(),
+        );
         Some(StationTravel { tp, ts, r_km })
     }
 }

@@ -6,9 +6,8 @@ use std::sync::Arc;
 
 use crate::error::VelocityError;
 use crate::layered::{LayeredModel, SWARM_DEFAULT_VPVS};
-use crate::model3d::Model3D;
 use crate::terms::StationTerms;
-use crate::tt3d::{BuildParams, Station3D, TableCache, VelocityGrid};
+use crate::tt3d::{BuildParams, TableCache, VelocityGrid};
 
 /// The static station terms file in the velocity directory.
 pub const STATION_TERMS_FILE: &str = "station_terms.csv";
@@ -108,24 +107,6 @@ pub fn table_cache(
 ) -> Result<TableCache, VelocityError> {
     let grid = BundledModel::TwPsH14_3D.load_grid(velocity_dir)?;
     Ok(TableCache::new(cache_dir, Arc::new(grid), params))
-}
-
-/// The TW-PS-H14 3-D model for `stations`: their tables loaded from
-/// `cache_dir` or built (in parallel, ~10 s per station with the default
-/// domain), the H14 1-D model for everything else.
-pub fn load_3d(
-    velocity_dir: &Path,
-    cache_dir: &Path,
-    stations: &[Station3D],
-    params: BuildParams,
-) -> Result<Model3D<LayeredModel>, VelocityError> {
-    let fallback = BundledModel::TwPsH14_3D.load_layered(velocity_dir)?;
-    let tables = table_cache(velocity_dir, cache_dir, params)?.ensure(stations);
-    Ok(Model3D::new(
-        BundledModel::TwPsH14_3D.name(),
-        tables,
-        fallback,
-    ))
 }
 
 /// The bundled station terms: [`STATION_TERMS_FILE`], plus [`SSST_FILE`]

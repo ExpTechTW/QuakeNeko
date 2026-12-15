@@ -20,7 +20,7 @@ use qn_dsp::{WoodAnderson, wood_anderson_mm};
 
 /// A station the event may be measured at (gdms-eq `magnitude.Site`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct MlSite {
+pub struct MlSite<'a> {
     /// The station.
     pub station: StationId,
     /// Station latitude, degrees.
@@ -38,7 +38,7 @@ pub struct MlSite {
     /// When the next event reaches the station: the signal window ends there.
     pub until: Option<Epoch>,
     /// Instruments in preference order.
-    pub instruments: Vec<Instrument3C>,
+    pub instruments: &'a [Instrument3C],
 }
 
 /// One station's reading (gdms-eq `StationML`).
@@ -184,12 +184,21 @@ fn finish(mut r: MlResult, min_stations: usize) -> MlResult {
 /// gdms-eq `measureOne`: one instrument's two horizontal Wood-Anderson
 /// peaks in pre-filter band `band`. `Err` carries gdms-eq's reason string.
 pub fn measure_ml_one(
-    site: &MlSite,
+    site: &MlSite<'_>,
     instr: &Instrument3C,
     band: usize,
     cfg: &MlConfig,
 ) -> Result<StationMl, String> {
-    let cfg = cfg.with_defaults();
+    ml_one(site, instr, band, &cfg.with_defaults())
+}
+
+/// [`measure_ml_one`] with `cfg` already through [`MlConfig::with_defaults`].
+fn ml_one(
+    site: &MlSite<'_>,
+    instr: &Instrument3C,
+    band: usize,
+    cfg: &MlConfig,
+) -> Result<StationMl, String> {
     let pre_filt = *cfg
         .pre_filts
         .get(band)
@@ -213,7 +222,7 @@ pub fn measure_ml_one(
         let c = c
             .as_ref()
             .ok_or_else(|| format!("wave: {}{name} missing", instr.band()))?;
-        cuts.push((cut(&c.trace, read_from, sig_to), c.response.clone()));
+        cuts.push((cut(&c.trace, read_from, sig_to), c.response.as_ref()));
     }
     if cuts.iter().any(|(_, r)| r.is_none()) {
         return Err("no RESP epoch".into());
@@ -287,7 +296,7 @@ pub fn measure_ml_one(
 /// gdms-eq `Measure`: at each site within `max_dist_km`, every instrument in
 /// the scale's own band before any falls back to the next; the first
 /// reading wins. Then [`combine_ml`]; `NaN` below `min_stations`.
-pub fn measure_ml(sites: &[MlSite], depth_km: f64, lat: f64, cfg: &MlConfig) -> MlResult {
+pub fn measure_ml(sites: &[MlSite<'_>], depth_km: f64, lat: f64, cfg: &MlConfig) -> MlResult {
     let cfg = cfg.with_defaults();
     let mut out = Vec::new();
     let mut skipped = Vec::new();
@@ -298,11 +307,11 @@ pub fn measure_ml(sites: &[MlSite], depth_km: f64, lat: f64, cfg: &MlConfig) -> 
         }
         let mut why: Vec<String> = Vec::new();
         'site: for band in 0..cfg.pre_filts.len() {
-            for inst in &s.instruments {
+            for inst in s.instruments {
                 if cfg.surface_only && inst.borehole {
                     continue;
                 }
-                match measure_ml_one(s, inst, band, &cfg) {
+                match ml_one(s, inst, band, &cfg) {
                     Err(reason) => {
                         // A gap or a missing response is the same in every band;
                         // an SNR is worth reporting only from the last band.

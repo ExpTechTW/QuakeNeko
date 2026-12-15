@@ -5,7 +5,6 @@
 //! with `r` the hypocentral and `delta` the epicentral distance, km; the
 //! global ones are Hutton & Boore (1987) and the IASPEI (2013) standard.
 
-use crate::error::MagnitudeError;
 use serde::{Deserialize, Serialize};
 
 /// Shin (1993, TAO 4:155–170), CWA's ML since 1994 — gdms-eq `Shin1993`:
@@ -72,19 +71,6 @@ pub enum MlScale {
 }
 
 impl MlScale {
-    /// Resolves a scale name — gdms-eq `ScaleByName` (`""`, `"shin1993"`,
-    /// `"cwa"`, `"guan2020"`) plus `"hutton_boore1987"`/`"hb1987"` and
-    /// `"iaspei"`; case-insensitive.
-    pub fn by_name(name: &str) -> Result<Self, MagnitudeError> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "" | "shin1993" | "cwa" => Ok(Self::Shin1993),
-            "guan2020" => Ok(Self::Guan2020),
-            "hutton_boore1987" | "hb1987" | "huttonboore1987" => Ok(Self::HuttonBoore1987),
-            "iaspei" => Ok(Self::Iaspei),
-            _ => Err(MagnitudeError::UnknownScale(name.to_string())),
-        }
-    }
-
     /// `−log A0` for Wood-Anderson amplitudes in mm. For [`MlScale::Iaspei`]
     /// this assumes the IASPEI magnification 2080 (`iaspei(r) + log10(1e6/2080)`);
     /// [`MlScale::ml`] handles any magnification.
@@ -156,18 +142,6 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(MlScale::by_name("").unwrap(), MlScale::Shin1993);
-        assert_eq!(MlScale::by_name("CWA").unwrap(), MlScale::Shin1993);
-        assert_eq!(MlScale::by_name("guan2020").unwrap(), MlScale::Guan2020);
-        assert_eq!(
-            MlScale::by_name("hb1987").unwrap(),
-            MlScale::HuttonBoore1987
-        );
-        assert_eq!(MlScale::by_name("iaspei").unwrap(), MlScale::Iaspei);
-        assert_eq!(
-            MlScale::by_name("nope"),
-            Err(MagnitudeError::UnknownScale("nope".into()))
-        );
         assert_eq!(MlScale::default(), MlScale::Shin1993);
         assert_eq!(
             serde_json::to_string(&MlScale::HuttonBoore1987).unwrap(),

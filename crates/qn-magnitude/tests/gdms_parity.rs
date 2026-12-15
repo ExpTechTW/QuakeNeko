@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{close, fixture, num, nums, sites, strs};
+use common::{close, fixture, num, nums, sites, station_instruments, strs};
 use qn_core::StationId;
 use qn_magnitude::*;
 
@@ -30,7 +30,8 @@ fn pd_cfg(fx: &serde_json::Value) -> PdConfig {
 #[test]
 fn ml_per_instrument_and_band() {
     let fx = fixture("gdms_magnitude.json");
-    let s = sites(&fx);
+    let insts = station_instruments(&fx);
+    let s = sites(&fx, &insts);
     let cfg = ml_cfg(&fx);
     for o in fx["ml_one"].as_array().unwrap() {
         let site =
@@ -116,7 +117,8 @@ fn check_ml(r: &MlResult, want: &serde_json::Value, what: &str) {
 #[test]
 fn ml_event_and_ml_star() {
     let fx = fixture("gdms_magnitude.json");
-    let s = sites(&fx);
+    let insts = station_instruments(&fx);
+    let s = sites(&fx, &insts);
     let cfg = ml_cfg(&fx);
     let (depth, lat) = (num(&fx["origin"]["depth"]), 23.5);
     let r = measure_ml(&s.ml, depth, lat, &cfg);
@@ -133,19 +135,13 @@ fn ml_event_and_ml_star() {
     // As a qn-core Magnitude.
     let m = r.to_magnitude().unwrap();
     assert_eq!(m.n_used(), r.n);
-    let again = network_magnitude(
-        qn_core::MagType::ML,
-        &m.station_magnitudes,
-        &NetworkRule::gdms_ml(),
-    )
-    .unwrap();
-    assert!((again.value - r.ml).abs() < 1e-12);
 }
 
 #[test]
 fn pd_per_instrument_and_event() {
     let fx = fixture("gdms_magnitude.json");
-    let s = sites(&fx);
+    let insts = station_instruments(&fx);
+    let s = sites(&fx, &insts);
     let cfg = pd_cfg(&fx);
     for o in fx["pd_one"].as_array().unwrap() {
         let site =
@@ -204,7 +200,8 @@ fn pd_per_instrument_and_event() {
 #[test]
 fn mw_spectra_fit_and_event() {
     let fx = fixture("gdms_magnitude.json");
-    let s = sites(&fx);
+    let insts = station_instruments(&fx);
+    let s = sites(&fx, &insts);
     let cfg = MwConfig::default();
     let mut go_specs = Vec::new();
     for o in fx["mw_spectra"].as_array().unwrap() {
@@ -390,10 +387,73 @@ fn formulas_match_go() {
             "spreading {v:?}"
         );
     }
-    for c in f["fit_station"].as_array().unwrap() {
-        let ft = fit_station(&nums(&c["f"]), &nums(&c["a"]), num(&c["fc"]));
-        assert!((ft.omega0 - num(&c["omega0"])).abs() <= 1e-12 * num(&c["omega0"]));
-        assert!(close(ft.t_star, num(&c["tstar"]), 1e-12));
-        assert!(close(ft.cost, num(&c["cost"]), 1e-9));
+}
+
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in s.bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    h
+}
+
+/// Bit snapshot of the per-site measurements on the gdms-eq fixture: every
+/// instrument's ML, Pd and spectrum and the event results (`{:?}` prints
+/// every `f64` exactly), hashed and compared with constants recorded before
+/// the sites borrowed the instruments. Recorded on Apple Silicon macOS (the
+/// libm's last bits) and run only there. Two constants: serde_json reads a
+/// few fixture distances one ulp apart when its `float_roundtrip` feature is
+/// on, which a build together with qn-pipeline turns on (`cargo test
+/// --workspace`); both were recorded on the old code.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn site_measurements_are_bit_identical_to_the_snapshot() {
+    let fx = fixture("gdms_magnitude.json");
+    let insts = station_instruments(&fx);
+    let s = sites(&fx, &insts);
+    let (ml_c, pd_c, mw_c) = (ml_cfg(&fx), pd_cfg(&fx), MwConfig::default());
+    let depth = num(&fx["origin"]["depth"]);
+    let mut text = String::new();
+    for site in &s.ml {
+        for inst in site.instruments {
+            for band in 0..3 {
+                text += &format!(
+                    "ml_one {band} {:?}\n",
+                    measure_ml_one(site, inst, band, &ml_c)
+                );
+            }
+        }
+    }
+    for site in &s.pd {
+        for inst in site.instruments {
+            text += &format!("pd_one {:?}\n", pd_one(site, inst, &pd_c));
+        }
+    }
+    for site in &s.mw {
+        for inst in site.instruments {
+            text += &format!("spectrum {:?}\n", station_spectrum(site, inst, &mw_c));
+        }
+    }
+    text += &format!("ml {:?}\n", measure_ml(&s.ml, depth, 23.5, &ml_c));
+    text += &format!("pd {:?}\n", measure_pd(&s.pd, &pd_c));
+    text += &format!("mw {:?}\n", measure_mw(&s.mw, &mw_c));
+    let md: Vec<MdSite> =
+        s.ml.iter()
+            .map(|m| MdSite {
+                station: m.station.clone(),
+                instruments: m.instruments,
+                delta_km: m.delta_km,
+                tp: m.tp,
+            })
+            .collect();
+    text += &format!("md {:?}\n", measure_md(&md, depth, &MdConfig::default()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("report_bits");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("gdms_sites.txt"), &text);
+    let hash = fnv(&text);
+    assert!(
+        [0x8477_bc61_d019_3f30, 0x5467_5295_4e49_9ac4].contains(&hash),
+        "site measurements changed: {hash:#x}"
+    );
 }

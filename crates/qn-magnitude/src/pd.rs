@@ -31,11 +31,11 @@ pub fn mpd_of(pd_cm: f64, r_km: f64) -> f64 {
 
 /// One station's view of the event for Pd (gdms-eq `PdSite`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct PdSite {
+pub struct PdSite<'a> {
     /// The station.
     pub station: StationId,
     /// Instruments in preference order.
-    pub instruments: Vec<Instrument3C>,
+    pub instruments: &'a [Instrument3C],
     /// Hypocentral distance, km.
     pub r_km: f64,
     /// P arrival: the pick where there is one.
@@ -153,8 +153,10 @@ pub fn combine_pd(res: &mut PdResult, min_stations: usize, tolerance: f64) {
     }
 }
 
-/// gdms-eq's `integrate`: running sum `v / fs`, then the causal high-pass.
-fn integrate(y: &mut [f64], fs: f64, hp: &[qn_dsp::Sos]) {
+/// gdms-eq's `integrate`: running sum `v / fs`, then the causal high-pass
+/// `hp` (Pd's 2-pole high-pass after each integration). Also the
+/// likelihood's Pd noise level (`qn-pipeline`) integrates with it.
+pub fn integrate(y: &mut [f64], fs: f64, hp: &[qn_dsp::Sos]) {
     let mut sum = 0.0;
     for v in y.iter_mut() {
         sum += *v / fs;
@@ -169,7 +171,11 @@ fn peak(y: &[f64]) -> f64 {
 
 /// gdms-eq `PdOne`: Pd on one instrument's vertical. `Err` carries gdms-eq's
 /// reason string.
-pub fn pd_one(site: &PdSite, instr: &Instrument3C, cfg: &PdConfig) -> Result<PdReading, String> {
+pub fn pd_one(
+    site: &PdSite<'_>,
+    instr: &Instrument3C,
+    cfg: &PdConfig,
+) -> Result<PdReading, String> {
     let cfg = cfg.with_defaults();
     let from = site.tp - cfg.pre;
     let mut to = site.tp + cfg.window;
@@ -258,7 +264,7 @@ pub fn pd_one(site: &PdSite, instr: &Instrument3C, cfg: &PdConfig) -> Result<PdR
 
 /// gdms-eq `MeasurePd`: at each site within `max_r`, the first instrument
 /// whose P stands out (`snr >= min_snr`), then [`combine_pd`].
-pub fn measure_pd(sites: &[PdSite], cfg: &PdConfig) -> PdResult {
+pub fn measure_pd(sites: &[PdSite<'_>], cfg: &PdConfig) -> PdResult {
     let cfg = cfg.with_defaults();
     let mut res = PdResult {
         m: f64::NAN,
@@ -271,7 +277,7 @@ pub fn measure_pd(sites: &[PdSite], cfg: &PdConfig) -> PdResult {
             continue;
         }
         let mut why = Vec::new();
-        for inst in &s.instruments {
+        for inst in s.instruments {
             let reading = pd_one(s, inst, &cfg).and_then(|r| {
                 if r.snr < cfg.min_snr {
                     Err(format!("P SNR {:.1}", r.snr))

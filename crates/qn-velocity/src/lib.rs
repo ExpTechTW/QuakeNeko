@@ -38,7 +38,7 @@ pub use error::VelocityError;
 pub use layered::{Arrival, Layer, LayeredModel, LayeredTable, SWARM_DEFAULT_VPVS};
 pub use model3d::{DEFAULT_FD_STEP_KM, Model3D};
 pub use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTime, TravelTimeModel};
-pub use registry::{BundledModel, load_3d, load_station_terms, table_cache};
+pub use registry::{BundledModel, load_station_terms, table_cache};
 pub use terms::{StationTerms, WithStationTerms};
 pub use tt3d::{BuildParams, Domain, Station3D, StationTables, TableCache, TableSet, VelocityGrid};
 

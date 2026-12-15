@@ -148,6 +148,6 @@ pub fn read_traces(buf: &[u8]) -> Result<Vec<Trace>, MseedError> {
     }
     Ok(streams
         .into_values()
-        .flat_map(|b| b.segments().to_vec())
+        .flat_map(TraceBuffer::into_segments)
         .collect())
 }

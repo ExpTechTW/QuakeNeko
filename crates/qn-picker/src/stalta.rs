@@ -233,9 +233,6 @@ struct Filtered {
 }
 
 impl StaLtaPicker {
-    /// The picker's name.
-    pub const NAME: &'static str = "STA/LTA+AIC";
-
     /// A picker with validated settings.
     pub fn new(config: StaLtaConfig) -> Result<Self> {
         config.validate()?;
@@ -252,11 +249,8 @@ impl StaLtaPicker {
         2.0 * self.config.band_hz[0]
     }
 
-    /// Band-passes a gap-free trace (detrended first) as the picker does.
-    pub fn bandpass(&self, x: &[f64], rate: f64) -> Result<Vec<f64>> {
-        Ok(self.filter(x, rate)?.band)
-    }
-
+    /// A gap-free trace detrended and high-passed, and band-passed too, as
+    /// the picker filters it.
     fn filter(&self, x: &[f64], rate: f64) -> Result<Filtered> {
         if !(rate.is_finite() && rate > self.min_rate()) {
             return Err(PickerError::UnsupportedRate {
@@ -298,13 +292,6 @@ impl StaLtaPicker {
             }
         }
         aic_min(&sum, c.aic_delta).map_or((k, 0.0), |(i, w)| (a + i, w))
-    }
-
-    /// The characteristic function of a gap-free vertical: STA/LTA of the
-    /// band-passed trace. Errors on a bad rate or a trace shorter than the LTA.
-    pub fn characteristic_function(&self, z: &[f64], rate: f64) -> Result<Vec<f64>> {
-        let zf = self.bandpass(z, rate)?;
-        self.stalta(&zf, rate)
     }
 
     fn stalta(&self, x: &[f64], rate: f64) -> Result<Vec<f64>> {
@@ -638,19 +625,16 @@ mod tests {
     }
 
     #[test]
-    fn bandpass_and_cf_errors() {
+    fn filter_and_stalta_errors() {
         let p = StaLtaPicker::new(StaLtaConfig::default()).expect("picker");
         assert!(matches!(
-            p.bandpass(&[0.0; 10], 3.0),
+            p.filter(&[0.0; 10], 3.0),
             Err(PickerError::UnsupportedRate { .. })
         ));
-        assert!(p.bandpass(&[0.0; 10], f64::NAN).is_err());
-        assert!(p.characteristic_function(&[0.0; 100], 100.0).is_err()); // shorter than the LTA
-        let cf = p
-            .characteristic_function(&vec![1.0; 2000], 100.0)
-            .expect("cf");
-        assert_eq!(cf.len(), 2000);
+        assert!(p.filter(&[0.0; 10], f64::NAN).is_err());
+        assert!(p.stalta(&[0.0; 100], 100.0).is_err()); // shorter than the LTA
+        assert_eq!(p.stalta(&vec![1.0; 2000], 100.0).expect("cf").len(), 2000);
         // a 10 Hz corner at 20 Hz is above 0.45 × rate: low-pass skipped, no error
-        assert!(p.bandpass(&[1.0; 100], 20.0).is_ok());
+        assert!(p.filter(&[1.0; 100], 20.0).is_ok());
     }
 }

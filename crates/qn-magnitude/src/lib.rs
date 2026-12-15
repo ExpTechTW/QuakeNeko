@@ -14,9 +14,9 @@
 //! - **Md**: HYPO71/Swarm duration magnitude with configurable coefficients
 //!   and an automatic coda duration ([`measure_md`]).
 //!
-//! [`compute_all`] runs them for a located event as gdms-eq's pipeline
-//! does; [`network_magnitude`] combines any station magnitudes by a
-//! [`NetworkRule`]. Inputs are raw counts with scalar sensitivities
+//! [`compute_report`] runs them for a located event as gdms-eq's pipeline
+//! does; [`combine_values`] combines station magnitudes by a [`Combine`]
+//! rule. Inputs are raw counts with scalar sensitivities
 //! ([`input`]); signal processing is `qn-dsp`.
 
 pub mod cmt;
@@ -38,8 +38,7 @@ pub use cmt::{
     standard_band_and_config, standard_vr, synthetic,
 };
 pub use compute::{
-    MagnitudeDiagnostic, MagnitudeInput, MagnitudeReport, compute_all, compute_report,
-    compute_report_with_cmt,
+    MagnitudeDiagnostic, MagnitudeInput, MagnitudeReport, compute_report, compute_report_with_cmt,
 };
 pub use config::{HorizontalCombination, MagnitudeConfig, MdConfig, MlConfig, MwConfig, PdConfig};
 pub use error::MagnitudeError;
@@ -48,9 +47,9 @@ pub use md::{MdCoefficients, MdReading, MdResult, MdSite, coda_duration, measure
 pub use ml::{MlResult, MlSite, StationMl, combine_ml, measure_ml, measure_ml_one, rescale};
 pub use mw::{
     DisplacementSpectrum, MwResult, MwSite, MwStation, StationFit, apply_large_event_correction,
-    fit_event, fit_station, measure_mw, spreading, station_spectrum,
+    fit_event, measure_mw, spreading, station_spectrum,
 };
-pub use network::{Combine, NetworkRule, combine_values, median, network_magnitude, spread};
+pub use network::{Combine, combine_values, median, spread};
 pub use pd::{
     MPD_A, MPD_B, MPD_C, PdReading, PdResult, PdSite, combine_pd, measure_pd, mpd_of, pd_one,
 };

@@ -20,7 +20,13 @@ const TABLE: [u32; 256] = {
 
 /// CRC-32C of `data` (initial value and final XOR `0xFFFFFFFF`, reflected).
 pub fn crc32c(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, &b| {
+    !crc32c_update(!0, data)
+}
+
+/// The CRC register after `data`, starting from `crc` (no inversions): the
+/// CRC-32C of pieces in a row is `!crc32c_update(crc32c_update(!0, a), b)`.
+pub(crate) fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
+    data.iter().fold(crc, |c, &b| {
         TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8)
     })
 }
@@ -38,5 +44,14 @@ mod tests {
         assert_eq!(crc32c(&[0xFFu8; 32]), 0x62A8_AB43);
         let inc: Vec<u8> = (0..32).collect();
         assert_eq!(crc32c(&inc), 0x46DD_794E);
+    }
+
+    #[test]
+    fn pieces_in_a_row_are_the_whole() {
+        let data: Vec<u8> = (0..300u32).map(|i| (i * 37 % 251) as u8).collect();
+        for cut in [0, 1, 28, 32, 299, 300] {
+            let (a, b) = data.split_at(cut);
+            assert_eq!(!crc32c_update(crc32c_update(!0, a), b), crc32c(&data));
+        }
     }
 }

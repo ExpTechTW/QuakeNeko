@@ -6,12 +6,11 @@
 //! SeisBench/onnxruntime and against ObsPy (see `tests/fixtures/README.md`).
 //!
 //! ```no_run
-//! use qn_picker::{PhaseNet, PhaseNetConfig, Picker, ThreeComponent};
+//! use qn_picker::{PhaseNet, PhaseNetConfig, ThreeComponent};
 //! # fn traces() -> Vec<qn_core::Trace> { Vec::new() }
 //! let model = PhaseNet::from_path("assets/models/phasenet_ethz_100hz.onnx", PhaseNetConfig::default())?;
-//! let picker = Picker::from(model);
 //! let station = ThreeComponent::from_traces(traces())?;
-//! for pick in picker.pick(&station)? {
+//! for pick in model.pick(&station)? {
 //!     println!("{} {} {:.3} w{}", pick.nslc, pick.phase, pick.time, pick.weight);
 //! }
 //! # Ok::<(), qn_picker::PickerError>(())
@@ -34,7 +33,7 @@ pub mod trigger;
 pub use error::{PickerError, Result};
 pub use input::ThreeComponent;
 pub use phasenet::{Curves, PhaseNet, PhaseNetConfig, PhaseNetOutput, RunStats, Stacking};
-pub use picker::{PhasePicker, Picker};
+pub use picker::Picker;
 pub use polarity::{FirstMotion, FirstMotionStatus, first_motion, repick_aic};
 pub use snr::arrival_snr;
 pub use stalta::{StaLtaConfig, StaLtaKind, StaLtaPicker};

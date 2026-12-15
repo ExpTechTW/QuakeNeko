@@ -107,19 +107,7 @@ pub fn cut(tr: &Trace, from: Epoch, to: Epoch) -> Trace {
 
 /// The number of runs of finite samples (gdms-eq's segment count after a read).
 pub(crate) fn finite_runs(x: &[f32]) -> usize {
-    let mut runs = 0;
-    let mut inside = false;
-    for v in x {
-        if v.is_finite() {
-            if !inside {
-                runs += 1;
-            }
-            inside = true;
-        } else {
-            inside = false;
-        }
-    }
-    runs
+    qn_core::trace::finite_runs(x).count()
 }
 
 /// `int(seconds · fs)` of gdms-eq (truncation toward zero).
@@ -165,7 +153,7 @@ pub fn group_instruments(
             .insert(tr.clone());
     }
     let mut groups: BTreeMap<(StationId, String, String), Instrument3C> = BTreeMap::new();
-    for (nslc, buf) in &buffers {
+    for (nslc, buf) in buffers {
         let band = &nslc.cha[..2];
         if !BANDS.contains(&band) {
             continue;
@@ -175,7 +163,10 @@ pub fn group_instruments(
             continue;
         };
         let merged = match buf.segments() {
-            [one] => one.clone(),
+            [_] => match buf.into_segments().pop() {
+                Some(one) => one,
+                None => continue,
+            },
             segs => match (buf.start(), segs.iter().map(Trace::end).reduce(f64::max)) {
                 (Some(a), Some(b)) => match buf.contiguous(a, b) {
                     Some(tr) => tr,
@@ -185,7 +176,7 @@ pub fn group_instruments(
             },
         };
         let response = station
-            .channel(nslc, Some(t))
+            .channel(&nslc, Some(t))
             .and_then(ChannelResponse::from_channel);
         let comp = Component {
             trace: merged,

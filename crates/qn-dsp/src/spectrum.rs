@@ -1,6 +1,5 @@
 //! Fourier transforms and spectra: real FFT wrappers (numpy conventions),
-//! gdms-eq's amplitude spectrum, Welch power spectral density, and the
-//! spectrogram used for display (row-major dB, ready for a GPU texture).
+//! gdms-eq's amplitude spectrum, and Welch power spectral density.
 
 use crate::detrend::{Detrend, detrend};
 use crate::error::{Result, check_rate, invalid};
@@ -236,7 +235,7 @@ impl Psd {
     }
 }
 
-/// Segment layout shared by Welch and the spectrogram.
+/// Welch's segment layout.
 struct Segments {
     nperseg: usize,
     step: usize,
@@ -403,126 +402,6 @@ pub fn welch(x: &[f64], fs: f64, cfg: &WelchConfig) -> Result<Psd> {
     })
 }
 
-/// Spectrogram settings.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SpectrogramConfig {
-    /// Window (segment) length, samples.
-    pub nperseg: usize,
-    /// Overlap between consecutive windows, samples (< `nperseg`).
-    pub noverlap: usize,
-    /// FFT length (≥ `nperseg`); `None` = `nperseg`.
-    pub nfft: Option<usize>,
-    /// Window function (periodic form).
-    pub window: Window,
-    /// Baseline removed from each segment.
-    pub detrend: Detrend,
-    /// Lower clamp for the dB values (zero power would be −∞).
-    pub floor_db: f32,
-}
-
-impl Default for SpectrogramConfig {
-    /// 256-sample Hann windows overlapping by half, constant detrend, floor
-    /// −300 dB.
-    fn default() -> Self {
-        Self {
-            nperseg: 256,
-            noverlap: 128,
-            nfft: None,
-            window: Window::Hann,
-            detrend: Detrend::Constant,
-            floor_db: -300.0,
-        }
-    }
-}
-
-/// A power spectrogram on a regular time–frequency grid, in dB of the PSD
-/// (unit²/Hz), stored row-major `[time][freq]` so a row is one spectrum —
-/// suitable for uploading as an `n_freqs × n_times` texture.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Spectrogram {
-    /// Time of the first column (centre of the first window), epoch seconds
-    /// or whatever time base `t0` was given in.
-    pub t0: f64,
-    /// Time step between columns, s.
-    pub dt: f64,
-    /// Frequency of the first bin, Hz (0).
-    pub f0: f64,
-    /// Frequency step, Hz.
-    pub df: f64,
-    /// Number of time columns.
-    pub n_times: usize,
-    /// Number of frequency bins per column.
-    pub n_freqs: usize,
-    /// `10·log10(PSD)` clamped below at the configured floor,
-    /// index `it * n_freqs + jf`.
-    pub power_db: Vec<f32>,
-}
-
-impl Spectrogram {
-    /// The value at time column `it` and frequency bin `jf`.
-    pub fn get(&self, it: usize, jf: usize) -> Option<f32> {
-        if it < self.n_times && jf < self.n_freqs {
-            self.power_db.get(it * self.n_freqs + jf).copied()
-        } else {
-            None
-        }
-    }
-
-    /// The time of column `it`.
-    pub fn time(&self, it: usize) -> f64 {
-        self.t0 + it as f64 * self.dt
-    }
-
-    /// The frequency of bin `jf`, Hz.
-    pub fn freq(&self, jf: usize) -> f64 {
-        self.f0 + jf as f64 * self.df
-    }
-}
-
-/// The spectrogram of `x` (first sample at time `t0`, rate `fs`), equal to
-/// `10·log10` of `scipy.signal.spectrogram(x, fs, window, nperseg, noverlap,
-/// nfft, detrend, scaling="density", mode="psd")` with the result
-/// transposed to `[time][freq]`; the first column's time is `t0 +
-/// nperseg/(2·fs)`, as scipy's `t[0]`.
-///
-/// Errors on bad settings or rate. A record shorter than one window, or one
-/// with non-finite samples, is an error too — split gappy data first.
-pub fn spectrogram(x: &[f64], t0: f64, fs: f64, cfg: &SpectrogramConfig) -> Result<Spectrogram> {
-    check_rate("fs", fs)?;
-    let seg = segments(x.len(), cfg.nperseg, cfg.noverlap, cfg.nfft, cfg.window)?;
-    if seg.count == 0 {
-        return Err(crate::DspError::TooShort {
-            needed: cfg.nperseg - 1,
-            got: x.len(),
-        });
-    }
-    if x.iter().any(|v| !v.is_finite()) {
-        return Err(invalid("x", "contains non-finite samples"));
-    }
-    let n_freqs = seg.nfft / 2 + 1;
-    let mut power_db = Vec::with_capacity(seg.count * n_freqs);
-    for_each_periodogram(x, fs, &seg, cfg.detrend, PsdScaling::Density, |p| {
-        power_db.extend(p.iter().map(|&v| {
-            let db = (10.0 * v.log10()) as f32;
-            if db.is_nan() || db < cfg.floor_db {
-                cfg.floor_db
-            } else {
-                db
-            }
-        }));
-    });
-    Ok(Spectrogram {
-        t0: t0 + seg.nperseg as f64 / 2.0 / fs,
-        dt: seg.step as f64 / fs,
-        f0: 0.0,
-        df: fs / seg.nfft as f64,
-        n_times: seg.count,
-        n_freqs,
-        power_db,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,65 +500,5 @@ mod tests {
         assert_eq!(welch(&x[..100], fs, &cfg).unwrap().values.len(), 51);
         assert!((median_bias(1) - 1.0).abs() < 1e-15);
         assert!((median_bias(3) - (1.0 + 1.0 / 3.0 - 0.5)).abs() < 1e-15);
-    }
-
-    #[test]
-    fn spectrogram_grid_and_errors() {
-        let fs = 100.0;
-        let x: Vec<f64> = (0..1000)
-            .map(|i| (2.0 * std::f64::consts::PI * 10.0 * i as f64 / fs).sin())
-            .collect();
-        let cfg = SpectrogramConfig {
-            nperseg: 100,
-            noverlap: 50,
-            ..Default::default()
-        };
-        let s = spectrogram(&x, 1000.0, fs, &cfg).unwrap();
-        assert_eq!(s.n_times, 19);
-        assert_eq!(s.n_freqs, 51);
-        assert_eq!(s.power_db.len(), 19 * 51);
-        assert!((s.t0 - 1000.5).abs() < 1e-12);
-        assert!((s.dt - 0.5).abs() < 1e-12);
-        assert!((s.time(2) - 1001.5).abs() < 1e-12);
-        assert!((s.freq(10) - 10.0).abs() < 1e-12);
-        let row: Vec<f32> = (0..s.n_freqs).map(|j| s.get(3, j).unwrap()).collect();
-        let peak = row
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0;
-        assert_eq!(peak, 10);
-        assert!(s.get(19, 0).is_none() && s.get(0, 51).is_none());
-        let zero = spectrogram(&[0.0; 300], 0.0, fs, &cfg).unwrap();
-        assert!(zero.power_db.iter().all(|&v| v == -300.0));
-        assert!(spectrogram(&x[..50], 0.0, fs, &cfg).is_err());
-        assert!(
-            spectrogram(
-                &x,
-                0.0,
-                fs,
-                &SpectrogramConfig {
-                    noverlap: 100,
-                    ..cfg.clone()
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            spectrogram(
-                &x,
-                0.0,
-                fs,
-                &SpectrogramConfig {
-                    nfft: Some(10),
-                    ..cfg.clone()
-                }
-            )
-            .is_err()
-        );
-        let mut g = x.clone();
-        g[5] = f64::NAN;
-        assert!(spectrogram(&g, 0.0, fs, &cfg).is_err());
     }
 }

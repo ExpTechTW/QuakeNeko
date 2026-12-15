@@ -1,12 +1,12 @@
 //! Applying second-order sections: causal (`sosfilt`), with initial
 //! conditions (`sosfilt_zi`), zero-phase (`sosfiltfilt`), gdms-eq's
-//! steady-state starts, a streaming filter for real-time display, and
-//! gap-aware helpers that filter each finite run separately.
+//! steady-state starts, a streaming filter for real-time display, and a
+//! helper that visits each finite run separately.
 //!
 //! All filtering is transposed direct form II per section, as scipy and
 //! gdms-eq compute it. `NaN` propagates through the plain functions (a `NaN`
-//! poisons the state from there on); use the `_gappy` variants or
-//! [`SosFilter`] for data with gaps.
+//! poisons the state from there on); filter each run of
+//! [`for_each_finite_run`] or use [`SosFilter`] for data with gaps.
 
 use crate::butter::Sos;
 use crate::error::{DspError, Result};
@@ -217,25 +217,6 @@ pub fn for_each_finite_run(x: &mut [f64], mut f: impl FnMut(&mut [f64])) {
     }
 }
 
-/// [`sosfilt`] applied to each finite run separately (each from rest);
-/// gap markers stay in place.
-pub fn sosfilt_gappy(sos: &[Sos], x: &mut [f64]) {
-    for_each_finite_run(x, |run| sosfilt(sos, run));
-}
-
-/// [`sosfiltfilt`] applied to each finite run separately; a run shorter than
-/// the default padding uses `padlen = len − 1`, and a run of one sample is
-/// left as it is. Gap markers stay in place.
-pub fn sosfiltfilt_gappy(sos: &[Sos], x: &mut [f64]) {
-    let pad = default_padlen(sos);
-    for_each_finite_run(x, |run| {
-        if run.len() >= 2 {
-            // Cannot fail: padlen < len.
-            let _ = sosfiltfilt_padlen(sos, run, pad.min(run.len() - 1));
-        }
-    });
-}
-
 /// A causal cascade that keeps its state between calls, for filtering a
 /// real-time stream packet by packet: feeding a signal in any number of
 /// pieces gives exactly what one [`sosfilt`] call over the whole gives.
@@ -273,11 +254,6 @@ impl SosFilter {
     pub fn with_steady_start(mut self, on: bool) -> Self {
         self.steady_start = on;
         self
-    }
-
-    /// The sections.
-    pub fn sections(&self) -> &[Sos] {
-        &self.sos
     }
 
     /// Back to rest: the next sample starts a new run.
@@ -361,7 +337,6 @@ mod tests {
             out.extend(c);
         }
         assert_eq!(out, whole);
-        assert_eq!(f.sections().len(), sos.len());
         f.reset();
         let mut again = x.clone();
         f.process(&mut again);
@@ -434,37 +409,16 @@ mod tests {
     }
 
     #[test]
-    fn gappy_filters_runs_independently() {
-        let sos = butter(2, Band::Highpass(1.0), 50.0).unwrap();
-        let base = signal(300);
-        let mut x = base.clone();
-        x[100] = f64::NAN;
-        x[101] = f64::INFINITY;
-        x[250] = f64::NAN;
-        let mut y = x.clone();
-        sosfilt_gappy(&sos, &mut y);
-        assert!(y[100].is_nan() && y[101].is_infinite() && y[250].is_nan());
-        let mut a = base[..100].to_vec();
-        sosfilt(&sos, &mut a);
-        assert_eq!(&y[..100], &a[..]);
-        let mut b = base[102..250].to_vec();
-        sosfilt(&sos, &mut b);
-        assert_eq!(&y[102..250], &b[..]);
-        let mut z = x.clone();
-        sosfiltfilt_gappy(&sos, &mut z);
-        let mut c = base[..100].to_vec();
-        sosfiltfilt(&sos, &mut c).unwrap();
-        assert_eq!(&z[..100], &c[..]);
-        // Short runs: shortened padding; single samples untouched.
-        let mut s = vec![1.0, 2.0, 3.0, f64::NAN, 5.0];
-        sosfiltfilt_gappy(&sos, &mut s);
-        assert_eq!(s[4], 5.0);
-        assert!(s[..3].iter().all(|v| v.is_finite()));
-        let mut runs = 0;
-        for_each_finite_run(&mut [f64::NAN, 1.0, 2.0, f64::NAN, f64::NAN, 3.0], |_| {
-            runs += 1
+    fn finite_runs_are_visited_once_each() {
+        let mut x = [f64::NAN, 1.0, 2.0, f64::INFINITY, f64::NAN, 3.0];
+        let mut runs = Vec::new();
+        for_each_finite_run(&mut x, |run| {
+            runs.push(run.to_vec());
+            run.iter_mut().for_each(|v| *v *= 10.0);
         });
-        assert_eq!(runs, 2);
+        assert_eq!(runs, [vec![1.0, 2.0], vec![3.0]]);
+        assert!(x[0].is_nan() && x[3] == f64::INFINITY && x[4].is_nan());
+        assert_eq!([x[1], x[2], x[5]], [10.0, 20.0, 30.0]);
     }
 
     /// The section-major implementation (one section over the whole array,
@@ -730,25 +684,10 @@ mod tests {
     }
 
     #[test]
-    fn gappy_and_streaming_filters_are_bitwise_the_section_major_reference() {
+    fn streaming_filter_is_bitwise_the_section_major_reference() {
         for (c, sos) in cascades().iter().enumerate() {
             for (j, x) in inputs().iter().enumerate() {
                 let ctx = format!("cascade {c} ({} sections), input {j}", sos.len());
-                let (mut a, mut b) = (x.clone(), x.clone());
-                sosfilt_gappy(sos, &mut a);
-                for_each_finite_run(&mut b, |run| reference::sosfilt(sos, run));
-                assert_bits(&a, &b, &format!("sosfilt_gappy, {ctx}"));
-
-                let (mut a, mut b) = (x.clone(), x.clone());
-                sosfiltfilt_gappy(sos, &mut a);
-                let pad = default_padlen(sos);
-                for_each_finite_run(&mut b, |run| {
-                    if run.len() >= 2 {
-                        let _ = reference::sosfiltfilt_padlen(sos, run, pad.min(run.len() - 1));
-                    }
-                });
-                assert_bits(&a, &b, &format!("sosfiltfilt_gappy, {ctx}"));
-
                 for steady in [false, true] {
                     for packet in [1, 7, 100, x.len().max(1)] {
                         let mut fa = SosFilter::new(sos.clone()).with_steady_start(steady);

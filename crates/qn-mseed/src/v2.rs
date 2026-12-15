@@ -5,6 +5,7 @@ use crate::steim::{decode_steim1, decode_steim2};
 use crate::{DecodeWarning, Encoding, Header, MseedError, Payload, Record, V2Header};
 use qn_core::Nslc;
 use qn_core::time::from_year_doy;
+use std::borrow::Cow;
 
 /// Fixed section of data header length.
 pub(crate) const FIXED_HEADER_LEN: usize = 48;
@@ -44,24 +45,33 @@ pub(crate) fn header_order(h: &[u8]) -> Option<bool> {
 
 /// Strict check that `buf` starts with a miniSEED 2 fixed header.
 pub(crate) fn looks_like_v2(buf: &[u8]) -> bool {
-    let Some(h) = buf.get(..FIXED_HEADER_LEN) else {
-        return false;
-    };
-    h[..6]
+    v2_header_order(buf).is_some()
+}
+
+/// The header byte order ([`header_order`]) when `buf` starts with a
+/// miniSEED 2 fixed header ([`looks_like_v2`]), else `None`.
+fn v2_header_order(buf: &[u8]) -> Option<bool> {
+    let h = buf.get(..FIXED_HEADER_LEN)?;
+    let fields = h[..6]
         .iter()
         .all(|&c| c.is_ascii_digit() || c == b' ' || c == 0)
         && matches!(h[6], b'D' | b'R' | b'Q' | b'M')
         && matches!(h[7], b' ' | 0)
         && h[8..20]
             .iter()
-            .all(|&c| c == 0 || (0x20..0x7f).contains(&c))
-        && header_order(h).is_some()
+            .all(|&c| c == 0 || (0x20..0x7f).contains(&c));
+    if fields { header_order(h) } else { None }
 }
 
-fn code(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .trim_matches(|c: char| c == ' ' || c == '\0')
-        .to_string()
+/// A header code: the bytes as text, spaces and NULs trimmed off both ends.
+fn code(bytes: &[u8]) -> Cow<'_, str> {
+    fn trim(s: &str) -> &str {
+        s.trim_matches(|c: char| c == ' ' || c == '\0')
+    }
+    match String::from_utf8_lossy(bytes) {
+        Cow::Borrowed(s) => Cow::Borrowed(trim(s)),
+        Cow::Owned(s) => Cow::Owned(trim(&s).to_owned()),
+    }
 }
 
 /// Fields from the blockette chain.
@@ -178,10 +188,7 @@ pub(crate) fn decode_v2(buf: &[u8], len_hint: Option<usize>) -> Result<Record, M
             have: buf.len(),
         });
     }
-    if !looks_like_v2(buf) {
-        return Err(MseedError::NotMiniSeed);
-    }
-    let big = header_order(buf).ok_or(MseedError::NotMiniSeed)?;
+    let big = v2_header_order(buf).ok_or(MseedError::NotMiniSeed)?;
     let rd16 = |o| u16_at(buf, o, big).unwrap_or(0);
     let blk = walk_blockettes(buf, big)?;
     let record_len = blk

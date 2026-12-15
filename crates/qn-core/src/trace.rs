@@ -131,6 +131,25 @@ impl Trace {
     }
 }
 
+/// The maximal runs of finite samples of `x` (gaps are `NaN` or infinite),
+/// as index ranges in order.
+pub fn finite_runs(x: &[f32]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < x.len() && !x[i].is_finite() {
+            i += 1;
+        }
+        if i == x.len() {
+            return None;
+        }
+        let start = i;
+        while i < x.len() && x[i].is_finite() {
+            i += 1;
+        }
+        Some(start..i)
+    })
+}
+
 /// A gap between two segments of a [`TraceBuffer`]: data stops at `from`
 /// (exclusive end of the earlier segment) and resumes at `to`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,13 +224,19 @@ impl TraceBuffer {
     /// Inserts a segment, dropping any of its samples already covered, then
     /// merging contiguous segments and enforcing `max_duration`.
     pub fn insert(&mut self, tr: Trace) {
-        let _ = self.insert_dedup(tr);
+        let _ = self.insert_impl(tr, false);
     }
 
     /// First-arrival-wins insert: drops any samples already covered within half
     /// a sample and returns only the newly-accepted uncovered pieces (empty when
     /// the incoming trace was completely duplicate).
     pub fn insert_dedup(&mut self, tr: Trace) -> Vec<Trace> {
+        self.insert_impl(tr, true)
+    }
+
+    /// [`Self::insert_dedup`]; the accepted pieces are copied out only when
+    /// `accepted` (else the result is empty).
+    fn insert_impl(&mut self, tr: Trace, accepted: bool) -> Vec<Trace> {
         if tr.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 || !tr.start.is_finite() {
             return Vec::new();
         }
@@ -224,7 +249,7 @@ impl TraceBuffer {
             last.data.extend_from_slice(&tr.data);
             self.trim();
             self.version += 1;
-            return vec![tr];
+            return if accepted { vec![tr] } else { Vec::new() };
         }
         // Fast path for redundant multi-source duplicates: incoming packet is
         // already fully covered by the newest contiguous segment -> O(1) drop.
@@ -242,7 +267,7 @@ impl TraceBuffer {
         if pieces.is_empty() {
             return Vec::new();
         }
-        let accepted = pieces.clone();
+        let out = if accepted { pieces.clone() } else { Vec::new() };
         for p in pieces {
             let pos = self.segments.partition_point(|s| s.start < p.start);
             self.segments.insert(pos, p);
@@ -250,7 +275,7 @@ impl TraceBuffer {
         self.coalesce();
         self.trim();
         self.version += 1;
-        accepted
+        out
     }
 
     /// Removes all data.
@@ -897,6 +922,56 @@ mod tests {
                 trace_bits(&new.clone().into_segments()),
                 trace_bits(&old.segments)
             );
+        }
+    }
+
+    #[test]
+    fn insert_leaves_the_buffer_insert_dedup_leaves() {
+        let mut rng = Rng(0x0fed_cba9_8765_4321);
+        for case in 0..40 {
+            let t0 = 1_712_102_289.123_456 + case as f64 * 0.37;
+            let max = [None, Some(3.0), Some(40.0), Some(1000.0)][case % 4];
+            let (mut plain, mut dedup) = (TraceBuffer::new(max), TraceBuffer::new(max));
+            for p in backfill_packets(&mut rng, t0) {
+                plain.insert(p.clone());
+                let _ = dedup.insert_dedup(p);
+                assert_eq!(trace_bits(plain.segments()), trace_bits(dedup.segments()));
+                assert_eq!(plain.version(), dedup.version());
+            }
+        }
+    }
+
+    /// The runs a sample-by-sample scan finds.
+    fn naive_runs(x: &[f32]) -> Vec<std::ops::Range<usize>> {
+        let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+        for (i, v) in x.iter().enumerate() {
+            if v.is_finite() {
+                match out.last_mut() {
+                    Some(r) if r.end == i => r.end = i + 1,
+                    _ => out.push(i..i + 1),
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn finite_runs_are_the_maximal_finite_runs() {
+        assert_eq!(finite_runs(&[]).count(), 0);
+        assert_eq!(finite_runs(&[f32::NAN]).count(), 0);
+        let x = [1.0, f32::NAN, 2.0, 3.0, f32::INFINITY, f32::NAN, 4.0];
+        assert_eq!(finite_runs(&x).collect::<Vec<_>>(), vec![0..1, 2..4, 6..7]);
+        let mut rng = Rng(0x5eed_5eed_5eed_5eed);
+        for _ in 0..2_000 {
+            let n = rng.below(40);
+            let x: Vec<f32> = (0..n)
+                .map(|_| match rng.below(5) {
+                    0 => f32::NAN,
+                    1 if rng.below(3) == 0 => f32::NEG_INFINITY,
+                    _ => rng.below(100) as f32,
+                })
+                .collect();
+            assert_eq!(finite_runs(&x).collect::<Vec<_>>(), naive_runs(&x), "{x:?}");
         }
     }
 

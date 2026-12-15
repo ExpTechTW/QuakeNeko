@@ -80,7 +80,7 @@ fn baselines_match_go() {
 }
 
 #[test]
-fn resample_and_decimate2_match_go() {
+fn resample_matches_go() {
     let fx = fixture("gdms_dsp.json");
     for c in fx["resample"].as_array().unwrap() {
         let x = sig(c["n"].as_u64().unwrap() as usize);
@@ -93,10 +93,6 @@ fn resample_and_decimate2_match_go() {
         eprintln!("resample {} → {}: {e:.1e}", c["fs_in"], c["fs_out"]);
         assert!(e < 1e-12, "{c}");
     }
-    let d = &fx["decimate2"];
-    let (y, off) = decimate2(&sig(d["n"].as_u64().unwrap() as usize));
-    assert_eq!(off as u64, d["offset"].as_u64().unwrap());
-    assert!(max_rel_err(&y, &f64s(&d["y"])) < 1e-12);
 }
 
 #[test]

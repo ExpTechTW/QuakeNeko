@@ -3,8 +3,8 @@
 //!
 //! Tolerances: filter design coefficients 1e-9 relative to the section's
 //! largest coefficient; filter outputs, windows, tapers, integrals and Welch
-//! 1e-9 relative to the reference's peak; spectrogram 1e-4 dB (stored as
-//! f32); response removal 1e-12 relative to the peak. Measured errors are
+//! 1e-9 relative to the reference's peak; response removal 1e-12 relative
+//! to the peak. Measured errors are
 //! ~1e-15 throughout (the fixture is rounded to 15 digits).
 
 mod common;
@@ -194,7 +194,7 @@ fn calculus_matches_numpy() {
 }
 
 #[test]
-fn welch_and_spectrogram_match_scipy() {
+fn welch_matches_scipy() {
     let fx = fixture("scipy_obspy.json");
     let w = &fx["welch"];
     let x = sig(w["n"].as_u64().unwrap() as usize);
@@ -232,40 +232,6 @@ fn welch_and_spectrogram_match_scipy() {
         eprintln!("welch {cfg}: {e:.1e}");
         assert!(e < 1e-9, "{cfg}: {e:.2e}");
     }
-    let s = &fx["spectrogram"];
-    let x = sig(s["n"].as_u64().unwrap() as usize);
-    let cfg = SpectrogramConfig {
-        nperseg: s["nperseg"].as_u64().unwrap() as usize,
-        noverlap: s["noverlap"].as_u64().unwrap() as usize,
-        nfft: None,
-        window: Window::Hann,
-        detrend: Detrend::Constant,
-        floor_db: -400.0,
-    };
-    let sg = spectrogram(&x, 0.0, s["fs"].as_f64().unwrap(), &cfg).unwrap();
-    let t = f64s(&s["t"]);
-    let f = f64s(&s["f"]);
-    assert_eq!(sg.n_times, t.len());
-    assert_eq!(sg.n_freqs, f.len());
-    for (i, ti) in t.iter().enumerate() {
-        assert!((sg.time(i) - ti).abs() < 1e-9);
-    }
-    for (j, fj) in f.iter().enumerate() {
-        assert!((sg.freq(j) - fj).abs() < 1e-9);
-    }
-    let want: Vec<f64> = s["db_time_freq"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(f64s)
-        .collect();
-    let worst = sg
-        .power_db
-        .iter()
-        .zip(&want)
-        .fold(0.0f64, |m, (a, b)| m.max((*a as f64 - b).abs()));
-    // f32 storage: ~1e-5 dB resolution at these levels.
-    assert!(worst < 1e-4, "spectrogram worst {worst:.2e} dB");
 }
 
 fn paz_from(c: &Value) -> Paz {

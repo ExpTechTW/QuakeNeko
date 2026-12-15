@@ -1,7 +1,7 @@
 //! miniSEED 3 (FDSN 2023) decoding.
 
 use crate::bytes::{f64_at, u16_at, u32_at};
-use crate::crc32c::crc32c;
+use crate::crc32c::crc32c_update;
 use crate::v2::{decode_payload, empty_payload};
 use crate::{Encoding, Header, MseedError, Record, V3Header};
 use qn_core::Nslc;
@@ -82,9 +82,11 @@ pub(crate) fn decode_v3(buf: &[u8]) -> Result<Record, MseedError> {
     }
     let rec = &buf[..len];
     let stored = u32_at(rec, 28, false).unwrap_or(0);
-    let mut copy = rec.to_vec();
-    copy[28..32].fill(0);
-    let computed = crc32c(&copy);
+    // The CRC of the record with its CRC field zeroed.
+    let computed = !crc32c_update(
+        crc32c_update(crc32c_update(!0, &rec[..28]), &[0; 4]),
+        &rec[32..],
+    );
     if stored != computed {
         return Err(MseedError::Crc { stored, computed });
     }

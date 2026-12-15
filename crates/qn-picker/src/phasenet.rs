@@ -32,7 +32,7 @@
 //! the same model, preprocessing and gates on an absolute window grid, so that
 //! its picks do not depend on how often it is called.
 
-use crate::dsp::{butter_highpass, detrend, resample, sosfilt};
+use crate::dsp::{Sos, butter_highpass, detrend, resample, sosfilt};
 use crate::error::{PickerError, Result};
 pub(crate) use crate::input::Horizontals;
 use crate::input::{Segment3, ThreeComponent, align, same_rate};
@@ -252,6 +252,9 @@ type Plan = Arc<TypedRunnableModel>;
 pub struct PhaseNet {
     config: PhaseNetConfig,
     window: usize,
+    /// The preprocessing high-pass ([`PhaseNetConfig::high_pass_hz`] at the
+    /// model's rate), designed once; `None` when disabled.
+    high_pass: Option<Vec<Sos>>,
     /// Plan for `config.batch_size` windows.
     batch: Plan,
     /// Plan for one window (leftover windows), when `batch_size > 1`.
@@ -284,6 +287,48 @@ pub(crate) fn window_starts(n: usize, w: usize, overlap: usize) -> Vec<usize> {
         s.push(n - w);
     }
     s
+}
+
+/// Stacks one window's P and S probabilities `src` onto the running sums
+/// `dst` and counts `cnt` (all the same length): added and counted
+/// ([`Stacking::Avg`]) or kept at the maximum ([`Stacking::Max`]). The batch
+/// curves and the live stream stack the same way.
+pub(crate) fn stack_into(
+    [dst_p, dst_s]: [&mut [f64]; 2],
+    cnt: &mut [u32],
+    [src_p, src_s]: [&[f32]; 2],
+    stacking: Stacking,
+) {
+    match stacking {
+        Stacking::Avg => {
+            for i in 0..dst_p.len() {
+                dst_p[i] += f64::from(src_p[i]);
+                dst_s[i] += f64::from(src_s[i]);
+                cnt[i] += 1;
+            }
+        }
+        Stacking::Max => {
+            for i in 0..dst_p.len() {
+                dst_p[i] = dst_p[i].max(f64::from(src_p[i]));
+                dst_s[i] = dst_s[i].max(f64::from(src_s[i]));
+                cnt[i] = 1;
+            }
+        }
+    }
+}
+
+/// Turns stacked sums into curves: divided by their counts, `NaN` where no
+/// window reached.
+pub(crate) fn finish_stack(sum_p: &mut [f64], sum_s: &mut [f64], cnt: &[u32]) {
+    for ((p, s), &c) in sum_p.iter_mut().zip(sum_s.iter_mut()).zip(cnt) {
+        if c == 0 {
+            *p = f64::NAN;
+            *s = f64::NAN;
+        } else {
+            *p /= f64::from(c);
+            *s /= f64::from(c);
+        }
+    }
 }
 
 /// One prepared segment's curves.
@@ -351,9 +396,12 @@ impl PhaseNet {
         } else {
             None
         };
+        let high_pass = (config.high_pass_hz > 0.0)
+            .then(|| butter_highpass(4, config.high_pass_hz, Self::RATE));
         Ok(Self {
             config,
             window,
+            high_pass,
             batch,
             single,
         })
@@ -375,25 +423,6 @@ impl PhaseNet {
         self.window
     }
 
-    /// Returns a cheap clone of this loaded model with different picking /
-    /// preprocessing settings (reusing the compiled ONNX plans; `batch_size`
-    /// must match the loaded plan's batch size).
-    pub fn with_config(&self, config: PhaseNetConfig) -> Result<Self> {
-        config.validate(self.window)?;
-        if config.batch_size != self.config.batch_size {
-            return Err(PickerError::InvalidConfig(format!(
-                "with_config cannot change batch_size ({} -> {})",
-                self.config.batch_size, config.batch_size
-            )));
-        }
-        Ok(Self {
-            config,
-            window: self.window,
-            batch: Arc::clone(&self.batch),
-            single: self.single.as_ref().map(Arc::clone),
-        })
-    }
-
     /// Model level: `batch` raw windows `(batch, 3, W)` flattened (Z, N, E,
     /// counts) → probabilities `(batch, 3, W)` flattened (P, S, noise).
     pub fn predict_windows(&self, windows: &[f32], batch: usize) -> Result<Vec<f32>> {
@@ -407,14 +436,14 @@ impl PhaseNet {
         }
         let mut out = Vec::with_capacity(windows.len());
         for chunk in windows.chunks(self.config.batch_size * per) {
-            out.extend(self.infer(chunk, chunk.len() / per)?);
+            self.infer_with(chunk, chunk.len() / per, |_, v| out.extend_from_slice(v))?;
         }
         Ok(out)
     }
 
     /// Runs `nb ≤ batch_size` windows, passing each inferred slice directly
     /// to `visit(window_offset, slice)` without copying the output tensor.
-    fn infer_with(
+    pub(crate) fn infer_with(
         &self,
         input: &[f32],
         nb: usize,
@@ -429,13 +458,6 @@ impl PhaseNet {
             run_plan_with(single, w, 1, self.window, |v| visit(wi, v))?;
         }
         Ok(())
-    }
-
-    /// Runs `nb ≤ batch_size` windows.
-    pub(crate) fn infer(&self, input: &[f32], nb: usize) -> Result<Vec<f32>> {
-        let mut out = Vec::with_capacity(input.len());
-        self.infer_with(input, nb, |_, v| out.extend_from_slice(v))?;
-        Ok(out)
     }
 
     /// Curves, picks and counters for one station.
@@ -576,8 +598,7 @@ impl PhaseNet {
         horiz: Horizontals,
         min_len: usize,
     ) -> Option<[Vec<f32>; 3]> {
-        let hp = (self.config.high_pass_hz > 0.0)
-            .then(|| butter_highpass(4, self.config.high_pass_hz, Self::RATE));
+        let hp = self.high_pass.as_deref();
         let one = |src: &[f64]| -> Option<Vec<f32>> {
             let mut x = src.to_vec();
             detrend(&mut x);
@@ -587,7 +608,7 @@ impl PhaseNet {
             if x.len() < min_len {
                 return None;
             }
-            if let Some(sos) = &hp {
+            if let Some(sos) = hp {
                 sosfilt(sos, &mut x, true);
             }
             Some(x.into_iter().map(|v| v as f32).collect())
@@ -634,42 +655,20 @@ impl PhaseNet {
                     let st = chunk[base_wi + local_wi];
                     let bp = &out[local_wi * 3 * w..(local_wi * 3 + 1) * w];
                     let bs = &out[(local_wi * 3 + 1) * w..(local_wi * 3 + 2) * w];
-                    let dst_p = &mut sum_p[st + blind..st + w - blind];
-                    let dst_s = &mut sum_s[st + blind..st + w - blind];
-                    let dst_c = &mut cnt[st + blind..st + w - blind];
-                    let src_p = &bp[blind..w - blind];
-                    let src_s = &bs[blind..w - blind];
-                    match stacking {
-                        Stacking::Avg => {
-                            for i in 0..dst_p.len() {
-                                dst_p[i] += f64::from(src_p[i]);
-                                dst_s[i] += f64::from(src_s[i]);
-                                dst_c[i] += 1;
-                            }
-                        }
-                        Stacking::Max => {
-                            for i in 0..dst_p.len() {
-                                dst_p[i] = dst_p[i].max(f64::from(src_p[i]));
-                                dst_s[i] = dst_s[i].max(f64::from(src_s[i]));
-                                dst_c[i] = 1;
-                            }
-                        }
-                    }
+                    let (a, b) = (st + blind, st + w - blind);
+                    stack_into(
+                        [&mut sum_p[a..b], &mut sum_s[a..b]],
+                        &mut cnt[a..b],
+                        [&bp[blind..w - blind], &bs[blind..w - blind]],
+                        stacking,
+                    );
                 }
             })?;
             if let Some(end) = chunk.iter().map(|&st| st + w).max() {
                 on_batch(end);
             }
         }
-        for ((p, s), &c) in sum_p.iter_mut().zip(sum_s.iter_mut()).zip(&cnt) {
-            if c == 0 {
-                *p = f64::NAN;
-                *s = f64::NAN;
-            } else {
-                *p /= f64::from(c);
-                *s /= f64::from(c);
-            }
-        }
+        finish_stack(&mut sum_p, &mut sum_s, &cnt);
         Ok(SegmentCurves {
             p: sum_p,
             s: sum_s,

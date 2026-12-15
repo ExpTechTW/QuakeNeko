@@ -1,6 +1,6 @@
 //! End-to-end synthetic events: Wood-Anderson amplitudes known analytically
 //! must give the ML the scale predicts, through `measure_ml` and through
-//! `compute_all` (grouping, travel times, windows, outlier rejection,
+//! `compute_report` (grouping, travel times, windows, outlier rejection,
 //! missing responses, Mpd/Md paths).
 
 use qn_core::traveltime::Homogeneous;
@@ -98,7 +98,7 @@ fn known_wood_anderson_amplitude_gives_the_expected_ml() {
             tp,
             ts,
             until: None,
-            instruments: vec![inst],
+            instruments: std::slice::from_ref(&inst),
         };
         let one = measure_ml_one(&site, &site.instruments[0], 0, &MlConfig::default()).unwrap();
         let mut m = one.clone();
@@ -242,7 +242,7 @@ fn network() -> Net {
 }
 
 #[test]
-fn compute_all_on_a_synthetic_network() {
+fn compute_report_on_a_synthetic_network() {
     let net = network();
     let tt = Homogeneous::new(6.0, 3.5);
     let input = MagnitudeInput {
@@ -274,7 +274,7 @@ fn compute_all_on_a_synthetic_network() {
         md.stations
     );
 
-    let all = compute_all(&input, &cfg);
+    let all = compute_report(&input, &cfg).magnitudes();
     assert_eq!(all[0].mag_type, MagType::ML);
     assert!(all.iter().any(|m| m.mag_type == MagType::Mpd));
     assert!(all.iter().any(|m| m.mag_type == MagType::Md));
@@ -332,19 +332,20 @@ fn compute_all_on_a_synthetic_network() {
         md: None,
         ..Default::default()
     };
-    assert!(compute_all(&input, &none).is_empty());
+    assert!(compute_report(&input, &none).magnitudes().is_empty());
     let no_origin = Event {
         origin: None,
         ..net.event.clone()
     };
     assert!(
-        compute_all(
+        compute_report(
             &MagnitudeInput {
                 event: &no_origin,
                 ..input
             },
             &cfg
         )
+        .magnitudes()
         .is_empty()
     );
 }
@@ -380,4 +381,106 @@ fn hutton_boore_and_iaspei_on_the_same_readings() {
         }
         assert!(r.ml.is_finite());
     }
+}
+
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in s.bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Bit snapshot of whole reports on the synthetic network: `{:?}` prints
+/// every `f64` exactly, so the FNV-1a hash of each report's text changes
+/// with any bit of any reading. The constants were recorded before the
+/// sites borrowed the instruments and the Pd integration and hypocentral
+/// distance became shared helpers. The libm's last bits make them
+/// platform-specific: recorded on Apple Silicon macOS, run only there. The
+/// texts go to `$CARGO_TARGET_TMPDIR/report_bits/` for diffing.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn reports_are_bit_identical_to_the_snapshot() {
+    let net = network();
+    let tt = Homogeneous::new(6.0, 3.5);
+    let input = MagnitudeInput {
+        event: &net.event,
+        stations: &net.stations,
+        traces: &net.traces,
+        travel_times: Some(&tt),
+        later_events: &[],
+    };
+    let mut high = net.stations.clone();
+    for (k, s) in high.iter_mut().enumerate() {
+        s.elev_m = 250.0 * k as f64 - 100.0;
+    }
+    let elevated = MagnitudeInput {
+        stations: &high,
+        ..input
+    };
+    let later = [Hypocenter {
+        time: T0 + 3.0,
+        lat: LAT,
+        lon: LON,
+        depth_km: DEPTH,
+    }];
+    let cfg = MagnitudeConfig {
+        md: Some(MdConfig::default()),
+        ..Default::default()
+    };
+    let star = MagnitudeConfig {
+        ml: Some(MlConfig {
+            star_scale: Some(MlScale::Guan2020),
+            pre_filts: vec![[0.3, 0.5, 20.0, 25.0], [1.0, 1.5, 15.0, 20.0]],
+            ..Default::default()
+        }),
+        md: Some(MdConfig::default()),
+        ..Default::default()
+    };
+    let cases: [(&str, MagnitudeInput, &MagnitudeConfig, u64); 6] = [
+        ("model", input, &cfg, 0xd851_e41b_023c_fd60),
+        (
+            "no_model",
+            MagnitudeInput {
+                travel_times: None,
+                ..input
+            },
+            &cfg,
+            0x2fcc_9dba_fb77_c52b,
+        ),
+        (
+            "cut_short",
+            MagnitudeInput {
+                later_events: &later,
+                ..input
+            },
+            &cfg,
+            0x1aef_8598_041a_d362,
+        ),
+        ("star", input, &star, 0xdf49_3348_b451_66fc),
+        ("elevated", elevated, &cfg, 0xa3af_b87f_872d_e769),
+        (
+            "elevated_no_model",
+            MagnitudeInput {
+                travel_times: None,
+                ..elevated
+            },
+            &star,
+            0x812c_8751_a186_0889,
+        ),
+    ];
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("report_bits");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut bad = Vec::new();
+    for (name, inp, c, want) in cases {
+        let report = compute_report(&inp, c);
+        let text = format!("{report:#?}\n{:#?}\n", report.magnitudes());
+        let _ = std::fs::write(dir.join(format!("{name}.txt")), &text);
+        let got = fnv(&text);
+        if got != want {
+            bad.push(format!("{name}: got 0x{got:016x}, want 0x{want:016x}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
