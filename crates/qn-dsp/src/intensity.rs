@@ -534,29 +534,31 @@ impl Sdof {
         }
     }
 
-    fn velocity(&self, x: &[f64]) -> Vec<f64> {
-        lfilter_2(self.bv, self.a1, self.a2, x)
+    /// Relative velocity for the next acceleration sample `x` (filter state `z`, from rest at zero).
+    #[inline(always)]
+    fn step_velocity(&self, z: &mut [f64; 2], x: f64) -> f64 {
+        biquad_step(&self.bv, self.a1, self.a2, z, x)
     }
 
-    fn displacement(&self, x: &[f64]) -> Vec<f64> {
-        lfilter_2(self.bd, self.a1, self.a2, x)
+    /// Relative displacement for the next acceleration sample `x` (filter state `z`, from rest at zero).
+    #[inline(always)]
+    fn step_displacement(&self, z: &mut [f64; 2], x: f64) -> f64 {
+        biquad_step(&self.bd, self.a1, self.a2, z, x)
     }
 }
 
-fn lfilter_2(b: [f64; 3], a1: f64, a2: f64, x: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0; x.len()];
-    let (mut z0, mut z1) = (0.0, 0.0);
-    for (i, &xi) in x.iter().enumerate() {
-        let y = b[0] * xi + z0;
-        z0 = b[1] * xi - a1 * y + z1;
-        z1 = b[2] * xi - a2 * y;
-        out[i] = y;
-    }
-    out
+/// One sample through the biquad `b / [1, a1, a2]` in transposed direct form II.
+#[inline(always)]
+fn biquad_step(b: &[f64; 3], a1: f64, a2: f64, z: &mut [f64; 2], x: f64) -> f64 {
+    let y = b[0] * x + z[0];
+    z[0] = b[1] * x - a1 * y + z[1];
+    z[1] = b[2] * x - a2 * y;
+    y
 }
 
-/// Parzen spectral smoothing (Ohsaki SWIN, bandwidth in Hz).
-fn parzen_smooth(freq: &[f64], spec: &[f64], bandwidth_hz: f64) -> Vec<f64> {
+/// Parzen spectral smoothing (Ohsaki SWIN, bandwidth in Hz) of the first
+/// `upto` bins; the bins after them are returned unsmoothed.
+fn parzen_smooth(freq: &[f64], spec: &[f64], bandwidth_hz: f64, upto: usize) -> Vec<f64> {
     let n = freq.len().min(spec.len());
     let mut out = spec[..n].to_vec();
     if n < 3 {
@@ -585,16 +587,21 @@ fn parzen_smooth(freq: &[f64], spec: &[f64], bandwidth_hz: f64) -> Vec<f64> {
             *slot /= sum;
         }
     }
-    for (i, slot) in out.iter_mut().enumerate() {
+    // A bin whose window fits sums every weight, in the same order: once.
+    let full_norm = w.iter().fold(0.0, |acc, &wj| acc + wj);
+    for (i, slot) in out.iter_mut().enumerate().take(upto) {
         let lo = i.saturating_sub(half);
         let hi = (i + half).min(n - 1);
-        let mut v = 0.0;
-        let mut norm = 0.0;
-        for j in lo..=hi {
-            let wj = w[j + half - i];
-            v += spec[j] * wj;
-            norm += wj;
-        }
+        let ws = &w[lo + half - i..=hi + half - i];
+        let v = spec[lo..=hi]
+            .iter()
+            .zip(ws)
+            .fold(0.0, |acc, (&s, &wj)| acc + s * wj);
+        let norm = if hi - lo == 2 * half {
+            full_norm
+        } else {
+            ws.iter().fold(0.0, |acc, &wj| acc + wj)
+        };
         *slot = if norm > 0.0 { v / norm } else { spec[i] };
     }
     out
@@ -998,14 +1005,10 @@ fn compute_lpgm(raw_n: &[f64], raw_e: &[f64], fs: f64) -> LpgmAnalysis {
     let dt = 1.0 / fs;
     let n = raw_n.len().min(raw_e.len());
     let hp = butter(2, Band::Highpass(0.05), fs).ok();
-    let mut hn: Vec<f64> = raw_n[..n]
-        .iter()
-        .map(|&v| v - raw_n.first().copied().unwrap_or(0.0))
-        .collect();
-    let mut he: Vec<f64> = raw_e[..n]
-        .iter()
-        .map(|&v| v - raw_e.first().copied().unwrap_or(0.0))
-        .collect();
+    let first_n = raw_n.first().copied().unwrap_or(0.0);
+    let first_e = raw_e.first().copied().unwrap_or(0.0);
+    let mut hn: Vec<f64> = raw_n[..n].iter().map(|&v| v - first_n).collect();
+    let mut he: Vec<f64> = raw_e[..n].iter().map(|&v| v - first_e).collect();
     if let Some(sos) = &hp {
         sosfilt(sos, &mut hn);
         sosfilt(sos, &mut he);
@@ -1027,12 +1030,11 @@ fn compute_lpgm(raw_n: &[f64], raw_e: &[f64], fs: f64) -> LpgmAnalysis {
         let period = 1.6 + (k as f64 * (7.8 - 1.6)) / 31.0;
         periods_s.push(period);
         let sdof = Sdof::new(period, dt, 0.05);
-        let xn = sdof.velocity(&hn);
-        let xe = sdof.velocity(&he);
+        let (mut zn, mut ze) = ([0.0; 2], [0.0; 2]);
         let mut peak = 0.0_f64;
-        for i in 0..n {
-            let a = xn[i] + vn[i];
-            let b = xe[i] + ve[i];
+        for (((&h_n, &h_e), &v_n), &v_e) in hn.iter().zip(&he).zip(&vn).zip(&ve) {
+            let a = sdof.step_velocity(&mut zn, h_n) + v_n;
+            let b = sdof.step_velocity(&mut ze, h_e) + v_e;
             peak = peak.max(a * a + b * b);
         }
         sva_cm_s.push(peak.sqrt());
@@ -1149,20 +1151,32 @@ fn compute_fourier_and_hvsr(
         );
     }
     let dt = 1.0 / fs;
-    let fas = |x: &[f64]| -> (Vec<f64>, Vec<f64>) {
-        let spec = rfft(x, x.len());
-        let df = fs / x.len() as f64;
-        let freqs: Vec<f64> = (0..spec.len()).map(|k| k as f64 * df).collect();
-        let amps: Vec<f64> = spec.iter().map(|c| c.norm() * dt).collect();
-        let smoothed = parzen_smooth(&freqs, &amps, 0.4);
-        (freqs, smoothed)
-    };
-    let (freqs, sn) = fas(&wide_n[..n]);
-    let (_, se) = fas(&wide_e[..n]);
-    let (_, sz) = fas(&wide_z[..n]);
+    let fas = |x: &[f64]| -> Vec<f64> { rfft(x, x.len()).iter().map(|c| c.norm() * dt).collect() };
+    let (an, ae, az) = (fas(&wide_n[..n]), fas(&wide_e[..n]), fas(&wide_z[..n]));
+    let df = fs / n as f64;
+    let freqs: Vec<f64> = (0..an.len()).map(|k| k as f64 * df).collect();
 
     let f_min = 0.1_f64;
     let f_max = (0.8 * fs * 0.5).min(40.0).max(f_min * 2.0);
+    let grid = logspace(f_min, f_max, 240);
+
+    // Only the bins read below need smoothing: those up to `f_max` (the
+    // dominant frequency) and the interpolation neighbours of every grid
+    // point (the same index arithmetic as `interp`).
+    let last = freqs.len() - 1;
+    let interp_need = grid
+        .iter()
+        .map(|&f| {
+            let pos = (f / (freqs[1] - freqs[0])).clamp(0.0, last as f64);
+            (pos.floor() as usize + 1).min(last) + 1
+        })
+        .max()
+        .unwrap_or(0);
+    let dom_need = freqs.iter().rposition(|&f| f <= f_max).map_or(0, |k| k + 1);
+    let need = interp_need.max(dom_need);
+    let sn = parzen_smooth(&freqs, &an, 0.4, need);
+    let se = parzen_smooth(&freqs, &ae, 0.4, need);
+    let sz = parzen_smooth(&freqs, &az, 0.4, need);
 
     let dom_freq = |s: &[f64]| -> f64 {
         let mut best_f = 0.0;
@@ -1182,7 +1196,6 @@ fn compute_fourier_and_hvsr(
     };
 
     // Resample onto 240 log-spaced frequency points in [f_min, f_max] for crisp log-log plotting.
-    let grid = logspace(f_min, f_max, 240);
     let interp = |y: &[f64], f: f64| -> f64 {
         let df = freqs[1] - freqs[0];
         if df <= 0.0 {
@@ -1251,15 +1264,12 @@ fn compute_response_spectra(
     let mut sa_h_gal = Vec::with_capacity(periods_s.len());
 
     let n = wide_n.len().min(wide_e.len()).min(wide_z.len());
+    let (wide_n, wide_e, wide_z) = (&wide_n[..n], &wide_e[..n], &wide_z[..n]);
     for &period in &periods_s {
         let sdof = Sdof::new(period, dt, 0.05);
-        let vn = sdof.velocity(&wide_n[..n]);
-        let ve = sdof.velocity(&wide_e[..n]);
-        let vz = sdof.velocity(&wide_z[..n]);
-        let dn = sdof.displacement(&wide_n[..n]);
-        let de = sdof.displacement(&wide_e[..n]);
-        let dz = sdof.displacement(&wide_z[..n]);
-
+        // Velocity and displacement filters of the three components, one
+        // sample at a time, with the peaks tracked as they come.
+        let mut z = [[0.0_f64; 2]; 6];
         let mut pn = 0.0_f64;
         let mut pe = 0.0_f64;
         let mut pz = 0.0_f64;
@@ -1268,15 +1278,21 @@ fn compute_response_spectra(
         let mut sde = 0.0_f64;
         let mut sdz = 0.0_f64;
         let mut sdh = 0.0_f64;
-        for i in 0..n {
-            pn = pn.max(vn[i].abs());
-            pe = pe.max(ve[i].abs());
-            pz = pz.max(vz[i].abs());
-            ph = ph.max(vn[i].hypot(ve[i]));
-            sdn = sdn.max(dn[i].abs());
-            sde = sde.max(de[i].abs());
-            sdz = sdz.max(dz[i].abs());
-            sdh = sdh.max(dn[i].hypot(de[i]));
+        for ((&xn, &xe), &xz) in wide_n.iter().zip(wide_e).zip(wide_z) {
+            let vn = sdof.step_velocity(&mut z[0], xn);
+            let ve = sdof.step_velocity(&mut z[1], xe);
+            let vz = sdof.step_velocity(&mut z[2], xz);
+            let dn = sdof.step_displacement(&mut z[3], xn);
+            let de = sdof.step_displacement(&mut z[4], xe);
+            let dz = sdof.step_displacement(&mut z[5], xz);
+            pn = pn.max(vn.abs());
+            pe = pe.max(ve.abs());
+            pz = pz.max(vz.abs());
+            ph = ph.max(vn.hypot(ve));
+            sdn = sdn.max(dn.abs());
+            sde = sde.max(de.abs());
+            sdz = sdz.max(dz.abs());
+            sdh = sdh.max(dn.hypot(de));
         }
         let w = 2.0 * PI / period;
         let w2 = w * w;
@@ -1479,5 +1495,490 @@ mod tests {
         assert!((res.engineering.dominant_freq_hz.ns - 2.0).abs() < 0.5);
         assert_eq!(res.response_spectra.periods_s.len(), 96);
         assert_eq!(res.lpgm.periods_s.len(), 32);
+    }
+
+    /// The response-spectrum, LPGM and Fourier/HVSR stages as they were
+    /// before the fused single-pass rewrite (one `n`-length array per SDOF
+    /// filter, then a separate peak pass; Parzen smoothing of every bin),
+    /// kept verbatim so the bitwise tests below pin the rewrite to it.
+    mod reference {
+        use super::super::*;
+
+        fn lfilter_2(b: [f64; 3], a1: f64, a2: f64, x: &[f64]) -> Vec<f64> {
+            let mut out = vec![0.0; x.len()];
+            let (mut z0, mut z1) = (0.0, 0.0);
+            for (i, &xi) in x.iter().enumerate() {
+                let y = b[0] * xi + z0;
+                z0 = b[1] * xi - a1 * y + z1;
+                z1 = b[2] * xi - a2 * y;
+                out[i] = y;
+            }
+            out
+        }
+
+        fn velocity(sdof: &Sdof, x: &[f64]) -> Vec<f64> {
+            lfilter_2(sdof.bv, sdof.a1, sdof.a2, x)
+        }
+
+        fn displacement(sdof: &Sdof, x: &[f64]) -> Vec<f64> {
+            lfilter_2(sdof.bd, sdof.a1, sdof.a2, x)
+        }
+
+        pub fn parzen_smooth(freq: &[f64], spec: &[f64], bandwidth_hz: f64) -> Vec<f64> {
+            let n = freq.len().min(spec.len());
+            let mut out = spec[..n].to_vec();
+            if n < 3 {
+                return out;
+            }
+            let df = freq[1] - freq[0];
+            if df <= 0.0 {
+                return out;
+            }
+            let u = 280.0 / (151.0 * bandwidth_hz);
+            let half = (2.0 / u / df) as usize;
+            if half < 1 || 2 * half + 1 > n {
+                return out;
+            }
+            let mut w = vec![0.0; 2 * half + 1];
+            let mut sum = 0.0;
+            for (i, slot) in w.iter_mut().enumerate() {
+                let x = u * PI * (i as isize - half as isize) as f64 * df / 2.0;
+                let s = if x.abs() > 1e-8 { x.sin() / x } else { 1.0 };
+                let v = 0.75 * u * s * s * s * s;
+                *slot = v;
+                sum += v;
+            }
+            if sum > 0.0 {
+                for slot in &mut w {
+                    *slot /= sum;
+                }
+            }
+            for (i, slot) in out.iter_mut().enumerate() {
+                let lo = i.saturating_sub(half);
+                let hi = (i + half).min(n - 1);
+                let mut v = 0.0;
+                let mut norm = 0.0;
+                for j in lo..=hi {
+                    let wj = w[j + half - i];
+                    v += spec[j] * wj;
+                    norm += wj;
+                }
+                *slot = if norm > 0.0 { v / norm } else { spec[i] };
+            }
+            out
+        }
+
+        pub fn compute_lpgm(raw_n: &[f64], raw_e: &[f64], fs: f64) -> LpgmAnalysis {
+            let dt = 1.0 / fs;
+            let n = raw_n.len().min(raw_e.len());
+            let hp = butter(2, Band::Highpass(0.05), fs).ok();
+            let mut hn: Vec<f64> = raw_n[..n]
+                .iter()
+                .map(|&v| v - raw_n.first().copied().unwrap_or(0.0))
+                .collect();
+            let mut he: Vec<f64> = raw_e[..n]
+                .iter()
+                .map(|&v| v - raw_e.first().copied().unwrap_or(0.0))
+                .collect();
+            if let Some(sos) = &hp {
+                sosfilt(sos, &mut hn);
+                sosfilt(sos, &mut he);
+            }
+            let mut vn = cumulative_trapezoid(&hn, dt);
+            let mut ve = cumulative_trapezoid(&he, dt);
+            let off_n = hn.first().copied().unwrap_or(0.0) * dt * 0.5;
+            let off_e = he.first().copied().unwrap_or(0.0) * dt * 0.5;
+            for v in &mut vn {
+                *v += off_n;
+            }
+            for v in &mut ve {
+                *v += off_e;
+            }
+
+            let mut periods_s = Vec::with_capacity(32);
+            let mut sva_cm_s = Vec::with_capacity(32);
+            for k in 0..32 {
+                let period = 1.6 + (k as f64 * (7.8 - 1.6)) / 31.0;
+                periods_s.push(period);
+                let sdof = Sdof::new(period, dt, 0.05);
+                let xn = velocity(&sdof, &hn);
+                let xe = velocity(&sdof, &he);
+                let mut peak = 0.0_f64;
+                for i in 0..n {
+                    let a = xn[i] + vn[i];
+                    let b = xe[i] + ve[i];
+                    peak = peak.max(a * a + b * b);
+                }
+                sva_cm_s.push(peak.sqrt());
+            }
+            let max_sva_cm_s = sva_cm_s.iter().copied().fold(0.0_f64, f64::max);
+            let mut sva_by_band = [0.0; 7];
+            let mut class_by_band = [0u8; 7];
+            let mut class_level = 0u8;
+            for (i, &(s, e)) in LPGM_BANDS.iter().enumerate() {
+                let band_max = sva_cm_s[s..e].iter().copied().fold(0.0_f64, f64::max);
+                sva_by_band[i] = band_max;
+                class_by_band[i] = lpgm_class(band_max);
+                class_level = class_level.max(class_by_band[i]);
+            }
+            LpgmAnalysis {
+                max_sva_cm_s,
+                class_level,
+                periods_s,
+                sva_cm_s,
+                sva_by_band,
+                class_by_band,
+            }
+        }
+
+        pub fn compute_fourier_and_hvsr(
+            wide_n: &[f64],
+            wide_e: &[f64],
+            wide_z: &[f64],
+            fs: f64,
+            triaxial: bool,
+        ) -> (FourierData, AxisPeaks, Option<f64>, Option<f64>) {
+            let n = wide_n.len().min(wide_e.len()).min(wide_z.len());
+            if n < 8 {
+                return (
+                    FourierData {
+                        freq_hz: Vec::new(),
+                        ns: Vec::new(),
+                        ew: Vec::new(),
+                        ud: Vec::new(),
+                        hvsr: Vec::new(),
+                    },
+                    AxisPeaks::default(),
+                    None,
+                    None,
+                );
+            }
+            let dt = 1.0 / fs;
+            let fas = |x: &[f64]| -> (Vec<f64>, Vec<f64>) {
+                let spec = rfft(x, x.len());
+                let df = fs / x.len() as f64;
+                let freqs: Vec<f64> = (0..spec.len()).map(|k| k as f64 * df).collect();
+                let amps: Vec<f64> = spec.iter().map(|c| c.norm() * dt).collect();
+                let smoothed = parzen_smooth(&freqs, &amps, 0.4);
+                (freqs, smoothed)
+            };
+            let (freqs, sn) = fas(&wide_n[..n]);
+            let (_, se) = fas(&wide_e[..n]);
+            let (_, sz) = fas(&wide_z[..n]);
+
+            let f_min = 0.1_f64;
+            let f_max = (0.8 * fs * 0.5).min(40.0).max(f_min * 2.0);
+
+            let dom_freq = |s: &[f64]| -> f64 {
+                let mut best_f = 0.0;
+                let mut best_a = 0.0;
+                for (&f, &a) in freqs.iter().zip(s.iter()).skip(1) {
+                    if f >= f_min && f <= f_max && a > best_a {
+                        best_a = a;
+                        best_f = f;
+                    }
+                }
+                best_f
+            };
+            let dominant = AxisPeaks {
+                ew: dom_freq(&se),
+                ns: dom_freq(&sn),
+                ud: dom_freq(&sz),
+            };
+
+            let grid = logspace(f_min, f_max, 240);
+            let interp = |y: &[f64], f: f64| -> f64 {
+                let df = freqs[1] - freqs[0];
+                if df <= 0.0 {
+                    return 0.0;
+                }
+                let pos = (f / df).clamp(0.0, (y.len() - 1) as f64);
+                let i0 = pos.floor() as usize;
+                let i1 = (i0 + 1).min(y.len() - 1);
+                let frac = pos - i0 as f64;
+                y[i0] * (1.0 - frac) + y[i1] * frac
+            };
+            let mut o_n = Vec::with_capacity(grid.len());
+            let mut o_e = Vec::with_capacity(grid.len());
+            let mut o_z = Vec::with_capacity(grid.len());
+            let mut o_hv = Vec::with_capacity(grid.len());
+            let mut hvsr_f0 = None;
+            let mut hvsr_a0 = 0.0_f64;
+            for &f in &grid {
+                let vn = interp(&sn, f);
+                let ve = interp(&se, f);
+                let vz = interp(&sz, f);
+                o_n.push(vn);
+                o_e.push(ve);
+                o_z.push(vz);
+                let hv = if triaxial && vz > 1e-12 {
+                    ((vn * vn + ve * ve) * 0.5).sqrt() / vz
+                } else {
+                    0.0
+                };
+                if triaxial && (0.2..=20.0).contains(&f) && hv > hvsr_a0 {
+                    hvsr_a0 = hv;
+                    hvsr_f0 = Some(f);
+                }
+                o_hv.push(hv);
+            }
+
+            (
+                FourierData {
+                    freq_hz: grid,
+                    ns: o_n,
+                    ew: o_e,
+                    ud: o_z,
+                    hvsr: o_hv,
+                },
+                dominant,
+                hvsr_f0,
+                hvsr_f0.map(|_| hvsr_a0),
+            )
+        }
+
+        pub fn compute_response_spectra(
+            wide_n: &[f64],
+            wide_e: &[f64],
+            wide_z: &[f64],
+            fs: f64,
+        ) -> ResponseSpectraData {
+            let dt = 1.0 / fs;
+            let periods_s = logspace(0.05, 20.0, 96);
+            let mut sv_ns = Vec::with_capacity(periods_s.len());
+            let mut sv_ew = Vec::with_capacity(periods_s.len());
+            let mut sv_ud = Vec::with_capacity(periods_s.len());
+            let mut sv_h = Vec::with_capacity(periods_s.len());
+            let mut sa_ns_gal = Vec::with_capacity(periods_s.len());
+            let mut sa_ew_gal = Vec::with_capacity(periods_s.len());
+            let mut sa_ud_gal = Vec::with_capacity(periods_s.len());
+            let mut sa_h_gal = Vec::with_capacity(periods_s.len());
+
+            let n = wide_n.len().min(wide_e.len()).min(wide_z.len());
+            for &period in &periods_s {
+                let sdof = Sdof::new(period, dt, 0.05);
+                let vn = velocity(&sdof, &wide_n[..n]);
+                let ve = velocity(&sdof, &wide_e[..n]);
+                let vz = velocity(&sdof, &wide_z[..n]);
+                let dn = displacement(&sdof, &wide_n[..n]);
+                let de = displacement(&sdof, &wide_e[..n]);
+                let dz = displacement(&sdof, &wide_z[..n]);
+
+                let mut pn = 0.0_f64;
+                let mut pe = 0.0_f64;
+                let mut pz = 0.0_f64;
+                let mut ph = 0.0_f64;
+                let mut sdn = 0.0_f64;
+                let mut sde = 0.0_f64;
+                let mut sdz = 0.0_f64;
+                let mut sdh = 0.0_f64;
+                for i in 0..n {
+                    pn = pn.max(vn[i].abs());
+                    pe = pe.max(ve[i].abs());
+                    pz = pz.max(vz[i].abs());
+                    ph = ph.max(vn[i].hypot(ve[i]));
+                    sdn = sdn.max(dn[i].abs());
+                    sde = sde.max(de[i].abs());
+                    sdz = sdz.max(dz[i].abs());
+                    sdh = sdh.max(dn[i].hypot(de[i]));
+                }
+                let w = 2.0 * PI / period;
+                let w2 = w * w;
+                sv_ns.push(pn);
+                sv_ew.push(pe);
+                sv_ud.push(pz);
+                sv_h.push(ph);
+                sa_ns_gal.push(w2 * sdn);
+                sa_ew_gal.push(w2 * sde);
+                sa_ud_gal.push(w2 * sdz);
+                sa_h_gal.push(w2 * sdh);
+            }
+
+            ResponseSpectraData {
+                periods_s,
+                sv_ns,
+                sv_ew,
+                sv_ud,
+                sv_h,
+                sa_ns_gal,
+                sa_ew_gal,
+                sa_ud_gal,
+                sa_h_gal,
+            }
+        }
+    }
+
+    /// Deterministic noise in [-0.5, 0.5) (SplitMix64).
+    fn noise(n: usize, seed: u64) -> Vec<f64> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .collect()
+    }
+
+    /// Three components of `n` samples at `fs`: noise plus a 20 s strong
+    /// burst a quarter of the way in (as in the audit benchmark).
+    fn quake(n: usize, fs: f64, seed: u64) -> [Vec<f64>; 3] {
+        let mut c = [noise(n, seed), noise(n, seed + 1), noise(n, seed + 2)];
+        let i0 = n / 4;
+        let len = ((20.0 * fs) as usize).min(n - i0);
+        for k in 0..len {
+            let t = k as f64 / fs;
+            let env = (PI * t / 20.0).sin().powi(2);
+            c[0][i0 + k] +=
+                120.0 * env * (2.0 * PI * 1.7 * t).sin() + 30.0 * env * (2.0 * PI * 0.3 * t).sin();
+            c[1][i0 + k] += 90.0 * env * (2.0 * PI * 2.3 * t + 0.4).cos();
+            c[2][i0 + k] += 50.0 * env * (2.0 * PI * 4.1 * t).sin();
+        }
+        c
+    }
+
+    /// `(label, ns, ew, ud, fs)` cases: bursts at several rates and lengths
+    /// (including every length up to 9 and lengths that differ between the
+    /// components), an impulse, a zero vertical and inputs with `NaN` and
+    /// infinite samples.
+    #[allow(clippy::type_complexity)]
+    fn cases() -> Vec<(String, Vec<f64>, Vec<f64>, Vec<f64>, f64)> {
+        let mut out = Vec::new();
+        for n in 0..=9 {
+            let [a, b, c] = quake(n, 100.0, 3 + n as u64);
+            out.push((format!("len {n}"), a, b, c, 100.0));
+        }
+        for (fs, secs) in [(100.0, 60.0), (100.0, 61.37), (50.0, 40.0), (200.0, 30.0)] {
+            for fs_scale in [1.0, 0.75] {
+                let rate = fs * fs_scale;
+                let n = (secs * rate) as usize;
+                let [a, b, c] = quake(n, rate, 7);
+                out.push((format!("burst {secs} s at {rate} Hz"), a, b, c, rate));
+            }
+        }
+        let [a, mut b, c] = quake(3001, 100.0, 21);
+        b.truncate(2500);
+        out.push(("unequal lengths".into(), a, b, c, 100.0));
+        let mut imp = vec![0.0; 4000];
+        imp[1234] = 1000.0;
+        out.push((
+            "impulse, zero vertical".into(),
+            imp.clone(),
+            imp.iter().map(|v| -0.5 * v).collect(),
+            vec![0.0; 4000],
+            100.0,
+        ));
+        let [mut a, mut b, mut c] = quake(3000, 100.0, 31);
+        a[1500] = f64::NAN;
+        b[10] = f64::INFINITY;
+        c[2999] = f64::NAN;
+        out.push(("non-finite samples".into(), a, b, c, 100.0));
+        out
+    }
+
+    #[track_caller]
+    fn assert_bits(a: &[f64], b: &[f64], what: &str) {
+        assert_eq!(a.len(), b.len(), "{what}: length");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{what}[{i}]: {x} vs {y}");
+        }
+    }
+
+    #[track_caller]
+    fn assert_peaks_bits(a: &AxisPeaks, b: &AxisPeaks, what: &str) {
+        assert_bits(&[a.ew, a.ns, a.ud], &[b.ew, b.ns, b.ud], what);
+    }
+
+    #[test]
+    fn response_spectra_are_bitwise_the_reference() {
+        for (label, ns, ew, ud, fs) in cases() {
+            let a = compute_response_spectra(&ns, &ew, &ud, fs);
+            let b = reference::compute_response_spectra(&ns, &ew, &ud, fs);
+            for (name, x, y) in [
+                ("periods_s", &a.periods_s, &b.periods_s),
+                ("sv_ns", &a.sv_ns, &b.sv_ns),
+                ("sv_ew", &a.sv_ew, &b.sv_ew),
+                ("sv_ud", &a.sv_ud, &b.sv_ud),
+                ("sv_h", &a.sv_h, &b.sv_h),
+                ("sa_ns_gal", &a.sa_ns_gal, &b.sa_ns_gal),
+                ("sa_ew_gal", &a.sa_ew_gal, &b.sa_ew_gal),
+                ("sa_ud_gal", &a.sa_ud_gal, &b.sa_ud_gal),
+                ("sa_h_gal", &a.sa_h_gal, &b.sa_h_gal),
+            ] {
+                assert_bits(x, y, &format!("{label}: {name}"));
+            }
+        }
+    }
+
+    #[test]
+    fn lpgm_is_bitwise_the_reference() {
+        for (label, ns, ew, _, fs) in cases() {
+            let a = compute_lpgm(&ns, &ew, fs);
+            let b = reference::compute_lpgm(&ns, &ew, fs);
+            assert_bits(&a.periods_s, &b.periods_s, &format!("{label}: periods"));
+            assert_bits(&a.sva_cm_s, &b.sva_cm_s, &format!("{label}: sva"));
+            assert_bits(&a.sva_by_band, &b.sva_by_band, &format!("{label}: bands"));
+            assert_bits(
+                &[a.max_sva_cm_s],
+                &[b.max_sva_cm_s],
+                &format!("{label}: max"),
+            );
+            assert_eq!(a.class_by_band, b.class_by_band, "{label}");
+            assert_eq!(a.class_level, b.class_level, "{label}");
+        }
+    }
+
+    #[test]
+    fn fourier_and_hvsr_are_bitwise_the_reference() {
+        for (label, ns, ew, ud, fs) in cases() {
+            for triaxial in [true, false] {
+                let what = format!("{label}, triaxial {triaxial}");
+                let (fa, da, f0a, a0a) = compute_fourier_and_hvsr(&ns, &ew, &ud, fs, triaxial);
+                let (fb, db, f0b, a0b) =
+                    reference::compute_fourier_and_hvsr(&ns, &ew, &ud, fs, triaxial);
+                assert_bits(&fa.freq_hz, &fb.freq_hz, &format!("{what}: freq"));
+                assert_bits(&fa.ns, &fb.ns, &format!("{what}: ns"));
+                assert_bits(&fa.ew, &fb.ew, &format!("{what}: ew"));
+                assert_bits(&fa.ud, &fb.ud, &format!("{what}: ud"));
+                assert_bits(&fa.hvsr, &fb.hvsr, &format!("{what}: hvsr"));
+                assert_peaks_bits(&da, &db, &format!("{what}: dominant"));
+                assert_eq!(f0a.map(f64::to_bits), f0b.map(f64::to_bits), "{what}: f0");
+                assert_eq!(a0a.map(f64::to_bits), a0b.map(f64::to_bits), "{what}: a0");
+            }
+        }
+    }
+
+    #[test]
+    fn parzen_smoothing_is_bitwise_the_reference() {
+        for (n, df, bw) in [
+            (0usize, 0.1, 0.4),
+            (2, 0.1, 0.4),
+            (5, 0.1, 0.4),
+            (7, 0.5, 0.4),
+            (9, 0.25, 0.4),
+            (200, 0.05, 0.4),
+            (3001, 0.01, 0.4),
+            (3001, 0.01, 2.0),
+            (64, 0.0, 0.4),
+        ] {
+            let freq: Vec<f64> = (0..n).map(|k| k as f64 * df).collect();
+            let mut spec: Vec<f64> = noise(n, 41 + n as u64).iter().map(|v| v.abs()).collect();
+            if n > 4 {
+                spec[n / 2] = f64::NAN;
+            }
+            let b = reference::parzen_smooth(&freq, &spec, bw);
+            let a = parzen_smooth(&freq, &spec, bw, n);
+            assert_bits(&a, &b, &format!("n {n}, df {df}, bw {bw}"));
+            // Smoothing only a prefix leaves those bins as they were and
+            // the rest unsmoothed.
+            for upto in [0, 1, n / 3, n.saturating_sub(1)] {
+                let upto = upto.min(n);
+                let a = parzen_smooth(&freq, &spec, bw, upto);
+                assert_bits(&a[..upto], &b[..upto], &format!("n {n} upto {upto}"));
+                assert_bits(&a[upto..], &spec[upto..], &format!("n {n} rest {upto}"));
+            }
+        }
     }
 }

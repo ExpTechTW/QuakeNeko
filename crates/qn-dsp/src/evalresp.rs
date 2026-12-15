@@ -375,6 +375,106 @@ fn fir_trans(
     Complex64::new(val, 0.0)
 }
 
+/// Frequencies [`fir_trans_block`] evaluates together.
+const FIR_BLOCK: usize = 64;
+
+/// `fir_trans(symmetry, coeffs, h0, boxcar, 2π·f, sint)` into `out[j]` for
+/// each `f = freqs[j]` (at most [`FIR_BLOCK`] of them), bit for bit, with
+/// the loops swapped: coefficients outside, frequencies inside, so the
+/// frequencies' independent recurrences overlap instead of each waiting on
+/// its own chain. Every frequency still gets exactly `fir_trans`'s
+/// operations in its order: `num_complex`'s `Mul` then `+ (c, 0)` for the
+/// Horner step, its `MulAssign` for the symmetric rotation.
+fn fir_trans_block(
+    symmetry: FirSymmetry,
+    coeffs: &[f64],
+    h0: f64,
+    boxcar: bool,
+    freqs: &[f64],
+    sint: f64,
+    out: &mut [Complex64],
+) {
+    let na = coeffs.len();
+    let m = freqs.len();
+    debug_assert!(m <= FIR_BLOCK && out.len() == m);
+    // Paths without a coefficient recurrence stay per frequency.
+    let direct = na == 0
+        || match symmetry {
+            FirSymmetry::Asym => boxcar,
+            FirSymmetry::Sym1 => na < 2,
+            FirSymmetry::Sym2 => false,
+        };
+    if direct {
+        for (o, &f) in out.iter_mut().zip(freqs) {
+            *o = fir_trans(symmetry, coeffs, h0, boxcar, 2.0 * PI * f, sint);
+        }
+        return;
+    }
+    let mut zr = [0.0; FIR_BLOCK];
+    let mut zi = [0.0; FIR_BLOCK];
+    let mut ar = [0.0; FIR_BLOCK];
+    let mut ai = [0.0; FIR_BLOCK];
+    let (zr, zi) = (&mut zr[..m], &mut zi[..m]);
+    let (ar, ai) = (&mut ar[..m], &mut ai[..m]);
+    if symmetry == FirSymmetry::Asym {
+        // acc = c[na-1]; acc = acc·z + c[k] for k = na-2 down to 0; z = e^(−iθ).
+        for (j, &f) in freqs.iter().enumerate() {
+            let theta = 2.0 * PI * f * sint;
+            zr[j] = theta.cos();
+            zi[j] = -theta.sin();
+            ar[j] = coeffs[na - 1];
+            ai[j] = 0.0;
+        }
+        for &c in coeffs[..na - 1].iter().rev() {
+            for j in 0..m {
+                let re = ar[j] * zr[j] - ai[j] * zi[j];
+                let im = ar[j] * zi[j] + ai[j] * zr[j];
+                ar[j] = re + c;
+                ai[j] = im + 0.0;
+            }
+        }
+        for j in 0..m {
+            out[j] = Complex64::new(ar[j], ai[j]) * h0;
+        }
+        return;
+    }
+    // sum += coeff·Re(c); c *= step, from the last stored tap down; step =
+    // e^(iθ), c starting at step (Sym1) or e^(iθ/2) (Sym2).
+    let sym1 = symmetry == FirSymmetry::Sym1;
+    let mut sum = [0.0; FIR_BLOCK];
+    let sum = &mut sum[..m];
+    for (j, &f) in freqs.iter().enumerate() {
+        let theta = 2.0 * PI * f * sint;
+        zr[j] = theta.cos();
+        zi[j] = theta.sin();
+        if sym1 {
+            ar[j] = zr[j];
+            ai[j] = zi[j];
+        } else {
+            ar[j] = (theta / 2.0).cos();
+            ai[j] = (theta / 2.0).sin();
+        }
+    }
+    let last = if sym1 { na - 2 } else { na - 1 };
+    for &coeff in coeffs[..=last].iter().rev() {
+        for j in 0..m {
+            sum[j] += coeff * ar[j];
+            let re = ar[j] * zr[j] - ai[j] * zi[j];
+            let im = ai[j] * zr[j] + ar[j] * zi[j];
+            ar[j] = re;
+            ai[j] = im;
+        }
+    }
+    for j in 0..m {
+        let val = if sym1 {
+            (coeffs[na - 1] + 2.0 * sum[j]) * h0
+        } else {
+            2.0 * sum[j] * h0
+        };
+        out[j] = Complex64::new(val, 0.0);
+    }
+}
+
 fn filter_trans(stage: &PreparedStage, freq: f64) -> Complex64 {
     match &stage.filter {
         None => Complex64::new(1.0, 0.0),
@@ -581,16 +681,23 @@ pub fn eval_response(
             None => continue,
             Some(PreparedFilter::Fir { coeffs, .. }) if coeffs.is_empty() => continue,
             Some(PreparedFilter::Fir {
-                symmetry: FirSymmetry::Asym,
-                ..
+                symmetry,
+                coeffs,
+                h0,
+                boxcar,
             }) => {
-                for (i, &f) in freqs.iter().enumerate() {
-                    let mut h = filter_trans(s, f);
-                    if s.correction_applied != 0.0 {
-                        let phase = 2.0 * PI * f * s.correction_applied;
-                        h *= Complex64::new(phase.cos(), phase.sin());
+                let correct = *symmetry == FirSymmetry::Asym && s.correction_applied != 0.0;
+                let mut block = [Complex64::new(0.0, 0.0); FIR_BLOCK];
+                for (fc, oc) in freqs.chunks(FIR_BLOCK).zip(out.chunks_mut(FIR_BLOCK)) {
+                    let hs = &mut block[..fc.len()];
+                    fir_trans_block(*symmetry, coeffs, *h0, *boxcar, fc, s.sample_interval, hs);
+                    for ((o, &f), h) in oc.iter_mut().zip(fc).zip(hs.iter_mut()) {
+                        if correct {
+                            let phase = 2.0 * PI * f * s.correction_applied;
+                            *h *= Complex64::new(phase.cos(), phase.sin());
+                        }
+                        *o *= *h;
                     }
-                    out[i] *= h;
                 }
             }
             _ => {
@@ -835,5 +942,456 @@ mod tests {
         assert!((h_vel[0].norm() / sens - 1.0).abs() < 0.01);
         let expected_ratio = 1.0 / (2.0 * PI * 4.5);
         assert!(((h_acc[0].norm() / h_vel[0].norm()) - expected_ratio).abs() < 1e-4);
+    }
+
+    /// `eval_response` as it was before the FIR loops were swapped (one
+    /// `fir_trans` call per frequency and stage), kept verbatim so the
+    /// bitwise tests below pin the rewrite to it.
+    mod reference {
+        use super::super::*;
+
+        pub fn eval_response(
+            epoch: &RespEpoch,
+            freqs: &[f64],
+            output: GroundMotion,
+        ) -> Result<Vec<Complex64>> {
+            let (stages, calc_sensit, input_unit) = prepare_epoch(epoch)?;
+            let input = match unit_code(&input_unit) {
+                UnitCode::Dis => GroundMotion::Displacement,
+                UnitCode::Vel => GroundMotion::Velocity,
+                UnitCode::Acc => GroundMotion::Acceleration,
+                _ => {
+                    return Err(DspError::UnsupportedUnits(input_unit));
+                }
+            };
+
+            let n = freqs.len();
+            let mut out = vec![Complex64::new(1.0, 0.0); n];
+
+            for s in &stages {
+                match &s.filter {
+                    None => continue,
+                    Some(PreparedFilter::Fir { coeffs, .. }) if coeffs.is_empty() => continue,
+                    Some(PreparedFilter::Fir {
+                        symmetry: FirSymmetry::Asym,
+                        ..
+                    }) => {
+                        for (i, &f) in freqs.iter().enumerate() {
+                            let mut h = filter_trans(s, f);
+                            if s.correction_applied != 0.0 {
+                                let phase = 2.0 * PI * f * s.correction_applied;
+                                h *= Complex64::new(phase.cos(), phase.sin());
+                            }
+                            out[i] *= h;
+                        }
+                    }
+                    _ => {
+                        for (i, &f) in freqs.iter().enumerate() {
+                            out[i] *= filter_trans(s, f);
+                        }
+                    }
+                }
+            }
+
+            let scale = calc_sensit * unit_scale_factor(&input_unit);
+            let to_vel: i8 = match input {
+                GroundMotion::Displacement => -1,
+                GroundMotion::Velocity => 0,
+                GroundMotion::Acceleration => 1,
+            };
+            let from_vel: i8 = match output {
+                GroundMotion::Displacement => 1,
+                GroundMotion::Velocity => 0,
+                GroundMotion::Acceleration => -1,
+            };
+
+            for (i, &f) in freqs.iter().enumerate() {
+                out[i] *= scale;
+                if input == output {
+                    continue;
+                }
+                let w = 2.0 * PI * f;
+                for dir in [to_vel, from_vel] {
+                    match dir {
+                        1 => out[i] *= Complex64::new(0.0, w),
+                        -1 => {
+                            if w == 0.0 {
+                                out[i] = Complex64::new(0.0, 0.0);
+                            } else {
+                                out[i] *= Complex64::new(0.0, -1.0 / w);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            Ok(out)
+        }
+    }
+
+    /// Deterministic noise in [-0.5, 0.5) (SplitMix64).
+    fn noise(n: usize, seed: u64) -> Vec<f64> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .collect()
+    }
+
+    /// A Hamming-windowed sinc low-pass of `n` taps, mirrored so that it is
+    /// exactly symmetric.
+    fn sinc_taps(n: usize, cut: f64) -> Vec<f64> {
+        let m = (n - 1) as f64 / 2.0;
+        let mut h: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 - m;
+                let s = if t == 0.0 {
+                    2.0 * cut
+                } else {
+                    (2.0 * PI * cut * t).sin() / (PI * t)
+                };
+                s * (0.54 - 0.46 * (2.0 * PI * i as f64 / (n - 1) as f64).cos())
+            })
+            .collect();
+        for i in 0..n / 2 {
+            h[n - 1 - i] = h[i];
+        }
+        h
+    }
+
+    fn stage(
+        sequence: u32,
+        units: (&str, &str),
+        filter: Option<RespFilter>,
+        rate_and_correction: Option<(f64, f64)>,
+        gain: Option<(f64, f64)>,
+    ) -> RespStage {
+        RespStage {
+            sequence,
+            input_units: units.0.into(),
+            output_units: units.1.into(),
+            filter,
+            decimation: rate_and_correction.map(|(rate, corr)| RespDecimation {
+                input_sample_rate: rate,
+                factor: 2,
+                offset: 0,
+                estimated_delay: corr,
+                correction_applied: corr,
+            }),
+            gain,
+        }
+    }
+
+    fn fir(symmetry: FirSymmetry, coeffs: Vec<f64>) -> Option<RespFilter> {
+        Some(RespFilter::Fir(RespFir { symmetry, coeffs }))
+    }
+
+    fn epoch(input: &str, stages: Vec<RespStage>, sensitivity: Option<(f64, f64)>) -> RespEpoch {
+        RespEpoch {
+            net: "XX".into(),
+            sta: "TEST".into(),
+            loc: "".into(),
+            cha: "HHZ".into(),
+            start: 0.0,
+            end: None,
+            stages: {
+                let mut s = stages;
+                s[0].input_units = input.into();
+                s
+            },
+            sensitivity,
+            source_file: "test".into(),
+            format: "test".into(),
+        }
+    }
+
+    /// Multi-stage epochs covering every FIR path: coefficients given as
+    /// `Asym` and found symmetric (odd → `Sym1`, even → `Sym2`), truly
+    /// asymmetric (normalised and not), declared `Sym1`/`Sym2` with 1–2
+    /// stored taps, a single tap, all-equal taps, a `NaN` tap, an empty FIR,
+    /// FIR stages without a decimation rate, delay corrections, and gain
+    /// frequencies off the sensitivity frequency (so both PAZ and FIR
+    /// normalisation run).
+    fn epochs() -> Vec<RespEpoch> {
+        let paz_rad = Some(RespFilter::Paz(RespPaz {
+            laplace_hz: false,
+            a0: 6.0077e7,
+            a0_freq: 1.0,
+            zeros: vec![Complex64::new(0.0, 0.0); 2],
+            poles: vec![
+                Complex64::new(-0.037004, 0.037016),
+                Complex64::new(-0.037004, -0.037016),
+                Complex64::new(-251.33, 0.0),
+                Complex64::new(-131.04, -467.29),
+                Complex64::new(-131.04, 467.29),
+            ],
+        }));
+        let paz_hz = Some(RespFilter::Paz(RespPaz {
+            laplace_hz: true,
+            a0: 1.0,
+            a0_freq: 5.0,
+            zeros: vec![],
+            poles: vec![Complex64::new(-30.0, 0.0), Complex64::new(-20.0, 15.0)],
+        }));
+        let asym: Vec<f64> = noise(57, 3)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v * (-(i as f64) / 9.0).exp())
+            .collect();
+        let asym_unit: Vec<f64> = {
+            let s: f64 = asym.iter().sum();
+            asym.iter().map(|v| v / s).collect()
+        };
+        let mut nan_taps = sinc_taps(16, 0.2);
+        nan_taps[3] = f64::NAN;
+        vec![
+            epoch(
+                "M/S",
+                vec![
+                    stage(1, ("", "V"), paz_rad.clone(), None, Some((1500.0, 0.5))),
+                    stage(2, ("V", "COUNTS"), None, None, Some((419_430.0, 0.0))),
+                    stage(
+                        3,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, sinc_taps(129, 0.2)),
+                        Some((2000.0, 0.0)),
+                        Some((1.0, 0.0)),
+                    ),
+                    stage(
+                        4,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, sinc_taps(98, 0.21)),
+                        Some((1000.0, 0.0)),
+                        Some((1.0, 1.0)),
+                    ),
+                    stage(
+                        5,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, asym.clone()),
+                        Some((500.0, 0.0123)),
+                        Some((1.0, 0.5)),
+                    ),
+                    stage(
+                        6,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, vec![1.0]),
+                        Some((200.0, 0.0)),
+                        Some((1.0, 1.0)),
+                    ),
+                    stage(
+                        7,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, asym_unit.clone()),
+                        Some((200.0, -0.004)),
+                        None,
+                    ),
+                    stage(
+                        8,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, vec![0.25; 4]),
+                        Some((100.0, 0.0)),
+                        Some((1.0, 1.0)),
+                    ),
+                ],
+                Some((6.3e8, 1.0)),
+            ),
+            epoch(
+                "CM/S**2",
+                vec![
+                    stage(1, ("", "V"), paz_hz, None, Some((2.5, 2.0))),
+                    stage(
+                        2,
+                        ("V", "COUNTS"),
+                        fir(FirSymmetry::Sym1, sinc_taps(31, 0.1)[..16].to_vec()),
+                        Some((400.0, 0.002)),
+                        Some((1.0e6, 2.0)),
+                    ),
+                    stage(
+                        3,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Sym2, sinc_taps(40, 0.15)[..20].to_vec()),
+                        None,
+                        Some((1.0, 3.0)),
+                    ),
+                    stage(
+                        4,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Sym1, vec![0.7]),
+                        Some((200.0, 0.0)),
+                        None,
+                    ),
+                    stage(
+                        5,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Sym1, vec![0.2, 0.6]),
+                        Some((200.0, 0.0)),
+                        Some((1.0, 4.0)),
+                    ),
+                    stage(
+                        6,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Sym2, vec![0.5]),
+                        Some((100.0, 0.0)),
+                        Some((1.0, 1.0)),
+                    ),
+                    stage(
+                        7,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Sym2, vec![0.3; 6]),
+                        Some((100.0, 0.0)),
+                        Some((1.0, 0.25)),
+                    ),
+                    stage(8, ("COUNTS", "COUNTS"), None, None, Some((1.0, 1.0))),
+                ],
+                None,
+            ),
+            epoch(
+                "M",
+                vec![
+                    stage(1, ("", "V"), paz_rad, None, Some((800.0, 1.0))),
+                    stage(
+                        2,
+                        ("V", "COUNTS"),
+                        fir(FirSymmetry::Asym, nan_taps),
+                        Some((200.0, 0.01)),
+                        Some((1.0, 1.0)),
+                    ),
+                    stage(
+                        3,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, vec![]),
+                        Some((200.0, 0.0)),
+                        None,
+                    ),
+                    stage(
+                        4,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, asym),
+                        None,
+                        Some((1.0, 1.0)),
+                    ),
+                    stage(
+                        5,
+                        ("COUNTS", "COUNTS"),
+                        fir(FirSymmetry::Asym, asym_unit),
+                        Some((100.0, 0.0)),
+                        Some((1.0, 1.0)),
+                    ),
+                ],
+                Some((1.0e9, 1.0)),
+            ),
+        ]
+    }
+
+    /// Frequency sets: the `remove_response_epoch` grid (0 to Nyquist) at
+    /// lengths around the evaluation block size, and odd values (negative,
+    /// huge, `NaN`, infinite).
+    fn frequency_sets() -> Vec<Vec<f64>> {
+        let mut out: Vec<Vec<f64>> = [0usize, 1, 2, 63, 64, 65, 129, 501]
+            .into_iter()
+            .map(|nb| {
+                let nyq = 50.0;
+                let step = nyq / (nb.saturating_sub(1).max(1)) as f64;
+                (0..nb)
+                    .map(|k| if k + 1 == nb { nyq } else { k as f64 * step })
+                    .collect()
+            })
+            .collect();
+        out.push(vec![
+            -3.0,
+            1e-9,
+            0.5,
+            1e6,
+            f64::NAN,
+            f64::INFINITY,
+            0.0,
+            f64::MIN_POSITIVE,
+        ]);
+        out
+    }
+
+    #[test]
+    fn test_epochs_reach_every_fir_path() {
+        let mut seen = std::collections::BTreeSet::new();
+        for ep in epochs() {
+            let (stages, _, _) = prepare_epoch(&ep).unwrap();
+            for (s, source) in stages.iter().zip(&ep.stages) {
+                if let (
+                    Some(PreparedFilter::Fir { symmetry, .. }),
+                    Some(RespFilter::Fir(RespFir {
+                        symmetry: FirSymmetry::Asym,
+                        ..
+                    })),
+                ) = (&s.filter, &source.filter)
+                {
+                    seen.insert(format!("Asym found {symmetry:?}"));
+                }
+                if let Some(PreparedFilter::Fir {
+                    symmetry,
+                    coeffs,
+                    h0,
+                    ..
+                }) = &s.filter
+                {
+                    let taps = coeffs.len().min(2);
+                    seen.insert(format!("{symmetry:?} taps>={taps}"));
+                    if *h0 != 1.0 {
+                        seen.insert(format!("{symmetry:?} normalised"));
+                    }
+                    if s.sample_interval == 0.0 {
+                        seen.insert("no rate".into());
+                    }
+                    if *symmetry == FirSymmetry::Asym && s.correction_applied != 0.0 {
+                        seen.insert("delay correction".into());
+                    }
+                }
+            }
+        }
+        for path in [
+            "Asym taps>=0",
+            "Asym taps>=2",
+            "Asym normalised",
+            "Sym1 taps>=1",
+            "Sym1 taps>=2",
+            "Sym1 normalised",
+            "Sym2 taps>=1",
+            "Sym2 taps>=2",
+            "Sym2 normalised",
+            "Asym found Sym1",
+            "Asym found Sym2",
+            "no rate",
+            "delay correction",
+        ] {
+            assert!(seen.contains(path), "{path} not covered: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn eval_response_is_bitwise_the_per_frequency_reference() {
+        for (e, ep) in epochs().iter().enumerate() {
+            for (k, freqs) in frequency_sets().iter().enumerate() {
+                for output in [
+                    GroundMotion::Displacement,
+                    GroundMotion::Velocity,
+                    GroundMotion::Acceleration,
+                ] {
+                    let a = eval_response(ep, freqs, output).unwrap();
+                    let b = reference::eval_response(ep, freqs, output).unwrap();
+                    assert_eq!(a.len(), b.len());
+                    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                        assert!(
+                            x.re.to_bits() == y.re.to_bits() && x.im.to_bits() == y.im.to_bits(),
+                            "epoch {e}, freq set {k}, {output:?}, bin {i}: {x} vs {y}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
