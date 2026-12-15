@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventView, MessageView } from "@/engine/client.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
+import { useSessionSelector } from "@/state/provider.tsx"
 import {
   jobText,
   shownProgress,
@@ -20,8 +21,10 @@ const MIN_RUN_MS = 700
 const FULL_MS = 400
 
 /**
- * Centre-column job bar. Stage, count and fraction come from `event.progress`.
- * After the job ends, the event message stays for 3 s, then the bar collapses.
+ * Centre-column job bar. Stage, count and fraction come from the session's
+ * `jobProgress` (the event's `progress`, which progress-only notices do not
+ * pass on through `event`). After the job ends, the event message stays for
+ * 3 s, then the bar collapses.
  */
 export function JobBar({
   event,
@@ -33,7 +36,7 @@ export function JobBar({
   onCancel: () => void
 }) {
   const t = (key: string) => translate(locale, key)
-  const live = event?.progress ?? null
+  const live = useSessionSelector((state) => state.jobProgress)
   const startedAt = useRef<number | null>(null)
   const lastProgress = useRef(live)
   const drawn = useRef<JobProgress | null>(null)

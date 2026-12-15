@@ -1245,6 +1245,55 @@ test("a hidden map writes nothing to its sources and catches up when shown", asy
   expect(await setDataCount(page)).toBe(written)
 })
 
+test("a view that changes only the job progress writes nothing to the map and keeps its nodes", async ({
+  page,
+}) => {
+  await openMap(page)
+  // A job on a located workspace: stations, workspace events and the origin
+  // are all drawn, and the engine resends the whole view with each progress.
+  const job = (done: number, extra: Partial<EventView> = {}) =>
+    workspaceView("e1", {
+      revision: 2,
+      pending: "picking",
+      progress: { stage: "picking", done, total: 10, rows: [] },
+      ...extra,
+    })
+  await pushEvent(page, job(1))
+  await expect
+    .poll(() => renderedIds(page, "workspace-current"))
+    .toEqual(["e1"])
+  await expect(page.locator("[data-workspace-label]")).toHaveText(["#3", "#1"])
+  await expect.poll(() => eventKinds(page)).toContain("origin")
+  await page.waitForTimeout(300)
+  await tokenCodes(page, "kept")
+  await page
+    .locator("[data-workspace-label]")
+    .evaluateAll((nodes) =>
+      nodes.forEach((node) => ((node as HTMLElement).dataset.token = "kept"))
+    )
+  await countSetData(page)
+
+  await pushEvent(page, job(2))
+  await pushEvent(page, job(3))
+  // The job bar draws the last count, so both views arrived.
+  await expect(page.locator("[data-job-count]")).toContainText("3 / 10")
+  await page.waitForTimeout(300)
+  expect(await setDataCount(page)).toBe(0)
+  expect(Object.values(await codeTokens(page))).toEqual(SPOTS.map(() => "kept"))
+  expect(
+    await page
+      .locator("[data-workspace-label]")
+      .evaluateAll((nodes) =>
+        nodes.map((node) => (node as HTMLElement).dataset.token ?? "")
+      )
+  ).toEqual(["kept", "kept"])
+
+  // Any other change still redraws: the origin moves with the next progress.
+  const moved = origin({ lat: 23.3, lon: 121.9, quality: "B" })
+  await pushEvent(page, job(4, { origin: moved }))
+  await expect.poll(() => setDataCount(page)).toBeGreaterThan(0)
+})
+
 test("a station click fills an empty wave pane", async ({ page }) => {
   await openMap(page, { query: "rows=0" })
   await expect(page.locator("[data-waves-empty]")).toHaveText(

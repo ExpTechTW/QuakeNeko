@@ -1,18 +1,19 @@
-import { useEffect, useRef } from "react"
+import { memo, useEffect, useRef } from "react"
 
 import { useAutoLocate } from "@/event/useAutoLocate.ts"
 import { useEventLoad } from "@/event/useEventLoad.ts"
 import { syncBackgroundRun } from "@/monitor/alert.ts"
 import { monitorActive } from "@/monitor/format.ts"
-import { RightColumn } from "@/panes/RightColumn.tsx"
-import { WavePane } from "@/panes/WavePane.tsx"
+import { RightColumn as RightColumnPane } from "@/panes/RightColumn.tsx"
+import { WavePane as WavePaneView } from "@/panes/WavePane.tsx"
 import { monitorLayoutPatch, useCompactViewport } from "@/shell/layout.ts"
-import { LeftPanel } from "@/shell/LeftPanel.tsx"
-import { Modals } from "@/shell/Modals.tsx"
-import { MonitorAlerts } from "@/shell/MonitorAlerts.tsx"
-import { StatusBar } from "@/shell/StatusBar.tsx"
-import { TopBar } from "@/shell/TopBar.tsx"
-import { GlobalKeys } from "@/state/GlobalKeys.tsx"
+import { LeftPanel as LeftPanelView } from "@/shell/LeftPanel.tsx"
+import { Modals as ModalsView } from "@/shell/Modals.tsx"
+import { MonitorAlerts as MonitorAlertsView } from "@/shell/MonitorAlerts.tsx"
+import { StatusBar as StatusBarView } from "@/shell/StatusBar.tsx"
+import { TopBar as TopBarView } from "@/shell/TopBar.tsx"
+import { GlobalKeys as GlobalKeysView } from "@/state/GlobalKeys.tsx"
+import type { PageSession } from "@/state/page.ts"
 import {
   useActions,
   useAppMode,
@@ -20,12 +21,33 @@ import {
   useWorkspace,
 } from "@/state/provider.tsx"
 
+// App's children take no props (WavePane only `compact`) and read what they
+// draw from the stores themselves, so an App re-render (mode, compact,
+// monitor state) need not redraw them.
+const TopBar = memo(TopBarView)
+const LeftPanel = memo(LeftPanelView)
+const WavePane = memo(WavePaneView)
+const RightColumn = memo(RightColumnPane)
+const StatusBar = memo(StatusBarView)
+const Modals = memo(ModalsView)
+const MonitorAlerts = memo(MonitorAlertsView)
+const GlobalKeys = memo(GlobalKeysView)
+
+/** True when the event has picks, an origin or a running job. */
+function hasEvent(state: PageSession): boolean {
+  const event = state.event
+  return (
+    event !== null &&
+    (event.picks.length > 0 || event.origin !== null || event.pending !== null)
+  )
+}
+
 /**
  * The page's reactions to the current event: the event load, auto-location,
  * and in the manual window unfolding the 事件 tab and showing a new location
- * on the map. They read the whole event, which changes with every event
- * notice (job progress up to 10 Hz), so they live in this leaf that draws
- * nothing instead of in `App`, whose re-render would redraw the whole page.
+ * on the map. They read the whole event, which changes with every edit, job
+ * start and job result, so they live in this leaf that draws nothing instead
+ * of in `App`, whose re-render would redraw the whole page.
  * It is App's last child, so its effects still run after the panes' and
  * before App's own, as when they were App's.
  */
@@ -34,12 +56,8 @@ function EventEffects() {
   useAutoLocate()
   const mode = useAppMode()
   const actions = useActions()
+  const manualHasEvent = useSessionSelector(hasEvent)
   const manualEvent = useSessionSelector((state) => state.event)
-  const manualHasEvent =
-    manualEvent !== null &&
-    (manualEvent.picks.length > 0 ||
-      manualEvent.origin !== null ||
-      manualEvent.pending !== null)
   const prevManualHasEvent = useRef(false)
   const prevLocatedKey = useRef<string | null>(null)
 

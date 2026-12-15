@@ -363,6 +363,7 @@ export function WaveStage({
   const stationQc = useSessionSelector((state) => state.stationQc)
   const channelQc = useSessionSelector((state) => state.channelQc)
   const event = useSessionSelector((state) => state.event)
+  const jobProgress = useSessionSelector((state) => state.jobProgress)
   const stationById = useMemo(() => {
     const map = new Map<string, Station>()
     for (const station of stations) {
@@ -1277,7 +1278,7 @@ export function WaveStage({
   // or from the live auto monitor's `monitorScan` (without row spinners).
   const monitorScanning = !locked && monitorScan !== null
   const scanProgress = locked
-    ? (event?.progress ?? null)
+    ? jobProgress
     : monitorScan
       ? {
           stage: "monitor",

@@ -1,11 +1,19 @@
 import { expect, it } from "vitest"
 
-import { emptyEventView, type EventView } from "@/engine/client.ts"
+import {
+  emptyEventItem,
+  emptyEventView,
+  type EventView,
+  type PickItem,
+  type ProgressView,
+} from "@/engine/client.ts"
 import {
   initialPage,
   reducePage,
   savedEventsOf,
+  shareEqual,
   workspaceView,
+  type PageSession,
 } from "./page.ts"
 
 it("keeps the latest event view", () => {
@@ -102,4 +110,228 @@ it("records mseed_loaded summary for file mode", () => {
   }
   const next = reducePage(initialPage, { type: "mseed_loaded", mseed })
   expect(next.mseed).toEqual(mseed)
+})
+
+function pickItem(nslc: string, time: number): PickItem {
+  return {
+    id: `${nslc}|P|${time}`,
+    event_id: "e1",
+    nslc,
+    phase: "P",
+    time,
+    uncertainty: null,
+    weight: 0,
+    polarity: "up",
+    source: "Manual",
+    method: "manual",
+    probability: null,
+  }
+}
+
+function located(lat: number): NonNullable<EventView["origin"]> {
+  return {
+    time: 100,
+    lat,
+    lon: 121.6,
+    depth_km: 10,
+    rms: 0.2,
+    erh_km: 1,
+    erz_km: 2,
+    gap_deg: 90,
+    dmin_km: 5,
+    quality: "B",
+    quality_fit: "B",
+    quality_geometry: "B",
+    n_stations: 4,
+    n_p: 4,
+    n_s: 0,
+    velocity_model: "1d",
+    unreliable: false,
+    arrivals: [
+      {
+        nslc: "TW.NACB..BHZ",
+        phase: "P",
+        distance_km: 10,
+        azimuth: 45,
+        residual: 0.1,
+        weight: 1,
+        used: true,
+      },
+    ],
+  }
+}
+
+function step(done: number, total = 10): ProgressView {
+  return {
+    stage: "picking",
+    done,
+    total,
+    rows: [
+      { station: "TW.NACB", state: "running", t: 100 + done, error: null },
+    ],
+  }
+}
+
+/** A job's view as the engine resends it with each progress step. */
+function running(
+  progress: ProgressView | null,
+  extra: Partial<EventView> = {}
+) {
+  return emptyEventView({
+    revision: 1,
+    picks: [pickItem("TW.NACB..BHZ", 100), pickItem("TW.YULB..BHZ", 101)],
+    origin: located(23.9),
+    pending: "picking",
+    progress,
+    ...extra,
+  })
+}
+
+function folded(view: EventView, state: PageSession = initialPage) {
+  return reducePage(state, { type: "event", event: view })
+}
+
+it("keeps the event's identity when only progress changes", () => {
+  const first = folded(running(step(1)))
+  expect(first.jobProgress).toEqual(step(1))
+
+  const next = folded(running(step(2)), first)
+  expect(next.event).toBe(first.event)
+  expect(next.jobProgress).toEqual(step(2))
+  expect(next.jobProgress).not.toBe(first.jobProgress)
+  // The kept view's progress lags; `jobProgress` is the live one.
+  expect(next.event?.progress).toEqual(step(1))
+
+  // The same view again changes nothing at all.
+  expect(folded(running(step(2)), next)).toBe(next)
+
+  // A progress that disappears reaches `jobProgress` too.
+  const idle = folded(running(null), next)
+  expect(idle.event).toBe(first.event)
+  expect(idle.jobProgress).toBeNull()
+})
+
+it("keeps the progress's identity when only the rest of the event changes", () => {
+  const first = folded(running(step(1)))
+  const next = folded(running(step(1), { revision: 2 }), first)
+  expect(next.event).not.toBe(first.event)
+  expect(next.jobProgress).toBe(first.jobProgress)
+})
+
+/** A changed value for every field of the event view except `progress`. */
+const CHANGED: { [K in keyof EventView]-?: EventView[K] } = {
+  revision: 2,
+  dirty: true,
+  path: "2026-12-16T00-00-00.json",
+  auto_id: "auto-7",
+  scope: { t0: 0, t1: 60, channels: ["TW.NACB..BHZ"] },
+  reference: {
+    catalog_id: "quake-a",
+    time: 100,
+    lat: 23.7,
+    lon: 121.8,
+    depth_km: 12,
+    magnitude: 4.6,
+    mag_type: "mb",
+    place: "Off Hualien, Taiwan",
+  },
+  origin_stale: true,
+  magnitudes_stale: true,
+  picks: [pickItem("TW.NACB..BHZ", 100)],
+  other_picks: [{ ...pickItem("TW.SSLB..BHZ", 99), event_id: null }],
+  events: [emptyEventItem("e1", 1), emptyEventItem("e2", 2)],
+  current_id: "e2",
+  unassociated: 1,
+  origin: located(24.1),
+  magnitudes: [{ mag_type: "ML", value: 3.2, uncertainty: 0.1, n_used: 4 }],
+  magnitude_diagnostics: [
+    { mag_type: "Mw", reason: "no_response", n_valid: 0, min_stations: 3 },
+  ],
+  cmt: null,
+  prerequisites: {
+    locate: null,
+    autopick: { key: "event.busy", args: {} },
+    magnitudes: null,
+  },
+  pending: "locating",
+  progress: step(9),
+  message: { key: "event.cancelled", args: {} },
+  rejected: 2,
+  associated: 1,
+  tables: { requested: 5, ready: 1, pending: 4, building: 0, failed: 0 },
+  fallback_1d: true,
+}
+
+it("changes the event's identity when any other field changes", () => {
+  const fields = Object.keys(CHANGED).filter((key) => key !== "progress")
+  for (const key of Object.keys(running(step(1)))) {
+    expect(Object.keys(CHANGED)).toContain(key)
+  }
+  const first = folded(running(step(1)))
+  for (const key of fields) {
+    const view = running(step(1), { [key]: CHANGED[key as keyof EventView] })
+    const next = folded(view, first)
+    expect(next.event, key).not.toBe(first.event)
+    expect(next.event, key).toEqual(view)
+  }
+  // So does a change deep inside a field, and with the progress.
+  const moved = located(23.9)
+  moved.arrivals[0].residual = 0.4
+  for (const view of [
+    running(step(1), { origin: moved }),
+    running(step(2), {
+      picks: [pickItem("TW.NACB..BHZ", 100), pickItem("TW.YULB..BHZ", 102)],
+    }),
+  ]) {
+    const next = folded(view, first)
+    expect(next.event).not.toBe(first.event)
+    expect(next.event).toEqual(view)
+    expect(next.jobProgress).toEqual(view.progress)
+  }
+})
+
+it("shares the parts of a changed event that did not change", () => {
+  const first = folded(running(step(1)))
+  const before = first.event as EventView
+  const next = folded(
+    running(step(1), {
+      picks: [pickItem("TW.NACB..BHZ", 100), pickItem("TW.YULB..BHZ", 102)],
+    }),
+    first
+  ).event as EventView
+  expect(next.origin).toBe(before.origin)
+  expect(next.prerequisites).toBe(before.prerequisites)
+  expect(next.events).toBe(before.events)
+  expect(next.picks).not.toBe(before.picks)
+  expect(next.picks[0]).toBe(before.picks[0])
+  expect(next.picks[1]).not.toBe(before.picks[1])
+  expect(next.picks[1].time).toBe(102)
+})
+
+it("shareEqual keeps equal values and rebuilds only what changed", () => {
+  const prev = { a: [1, { b: 2 }], c: { d: "x" }, e: null as number | null }
+  expect(shareEqual(prev, structuredClone(prev))).toBe(prev)
+
+  const grown = shareEqual(prev, { ...structuredClone(prev), e: 3 })
+  expect(grown).toEqual({ ...prev, e: 3 })
+  expect(grown.a).toBe(prev.a)
+  expect(grown.c).toBe(prev.c)
+
+  // Longer, shorter and reordered arrays; added and removed keys.
+  const longer = shareEqual(prev.a, [1, { b: 2 }, 3])
+  expect(longer).toEqual([1, { b: 2 }, 3])
+  expect(longer[1]).toBe(prev.a[1])
+  expect(shareEqual(prev.a, [1])).toEqual([1])
+  expect(shareEqual(prev.a, [{ b: 2 }, 1])).toEqual([{ b: 2 }, 1])
+  const added = shareEqual<Record<string, unknown>>(prev.c, { d: "x", f: 1 })
+  expect(added).toEqual({ d: "x", f: 1 })
+  const wider: Record<string, unknown> = { d: "x", f: 1 }
+  expect(shareEqual(wider, { d: "x" })).toEqual({ d: "x" })
+  expect(shareEqual<Record<string, unknown>>({ d: undefined }, {})).toEqual({})
+
+  // Values of other kinds are compared by identity.
+  const day = new Date(0)
+  expect(shareEqual({ day }, { day: new Date(0) }).day).not.toBe(day)
+  expect(shareEqual<unknown>([1], { 0: 1 })).toEqual({ 0: 1 })
+  expect(shareEqual<unknown>(null, {})).toEqual({})
 })
