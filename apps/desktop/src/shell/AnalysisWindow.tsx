@@ -22,6 +22,8 @@ import type {
 } from "@/engine/client.ts"
 import { localClock, localStamp } from "@/event/format.ts"
 import { fill, readLocale, translate } from "@/i18n/index.ts"
+import { attachConfigMirror } from "@/state/config.ts"
+import { noticeHub } from "@/state/hub.ts"
 import { cn } from "cn"
 import {
   AmplitudeBandCanvas,
@@ -161,6 +163,15 @@ export function AnalysisWindow({
   const [shareOpen, setShareOpen] = useState(false)
   const [rsMode, setRsMode] = useState<"sv" | "sa">("sv")
   const [engTab, setEngTab] = useState<"lpgm" | "hvsr" | "husid">("lpgm")
+
+  // The window's notices come through the webview's hub, which keeps the
+  // settings mirror current; nothing here reads it yet.
+  useEffect(() => {
+    const hub = noticeHub(engine)
+    const detach = attachConfigMirror(hub)
+    void hub.start().catch(() => undefined)
+    return detach
+  }, [engine])
 
   const runAnalysis = useCallback(
     async (modeOverride?: CalibrationMode, spanOverride?: boolean) => {
