@@ -68,9 +68,13 @@ fn from_value<T: for<'de> Deserialize<'de>>(v: &Value) -> Result<T> {
 /// or a bare array of events. Errors on malformed JSON, another `format`, a
 /// newer version, or fields of the wrong type.
 pub fn events_from_json(text: &str) -> Result<Vec<Event>> {
-    let v: Value = serde_json::from_str(text)?;
-    match &v {
-        Value::Array(_) => from_value(&v),
+    events_from_value(&serde_json::from_str(text)?)
+}
+
+/// [`events_from_json`] of an already parsed document.
+pub(crate) fn events_from_value(v: &Value) -> Result<Vec<Event>> {
+    match v {
+        Value::Array(_) => from_value(v),
         Value::Object(m) if m.contains_key("format") => {
             let fmt = m.get("format").and_then(Value::as_str).unwrap_or("");
             if fmt != EVENT_FORMAT {
@@ -84,12 +88,12 @@ pub fn events_from_json(text: &str) -> Result<Vec<Event>> {
                     "version {ver} is newer than {EVENT_VERSION}"
                 )));
             }
-            let d: DocIn = from_value(&v)?;
+            let d: DocIn = from_value(v)?;
             debug_assert_eq!(d.format, EVENT_FORMAT);
             let _ = d.version;
             Ok(d.events)
         }
-        Value::Object(_) => Ok(vec![from_value(&v)?]),
+        Value::Object(_) => Ok(vec![from_value(v)?]),
         _ => Err(PipelineError::Format(
             "expected an events document, an event or an array of events".into(),
         )),
@@ -98,7 +102,16 @@ pub fn events_from_json(text: &str) -> Result<Vec<Event>> {
 
 /// Reads a document holding exactly one event.
 pub fn event_from_json(text: &str) -> Result<Event> {
-    let mut v = events_from_json(text)?;
+    one_event(events_from_json(text)?)
+}
+
+/// [`event_from_json`] of an already parsed document.
+pub(crate) fn event_from_value(v: &Value) -> Result<Event> {
+    one_event(events_from_value(v)?)
+}
+
+/// The one event of `v`.
+fn one_event(mut v: Vec<Event>) -> Result<Event> {
     if v.len() != 1 {
         return Err(PipelineError::Format(format!(
             "{} events in the document, expected one",

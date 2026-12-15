@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::{AutoEvent, EventStatus, RevisionRecord};
 use crate::error::{PipelineError, Result};
-use crate::event_json::{EVENT_FORMAT, EVENT_VERSION, event_from_json};
+use crate::event_json::{EVENT_FORMAT, EVENT_VERSION, event_from_value};
 
 /// The document field holding the monitor's fields.
 pub const MONITOR_FIELD: &str = "monitor";
@@ -61,7 +61,7 @@ pub fn auto_event_json(e: &AutoEvent) -> Result<String> {
 }
 
 /// Reads what [`auto_event_json`] writes. Errors on anything
-/// [`event_from_json`] refuses, on a document without exactly one event, and
+/// [`event_from_json`](crate::event_json::event_from_json) refuses, on a document without exactly one event, and
 /// on missing or malformed monitor fields.
 pub fn parse_auto_event_json(text: &str) -> Result<AutoEvent> {
     let v: Value = serde_json::from_str(text)?;
@@ -71,7 +71,7 @@ pub fn parse_auto_event_json(text: &str) -> Result<AutoEvent> {
         ))
     })?;
     let m = MonitorFields::deserialize(m)?;
-    let event = event_from_json(text)?;
+    let event = event_from_value(&v)?;
     Ok(AutoEvent {
         id: event.id.clone(),
         status: m.status,
@@ -86,7 +86,7 @@ pub fn parse_auto_event_json(text: &str) -> Result<AutoEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event_json::event_to_json;
+    use crate::event_json::{event_from_json, event_to_json};
     use qn_core::{Detection, Hypocenter, Nslc, Origin, Phase, Pick, SilentStation};
 
     fn auto() -> AutoEvent {
@@ -209,5 +209,29 @@ mod tests {
             parse_auto_event_json("{"),
             Err(PipelineError::Json(_))
         ));
+        // The messages, as of 2026-12-15.
+        let msg = |t: &str| parse_auto_event_json(t).unwrap_err().to_string();
+        let msgs = [
+            msg(&plain),
+            msg(&text.replace("\"withdrawn\"", "\"maybe\"")),
+            msg(&text.replace("\"revision\": 7,", "")),
+            msg(&text.replace("quakeneko.events", "other")),
+            msg(&text.replace("\"version\": 1", "\"version\": 99")),
+            msg("{"),
+            msg("[1, 2]"),
+        ];
+        assert_eq!(
+            msgs,
+            [
+                "unsupported document: no \"monitor\" fields: not an automatic event",
+                "JSON: unknown variant `maybe`, expected one of `open`, `final`, `withdrawn`",
+                "JSON: missing field `revision`",
+                "unsupported document: format \"other\", expected \"quakeneko.events\"",
+                "unsupported document: version 99 is newer than 1",
+                "JSON: EOF while parsing an object at line 1 column 1",
+                "unsupported document: no \"monitor\" fields: not an automatic event",
+            ],
+            "{msgs:#?}"
+        );
     }
 }

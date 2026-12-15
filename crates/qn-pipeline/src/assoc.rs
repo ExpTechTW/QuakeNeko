@@ -33,9 +33,11 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use qn_core::{Epoch, Phase, Pick};
-use qn_velocity::{LayeredModel, TableSet};
+use qn_velocity::{LayeredModel, LayeredTable, TableSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -266,6 +268,49 @@ pub const MAX_GRID_ENTRIES: usize = 200_000_000;
 /// would clamp to its last column): the station's picks cannot match it.
 pub const TABLE_MAX_KM: f64 = 900.0;
 
+/// How many 1-D tables [`layered_table`] keeps (each about 3.7 MB for
+/// Taiwan's grid down to 250 km).
+const TABLE_CACHE_LEN: usize = 4;
+
+/// The 1-D travel-time table of `model` the grid reads (to
+/// [`TABLE_MAX_KM`] by 1 km, to `max_z` by 0.5 km), kept for the next grid
+/// of the same model and depth range: the workbench builds a grid per
+/// auto-pick and the monitor whenever its stations change, and the table is
+/// the same each time (≈ 920 000 ray traces for Taiwan's). Keyed by the
+/// bits of the layers and of `max_z`; the most recently used
+/// [`TABLE_CACHE_LEN`] are kept.
+fn layered_table(model: &LayeredModel, max_z: f64) -> Result<Arc<LayeredTable>> {
+    type Key = Vec<u64>;
+    static CACHE: Mutex<Vec<(Key, Arc<LayeredTable>)>> = Mutex::new(Vec::new());
+    let key: Key = model
+        .layers()
+        .iter()
+        .flat_map(|l| [l.top_km, l.vp, l.vs])
+        .chain([max_z])
+        .map(f64::to_bits)
+        .collect();
+    {
+        let mut cache = CACHE.lock();
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            let hit = cache.remove(pos);
+            let tab = Arc::clone(&hit.1);
+            cache.push(hit);
+            return Ok(tab);
+        }
+    }
+    // Built without the lock: the build runs on rayon, whose waiting
+    // threads may take up another grid's build meanwhile.
+    let tab = Arc::new(model.table(TABLE_MAX_KM, 1.0, max_z, 0.5)?);
+    let mut cache = CACHE.lock();
+    if !cache.iter().any(|(k, _)| *k == key) {
+        if cache.len() >= TABLE_CACHE_LEN {
+            cache.remove(0);
+        }
+        cache.push((key, Arc::clone(&tab)));
+    }
+    Ok(tab)
+}
+
 impl AssocGrid {
     /// Tabulates P and S times from every node to every station: `model`
     /// through a table to [`TABLE_MAX_KM`] and the last depth + 5 km (1 km ×
@@ -334,7 +379,7 @@ impl AssocGrid {
             lat += cfg.step;
         }
         let max_z = cfg.depths.last().copied().unwrap_or(0.0) + 5.0;
-        let tab = model.table(TABLE_MAX_KM, 1.0, max_z.max(1.0), 0.5)?;
+        let tab = layered_table(model, max_z.max(1.0))?;
         let n_sta = stations.len();
         let n_z = cfg.depths.len();
         let mut tt_p = vec![0f32; nodes.len() * n_sta];
@@ -1064,6 +1109,71 @@ mod tests {
     /// to it (the table would clamp to its 900 km column, so its picks
     /// would match a node any distance away): the node neither seeds from
     /// nor matches that station. Nearer nodes keep the table's times.
+    /// FNV-1a over the bits of every node's P and S times to every station.
+    fn tt_hash(g: &AssocGrid) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for v in g.tt_p.iter().chain(&g.tt_s) {
+            for byte in v.to_bits().to_le_bytes() {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    /// The grid's travel times to the bit, built again and again (the 1-D
+    /// table reused) and for another model and another depth range (tables
+    /// of their own): the hashes of the grids of 2026-12-15, which built the
+    /// table for every grid.
+    #[test]
+    fn grid_travel_times_are_pinned_to_the_bit() {
+        let mut sts = net();
+        sts.push(AssocStation {
+            code: "FAR".into(),
+            lat: 32.0,
+            lon: 121.0,
+            elev_km: 0.3,
+        });
+        let other = LayeredModel::new(
+            "other",
+            vec![Layer::new(0.0, 5.0, 2.9), Layer::new(20.0, 7.0, 4.0)],
+        )
+        .unwrap();
+        let deeper = AssocConfig {
+            depths: vec![5.0, 30.0, 60.0],
+            ..small_cfg()
+        };
+        let hash = |m: &LayeredModel, cfg: &AssocConfig| {
+            tt_hash(&AssocGrid::new(m, &sts, cfg, None).unwrap())
+        };
+        // The cached table is a fresh build's, node by node.
+        let cached = layered_table(&model(), 25.0).unwrap();
+        let fresh = model().table(TABLE_MAX_KM, 1.0, 25.0, 0.5).unwrap();
+        assert_eq!(cached.spacing(), fresh.spacing());
+        for phase in [Phase::P, Phase::S] {
+            for iz in 0..=51 {
+                for id in 0..=901 {
+                    let (a, b) = (cached.node(phase, id, iz), fresh.node(phase, id, iz));
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                }
+            }
+        }
+        let first = hash(&model(), &small_cfg());
+        for _ in 0..3 {
+            assert_eq!(hash(&model(), &small_cfg()), first);
+        }
+        let got = [first, hash(&other, &small_cfg()), hash(&model(), &deeper)];
+        assert_eq!(
+            got,
+            [
+                0x63a6_df15_746e_bddb,
+                0xa9fd_57cb_45aa_d551,
+                0x9179_5f5b_8c89_0a65
+            ],
+            "{got:#018x?}"
+        );
+    }
+
     #[test]
     fn nodes_beyond_the_table_have_no_time_to_a_station() {
         let m = model();

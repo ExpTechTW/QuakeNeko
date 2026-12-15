@@ -1,0 +1,236 @@
+quiet/offline pd 4 picks | 8bd218e2ea4a051a
+quiet/offline judged#0 accepted llr 4023742662b8f2f2 occam c0305d8b5264c816 m 3ff974c6d3c034de score 1605f1f952b62fc1 1605f1f952b62fc1 | 1fb9b8e2be8c07a4
+quiet/offline event#0 20270115080200.02 4 picks | 35342ead206deb69
+quiet/offline rescan#0 [0, 1, 2, 3] | ff078e2a0d7f7371
+quiet/online pd 4 picks | 8bd218e2ea4a051a
+quiet/online judged#0 rejected (LLR) llr c017af555be5f47a occam c0305d8b5264c816 m 3ff974c6d3c034de score 8367bdaa43c8754a 8367bdaa43c8754a | 736f89fc6e7e8244
+quiet/online judged#1 rejected (LLR) llr c017af555be5f47a occam c0305d8b5264c816 m 3ff974c6d3c034de score 8367bdaa43c8754a 8367bdaa43c8754a | 736f89fc6e7e8244
+quiet/online judged#2 rejected (LLR) llr c017af555be5f47a occam c0305d8b5264c816 m 3ff974c6d3c034de score 8367bdaa43c8754a 8367bdaa43c8754a | 736f89fc6e7e8244
+holed/whole pd 5 picks | 018d6bde4a73e1be
+holed/whole judged#0 accepted llr 402cfe206cbf8684 occam c0323db8ffaba30e m 3ffab46b8183c971 score b5f8e55eb38dfa80 b5f8e55eb38dfa80 | 734186968ff94643
+holed/whole event#0 20270115080200.04 5 picks | 9ff33df6a4f47cd2
+holed/whole rescan#0 [0, 1, 2, 3, 4] | c655d068c378256d
+holed/holed pd 5 picks | 018d6bde4a73e1be
+holed/holed judged#0 accepted llr 402cfa2fd49d344c occam c0323db8ffaba30e m 3ffab46b8183c971 score ce1db7d7d03f613a ce1db7d7d03f613a | 49ee6455b86c9213
+holed/holed event#0 20270115080200.04 5 picks | 662f7da68f948c62
+holed/holed rescan#0 [0, 1, 2, 3, 4] | c655d068c378256d
+holed/whole-6h pd 5 picks | 018d6bde4a73e1be
+holed/whole-6h judged#0 accepted llr 402cfe206cbf8684 occam c0323db8ffaba30e m 3ffab46b8183c971 score b5f8e55eb38dfa80 b5f8e55eb38dfa80 | 734186968ff94643
+holed/whole-6h event#0 20270115080200.04 5 picks | 9ff33df6a4f47cd2
+holed/whole-6h rescan#0 [0, 1, 2, 3, 4] | c655d068c378256d
+holed/whole-100s pd 5 picks | 018d6bde4a73e1be
+holed/whole-100s judged#0 accepted llr 402f309c1a211f88 occam c031247b28fad68c m 3ffab46b8183c971 score abc192ab959c282f abc192ab959c282f | e5990c00edfe85aa
+holed/whole-100s event#0 20270115080200.04 5 picks | cba36257ad3334ec
+holed/whole-100s rescan#0 [0, 1, 2, 3, 4] | c655d068c378256d
+rescans/near-first pd 19 picks | 98a91244b42bd43f
+rescans/near-first judged#0 accepted llr 4040df46e5b45c6a occam c0336edbccc0214b m - score 5d33a362e6d223ac 5d33a362e6d223ac | b62173356d591f53
+rescans/near-first event#0 20270115080140.04 18 picks | c8d7fa64a274981a
+rescans/near-first rescan#0 [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] | 51d6394e248266d8
+rescans/sure-first pd 19 picks | 98a91244b42bd43f
+rescans/sure-first judged#0 accepted llr 4040df46e5b45c6a occam c0336edbccc0214b m - score 5d33a362e6d223ac 5d33a362e6d223ac | b62173356d591f53
+rescans/sure-first event#0 20270115080140.04 18 picks | c8d7fa64a274981a
+rescans/sure-first rescan#0 [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] | 51d6394e248266d8
+network pd 87 picks | bde02b7fdf7d8e5f
+network judged#0 accepted llr 4068e22cfbddfd76 occam c035501effac5059 m 4006d5f220f10bed score 960b2e90ac7f9969 960b2e90ac7f9969 | 40cd3de8bb8fd2c8
+network judged#1 accepted llr 405371bf8c615392 occam c0343a34a1c4f441 m 4003241be19a3384 score 6beb09d57f59196d 6beb09d57f59196d | 1e84f1519b658f56
+network judged#2 rejected (LLR) llr 4001884849d63808 occam c0274fae0a053c66 m - score dbebd3457d469822 dbebd3457d469822 | cc8899b5c1ac09f4
+network judged#3 rejected (LLR) llr 4002eab2b74e67f4 occam c0273a58b2af107f m - score 7f70b39d4d4ba2ca 7f70b39d4d4ba2ca | c351869b088b5397
+network event#0 20270115080140.04 26 picks | a0bc315f1140e33f
+network rescan#0 [8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 29, 30, 31, 32, 33, 35, 36, 38] | 59e2a5419b182259
+network event#1 20270115080639.94 20 picks | c8716c083593d241
+network rescan#1 [53, 54, 55, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68, 71, 72, 73, 75, 76, 77] | 63539e891f222a8d
+network/cached pd 87 picks | bde02b7fdf7d8e5f
+network/cached judged#0 accepted llr 4068e22cfbddfd76 occam c035501effac5059 m 4006d5f220f10bed score 960b2e90ac7f9969 960b2e90ac7f9969 | 40cd3de8bb8fd2c8
+network/cached judged#1 accepted llr 405371bf8c615392 occam c0343a34a1c4f441 m 4003241be19a3384 score 6beb09d57f59196d 6beb09d57f59196d | 1e84f1519b658f56
+network/cached judged#2 rejected (LLR) llr 4001884849d63808 occam c0274fae0a053c66 m - score dbebd3457d469822 dbebd3457d469822 | cc8899b5c1ac09f4
+network/cached judged#3 rejected (LLR) llr 4002eab2b74e67f4 occam c0273a58b2af107f m - score 7f70b39d4d4ba2ca 7f70b39d4d4ba2ca | c351869b088b5397
+network/cached event#0 20270115080140.04 26 picks | a0bc315f1140e33f
+network/cached rescan#0 [8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 29, 30, 31, 32, 33, 35, 36, 38] | 59e2a5419b182259
+network/cached event#1 20270115080639.94 20 picks | c8716c083593d241
+network/cached rescan#1 [53, 54, 55, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68, 71, 72, 73, 75, 76, 77] | 63539e891f222a8d
+noise pd 160 picks | 654263fab4084a78
+noise judged#0 rejected (LLR) llr c014253882e54dd6 occam c030575b040dc7b0 m 3ff12817e47c0942 score f674c373dcf823a2 f674c373dcf823a2 | cef548335c4def7a
+noise judged#1 rejected (LLR) llr c014253882e54dd6 occam c030575b040dc7b0 m 3ff12817e47c0942 score f674c373dcf823a2 f674c373dcf823a2 | cef548335c4def7a
+noise judged#2 rejected (floor) llr c02dcd0c7ba0cf45 occam c03289412f80830f m 3ff3ac5be2e18fac score 9708fd8e49a21d16 9708fd8e49a21d16 | 2ac496ebe2cc0f90
+noise judged#3 rejected (floor) llr c02dcd0c7ba07ae1 occam c03289412f808158 m 3ff3ac5be2e173b0 score 45d0c0312b81bbb5 45d0c0312b81bbb5 | 21b9c65908a6e841
+noise judged#4 rejected (LLR) llr c0139b9d1c3e47aa occam c030663e37071de8 m 3ff0e56d4e03ba64 score 36949c6aa74471b0 36949c6aa74471b0 | 02908f9aaecafd1d
+noise judged#5 rejected (LLR) llr bfc8c7ee0d1f3c80 occam c02a33af3533f234 m 3ff6f889c19f7db4 score 02de180a07ba3059 02de180a07ba3059 | 7827210903231808
+noise judged#6 rejected (LLR) llr bfc8c7ee0d1f3c80 occam c02a33af3533f234 m 3ff6f889c19f7db4 score 02de180a07ba3059 02de180a07ba3059 | 7827210903231808
+noise judged#7 rejected (LLR) llr 3fec14ab98068ad0 occam c0254681b6e95951 m - score e3f8af0ac288c59a e3f8af0ac288c59a | d065dd80265e6783
+noise judged#8 rejected (LLR) llr 400b5c4ef5b93e98 occam c02941f1859e5ad6 m - score d423dfe12353415c d423dfe12353415c | c0286e647bdf7f0a
+noise judged#9 rejected (LLR) llr c013c600fdaf0922 occam c0301721fc1aae0e m 3ff71e30fa58f05e score 8f502bf07bb3e988 8f502bf07bb3e988 | f028b959c672c33f
+noise judged#10 rejected (LLR) llr c025ddafe81815bb occam c030ff445ab62618 m 3ff1e9d4faed4216 score 2a1eeed5bec3980f 2a1eeed5bec3980f | 4eb143787bc7f9b4
+noise judged#11 rejected (LLR) llr c012cb3a28bd8490 occam c029a5b127ab652b m 3ff7b4c252fa0b34 score ea9568915e78b6f5 ea9568915e78b6f5 | d9dae6b78f4545e3
+noise judged#12 rejected (LLR) llr c025ddafe81815bb occam c030ff445ab62618 m 3ff1e9d4faed4216 score 2a1eeed5bec3980f 2a1eeed5bec3980f | 4eb143787bc7f9b4
+noise judged#13 rejected (LLR) llr c012cb3a227c8d2a occam c029a5b121b6efb1 m 3ff7b4c252c19d20 score fe4ce7f70251311e fe4ce7f70251311e | 9870e5e862c077c1
+noise judged#14 rejected (LLR) llr c0226e08ff0908e0 occam c02d9b70f356179a m 3ff6013195da0533 score 83ea80bd01a50206 83ea80bd01a50206 | dd6b0b761fa5bfa6
+noise judged#15 rejected (LLR) llr 4011dc57ee414ecc occam c0244c049e49f21f m - score b053ef83bae90469 b053ef83bae90469 | fe47e6eeacfe43c1
+noise judged#16 rejected (LLR) llr 4009477f3287e908 occam c0289c5576ef4982 m - score 984cc1280d1d0847 984cc1280d1d0847 | 2078ea5473b89028
+noise judged#17 rejected (LLR) llr c013c600fdaf0922 occam c0301721fc1aae0e m 3ff71e30fa58f05e score 8f502bf07bb3e988 8f502bf07bb3e988 | f028b959c672c33f
+noise judged#18 rejected (LLR) llr c018348e3a4c03b8 occam c02f6fbfd6d3256c m 3ff8468b8b330342 score d70acf4a03a5566e d70acf4a03a5566e | 68fca14a897927a6
+noise judged#19 rejected (LLR) llr c018348e3a4c03b8 occam c02f6fbfd6d3256c m 3ff8468b8b330342 score d70acf4a03a5566e d70acf4a03a5566e | 68fca14a897927a6
+noise judged#20 rejected (LLR) llr c021133ef1932059 occam c02e4251b231eb9e m 3ff9af0960b61169 score a4aef451e3a0c563 a4aef451e3a0c563 | e50d1da9cd1fe7d2
+noise judged#21 rejected (LLR) llr c0016a5304af445c occam c02f58fac5017ffe m 3ff3436efa238ed0 score ccc066b4606c636c ccc066b4606c636c | 221f25c67f1fe2a8
+noise judged#22 rejected (LLR) llr 40136fadbee3f532 occam c0236ffd0a8a02c5 m - score 061cda5921cab68a 061cda5921cab68a | 4bcec53c96a74cac
+noise judged#23 rejected (LLR) llr bfc8d17c6aa9ef40 occam c02a34213efd7686 m 3ff6f76b02498d4e score 5ddb51291ce310bf 5ddb51291ce310bf | 1c37018f7ef7d163
+noise judged#24 rejected (LLR) llr c013ad4bddd4a636 occam c02e71a3e27c2d6b m 3ff5fb7688d45ae8 score d3faeefa821c94c7 d3faeefa821c94c7 | 04476d8c51345cc4
+noise judged#25 rejected (LLR) llr c013c600fdaf0922 occam c0301721fc1aae0e m 3ff71e30fa58f05e score 0f3878624899df53 0f3878624899df53 | 248459d98a467954
+noise judged#26 rejected (LLR) llr c02920b576475fc6 occam c02d1fca5066bd04 m 3ff1e2c70e72b3fa score 45c05c78c7d0b561 45c05c78c7d0b561 | 1f3a7011e3df98c9
+noise judged#27 rejected (LLR) llr c0014dadf5747bfc occam c02c6ef282148831 m bfb3259cc8f75da0 score 30c3be58b8f12c74 30c3be58b8f12c74 | b75d3add95cd31a4
+noise judged#28 rejected (rescan below the floor) llr c029f4a4a7423098 occam c02ab67c7879cb04 m 3f66e756e993f000 score 3136bd278f1b4a1d 3136bd278f1b4a1d | 2d2d40e7fff2eb71
+noise judged#29 rejected (LLR) llr 40136fadbee3f532 occam c0236ffd0a8a02c5 m - score 061cda5921cab68a 061cda5921cab68a | 4bcec53c96a74cac
+noise judged#30 rejected (rescan below the floor) llr c029f4a4a7423098 occam c02ab67c7879cb04 m 3f66e756e993f000 score 3136bd278f1b4a1d 3136bd278f1b4a1d | 2d2d40e7fff2eb71
+noise judged#31 rejected (LLR) llr c006d1cab9e5f724 occam c02edb20c4d03872 m 3ff3a4e7ef653d2f score d65b73044b795b02 d65b73044b795b02 | 8ac29897de8b0758
+noise judged#32 rejected (LLR) llr 400ad7dabfd3ca60 occam c025b38fb27f80dc m - score 24f84c5bf3579795 24f84c5bf3579795 | 5856a4ae06a9ad74
+noise judged#33 rejected (LLR) llr c013c600fdaf12b0 occam c0301721fc1ab114 m 3ff71e30fa58ebc0 score 557597d472590ecd 557597d472590ecd | e8275f0872ba9afc
+noise judged#34 rejected (LLR) llr bffd7a2075407340 occam c02db48c93f9ac32 m 3ff4c0299860fbe4 score 028fb058f1bf5584 028fb058f1bf5584 | 3a04f004db682752
+noise judged#35 rejected (LLR) llr c0155e71b413535a occam c02d9b6a173dd898 m 3fd3f03bf050b174 score dfad6e240a3ce3f3 dfad6e240a3ce3f3 | f460387194240520
+noise judged#36 rejected (LLR) llr 4011043f828a12f0 occam c026dc22a0a5a311 m - score 2812c5969de7cc07 2812c5969de7cc07 | 9c52d169708c50cc
+noise judged#37 rejected (LLR) llr 3ffcd7aabc50db28 occam c02b199812a9038c m - score 46fb838706ecf295 46fb838706ecf295 | f0d2a548e766fc6f
+noise judged#38 rejected (LLR) llr c0008f6bfa4e1a50 occam c02c6563c581d06e m 3ff96603fc02d895 score a56c357280a0ac70 a56c357280a0ac70 | 9dba627d9c3a923f
+noise judged#39 rejected (floor) llr c01b661479724b8c occam c029162013f65803 m 3fe90fb888b5c258 score b2d6f68de3252e25 b2d6f68de3252e25 | 9275417fb0903840
+noise judged#40 rejected (LLR) llr 400ef12e93a3a91c occam c024b0e8fcbfba86 m - score 478beb7aeefcf973 478beb7aeefcf973 | 6e14d9d98fcc05bb
+noise judged#41 rejected (LLR) llr 40006be9592ae8bc occam c02b9209bc83e528 m - score b7c098146b3c175a b7c098146b3c175a | f225065bc109a794
+noise judged#42 rejected (LLR) llr c0008f6bfa4e1a50 occam c02c6563c581d06e m 3ff96603fc02d895 score a56c357280a0ac70 a56c357280a0ac70 | 9dba627d9c3a923f
+noise judged#43 rejected (LLR) llr c01c7f97affc87f5 occam c02b2c58ae7bedea m 3ff8d915ef3374ac score c140984675003750 c140984675003750 | 4c896d90afe5f400
+noise judged#44 rejected (LLR) llr 3ffcd7aabc50db28 occam c02b199812a9038c m - score 46fb838706ecf295 46fb838706ecf295 | f0d2a548e766fc6f
+noise judged#45 rejected (LLR) llr 3ff848f721d37b18 occam c0291702328ab093 m - score 8ebf0443e219c534 8ebf0443e219c534 | 5f9026f50517cafe
+noise judged#46 rejected (LLR) llr 400652c314c9fd0c occam c028e34f9235b3a4 m - score 2f7d1c8b5f905f44 2f7d1c8b5f905f44 | 6e8782258933c12a
+noise judged#47 rejected (LLR) llr 400777c5f115e218 occam c026cd29e12a7218 m - score 165f45bfa7adb745 165f45bfa7adb745 | 86af239703ddd3cf
+noise judged#48 rejected (LLR) llr 400205a79d7b6860 occam c0286f0dd08ccabb m - score 3205cb2568c38241 3205cb2568c38241 | 92c3a16bde6aefc1
+noise judged#49 rejected (LLR) llr 400652c314c9fd0c occam c028e34f9235b3a4 m - score 2f7d1c8b5f905f44 2f7d1c8b5f905f44 | 6e8782258933c12a
+noise judged#50 rejected (LLR) llr 4012115c695bddf4 occam c0278f98c16b955c m - score 7881c52d2717f6ca 7881c52d2717f6ca | 984028004547f80c
+noise judged#51 rejected (LLR) llr 400fb7e108d23054 occam c027262ccc7504d5 m bfe2b0ba5b92d768 score ea35ca01f6636f63 ea35ca01f6636f63 | 87a7708f0711facf
+noise judged#52 rejected (LLR) llr c0127c00ed95b85a occam c02c1fa0dcc7b18c m 3ff3e19a6b2b94d4 score 71847dd9ed06515e 71847dd9ed06515e | f038aab83b2d2f5e
+noise judged#53 rejected (LLR) llr 400fb7e108d23054 occam c027262ccc7504d5 m bfe2b0ba5b92d768 score ea35ca01f6636f63 ea35ca01f6636f63 | 87a7708f0711facf
+noise judged#54 rejected (LLR) llr 401231a400ed8c34 occam c0277b3ad9ce8e90 m - score da86e9ede1b97ec9 da86e9ede1b97ec9 | c187a93daea9c8d7
+noise judged#55 rejected (LLR) llr 40107b2adb6cc18c occam c02721ac88fb4f84 m bfe2b1f1d3065770 score a7ac85c6ecae9801 a7ac85c6ecae9801 | 831aea1b17e74616
+noise judged#56 rejected (LLR) llr 3ffce609d6bf72b0 occam c022e7cc78a352ec m - score 90b6ed1ee3125061 90b6ed1ee3125061 | e24939484da8e5ec
+noise judged#57 rejected (LLR) llr 40006be9592ae8bc occam c02b9209bc83e528 m - score b7c098146b3c175a b7c098146b3c175a | f225065bc109a794
+noise judged#58 rejected (LLR) llr 3ff071d3c64b4b38 occam c02836ebf49b3748 m - score 021a590333dd3dec 021a590333dd3dec | 35ebd4e0cc3280b5
+noise judged#59 rejected (LLR) llr c02077744a1de990 occam c030a2a5ad483e41 m 3fea0c30eb6f1ecc score 750b7e718106f2a7 750b7e718106f2a7 | bb811749f3de7e33
+noise judged#60 rejected (LLR) llr c013c6011bb19478 occam c030172203aa4a5e m 3ff71e30eec1194e score a4f7182f010301b9 a4f7182f010301b9 | c86d8c9c697aded9
+noise judged#61 rejected (LLR) llr c01c4e06f9e8f51c occam c02ebb5fd1d71525 m 3ff556c09c613bb8 score d487229b3df35217 d487229b3df35217 | a761d1ebbaabeab1
+noise judged#62 rejected (LLR) llr c01c4e06f9e8f51c occam c02ebb5fd1d71525 m 3ff556c09c613bb8 score d487229b3df35217 d487229b3df35217 | a761d1ebbaabeab1
+noise judged#63 rejected (LLR) llr 4001e52fa278aef4 occam c027e1734113258e m - score 74f96f82b18fdee6 74f96f82b18fdee6 | 5083fb553ea96dc2
+noise judged#64 rejected (LLR) llr 400a9092bfa92c90 occam c028a2a1610f2170 m bfe0841242d237a8 score 221870febda40785 221870febda40785 | 21ee348bca9fdf08
+noise judged#65 rejected (LLR) llr 401053841778cd9c occam c024d2497b1e0a38 m - score 6a2e853d79bd5522 6a2e853d79bd5522 | da6ca61e0f5c3499
+noise judged#66 rejected (LLR) llr 3ff6ffcc6b52ef40 occam c024cdd7c5d64903 m - score 453b1211d205dbaf 453b1211d205dbaf | ce58ede5232b0613
+noise judged#67 rejected (LLR) llr c024cebe2caabe49 occam c02fe55943a17b04 m 3fedbfe4f21dc15a score b46f7336934ac3b5 b46f7336934ac3b5 | 07a9f57e425e87e8
+noise judged#68 rejected (LLR) llr 3ff7eb74a2f7d368 occam c02906013e50a0ba m bfe791d773edecd8 score d3613965bdaf43d5 d3613965bdaf43d5 | 7a1e6233a666aaa4
+noise judged#69 rejected (LLR) llr 400bf7bf19501688 occam c026a1c4a983495e m - score c9ac99cc6c6a6e4b c9ac99cc6c6a6e4b | d2f75d9ab471975a
+noise judged#70 rejected (LLR) llr c00594d3ea418a08 occam c029309403898a0d m 3ffad848afd868ae score 89b6c370d9e182f8 89b6c370d9e182f8 | 3f4b3c5f7129fbd0
+noise judged#71 rejected (LLR) llr 4004b97a2826a77c occam c02647e6d88eee2c m - score 27539e78265e6345 27539e78265e6345 | d142d8adcf7aeaa8
+noise judged#72 rejected (LLR) llr 3fe32a994dad0070 occam c0279aba72512a54 m - score 6fc644ad8a16cbaf 6fc644ad8a16cbaf | 5af4e938d79bc25e
+noise judged#73 rejected (LLR) llr 400de42c6400075c occam c025789dd8d1d946 m - score ccfaf5a36fdac3cd ccfaf5a36fdac3cd | 829a7b7b7db482b0
+noise judged#74 rejected (LLR) llr 3ffb6aea1f76cb70 occam c0235312eac219a7 m - score 877a126f33f90f9d 877a126f33f90f9d | 120899b80e5ad25b
+noise judged#75 rejected (LLR) llr bfc2db5ebe910540 occam c02a5a2aca79253a m bfddf6382e0986a0 score 75cc79a2f70b7e31 75cc79a2f70b7e31 | aa45657e08c92d74
+noise judged#76 rejected (LLR) llr bfc2db5ebe910540 occam c02a5a2aca79253a m bfddf6382e0986a0 score 75cc79a2f70b7e31 75cc79a2f70b7e31 | aa45657e08c92d74
+noise judged#77 rejected (LLR) llr c015f3e28fa56d04 occam c02b365ba25bf65d m 3ff874a7b92874a2 score 8078061ed1f37949 8078061ed1f37949 | 8241ddca927d48d3
+noise judged#78 rejected (LLR) llr 3ffab9a8a300b9c0 occam c027bbecdb232536 m bffdba13ad19be40 score f993badb559bf1e5 f993badb559bf1e5 | e15fa215456be6d9
+noise judged#79 rejected (rescan below the floor) llr c025957073d96130 occam c02ba73f3f7e3316 m 3fc4c7de42a29e10 score 894a731308c4f11c 894a731308c4f11c | f9483d4e6ab83c3b
+noise judged#80 rejected (LLR) llr c018765087b081e4 occam c0321c46cb4700ae m bfe1d4bd736da448 score ea9932c8a588470f ea9932c8a588470f | 522d0018b12e279e
+noise judged#81 rejected (LLR) llr c02bd99096242f28 occam c0308399a2dbe7b8 m 3ff1f7347003b9d1 score 0f561b57820d981d 0f561b57820d981d | 05b7676b1ff96639
+noise judged#82 rejected (LLR) llr 3fd9714329796240 occam c022888d98dd4278 m - score d340d7284831ae0c d340d7284831ae0c | 99198b8db9e05888
+noise judged#83 rejected (rescan below the floor) llr c031a59f52122769 occam c031b857ebbd18da m 3ff0dc75a86ff96a score 124ffd9a89f7239b 124ffd9a89f7239b | e28ad746c2831fdd
+noise judged#84 rejected (LLR) llr bff6212c3baefcb8 occam c02cbe176dfba762 m bff5ab87786eebcc score bc9e0a41250363c6 bc9e0a41250363c6 | d1584c7c74ffc80c
+noise judged#85 rejected (LLR) llr c02fa79bb6d687c8 occam c02eebbb3885eda4 m 3ff7908da7efb161 score 9190b824a36496b1 9190b824a36496b1 | a7b8ea3ede295cc3
+noise judged#86 rejected (LLR) llr 4000d6b9d2423170 occam c02532c5bffad5c9 m - score f319735d2a8a0ac4 f319735d2a8a0ac4 | 84acea54d3d32a59
+noise judged#87 rejected (LLR) llr 4000d6b9d2423170 occam c02532c5bffad5c9 m - score f319735d2a8a0ac4 f319735d2a8a0ac4 | 84acea54d3d32a59
+noise judged#88 rejected (rescan below the floor) llr c01d0f1c52bda962 occam c02ecf987bc38ed8 m bfee2548946994f8 score af07d61856546c83 af07d61856546c83 | f74fb1862e548917
+noise judged#89 rejected (rescan below the floor) llr c03596f33cf395e9 occam c0287344e7eb3f80 m 3fe643491a3fa460 score 916a5a74a2364e53 916a5a74a2364e53 | 5214c7f8f87f3bad
+noise/picks pd 160 picks | cea5960dc2c81ed1
+noise/picks judged#0 rejected (LLR) llr 400f79ab9ecde850 occam c030575b040dc7b0 m - score 95fcfbff401a4aca 95fcfbff401a4aca | 80a95d5934dc3818
+noise/picks judged#1 rejected (LLR) llr 400f79ab9ecde850 occam c030575b040dc7b0 m - score 95fcfbff401a4aca 95fcfbff401a4aca | 80a95d5934dc3818
+noise/picks judged#2 rejected (LLR) llr 3feff3ca8a6df560 occam c032380f3e22445a m - score f782f257659f8b37 f782f257659f8b37 | 55a2ee7aba1e4530
+noise/picks judged#3 rejected (LLR) llr 3feff412ab76d8c0 occam c03238107c2791eb m - score 434d25525b72984d 434d25525b72984d | a75cc1eb54c13018
+noise/picks judged#4 rejected (LLR) llr 400ebe8363f22e28 occam c030663e37071de8 m - score 1e0175093e1f4021 1e0175093e1f4021 | 282b4862d4d2ba2a
+noise/picks judged#5 rejected (LLR) llr 400f6d54bbf7d1c0 occam c02f6f0387a041a4 m - score 0e0a19592689f1a1 0e0a19592689f1a1 | 48846f3d5fb2978c
+noise/picks judged#6 rejected (LLR) llr 400f6d54bbf7d1c0 occam c02f6f0387a041a4 m - score 0e0a19592689f1a1 0e0a19592689f1a1 | 48846f3d5fb2978c
+noise/picks judged#7 rejected (LLR) llr 3fec14ab98068ad0 occam c0254681b6e95951 m - score e3f8af0ac288c59a e3f8af0ac288c59a | d065dd80265e6783
+noise/picks judged#8 rejected (LLR) llr 400b5c4ef5b93e98 occam c02941f1859e5ad6 m - score d423dfe12353415c d423dfe12353415c | c0286e647bdf7f0a
+noise/picks judged#9 rejected (LLR) llr 40050e4b2c8515e0 occam c0301721fc1aae0e m - score 961841048717faa7 961841048717faa7 | 3504857f7b899004
+noise/picks judged#10 rejected (LLR) llr 3fe86b3c81d50740 occam c031822bc810e844 m - score b55cff615c88be1f b55cff615c88be1f | 6930024d46cc6b9c
+noise/picks judged#11 rejected (LLR) llr 40122d9488a34dfe occam c029a5b127ab652b m - score 6c38076f12dab2db 6c38076f12dab2db | 5f3b8c109fa8bc76
+noise/picks judged#12 rejected (LLR) llr 3fe86b3c81d50740 occam c031822bc810e844 m - score b55cff615c88be1f b55cff615c88be1f | 6930024d46cc6b9c
+noise/picks judged#13 rejected (LLR) llr 40122d9493ff288a occam c029a5b121b6efb1 m - score 014c9ed7f85ea385 014c9ed7f85ea385 | b8167a70bb7413e1
+noise/picks judged#14 rejected (LLR) llr 400cc39cef954d58 occam c02d9b70f356179a m - score 90d9fdc891218b72 90d9fdc891218b72 | 78545ec67f991583
+noise/picks judged#15 rejected (LLR) llr 4011dc57ee414ecc occam c0244c049e49f21f m - score b053ef83bae90469 b053ef83bae90469 | fe47e6eeacfe43c1
+noise/picks judged#16 rejected (LLR) llr 4009477f3287e908 occam c0289c5576ef4982 m - score 984cc1280d1d0847 984cc1280d1d0847 | 2078ea5473b89028
+noise/picks judged#17 rejected (LLR) llr 40050e4b2c8515e0 occam c0301721fc1aae0e m - score 961841048717faa7 961841048717faa7 | 3504857f7b899004
+noise/picks judged#18 rejected (LLR) llr 3ff9ef2c946e7980 occam c02f6fbfd6d3256c m - score d019c3cff7a32a28 d019c3cff7a32a28 | d8411f148deca326
+noise/picks judged#19 rejected (LLR) llr 3ff9ef2c946e7980 occam c02f6fbfd6d3256c m - score d019c3cff7a32a28 d019c3cff7a32a28 | d8411f148deca326
+noise/picks judged#20 rejected (LLR) llr 3ffba5c4168152b0 occam c02d68f5ba260f4e m - score 432bc36be5b8cd3b 432bc36be5b8cd3b | f90980fec707ea35
+noise/picks judged#21 rejected (LLR) llr 400274bd0c65a2e8 occam c02f58fac5017ffe m - score 0652424b5c8aa9d9 0652424b5c8aa9d9 | 30200b120d47be82
+noise/picks judged#22 rejected (LLR) llr 40136fadbee3f532 occam c0236ffd0a8a02c5 m - score 061cda5921cab68a 061cda5921cab68a | 4bcec53c96a74cac
+noise/picks judged#23 rejected (LLR) llr 400fd0899e242648 occam c02f6b0d11705276 m - score e8061e376cb78eea e8061e376cb78eea | 74ef831be365980b
+noise/picks judged#24 rejected (LLR) llr 4008638db0e45e94 occam c02e71a3e27c2d6b m - score b7809d430f0a48d0 b7809d430f0a48d0 | 910668c094bdd77c
+noise/picks judged#25 rejected (LLR) llr 40050e4b2c8515e8 occam c0301721fc1aae0e m - score 285301daf176dfcf 285301daf176dfcf | 5e5bd4f0fff04162
+noise/picks judged#26 rejected (LLR) llr 3fd21d37a5961fc0 occam c031acd8a9a8c5c1 m - score ab2933b90deac421 ab2933b90deac421 | 27c42ec5a77d3ea6
+noise/picks judged#27 rejected (LLR) llr 40062ad62c18b728 occam c02fa075bf224842 m - score 21430b7b3b7b0fdb 21430b7b3b7b0fdb | ad41007e2bc2bc81
+noise/picks judged#28 rejected (LLR) llr 400c3a28219b2804 occam c029b5058c59c77d m - score a23d0200e81a1eba a23d0200e81a1eba | 06ac8a0023fc1036
+noise/picks judged#29 rejected (LLR) llr 40136fadbee3f532 occam c0236ffd0a8a02c5 m - score 061cda5921cab68a 061cda5921cab68a | 4bcec53c96a74cac
+noise/picks judged#30 rejected (LLR) llr 400c3a28219b2804 occam c029b5058c59c77d m - score a23d0200e81a1eba a23d0200e81a1eba | 06ac8a0023fc1036
+noise/picks judged#31 rejected (LLR) llr 3ffa7540bc7378a0 occam c02edb20c4d03872 m - score 58158f1e8d44f2e6 58158f1e8d44f2e6 | 6f4c6d828f0025ce
+noise/picks judged#32 rejected (LLR) llr 400ad7dabfd3ca60 occam c025b38fb27f80dc m - score 24f84c5bf3579795 24f84c5bf3579795 | 5856a4ae06a9ad74
+noise/picks judged#33 rejected (LLR) llr 40050e4b2c850530 occam c0301721fc1ab114 m - score a07f9ad1d2f55023 a07f9ad1d2f55023 | a7e9825d832235fc
+noise/picks judged#34 rejected (LLR) llr 400671903cb0fff8 occam c02db48c93f9ac32 m - score 05cd952ee5f98c03 05cd952ee5f98c03 | c25ef8aa2b7fc532
+noise/picks judged#35 rejected (LLR) llr 3ffbeac4a5444930 occam c02d9b6a173dd898 m - score 55fd0ecd639c20b9 55fd0ecd639c20b9 | 419d6b9101b8036d
+noise/picks judged#36 rejected (LLR) llr 4011043f828a12f0 occam c026dc22a0a5a311 m - score 2812c5969de7cc07 2812c5969de7cc07 | 9c52d169708c50cc
+noise/picks judged#37 rejected (LLR) llr 3ffcd7aabc50db28 occam c02b199812a9038c m - score 46fb838706ecf295 46fb838706ecf295 | f0d2a548e766fc6f
+noise/picks judged#38 rejected (LLR) llr 4002f252c0dd2ba8 occam c02c6563c581d06e m - score 4d226ec0d56813af 4d226ec0d56813af | 442cb159b8aa2945
+noise/picks judged#39 rejected (LLR) llr 40035a6b6b98f328 occam c030e8212dcc4203 m - score e2113a5a1fd041c2 e2113a5a1fd041c2 | 186aebf060ee6933
+noise/picks judged#40 rejected (LLR) llr 400ef12e93a3a91c occam c024b0e8fcbfba86 m - score 478beb7aeefcf973 478beb7aeefcf973 | 6e14d9d98fcc05bb
+noise/picks judged#41 rejected (LLR) llr 40006be9592ae8bc occam c02b9209bc83e528 m - score b7c098146b3c175a b7c098146b3c175a | f225065bc109a794
+noise/picks judged#42 rejected (LLR) llr 4002f252c0dd2ba8 occam c02c6563c581d06e m - score 4d226ec0d56813af 4d226ec0d56813af | 442cb159b8aa2945
+noise/picks judged#43 rejected (LLR) llr 3ff7a986df8904e0 occam c02b2c58ae7bedea m - score 16b527dd0b8e5e53 16b527dd0b8e5e53 | badbedea8b8f3a7c
+noise/picks judged#44 rejected (LLR) llr 3ffcd7aabc50db28 occam c02b199812a9038c m - score 46fb838706ecf295 46fb838706ecf295 | f0d2a548e766fc6f
+noise/picks judged#45 rejected (LLR) llr 3ff848f721d37b18 occam c0291702328ab093 m - score 8ebf0443e219c534 8ebf0443e219c534 | 5f9026f50517cafe
+noise/picks judged#46 rejected (LLR) llr 400652c314c9fd0c occam c028e34f9235b3a4 m - score 2f7d1c8b5f905f44 2f7d1c8b5f905f44 | 6e8782258933c12a
+noise/picks judged#47 rejected (LLR) llr 400777c5f115e218 occam c026cd29e12a7218 m - score 165f45bfa7adb745 165f45bfa7adb745 | 86af239703ddd3cf
+noise/picks judged#48 rejected (LLR) llr 400205a79d7b6860 occam c0286f0dd08ccabb m - score 3205cb2568c38241 3205cb2568c38241 | 92c3a16bde6aefc1
+noise/picks judged#49 rejected (LLR) llr 400652c314c9fd0c occam c028e34f9235b3a4 m - score 2f7d1c8b5f905f44 2f7d1c8b5f905f44 | 6e8782258933c12a
+noise/picks judged#50 rejected (LLR) llr 4012115c695bddf4 occam c0278f98c16b955c m - score 7881c52d2717f6ca 7881c52d2717f6ca | 984028004547f80c
+noise/picks judged#51 rejected (LLR) llr 400e18c0c80cc0f4 occam c027262ccc7504d5 m - score ea3e3e26cfe39349 ea3e3e26cfe39349 | d3d04a7540534967
+noise/picks judged#52 rejected (LLR) llr bff0ca2bd381e608 occam c02c1fa0dcc7b18c m - score 606e167c32bc4c09 606e167c32bc4c09 | e315f7a920df3e13
+noise/picks judged#53 rejected (LLR) llr 400e18c0c80cc0f4 occam c027262ccc7504d5 m - score ea3e3e26cfe39349 ea3e3e26cfe39349 | d3d04a7540534967
+noise/picks judged#54 rejected (LLR) llr 401231a400ed8c34 occam c0277b3ad9ce8e90 m - score da86e9ede1b97ec9 da86e9ede1b97ec9 | c187a93daea9c8d7
+noise/picks judged#55 rejected (LLR) llr 400f5735761385a8 occam c02721ac88fb4f84 m - score afe591eaa864c535 afe591eaa864c535 | cb25f1c9df34cfdf
+noise/picks judged#56 rejected (LLR) llr 3ffce609d6bf72b0 occam c022e7cc78a352ec m - score 90b6ed1ee3125061 90b6ed1ee3125061 | e24939484da8e5ec
+noise/picks judged#57 rejected (LLR) llr 40006be9592ae8bc occam c02b9209bc83e528 m - score b7c098146b3c175a b7c098146b3c175a | f225065bc109a794
+noise/picks judged#58 rejected (LLR) llr 3ff071d3c64b4b38 occam c02836ebf49b3748 m - score 021a590333dd3dec 021a590333dd3dec | 35ebd4e0cc3280b5
+noise/picks judged#59 rejected (LLR) llr 3fc497cba3059480 occam c030a2a5ad483e41 m - score c8b26601a12686ba c8b26601a12686ba | bd93d0159500ca35
+noise/picks judged#60 rejected (LLR) llr 40050e4af6b36810 occam c030172203aa4a5e m - score 18981572c89419ec 18981572c89419ec | 78f5f5cb90d13dd0
+noise/picks judged#61 rejected (LLR) llr 3fd023ee5fedcbe0 occam c02ebb5fd1d71525 m - score 25a5096175d23b9e 25a5096175d23b9e | c00a51ba224d57b6
+noise/picks judged#62 rejected (LLR) llr 3fd023ee5fedcbe0 occam c02ebb5fd1d71525 m - score 25a5096175d23b9e 25a5096175d23b9e | c00a51ba224d57b6
+noise/picks judged#63 rejected (LLR) llr 4001e52fa278aef4 occam c027e1734113258e m - score 74f96f82b18fdee6 74f96f82b18fdee6 | 5083fb553ea96dc2
+noise/picks judged#64 rejected (LLR) llr 4007b60bd1e83cb0 occam c028a2a1610f2170 m - score dfc098f2a40a4986 dfc098f2a40a4986 | 32cdea858eb5e017
+noise/picks judged#65 rejected (LLR) llr 401053841778cd9c occam c024d2497b1e0a38 m - score 6a2e853d79bd5522 6a2e853d79bd5522 | da6ca61e0f5c3499
+noise/picks judged#66 rejected (LLR) llr 3ff6ffcc6b52ef40 occam c024cdd7c5d64903 m - score 453b1211d205dbaf 453b1211d205dbaf | ce58ede5232b0613
+noise/picks judged#67 rejected (LLR) llr c00970f9f499ca58 occam c02fe55943a17b04 m - score b74c127a20678c76 b74c127a20678c76 | 899a852cf9b47da3
+noise/picks judged#68 rejected (LLR) llr 3fe6b7d5609a2630 occam c02906013e50a0ba m - score 20e415e533ce5054 20e415e533ce5054 | 6835bc3d032e4cea
+noise/picks judged#69 rejected (LLR) llr 400bf7bf19501688 occam c026a1c4a983495e m - score c9ac99cc6c6a6e4b c9ac99cc6c6a6e4b | d2f75d9ab471975a
+noise/picks judged#70 rejected (LLR) llr 3ffbdea3aac30578 occam c029309403898a0d m - score 34a4559250b5e686 34a4559250b5e686 | f3f2e77cfd925b35
+noise/picks judged#71 rejected (LLR) llr 4004b97a2826a77c occam c02647e6d88eee2c m - score 27539e78265e6345 27539e78265e6345 | d142d8adcf7aeaa8
+noise/picks judged#72 rejected (LLR) llr 3fe32a994dad0070 occam c0279aba72512a54 m - score 6fc644ad8a16cbaf 6fc644ad8a16cbaf | 5af4e938d79bc25e
+noise/picks judged#73 rejected (LLR) llr 400de42c6400075c occam c025789dd8d1d946 m - score ccfaf5a36fdac3cd ccfaf5a36fdac3cd | 829a7b7b7db482b0
+noise/picks judged#74 rejected (LLR) llr 3ffb6aea1f76cb70 occam c0235312eac219a7 m - score 877a126f33f90f9d 877a126f33f90f9d | 120899b80e5ad25b
+noise/picks judged#75 rejected (LLR) llr bfcdf9ebac0c9b80 occam c02a5a2aca79253a m - score 94e3dd50873533b4 94e3dd50873533b4 | adbaaf6d8a2d0ff3
+noise/picks judged#76 rejected (LLR) llr bfcdf9ebac0c9b80 occam c02a5a2aca79253a m - score 94e3dd50873533b4 94e3dd50873533b4 | adbaaf6d8a2d0ff3
+noise/picks judged#77 rejected (LLR) llr bff6e0bf51de4e88 occam c02b365ba25bf65d m - score b91d6dfbdede5a0a b91d6dfbdede5a0a | f0775321002db3f2
+noise/picks judged#78 rejected (LLR) llr 3ff43cd84f98e340 occam c027bbecdb232536 m - score 5d33fb7fb4b91c01 5d33fb7fb4b91c01 | 4146bc8858cdcdfe
+noise/picks judged#79 rejected (LLR) llr bfd35f4577c80300 occam c02ba73f3a56d9b4 m - score 44bed5a0f0c8b0c4 44bed5a0f0c8b0c4 | bb9a3fc10a631355
+noise/picks judged#80 rejected (LLR) llr c009135472751160 occam c0321c46cb4700ae m - score 9188e21ed6427e51 9188e21ed6427e51 | 59b8aa5ed3185b06
+noise/picks judged#81 rejected (LLR) llr c008851bfe9cedc8 occam c0308399a2dbe7b8 m - score c53adede3c914937 c53adede3c914937 | 63f73f95a0212833
+noise/picks judged#82 rejected (LLR) llr 3fd9714329796240 occam c022888d98dd4278 m - score d340d7284831ae0c d340d7284831ae0c | 99198b8db9e05888
+noise/picks judged#83 rejected (rescan below the floor) llr c023d8e4cd0e494a occam c031b857ebbd18da m - score 6691d89d490bbf94 6691d89d490bbf94 | 112a5f376e26b3dc
+noise/picks judged#84 rejected (LLR) llr bffa9f6e9eb32730 occam c02cbe176dfba762 m - score a8afbbc08f0e3c96 a8afbbc08f0e3c96 | d01a6f14bf21cd4e
+noise/picks judged#85 rejected (LLR) llr bffbcd60f5821f00 occam c02eebbb3885eda4 m - score a715d98b6eca856f a715d98b6eca856f | 2c22542bed429586
+noise/picks judged#86 rejected (LLR) llr 4000d6b9d2423170 occam c02532c5bffad5c9 m - score f319735d2a8a0ac4 f319735d2a8a0ac4 | 84acea54d3d32a59
+noise/picks judged#87 rejected (LLR) llr 4000d6b9d2423170 occam c02532c5bffad5c9 m - score f319735d2a8a0ac4 f319735d2a8a0ac4 | 84acea54d3d32a59
+noise/picks judged#88 rejected (rescan below the floor) llr c01e980d2a542e08 occam c02ecf987bc38ed8 m - score db369c347e61168b db369c347e61168b | 79696b0616c432a1
+noise/picks judged#89 rejected (LLR) llr c014c58a4d615b2e occam c02bd7ee9c5da76a m - score d176a3166537cb1a d176a3166537cb1a | 54721135c52dc379
+gdms pd 43 picks | ad79176521f41a26
+gdms judged#0 accepted llr 4072a1622db553f9 occam c034258f5bf8b0f0 m 40147f74a27d67ca score c07dd34041a8d410 c07dd34041a8d410 | 3632dee2b555a3ce
+gdms event#0 20260928182044.78 38 picks | b579c1ebd615f21b
+gdms rescan#0 [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37] | 1710551569d867ea

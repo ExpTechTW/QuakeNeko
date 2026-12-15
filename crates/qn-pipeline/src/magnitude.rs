@@ -7,22 +7,28 @@
 //! StationXML (qn-net) fills them; for SEED RESP files attach them with
 //! [`crate::resp::attach_responses`].
 
+use std::borrow::Cow;
+
 use qn_core::traveltime::TravelTimeModel;
 use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Station, Trace};
 pub use qn_magnitude::MagnitudeDiagnostic;
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
 
 /// Filters out traces that failed basic waveform QC (per-channel or when all
-/// vertical channels on a station fail).
-fn qc_clean_traces(traces: &[Trace]) -> Vec<Trace> {
-    let bad_sta = crate::qc::scan_station_qc(traces);
-    let bad_ch = crate::qc::scan_channel_qc(traces);
-    if bad_sta.is_empty() && bad_ch.is_empty() {
-        return traces.to_vec();
+/// vertical channels on a station fail): `traces` themselves when none did.
+/// A caller measuring several events on the same traces cleans them once
+/// and measures with [`report_of_clean`] / [`magnitudes_of_clean`].
+pub(crate) fn qc_clean_traces(traces: &[Trace]) -> Cow<'_, [Trace]> {
+    let bad = crate::qc::scan_qc(traces);
+    if bad.stations.is_empty() && bad.channels.is_empty() {
+        return Cow::Borrowed(traces);
     }
     traces
         .iter()
-        .filter(|tr| !bad_sta.contains_key(&tr.nslc.station_id()) && !bad_ch.contains_key(&tr.nslc))
+        .filter(|tr| {
+            !bad.stations.contains_key(&tr.nslc.station_id())
+                && !bad.channels.contains_key(&tr.nslc)
+        })
         .cloned()
         .collect()
 }
@@ -57,11 +63,29 @@ pub fn magnitude_report(
     others: &[Hypocenter],
     cfg: &MagnitudeConfig,
 ) -> MagnitudeReport {
-    let clean = qc_clean_traces(traces);
+    report_of_clean(
+        event,
+        stations,
+        &qc_clean_traces(traces),
+        model,
+        others,
+        cfg,
+    )
+}
+
+/// [`magnitude_report`] on traces already through [`qc_clean_traces`].
+pub(crate) fn report_of_clean(
+    event: &Event,
+    stations: &[Station],
+    clean: &[Trace],
+    model: Option<&dyn TravelTimeModel>,
+    others: &[Hypocenter],
+    cfg: &MagnitudeConfig,
+) -> MagnitudeReport {
     let input = MagnitudeInput {
         event,
         stations,
-        traces: &clean,
+        traces: clean,
         travel_times: model,
         later_events: others,
     };
@@ -78,23 +102,26 @@ pub fn compute_magnitudes(
     others: &[Hypocenter],
     cfg: &MagnitudeConfig,
 ) -> Vec<Magnitude> {
-    magnitude_report(event, stations, traces, model, others, cfg).magnitudes()
+    magnitudes_of_clean(
+        event,
+        stations,
+        &qc_clean_traces(traces),
+        model,
+        others,
+        cfg,
+    )
 }
 
-/// Computes every configured magnitude plus optional CMT (`Mw*`) when a
-/// Green's-function store is provided, returning `(magnitudes, cmt)`.
-pub fn compute_magnitudes_with_cmt(
+/// [`compute_magnitudes`] on traces already through [`qc_clean_traces`].
+pub(crate) fn magnitudes_of_clean(
     event: &Event,
     stations: &[Station],
-    traces: &[Trace],
+    clean: &[Trace],
     model: Option<&dyn TravelTimeModel>,
     others: &[Hypocenter],
     cfg: &MagnitudeConfig,
-    gf_store: Option<&GfStore>,
-) -> (Vec<Magnitude>, Option<CmtSolution>) {
-    let (mags, _, cmt) =
-        compute_magnitudes_full(event, stations, traces, model, others, cfg, gf_store);
-    (mags, cmt)
+) -> Vec<Magnitude> {
+    report_of_clean(event, stations, clean, model, others, cfg).magnitudes()
 }
 
 /// Computes every configured magnitude, diagnostics for any magnitude that
@@ -145,6 +172,36 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// The traces magnitudes are measured on: all of them when every
+    /// channel passes QC; else without the flagged channels and the
+    /// stations all of whose (vertical) channels fail, in their order.
+    #[test]
+    fn qc_clean_traces_drop_flagged_channels_and_stations() {
+        let tr = |sta: &str, cha: &str, data: Vec<f32>| {
+            Trace::new(Nslc::new("TW", sta, "", cha), 0.0, 100.0, data)
+        };
+        let wave = |a: f64| -> Vec<f32> {
+            (0..6000)
+                .map(|i| ((i as f64 * 0.31).sin() * a + (i as f64 * 0.017).cos() * a * 0.3) as f32)
+                .collect()
+        };
+        let healthy = vec![tr("A", "HHZ", wave(900.0)), tr("B", "HHZ", wave(400.0))];
+        let clean = qc_clean_traces(&healthy);
+        assert!(matches!(clean, Cow::Borrowed(_)), "no copy");
+        assert_eq!(&*clean, &healthy[..]);
+        let mixed = vec![
+            tr("A", "HHZ", wave(900.0)),
+            tr("DEAD", "HHZ", vec![5.0; 6000]),
+            tr("DEAD", "HHN", wave(300.0)),
+            tr("B", "HHN", vec![7.0; 6000]),
+            tr("B", "HHZ", wave(400.0)),
+        ];
+        let clean = qc_clean_traces(&mixed);
+        let kept: Vec<String> = clean.iter().map(|t| t.nslc.to_string()).collect();
+        assert_eq!(kept, ["TW.A..HHZ", "TW.B..HHZ"]);
+        assert_eq!(clean[1], mixed[4]);
     }
 
     #[test]

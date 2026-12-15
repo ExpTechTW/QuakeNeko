@@ -181,11 +181,9 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
         for b in 0..n_blocks {
             scratch.clear();
             scratch.extend_from_slice(&finite[b * block_len..(b + 1) * block_len]);
-            scratch.sort_by(f64::total_cmp);
-            let m = quantile_sorted(&scratch, 0.5);
-            let span = quantile_sorted(&scratch, 0.9) - quantile_sorted(&scratch, 0.1);
+            let (p10, m, p90) = quantiles_10_50_90(&mut scratch);
             block_meds.push(m);
-            block_spans.push(span);
+            block_spans.push(p90 - p10);
         }
         block_meds.sort_by(f64::total_cmp);
         block_spans.sort_by(f64::total_cmp);
@@ -208,8 +206,8 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
             for b in 0..n_blocks10 {
                 scratch10.clear();
                 scratch10.extend_from_slice(&finite[b * block10_len..(b + 1) * block10_len]);
-                scratch10.sort_by(f64::total_cmp);
-                meds10.push(quantile_sorted(&scratch10, 0.5));
+                let mid = quantile_index(scratch10.len(), 0.5);
+                meds10.push(*scratch10.select_nth_unstable_by(mid, f64::total_cmp).1);
             }
             meds10.sort_by(f64::total_cmp);
             let med10_p95_p05 = quantile_sorted(&meds10, 0.95) - quantile_sorted(&meds10, 0.05);
@@ -323,16 +321,15 @@ pub fn check_instrument_qc(inst: &Instrument) -> Option<QcIssue> {
     check_trace_qc(&inst.components.z)
 }
 
-/// Evaluates QC per unique channel (`Nslc`), checking the longest valid trace
-/// for each channel.
-pub fn scan_channel_qc(traces: &[Trace]) -> BTreeMap<Nslc, QcIssue> {
-    let mut best_by_nslc: BTreeMap<Nslc, &Trace> = BTreeMap::new();
+/// The longest valid (non-empty, positive finite rate) trace of each
+/// unique channel.
+fn longest_per_channel(traces: &[Trace]) -> BTreeMap<&Nslc, &Trace> {
+    let mut best: BTreeMap<&Nslc, &Trace> = BTreeMap::new();
     for tr in traces {
         if tr.data.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 {
             continue;
         }
-        best_by_nslc
-            .entry(tr.nslc.clone())
+        best.entry(&tr.nslc)
             .and_modify(|cur| {
                 if tr.data.len() > cur.data.len() {
                     *cur = tr;
@@ -340,13 +337,16 @@ pub fn scan_channel_qc(traces: &[Trace]) -> BTreeMap<Nslc, QcIssue> {
             })
             .or_insert(tr);
     }
-    let mut out = BTreeMap::new();
-    for (nslc, tr) in best_by_nslc {
-        if let Some(issue) = check_trace_qc(tr) {
-            out.insert(nslc, issue);
-        }
-    }
-    out
+    best
+}
+
+/// Evaluates QC per unique channel (`Nslc`), checking the longest valid trace
+/// for each channel.
+pub fn scan_channel_qc(traces: &[Trace]) -> BTreeMap<Nslc, QcIssue> {
+    longest_per_channel(traces)
+        .into_iter()
+        .filter_map(|(nslc, tr)| check_trace_qc(tr).map(|issue| (nslc.clone(), issue)))
+        .collect()
 }
 
 /// Evaluates QC across raw traces, returning per-station (`NET.STA`) issues.
@@ -357,36 +357,60 @@ pub fn scan_channel_qc(traces: &[Trace]) -> BTreeMap<Nslc, QcIssue> {
 /// multi-instrument site (e.g. `HK.HKPS` with healthy `00.BHZ` alongside a
 /// malfunctioning `..HNZ`) is not poisoned by a single broken sensor.
 pub fn scan_station_qc(traces: &[Trace]) -> BTreeMap<StationId, QcIssue> {
-    let mut best_by_nslc: BTreeMap<Nslc, &Trace> = BTreeMap::new();
-    for tr in traces {
-        if tr.data.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 {
-            continue;
-        }
-        best_by_nslc
-            .entry(tr.nslc.clone())
-            .and_modify(|cur| {
-                if tr.data.len() > cur.data.len() {
-                    *cur = tr;
-                }
-            })
-            .or_insert(tr);
-    }
-    let mut by_station: BTreeMap<StationId, Vec<&Trace>> = BTreeMap::new();
-    for tr in best_by_nslc.values() {
-        by_station.entry(tr.nslc.station_id()).or_default().push(tr);
+    station_issues(&longest_per_channel(traces), |_, tr| check_trace_qc(tr))
+}
+
+/// What [`scan_channel_qc`] and [`scan_station_qc`] flag, from one QC pass
+/// over each channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QcScan {
+    /// [`scan_channel_qc`]'s channels.
+    pub channels: BTreeMap<Nslc, QcIssue>,
+    /// [`scan_station_qc`]'s stations.
+    pub stations: BTreeMap<StationId, QcIssue>,
+}
+
+/// [`scan_channel_qc`] and [`scan_station_qc`] together, checking each
+/// channel's longest valid trace once.
+pub fn scan_qc(traces: &[Trace]) -> QcScan {
+    let best = longest_per_channel(traces);
+    let issues: BTreeMap<&Nslc, Option<QcIssue>> = best
+        .iter()
+        .map(|(&nslc, &tr)| (nslc, check_trace_qc(tr)))
+        .collect();
+    let stations = station_issues(&best, |nslc, _| issues.get(nslc).copied().flatten());
+    let channels = issues
+        .into_iter()
+        .filter_map(|(nslc, issue)| issue.map(|i| (nslc.clone(), i)))
+        .collect();
+    QcScan { channels, stations }
+}
+
+/// [`scan_station_qc`]'s rule over the channels' longest traces `best`,
+/// each considered channel's issue from `issue_of`.
+fn station_issues<'t>(
+    best: &BTreeMap<&'t Nslc, &'t Trace>,
+    mut issue_of: impl FnMut(&Nslc, &Trace) -> Option<QcIssue>,
+) -> BTreeMap<StationId, QcIssue> {
+    let mut by_station: BTreeMap<StationId, Vec<(&Nslc, &Trace)>> = BTreeMap::new();
+    for (&nslc, &tr) in best {
+        by_station
+            .entry(tr.nslc.station_id())
+            .or_default()
+            .push((nslc, tr));
     }
     let mut out = BTreeMap::new();
     for (sid, chs) in by_station {
-        let has_vertical = chs.iter().any(|tr| tr.nslc.is_vertical());
+        let has_vertical = chs.iter().any(|(_, tr)| tr.nslc.is_vertical());
         let mut considered = 0usize;
         let mut first_issue: Option<QcIssue> = None;
         let mut any_healthy = false;
-        for tr in chs {
+        for (nslc, tr) in chs {
             if has_vertical && !tr.nslc.is_vertical() {
                 continue;
             }
             considered += 1;
-            match check_trace_qc(tr) {
+            match issue_of(nslc, tr) {
                 Some(issue) => {
                     if first_issue.is_none() {
                         first_issue = Some(issue);
@@ -407,12 +431,44 @@ pub fn scan_station_qc(traces: &[Trace]) -> BTreeMap<StationId, QcIssue> {
     out
 }
 
+/// The index of quantile `p` in a sorted slice of `n > 0` values.
+fn quantile_index(n: usize, p: f64) -> usize {
+    (((n - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize).min(n - 1)
+}
+
 fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let idx = ((sorted.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    sorted[quantile_index(sorted.len(), p)]
+}
+
+/// [`quantile_sorted`] at 0.1, 0.5 and 0.9 of `v` (non-empty, finite),
+/// reordering it instead of sorting: by selection, the median first, then
+/// the lower quantile among the values below it and the upper one among
+/// those above. Values that compare equal under `total_cmp` are the same
+/// bits, so these are exactly the sorted slice's elements.
+fn quantiles_10_50_90(v: &mut [f64]) -> (f64, f64, f64) {
+    let n = v.len();
+    let (i10, i50, i90) = (
+        quantile_index(n, 0.1),
+        quantile_index(n, 0.5),
+        quantile_index(n, 0.9),
+    );
+    let (below, &mut mid, above) = v.select_nth_unstable_by(i50, f64::total_cmp);
+    let p10 = if i10 < i50 {
+        *below.select_nth_unstable_by(i10, f64::total_cmp).1
+    } else {
+        mid
+    };
+    let p90 = if i90 > i50 {
+        *above
+            .select_nth_unstable_by(i90 - i50 - 1, f64::total_cmp)
+            .1
+    } else {
+        mid
+    };
+    (p10, mid, p90)
 }
 
 #[cfg(test)]
@@ -561,6 +617,207 @@ mod tests {
             check_trace_qc(&make_trace("WHY", rate, why)),
             Some(QcIssue::BaselineDrift)
         );
+    }
+
+    fn fnv(h: &mut u64, s: &str) {
+        for byte in s.bytes() {
+            *h ^= u64::from(byte);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    /// Every field of `m`, each `f64` by its bits.
+    fn metrics_bits(m: &QcMetrics) -> String {
+        let b = |v: f64| format!("{:016x}", v.to_bits());
+        let ob = |v: Option<f64>| v.map_or_else(|| "-".to_string(), b);
+        format!(
+            "{:?} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            m.issue,
+            m.sample_count,
+            m.finite_count,
+            b(m.sample_rate),
+            b(m.duration_s),
+            ob(m.min),
+            ob(m.max),
+            ob(m.mean),
+            ob(m.rms),
+            ob(m.peak_to_peak),
+            m.all_integer,
+            b(m.same_consecutive_pct),
+            b(m.clipped_pct),
+            ob(m.local_ac_2s),
+            ob(m.baseline_iqr_2s),
+            ob(m.baseline_p95_2s),
+            ob(m.baseline_p95_10s),
+            ob(m.drift_iqr_ratio),
+            ob(m.drift_p95_ratio),
+            ob(m.drift_10s_ratio),
+        )
+    }
+
+    /// Traces with ties, signed zeros, gaps, steps and rails, at rates whose
+    /// blocks are odd and even in length.
+    fn edge_traces() -> Vec<Trace> {
+        let mut s = 7u64;
+        let mut rnd = move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as f64 / (1u64 << 31) as f64 - 0.5
+        };
+        let mut out = Vec::new();
+        for (k, rate) in [100.0, 40.0, 50.0, 1.0, 13.0].into_iter().enumerate() {
+            let n = (rate * 300.0) as usize;
+            let data: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / rate;
+                    let v = match k {
+                        // Few distinct values: many ties in every block.
+                        0 => (rnd() * 6.0).round(),
+                        // Signed zeros and gaps.
+                        1 if i % 17 == 0 => f64::NAN,
+                        1 if i % 5 == 0 => -0.0,
+                        1 => (rnd() * 3.0).round() * 0.0 + rnd() * 1e3,
+                        // A baseline that wanders and steps.
+                        2 => rnd() * 50.0 + if t > 150.0 { 4000.0 } else { t * 10.0 },
+                        // Pinned at the rails a third of the time.
+                        3 => (rnd() * 4e4).clamp(-8e3, 8e3),
+                        _ => rnd() * 1e-3 + (t * 0.7).sin(),
+                    };
+                    v as f32
+                })
+                .collect();
+            out.push(Trace::new(
+                Nslc::new("XX", &format!("E{k}"), "", "HHZ"),
+                1_700_000_000.0,
+                rate,
+                data,
+            ));
+        }
+        out
+    }
+
+    /// `inspect_trace_qc` to the bit on the gdms M5 fixture and the edge
+    /// traces (the hash of every field of every trace's metrics, from the
+    /// sort-based quantiles of 2026-12-15).
+    #[test]
+    fn qc_metrics_are_pinned_to_the_bit() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gdms_m5.mseed");
+        let mut traces = qn_mseed::read_traces(&std::fs::read(&path).unwrap()).unwrap();
+        traces.extend(edge_traces());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for tr in &traces {
+            fnv(&mut h, &tr.nslc.to_string());
+            fnv(&mut h, &metrics_bits(&inspect_trace_qc(tr)));
+        }
+        assert_eq!(traces.len(), 92);
+        assert_eq!(h, 0xb31b_dc18_1b07_9e55, "QC metrics hash {h:#018x}");
+    }
+
+    /// The selected 10/50/90 % quantiles are the sorted slice's, bit for
+    /// bit, for every block length from 1 to 64 and blocks with ties and
+    /// signed zeros.
+    #[test]
+    fn selected_quantiles_are_the_sorted_ones() {
+        let mut s = 99u64;
+        let mut rnd = move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as f64 / (1u64 << 31) as f64 - 0.5
+        };
+        for n in 1..=64 {
+            for kind in 0..4 {
+                let v: Vec<f64> = (0..n)
+                    .map(|_| match kind {
+                        0 => rnd() * 1e3,
+                        1 => (rnd() * 4.0).round(),
+                        2 => [0.0, -0.0, 1.0, -1.0][((rnd() + 0.5) * 3.99) as usize],
+                        _ => 7.0,
+                    })
+                    .collect();
+                let mut sorted = v.clone();
+                sorted.sort_by(f64::total_cmp);
+                let want = [0.1, 0.5, 0.9].map(|p| quantile_sorted(&sorted, p).to_bits());
+                let mut work = v.clone();
+                let (a, b, c) = quantiles_10_50_90(&mut work);
+                assert_eq!(
+                    [a, b, c].map(f64::to_bits),
+                    want,
+                    "n {n} kind {kind}: {v:?}"
+                );
+                let mut work = v;
+                let mid = quantile_index(n, 0.5);
+                let m = *work.select_nth_unstable_by(mid, f64::total_cmp).1;
+                assert_eq!(m.to_bits(), want[1]);
+            }
+        }
+    }
+
+    /// Channels and stations flagged on a mix: a station whose only vertical
+    /// is dead, one whose dead vertical has a healthy vertical beside it,
+    /// one without verticals whose horizontals are all dead, a channel
+    /// listed twice (the longer record is judged), and records too empty
+    /// or rateless to judge.
+    fn mixed_traces() -> Vec<Trace> {
+        let tr = |net: &str, sta: &str, loc: &str, cha: &str, rate: f64, data: Vec<f32>| {
+            Trace::new(Nslc::new(net, sta, loc, cha), 0.0, rate, data)
+        };
+        let wave = |n: usize, a: f64| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i as f64 * 0.31).sin() * a + (i as f64 * 0.017).cos() * a * 0.3) as f32)
+                .collect()
+        };
+        vec![
+            tr("TW", "DEAD", "", "HHZ", 100.0, vec![5.0; 6000]),
+            tr("TW", "DEAD", "", "HHN", 100.0, wave(6000, 900.0)),
+            tr("TW", "MULTI", "10", "HNZ", 100.0, vec![12.0; 6000]),
+            tr("TW", "MULTI", "00", "BHZ", 20.0, wave(1200, 1500.0)),
+            tr("TW", "MULTI", "00", "BHN", 20.0, vec![1.0; 1200]),
+            tr("TW", "HORIZ", "", "HHN", 100.0, vec![3.0; 6000]),
+            tr("TW", "HORIZ", "", "HHE", 100.0, vec![4.0; 6000]),
+            // Short and dead, then long and healthy: the long one counts.
+            tr("TW", "TWICE", "", "HHZ", 100.0, vec![2.0; 3000]),
+            tr("TW", "TWICE", "", "HHZ", 100.0, wave(6000, 700.0)),
+            tr("TW", "EMPTY", "", "HHZ", 100.0, Vec::new()),
+            tr("TW", "NORATE", "", "HHZ", f64::NAN, vec![1.0; 6000]),
+            tr("TW", "OK", "", "HHZ", 100.0, wave(6000, 2000.0)),
+        ]
+    }
+
+    #[test]
+    fn channel_and_station_scans_of_a_mix() {
+        let traces = mixed_traces();
+        let n = |sta: &str, loc: &str, cha: &str| Nslc::new("TW", sta, loc, cha);
+        let ch = scan_channel_qc(&traces);
+        let want_ch: BTreeMap<Nslc, QcIssue> = [
+            (n("DEAD", "", "HHZ"), QcIssue::DeadChannel),
+            (n("MULTI", "10", "HNZ"), QcIssue::DeadChannel),
+            (n("MULTI", "00", "BHN"), QcIssue::DeadChannel),
+            (n("HORIZ", "", "HHN"), QcIssue::DeadChannel),
+            (n("HORIZ", "", "HHE"), QcIssue::DeadChannel),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(ch, want_ch);
+        let st = scan_station_qc(&traces);
+        let want_st: BTreeMap<StationId, QcIssue> = [
+            (StationId::new("TW", "DEAD"), QcIssue::DeadChannel),
+            (StationId::new("TW", "HORIZ"), QcIssue::DeadChannel),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(st, want_st);
+        // One pass for both.
+        assert_eq!(
+            scan_qc(&traces),
+            QcScan {
+                channels: want_ch,
+                stations: want_st,
+            }
+        );
+        assert_eq!(scan_qc(&[]), QcScan::default());
     }
 
     #[test]

@@ -12,7 +12,9 @@ use std::fmt::Write as _;
 
 use qn_core::{Epoch, Event, MagType, Nslc, Onset, PickSource, Polarity, geo, time};
 
-fn esc(s: &str) -> String {
+/// `s` escaped for XML text and attributes (control characters other than
+/// tab and line breaks dropped).
+pub(crate) fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -29,7 +31,7 @@ fn esc(s: &str) -> String {
 }
 
 /// A resource-identifier-safe form of `s`.
-fn rid(s: &str) -> String {
+pub(crate) fn rid(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || "-_.~*()+?=#;".contains(c) {
@@ -48,7 +50,9 @@ fn iso(t: Epoch) -> String {
     format!("{}.{f:06}Z", time::format(s as f64, "%Y-%m-%dT%H:%M:%S"))
 }
 
-fn quantity(out: &mut String, indent: &str, name: &str, value: f64, unc: Option<f64>) {
+/// A QuakeML quantity element (`value`, and `uncertainty` when finite and
+/// non-negative); nothing for a non-finite value.
+pub(crate) fn quantity(out: &mut String, indent: &str, name: &str, value: f64, unc: Option<f64>) {
     if !value.is_finite() {
         return;
     }
@@ -59,7 +63,8 @@ fn quantity(out: &mut String, indent: &str, name: &str, value: f64, unc: Option<
     let _ = writeln!(out, "</{name}>");
 }
 
-fn simple(out: &mut String, indent: &str, name: &str, value: impl std::fmt::Display) {
+/// An element holding `value`, escaped.
+pub(crate) fn simple(out: &mut String, indent: &str, name: &str, value: impl std::fmt::Display) {
     let _ = writeln!(out, "{indent}<{name}>{}</{name}>", esc(&value.to_string()));
 }
 
@@ -73,7 +78,8 @@ fn waveform_id(n: &Nslc) -> String {
     )
 }
 
-fn mag_type(t: MagType) -> &'static str {
+/// QuakeML's name of a magnitude type.
+pub(crate) fn mag_type(t: MagType) -> &'static str {
     match t {
         MagType::ML => "ML",
         MagType::MlStar => "ML*",
@@ -411,6 +417,34 @@ mod tests {
             comment: "a & b".into(),
             detection: None,
         }
+    }
+
+    /// The document to the byte, as of 2026-12-15: the sample event, one
+    /// without an id or origin, and one with NaNs, a manual pick and odd
+    /// characters.
+    #[test]
+    fn document_is_pinned() {
+        let a = event();
+        let mut b = event();
+        b.id = String::new();
+        b.origin = None;
+        let mut c = event();
+        c.comment = "a & b <c> \"d\" 'e'\u{1}".into();
+        if let Some(o) = c.origin.as_mut() {
+            o.erz_km = f64::NAN;
+            o.gap_deg = f64::NAN;
+        }
+        if let Some(p) = c.picks.first_mut() {
+            p.source = PickSource::Manual;
+            p.uncertainty = f64::NAN;
+        }
+        let doc = quakeml(&[a, b, c]);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in doc.bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(h, 0x7a69_a931_5514_3701, "{h:#018x}");
     }
 
     #[test]

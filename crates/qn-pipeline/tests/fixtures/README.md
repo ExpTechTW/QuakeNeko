@@ -123,3 +123,25 @@ readings at these 23 average 0.05 lower.
 The ignored tests: `cargo test --release -p qn-pipeline --test e2e_gdms --
 --ignored` (the 3-D one builds tables in `$TMPDIR/qn-pipeline-tt3d-test`;
 the whole-hour one needs `QN_GDMS_HOUR=<surface.mseed>:<borehole.mseed>`).
+
+## `judge_bits.txt` — bit snapshot of the association verdicts (`tests/judge_bits.rs`)
+
+Made on 2026-12-15 by `QN_BLESS=1 cargo test -p qn-pipeline --test
+judge_bits` from the code of commit `6aa399c`, before the speed refactors
+of `likelihood.rs` and `workflow.rs` it pins (32 KB). The scenes are built
+in the test itself: `judge.rs`'s three (quiet near stations, a hole after
+the quake, the rescan's two competing picks), the 14-station network plus
+two co-located duplicates with two quakes, missed, late and non-finite
+picks and noise picks (with and without a cached grid), 160 noise picks
+alone (evidence from records and from the picks), and gdms-eq's own 43
+picks on `gdms_m5.mseed` with the RESP responses and the 1-D model with
+station terms.
+
+One line per judged candidate (verdict, the bits of its LLR, Occam factor
+and magnitude, the hashes of the same candidate scored directly through
+the model and through a closure, then an FNV-1a hash of its location,
+picks and every station term), per accepted event and its
+`rescan_matches`, and per run the hash of every pick's Pd and probability.
+Every `f64` enters as `to_bits`, so the comparison is exact. The text the
+hashes are of goes to `$CARGO_TARGET_TMPDIR/judge_bits/` on each run.
+Regenerate only for an intended change of the results.

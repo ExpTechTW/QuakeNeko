@@ -417,6 +417,17 @@ pub fn measure_noise(
     picks_on_station: &[Pick],
     cfg: &LikelihoodConfig,
 ) -> Option<f64> {
+    let times: Vec<Epoch> = picks_on_station.iter().map(|p| p.time).collect();
+    noise_level(z, response, &times, cfg)
+}
+
+/// [`measure_noise`] around the picks at `pick_times`.
+fn noise_level(
+    z: &Trace,
+    response: &ChannelResponse,
+    pick_times: &[Epoch],
+    cfg: &LikelihoodConfig,
+) -> Option<f64> {
     let motion = response.motion().ok()?;
     let sens = response.sensitivity;
     let fs = z.rate;
@@ -430,9 +441,9 @@ pub fn measure_noise(
         return None;
     }
     let excluded = |t0: Epoch, t1: Epoch| {
-        picks_on_station.iter().any(|p| {
-            t0 < p.time + cfg.noise_exclude_after_s && t1 > p.time - cfg.noise_exclude_before_s
-        })
+        pick_times
+            .iter()
+            .any(|&t| t0 < t + cfg.noise_exclude_after_s && t1 > t - cfg.noise_exclude_before_s)
     };
     let mut peaks = Vec::new();
     // Per window, the spread of the raw counts (max − min).
@@ -605,16 +616,16 @@ impl EvidenceSource {
     ) -> Self {
         let mut src =
             Self::from_picks(rate_picks, rate_span_s, window_s, cfg).with_sites(stations, cfg);
-        let mut by_station: BTreeMap<StationId, Vec<Pick>> = BTreeMap::new();
+        let mut by_station: BTreeMap<StationId, Vec<Epoch>> = BTreeMap::new();
         for p in rate_picks {
             by_station
                 .entry(p.nslc.station_id())
                 .or_default()
-                .push(p.clone());
+                .push(p.time);
         }
         let groups = qn_magnitude::group_instruments(stations.stations(), traces, at, &[]);
         for (sid, insts) in groups {
-            let Some(z) = insts.iter().find_map(|i| i.z.as_ref()) else {
+            let Some(z) = insts.into_iter().find_map(|i| i.z) else {
                 continue;
             };
             let runs = runs_of(&z.trace);
@@ -627,7 +638,7 @@ impl EvidenceSource {
             let noise = z
                 .response
                 .as_ref()
-                .and_then(|r| measure_noise(&z.trace, r, on_station, cfg));
+                .and_then(|r| noise_level(&z.trace, r, on_station, cfg));
             src.stations.insert(
                 sid.clone(),
                 StationData {
@@ -637,12 +648,12 @@ impl EvidenceSource {
                     noise,
                 },
             );
-            if let Some(response) = &z.response {
+            if let Some(response) = z.response {
                 src.records.insert(
                     sid,
                     Record {
-                        z: z.trace.clone(),
-                        response: response.clone(),
+                        z: z.trace,
+                        response,
                     },
                 );
             }
@@ -703,6 +714,21 @@ impl EvidenceSource {
     /// a response ([`measure_pd`], stopped at the station's first S pick
     /// after it among `picks` and the rate picks).
     pub fn evidence(&self, picks: &[Pick]) -> Evidence {
+        // The finite S times of `picks` per station, ascending: the first
+        // after a P is the smallest later one.
+        let mut listed_s: BTreeMap<(&str, &str), Vec<Epoch>> = BTreeMap::new();
+        for q in picks {
+            if q.phase == Phase::S && q.time.is_finite() {
+                listed_s
+                    .entry((&q.nslc.net, &q.nslc.sta))
+                    .or_default()
+                    .push(q.time);
+            }
+        }
+        listed_s
+            .values_mut()
+            .for_each(|v| v.sort_by(f64::total_cmp));
+        let first_after = |v: &[Epoch], t: Epoch| v.get(v.partition_point(|&s| s <= t)).copied();
         let mut pd = vec![None; picks.len()];
         for (i, p) in picks.iter().enumerate() {
             if p.phase != Phase::P || !p.time.is_finite() {
@@ -712,21 +738,11 @@ impl EvidenceSource {
             let Some(rec) = self.records.get(&sid) else {
                 continue;
             };
-            let after = |t: &Epoch| *t > p.time;
-            let known = self
-                .s_times
-                .get(&sid)
-                .and_then(|v| v.iter().copied().find(after));
-            let listed = picks
-                .iter()
-                .filter(|q| q.phase == Phase::S && q.nslc.station_id() == sid)
-                .map(|q| q.time)
-                .filter(after)
-                .fold(f64::INFINITY, f64::min);
-            let s_time = known
-                .into_iter()
-                .chain(listed.is_finite().then_some(listed))
-                .reduce(f64::min);
+            let known = self.s_times.get(&sid).and_then(|v| first_after(v, p.time));
+            let listed = listed_s
+                .get(&(p.nslc.net.as_str(), p.nslc.sta.as_str()))
+                .and_then(|v| first_after(v, p.time));
+            let s_time = known.into_iter().chain(listed).reduce(f64::min);
             pd[i] = measure_pd(&rec.z, &rec.response, p.time, s_time);
         }
         Evidence {
@@ -745,8 +761,13 @@ const LN_SQRT_2PI: f64 = 0.918_938_533_204_672_8;
 
 /// `ln N(x; mu, sigma)`.
 fn ln_normal(x: f64, mu: f64, sigma: f64) -> f64 {
+    ln_normal_with(x, mu, sigma, sigma.ln())
+}
+
+/// [`ln_normal`] given `ln_sigma` = `sigma.ln()`.
+fn ln_normal_with(x: f64, mu: f64, sigma: f64, ln_sigma: f64) -> f64 {
     let z = (x - mu) / sigma;
-    -0.5 * z * z - sigma.ln() - LN_SQRT_2PI
+    -0.5 * z * z - ln_sigma - LN_SQRT_2PI
 }
 
 /// The complementary error function (Numerical Recipes `erfcc`, fractional
@@ -821,9 +842,33 @@ pub fn predicted_pd(m: f64, r_km: f64) -> f64 {
 /// Term 2, `ℓa = ln N(log10 pd; log10 pd_pred, σa) − ln N(log10 pd; log10
 /// noise + 0.3, σn)`. All in metres.
 pub fn amplitude_term(pd: f64, pd_pred: f64, noise: f64, cfg: &LikelihoodConfig) -> f64 {
+    amplitude_term_with(
+        pd,
+        pd_pred,
+        noise,
+        cfg,
+        cfg.sigma_amp.ln(),
+        cfg.sigma_noise.ln(),
+    )
+}
+
+/// [`amplitude_term`] given `ln σa` and `ln σn`.
+fn amplitude_term_with(
+    pd: f64,
+    pd_pred: f64,
+    noise: f64,
+    cfg: &LikelihoodConfig,
+    ln_sigma_amp: f64,
+    ln_sigma_noise: f64,
+) -> f64 {
     let x = pd.log10();
-    ln_normal(x, pd_pred.log10(), cfg.sigma_amp)
-        - ln_normal(x, noise.log10() + cfg.noise_offset, cfg.sigma_noise)
+    ln_normal_with(x, pd_pred.log10(), cfg.sigma_amp, ln_sigma_amp)
+        - ln_normal_with(
+            x,
+            noise.log10() + cfg.noise_offset,
+            cfg.sigma_noise,
+            ln_sigma_noise,
+        )
 }
 
 /// `Pdet = (1 − pfail)·Φ((log10 pd_pred − log10(k·noise))/σd)`: how likely a
@@ -1120,6 +1165,13 @@ pub trait TravelTimes {
     /// The predictions at `station`, or `None` when unknown (station or
     /// model coverage).
     fn travel(&self, hypo: &Hypocenter, station: &StationId) -> Option<StationTravel>;
+
+    /// [`Self::travel`] where only the P time and the distance are read:
+    /// an implementation may leave `ts` out (`None`) to save the S time.
+    /// By default the whole [`Self::travel`].
+    fn travel_p(&self, hypo: &Hypocenter, station: &StationId) -> Option<StationTravel> {
+        self.travel(hypo, station)
+    }
 }
 
 impl<F> TravelTimes for F
@@ -1142,8 +1194,14 @@ pub struct ModelTravelTimes<'a> {
     pub stations: &'a StationIndex,
 }
 
-impl TravelTimes for ModelTravelTimes<'_> {
-    fn travel(&self, hypo: &Hypocenter, station: &StationId) -> Option<StationTravel> {
+impl ModelTravelTimes<'_> {
+    /// The P time and distance, and the S time when `with_s`.
+    fn predict(
+        &self,
+        hypo: &Hypocenter,
+        station: &StationId,
+        with_s: bool,
+    ) -> Option<StationTravel> {
         let st = self.stations.get(station)?;
         let rcv = receiver_of(st);
         let src = Source {
@@ -1151,19 +1209,27 @@ impl TravelTimes for ModelTravelTimes<'_> {
             lon: hypo.lon,
             depth_km: hypo.depth_km,
         };
-        let tp = self
-            .model
-            .travel_time(Phase::P, &src, &rcv)
-            .map(|t| t.time)
-            .filter(|t| t.is_finite())?;
-        let ts = self
-            .model
-            .travel_time(Phase::S, &src, &rcv)
-            .map(|t| t.time)
-            .filter(|t| t.is_finite());
+        let time = |phase| {
+            self.model
+                .travel_time(phase, &src, &rcv)
+                .map(|t| t.time)
+                .filter(|t| t.is_finite())
+        };
+        let tp = time(Phase::P)?;
+        let ts = if with_s { time(Phase::S) } else { None };
         let delta = geo::distance_km(hypo.lat, hypo.lon, st.lat, st.lon);
         let r_km = delta.hypot(hypo.depth_km + st.elev_km());
         Some(StationTravel { tp, ts, r_km })
+    }
+}
+
+impl TravelTimes for ModelTravelTimes<'_> {
+    fn travel(&self, hypo: &Hypocenter, station: &StationId) -> Option<StationTravel> {
+        self.predict(hypo, station, true)
+    }
+
+    fn travel_p(&self, hypo: &Hypocenter, station: &StationId) -> Option<StationTravel> {
+        self.predict(hypo, station, false)
     }
 }
 
@@ -1287,7 +1353,7 @@ pub struct Score {
 /// `M` of a candidate: the median station Mpd of its P picks with Pd within
 /// the Mpd relation's range ([`LikelihoodConfig::amp_max_r_km`]), one per
 /// site (its best such pick, [`Evidence::better`]).
-fn event_magnitude<T: TravelTimes + ?Sized>(
+pub(crate) fn event_magnitude<T: TravelTimes + ?Sized>(
     hypo: &Hypocenter,
     idx: &[usize],
     picks: &[Pick],
@@ -1295,18 +1361,30 @@ fn event_magnitude<T: TravelTimes + ?Sized>(
     tt: &T,
     cfg: &LikelihoodConfig,
 ) -> Option<f64> {
-    let mut by_site: BTreeMap<StationId, (usize, f64)> = BTreeMap::new();
     let mut cache: BTreeMap<StationId, Option<StationTravel>> = BTreeMap::new();
+    magnitude_of(idx, picks, ev, cfg, |sid| {
+        *cache
+            .entry(sid.clone())
+            .or_insert_with(|| tt.travel(hypo, sid))
+    })
+}
+
+/// [`event_magnitude`] with each station's travel from `travel_of`.
+fn magnitude_of(
+    idx: &[usize],
+    picks: &[Pick],
+    ev: &Evidence,
+    cfg: &LikelihoodConfig,
+    mut travel_of: impl FnMut(&StationId) -> Option<StationTravel>,
+) -> Option<f64> {
+    let mut by_site: BTreeMap<StationId, (usize, f64)> = BTreeMap::new();
     for &i in idx {
         let Some(p) = picks.get(i).filter(|p| p.phase == Phase::P) else {
             continue;
         };
         let Some(pd) = ev.pd_of(i) else { continue };
         let sid = p.nslc.station_id();
-        let travel = *cache
-            .entry(sid.clone())
-            .or_insert_with(|| tt.travel(hypo, &sid));
-        let Some(t) = travel.filter(|t| t.r_km <= cfg.amp_max_r_km) else {
+        let Some(t) = travel_of(&sid).filter(|t| t.r_km <= cfg.amp_max_r_km) else {
             continue;
         };
         let m = station_magnitude(pd, t.r_km);
@@ -1326,39 +1404,109 @@ fn event_magnitude<T: TravelTimes + ?Sized>(
     m.is_finite().then_some(m)
 }
 
-/// `ℓt` and, for a P with Pd when `M` and the noise are known and the
-/// station lies within the Mpd relation's range, `ℓa` of pick `i` (on
-/// `station`) against the predictions.
-#[allow(clippy::too_many_arguments)]
-fn pick_terms(
-    i: usize,
-    pick: &Pick,
-    station: &StationId,
-    hypo: &Hypocenter,
-    travel: &StationTravel,
+/// What the terms of one candidate's picks share: its hypocentre and `M`,
+/// the evidence, the settings, and `ln σa`, `ln σn` (once per candidate,
+/// not per pick).
+pub(crate) struct PickTerms<'a> {
+    hypo: &'a Hypocenter,
     m: Option<f64>,
-    ev: &Evidence,
-    cfg: &LikelihoodConfig,
-) -> Option<(f64, Option<f64>)> {
-    let tt = travel.time(pick.phase)?;
-    let r = pick.time - (hypo.time + tt);
-    let lt = time_term(
-        r,
-        pick.phase,
-        tt,
-        ev.q_of(i, pick),
-        ev.rates.rate(station, pick.phase),
-        cfg,
-    );
-    let near = travel.r_km <= cfg.amp_max_r_km;
-    let la = match (pick.phase, m, ev.pd_of(i), ev.noise_of(station)) {
-        (Phase::P, Some(m), Some(pd), Some(noise)) if near => {
-            let v = amplitude_term(pd, predicted_pd(m, travel.r_km), noise, cfg);
-            v.is_finite().then_some(v)
+    ev: &'a Evidence,
+    cfg: &'a LikelihoodConfig,
+    ln_sigma_amp: f64,
+    ln_sigma_noise: f64,
+}
+
+impl<'a> PickTerms<'a> {
+    /// For a candidate at `hypo` of magnitude `m` ([`event_magnitude`]).
+    pub(crate) fn new(
+        hypo: &'a Hypocenter,
+        m: Option<f64>,
+        ev: &'a Evidence,
+        cfg: &'a LikelihoodConfig,
+    ) -> Self {
+        Self {
+            hypo,
+            m,
+            ev,
+            cfg,
+            ln_sigma_amp: cfg.sigma_amp.ln(),
+            ln_sigma_noise: cfg.sigma_noise.ln(),
         }
-        _ => None,
-    };
-    lt.is_finite().then_some((lt, la))
+    }
+
+    /// `ℓt` and, for a P with Pd when `M` and the noise are known and the
+    /// station lies within the Mpd relation's range, `ℓa` of pick `i` (on
+    /// `station`) against the predictions.
+    fn of(
+        &self,
+        i: usize,
+        pick: &Pick,
+        station: &StationId,
+        travel: &StationTravel,
+    ) -> Option<(f64, Option<f64>)> {
+        let (ev, cfg) = (self.ev, self.cfg);
+        let tt = travel.time(pick.phase)?;
+        let r = pick.time - (self.hypo.time + tt);
+        let lt = time_term(
+            r,
+            pick.phase,
+            tt,
+            ev.q_of(i, pick),
+            ev.rates.rate(station, pick.phase),
+            cfg,
+        );
+        let near = travel.r_km <= cfg.amp_max_r_km;
+        let la = match (pick.phase, self.m, ev.pd_of(i), ev.noise_of(station)) {
+            (Phase::P, Some(m), Some(pd), Some(noise)) if near => {
+                let v = amplitude_term_with(
+                    pd,
+                    predicted_pd(m, travel.r_km),
+                    noise,
+                    cfg,
+                    self.ln_sigma_amp,
+                    self.ln_sigma_noise,
+                );
+                v.is_finite().then_some(v)
+            }
+            _ => None,
+        };
+        lt.is_finite().then_some((lt, la))
+    }
+
+    /// [`choose_pick`] given the station's `travel` (within the model's
+    /// range): what a caller choosing at many stations for one candidate
+    /// computes once per station.
+    pub(crate) fn choose(
+        &self,
+        station: &StationId,
+        phase: Phase,
+        picks: &[Pick],
+        free: &[usize],
+        travel: &StationTravel,
+    ) -> Option<usize> {
+        let tt = travel.time(phase)?;
+        let tau = self.hypo.time + tt;
+        let tol = self.cfg.tolerance(phase, tt);
+        let mut best: Option<(usize, f64)> = None;
+        for &i in free {
+            let Some(p) = picks.get(i) else { continue };
+            if p.phase != phase
+                || p.nslc.net != station.net
+                || p.nslc.sta != station.sta
+                || (p.time - tau).abs() > tol
+            {
+                continue;
+            }
+            let Some((lt, la)) = self.of(i, p, station, travel) else {
+                continue;
+            };
+            let c = lt + la.unwrap_or(0.0);
+            if best.is_none_or(|(_, b)| c > b) {
+                best = Some((i, c));
+            }
+        }
+        best.filter(|(_, c)| *c > 0.0).map(|(i, _)| i)
+    }
 }
 
 /// The station-set rule: `None` when the station counts.
@@ -1382,19 +1530,17 @@ fn not_counted(
     }
 }
 
-/// Whether `station` counts for a source at `hypo`: its travel, or why not
-/// (no travel time, beyond the model's range or a NaN distance, or the
-/// station-set rule).
-fn station_status<T: TravelTimes + ?Sized>(
+/// Whether `station`, whose `travel` from a source at `hypo` it is,
+/// counts: its travel, or why not (no travel time, beyond the model's range
+/// or a NaN distance, or the station-set rule).
+fn station_status(
     station: &StationId,
     hypo: &Hypocenter,
     evidence: &Evidence,
-    travel_times: &T,
+    travel: Option<StationTravel>,
     cfg: &LikelihoodConfig,
 ) -> Result<StationTravel, NotCounted> {
-    let travel = travel_times
-        .travel(hypo, station)
-        .ok_or(NotCounted::NoTravelTime)?;
+    let travel = travel.ok_or(NotCounted::NoTravelTime)?;
     if travel
         .r_km
         .partial_cmp(&cfg.max_r_km)
@@ -1405,6 +1551,107 @@ fn station_status<T: TravelTimes + ?Sized>(
     match not_counted(evidence.stations.get(station), hypo.time + travel.tp, cfg) {
         Some(why) => Err(why),
         None => Ok(travel),
+    }
+}
+
+/// One site's share of the LLR ([`site_terms`]).
+struct SiteTerm<'s> {
+    /// The station listed with it.
+    carrier: &'s StationId,
+    /// Its terms.
+    kind: TermKind,
+    /// Their sum.
+    contribution: f64,
+    /// The station and `Pdet` of its silence term, when it has one.
+    missing_p: Option<(&'s StationId, f64)>,
+}
+
+/// The share of the site of `members` whose stations `counting` count
+/// (with their travels), `own` its associated picks per station ([`score`]):
+/// per phase the time term (and for P the amplitude term) of its best
+/// associated pick, and when no station of the site picked the P, the
+/// silence term of its most sensitive counting station. Listed under the
+/// station of its P pick, else its S pick, else (silent) the most
+/// sensitive one or the first counting.
+fn site_terms<'s>(
+    members: &BTreeSet<&'s StationId>,
+    counting: &[(&'s StationId, StationTravel)],
+    own: &BTreeMap<StationId, Vec<usize>>,
+    picks: &[Pick],
+    terms: &PickTerms<'_>,
+) -> SiteTerm<'s> {
+    let (evidence, cfg, m) = (terms.ev, terms.cfg, terms.m);
+    // Per phase, the site's best associated pick and its terms.
+    let mut best: BTreeMap<Phase, (usize, &StationId, f64, Option<f64>)> = BTreeMap::new();
+    for &(sid, travel) in counting {
+        for &i in own.get(sid).map(Vec::as_slice).unwrap_or(&[]) {
+            let p = &picks[i];
+            let Some((lt, la)) = terms.of(i, p, sid, &travel) else {
+                continue;
+            };
+            if best
+                .get(&p.phase)
+                .is_none_or(|&(j, ..)| evidence.better((i, p), (j, &picks[j])))
+            {
+                best.insert(p.phase, (i, sid, lt, la));
+            }
+        }
+    }
+    // The site's Pdet: its most sensitive counting station's (silence
+    // weighs only within the Mpd relation's range).
+    let mut pdet: Option<(&StationId, f64)> = None;
+    for &(sid, travel) in counting {
+        let noise = evidence
+            .noise_of(sid)
+            .filter(|_| travel.r_km <= cfg.amp_max_r_km);
+        let v = match (m, noise) {
+            (Some(m), Some(noise)) => {
+                detection_probability(predicted_pd(m, travel.r_km), noise, cfg)
+            }
+            _ => continue,
+        };
+        if v.is_finite() && pdet.is_none_or(|(_, best)| v > best) {
+            pdet = Some((sid, v));
+        }
+    }
+    let picked_p = members.iter().any(|&sid| {
+        own.get(sid)
+            .is_some_and(|v| v.iter().any(|&i| picks[i].phase == Phase::P))
+    });
+    let missing_p = if picked_p { None } else { pdet };
+    let lm = missing_p.map_or(0.0, |(_, pd)| silent_term(pd));
+    let triggered = counting.iter().find(|(sid, _)| own.contains_key(*sid));
+    let (carrier, kind, contribution) = match triggered {
+        Some(&(first, _)) => {
+            let time: f64 = best.values().map(|b| b.2).sum();
+            let amp = best.get(&Phase::P).and_then(|b| b.3);
+            let carrier = best
+                .get(&Phase::P)
+                .or_else(|| best.get(&Phase::S))
+                .map_or(first, |b| b.1);
+            (
+                carrier,
+                TermKind::Triggered {
+                    time,
+                    amp,
+                    pdet: missing_p.map(|(_, pd)| pd),
+                },
+                time + amp.unwrap_or(0.0) + lm,
+            )
+        }
+        None => (
+            missing_p.map_or(counting[0].0, |(sid, _)| sid),
+            TermKind::Silent {
+                pdet: missing_p.map(|(_, pd)| pd),
+            },
+            lm,
+        ),
+    };
+    SiteTerm {
+        carrier,
+        kind,
+        contribution,
+        missing_p,
     }
 }
 
@@ -1441,20 +1688,40 @@ pub fn score<T: TravelTimes + ?Sized>(
         v.sort_unstable();
         v.dedup();
     });
-    let m = event_magnitude(hypo, &candidate.picks, picks, evidence, travel_times, cfg);
 
     // Every station looked at (the evidence's and the picks'), by site.
     let mut by_site: BTreeMap<StationId, BTreeSet<&StationId>> = BTreeMap::new();
     for sid in evidence.stations.keys().chain(own.keys()) {
         by_site.entry(sites.site(sid)).or_default().insert(sid);
     }
+    // Each station's travel, once: whole where it has picks (their phases'
+    // times), the P time and distance alone elsewhere (all that is read).
+    let travel: BTreeMap<&StationId, Option<StationTravel>> = by_site
+        .values()
+        .flatten()
+        .map(|&sid| {
+            let t = if own.contains_key(sid) {
+                travel_times.travel(hypo, sid)
+            } else {
+                travel_times.travel_p(hypo, sid)
+            };
+            (sid, t)
+        })
+        .collect();
+    let m = magnitude_of(&candidate.picks, picks, evidence, cfg, |sid| {
+        travel
+            .get(sid)
+            .copied()
+            .unwrap_or_else(|| travel_times.travel(hypo, sid))
+    });
+    let terms = PickTerms::new(hypo, m, evidence, cfg);
     let mut per_station = Vec::new();
     let mut silent = Vec::new();
     let mut llr = 0.0;
     for members in by_site.values() {
         let mut counting: Vec<(&StationId, StationTravel)> = Vec::new();
         for &sid in members {
-            match station_status(sid, hypo, evidence, travel_times, cfg) {
+            match station_status(sid, hypo, evidence, travel[sid], cfg) {
                 Ok(travel) => counting.push((sid, travel)),
                 Err(why) => per_station.push(StationTerm {
                     station: sid.clone(),
@@ -1466,75 +1733,15 @@ pub fn score<T: TravelTimes + ?Sized>(
         if counting.is_empty() {
             continue;
         }
-        // Per phase, the site's best associated pick and its terms.
-        let mut best: BTreeMap<Phase, (usize, &StationId, f64, Option<f64>)> = BTreeMap::new();
-        for &(sid, travel) in &counting {
-            for &i in own.get(sid).map(Vec::as_slice).unwrap_or(&[]) {
-                let p = &picks[i];
-                let Some((lt, la)) = pick_terms(i, p, sid, hypo, &travel, m, evidence, cfg) else {
-                    continue;
-                };
-                if best
-                    .get(&p.phase)
-                    .is_none_or(|&(j, ..)| evidence.better((i, p), (j, &picks[j])))
-                {
-                    best.insert(p.phase, (i, sid, lt, la));
-                }
-            }
-        }
-        // The site's Pdet: its most sensitive counting station's (silence
-        // weighs only within the Mpd relation's range).
-        let mut pdet: Option<(&StationId, f64)> = None;
-        for &(sid, travel) in &counting {
-            let noise = evidence
-                .noise_of(sid)
-                .filter(|_| travel.r_km <= cfg.amp_max_r_km);
-            let v = match (m, noise) {
-                (Some(m), Some(noise)) => {
-                    detection_probability(predicted_pd(m, travel.r_km), noise, cfg)
-                }
-                _ => continue,
-            };
-            if v.is_finite() && pdet.is_none_or(|(_, best)| v > best) {
-                pdet = Some((sid, v));
-            }
-        }
-        let picked_p = members.iter().any(|&sid| {
-            own.get(sid)
-                .is_some_and(|v| v.iter().any(|&i| picks[i].phase == Phase::P))
-        });
-        let missing_p = if picked_p { None } else { pdet };
+        let SiteTerm {
+            carrier,
+            kind,
+            contribution,
+            missing_p,
+        } = site_terms(members, &counting, &own, picks, &terms);
         if let Some((sid, pd)) = missing_p {
             silent.push((sid.clone(), pd));
         }
-        let lm = missing_p.map_or(0.0, |(_, pd)| silent_term(pd));
-        let triggered = counting.iter().find(|(sid, _)| own.contains_key(*sid));
-        let (carrier, kind, contribution) = match triggered {
-            Some(&(first, _)) => {
-                let time: f64 = best.values().map(|b| b.2).sum();
-                let amp = best.get(&Phase::P).and_then(|b| b.3);
-                let carrier = best
-                    .get(&Phase::P)
-                    .or_else(|| best.get(&Phase::S))
-                    .map_or(first, |b| b.1);
-                (
-                    carrier,
-                    TermKind::Triggered {
-                        time,
-                        amp,
-                        pdet: missing_p.map(|(_, pd)| pd),
-                    },
-                    time + amp.unwrap_or(0.0) + lm,
-                )
-            }
-            None => (
-                missing_p.map_or(counting[0].0, |(sid, _)| sid),
-                TermKind::Silent {
-                    pdet: missing_p.map(|(_, pd)| pd),
-                },
-                lm,
-            ),
-        };
         llr += contribution;
         for &(sid, _) in &counting {
             per_station.push(if sid == carrier {
@@ -1610,25 +1817,9 @@ pub fn choose_pick<T: TravelTimes + ?Sized>(
     let travel = travel_times
         .travel(hypo, station)
         .filter(|t| t.r_km <= cfg.max_r_km)?;
-    let tt = travel.time(phase)?;
-    let tau = hypo.time + tt;
-    let tol = cfg.tolerance(phase, tt);
+    travel.time(phase)?;
     let m = event_magnitude(hypo, &candidate.picks, picks, evidence, travel_times, cfg);
-    let mut best: Option<(usize, f64)> = None;
-    for &i in free {
-        let Some(p) = picks.get(i) else { continue };
-        if p.phase != phase || &p.nslc.station_id() != station || (p.time - tau).abs() > tol {
-            continue;
-        }
-        let Some((lt, la)) = pick_terms(i, p, station, hypo, &travel, m, evidence, cfg) else {
-            continue;
-        };
-        let c = lt + la.unwrap_or(0.0);
-        if best.is_none_or(|(_, b)| c > b) {
-            best = Some((i, c));
-        }
-    }
-    best.filter(|(_, c)| *c > 0.0).map(|(i, _)| i)
+    PickTerms::new(hypo, m, evidence, cfg).choose(station, phase, picks, free, &travel)
 }
 
 #[cfg(test)]

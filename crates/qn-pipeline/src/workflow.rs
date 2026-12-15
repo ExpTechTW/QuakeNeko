@@ -24,19 +24,22 @@
 //! its coda, far arrivals left unused), so they cannot seed a ghost copy of
 //! it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use qn_core::traveltime::{Source, TravelTimeModel};
+use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{Detection, Epoch, Event, Hypocenter, Origin, Phase, Pick, SilentStation, StationId};
 use qn_locate::LocateConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::assoc::{AssocConfig, AssocGrid, AssocStation, assoc_picks, assoc_stations};
+use crate::assoc::{AssocConfig, AssocGrid, AssocPick, AssocStation, assoc_picks, assoc_stations};
 use crate::autopick::StationCurves;
 use crate::error::Result;
+#[cfg(doc)]
+use crate::likelihood::choose_pick;
 use crate::likelihood::{
-    Candidate, EvidenceSource, LikelihoodConfig, ModelTravelTimes, Prior, Score, choose_pick,
-    laplace_information, score,
+    Candidate, EvidenceSource, LikelihoodConfig, ModelTravelTimes, PickTerms, Prior, Score,
+    TravelTimes, event_magnitude, laplace_information, score,
 };
 use crate::locate::{RescanConfig, RescanSource, observations, rescan};
 use crate::models::ResolvedModel;
@@ -163,7 +166,7 @@ fn predict(
 #[allow(clippy::too_many_arguments)]
 fn choose_picks(
     origin: &Origin,
-    own: Vec<usize>,
+    own: &[usize],
     free: &[usize],
     picks: &[Pick],
     evidence: &crate::likelihood::Evidence,
@@ -177,22 +180,37 @@ fn choose_picks(
     {
         return Vec::new();
     }
-    let candidate = Candidate::from_origin(origin, own);
-    let mut by_key: BTreeMap<(StationId, Phase), Vec<usize>> = BTreeMap::new();
+    // Per station, its free P and S picks in the order of `free`.
+    let mut by_station: BTreeMap<(&str, &str), [Vec<usize>; 2]> = BTreeMap::new();
     for &i in free {
         if let Some(p) = picks.get(i).filter(|p| p.time.is_finite()) {
-            by_key
-                .entry((p.nslc.station_id(), p.phase))
-                .or_default()
-                .push(i);
+            let lists = by_station.entry((&p.nslc.net, &p.nslc.sta)).or_default();
+            lists[usize::from(p.phase == Phase::S)].push(i);
         }
     }
-    let mut out: Vec<usize> = by_key
-        .iter()
-        .filter_map(|((sid, phase), list)| {
-            choose_pick(sid, *phase, picks, list, &candidate, evidence, tt, cfg)
-        })
-        .collect();
+    if by_station.is_empty() {
+        return Vec::new();
+    }
+    // `choose_pick` per station and phase, with the candidate's `M` and each
+    // station's travel computed once.
+    let m = event_magnitude(&h, own, picks, evidence, tt, cfg);
+    let terms = PickTerms::new(&h, m, evidence, cfg);
+    let mut out = Vec::new();
+    for lists in by_station.values() {
+        let Some(&first) = lists.iter().flatten().next() else {
+            continue;
+        };
+        let sid = picks[first].nslc.station_id();
+        let Some(travel) = tt.travel(&h, &sid).filter(|t| t.r_km <= cfg.max_r_km) else {
+            continue;
+        };
+        for (phase, list) in [Phase::P, Phase::S].into_iter().zip(lists) {
+            if list.is_empty() {
+                continue;
+            }
+            out.extend(terms.choose(&sid, phase, picks, list, &travel));
+        }
+    }
     out.sort_unstable();
     out
 }
@@ -222,7 +240,7 @@ pub fn rescan_matches(
     let free: Vec<usize> = (n..all.len()).collect();
     choose_picks(
         origin,
-        (0..n).collect(),
+        &(0..n).collect::<Vec<_>>(),
         &free,
         &all,
         &ev,
@@ -408,23 +426,7 @@ pub fn associate_and_judge(
     cached_grid: Option<(&[AssocStation], &AssocGrid)>,
     evidence: Option<&EvidenceSource>,
 ) -> Result<AssocOutcome> {
-    let (list, sta_of) = match cached_grid {
-        Some((cached_list, _)) => {
-            let mut pos = std::collections::HashMap::with_capacity(cached_list.len());
-            for (i, s) in cached_list.iter().enumerate() {
-                pos.insert(s.code.as_str(), i);
-            }
-            let map = picks
-                .iter()
-                .map(|p| {
-                    let code = crate::stations::receiver_id(&p.nslc.station_id());
-                    pos.get(code.as_str()).copied()
-                })
-                .collect();
-            (cached_list.to_vec(), map)
-        }
-        None => assoc_stations(picks, stations),
-    };
+    let (list, sta_of) = station_list(picks, stations, cached_grid.map(|(l, _)| l));
     let reference = picks
         .iter()
         .map(|p| p.time)
@@ -443,31 +445,7 @@ pub fn associate_and_judge(
             &owned_grid
         }
     };
-    let receivers: Vec<_> = list
-        .iter()
-        .map(|s| {
-            let id = qn_core::StationId::parse(&s.code).unwrap_or_default();
-            stations.get(&id).map(receiver_of)
-        })
-        .collect();
-    let mut by_station: Vec<Vec<usize>> = vec![Vec::new(); list.len()];
-    for (k, p) in ap.iter().enumerate() {
-        by_station[p.sta].push(k);
-    }
-    // Each pick's place among the associator's picks.
-    let mut ap_of = vec![usize::MAX; picks.len()];
-    for (k, &i) in order.iter().enumerate() {
-        ap_of[i] = k;
-    }
-    let mut taken = vec![false; ap.len()];
-    let pick_of = |k: usize| picks[order[k]].clone();
-    let rc = &cfg.rescan;
     let lcfg = cfg.likelihood_config();
-    let tm: &dyn TravelTimeModel = model.model.as_ref();
-    let tt = ModelTravelTimes {
-        model: tm,
-        stations,
-    };
     let fallback;
     let source = match evidence {
         Some(s) => s,
@@ -478,110 +456,21 @@ pub fn associate_and_judge(
             &fallback
         }
     };
-    let run_ev = source.evidence(picks);
-    // The origin-time range: the association window, at most
-    // `occam_span_s` (the calibrated false-event rate is per that range,
-    // however long the analysed window).
-    let prior = Prior::from_assoc(&cfg.assoc, source.window_s.min(lcfg.occam_span_s));
+    let run = Run::new(
+        picks, stations, model, cfg, lcfg, curves, source, &list, reference, ap, order,
+    );
+    let mut taken = vec![false; run.ap.len()];
     let mut events: Vec<Event> = Vec::new();
     let mut judged: Vec<Judgement> = Vec::new();
 
-    grid.run(&ap, |cand| {
-        let mut obs_idx = cand.picks.clone();
-        let mut extra_picks: Vec<Pick> = Vec::new();
-        let mut start = Hypocenter {
-            time: reference + cand.t0,
-            lat: cand.lat,
-            lon: cand.lon,
-            depth_km: cand.depth,
-        };
-        let mut origin = None;
-        let mut rescans = true;
-        for pass in 0..=rc.passes {
-            let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| pick_of(k)).collect();
-            ev_picks.extend(extra_picks.iter().cloned());
-            let obs = observations(&ev_picks, stations);
-            let Ok(o) = qn_locate::locate(tm, &obs, Some(start), &cfg.locate) else {
-                return None;
-            };
-            start = o.hypo;
-            if pass == rc.passes {
-                origin = Some(o);
-                break;
-            }
-            // Per station and phase, the free pick with the most evidence.
-            let free: Vec<usize> = (0..ap.len())
-                .filter(|&k| !taken[k] && receivers[ap[k].sta].is_some())
-                .map(|k| order[k])
-                .collect();
-            let own: Vec<usize> = obs_idx.iter().map(|&k| order[k]).collect();
-            let mut next: Vec<usize> = choose_picks(&o, own, &free, picks, &run_ev, &tt, &lcfg)
-                .into_iter()
-                .map(|i| ap_of[i])
-                .collect();
-            next.sort_unstable();
-            // When PhaseNet curves are kept, also fill missing station/phase
-            // arrivals from sub-threshold curve peaks (`rc.min_probability`).
-            let mut next_extra = Vec::new();
-            if let Some(sc) = curves {
-                let seed_ev = Event {
-                    picks: next.iter().map(|&k| pick_of(k)).collect(),
-                    ..Event::default()
-                };
-                next_extra = rescan(&seed_ev, &o, stations, tm, &[RescanSource::Curves(sc)], rc);
-            }
-            let site_phases = run_ev
-                .sites
-                .phases(next.iter().map(|&k| &picks[order[k]]).chain(&next_extra));
-            if site_phases < lcfg.min_phases {
-                // Too few site phases left to be an event: judged as it stands.
-                rescans = false;
-                origin = Some(o);
-                break;
-            }
-            obs_idx = next;
-            extra_picks = next_extra;
-        }
-        let o = origin?;
-        let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| pick_of(k)).collect();
-        ev_picks.extend(extra_picks.iter().cloned());
-        let own: Vec<usize> = obs_idx.iter().map(|&k| order[k]).collect();
-        // The Occam factor's spreads: the time terms' own curvature at the
-        // solution (the locator's errors scale by the residual scatter,
-        // undetermined with four phases).
-        let candidate = |all: &[Pick], idx: Vec<usize>| {
-            let mut c = Candidate::from_origin(&o, idx);
-            c.information = Some(laplace_information(&o.hypo, all, &c.picks, &tt, &lcfg));
-            c
-        };
-        let sc = if extra_picks.is_empty() {
-            score(&candidate(picks, own), picks, &run_ev, &tt, &prior, &lcfg)
-        } else {
-            // Curve picks are not among the run's: score a copy with them.
-            let mut all = picks.to_vec();
-            let mut ev = run_ev.clone();
-            let extra_ev = source.evidence(&extra_picks);
-            let mut idx = own;
-            for (j, p) in extra_picks.iter().enumerate() {
-                idx.push(all.len());
-                all.push(p.clone());
-                ev.pd.push(extra_ev.pd[j]);
-                ev.q.push(extra_ev.q[j]);
-            }
-            score(&candidate(&all, idx), &all, &ev, &tt, &prior, &lcfg)
-        };
-        let gate = cfg.gate.passes(&o);
-        let inside = inside_prior(&o.hypo, &cfg.assoc);
-        let accepted = rescans && gate && inside && sc.accepted;
-        let judgement = Judgement {
-            origin: o.clone(),
-            picks: ev_picks.clone(),
-            score: sc,
-            gate,
-            inside,
-            rescans,
-            accepted,
-        };
+    grid.run(&run.ap, |cand| {
+        let Located {
+            origin: o,
+            obs_idx,
+            picks: ev_picks,
+            judgement,
+        } = run.judge(cand, &taken)?;
+        let accepted = judgement.accepted;
         let detection = judgement.detection();
         judged.push(judgement);
         if !accepted {
@@ -593,25 +482,7 @@ pub fn associate_and_judge(
             .filter(|a| a.used)
             .filter_map(|a| obs_idx.get(a.pick_index).copied())
             .collect();
-        // Absorb every free pick from each station's P window to its S window.
-        let mut absorbed = Vec::new();
-        for (si, rcv) in receivers.iter().enumerate() {
-            let Some(rcv) = rcv else { continue };
-            let (Some((ttp, tp)), Some((tts, ts))) = (
-                predict(tm, &o, rcv, Phase::P),
-                predict(tm, &o, rcv, Phase::S),
-            ) else {
-                continue;
-            };
-            let lo = tp - rc.tolerance(Phase::P, ttp);
-            let hi = ts + rc.tolerance(Phase::S, tts);
-            for &k in &by_station[si] {
-                let t = reference + ap[k].t;
-                if !taken[k] && t >= lo && t <= hi {
-                    absorbed.push(k);
-                }
-            }
-        }
+        let absorbed = run.absorbed(&o, &taken);
         for &k in used.iter().chain(&absorbed) {
             taken[k] = true;
         }
@@ -632,6 +503,308 @@ pub fn associate_and_judge(
         t(a).total_cmp(&t(b))
     });
     Ok(AssocOutcome { events, judged })
+}
+
+/// The associator's station list (`cached`, else that of the picks'
+/// stations) and each pick's place in it.
+fn station_list<'a>(
+    picks: &[Pick],
+    stations: &StationIndex,
+    cached: Option<&'a [AssocStation]>,
+) -> (Cow<'a, [AssocStation]>, Vec<Option<usize>>) {
+    match cached {
+        Some(cached_list) => {
+            let mut pos = std::collections::HashMap::with_capacity(cached_list.len());
+            for (i, s) in cached_list.iter().enumerate() {
+                pos.insert(s.code.as_str(), i);
+            }
+            let map = picks
+                .iter()
+                .map(|p| {
+                    let code = crate::stations::receiver_id(&p.nslc.station_id());
+                    pos.get(code.as_str()).copied()
+                })
+                .collect();
+            (Cow::Borrowed(cached_list), map)
+        }
+        None => {
+            let (list, map) = assoc_stations(picks, stations);
+            (Cow::Owned(list), map)
+        }
+    }
+}
+
+/// A located, scored candidate ([`Run::judge`]).
+struct Located {
+    /// The last location.
+    origin: Origin,
+    /// Its picks, indices into the associator's picks.
+    obs_idx: Vec<usize>,
+    /// Those picks and the curve picks after them.
+    picks: Vec<Pick>,
+    /// The verdict.
+    judgement: Judgement,
+}
+
+/// What every candidate of one [`associate_and_judge`] run shares: the
+/// run's picks and their places among the associator's, the stations and
+/// their receivers, the model, the settings and the evidence.
+struct Run<'a> {
+    picks: &'a [Pick],
+    stations: &'a StationIndex,
+    cfg: &'a AutoLocateConfig,
+    lcfg: LikelihoodConfig,
+    curves: Option<&'a [StationCurves]>,
+    source: &'a EvidenceSource,
+    tm: &'a dyn TravelTimeModel,
+    tt: ModelTravelTimes<'a>,
+    /// The evidence of the run's picks.
+    run_ev: crate::likelihood::Evidence,
+    /// The Occam factor's prior.
+    prior: Prior,
+    /// The associator's time origin.
+    reference: Epoch,
+    /// The associator's picks.
+    ap: Vec<AssocPick>,
+    /// Each associator pick's index among the run's picks.
+    order: Vec<usize>,
+    /// Each run pick's place among the associator's (`usize::MAX`: none).
+    ap_of: Vec<usize>,
+    /// Per station of the list, its receiver when the stations know it.
+    receivers: Vec<Option<Receiver>>,
+    /// Per station of the list, its associator picks.
+    by_station: Vec<Vec<usize>>,
+}
+
+impl<'a> Run<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        picks: &'a [Pick],
+        stations: &'a StationIndex,
+        model: &'a ResolvedModel,
+        cfg: &'a AutoLocateConfig,
+        lcfg: LikelihoodConfig,
+        curves: Option<&'a [StationCurves]>,
+        source: &'a EvidenceSource,
+        list: &[AssocStation],
+        reference: Epoch,
+        ap: Vec<AssocPick>,
+        order: Vec<usize>,
+    ) -> Self {
+        let receivers: Vec<_> = list
+            .iter()
+            .map(|s| {
+                let id = qn_core::StationId::parse(&s.code).unwrap_or_default();
+                stations.get(&id).map(receiver_of)
+            })
+            .collect();
+        let mut by_station: Vec<Vec<usize>> = vec![Vec::new(); list.len()];
+        for (k, p) in ap.iter().enumerate() {
+            by_station[p.sta].push(k);
+        }
+        let mut ap_of = vec![usize::MAX; picks.len()];
+        for (k, &i) in order.iter().enumerate() {
+            ap_of[i] = k;
+        }
+        let tm: &dyn TravelTimeModel = model.model.as_ref();
+        let run_ev = source.evidence(picks);
+        // The origin-time range: the association window, at most
+        // `occam_span_s` (the calibrated false-event rate is per that range,
+        // however long the analysed window).
+        let prior = Prior::from_assoc(&cfg.assoc, source.window_s.min(lcfg.occam_span_s));
+        Self {
+            picks,
+            stations,
+            cfg,
+            lcfg,
+            curves,
+            source,
+            tm,
+            tt: ModelTravelTimes {
+                model: tm,
+                stations,
+            },
+            run_ev,
+            prior,
+            reference,
+            ap,
+            order,
+            ap_of,
+            receivers,
+            by_station,
+        }
+    }
+
+    /// Associator pick `k` as the run's pick.
+    fn pick_of(&self, k: usize) -> Pick {
+        self.picks[self.order[k]].clone()
+    }
+
+    /// Locates `cand` from its grid node and relocates it from the picks
+    /// [`choose_picks`] gives it among those not `taken`, `rescan.passes`
+    /// times; then scores the last location. `None` when a location fails.
+    fn judge(&self, cand: &crate::assoc::Candidate, taken: &[bool]) -> Option<Located> {
+        let (cfg, lcfg, rc) = (self.cfg, &self.lcfg, &self.cfg.rescan);
+        let (picks, order) = (self.picks, &self.order);
+        let mut obs_idx = cand.picks.clone();
+        let mut extra_picks: Vec<Pick> = Vec::new();
+        let mut start = Hypocenter {
+            time: self.reference + cand.t0,
+            lat: cand.lat,
+            lon: cand.lon,
+            depth_km: cand.depth,
+        };
+        let mut origin = None;
+        let mut rescans = true;
+        for pass in 0..=rc.passes {
+            let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| self.pick_of(k)).collect();
+            ev_picks.extend(extra_picks.iter().cloned());
+            let obs = observations(&ev_picks, self.stations);
+            let Ok(o) = qn_locate::locate(self.tm, &obs, Some(start), &cfg.locate) else {
+                return None;
+            };
+            start = o.hypo;
+            if pass == rc.passes {
+                origin = Some(o);
+                break;
+            }
+            // Per station and phase, the free pick with the most evidence.
+            let free: Vec<usize> = (0..self.ap.len())
+                .filter(|&k| !taken[k] && self.receivers[self.ap[k].sta].is_some())
+                .map(|k| order[k])
+                .collect();
+            let own: Vec<usize> = obs_idx.iter().map(|&k| order[k]).collect();
+            let mut next: Vec<usize> =
+                choose_picks(&o, &own, &free, picks, &self.run_ev, &self.tt, lcfg)
+                    .into_iter()
+                    .map(|i| self.ap_of[i])
+                    .collect();
+            next.sort_unstable();
+            // When PhaseNet curves are kept, also fill missing station/phase
+            // arrivals from sub-threshold curve peaks (`rc.min_probability`).
+            let mut next_extra = Vec::new();
+            if let Some(sc) = self.curves {
+                let seed_ev = Event {
+                    picks: next.iter().map(|&k| self.pick_of(k)).collect(),
+                    ..Event::default()
+                };
+                next_extra = rescan(
+                    &seed_ev,
+                    &o,
+                    self.stations,
+                    self.tm,
+                    &[RescanSource::Curves(sc)],
+                    rc,
+                );
+            }
+            let site_phases = self
+                .run_ev
+                .sites
+                .phases(next.iter().map(|&k| &picks[order[k]]).chain(&next_extra));
+            if site_phases < lcfg.min_phases {
+                // Too few site phases left to be an event: judged as it stands.
+                rescans = false;
+                origin = Some(o);
+                break;
+            }
+            obs_idx = next;
+            extra_picks = next_extra;
+        }
+        let o = origin?;
+        let mut ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| self.pick_of(k)).collect();
+        ev_picks.extend(extra_picks.iter().cloned());
+        let own: Vec<usize> = obs_idx.iter().map(|&k| order[k]).collect();
+        let sc = self.score(&o, own, &extra_picks);
+        let gate = cfg.gate.passes(&o);
+        let inside = inside_prior(&o.hypo, &cfg.assoc);
+        let accepted = rescans && gate && inside && sc.accepted;
+        let judgement = Judgement {
+            origin: o.clone(),
+            picks: ev_picks.clone(),
+            score: sc,
+            gate,
+            inside,
+            rescans,
+            accepted,
+        };
+        Some(Located {
+            origin: o,
+            obs_idx,
+            picks: ev_picks,
+            judgement,
+        })
+    }
+
+    /// The likelihood ratio of the location `o` with the run's picks `own`
+    /// and the curve picks `extra_picks`.
+    fn score(&self, o: &Origin, own: Vec<usize>, extra_picks: &[Pick]) -> Score {
+        let (picks, lcfg) = (self.picks, &self.lcfg);
+        // The Occam factor's spreads: the time terms' own curvature at the
+        // solution (the locator's errors scale by the residual scatter,
+        // undetermined with four phases).
+        let candidate = |all: &[Pick], idx: Vec<usize>| {
+            let mut c = Candidate::from_origin(o, idx);
+            c.information = Some(laplace_information(&o.hypo, all, &c.picks, &self.tt, lcfg));
+            c
+        };
+        if extra_picks.is_empty() {
+            return score(
+                &candidate(picks, own),
+                picks,
+                &self.run_ev,
+                &self.tt,
+                &self.prior,
+                lcfg,
+            );
+        }
+        // Curve picks are not among the run's: score a copy with them.
+        let mut all = picks.to_vec();
+        let mut ev = self.run_ev.clone();
+        let extra_ev = self.source.evidence(extra_picks);
+        let mut idx = own;
+        for (j, p) in extra_picks.iter().enumerate() {
+            idx.push(all.len());
+            all.push(p.clone());
+            ev.pd.push(extra_ev.pd[j]);
+            ev.q.push(extra_ev.q[j]);
+        }
+        score(
+            &candidate(&all, idx),
+            &all,
+            &ev,
+            &self.tt,
+            &self.prior,
+            lcfg,
+        )
+    }
+
+    /// The associator picks not `taken` that the accepted event at `o`
+    /// absorbs: every one from a station's P window to its S window.
+    fn absorbed(&self, o: &Origin, taken: &[bool]) -> Vec<usize> {
+        let rc = &self.cfg.rescan;
+        let mut absorbed = Vec::new();
+        for (si, rcv) in self.receivers.iter().enumerate() {
+            let Some(rcv) = rcv else { continue };
+            if self.by_station[si].iter().all(|&k| taken[k]) {
+                continue; // nothing left to absorb here
+            }
+            let (Some((ttp, tp)), Some((tts, ts))) = (
+                predict(self.tm, o, rcv, Phase::P),
+                predict(self.tm, o, rcv, Phase::S),
+            ) else {
+                continue;
+            };
+            let lo = tp - rc.tolerance(Phase::P, ttp);
+            let hi = ts + rc.tolerance(Phase::S, tts);
+            for &k in &self.by_station[si] {
+                let t = self.reference + self.ap[k].t;
+                if !taken[k] && t >= lo && t <= hi {
+                    absorbed.push(k);
+                }
+            }
+        }
+        absorbed
+    }
 }
 
 #[cfg(test)]
