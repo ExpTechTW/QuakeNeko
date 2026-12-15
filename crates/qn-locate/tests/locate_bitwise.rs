@@ -4,8 +4,9 @@
 //! see the README there). Also checks how many travel times a run asks for.
 //!
 //! The bits depend on how qn-core's geometry and models are compiled (the
-//! dev profile builds qn-core unoptimised), so the file holds one section
-//! for the dev profile and one for release. Regenerate a section with
+//! opt-level each profile gives qn-core in the workspace `Cargo.toml`), so
+//! the file holds one section for the dev profile and one for release, and
+//! a change of those opt-levels needs both regenerated from unchanged code. Regenerate a section with
 //! `QN_UPDATE_GEIGER_SNAPSHOT=1 cargo test [--release] -p qn-locate --test locate_bitwise`.
 
 mod common;

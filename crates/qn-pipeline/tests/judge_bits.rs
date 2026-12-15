@@ -19,7 +19,8 @@
 //! `QN_BLESS=1 cargo test -p qn-pipeline --test judge_bits`.
 //!
 //! The last bits of `sin`/`cos`/`exp`/`ln` come from the platform's libm
-//! and the exact build, so the golden file is recorded on Apple Silicon
+//! and the exact build (including the per-package opt-levels of the dev
+//! profile in the workspace `Cargo.toml`), so the golden file is recorded on Apple Silicon
 //! macOS from the repository root and the test runs only there. A clean
 //! checkout of the commit before a refactor, blessed in the same place,
 //! is the reference to compare against.

@@ -6,13 +6,13 @@
         "name": "parity/inland_shallow_noiseless",
         "result": "ok",
         "time": "4023ffffffced0ce",
-        "lat": "4037ccccccccd8e1",
+        "lat": "4037ccccccccd8e2",
         "lon": "405e4cccccccc55f",
-        "depth_km": "402000000595191f",
-        "misfit": "3cbaff7d5335de00",
+        "depth_km": "4020000005951951",
+        "misfit": "3cbaff75ab9d2fb0",
         "iterations": 8,
         "starts": 12,
-        "digest": "d0426818a7d73226"
+        "digest": "0896e183c6f51d39"
       },
       {
         "name": "parity/offshore_hualien_noisy",
@@ -20,11 +20,11 @@
         "time": "4023f7c212dbb74c",
         "lat": "4037bfdb22400c4e",
         "lon": "405e766fc4ed8a66",
-        "depth_km": "4030b513579b7e1a",
-        "misfit": "3fcc8c830101558a",
+        "depth_km": "4030b513579b7e0f",
+        "misfit": "3fcc8c8301015717",
         "iterations": 6,
         "starts": 12,
-        "digest": "982e1dc51779d34d"
+        "digest": "5ddfcf21bbe5d718"
       },
       {
         "name": "parity/offshore_hualien_noisy/parallel",
@@ -32,11 +32,11 @@
         "time": "4023f7c212dbb74c",
         "lat": "4037bfdb22400c4e",
         "lon": "405e766fc4ed8a66",
-        "depth_km": "4030b513579b7e1a",
-        "misfit": "3fcc8c830101558a",
+        "depth_km": "4030b513579b7e0f",
+        "misfit": "3fcc8c8301015717",
         "iterations": 6,
         "starts": 12,
-        "digest": "982e1dc51779d34d"
+        "digest": "5ddfcf21bbe5d718"
       },
       {
         "name": "parity/deep_slab_noisy",
@@ -45,10 +45,10 @@
         "lat": "403898c5514c9756",
         "lon": "405e7ff53b73faaf",
         "depth_km": "40516b32ca8cbdb8",
-        "misfit": "3fc04cefea9d0a45",
+        "misfit": "3fc04cefea9d0b7c",
         "iterations": 6,
         "starts": 12,
-        "digest": "42afe03dd1b47ad1"
+        "digest": "7b06c7e4937eea15"
       },
       {
         "name": "parity/deep_slab_noisy/parallel",
@@ -57,34 +57,34 @@
         "lat": "403898c5514c9756",
         "lon": "405e7ff53b73faaf",
         "depth_km": "40516b32ca8cbdb8",
-        "misfit": "3fc04cefea9d0a45",
+        "misfit": "3fc04cefea9d0b7c",
         "iterations": 6,
         "starts": 12,
-        "digest": "42afe03dd1b47ad1"
+        "digest": "7b06c7e4937eea15"
       },
       {
         "name": "parity/outliers_gated",
         "result": "ok",
-        "time": "40240ca8deccaa4e",
+        "time": "40240ca8deccaa4f",
         "lat": "40374cdbcbc27a32",
         "lon": "405e598c22411448",
-        "depth_km": "4027a85cd3e194b1",
-        "misfit": "401236f31a39b223",
+        "depth_km": "4027a85cd3e194ab",
+        "misfit": "401236f31a39b222",
         "iterations": 3,
         "starts": 12,
-        "digest": "e519920699cff371"
+        "digest": "ce54fdaafb24c825"
       },
       {
         "name": "parity/fixed_depth",
         "result": "ok",
-        "time": "4023aa6bbee20bb0",
+        "time": "4023aa6bbee20bb1",
         "lat": "4037cd299e662380",
         "lon": "405e4caff086dc95",
         "depth_km": "4028000000000000",
-        "misfit": "3fdbb30f8da2f370",
+        "misfit": "3fdbb30f8da2f2b5",
         "iterations": 5,
         "starts": 2,
-        "digest": "dac64d534aa73c17"
+        "digest": "27246862c2a5d577"
       },
       {
         "name": "parity/huber_loss",
@@ -92,35 +92,35 @@
         "time": "40240231904a54e8",
         "lat": "4037bfedc058ad8c",
         "lon": "405e766bbe381bbc",
-        "depth_km": "403051bb97dc5206",
-        "misfit": "3fbe8dcbf9cf5c91",
+        "depth_km": "403051bb97dc51f2",
+        "misfit": "3fbe8dcbf9cf5db2",
         "iterations": 6,
         "starts": 12,
-        "digest": "19ba083838e8f95b"
+        "digest": "82b6b950cc21a3cd"
       },
       {
         "name": "parity/few_stations_p_only",
         "result": "ok",
-        "time": "4023fffff57b4d3a",
+        "time": "4023fffff57b4d3f",
         "lat": "4037b3333326ac7a",
         "lon": "405e3ffffff74764",
-        "depth_km": "402e0000a4460130",
-        "misfit": "3d280c1be2b12518",
+        "depth_km": "402e0000a4460144",
+        "misfit": "3d280c1be702dcb9",
         "iterations": 7,
         "starts": 12,
-        "digest": "fce2d273ce65a720"
+        "digest": "c66e2d1bce8e2b5e"
       },
       {
         "name": "parity/weights_and_disabled",
         "result": "ok",
-        "time": "40241078c5e64bcd",
+        "time": "40241078c5e64bcb",
         "lat": "403799ceca642e1d",
         "lon": "405e39876325f76d",
-        "depth_km": "4033b4e200693e9b",
-        "misfit": "3fa922fb4e86ba17",
+        "depth_km": "4033b4e200693ea9",
+        "misfit": "3fa922fb4e86b9f5",
         "iterations": 4,
         "starts": 12,
-        "digest": "704de27c0c1d8769"
+        "digest": "23b6ece551d162c9"
       },
       {
         "name": "parity/outside_network_se",
@@ -129,22 +129,22 @@
         "lat": "4035b4d95a4af6ea",
         "lon": "405e8ef6e74b4524",
         "depth_km": "4056e40000000000",
-        "misfit": "403d1f40aa8b96c3",
+        "misfit": "403d1f40aa8b9687",
         "iterations": 2,
         "starts": 12,
-        "digest": "50fead49d05a82c7"
+        "digest": "3ff19a811f55b13b"
       },
       {
         "name": "parity/no_start_centroid",
         "result": "ok",
-        "time": "4023fc69d728d370",
+        "time": "4023fc69d728d375",
         "lat": "4037664212b00690",
         "lon": "405e2cd400eb80b2",
-        "depth_km": "40262ee62617670d",
-        "misfit": "3f9546ddf22d997c",
+        "depth_km": "40262ee626176682",
+        "misfit": "3f9546ddf22d96c9",
         "iterations": 6,
         "starts": 12,
-        "digest": "87b205d461d9da48"
+        "digest": "7c09b938a58eec19"
       },
       {
         "name": "parity/custom_window",
@@ -153,34 +153,34 @@
         "lat": "40384ce2c6a19cd9",
         "lon": "405e467a2d325109",
         "depth_km": "401a4b3cd999af6f",
-        "misfit": "3fba373cbb0a5238",
+        "misfit": "3fba373cbb0a53c5",
         "iterations": 8,
         "starts": 6,
-        "digest": "f1ee4bd5fb239f03"
+        "digest": "35cf21067ebc0722"
       },
       {
         "name": "parity/very_shallow_airquake",
         "result": "ok",
-        "time": "4023fffffffbcaa7",
+        "time": "4023fffffffbcaa8",
         "lat": "4037e66666666eb7",
         "lon": "405e533333332ef0",
-        "depth_km": "3fe99999c29bacd7",
-        "misfit": "3c6d19845aae0980",
+        "depth_km": "3fe99999c29bb1b4",
+        "misfit": "3c6d198523a3e780",
         "iterations": 7,
         "starts": 14,
-        "digest": "02b1787d960e9d92"
+        "digest": "0cab75fd6e8afb05"
       },
       {
         "name": "parity/field_fd_partials",
         "result": "ok",
-        "time": "40240b9f148df128",
+        "time": "40240b9f148df127",
         "lat": "403799982919f5ec",
         "lon": "405e4650e4d7a2cd",
-        "depth_km": "402b2c7adb585ae1",
-        "misfit": "3facfab968bfe00b",
+        "depth_km": "402b2c7adb585af8",
+        "misfit": "3facfab968bfe038",
         "iterations": 4,
         "starts": 12,
-        "digest": "9c56d8fdf14a7dc4"
+        "digest": "7b2ef39beb748647"
       },
       {
         "name": "homogeneous/0",
@@ -188,11 +188,11 @@
         "time": "41d954fc40000000",
         "lat": "4037ccccccc944b3",
         "lon": "405e4cccccccfc53",
-        "depth_km": "402000000d71282a",
-        "misfit": "3d46b34984bb49fd",
+        "depth_km": "402000000d712859",
+        "misfit": "3d46b34981285f5a",
         "iterations": 6,
         "starts": 12,
-        "digest": "a5472b10b774290c"
+        "digest": "4b6f29d75077a624"
       },
       {
         "name": "homogeneous/1",
@@ -200,11 +200,11 @@
         "time": "41d954fc40000000",
         "lat": "40376666666ccc91",
         "lon": "405e2cccccce29c7",
-        "depth_km": "400000004b1c9474",
-        "misfit": "3d42ce86d9d23868",
+        "depth_km": "400000004b1c8e88",
+        "misfit": "3d42ce86d900d419",
         "iterations": 6,
         "starts": 12,
-        "digest": "60fe8ef5fe4ad9df"
+        "digest": "a5efe01bee049741"
       },
       {
         "name": "homogeneous/2",
@@ -213,10 +213,10 @@
         "lat": "40389999999e6608",
         "lon": "405e7ffffffc713f",
         "depth_km": "4051800004e155b1",
-        "misfit": "3d43493c02dddd58",
+        "misfit": "3d43493bf1aed0fa",
         "iterations": 5,
         "starts": 12,
-        "digest": "f21489ae18b3f6f0"
+        "digest": "4ad48737b0bbc0cb"
       },
       {
         "name": "homogeneous/3",
@@ -225,10 +225,10 @@
         "lat": "40371999999f4feb",
         "lon": "405e4000000135de",
         "depth_km": "4062c00007609fb7",
-        "misfit": "3d75b58abc13dff9",
+        "misfit": "3d75b58ac241c742",
         "iterations": 5,
         "starts": 12,
-        "digest": "31274c8a65876a3d"
+        "digest": "0b53045b2722077c"
       },
       {
         "name": "homogeneous/4",
@@ -236,11 +236,11 @@
         "time": "41d954fc40000000",
         "lat": "4037bfffffff684d",
         "lon": "405e766666610030",
-        "depth_km": "40304cccdca4956c",
-        "misfit": "3d40fa85206943c7",
+        "depth_km": "40304cccdca49565",
+        "misfit": "3d40fa851c49afb8",
         "iterations": 6,
         "starts": 12,
-        "digest": "a050c34d35ebb8e2"
+        "digest": "c75bf5cb9d96e229"
       },
       {
         "name": "homogeneous/5",
@@ -248,11 +248,11 @@
         "time": "41d954fc40000000",
         "lat": "40364cccccd8d24a",
         "lon": "405e7ffffffcb667",
-        "depth_km": "403900000c117874",
-        "misfit": "3d4c448f84003999",
+        "depth_km": "403900000c11786f",
+        "misfit": "3d4c448f84890282",
         "iterations": 6,
         "starts": 12,
-        "digest": "58a91d4c5145e3f7"
+        "digest": "cf7b0e04e59cc260"
       },
       {
         "name": "two-layer/0",
@@ -260,11 +260,11 @@
         "time": "41d954fc40000000",
         "lat": "4037cccccccb6a59",
         "lon": "405e4ccccccc3e3d",
-        "depth_km": "40200000024f1c44",
-        "misfit": "3d445b0c2bfa6d83",
+        "depth_km": "40200000024f1c52",
+        "misfit": "3d445b0c38aac434",
         "iterations": 8,
         "starts": 12,
-        "digest": "f6427afbe5cf7677"
+        "digest": "94c74433e2151a44"
       },
       {
         "name": "two-layer/1",
@@ -272,11 +272,11 @@
         "time": "41d954fc40000000",
         "lat": "4038199999987db1",
         "lon": "405e400000010239",
-        "depth_km": "402e000001784ccf",
-        "misfit": "3d46343c7921894a",
+        "depth_km": "402e000001784ccb",
+        "misfit": "3d46343c9cca4bb1",
         "iterations": 7,
         "starts": 12,
-        "digest": "42041206d18ffb93"
+        "digest": "1dc63d4f0101982a"
       },
       {
         "name": "two-layer/2",
@@ -284,11 +284,11 @@
         "time": "41d954fc40000000",
         "lat": "403766666660542a",
         "lon": "405e39999998a4e1",
-        "depth_km": "40417ffffbd4dfbb",
-        "misfit": "3d451b3b74262b1e",
+        "depth_km": "40417ffffbd4dfb9",
+        "misfit": "3d451b3b7567b49c",
         "iterations": 4,
         "starts": 12,
-        "digest": "80192255b08a4218"
+        "digest": "12175caae0add8d0"
       },
       {
         "name": "two-layer/3",
@@ -296,11 +296,11 @@
         "time": "41d954fc40000001",
         "lat": "4037c0000002c4d7",
         "lon": "405e7666665f5ba7",
-        "depth_km": "40304cccd6127964",
-        "misfit": "3d487fdb8ba16d1f",
+        "depth_km": "40304cccd6127962",
+        "misfit": "3d487fdb925de642",
         "iterations": 5,
         "starts": 12,
-        "digest": "d902bfdafb64732d"
+        "digest": "780629b6c146800d"
       },
       {
         "name": "centroid-start",
@@ -308,11 +308,11 @@
         "time": "41d954fc40000000",
         "lat": "40376666666b4652",
         "lon": "405e2ccccccb4c7e",
-        "depth_km": "402600000f1bf8c4",
-        "misfit": "3d3fbcc7367d74ac",
+        "depth_km": "402600000f1bf83f",
+        "misfit": "3d3fbcc71679b6d3",
         "iterations": 5,
         "starts": 12,
-        "digest": "917f31b8a179cb5e"
+        "digest": "1c5ef2942f5e11dd"
       },
       {
         "name": "p-only",
@@ -320,23 +320,23 @@
         "time": "41d954fc40000000",
         "lat": "40376666666bf5c3",
         "lon": "405e2cccccc998e3",
-        "depth_km": "4025fffff77dbf5e",
-        "misfit": "3d2d3421294a03dc",
+        "depth_km": "4025fffff77dbeca",
+        "misfit": "3d2d34211049bcb0",
         "iterations": 7,
         "starts": 12,
-        "digest": "7092d549009c4e39"
+        "digest": "f02f4da6c9e0ac69"
       },
       {
         "name": "five-p",
         "result": "ok",
         "time": "41d954fc40000000",
-        "lat": "4037b3333337434a",
+        "lat": "4037b3333337434b",
         "lon": "405e3ffffffca1b8",
-        "depth_km": "402dffffe58dc5fb",
-        "misfit": "3d10d6e70e5ae09e",
+        "depth_km": "402dffffe58dc619",
+        "misfit": "3d10d6e659ff359b",
         "iterations": 7,
         "starts": 12,
-        "digest": "8a8f687875c4c775"
+        "digest": "e464de5b5c55d999"
       },
       {
         "name": "epoch-parallel",
@@ -344,11 +344,11 @@
         "time": "41dad2748007e6b4",
         "lat": "4037ccccccc944b3",
         "lon": "405e4cccccccfc53",
-        "depth_km": "402000000d71282a",
-        "misfit": "3d46b34984bb49fd",
+        "depth_km": "402000000d712859",
+        "misfit": "3d46b34981285f5a",
         "iterations": 6,
         "starts": 12,
-        "digest": "29a18635ed8fa858"
+        "digest": "2dcc47411f1a3070"
       },
       {
         "name": "noisy/0.05/raw",
@@ -356,11 +356,11 @@
         "time": "41d954fc3ffec244",
         "lat": "40379920ddea1269",
         "lon": "405e401103c79e67",
-        "depth_km": "4028a10512e31211",
-        "misfit": "3fbae203fbb5a45a",
+        "depth_km": "4028a10512e31238",
+        "misfit": "3fbae203fbb5a37e",
         "iterations": 4,
         "starts": 12,
-        "digest": "1d2cddefea6238ad"
+        "digest": "c38fc08e130799b4"
       },
       {
         "name": "noisy/0.05",
@@ -368,11 +368,11 @@
         "time": "41d954fc3ffec244",
         "lat": "40379920ddea1269",
         "lon": "405e401103c79e67",
-        "depth_km": "4028a10512e31211",
-        "misfit": "3fbae203fbb5a45a",
+        "depth_km": "4028a10512e31238",
+        "misfit": "3fbae203fbb5a37e",
         "iterations": 4,
         "starts": 12,
-        "digest": "79a76726c7f27e86"
+        "digest": "c0d300dde787f20f"
       },
       {
         "name": "noisy/0.2/raw",
@@ -380,11 +380,11 @@
         "time": "41d954fc4000abfc",
         "lat": "4037991d1b7284d8",
         "lon": "405e3f52a9089ef2",
-        "depth_km": "40271536f67bd046",
-        "misfit": "4002370744928622",
+        "depth_km": "40271536f67bd06c",
+        "misfit": "4002370744928603",
         "iterations": 6,
         "starts": 12,
-        "digest": "72c01761bb3e00d1"
+        "digest": "5d1377e9b2aee492"
       },
       {
         "name": "noisy/0.2",
@@ -392,11 +392,11 @@
         "time": "41d954fc4000abfc",
         "lat": "4037991d1b7284d8",
         "lon": "405e3f52a9089ef2",
-        "depth_km": "40271536f67bd046",
-        "misfit": "4002370744928622",
+        "depth_km": "40271536f67bd06c",
+        "misfit": "4002370744928603",
         "iterations": 6,
         "starts": 12,
-        "digest": "72c01761bb3e00d1"
+        "digest": "5d1377e9b2aee492"
       },
       {
         "name": "noisy/0.01/raw",
@@ -404,11 +404,11 @@
         "time": "41d954fc40002cb7",
         "lat": "40379991b79b443e",
         "lon": "405e3ff9fcb39c80",
-        "depth_km": "4027ffa163e71836",
-        "misfit": "3f731345d4201dbf",
+        "depth_km": "4027ffa163e71862",
+        "misfit": "3f731345d4201b72",
         "iterations": 6,
         "starts": 12,
-        "digest": "bd7dedd791576dc3"
+        "digest": "2f918dbb52096c39"
       },
       {
         "name": "noisy/0.01",
@@ -416,11 +416,11 @@
         "time": "41d954fc40002cb7",
         "lat": "40379991b79b443e",
         "lon": "405e3ff9fcb39c80",
-        "depth_km": "4027ffa163e71836",
-        "misfit": "3f731345d4201dbf",
+        "depth_km": "4027ffa163e71862",
+        "misfit": "3f731345d4201b72",
         "iterations": 6,
         "starts": 12,
-        "digest": "4107a0c5dbd6a8cf"
+        "digest": "f1a0fb15a74f6d50"
       },
       {
         "name": "noisy/two-layer",
@@ -428,11 +428,11 @@
         "time": "41d954fc3ffb8840",
         "lat": "4037e6a6148e438b",
         "lon": "405e4628fbd7e557",
-        "depth_km": "4037db2f2dc37433",
-        "misfit": "3fdbdb0aa9f4e08d",
+        "depth_km": "4037db2f2dc37430",
+        "misfit": "3fdbdb0aa9f4e0cc",
         "iterations": 6,
         "starts": 12,
-        "digest": "57ac768ce1fde517"
+        "digest": "b5d7043a619f2397"
       },
       {
         "name": "outliers",
@@ -440,23 +440,23 @@
         "time": "41d954fc3ffef188",
         "lat": "40374c7d58e5bedf",
         "lon": "405e59a4c9b3ea5c",
-        "depth_km": "40281dc59fd927fc",
+        "depth_km": "40281dc59fd927f8",
         "misfit": "4016d13bc86b9026",
         "iterations": 3,
         "starts": 12,
-        "digest": "0d2768740cdf134d"
+        "digest": "3d9fdd9990a46408"
       },
       {
         "name": "small-outlier",
         "result": "ok",
         "time": "41d954fc3ffff723",
-        "lat": "4037ccb07d06748b",
+        "lat": "4037ccb07d06748c",
         "lon": "405e4ce020626f35",
-        "depth_km": "4020b71b526d00be",
-        "misfit": "3fe306eeedb03b92",
+        "depth_km": "4020b71b526d00f3",
+        "misfit": "3fe306eeedb03bcc",
         "iterations": 7,
         "starts": 12,
-        "digest": "64b36be94c464629"
+        "digest": "4fb2623534538f91"
       },
       {
         "name": "small-outlier/huber",
@@ -464,23 +464,23 @@
         "time": "41d954fc3fffee3d",
         "lat": "4037cc8f9ef11fbf",
         "lon": "405e4cf693642fdf",
-        "depth_km": "4021848a57ac2058",
-        "misfit": "3fe264d21573930f",
+        "depth_km": "4021848a57ac2070",
+        "misfit": "3fe264d2157392c5",
         "iterations": 18,
         "starts": 12,
-        "digest": "46a411c723bf499f"
+        "digest": "ac9f751955fb2f8b"
       },
       {
         "name": "gate-floor",
         "result": "ok",
         "time": "41d954fc37cfe712",
-        "lat": "40384b15da763355",
-        "lon": "405e822e31d88359",
-        "depth_km": "406abf5908c5785f",
-        "misfit": "4012e5db93e6e3c7",
+        "lat": "40384b15da763354",
+        "lon": "405e822e31d88357",
+        "depth_km": "406abf5908c5783d",
+        "misfit": "4012e5db93e6e3ed",
         "iterations": 60,
         "starts": 12,
-        "digest": "adce599c0438624c"
+        "digest": "7eadf2eba8162668"
       },
       {
         "name": "max-distances",
@@ -488,11 +488,11 @@
         "time": "41d954fc40000000",
         "lat": "4037b33333301e80",
         "lon": "405e40000001d412",
-        "depth_km": "4023fffff6f24983",
+        "depth_km": "4023fffff6f249bd",
         "misfit": "403f800000000016",
         "iterations": 1,
         "starts": 12,
-        "digest": "06971a9b60d1056a"
+        "digest": "058a0ee3190c73ad"
       },
       {
         "name": "distance-window",
@@ -500,11 +500,11 @@
         "time": "41d954fc40000000",
         "lat": "4037b3333330f426",
         "lon": "405e3fffffffb8c1",
-        "depth_km": "402400000895d4a7",
-        "misfit": "3d4a6651c726ec94",
+        "depth_km": "402400000895d4c3",
+        "misfit": "3d4a6651e6d78b04",
         "iterations": 5,
         "starts": 12,
-        "digest": "1a3c67307086ba3a"
+        "digest": "2ed694213b27bddf"
       },
       {
         "name": "disabled-picks",
@@ -512,11 +512,11 @@
         "time": "41d954fc40000000",
         "lat": "4037ccccccc94b25",
         "lon": "405e4ccccccd0cf8",
-        "depth_km": "402000000d0aafb1",
-        "misfit": "3d462a14fb2193de",
+        "depth_km": "402000000d0ab000",
+        "misfit": "3d462a14f2d69de9",
         "iterations": 6,
         "starts": 12,
-        "digest": "babc4a5c28c7e259"
+        "digest": "9903138b8e4f391e"
       },
       {
         "name": "fixed-depth/8",
@@ -525,10 +525,10 @@
         "lat": "4037ccccccc956d1",
         "lon": "405e4cccccccfd18",
         "depth_km": "4020000000000000",
-        "misfit": "3d466bb88dcd3419",
+        "misfit": "3d466bb886621a49",
         "iterations": 5,
         "starts": 2,
-        "digest": "6b1abe8f8fabdcbc"
+        "digest": "b0cc095b47859360"
       },
       {
         "name": "fixed-depth/25",
@@ -537,10 +537,10 @@
         "lat": "4037cce8ee81c84e",
         "lon": "405e4ccbb5eb2f7a",
         "depth_km": "4039000000000000",
-        "misfit": "40231901ff7b29cf",
+        "misfit": "40231901ff7b29ac",
         "iterations": 6,
         "starts": 2,
-        "digest": "335e331f727ccbda"
+        "digest": "dc4266835030445d"
       },
       {
         "name": "airquake",
@@ -548,11 +548,11 @@
         "time": "41d954fc40000000",
         "lat": "4037e66666639fa2",
         "lon": "405e53333332c047",
-        "depth_km": "3fe99997e046ae92",
-        "misfit": "3d403d9f08d43fd8",
+        "depth_km": "3fe99997e046b42a",
+        "misfit": "3d403d9f1dcfc04c",
         "iterations": 6,
         "starts": 2,
-        "digest": "19113322aad0493b"
+        "digest": "3319be4dbbfacf51"
       },
       {
         "name": "depth-cap",
@@ -564,7 +564,7 @@
         "misfit": "4041ed0b7a5def82",
         "iterations": 3,
         "starts": 12,
-        "digest": "913cace12189c182"
+        "digest": "88bec38ee0189563"
       },
       {
         "name": "holes",
@@ -576,7 +576,7 @@
         "misfit": "402440000000004d",
         "iterations": 1,
         "starts": 12,
-        "digest": "35fd22c18f8f2895"
+        "digest": "3b7761e9d7ffb565"
       },
       {
         "name": "holes/none",
@@ -596,11 +596,11 @@
         "time": "41d954fc40003034",
         "lat": "4037d9578a932d87",
         "lon": "405e49b74d5bb8bc",
-        "depth_km": "4023192c72890ba8",
-        "misfit": "3ff40a168ddd922b",
+        "depth_km": "4023192c72890baf",
+        "misfit": "3ff40a168ddd922d",
         "iterations": 2,
         "starts": 12,
-        "digest": "74ad6b113ac30fbf"
+        "digest": "2f0a4e192bc882fb"
       },
       {
         "name": "bad-partials/surface-start",
@@ -608,11 +608,11 @@
         "time": "41d954fc40003034",
         "lat": "4037d9578a932da4",
         "lon": "405e49b74d5bb8a9",
-        "depth_km": "4023192c728913ea",
-        "misfit": "3ff40a168ddd73e3",
+        "depth_km": "4023192c728913ef",
+        "misfit": "3ff40a168ddd73df",
         "iterations": 2,
         "starts": 14,
-        "digest": "fdb263597a616395"
+        "digest": "d0c17b325bed4b4c"
       },
       {
         "name": "one-station",
@@ -656,11 +656,11 @@
         "time": "41d954fc40000000",
         "lat": "4037ccccccc944b3",
         "lon": "405e4cccccccfc53",
-        "depth_km": "402000000d71282a",
-        "misfit": "3d46b34984bb49fd",
+        "depth_km": "402000000d712859",
+        "misfit": "3d46b34981285f5a",
         "iterations": 6,
         "starts": 14,
-        "digest": "e33cb922cd52bd4e"
+        "digest": "8964b7e966563a66"
       },
       {
         "name": "duplicate-ids",
@@ -668,11 +668,11 @@
         "time": "41d954fc400021c4",
         "lat": "4037cccbba0b527b",
         "lon": "405e4ccaedcaf297",
-        "depth_km": "401ff138d1df3b96",
-        "misfit": "3f384440b036a453",
+        "depth_km": "401ff138d1df3be8",
+        "misfit": "3f384440b036ab70",
         "iterations": 6,
         "starts": 12,
-        "digest": "18bce11d4a316ecd"
+        "digest": "82c5d81957fb6f1b"
       }
     ],
     "release": [
