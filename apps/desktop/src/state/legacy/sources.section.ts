@@ -1,10 +1,9 @@
-import {
-  normalizeSource,
-  SOURCES_STORAGE_KEY,
-  type DataSourceConfig,
-} from "@/engine/sources.ts"
+import { normalizeSource, type DataSourceConfig } from "@/engine/sources.ts"
 import type { KeyValueStore } from "../workspace.ts"
 import type { LegacySection } from "./index.ts"
+
+/** The source list the page kept before the engine did (docs/STATE.md P9). */
+export const SOURCES_STORAGE_KEY = "qn.sources.v1"
 
 /** The ids the engine accepts (docs/SETTINGS_FORMAT.md, `sources`). */
 const ID_CHARS = /[^A-Za-z0-9._-]/g
@@ -73,6 +72,7 @@ export function legacySources(
 /** `qn.sources.v1` → the `sources` section (docs/STATE.md P9). */
 const section: LegacySection = {
   section: "sources",
+  keys: [SOURCES_STORAGE_KEY],
   collect: (storage) => {
     const sources = legacySources(storage)
     return sources ? { sources } : {}

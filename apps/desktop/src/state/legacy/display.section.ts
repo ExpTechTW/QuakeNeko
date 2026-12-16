@@ -12,11 +12,14 @@ import { toSection, type DisplayPrefs } from "../sections.ts"
 import {
   clampSpan,
   DEFAULT_LIVE_SPAN_S,
-  readLegacyPrefs,
   type KeyValueStore,
-  type LegacyPrefs,
 } from "../workspace.ts"
 import type { LegacySection } from "./index.ts"
+import {
+  readLegacyPrefs,
+  WORKSPACE_STORAGE_KEY,
+  type LegacyPrefs,
+} from "./storage.ts"
 
 /** `display` as the page read it from `qn.workspace.v2` before P12. */
 export const DEFAULT_DISPLAY: DisplayPrefs = {
@@ -80,6 +83,7 @@ export function readDisplayPrefs(prefs: LegacyPrefs): DisplayPrefs {
 /** `qn.workspace.v2` → the `display` section (docs/STATE.md P12). */
 const section: LegacySection = {
   section: "display",
+  keys: [WORKSPACE_STORAGE_KEY],
   collect: (storage: KeyValueStore | null) =>
     toSection("display", readDisplayPrefs(readLegacyPrefs(storage))),
 }

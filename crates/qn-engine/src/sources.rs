@@ -202,37 +202,6 @@ impl DataSourceConfig {
     }
 }
 
-impl From<SourceConfig> for DataSourceConfig {
-    fn from(src: SourceConfig) -> Self {
-        let id = src
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        Self {
-            id,
-            name: src.name,
-            protocol: SourceProtocol::Seedlink,
-            enabled: true,
-            auto_connect: true,
-            endpoint: src.seedlink,
-            fdsn: src.fdsn,
-            discover_taiwan: src.discover_taiwan,
-            filter: String::new(),
-            poll_secs: DEFAULT_POLL_SECS,
-            use_seedlink: true,
-            use_fdsn: true,
-            streams: src.streams,
-        }
-    }
-}
-
 fn is_zero(v: &usize) -> bool {
     *v == 0
 }
@@ -262,45 +231,6 @@ pub struct SourceTestResult {
     pub channels: usize,
     pub stations: usize,
     pub detail: String,
-}
-
-/// Where the engine connects: one SeedLink source.
-///
-/// **Deprecated:** use [`DataSourceConfig`] and [`builtin_sources`]. It stays,
-/// with [`EngineCommand::Connect`], until the old APIs are removed (P21 in
-/// docs/STATE.md), so the desktop shell does not change. There is no
-/// `#[deprecated]` attribute yet because the shell builds with warnings denied.
-///
-/// [`EngineCommand::Connect`]: crate::EngineCommand::Connect
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceConfig {
-    pub name: String,
-    /// SeedLink `host:port`.
-    pub seedlink: String,
-    /// FDSN base URL, without a trailing service path.
-    pub fdsn: String,
-    /// `INFO STREAMS`, then keep `TW.*.*.BH?` and `IU.TATO.00.BH?`.
-    /// On failure, subscribe [`taiwan_fallback_streams`].
-    ///
-    /// [`taiwan_fallback_streams`]: crate::taiwan_fallback_streams
-    pub discover_taiwan: bool,
-    /// Initial subscription when `discover_taiwan` is false.
-    pub streams: Vec<Nslc>,
-}
-
-impl SourceConfig {
-    /// EarthScope ring server and FDSN, with Taiwan discovery: the
-    /// [`earthscope_source`] built-in.
-    pub fn taiwan() -> Self {
-        let builtin = earthscope_source();
-        Self {
-            name: builtin.name,
-            seedlink: builtin.endpoint,
-            fdsn: builtin.fdsn,
-            discover_taiwan: builtin.discover_taiwan,
-            streams: Vec::new(),
-        }
-    }
 }
 
 /// Source descriptor used to discover queryable stations in History mode.
@@ -1577,20 +1507,6 @@ mod tests {
             serde_json::from_str(r#"{"name":"Old","endpoint":"h:1","auto_connect":false}"#)
                 .expect("parses");
         assert!(!off.auto_connect);
-    }
-
-    #[test]
-    fn deprecated_source_config_maps_to_the_earthscope_builtin() {
-        let legacy = SourceConfig::taiwan();
-        let builtin = earthscope_source();
-        assert_eq!(legacy.name, builtin.name);
-        assert_eq!(legacy.seedlink, builtin.endpoint);
-        assert_eq!(legacy.fdsn, builtin.fdsn);
-        assert!(legacy.discover_taiwan);
-        let converted = DataSourceConfig::from(legacy);
-        assert_eq!(converted.id, "earthscope");
-        assert!(converted.enabled && converted.auto_connect);
-        assert!(converted.filter.is_empty());
     }
 
     #[test]

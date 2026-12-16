@@ -32,6 +32,7 @@ mod commands;
 mod gpu;
 mod hub;
 mod intents;
+mod legacy_cache;
 mod legacy_file;
 mod logging;
 mod modes;
@@ -255,6 +256,14 @@ pub fn run() {
             // Before any engine starts, so every one sees the old epochs.
             move_legacy_responses(&shared, app_data_dir.as_deref(), data_dir.as_deref());
             qn_engine::install_responses(shared.responses.clone());
+            // After the responses move, which may still read an old
+            // `responses.db` in the cache directory with its sidecars.
+            if mode == Mode::Normal
+                && let (Some(cache), Some(app_data)) =
+                    (data_dir.as_deref(), app_data_dir.as_deref())
+            {
+                legacy_cache::clean_legacy_cache(cache, app_data);
+            }
             // Before anything reads `window` or `general`. The check modes
             // never touch the user's files (their store is in memory too).
             let legacy_window_state = (mode == Mode::Normal)
@@ -432,15 +441,11 @@ pub fn run() {
             commands::engine::set_helicorder,
             commands::engine::event_command,
             commands::engine::remove_viewport,
-            commands::engine::connect_sources,
-            commands::engine::refresh_source_fdsn,
             commands::engine::search_available_streams,
             commands::engine::list_available_stations,
             commands::engine::subscribe_channels,
             commands::engine::unsubscribe_channels,
             commands::engine::test_source,
-            commands::engine::disconnect,
-            commands::engine::set_ntp_server,
             commands::engine::subscribe_frames,
             commands::engine::subscribe_events,
             commands::engine::frame_drawn,
@@ -475,9 +480,7 @@ pub fn run() {
             commands::files::import_mseed_paths,
             window::window_focus,
             window::window_request_attention,
-            window::set_background_run,
             gpu::get_hardware_acceleration,
-            gpu::set_hardware_acceleration,
             gpu::restart_app,
             updater::update_pending,
             updater::update_check,

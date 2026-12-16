@@ -95,8 +95,8 @@ pub use service::{
 };
 pub use shared::{ClockSpec, STORE_FILENAME, SharedState, TableRegistry};
 pub use sources::{
-    DataSourceConfig, HistorySourceOption, HistorySourceQuery, SourceConfig, SourceProtocol,
-    SourceStatusView, SourceTestResult,
+    DataSourceConfig, HistorySourceOption, HistorySourceQuery, SourceProtocol, SourceStatusView,
+    SourceTestResult,
 };
 pub use stations::StationRegistry;
 pub use store::{

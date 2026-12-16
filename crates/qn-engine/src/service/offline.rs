@@ -7,7 +7,6 @@ use std::time::Duration;
 use qn_core::{Epoch, Nslc, Station, Trace};
 
 use crate::history::{HistoryFallbackSource, HistoryReport};
-use crate::sources::{SourceProtocol, earthscope_source};
 use crate::stations::{build_offline_stations, enrich_stations_from_response_db};
 
 use super::Actor;
@@ -179,15 +178,10 @@ impl Actor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn fetch_history(
         &mut self,
-        fdsn_url: Option<String>,
-        protocol: Option<SourceProtocol>,
-        filter: Option<String>,
         t0: Epoch,
         t1: Epoch,
-        channels: Vec<Nslc>,
         targets: Vec<HistoryFetchTarget>,
         fallback_sources: Vec<HistoryFallbackSource>,
     ) {
@@ -219,7 +213,7 @@ impl Actor {
             }));
             return;
         }
-        if !targets.is_empty() && targets.iter().all(|target| target.channels.is_empty()) {
+        if targets.iter().all(|target| target.channels.is_empty()) {
             self.emit(EngineEvent::HistoryState(HistoryView {
                 state: "error".into(),
                 t0: Some(t0),
@@ -239,22 +233,6 @@ impl Actor {
         self.store.set_live(Vec::<Nslc>::new());
         self.abandon_job();
 
-        let resolved_targets = if !targets.is_empty() {
-            targets
-        } else {
-            let protocol = protocol.unwrap_or(SourceProtocol::Fdsn);
-            let endpoint = fdsn_url
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| earthscope_source().fdsn);
-            let filter = filter.unwrap_or_default();
-            vec![HistoryFetchTarget {
-                protocol,
-                endpoint,
-                filter,
-                channels,
-                ..HistoryFetchTarget::default()
-            }]
-        };
         let timeout = self.cfg.fdsn_timeout.max(Duration::from_secs(60));
 
         self.history_seq = self.history_seq.wrapping_add(1);
@@ -279,7 +257,7 @@ impl Actor {
             .jobs
             .send(Job::HistoryFetch {
                 seq,
-                targets: resolved_targets,
+                targets,
                 fallback_sources,
                 timeout,
                 t0,

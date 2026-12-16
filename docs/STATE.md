@@ -10,6 +10,33 @@ import of chosen sections in a standard gzip JSON format, specified in
 docs/SETTINGS_FORMAT.md. This replaces the "engine-owned config file" of the first draft.
 Section 1d lists everything persisted today.
 
+**Status (2026-12-16).** P1–P21 are done. Deviations from the plan below:
+- `general.theme` defaults to `dark`, the look of builds before the store.
+- D27 leftovers are not deleted (user override in P21). At startup the shell moves
+  `<app_cache_dir>/responses.db-wal`, `responses.db-shm` and `responses/` once into
+  `<app_data_dir>/legacy-backup/<YYYYMMDD>/` (a `-1`, `-2`… suffix when that exists): copy,
+  fsync, then remove the originals. If any copy fails, the originals stay and the partial
+  copy is removed; an original that cannot be removed stays where it is. The move is
+  skipped while `<app_cache_dir>/responses.db` exists, because the P15 migration reads
+  those sidecars. `<app_cache_dir>/seedlink_streams/` is deleted (`tauri/legacy_cache.rs`).
+  `*.migrated` files stay; `assets-<version>` is not pruned.
+- `backup_command{discard}` is idempotent: an unknown or expired token replies `discarded`.
+- C7 works per key, not per section: a key that several sections read (`qn.workspace.v2`
+  has seven) is deleted only when the engine lists none of them as pending.
+  `qn.subscribed.v1` also stays while the row inference is still owed, and the inference
+  runs only from a stored `qn.workspace.v2`, never from the default rows. Nothing is
+  deleted while `ConfigView.store_durable` is false: an in-memory store (the check modes,
+  or a `quakeneko.db` that failed to open) still takes the import, but loses it at exit,
+  so the keys stay for the next start.
+- Only `EngineCommand::Connect` went; `ConnectSources`, `ReconnectSources`, `Disconnect`
+  and `RefreshSourceFdsn` stay as Actor commands behind `config_command` and the tests.
+  P21 also removed the Tauri commands `set_background_run` and `set_hardware_acceleration`
+  (no callers: the toggles write `general`) and the old single-target fields of
+  `FetchHistory`. `openResponsesDir`, `openFileWindow`, `openHistoryWindow` and the
+  P13 Rust commands were already gone (commit 6aa399c).
+- `fe/state/legacy/` stays for one more release. The guard test also allows
+  `fe/harness.tsx`, whose `sessionStorage` keys (`qn.e2e.*`) exist only in the e2e harness.
+
 Line numbers are from the working tree on 2026-12-15, taken while other files were being
 edited. When a number is a few lines off, search for the identifier next to it.
 
@@ -912,6 +939,7 @@ interface ConfigView {
   revision: number                                         // meta.revision; mirrors drop older views
   section_revisions: Partial<Record<SectionName, number>>  // mirrors replace only the sections that changed
   legacy_pending: SectionName[]                            // not imported from localStorage yet (3.4)
+  store_durable: boolean                                   // the store is a file; false in memory (C7)
   read_only_sections: SectionName[]                        // written by a newer build (3.3)
   general: GeneralSettings                                 // locale, timezone, theme, run_in_background, hardware_acceleration
   time: { ntp_server: string | null }
@@ -1065,7 +1093,7 @@ interface Problem { code: string; severity: "error" | "warning"; section?: Secti
 - From `EngineClient`, its three implementations, the Tauri handlers and the bridge:
   `connectSources`, `connect`, `disconnect`, `refreshSourceFdsn`, `setNtpServer`.
 - `EngineCommand::Connect(SourceConfig)` and `SourceConfig`. Headless modes send
-  `ConnectSources(vec![builtin_sources()[0]])`.
+  `ConnectSources(vec![earthscope_source()])`, the first of `builtin_sources()`.
 - The other client methods the frontend audit found unused (FA-C1, see 4.3).
 
 ### 3.6 Frontend: one store per webview

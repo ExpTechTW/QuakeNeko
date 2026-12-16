@@ -92,13 +92,6 @@ async function storedNtp(page: Page): Promise<string | null> {
   })
 }
 
-/** The old command, which the page no longer sends (docs/STATE.md P11). */
-async function ntpServers(page: Page): Promise<string[]> {
-  return page.evaluate(
-    () => (window.__QN_ENGINE as MockEngine | undefined)?.ntpServers ?? []
-  )
-}
-
 /** Opens a tab of the right column: 定位 (`locate`) or 事件 (`event`). */
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
@@ -309,11 +302,10 @@ test("NTP shows the configured and the in-use server; Set stores a trimmed host 
   await expect(inUse).toHaveText("In use: time.exptech.com.tw")
   await pushNotice(page, stats(true, 0.001, "ntp.example"))
   await expect(inUse).toHaveText("In use: ntp.example")
-  // The page keeps no copy and no longer sends the old command.
+  // The page keeps no copy.
   expect(
     await page.evaluate((key) => localStorage.getItem(key), NTP_HOST_KEY)
   ).toBeNull()
-  expect(await ntpServers(page)).toEqual([])
 
   // A change from another window shows in the field.
   await page.evaluate(async () => {
@@ -361,15 +353,34 @@ test("a saved NTP host is imported into the engine once, without a command", asy
   await expect.poll(() => storedNtp(page)).toBe("ntp.example")
   await openSettingsTab(page, "time")
   await expect(page.locator("[data-ntp-host]")).toHaveValue("ntp.example")
-  expect(await ntpServers(page)).toEqual([])
   expect(await timeSets(page)).toEqual([])
+  // docs/STATE.md C7: the store on disk holds it now.
+  await expect.poll(() => savedNtpKey(page)).toBeNull()
 })
+
+test("an in-memory store imports the saved NTP host and keeps the old key", async ({
+  page,
+}) => {
+  // The import dies with an in-memory store, so the next start needs the key.
+  await openShell(page, {
+    storage: { [NTP_HOST_KEY]: "ntp.example" },
+    memoryStore: true,
+  })
+  await expect.poll(() => storedNtp(page)).toBe("ntp.example")
+  await openSettingsTab(page, "time")
+  await expect(page.locator("[data-ntp-host]")).toHaveValue("ntp.example")
+  expect(await savedNtpKey(page)).toBe("ntp.example")
+})
+
+/** The old page's NTP host in localStorage. */
+function savedNtpKey(page: Page): Promise<string | null> {
+  return page.evaluate((key) => localStorage.getItem(key), NTP_HOST_KEY)
+}
 
 test("startup leaves NTP alone when nothing was saved", async ({ page }) => {
   await openShell(page)
   await expect.poll(() => displayOffset(page, "viewport")).toBe(28_800)
   expect(await storedNtp(page)).toBeNull()
-  expect(await ntpServers(page)).toEqual([])
   expect(await timeSets(page)).toEqual([])
 })
 

@@ -7,16 +7,15 @@ import {
   type EngineNotice,
 } from "@/engine/client.ts"
 import { NoticeHub } from "../hub.ts"
-import {
-  STORAGE_KEY as WORKSPACE_KEY,
-  type KeyValueStore,
-} from "../workspace.ts"
-import { LEGACY_SECTIONS, legacyImportOf } from "./index.ts"
+import { type KeyValueStore } from "../workspace.ts"
+import { WORKSPACE_STORAGE_KEY as WORKSPACE_KEY } from "./storage.ts"
+import { importedKeysOf, LEGACY_SECTIONS, legacyImportOf } from "./index.ts"
 import section, {
   connectRowInference,
   inferSubscriptionsFromRows,
   legacyPins,
   readSavedSubscriptions,
+  rowInferenceOwed,
   storedPin,
   SUBSCRIPTIONS_STORAGE_KEY,
   writeSavedSubscriptions,
@@ -249,4 +248,52 @@ it("never runs for a page that kept its pins", async () => {
   expect(list).not.toHaveBeenCalled()
   expect(engine.subscribeCalls).toEqual([])
   stop()
+})
+
+it("never infers from the default rows when no old rows were saved", async () => {
+  const storage = memStorage()
+  const { engine, list, stop } = await inferenceSetup(storage)
+  engine.pushEvent(sourcesNotice(3))
+  await flush()
+  expect(list).not.toHaveBeenCalled()
+  expect(engine.subscribeCalls).toEqual([])
+  expect(readSavedSubscriptions(storage)).toBeNull()
+  stop()
+})
+
+// Decision C7: the old keys go once every section that reads them is
+// stored, but not while the inference still needs the rows, and never
+// `qn.subscribed.v1` without the rows, which would run it again.
+it("keeps its keys until the row inference has run", async () => {
+  const rows = JSON.stringify({ rows: [{ nslc: "JP.YOJ..BHZ", kind: "wave" }] })
+  const storage = memStorage({ [WORKSPACE_KEY]: rows })
+  const stored = {
+    ...defaultConfigView(),
+    legacy_pending: [],
+    store_durable: true,
+  }
+  expect(rowInferenceOwed(storage)).toBe(true)
+  expect(section.settled?.(storage)).toBe(false)
+  expect(importedKeysOf(stored, LEGACY_SECTIONS, storage)).not.toContain(
+    WORKSPACE_KEY
+  )
+
+  const { engine, stop } = await inferenceSetup(storage)
+  engine.pushEvent(sourcesNotice(3))
+  await flush()
+  expect(readSavedSubscriptions(storage)).toEqual([
+    "JP.YOJ..BHE",
+    "JP.YOJ..BHN",
+    "JP.YOJ..BHZ",
+  ])
+  expect(rowInferenceOwed(storage)).toBe(false)
+  expect(importedKeysOf(stored, LEGACY_SECTIONS, storage)).toEqual(
+    expect.arrayContaining([WORKSPACE_KEY, SUBSCRIPTIONS_STORAGE_KEY])
+  )
+  stop()
+
+  // Pins that were kept, or nothing at all, owe nothing.
+  expect(rowInferenceOwed(memStorage(pinsKey([])))).toBe(false)
+  expect(rowInferenceOwed(memStorage())).toBe(false)
+  expect(rowInferenceOwed(null)).toBe(false)
 })

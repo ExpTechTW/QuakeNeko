@@ -1,10 +1,7 @@
 import { toSection, type WorkspaceLayout } from "../sections.ts"
-import {
-  readLayout,
-  readLegacyWorkspace,
-  type KeyValueStore,
-} from "../workspace.ts"
+import { readLayout, type KeyValueStore } from "../workspace.ts"
 import type { LegacySection } from "./index.ts"
+import { readLegacyWorkspace, WORKSPACE_STORAGE_KEY } from "./storage.ts"
 
 /**
  * The main window's layout as `qn.workspace.v2` kept it, read with the
@@ -22,6 +19,7 @@ export function readLegacyLayout(
 /** `qn.workspace.v2` → the `workspace` section (docs/STATE.md P18, format 4.12). */
 const section: LegacySection = {
   section: "workspace",
+  keys: [WORKSPACE_STORAGE_KEY],
   collect: (storage: KeyValueStore | null) => ({
     ...toSection("workspace", readLegacyLayout(storage) ?? readLayout(null)),
   }),

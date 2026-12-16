@@ -7,7 +7,8 @@ import { expect, it } from "vitest"
 import { defaultConfigView, MockEngine } from "@/engine/client.ts"
 import { ConfigMirror } from "../config.ts"
 import { pageChannelPrefs } from "../prefs.ts"
-import { STORAGE_KEY, type KeyValueStore } from "../workspace.ts"
+import type { KeyValueStore } from "../workspace.ts"
+import { WORKSPACE_STORAGE_KEY as STORAGE_KEY } from "./storage.ts"
 import section, {
   channelPrefsSection,
   readChannelPrefs,

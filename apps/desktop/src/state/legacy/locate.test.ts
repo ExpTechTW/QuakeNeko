@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url"
 import { expect, it } from "vitest"
 
 import { defaultConfigView } from "@/engine/client.ts"
-import { STORAGE_KEY, type KeyValueStore } from "../workspace.ts"
+import type { KeyValueStore } from "../workspace.ts"
+import { WORKSPACE_STORAGE_KEY as STORAGE_KEY } from "./storage.ts"
 import { LEGACY_SECTIONS, legacyImportOf } from "./index.ts"
 import section, { readLocatePrefs } from "./locate.section.ts"
 

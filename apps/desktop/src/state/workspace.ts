@@ -163,7 +163,6 @@ export interface WorkspaceState {
     | null
 }
 
-export const STORAGE_KEY = "qn.workspace.v2"
 export const HISTORY_MAX = 50
 export const MIN_SPAN_S = 0.5
 export const MAX_SPAN_S = 2 * 86400
@@ -1057,31 +1056,6 @@ export function commandFor(action: ConfirmAction | OpenAction): EventCommand {
 export type KeyValueStore = Pick<Storage, "getItem" | "setItem">
 
 /**
- * The `prefs` fields of `qn.workspace.v2` that the engine's `locate`,
- * `display` and `channel_prefs` sections took over (docs/STATE.md P12). The
- * page no longer writes `qn.workspace.v2`; the legacy import reads these
- * (`state/legacy/*.section.ts`), and the key stays until the cleanup
- * (decision C7).
- */
-export const LEGACY_PREF_KEYS = [
-  "method",
-  "model",
-  "stationTerms",
-  "pickDisplay",
-  "spectroPalette",
-  "spectroDb",
-  "channelSpectroDb",
-  "spectroWindowS",
-  "channelSpectroWindowS",
-  "rowHeightPx",
-  "startupSpanS",
-] as const
-
-export type LegacyPrefs = Partial<
-  Record<(typeof LEGACY_PREF_KEYS)[number], unknown>
->
-
-/**
  * The slices of the state that the `workspace` section keeps (docs/STATE.md
  * P18, format 4.12), with the live span. Only the main window persists them.
  */
@@ -1252,33 +1226,6 @@ function readHeli(value: unknown, fallback: HeliState): HeliState {
     filter: readFilter(value.filter) ?? fallback.filter,
     kind: readOneOf(value.kind, ROW_KINDS, fallback.kind),
   }
-}
-
-/** The stored `qn.workspace.v2` object, or null when it is missing or broken. */
-export function readLegacyWorkspace(
-  storage: KeyValueStore | null
-): Record<string, unknown> | null {
-  try {
-    const text = storage?.getItem(STORAGE_KEY) ?? null
-    const raw = text === null ? null : (JSON.parse(text) as unknown)
-    return isRecord(raw) ? raw : null
-  } catch {
-    return null
-  }
-}
-
-/** The legacy `prefs` fields of the stored workspace, as they were stored. */
-export function readLegacyPrefs(storage: KeyValueStore | null): LegacyPrefs {
-  const prefs = readLegacyWorkspace(storage)?.prefs
-  const out: LegacyPrefs = {}
-  if (isRecord(prefs)) {
-    for (const key of LEGACY_PREF_KEYS) {
-      if (Object.hasOwn(prefs, key)) {
-        out[key] = prefs[key]
-      }
-    }
-  }
-  return out
 }
 
 /** The layout of a new main window: `defaultWorkspace()`'s. */

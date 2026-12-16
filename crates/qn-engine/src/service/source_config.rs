@@ -119,9 +119,9 @@ impl Actor {
         self.record_applied(&shared, &view.sources);
     }
 
-    /// The legacy source commands (`Connect`, `ConnectSources`,
-    /// `ReconnectSources`, `Disconnect`) set the running set themselves: the
-    /// startup step no longer runs and no `disconnected` entry is kept.
+    /// The commands that set the running set outright (`ConnectSources`,
+    /// `ReconnectSources`, `Disconnect`) replace the startup step, which no
+    /// longer runs, and keep no `disconnected` entry.
     pub(super) fn take_over_sources(&mut self) {
         self.source_startup = None;
         self.parked.clear();

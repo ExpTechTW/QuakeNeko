@@ -107,17 +107,6 @@ export class BridgeEngine implements EngineClient {
     return this.call("remove_viewport", { id })
   }
 
-  connectSources(
-    sources: DataSourceConfig[],
-    refresh = false
-  ): Promise<void> {
-    return this.call("connect_sources", { sources, refresh })
-  }
-
-  refreshSourceFdsn(id: string): Promise<void> {
-    return this.call("refresh_source_fdsn", { id })
-  }
-
   async searchAvailableStreams(query: string, limit = 60): Promise<string[]> {
     const value = await this.request("search_available_streams", {
       query,
@@ -142,10 +131,6 @@ export class BridgeEngine implements EngineClient {
   async testSource(source: DataSourceConfig): Promise<SourceTestResult> {
     const value = await this.request("test_source", { source })
     return value as SourceTestResult
-  }
-
-  disconnect(): Promise<void> {
-    return this.call("disconnect", {})
   }
 
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void> {
@@ -188,10 +173,6 @@ export class BridgeEngine implements EngineClient {
 
   quit(): Promise<void> {
     return this.call("quit", {})
-  }
-
-  setNtpServer(host: string): Promise<void> {
-    return this.call("set_ntp_server", { host })
   }
 
   async config(cmd: ConfigCommand): Promise<ConfigView> {

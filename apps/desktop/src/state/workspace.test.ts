@@ -8,12 +8,8 @@ import {
   defaultLayout,
   HISTORY_MAX,
   layoutOf,
-  LEGACY_PREF_KEYS,
   nslcKey,
   readLayout,
-  readLegacyPrefs,
-  readLegacyWorkspace,
-  STORAGE_KEY,
   withLayout,
   stationOf,
   toNslc,
@@ -21,6 +17,12 @@ import {
   WorkspaceStore,
   type WorkspaceState,
 } from "./workspace.ts"
+import {
+  LEGACY_PREF_KEYS,
+  readLegacyPrefs,
+  readLegacyWorkspace,
+  WORKSPACE_STORAGE_KEY as STORAGE_KEY,
+} from "./legacy/storage.ts"
 
 const NOW = 1_800_000_000
 

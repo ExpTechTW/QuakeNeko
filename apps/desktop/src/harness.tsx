@@ -82,6 +82,11 @@ const KEPT_STORE = "qn.e2e.store"
 if (engine instanceof MockEngine) {
   // A manual window's engine edits its dataset and never the settings.
   engine.manual = mode === "manual" || (helicorder && heliSource === "manual")
+  // `?store=memory`: the store of the check modes, or of a quakeneko.db that
+  // failed to open. The page then keeps its old keys (docs/STATE.md C7).
+  if (params.get("store") === "memory") {
+    engine.setStoreDurable(false)
+  }
   const kept =
     sessionStorage.getItem(KEEP_STORE) === "1"
       ? sessionStorage.getItem(KEPT_STORE)

@@ -101,6 +101,11 @@ export interface OpenOptions {
    * the same test keeps whatever the page stored since.
    */
   storage?: Record<string, string>
+  /**
+   * The mock's store says it is in memory (`?store=memory`), as in the check
+   * modes or when `quakeneko.db` failed to open.
+   */
+  memoryStore?: boolean
 }
 
 /**
@@ -159,6 +164,9 @@ export async function openShell(
   })
   if (options.noRows) {
     params.set("rows", "0")
+  }
+  if (options.memoryStore) {
+    params.set("store", "memory")
   }
   await page.goto(`/harness.html?${params.toString()}`)
   await waitReady(page, options.noRows ?? false)

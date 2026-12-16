@@ -185,8 +185,16 @@ function isGrade(letter: string): boolean {
   return letter.length === 1 && letter >= "A" && letter <= "D"
 }
 
-/** Howard Hinnant's civil_from_days. `days` is the UTC day count since 1970-01-01. */
-function civilFromDays(days: number): { y: number; m: number; d: number } {
+/**
+ * Howard Hinnant's civil_from_days: the proleptic Gregorian date of `days`,
+ * an integer count of days since 1970-01-01. Callers round the epoch and
+ * check the year range themselves.
+ */
+export function civilFromDays(days: number): {
+  y: number
+  m: number
+  d: number
+} {
   const z = days + 719468
   const era = Math.trunc((z >= 0 ? z : z - 146096) / 146097)
   const doe = z - era * 146097

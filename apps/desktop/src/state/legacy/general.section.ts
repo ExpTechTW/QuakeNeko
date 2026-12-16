@@ -1,16 +1,22 @@
 import type { GeneralSettings } from "@/engine/client.ts"
 import type { TimeZone } from "@/components/timezone-provider.tsx"
 import type { Locale } from "@/i18n/index.ts"
-import { LEGACY_LOOK_KEYS, readLegacyLook } from "../config.ts"
 import { toSection, type GeneralPrefs } from "../sections.ts"
-import { readLegacyWorkspace, type KeyValueStore } from "../workspace.ts"
+import type { KeyValueStore } from "../workspace.ts"
 import type { LegacySection } from "./index.ts"
+import {
+  LEGACY_LOOK_KEYS,
+  readLegacyLook,
+  readLegacyWorkspace,
+  WORKSPACE_STORAGE_KEY,
+} from "./storage.ts"
 
 /**
  * The keys the theme, timezone and i18n providers kept before the engine's
  * store did (docs/STATE.md P18). The shell's two toggles were in
  * `qn.workspace.v2` (`prefs`). `state/config.ts` reads the same keys for
- * the first frame of the first start, so both share one reader.
+ * the first frame of the first start, so both share one reader
+ * (`./storage.ts`).
  */
 export const THEME_KEY = LEGACY_LOOK_KEYS.theme
 export const LOCALE_KEY = LEGACY_LOOK_KEYS.locale
@@ -70,6 +76,7 @@ export function readGeneral(storage: KeyValueStore | null): GeneralPrefs {
 /** `theme`, `locale`, `timezone` and `qn.workspace.v2` → the `general` section. */
 const section: LegacySection = {
   section: "general",
+  keys: [THEME_KEY, LOCALE_KEY, TIMEZONE_KEY, WORKSPACE_STORAGE_KEY],
   collect: (storage: KeyValueStore | null) =>
     toSection("general", readGeneral(storage)),
 }

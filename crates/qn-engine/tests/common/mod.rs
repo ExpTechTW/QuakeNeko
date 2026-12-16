@@ -10,6 +10,48 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use qn_core::{Epoch, Nslc, Trace};
+use qn_engine::{DataSourceConfig, EngineCommand, SourceProtocol};
+
+/// One SeedLink source with its paired FDSN, enabled and streaming
+/// `streams` (or, with `discover_taiwan`, what Taiwan discovery finds). The
+/// id is the name in lower case, other characters as `-`.
+pub fn seedlink_source(
+    name: &str,
+    seedlink: &str,
+    fdsn: &str,
+    discover_taiwan: bool,
+    streams: Vec<Nslc>,
+) -> DataSourceConfig {
+    DataSourceConfig {
+        id: name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect(),
+        name: name.into(),
+        protocol: SourceProtocol::Seedlink,
+        enabled: true,
+        auto_connect: true,
+        endpoint: seedlink.into(),
+        fdsn: fdsn.into(),
+        discover_taiwan,
+        filter: String::new(),
+        poll_secs: 10,
+        use_seedlink: true,
+        use_fdsn: true,
+        streams,
+    }
+}
+
+/// Connect `source` alone, in place of whatever runs.
+pub fn connect(source: DataSourceConfig) -> EngineCommand {
+    EngineCommand::ConnectSources(vec![source])
+}
 
 pub fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -5,13 +5,14 @@ import {
   type SpectroDbRange,
 } from "@/wave/spectro.ts"
 import { toSection, type ChannelPrefsPrefs } from "../sections.ts"
-import {
-  readLegacyPrefs,
-  type KeyValueStore,
-  type LegacyPrefs,
-} from "../workspace.ts"
+import type { KeyValueStore } from "../workspace.ts"
 import { readSpectroDb } from "./display.section.ts"
 import type { LegacySection } from "./index.ts"
+import {
+  readLegacyPrefs,
+  WORKSPACE_STORAGE_KEY,
+  type LegacyPrefs,
+} from "./storage.ts"
 import { storedPin } from "./subscriptions.section.ts"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -76,6 +77,7 @@ export function channelPrefsSection(prefs: LegacyPrefs): {
 /** `qn.workspace.v2` → the `channel_prefs` section (docs/STATE.md P12). */
 const section: LegacySection = {
   section: "channel_prefs",
+  keys: [WORKSPACE_STORAGE_KEY],
   collect: (storage: KeyValueStore | null) =>
     channelPrefsSection(readLegacyPrefs(storage)),
 }

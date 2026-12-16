@@ -24,6 +24,7 @@ export function readKeybindingOverrides(
 /** `qn.keybindings.v1` → the `keybindings` section. */
 const section: LegacySection = {
   section: "keybindings",
+  keys: [KEYBINDINGS_STORAGE_KEY],
   collect: (storage: KeyValueStore | null) =>
     toSection("keybindings", { overrides: readKeybindingOverrides(storage) }),
 }

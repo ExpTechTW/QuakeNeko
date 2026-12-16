@@ -139,6 +139,7 @@ export function readMonitorSettings(
 /** `qn.monitor.v1`–`v4` → the `monitor` section (docs/STATE.md P11). */
 const section: LegacySection = {
   section: "monitor",
+  keys: [MONITOR_SETTINGS_KEY, LEGACY_V3_KEY, LEGACY_V2_KEY, LEGACY_V1_KEY],
   collect: (storage) => ({ ...readMonitorSettings(storage) }),
 }
 

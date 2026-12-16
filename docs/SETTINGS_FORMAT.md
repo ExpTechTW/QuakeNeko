@@ -145,7 +145,7 @@ App-wide appearance and shell behaviour.
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
-| `ntp_server` | string or null | `null` | `null` means the built-in server (`time.exptech.com.tw`, with `time.apple.com` as fallback). Otherwise a host name or IP literal, with an optional `:port`, validated as `Shell::set_ntp_server` does. No scheme |
+| `ntp_server` | string or null | `null` | `null` means the built-in server (`time.exptech.com.tw`, with `time.apple.com` as fallback). Otherwise a host name or IP literal, with an optional `:port`, validated by `qn_engine::config::validate_ntp_server`. No scheme |
 
 ### 4.3 `sources`
 

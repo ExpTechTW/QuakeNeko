@@ -6,12 +6,8 @@ import { expect, it } from "vitest"
 
 import { defaultConfigView } from "@/engine/client.ts"
 import { fromSection } from "../sections.ts"
-import {
-  defaultLayout,
-  readLayout,
-  STORAGE_KEY,
-  type KeyValueStore,
-} from "../workspace.ts"
+import { defaultLayout, readLayout, type KeyValueStore } from "../workspace.ts"
+import { WORKSPACE_STORAGE_KEY as STORAGE_KEY } from "./storage.ts"
 import { LEGACY_SECTIONS, legacyImportOf } from "./index.ts"
 import section, { readLegacyLayout } from "./workspace.section.ts"
 

@@ -186,12 +186,8 @@ fn an_fdsn_history_fetch_caches_downloaded_epochs_and_marks_the_table() {
     );
     let events = eng.events();
     eng.send(EngineCommand::FetchHistory {
-        fdsn_url: None,
-        protocol: None,
-        filter: None,
         t0,
         t1,
-        channels: Vec::new(),
         targets: vec![qn_engine::HistoryFetchTarget {
             id: "archive".into(),
             name: "Archive (FDSN)".into(),

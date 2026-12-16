@@ -476,9 +476,12 @@ overruns delays the next one and the delay is reported, never hidden):
 **Contract** (`src/engine/client.ts`: `MonitorCommand`, `MonitorView`,
 `AutoEventItem`, `MonitorSettings`; Tauri command `monitor_command{cmd}`):
 - `monitor_start`, `monitor_stop`, and `monitor_configure{step_s, window_s,
-  notify_magnitude, sound, autostart, exclude}`. The page keeps the settings in
-  localStorage, sends `monitor_configure` at startup and on change, then sends
-  `monitor_start` when `autostart` is set.
+  notify_magnitude, sound, autostart, exclude}`. The settings are the engine's `monitor`
+  section (docs/SETTINGS_FORMAT.md 4.6): the shell validates `monitor_configure`, stores
+  it and forwards it to the live engine, whichever window sends it. The page reads
+  `useSection("monitor")` and only sends the command on change. The live engine runs the
+  startup itself, once the `monitor` legacy import is done or after 15 s: it configures
+  the monitor from the section and starts it when `autostart` is set.
 - `open_auto_event{id}` is an event command. It loads the automatic event as the current
   event, with no `path`: saving writes a new saved event. Its scope is the event's
   stations, all components, `t0 − 30 s … t0 + 150 s`.
@@ -527,33 +530,57 @@ Keys are ignored while focus is in an input. `⌘` = Cmd on macOS, Ctrl elsewher
 
 ## Frontend state
 
-`src/state/workspace.ts` holds all page state that is not engine output, in one store
-(React context + `useSyncExternalStore`, no new dependency). Engine output stays in the
-notice reducer (`src/engine/session.ts`). Fields marked (P) persist in `localStorage`
-under `qn.workspace.v2`; a missing or broken value falls back to defaults.
+Settings live in the engine's store (`quakeneko.db`, docs/STATE.md 3.3), never in the
+page. Each webview has:
+
+- **One notice hub** (`src/state/hub.ts`): the webview's only `subscribeEvents` call,
+  fanned out to listeners.
+- **One config mirror** (`src/state/config.ts`): the engine's latest `ConfigView`, read
+  with `useSection(name)`. Writers send `config_command` (`set`, `channel_prefs_set`, the
+  source and subscription commands) and draw what the next `config` notice carries; the
+  page keeps no copy. `localStorage` `qn.boot.v1` caches `general` and the main window's
+  layout for the first paint only, until the engine's view arrives.
+- **One workspace store** (`src/state/workspace.ts`, React context +
+  `useSyncExternalStore`): page state that is neither engine output nor a setting. Engine
+  output stays in the notice reducers (`src/engine/session.ts`, `src/state/page.ts`).
+
+Fields marked (W) are the main window's `workspace` section (docs/SETTINGS_FORMAT.md
+4.12). The window loads it with `get{include: ["workspace"]}` and saves each change with
+`set{workspace}`, 1 s after the last one (`src/state/layout.ts`); other windows never
+persist. Preferences every window shares (locate method and model, row height,
+spectrogram, map base and layers, theme, locale, timezone, keybindings) are the
+`locate`, `display`, `channel_prefs`, `map`, `general` and `keybindings` sections
+(`src/state/prefs.ts`, `src/state/keybindings.ts`).
 
 ```ts
-rows: { nslc: string; kind: RowKind }[]            // (P) default: the 8 BHZ of v1
-selection: string[]                                 // nslc of selected rows
-window: { kind: "live"; span_s } | { kind: "fixed"; t0; t1 }   // (P: live span only)
+rows: { nslc: string; kind: RowKind }[]            // (W) default: the 8 BHZ of v1
+savedRows, savedWindow                              // what an opened event replaced
+selection: string[]; anchor: string | null          // nslc of selected rows
+window: { kind: "live"; span_s } | { kind: "fixed"; t0; t1 }   // (W: live span only)
 history: TimeWindow[]                               // max 50
-filter: WaveFilter; lastFilter: WaveFilter          // (P)
+filter: WaveFilter; lastFilter: WaveFilter          // (W)
 armed: null | "P" | "S"
 activePane: "wave" | "top"
-top: { tab: "helicorder" | "map"; collapsed: boolean; fraction: number }  // (P)
-left: { tab: "channels" | "events" | "log"; collapsed: boolean }          // (P)
-eventPanel: { collapsed: boolean; open: { picks; locate; magnitude } }     // (P)
-heli: { nslc: string | null; follow: boolean; line_s; span_h; end: number | null; filter } // (P except end)
-map: { base; showCatalog; showLabels }               // (P)
-prefs: { method; model; stationTerms }               // (P)
+left: { tab; collapsed }                            // (W)
+eventPanel: { tab; collapsed; open: { picks; locate; magnitude } }  // (W)
+heli: { nslc; follow; line_s; span_h; end; filter; kind }          // (W except end)
+autoSeen: Record<id, revision>                      // (W)
 cursor: { t: number; nslc: string | null } | null   // shared crosshair and readout
-highlight: { nslc: string; phase: "P" | "S" } | null // pick under the pointer or from the table
+selectedPick: string | null
 logSeen: number
-modal: null | { kind: "settings" } | { kind: "shortcuts" } | { kind: "confirm"; then: ConfirmAction }
+modal: null | settings | shortcuts | confirm | confirm_autopick | delete_auto | share_report
+mapFocus: { lat; lon; seq } | { reset: true; seq } | null
 ```
 
 Panes read the store and the session through hooks (`useWorkspace`, `useSession`,
-`useEngine`) and take no props from `App.tsx`. `App.tsx` only lays out the panes.
+`useEngine`, `useSection`) and take no props from `App.tsx`. `App.tsx` only lays out the
+panes.
+
+**Legacy data.** `src/state/legacy/` imports the `localStorage` keys of builds before the
+store, one section file each. The page deletes a key once the engine reports every
+section that reads it imported, never earlier, and never while the store is in memory
+(`store_durable` false); a failed import keeps it.
+`src/state/storage.test.ts` fails on any other `localStorage` or `sessionStorage` use.
 
 ## Engine contract (v2)
 

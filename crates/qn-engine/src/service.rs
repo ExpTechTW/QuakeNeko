@@ -660,10 +660,6 @@ impl Actor {
 
     fn on_command(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::Connect(src) => {
-                self.take_over_sources();
-                self.connect_sources(vec![src.into()], false);
-            }
             EngineCommand::ConnectSources(list) => {
                 self.take_over_sources();
                 self.connect_sources(list, false);
@@ -813,24 +809,11 @@ impl Actor {
             }
             EngineCommand::LoadMseed { paths, append } => self.load_mseed(paths, append),
             EngineCommand::FetchHistory {
-                fdsn_url,
-                protocol,
-                filter,
                 t0,
                 t1,
-                channels,
                 targets,
                 fallback_sources,
-            } => self.fetch_history(
-                fdsn_url,
-                protocol,
-                filter,
-                t0,
-                t1,
-                channels,
-                targets,
-                fallback_sources,
-            ),
+            } => self.fetch_history(t0, t1, targets, fallback_sources),
             EngineCommand::RefreshResponses { clear_missing } => {
                 self.refresh_responses(clear_missing);
             }

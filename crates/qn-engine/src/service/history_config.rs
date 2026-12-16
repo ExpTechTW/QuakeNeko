@@ -38,12 +38,8 @@ impl HistoryPlan {
     /// Station metadata comes from the fetch and the shared station registry.
     pub fn command(self, t0: Epoch, t1: Epoch) -> EngineCommand {
         EngineCommand::FetchHistory {
-            fdsn_url: None,
-            protocol: None,
-            filter: None,
             t0,
             t1,
-            channels: Vec::new(),
             targets: self.targets,
             fallback_sources: self.fallbacks,
         }
@@ -228,21 +224,15 @@ mod tests {
             plan_history_fetch(&sources, vec![request("a", &["TW.YULB.*.*"])]).expect("plan");
         let expected = plan.clone();
         let EngineCommand::FetchHistory {
-            fdsn_url,
-            protocol,
-            filter,
             t0,
             t1,
-            channels,
             targets,
             fallback_sources,
         } = plan.command(10.0, 20.0)
         else {
             panic!("a history fetch");
         };
-        assert_eq!((fdsn_url, protocol, filter), (None, None, None));
         assert_eq!((t0, t1), (10.0, 20.0));
-        assert!(channels.is_empty());
         assert_eq!(targets, expected.targets);
         assert_eq!(fallback_sources, expected.fallbacks);
     }

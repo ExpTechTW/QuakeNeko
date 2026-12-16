@@ -744,8 +744,8 @@ impl ConfigSection for TimeSettings {
 }
 
 /// A host name or IP literal with an optional `:port` (`[v6]:port` for
-/// IPv6), as `Shell::set_ntp_server` accepts after trimming: no spaces and no
-/// scheme or path.
+/// IPv6), after trimming: no spaces and no scheme or path. `set{time}` and
+/// the legacy import check `time.ntp_server` with it.
 pub fn validate_ntp_server(host: &str) -> Result<(), String> {
     let h = host.trim();
     if h.is_empty() {
@@ -2084,6 +2084,10 @@ pub struct ConfigView {
     pub section_revisions: BTreeMap<String, u64>,
     /// Sections not imported from `localStorage` yet.
     pub legacy_pending: Vec<String>,
+    /// The store is a file on disk. False for an in-memory store (the check
+    /// modes, or a `quakeneko.db` that failed to open): an import there is
+    /// lost at exit, so the page keeps its old `localStorage` keys (C7).
+    pub store_durable: bool,
     /// Sections written by a newer build: shown with defaults, never written.
     pub read_only_sections: Vec<String>,
     pub general: GeneralSettings,
@@ -2262,9 +2266,10 @@ impl ConfigStore {
 
     /// The view, with the workspace when asked.
     pub fn view_with(&self, workspace: bool) -> Result<ConfigView, StoreError> {
+        let durable = self.store.path().is_some();
         self.store.read(|conn| {
             let snapshot = conn.unchecked_transaction()?;
-            build_view(&snapshot, workspace)
+            build_view(&snapshot, workspace, durable)
         })
     }
 
@@ -2695,7 +2700,11 @@ fn write_legacy(
     }
 }
 
-fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreError> {
+fn build_view(
+    conn: &Connection,
+    workspace: bool,
+    store_durable: bool,
+) -> Result<ConfigView, StoreError> {
     let mut section_revisions = BTreeMap::new();
     let mut read_only = Vec::new();
     fn get<T: ConfigSection>(
@@ -2738,6 +2747,7 @@ fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreErr
         revision: read_revision(conn)?,
         section_revisions,
         legacy_pending,
+        store_durable,
         read_only_sections: read_only,
         general,
         time,

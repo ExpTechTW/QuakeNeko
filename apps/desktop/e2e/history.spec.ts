@@ -5,10 +5,8 @@ import {
   type HistoryView,
   type MockEngine,
 } from "../src/engine/client.ts"
-import {
-  SOURCES_STORAGE_KEY,
-  type DataSourceConfig,
-} from "../src/engine/sources.ts"
+import type { DataSourceConfig } from "../src/engine/sources.ts"
+import { SOURCES_STORAGE_KEY } from "../src/state/legacy/sources.section.ts"
 import {
   blockExternal,
   FIXTURE_NOW,

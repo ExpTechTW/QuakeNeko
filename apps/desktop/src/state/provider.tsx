@@ -49,6 +49,7 @@ import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
 import { bootLayout, syncLayout } from "./layout.ts"
 import { connectLegacyImport } from "./legacy/index.ts"
 import { connectRowInference } from "./legacy/subscriptions.section.ts"
+import { legacyStorage } from "./legacy/storage.ts"
 import { readLegacyLayout } from "./legacy/workspace.section.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
 import { prefsActions, startupSpanOf } from "./prefs.ts"
@@ -140,14 +141,6 @@ export function losesEdits(
   )
 }
 
-function browserStorage(): KeyValueStore | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage
-  } catch {
-    return null
-  }
-}
-
 /**
  * The layout the main window draws its first frame with, and a new
  * helicorder window seeds its view from (docs/STATE.md 3.6): the boot
@@ -158,7 +151,7 @@ function browserStorage(): KeyValueStore | null {
  */
 export function firstLayout(
   boot = configMirror.boot,
-  storage: KeyValueStore | null = browserStorage()
+  storage: KeyValueStore | null = legacyStorage()
 ): WorkspaceLayout | null {
   return bootLayout(boot) ?? readLegacyLayout(storage)
 }

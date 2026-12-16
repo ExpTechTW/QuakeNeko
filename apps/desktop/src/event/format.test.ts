@@ -1,6 +1,7 @@
 import { expect, it } from "vitest"
 
 import {
+  civilFromDays,
   clockMs,
   componentLetter,
   fixed,
@@ -14,6 +15,14 @@ import {
   stationKey,
   utcStamp,
 } from "./format.ts"
+
+it("turns a day count since 1970 into a proleptic Gregorian date", () => {
+  expect(civilFromDays(0)).toEqual({ y: 1970, m: 1, d: 1 })
+  expect(civilFromDays(-1)).toEqual({ y: 1969, m: 12, d: 31 })
+  expect(civilFromDays(11_016)).toEqual({ y: 2000, m: 2, d: 29 })
+  expect(civilFromDays(20_803)).toEqual({ y: 2026, m: 12, d: 16 })
+  expect(civilFromDays(-719_468)).toEqual({ y: 0, m: 3, d: 1 })
+})
 
 it("prefers ML, then Mw, then the first finite magnitude", () => {
   expect(preferredMagnitude([])).toBeNull()

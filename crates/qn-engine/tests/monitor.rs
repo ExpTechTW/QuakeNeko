@@ -26,8 +26,7 @@ use qn_core::{
 use qn_engine::{
     AutoEventItem, ClockSpec, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent,
     EventView, FetchLimits, LegacySection, ManualClock, MonitorScanView, MonitorSettings,
-    MonitorState, MonitorView, RowState, SharedState, SourceConfig, auto_file_name,
-    write_auto_event,
+    MonitorState, MonitorView, RowState, SharedState, auto_file_name, write_auto_event,
 };
 use qn_pipeline::realtime::{AutoEvent, EventStatus, ReportKind, parse_auto_event_xml};
 use qn_pipeline::resp::{RespSet, attach_responses};
@@ -259,13 +258,13 @@ fn run_m5_replay(threshold: f64, tag: &str) -> ReplayRun {
         clock as Arc<dyn EngineClock>,
     );
     let rx = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "gdms".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "gdms",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     let mut events = collect_until(&rx, Duration::from_secs(20), |e| {
         matches!(e, EngineEvent::StationsUpdated { .. })
@@ -540,13 +539,13 @@ fn live_cycles_report_no_data_follow_exclusions_and_stop() {
     let clock = Arc::new(ManualClock::new(NOW));
     let eng = Engine::spawn(test_config(None), clock as Arc<dyn EngineClock>);
     let rx = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "mock".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline
@@ -701,13 +700,13 @@ fn a_source_a_minute_behind_with_staggered_components_stays_live_and_picks() {
         Arc::clone(&clock) as Arc<dyn EngineClock>,
     );
     let rx = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "gdms".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "gdms",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     let mut events = collect_until(&rx, Duration::from_secs(20), |e| {
         matches!(e, EngineEvent::StationsUpdated { .. })
@@ -957,13 +956,13 @@ fn startup_restores_without_alerting_a_new_window_applies_live_and_auto_events_o
     );
 
     let streams: Vec<Nslc> = codes.iter().flat_map(|c| bh(c)).collect();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "mock".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: streams.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
+        streams.clone(),
+    )))
     .unwrap();
 
     // A shorter window applies without a start: the recent event is now
@@ -1094,13 +1093,13 @@ fn sta_trigger_wakes_once_its_picks_can_commit_and_defers_next_30s_periodic_cycl
         Arc::clone(&clock) as Arc<dyn EngineClock>,
     );
     let rx = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "mock".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     collect_until(&rx, Duration::from_secs(10), |e| {
         matches!(e, EngineEvent::StationsUpdated { .. })
@@ -1227,13 +1226,13 @@ fn startup_backfills_1h_from_fdsn_and_runs_initial_locate_with_busy_state() {
 
     // Send Connect AND MonitorStart immediately (before stations finish loading),
     // mirroring desktop startup with autostart enabled.
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "gdms".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "gdms",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     eng.send(EngineCommand::MonitorStart).unwrap();
 
@@ -1447,13 +1446,13 @@ fn transient_backfill_failure_retries_and_recovers_1h_event() {
     let eng = Engine::spawn(test_config(None), clock.clone() as Arc<dyn EngineClock>);
     let rx = eng.events();
 
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "gdms".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels,
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "gdms",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels,
+    )))
     .unwrap();
     eng.send(EngineCommand::MonitorStart).unwrap();
 
@@ -1521,13 +1520,13 @@ fn widening_window_triggers_rebackfill_and_disconnect_clears_scan() {
         ..MonitorSettings::default()
     }))
     .unwrap();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "gdms".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels,
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "gdms",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels,
+    )))
     .unwrap();
     eng.send(EngineCommand::MonitorStart).unwrap();
 
@@ -1724,13 +1723,14 @@ fn history_fetch_pulls_fdsn_waveforms_and_runs_autopick() {
     let rx = eng.events();
 
     eng.send(EngineCommand::FetchHistory {
-        fdsn_url: Some(http.url.clone()),
-        protocol: None,
-        filter: None,
         t0,
         t1,
-        channels: channels.clone(),
-        targets: Vec::new(),
+        targets: vec![qn_engine::HistoryFetchTarget {
+            protocol: qn_engine::SourceProtocol::Fdsn,
+            endpoint: http.url.clone(),
+            channels: channels.clone(),
+            ..qn_engine::HistoryFetchTarget::default()
+        }],
         fallback_sources: Vec::new(),
     })
     .unwrap();

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use qn_engine::{ConfigCommand, ConfigStore, ConfigView, EngineCommand};
+use qn_engine::{ConfigCommand, ConfigView, EngineCommand};
 
 use crate::hub::ShellHub;
 use crate::shell::Shell;
@@ -73,32 +73,4 @@ pub(crate) async fn config_command(
     tauri::async_runtime::spawn_blocking(move || run(&live, &caller, cmd))
         .await
         .map_err(|err| err.to_string())?
-}
-
-/// Store one boolean field of `general` with `set{general}`, for the shell's
-/// own toggles (`run_in_background`, `hardware_acceleration`; docs/STATE.md
-/// P17). Nothing is written when the field already holds `value`, so a
-/// window that repeats it does not bump the revision or send a `config`
-/// notice. Returns whether it wrote.
-pub(crate) fn set_general_flag(
-    config: &ConfigStore,
-    field: &str,
-    value: bool,
-) -> Result<bool, String> {
-    let general = config.general().map_err(|err| err.to_string())?;
-    let current = serde_json::to_value(&general)
-        .ok()
-        .and_then(|v| v.get(field).and_then(serde_json::Value::as_bool));
-    if current == Some(value) {
-        return Ok(false);
-    }
-    let mut patch = serde_json::Map::new();
-    patch.insert(field.to_owned(), serde_json::Value::Bool(value));
-    config
-        .apply(ConfigCommand::Set {
-            section: "general".into(),
-            patch,
-        })
-        .map(|_| true)
-        .map_err(|err| err.to_string())
 }

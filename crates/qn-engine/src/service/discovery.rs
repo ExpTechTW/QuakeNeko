@@ -4,7 +4,7 @@
 //! (docs/STATE.md 3.3, PS9, P17), one row per normalised `host:port`. This
 //! module is the table's only writer. Builds before P17 kept the cache in
 //! `<app_cache_dir>/seedlink_streams/*.json`; those files are not migrated
-//! (a cache) and are deleted in P21.
+//! (a cache), and the desktop shell deletes them at startup (P21).
 
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

@@ -1,12 +1,13 @@
 import type { AvailableServerStation, EngineClient } from "@/engine/client.ts"
 import { normalizeNslcKey } from "@/engine/nslc.ts"
 import type { NoticeHub } from "../hub.ts"
-import {
-  readLayout,
-  readLegacyWorkspace,
-  type KeyValueStore,
-} from "../workspace.ts"
+import { readLayout, type KeyValueStore } from "../workspace.ts"
 import type { LegacySection } from "./index.ts"
+import {
+  legacyStorage,
+  readLegacyWorkspace,
+  WORKSPACE_STORAGE_KEY,
+} from "./storage.ts"
 
 /**
  * The pins the page kept before the engine owned them (docs/STATE.md P10):
@@ -169,27 +170,34 @@ export function inferSubscriptionsFromRows(
 }
 
 /**
+ * True while the row inference is still owed: `qn.subscribed.v1` was never
+ * written and the old rows are there to match (`connectRowInference`).
+ */
+export function rowInferenceOwed(storage: KeyValueStore | null): boolean {
+  return (
+    readSavedSubscriptions(storage) === null &&
+    readLegacyWorkspace(storage) !== null
+  )
+}
+
+/**
  * `qn.subscribed.v1` → the `subscriptions` section. A missing key sends
  * nothing (the engine keeps its empty defaults); its rows are matched
- * later, once the server lists its stations (`connectRowInference`).
+ * later, once the server lists its stations (`connectRowInference`). The
+ * keys stay until then: deleting `qn.subscribed.v1` while the rows are kept
+ * would run the inference again.
  */
 const section: LegacySection = {
   section: "subscriptions",
+  keys: [SUBSCRIPTIONS_STORAGE_KEY, WORKSPACE_STORAGE_KEY],
   collect: (storage) => {
     const pinned = legacyPins(storage)
     return pinned ? { pinned, unpinned: [] } : {}
   },
+  settled: (storage) => !rowInferenceOwed(storage),
 }
 
 export default section
-
-function browserStorage(): KeyValueStore | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage
-  } catch {
-    return null
-  }
-}
 
 /** Engines this webview matched its rows against. */
 const inferred = new WeakSet<EngineClient>()
@@ -199,11 +207,13 @@ const inferred = new WeakSet<EngineClient>()
  * once the live engine's server lists its stations, the persisted wave
  * rows (`qn.workspace.v2`) of stations no source subscribes to become
  * subscriptions, which the engine pins. The key is then written, so it runs
- * once. Live window only; the engine sends its own pins at startup.
+ * once. Without the old rows (none were saved, or the cleanup deleted them)
+ * there is nothing to match. Live window only; the engine sends its own
+ * pins at startup.
  */
 export function connectRowInference(
   hub: NoticeHub,
-  storage: () => KeyValueStore | null = browserStorage
+  storage: () => KeyValueStore | null = legacyStorage
 ): () => void {
   const engine = hub.engine
   let stopped = false
@@ -216,7 +226,7 @@ export function connectRowInference(
       return
     }
     const store = storage()
-    if (readSavedSubscriptions(store) !== null) {
+    if (!rowInferenceOwed(store)) {
       return
     }
     inferred.add(engine)

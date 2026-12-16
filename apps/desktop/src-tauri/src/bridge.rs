@@ -256,18 +256,6 @@ fn dispatch(
             shell.remove_viewport(argument(args, "id")?)?;
             Ok(Value::Null)
         }
-        "connect_sources" => {
-            let refresh = args
-                .get("refresh")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            shell.connect_sources(argument(args, "sources")?, refresh)?;
-            Ok(Value::Null)
-        }
-        "refresh_source_fdsn" => {
-            shell.refresh_source_fdsn(argument(args, "id")?)?;
-            Ok(Value::Null)
-        }
         "search_available_streams" => {
             let query: String = argument(args, "query")?;
             let limit: usize = args
@@ -294,10 +282,6 @@ fn dispatch(
             let result =
                 qn_engine::test_source_connection(&source, std::time::Duration::from_secs(12));
             serde_json::to_value(result).map_err(|e| e.to_string())
-        }
-        "disconnect" => {
-            shell.disconnect()?;
-            Ok(Value::Null)
         }
         "event_command" => {
             shell.event_command(argument(args, "cmd")?)?;
@@ -440,11 +424,6 @@ fn dispatch(
         }
         "frame_drawn" => {
             shell.frame_drawn(None);
-            Ok(Value::Null)
-        }
-        "set_ntp_server" => {
-            let host: String = argument(args, "host")?;
-            shell.set_ntp_server(&host)?;
             Ok(Value::Null)
         }
         "engine_info" => Ok(Value::String(shell.engine_info().to_owned())),

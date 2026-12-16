@@ -66,6 +66,7 @@ export function readHistorySelection(storage: KeyValueStore | null): string[] {
  */
 const section: LegacySection = {
   section: "stations",
+  keys: [HISTORY_SELECTION_KEY, PICKER_MODE_KEY],
   collect: (storage) => ({
     history_selection: readHistorySelection(storage),
     picker_mode: read(storage, PICKER_MODE_KEY) === "list" ? "list" : "map",

@@ -4,12 +4,10 @@ use std::path::PathBuf;
 
 use qn_engine::sources::fdsn_endpoints_in_priority;
 use qn_engine::{
-    DataSourceConfig, EngineCommand, HelicorderSpec, HistorySourceRequest, ViewportSpec,
-    plan_history_fetch,
+    EngineCommand, HelicorderSpec, HistorySourceRequest, ViewportSpec, plan_history_fetch,
 };
 
 use crate::intents::{EventCommand, MonitorCommand, monitor_to_engine, to_engine};
-use crate::modes::Mode;
 use crate::paths::open_in_file_manager;
 use crate::shell::Shell;
 
@@ -32,23 +30,6 @@ impl Shell {
 
     pub(crate) fn remove_viewport(&self, id: String) -> Result<(), String> {
         self.send(EngineCommand::RemoveViewport(id))
-    }
-
-    pub(crate) fn connect_sources(
-        &self,
-        sources: Vec<DataSourceConfig>,
-        refresh: bool,
-    ) -> Result<(), String> {
-        let cmd = if refresh {
-            EngineCommand::ReconnectSources(sources)
-        } else {
-            EngineCommand::ConnectSources(sources)
-        };
-        self.send(cmd)
-    }
-
-    pub(crate) fn refresh_source_fdsn(&self, id: String) -> Result<(), String> {
-        self.send(EngineCommand::RefreshSourceFdsn(id))
     }
 
     pub(crate) fn search_available_streams(
@@ -91,10 +72,6 @@ impl Shell {
             return Ok(());
         }
         self.send(EngineCommand::Unsubscribe(parsed))
-    }
-
-    pub(crate) fn disconnect(&self) -> Result<(), String> {
-        self.send(EngineCommand::Disconnect)
     }
 
     pub(crate) fn event_command(&self, cmd: EventCommand) -> Result<(), String> {
@@ -231,20 +208,5 @@ impl Shell {
             .sources;
         let plan = plan_history_fetch(&sources, requests)?;
         self.send(plan.command(t0, t1))
-    }
-
-    /// Trims `host` and rejects an empty result or one that still contains
-    /// whitespace, then points the shared clock at it. Smoke mode runs on the
-    /// system clock and leaves it alone.
-    pub(crate) fn set_ntp_server(&self, host: &str) -> Result<(), String> {
-        let host = host.trim();
-        if host.is_empty() || host.chars().any(char::is_whitespace) {
-            return Err("NTP host must be non-empty and contain no whitespace".into());
-        }
-        if self.mode == Mode::Smoke {
-            return Ok(());
-        }
-        self.shared.set_ntp_server(host);
-        Ok(())
     }
 }

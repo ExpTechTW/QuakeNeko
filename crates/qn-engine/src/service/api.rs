@@ -17,7 +17,7 @@ use crate::monitor::{
 };
 use crate::saved::{ExportFormat, SavedEventsView};
 use crate::shared::SharedState;
-use crate::sources::{DataSourceConfig, SourceConfig, SourceProtocol, SourceStatusView};
+use crate::sources::{DataSourceConfig, SourceStatusView};
 use crate::store::{FetchLimits, VisibleWindow};
 use crate::viewport::ViewportSpec;
 
@@ -129,9 +129,10 @@ impl Default for EngineConfig {
 /// What the app asks the engine to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
-    /// Connect this source. Existing sources are disconnected first.
-    Connect(SourceConfig),
-    /// Connect one or more data sources concurrently (SeedLink, FDSN, Winston, Earthworm).
+    /// Connect exactly these data sources, concurrently (SeedLink, FDSN,
+    /// Winston, Earthworm), in place of the running set. The desktop app's
+    /// live engine connects the configured sources itself; the headless
+    /// check modes and the tests send this one.
     ConnectSources(Vec<DataSourceConfig>),
     /// Reconnect one or more data sources concurrently, bypassing any cached
     /// SeedLink `INFO STREAMS` catalog so newly added or renamed streams are
@@ -330,12 +331,10 @@ pub enum EngineCommand {
     /// The desktop app builds it from source ids with
     /// [`crate::plan_history_fetch`] and [`crate::HistoryPlan::command`].
     FetchHistory {
-        fdsn_url: Option<String>,
-        protocol: Option<SourceProtocol>,
-        filter: Option<String>,
         t0: Epoch,
         t1: Epoch,
-        channels: Vec<Nslc>,
+        /// One per archive, each with the channels asked of it. Refused
+        /// when none has channels.
         targets: Vec<HistoryFetchTarget>,
         /// Other enabled FDSN sources, in configured order, tried for
         /// stations their chosen source gave no samples.

@@ -12,9 +12,9 @@ use qn_core::{Nslc, Trace};
 use qn_engine::{
     ClockSpec, ConfigCommand, Coverage, DataSourceConfig, DisplayOptions, Engine, EngineClock,
     EngineCommand, EngineConfig, EngineEvent, FetchLimits, HelicorderSpec, LegacySection,
-    LinkPhase, ManualClock, RowKind, RowSpec, SharedState, SourceConfig, SourceProtocol,
-    SourceStatusView, TimeWindow, ViewportSpec, VisibleWindow, decode_frame, is_taiwan_stream,
-    taiwan_bhz, taiwan_fallback_streams,
+    LinkPhase, ManualClock, RowKind, RowSpec, SharedState, SourceProtocol, SourceStatusView,
+    TimeWindow, ViewportSpec, VisibleWindow, decode_frame, is_taiwan_stream, taiwan_bhz,
+    taiwan_fallback_streams,
 };
 
 use common::{
@@ -56,14 +56,8 @@ fn clock(now: f64) -> Arc<dyn EngineClock> {
     Arc::new(ManualClock::new(now))
 }
 
-fn source(name: &str, seedlink: &str, fdsn: &str, streams: Vec<Nslc>) -> SourceConfig {
-    SourceConfig {
-        name: name.into(),
-        seedlink: seedlink.into(),
-        fdsn: fdsn.into(),
-        discover_taiwan: false,
-        streams,
-    }
+fn source(name: &str, seedlink: &str, fdsn: &str, streams: Vec<Nslc>) -> DataSourceConfig {
+    common::seedlink_source(name, seedlink, fdsn, false, streams)
 }
 
 fn window(nslc: &Nslc, t0: f64, t1: f64) -> VisibleWindow {
@@ -195,7 +189,7 @@ fn connect_live_packets_stats_and_source_switch() {
     let http_b = quiet_http();
     let eng = Engine::spawn(test_config(), clock(now));
     let events = eng.events();
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "a",
         &sl_a.addr,
         &http_a.url,
@@ -237,7 +231,7 @@ fn connect_live_packets_stats_and_source_switch() {
     let before = eng.samples(&trace.nslc).unwrap();
     assert!(before > 0);
 
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "b",
         &sl_b.addr,
         &http_b.url,
@@ -272,7 +266,7 @@ fn reconnect_resumes_from_the_sequence_number() {
     let sl = MockSeedlink::spawn(None, packets);
     let http = quiet_http();
     let eng = Engine::spawn(test_config(), clock(1_000_100.0));
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "a",
         &sl.addr,
         &http.url,
@@ -318,7 +312,7 @@ fn archive_and_live_window_fills_except_the_latency_tail() {
     let sl = MockSeedlink::spawn(None, sl_packets(&common::encode_traces(&live), 1));
     let http = quiet_http();
     let eng = Engine::spawn(test_config(), clock(NOW));
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "mock",
         &sl.addr,
         &http.url,
@@ -416,7 +410,7 @@ fn partial_and_empty_archive_replies() {
         }
     }));
     let eng = Engine::spawn(test_config(), clock(100_000.0));
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "mock",
         &sl.addr,
         &http.url,
@@ -471,7 +465,7 @@ fn failure_retries_and_problems_are_rate_limited() {
     let manual = Arc::new(ManualClock::new(100_000.0));
     let eng = Engine::spawn(test_config(), manual.clone());
     let events = eng.events();
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "mock",
         &sl.addr,
         &http.url,
@@ -555,10 +549,8 @@ fn discovery_subscribes_only_the_taiwan_set() {
     }));
     let eng = Engine::spawn(test_config(), clock(1_800_000_000.0));
     let events = eng.events();
-    let mut src = SourceConfig::taiwan();
-    src.seedlink = sl.addr.clone();
-    src.fdsn = http.url.clone();
-    eng.send(EngineCommand::Connect(src)).unwrap();
+    let src = common::seedlink_source("EarthScope", &sl.addr, &http.url, true, Vec::new());
+    eng.send(common::connect(src)).unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
         let snap = eng.inspect().unwrap();
         snap.subscribed.len() == 2 && snap.phase == LinkPhase::Connected
@@ -595,10 +587,8 @@ fn discovery_failure_uses_fallback_stations() {
     let http = MockHttp::spawn(Arc::new(|_| HttpReply::empty(204)));
     let eng = Engine::spawn(test_config(), clock(1_000_000.0));
     let events = eng.events();
-    let mut src = SourceConfig::taiwan();
-    src.seedlink = sl.addr.clone();
-    src.fdsn = http.url.clone();
-    eng.send(EngineCommand::Connect(src)).unwrap();
+    let src = common::seedlink_source("EarthScope", &sl.addr, &http.url, true, Vec::new());
+    eng.send(common::connect(src)).unwrap();
     let mut expect = taiwan_fallback_streams();
     expect.sort();
     assert!(
@@ -630,7 +620,7 @@ fn shutdown_is_clean() {
     let sl = MockSeedlink::spawn(None, Vec::new());
     let http = quiet_http();
     let eng = Engine::spawn(test_config(), clock(0.0));
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "mock",
         &sl.addr,
         &http.url,
@@ -781,7 +771,7 @@ fn set_helicorder_fetches_the_span_and_fills_frames() {
     let clock = Arc::new(ManualClock::new(now));
     let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "mock",
         &sl.addr,
         &http.url,
@@ -868,7 +858,7 @@ fn spectrogram_viewport_fills_from_mock_fdsn() {
     let clock = Arc::new(ManualClock::new(now));
     let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "mock",
         &sl.addr,
         &http.url,
@@ -960,7 +950,7 @@ fn spectra_and_particle_rows_fill_from_mock_fdsn() {
     let clock = Arc::new(ManualClock::new(now));
     let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "mock",
         &sl.addr,
         &http.url,
@@ -1191,7 +1181,7 @@ fn rapid_subscribe_changes_coalesce_into_single_reconnect() {
     let mut cfg = test_config();
     cfg.subscribe_debounce = Duration::from_millis(200);
     let eng = Engine::spawn(cfg, clock(now));
-    eng.send(EngineCommand::Connect(source(
+    eng.send(common::connect(source(
         "sl",
         &sl.addr,
         &http.url,
@@ -1306,8 +1296,10 @@ fn live_earthscope_last_three_hours() {
     let clock: Arc<dyn EngineClock> = qn_net::NetClock::system();
     let eng = Engine::spawn(EngineConfig::default(), Arc::clone(&clock));
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig::taiwan()))
-        .unwrap();
+    eng.send(EngineCommand::ConnectSources(vec![
+        qn_engine::sources::earthscope_source(),
+    ]))
+    .unwrap();
     let channels = taiwan_bhz();
     let started = Instant::now();
     let deadline = started + Duration::from_secs(180);
@@ -2117,12 +2109,8 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|Current|2.0E9|0.02|m/s|20.0|2020-01-01
     // Fetch selected channels from BOTH sources in one FetchHistory command.
     let eng = Engine::spawn(test_config(), clock(now));
     eng.send(EngineCommand::FetchHistory {
-        fdsn_url: None,
-        protocol: None,
-        filter: None,
         t0,
         t1,
-        channels: Vec::new(),
         targets: vec![
             qn_engine::HistoryFetchTarget {
                 protocol: SourceProtocol::Fdsn,
@@ -2237,12 +2225,8 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T0
 
     let eng = Engine::spawn(test_config(), clock(now));
     eng.send(EngineCommand::FetchHistory {
-        fdsn_url: None,
-        protocol: None,
-        filter: None,
         t0,
         t1,
-        channels: Vec::new(),
         targets: vec![
             history_target("broken", &broken.url, vec![nacb.clone()]),
             history_target("empty", &empty.url, vec![yulb.clone()]),
@@ -2332,6 +2316,37 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T0
     eng.shutdown();
 }
 
+/// A history fetch names its archives (docs/STATE.md P13): one without a
+/// target, or whose targets ask for no channel, is refused at once, and
+/// nothing is fetched from a default archive.
+#[test]
+fn history_without_channels_is_refused() {
+    let eng = Engine::spawn(test_config(), clock(1_800_000_000.0));
+    let events = eng.events();
+    let empty = history_target("empty", "http://127.0.0.1:1", Vec::new());
+    for targets in [Vec::new(), vec![empty]] {
+        eng.send(EngineCommand::FetchHistory {
+            t0: 1_799_990_000.0,
+            t1: 1_799_990_600.0,
+            targets,
+            fallback_sources: Vec::new(),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let view = loop {
+            assert!(Instant::now() < deadline, "no history state");
+            if let Ok(EngineEvent::HistoryState(view)) =
+                events.recv_timeout(Duration::from_millis(200))
+            {
+                break view;
+            }
+        };
+        assert_eq!(view.state, "error");
+        assert_eq!(view.error.as_deref(), Some("no stations selected"));
+    }
+    eng.shutdown();
+}
+
 /// A station chosen from an unreachable source is fetched from EarthScope.
 /// Needs the network (EarthScope only), so it is ignored by default; run
 /// with `cargo test -p qn-engine --test engine earthscope -- --ignored`.
@@ -2348,12 +2363,8 @@ fn history_falls_back_to_earthscope_for_an_unreachable_source() {
     cfg.fdsn_timeout = Duration::from_secs(60);
     let eng = Engine::spawn(cfg, clock(t1 + 86_400.0));
     eng.send(EngineCommand::FetchHistory {
-        fdsn_url: None,
-        protocol: None,
-        filter: None,
         t0,
         t1,
-        channels: Vec::new(),
         targets: vec![history_target("fake", "http://127.0.0.1:1", vec![nacb])],
         fallback_sources: vec![
             history_fallback("fake", "http://127.0.0.1:1"),
@@ -2408,12 +2419,8 @@ fn history_error_carries_the_report_when_no_station_loads() {
 
     let eng = Engine::spawn(test_config(), clock(now));
     eng.send(EngineCommand::FetchHistory {
-        fdsn_url: None,
-        protocol: None,
-        filter: None,
         t0: now - 600.0,
         t1: now - 300.0,
-        channels: Vec::new(),
         targets: vec![history_target("empty", &empty.url, vec![yulb.clone()])],
         fallback_sources: Vec::new(),
     })

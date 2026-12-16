@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use qn_engine::{
     Engine, EngineCommand, EngineConfig, EngineHandle, SOURCE_STARTUP_TIMEOUT, SharedState,
-    SourceConfig, decode_frame,
+    decode_frame,
 };
 use serde_json::Value;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -134,12 +134,16 @@ impl Shell {
             config.catalog_url = Some(url);
         }
         let engine = Engine::spawn(config, clock);
-        // Headless CLI modes connect the default Taiwan feed immediately. In
-        // `Mode::Normal` (desktop UI) the engine connects the saved sources
-        // itself, once the page has imported them (see `source_startup`).
+        // Headless CLI modes connect the default Taiwan feed immediately: the
+        // first built-in source, EarthScope with Taiwan discovery (never the
+        // ExpTech one). In `Mode::Normal` (desktop UI) the engine connects
+        // the saved sources itself, once the page has imported them (see
+        // `source_startup`).
         if matches!(mode, Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck) {
             engine
-                .send(EngineCommand::Connect(SourceConfig::taiwan()))
+                .send(EngineCommand::ConnectSources(vec![
+                    qn_engine::sources::earthscope_source(),
+                ]))
                 .map_err(|err| err.to_string())?;
         }
         let shell = Self {

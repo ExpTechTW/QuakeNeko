@@ -1115,33 +1115,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn set_ntp_server_trims_and_rejects_empty_or_spaced_hosts() {
-        let smoke = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
-        assert!(smoke.set_ntp_server("").is_err());
-        assert!(smoke.set_ntp_server("   ").is_err());
-        assert!(smoke.set_ntp_server("time host").is_err());
-        assert!(smoke.set_ntp_server("  time host  ").is_err());
-        assert!(smoke.set_ntp_server("  ntp.example  ").is_ok());
-        assert_eq!(ntp_json(&smoke)["server"].as_str(), Some(""));
-        smoke.shutdown();
-
-        let first = NtpProbe::spawn();
-        let second = NtpProbe::spawn();
-        let handle = NetClock::spawn(first.addr.clone(), Duration::from_secs(3_600));
-        let clock = Arc::clone(&handle.clock);
-        let shell = shell_with(Mode::Normal, Some(handle));
-        assert_eq!(clock.status().server, first.addr);
-        assert!(shell.set_ntp_server("").is_err());
-        assert!(shell.set_ntp_server("\t").is_err());
-        assert!(shell.set_ntp_server("time host").is_err());
-        assert_eq!(clock.status().server, first.addr);
-        let spaced = format!("  {}  ", second.addr);
-        assert!(shell.set_ntp_server(&spaced).is_ok());
-        assert_eq!(clock.status().server, second.addr);
-        shell.shutdown();
-    }
-
-    #[test]
     fn ntp_json_includes_the_server_in_use() {
         let smoke = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         assert_eq!(

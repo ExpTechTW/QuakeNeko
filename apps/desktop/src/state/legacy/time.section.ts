@@ -26,6 +26,7 @@ export function readNtpHost(storage: KeyValueStore | null): string | null {
 /** `ntp.server` → the `time` section (docs/STATE.md P11). */
 const section: LegacySection = {
   section: "time",
+  keys: [NTP_HOST_KEY],
   collect: (storage) => ({ ntp_server: readNtpHost(storage) }),
 }
 

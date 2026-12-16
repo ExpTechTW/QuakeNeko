@@ -18,7 +18,6 @@ import {
   generalOf,
   mergeView,
   readBootCache,
-  readLegacyLook,
   sourceRowsOf,
   useGeneral,
   useResponsesSummary,
@@ -29,6 +28,7 @@ import {
   type SourceRows,
 } from "./config.ts"
 import { NoticeHub } from "./hub.ts"
+import { readLegacyLook } from "./legacy/storage.ts"
 import type { KeyValueStore } from "./workspace.ts"
 
 class MemoryStorage implements KeyValueStore {

@@ -68,8 +68,6 @@ export interface HistorySourceOption {
   filter: string
 }
 
-export const SOURCES_STORAGE_KEY = "qn.sources.v1"
-
 export const SOURCE_PRESETS: readonly Omit<
   DataSourceConfig,
   "id" | "enabled" | "auto_connect" | "use_seedlink" | "use_fdsn"

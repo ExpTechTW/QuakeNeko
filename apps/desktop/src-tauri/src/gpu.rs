@@ -1,6 +1,6 @@
 //! Hardware acceleration: the preference is read before WebView creation so
 //! platform GPU flags (WebView2 on Windows, WebKitGTK on Linux) take effect on
-//! startup, plus runtime status and toggle commands for Settings.
+//! startup, plus the runtime status for Settings.
 //!
 //! The preference is `general.hardware_acceleration` in the settings store
 //! (docs/STATE.md P17, docs/SETTINGS_FORMAT.md 4.1). **Before launch** the
@@ -9,9 +9,9 @@
 //! `qn_store::peek` (read-only, no migrations; docs/STATE.md 3.3). Until the
 //! store holds it, the old `<app_config_dir>/app-prefs.json` of builds before
 //! P17 decides, because the setup moves that file into the store
-//! ([`move_legacy_prefs`]) only after the webview flags are set. The toggle
-//! writes through `ConfigStore`, so it reaches every window as a `config`
-//! notice and applies at the next launch.
+//! ([`move_legacy_prefs`]) only after the webview flags are set. Settings
+//! changes it with `set{general}` like any other field, so it reaches every
+//! window as a `config` notice and applies at the next launch.
 
 use std::path::{Path, PathBuf};
 
@@ -89,12 +89,6 @@ impl GpuState {
             active: self.active,
             restart_required: enabled != self.active,
         }
-    }
-
-    /// Store the preference (`set{general}`) when it changes.
-    pub fn set_enabled(&self, next: bool) -> Result<HardwareAccelerationStatus, String> {
-        crate::commands::config::set_general_flag(&self.config, FIELD, next)?;
-        Ok(self.status())
     }
 }
 
@@ -291,18 +285,6 @@ pub fn get_hardware_acceleration(state: State<'_, GpuState>) -> HardwareAccelera
 }
 
 #[tauri::command]
-pub async fn set_hardware_acceleration(
-    state: State<'_, GpuState>,
-    enabled: bool,
-) -> Result<HardwareAccelerationStatus, String> {
-    log::info!("gpu: hardware acceleration preference set to {enabled}");
-    let gpu = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || gpu.set_enabled(enabled))
-        .await
-        .map_err(|err| err.to_string())?
-}
-
-#[tauri::command]
 pub fn restart_app(app: tauri::AppHandle) {
     log::info!("app: restart requested");
     app.restart();
@@ -376,10 +358,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The toggle writes `general.hardware_acceleration` through the store,
-    /// and the status follows the store, whoever wrote it.
+    /// The status follows `general.hardware_acceleration` in the store,
+    /// whoever wrote it.
     #[test]
-    fn the_toggle_writes_the_store_and_status_follows_it() {
+    fn status_follows_the_store() {
         let config = memory_config();
         let changes = config.subscribe();
         let state = GpuState::new(true, config.clone());
@@ -392,26 +374,21 @@ mod tests {
             }
         );
 
-        let updated = state.set_enabled(false).expect("save false");
+        // Settings' toggle: `set{general}`, sent to every window.
+        set_general(&config, json!({ "hardware_acceleration": false }));
         assert_eq!(
-            updated,
+            state.status(),
             HardwareAccelerationStatus {
                 enabled: false,
                 active: true,
                 restart_required: true,
             }
         );
-        assert!(!config.general().expect("general").hardware_acceleration);
         let change = changes.try_recv().expect("one write");
         assert_eq!(change.sections, ["general"]);
         assert!(crate::notice::sends_config(&change));
 
-        // The same value again writes nothing.
-        let revision = config.store().revision().expect("revision");
-        state.set_enabled(false).expect("again");
-        assert_eq!(config.store().revision().expect("revision"), revision);
-
-        // A change from elsewhere (`set{general}` in a window, an import).
+        // Back to what the process booted with.
         set_general(&config, json!({ "hardware_acceleration": true }));
         assert_eq!(
             state.status(),

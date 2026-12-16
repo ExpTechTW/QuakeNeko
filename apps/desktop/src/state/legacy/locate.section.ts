@@ -1,11 +1,12 @@
 import { METHODS, MODELS } from "@/event/panel.ts"
 import { toSection, type LocatePrefs } from "../sections.ts"
+import type { KeyValueStore } from "../workspace.ts"
+import type { LegacySection } from "./index.ts"
 import {
   readLegacyPrefs,
-  type KeyValueStore,
+  WORKSPACE_STORAGE_KEY,
   type LegacyPrefs,
-} from "../workspace.ts"
-import type { LegacySection } from "./index.ts"
+} from "./storage.ts"
 
 /** `locate` as the page read it from `qn.workspace.v2` before P12. */
 export const DEFAULT_LOCATE: LocatePrefs = {
@@ -41,6 +42,7 @@ export function readLocatePrefs(prefs: LegacyPrefs): LocatePrefs {
 /** `qn.workspace.v2` → the `locate` section (docs/STATE.md P12). */
 const section: LegacySection = {
   section: "locate",
+  keys: [WORKSPACE_STORAGE_KEY],
   collect: (storage: KeyValueStore | null) =>
     toSection("locate", readLocatePrefs(readLegacyPrefs(storage))),
 }

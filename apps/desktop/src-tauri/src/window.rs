@@ -6,14 +6,10 @@ use std::sync::{Arc, Weak};
 use std::thread;
 
 use qn_engine::SharedState;
-use tauri::{Manager, State, WebviewWindow};
+use tauri::{Manager, WebviewWindow};
 
-use crate::commands::config::set_general_flag;
-use crate::hub::ShellHub;
-
-/// The section and field the flag follows (docs/SETTINGS_FORMAT.md 4.1).
+/// The section the flag follows (docs/SETTINGS_FORMAT.md 4.1).
 const GENERAL: &str = "general";
-const RUN_IN_BACKGROUND: &str = "run_in_background";
 
 /// Whether closing the main window hides it to the system tray instead of
 /// exiting: `general.run_in_background` (docs/STATE.md P17). The windowed
@@ -36,14 +32,10 @@ impl BackgroundState {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
-    }
-
     /// Take the stored `general.run_in_background` now, then follow each
     /// change of the `general` section from then on: `set{general}` from any
-    /// window, [`set_background_run`], an import, or another process on the
-    /// same store (docs/STATE.md 3.5). The `qn-background` thread holds
+    /// window, an import, or another process on the same store
+    /// (docs/STATE.md 3.5). The `qn-background` thread holds
     /// `shared` weakly and ends with the store.
     pub fn follow(&self, shared: &Arc<SharedState>) {
         // Subscribed before the first read, so no change falls between.
@@ -153,31 +145,6 @@ pub fn window_request_attention(app: tauri::AppHandle, critical: bool) {
     }
 }
 
-/// Stores whether closing the main window keeps QuakeNeko running in the
-/// tray: `general.run_in_background`, which [`BackgroundState`] follows
-/// (docs/STATE.md P17). Until P18 the page sends its value on every mount;
-/// an unchanged value writes nothing. A store that cannot be written (one
-/// from a newer build) still honours the choice for this session.
-#[tauri::command]
-pub async fn set_background_run(
-    hub: State<'_, Arc<ShellHub>>,
-    state: State<'_, BackgroundState>,
-    enabled: bool,
-) -> Result<(), String> {
-    let config = hub.shared.config.clone();
-    let background = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        set_general_flag(&config, RUN_IN_BACKGROUND, enabled)
-            .map(|_| ())
-            .inspect_err(|err| {
-                log::warn!("window: cannot store run_in_background={enabled}: {err}");
-                background.set_enabled(enabled);
-            })
-    })
-    .await
-    .map_err(|err| err.to_string())?
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -186,6 +153,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    const RUN_IN_BACKGROUND: &str = "run_in_background";
 
     fn set_run_in_background(shared: &SharedState, value: bool) {
         shared
@@ -225,13 +194,8 @@ mod tests {
 
         set_run_in_background(&shared, false);
         wait_for(&state, false);
-        // The command's helper: `set{general}` with one field.
-        assert!(set_general_flag(&shared.config, RUN_IN_BACKGROUND, true).expect("set"));
+        set_run_in_background(&shared, true);
         wait_for(&state, true);
-        // An unchanged value writes nothing.
-        let revision = shared.store.revision().expect("revision");
-        assert!(!set_general_flag(&shared.config, RUN_IN_BACKGROUND, true).expect("same"));
-        assert_eq!(shared.store.revision().expect("revision"), revision);
 
         // Another section, then `general` again: only `general` matters.
         shared

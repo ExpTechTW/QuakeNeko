@@ -14,7 +14,7 @@ use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
     DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
     EventView, ExportFormat, FetchLimits, ManualClock, PickMethod, RowKind, RowSpec, RowState,
-    SavedEventsView, SourceConfig, TimeWindow, ViewportSpec, decode_frame,
+    SavedEventsView, TimeWindow, ViewportSpec, decode_frame,
 };
 
 use common::{HttpReply, MockHttp, MockSeedlink, fixture, sl_packets, warm_gf_store};
@@ -331,13 +331,13 @@ fn autopick_waits_for_the_archive_instead_of_failing() {
     let clock = Arc::new(ManualClock::new(10_000.0));
     let eng = Engine::spawn(test_config(), clock as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "mock".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: vec![channel.clone()],
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
+        vec![channel.clone()],
+    )))
     .unwrap();
     // Ends well before `now`. An empty reply inside `empty_near_secs` of the
     // clock is reported as still loading, so this window has to be older.
@@ -518,13 +518,13 @@ fn autopick_waits_for_every_archive_chunk_of_the_scope() {
     let clock = Arc::new(ManualClock::new(now));
     let eng = Engine::spawn(test_config(), clock as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "fixture".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "fixture",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     // The wave rows are the verticals; the engine adds the horizontals.
     let verticals: Vec<Nslc> = channels
@@ -717,13 +717,13 @@ fn the_loading_count_never_goes_back_when_near_now_gaps_are_rechecked() {
     };
     let eng = Engine::spawn(config, Arc::clone(&clock) as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "fixture".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "fixture",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     eng.send(EngineCommand::AutoPick {
         method: PickMethod::StaLta,
@@ -794,13 +794,13 @@ fn a_live_scope_does_not_wait_for_a_channel_without_data() {
     let clock = Arc::new(ManualClock::new(now));
     let eng = Engine::spawn(test_config(), clock as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "fixture".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
+    eng.send(common::connect(common::seedlink_source(
+        "fixture",
+        &seedlink.addr,
+        &http.url,
+        false,
         streams,
-    }))
+    )))
     .unwrap();
     wait_for_live_fixture(&eng, &traces);
     let mut picked = channels.clone();
@@ -887,13 +887,13 @@ fn a_live_scope_does_not_wait_for_the_latency_tail_with_a_running_clock() {
     let clock = Arc::new(RunningClock::new(nov8(54, 30.0)));
     let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "fixture".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "fixture",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     wait_for_live_fixture(&eng, &traces);
     // Every packet is in; from here on the clock runs, as it does in the app.
@@ -956,13 +956,13 @@ fn autopick_waits_for_stations_while_discovery_runs() {
     let clock = Arc::new(ManualClock::new(nov8(54, 30.0)));
     let eng = Engine::spawn(config, clock as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "fixture".into(),
-        seedlink,
-        fdsn: http.url.clone(),
-        discover_taiwan: true,
-        streams: Vec::new(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "fixture",
+        &seedlink,
+        &http.url,
+        true,
+        Vec::new(),
+    )))
     .unwrap();
     eng.send(EngineCommand::AutoPick {
         method: PickMethod::StaLta,
@@ -1005,13 +1005,13 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
     let clock = Arc::new(ManualClock::new(2_000.0));
     let eng = Engine::spawn(test_config(), clock as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "mock".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut stations = 0usize;
@@ -1119,13 +1119,13 @@ fn event_20261108_1350_through_engine_commands() {
     let clock = Arc::new(ManualClock::new(nov8(54, 30.0)));
     let eng = Engine::spawn(test_config(), clock as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "fixture".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "fixture",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     eng.send(EngineCommand::AutoPick {
         method: PickMethod::PhaseNet,
@@ -1330,13 +1330,13 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
         Arc::clone(&clock) as Arc<dyn EngineClock>,
     );
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "mock".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut got = 0usize;
@@ -1731,13 +1731,13 @@ fn auto_pick_scopes_every_component_and_keeps_manual_picks() {
     let clock = Arc::new(ManualClock::new(10_000.0));
     let eng = Engine::spawn(test_config(), clock as Arc<dyn EngineClock>);
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "mock".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
         streams,
-    }))
+    )))
     .unwrap();
     let sslb = Nslc::new("TW", "SSLB", "", "BHZ");
     eng.send(EngineCommand::PlacePick {
@@ -2112,13 +2112,13 @@ fn heads_bench(step_delay: Duration) -> HeadsBench {
         clock as Arc<dyn EngineClock>,
     );
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "fixture".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "fixture",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     let verticals = channels
         .iter()
@@ -2502,13 +2502,13 @@ impl TwoQuakes {
         )));
         let eng = Engine::spawn(test_config(), clock as Arc<dyn EngineClock>);
         let events = eng.events();
-        eng.send(EngineCommand::Connect(SourceConfig {
-            name: "fixture".into(),
-            seedlink: seedlink.addr.clone(),
-            fdsn: http.url.clone(),
-            discover_taiwan: false,
-            streams: channels.clone(),
-        }))
+        eng.send(common::connect(common::seedlink_source(
+            "fixture",
+            &seedlink.addr,
+            &http.url,
+            false,
+            channels.clone(),
+        )))
         .unwrap();
         let verticals = channels
             .iter()
@@ -2747,13 +2747,13 @@ fn a_catalogue_event_takes_the_auto_picks_of_its_earthquake() {
         clock as Arc<dyn EngineClock>,
     );
     let events = eng.events();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "fixture".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "fixture",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let (mut catalogued, mut stations_known) = (false, false);

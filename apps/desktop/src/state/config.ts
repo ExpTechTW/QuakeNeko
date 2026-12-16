@@ -19,6 +19,7 @@ import type {
 } from "@/engine/sources.ts"
 import type { SpectroDbRange } from "@/wave/spectro.ts"
 import type { NoticeHub } from "./hub.ts"
+import { readLegacyLook } from "./legacy/storage.ts"
 import type { KeyValueStore } from "./workspace.ts"
 
 /** The `status` notice: the live engine's overall connection state. */
@@ -155,42 +156,6 @@ function oneOf<T extends string>(
   fallback: T
 ): T {
   return choices.includes(value as T) ? (value as T) : fallback
-}
-
-/**
- * Where the providers kept the look before the store (docs/STATE.md P18):
- * read by `legacy/general.section.ts` for the import, and here for the
- * first frame until the store's `general` is cached. Goes with the legacy
- * folder (P21).
- */
-export const LEGACY_LOOK_KEYS = {
-  theme: "theme",
-  locale: "locale",
-  timezone: "timezone",
-} as const
-
-/**
- * The look as the old keys hold it, each falling back to the store's
- * default on its own: what the legacy import of `general` will store.
- */
-export function readLegacyLook(storage: KeyValueStore | null): BootGeneral {
-  const read = (key: string): string | null => {
-    try {
-      return storage?.getItem(key) ?? null
-    } catch {
-      return null
-    }
-  }
-  const fallback = defaultConfigView().general
-  return {
-    locale: oneOf(read(LEGACY_LOOK_KEYS.locale), LOCALES, fallback.locale),
-    timezone: oneOf(
-      read(LEGACY_LOOK_KEYS.timezone),
-      TIMEZONES,
-      fallback.timezone
-    ),
-    theme: oneOf(read(LEGACY_LOOK_KEYS.theme), THEMES, fallback.theme),
-  }
 }
 
 /**

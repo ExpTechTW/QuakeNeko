@@ -1,6 +1,6 @@
 //! Commands that forward to an engine. Views and events go to the caller's
-//! engine; sources and NTP go to the live one (see [`ShellHub`]). The
-//! monitor's command is in [`super::monitor`].
+//! engine (see [`ShellHub`]). Sources and the NTP server are settings, in
+//! [`super::config`]; the monitor's command is in [`super::monitor`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,25 +70,6 @@ pub(crate) fn remove_viewport(
 }
 
 #[tauri::command]
-pub(crate) fn connect_sources(
-    window: tauri::Window,
-    hub: tauri::State<'_, Arc<ShellHub>>,
-    sources: Vec<DataSourceConfig>,
-    refresh: Option<bool>,
-) -> Result<(), String> {
-    hub.connect_sources(window.label(), sources, refresh.unwrap_or(false))
-}
-
-#[tauri::command]
-pub(crate) fn refresh_source_fdsn(
-    window: tauri::Window,
-    hub: tauri::State<'_, Arc<ShellHub>>,
-    id: String,
-) -> Result<(), String> {
-    hub.refresh_source_fdsn(window.label(), id)
-}
-
-#[tauri::command]
 pub(crate) fn search_available_streams(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
@@ -135,23 +116,6 @@ pub(crate) async fn test_source(source: DataSourceConfig) -> Result<SourceTestRe
     })
     .await
     .map_err(|err| err.to_string())
-}
-
-#[tauri::command]
-pub(crate) fn set_ntp_server(
-    window: tauri::Window,
-    hub: tauri::State<'_, Arc<ShellHub>>,
-    host: String,
-) -> Result<(), String> {
-    hub.set_ntp_server(window.label(), &host)
-}
-
-#[tauri::command]
-pub(crate) fn disconnect(
-    window: tauri::Window,
-    hub: tauri::State<'_, Arc<ShellHub>>,
-) -> Result<(), String> {
-    hub.disconnect(window.label())
 }
 
 #[tauri::command]

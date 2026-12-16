@@ -193,6 +193,27 @@ fn defaults_fixture_equals_the_default_impls() {
     assert_eq!(not_default, ["window"]);
 }
 
+/// An import into an in-memory store is lost at exit, so the page deletes
+/// its old keys only when the view says the store is a file (docs/STATE.md
+/// C7).
+#[test]
+fn the_view_says_whether_the_store_is_on_disk() {
+    let memory = store().view().expect("view");
+    assert!(!memory.store_durable);
+    let json = serde_json::to_value(&memory).expect("json");
+    assert_eq!(json["store_durable"], json!(false));
+
+    let dir = std::env::temp_dir().join(format!("qn-engine-config-durable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let disk = ConfigStore::new(Store::open(dir.join("quakeneko.db")).expect("open"));
+    let view = disk.view().expect("view");
+    assert!(view.store_durable);
+    assert_eq!(view.legacy_pending, config::LEGACY_SECTIONS.to_vec());
+    drop(disk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn limits_monitor_equals_monitor_settings_validate() {
     let ok = |s: MonitorSettings| s.validate().is_ok();

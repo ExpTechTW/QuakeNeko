@@ -15,6 +15,7 @@ missing, or what time it is.
 ```
 crates/qn-core, qn-mseed, qn-net, qn-dsp, qn-magnitude,
        qn-velocity, qn-locate, qn-picker, qn-pipeline     existing, tested; reuse as they are
+crates/qn-store/         the settings store: one SQLite database, sections, archives
 crates/qn-engine/        NEW: the app core. No GUI or Tauri dependency.
 apps/desktop/            Vite + React + TypeScript + Tailwind + shadcn, built with Bun
 apps/desktop/src-tauri/  thin Tauri 2 shell: commands and event forwarding, no logic
@@ -43,6 +44,38 @@ it. `qn-engine` makes that impossible by construction:
   bounded concurrency. Failures back off and retry. Nothing is requested past now.
 - The scheduler reports per-channel state for the visible window, and the frontend
   draws exactly that: held, loading, no data, failed.
+
+## State: one owner per fact
+
+Every setting has one owner, in Rust; windows only mirror it (docs/STATE.md section 3).
+
+- **The store** (`crates/qn-store`): one SQLite database, `<app_data_dir>/quakeneko.db`,
+  in WAL mode. Settings are one JSON document per section (docs/SETTINGS_FORMAT.md
+  section 4); the instrument responses and the `INFO STREAMS` cache are tables in the same
+  file. One writer, a pool of readers, and a change feed after every commit. Old files
+  (`responses.db`, `window-state.json`, `app-prefs.json`) are migrated into it once and
+  renamed `*.migrated`.
+- **`SharedState`** (`qn_engine::shared`): built once at startup and handed to every
+  engine, live and manual. It holds the store, `ConfigStore` (typed, validated sections:
+  the only settings writer), the response store, the station registry, the 3-D table
+  registry, the live catalogue and the one NTP clock, which follows `time.ntp_server`.
+- **The shell hub** (`src-tauri/src/hub.rs`): one live engine and one engine per file
+  window. Settings, source, subscription and monitor commands from any window go to the
+  live engine or to `ConfigStore`; event and viewport commands stay with the window's own
+  engine. Each store change becomes a `config` (or `responses`) notice for every window.
+- **The page** (`apps/desktop/src/state`): one notice hub per webview (the only
+  `subscribeEvents` call), a config mirror read with `useSection`, and writes as
+  `config_command`. `localStorage` keeps only the `qn.boot.v1` first-paint cache; a guard
+  test enforces it. The keys of older builds are imported once by `src/state/legacy/`
+  and then deleted.
+- **Startup.** The live engine waits for the page's legacy import, or 15 s, before it
+  connects `sources`, joins the `subscriptions` pins and starts the `monitor`.
+- **Backup** (`backup_command`, Settings → 備份): `inventory` lists the sections; `export`
+  writes the chosen ones to a gzip JSON archive (docs/SETTINGS_FORMAT.md); `preview` reads
+  an archive and returns per-section diffs under a token held in the hub (one at a time,
+  10 min); `apply` imports the chosen sections in one transaction, validated again, and
+  the change notices update every window; `discard` drops the token (a repeat is not an
+  error). With no `path` the shell shows the native file dialog.
 
 ## Time
 

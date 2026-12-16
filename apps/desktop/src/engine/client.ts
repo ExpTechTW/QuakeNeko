@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core"
 
+import { civilFromDays } from "../event/format.ts"
 import type { KeyCombo } from "../state/keybindings.ts"
 import type { SpectroDbRange, SpectroPalette } from "../wave/spectro.ts"
 import type { Frame } from "./frame.ts"
@@ -731,6 +732,12 @@ export interface ConfigView {
   section_revisions: Partial<Record<SectionName, number>>
   /** Not imported from localStorage yet. */
   legacy_pending: SectionName[]
+  /**
+   * The store is a file on disk. False for an in-memory store (the check
+   * modes, or a `quakeneko.db` that failed to open): an import there is lost
+   * at exit, so the page keeps its old localStorage keys (docs/STATE.md C7).
+   */
+  store_durable: boolean
   /** Written by a newer build: shown with defaults, never written. */
   read_only_sections: SectionName[]
   general: GeneralSettings
@@ -1063,6 +1070,7 @@ export function defaultConfigView(): ConfigView {
     revision: 0,
     section_revisions: {},
     legacy_pending: [...LEGACY_SECTIONS],
+    store_durable: false,
     read_only_sections: [],
     general: {
       locale: "zh-TW",
@@ -1658,11 +1666,6 @@ export interface SavedEvent {
   located: boolean
 }
 
-export interface DrawReport {
-  rows: number
-  heldRows: number
-}
-
 /**
  * The only door to the engine. The page and the canvas talk to this,
  * never to Tauri directly.
@@ -1879,21 +1882,17 @@ export interface EngineClient {
   setViewport(spec: ViewportSpec): Promise<void>
   setHelicorder(spec: HelicorderSpec): Promise<void>
   removeViewport(id: string): Promise<void>
-  connectSources(sources: DataSourceConfig[], refresh?: boolean): Promise<void>
-  refreshSourceFdsn(id: string): Promise<void>
   searchAvailableStreams(query: string, limit?: number): Promise<string[]>
   listAvailableStations(): Promise<AvailableServerStation[]>
   subscribeChannels(nslcs: string[]): Promise<void>
   unsubscribeChannels(nslcs: string[]): Promise<void>
   testSource(source: DataSourceConfig): Promise<SourceTestResult>
-  disconnect(): Promise<void>
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void>
   subscribeEvents(handler: (event: EngineNotice) => void): Promise<void>
   event(cmd: EventCommand): Promise<void>
   frameDrawn(frame: Frame): Promise<void>
   engineInfo(): Promise<string>
   quit(): Promise<void>
-  setNtpServer(host: string): Promise<void>
   monitor(cmd: MonitorCommand): Promise<void>
   openAutoEventsDir(): Promise<void>
   openSavedEventsDir(): Promise<void>
@@ -1981,17 +1980,6 @@ export class TauriEngine implements EngineClient {
     return invoke("remove_viewport", { id })
   }
 
-  connectSources(
-    sources: DataSourceConfig[],
-    refresh = false
-  ): Promise<void> {
-    return invoke("connect_sources", { sources, refresh })
-  }
-
-  refreshSourceFdsn(id: string): Promise<void> {
-    return invoke("refresh_source_fdsn", { id })
-  }
-
   searchAvailableStreams(query: string, limit = 60): Promise<string[]> {
     return invoke("search_available_streams", { query, limit })
   }
@@ -2010,10 +1998,6 @@ export class TauriEngine implements EngineClient {
 
   testSource(source: DataSourceConfig): Promise<SourceTestResult> {
     return invoke("test_source", { source })
-  }
-
-  disconnect(): Promise<void> {
-    return invoke("disconnect")
   }
 
   async subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void> {
@@ -2047,10 +2031,6 @@ export class TauriEngine implements EngineClient {
 
   quit(): Promise<void> {
     return invoke("quit")
-  }
-
-  setNtpServer(host: string): Promise<void> {
-    return invoke("set_ntp_server", { host })
   }
 
   monitor(cmd: MonitorCommand): Promise<void> {
@@ -2246,7 +2226,6 @@ export class MockEngine implements EngineClient {
   readonly removed: string[] = []
   readonly drawn: Frame[] = []
   readonly events: EventCommand[] = []
-  readonly ntpServers: string[] = []
   /** The monitor commands the page sent, in order. */
   readonly monitorCommands: MonitorCommand[] = []
   /**
@@ -2280,7 +2259,7 @@ export class MockEngine implements EngineClient {
    * Otherwise they pin and unpin, as the live engine does.
    */
   manual = false
-  /** Refuse the next `set_ntp_server` and `set{time}`, as for an invalid host. */
+  /** Refuse `set{time}` while set, as for an invalid host. */
   rejectNtp = false
   /** True while the mock runs at least one source. */
   connected = false
@@ -2296,8 +2275,14 @@ export class MockEngine implements EngineClient {
   private responseEpochs: ResponseEpochEntry[] = []
   private responsesRevision = 0
   private lastResponseImport: ResponseImportStats | null = null
-  /** The in-memory settings store behind `config()`. */
-  private configView: ConfigView = defaultConfigView()
+  /**
+   * The in-memory settings store behind `config()`. It reports itself as a
+   * file on disk, as the app's store is, unless `setStoreDurable(false)`.
+   */
+  private configView: ConfigView = {
+    ...defaultConfigView(),
+    store_durable: true,
+  }
   private configWorkspace: Record<string, unknown> = {}
   /** The `window` section, which no view carries. */
   private configWindow: Record<string, unknown> = { windows: {} }
@@ -2964,6 +2949,16 @@ export class MockEngine implements EngineClient {
   }
 
   /**
+   * `false` stands in for an in-memory store (the check modes, or a
+   * `quakeneko.db` that failed to open): imports still work, and the page
+   * keeps its old localStorage keys (docs/STATE.md C7). Not a store change,
+   * so no notice.
+   */
+  setStoreDurable(durable: boolean): void {
+    this.configView = { ...this.configView, store_durable: durable }
+  }
+
+  /**
    * Sends the current view as a `config` notice, retained for later
    * subscribers, as the shell does for every window.
    */
@@ -3021,11 +3016,6 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
-  disconnect(): Promise<void> {
-    this.runSources([])
-    return Promise.resolve()
-  }
-
   frameDrawn(frame: Frame): Promise<void> {
     this.drawn.push(frame)
     return Promise.resolve()
@@ -3037,14 +3027,6 @@ export class MockEngine implements EngineClient {
 
   quit(): Promise<void> {
     this.quitRequested = true
-    return Promise.resolve()
-  }
-
-  setNtpServer(host: string): Promise<void> {
-    this.ntpServers.push(host)
-    if (this.rejectNtp) {
-      return Promise.reject(new Error("invalid ntp host"))
-    }
     return Promise.resolve()
   }
 
@@ -3349,19 +3331,6 @@ export class MockEngine implements EngineClient {
           )
         )
       : Promise.resolve()
-  }
-
-  connectSources(
-    sources: DataSourceConfig[],
-    _refresh = false
-  ): Promise<void> {
-    this.connectedSources.push(sources)
-    this.runSources(sources.filter((s) => s.enabled).map((s) => s.id))
-    return Promise.resolve()
-  }
-
-  refreshSourceFdsn(_id: string): Promise<void> {
-    return Promise.resolve()
   }
 
   searchAvailableStreams(_query: string, _limit = 60): Promise<string[]> {
@@ -4026,19 +3995,6 @@ export class MockEngine implements EngineClient {
   }
 }
 
-/**
- * A running stage's progress as the engine reports it. `rows` is always
- * present: empty for stages that do not read stations one by one.
- */
-export function progressView(
-  stage: string,
-  done: number,
-  total: number,
-  rows: ProgressRow[] = []
-): ProgressView {
-  return { stage, done, total, rows }
-}
-
 /** A new, empty event as the engine reports it. `extra` overrides fields. */
 export function emptyEventView(extra: Partial<EventView> = {}): EventView {
   return {
@@ -4467,22 +4423,7 @@ function utcStamp(epoch: number): string {
   const secs = Math.floor(epoch)
   const days = Math.floor(secs / 86_400)
   const rem = secs - days * 86_400
-  // Civil date from days since 1970-01-01 (proleptic Gregorian).
-  const z = days + 719_468
-  const era = Math.floor(z / 146_097)
-  const doe = z - era * 146_097
-  const yoe = Math.floor(
-    (doe -
-      Math.floor(doe / 1460) +
-      Math.floor(doe / 36_524) -
-      Math.floor(doe / 146_096)) /
-      365
-  )
-  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100))
-  const mp = Math.floor((5 * doy + 2) / 153)
-  const day = doy - Math.floor((153 * mp + 2) / 5) + 1
-  const month = mp < 10 ? mp + 3 : mp - 9
-  const year = yoe + era * 400 + (month <= 2 ? 1 : 0)
+  const { y: year, m: month, d: day } = civilFromDays(days)
   const two = (value: number) => String(value).padStart(2, "0")
   return (
     `${String(year).padStart(4, "0")}${two(month)}${two(day)}T` +

@@ -5,10 +5,12 @@ import {
   defaultConfigView,
   MockEngine,
 } from "@/engine/client.ts"
-import { SOURCES_STORAGE_KEY } from "@/engine/sources.ts"
 import type { KeyValueStore } from "../workspace.ts"
 import { LEGACY_SECTIONS, legacyImportOf } from "./index.ts"
-import section, { legacySources } from "./sources.section.ts"
+import section, {
+  legacySources,
+  SOURCES_STORAGE_KEY,
+} from "./sources.section.ts"
 
 function storageWith(text: string | null): KeyValueStore {
   return {

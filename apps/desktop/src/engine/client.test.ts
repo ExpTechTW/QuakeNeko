@@ -10,7 +10,6 @@ import {
   defaultConfigView,
   emptyEventView,
   MockEngine,
-  progressView,
   taiwanBhzRows,
   withCurrentEvent,
   type BackupReply,
@@ -56,9 +55,9 @@ it("replays frames and remembers the viewport", async () => {
   const frame = decodeFrame(bytes)
   await engine.frameDrawn(frame)
   expect(engine.drawn).toHaveLength(1)
-  await engine.connectSources([...BUILTIN_SOURCES])
+  await engine.config({ type: "sources_apply" })
   expect(engine.connected).toBe(true)
-  await engine.disconnect()
+  await engine.config({ type: "sources_disconnect_all" })
   expect(engine.connected).toBe(false)
   await engine.removeViewport("main")
   expect(engine.viewports.has("main")).toBe(false)
@@ -193,7 +192,7 @@ it("publishes job progress for the page to draw", async () => {
   ]
   const event = blankEvent({
     pending: "picking",
-    progress: progressView("picking", 2, 8, rows),
+    progress: { stage: "picking", done: 2, total: 8, rows },
   })
   engine.pushEvent({ type: "event", event })
   expect(seen.at(-1)?.progress).toEqual({
@@ -203,12 +202,6 @@ it("publishes job progress for the page to draw", async () => {
     rows,
   })
   expect(seen.at(-1)?.pending).toBe("picking")
-  expect(progressView("locating", 0, 0)).toEqual({
-    stage: "locating",
-    done: 0,
-    total: 0,
-    rows: [],
-  })
 })
 
 function blankEvent(extra: Partial<EventView>): EventView {
@@ -876,8 +869,14 @@ function settingsFixture(): Record<
 it("MockEngine starts from the settings store's defaults", async () => {
   const sections = settingsFixture()
   const data = (name: string) => sections[name]?.data
-  const view = await new MockEngine().config({ type: "get" })
-  expect(view).toEqual(defaultConfigView())
+  const engine = new MockEngine()
+  const view = await engine.config({ type: "get" })
+  // A store on disk, as the app's; `setStoreDurable(false)` stands in for
+  // an in-memory one.
+  expect(view).toEqual({ ...defaultConfigView(), store_durable: true })
+  expect(defaultConfigView().store_durable).toBe(false)
+  engine.setStoreDurable(false)
+  expect((await engine.config({ type: "get" })).store_durable).toBe(false)
   expect(view.revision).toBe(0)
   expect(view.workspace).toBeUndefined()
   expect(view.legacy_pending).toHaveLength(12)

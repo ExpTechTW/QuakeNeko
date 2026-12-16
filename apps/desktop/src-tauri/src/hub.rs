@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use qn_engine::backup::{BackupCommand, BackupReply, BackupTokens};
-use qn_engine::{DataSourceConfig, EngineCommand, HistorySourceRequest, SharedState};
+use qn_engine::{EngineCommand, HistorySourceRequest, SharedState};
 
 use crate::commands::backup::Dialogs;
 use crate::intents::{EventCommand, MonitorCommand};
@@ -157,33 +157,13 @@ impl ShellHub {
     }
 
     /// The live shell, for a command from window `caller` that changes
-    /// app-wide state: sources, the auto monitor, the NTP server. These reach
-    /// the live engine whichever window sends them (STATE.md D1-D3); a manual
-    /// window's engine is offline. `caller` must still be a known window.
+    /// app-wide state: the auto monitor. It reaches the live engine whichever
+    /// window sends it (STATE.md D1-D3); a manual window's engine is offline.
+    /// `caller` must still be a known window. Sources and the NTP server are
+    /// settings, which `config_command` sends to the live engine.
     fn live_for(&self, caller: &str) -> Result<Arc<Shell>, String> {
         let _ = self.shell_for(caller)?;
         Ok(self.live())
-    }
-
-    pub(crate) fn connect_sources(
-        &self,
-        caller: &str,
-        sources: Vec<DataSourceConfig>,
-        refresh: bool,
-    ) -> Result<(), String> {
-        self.live_for(caller)?.connect_sources(sources, refresh)
-    }
-
-    pub(crate) fn refresh_source_fdsn(&self, caller: &str, id: String) -> Result<(), String> {
-        self.live_for(caller)?.refresh_source_fdsn(id)
-    }
-
-    pub(crate) fn disconnect(&self, caller: &str) -> Result<(), String> {
-        self.live_for(caller)?.disconnect()
-    }
-
-    pub(crate) fn set_ntp_server(&self, caller: &str, host: &str) -> Result<(), String> {
-        self.live_for(caller)?.set_ntp_server(host)
     }
 
     /// The monitor's settings are validated and stored before the live
@@ -315,9 +295,9 @@ mod tests {
     use qn_core::Nslc;
     use qn_engine::config::ViewPart;
     use qn_engine::{
-        ClockSpec, ConfigCommand, ConfigStore, LegacySection, LinkPhase, MonitorSettings, Store,
+        ClockSpec, ConfigCommand, ConfigStore, DataSourceConfig, LegacySection, LinkPhase,
+        MonitorSettings, Store,
     };
-    use qn_net::NetClock;
     use serde_json::{Value, json};
     use std::sync::mpsc;
 
@@ -397,40 +377,22 @@ mod tests {
             .map_or(Value::Null, |notice| notice["monitor"][field].clone())
     }
 
+    /// The monitor's commands from a manual window reach the live engine
+    /// (D2). The source and NTP commands are settings now, and their own
+    /// tests send them from a manual window too
+    /// (`source_commands_from_any_window_reach_the_live_engine`,
+    /// `set_time_from_a_file_window_changes_the_shared_clock`).
     #[test]
-    fn file_windows_send_source_monitor_and_ntp_commands_to_the_live_shell() {
-        let first = NtpProbe::spawn();
-        let second = NtpProbe::spawn();
-        let handle = NetClock::spawn(first.addr.clone(), Duration::from_secs(3_600));
-        let clock = Arc::clone(&handle.clock);
-        let live = Arc::new(shell_with(Mode::Normal, Some(handle)));
+    fn file_windows_send_monitor_commands_to_the_live_shell() {
+        let live = Arc::new(shell_with(Mode::Normal, None));
         spawn_forwarder(&live);
         let hub = ShellHub::new(live, None, None);
         let (from, manual) = hub.create_manual_shell().expect("manual starts");
         assert_eq!(from, "manual-1");
 
-        let (fdsn, station_queries) = fdsn_stub();
-        let mut streams: Vec<Nslc> = ["TW.P1T..HHZ", "TW.P1T..HHN", "TW.P1T..HHE"]
-            .iter()
-            .map(|code| Nslc::parse(code).expect("channel code"))
-            .collect();
-        streams.sort();
-        let source: DataSourceConfig = serde_json::from_value(json!({
-            "id": "p1",
-            "name": "P1 local",
-            "protocol": "seedlink",
-            "endpoint": format!("127.0.0.1:{}", closed_port()),
-            "fdsn": fdsn,
-            "streams": streams,
-        }))
-        .expect("source config");
-
-        // Sources → Apply.
-        hub.connect_sources(&from, vec![source], false)
-            .expect("connect_sources");
+        counted_source(&hub);
         let now = hub.live().engine.inspect().expect("live inspect");
         assert_eq!(now.source, "P1 local");
-        assert_eq!(now.subscribed, streams);
 
         // Monitor settings: excluding TW.P1T empties the live monitor.
         wait_for("the live monitor to count TW.P1T", || {
@@ -465,30 +427,6 @@ mod tests {
         };
         assert!(hub.monitor_command(&from, replay).is_err());
 
-        // Refreshing a source's FDSN metadata queries the live source again.
-        wait_for("the live source's station query", || {
-            station_queries.load(Ordering::SeqCst) >= 1
-        });
-        let before = station_queries.load(Ordering::SeqCst);
-        hub.refresh_source_fdsn(&from, "p1".into())
-            .expect("refresh_source_fdsn");
-        wait_for("the refreshed station query", || {
-            station_queries.load(Ordering::SeqCst) > before
-        });
-
-        // NTP: the live clock switches, and the manual shell reads that clock.
-        hub.set_ntp_server(&from, &second.addr)
-            .expect("set_ntp_server");
-        assert_eq!(clock.status().server, second.addr);
-        assert_eq!(ntp_json(&manual)["server"], json!(second.addr));
-
-        // Disconnect.
-        hub.disconnect(&from).expect("disconnect");
-        let now = hub.live().engine.inspect().expect("live inspect");
-        assert_eq!(now.source, "");
-        assert_eq!(now.phase, LinkPhase::Disconnected);
-        assert!(now.subscribed.is_empty());
-
         // None of it reached the manual engine.
         let untouched = manual.engine.inspect().expect("manual inspect");
         assert_eq!(untouched.source, "");
@@ -518,8 +456,9 @@ mod tests {
             "streams": streams,
         }))
         .expect("source config");
-        hub.connect_sources("main", vec![source], false)
-            .expect("connect_sources");
+        hub.live
+            .send(EngineCommand::ConnectSources(vec![source]))
+            .expect("connect the source");
     }
 
     #[test]
@@ -894,9 +833,15 @@ mod tests {
         assert_eq!(ntp_json(&manual), ntp_json(&hub.live));
 
         // D3, display: a server set from the manual window shows in both.
-        hub.set_ntp_server(&from, &second.addr)
-            .expect("set_ntp_server");
-        assert_eq!(ntp_json(&manual)["server"], json!(second.addr));
+        run(
+            &hub.live,
+            &from,
+            set("time", json!({"ntp_server": second.addr})),
+        )
+        .expect("set time");
+        wait_for("the shared clock to switch", || {
+            ntp_json(&manual)["server"] == json!(second.addr)
+        });
         assert_eq!(ntp_json(&hub.live)["server"], json!(second.addr));
 
         // Closing the manual window leaves the clock running; quitting stops it.

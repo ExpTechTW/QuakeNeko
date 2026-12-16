@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use qn_core::{Nslc, Phase};
 use qn_engine::{
     CatalogView, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
-    EventView, FetchLimits, ManualClock, SourceConfig,
+    EventView, FetchLimits, ManualClock,
 };
 
 use common::{Handler, HttpReply, MockHttp, MockSeedlink, warm_gf_store};
@@ -576,13 +576,13 @@ fn a_catalogue_event_scopes_the_ten_nearest_streamed_stations() {
     });
     assert!(empty.scope.as_ref().unwrap().channels.is_empty());
     run.eng
-        .send(EngineCommand::Connect(SourceConfig {
-            name: "mock".into(),
-            seedlink: seedlink.addr.clone(),
-            fdsn: run.http.url.clone(),
-            discover_taiwan: false,
+        .send(common::connect(common::seedlink_source(
+            "mock",
+            &seedlink.addr,
+            &run.http.url,
+            false,
             streams,
-        }))
+        )))
         .unwrap();
     let filled = wait_event(&run.events, Duration::from_secs(10), |view| {
         view.scope
@@ -692,13 +692,13 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
         .into_iter()
         .map(|sta| Nslc::new("TW", sta, "", "BHZ"))
         .collect();
-    eng.send(EngineCommand::Connect(SourceConfig {
-        name: "mock".into(),
-        seedlink: seedlink.addr.clone(),
-        fdsn: http.url.clone(),
-        discover_taiwan: false,
-        streams: channels.clone(),
-    }))
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
     .unwrap();
     let deadline = Instant::now() + patience;
     let (mut catalog_ready, mut station_count) = (false, 0);
