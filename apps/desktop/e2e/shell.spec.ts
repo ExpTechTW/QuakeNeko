@@ -10,6 +10,7 @@ import {
 } from "../src/engine/client.ts"
 import {
   assertShellLayout,
+  blockExternal,
   commands,
   commandTypes,
   DEFAULT_ROWS,
@@ -340,12 +341,164 @@ for (const size of SIZES) {
   }
 }
 
-test("the top bar holds the source, the manual-window button, the log and ⚙, and no mode switch", async ({
+/** The review hand-off the desk layout tests open with. */
+const DESK_EVENT = {
+  kind: "auto",
+  id: "qn-a",
+  time: FIXTURE_NOW - 1800,
+  stations: ["TW.NACB", "TW.SSLB"],
+}
+
+/** Stations of the desk's data, with coordinates, for 頻道's distance sort. */
+const DESK_STATIONS: Station[] = [
+  ["TATO", 24.975, 121.497, "IU"],
+  ["SSLB", 23.88, 121.53, "TW"],
+  ["NACB", 24.08, 121.6, "TW"],
+].map(([sta, lat, lon, net]) => ({
+  id: { net: String(net), sta: String(sta) },
+  name: String(sta),
+  lat: Number(lat),
+  lon: Number(lon),
+  channels: ["BHZ", "BHN", "BHE"].map((cha) => ({ loc: "", cha })),
+}))
+
+for (const size of SIZES) {
+  for (const theme of THEMES) {
+    test(`the live top bar fits ${size.width} ${theme}`, async ({ page }) => {
+      await openShell(page, { ...size, theme, locale: "zh-TW" })
+      const header = page.locator("header")
+      await expect(header.locator("[data-role-chip=live]")).toHaveText("即時")
+      await expect(header.locator("[data-open-manual-window]")).toHaveText(
+        "開啟審閱台"
+      )
+      await assertShellLayout(page)
+    })
+
+    test(`the review desk's shell fits ${size.width} ${theme}`, async ({
+      page,
+    }) => {
+      mkdirSync(shots, { recursive: true })
+      await blockExternal(page)
+      await page.addInitScript((event) => {
+        ;(
+          window as unknown as { __QN_WINDOW_PARAMS__: unknown }
+        ).__QN_WINDOW_PARAMS__ = {
+          mode: "manual",
+          tab: "history",
+          event,
+          label: "manual-1",
+        }
+      }, DESK_EVENT)
+      await page.setViewportSize(size)
+      await page.goto(`/harness.html?mode=manual&theme=${theme}&locale=zh-TW`)
+      await expect(page.locator("[data-history-fetch]")).toBeVisible({
+        timeout: 15_000,
+      })
+      const t0 = DESK_EVENT.time - 30
+      const t1 = DESK_EVENT.time + 150
+      // The scope fetch, as the engine reports it.
+      await pushNotice(page, {
+        type: "history",
+        history: {
+          state: "loading",
+          t0,
+          t1,
+          channels: [],
+          traces: 0,
+          error: null,
+          progress: {
+            stage: "waveforms",
+            done: 5,
+            total: 8,
+            elapsed_s: 3,
+            eta_s: 2,
+          },
+        },
+      })
+      const chip = page.locator("header [data-scope-chip]")
+      await expect(chip.locator("[data-scope-status]")).toHaveText("撈取中 63%")
+      // Both side panels open on the hand-off; the left one on 資料.
+      await expect(page.locator("[data-left-panel]")).toHaveAttribute(
+        "data-panel-collapsed",
+        "false"
+      )
+      await expect(page.locator("[data-event-panel]")).toHaveAttribute(
+        "data-panel-collapsed",
+        "false"
+      )
+      await expect(page.locator("[data-panel=data]")).toBeVisible()
+      await assertShellLayout(page)
+      await page.screenshot({
+        path: `${shots}/desk-${size.width}-${theme}-data.png`,
+      })
+
+      await pushStations(page, DESK_STATIONS)
+      await pushNotice(page, {
+        type: "history",
+        history: {
+          state: "ready",
+          t0,
+          t1,
+          channels: DESK_STATIONS.flatMap((st) =>
+            st.channels.map((ch) => ({ ...st.id, loc: ch.loc, cha: ch.cha }))
+          ),
+          traces: 9,
+          error: null,
+        },
+      })
+      await pushEvent(page, {
+        auto_id: "qn-a",
+        dirty: true,
+        picks: [pick("TW.NACB..BHZ", "P", DESK_EVENT.time + 5)],
+        origin: origin({ time: DESK_EVENT.time, lat: 24.0, lon: 121.6 }),
+        magnitudes: [
+          { mag_type: "ML", value: 3.4, uncertainty: 0.2, n_used: 3 },
+        ],
+      })
+      await expect(page.locator("header [data-role-chip=review]")).toHaveText(
+        "審閱 #1 ML 3.4 ● 未儲存"
+      )
+      await expect(chip).toHaveAttribute("data-scope-state", "ready")
+      // The located event shows on the map (App.tsx's EventEffects); the
+      // panels stay open.
+      await expect(page.locator("[data-left-panel]")).toHaveAttribute(
+        "data-panel-collapsed",
+        "false"
+      )
+      await expect(page.locator("[data-event-panel]")).toHaveAttribute(
+        "data-panel-collapsed",
+        "false"
+      )
+      await assertShellLayout(page)
+
+      // 頻道, nearest the epicentre first, each with its distance.
+      await page.locator("[data-left-panel] [data-tab=channels]").click()
+      const list = page.locator("[data-station-sort=distance] [data-station]")
+      await expect(list).toHaveCount(3)
+      expect(
+        await list.evaluateAll((nodes) =>
+          nodes.map((node) => node.getAttribute("data-station"))
+        )
+      ).toEqual(["TW.NACB", "TW.SSLB", "IU.TATO"])
+      await expect(list.first().locator("[data-station-distance]")).toHaveText(
+        "9 km"
+      )
+      await assertShellLayout(page)
+      await page.screenshot({
+        path: `${shots}/desk-${size.width}-${theme}-channels.png`,
+      })
+    })
+  }
+}
+
+test("the top bar holds the role chip, the source, the review-desk button, the log and ⚙, and no mode switch", async ({
   page,
 }) => {
   await openShell(page, { locale: "zh-TW" })
   const header = page.locator("header")
   await expect(header).toContainText("QuakeNeko")
+  // The role chip says which window this is (phase 7b).
+  await expect(header.locator("[data-role-chip=live]")).toHaveText("即時")
   // DESIGN.md sizes: top bar 36 px, status bar 22 px, pane toolbars 30 px.
   // The wave toolbar is at least 30 px: it wraps onto a second line when
   // the centre column is narrow (min-h-[30px] flex-wrap since 79ac7c9).
@@ -358,9 +511,14 @@ test("the top bar holds the source, the manual-window button, the log and ⚙, a
   ).toBeGreaterThanOrEqual(30)
   await expect(page.locator("[data-source]")).toHaveText("EarthScope")
   await expect(page.locator("[data-source-state]")).toHaveText("已連線")
-  await expect(header.locator("[data-open-manual-window]")).toHaveText(
-    "手動模式"
-  )
+  // A secondary 開啟審閱台, no longer the solid primary 手動模式: the main
+  // way into the review desk is the event row.
+  const openDesk = header.locator("[data-open-manual-window]")
+  await expect(openDesk).toHaveText("開啟審閱台")
+  await expect(openDesk).not.toHaveAttribute("data-primary")
+  expect(
+    await openDesk.evaluate((node) => getComputedStyle(node).backgroundColor)
+  ).toBe("rgba(0, 0, 0, 0)")
   // The time field (⌘G) is in both windows (phase 7a), and ? opens the
   // shortcuts in Settings: no ⌨ button (79ac7c9).
   await expect(header.locator("[data-time-field]")).toHaveAttribute(

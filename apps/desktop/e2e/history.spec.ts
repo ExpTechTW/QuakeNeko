@@ -211,6 +211,74 @@ const STATION = (sta: string, lat: number) => ({
   channels: [{ loc: "", cha: "BHZ" }],
 })
 
+test("a history query takes at most three actions from opening the review desk", async ({
+  page,
+}) => {
+  // A first session: no station chosen yet; the list picker.
+  await blockExternal(page)
+  await seedStore(page, {
+    config: [
+      {
+        type: "set",
+        section: "stations",
+        patch: { history_selection: [], picker_mode: "list" },
+      },
+    ],
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto("/harness.html?mode=manual&locale=zh-TW&theme=dark")
+  // The desk opens on 資料, with the query in it.
+  await expect(
+    page.locator("[data-left-panel] [data-tab=data]")
+  ).toHaveAttribute("aria-selected", "true", { timeout: 15_000 })
+  await expect(page.locator("[data-history-fetch]")).toBeDisabled()
+  // The archive has NACB in the window (the mock finds none by itself).
+  await page.evaluate(
+    (station) => {
+      const engine = window.__QN_ENGINE as MockEngine
+      const probe = engine.probeHistoryRegion.bind(engine)
+      engine.probeHistoryRegion = async (params) =>
+        (await probe(params)).map((catalog) =>
+          catalog.id === "earthscope-tw-fdsn"
+            ? { ...catalog, stations: [station] }
+            : catalog
+        )
+    },
+    STATION("NACB", 24.08)
+  )
+
+  let actions = 0
+  const act = async (step: () => Promise<void>) => {
+    actions += 1
+    await step()
+  }
+  // 1. 選擇測站; 2. NACB; 3. 撈取歷史 (the last quarter hour, as it opens).
+  await act(() => page.locator("[data-history-stations-trigger]").click())
+  const item = page.locator(
+    '[data-history-stations-popover] [data-history-station-item="earthscope-tw-fdsn|TW.NACB"] input'
+  )
+  await act(() => item.check())
+  await expect(page.locator("[data-history-stations-trigger]")).toHaveText(
+    "測站 · 1 站"
+  )
+  await act(() => page.locator("[data-history-fetch]").click())
+  expect(actions).toBeLessThanOrEqual(3)
+
+  const fetches = await page.evaluate(
+    () => (window.__QN_ENGINE as MockEngine).historyFetches
+  )
+  expect(fetches).toHaveLength(1)
+  expect(fetches[0]?.targets).toEqual([
+    { source_id: "earthscope-tw-fdsn", channels: ["TW.NACB..BHZ"] },
+  ])
+  // The top bar's scope chip names the query.
+  const chip = page.locator("header [data-scope-chip]")
+  await expect(chip).toHaveAttribute("data-scope-kind", "query")
+  await expect(chip.locator("[data-scope-label]")).toContainText(
+    "歷史查詢 · 1 站 · "
+  )
+})
+
 test("the station selection and picker mode are the engine's, for every manual window", async ({
   page,
 }) => {

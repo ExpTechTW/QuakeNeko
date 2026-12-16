@@ -325,7 +325,7 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                 {t("mode.manual_empty_title")}
               </p>
               <p className="max-w-md text-[11px] text-muted-foreground">
-                {t("mode.manual_empty_hint")}
+                {t("review.shell.empty_hint")}
               </p>
               {history?.state === "error" && history.error ? (
                 <p className="max-w-md text-[11px] text-danger">
@@ -344,9 +344,14 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                   variant="default"
                   className="h-7 gap-1.5 px-3 text-[12px]"
                   onClick={() => {
-                    void engine.pickMseedFiles(false).catch((error: unknown) => {
-                      reportToEngine("error", `pickMseedFiles: ${String(error)}`)
-                    })
+                    void engine
+                      .pickMseedFiles(false)
+                      .catch((error: unknown) => {
+                        reportToEngine(
+                          "error",
+                          `pickMseedFiles: ${String(error)}`
+                        )
+                      })
                   }}
                 >
                   <FileUpIcon className="size-3.5" />
@@ -407,7 +412,9 @@ function MultiEventStrip({ event }: { event: EventView }) {
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
         {rows.map((row) => {
           const timeText =
-            row.time === null ? "—" : localStamp(row.time, offsetSeconds).slice(11)
+            row.time === null
+              ? "—"
+              : localStamp(row.time, offsetSeconds).slice(11)
           const magnitude =
             event.events.find((item) => item.id === row.id)?.magnitude ?? null
           const magnitudeText = magnitudeLabel(

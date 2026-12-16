@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useSyncExternalStore } from "react"
 
 import type { EngineClient, EventView, ReviewRef } from "@/engine/client.ts"
 import { stationKey } from "@/engine/nslc.ts"
@@ -269,22 +269,234 @@ export interface ReviewRequest {
 }
 
 /**
- * The event this review desk was last asked to review and not yet loaded:
- * the one it opened with (`initial`, from its init params), then each one
- * the shell hands over (a `review` notice). `done(seq)` marks a request
- * loaded, so a History query bar mounted later does not load it again.
+ * What a review desk loaded, for its data scope chip: a handed-off event's
+ * scope (`kind` and `id` from its reference), a history query, or files.
+ * `stations` is how many stations the fetch asked for.
  */
-export function useReviewRequest(
+export type DeskScope =
+  | {
+      kind: ReviewRef["kind"]
+      id: string
+      t0: number
+      t1: number
+      stations: number
+    }
+  | { kind: "query"; t0: number; t1: number; stations: number }
+  | { kind: "file" }
+
+/** The 資料 tab's sources: the history query or file import. */
+export type DeskSource = "history" | "file"
+
+/** What the review desk opened with (`open_manual_window`'s init params). */
+export interface DeskParams {
+  source: DeskSource
+  /** The range to fetch at once (`t0`, `t1`), or null. */
+  range: { t0: number; t1: number } | null
+  /** The event handed over (`event`), or null. */
+  event: ReviewRef | null
+  /** The window's label (`manual-N`), or null when unknown. */
+  label: string | null
+}
+
+/**
+ * The review desk's own state, which its top bar (the scope chip), its 資料
+ * tab and the hand-off share. It outlives the 資料 tab, which mounts only
+ * while it shows, so a hand-off or a catalogue row's time that comes while
+ * the tab is folded or on 測站 waits here, and nothing loads twice when it
+ * mounts again.
+ */
+export interface DeskState {
+  source: DeskSource
+  /** The opening range: the query's first window. */
+  range: { t0: number; t1: number } | null
+  /** `range` was fetched (or its station picker opened): once per window. */
+  rangeDone: boolean
+  /** The latest hand-off's number; 0 before any. */
+  seq: number
+  /** The hand-off not loaded yet. */
+  request: ReviewRequest | null
+  /** A catalogue row's time for the query, not applied yet. */
+  pickTime: { seq: number; t0: number; t1: number } | null
+  /** What the desk loaded last; null before anything. */
+  scope: DeskScope | null
+  /** The window's label (`manual-N`). */
+  label: string | null
+}
+
+interface InjectedDeskParams {
+  mode?: string | null
+  tab?: string | null
+  t0?: number | null
+  t1?: number | null
+  event?: unknown
+  label?: unknown
+}
+
+/** The Tauri window's label, without importing the API (null outside it). */
+function tauriLabel(): string | null {
+  const internals = (
+    window as Window & {
+      __TAURI_INTERNALS__?: {
+        metadata?: { currentWindow?: { label?: unknown } }
+      }
+    }
+  ).__TAURI_INTERNALS__
+  const label = internals?.metadata?.currentWindow?.label
+  return typeof label === "string" ? label : null
+}
+
+/**
+ * The review desk's init params (`window.__QN_WINDOW_PARAMS__`, else the
+ * URL's `mode`, `tab`, `t0`, `t1`): an event to review shows the history
+ * source.
+ */
+export function readDeskParams(): DeskParams {
+  if (typeof window === "undefined") {
+    return { source: "history", range: null, event: null, label: null }
+  }
+  const injected = (
+    window as Window & { __QN_WINDOW_PARAMS__?: InjectedDeskParams }
+  ).__QN_WINDOW_PARAMS__
+  const params = new URLSearchParams(window.location.search)
+  const modeParam = injected?.mode ?? params.get("mode")
+  const tabParam = injected?.tab ?? params.get("tab")
+  const rawT0 =
+    typeof injected?.t0 === "number" ? injected.t0 : Number(params.get("t0"))
+  const rawT1 =
+    typeof injected?.t1 === "number" ? injected.t1 : Number(params.get("t1"))
+  const validRange =
+    Number.isFinite(rawT0) && Number.isFinite(rawT1) && rawT1 > rawT0
+  const event = parseReviewRef(injected?.event ?? null)
+  const file = tabParam === "file" || modeParam === "file"
+  const label =
+    tauriLabel() ??
+    (typeof injected?.label === "string" ? injected.label : null)
+  return {
+    source: event || !file ? "history" : "file",
+    range: validRange ? { t0: rawT0, t1: rawT1 } : null,
+    event,
+    label,
+  }
+}
+
+/** A new desk's state: its opening event is its first hand-off. */
+export function initialDesk(params: DeskParams): DeskState {
+  return {
+    source: params.source,
+    range: params.range,
+    rangeDone: false,
+    seq: params.event ? 1 : 0,
+    request: params.event ? { seq: 1, ref: params.event } : null,
+    pickTime: null,
+    scope: null,
+    label: params.label,
+  }
+}
+
+/** The review desk's state, as a store; see `DeskState`. */
+export class ReviewDesk {
+  private state: DeskState
+  private readonly listeners = new Set<() => void>()
+
+  constructor(params: DeskParams) {
+    this.state = initialDesk(params)
+  }
+
+  readonly getState = (): DeskState => this.state
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private update(patch: Partial<DeskState>): void {
+    const next = { ...this.state, ...patch }
+    const changed = (Object.keys(patch) as (keyof DeskState)[]).some(
+      (key) => !Object.is(next[key], this.state[key])
+    )
+    if (!changed) {
+      return
+    }
+    this.state = next
+    for (const listener of Array.from(this.listeners)) {
+      listener()
+    }
+  }
+
+  /** A hand-off: the next request, on the history source. */
+  request(ref: ReviewRef): void {
+    const seq = this.state.seq + 1
+    this.update({ seq, request: { seq, ref }, source: "history" })
+  }
+
+  /** Request `seq` was loaded: a 資料 tab mounted later skips it. */
+  done(seq: number): void {
+    if (this.state.request?.seq === seq) {
+      this.update({ request: null })
+    }
+  }
+
+  /** A catalogue row's time for the query (`qn:history-pick-time`). */
+  pickTime(t0: number, t1: number): void {
+    const seq = (this.state.pickTime?.seq ?? 0) + 1
+    this.update({ pickTime: { seq, t0, t1 } })
+  }
+
+  /** The time `seq` was applied. */
+  pickTimeDone(seq: number): void {
+    if (this.state.pickTime?.seq === seq) {
+      this.update({ pickTime: null })
+    }
+  }
+
+  setSource(source: DeskSource): void {
+    this.update({ source })
+  }
+
+  setScope(scope: DeskScope | null): void {
+    this.update({ scope })
+  }
+
+  /** The opening range was fetched, or its picker asked for stations. */
+  rangeFetched(): void {
+    this.update({ rangeDone: true })
+  }
+}
+
+const desks = new WeakMap<EngineClient, ReviewDesk>()
+
+/**
+ * The review desk of `engine`'s window, made on first use from the window's
+ * init params (`params`).
+ */
+export function reviewDesk(
   engine: EngineClient,
-  initial: ReviewRef | null
-): { request: ReviewRequest | null; done: (seq: number) => void } {
-  const [state, setState] = useState<{
-    seq: number
-    request: ReviewRequest | null
-  }>(() => ({
-    seq: initial ? 1 : 0,
-    request: initial ? { seq: 1, ref: initial } : null,
-  }))
+  params: () => DeskParams = readDeskParams
+): ReviewDesk {
+  let desk = desks.get(engine)
+  if (desk === undefined) {
+    desk = new ReviewDesk(params())
+    desks.set(engine, desk)
+  }
+  return desk
+}
+
+/** A slice of the review desk's state; re-renders when it changes. */
+export function useDesk<T>(
+  engine: EngineClient,
+  selector: (state: DeskState) => T
+): T {
+  const desk = reviewDesk(engine)
+  return useSyncExternalStore(desk.subscribe, () => selector(desk.getState()))
+}
+
+/**
+ * Hands each `review` notice to the desk (`ReviewDesk.request`). Mounted
+ * once per review desk, for as long as it is open: the notice is said once.
+ */
+export function useReviewNotices(engine: EngineClient): void {
   useEffect(
     () =>
       noticeHub(engine).listen((notice) => {
@@ -293,18 +505,25 @@ export function useReviewRequest(
         }
         const ref = parseReviewRef(notice.event)
         if (ref) {
-          setState((prev) => ({
-            seq: prev.seq + 1,
-            request: { seq: prev.seq + 1, ref },
-          }))
+          reviewDesk(engine).request(ref)
         }
       }),
     [engine]
   )
-  const done = useCallback((seq: number) => {
-    setState((prev) =>
-      prev.request?.seq === seq ? { ...prev, request: null } : prev
-    )
-  }, [])
-  return { request: state.request, done }
+}
+
+/**
+ * The desk's pending hand-off and its `done`, for the history query that
+ * loads it.
+ */
+export function useReviewRequest(engine: EngineClient): {
+  request: ReviewRequest | null
+  done: (seq: number) => void
+} {
+  const request = useDesk(engine, (state) => state.request)
+  const done = useCallback(
+    (seq: number) => reviewDesk(engine).done(seq),
+    [engine]
+  )
+  return { request, done }
 }

@@ -12,8 +12,11 @@ import type { HistorySourceOption } from "@/engine/sources.ts"
 import { buildHistoryTargets } from "@/shell/historyTargets.ts"
 import { noticeHub } from "./hub.ts"
 import {
+  initialDesk,
   loadReview,
   parseReviewRef,
+  ReviewDesk,
+  reviewDesk,
   pickStations,
   REVIEW_LEAD_S,
   REVIEW_TAIL_S,
@@ -441,5 +444,102 @@ describe("loadReview", () => {
     expect(engine.events).toEqual([
       { type: "open_event", path: "20240229T000000Z_qn-a.json" },
     ])
+  })
+})
+
+describe("ReviewDesk", () => {
+  const PARAMS = {
+    source: "history" as const,
+    range: null,
+    event: null,
+    label: "manual-2",
+  }
+
+  it("starts from the window's params: its opening event is the first hand-off", () => {
+    expect(initialDesk(PARAMS)).toEqual({
+      source: "history",
+      range: null,
+      rangeDone: false,
+      seq: 0,
+      request: null,
+      pickTime: null,
+      scope: null,
+      label: "manual-2",
+    })
+    const opened = initialDesk({
+      ...PARAMS,
+      source: "history",
+      range: { t0: T, t1: T + 600 },
+      event: AUTO,
+    })
+    expect(opened.seq).toBe(1)
+    expect(opened.request).toEqual({ seq: 1, ref: AUTO })
+    expect(opened.range).toEqual({ t0: T, t1: T + 600 })
+  })
+
+  it("keeps a hand-off until it is loaded, and shows 歷史 for it", () => {
+    const desk = new ReviewDesk({ ...PARAMS, source: "file" })
+    let calls = 0
+    const stop = desk.subscribe(() => {
+      calls += 1
+    })
+    desk.request(AUTO)
+    expect(desk.getState()).toMatchObject({
+      seq: 1,
+      request: { seq: 1, ref: AUTO },
+      source: "history",
+    })
+    // The same event asked again is a new request.
+    desk.request(AUTO)
+    expect(desk.getState().request).toEqual({ seq: 2, ref: AUTO })
+    // An older request's done changes nothing; the current one's clears it.
+    desk.done(1)
+    expect(desk.getState().request?.seq).toBe(2)
+    desk.done(2)
+    expect(desk.getState().request).toBeNull()
+    expect(desk.getState().seq).toBe(2)
+    expect(calls).toBe(3)
+    stop()
+    desk.request(SAVED)
+    expect(calls).toBe(3)
+  })
+
+  it("holds a catalogue row's time, the scope and the opening range's fetch", () => {
+    const desk = new ReviewDesk(PARAMS)
+    desk.pickTime(T, T + 300)
+    desk.pickTime(T + 60, T + 360)
+    expect(desk.getState().pickTime).toEqual({
+      seq: 2,
+      t0: T + 60,
+      t1: T + 360,
+    })
+    desk.pickTimeDone(1)
+    expect(desk.getState().pickTime).not.toBeNull()
+    desk.pickTimeDone(2)
+    expect(desk.getState().pickTime).toBeNull()
+
+    const scope = { kind: "query" as const, t0: T, t1: T + 600, stations: 3 }
+    desk.setScope(scope)
+    expect(desk.getState().scope).toBe(scope)
+    desk.rangeFetched()
+    expect(desk.getState().rangeDone).toBe(true)
+    // Nothing changed: no new state.
+    const before = desk.getState()
+    desk.setScope(scope)
+    desk.setSource("history")
+    expect(desk.getState()).toBe(before)
+  })
+
+  it("is one desk per engine, made from the params once", () => {
+    const engine = new MockEngine()
+    let reads = 0
+    const params = () => {
+      reads += 1
+      return PARAMS
+    }
+    const desk = reviewDesk(engine, params)
+    expect(reviewDesk(engine, params)).toBe(desk)
+    expect(reads).toBe(1)
+    expect(reviewDesk(new MockEngine(), params)).not.toBe(desk)
   })
 })

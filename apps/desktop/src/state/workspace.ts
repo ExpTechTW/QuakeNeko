@@ -23,7 +23,12 @@ export { nslcKey, stationOf, toNslc } from "@/engine/nslc.ts"
 export type PaneId = "wave" | "top"
 export type Phase = "P" | "S"
 export type SelectMode = "only" | "toggle" | "range"
-export type LeftTab = "map" | "channels" | "log"
+/**
+ * The left column's tab. `data` (資料: the history query and file import)
+ * is the review desk's only: the manual window's layout is not stored, so
+ * a stored layout never names it.
+ */
+export type LeftTab = "data" | "map" | "channels" | "log"
 export type RightTab = "locate" | "event"
 export type MapBase = "standard" | "terrain" | "streets"
 export type EventSection = "events" | "picks" | "locate" | "magnitude"
@@ -584,9 +589,7 @@ function setAllKind(state: WorkspaceState, kind: RowKind): WorkspaceState {
   }
   return {
     ...state,
-    rows: state.rows.map((row) =>
-      row.kind === kind ? row : { ...row, kind }
-    ),
+    rows: state.rows.map((row) => (row.kind === kind ? row : { ...row, kind })),
   }
 }
 
@@ -738,7 +741,10 @@ function enterEventWindow(
  * original channels in `savedRows` (only captured once per event session so
  * hopping from event A to event B keeps the pre-event channels intact).
  */
-function enterEventRows(state: WorkspaceState, nslcs: string[]): WorkspaceState {
+function enterEventRows(
+  state: WorkspaceState,
+  nslcs: string[]
+): WorkspaceState {
   const savedRows = state.savedRows ?? state.rows
   const savedWindow = state.savedWindow ?? state.window
   const kind = activeRowKind(state.rows)
@@ -1243,7 +1249,11 @@ function readLeft(value: unknown, fallback: LeftState): LeftState {
     return fallback
   }
   return {
-    tab: readOneOf(value.tab, ["map", "channels", "log"] as const, fallback.tab),
+    tab: readOneOf(
+      value.tab,
+      ["map", "channels", "log"] as const,
+      fallback.tab
+    ),
     collapsed: readBool(value.collapsed, fallback.collapsed),
   }
 }

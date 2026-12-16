@@ -38,11 +38,13 @@ import { cn } from "cn"
 import { ChannelPresetMenu } from "./ChannelPresetMenu.tsx"
 import {
   channelsOf,
+  distanceText,
   filterStations,
   instrumentsOf,
   networksOf,
   sourcesOf,
   stationId,
+  stationsByDistance,
   verticalsOf,
 } from "./channels.ts"
 import { MENU_POPUP, MENU_POSITIONER } from "./menu.ts"
@@ -78,6 +80,10 @@ const HEALTH_MARK: Record<HealthLevel, { icon: LucideIcon; tone: string }> = {
  * The live window marks each station's health (src/shell/stationHealth.ts)
  * and sums it up on top, `✓ n ⚠ n ✕ n` (and `– n` for stations without
  * data); a count filters the list to its stations until it is clicked again.
+ *
+ * The review desk lists its stations nearest the epicentre first, each with
+ * its distance (`NACB 9 km`), once the current event has an origin; by
+ * network otherwise.
  */
 export const ChannelsTab = memo(function ChannelsTab() {
   const { t } = useLocale()
@@ -92,6 +98,13 @@ export const ChannelsTab = memo(function ChannelsTab() {
   const channelQc = useSessionSelector((state) => state.channelQc)
   const sources = useSessionSelector((state) => state.sources)
   const rows = useWorkspace((state) => state.rows)
+  // The review desk's epicentre: the current event's origin.
+  const originLat = useSessionSelector((state) =>
+    appMode === "manual" ? (state.event?.origin?.lat ?? null) : null
+  )
+  const originLon = useSessionSelector((state) =>
+    appMode === "manual" ? (state.event?.origin?.lon ?? null) : null
+  )
   const [query, setQuery] = useState("")
   // The input shows every keystroke at once; the tree filters behind it.
   const deferredQuery = useDeferredValue(query)
@@ -188,6 +201,16 @@ export const ChannelsTab = memo(function ChannelsTab() {
     [sourceGroups]
   )
   const matchNetworks = useMemo(() => networksOf(matches), [matches])
+  const byDistance = useMemo(
+    () =>
+      originLat !== null &&
+      originLon !== null &&
+      Number.isFinite(originLat) &&
+      Number.isFinite(originLon)
+        ? stationsByDistance(matches, { lat: originLat, lon: originLon })
+        : null,
+    [matches, originLat, originLon]
+  )
 
   useEffect(() => {
     if (!serverUi || trimmedQuery.length < 2) {
@@ -218,7 +241,12 @@ export const ChannelsTab = memo(function ChannelsTab() {
   const serverGroups = useMemo(() => {
     const map = new Map<
       string,
-      { key: string; net: string; sta: string; items: { nslc: string; label: string }[] }
+      {
+        key: string
+        net: string
+        sta: string
+        items: { nslc: string; label: string }[]
+      }
     >()
     for (const nslc of serverStreams) {
       const [net = "", sta = "", loc = "", cha = ""] = nslc.split(".")
@@ -446,165 +474,193 @@ export const ChannelsTab = memo(function ChannelsTab() {
             </p>
           ) : (
             <>
-              {useSourceTree
-                ? sourceNetworks.map(({ group: srcGroup, networks }) => {
-                    const srcOpen = narrowing || !closedSources.has(srcGroup.id)
-                    const dotClass =
-                      srcGroup.phase === "connected"
-                        ? "bg-live"
-                        : srcGroup.phase === "error"
-                          ? "bg-danger"
-                          : srcGroup.phase === "connecting" ||
-                              srcGroup.phase === "reconnecting"
-                            ? "bg-accent"
-                            : "bg-dim"
+              {byDistance !== null && !useSourceTree ? (
+                <div data-station-sort="distance">
+                  <p className="flex h-6 items-center px-1.5 text-[10px] font-medium text-muted-foreground">
+                    {t("review.shell.by_distance")}
+                  </p>
+                  {byDistance.map(({ station, km }) => {
+                    const sid = stationId(station)
                     return (
-                      <div key={srcGroup.id} data-source-group={srcGroup.id}>
-                        <button
-                          type="button"
-                          data-ui="control"
-                          className="flex h-6 w-full items-center gap-1.5 border-b border-border/50 bg-panel/70 px-1.5 text-left hover:bg-raised"
-                          onClick={() => toggleSource(srcGroup.id)}
-                        >
-                          {srcOpen ? (
-                            <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
-                          ) : (
-                            <ChevronRightIcon className="size-3 shrink-0 text-muted-foreground" />
-                          )}
-                          <span
-                            className={cn(
-                              "size-1.5 shrink-0 rounded-full",
-                              dotClass
-                            )}
-                          />
-                          <span className="min-w-0 flex-1 truncate font-medium text-foreground">
-                            {srcGroup.name}
-                          </span>
-                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                            {fill(t("channels.station_count"), {
-                              n: String(srcGroup.stations.length),
-                            })}
-                          </span>
-                        </button>
-                        {srcOpen
-                          ? networks.map((group) => {
-                              const netKey = `${srcGroup.id}/${group.net}`
-                              const netOpen =
-                                narrowing || !closedNets.has(netKey)
-                              return (
-                                <div key={netKey} data-network={group.net}>
-                                  <button
-                                    type="button"
-                                    data-ui="control"
-                                    className="flex h-6 w-full items-center gap-1 pr-1.5 pl-3 text-left hover:bg-raised"
-                                    onClick={() => toggleNet(netKey)}
-                                  >
-                                    {netOpen ? (
-                                      <ChevronDownIcon className="size-3 text-muted-foreground" />
-                                    ) : (
-                                      <ChevronRightIcon className="size-3 text-muted-foreground" />
-                                    )}
-                                    <span className="font-mono font-medium">
-                                      {group.net}
-                                    </span>
-                                    <span className="text-muted-foreground">
-                                      {fill(t("channels.station_count"), {
-                                        n: String(group.stations.length),
-                                      })}
-                                    </span>
-                                  </button>
-                                  {netOpen
-                                    ? group.stations.map((station) => {
-                                        const sid = stationId(station)
-                                        const stationKey = `${srcGroup.id}/${sid}`
-                                        return (
-                                          <StationNode
-                                            key={stationKey}
-                                            station={station}
-                                            treeKey={stationKey}
-                                            nested
-                                            open={
-                                              searching ||
-                                              open.has(stationKey) ||
-                                              open.has(sid)
-                                            }
-                                            shownKey={shownKeyOf(station)}
-                                            health={
-                                              health?.get(sid)?.level ?? null
-                                            }
-                                            healthTip={healthTip(
-                                              health?.get(sid)
-                                            )}
-                                            onToggle={toggleStation}
-                                            onAddVertical={addVertical}
-                                            onChip={toggleChip}
-                                            addLabel={addLabel}
-                                            removeLabel={removeLabel}
-                                          />
-                                        )
-                                      })
-                                    : null}
-                                </div>
-                              )
-                            })
-                          : null}
-                      </div>
-                    )
-                  })
-                : matchNetworks.map((group) => {
-                    const netOpen = narrowing || !closedNets.has(group.net)
-                    return (
-                      <div key={group.net} data-network={group.net}>
-                        <button
-                          type="button"
-                          data-ui="control"
-                          className="flex h-6 w-full items-center gap-1 px-1.5 text-left hover:bg-raised"
-                          onClick={() => toggleNet(group.net)}
-                        >
-                          {netOpen ? (
-                            <ChevronDownIcon className="size-3 text-muted-foreground" />
-                          ) : (
-                            <ChevronRightIcon className="size-3 text-muted-foreground" />
-                          )}
-                          <span className="font-mono font-medium">
-                            {group.net}
-                          </span>
-                          <span className="text-muted-foreground">
-                            {fill(t("channels.station_count"), {
-                              n: String(group.stations.length),
-                            })}
-                          </span>
-                        </button>
-                        {netOpen
-                          ? group.stations.map((station) => {
-                              const sid = stationId(station)
-                              return (
-                                <StationNode
-                                  key={sid}
-                                  station={station}
-                                  treeKey={sid}
-                                  open={searching || open.has(sid)}
-                                  shownKey={shownKeyOf(station)}
-                                  health={health?.get(sid)?.level ?? null}
-                                  healthTip={healthTip(health?.get(sid))}
-                                  onToggle={toggleStation}
-                                  onAddVertical={addVertical}
-                                  onChip={toggleChip}
-                                  addLabel={addLabel}
-                                  removeLabel={removeLabel}
-                                />
-                              )
-                            })
-                          : null}
-                      </div>
+                      <StationNode
+                        key={sid}
+                        station={station}
+                        treeKey={sid}
+                        open={searching || open.has(sid)}
+                        shownKey={shownKeyOf(station)}
+                        health={health?.get(sid)?.level ?? null}
+                        healthTip={healthTip(health?.get(sid))}
+                        distanceKm={km}
+                        onToggle={toggleStation}
+                        onAddVertical={addVertical}
+                        onChip={toggleChip}
+                        addLabel={addLabel}
+                        removeLabel={removeLabel}
+                      />
                     )
                   })}
+                </div>
+              ) : useSourceTree ? (
+                sourceNetworks.map(({ group: srcGroup, networks }) => {
+                  const srcOpen = narrowing || !closedSources.has(srcGroup.id)
+                  const dotClass =
+                    srcGroup.phase === "connected"
+                      ? "bg-live"
+                      : srcGroup.phase === "error"
+                        ? "bg-danger"
+                        : srcGroup.phase === "connecting" ||
+                            srcGroup.phase === "reconnecting"
+                          ? "bg-accent"
+                          : "bg-dim"
+                  return (
+                    <div key={srcGroup.id} data-source-group={srcGroup.id}>
+                      <button
+                        type="button"
+                        data-ui="control"
+                        className="flex h-6 w-full items-center gap-1.5 border-b border-border/50 bg-panel/70 px-1.5 text-left hover:bg-raised"
+                        onClick={() => toggleSource(srcGroup.id)}
+                      >
+                        {srcOpen ? (
+                          <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
+                        ) : (
+                          <ChevronRightIcon className="size-3 shrink-0 text-muted-foreground" />
+                        )}
+                        <span
+                          className={cn(
+                            "size-1.5 shrink-0 rounded-full",
+                            dotClass
+                          )}
+                        />
+                        <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                          {srcGroup.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                          {fill(t("channels.station_count"), {
+                            n: String(srcGroup.stations.length),
+                          })}
+                        </span>
+                      </button>
+                      {srcOpen
+                        ? networks.map((group) => {
+                            const netKey = `${srcGroup.id}/${group.net}`
+                            const netOpen = narrowing || !closedNets.has(netKey)
+                            return (
+                              <div key={netKey} data-network={group.net}>
+                                <button
+                                  type="button"
+                                  data-ui="control"
+                                  className="flex h-6 w-full items-center gap-1 pr-1.5 pl-3 text-left hover:bg-raised"
+                                  onClick={() => toggleNet(netKey)}
+                                >
+                                  {netOpen ? (
+                                    <ChevronDownIcon className="size-3 text-muted-foreground" />
+                                  ) : (
+                                    <ChevronRightIcon className="size-3 text-muted-foreground" />
+                                  )}
+                                  <span className="font-mono font-medium">
+                                    {group.net}
+                                  </span>
+                                  <span className="text-muted-foreground">
+                                    {fill(t("channels.station_count"), {
+                                      n: String(group.stations.length),
+                                    })}
+                                  </span>
+                                </button>
+                                {netOpen
+                                  ? group.stations.map((station) => {
+                                      const sid = stationId(station)
+                                      const stationKey = `${srcGroup.id}/${sid}`
+                                      return (
+                                        <StationNode
+                                          key={stationKey}
+                                          station={station}
+                                          treeKey={stationKey}
+                                          nested
+                                          open={
+                                            searching ||
+                                            open.has(stationKey) ||
+                                            open.has(sid)
+                                          }
+                                          shownKey={shownKeyOf(station)}
+                                          health={
+                                            health?.get(sid)?.level ?? null
+                                          }
+                                          healthTip={healthTip(
+                                            health?.get(sid)
+                                          )}
+                                          onToggle={toggleStation}
+                                          onAddVertical={addVertical}
+                                          onChip={toggleChip}
+                                          addLabel={addLabel}
+                                          removeLabel={removeLabel}
+                                        />
+                                      )
+                                    })
+                                  : null}
+                              </div>
+                            )
+                          })
+                        : null}
+                    </div>
+                  )
+                })
+              ) : (
+                matchNetworks.map((group) => {
+                  const netOpen = narrowing || !closedNets.has(group.net)
+                  return (
+                    <div key={group.net} data-network={group.net}>
+                      <button
+                        type="button"
+                        data-ui="control"
+                        className="flex h-6 w-full items-center gap-1 px-1.5 text-left hover:bg-raised"
+                        onClick={() => toggleNet(group.net)}
+                      >
+                        {netOpen ? (
+                          <ChevronDownIcon className="size-3 text-muted-foreground" />
+                        ) : (
+                          <ChevronRightIcon className="size-3 text-muted-foreground" />
+                        )}
+                        <span className="font-mono font-medium">
+                          {group.net}
+                        </span>
+                        <span className="text-muted-foreground">
+                          {fill(t("channels.station_count"), {
+                            n: String(group.stations.length),
+                          })}
+                        </span>
+                      </button>
+                      {netOpen
+                        ? group.stations.map((station) => {
+                            const sid = stationId(station)
+                            return (
+                              <StationNode
+                                key={sid}
+                                station={station}
+                                treeKey={sid}
+                                open={searching || open.has(sid)}
+                                shownKey={shownKeyOf(station)}
+                                health={health?.get(sid)?.level ?? null}
+                                healthTip={healthTip(health?.get(sid))}
+                                onToggle={toggleStation}
+                                onAddVertical={addVertical}
+                                onChip={toggleChip}
+                                addLabel={addLabel}
+                                removeLabel={removeLabel}
+                              />
+                            )
+                          })
+                        : null}
+                    </div>
+                  )
+                })
+              )}
               {searching && serverGroups.length > 0 ? (
                 <div
                   data-server-stream-matches
                   className={cn(
                     "pb-2",
-                    matches.length > 0 && "mt-1.5 border-t border-border/70 pt-1.5"
+                    matches.length > 0 &&
+                      "mt-1.5 border-t border-border/70 pt-1.5"
                   )}
                 >
                   <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
@@ -701,6 +757,8 @@ interface StationNodeProps {
   health: HealthLevel | null
   /** The level and state in words, the mark's tooltip. */
   healthTip: string
+  /** The epicentral distance, km, when the list is sorted by it. */
+  distanceKm?: number | null
   onToggle: (treeKey: string, sid: string) => void
   onAddVertical: (station: Station) => void
   onChip: (nslc: string) => void
@@ -738,6 +796,7 @@ function sameStationNode(a: StationNodeProps, b: StationNodeProps): boolean {
     a.shownKey === b.shownKey &&
     a.health === b.health &&
     a.healthTip === b.healthTip &&
+    a.distanceKm === b.distanceKm &&
     a.onToggle === b.onToggle &&
     a.onAddVertical === b.onAddVertical &&
     a.onChip === b.onChip &&
@@ -755,6 +814,7 @@ const StationNode = memo(function StationNode({
   shownKey,
   health,
   healthTip,
+  distanceKm = null,
   onToggle,
   onAddVertical,
   onChip,
@@ -789,6 +849,14 @@ const StationNode = memo(function StationNode({
           {station.name}
         </span>
         {health ? <HealthMark level={health} tip={healthTip} /> : null}
+        {distanceKm !== null ? (
+          <span
+            data-station-distance={Math.round(distanceKm)}
+            className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums"
+          >
+            {distanceText(distanceKm)}
+          </span>
+        ) : null}
         {inWaves ? (
           <span
             data-in-waves

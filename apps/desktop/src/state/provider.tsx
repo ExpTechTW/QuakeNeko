@@ -170,11 +170,13 @@ export function WorkspaceProvider({
   // sections itself (docs/STATE.md P12, D22, D23): no store holds a copy.
   const [store] = useState(() => {
     if (mode === "manual") {
+      // The review desk opens on 資料, where its data loads (a history
+      // query within three actions); the right column folded.
       const base = defaultWorkspace()
       return new WorkspaceStore({
         ...base,
         rows: [],
-        left: { ...base.left, tab: "channels", collapsed: true },
+        left: { ...base.left, tab: "data", collapsed: false },
         eventPanel: { ...base.eventPanel, tab: "event", collapsed: true },
         ...initial,
       })
@@ -271,9 +273,11 @@ export function WorkspaceProvider({
           const paths = ev.payload.paths.filter((p) => p.trim().length > 0)
           if (paths.length > 0) {
             const append = sessions.getState().mseed !== null
-            void engine.importMseedPaths(paths, append).catch((error: unknown) => {
-              reportToEngine("error", `importMseedPaths: ${String(error)}`)
-            })
+            void engine
+              .importMseedPaths(paths, append)
+              .catch((error: unknown) => {
+                reportToEngine("error", `importMseedPaths: ${String(error)}`)
+              })
           }
         })
       )

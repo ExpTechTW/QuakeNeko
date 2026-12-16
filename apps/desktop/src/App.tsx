@@ -4,7 +4,7 @@ import { useAutoLocate } from "@/event/useAutoLocate.ts"
 import { useEventLoad } from "@/event/useEventLoad.ts"
 import { RightColumn as RightColumnPane } from "@/panes/RightColumn.tsx"
 import { WavePane as WavePaneView } from "@/panes/WavePane.tsx"
-import { useCompactViewport } from "@/shell/layout.ts"
+import { AppShell } from "@/shell/AppShell.tsx"
 import { LeftPanel as LeftPanelView } from "@/shell/LeftPanel.tsx"
 import { Modals as ModalsView } from "@/shell/Modals.tsx"
 import { MonitorAlerts as MonitorAlertsView } from "@/shell/MonitorAlerts.tsx"
@@ -99,44 +99,28 @@ function EventEffects() {
 }
 
 /**
- * 3-column layout: LeftPanel (頻道 · 地圖 · 紀錄), Centre (WavePane),
- * RightColumn (定位 · 事件). When the window shrinks below the threshold
- * needed for side panels, collapses into a clean full-window waveform monitor.
- * The panels change only when the user changes them: starting or stopping
- * the monitor leaves their tabs, folds and widths alone.
+ * The page: the shared frame (`AppShell`: top bar, left panel, wave pane,
+ * right column, status bar) with this window's parts. The panels change
+ * only when the user changes them: starting or stopping the monitor leaves
+ * their tabs, folds and widths alone.
  */
 export function App() {
   const mode = useAppMode()
-  const compact = useCompactViewport()
 
   return (
-    <div
-      data-app-mode={mode}
-      data-compact={compact ? "true" : "false"}
-      className="flex h-svh flex-col overflow-hidden bg-background text-[12px] text-foreground"
+    <AppShell
+      topBar={<TopBar />}
+      left={<LeftPanel />}
+      centre={<WavePane />}
+      compactCentre={<WavePane compact />}
+      right={<RightColumn />}
+      statusBar={<StatusBar />}
     >
-      {compact ? (
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <WavePane compact />
-        </main>
-      ) : (
-        <>
-          <TopBar />
-          <div className="flex min-h-0 flex-1">
-            <LeftPanel />
-            <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-              <WavePane />
-            </main>
-            <RightColumn />
-          </div>
-          <StatusBar />
-        </>
-      )}
       <Modals />
       {mode === "live" ? <MonitorAlerts /> : null}
       <GlobalKeys />
       <EventEffects />
-    </div>
+    </AppShell>
   )
 }
 

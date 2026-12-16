@@ -90,7 +90,7 @@ export function HistoryStationPicker({
         data-ui="control"
         data-history-stations-trigger
         className={cn(
-          "inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[3px] border bg-panel px-2 text-[12px] transition-colors outline-none hover:bg-raised focus-visible:border-accent",
+          "flex h-[26px] w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] border bg-panel px-2 text-[12px] transition-colors outline-none hover:bg-raised focus-visible:border-accent",
           selectedStationCount > 0
             ? "border-input text-foreground"
             : "border-accent/60 text-accent"
@@ -101,20 +101,21 @@ export function HistoryStationPicker({
         ) : (
           <RadioIcon className="size-3 text-muted-foreground" />
         )}
-        <span className="font-mono text-[11px]">
+        <span className="min-w-0 flex-1 truncate text-left font-mono text-[11px]">
           {selectedStationCount > 0
             ? fill(t("history.stations_btn"), {
                 n: String(selectedStationCount),
               })
             : t("history.stations_none")}
         </span>
-        <ChevronDownIcon className="size-3 text-muted-foreground" />
+        <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Positioner
           className={MENU_POSITIONER}
+          side="right"
           align="start"
-          sideOffset={4}
+          sideOffset={12}
         >
           <Popover.Popup
             data-history-stations-popover

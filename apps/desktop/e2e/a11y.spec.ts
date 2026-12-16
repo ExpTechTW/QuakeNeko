@@ -320,11 +320,13 @@ test("Tab from the start of the page reaches every top-bar control of the live w
   page,
 }) => {
   await openShell(page)
+  // The shared field order (src/shell/AppShell.tsx): role chip (no stop),
+  // source, monitor, ⌘G; then the window's action, 開啟審閱台, and the tools.
   const order = [
     page.locator("header [data-source-control]"),
     page.locator("header [data-monitor-control]"),
-    page.locator("header [data-open-manual-window]"),
     page.locator("header [data-time-field]"),
+    page.locator("header [data-open-manual-window]"),
     page.getByRole("button", { name: "Log", exact: true }),
     page.getByRole("button", { name: "Settings", exact: true }),
   ]
@@ -395,7 +397,7 @@ async function markTopBarStops(page: Page): Promise<string[]> {
   })
 }
 
-test("Tab reaches every top-bar control of the manual window in order; its 歷史 │ 檔案 tabs move with the arrows", async ({
+test("Tab reaches every top-bar control of the review desk in order; the 歷史 │ 檔案 tabs in 資料 move with the arrows", async ({
   page,
 }) => {
   await blockExternal(page)
@@ -404,34 +406,44 @@ test("Tab reaches every top-bar control of the manual window in order; its 歷�
   await expect(page.locator("[data-manual-empty]")).toBeVisible({
     timeout: 15_000,
   })
-  const history = page.locator("[data-manual-source=history]")
-  const file = page.locator("[data-manual-source=file]")
-  await expect(history).toHaveAttribute("aria-selected", "true")
 
+  // The top bar (phase 7b): role chip (no stop), the data scope chip, ⌘G,
+  // ⟲ ⟳, 儲存, then the log and Settings. The history query and the file
+  // import moved to the left panel's 資料 tab.
   const stops = await markTopBarStops(page)
-  for (const name of [
-    "data-manual-source=history",
-    "data-history-time-prev",
-    "data-history-time-trigger",
+  expect(stops).toEqual([
+    "data-scope-chip",
+    "data-time-field",
+    "data-top-action=undo",
+    "data-top-action=redo",
+    "data-top-action=save",
     "data-open=log",
     "data-open=settings",
-  ]) {
-    expect(stops).toContain(name)
-  }
-  expect(stops).not.toContain("data-manual-source=file")
+  ])
   expect(
     await page.evaluate(() => document.activeElement === document.body)
   ).toBe(true)
   for (let i = 0; i < stops.length; i += 1) {
     await page.keyboard.press("Tab")
-    await expect(page.locator(`[data-stop="${i}"]`), stops[i]).toBeFocused()
+    await expect(
+      page.locator(`[data-stop="${i}"]`),
+      `${stops[i]}: ${await focused(page)}`
+    ).toBeFocused()
   }
+
+  // 資料: one Tab stop for the source tabs, then the query.
+  const history = page.locator("[data-manual-source=history]")
+  const file = page.locator("[data-manual-source=file]")
+  await expect(history).toHaveAttribute("aria-selected", "true")
+  await history.focus()
+  await page.keyboard.press("Tab")
+  await expect(page.locator("[data-history-time-prev]")).toBeFocused()
 
   await history.focus()
   await page.keyboard.press("ArrowRight")
   await expect(file).toBeFocused()
   await expect(file).toHaveAttribute("aria-selected", "true")
-  const panel = page.locator("header [role=tabpanel]")
+  const panel = page.locator("[data-left-panel] [data-manual-source-panel]")
   await expect(panel).toHaveAttribute(
     "aria-labelledby",
     (await file.getAttribute("id")) ?? ""

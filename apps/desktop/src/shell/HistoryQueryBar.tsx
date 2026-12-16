@@ -39,8 +39,10 @@ import {
 } from "@/state/provider.tsx"
 import {
   loadReview,
+  reviewDesk,
   reviewScope,
   scopeKeys,
+  useDesk,
   type ReviewRequest,
 } from "@/state/review.ts"
 import { epochToDateTimeParts } from "@/state/timeparse.ts"
@@ -109,10 +111,13 @@ function reportFetchError(error: unknown): void {
 }
 
 /**
- * History-mode query bar (3-step time-first workflow):
+ * The history query in the review desk's 資料 tab, one step under the other
+ * (a time-first workflow):
  * 1. Pick start time & duration (`HistoryTimeRange`)
  * 2. Pick stations verified to have data in `[t0, t1]` (Map or List)
  * 3. Click Fetch
+ * Each fetch it starts becomes the desk's data scope (`ReviewDesk.setScope`),
+ * which the top bar's scope chip shows.
  */
 export function HistoryQueryBar({
   initialT0,
@@ -178,8 +183,20 @@ export function HistoryQueryBar({
   const spanS = span.draft
   const { edit: editStart, commit: commitStart } = start
   const { edit: editSpan, commit: commitSpan } = span
+  // The engine's clock comes after the first render, and the review desk
+  // opens on 資料 at once: the last quarter hour starts when the clock does.
+  const clockKnown = useSessionSelector((state) => state.now !== null)
+  const startMissing = !start.dirty && !Number.isFinite(startEpoch)
+  useEffect(() => {
+    if (!clockKnown || !startMissing) {
+      return
+    }
+    editStart(Math.floor((now() - 900) / 10) * 10)
+    commitStart()
+  }, [clockKnown, commitStart, editStart, now, startMissing])
   const loading = history?.state === "loading"
-  const autoFetched = useRef(false)
+  const desk = reviewDesk(engine)
+  const pickTime = useDesk(engine, (state) => state.pickTime)
 
   const clock = Math.floor(now())
   const validStart = Number.isFinite(startEpoch) && startEpoch < clock
@@ -196,27 +213,19 @@ export function HistoryQueryBar({
     setAvailableCatalogs((prev) => (prev.size === 0 ? prev : new Map()))
   }, [startEpoch, spanS])
 
-  // Allow catalog rows in manual mode to populate the time window and open station selection.
+  // A catalogue row in the manual window sets the time window and opens
+  // the station picker (`qn:history-pick-time`, through the desk:
+  // src/shell/ReviewDesk.tsx).
   useEffect(() => {
-    const onPickTime = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ t0?: number; t1?: number }>).detail
-      if (
-        !detail ||
-        typeof detail.t0 !== "number" ||
-        typeof detail.t1 !== "number" ||
-        !Number.isFinite(detail.t0) ||
-        !Number.isFinite(detail.t1) ||
-        detail.t1 <= detail.t0
-      ) {
-        return
-      }
-      editStart(Math.floor(detail.t0))
-      editSpan(nearestSpan(detail.t0, detail.t1))
-      setPickerOpen(true)
+    // Read live: a second run of the same effect finds it applied.
+    if (pickTime === null || desk.getState().pickTime?.seq !== pickTime.seq) {
+      return
     }
-    window.addEventListener("qn:history-pick-time", onPickTime)
-    return () => window.removeEventListener("qn:history-pick-time", onPickTime)
-  }, [editSpan, editStart])
+    desk.pickTimeDone(pickTime.seq)
+    editStart(Math.floor(pickTime.t0))
+    editSpan(nearestSpan(pickTime.t0, pickTime.t1))
+    setPickerOpen(true)
+  }, [desk, editSpan, editStart, pickTime])
 
   // Global station search powers the map's "fly to station" jump chip.
   useEffect(() => {
@@ -334,23 +343,30 @@ export function HistoryQueryBar({
 
   // Auto-fetch once when opened from Auto/Helicorder mode with a specific [t0, t1] window,
   // but ONLY if at least one station is selected; otherwise open the station picker first.
-  // Waits for the engine's selection.
+  // Waits for the engine's selection. Once per window (the desk's
+  // `rangeDone`), however often this tab mounts.
   useEffect(() => {
     if (
-      autoFetched.current ||
+      desk.getState().rangeDone ||
       initialT0 === null ||
       initialT1 === null ||
       !stationsReady
     ) {
       return
     }
-    autoFetched.current = true
+    desk.rangeFetched()
     const chosenTargets = buildHistoryTargets(
       historySources,
       availableCatalogs,
       selectedKeys
     )
     if (chosenTargets.length > 0) {
+      desk.setScope({
+        kind: "query",
+        t0: initialT0,
+        t1: initialT1,
+        stations: listedHistoryKeys(historySources, selectedKeys).size,
+      })
       void engine
         .fetchHistory(initialT0, initialT1, chosenTargets)
         .catch(reportFetchError)
@@ -359,6 +375,7 @@ export function HistoryQueryBar({
     }
   }, [
     availableCatalogs,
+    desk,
     engine,
     historySources,
     initialT0,
@@ -409,6 +426,16 @@ export function HistoryQueryBar({
       setPickerOpen(true)
       return
     }
+    desk.setScope({
+      kind: ref.kind,
+      id: ref.id,
+      t0: scope.t0,
+      t1: scope.t1,
+      stations:
+        keys.length > 0
+          ? keys.length
+          : listedHistoryKeys(historySources, selectedKeys).size,
+    })
     void loadReview(engine, ref, events.open, {
       t0: scope.t0,
       t1: scope.t1,
@@ -419,6 +446,7 @@ export function HistoryQueryBar({
   }, [
     commitSpan,
     commitStart,
+    desk,
     editSpan,
     editStart,
     engine,
@@ -531,6 +559,7 @@ export function HistoryQueryBar({
       setPickerOpen(true)
       return
     }
+    desk.setScope({ kind: "query", t0, t1, stations: selectedStationCount })
     void engine.fetchHistory(t0, t1, chosenTargets).catch(reportFetchError)
     // The query is the engine's now: its window, when it comes, shows here.
     commitStart()
@@ -538,7 +567,7 @@ export function HistoryQueryBar({
   }
 
   return (
-    <div className="flex min-w-0 items-center gap-1.5">
+    <div className="flex min-w-0 flex-col gap-2">
       <HistoryTimeRange
         startEpoch={startEpoch}
         spanS={spanS}
@@ -591,7 +620,7 @@ export function HistoryQueryBar({
             ? t("history.stations_none")
             : undefined
         }
-        className="h-[26px] shrink-0 gap-1.5 px-2.5 text-[12px] font-medium"
+        className="h-[26px] w-full gap-1.5 px-2.5 text-[12px] font-medium"
         onClick={submit}
       >
         {loading ? (
@@ -608,27 +637,32 @@ export function HistoryQueryBar({
             })()
           : t("history.fetch")}
       </Button>
-      {history?.state === "ready" ? (
-        <span
-          data-ui="label"
-          data-history-summary
-          className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
-        >
-          {fill(t("history.loaded_summary"), {
-            channels: String(history.channels.length),
-          })}
-        </span>
-      ) : history?.state === "error" && history.error ? (
-        <span
-          data-ui="label"
-          data-history-error
-          className="min-w-0 truncate text-[11px] text-danger"
-          title={history.error}
-        >
-          {history.error}
-        </span>
-      ) : null}
-      {history?.state === "ready" || history?.state === "error" ? (
+      {history?.state === "ready" ||
+      (history?.state === "error" && history.error) ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+          {history.state === "ready" ? (
+            <span
+              data-ui="label"
+              data-history-summary
+              className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
+            >
+              {fill(t("history.loaded_summary"), {
+                channels: String(history.channels.length),
+              })}
+            </span>
+          ) : (
+            <span
+              data-ui="label"
+              data-history-error
+              className="min-w-0 text-[11px] break-words text-danger"
+              title={history.error ?? undefined}
+            >
+              {history.error}
+            </span>
+          )}
+          <HistoryReportChip report={history.report ?? null} />
+        </div>
+      ) : history?.state === "error" ? (
         <HistoryReportChip report={history.report ?? null} />
       ) : null}
     </div>
@@ -697,7 +731,7 @@ function HistoryTimeRange({
   const canStepForward = clampedStart + 10 < nowS - 10
 
   return (
-    <div className="inline-flex shrink-0 items-center">
+    <div className="flex w-full min-w-0 items-center">
       <button
         type="button"
         tabIndex={0}
@@ -705,7 +739,7 @@ function HistoryTimeRange({
         data-history-time-prev
         title={t("history.time_step_prev")}
         onClick={() => applyEpoch(clampedStart - stepBack)}
-        className="inline-flex h-[26px] w-6 cursor-pointer items-center justify-center rounded-l-[3px] border border-r-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
+        className="inline-flex h-[26px] w-6 shrink-0 cursor-pointer items-center justify-center rounded-l-[3px] border border-r-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
       >
         <ChevronLeftIcon className="size-3.5" />
       </button>
@@ -715,24 +749,26 @@ function HistoryTimeRange({
           data-ui="control"
           data-history-time-trigger
           title={`${fullStamp(clampedStart, offsetSeconds)} → ${fullStamp(endEpoch, offsetSeconds)} (${tzLabel})`}
-          className="inline-flex h-[26px] cursor-pointer items-center gap-1.5 border border-input bg-panel px-2 font-mono text-[11px] text-foreground transition-colors outline-none hover:bg-raised focus-visible:border-accent"
+          className="inline-flex h-[26px] min-w-0 flex-1 cursor-pointer items-center gap-1.5 border border-input bg-panel px-2 font-mono text-[11px] text-foreground transition-colors outline-none hover:bg-raised focus-visible:border-accent"
         >
-          <CalendarClockIcon className="size-3 text-accent" />
-          <span className="tabular-nums">
+          <CalendarClockIcon className="size-3 shrink-0 text-accent" />
+          <span className="truncate tabular-nums">
             {shortStamp(clampedStart, offsetSeconds)}
           </span>
           <span className="text-dim">·</span>
-          <span className="font-sans text-[11px] text-muted-foreground">
+          <span className="shrink-0 font-sans text-[11px] text-muted-foreground">
             {spanLabel}
           </span>
-          <ChevronDownIcon className="size-3 text-muted-foreground" />
+          <span className="min-w-0 flex-1" />
+          <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
         </Popover.Trigger>
 
         <Popover.Portal>
           <Popover.Positioner
             className={MENU_POSITIONER}
+            side="right"
             align="start"
-            sideOffset={4}
+            sideOffset={12}
           >
             <Popover.Popup
               data-history-time-popover
@@ -850,7 +886,7 @@ function HistoryTimeRange({
         disabled={!canStepForward}
         title={t("history.time_step_next")}
         onClick={() => applyEpoch(clampedStart + stepBack)}
-        className="inline-flex h-[26px] w-6 cursor-pointer items-center justify-center rounded-r-[3px] border border-l-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+        className="inline-flex h-[26px] w-6 shrink-0 cursor-pointer items-center justify-center rounded-r-[3px] border border-l-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
       >
         <ChevronRightIcon className="size-3.5" />
       </button>

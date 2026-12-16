@@ -2,6 +2,7 @@ import { useState } from "react"
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
+  DatabaseIcon,
   ListTreeIcon,
   MapIcon,
 } from "lucide-react"
@@ -9,34 +10,63 @@ import {
 import { Button } from "@/components/ui/button.tsx"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import { MapStage } from "@/map/MapStage.tsx"
-import { useActions, useLocale, useWorkspace } from "@/state/provider.tsx"
+import {
+  useActions,
+  useAppMode,
+  useLocale,
+  useWorkspace,
+} from "@/state/provider.tsx"
 import { LEFT_WIDTH, type LeftTab } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { ChannelsTab } from "./ChannelsTab.tsx"
+import { ManualSourceBar } from "./ManualSourceBar.tsx"
 import { useSideWidth } from "./useSideWidth.ts"
 
-const TABS: {
-  id: Exclude<LeftTab, "log">
+type ShownTab = Exclude<LeftTab, "log">
+
+interface TabDef {
+  id: ShownTab
   label: string
   Icon: typeof MapIcon
-}[] = [
-  { id: "channels", label: "panel.channels", Icon: ListTreeIcon },
-  { id: "map", label: "panel.map", Icon: MapIcon },
-]
+}
+
+const CHANNELS: TabDef = {
+  id: "channels",
+  label: "panel.channels",
+  Icon: ListTreeIcon,
+}
+const MAP: TabDef = { id: "map", label: "panel.map", Icon: MapIcon }
+const DATA: TabDef = {
+  id: "data",
+  label: "review.shell.data_tab",
+  Icon: DatabaseIcon,
+}
+
+/** The live window: 頻道 · 地圖. */
+const LIVE_TABS = [CHANNELS, MAP]
+/** The review desk: 資料 (history query, file import) first. */
+const DESK_TABS = [DATA, CHANNELS, MAP]
 
 const WIDTH = { ...LEFT_WIDTH, edge: "right" } as const
 
 /**
- * Full-height left column: 頻道 · 地圖 on the same tab bar, with a resizable
- * right edge (the width is the workspace's `leftWidthPx`) and a 28 px
- * collapsed icon rail.
+ * Full-height left column, with a resizable right edge (the width is the
+ * workspace's `leftWidthPx`) and a 28 px collapsed icon rail. The live
+ * window shows 頻道 · 地圖; the review desk 資料 · 頻道 · 地圖, where 資料
+ * holds its history query and file import (`ManualSourceBar`).
  */
 export function LeftPanel() {
   const { t } = useLocale()
   const actions = useActions()
+  const desk = useAppMode() === "manual"
+  const TABS = desk ? DESK_TABS : LIVE_TABS
   const left = useWorkspace((state) => state.left)
-  const activeTab: Exclude<LeftTab, "log"> =
-    left.tab === "map" ? "map" : "channels"
+  const activeTab: ShownTab =
+    left.tab === "map"
+      ? "map"
+      : left.tab === "data" && desk
+        ? "data"
+        : "channels"
 
   const width = useWorkspace((state) => state.leftWidthPx)
   const { panelRef, dragging, handle } = useSideWidth(
@@ -52,8 +82,16 @@ export function LeftPanel() {
   if (mapVisible && !mapMounted) {
     setMapMounted(true)
   }
+  // 資料 keeps its panel, hidden, once shown too: the query being typed
+  // stays while 頻道 or 地圖 shows. What must outlive a fold (a hand-off,
+  // a fetch already made) is the desk's (src/state/review.ts).
+  const dataVisible = !left.collapsed && activeTab === "data"
+  const [dataMounted, setDataMounted] = useState(dataVisible)
+  if (dataVisible && !dataMounted) {
+    setDataMounted(true)
+  }
 
-  const selectTab = (tab: Exclude<LeftTab, "log">) =>
+  const selectTab = (tab: ShownTab) =>
     actions.setLeft({ tab, collapsed: false })
 
   if (left.collapsed) {
@@ -95,7 +133,7 @@ export function LeftPanel() {
   return (
     <Tabs
       value={activeTab}
-      onValueChange={(tab: Exclude<LeftTab, "log">) => selectTab(tab)}
+      onValueChange={(tab: ShownTab) => selectTab(tab)}
       render={<aside ref={panelRef} />}
       data-left-panel
       data-panel-collapsed="false"
@@ -134,6 +172,18 @@ export function LeftPanel() {
         </Button>
       </div>
 
+      {desk ? (
+        <TabsPanel
+          value="data"
+          keepMounted
+          data-panel="data"
+          className={
+            activeTab === "data" ? "flex min-h-0 flex-1 flex-col" : "hidden"
+          }
+        >
+          {dataMounted ? <ManualSourceBar /> : null}
+        </TabsPanel>
+      ) : null}
       {/* The map keeps its panel, hidden, once built (see above). */}
       <TabsPanel
         value="map"

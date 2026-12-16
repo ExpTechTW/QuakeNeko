@@ -21,6 +21,16 @@ import {
   pushSaved,
   showEventGroup,
 } from "./helpers-shell.ts"
+import {
+  BHZ,
+  buildFrame,
+  openWave,
+  plotBox,
+  pushFrame,
+  rowMidY,
+  sent,
+  xAt,
+} from "./helpers-wave.ts"
 
 // The review hand-off (docs/UI_REDESIGN.md 3.2, src/state/review.ts): the
 // live window hands an event to the review desk (the manual window) in one
@@ -514,4 +524,224 @@ test("a catalogue event without picks and no station chosen opens the station pi
   // picker asks for stations, and nothing is fetched yet.
   await expect(page.locator("[data-history-stations-popover]")).toBeVisible()
   expect(await historyFetches(page)).toEqual([])
+})
+
+/** `HH:MM:SS` of an epoch in Taipei, the harness's display zone. */
+function taipeiClock(epoch: number): string {
+  return new Date(Math.round(epoch + 8 * 3600) * 1000)
+    .toISOString()
+    .slice(11, 19)
+}
+
+/** One BHZ channel per station, as a landed fetch lists them. */
+const channelsOf = (...stations: string[]) =>
+  stations.map((sta) => ({ net: "TW", sta, loc: "", cha: "BHZ" }))
+
+test("the scope chip names the handed-off event and shows only the engine's real progress", async ({
+  page,
+}) => {
+  await openDesk(page, AUTO, [`${ES}|TW.YULB`])
+  const chip = page.locator("header [data-scope-chip]")
+  const label = chip.locator("[data-scope-label]")
+  const status = chip.locator("[data-scope-status]")
+  const bar = chip.locator("[data-scope-progress]")
+  const range = `${taipeiClock(T - 30)}–${taipeiClock(T + 150)}`
+  // The event's own stations, not the stored selection.
+  await expect(chip).toHaveAttribute("data-scope-kind", "auto")
+  await expect(label).toHaveText(`Auto event qn-a · 2 stations · ${range}`)
+  // Asked for, not reported by the engine yet: no status, no bar.
+  await expect(chip).toHaveAttribute("data-scope-state", "requested")
+  await expect(status).toHaveCount(0)
+  await expect(bar).toHaveCount(0)
+
+  // Loading without a total: it says so, without a number or a bar.
+  await historyState(page, "loading", T - 30, T + 150)
+  await expect(chip).toHaveAttribute("data-scope-state", "loading")
+  await expect(status).toHaveText("Fetching…")
+  await expect(bar).toHaveCount(0)
+  // With the engine's count: its percentage, and a bar that long.
+  await pushNotice(page, {
+    type: "history",
+    history: {
+      state: "loading",
+      t0: T - 30,
+      t1: T + 150,
+      channels: [],
+      traces: 0,
+      error: null,
+      progress: {
+        stage: "waveforms",
+        done: 3,
+        total: 8,
+        elapsed_s: 2,
+        eta_s: 4,
+      },
+    },
+  })
+  await expect(status).toHaveText("Fetching 38%")
+  await expect(bar).toHaveAttribute("data-scope-progress", "38")
+
+  // Landed: the stations that loaded, and nothing more to report.
+  await pushNotice(page, {
+    type: "history",
+    history: {
+      state: "ready",
+      t0: T - 30,
+      t1: T + 150,
+      channels: channelsOf("NACB"),
+      traces: 1,
+      error: null,
+    },
+  })
+  await expect(chip).toHaveAttribute("data-scope-state", "ready")
+  await expect(label).toHaveText(`Auto event qn-a · 1 stations · ${range}`)
+  await expect(status).toHaveCount(0)
+  await expect(bar).toHaveCount(0)
+
+  // A click shows 資料, where the data changes.
+  const dataTab = page.locator("[data-left-panel] [data-tab=data]")
+  await page.locator("[data-left-panel] [data-tab=channels]").click()
+  await expect(dataTab).toHaveAttribute("aria-selected", "false")
+  await chip.click()
+  await expect(dataTab).toHaveAttribute("aria-selected", "true")
+  await expect(page.locator("[data-history-fetch]")).toBeVisible()
+})
+
+test("a saved or catalogue hand-off and a query of the user's own name their data", async ({
+  page,
+}) => {
+  await openDesk(page, null, [`${ES}|TW.YULB`])
+  const chip = page.locator("header [data-scope-chip]")
+  const label = chip.locator("[data-scope-label]")
+  await expect(chip).toHaveAttribute("data-scope-kind", "none")
+  await expect(label).toHaveText("No data loaded")
+
+  const saved: ReviewRef = {
+    kind: "saved",
+    id: "20240229T000001Z_early.json",
+    time: T + 600,
+    stations: ["TW.HUAL"],
+  }
+  await pushNotice(page, { type: "review", event: saved })
+  await expect(label).toHaveText(
+    `Saved event ${saved.id} · 1 stations · ${taipeiClock(T + 570)}–${taipeiClock(T + 750)}`
+  )
+  await pushNotice(page, { type: "review", event: CATALOG })
+  await expect(label).toHaveText(
+    `Catalogue quake us7000abcd · 1 stations · ${taipeiClock(T - 30)}–${taipeiClock(T + 150)}`
+  )
+
+  // The user's own query: 撈取歷史 with the stored selection.
+  await page.locator("[data-history-fetch]").click()
+  await expect(chip).toHaveAttribute("data-scope-kind", "query")
+  await expect(label).toContainText("History query · 1 stations · ")
+})
+
+test("a hand-off unfolds both side panels of the review desk, the left one on 資料", async ({
+  page,
+}) => {
+  const left = page.locator("[data-left-panel]")
+  const right = page.locator("[data-event-panel]")
+  const dataTab = page.locator("[data-left-panel] [data-tab=data]")
+
+  // A desk opened without an event: 資料 shows, the right column is folded.
+  await openDesk(page, null)
+  await expect(left).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(dataTab).toHaveAttribute("aria-selected", "true")
+  await expect(right).toHaveAttribute("data-panel-collapsed", "true")
+
+  // The user folds the left panel; a hand-off unfolds both, on 資料, and
+  // loads its scope though 資料 was folded when it came.
+  await left.locator("[data-panel-toggle]").click()
+  await expect(left).toHaveAttribute("data-panel-collapsed", "true")
+  await pushNotice(page, { type: "review", event: AUTO })
+  await expect(left).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(dataTab).toHaveAttribute("aria-selected", "true")
+  await expect(right).toHaveAttribute("data-panel-collapsed", "false")
+  await expect.poll(async () => (await historyFetches(page)).length).toBe(1)
+
+  // On 頻道 with the right column folded: the next hand-off again.
+  await page.locator("[data-left-panel] [data-tab=channels]").click()
+  await right.locator("[data-event-toggle]").click()
+  await expect(right).toHaveAttribute("data-panel-collapsed", "true")
+  await pushNotice(page, {
+    type: "review",
+    event: { ...AUTO, id: "qn-b", time: T + 300 },
+  })
+  await expect(dataTab).toHaveAttribute("aria-selected", "true")
+  await expect(right).toHaveAttribute("data-panel-collapsed", "false")
+  await expect.poll(async () => (await historyFetches(page)).length).toBe(2)
+
+  // Data landing changes neither panel: only the user and a hand-off do.
+  await page.locator("[data-left-panel] [data-tab=channels]").click()
+  await fetchLands(page, T + 270, T + 450)
+  await page.waitForTimeout(300)
+  await expect(dataTab).toHaveAttribute("aria-selected", "false")
+})
+
+test("a desk opened with an event opens both side panels at once", async ({
+  page,
+}) => {
+  await openDesk(page, AUTO)
+  await expect(page.locator("[data-left-panel]")).toHaveAttribute(
+    "data-panel-collapsed",
+    "false"
+  )
+  await expect(
+    page.locator("[data-left-panel] [data-tab=data]")
+  ).toHaveAttribute("aria-selected", "true")
+  await expect(page.locator("[data-event-panel]")).toHaveAttribute(
+    "data-panel-collapsed",
+    "false"
+  )
+})
+
+test("the role chip names the desk, the event's magnitude, and an unsaved edit until 儲存", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    ;(
+      window as unknown as { __QN_WINDOW_PARAMS__: unknown }
+    ).__QN_WINDOW_PARAMS__ = { mode: "manual", label: "manual-2" }
+  })
+  const span = { t0: 0, t1: 120 }
+  await openWave(page, { query: "&fixed&span=120", manual: span })
+  await pushFrame(page, buildFrame({ ...span, rows: BHZ }))
+  const chip = page.locator("header [data-role-chip=review]")
+  // No event yet: the window alone.
+  await expect(chip).toHaveText("Review #2")
+
+  // A saved event with ML 3.4: clean.
+  await pushEvent(page, {
+    path: "early.json",
+    picks: [pick("TW.NACB..BHZ", "P", 30)],
+    origin: origin({ time: 10 }),
+    magnitudes: [{ mag_type: "ML", value: 3.42, uncertainty: 0.2, n_used: 4 }],
+  })
+  await expect(chip).toHaveText("Review #2 ML 3.4")
+  await expect(chip).toHaveAttribute("data-dirty", "false")
+  await expect(chip.locator("[data-role-unsaved]")).toHaveCount(0)
+
+  // An edit: P, then a click on a row.
+  await page.locator("[data-pick-tool=P]").click()
+  const plot = await plotBox(page)
+  await page.mouse.click(
+    Math.round(xAt(plot, span, 60)),
+    await rowMidY(page, 3)
+  )
+  await expect.poll(() => sent(page, "place_pick")).toHaveLength(1)
+  await expect(chip).toHaveAttribute("data-dirty", "true")
+  await expect(chip.locator("[data-role-unsaved]")).toHaveText("● Unsaved")
+  await expect(chip).toContainText("Review #2")
+
+  // ⟲ and ⟳ in the top bar send undo and redo; 儲存 saves.
+  await page.locator("header [data-top-action=undo]").click()
+  await page.locator("header [data-top-action=redo]").click()
+  await expect
+    .poll(async () => (await sent(page, "undo", "redo")).map((cmd) => cmd.type))
+    .toEqual(["undo", "redo"])
+  await page.locator("header [data-top-action=save]").click()
+  await expect.poll(() => sent(page, "save_event")).toHaveLength(1)
+  await expect(chip).toHaveAttribute("data-dirty", "false")
+  await expect(chip.locator("[data-role-unsaved]")).toHaveCount(0)
 })

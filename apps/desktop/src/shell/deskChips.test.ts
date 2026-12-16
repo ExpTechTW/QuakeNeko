@@ -1,0 +1,252 @@
+import { describe, expect, it } from "vitest"
+
+import {
+  emptyEventView,
+  withCurrentEvent,
+  type HistoryView,
+} from "@/engine/client.ts"
+import { translate } from "@/i18n/index.ts"
+import {
+  currentMagnitude,
+  deskDirty,
+  roleChipView,
+  scopeChipView,
+  windowNumber,
+  type ScopeChipInput,
+} from "./deskChips.ts"
+
+const tw = (key: string) => translate("zh-TW", key)
+const en = (key: string) => translate("en", key)
+
+/** 2026-12-16 03:42:50 in Taipei. */
+const T0 = Date.UTC(2026, 11, 15, 19, 42, 50) / 1000
+const T1 = T0 + 180
+const TAIPEI = 8 * 3600
+
+describe("windowNumber", () => {
+  it("reads the review desk's number from its window label", () => {
+    expect(windowNumber("manual-1")).toBe(1)
+    expect(windowNumber("manual-12")).toBe(12)
+  })
+
+  it("has none for another window or no label", () => {
+    expect(windowNumber("main")).toBeNull()
+    expect(windowNumber("helicorder-2")).toBeNull()
+    expect(windowNumber("manual-0")).toBeNull()
+    expect(windowNumber(null)).toBeNull()
+  })
+})
+
+describe("currentMagnitude and deskDirty", () => {
+  const located = withCurrentEvent(
+    emptyEventView({
+      magnitudes: [
+        { mag_type: "Mw", value: 3.6, uncertainty: null, n_used: 4 },
+        { mag_type: "ML", value: 3.42, uncertainty: 0.2, n_used: 7 },
+      ],
+    })
+  )
+
+  it("takes the current event's ML, else its preferred magnitude", () => {
+    expect(currentMagnitude(located)).toEqual({ value: 3.42, type: "ML" })
+    const noRow = { ...located, events: [] }
+    expect(currentMagnitude(noRow)).toEqual({ value: 3.42, type: "ML" })
+    expect(currentMagnitude(withCurrentEvent(emptyEventView()))).toBeNull()
+    expect(currentMagnitude(null)).toBeNull()
+  })
+
+  it("is dirty when the current event or any other one is", () => {
+    expect(deskDirty(null)).toBe(false)
+    expect(deskDirty(located)).toBe(false)
+    expect(deskDirty({ ...located, dirty: true })).toBe(true)
+    const other = {
+      ...located,
+      events: [
+        ...located.events,
+        { ...located.events[0]!, id: "e2", dirty: true },
+      ],
+    }
+    expect(deskDirty(other)).toBe(true)
+  })
+})
+
+describe("roleChipView", () => {
+  it("writes the window number, the magnitude and the unsaved state", () => {
+    const view = roleChipView(
+      { number: 1, magnitude: { value: 3.42, type: "ML" }, dirty: true },
+      tw
+    )
+    expect(view.text).toBe("審閱 #1 ML 3.4 ● 未儲存")
+    expect(view).toMatchObject({
+      role: "審閱 #1",
+      magnitude: "ML 3.4",
+      unsaved: "未儲存",
+    })
+  })
+
+  it("shows only what exists: no event is the window alone", () => {
+    expect(
+      roleChipView({ number: 2, magnitude: null, dirty: false }, tw).text
+    ).toBe("審閱 #2")
+    expect(
+      roleChipView(
+        { number: 2, magnitude: { value: 4.05, type: "Mw" }, dirty: false },
+        en
+      ).text
+    ).toBe("Review #2 Mw 4.0")
+    expect(
+      roleChipView({ number: null, magnitude: null, dirty: true }, en).text
+    ).toBe("Review ● Unsaved")
+    expect(
+      roleChipView(
+        {
+          number: 3,
+          magnitude: { value: Number.NaN, type: "ML" },
+          dirty: false,
+        },
+        tw
+      ).magnitude
+    ).toBeNull()
+  })
+})
+
+function history(
+  state: HistoryView["state"],
+  extra: Partial<HistoryView> = {}
+): HistoryView {
+  return {
+    state,
+    t0: T0,
+    t1: T1,
+    channels: [],
+    traces: 0,
+    error: null,
+    ...extra,
+  }
+}
+
+const NACB_SSLB = ["NACB", "SSLB"].flatMap((sta) =>
+  ["BHZ", "BHN", "BHE"].map((cha) => ({ net: "TW", sta, loc: "", cha }))
+)
+
+function chip(input: Partial<ScopeChipInput>, t = tw) {
+  return scopeChipView(
+    {
+      scope: null,
+      history: null,
+      mseed: null,
+      offsetSeconds: TAIPEI,
+      ...input,
+    },
+    t
+  )
+}
+
+describe("scopeChipView", () => {
+  const auto = {
+    kind: "auto" as const,
+    id: "qn-a",
+    t0: T0,
+    t1: T1,
+    stations: 8,
+  }
+
+  it("names a handed-off automatic event, its stations and window", () => {
+    const view = chip({ scope: auto })
+    expect(view.text).toBe("自動事件 qn-a · 8 站 · 03:42:50–03:45:50")
+    // Asked for, not reported by the engine yet: no progress.
+    expect(view).toMatchObject({
+      kind: "auto",
+      state: "requested",
+      status: null,
+      fraction: null,
+    })
+  })
+
+  it("shows the engine's real progress while it reports the fetch", () => {
+    const counted = chip({
+      scope: auto,
+      history: history("loading", {
+        progress: {
+          stage: "waveforms",
+          done: 3,
+          total: 8,
+          elapsed_s: 2,
+          eta_s: 4,
+        },
+      }),
+    })
+    expect(counted.state).toBe("loading")
+    expect(counted.status).toBe("撈取中 38%")
+    expect(counted.fraction).toBe(3 / 8)
+    expect(counted.text).toBe(
+      "自動事件 qn-a · 8 站 · 03:42:50–03:45:50 · 撈取中 38%"
+    )
+    // No total yet: it says so, with no number and no bar.
+    const unknown = chip({ scope: auto, history: history("loading") })
+    expect(unknown.status).toBe("撈取中…")
+    expect(unknown.fraction).toBeNull()
+  })
+
+  it("counts the stations that loaded once the fetch lands, and says a failure", () => {
+    const ready = chip({
+      scope: auto,
+      history: history("ready", { channels: NACB_SSLB }),
+    })
+    expect(ready.text).toBe("自動事件 qn-a · 2 站 · 03:42:50–03:45:50")
+    expect(ready.state).toBe("ready")
+    const failed = chip({
+      scope: auto,
+      history: history("error", { error: "no data" }),
+    })
+    expect(failed.text).toBe(
+      "自動事件 qn-a · 8 站 · 03:42:50–03:45:50 · 撈取失敗"
+    )
+    expect(failed.state).toBe("error")
+  })
+
+  it("names catalogue and saved events and a history query the same way", () => {
+    expect(
+      chip({ scope: { ...auto, kind: "catalog", id: "us7000abcd" } }).text
+    ).toBe("目錄地震 us7000abcd · 8 站 · 03:42:50–03:45:50")
+    expect(
+      chip({ scope: { ...auto, kind: "saved", id: "early.json", stations: 1 } })
+        .text
+    ).toBe("已存事件 early.json · 1 站 · 03:42:50–03:45:50")
+    expect(
+      chip({ scope: { kind: "query", t0: T0, t1: T1, stations: 3 } }, en).text
+    ).toBe("History query · 3 stations · 03:42:50–03:45:50")
+  })
+
+  it("shows a fetch over another window as a history query", () => {
+    const other = chip({
+      scope: auto,
+      history: history("loading", { t0: T0 + 3600, t1: T1 + 3600 }),
+    })
+    expect(other.kind).toBe("query")
+    expect(other.text).toBe("歷史查詢 · 04:42:50–04:45:50 · 撈取中…")
+    expect(
+      chip({ history: history("ready", { channels: NACB_SSLB }) }).text
+    ).toBe("歷史查詢 · 2 站 · 03:42:50–03:45:50")
+  })
+
+  it("names loaded files, and nothing before anything loads", () => {
+    const mseed = {
+      files: ["a.mseed", "b.mseed"],
+      channels: NACB_SSLB,
+      t0: T0,
+      t1: T1,
+    }
+    expect(chip({ scope: { kind: "file" }, mseed }).text).toBe(
+      "已載入 2 檔 · 6 頻道 · 03:42:50–03:45:50"
+    )
+    // Files after a query: the files are what loaded last.
+    expect(
+      chip({ scope: { kind: "file" }, mseed, history: history("ready") }).kind
+    ).toBe("file")
+    const none = chip({})
+    expect(none).toMatchObject({ kind: "none", state: "none" })
+    expect(none.text).toBe("尚未載入資料")
+    expect(chip({}, en).text).toBe("No data loaded")
+  })
+})

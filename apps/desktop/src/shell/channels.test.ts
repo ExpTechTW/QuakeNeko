@@ -1,4 +1,4 @@
-import { expect, it } from "vitest"
+import { describe, expect, it } from "vitest"
 
 import type { SourceStatusView, Station } from "@/engine/client.ts"
 import {
@@ -13,6 +13,7 @@ import {
   availableSensorsOf,
   channelsOf,
   DEFAULT_CHANNEL_FILTER,
+  distanceText,
   filterStations,
   instrumentsOf,
   networksOf,
@@ -21,6 +22,7 @@ import {
   selectChannels,
   shownStationsOf,
   sourcesOf,
+  stationsByDistance,
   threeComponentsOf,
   verticalChannelsOf,
   verticalsOf,
@@ -315,4 +317,56 @@ it("keeps every channel ending in Z, else the first channel", () => {
     "TW.YHNB..BH1",
   ])
   expect(verticalChannelsOf([])).toEqual([])
+})
+
+describe("stationsByDistance", () => {
+  const at = (sta: string, lat?: number, lon?: number): Station => ({
+    id: { net: "TW", sta },
+    name: sta,
+    lat,
+    lon,
+    channels: [{ loc: "", cha: "BHZ" }],
+  })
+  // An epicentre off Hualien; 0.1° of latitude is about 11.1 km.
+  const EPI = { lat: 24.0, lon: 121.6 }
+
+  it("puts the nearest station first, with its distance", () => {
+    const list = stationsByDistance(
+      [
+        at("TATO", 24.975, 121.497),
+        at("NACB", 24.08, 121.6),
+        at("HWAB", 23.9, 121.55),
+      ],
+      EPI
+    )
+    expect(list.map((item) => item.station.id.sta)).toEqual([
+      "NACB",
+      "HWAB",
+      "TATO",
+    ])
+    expect(list[0]?.km).toBeCloseTo(8.9, 1)
+    expect(distanceText(list[0]?.km ?? 0)).toBe("9 km")
+    expect(distanceText(list[2]?.km ?? 0)).toBe("109 km")
+  })
+
+  it("lists stations without coordinates last, in the order given", () => {
+    const list = stationsByDistance(
+      [at("ZZZZ"), at("NACB", 24.08, 121.6), at("AAAA", Number.NaN, 121.6)],
+      EPI
+    )
+    expect(list.map((item) => [item.station.id.sta, item.km === null])).toEqual(
+      [
+        ["NACB", false],
+        ["ZZZZ", true],
+        ["AAAA", true],
+      ]
+    )
+  })
+
+  it("orders equal distances by code and leaves the input alone", () => {
+    const input = [at("SSLB", 24.1, 121.6), at("NACB", 24.1, 121.6)]
+    const list = stationsByDistance(input, EPI)
+    expect(list.map((item) => item.station.id.sta)).toEqual(["NACB", "SSLB"])
+    expect(input.map((station) => station.id.sta)).toEqual(["SSLB", "NACB"])
+  })
 })

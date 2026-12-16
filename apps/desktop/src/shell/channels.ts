@@ -1,6 +1,7 @@
 import type { SourceStatusView, Station } from "@/engine/client.ts"
 import { nslcKey, stationId } from "@/engine/nslc.ts"
 import type { WaveRow } from "@/state/workspace.ts"
+import { distanceKm, type LatLon } from "@/wave/rows.ts"
 
 // `stationId` lives in `engine/nslc.ts`; re-exported for existing importers.
 export { stationId }
@@ -245,7 +246,9 @@ export const DEFAULT_CHANNEL_FILTER: ChannelFilterSpec = {
   primaryOnly: false,
 }
 
-function bandCategoryOf(band: string): Exclude<ChannelBandFilter, "all"> | null {
+function bandCategoryOf(
+  band: string
+): Exclude<ChannelBandFilter, "all"> | null {
   const b = band[0]?.toUpperCase()
   if (b === "B") {
     return "broadband"
@@ -259,7 +262,9 @@ function bandCategoryOf(band: string): Exclude<ChannelBandFilter, "all"> | null 
   return null
 }
 
-function sensorCategoryOf(band: string): Exclude<ChannelSensorFilter, "all"> | null {
+function sensorCategoryOf(
+  band: string
+): Exclude<ChannelSensorFilter, "all"> | null {
   const s = band[1]?.toUpperCase()
   if (s === "H") {
     return "velocity"
@@ -288,10 +293,16 @@ export function selectChannels(
       if (spec.primaryOnly && pickedForStation) {
         break
       }
-      if (spec.sensor !== "all" && sensorCategoryOf(instrument.band) !== spec.sensor) {
+      if (
+        spec.sensor !== "all" &&
+        sensorCategoryOf(instrument.band) !== spec.sensor
+      ) {
         continue
       }
-      if (spec.band !== "all" && bandCategoryOf(instrument.band) !== spec.band) {
+      if (
+        spec.band !== "all" &&
+        bandCategoryOf(instrument.band) !== spec.band
+      ) {
         continue
       }
       let addedFromInstrument = false
@@ -520,4 +531,52 @@ export function filterStations(stations: Station[], query: string): Station[] {
         `${channel.loc} ${channel.cha}`.toLowerCase().includes(needle)
     )
   })
+}
+
+/** A station and its epicentral distance, km; null without coordinates. */
+export interface StationDistance {
+  station: Station
+  km: number | null
+}
+
+/**
+ * `stations` nearest the epicentre first (the review desk's 測站 once an
+ * event has an origin). Stations without coordinates come last, in the
+ * order given; equal distances go by `NET.STA`.
+ */
+export function stationsByDistance(
+  stations: readonly Station[],
+  epicentre: LatLon
+): StationDistance[] {
+  const measured = stations.map((station, index) => {
+    const { lat, lon } = station
+    const km =
+      typeof lat === "number" &&
+      typeof lon === "number" &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lon)
+        ? distanceKm(epicentre, { lat, lon })
+        : null
+    return { station, km, index }
+  })
+  measured.sort((a, b) => {
+    if (a.km === null || b.km === null) {
+      return a.km === null && b.km === null
+        ? a.index - b.index
+        : a.km === null
+          ? 1
+          : -1
+    }
+    return (
+      a.km - b.km ||
+      stationId(a.station).localeCompare(stationId(b.station)) ||
+      a.index - b.index
+    )
+  })
+  return measured.map(({ station, km }) => ({ station, km }))
+}
+
+/** `9 km`, `128 km`: an epicentral distance, whole kilometres. */
+export function distanceText(km: number): string {
+  return `${Math.round(km)} km`
 }
