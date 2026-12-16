@@ -438,8 +438,20 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   window), real-frames (help text); `openManual` in `e2e/helpers-wave.ts` expects a folded
   event panel today.
 
-### Phase 8: wording and i18n. Status: to do
+### Phase 8: wording and i18n. Status: done in `c2e00f2` (8a), `f55446a` (8b), `66d9ed9` (8c) and `805d5b5` (8d)
 
+- **Result (8a):** one term per concept in every locale (zh-TW 頻道 / 分量 / 列, 時間窗 / 窗長,
+  挑選 in 筆, 震相, 點一下 / 點兩下, full-width brackets, `5 s`, 請先…); zh-CN in mainland usage
+  (台站, 通道, 震级); the station tree's tab is 測站. The picks table's 18 px phase column keeps
+  相 until phase 9 widens it.
+- **Result (8b):** UI strings moved to keys (error screen, analysis window and share image,
+  LPGM classes, model names, wave tooltips as whole sentences); `src/i18n/literals.test.ts`
+  guards CJK and English literals; `parity.test.ts` checks dynamic key families against their
+  types, requires templates to be registered and fails on unused keys (79 removed); every
+  magnitude goes through `magnitudeLabel` (`ML 4.6`, `mb 4.2`).
+- **Result (8c):** backup summaries are structured (`SectionSummary`, tagged by `kind`;
+  `SectionCodec<S>` in qn-store) and worded in the page through `backup.summary.*`.
+- **Result (8d):** docs/DESIGN.md describes the app at `26d794d`.
 - **Goal:** one zh-TW term per concept, no hard-coded strings.
 - **Files:** `src/i18n/locales/*.json`: 頻道 (not 通道; 分量 for a component, 列 for a row);
   時間窗 (窗長 for the STFT; 視窗 only for OS windows); 挑選 counted in 筆 (選擇 or 瀏覽 for
