@@ -19,7 +19,7 @@ import type { HealthLevel } from "@/shell/stationHealth.ts"
 import { COUNTED_SUMMARY_KINDS, PROBLEM_CODES } from "@/state/backup.ts"
 import type { DeskScope } from "@/state/review.ts"
 import type { MapBase } from "@/state/workspace.ts"
-import { CHANNEL_STATUS_META } from "@/wave/rows.ts"
+import { CHANNEL_STATUS_META, CHANNEL_STATUS_ORDER } from "@/wave/rows.ts"
 import { SPECTRO_PALETTES } from "@/wave/spectro.ts"
 import { LOCALES, localeKeys } from "./index.ts"
 
@@ -77,6 +77,11 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
   // Record<ChannelHealthStatus, …>: one entry per channel state.
   { prefix: "wave.status_", values: Object.keys(CHANNEL_STATUS_META) },
   { prefix: "wave.status_desc_", values: Object.keys(CHANNEL_STATUS_META) },
+  // The short reason on a wave label's second line: every state but ready.
+  {
+    prefix: "wave.reason_",
+    values: CHANNEL_STATUS_ORDER.filter((status) => status !== "ready"),
+  },
   {
     prefix: "live.health.",
     values: members<HealthLevel>({

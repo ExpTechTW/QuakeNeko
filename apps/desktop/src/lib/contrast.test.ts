@@ -1,0 +1,172 @@
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { describe, expect, it } from "vitest"
+
+import { hexRgba, parseThemeTokens, type ThemeName } from "./tokens.ts"
+
+/**
+ * WCAG 2.x contrast of the colour tokens (docs/UI_REDESIGN.md section 4),
+ * computed from `src/index.css` itself so the values cannot drift: text
+ * 4.5:1, UI parts and marks 3:1, in both themes.
+ */
+
+const SRC_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const TOKENS = parseThemeTokens(
+  readFileSync(join(SRC_ROOT, "index.css"), "utf8")
+)
+const THEMES: ThemeName[] = ["dark", "light"]
+
+function rgb(theme: ThemeName, name: string): [number, number, number] {
+  const value = TOKENS[theme][name]
+  const parsed = value === undefined ? null : hexRgba(value)
+  if (!parsed) {
+    throw new Error(`${theme} ${name} is not a hex colour: ${value}`)
+  }
+  return [parsed[0], parsed[1], parsed[2]]
+}
+
+function luminance([r, g, b]: [number, number, number]): number {
+  const lin = (c: number) =>
+    c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+function contrast(
+  a: [number, number, number],
+  b: [number, number, number]
+): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
+  return (hi! + 0.05) / (lo! + 0.05)
+}
+
+/** `fg` at `alpha` over `bg`. */
+function over(
+  fg: [number, number, number],
+  bg: [number, number, number],
+  alpha: number
+): [number, number, number] {
+  return [0, 1, 2].map((i) => fg[i]! * alpha + bg[i]! * (1 - alpha)) as [
+    number,
+    number,
+    number,
+  ]
+}
+
+function hue([r, g, b]: [number, number, number]): number {
+  const max = Math.max(r, g, b)
+  const min = Math.min(r, g, b)
+  const d = max - min
+  if (d === 0) {
+    return 0
+  }
+  const h =
+    max === r
+      ? ((g - b) / d) % 6
+      : max === g
+        ? (b - r) / d + 2
+        : (r - g) / d + 4
+  return (h * 60 + 360) % 360
+}
+
+/** Readable text: 4.5:1 on the surfaces it sits on. */
+const TEXT: { fg: string; on: string[] }[] = [
+  ...[
+    "--foreground",
+    "--muted-foreground",
+    "--accent",
+    "--ok",
+    "--live",
+    "--warn",
+    "--danger",
+    "--phase-p",
+    "--phase-s",
+  ].map((fg) => ({ fg, on: ["--panel", "--background"] })),
+  // Menus, hovered and selected rows, a pressed button's accent text.
+  { fg: "--foreground", on: ["--raised"] },
+  { fg: "--muted-foreground", on: ["--raised"] },
+  { fg: "--accent", on: ["--raised"] },
+  // A primary button; a filled pick label (`--background` on its phase).
+  { fg: "--accent-foreground", on: ["--accent"] },
+  { fg: "--background", on: ["--phase-p", "--phase-s"] },
+]
+
+/** UI parts and marks: 3:1 on what they are drawn over. */
+const UI: { fg: string; on: string[] }[] = [
+  { fg: "--input", on: ["--panel", "--background"] },
+  { fg: "--ring", on: ["--panel", "--background"] },
+  { fg: "--live", on: ["--panel", "--background"] },
+  ...["--ok", "--warn", "--danger"].map((fg) => ({
+    fg,
+    on: ["--panel", "--background"],
+  })),
+  ...[
+    "--phase-p",
+    "--phase-s",
+    "--phase-p-pred",
+    "--phase-s-pred",
+    "--trace",
+  ].map((fg) => ({ fg, on: ["--background"] })),
+]
+
+describe.each(THEMES)("%s theme", (theme) => {
+  it.each(TEXT.flatMap(({ fg, on }) => on.map((bg) => [fg, bg] as const)))(
+    "text %s on %s reaches 4.5:1",
+    (fg, bg) => {
+      expect(contrast(rgb(theme, fg), rgb(theme, bg))).toBeGreaterThanOrEqual(
+        4.5
+      )
+    }
+  )
+
+  it.each(UI.flatMap(({ fg, on }) => on.map((bg) => [fg, bg] as const)))(
+    "mark %s on %s reaches 3:1",
+    (fg, bg) => {
+      expect(contrast(rgb(theme, fg), rgb(theme, bg))).toBeGreaterThanOrEqual(3)
+    }
+  )
+
+  it("theoretical arrivals are their phase's hue (the pred tokens are aliases)", () => {
+    expect(TOKENS[theme]["--phase-p-pred"]).toBe(TOKENS[theme]["--phase-p"])
+    expect(TOKENS[theme]["--phase-s-pred"]).toBe(TOKENS[theme]["--phase-s"])
+  })
+
+  it("S is purple and red is the danger token only", () => {
+    const s = hue(rgb(theme, "--phase-s"))
+    expect(s).toBeGreaterThan(250)
+    expect(s).toBeLessThan(300)
+    const danger = hue(rgb(theme, "--danger"))
+    expect(danger < 15 || danger > 345).toBe(true)
+    for (const name of ["--phase-p", "--accent", "--warn", "--ok"]) {
+      const h = hue(rgb(theme, name))
+      expect(h > 15 && h < 345, name).toBe(true)
+    }
+  })
+
+  it("ok is the live green", () => {
+    expect(TOKENS[theme]["--ok"]).toBe(TOKENS[theme]["--live"])
+  })
+
+  // A theoretical arrival is drawn dashed at 60% (ARRIVAL_OPACITY in
+  // src/wave/marks.ts). That quieter line, with its `~P` / `~S` label, is
+  // supplementary to the picks; this floor keeps it visible (dark 3.3–3.9:1,
+  // light about 2.6:1).
+  it("a theoretical arrival at 60% stays at least 2.5:1 on the plot", () => {
+    const bg = rgb(theme, "--background")
+    for (const name of ["--phase-p-pred", "--phase-s-pred"]) {
+      expect(
+        contrast(over(rgb(theme, name), bg, 0.6), bg),
+        name
+      ).toBeGreaterThanOrEqual(2.5)
+    }
+  })
+})
+
+it("parses both themes from the stylesheet, aliases resolved", () => {
+  for (const theme of THEMES) {
+    expect(TOKENS[theme]["--card"]).toBe(TOKENS[theme]["--panel"])
+    expect(TOKENS[theme]["--destructive"]).toBe(TOKENS[theme]["--danger"])
+    expect(TOKENS[theme]["--chart-3"]).toBe(TOKENS[theme]["--phase-s"])
+  }
+  expect(TOKENS.dark["--background"]).not.toBe(TOKENS.light["--background"])
+})

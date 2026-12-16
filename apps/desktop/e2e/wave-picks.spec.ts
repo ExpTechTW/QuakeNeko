@@ -139,6 +139,10 @@ async function marks(page: Page) {
     )
 }
 
+/** The dark theme's --phase-p (blue) and --phase-s (purple). */
+const P_INK = "rgb(56, 189, 248)"
+const S_INK = "rgb(192, 132, 252)"
+
 async function cssColor(page: Page, token: string): Promise<string> {
   return page.evaluate((name) => {
     const probe = document.createElement("span")
@@ -161,8 +165,8 @@ test("P and S arm one placement; the next click places it, Esc disarms", async (
     "title",
     "The next click on a row places this phase (Esc cancels) (P)"
   )
-  await expect(p).toHaveCSS("color", "rgb(56, 189, 248)")
-  await expect(s).toHaveCSS("color", "rgb(255, 91, 80)")
+  await expect(p).toHaveCSS("color", P_INK)
+  await expect(s).toHaveCSS("color", S_INK)
   await expect(p).toHaveAttribute("aria-pressed", "false")
 
   await p.click()
@@ -468,14 +472,11 @@ test("a pick shows on every row of its station: filled where it was made, outlin
       .locator(`[data-pick=${phase}]`)
       .nth(row - 1)
       .locator("[data-pick-label]")
-  await expect(label(2, "P")).toHaveCSS("background-color", "rgb(56, 189, 248)")
-  await expect(label(1, "S")).toHaveCSS("background-color", "rgb(255, 91, 80)")
-  await expect(label(1, "P")).toHaveCSS("color", "rgb(56, 189, 248)")
-  await expect(label(1, "P")).not.toHaveCSS(
-    "background-color",
-    "rgb(56, 189, 248)"
-  )
-  await expect(label(3, "S")).toHaveCSS("color", "rgb(255, 91, 80)")
+  await expect(label(2, "P")).toHaveCSS("background-color", P_INK)
+  await expect(label(1, "S")).toHaveCSS("background-color", S_INK)
+  await expect(label(1, "P")).toHaveCSS("color", P_INK)
+  await expect(label(1, "P")).not.toHaveCSS("background-color", P_INK)
+  await expect(label(3, "S")).toHaveCSS("color", S_INK)
 
   // The hovered pick is the station's pick: every component draws it filled.
   const plot = await plotBox(page)
@@ -487,10 +488,7 @@ test("a pick shows on every row of its station: filled where it was made, outlin
     page.locator("[data-pick=S][data-highlighted='true']")
   ).toHaveCount(0)
   for (const row of [1, 2, 3]) {
-    await expect(label(row, "P")).toHaveCSS(
-      "background-color",
-      "rgb(56, 189, 248)"
-    )
+    await expect(label(row, "P")).toHaveCSS("background-color", P_INK)
   }
   // The keys edit the pick itself, whichever row the pointer is on.
   await page.keyboard.press("c")
@@ -570,7 +568,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   )
   await expect(other.locator("[data-pick-line]")).toHaveCSS(
     "background-color",
-    "rgb(56, 189, 248)"
+    P_INK
   )
   const grey = await cssColor(page, "--muted-foreground")
   const unassociated = marker(page, loose.id)
@@ -645,7 +643,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await expect(page.locator("[data-pick]")).toHaveCount(10)
 })
 
-test("arrivals are dashed in their own colours, labelled ~P / ~S, lose their label next to a pick, and fade to 45% when stale", async ({
+test("arrivals are dashed in their phase's hue at 60%, labelled ~P / ~S, lose their label next to a pick, and fade to 30% when stale", async ({
   page,
 }) => {
   await openPicks(page, stationRows())
@@ -656,17 +654,22 @@ test("arrivals are dashed in their own colours, labelled ~P / ~S, lose their lab
   const arrivals = page.locator("[data-arrival]")
   await expect(arrivals).toHaveCount(3)
   const sslbP = page.locator("[data-arrival=P]").nth(1)
+  // Theoretical, not picked: the line style says it (dashed, 60%), in the
+  // phase's own hue (--phase-p-pred / --phase-s-pred alias the phases).
   await expect(sslbP).toHaveCSS("border-left-style", "dashed")
-  // Predicted arrivals have their own colours (dark theme's
-  // --phase-p-pred / --phase-s-pred), never the picks'.
-  await expect(sslbP).toHaveCSS("border-left-color", "rgb(251, 191, 36)")
+  await expect(sslbP).toHaveCSS("border-left-color", P_INK)
+  await expect(page.locator("[data-arrival=S]")).toHaveCSS(
+    "border-left-style",
+    "dashed"
+  )
   await expect(page.locator("[data-arrival=S]")).toHaveCSS(
     "border-left-color",
-    "rgb(192, 132, 252)"
+    S_INK
   )
   await expect(sslbP).toHaveText("~P")
   await expect(sslbP).toHaveAttribute("data-stale", "false")
-  await expect(sslbP).toHaveCSS("opacity", "0.9")
+  await expect(sslbP).toHaveCSS("opacity", "0.6")
+  await expect(page.locator("[data-arrival=S]")).toHaveCSS("opacity", "0.6")
   // 0.5 s from the P pick on NACB: the line stays, its label goes.
   await expect(page.locator("[data-arrival=P]").first()).toHaveText("")
 
@@ -680,9 +683,61 @@ test("arrivals are dashed in their own colours, labelled ~P / ~S, lose their lab
   )
   for (const item of await arrivals.all()) {
     await expect(item).toHaveAttribute("data-stale", "true")
-    await expect(item).toHaveCSS("opacity", "0.45")
+    await expect(item).toHaveCSS("opacity", "0.3")
+    await expect(item).toHaveCSS("border-left-style", "dashed")
   }
 })
+
+// docs/UI_REDESIGN.md section 4: S is purple in both themes, red is the
+// danger token only, and a theoretical arrival is its phase's hue.
+for (const theme of ["dark", "light"] as const) {
+  const ink =
+    theme === "dark"
+      ? { s: "#c084fc", sRgb: S_INK, pRgb: P_INK }
+      : { s: "#7c3aed", sRgb: "rgb(124, 58, 237)", pRgb: "rgb(3, 105, 161)" }
+  test(`--phase-s is purple in the ${theme} theme and draws the S tool, an S pick and a theoretical S`, async ({
+    page,
+  }) => {
+    await openWave(page, {
+      theme,
+      query: `&fixed&span=${SPAN}`,
+      manual: WINDOW,
+    })
+    await pushFrame(page, buildFrame({ t0: 0, t1: SPAN, rows: stationRows() }))
+    await expect(page.locator("[data-row]")).toHaveCount(5)
+    await expect(page.locator("html")).toHaveClass(new RegExp(`\\b${theme}\\b`))
+    const raw = await page.evaluate(() =>
+      getComputedStyle(document.documentElement)
+        .getPropertyValue("--phase-s")
+        .trim()
+    )
+    expect(raw).toBe(ink.s)
+    expect(await cssColor(page, "--phase-s")).toBe(ink.sRgb)
+    expect(await cssColor(page, "--phase-s-pred")).toBe(ink.sRgb)
+    expect(await cssColor(page, "--phase-p-pred")).toBe(ink.pRgb)
+    expect(await cssColor(page, "--danger")).not.toBe(ink.sRgb)
+    await expect(page.locator("[data-pick-tool=S]")).toHaveCSS(
+      "color",
+      ink.sRgb
+    )
+    await expect(page.locator("[data-pick-tool=P]")).toHaveCSS(
+      "color",
+      ink.pRgb
+    )
+
+    await pushEvent(
+      page,
+      eventView({ origin: origin(), picks: [pick("TW.NACB..BHZ", "S", 60)] })
+    )
+    await expect(
+      page.locator("[data-pick=S][data-ink=filled] [data-pick-label]")
+    ).toHaveCSS("background-color", ink.sRgb)
+    const theoretical = page.locator("[data-arrival=S]")
+    await expect(theoretical).toHaveCSS("border-left-style", "dashed")
+    await expect(theoretical).toHaveCSS("border-left-color", ink.sRgb)
+    await expect(theoretical).toHaveCSS("opacity", "0.6")
+  })
+}
 
 test("the pick menu sets phase, polarity and weight, and deletes by pick id", async ({
   page,

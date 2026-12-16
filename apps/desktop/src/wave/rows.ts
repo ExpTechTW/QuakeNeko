@@ -2,6 +2,7 @@ import type { EventView, RowKind, Station } from "@/engine/client.ts"
 import type { Row } from "@/engine/frame.ts"
 import { normLoc } from "@/engine/nslc.ts"
 import { LIVE_CHANNEL_GRACE_S } from "@/engine/session.ts"
+import { STATUS_LEVEL_STYLE, type StatusLevel } from "@/lib/status.ts"
 import { stationOf, type WaveRow } from "@/state/workspace.ts"
 import type { CoverageCaption } from "./interact.ts"
 
@@ -328,59 +329,63 @@ export const CHANNEL_STATUS_ORDER: readonly ChannelHealthStatus[] = [
   "ready",
 ] as const
 
+/**
+ * A channel state's status level (docs/UI_REDESIGN.md section 4): `ready` is
+ * ok, `anomaly` danger, `no_data` neutral, every other state warn. The
+ * monitor wall's station health (`src/shell/stationHealth.ts`) folds its
+ * stations the same way.
+ */
+export function channelStatusLevel(status: ChannelHealthStatus): StatusLevel {
+  switch (status) {
+    case "ready":
+      return "ok"
+    case "anomaly":
+      return "danger"
+    case "no_data":
+      return "none"
+    default:
+      return "warn"
+  }
+}
+
+/**
+ * How each channel state is drawn: its level's token (following the theme),
+ * the 2 px bar beside the wave label, a dot, a chip. The colour only says the
+ * level; the state is said in words (the label's second line, the tooltip,
+ * the channel details) with the level's icon.
+ */
+export interface ChannelStatusStyle {
+  level: StatusLevel
+  /** `var(--ok)` and so on. */
+  token: string
+  barClass: string
+  dotClass: string
+  badgeClass: string
+  textClass: string
+}
+
 export const CHANNEL_STATUS_META: Record<
   ChannelHealthStatus,
-  { hex: string; barClass: string; dotClass: string; badgeClass: string }
-> = {
-  anomaly: {
-    hex: "#ef4444",
-    barClass: "bg-[#ef4444]",
-    dotClass: "bg-[#ef4444]",
-    badgeClass: "border-[#ef4444]/40 bg-[#ef4444]/15 text-[#f87171]",
-  },
-  no_location: {
-    hex: "#d946ef",
-    barClass: "bg-[#d946ef]",
-    dotClass: "bg-[#d946ef]",
-    badgeClass: "border-[#d946ef]/40 bg-[#d946ef]/15 text-[#e879f9]",
-  },
-  no_data: {
-    hex: "#6b7280",
-    barClass: "bg-[#6b7280]",
-    dotClass: "bg-[#6b7280]",
-    badgeClass: "border-[#6b7280]/40 bg-[#6b7280]/15 text-[#9ca3af]",
-  },
-  incomplete_data: {
-    hex: "#eab308",
-    barClass: "bg-[#eab308]",
-    dotClass: "bg-[#eab308]",
-    badgeClass: "border-[#eab308]/40 bg-[#eab308]/15 text-[#facc15]",
-  },
-  missing_channels: {
-    hex: "#f97316",
-    barClass: "bg-[#f97316]",
-    dotClass: "bg-[#f97316]",
-    badgeClass: "border-[#f97316]/40 bg-[#f97316]/15 text-[#fb923c]",
-  },
-  missing_response: {
-    hex: "#38bdf8",
-    barClass: "bg-[#38bdf8]",
-    dotClass: "bg-[#38bdf8]",
-    badgeClass: "border-[#38bdf8]/40 bg-[#38bdf8]/15 text-[#38bdf8]",
-  },
-  low_sample_rate: {
-    hex: "#a855f7",
-    barClass: "bg-[#a855f7]",
-    dotClass: "bg-[#a855f7]",
-    badgeClass: "border-[#a855f7]/40 bg-[#a855f7]/15 text-[#c084fc]",
-  },
-  ready: {
-    hex: "#22c55e",
-    barClass: "bg-[#22c55e]",
-    dotClass: "bg-[#22c55e]",
-    badgeClass: "border-[#22c55e]/40 bg-[#22c55e]/15 text-[#4ade80]",
-  },
-}
+  ChannelStatusStyle
+> = Object.fromEntries(
+  CHANNEL_STATUS_ORDER.map(
+    (status): [ChannelHealthStatus, ChannelStatusStyle] => {
+      const level = channelStatusLevel(status)
+      const style = STATUS_LEVEL_STYLE[level]
+      return [
+        status,
+        {
+          level,
+          token: style.token,
+          barClass: style.fill,
+          dotClass: style.fill,
+          badgeClass: style.chip,
+          textClass: style.text,
+        },
+      ]
+    }
+  )
+) as Record<ChannelHealthStatus, ChannelStatusStyle>
 
 export const MIN_AI_PICK_RATE_HZ = 20
 
@@ -491,7 +496,9 @@ export function stationCanAutoLocate(
       if (liveChannels === null) {
         return true
       }
-      if (triplet.every((cha) => liveChannels.has(`${net}.${sta}.${loc}.${cha}`))) {
+      if (
+        triplet.every((cha) => liveChannels.has(`${net}.${sta}.${loc}.${cha}`))
+      ) {
         return true
       }
     }

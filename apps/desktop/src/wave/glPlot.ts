@@ -234,6 +234,9 @@ export class GlPlot implements PlotRenderer {
     uBand: WebGLUniformLocation
     uTop0: WebGLUniformLocation
     uDpr: WebGLUniformLocation
+    uHatch: WebGLUniformLocation
+    uFailed: WebGLUniformLocation
+    uGap: WebGLUniformLocation
   }
   private readonly uSolid: {
     uColor: WebGLUniformLocation
@@ -328,6 +331,9 @@ export class GlPlot implements PlotRenderer {
       uBand: uniform(gl, this.coverage, "uBand"),
       uTop0: uniform(gl, this.coverage, "uTop0"),
       uDpr: uniform(gl, this.coverage, "uDpr"),
+      uHatch: uniform(gl, this.coverage, "uHatch"),
+      uFailed: uniform(gl, this.coverage, "uFailed"),
+      uGap: uniform(gl, this.coverage, "uGap"),
     }
     this.uSolid = {
       uColor: uniform(gl, this.solid, "uColor"),
@@ -825,11 +831,7 @@ export class GlPlot implements PlotRenderer {
     if (!slot || !(slot.dt > 0) || !(span > 0) || width < 1) {
       return
     }
-    const { dbMin, dbMax } = resolveSpectroDb(
-      slot.dbMin,
-      slot.dbMax,
-      spectroDb
-    )
+    const { dbMin, dbMax } = resolveSpectroDb(slot.dbMin, slot.dbMax, spectroDb)
     const gl = this.gl
     const top = place.top
     const bottom = place.bottom
@@ -985,6 +987,20 @@ export class GlPlot implements PlotRenderer {
     gl.uniform1f(this.uCoverage.uBand, rows.band)
     gl.uniform1f(this.uCoverage.uTop0, rows.top0)
     gl.uniform1f(this.uCoverage.uDpr, Math.max(1, this.dpr))
+    const ink = plotInk()
+    gl.uniform3f(
+      this.uCoverage.uHatch,
+      ink.hatch[0],
+      ink.hatch[1],
+      ink.hatch[2]
+    )
+    gl.uniform3f(
+      this.uCoverage.uFailed,
+      ink.failed[0],
+      ink.failed[1],
+      ink.failed[2]
+    )
+    gl.uniform3f(this.uCoverage.uGap, ink.gap[0], ink.gap[1], ink.gap[2])
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, instances)
   }
 

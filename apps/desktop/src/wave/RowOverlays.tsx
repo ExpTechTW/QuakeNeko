@@ -8,6 +8,8 @@ import { cn } from "cn"
 import type { ReadRow } from "./heads.ts"
 import { markerLayout, type CoverageCaption } from "./interact.ts"
 import {
+  ARRIVAL_OPACITY,
+  ARRIVAL_STALE_OPACITY,
   arrivalColor,
   markColor,
   markLabel,
@@ -324,7 +326,7 @@ export function RowOverlay({
               ...band,
               left: `${mark.leftPercent}%`,
               borderColor: arrivalColor(mark.phase),
-              opacity: stale ? 0.45 : 0.9,
+              opacity: stale ? ARRIVAL_STALE_OPACITY : ARRIVAL_OPACITY,
             }}
           >
             {mark.showLabel ? (

@@ -312,6 +312,10 @@ export const COVER_FS = `#version 300 es
 precision highp float;
 flat in float vKind;
 uniform float uDpr;
+// The page's tokens (plotInk): --muted-foreground, --danger, --dim.
+uniform vec3 uHatch;
+uniform vec3 uFailed;
+uniform vec3 uGap;
 out vec4 fragColor;
 void main() {
   if (vKind > 1.5) {
@@ -322,11 +326,11 @@ void main() {
     float cssCoord = (gl_FragCoord.x + gl_FragCoord.y) / max(uDpr, 1.0);
     float stripe = fract(cssCoord * 0.08);
     float on = step(0.55, stripe);
-    fragColor = vec4(0.45, 0.50, 0.62, 0.05 + on * 0.10);
+    fragColor = vec4(uHatch, 0.05 + on * 0.10);
   } else if (vKind > 0.5) {
-    fragColor = vec4(0.75, 0.22, 0.18, 0.22);
+    fragColor = vec4(uFailed, 0.22);
   } else {
-    fragColor = vec4(0.45, 0.45, 0.48, 0.16);
+    fragColor = vec4(uGap, 0.16);
   }
 }`
 

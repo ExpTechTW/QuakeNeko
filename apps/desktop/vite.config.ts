@@ -37,5 +37,8 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],
+    // `src/lib/tokens.ts` reads the colour tokens from the stylesheet's text
+    // (`index.css?raw`); vitest blanks every other stylesheet.
+    css: { include: [/\/src\/index\.css/] },
   },
 })

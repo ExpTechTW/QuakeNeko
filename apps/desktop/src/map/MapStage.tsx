@@ -13,13 +13,16 @@ import "maplibre-gl/dist/maplibre-gl.css"
 
 setWorkerUrl(maplibreWorkerUrl)
 
+import { StatusIcon } from "@/components/StatusIcon.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import type { Station } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
+import { STATUS_LEVEL_STYLE } from "@/lib/status.ts"
 import { MENU_POPUP } from "@/shell/menu.ts"
 import { StationMenuItems } from "@/shell/StationMenu.tsx"
+import { HEALTH_LEVELS, healthByStation } from "@/shell/stationHealth.ts"
 import {
   useActions,
   useAppMode,
@@ -195,14 +198,14 @@ function codeLabel(feature: CodeFeature, theme: MapTheme): CodeLabel {
   el.style.whiteSpace = "nowrap"
   const ink = OVERLAY_COLORS[theme]
   const status = feature.properties.status
+  // The codes follow the event's use: excluded in the danger token, used
+  // (or shown, with no event) in the accent, the rest muted.
   el.style.color =
     status === "anomaly"
       ? ink.danger
-      : status === "mag"
-        ? ink.mag
-        : status === "used"
-          ? ink.accent
-          : ink.muted
+      : status === "mag" || status === "used"
+        ? ink.accent
+        : ink.muted
   if (status === "mag" || status === "anomaly") {
     el.style.fontWeight = "600"
   }
@@ -417,6 +420,8 @@ export function MapStage({
   const autoItems = useSessionSelector((state) => state.autoEvents)
   const monitorCircles = useSessionSelector((state) => state.monitorCircles)
   const stationQc = useSessionSelector((state) => state.stationQc)
+  const channelQc = useSessionSelector((state) => state.channelQc)
+  const liveChannels = useSessionSelector((state) => state.liveChannels)
   // During a replay the window follows the replay clock; bucket to whole
   // minutes so 1 Hz stats ticks do not re-render the map.
   const autoClock = useSessionSelector((state) => {
@@ -488,9 +493,28 @@ export function MapStage({
     [event, monitorCircles]
   )
   const hasActiveEvent = locateUsed.size > 0 || magUsed.size > 0
+  // The ring on each dot: the monitor wall's station health, judged the same
+  // way in both windows (a manual window has no live channels to judge).
+  const health = useMemo(
+    () =>
+      healthByStation(stations, {
+        liveChannels: mode === "live" ? liveChannels : null,
+        stationQc,
+        channelQc,
+      }),
+    [stations, mode, liveChannels, stationQc, channelQc]
+  )
   const stationData = useMemo(
-    () => stationCollection(stations, shown, magUsed, locateUsed, stationQc),
-    [stations, shown, magUsed, locateUsed, stationQc]
+    () =>
+      stationCollection(
+        stations,
+        shown,
+        magUsed,
+        locateUsed,
+        stationQc,
+        health
+      ),
+    [stations, shown, magUsed, locateUsed, stationQc, health]
   )
   const catalogData = useMemo(
     () =>
@@ -1051,6 +1075,7 @@ export function MapStage({
             autoById={autoById}
             workspaceById={workspaceById}
             stationQc={stationQc}
+            health={health}
             magUsed={magUsed}
             locateUsed={locateUsed}
             hasActiveEvent={hasActiveEvent}
@@ -1066,31 +1091,34 @@ export function MapStage({
             {legendOpen ? (
               <div className="flex flex-col gap-1 rounded-[3px] border bg-popover/90 px-2 py-1.5 text-[11px] text-popover-foreground backdrop-blur-xs">
                 <span className="flex items-center gap-1.5">
+                  <span className="inline-block size-2.5 rounded-full border-2 border-muted-foreground bg-foreground" />
+                  {t("map.legend_station_shown")}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block size-2.5 rounded-full border-2 border-muted-foreground" />
+                  {t("map.legend_station_hidden")}
+                </span>
+                {HEALTH_LEVELS.map((level) => (
                   <span
-                    className="inline-block size-2.5 rounded-full ring-2 ring-live/50"
-                    style={{ backgroundColor: OVERLAY_COLORS[theme].mag }}
-                  />
+                    key={level}
+                    data-map-legend-health={level}
+                    className="flex items-center gap-1.5"
+                  >
+                    <span
+                      className="inline-block size-2.5 rounded-full border-2"
+                      style={{ borderColor: STATUS_LEVEL_STYLE[level].token }}
+                    />
+                    <StatusIcon level={level} className="size-2.5" />
+                    {t(`live.health.${level}`)}
+                  </span>
+                ))}
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block size-2.5 rounded-full border-[1.5px] border-accent bg-accent/20" />
                   {t("map.legend_station_mag")}
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="inline-block size-2 rounded-full bg-accent" />
-                  {hasActiveEvent
-                    ? t("map.legend_station_used")
-                    : t("map.legend_station")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span
-                    className="inline-block size-2 rounded-full opacity-65"
-                    style={{ backgroundColor: OVERLAY_COLORS[theme].unused }}
-                  />
-                  {t("map.legend_station_unused")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span
-                    className="inline-block size-2.5 rounded-full ring-2 ring-danger/50"
-                    style={{ backgroundColor: OVERLAY_COLORS[theme].danger }}
-                  />
-                  {t("map.legend_station_anomaly")}
+                  <span className="inline-block size-2.5 rounded-full border-[1.5px] border-accent" />
+                  {t("map.legend_station_used")}
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="inline-block text-[11px] leading-none text-accent">
@@ -1103,21 +1131,15 @@ export function MapStage({
                   {t("map.legend_auto")}
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="inline-block size-2 rounded-full border border-muted-foreground/70 bg-muted-foreground/30" />
+                  <span className="inline-block size-2 rounded-full border border-foreground/60 bg-muted-foreground/50" />
                   {t("map.legend_catalog")}
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span
-                    className="inline-block h-0 w-3 border-t-[1.5px]"
-                    style={{ borderColor: OVERLAY_COLORS[theme].circleP }}
-                  />
+                  <span className="inline-block h-0 w-3 border-t-[1.5px] border-phase-p" />
                   {t("map.legend_circle_p")}
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span
-                    className="inline-block h-0 w-3 border-t-[1.5px] border-dashed"
-                    style={{ borderColor: OVERLAY_COLORS[theme].circleS }}
-                  />
+                  <span className="inline-block h-0 w-3 border-t-[1.5px] border-dashed border-phase-s" />
                   {t("map.legend_circle_s")}
                 </span>
               </div>

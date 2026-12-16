@@ -12,6 +12,7 @@ import type { RowKind } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { useEngine, useLocale } from "@/state/provider.tsx"
 import type { SelectMode } from "@/state/workspace.ts"
+import { StatusIcon } from "@/components/StatusIcon.tsx"
 import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import { cn } from "cn"
@@ -45,8 +46,10 @@ export interface RowLabelActions {
 
 /**
  * One row of the label column: station and channel, status bar, the second
- * line (rate, scale, spectrogram window, coverage caption), the channel
- * settings popover and the height handle. Memoised on plain values and one
+ * line (rate, scale, spectrogram window, coverage caption, and the channel
+ * state's reason with its level's icon unless it is ready), the channel
+ * settings popover and the height handle. The bar's colour is the state's
+ * level (`CHANNEL_STATUS_META`); the reason says which state it is. Memoised on plain values and one
  * stable callback object, so the stage's live overlay renders (up to 10 a
  * second) leave the labels and their popovers alone. The `tabStop` label is
  * the column's one Tab stop; Enter or Space on a label clicks it.
@@ -270,24 +273,35 @@ export const RowLabel = memo(function RowLabel({
               <Spinner className="size-2.5 self-center text-muted-foreground" />
             ) : null}
           </span>
-          <span
-            data-row-meta
-            className="truncate font-mono text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground"
-          >
-            <span>{meta}</span>
-            {customWinS !== undefined ? (
-              <span data-row-spectro-window className="text-accent/90">
-                {" · "}
-                {formatSpectroWindowS(customWinS)}
-              </span>
-            ) : null}
-            {caption ? (
+          <span className="flex min-w-0 items-center gap-1 text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground">
+            <span data-row-meta className="min-w-0 truncate font-mono">
+              <span>{meta}</span>
+              {customWinS !== undefined ? (
+                <span data-row-spectro-window className="text-accent/90">
+                  {" · "}
+                  {formatSpectroWindowS(customWinS)}
+                </span>
+              ) : null}
+              {caption ? (
+                <span
+                  data-row-caption={caption}
+                  className={caption === "failed" ? "text-danger" : undefined}
+                >
+                  {" · "}
+                  {t(CAPTION_KEY[caption])}
+                </span>
+              ) : null}
+            </span>
+            {status !== "ready" ? (
               <span
-                data-row-caption={caption}
-                className={caption === "failed" ? "text-danger" : undefined}
+                data-row-reason={status}
+                className="inline-flex max-w-[60%] shrink-0 items-center gap-0.5"
               >
-                {" · "}
-                {t(CAPTION_KEY[caption])}
+                <StatusIcon
+                  level={CHANNEL_STATUS_META[status].level}
+                  className="size-2.5"
+                />
+                <span className="truncate">{t(`wave.reason_${status}`)}</span>
               </span>
             ) : null}
           </span>

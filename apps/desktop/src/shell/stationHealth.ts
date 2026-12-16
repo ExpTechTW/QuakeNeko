@@ -1,19 +1,24 @@
 import type { Station } from "@/engine/client.ts"
 import { liveChannelKey, toNslc } from "@/engine/nslc.ts"
+import type { StatusLevel } from "@/lib/status.ts"
 import {
   CHANNEL_STATUS_ORDER,
+  channelStatusLevel,
   evaluateChannelStatus,
   type ChannelHealthStatus,
 } from "@/wave/rows.ts"
 import { instrumentsOf, stationId } from "./channels.ts"
 
 /**
- * Station health on the monitor wall's 測站 tab (docs/UI_REDESIGN.md 3.1
- * and 4): the wave rows' eight channel states (`evaluateChannelStatus`),
- * folded to the three status levels plus neutral. `ready` is ok, `anomaly`
- * danger, `no_data` neutral, every other state warn.
+ * Station health on the monitor wall's 測站 tab and on the map
+ * (docs/UI_REDESIGN.md 3.1 and 4): the wave rows' eight channel states
+ * (`evaluateChannelStatus`), folded to the three status levels plus neutral
+ * exactly as the wave labels fold them (`channelStatusLevel`), and drawn with
+ * the same tokens (`STATUS_LEVEL_STYLE`): `ready` is ok (✓ `--ok`), `anomaly`
+ * danger (✕ `--danger`), `no_data` neutral (– `--muted-foreground`), every
+ * other state warn (⚠ `--warn`).
  */
-export type HealthLevel = "ok" | "warn" | "danger" | "none"
+export type HealthLevel = StatusLevel
 
 /** The levels in the order the summary lists them. */
 export const HEALTH_LEVELS: readonly HealthLevel[] = [
@@ -24,16 +29,7 @@ export const HEALTH_LEVELS: readonly HealthLevel[] = [
 ]
 
 export function healthLevel(status: ChannelHealthStatus): HealthLevel {
-  switch (status) {
-    case "ready":
-      return "ok"
-    case "anomaly":
-      return "danger"
-    case "no_data":
-      return "none"
-    default:
-      return "warn"
-  }
+  return channelStatusLevel(status)
 }
 
 /** What the live window knows about its stations besides their metadata. */

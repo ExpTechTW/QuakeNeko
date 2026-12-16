@@ -272,7 +272,7 @@ export function AnalysisShareModal({
             className="gap-1.5"
           >
             {copied ? (
-              <CheckIcon className="size-3.5 text-emerald-400" />
+              <CheckIcon className="size-3.5 text-ok" />
             ) : (
               <CopyIcon className="size-3.5" />
             )}

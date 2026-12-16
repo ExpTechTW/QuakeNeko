@@ -365,6 +365,7 @@ export class Canvas2dPlot implements PlotRenderer {
       return
     }
     const ctx = this.ctx
+    const ink = plotInk()
     if (this.coverage?.frame !== frame) {
       this.coverage = {
         frame,
@@ -386,13 +387,13 @@ export class Canvas2dPlot implements PlotRenderer {
       const rw = Math.min(cssW, x1) - rx
       const ry = rowIndex * rowCss - scrollCss
       if (kind > 1.5) {
-        ctx.fillStyle = "rgba(115, 128, 158, 0.08)"
+        ctx.fillStyle = rgbaToCss(ink.hatch, 0.08)
         ctx.fillRect(rx, ry, rw, rowCss)
         ctx.save()
         ctx.beginPath()
         ctx.rect(rx, ry, rw, rowCss)
         ctx.clip()
-        ctx.strokeStyle = "rgba(115, 128, 158, 0.14)"
+        ctx.strokeStyle = rgbaToCss(ink.hatch, 0.14)
         ctx.lineWidth = 4
         // Static stripes, as in the WebGL path.
         const pitch = 12.5
@@ -404,10 +405,10 @@ export class Canvas2dPlot implements PlotRenderer {
         ctx.stroke()
         ctx.restore()
       } else if (kind > 0.5) {
-        ctx.fillStyle = "rgba(191, 56, 46, 0.22)"
+        ctx.fillStyle = rgbaToCss(ink.failed, 0.22)
         ctx.fillRect(rx, ry, rw, rowCss)
       } else {
-        ctx.fillStyle = "rgba(115, 115, 122, 0.16)"
+        ctx.fillStyle = rgbaToCss(ink.gap, 0.16)
         ctx.fillRect(rx, ry, rw, rowCss)
       }
     }
@@ -429,7 +430,16 @@ export class Canvas2dPlot implements PlotRenderer {
     spectroDb?: SpectroDbRange
   ): void {
     if (row.mode === "spectrogram") {
-      this.drawSpectro(index, left, span, cssW, topCss, rowCss, palette, spectroDb)
+      this.drawSpectro(
+        index,
+        left,
+        span,
+        cssW,
+        topCss,
+        rowCss,
+        palette,
+        spectroDb
+      )
       return
     }
     if (row.mode === "xy") {
@@ -446,7 +456,8 @@ export class Canvas2dPlot implements PlotRenderer {
     const yMin = range?.yMin ?? row.yMin
     const yMax = range?.yMax ?? row.yMax
     const ySpan = Math.max(yMax - yMin, 1e-12)
-    const mapY = (v: number) => yBottom - ((v - yMin) / ySpan) * (yBottom - yTop)
+    const mapY = (v: number) =>
+      yBottom - ((v - yMin) / ySpan) * (yBottom - yTop)
 
     if (row.mode === "polyline") {
       if (row.count < 2) {
@@ -512,39 +523,32 @@ export class Canvas2dPlot implements PlotRenderer {
     spectroDb?: SpectroDbRange
   ): void {
     const slot = this.spectros[index]
-    if (!slot || !(slot.dt > 0) || !(span > 0) || slot.cols < 1 || slot.bins < 1) {
+    if (
+      !slot ||
+      !(slot.dt > 0) ||
+      !(span > 0) ||
+      slot.cols < 1 ||
+      slot.bins < 1
+    ) {
       return
     }
-    const { dbMin, dbMax } = resolveSpectroDb(
-      slot.dbMin,
-      slot.dbMax,
-      spectroDb
-    )
+    const { dbMin, dbMax } = resolveSpectroDb(slot.dbMin, slot.dbMax, spectroDb)
     const key = `${slot.version}|${palette}|${dbMin}|${dbMax}`
     if (slot.cacheKey !== key) {
       this.rasterizeSpectro(slot, palette, dbMin, dbMax)
       slot.cacheKey = key
     }
     const origin = slot.k0 * slot.dt
-    const gridW = (slot.cols * slot.dt / span) * cssW
-    const dx = ((origin - snapLeft(left, span, this.canvas.width)) / span) * cssW
+    const gridW = ((slot.cols * slot.dt) / span) * cssW
+    const dx =
+      ((origin - snapLeft(left, span, this.canvas.width)) / span) * cssW
     // Source crop for the displayed band; bins sit half a bin above k·df.
     const { sy, sh } = spectroSourceRows(slot.bins, slot.yMin, slot.yMax)
     const ctx = this.ctx
     // Nearest cells, like the WebGL path and ObsPy's imshow: smoothing would
     // blur bins together and fade the edges of missing cells.
     ctx.imageSmoothingEnabled = false
-    ctx.drawImage(
-      slot.canvas,
-      0,
-      sy,
-      slot.cols,
-      sh,
-      dx,
-      topCss,
-      gridW,
-      rowCss
-    )
+    ctx.drawImage(slot.canvas, 0, sy, slot.cols, sh, dx, topCss, gridW, rowCss)
   }
 
   private rasterizeSpectro(

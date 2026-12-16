@@ -264,7 +264,7 @@ export function BackupSettingsSection() {
           className={cn(
             "mb-3 flex items-start gap-2 rounded-[3px] border px-2 py-1.5 text-[11px]",
             toast.kind === "success"
-              ? "border-emerald-500/30 bg-emerald-500/10 text-foreground"
+              ? "border-ok/40 bg-ok/10 text-foreground"
               : "border-danger/40 bg-danger/10 text-foreground"
           )}
         >
@@ -495,7 +495,7 @@ function DiffChips({ diff, mode }: { diff: BackupDiff; mode: string }) {
           <span
             key={field}
             data-backup-field={field}
-            className={cn(chip, "border-amber-500/40 text-amber-400")}
+            className={cn(chip, "border-warn/40 text-warn")}
           >
             {field}
           </span>
@@ -512,7 +512,7 @@ function DiffChips({ diff, mode }: { diff: BackupDiff; mode: string }) {
       {diff.added > 0 ? (
         <span
           data-backup-diff-added={diff.added}
-          className={cn(chip, "border-emerald-500/40 text-emerald-400")}
+          className={cn(chip, "border-ok/40 text-ok")}
         >
           +{diff.added}
         </span>
@@ -520,7 +520,7 @@ function DiffChips({ diff, mode }: { diff: BackupDiff; mode: string }) {
       {diff.changed > 0 ? (
         <span
           data-backup-diff-changed={diff.changed}
-          className={cn(chip, "border-amber-500/40 text-amber-400")}
+          className={cn(chip, "border-warn/40 text-warn")}
         >
           ~{diff.changed}
         </span>
@@ -545,7 +545,7 @@ function ProblemLine({ problem }: { problem: BackupProblem }) {
       data-severity={problem.severity}
       className={cn(
         "mt-0.5 pl-5.5 text-[10px] break-all",
-        problem.severity === "error" ? "text-danger" : "text-amber-400"
+        problem.severity === "error" ? "text-danger" : "text-warn"
       )}
     >
       <span className="font-medium">{problemLabel(t, problem.code)}</span>

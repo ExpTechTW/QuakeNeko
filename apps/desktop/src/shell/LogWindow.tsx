@@ -74,43 +74,39 @@ const LEVEL_STYLES: Record<
 > = {
   error: {
     short: "ERR",
-    badge:
-      "border-red-500/40 bg-red-500/15 text-red-500 dark:text-red-400 font-semibold",
-    row: "border-l-2 border-l-red-500 bg-red-500/[0.06] hover:bg-red-500/[0.11]",
-    message: "text-red-600 dark:text-red-200",
-    pillActive:
-      "border-red-500/50 bg-red-500/15 text-red-500 dark:text-red-300",
-    dot: "bg-red-500",
+    badge: "border-danger/40 bg-danger/10 text-danger font-semibold",
+    row: "border-l-2 border-l-danger bg-danger/[0.06] hover:bg-danger/[0.11]",
+    message: "text-danger",
+    pillActive: "border-danger/50 bg-danger/10 text-danger",
+    dot: "bg-danger",
   },
   warn: {
     short: "WRN",
-    badge:
-      "border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-300 font-semibold",
-    row: "border-l-2 border-l-amber-400 bg-amber-500/[0.05] hover:bg-amber-500/[0.10]",
-    message: "text-amber-700 dark:text-amber-100",
-    pillActive:
-      "border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-300",
-    dot: "bg-amber-400",
+    badge: "border-warn/40 bg-warn/10 text-warn font-semibold",
+    row: "border-l-2 border-l-warn bg-warn/[0.05] hover:bg-warn/[0.10]",
+    message: "text-warn",
+    pillActive: "border-warn/50 bg-warn/10 text-warn",
+    dot: "bg-warn",
   },
+  // Info and below are neutral: only errors and warnings carry a status
+  // colour (docs/UI_REDESIGN.md section 4); the level's code says the rest.
   info: {
     short: "INF",
-    badge:
-      "border-sky-500/35 bg-sky-500/12 text-sky-600 dark:text-sky-300 font-medium",
+    badge: "border-foreground/30 bg-foreground/5 text-foreground font-medium",
     row: "border-l-2 border-l-transparent hover:bg-raised/70",
     message: "text-foreground/95",
-    pillActive:
-      "border-sky-500/50 bg-sky-500/15 text-sky-600 dark:text-sky-300",
-    dot: "bg-sky-400",
+    pillActive: "border-foreground/40 bg-foreground/10 text-foreground",
+    dot: "bg-foreground",
   },
   debug: {
     short: "DBG",
     badge:
-      "border-violet-500/35 bg-violet-500/12 text-violet-600 dark:text-violet-300",
+      "border-muted-foreground/35 bg-muted-foreground/10 text-muted-foreground",
     row: "border-l-2 border-l-transparent hover:bg-raised/60",
     message: "text-muted-foreground",
     pillActive:
-      "border-violet-500/50 bg-violet-500/15 text-violet-600 dark:text-violet-300",
-    dot: "bg-violet-400",
+      "border-muted-foreground/50 bg-muted-foreground/15 text-foreground",
+    dot: "bg-muted-foreground",
   },
   trace: {
     short: "TRC",

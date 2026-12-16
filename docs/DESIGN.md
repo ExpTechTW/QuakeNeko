@@ -176,32 +176,41 @@ search, autoscroll, copy, clear, open the log folder (`src/shell/LogWindow.tsx`)
 ## Tokens
 
 CSS variables in `src/index.css`; dark is the default (`:root, .dark`), light is `.light`.
-The last column is what redesign phase 9 changes (`docs/UI_REDESIGN.md` section 4).
+Redesign phase 9a (`docs/UI_REDESIGN.md` section 4) set the colours below. Contrast is WCAG
+2.x on `--panel` unless noted; `src/lib/contrast.test.ts` computes it from the stylesheet (text
+4.5:1, UI parts and marks 3:1). Canvas, WebGL and MapLibre colours read these tokens through
+`src/lib/tokens.ts`, per theme; components never copy them as hex
+(`src/lib/hexColors.test.ts`).
 
-| token | dark | light | use | phase 9 target |
-|---|---|---|---|---|
-| `--background` | `#0a0c0e` | `#f6f7f8` | plot and app background | — |
-| `--panel` | `#0f1215` | `#edeff1` | bars, panels, `--card` | — |
-| `--raised` | `#171b20` | `#e2e5e8` | hover, selected rows, menus, `--popover`, `--muted` | — |
-| `--border` | `#252b31` | `#c9ced3` | every line, 1 px | — |
-| `--input` | `var(--border)` | `var(--border)` | input borders | dark `#5a646e`, light `#7f8891` (≥ 3:1) |
-| `--foreground` | `#d6dde4` | `#1b2025` | primary text | — |
-| `--muted-foreground` | `#7c8792` | `#5f6973` | labels | light `#56606a` |
-| `--dim` | `#525c66` | `#8a939c` | ticks, disabled text | value kept; never readable text (2.7:1) |
-| `--accent` | `#e5a23a` | `#b4730f` | active state, selection, the one primary action; `--primary`, `--ring` | light `#8a5806` |
-| `--accent-foreground` | `#0a0c0e` | `#ffffff` | text on accent | — |
-| `--live` | `#3ecf7e` | `#1f9d57` | LED: connected, live, synced | light `#157a45` |
-| `--ok` | `var(--live)` | `var(--live)` | status: fine | one of three status levels, always with ✓ |
-| `--warn` | `#e3c64a` | `#9a7a00` | status: degraded (monitor `no_data`), inline warnings | three levels, always with ⚠ |
-| `--danger` | `#f0564a` | `#cf3a2e` | failure, unsaved-and-about-to-be-lost; `--destructive` | light `#b42318`; always with ✕ |
-| `--phase-p` | `#38bdf8` | `#0284c7` | P picks | — (stays blue) |
-| `--phase-s` | `#ff5b50` | `#d3362b` | S picks | purple: dark `#c084fc`, light `#7c3aed` |
-| `--phase-p-pred` | `#fbbf24` | `#b45309` | theoretical P (dashed) | the `--phase-p` hue, dashed, 60% opacity |
-| `--phase-s-pred` | `#c084fc` | `#7c3aed` | theoretical S (dashed) | the `--phase-s` hue, dashed, 60% opacity |
-| `--trace` | `#cfe2f3` | `#1b2a38` | waveform ink | — |
+| token | dark | light | use |
+|---|---|---|---|
+| `--background` | `#0a0c0e` | `#f6f7f8` | plot and app background |
+| `--panel` | `#0f1215` | `#edeff1` | bars, panels, dialogs, `--card` |
+| `--raised` | `#171b20` | `#e2e5e8` | hover, selected rows, menus, `--popover`, `--muted` |
+| `--border` | `#252b31` | `#c9ced3` | every line, 1 px (decorative) |
+| `--input` | `#5a646e` (3.12:1) | `#7f8891` (3.12:1) | input borders, ≥ 3:1 |
+| `--foreground` | `#d6dde4` (13.7:1) | `#1b2025` (14.2:1) | primary text |
+| `--muted-foreground` | `#7c8792` (5.13:1, 4.73:1 on raised) | `#56606a` (5.56:1, 5.07:1 on raised) | labels, secondary text; the neutral status level |
+| `--dim` | `#525c66` | `#8a939c` | ticks and disabled text only, never readable text (2.7:1) |
+| `--accent` | `#e5a23a` (8.55:1) | `#8a5806` (5.24:1) | selection and the one primary action, nothing else; `--primary`, `--ring` |
+| `--accent-foreground` | `#0a0c0e` (8.92:1 on accent) | `#ffffff` (6.04:1 on accent) | text on accent |
+| `--live` | `#3ecf7e` (9.33:1) | `#157a45` (4.67:1) | LED and chip: connected, live, synced |
+| `--ok` | `var(--live)` | `var(--live)` | status ok, always with ✓ |
+| `--warn` | `#e3c64a` (11.1:1) | `#7a6000` (5.20:1) | status degraded, always with ⚠ |
+| `--danger` | `#f0564a` (5.49:1) | `#b42318` (5.70:1) | status failed, errors, unsaved-and-about-to-be-lost, always with ✕; `--destructive`. Red means this only |
+| `--phase-p` | `#38bdf8` (8.77:1) | `#0369a1` (5.15:1) | P picks and P arrival circles (blue) |
+| `--phase-s` | `#c084fc` (7.11:1) | `#7c3aed` (4.94:1) | S picks and S arrival circles (purple) |
+| `--phase-p-pred` | `var(--phase-p)` | `var(--phase-p)` | theoretical P: the P hue, dashed, 60% opacity |
+| `--phase-s-pred` | `var(--phase-s)` | `var(--phase-s)` | theoretical S: the S hue, dashed, 60% opacity |
+| `--trace` | `#cfe2f3` | `#1b2a38` | waveform ink |
+
+Status has three levels plus neutral: `--ok` ✓, `--warn` ⚠, `--danger` ✕ and neutral –
+(`--muted-foreground`), each shown with its icon (`StatusIcon`, `src/lib/status.ts`) or its
+words, never colour alone. Chips tint the level's colour behind foreground text, so the words
+stay at 4.5:1.
 
 The shadcn names are aliases: `--card` panel; `--popover`, `--secondary`, `--muted` raised;
-`--primary`, `--ring` accent; `--destructive` danger; `--input` border; `--chart-1`…`--chart-5`
+`--primary`, `--ring` accent; `--destructive` danger; `--chart-1`…`--chart-5`
 trace, accent, phase-s, phase-p, dim; `--sidebar-*` panel, accent, raised, border. Radius
 `--radius` 3 px (Tailwind `radius-sm` 2 px, `radius-md` and up 3 px). A pressed button
 (`[data-slot="button"][aria-pressed="true"]`) and the selected tab of a side panel's tab bar
@@ -220,29 +229,36 @@ section 5.
 
 ### Phase colours
 
-In code today (`src/index.css`; `phaseColor`, `arrivalColor` and `markColor` in
-`src/wave/marks.ts`): **P blue** (`--phase-p`), **S red** (`--phase-s`), theoretical P amber
-dashed, theoretical S purple dashed, unassociated picks grey dashed (`--muted-foreground`).
-This file used to list P red (`#ff5b50`) and S green (`#35c9a1`); the code never did that (its
-S is that red). S red is nearly `--danger` (luminance ratio 1.12 in dark), and amber
-theoretical P collides with the accent and `--warn`.
-
-Decided target (2026-12-16, phase 9): P stays blue, S becomes purple (`#c084fc` dark,
-`#7c3aed` light), red means errors and danger only, and a theoretical arrival is a dashed line
-in its phase's hue, so the line style, not the hue, says "theoretical".
+`src/index.css`; `phaseColor`, `arrivalColor` and `markColor` in `src/wave/marks.ts`: **P blue**
+(`--phase-p`), **S purple** (`--phase-s`). A theoretical arrival is a dashed line in its phase's
+hue at 60% opacity (`ARRIVAL_OPACITY`, 30% when stale): the line style, not the hue, says
+"theoretical". Unassociated picks are grey dashed (`--muted-foreground`). Red is `--danger`
+only: S used to be red (`#ff5b50`, nearly `--danger`) and theoretical P amber (the accent and
+`--warn`) until phase 9a.
 
 ### Colours outside the tokens
 
 - Channel health, the 2 px bar left of each wave label: `CHANNEL_STATUS_META` in
-  `src/wave/rows.ts`, the same hex in both themes, meaning only in the tooltip: `ready`
-  `#22c55e`, `anomaly` `#ef4444`, `incomplete_data` `#eab308`, `missing_channels` `#f97316`,
-  `missing_response` `#38bdf8`, `low_sample_rate` `#a855f7`, `no_location` `#d946ef`,
-  `no_data` `#6b7280`. Phase 9 maps them to `--ok` / `--warn` / `--danger` plus a text reason.
-- The map overlays (`OVERLAY_COLORS` in `src/map/style.ts`) copy the tokens as hex and add
-  their own: magnitude stations green, anomalies red, P/S travel-time circles, catalogue
-  circles `#e4572e`.
-- The live window's role chip `即時` uses Tailwind `sky-*` (the review desk's role chip is
-  `--accent`); the source LED pulses in `--accent` while connecting or reconnecting.
+  `src/wave/rows.ts` maps the eight channel states to the status tokens, following the theme:
+  `ready` ok; `missing_response`, `low_sample_rate`, `no_location`, `incomplete_data`,
+  `missing_channels` warn; `anomaly` danger; `no_data` neutral. The state is said in words on the
+  label's second line (`wave.reason_*`: 無響應, 缺分量 …) with its level's icon; the tooltip lists
+  every issue. The monitor wall's station health (`src/shell/stationHealth.ts`) folds stations
+  with the same mapping and tokens.
+- The map (`src/map/style.ts`, `overlayInk`) reads the tokens per theme: a station dot is filled
+  (`--foreground`) while the station has a wave row and hollow otherwise, its ring is its health
+  (ok, warn, danger, neutral), the same in both windows; the active event's stations get an
+  accent ring (location) or an accent halo (magnitude); P and S arrival circles are the phase
+  colours; catalogue events are neutral (`--muted-foreground`). The basemap keeps its own
+  palette (TREM-Lite / DPIP).
+- The wave plot's coverage (WebGL `COVER_FS` and the Canvas 2D fallback, `plotInk` in
+  `src/wave/renderer.ts`): a failed read `--danger`, a gap `--dim`, the loading hatch
+  `--muted-foreground`.
+- The live window's role chip `即時` is `--live`; the review desk's is `--accent`. Log levels:
+  errors `--danger`, warnings `--warn`, info and below neutral.
+- Not tokens, allow-listed in `src/lib/hexColors.test.ts`: the analysis window's CWA intensity
+  and JMA LPGM badge scales and intensity band tints (published scales), and its NS / EW / UD
+  component colours (red / green / blue convention).
 
 ## Layout
 

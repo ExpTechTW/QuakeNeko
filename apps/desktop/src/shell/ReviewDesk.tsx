@@ -132,7 +132,7 @@ export function LiveRoleChip() {
       data-ui="label"
       data-role-chip="live"
       title={t("live.shell.role_tip")}
-      className={cn(CHIP, "border-sky-500/40 bg-sky-500/10 text-sky-400")}
+      className={cn(CHIP, "border-live/50 text-live")}
     >
       {t("waves.live")}
     </span>

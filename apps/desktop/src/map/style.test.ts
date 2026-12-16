@@ -1,5 +1,6 @@
 import { expect, it } from "vitest"
 
+import { token } from "@/lib/tokens.ts"
 import {
   mapStyle,
   ORIGIN_STAR,
@@ -143,7 +144,7 @@ it("ends every style with the catalogue, event and station overlays", () => {
         "origin-erh",
         "origin-erh-line",
         "stations-mag-ring",
-        "stations-anomaly-ring",
+        "stations-located-ring",
         "stations",
         "reference",
         "origin",
@@ -158,27 +159,81 @@ it("ends every style with the catalogue, event and station overlays", () => {
   }
 })
 
+it("draws a station dot filled for a wave row and ringed in its health, the event's stations with accent halos", () => {
+  for (const theme of THEMES) {
+    const style = mapStyle("standard", theme)
+    const layer = (id: string) => style.layers.find((item) => item.id === id)
+    const ink = OVERLAY_COLORS[theme]
+    const shown = ["==", ["get", "shown"], true]
+    expect(layer("stations")).toMatchObject({
+      type: "circle",
+      source: "stations",
+      paint: {
+        "circle-color": ["case", shown, ink.foreground, "rgba(0,0,0,0)"],
+        "circle-stroke-color": [
+          "match",
+          ["get", "health"],
+          "ok",
+          ink.ok,
+          "warn",
+          ink.warn,
+          "danger",
+          ink.danger,
+          ink.muted,
+        ],
+      },
+    })
+    expect(layer("stations-mag-ring")).toMatchObject({
+      type: "circle",
+      source: "stations",
+      filter: ["==", ["get", "mag"], true],
+      paint: { "circle-stroke-color": ink.accent },
+    })
+    expect(layer("stations-located-ring")).toMatchObject({
+      type: "circle",
+      source: "stations",
+      filter: ["==", ["get", "located"], true],
+      paint: {
+        "circle-color": "rgba(0,0,0,0)",
+        "circle-stroke-color": ink.accent,
+      },
+    })
+  }
+})
+
+it("reads the overlay colours from the page tokens of each theme", () => {
+  for (const theme of THEMES) {
+    const ink = OVERLAY_COLORS[theme]
+    expect(ink).toMatchObject({
+      accent: token(theme, "--accent"),
+      muted: token(theme, "--muted-foreground"),
+      foreground: token(theme, "--foreground"),
+      background: token(theme, "--background"),
+      phaseP: token(theme, "--phase-p"),
+      phaseS: token(theme, "--phase-s"),
+      ok: token(theme, "--ok"),
+      warn: token(theme, "--warn"),
+      danger: token(theme, "--danger"),
+    })
+    // Every overlay colour is a token or transparent: nothing copied in as hex.
+    const allowed = new Set([...Object.values(ink), "rgba(0,0,0,0)"])
+    const overlays = mapStyle("standard", theme).layers.slice(
+      -OVERLAY_LAYERS.length
+    )
+    const colours = JSON.stringify(overlays).match(
+      /#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)/g
+    )
+    expect([...new Set(colours)].filter((c) => !allowed.has(c))).toEqual([])
+  }
+  // The themes differ where the tokens differ.
+  expect(OVERLAY_COLORS.light.phaseS).not.toBe(OVERLAY_COLORS.dark.phaseS)
+})
+
 it("draws rows in the accent, the origin as the star image, the reference hollow", () => {
   for (const theme of THEMES) {
     const style = mapStyle("standard", theme)
     const layer = (id: string) => style.layers.find((item) => item.id === id)
     const ink = OVERLAY_COLORS[theme]
-    expect(JSON.stringify(layer("stations"))).toContain(ink.accent)
-    expect(JSON.stringify(layer("stations"))).toContain(ink.mag)
-    expect(JSON.stringify(layer("stations"))).toContain(ink.danger)
-    expect(JSON.stringify(layer("stations"))).toContain(ink.unused)
-    expect(layer("stations-mag-ring")).toMatchObject({
-      type: "circle",
-      source: "stations",
-      filter: ["==", ["get", "mag"], true],
-      paint: { "circle-stroke-color": ink.mag },
-    })
-    expect(layer("stations-anomaly-ring")).toMatchObject({
-      type: "circle",
-      source: "stations",
-      filter: ["==", ["get", "anomaly"], true],
-      paint: { "circle-stroke-color": ink.danger },
-    })
     expect(layer("catalog-loaded")).toMatchObject({
       filter: ["==", ["get", "loaded"], true],
       paint: { "circle-stroke-color": ink.accent },
@@ -203,14 +258,14 @@ it("draws rows in the accent, the origin as the star image, the reference hollow
       type: "line",
       source: "circles",
       filter: ["==", ["get", "phase"], "P"],
-      paint: { "line-color": ink.circleP },
+      paint: { "line-color": ink.phaseP },
     })
     expect(layer("arrival-s")).toMatchObject({
       type: "line",
       source: "circles",
       filter: ["==", ["get", "phase"], "S"],
       paint: {
-        "line-color": ink.circleS,
+        "line-color": ink.phaseS,
         "line-dasharray": [5, 3],
       },
     })

@@ -7,6 +7,7 @@ import type {
   WorkspaceEvent,
 } from "@/engine/client.ts"
 import { stationId, stationOf } from "@/engine/nslc.ts"
+import type { StatusLevel } from "@/lib/status.ts"
 import { instrumentsOf } from "@/shell/channels.ts"
 
 // `stationClickChannels` lives in `shell/channels.ts`; re-exported for existing
@@ -25,14 +26,19 @@ export interface StationCollection {
     geometry: { type: "Point"; coordinates: Point }
     /**
      * `code` is `NET.STA`; `shown` is true when any of its channels is a wave
-     * row; `mag` is true when the station participated in the active event's
-     * magnitude calculation; `anomaly` is true when basic waveform QC flagged
-     * and excluded the station; `status` classifies the rendered map marker.
+     * row (the dot is filled); `health` is the station's status level (the
+     * dot's ring); `mag` is true when the station participated in the active
+     * event's magnitude calculation, `located` when it participated in its
+     * location only (accent halos); `anomaly` is true when basic waveform QC
+     * flagged and excluded the station; `status` orders the dots and colours
+     * the station codes.
      */
     properties: {
       code: string
       shown: boolean
+      health: StatusLevel
       mag: boolean
+      located: boolean
       anomaly: boolean
       status: StationStatus
     }
@@ -93,9 +99,8 @@ export function magnitudeStations(
   if (origin && finite(origin.lat) && finite(origin.lon)) {
     const mags = event?.magnitudes ?? []
     const preferred =
-      mags.find(
-        (m) => m.mag_type.toUpperCase() === "ML" && finite(m.value)
-      ) ?? mags.find((m) => finite(m.value))
+      mags.find((m) => m.mag_type.toUpperCase() === "ML" && finite(m.value)) ??
+      mags.find((m) => finite(m.value))
     if (preferred?.stations && preferred.stations.length > 0) {
       return new Set(preferred.stations)
     }
@@ -121,19 +126,23 @@ const STATUS_Z: Record<StationStatus, number> = {
 }
 
 /**
- * One dot per station that has coordinates:
- * - `anomaly` (red + halo): flagged by basic waveform QC and excluded.
- * - `mag` (green + halo): participated in the active event's magnitude.
- * - `used` (amber): participated in the active event's location (or has a wave
- *   row when no event is active).
- * - `unused` (grey): not used by the active event (or not shown when idle).
+ * One dot per station that has coordinates (docs/UI_REDESIGN.md section 4):
+ * filled while it has a wave row, ringed in its health (`health`, the
+ * monitor wall's station health; neutral when unknown). `status` orders the
+ * dots and colours their codes:
+ * - `anomaly`: flagged by basic waveform QC and excluded (health danger).
+ * - `mag`: participated in the active event's magnitude (accent halo).
+ * - `used`: participated in the active event's location (accent ring), or
+ *   has a wave row when no event is active.
+ * - `unused`: not used by the active event (or not shown when idle).
  */
 export function stationCollection(
   stations: Station[],
   shown: ReadonlySet<string> = new Set(),
   magUsed: ReadonlySet<string> = new Set(),
   locateUsed?: ReadonlySet<string>,
-  qcIssues?: Readonly<Record<string, string>>
+  qcIssues?: Readonly<Record<string, string>>,
+  health?: ReadonlyMap<string, { level: StatusLevel }>
 ): StationCollection {
   const hasActiveEvent = (locateUsed?.size ?? 0) > 0 || magUsed.size > 0
   const features = stations.flatMap((station) => {
@@ -165,7 +174,9 @@ export function stationCollection(
         properties: {
           code,
           shown: isShown,
+          health: health?.get(code)?.level ?? "none",
           mag: isMag,
+          located: hasActiveEvent && !isAnomaly && !isMag && isUsed,
           anomaly: isAnomaly,
           status,
         },
@@ -536,8 +547,7 @@ export function arrivalCirclesCollection(
   if (!show) {
     return { type: "FeatureCollection", features: [] }
   }
-  const hasOrigin =
-    origin !== null && finite(origin.lat) && finite(origin.lon)
+  const hasOrigin = origin !== null && finite(origin.lat) && finite(origin.lon)
   const items: {
     station: string
     lat: number
@@ -764,11 +774,7 @@ export function fitTrigger(
   const located = Boolean(origin && finite(origin.lat) && finite(origin.lon))
   const hasFocus = eventFocus(event ?? null) !== null
   const eventKey = hasFocus
-    ? (event?.auto_id ??
-      event?.path ??
-      catalogId ??
-      event?.current_id ??
-      null)
+    ? (event?.auto_id ?? event?.path ?? catalogId ?? event?.current_id ?? null)
     : null
   const next: FitMemo = { eventKey, catalogId, located }
   const switched = eventKey !== null && eventKey !== memo.eventKey

@@ -1,8 +1,10 @@
 import { expect, it } from "vitest"
 
+import { tokenRgba } from "@/lib/tokens.ts"
 import {
   clampSpectroGrid,
   evalSpectroColormap,
+  plotInk,
   spectroPaletteLut,
 } from "./renderer.ts"
 import {
@@ -29,11 +31,16 @@ it("clamps oversized spectrogram grids to MAX_TEXTURE_SIZE with peak pooling", (
   // Col 2: [NaN, NaN], Col 3: [NaN, NaN] -> pooled [NaN, NaN]
   // Col 4: [7, 8] -> pooled [7, 8]
   const wide = Float32Array.from([
-    10, 20,
-    50, Number.NaN,
-    Number.NaN, Number.NaN,
-    Number.NaN, Number.NaN,
-    7, 8,
+    10,
+    20,
+    50,
+    Number.NaN,
+    Number.NaN,
+    Number.NaN,
+    Number.NaN,
+    Number.NaN,
+    7,
+    8,
   ])
   const clamped = clampSpectroGrid(wide, 5, 2, 200, 0.25, 3)
   expect(clamped.cols).toBe(3)
@@ -73,7 +80,13 @@ it("evaluates all spectrogram palettes and caches 256-entry RGBA LUTs", () => {
 })
 
 it("enforces cross-platform GLSL hygiene across all shaders", () => {
-  const allShaders = [COLUMN_VS, SPECTRO_FS, SEGMENT_VS, XY_SEGMENT_VS, COVER_FS]
+  const allShaders = [
+    COLUMN_VS,
+    SPECTRO_FS,
+    SEGMENT_VS,
+    XY_SEGMENT_VS,
+    COVER_FS,
+  ]
   for (const src of allShaders) {
     // Built-in `isnan()` is optimized away by FXC/ANGLE D3D11 on Windows.
     expect(src).not.toMatch(/\bisnan\s*\(/)
@@ -83,4 +96,21 @@ it("enforces cross-platform GLSL hygiene across all shaders", () => {
   expect(COVER_FS).toContain("uniform float uDpr;")
   expect(SEGMENT_VS).toContain("uniform float uHalfWidthPx;")
   expect(XY_SEGMENT_VS).toContain("uniform float uHalfWidthPx;")
+})
+
+it("reads the plot's colours from the page tokens, one object per theme", () => {
+  // No document here: the dark theme.
+  const ink = plotInk()
+  expect(ink.theme).toBe("dark")
+  expect(ink.trace).toEqual(tokenRgba("dark", "--trace"))
+  expect(ink.border).toEqual(tokenRgba("dark", "--border"))
+  expect(ink.failed).toEqual(tokenRgba("dark", "--danger"))
+  expect(ink.gap).toEqual(tokenRgba("dark", "--dim"))
+  expect(ink.hatch).toEqual(tokenRgba("dark", "--muted-foreground"))
+  expect(plotInk()).toBe(ink)
+  // The coverage shader takes them as uniforms instead of its own colours.
+  for (const name of ["uHatch", "uFailed", "uGap"]) {
+    expect(COVER_FS).toContain(`uniform vec3 ${name};`)
+  }
+  expect(COVER_FS).not.toMatch(/vec4\(\s*\d*\.\d+\s*,/)
 })

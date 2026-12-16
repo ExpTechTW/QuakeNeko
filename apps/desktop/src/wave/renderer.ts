@@ -1,4 +1,10 @@
 import type { Frame } from "@/engine/frame.ts"
+import {
+  documentTheme,
+  tokenRgba,
+  type Rgba,
+  type ThemeName,
+} from "@/lib/tokens.ts"
 import type { SpectroDbRange, SpectroPalette } from "./spectro.ts"
 
 /**
@@ -18,7 +24,7 @@ export interface RowBand {
   rowCss: number
 }
 
-export type Rgba = [number, number, number, number]
+export type { Rgba }
 
 /** Shared plot backend interface implemented by WebGL2 and Canvas 2D fallback. */
 export interface PlotRenderer {
@@ -42,24 +48,43 @@ export interface PlotRenderer {
   dispose(): void
 }
 
-let inkCache: { theme: string; trace: Rgba; border: Rgba } | null = null
-
-function themeKey(): string {
-  return document.documentElement.classList.contains("light") ? "light" : "dark"
+/**
+ * The plot's colours, from the page's tokens (`src/index.css`) in the theme
+ * the page shows: `--trace` the waveform, `--border` the grid and dividers,
+ * and the coverage behind the traces (`--danger` a failed read,
+ * `--dim` a gap, `--muted-foreground` the loading hatch).
+ */
+export interface PlotInk {
+  theme: ThemeName
+  trace: Rgba
+  border: Rgba
+  failed: Rgba
+  gap: Rgba
+  hatch: Rgba
 }
 
-/** Re-reads `--trace` and `--border` when the theme class changes. */
-export function plotInk(): { trace: Rgba; border: Rgba } {
-  const theme = themeKey()
-  if (inkCache && inkCache.theme === theme) {
-    return inkCache
+const inks = new Map<ThemeName, PlotInk>()
+
+/**
+ * The plot's colours for the theme on the page's root now. One object per
+ * theme, so a theme change hands back another object (callers use it as a
+ * redraw key) and the tokens are read again.
+ */
+export function plotInk(): PlotInk {
+  const theme = documentTheme()
+  const known = inks.get(theme)
+  if (known) {
+    return known
   }
-  const next = {
+  const next: PlotInk = {
     theme,
-    trace: tokenColor("--trace"),
-    border: tokenColor("--border"),
+    trace: tokenRgba(theme, "--trace"),
+    border: tokenRgba(theme, "--border"),
+    failed: tokenRgba(theme, "--danger"),
+    gap: tokenRgba(theme, "--dim"),
+    hatch: tokenRgba(theme, "--muted-foreground"),
   }
-  inkCache = next
+  inks.set(theme, next)
   return next
 }
 
@@ -69,27 +94,6 @@ export function rgbaToCss(color: Rgba, alphaScale = 1): string {
   const b = Math.round(color[2] * 255)
   const a = Math.max(0, Math.min(1, color[3] * alphaScale))
   return `rgba(${r}, ${g}, ${b}, ${a})`
-}
-
-function tokenColor(name: string): Rgba {
-  const probe = document.createElement("canvas")
-  probe.width = 1
-  probe.height = 1
-  const ctx = probe.getContext("2d", { willReadFrequently: true })
-  const raw = getComputedStyle(document.documentElement)
-    .getPropertyValue(name)
-    .trim()
-  if (!ctx || raw.length === 0) {
-    return [0.2, 0.2, 0.2, 1]
-  }
-  ctx.clearRect(0, 0, 1, 1)
-  ctx.fillStyle = raw
-  ctx.fillRect(0, 0, 1, 1)
-  const px = ctx.getImageData(0, 0, 1, 1).data
-  if (px[3] === 0) {
-    return [0.2, 0.2, 0.2, 1]
-  }
-  return [px[0] / 255, px[1] / 255, px[2] / 255, 1]
 }
 
 export interface ClampedSpectroGrid {

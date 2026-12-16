@@ -1,7 +1,21 @@
 import { useEffect, useRef } from "react"
 
 import { localClock } from "@/event/format.ts"
+import { token, tokenCss, type ThemeName } from "@/lib/tokens.ts"
 
+/**
+ * The NS / EW / UD component colours: the seismological red / green / blue
+ * convention, the same in both themes. Not page tokens (red here is a
+ * component, not an error); the analysis window's own redesign is open
+ * (docs/UI_REDESIGN.md section 1, "Smaller").
+ */
+export const COMPONENT_COLORS = {
+  ns: "#ef4444",
+  ew: "#22c55e",
+  ud: "#3b82f6",
+} as const
+
+/** CWA intensity levels 0–7 as plot-band tints, dark theme (the scale's hues). */
 const INTENSITY_BAND_COLORS_DARK = [
   "rgba(148,163,184,0.06)",
   "rgba(96,165,250,0.10)",
@@ -15,6 +29,7 @@ const INTENSITY_BAND_COLORS_DARK = [
   "rgba(192,132,252,0.24)",
 ]
 
+/** CWA intensity levels 0–7 as plot-band tints, light theme (the scale's hues). */
 const INTENSITY_BAND_COLORS_LIGHT = [
   "#f0f0f0",
   "#e8eef6",
@@ -60,7 +75,8 @@ function niceMax(v: number): number {
   const exp = Math.floor(Math.log10(v))
   const mag = 10 ** exp
   const norm = v / mag
-  const step = norm <= 1.2 ? 1.2 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10
+  const step =
+    norm <= 1.2 ? 1.2 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10
   return step * mag
 }
 
@@ -95,19 +111,28 @@ function fmtLogTick(v: number): string {
   return `1e${exp}`
 }
 
+/**
+ * The charts' colours from the page's tokens: the panel they sit on, text,
+ * the waveform ink, grid lines from the muted token. The peak and a marker
+ * are the accent (the value picked out), reference lines muted.
+ */
 function themeColors(dark: boolean) {
+  const theme: ThemeName = dark ? "dark" : "light"
   return {
-    bg: dark ? "#0f1116" : "#ffffff",
-    grid: dark ? "rgba(148,163,184,0.16)" : "rgba(15,23,42,0.12)",
-    border: dark ? "rgba(148,163,184,0.3)" : "rgba(15,23,42,0.28)",
-    text: dark ? "#cbd5e1" : "#1e293b",
-    muted: dark ? "#94a3b8" : "#64748b",
-    wave: dark ? "#e2e8f0" : "#111827",
-    zero: dark ? "rgba(148,163,184,0.35)" : "rgba(100,116,139,0.45)",
-    ns: "#ef4444",
-    ew: "#22c55e",
-    ud: "#3b82f6",
-    horizon: dark ? "#f8fafc" : "#0f172a",
+    bg: token(theme, "--panel"),
+    grid: tokenCss(theme, "--muted-foreground", 0.2),
+    border: tokenCss(theme, "--muted-foreground", 0.4),
+    text: token(theme, "--foreground"),
+    muted: token(theme, "--muted-foreground"),
+    wave: token(theme, "--trace"),
+    zero: tokenCss(theme, "--muted-foreground", 0.45),
+    ns: COMPONENT_COLORS.ns,
+    ew: COMPONENT_COLORS.ew,
+    ud: COMPONENT_COLORS.ud,
+    horizon: token(theme, "--foreground"),
+    peak: token(theme, "--accent"),
+    halo: token(theme, "--background"),
+    reference: token(theme, "--muted-foreground"),
     bands: dark ? INTENSITY_BAND_COLORS_DARK : INTENSITY_BAND_COLORS_LIGHT,
   }
 }
@@ -343,7 +368,8 @@ export function AmplitudeBandCanvas({
       }
     }
     const ymax = fixedYMax ?? niceMax(Math.max(peakVal, 1e-4) * 1.15)
-    const yOf = (v: number) => padT + plotH - (Math.min(Math.max(v, 0), ymax) / ymax) * plotH
+    const yOf = (v: number) =>
+      padT + plotH - (Math.min(Math.max(v, 0), ymax) / ymax) * plotH
 
     ctx.fillStyle = c.bg
     ctx.fillRect(0, 0, w, h)
@@ -356,7 +382,7 @@ export function AmplitudeBandCanvas({
     ctx.fillText(title, padL, padT - 4)
 
     ctx.font = "600 10.5px ui-monospace, SFMono-Regular, monospace"
-    ctx.fillStyle = "#ef4444"
+    ctx.fillStyle = c.peak
     ctx.textAlign = "right"
     ctx.fillText(peakLabel, padL + plotW, padT - 4)
 
@@ -438,9 +464,9 @@ export function AmplitudeBandCanvas({
         const py = yOf(peakVal)
         ctx.beginPath()
         ctx.arc(px, py, 3.8, 0, Math.PI * 2)
-        ctx.fillStyle = "#ef4444"
+        ctx.fillStyle = c.peak
         ctx.fill()
-        ctx.strokeStyle = "#ffffff"
+        ctx.strokeStyle = c.halo
         ctx.lineWidth = 1.2
         ctx.stroke()
       }
@@ -596,7 +622,8 @@ export function LogSpectrumCanvas({
     const logX0 = Math.log10(xMin)
     const logX1 = Math.log10(xMax)
     const xOf = (x: number) =>
-      padL + ((Math.log10(Math.max(x, xMin * 0.1)) - logX0) / (logX1 - logX0)) * plotW
+      padL +
+      ((Math.log10(Math.max(x, xMin * 0.1)) - logX0) / (logX1 - logX0)) * plotW
     const yOf = (y: number) =>
       yLog
         ? padT +
@@ -680,7 +707,12 @@ export function LogSpectrumCanvas({
       for (let i = 0; i < xValues.length && i < curve.values.length; i++) {
         const xv = xValues[i]!
         const yv = curve.values[i]!
-        if (xv < xMin || xv > xMax || !Number.isFinite(yv) || (yLog && yv <= 0)) {
+        if (
+          xv < xMin ||
+          xv > xMax ||
+          !Number.isFinite(yv) ||
+          (yLog && yv <= 0)
+        ) {
           started = false
           continue
         }
@@ -698,7 +730,7 @@ export function LogSpectrumCanvas({
 
     if (markerX && markerX >= xMin && markerX <= xMax) {
       const mx = xOf(markerX)
-      ctx.strokeStyle = "#f59e0b"
+      ctx.strokeStyle = c.peak
       ctx.setLineDash([4, 3])
       ctx.lineWidth = 1.2
       ctx.beginPath()
@@ -707,11 +739,15 @@ export function LogSpectrumCanvas({
       ctx.stroke()
       ctx.setLineDash([])
       if (markerLabel) {
-        ctx.fillStyle = "#f59e0b"
+        ctx.fillStyle = c.peak
         ctx.font = "600 10px ui-monospace, SFMono-Regular, monospace"
         ctx.textAlign = mx > padL + plotW * 0.75 ? "right" : "left"
         ctx.textBaseline = "top"
-        ctx.fillText(markerLabel, mx + (mx > padL + plotW * 0.75 ? -4 : 4), padT + 4)
+        ctx.fillText(
+          markerLabel,
+          mx + (mx > padL + plotW * 0.75 ? -4 : 4),
+          padT + 4
+        )
       }
     }
     ctx.restore()
@@ -795,7 +831,8 @@ export function HusidCanvas({
     const plotH = Math.max(1, h - padT - padB)
     const dur = Math.max(durationS, 1e-3)
     const xOf = (t: number) => padL + (t / dur) * plotW
-    const yOf = (p: number) => padT + plotH - (Math.min(Math.max(p, 0), 100) / 100) * plotH
+    const yOf = (p: number) =>
+      padT + plotH - (Math.min(Math.max(p, 0), 100) / 100) * plotH
 
     ctx.fillStyle = c.bg
     ctx.fillRect(0, 0, w, h)
@@ -838,7 +875,7 @@ export function HusidCanvas({
         continue
       }
       const x = xOf(tv)
-      ctx.strokeStyle = "#f59e0b"
+      ctx.strokeStyle = c.reference
       ctx.setLineDash([3, 3])
       ctx.lineWidth = 1
       ctx.beginPath()
@@ -846,7 +883,7 @@ export function HusidCanvas({
       ctx.lineTo(x, padT + plotH)
       ctx.stroke()
       ctx.setLineDash([])
-      ctx.fillStyle = "#f59e0b"
+      ctx.fillStyle = c.reference
       ctx.font = "9.5px ui-monospace, SFMono-Regular, monospace"
       ctx.textAlign = "center"
       ctx.textBaseline = "top"
@@ -855,7 +892,7 @@ export function HusidCanvas({
 
     // Curve
     if (series.values.length > 1) {
-      ctx.strokeStyle = "#38bdf8"
+      ctx.strokeStyle = c.wave
       ctx.lineWidth = 1.6
       ctx.beginPath()
       for (let i = 0; i < series.values.length; i++) {
@@ -979,7 +1016,7 @@ export function LpgmSpectrumCanvas({
     }
 
     if (periods.length > 1) {
-      ctx.strokeStyle = "#f59e0b"
+      ctx.strokeStyle = c.wave
       ctx.lineWidth = 2
       ctx.beginPath()
       for (let i = 0; i < periods.length; i++) {

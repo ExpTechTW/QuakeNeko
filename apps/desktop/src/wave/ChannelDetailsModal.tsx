@@ -8,6 +8,7 @@ import {
   XIcon,
 } from "lucide-react"
 
+import { StatusIcon } from "@/components/StatusIcon.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Dialog, DialogTitle } from "@/components/ui/dialog.tsx"
@@ -330,18 +331,16 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                       CHANNEL_STATUS_META[statusEval.primary].badgeClass
                     )}
                   >
-                    <span
-                      className={cn(
-                        "size-2 shrink-0 rounded-full",
-                        CHANNEL_STATUS_META[statusEval.primary].dotClass
-                      )}
+                    <StatusIcon
+                      level={CHANNEL_STATUS_META[statusEval.primary].level}
+                      className="size-2.5"
                     />
                     {t(`wave.status_${statusEval.primary}`)}
                   </span>
                 }
               >
                 {statusEval.issues.length === 0 ? (
-                  <div className="flex items-center gap-2 text-[11px] text-[#4ade80]">
+                  <div className="flex items-center gap-2 text-[11px] text-ok">
                     <CheckCircle2Icon className="size-3.5 shrink-0" />
                     <span>{t("wave.status_desc_ready")}</span>
                   </div>
@@ -358,11 +357,9 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                             CHANNEL_STATUS_META[st].badgeClass
                           )}
                         >
-                          <span
-                            className={cn(
-                              "size-1.5 rounded-full",
-                              CHANNEL_STATUS_META[st].dotClass
-                            )}
+                          <StatusIcon
+                            level={CHANNEL_STATUS_META[st].level}
+                            className="size-2.5"
                           />
                           {t(`wave.status_${st}`)}
                         </span>

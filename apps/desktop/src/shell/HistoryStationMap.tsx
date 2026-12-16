@@ -27,6 +27,7 @@ import type {
   HistorySourceOption,
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
+import { token } from "@/lib/tokens.ts"
 import { mapStyle, type MapTheme } from "@/map/style.ts"
 import { useEngine, useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
@@ -71,10 +72,10 @@ function addPickerLayers(map: MaplibreMap, theme: MapTheme) {
       filter: ["==", ["get", "selected"], false],
       paint: {
         "circle-radius": 6,
-        "circle-color": theme === "dark" ? "#22c55e" : "#16a34a",
+        "circle-color": token(theme, "--ok"),
         "circle-opacity": 0.96,
         "circle-stroke-width": 1.5,
-        "circle-stroke-color": theme === "dark" ? "#0b1a10" : "#ffffff",
+        "circle-stroke-color": token(theme, "--background"),
       },
     })
   }
@@ -86,10 +87,10 @@ function addPickerLayers(map: MaplibreMap, theme: MapTheme) {
       filter: ["==", ["get", "selected"], true],
       paint: {
         "circle-radius": 7.5,
-        "circle-color": "#f59e0b",
+        "circle-color": token(theme, "--accent"),
         "circle-opacity": 1,
         "circle-stroke-width": 2,
-        "circle-stroke-color": theme === "dark" ? "#fef3c7" : "#ffffff",
+        "circle-stroke-color": token(theme, "--foreground"),
       },
     })
   }
@@ -472,11 +473,9 @@ export function HistoryStationMap({
       el.textContent = pt.sta
       el.className =
         "pointer-events-none select-none font-mono text-[9px] font-semibold leading-none whitespace-nowrap"
-      el.style.color = theme === "dark" ? "#fde68a" : "#78350f"
-      el.style.textShadow =
-        theme === "dark"
-          ? "0 0 3px #111318, 0 0 2px #111318"
-          : "0 0 3px #ffffff, 0 0 2px #ffffff"
+      const halo = token(theme, "--background")
+      el.style.color = token(theme, "--accent")
+      el.style.textShadow = `0 0 3px ${halo}, 0 0 2px ${halo}`
       const marker = new Marker({
         element: el,
         anchor: "left",
@@ -675,7 +674,7 @@ export function HistoryStationMap({
               data-ui="control"
               data-map-fly-search
               onClick={() => flyToEntry(jumpCandidate)}
-              className="inline-flex h-6 max-w-52 cursor-pointer items-center gap-1 truncate rounded-[3px] border border-live/45 bg-live/15 px-2 text-live hover:bg-live/25"
+              className="inline-flex h-6 max-w-52 cursor-pointer items-center gap-1 truncate rounded-[3px] border border-accent/45 bg-accent/10 px-2 text-accent hover:bg-accent/20"
             >
               <CrosshairIcon className="size-3 shrink-0" />
               <span className="truncate font-mono">
@@ -746,11 +745,11 @@ export function HistoryStationMap({
         {/* Top-left minimal 2-state status pill */}
         <div className="pointer-events-none absolute top-2 left-2 z-10 flex items-center gap-2 rounded-[3px] border border-border/80 bg-panel/90 px-2 py-1 text-[10px] text-muted-foreground shadow-xs backdrop-blur-xs">
           <span className="inline-flex items-center gap-1">
-            <span className="size-2 rounded-full bg-amber-500 ring-1 ring-amber-200/80" />
+            <span className="size-2 rounded-full bg-accent ring-1 ring-foreground/80" />
             <span>{t("history.map_legend_selected")}</span>
           </span>
           <span className="inline-flex items-center gap-1 text-live">
-            <span className="size-2 rounded-full bg-green-500" />
+            <span className="size-2 rounded-full bg-ok" />
             <span>
               {fill(t("history.map_legend_verified"), {
                 n: String(points.length),
@@ -782,11 +781,11 @@ export function HistoryStationMap({
               </span>
             </div>
           ) : zoomTooWide ? (
-            <div className="rounded-[3px] border border-amber-500/40 bg-panel/90 px-2 py-0.5 text-[10px] text-amber-400 backdrop-blur-xs">
+            <div className="rounded-[3px] border border-warn/40 bg-panel/90 px-2 py-0.5 text-[10px] text-warn backdrop-blur-xs">
               {t("history.map_zoom_in_hint")}
             </div>
           ) : probedOnce && !probing && points.length === 0 ? (
-            <div className="rounded-[3px] border border-border/60 bg-panel/90 px-2 py-0.5 text-[10px] text-amber-400 backdrop-blur-xs">
+            <div className="rounded-[3px] border border-border/60 bg-panel/90 px-2 py-0.5 text-[10px] text-warn backdrop-blur-xs">
               {t("history.map_scan_none")}
             </div>
           ) : (

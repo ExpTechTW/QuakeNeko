@@ -1,5 +1,6 @@
 import { useImperativeHandle, useState, type RefObject } from "react"
 
+import { StatusIcon } from "@/components/StatusIcon.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type {
   AutoEventItem,
@@ -15,6 +16,7 @@ import {
   placeText,
   statusChip,
 } from "@/monitor/format.ts"
+import type { StationHealth } from "@/shell/stationHealth.ts"
 import { useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
 import { stationTip } from "./overlay.ts"
@@ -65,6 +67,7 @@ export function MapTip({
   autoById,
   workspaceById,
   stationQc,
+  health,
   magUsed,
   locateUsed,
   hasActiveEvent,
@@ -78,6 +81,8 @@ export function MapTip({
   autoById: ReadonlyMap<string, AutoEventItem>
   workspaceById: ReadonlyMap<string, WorkspaceEvent>
   stationQc: Readonly<Record<string, string>>
+  /** Each station's health, the ring on its dot. */
+  health: ReadonlyMap<string, StationHealth>
   magUsed: ReadonlySet<string>
   locateUsed: ReadonlySet<string>
   hasActiveEvent: boolean
@@ -106,6 +111,7 @@ export function MapTip({
       ? workspaceById.get(hover.hit.id)
       : undefined
   const tip = hoverStation ? stationTip(hoverStation) : null
+  const tipHealth = tip ? health.get(tip.code) : undefined
 
   if (!hover || !(tip || hoverWorkspace || hoverQuake || hoverAuto)) {
     return null
@@ -137,7 +143,7 @@ export function MapTip({
               {t(`qc.reason_${stationQc[tip.code]}`)}
             </span>
           ) : magUsed.has(tip.code) ? (
-            <span className="text-[11px] font-medium text-live">
+            <span className="text-[11px] font-medium text-accent">
               {t("map.station_mag_used")}
             </span>
           ) : locateUsed.has(tip.code) ? (
@@ -147,6 +153,21 @@ export function MapTip({
           ) : hasActiveEvent ? (
             <span className="text-[11px] text-muted-foreground">
               {t("map.station_unused")}
+            </span>
+          ) : null}
+          {tipHealth ? (
+            <span
+              data-map-tip-health={tipHealth.level}
+              className="inline-flex items-center gap-1 text-[11px]"
+            >
+              <StatusIcon level={tipHealth.level} />
+              {t(`live.health.${tipHealth.level}`)}
+              {tipHealth.level === "ok" || tipHealth.level === "none" ? null : (
+                <span className="text-muted-foreground">
+                  {" · "}
+                  {t(`wave.status_${tipHealth.status}`)}
+                </span>
+              )}
             </span>
           ) : null}
           <span className="font-mono text-muted-foreground">

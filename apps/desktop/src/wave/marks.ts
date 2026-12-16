@@ -203,7 +203,12 @@ export function phaseColor(phase: string): string {
       : "var(--foreground)"
 }
 
-/** Distinct colours for theoretical (predicted) P / S arrivals so they are never confused with picks. */
+/**
+ * A theoretical (predicted) arrival's colour: its phase's hue
+ * (`--phase-p-pred` and `--phase-s-pred` alias `--phase-p` and `--phase-s`).
+ * The line style says "theoretical", not the hue: dashed, at
+ * `ARRIVAL_OPACITY` (docs/UI_REDESIGN.md section 4).
+ */
 export function arrivalColor(phase: string): string {
   return phase === "P"
     ? "var(--phase-p-pred)"
@@ -211,6 +216,12 @@ export function arrivalColor(phase: string): string {
       ? "var(--phase-s-pred)"
       : "var(--muted-foreground)"
 }
+
+/** A theoretical arrival's opacity: 60% of its phase's colour, dashed. */
+export const ARRIVAL_OPACITY = 0.6
+
+/** A stale theoretical arrival (the picks changed since the location) fades further. */
+export const ARRIVAL_STALE_OPACITY = 0.3
 
 /** Unassociated picks are grey whatever their phase. */
 export function markColor(mark: Pick<WaveMark, "phase" | "owner">): string {

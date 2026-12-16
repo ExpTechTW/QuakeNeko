@@ -23,6 +23,7 @@ import type {
 } from "@/engine/client.ts"
 import { localClock, localStamp, zoneLabel } from "@/event/format.ts"
 import { fill, translate } from "@/i18n/index.ts"
+import { token } from "@/lib/tokens.ts"
 import {
   attachConfigMirror,
   useGeneral,
@@ -34,6 +35,7 @@ import {
   AmplitudeBandCanvas,
   HusidCanvas,
   LogSpectrumCanvas,
+  COMPONENT_COLORS,
   LpgmSpectrumCanvas,
   TriaxialWaveformCanvas,
   type TierBand,
@@ -41,6 +43,7 @@ import {
 import { AnalysisShareModal } from "./AnalysisShareModal.tsx"
 import { ResponsesSettingsSection } from "./ResponsesSettings.tsx"
 
+/** CWA seismic intensity 0–7: the scale's published colours. */
 const INTENSITY_BADGE_STYLE: Record<string, { bg: string; fg: string }> = {
   "0": { bg: "#64748b", fg: "#ffffff" },
   "1": { bg: "#3b82f6", fg: "#ffffff" },
@@ -54,6 +57,7 @@ const INTENSITY_BADGE_STYLE: Record<string, { bg: string; fg: string }> = {
   "7": { bg: "#9333ea", fg: "#ffffff" },
 }
 
+/** JMA long-period ground motion classes 0–4: the scale's published colours. */
 const LPGM_BADGE_STYLE: Record<number, { bg: string; fg: string }> = {
   0: { bg: "#64748b", fg: "#ffffff" },
   1: { bg: "#3b82f6", fg: "#ffffff" },
@@ -61,6 +65,9 @@ const LPGM_BADGE_STYLE: Record<number, { bg: string; fg: string }> = {
   3: { bg: "#f97316", fg: "#ffffff" },
   4: { bg: "#dc2626", fg: "#ffffff" },
 }
+
+/** Scales without a colour standard (CSIS, MMI): a neutral badge. */
+const NEUTRAL_BADGE = { bg: "var(--raised)", fg: "var(--foreground)" }
 
 const CWA_PGA_BANDS: TierBand[] = [
   { lo: 0, hi: 0.8, label: "0", colorIdx: 0 },
@@ -233,8 +240,8 @@ export function AnalysisWindow({
                 className={cn(
                   "rounded-[2px] px-1.5 py-0.5 text-[10px] font-medium",
                   a.triaxial
-                    ? "bg-emerald-500/15 text-emerald-400"
-                    : "bg-amber-500/15 text-amber-400"
+                    ? "border border-ok/50 bg-ok/10 text-foreground"
+                    : "border border-warn/50 bg-warn/10 text-foreground"
                 )}
               >
                 {a.triaxial
@@ -354,15 +361,15 @@ export function AnalysisWindow({
               className={cn(
                 "flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-3 py-2 text-[11px]",
                 report.calibrated
-                  ? "border-emerald-500/30 bg-emerald-500/10"
-                  : "border-amber-500/40 bg-amber-500/10"
+                  ? "border-ok/40 bg-ok/10"
+                  : "border-warn/40 bg-warn/10"
               )}
             >
               <div className="flex min-w-0 items-center gap-2">
                 {report.calibrated ? (
-                  <CheckCircle2Icon className="size-4 shrink-0 text-emerald-400" />
+                  <CheckCircle2Icon className="size-4 shrink-0 text-ok" />
                 ) : (
-                  <AlertTriangleIcon className="size-4 shrink-0 text-amber-400" />
+                  <AlertTriangleIcon className="size-4 shrink-0 text-warn" />
                 )}
                 <div className="min-w-0">
                   <span className="font-medium">
@@ -375,7 +382,7 @@ export function AnalysisWindow({
                     {localClock(report.end_epoch, offsetSeconds)} ({tzLabel})
                   </span>
                   {report.warnings.length > 0 ? (
-                    <p className="mt-0.5 text-[11px] text-amber-300">
+                    <p className="mt-0.5 text-[11px] text-warn">
                       {report.warnings.join(" · ")}
                     </p>
                   ) : null}
@@ -429,7 +436,7 @@ export function AnalysisWindow({
               <IntensityCard
                 title={t("analysis.scale_csis")}
                 badge={a.csis.available ? a.csis.roman : "—"}
-                badgeStyle={{ bg: "#334155", fg: "#ffffff" }}
+                badgeStyle={NEUTRAL_BADGE}
                 primary={
                   a.csis.available
                     ? `${a.csis.intensity.toFixed(1)} (${a.csis.level})`
@@ -444,7 +451,7 @@ export function AnalysisWindow({
               <IntensityCard
                 title={t("analysis.scale_mmi")}
                 badge={a.mmi.roman}
-                badgeStyle={{ bg: "#0f766e", fg: "#ffffff" }}
+                badgeStyle={NEUTRAL_BADGE}
                 primary={a.mmi.intensity.toFixed(1)}
                 sub={`PGA ${a.mmi.from_pga.toFixed(1)} / PGV ${a.mmi.from_pgv.toFixed(1)}`}
               />
@@ -534,9 +541,21 @@ export function AnalysisWindow({
                     xMin={0.1}
                     xMax={Math.min(40, Math.max(2, 0.8 * a.sample_rate * 0.5))}
                     curves={[
-                      { label: "NS", values: a.fourier.ns, color: "#ef4444" },
-                      { label: "EW", values: a.fourier.ew, color: "#22c55e" },
-                      { label: "UD", values: a.fourier.ud, color: "#3b82f6" },
+                      {
+                        label: "NS",
+                        values: a.fourier.ns,
+                        color: COMPONENT_COLORS.ns,
+                      },
+                      {
+                        label: "EW",
+                        values: a.fourier.ew,
+                        color: COMPONENT_COLORS.ew,
+                      },
+                      {
+                        label: "UD",
+                        values: a.fourier.ud,
+                        color: COMPONENT_COLORS.ud,
+                      },
                     ]}
                     dark={dark}
                     heightClass="h-[245px]"
@@ -593,22 +612,25 @@ export function AnalysisWindow({
                             {
                               label: "NS",
                               values: a.response_spectra.sv_ns,
-                              color: "#ef4444",
+                              color: COMPONENT_COLORS.ns,
                             },
                             {
                               label: "EW",
                               values: a.response_spectra.sv_ew,
-                              color: "#22c55e",
+                              color: COMPONENT_COLORS.ew,
                             },
                             {
                               label: "UD",
                               values: a.response_spectra.sv_ud,
-                              color: "#3b82f6",
+                              color: COMPONENT_COLORS.ud,
                             },
                             {
                               label: t("analysis.horizontal"),
                               values: a.response_spectra.sv_h,
-                              color: dark ? "#f8fafc" : "#0f172a",
+                              color: token(
+                                dark ? "dark" : "light",
+                                "--foreground"
+                              ),
                               width: 2,
                             },
                           ]
@@ -616,22 +638,25 @@ export function AnalysisWindow({
                             {
                               label: "NS",
                               values: a.response_spectra.sa_ns_gal,
-                              color: "#ef4444",
+                              color: COMPONENT_COLORS.ns,
                             },
                             {
                               label: "EW",
                               values: a.response_spectra.sa_ew_gal,
-                              color: "#22c55e",
+                              color: COMPONENT_COLORS.ew,
                             },
                             {
                               label: "UD",
                               values: a.response_spectra.sa_ud_gal,
-                              color: "#3b82f6",
+                              color: COMPONENT_COLORS.ud,
                             },
                             {
                               label: t("analysis.horizontal"),
                               values: a.response_spectra.sa_h_gal,
-                              color: dark ? "#f8fafc" : "#0f172a",
+                              color: token(
+                                dark ? "dark" : "light",
+                                "--foreground"
+                              ),
                               width: 2,
                             },
                           ]
@@ -737,7 +762,7 @@ export function AnalysisWindow({
                         {
                           label: "H/V",
                           values: a.fourier.hvsr,
-                          color: "#38bdf8",
+                          color: token(dark ? "dark" : "light", "--trace"),
                           width: 1.8,
                         },
                       ]}
@@ -973,8 +998,8 @@ export function AnalysisWindow({
                               className={cn(
                                 "rounded-[2px] px-1.5 py-0.5 text-[10px]",
                                 c.calibrated
-                                  ? "bg-emerald-500/15 text-emerald-400"
-                                  : "bg-amber-500/15 text-amber-400"
+                                  ? "border border-ok/50 bg-ok/10 text-foreground"
+                                  : "border border-warn/50 bg-warn/10 text-foreground"
                               )}
                             >
                               {c.status}
@@ -1022,9 +1047,9 @@ export function AnalysisWindow({
             </section>
           </div>
         ) : report ? (
-          <div className="mx-auto mt-6 flex max-w-2xl flex-col gap-4 rounded-[6px] border-2 border-dashed border-amber-500/45 bg-panel/80 p-6">
+          <div className="mx-auto mt-6 flex max-w-2xl flex-col gap-4 rounded-[6px] border-2 border-dashed border-warn/45 bg-panel/80 p-6">
             <div className="flex items-start gap-3">
-              <AlertTriangleIcon className="mt-0.5 size-6 shrink-0 text-amber-400" />
+              <AlertTriangleIcon className="mt-0.5 size-6 shrink-0 text-warn" />
               <div className="min-w-0 flex-1">
                 <h2 className="text-[15px] font-semibold text-foreground">
                   {report.components.some((c) => c.status === "out_of_range")
@@ -1059,8 +1084,8 @@ export function AnalysisWindow({
                           className={cn(
                             "rounded-[2px] border px-1.5 py-px text-[10px]",
                             c.calibrated
-                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                              : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                              ? "border-ok/50 bg-ok/10 text-foreground"
+                              : "border-warn/50 bg-warn/10 text-foreground"
                           )}
                         >
                           {c.status}
@@ -1072,7 +1097,7 @@ export function AnalysisWindow({
                         </span>
                       ) : null}
                       {c.available_epochs.length > 0 ? (
-                        <div className="mt-0.5 text-[10px] text-amber-300/90">
+                        <div className="mt-0.5 text-[10px] text-warn">
                           <span>{t("analysis.available_epochs")}: </span>
                           {c.available_epochs
                             .map((ep) => {

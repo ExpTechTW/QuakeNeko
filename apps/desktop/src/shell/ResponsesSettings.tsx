@@ -257,7 +257,7 @@ export function ResponsesSettingsSection({
       {lastImport ? (
         <p
           data-responses-last-import
-          className="mt-1.5 rounded-[2px] border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] text-emerald-300"
+          className="mt-1.5 rounded-[2px] border border-ok/40 bg-ok/10 px-2 py-1 font-mono text-[10px] text-foreground"
         >
           {fill(t("responses.last_import"), {
             files: String(lastImport.files_scanned),
@@ -269,7 +269,7 @@ export function ResponsesSettingsSection({
 
       {error ? <p className="mt-1 text-[11px] text-danger">{error}</p> : null}
       {lastImport && lastImport.errors.length > 0 ? (
-        <p className="mt-1 text-[10px] text-amber-400">
+        <p className="mt-1 text-[10px] text-warn">
           {lastImport.errors.slice(0, 2).join(" · ")}
         </p>
       ) : null}

@@ -30,6 +30,7 @@ import { Spinner } from "@/components/ui/spinner.tsx"
 import type { AvailableServerStation } from "@/engine/client.ts"
 import { netStaKey } from "@/engine/nslc.ts"
 import { fill } from "@/i18n/index.ts"
+import { token } from "@/lib/tokens.ts"
 import { mapStyle, type MapTheme } from "@/map/style.ts"
 import { useActions, useEngine, useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
@@ -73,10 +74,10 @@ function addLayers(map: MaplibreMap, theme: MapTheme) {
           9,
           7,
         ],
-        "circle-color": theme === "dark" ? "#22c55e" : "#16a34a",
+        "circle-color": token(theme, "--ok"),
         "circle-opacity": 0.9,
         "circle-stroke-width": 1,
-        "circle-stroke-color": theme === "dark" ? "#0b1a10" : "#ffffff",
+        "circle-stroke-color": token(theme, "--background"),
       },
     })
   }
@@ -98,10 +99,10 @@ function addLayers(map: MaplibreMap, theme: MapTheme) {
           9,
           8.5,
         ],
-        "circle-color": "#f59e0b",
+        "circle-color": token(theme, "--accent"),
         "circle-opacity": 1,
         "circle-stroke-width": 1.8,
-        "circle-stroke-color": theme === "dark" ? "#fef3c7" : "#ffffff",
+        "circle-stroke-color": token(theme, "--foreground"),
       },
     })
   }
@@ -437,11 +438,11 @@ function ServerStationsMap({
         ) : null}
         <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-2.5 rounded-[3px] border border-border bg-panel/90 px-2 py-1 text-[10px] text-muted-foreground backdrop-blur-sm">
           <span className="inline-flex items-center gap-1">
-            <span className="size-2 rounded-full bg-amber-500" />
+            <span className="size-2 rounded-full bg-accent" />
             {t("sources.browser_subscribed")}
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="size-2 rounded-full bg-emerald-500" />
+            <span className="size-2 rounded-full bg-ok" />
             {t("sources.browser_available")}
           </span>
         </div>
@@ -457,7 +458,7 @@ function ServerStationsMap({
                 })}
               </span>
               {hovered.selected ? (
-                <span className="rounded-[2px] bg-amber-500/20 px-1 text-[10px] text-amber-400">
+                <span className="rounded-[2px] bg-accent/10 px-1 text-[10px] text-accent">
                   {t("sources.browser_subscribed")}
                 </span>
               ) : null}
@@ -879,7 +880,7 @@ export function ServerStationsModal({
                               })}
                             </span>
                             {group.subCount > 0 ? (
-                              <span className="ml-auto rounded-[2px] bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-400">
+                              <span className="ml-auto rounded-[2px] bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] text-accent">
                                 {group.subCount}
                               </span>
                             ) : null}
@@ -899,7 +900,7 @@ export function ServerStationsModal({
                                     data-browser-station={key}
                                     className={cn(
                                       "flex items-center gap-2 bg-background px-2.5 py-1.5 text-left transition-colors hover:bg-raised/70",
-                                      checked && "bg-amber-500/10"
+                                      checked && "bg-accent/10"
                                     )}
                                     onClick={() => toggleKey(key)}
                                   >
@@ -907,7 +908,7 @@ export function ServerStationsModal({
                                       className={cn(
                                         "inline-flex size-3.5 shrink-0 items-center justify-center rounded-[2px] border",
                                         checked
-                                          ? "border-amber-500 bg-amber-500 text-black"
+                                          ? "border-accent bg-accent text-accent-foreground"
                                           : "border-border bg-panel"
                                       )}
                                     >
@@ -918,9 +919,7 @@ export function ServerStationsModal({
                                     <span
                                       className={cn(
                                         "h-3 w-0.5 shrink-0 rounded-full",
-                                        located
-                                          ? "bg-emerald-500"
-                                          : "bg-orange-400"
+                                        located ? "bg-ok" : "bg-warn"
                                       )}
                                     />
                                     <span className="shrink-0 font-mono text-[11px] font-medium">
@@ -963,12 +962,12 @@ export function ServerStationsModal({
             })}
           </span>
           {delta.added.length > 0 ? (
-            <span className="rounded-[2px] bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
+            <span className="rounded-[2px] border border-ok/50 bg-ok/10 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
               +{delta.added.length}
             </span>
           ) : null}
           {delta.removed.length > 0 ? (
-            <span className="rounded-[2px] bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-400">
+            <span className="rounded-[2px] border border-danger/50 bg-danger/10 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
               -{delta.removed.length}
             </span>
           ) : null}

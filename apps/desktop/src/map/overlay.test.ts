@@ -128,7 +128,9 @@ it("fills stations that have a wave row and outlines the rest", () => {
       properties: {
         code: "TW.YHNB",
         shown: false,
+        health: "none",
         mag: false,
+        located: false,
         anomaly: false,
         status: "unused",
       },
@@ -139,7 +141,9 @@ it("fills stations that have a wave row and outlines the rest", () => {
       properties: {
         code: "TW.NACB",
         shown: true,
+        health: "none",
         mag: false,
+        located: false,
         anomaly: false,
         status: "used",
       },
@@ -149,38 +153,50 @@ it("fills stations that have a wave row and outlines the rest", () => {
     stationCollection([NACB]).features.map((item) => item.properties.shown)
   ).toEqual([false])
 
-  // With an active event: unused -> grey, locate-used -> amber, mag -> green, QC anomaly -> red (top).
+  // With an active event: located only -> accent ring, magnitude -> accent
+  // halo, QC anomaly on top; each ringed in its health.
   const withEvent = stationCollection(
     [NACB, YHNB, KMNB],
     new Set(["TW.NACB", "TW.YHNB", "TW.KMNB"]),
     new Set(["TW.YHNB"]),
     new Set(["TW.NACB", "TW.YHNB"]),
-    { "TW.KMNB": "baseline_drift" }
+    { "TW.KMNB": "baseline_drift" },
+    new Map([
+      ["TW.NACB", { level: "ok" as const }],
+      ["TW.YHNB", { level: "warn" as const }],
+      ["TW.KMNB", { level: "danger" as const }],
+    ])
   )
   expect(withEvent.features.map((f) => f.properties)).toEqual([
     {
       code: "TW.NACB",
       shown: true,
+      health: "ok",
       mag: false,
+      located: true,
       anomaly: false,
       status: "used",
     },
     {
       code: "TW.YHNB",
       shown: true,
+      health: "warn",
       mag: true,
+      located: false,
       anomaly: false,
       status: "mag",
     },
     {
       code: "TW.KMNB",
       shown: true,
+      health: "danger",
       mag: false,
+      located: false,
       anomaly: true,
       status: "anomaly",
     },
   ])
-  // Unused stations stay grey even if shown as wave rows once an event is active.
+  // Unused stations stay unused even if shown as wave rows once an event is active.
   const unusedWithEvent = stationCollection(
     [NACB, YHNB],
     new Set(["TW.NACB", "TW.YHNB"]),
@@ -525,7 +541,11 @@ it("fits once when a catalogue event loads or an origin first appears", () => {
   expect(step.fit).toBe(false)
   expect(step.exited).toBe(true)
   expect(step.memo).toEqual(FIT_START)
-  step = fitTrigger(step.memo, { ...empty, current_id: "e1", origin: located() })
+  step = fitTrigger(step.memo, {
+    ...empty,
+    current_id: "e1",
+    origin: located(),
+  })
   expect(step.fit).toBe(true)
   expect(step.exited).toBe(false)
 
@@ -876,7 +896,10 @@ it("draws gdms-eq P (solid) and S (dashed) arrival location circles, S under P",
     expect(first.properties.dense).toBe(false)
     expect(first.geometry.coordinates.length).toBe(129)
     expect(
-      km([NACB.lon ?? 0, NACB.lat ?? 0], first.geometry.coordinates[0] ?? [0, 0])
+      km(
+        [NACB.lon ?? 0, NACB.lat ?? 0],
+        first.geometry.coordinates[0] ?? [0, 0]
+      )
     ).toBeCloseTo(29.6, 5)
   } else {
     expect.unreachable("expected arrival circle")

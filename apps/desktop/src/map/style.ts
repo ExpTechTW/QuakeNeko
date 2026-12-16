@@ -6,6 +6,8 @@ import type {
   StyleSpecification,
 } from "maplibre-gl"
 
+import { token } from "@/lib/tokens.ts"
+
 export type MapBase = "standard" | "terrain" | "streets"
 export type MapTheme = "dark" | "light"
 
@@ -489,33 +491,59 @@ function frameLayers(theme: MapTheme): LayerSpecification[] {
   ]
 }
 
-/** Page tokens (`src/index.css`) the overlays draw with. */
-export const OVERLAY_COLORS = {
-  dark: {
-    accent: "#e5a23a",
-    muted: "#7c8792",
-    foreground: "#d6dde4",
-    background: "#0a0c0e",
-    hole: PALETTE.dark.background,
-    circleP: "#4ea1ff",
-    circleS: "#ff7d45",
-    mag: "#22c55e",
-    danger: "#ef4444",
-    unused: "#64748b",
-  },
-  light: {
-    accent: "#b4730f",
-    muted: "#5f6973",
-    foreground: "#1b2025",
-    background: "#f6f7f8",
-    hole: PALETTE.light.background,
-    circleP: "#2a78d6",
-    circleS: "#eb6834",
-    mag: "#15803d",
-    danger: "#dc2626",
-    unused: "#94a3b8",
-  },
-} as const
+/** The colours the overlays draw with. */
+export interface OverlayInk {
+  accent: string
+  muted: string
+  foreground: string
+  background: string
+  phaseP: string
+  phaseS: string
+  ok: string
+  warn: string
+  danger: string
+}
+
+/**
+ * The overlays' colours in `theme`, read from the page's tokens
+ * (`src/index.css`) rather than copied: the accent is the selection and the
+ * current event, P blue and S purple the arrival circles, and the status
+ * levels a station's health ring.
+ */
+export function overlayInk(theme: MapTheme): OverlayInk {
+  return {
+    accent: token(theme, "--accent"),
+    muted: token(theme, "--muted-foreground"),
+    foreground: token(theme, "--foreground"),
+    background: token(theme, "--background"),
+    phaseP: token(theme, "--phase-p"),
+    phaseS: token(theme, "--phase-s"),
+    ok: token(theme, "--ok"),
+    warn: token(theme, "--warn"),
+    danger: token(theme, "--danger"),
+  }
+}
+
+/** `overlayInk` for both themes: index it with the theme being drawn. */
+export const OVERLAY_COLORS: Record<MapTheme, OverlayInk> = {
+  dark: overlayInk("dark"),
+  light: overlayInk("light"),
+}
+
+/** A station's health ring colour (`StationCollection`'s `health`). */
+export function healthInk(ink: OverlayInk): ExpressionSpecification {
+  return expression([
+    "match",
+    ["get", "health"],
+    "ok",
+    ink.ok,
+    "warn",
+    ink.warn,
+    "danger",
+    ink.danger,
+    ink.muted,
+  ])
+}
 
 /** The image the `origin` symbol layer draws; `MapStage` registers it. */
 export const ORIGIN_STAR = "qn-origin-star"
@@ -534,7 +562,7 @@ export const OVERLAY_LAYERS = [
   "origin-erh",
   "origin-erh-line",
   "stations-mag-ring",
-  "stations-anomaly-ring",
+  "stations-located-ring",
   "stations",
   "reference",
   "origin",
@@ -545,22 +573,21 @@ function kindIs(kind: string): FilterSpecification {
 }
 
 function overlayLayers(theme: MapTheme): LayerSpecification[] {
-  const dark = theme === "dark"
   const ink = OVERLAY_COLORS[theme]
-  const isAnomaly = ["==", ["get", "status"], "anomaly"]
-  const isMag = ["==", ["get", "status"], "mag"]
-  const isUsed = ["==", ["get", "status"], "used"]
+  const shown = ["==", ["get", "shown"], true]
   return [
     {
+      // Catalogue events: reference data, neutral.
       id: "catalog",
       type: "circle",
       source: "catalog",
       paint: {
         "circle-radius": expression(["get", "radius"]),
-        "circle-color": "#e4572e",
-        "circle-opacity": 0.85,
+        "circle-color": ink.muted,
+        "circle-opacity": 0.5,
         "circle-stroke-width": 1,
-        "circle-stroke-color": dark ? "#ffd9cc" : "#5c1a0c",
+        "circle-stroke-color": ink.foreground,
+        "circle-stroke-opacity": 0.6,
       },
     },
     {
@@ -654,7 +681,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       source: "circles",
       filter: filter(["==", ["get", "phase"], "S"]),
       paint: {
-        "line-color": ink.circleS,
+        "line-color": ink.phaseS,
         "line-dasharray": [5, 3],
         "line-width": expression(["case", ["get", "dense"], 0.8, 1.2]),
         "line-opacity": expression(["case", ["get", "dense"], 0.48, 0.72]),
@@ -667,7 +694,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       source: "circles",
       filter: filter(["==", ["get", "phase"], "P"]),
       paint: {
-        "line-color": ink.circleP,
+        "line-color": ink.phaseP,
         "line-width": expression(["case", ["get", "dense"], 0.8, 1.2]),
         "line-opacity": expression(["case", ["get", "dense"], 0.48, 0.78]),
       },
@@ -704,88 +731,52 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       },
     },
     {
+      // Used in the active event's magnitude: an accent halo.
       id: "stations-mag-ring",
       type: "circle",
       source: "stations",
       filter: filter(["==", ["get", "mag"], true]),
       paint: {
         "circle-radius": 9.5,
-        "circle-color": ink.mag,
+        "circle-color": ink.accent,
         "circle-opacity": 0.18,
         "circle-stroke-width": 1.5,
-        "circle-stroke-color": ink.mag,
+        "circle-stroke-color": ink.accent,
         "circle-stroke-opacity": 0.85,
       },
     },
     {
-      id: "stations-anomaly-ring",
+      // Used in the active event's location only: an accent ring.
+      id: "stations-located-ring",
       type: "circle",
       source: "stations",
-      filter: filter(["==", ["get", "anomaly"], true]),
+      filter: filter(["==", ["get", "located"], true]),
       paint: {
         "circle-radius": 8.5,
-        "circle-color": ink.danger,
-        "circle-opacity": 0.22,
+        "circle-color": "rgba(0,0,0,0)",
         "circle-stroke-width": 1.5,
-        "circle-stroke-color": ink.danger,
-        "circle-stroke-opacity": 0.9,
+        "circle-stroke-color": ink.accent,
+        "circle-stroke-opacity": 0.85,
       },
     },
     {
+      // The dot: filled while the station has a wave row, hollow otherwise;
+      // its ring is the station's health (ok, warn, danger, neutral), the
+      // same in both windows.
       id: "stations",
       type: "circle",
       source: "stations",
       paint: {
-        "circle-radius": expression([
-          "case",
-          isAnomaly,
-          5.5,
-          isMag,
-          6,
-          isUsed,
-          5.5,
-          4,
-        ]),
+        "circle-radius": expression(["case", shown, 4.5, 4]),
         "circle-color": expression([
           "case",
-          isAnomaly,
-          ink.danger,
-          isMag,
-          ink.mag,
-          isUsed,
-          ink.accent,
-          ink.unused,
+          shown,
+          ink.foreground,
+          "rgba(0,0,0,0)",
         ]),
-        "circle-opacity": expression([
-          "case",
-          isAnomaly,
-          1,
-          isMag,
-          1,
-          isUsed,
-          1,
-          0.55,
-        ]),
-        "circle-stroke-width": expression([
-          "case",
-          isAnomaly,
-          1.5,
-          isMag,
-          1.5,
-          isUsed,
-          1,
-          1,
-        ]),
-        "circle-stroke-color": expression([
-          "case",
-          isAnomaly,
-          ink.background,
-          isMag,
-          ink.background,
-          isUsed,
-          ink.background,
-          ink.muted,
-        ]),
+        "circle-stroke-width": 2,
+        "circle-stroke-color": healthInk(ink),
+        "circle-stroke-opacity": expression(["case", shown, 1, 0.8]),
       },
     },
     {
