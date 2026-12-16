@@ -511,6 +511,8 @@
   "live.events.none_selected": "Click an event in the list to see its summary",
   "live.events.review": "Review",
   "live.events.review_tip": "Open this event on the review desk (Enter)",
+  "live.events.reviewed": "Reviewed",
+  "live.events.reviewed_tip": "Reviewed: this automatic event was reviewed and saved",
   "live.health.clear_tip": "Click again to show every station",
   "live.health.danger": "Failing",
   "live.health.filter_tip": "Show only stations: {state}",

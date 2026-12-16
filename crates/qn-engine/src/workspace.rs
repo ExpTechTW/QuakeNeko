@@ -20,7 +20,7 @@ use qn_core::{
 };
 use qn_pipeline::magnitude::MagnitudeDiagnostic;
 
-use crate::event::{EditResult, Reference};
+use crate::event::{EditResult, EventSource, Reference};
 use crate::frame::ArrivalMark;
 
 /// An opened pick this close in time (same channel and phase) to an
@@ -64,6 +64,9 @@ pub struct WsEvent {
     pub reference: Option<Reference>,
     /// The automatic event it was opened from.
     pub auto_id: Option<String>,
+    /// The event it was reviewed from: set with `auto_id`, read back from
+    /// its file, written by each save.
+    pub source: Option<EventSource>,
     /// File name in the event folder after a save or open.
     pub path: Option<String>,
     /// Changes since the last save or open.
@@ -84,6 +87,7 @@ impl WsEvent {
             && self.magnitudes.is_empty()
             && self.reference.is_none()
             && self.auto_id.is_none()
+            && self.source.is_none()
             && self.path.is_none()
             && !self.edited
     }

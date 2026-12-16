@@ -136,6 +136,9 @@ it("keeps the event folder listing and a later notice replaces it", () => {
     mag_type: "ML",
     n_picks: 12,
     located: true,
+    lat: 23.85,
+    lon: 121.6,
+    source: { kind: "auto" as const, id: "qn-a" },
   }
   let state = reduceNotice(initialSession, {
     type: "saved_events",

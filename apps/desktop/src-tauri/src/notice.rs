@@ -634,7 +634,8 @@ pub(crate) mod tests {
     use super::*;
     use qn_engine::{
         AutoEventItem, AutoMagnitude, AutoOrigin, CatalogItem, CatalogView, EventSession,
-        EventStatus, MonitorState, MonitorView, ReplayView, RowUpdate, SavedEvent, SavedEventsView,
+        EventSource, EventStatus, MonitorState, MonitorView, ReplayView, RowUpdate, SavedEvent,
+        SavedEventsView,
     };
     use std::io::ErrorKind;
     use std::net::UdpSocket;
@@ -980,6 +981,9 @@ pub(crate) mod tests {
                     mag_type: None,
                     n_picks: 3,
                     located: false,
+                    lat: None,
+                    lon: None,
+                    source: Some(EventSource::auto("20261108135000.00")),
                 }],
             }),
         )
@@ -990,6 +994,12 @@ pub(crate) mod tests {
         assert_eq!(notice["items"][0]["n_picks"], 3);
         assert!(notice["items"][0]["magnitude"].is_null());
         assert_eq!(notice["items"][0]["located"], false);
+        assert!(notice["items"][0]["lat"].is_null());
+        // The automatic event it reviews, as the live window matches it.
+        assert_eq!(
+            notice["items"][0]["source"],
+            json!({"kind": "auto", "id": "20261108135000.00"})
+        );
         publish_notice(&shell, notice.clone());
         assert_eq!(lock(&shell.saved_notice).as_ref(), Some(&notice));
         shell.shutdown();

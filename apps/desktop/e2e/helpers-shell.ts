@@ -451,3 +451,29 @@ export async function showEventDetails(page: Page): Promise<void> {
   await expect(toggle).toHaveAttribute("aria-expanded", "true")
   await expect(page.locator("[data-event-details]")).toBeVisible()
 }
+
+/**
+ * Waits for the map's camera to stop within 0.02° of `lat`, `lon`. The map
+ * must be on screen (the left panel's 地圖 tab).
+ */
+export async function expectMapCentre(
+  page: Page,
+  lat: number,
+  lon: number
+): Promise<void> {
+  await expect
+    .poll(() =>
+      page.evaluate(
+        ([lat, lon]) => {
+          const map = window.__QN_MAP
+          if (!map || map.isMoving()) {
+            return false
+          }
+          const at = map.getCenter()
+          return Math.abs(at.lat - lat) < 0.02 && Math.abs(at.lng - lon) < 0.02
+        },
+        [lat, lon]
+      )
+    )
+    .toBe(true)
+}

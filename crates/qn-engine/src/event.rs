@@ -56,6 +56,33 @@ pub struct Reference {
     pub place: String,
 }
 
+/// What kind of event an event was reviewed from ([`EventSource`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    /// An automatic event of the monitor, by its id.
+    Auto,
+}
+
+/// The event an event was opened from for review, kept through edits,
+/// saves and reopening its file. A saved event writes it, so the live
+/// window marks that automatic event reviewed (docs/UI_REDESIGN.md 3.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventSource {
+    pub kind: SourceKind,
+    pub id: String,
+}
+
+impl EventSource {
+    /// The automatic event `id`.
+    pub fn auto(id: &str) -> Self {
+        Self {
+            kind: SourceKind::Auto,
+            id: id.to_owned(),
+        }
+    }
+}
+
 impl Reference {
     /// The catalogue hypocentre, the start of the next location.
     pub fn hypocenter(&self) -> Hypocenter {
@@ -667,6 +694,8 @@ pub struct AutoOutcome {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SavedState {
     pub reference: Option<Reference>,
+    /// The event it was reviewed from; `None` in files without one.
+    pub source: Option<EventSource>,
     pub scope: Option<Scope>,
     pub arrivals: Vec<(String, ArrivalMark)>,
     pub fallback_1d: bool,
@@ -757,6 +786,7 @@ impl EventSession {
         let current = self.ws.current();
         SavedState {
             reference: current.reference.clone(),
+            source: current.source.clone(),
             scope: self.scope.clone(),
             arrivals: current.arrivals.clone(),
             fallback_1d: current.fallback_1d,
@@ -839,6 +869,7 @@ impl EventSession {
             comment: event.comment,
             start: state.reference.as_ref().map(Reference::hypocenter),
             reference: state.reference,
+            source: state.source,
             arrivals: state.arrivals,
             fallback_1d: state.fallback_1d,
             origin_stale: state.origin_stale && located,
@@ -879,6 +910,7 @@ impl EventSession {
             cmt: event.cmt,
             detection: event.detection,
             auto_id: Some(auto_id.to_owned()),
+            source: Some(EventSource::auto(auto_id)),
             edited: true,
             ..WsEvent::default()
         };
@@ -2760,6 +2792,7 @@ mod tests {
             event,
             SavedState {
                 reference: Some(reference),
+                source: None,
                 scope: Some(scope),
                 arrivals: arrival(6.0),
                 fallback_1d: true,
@@ -2837,10 +2870,50 @@ mod tests {
         let saved = session.view();
         assert_eq!(saved.path.as_deref(), Some("auto.json"));
         assert_eq!(saved.auto_id.as_deref(), auto_id);
+        // A save writes the automatic event it reviews.
+        let source = Some(EventSource::auto("20260928182045.10"));
+        assert_eq!(session.saved_state().source, source);
         // A new event has none; the automatic one keeps it.
+        let reviewed = session.current_id().to_string();
         session.new_event();
         assert_eq!(session.view().auto_id, None);
+        assert_eq!(session.saved_state().source, None);
         assert_eq!(session.view().events.len(), 3);
+        assert!(session.select_event(&reviewed));
+        assert_eq!(session.saved_state().source, source);
+    }
+
+    #[test]
+    fn a_reopened_review_keeps_its_source_but_is_not_the_automatic_event() {
+        let mut session = EventSession::default();
+        let mut event = Event {
+            id: "reviewed".into(),
+            ..Event::default()
+        };
+        event.picks.push(Pick::manual(nslc("A"), Phase::P, 5.0));
+        let source = Some(EventSource::auto("20260928182045.10"));
+        session.add_opened(
+            event.clone(),
+            SavedState {
+                source: source.clone(),
+                ..SavedState::default()
+            },
+            "reviewed.json".into(),
+        );
+        // Not opened from the monitor: no `auto_id`, so the live window does
+        // not take it for the automatic event itself.
+        assert_eq!(session.view().auto_id, None);
+        assert_eq!(session.saved_state().source, source);
+        // Edits, undo and the next save keep it.
+        session.place(nslc("B"), Phase::P, 6.0);
+        assert_eq!(session.saved_state().source, source);
+        assert!(session.undo());
+        assert_eq!(session.saved_state().source, source);
+        session.mark_saved("reviewed.json".into(), MessageView::new("event.saved"));
+        assert_eq!(session.saved_state().source, source);
+        // A file without one opens without one.
+        session.add_opened(event, SavedState::default(), "plain.json".into());
+        assert_eq!(session.saved_state().source, None);
     }
 
     fn outcome(session: &EventSession, summary: AutoSummary) -> AutoOutcome {

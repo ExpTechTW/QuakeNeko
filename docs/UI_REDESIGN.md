@@ -410,6 +410,13 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   longer picks a sub-tab, a first pick no longer unfolds the column, and a new location moves
   the map camera (`focusMap`) instead of switching the left panel to 地圖. E2e: inspector
   (new), event, picks, job, catalog, workspace, shell, a11y.
+- **Result (7e1):** an event row click (live 自動, 目錄, 已存; the review desk's 本次偵測, 目錄,
+  已儲存) points the map's camera (`focusMap`) and leaves the left tab and its fold; only
+  explicit map actions (the banner's 地圖, menus) still switch (`showOnMap`). A saved event
+  records the automatic event it was reviewed from (`session.source`, listed in
+  `saved_events`), and the wall's 自動 row then shows `✓ 已審閱`. Catalogue earthquakes are not
+  marked: a catalogue hand-off loads only the data scope, so the desk's event has no link to
+  the catalogue id. E2e: event, monitor.
 - **Result (7d):** Settings opens at 960 × 720 within 94vw and 90vh (dialog size `xl`); 儀器響應
   is its own tab, and the analysis window opens the same `ResponsesSettingsSection` in a
   dialog, so there is one response import. E2e: settings, a11y.

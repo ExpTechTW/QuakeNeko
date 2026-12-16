@@ -511,6 +511,8 @@
   "live.events.none_selected": "點一下列表中的事件即可查看摘要",
   "live.events.review": "審閱",
   "live.events.review_tip": "在審閱台開啟此事件（Enter）",
+  "live.events.reviewed": "已審閱",
+  "live.events.reviewed_tip": "已審閱：這個自動事件已審閱並儲存",
   "live.health.clear_tip": "再點一下顯示全部測站",
   "live.health.danger": "異常",
   "live.health.filter_tip": "只顯示「{state}」的測站",

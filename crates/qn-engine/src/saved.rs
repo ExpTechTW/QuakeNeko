@@ -2,9 +2,10 @@
 //!
 //! A saved event is a `qn_pipeline::event_json` document with one extra
 //! top-level object, `session`, holding what the event file format has no
-//! place for: the catalogue reference, the scope, the theoretical arrivals and
-//! the stale flags. Readers of the plain format ignore it, and files without it
-//! (written by `qn-pipeline` directly) still open.
+//! place for: the catalogue reference, the event it was reviewed from
+//! (`source`, `{"kind": "auto", "id": …}`), the scope, the theoretical
+//! arrivals and the stale flags. Readers of the plain format ignore it, and
+//! files without it (written by `qn-pipeline` directly) still open.
 //!
 //! Files are named `YYYYMMDDTHHMMSSZ_<id>.json`. Only a plain file name inside
 //! the folder can be opened: separators, `..`, and links that lead outside are
@@ -16,7 +17,7 @@ use qn_core::{Epoch, Event, MagType};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::event::{Reference, SavedState, Scope};
+use crate::event::{EventSource, Reference, SavedState, Scope};
 use crate::frame::ArrivalMark;
 
 /// Top-level key of the extra object in a saved event.
@@ -35,6 +36,12 @@ pub struct SavedEvent {
     pub mag_type: Option<String>,
     pub n_picks: usize,
     pub located: bool,
+    /// The epicentre, when located.
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    /// The event it was reviewed from (an automatic event), when its file
+    /// says so.
+    pub source: Option<EventSource>,
 }
 
 /// The `saved_events` notice. `items` are newest first.
@@ -78,6 +85,10 @@ impl ExportFormat {
 struct SessionFile {
     #[serde(default)]
     reference: Option<Reference>,
+    /// Read on its own ([`source_of`]): one that does not parse is no
+    /// source, not a broken session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Value>,
     #[serde(default)]
     scope: Option<Scope>,
     #[serde(default)]
@@ -101,8 +112,15 @@ struct ArrivalFile {
 pub fn encode(event: &Event, state: &SavedState) -> Result<String, String> {
     let text = qn_pipeline::event_json::event_to_json(event).map_err(|err| err.to_string())?;
     let mut doc: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    let source = state
+        .source
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|err| err.to_string())?;
     let session = SessionFile {
         reference: state.reference.clone(),
+        source,
         scope: state.scope.clone(),
         arrivals: state
             .arrivals
@@ -142,6 +160,7 @@ pub fn decode(text: &str) -> Result<(Event, SavedState), String> {
         .filter(|scope| scope.t0.is_finite() && scope.t1.is_finite() && scope.t1 > scope.t0);
     let state = SavedState {
         reference: session.reference,
+        source: source_of(session.source),
         scope,
         arrivals: session
             .arrivals
@@ -161,6 +180,14 @@ pub fn decode(text: &str) -> Result<(Event, SavedState), String> {
         magnitudes_stale: session.magnitudes_stale,
     };
     Ok((event, state))
+}
+
+/// The `source` of a session: `None` when absent, or when it is not a
+/// source this build knows (another kind, no id).
+fn source_of(value: Option<Value>) -> Option<EventSource> {
+    value
+        .and_then(|value| serde_json::from_value::<EventSource>(value).ok())
+        .filter(|source| !source.id.trim().is_empty())
 }
 
 /// The time a file is named after: the origin time, else the first pick.
@@ -298,6 +325,11 @@ pub fn list(dir: &Path) -> (Vec<SavedEvent>, Vec<String>) {
             .filter(|place| !place.is_empty())
             .unwrap_or(stem);
         let magnitude = listed_magnitude(&event);
+        let epicentre = event
+            .origin
+            .as_ref()
+            .map(|origin| (origin.hypo.lat, origin.hypo.lon))
+            .filter(|(lat, lon)| lat.is_finite() && lon.is_finite());
         items.push(SavedEvent {
             path: name,
             name: display,
@@ -306,6 +338,9 @@ pub fn list(dir: &Path) -> (Vec<SavedEvent>, Vec<String>) {
             mag_type: magnitude.map(|(_, kind)| kind),
             n_picks: event.picks.len(),
             located: event.origin.is_some(),
+            lat: epicentre.map(|(lat, _)| lat),
+            lon: epicentre.map(|(_, lon)| lon),
+            source: state.source,
         });
     }
     items.sort_by(|a, b| match (a.time, b.time) {
@@ -384,6 +419,7 @@ mod tests {
                 mag_type: Some("mb".into()),
                 place: "13 km SSE of Hualien".into(),
             }),
+            source: Some(EventSource::auto("20270115070000.00")),
             scope: Some(Scope {
                 t0: 970.0,
                 t1: 1_150.0,
@@ -410,6 +446,10 @@ mod tests {
         let doc: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["format"], "quakeneko.events");
         assert!(doc["session"].is_object());
+        assert_eq!(
+            doc["session"]["source"],
+            serde_json::json!({"kind": "auto", "id": "20270115070000.00"})
+        );
         let (back, saved) = decode(&text).unwrap();
         assert_eq!(back.picks, event.picks);
         assert_eq!(back.magnitudes.len(), 2);
@@ -429,6 +469,33 @@ mod tests {
         assert_eq!(back.picks, event.picks);
         assert_eq!(saved, SavedState::default());
         assert!(decode("{not json").is_err());
+    }
+
+    #[test]
+    fn a_session_without_a_known_source_reads_as_none() {
+        let event = event_with(&[(1_004.0, "NACB")], Some(1_000.0), None);
+        // None is not written at all.
+        let plain = SavedState {
+            source: None,
+            ..state()
+        };
+        let text = encode(&event, &plain).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        assert!(doc["session"].get("source").is_none());
+        assert_eq!(decode(&text).unwrap().1, plain);
+        // Another kind, a blank id or no object: no source, and the rest of
+        // the session still reads.
+        for bad in [
+            serde_json::json!({"kind": "catalog", "id": "us1"}),
+            serde_json::json!({"kind": "auto", "id": "  "}),
+            serde_json::json!({"kind": "auto"}),
+            serde_json::json!("20270115070000.00"),
+        ] {
+            let mut doc: Value = serde_json::from_str(&text).unwrap();
+            doc["session"]["source"] = bad.clone();
+            let (_, saved) = decode(&doc.to_string()).unwrap();
+            assert_eq!(saved, plain, "{bad}");
+        }
     }
 
     #[test]
@@ -516,9 +583,17 @@ mod tests {
         assert_eq!(first.mag_type.as_deref(), Some("ML"));
         assert_eq!(first.n_picks, 2);
         assert!(first.located);
+        assert_eq!((first.lat, first.lon), (Some(23.0), Some(121.0)));
+        assert_eq!(
+            first.source,
+            Some(EventSource::auto("20270115070000.00")),
+            "the event it was reviewed from"
+        );
         assert_eq!(items[1].name, "old");
         assert_eq!(items[1].magnitude, None);
         assert!(!items[1].located);
+        assert_eq!((items[1].lat, items[1].lon), (None, None));
+        assert_eq!(items[1].source, None);
         assert_eq!(items[2].time, None);
         let (none, none_problems) = list(&dir.join("missing"));
         assert!(none.is_empty() && none_problems.is_empty());

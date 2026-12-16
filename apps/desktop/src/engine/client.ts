@@ -1838,6 +1838,16 @@ export interface AutoEventItem {
   path: string | null
 }
 
+/**
+ * The event a saved event was reviewed from (qn-engine `EventSource`): the
+ * automatic event the review desk opened, kept through edits, saves and
+ * reopening the file.
+ */
+export interface SavedSource {
+  kind: "auto"
+  id: string
+}
+
 /** One event file in the event folder, newest first. */
 export interface SavedEvent {
   path: string
@@ -1848,6 +1858,11 @@ export interface SavedEvent {
   mag_type: string | null
   n_picks: number
   located: boolean
+  /** The epicentre, when located. */
+  lat: number | null
+  lon: number | null
+  /** The event it was reviewed from, when its file says so. */
+  source: SavedSource | null
 }
 
 /**
@@ -2486,6 +2501,8 @@ export class MockEngine implements EngineClient {
   /** The mock event folder. Saving adds to it; tests may fill it directly. */
   readonly savedDir = "/mock/QuakeNeko/events"
   readonly saved = new Map<string, EventView>()
+  /** What each saved file was reviewed from (its `session.source`). */
+  private readonly savedSources = new Map<string, SavedSource>()
   private frameHandlers: ((bytes: ArrayBuffer) => void)[] = []
   private eventHandlers: ((event: EngineNotice) => void)[] = []
   private lastFrame: ArrayBuffer | null = null
@@ -3818,6 +3835,13 @@ export class MockEngine implements EngineClient {
           })
         )
         this.saved.set(path, { ...view, message: null })
+        // Like the engine: an event opened from the monitor writes its
+        // automatic id; a reopened file keeps what it said.
+        if (current.auto_id) {
+          this.savedSources.set(path, { kind: "auto", id: current.auto_id })
+        } else if (current.path === null) {
+          this.savedSources.delete(path)
+        }
         return view
       }
       case "open_event":
@@ -4174,7 +4198,7 @@ export class MockEngine implements EngineClient {
 
   private pushSavedEvents(): void {
     const items = [...this.saved.entries()].map(([path, event]) =>
-      savedItem(path, event)
+      savedItem(path, event, this.savedSources.get(path) ?? null)
     )
     items.sort((a, b) => (b.time ?? -Infinity) - (a.time ?? -Infinity))
     this.pushEvent({ type: "saved_events", dir: this.savedDir, items })
@@ -4654,11 +4678,16 @@ function savedFileName(
   return `${stamp}_${id}.json`
 }
 
-function savedItem(path: string, event: EventView): SavedEvent {
+function savedItem(
+  path: string,
+  event: EventView,
+  source: SavedSource | null
+): SavedEvent {
   const ml = event.magnitudes.find(
     (m) => m.mag_type === "ML" && m.value != null
   )
   const any = ml ?? event.magnitudes.find((m) => m.value != null)
+  const located = event.origin?.lat != null && event.origin.lon != null
   return {
     path,
     name: event.reference?.place || path.replace(/\.json$/, ""),
@@ -4667,6 +4696,9 @@ function savedItem(path: string, event: EventView): SavedEvent {
     mag_type: any?.mag_type ?? null,
     n_picks: event.picks.length,
     located: event.origin != null,
+    lat: located ? (event.origin?.lat ?? null) : null,
+    lon: located ? (event.origin?.lon ?? null) : null,
+    source,
   }
 }
 

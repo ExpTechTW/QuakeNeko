@@ -28,7 +28,11 @@ import {
   SPOTS,
   type OpenOptions,
 } from "./helpers-event.ts"
-import { showEventDetails, showEventGroup } from "./helpers-shell.ts"
+import {
+  expectMapCentre,
+  showEventDetails,
+  showEventGroup,
+} from "./helpers-shell.ts"
 import { assertLayout } from "./overlap.ts"
 import {
   seedStore,
@@ -717,6 +721,74 @@ test("the manual window's picks leave the folded column and sections alone, and 
   await onChannels()
   await showMap()
   await expectCentre(24.1, 121.604)
+})
+
+test("a 本次偵測 row selects its event and moves the map's camera, never the left tab or its fold", async ({
+  page,
+}) => {
+  await openManual(page)
+  const left = page.locator("[data-left-panel]")
+  const leftTab = (tab: "channels" | "map") => left.locator(`[data-tab=${tab}]`)
+  const showTab = async (tab: "channels" | "map") => {
+    await leftTab(tab).click()
+    await expect(leftTab(tab)).toHaveAttribute("aria-selected", "true")
+  }
+  const toggleLeft = async (collapsed: "true" | "false") => {
+    await left.locator("[data-panel-toggle]").click()
+    await expect(left).toHaveAttribute("data-panel-collapsed", collapsed)
+  }
+  // A quiet moment, for steps that must change nothing.
+  const settle = () => page.waitForTimeout(400)
+  const selected = async () =>
+    (await commandsOf(page, "select_event")).map((cmd) => cmd.id)
+
+  // openManual unfolded the column.
+  await showLists(page)
+  await showTab("channels")
+  await pushEvent(
+    page,
+    event({
+      picks: PICKS,
+      prerequisites: READY,
+      origin: origin(),
+      events: [
+        eventItem("e2", 2, {
+          time: LIVE_T0 + 60,
+          lat: 22.7,
+          lon: 120.9,
+          located: true,
+          n_picks: 2,
+          n_stations: 2,
+        }),
+      ],
+    })
+  )
+  const row = (id: string) => lists(page).locator(`[data-detected=${id}]`)
+  await expect(row("e1")).toHaveAttribute("data-current", "true")
+  await expect(row("e2")).toHaveAttribute("data-current", "false")
+
+  // On 測站: the row selects #2; the left tab stays.
+  await row("e2").click()
+  await expect.poll(selected).toEqual(["e2"])
+  await expect(row("e2")).toHaveAttribute("data-current", "true")
+  await settle()
+  await expect(leftTab("channels")).toHaveAttribute("aria-selected", "true")
+  await expect(left).toHaveAttribute("data-panel-collapsed", "false")
+  await showTab("map")
+  await expectMapCentre(page, 22.7, 120.9)
+
+  // Folded: #1's row leaves it folded; unfolded by the user it is still on
+  // 測站, and 地圖 shows #1.
+  await showTab("channels")
+  await toggleLeft("true")
+  await row("e1").click()
+  await expect.poll(selected).toEqual(["e2", "e1"])
+  await settle()
+  await expect(left).toHaveAttribute("data-panel-collapsed", "true")
+  await toggleLeft("false")
+  await expect(leftTab("channels")).toHaveAttribute("aria-selected", "true")
+  await showTab("map")
+  await expectMapCentre(page, 23.952, 121.604)
 })
 
 test("at most one action is solid accent: 自動挑選 in the toolbar while there are no picks", async ({

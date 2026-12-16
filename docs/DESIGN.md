@@ -568,8 +568,12 @@ bottom:
   `尚無自動事件`, plus a hint and 開始 while the monitor is stopped. *目錄*: catalogue source
   and refresh, then the status line (fetched-at, or the failure with Retry), then the rows.
   *已存*: the event folder path, open folder, refresh, the rows. A click opens the event
-  (read-only); a click on an 自動 row also shows its epicentre on 地圖, which switches the left
-  panel to 地圖 (`showOnMap`). `Enter` on the open event's row reviews it.
+  (read-only) and points the map's camera at its epicentre (`focusMap`); the left panel keeps
+  its tab and fold, and 地圖 shows the epicentre when the user opens it (phase 7e1). Only an
+  explicit map action switches to 地圖 (`showOnMap`: the alert banner's 地圖, the station and
+  row menus). `Enter` on the open event's row reviews it. An 自動 row whose event a saved
+  event was reviewed from shows `✓ 已審閱` in `--ok` (the saved event's `session.source`,
+  listed in `saved_events`).
 - **Summary card** (`src/panes/EventSummaryCard.tsx`, `data-event-summary`), always in its
   place: with no event open, `點一下列表中的事件即可查看摘要`. Otherwise the magnitude, the
   status (`更新中 r3` / `定案` / `撤銷` from the monitor's row; `目錄` or `已存` for the
@@ -610,10 +614,11 @@ only the user folds it.
   high), under the sections, which scroll together above. First the workspace's event list
   (`n 個事件` with `‹ ›`, `+` and `⋯` ▸ 清空工作區; shown with two events or unassociated picks),
   then `src/shell/EventsTab.tsx`: *本次偵測*, the located events of the loaded data (a click
-  selects the event, moves the waves to it and shows it on 地圖, switching the left panel
-  there); *目錄* (catalogue source, refresh, fetched-at, failure with Retry; a click sets the
-  資料 tab's history query, see *Left panel*) and *已儲存* (event folder path, open folder,
-  refresh; a click opens the event), both folded until opened.
+  selects the event and moves the waves to it); *目錄* (catalogue source, refresh, fetched-at,
+  failure with Retry; a click sets the 資料 tab's history query, see *Left panel*) and
+  *已儲存* (event folder path, open folder, refresh; a click opens the event), both folded
+  until opened. A row click also points the map's camera at its event and leaves the left
+  panel alone (phase 7e1).
 - **Columns** (`src/panes/reviewLayout.ts`): from a 1680 px window on, two columns, 1 摘要 +
   4 規模 beside 2 挑選 + 3 定位, and the column at least 600 px wide (the stored
   `rightWidthPx` is kept for one column); below, one column.
@@ -1012,6 +1017,9 @@ The TypeScript side is `src/engine/client.ts`; the Rust side must match it.
   save/open/new. Saved events are JSON (`qn-pipeline::event_json`) in the event folder
   (`~/Documents/QuakeNeko/events`, from `EngineConfig`; tests use a temp dir), named
   `YYYYMMDDTHHMMSSZ_<id>.json` from the origin time, else the first pick, else now.
+  Their `session` object also holds `source` (`{"kind": "auto", "id": …}`), the automatic
+  event an event opened from the monitor was reviewed from, kept through edits, saves and
+  reopening; `saved_events` lists it with each file, beside the epicentre (`lat`, `lon`).
   Export writes `.hypo71` / `.xml` (QuakeML) / `.json` next to it and reports the path
   in `message`. `saved_events` is emitted at startup, after save, and on
   `list_saved_events`.

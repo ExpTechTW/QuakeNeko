@@ -26,8 +26,9 @@ use qn_core::{
 };
 use qn_engine::{
     AutoEventItem, ClockSpec, ConfigCommand, Engine, EngineClock, EngineCommand, EngineConfig,
-    EngineEvent, EventView, FetchLimits, ManualClock, MonitorScanView, MonitorSettings,
-    MonitorState, MonitorView, RowState, SharedState, auto_file_name, write_auto_event,
+    EngineEvent, EventSource, EventView, FetchLimits, ManualClock, MonitorScanView,
+    MonitorSettings, MonitorState, MonitorView, RowState, SharedState, auto_file_name,
+    write_auto_event,
 };
 use qn_pipeline::realtime::{AutoEvent, EventStatus, ReportKind, parse_auto_event_xml};
 use qn_pipeline::resp::{RespSet, attach_responses};
@@ -1746,6 +1747,19 @@ fn a_manual_engine_opens_a_stored_auto_event_from_its_file() {
     assert_eq!(exact(&file.picks), exact(&stored.event.picks));
     assert_eq!(exact(&file.origin), exact(&stored.event.origin));
     assert_eq!(exact(&file.magnitudes), exact(&stored.event.magnitudes));
+    // The listing every window gets names the automatic event it reviews,
+    // which the live window marks reviewed.
+    let listed = collect_until(
+        &rx,
+        Duration::from_secs(10),
+        |e| matches!(e, EngineEvent::SavedEvents(view) if view.items.iter().any(|item| item.path == name)),
+    );
+    let Some(EngineEvent::SavedEvents(view)) = listed.last() else {
+        unreachable!()
+    };
+    let item = view.items.iter().find(|item| item.path == name).unwrap();
+    assert_eq!(item.source, Some(EventSource::auto(&stored.id)));
+    assert_eq!((item.lat, item.lon), (Some(23.8), Some(121.6)));
 
     // A replay's event, where the monitor wall may have shown it.
     eng.send(EngineCommand::OpenAutoEvent {

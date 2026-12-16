@@ -12,18 +12,22 @@ import {
   type MonitorPickItem,
   type MonitorSettings,
   type MonitorView,
+  type SavedEvent,
 } from "../src/engine/client.ts"
 import {
   assertShellLayout,
   commands,
   eventGroup,
+  expectMapCentre,
   FIXTURE_NOW,
   modal,
   openShell,
   origin,
   pick,
+  pushCatalog,
   pushEvent,
   pushNotice,
+  pushSaved,
   SHOTS,
   showEventGroup,
   SIZES,
@@ -177,6 +181,23 @@ async function pushMonitor(page: Page, extra: Partial<MonitorView> = {}) {
 
 async function pushAuto(page: Page, items: AutoEventItem[]) {
   await pushNotice(page, { type: "auto_events", items })
+}
+
+/** A saved event as the engine lists it: unlocated and from no review unless `extra` says. */
+function savedItem(path: string, extra: Partial<SavedEvent> = {}): SavedEvent {
+  return {
+    path,
+    name: path.replace(/\.json$/, ""),
+    time: AT - 1800,
+    magnitude: 3.2,
+    mag_type: "ML",
+    n_picks: 6,
+    located: extra.lat != null,
+    lat: null,
+    lon: null,
+    source: null,
+    ...extra,
+  }
 }
 
 async function rowIds(page: Page): Promise<string[]> {
@@ -937,6 +958,160 @@ test("a row opens the automatic event at once, also when the current event is di
   // A new event (or any other open) clears it, and no row stays marked.
   await pushEvent(page, { revision: 10, auto_id: null })
   await expect(page.locator("[data-auto][data-opened=true]")).toHaveCount(0)
+})
+
+// A row click is not asking for the map (docs/DESIGN.md principle 5): it
+// opens the event and points the map's camera at it; the left panel keeps
+// its tab and fold, and 地圖 shows the event when the user opens it. The
+// alert banner's 地圖 still switches (`地圖 shows the alert's event …`).
+test("an event row points the map's camera at its event and leaves the left panel as the user left it", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushMonitor(page)
+  await pushAuto(page, MIXED)
+  await pushCatalog(page, {
+    state: "ready",
+    items: [
+      {
+        id: "us-row",
+        time: AT - 7200,
+        lat: 22.4,
+        lon: 120.5,
+        depth_km: 10,
+        magnitude: 4.6,
+        mag_type: "mb",
+        place: "Pingtung, Taiwan",
+      },
+    ],
+    fetched_at: AT,
+    message: null,
+  })
+  await pushSaved(page, "/mock/QuakeNeko/events", [
+    savedItem("row.json", { lat: 24.6, lon: 121.9 }),
+  ])
+  const left = page.locator("[data-left-panel]")
+  const tab = (id: "channels" | "map") => left.locator(`[data-tab=${id}]`)
+  const showTab = async (id: "channels" | "map") => {
+    await tab(id).click()
+    await expect(tab(id)).toHaveAttribute("aria-selected", "true")
+  }
+  const toggleLeft = async (collapsed: "true" | "false") => {
+    await left.locator("[data-panel-toggle]").click()
+    await expect(left).toHaveAttribute("data-panel-collapsed", collapsed)
+  }
+  const opens = async () =>
+    (await commands(page)).filter((cmd) =>
+      ["open_auto_event", "load_catalog_event", "open_event"].includes(cmd.type)
+    )
+  // After a quiet moment, the left panel is still as the user left it.
+  const leftAsLeft = async (expected: {
+    collapsed: "true" | "false"
+    tab: string | null
+  }) => {
+    await page.waitForTimeout(400)
+    expect((await panels(page)).left).toEqual(expected)
+  }
+
+  // On 測站, unfolded: an 自動 row opens its event and moves the camera only.
+  await showTab("channels")
+  await showEventGroup(page, "auto")
+  await page.locator("[data-auto=qn-b]").click()
+  await expect.poll(opens).toEqual([{ type: "open_auto_event", id: "qn-b" }])
+  await leftAsLeft({ collapsed: "false", tab: "channels" })
+  await showTab("map")
+  await expectMapCentre(page, 23.3, 121.4)
+
+  // Folded: the 自動, 目錄 and 已存 rows leave it folded.
+  await showTab("channels")
+  await toggleLeft("true")
+  await page.locator("[data-auto=qn-d]").click()
+  await expect.poll(async () => (await opens()).length).toBe(2)
+  await leftAsLeft({ collapsed: "true", tab: null })
+  await showEventGroup(page, "catalog")
+  await page.locator("[data-catalog=us-row]").click()
+  await expect
+    .poll(async () => (await opens()).at(-1))
+    .toEqual({ type: "load_catalog_event", id: "us-row" })
+  await leftAsLeft({ collapsed: "true", tab: null })
+  await showEventGroup(page, "saved")
+  await page.locator("[data-saved='row.json']").click()
+  await expect
+    .poll(async () => (await opens()).at(-1))
+    .toEqual({ type: "open_event", path: "row.json" })
+  await leftAsLeft({ collapsed: "true", tab: null })
+  // Unfolded by the user: still 測站, and 地圖 shows the last row's event.
+  await toggleLeft("false")
+  await expect(tab("channels")).toHaveAttribute("aria-selected", "true")
+  await showTab("map")
+  await expectMapCentre(page, 24.6, 121.9)
+
+  // On 地圖: a row moves the camera and the tab stays.
+  await showEventGroup(page, "catalog")
+  await page.locator("[data-catalog=us-row]").click()
+  await expectMapCentre(page, 22.4, 120.5)
+  await leftAsLeft({ collapsed: "false", tab: "map" })
+})
+
+test("an automatic event shows 已審閱 once a saved event reviewed from it is listed", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushMonitor(page)
+  await pushAuto(page, MIXED)
+  await showEventGroup(page, "auto")
+  const dir = "/mock/QuakeNeko/events"
+  const row = (id: string) => page.locator(`[data-auto=${id}]`)
+  const chip = (id: string) => row(id).locator("[data-auto-reviewed-chip]")
+  const chips = page.locator("[data-auto-reviewed-chip]")
+
+  // Saved events without a source mark nothing.
+  await pushSaved(page, dir, [savedItem("plain.json")])
+  await expect(
+    eventGroup(page, "saved").locator("[data-group-count]")
+  ).toHaveText("1")
+  await expect(chips).toHaveCount(0)
+  await expect(row("qn-b")).toHaveAttribute("data-auto-reviewed", "false")
+
+  // A listing with a review of qn-b (a save in any window refreshes every
+  // window's list): its row says so, in the ok colour, beside its status.
+  await pushSaved(page, dir, [
+    savedItem("review.json", { source: { kind: "auto", id: "qn-b" } }),
+    savedItem("plain.json"),
+  ])
+  await expect(chip("qn-b")).toHaveText("已審閱")
+  await expect(chip("qn-b")).toHaveAttribute(
+    "aria-label",
+    "已審閱：這個自動事件已審閱並儲存"
+  )
+  await expect(chip("qn-b")).toHaveAttribute("role", "img")
+  await expect(row("qn-b")).toHaveAttribute("data-auto-reviewed", "true")
+  await expect(chips).toHaveCount(1)
+  await expect(row("qn-b").locator("[data-auto-chip]")).toHaveText("定案")
+  expect(
+    await chip("qn-b").evaluate((node) => getComputedStyle(node).color)
+  ).toBe("rgb(62, 207, 126)")
+  await assertShellLayout(page)
+
+  // Saved in this window: the event opened from the monitor is written with
+  // its automatic id, and the engine's new listing marks that row instead.
+  await pushEvent(page, {
+    revision: 2,
+    auto_id: "qn-a",
+    picks: [pick("TW.NACB..BHZ", "P", AT + 4)],
+    origin: origin({ time: AT, lat: 23.85, lon: 121.6 }),
+  })
+  await page.evaluate(() =>
+    (window.__QN_ENGINE as MockEngine | undefined)?.event({
+      type: "save_event",
+    })
+  )
+  await expect(chip("qn-a")).toHaveText("已審閱")
+  await expect(chips).toHaveCount(1)
+
+  // Gone from the folder: the next listing drops the mark.
+  await pushSaved(page, dir, [savedItem("plain.json")])
+  await expect(chips).toHaveCount(0)
 })
 
 test("a monitor error shows on the 自動 filter and its error line, and in the list's header", async ({

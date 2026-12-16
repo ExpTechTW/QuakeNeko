@@ -24,6 +24,7 @@ import {
   type EventView,
   type PickItem,
   type ProgressRow,
+  type SavedEvent,
   type WorkspaceEvent,
 } from "./client.ts"
 import { decodeFrame } from "./frame.ts"
@@ -224,6 +225,59 @@ it("saves, lists, opens and exports through the mock event folder", async () => 
   await engine.event({ type: "open_event", path: "../x.json" })
   expect(lastEvent()?.message?.key).toBe("event.open_failed")
   expect(lastEvent()?.picks).toEqual([pick])
+})
+
+it("lists the automatic event a saved event was reviewed from, as the engine does", async () => {
+  const engine = new MockEngine()
+  const seen: EngineNotice[] = []
+  await engine.subscribeEvents((notice) => {
+    seen.push(notice)
+  })
+  const lastSaved = () =>
+    seen.findLast((notice) => notice.type === "saved_events")
+  const pick = pickItem("k1", "e1", "TW.NACB..BHZ", "P", 1_794_145_810.5)
+
+  // Opened from the monitor (`auto_id`) and located: the listing names it.
+  engine.pushEvent({
+    type: "event",
+    event: emptyEventView({
+      auto_id: "qn-a",
+      dirty: true,
+      picks: [pick],
+      origin: ORIGIN,
+    }),
+  })
+  await engine.event({ type: "save_event" })
+  const path = "19700101T000139Z_event.json"
+  expect(lastSaved()).toMatchObject({
+    items: [{ path, source: { kind: "auto", id: "qn-a" }, lat: 24.1 }],
+  })
+
+  // Its file reopened (a path, no `auto_id`): a save keeps the source.
+  engine.pushEvent({
+    type: "event",
+    event: emptyEventView({ path, auto_id: null, picks: [pick] }),
+  })
+  await engine.event({ type: "save_event" })
+  expect(lastSaved()).toMatchObject({
+    items: [
+      { path, source: { kind: "auto", id: "qn-a" }, lat: null, lon: null },
+    ],
+  })
+
+  // A new event of its own has none.
+  engine.pushEvent({
+    type: "event",
+    event: emptyEventView({
+      picks: [pickItem("k2", "e1", "TW.SSLB..BHZ", "P", 1_794_145_900)],
+    }),
+  })
+  await engine.event({ type: "save_event" })
+  const items = (lastSaved() as { items: SavedEvent[] } | undefined)?.items
+  expect(items?.map((item) => [item.path, item.source])).toEqual([
+    ["20261108T135140Z_event.json", null],
+    [path, { kind: "auto", id: "qn-a" }],
+  ])
 })
 
 it("publishes job progress for the page to draw", async () => {

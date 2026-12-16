@@ -1,11 +1,13 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
   type ReactNode,
 } from "react"
 import {
+  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   FolderOpenIcon,
@@ -40,6 +42,7 @@ import {
   placeText,
   statusChip,
 } from "@/monitor/format.ts"
+import { reviewedAutoIds, savedEpicentre } from "@/monitor/reviewed.ts"
 import { isUnread, unreadAutoCount } from "@/monitor/unread.ts"
 import {
   EVENT_GROUPS,
@@ -67,7 +70,10 @@ import { TONE_CLASS } from "./MonitorControl.tsx"
 /**
  * The manual window's 定位 tab: 本次偵測, then 目錄 (USGS catalogue) and
  * 已儲存 (the event folder), both folded until opened. The live window's
- * 事件 column is `EventGroupFilter` and `LiveEventLists` below.
+ * 事件 column is `EventGroupFilter` and `LiveEventLists` below. A row click
+ * in any of them points the map's camera at its event (`focusMap`) and
+ * leaves the left panel alone (docs/DESIGN.md principle 5): 地圖 shows it
+ * when the user opens it.
  */
 export function EventsTab() {
   return (
@@ -333,7 +339,7 @@ function DetectedSection() {
                     )
                   }
                   actions.setEventPanel({ tab: "event", collapsed: false })
-                  actions.showOnMap(
+                  actions.focusMap(
                     row.lat !== null && row.lon !== null
                       ? { lat: row.lat, lon: row.lon }
                       : null
@@ -431,7 +437,8 @@ function SectionHeader({
  * first (docs/DESIGN.md, 事件 column), under a header with the monitor
  * state. This component lives only while the group is shown: the unread
  * dots compare with what was seen before it opened, and everything listed
- * counts as seen.
+ * counts as seen. A row whose event a saved event was reviewed from shows
+ * `已審閱` (the saved list, which every window refreshes after a save).
  */
 function AutoSection({ onReview }: { onReview: () => void }) {
   const { t } = useLocale()
@@ -439,6 +446,8 @@ function AutoSection({ onReview }: { onReview: () => void }) {
   const opened = useSessionSelector((state) => state.event?.auto_id ?? null)
   const items = useSessionSelector((state) => state.autoEvents)
   const monitor = useSessionSelector((state) => state.monitor)
+  const saved = useSessionSelector(savedEventsOf)
+  const reviewed = useMemo(() => reviewedAutoIds(saved?.items), [saved])
   const events = useEventActions()
   const actions = useActions()
   const store = useWorkspaceStore()
@@ -526,9 +535,10 @@ function AutoSection({ onReview }: { onReview: () => void }) {
               item={item}
               unread={isUnread(item, baseline)}
               opened={opened === item.id}
+              reviewed={reviewed.has(item.id)}
               onOpen={() => {
                 events.open({ kind: "open_auto_event", id: item.id })
-                actions.showOnMap({
+                actions.focusMap({
                   lat: item.origin.lat,
                   lon: item.origin.lon,
                 })
@@ -573,6 +583,7 @@ function AutoRow({
   item,
   unread,
   opened,
+  reviewed,
   onOpen,
   onReview,
   onShare,
@@ -581,6 +592,8 @@ function AutoRow({
   item: AutoEventItem
   unread: boolean
   opened: boolean
+  /** A saved event was reviewed from it (`reviewedAutoIds`). */
+  reviewed: boolean
   onOpen: () => void
   onReview: () => void
   onShare: () => void
@@ -609,6 +622,7 @@ function AutoRow({
         data-status={item.status}
         data-auto-unread={unread ? "true" : "false"}
         data-opened={opened ? "true" : "false"}
+        data-auto-reviewed={reviewed ? "true" : "false"}
         title={`${place} · ${t("monitor.open_hint")}`}
         className="relative flex min-w-0 flex-1 flex-col gap-0.5 py-1 pr-1 pl-3 text-left disabled:opacity-50"
         onClick={onOpen}
@@ -629,6 +643,18 @@ function AutoRow({
           <span className="min-w-0 flex-1 truncate font-mono text-[11px] whitespace-nowrap text-muted-foreground">
             {originStamp(item.origin.time, offsetSeconds)}
           </span>
+          {reviewed ? (
+            <span
+              role="img"
+              data-auto-reviewed-chip
+              aria-label={t("live.events.reviewed_tip")}
+              title={t("live.events.reviewed_tip")}
+              className="inline-flex h-4 shrink-0 items-center gap-0.5 rounded-[2px] border border-ok/40 px-1 text-[11px] whitespace-nowrap text-ok"
+            >
+              <CheckIcon aria-hidden className="size-3 shrink-0" />
+              {t("live.events.reviewed")}
+            </span>
+          ) : null}
           <span
             data-auto-chip={item.status}
             className={cn(
@@ -793,8 +819,8 @@ function CatalogStatus({
 /**
  * The catalogue's rows, or its empty state once fetched. A row loads its
  * earthquake in the live window; in the manual window it sets the 歷史
- * source's time instead. `onReview` (live): `Enter` on the loaded row
- * reviews it.
+ * source's time instead. Either way it points the map's camera at the
+ * epicentre. `onReview` (live): `Enter` on the loaded row reviews it.
  */
 function CatalogRows({
   catalog,
@@ -805,6 +831,7 @@ function CatalogRows({
 }) {
   const { t } = useLocale()
   const mode = useAppMode()
+  const actions = useActions()
   const events = useEventActions()
   const loadedCatalogId = useSessionSelector(
     (state) => state.event?.reference?.catalog_id ?? null
@@ -828,6 +855,7 @@ function CatalogRows({
           loaded={loadedCatalogId === item.id}
           onReview={onReview}
           onOpen={() => {
+            actions.focusMap({ lat: item.lat, lon: item.lon })
             if (mode === "manual") {
               window.dispatchEvent(
                 new CustomEvent("qn:history-pick-time", {
@@ -1040,13 +1068,15 @@ function SavedHeaderTools({ count = 0 }: { count?: number }) {
 }
 
 /**
- * The saved events, or the empty (or still loading) state. `onReview`
- * (live): `Enter` on the open event's row reviews it.
+ * The saved events, or the empty (or still loading) state. A row opens its
+ * event and points the map's camera at its epicentre, when it has one.
+ * `onReview` (live): `Enter` on the open event's row reviews it.
  */
 function SavedRows({ onReview }: { onReview?: () => void }) {
   const { t } = useLocale()
   const saved = useSessionSelector(savedEventsOf)
   const eventPath = useSessionSelector((state) => state.event?.path ?? null)
+  const actions = useActions()
   const events = useEventActions()
   if (!saved || saved.items.length === 0) {
     return (
@@ -1066,7 +1096,10 @@ function SavedRows({ onReview }: { onReview?: () => void }) {
           item={item}
           current={eventPath != null && item.path.endsWith(eventPath)}
           onReview={onReview}
-          onOpen={() => events.open({ kind: "open_event", path: item.path })}
+          onOpen={() => {
+            events.open({ kind: "open_event", path: item.path })
+            actions.focusMap(savedEpicentre(item))
+          }}
         />
       ))}
     </>

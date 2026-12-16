@@ -511,6 +511,8 @@
   "live.events.none_selected": "リストのイベントをクリックすると概要を表示します",
   "live.events.review": "レビュー",
   "live.events.review_tip": "レビューデスクでこのイベントを開く（Enter）",
+  "live.events.reviewed": "レビュー済み",
+  "live.events.reviewed_tip": "レビュー済み：この自動イベントはレビューして保存済みです",
   "live.health.clear_tip": "もう一度クリックするとすべての観測点を表示",
   "live.health.danger": "異常",
   "live.health.filter_tip": "「{state}」の観測点だけ表示",
