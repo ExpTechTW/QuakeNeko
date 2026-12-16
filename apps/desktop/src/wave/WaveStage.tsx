@@ -379,9 +379,6 @@ export function WaveStage({
   }, [stations])
   const monitorScan = useSessionSelector((state) => state.monitorScan)
   const monitorPicks = useSessionSelector((state) => state.monitorPicks)
-  const monitorLastCycle = useSessionSelector(
-    (state) => state.monitor?.last_cycle_at ?? null
-  )
   const locked = picks.locked
   const stale = event?.origin_stale ?? false
 
@@ -552,50 +549,6 @@ export function WaveStage({
     }
     return out
   }, [monitorPicks, pickDisplay])
-  // Sweep line across the waveform plot whenever a fast periodic / STA
-  // monitor cycle finishes without a long in-window per-station read head.
-  const [sweepKey, setSweepKey] = useState(0)
-  const prevCycleRef = useRef<number | null>(monitorLastCycle)
-  const visibleScanMsRef = useRef(0)
-  const scanSeenAtRef = useRef<number | null>(null)
-  useEffect(() => {
-    if (!monitorScan || locked) {
-      if (scanSeenAtRef.current !== null) {
-        visibleScanMsRef.current += performance.now() - scanSeenAtRef.current
-        scanSeenAtRef.current = null
-      }
-      return
-    }
-    const { left, span } = edgesRef.current
-    const inView =
-      span > 0 &&
-      monitorScan.rows.some(
-        (r) =>
-          r.state === "running" &&
-          r.t !== null &&
-          r.t >= left &&
-          r.t <= left + span * 0.92
-      )
-    if (inView && scanSeenAtRef.current === null) {
-      scanSeenAtRef.current = performance.now()
-    }
-  }, [monitorScan, locked])
-  useEffect(() => {
-    const prev = prevCycleRef.current
-    prevCycleRef.current = monitorLastCycle
-    if (monitorLastCycle === null || monitorLastCycle === prev || locked) {
-      return
-    }
-    if (scanSeenAtRef.current !== null) {
-      visibleScanMsRef.current += performance.now() - scanSeenAtRef.current
-      scanSeenAtRef.current = null
-    }
-    const hadLongHead = visibleScanMsRef.current >= 300
-    visibleScanMsRef.current = 0
-    if (!hadLongHead) {
-      setSweepKey((k) => k + 1)
-    }
-  }, [monitorLastCycle, locked])
   const kindOf = useMemo(
     () => new Map(storeRows.map((row) => [row.nslc, row.kind])),
     [storeRows]
@@ -1607,19 +1560,6 @@ export function WaveStage({
                       />
                     ) : null
                   })}
-                {sweepKey > 0 && !locked && frame ? (
-                  <div
-                    key={`sweep-${sweepKey}`}
-                    data-monitor-sweep
-                    aria-hidden
-                    className="qn-scan-sweep pointer-events-none absolute inset-x-0 top-0 z-[3] motion-reduce:hidden"
-                    style={{ height: contentPx }}
-                    onAnimationEnd={() => setSweepKey(0)}
-                  >
-                    <span className="absolute inset-y-0 right-full w-10 bg-gradient-to-r from-transparent to-accent/15" />
-                    <span className="absolute inset-y-0 left-0 w-px bg-accent" />
-                  </div>
-                ) : null}
                 {frame
                   ? frame.rows
                       .slice(range.first, range.last + 1)

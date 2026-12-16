@@ -208,25 +208,3 @@
   animation: qn-indet 1.4s ease-in-out infinite;
 }
 
-@keyframes qn-scan-sweep {
-  0% {
-    transform: translateX(0%);
-    opacity: 0;
-  }
-  8% {
-    opacity: 1;
-  }
-  92% {
-    opacity: 1;
-  }
-  100% {
-    transform: translateX(100%);
-    opacity: 0;
-  }
-}
-
-.qn-scan-sweep {
-  animation: qn-scan-sweep 700ms ease-out forwards;
-  will-change: transform, opacity;
-}
-
