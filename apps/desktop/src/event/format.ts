@@ -154,7 +154,12 @@ export function utcStamp(epoch: number | null): string {
   return originTime(epoch, 0)
 }
 
-function zoneLabel(offsetSeconds: number): string {
+/**
+ * The label of a display zone from its offset east of UTC, the one every time
+ * label uses: `UTC` for zero, else `UTC+8`, `UTC-5`, `UTC+5:30`. The two app
+ * zones give `UTC` and `UTC+8`.
+ */
+export function zoneLabel(offsetSeconds: number): string {
   const whole = Math.round(offsetSeconds)
   if (whole === 0) {
     return "UTC"

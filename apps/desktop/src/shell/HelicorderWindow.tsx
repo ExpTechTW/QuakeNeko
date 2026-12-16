@@ -5,7 +5,7 @@ import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { HELICORDER_ID } from "@/engine/client.ts"
-import { localStamp } from "@/event/format.ts"
+import { localStamp, zoneLabel } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   useActions,
@@ -97,7 +97,11 @@ export function HelicorderWindow({
 
   // When opened from a manual window, align the helicorder end to the loaded archive/file end once.
   useEffect(() => {
-    if (sourceMode !== "manual" || manualAlignedRef.current || heli.end !== null) {
+    if (
+      sourceMode !== "manual" ||
+      manualAlignedRef.current ||
+      heli.end !== null
+    ) {
       return
     }
     const endEpoch =
@@ -151,7 +155,7 @@ export function HelicorderWindow({
     return found?.name && found.name !== sta ? found.name : ""
   }, [heli.nslc, stations])
 
-  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
+  const tzLabel = zoneLabel(offsetSeconds)
 
   // Memoised so the (memoised) stage skips this window's other re-renders.
   const toolbarStart = useMemo(
@@ -172,41 +176,41 @@ export function HelicorderWindow({
   const toolbarEnd = useMemo(
     () =>
       waveWindow.kind === "fixed" ? (
-      <div className="flex shrink-0 items-center gap-1">
-        <Button
-          data-ui="control"
-          data-heli-analyze
-          size="xs"
-          variant="default"
-          className="h-[22px] gap-1 px-2 text-[11px]"
-          onClick={() => {
-            void engine
-              .openManualWindow({
-                tab: "history",
-                t0: waveWindow.t0,
-                t1: waveWindow.t1,
-              })
-              .catch(() => undefined)
-          }}
-        >
-          <SlidersHorizontalIcon className="size-3" />
-          <span>
-            {fill(t("heli.analyze_selection"), {
-              time: formatClock(waveWindow.t0 + 60, offsetSeconds),
-            })}
-          </span>
-        </Button>
-        <Button
-          data-ui="control"
-          size="icon-xs"
-          variant="ghost"
-          aria-label={t("action.close")}
-          onClick={() => actions.goLive()}
-        >
-          <XIcon className="size-3" />
-        </Button>
-      </div>
-    ) : null,
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
+            data-ui="control"
+            data-heli-analyze
+            size="xs"
+            variant="default"
+            className="h-[22px] gap-1 px-2 text-[11px]"
+            onClick={() => {
+              void engine
+                .openManualWindow({
+                  tab: "history",
+                  t0: waveWindow.t0,
+                  t1: waveWindow.t1,
+                })
+                .catch(() => undefined)
+            }}
+          >
+            <SlidersHorizontalIcon className="size-3" />
+            <span>
+              {fill(t("heli.analyze_selection"), {
+                time: formatClock(waveWindow.t0 + 60, offsetSeconds),
+              })}
+            </span>
+          </Button>
+          <Button
+            data-ui="control"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={t("action.close")}
+            onClick={() => actions.goLive()}
+          >
+            <XIcon className="size-3" />
+          </Button>
+        </div>
+      ) : null,
     [actions, engine, offsetSeconds, t, waveWindow]
   )
 

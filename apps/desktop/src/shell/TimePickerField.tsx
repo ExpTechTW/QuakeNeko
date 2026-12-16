@@ -4,6 +4,7 @@ import { CalendarClockIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { zoneLabel } from "@/event/format.ts"
 import { formatBinding, useKeybindings } from "@/state/keybindings.ts"
 import { isMac } from "@/state/keys.ts"
 import {
@@ -25,7 +26,7 @@ export function TimePickerField() {
   const actions = useActions()
   const now = useEngineNow()
   const keys = useKeyRegistry()
-  const { zone, offsetSeconds } = useTimeZone()
+  const { offsetSeconds } = useTimeZone()
   const waveWindow = useWorkspace((state) => state.window)
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
@@ -35,7 +36,7 @@ export function TimePickerField() {
   const timeRef = useRef<HTMLInputElement>(null)
   const mac = isMac()
   const keybindings = useKeybindings()
-  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
+  const tzLabel = zoneLabel(offsetSeconds)
 
   const loaded =
     mseed &&

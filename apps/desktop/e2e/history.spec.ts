@@ -11,6 +11,7 @@ import {
   blockExternal,
   FIXTURE_NOW,
   pushNotice,
+  TAIPEI,
   viewportWindow,
 } from "./helpers-shell.ts"
 
@@ -501,6 +502,94 @@ test("the list picker probes the default region once per window, not on every re
   for (const call of third) {
     expect(call).toEqual({ t0, t1: t0 + 600 })
   }
+})
+
+/** `HH:MM:SS` of an epoch in Taipei, the harness's display zone. */
+function taipeiClock(epoch: number): string {
+  return new Date((Math.floor(epoch) + TAIPEI) * 1000)
+    .toISOString()
+    .slice(11, 19)
+}
+
+test("a start time being typed is not overwritten when the window moves; leaving the field applies it", async ({
+  page,
+}) => {
+  await openHistory(page)
+  // A loaded window: the query follows it.
+  const loaded = Math.floor(FIXTURE_NOW) - 8400
+  await pushNotice(page, {
+    type: "history",
+    history: readyView({ t0: loaded, t1: loaded + 600 }),
+  })
+  const trigger = page.locator("[data-history-time-trigger]")
+  await expect(trigger).toContainText(taipeiClock(loaded))
+  await trigger.click()
+  const popover = page.locator("[data-history-time-popover]")
+  await expect(popover).toBeVisible()
+  const hour = popover.locator("input[aria-label=HH]")
+  const minute = popover.locator("input[aria-label=MM]")
+  const second = popover.locator("input[aria-label=SS]")
+  await expect(hour).toHaveValue(taipeiClock(loaded).slice(0, 2))
+  const mm = await minute.inputValue()
+  const ss = await second.inputValue()
+
+  // A click's mouseup would undo the select-on-focus in WebKit: fill types
+  // over the field, as a keyboard user does.
+  await hour.fill("0")
+  await expect(hour).toHaveValue("0")
+
+  // The engine's window moves while the hour is half typed: the query
+  // follows it, the fields being typed in do not.
+  await pushNotice(page, {
+    type: "history",
+    history: {
+      state: "loading",
+      t0: T0,
+      t1: T1,
+      channels: [],
+      traces: 0,
+      error: null,
+      progress: null,
+    },
+  })
+  await expect(trigger).toContainText(taipeiClock(T0))
+  await expect(hour).toHaveValue("0")
+  await expect(minute).toHaveValue(mm)
+
+  // Leaving the field applies what the fields show.
+  await page.keyboard.press("Tab")
+  await expect(hour).toHaveValue("00")
+  await expect(trigger).toContainText(`00:${mm}:${ss}`)
+})
+
+test("loading a file leaves the source tab on 歷史; 檔案 shows the file once picked", async ({
+  page,
+}) => {
+  await openHistory(page)
+  const history = page.locator("[data-manual-source=history]")
+  const file = page.locator("[data-manual-source=file]")
+  await expect(history).toHaveAttribute("aria-selected", "true")
+  await pushNotice(page, {
+    type: "mseed_loaded",
+    mseed: {
+      files: ["e2e.mseed"],
+      channels: [{ net: "TW", sta: "NACB", loc: "", cha: "BHZ" }],
+      t0: T0,
+      t1: T1,
+      traces: 1,
+    },
+  })
+  await expect(page.locator("[data-manual-empty]")).toHaveCount(0)
+  // Only the user switches the source: the query bar stays.
+  await expect(history).toHaveAttribute("aria-selected", "true")
+  await expect(page.locator("[data-history-fetch]")).toBeVisible()
+  await expect(page.locator("[data-mseed-summary]")).toHaveCount(0)
+
+  await file.click()
+  await expect(file).toHaveAttribute("aria-selected", "true")
+  await expect(page.locator("[data-mseed-summary]")).toHaveText(
+    "已載入 1 檔 · 1 頻道"
+  )
 })
 
 test("a fetch where no station loads keeps the error and the report", async ({

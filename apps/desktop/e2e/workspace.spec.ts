@@ -1393,8 +1393,12 @@ test("opening from 已儲存, +, and ⌘N send at once while the current event i
 
   // 目錄: the manual window loads waveforms, so a catalogue earthquake opens
   // the 歷史 source's station picker on its time instead of becoming an
-  // event. (With the 檔案 source showing, the click does nothing.)
-  await page.locator("[data-manual-source=history]").click()
+  // event. (With the 檔案 source showing, the click does nothing.) Loading
+  // the file left the source on 歷史: it changes only when the user picks it.
+  await expect(page.locator("[data-manual-source=history]")).toHaveAttribute(
+    "aria-selected",
+    "true"
+  )
   await openSection(page, "catalog")
   await page.locator("[data-catalog=cwa-1]").click()
   await expect(page.locator("[data-history-stations-popover]")).toBeVisible()
@@ -1790,7 +1794,11 @@ test("while a job runs the event panel refuses switching, removing and pick edit
   const quake = page.locator("[data-catalog=cwa-1]")
   await expect(quake).toBeEnabled()
   await expect(quake).not.toHaveAttribute("title", BUSY)
-  await page.locator("[data-manual-source=history]").click()
+  // The file load left the source on 歷史.
+  await expect(page.locator("[data-manual-source=history]")).toHaveAttribute(
+    "aria-selected",
+    "true"
+  )
   await quake.click()
   await expect(page.locator("[data-history-stations-popover]")).toBeVisible()
   await page.keyboard.press("Escape")

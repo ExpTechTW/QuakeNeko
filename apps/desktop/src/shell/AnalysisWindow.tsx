@@ -11,7 +11,7 @@ import {
   UploadIcon,
 } from "lucide-react"
 
-import { useTheme } from "@/components/theme-provider.tsx"
+import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
@@ -20,7 +20,7 @@ import type {
   ChannelAnalysisReport,
   EngineClient,
 } from "@/engine/client.ts"
-import { localClock, localStamp } from "@/event/format.ts"
+import { localClock, localStamp, zoneLabel } from "@/event/format.ts"
 import { fill, translate } from "@/i18n/index.ts"
 import {
   attachConfigMirror,
@@ -118,26 +118,6 @@ function fmtSci(v: number | null): string {
     : v.toFixed(3)
 }
 
-function useIsDark(): boolean {
-  const { theme } = useTheme()
-  const [sysDark, setSysDark] = useState(
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches
-  )
-  useEffect(() => {
-    const m = window.matchMedia("(prefers-color-scheme: dark)")
-    const on = () => setSysDark(m.matches)
-    m.addEventListener("change", on)
-    return () => m.removeEventListener("change", on)
-  }, [])
-  if (theme === "light") {
-    return false
-  }
-  if (theme === "dark") {
-    return true
-  }
-  return sysDark
-}
-
 export function AnalysisWindow({
   engine,
   nslc,
@@ -152,8 +132,8 @@ export function AnalysisWindow({
   // The engine's `general`: a language chosen in any window shows here too (X3).
   const { locale } = useGeneral()
   const t = useCallback((key: string) => translate(locale, key), [locale])
-  const { offsetSeconds, zone } = useTimeZone()
-  const dark = useIsDark()
+  const { offsetSeconds } = useTimeZone()
+  const dark = useResolvedTheme() === "dark"
 
   const [calibration, setCalibration] = useState<CalibrationMode>("auto")
   const [useViewportSpan, setUseViewportSpan] = useState(
@@ -274,7 +254,7 @@ export function AnalysisWindow({
   }
 
   const a = report?.analysis ?? null
-  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
+  const tzLabel = zoneLabel(offsetSeconds)
 
   return (
     <div className="relative flex h-svh flex-col overflow-hidden bg-background text-[12px] text-foreground">
@@ -798,7 +778,10 @@ export function AnalysisWindow({
                       yLabel="H / V"
                       xValues={a.fourier.freq_hz}
                       xMin={0.1}
-                      xMax={Math.min(25, Math.max(2, 0.8 * a.sample_rate * 0.5))}
+                      xMax={Math.min(
+                        25,
+                        Math.max(2, 0.8 * a.sample_rate * 0.5)
+                      )}
                       yLog={false}
                       markerX={a.engineering.hvsr_f0_hz}
                       markerLabel={
@@ -846,9 +829,9 @@ export function AnalysisWindow({
                         <th className="py-1 pr-2 font-sans">
                           {t("analysis.col_standard")}
                         </th>
-                        <th className="py-1 px-2 text-right">NS</th>
-                        <th className="py-1 px-2 text-right">EW</th>
-                        <th className="py-1 px-2 text-right">UD</th>
+                        <th className="px-2 py-1 text-right">NS</th>
+                        <th className="px-2 py-1 text-right">EW</th>
+                        <th className="px-2 py-1 text-right">UD</th>
                         <th className="py-1 pl-2 text-right font-sans">
                           {t("analysis.col_vector")}
                         </th>
@@ -999,7 +982,12 @@ export function AnalysisWindow({
                   {t("analysis.resp_table_title")}
                 </h3>
                 <span className="font-mono text-[10px] text-muted-foreground">
-                  pre_filt = [{report.components[0]?.pre_filt.map((v) => v.toFixed(2)).join(", ")}] Hz · water_level = {report.components[0]?.water_level_db ?? 60} dB
+                  pre_filt = [
+                  {report.components[0]?.pre_filt
+                    .map((v) => v.toFixed(2))
+                    .join(", ")}
+                  ] Hz · water_level ={" "}
+                  {report.components[0]?.water_level_db ?? 60} dB
                 </span>
               </div>
               <div className="overflow-x-auto">
@@ -1007,17 +995,17 @@ export function AnalysisWindow({
                   <thead>
                     <tr className="border-b border-border text-left text-[10px] text-muted-foreground">
                       <th className="py-1 pr-2">Axis</th>
-                      <th className="py-1 px-2">NSLC</th>
-                      <th className="py-1 px-2 font-sans">
+                      <th className="px-2 py-1">NSLC</th>
+                      <th className="px-2 py-1 font-sans">
                         {t("analysis.resp_col_status")}
                       </th>
-                      <th className="py-1 px-2 font-sans">
+                      <th className="px-2 py-1 font-sans">
                         {t("analysis.resp_col_file")}
                       </th>
-                      <th className="py-1 px-2 font-sans">
+                      <th className="px-2 py-1 font-sans">
                         {t("analysis.resp_col_epoch")}
                       </th>
-                      <th className="py-1 px-2">Units</th>
+                      <th className="px-2 py-1">Units</th>
                       <th className="py-1 pl-2 text-right">Sensitivity</th>
                     </tr>
                   </thead>
@@ -1027,8 +1015,8 @@ export function AnalysisWindow({
                       .map((c) => (
                         <tr key={c.axis}>
                           <td className="py-1 pr-2 font-semibold">{c.axis}</td>
-                          <td className="py-1 px-2">{c.nslc}</td>
-                          <td className="py-1 px-2">
+                          <td className="px-2 py-1">{c.nslc}</td>
+                          <td className="px-2 py-1">
                             <span
                               className={cn(
                                 "rounded-[2px] px-1.5 py-0.5 text-[10px]",
@@ -1040,12 +1028,12 @@ export function AnalysisWindow({
                               {c.status}
                             </span>
                           </td>
-                          <td className="py-1 px-2 text-muted-foreground">
+                          <td className="px-2 py-1 text-muted-foreground">
                             {c.source_file
                               ? `${c.source_file} (${c.format}, ${c.stage_count} stg)`
                               : "—"}
                           </td>
-                          <td className="py-1 px-2 text-muted-foreground">
+                          <td className="px-2 py-1 text-muted-foreground">
                             {c.epoch_start !== null
                               ? `${localStamp(c.epoch_start, offsetSeconds)} ~ ${
                                   c.epoch_end !== null
@@ -1066,7 +1054,7 @@ export function AnalysisWindow({
                                     .join("; ")
                                 : "—"}
                           </td>
-                          <td className="py-1 px-2">{c.input_units || "—"}</td>
+                          <td className="px-2 py-1">{c.input_units || "—"}</td>
                           <td className="py-1 pl-2 text-right">
                             {fmtSci(c.sensitivity)}
                           </td>
@@ -1246,9 +1234,9 @@ function GmRow({
   return (
     <tr>
       <td className="py-1 pr-2 font-sans text-muted-foreground">{label}</td>
-      <td className="py-1 px-2 text-right">{fmtNum(peaks.ns, digits)}</td>
-      <td className="py-1 px-2 text-right">{fmtNum(peaks.ew, digits)}</td>
-      <td className="py-1 px-2 text-right">{fmtNum(peaks.ud, digits)}</td>
+      <td className="px-2 py-1 text-right">{fmtNum(peaks.ns, digits)}</td>
+      <td className="px-2 py-1 text-right">{fmtNum(peaks.ew, digits)}</td>
+      <td className="px-2 py-1 text-right">{fmtNum(peaks.ud, digits)}</td>
       <td className="py-1 pl-2 text-right font-semibold text-foreground">
         {fmtNum(vec, digits)}
       </td>

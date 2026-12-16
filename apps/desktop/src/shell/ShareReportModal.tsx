@@ -23,19 +23,11 @@ import {
 } from "@/state/provider.tsx"
 import { cn } from "cn"
 
+/** The image starts light only when the app is set to light; else dark. */
 function resolveInitialReportTheme(
   appTheme: "dark" | "light" | "system"
 ): ReportTheme {
-  if (appTheme === "dark" || appTheme === "light") {
-    return appTheme
-  }
-  if (
-    typeof document !== "undefined" &&
-    document.documentElement.classList.contains("dark")
-  ) {
-    return "dark"
-  }
-  return "dark"
+  return appTheme === "light" ? "light" : "dark"
 }
 
 function buildDefaultFileName(

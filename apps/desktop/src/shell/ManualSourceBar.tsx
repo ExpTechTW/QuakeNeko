@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import {
   FilePlus2Icon,
   FileUpIcon,
@@ -49,19 +49,17 @@ function readInitialManualParams(): {
   }
 }
 
-/** Unified Manual mode top bar: toggle between 歷史查詢 (FDSN/WaveServer) and 匯入檔案 (MiniSEED/SAC/TXT). */
+/**
+ * Unified Manual mode top bar: toggle between 歷史查詢 (FDSN/WaveServer) and
+ * 匯入檔案 (MiniSEED/SAC/TXT). The tab changes only when the user picks it
+ * (or the window opens on one): loading a file does not switch to 檔案.
+ */
 export function ManualSourceBar() {
   const { t } = useLocale()
   const engine = useEngine()
   const mseed = useSessionSelector((state) => state.mseed)
   const [initial] = useState(readInitialManualParams)
   const [sourceTab, setSourceTab] = useState<"history" | "file">(initial.tab)
-
-  useEffect(() => {
-    if (mseed !== null) {
-      setSourceTab("file")
-    }
-  }, [mseed])
 
   return (
     <Tabs

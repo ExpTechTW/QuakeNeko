@@ -11,7 +11,9 @@ import type {
 } from "@/engine/client.ts"
 import { stationId } from "@/engine/nslc.ts"
 import { reportToEngine } from "@/engine/report.ts"
+import { zoneLabel } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
+import { useFollowedDraft } from "@/lib/useFollowedDraft.ts"
 import { historyProgressDisplay } from "@/shell/job.ts"
 import {
   configActions,
@@ -34,6 +36,28 @@ import {
 } from "./historyTargets.ts"
 import { HISTORY_SPANS, HistoryTimePicker } from "./HistoryTimePicker.tsx"
 
+/** The listed span closest above `t0`–`t1`, or the longest. */
+function nearestSpan(t0: number, t1: number): number {
+  const diff = Math.round(t1 - t0)
+  const nearest = HISTORY_SPANS.find((s) => s.secs >= diff)
+  return nearest ? nearest.secs : HISTORY_SPANS[HISTORY_SPANS.length - 1].secs
+}
+
+/** The span of a loaded window when it is one of the listed spans. */
+function listedSpan(
+  t0: number | null | undefined,
+  t1: number | null | undefined
+): number | undefined {
+  if (t0 === null || t0 === undefined || t1 === null || t1 === undefined) {
+    return undefined
+  }
+  if (t1 <= t0) {
+    return undefined
+  }
+  const diff = Math.round(t1 - t0)
+  return HISTORY_SPANS.some((s) => s.secs === diff) ? diff : undefined
+}
+
 /** A fetch the engine refused, such as one naming a source just disabled. */
 function reportFetchError(error: unknown): void {
   reportToEngine("error", `fetchHistory: ${String(error)}`)
@@ -53,7 +77,7 @@ export function HistoryQueryBar({
   initialT1: number | null
 }) {
   const { t } = useLocale()
-  const { zone, offsetSeconds } = useTimeZone()
+  const { offsetSeconds } = useTimeZone()
   const engine = useEngine()
   const now = useEngineNow()
   const history = useSessionSelector((state) => state.history)
@@ -79,21 +103,29 @@ export function HistoryQueryBar({
   const [searchJumpTargets, setSearchJumpTargets] = useState<
     GlobalStationEntry[]
   >([])
-  const [spanS, setSpanS] = useState<number>(() => {
-    if (initialT0 !== null && initialT1 !== null) {
-      const diff = Math.round(initialT1 - initialT0)
-      const nearest = HISTORY_SPANS.find((s) => s.secs >= diff)
-      return nearest
-        ? nearest.secs
-        : HISTORY_SPANS[HISTORY_SPANS.length - 1].secs
-    }
-    return 600
-  })
-  const [startEpoch, setStartEpoch] = useState<number>(() =>
+  // The query (start and span) follows the engine's loaded window until the
+  // user changes it; a fetch hands it over. Without a loaded window it keeps
+  // what it shows: the opening window's, or the last quarter hour.
+  const loadedT0 = history?.t0
+  const loadedStart =
+    loadedT0 !== null && loadedT0 !== undefined
+      ? Math.floor(loadedT0)
+      : undefined
+  const loadedSpan = listedSpan(loadedT0, history?.t1)
+  const start = useFollowedDraft(loadedStart, () =>
     initialT0 !== null
       ? Math.floor(initialT0)
       : Math.floor((now() - 900) / 10) * 10
   )
+  const span = useFollowedDraft(loadedSpan, () =>
+    initialT0 !== null && initialT1 !== null
+      ? nearestSpan(initialT0, initialT1)
+      : 600
+  )
+  const startEpoch = start.draft
+  const spanS = span.draft
+  const { edit: editStart, commit: commitStart } = start
+  const { edit: editSpan, commit: commitSpan } = span
   const loading = history?.state === "loading"
   const autoFetched = useRef(false)
 
@@ -105,7 +137,7 @@ export function HistoryQueryBar({
         t1: Math.min(clock, startEpoch + spanS),
       }
     : null
-  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
+  const tzLabel = zoneLabel(offsetSeconds)
 
   // Clear previously probed availability whenever the time window changes.
   useEffect(() => {
@@ -126,17 +158,13 @@ export function HistoryQueryBar({
       ) {
         return
       }
-      setStartEpoch(Math.floor(detail.t0))
-      const diff = Math.round(detail.t1 - detail.t0)
-      const nearest = HISTORY_SPANS.find((s) => s.secs >= diff)
-      setSpanS(
-        nearest ? nearest.secs : HISTORY_SPANS[HISTORY_SPANS.length - 1].secs
-      )
+      editStart(Math.floor(detail.t0))
+      editSpan(nearestSpan(detail.t0, detail.t1))
       setPickerOpen(true)
     }
     window.addEventListener("qn:history-pick-time", onPickTime)
     return () => window.removeEventListener("qn:history-pick-time", onPickTime)
-  }, [])
+  }, [editSpan, editStart])
 
   // Global station search powers the map's "fly to station" jump chip.
   useEffect(() => {
@@ -287,18 +315,6 @@ export function HistoryQueryBar({
     stationsReady,
   ])
 
-  useEffect(() => {
-    if (history?.t0 !== null && history?.t0 !== undefined) {
-      setStartEpoch(Math.floor(history.t0))
-      if (history.t1 !== null && history.t1 > history.t0) {
-        const diff = Math.round(history.t1 - history.t0)
-        if (HISTORY_SPANS.some((s) => s.secs === diff)) {
-          setSpanS(diff)
-        }
-      }
-    }
-  }, [history?.t0, history?.t1])
-
   function updateStations(patch: Record<string, unknown>) {
     void configActions(engine)
       .set("stations", patch)
@@ -401,6 +417,9 @@ export function HistoryQueryBar({
       return
     }
     void engine.fetchHistory(t0, t1, chosenTargets).catch(reportFetchError)
+    // The query is the engine's now: its window, when it comes, shows here.
+    commitStart()
+    commitSpan()
   }
 
   return (
@@ -411,8 +430,8 @@ export function HistoryQueryBar({
         nowS={clock}
         offsetSeconds={offsetSeconds}
         tzLabel={tzLabel}
-        onChangeStart={setStartEpoch}
-        onChangeSpan={setSpanS}
+        onChangeStart={editStart}
+        onChangeSpan={editSpan}
       />
       <HistoryStationPicker
         pickerOpen={pickerOpen}

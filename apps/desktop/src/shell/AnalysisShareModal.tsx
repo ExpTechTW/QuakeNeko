@@ -19,6 +19,7 @@ import type {
   GroundMotionAnalysis,
   ReportTheme,
 } from "@/engine/client.ts"
+import { zoneLabel } from "@/event/format.ts"
 import type { Locale } from "@/i18n/index.ts"
 import { translate } from "@/i18n/index.ts"
 import { cn } from "cn"
@@ -29,19 +30,11 @@ import {
   renderAnalysisSharePng,
 } from "./analysisShareImage.ts"
 
+/** The image starts light only when the app is set to light; else dark. */
 function resolveInitialTheme(
   appTheme: "dark" | "light" | "system"
 ): ReportTheme {
-  if (appTheme === "dark" || appTheme === "light") {
-    return appTheme
-  }
-  if (
-    typeof document !== "undefined" &&
-    document.documentElement.classList.contains("dark")
-  ) {
-    return "dark"
-  }
-  return "dark"
+  return appTheme === "light" ? "light" : "dark"
 }
 
 function base64ToPngBlob(b64: string): Blob {
@@ -72,8 +65,8 @@ export function AnalysisShareModal({
 }) {
   const t = (key: string) => translate(locale, key)
   const { theme: appTheme } = useTheme()
-  const { zone, offsetSeconds } = useTimeZone()
-  const tzLabel = zone === "utc" ? "UTC" : "UTC+8"
+  const { offsetSeconds } = useTimeZone()
+  const tzLabel = zoneLabel(offsetSeconds)
 
   const [reportTheme, setReportTheme] = useState<ReportTheme>(() =>
     resolveInitialTheme(appTheme)

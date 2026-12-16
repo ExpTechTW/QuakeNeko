@@ -5,7 +5,8 @@ import { useGeneral } from "@/state/config.ts"
 import { useSetGeneral } from "@/state/prefs.ts"
 
 export type Theme = GeneralSettings["theme"]
-type ResolvedTheme = "dark" | "light"
+/** The theme the page shows: `system` resolved to the OS's light or dark. */
+export type ResolvedTheme = "dark" | "light"
 
 const COLOR_SCHEME_QUERY = "(prefers-color-scheme: dark)"
 
@@ -15,6 +16,35 @@ function getSystemTheme(): ResolvedTheme {
   }
 
   return "light"
+}
+
+function subscribeSystemTheme(onChange: () => void): () => void {
+  const mediaQuery = window.matchMedia(COLOR_SCHEME_QUERY)
+  mediaQuery.addEventListener("change", onChange)
+  return () => mediaQuery.removeEventListener("change", onChange)
+}
+
+/** `general.theme` with `system` resolved to the OS's light or dark. */
+export function resolveTheme(
+  theme: Theme,
+  system: ResolvedTheme
+): ResolvedTheme {
+  return theme === "system" ? system : theme
+}
+
+/**
+ * The effective theme, light or dark: `general.theme` from the engine's
+ * store, with `system` following the OS. The component renders again when
+ * either changes. Every "is it dark?" check reads this.
+ */
+export function useResolvedTheme(): ResolvedTheme {
+  const { theme } = useGeneral()
+  const system = React.useSyncExternalStore(
+    subscribeSystemTheme,
+    getSystemTheme,
+    getSystemTheme
+  )
+  return resolveTheme(theme, system)
 }
 
 function disableTransitionsTemporarily() {
@@ -36,9 +66,8 @@ function disableTransitionsTemporarily() {
   }
 }
 
-function applyTheme(theme: Theme) {
+function applyTheme(resolvedTheme: ResolvedTheme) {
   const root = document.documentElement
-  const resolvedTheme = theme === "system" ? getSystemTheme() : theme
   const restoreTransitions = disableTransitionsTemporarily()
 
   root.classList.remove("light", "dark")
@@ -53,26 +82,11 @@ function applyTheme(theme: Theme) {
  * until the store's view arrives. `system` follows the OS while it is set.
  */
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const { theme } = useGeneral()
+  const resolvedTheme = useResolvedTheme()
 
   React.useEffect(() => {
-    applyTheme(theme)
-
-    if (theme !== "system") {
-      return undefined
-    }
-
-    const mediaQuery = window.matchMedia(COLOR_SCHEME_QUERY)
-    const handleChange = () => {
-      applyTheme("system")
-    }
-
-    mediaQuery.addEventListener("change", handleChange)
-
-    return () => {
-      mediaQuery.removeEventListener("change", handleChange)
-    }
-  }, [theme])
+    applyTheme(resolvedTheme)
+  }, [resolvedTheme])
 
   return <>{children}</>
 }

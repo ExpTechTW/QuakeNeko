@@ -1,6 +1,10 @@
 import { expect, it } from "vitest"
 
 import {
+  offsetSeconds,
+  type TimeZone,
+} from "@/components/timezone-provider.tsx"
+import {
   civilFromDays,
   clockMs,
   componentLetter,
@@ -14,6 +18,7 @@ import {
   stationCode,
   stationKey,
   utcStamp,
+  zoneLabel,
 } from "./format.ts"
 
 it("turns a day count since 1970 into a proleptic Gregorian date", () => {
@@ -71,6 +76,25 @@ it("stamps an origin in UTC and in UTC+8, and leaves a missing time blank", () =
   expect(originTime(null, 8 * 3600)).toBe("\u2014")
   expect(originTime(Number.NaN, 8 * 3600)).toBe("\u2014")
   expect(originTime(epoch, Number.NaN)).toBe("\u2014")
+})
+
+it("labels a display zone by its offset", () => {
+  expect(zoneLabel(0)).toBe("UTC")
+  expect(zoneLabel(-0)).toBe("UTC")
+  expect(zoneLabel(8 * 3600)).toBe("UTC+8")
+  expect(zoneLabel(8 * 3600 + 0.4)).toBe("UTC+8")
+  expect(zoneLabel(9 * 3600)).toBe("UTC+9")
+  expect(zoneLabel(-5 * 3600)).toBe("UTC-5")
+  expect(zoneLabel(5.5 * 3600)).toBe("UTC+5:30")
+  expect(zoneLabel(-(3 * 3600 + 30 * 60))).toBe("UTC-3:30")
+  expect(zoneLabel(12 * 3600 + 45 * 60)).toBe("UTC+12:45")
+})
+
+it("labels the two app zones as the time labels always wrote them", () => {
+  const written: Record<TimeZone, string> = { utc: "UTC", taipei: "UTC+8" }
+  for (const zone of ["utc", "taipei"] as const) {
+    expect(zoneLabel(offsetSeconds(zone))).toBe(written[zone])
+  }
 })
 
 it("stamps known UTC epochs, including a leap day", () => {

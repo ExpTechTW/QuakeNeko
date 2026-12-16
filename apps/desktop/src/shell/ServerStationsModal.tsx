@@ -22,7 +22,7 @@ import "maplibre-gl/dist/maplibre-gl.css"
 
 setWorkerUrl(maplibreWorkerUrl)
 
-import { useTheme } from "@/components/theme-provider.tsx"
+import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
 import { Input } from "@/components/ui/input.tsx"
@@ -48,26 +48,6 @@ const JAPAN_BOUNDS: [[number, number], [number, number]] = [
   [146.5, 43.0],
 ]
 
-function useMapTheme(): MapTheme {
-  const { theme } = useTheme()
-  const [systemDark, setSystemDark] = useState(
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches
-  )
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)")
-    const onChange = () => setSystemDark(media.matches)
-    media.addEventListener("change", onChange)
-    return () => media.removeEventListener("change", onChange)
-  }, [])
-  if (theme === "light") {
-    return "light"
-  }
-  if (theme === "dark") {
-    return "dark"
-  }
-  return systemDark ? "dark" : "light"
-}
-
 function addLayers(map: MaplibreMap, theme: MapTheme) {
   if (!map.getSource(SOURCE_ID)) {
     map.addSource(SOURCE_ID, {
@@ -82,7 +62,17 @@ function addLayers(map: MaplibreMap, theme: MapTheme) {
       source: SOURCE_ID,
       filter: ["==", ["get", "selected"], false],
       paint: {
-        "circle-radius": ["interpolate", ["linear"], ["zoom"], 1, 3, 5, 5, 9, 7],
+        "circle-radius": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          1,
+          3,
+          5,
+          5,
+          9,
+          7,
+        ],
         "circle-color": theme === "dark" ? "#22c55e" : "#16a34a",
         "circle-opacity": 0.9,
         "circle-stroke-width": 1,
@@ -97,7 +87,17 @@ function addLayers(map: MaplibreMap, theme: MapTheme) {
       source: SOURCE_ID,
       filter: ["==", ["get", "selected"], true],
       paint: {
-        "circle-radius": ["interpolate", ["linear"], ["zoom"], 1, 5, 5, 7, 9, 8.5],
+        "circle-radius": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          1,
+          5,
+          5,
+          7,
+          9,
+          8.5,
+        ],
         "circle-color": "#f59e0b",
         "circle-opacity": 1,
         "circle-stroke-width": 1.8,
@@ -167,7 +167,7 @@ function ServerStationsMap({
   onSelectMany,
 }: ServerStationsMapProps) {
   const { t } = useLocale()
-  const theme = useMapTheme()
+  const theme = useResolvedTheme()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const mapRef = useRef<MaplibreMap | null>(null)
   const readyRef = useRef(false)
@@ -382,7 +382,10 @@ function ServerStationsMap({
             variant="ghost"
             className="h-6 px-2 text-[11px]"
             onClick={() =>
-              mapRef.current?.fitBounds(TAIWAN_BOUNDS, { padding: 24, duration: 350 })
+              mapRef.current?.fitBounds(TAIWAN_BOUNDS, {
+                padding: 24,
+                duration: 350,
+              })
             }
           >
             {t("history.map_reset_view")}
@@ -393,7 +396,10 @@ function ServerStationsMap({
             variant="ghost"
             className="h-6 px-2 text-[11px]"
             onClick={() =>
-              mapRef.current?.fitBounds(JAPAN_BOUNDS, { padding: 24, duration: 350 })
+              mapRef.current?.fitBounds(JAPAN_BOUNDS, {
+                padding: 24,
+                duration: 350,
+              })
             }
           >
             {t("history.map_view_japan")}
@@ -404,7 +410,11 @@ function ServerStationsMap({
             variant="ghost"
             className="h-6 px-2 text-[11px]"
             onClick={() =>
-              mapRef.current?.easeTo({ center: [125, 20], zoom: 1.4, duration: 350 })
+              mapRef.current?.easeTo({
+                center: [125, 20],
+                zoom: 1.4,
+                duration: 350,
+              })
             }
           >
             {t("sources.browser_focus_world")}
@@ -484,7 +494,9 @@ export function ServerStationsModal({
     () => new Set()
   )
   const [mode, setMode] = useState<"list" | "map">("list")
-  const [filterMode, setFilterMode] = useState<"all" | "subscribed" | "unsubscribed">("all")
+  const [filterMode, setFilterMode] = useState<
+    "all" | "subscribed" | "unsubscribed"
+  >("all")
   const [query, setQuery] = useState("")
   const [openNets, setOpenNets] = useState<Set<string>>(() => new Set())
 

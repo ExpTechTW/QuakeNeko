@@ -19,7 +19,7 @@ import "maplibre-gl/dist/maplibre-gl.css"
 
 setWorkerUrl(maplibreWorkerUrl)
 
-import { useTheme } from "@/components/theme-provider.tsx"
+import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
   GlobalStationEntry,
@@ -54,26 +54,6 @@ export interface MapStationPoint {
   sourceName: string
   channels: number
   selected: boolean
-}
-
-function useMapTheme(): MapTheme {
-  const { theme } = useTheme()
-  const [systemDark, setSystemDark] = useState(
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches
-  )
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)")
-    const onChange = () => setSystemDark(media.matches)
-    media.addEventListener("change", onChange)
-    return () => media.removeEventListener("change", onChange)
-  }, [])
-  if (theme === "light") {
-    return "light"
-  }
-  if (theme === "dark") {
-    return "dark"
-  }
-  return systemDark ? "dark" : "light"
 }
 
 function addPickerLayers(map: MaplibreMap, theme: MapTheme) {
@@ -170,7 +150,7 @@ export function HistoryStationMap({
 }) {
   const { t } = useLocale()
   const engine = useEngine()
-  const theme = useMapTheme()
+  const theme = useResolvedTheme()
 
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MaplibreMap | null>(null)
@@ -314,34 +294,37 @@ export function HistoryStationMap({
       const seq = probeSeqRef.current + 1
       probeSeqRef.current = seq
       setProbing(true)
-      probeTimerRef.current = window.setTimeout(() => {
-        probeTimerRef.current = null
-        void engine
-          .probeHistoryRegion({
-            sourceIds: srcs.map((s) => s.id),
-            minLat,
-            maxLat,
-            minLon,
-            maxLon,
-            t0: tr.t0,
-            t1: tr.t1,
-          })
-          .then((results) => {
-            if (probeSeqRef.current !== seq) {
-              return
-            }
-            probeCacheRef.current.set(cacheKey, results)
-            onProbedRegionRef.current(results)
-            setProbedOnce(true)
-            setProbing(false)
-          })
-          .catch(() => {
-            if (probeSeqRef.current === seq) {
+      probeTimerRef.current = window.setTimeout(
+        () => {
+          probeTimerRef.current = null
+          void engine
+            .probeHistoryRegion({
+              sourceIds: srcs.map((s) => s.id),
+              minLat,
+              maxLat,
+              minLon,
+              maxLon,
+              t0: tr.t0,
+              t1: tr.t1,
+            })
+            .then((results) => {
+              if (probeSeqRef.current !== seq) {
+                return
+              }
+              probeCacheRef.current.set(cacheKey, results)
+              onProbedRegionRef.current(results)
               setProbedOnce(true)
               setProbing(false)
-            }
-          })
-      }, force ? 0 : 320)
+            })
+            .catch(() => {
+              if (probeSeqRef.current === seq) {
+                setProbedOnce(true)
+                setProbing(false)
+              }
+            })
+        },
+        force ? 0 : 320
+      )
     },
     [engine]
   )

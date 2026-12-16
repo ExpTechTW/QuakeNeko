@@ -15,7 +15,7 @@ setWorkerUrl(maplibreWorkerUrl)
 
 import { Button } from "@/components/ui/button.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
-import { useTheme } from "@/components/theme-provider.tsx"
+import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import type { Station } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { MENU_POPUP } from "@/shell/menu.ts"
@@ -90,26 +90,6 @@ declare global {
     __QN_EXPOSE_MAP?: boolean
     __QN_MAP?: MaplibreMap
   }
-}
-
-function useMapTheme(): MapTheme {
-  const { theme } = useTheme()
-  const [systemDark, setSystemDark] = useState(
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches
-  )
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)")
-    const onChange = () => setSystemDark(media.matches)
-    media.addEventListener("change", onChange)
-    return () => media.removeEventListener("change", onChange)
-  }, [])
-  if (theme === "light") {
-    return "light"
-  }
-  if (theme === "dark") {
-    return "dark"
-  }
-  return systemDark ? "dark" : "light"
 }
 
 function reducedMotion(): boolean {
@@ -428,7 +408,7 @@ export function MapStage({
 }) {
   const { t } = useLocale()
   const mode = useAppMode()
-  const theme = useMapTheme()
+  const theme = useResolvedTheme()
   const actions = useActions()
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)

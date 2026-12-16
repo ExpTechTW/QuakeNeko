@@ -13,7 +13,7 @@ import type {
   ImportMode,
   SectionName,
 } from "@/engine/client.ts"
-import { localStamp } from "@/event/format.ts"
+import { localStamp, zoneLabel } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { restartApp } from "@/monitor/alert.ts"
 import {
@@ -115,11 +115,7 @@ function createdText(created: string, offsetSeconds: number): string {
   if (!Number.isFinite(ms)) {
     return created
   }
-  const zone =
-    offsetSeconds === 0
-      ? "UTC"
-      : `UTC${offsetSeconds > 0 ? "+" : "−"}${Math.abs(offsetSeconds) / 3600}`
-  return `${localStamp(ms / 1000, offsetSeconds)} ${zone}`
+  return `${localStamp(ms / 1000, offsetSeconds)} ${zoneLabel(offsetSeconds)}`
 }
 
 /**

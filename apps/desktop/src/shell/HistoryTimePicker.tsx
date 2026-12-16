@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useMemo, useState } from "react"
 import { Popover } from "@base-ui/react/popover"
 import {
   CalendarClockIcon,
@@ -9,6 +9,7 @@ import {
 
 import { Button } from "@/components/ui/button.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
+import { useFollowedDraft } from "@/lib/useFollowedDraft.ts"
 import {
   dateTimePartsToEpoch,
   epochToDateTimeParts,
@@ -65,6 +66,34 @@ function pad2(n: number): string {
   return String(Math.max(0, Math.floor(n))).padStart(2, "0")
 }
 
+/** The popover's fields, as typed: date, HH, MM, SS and the free-form stamp. */
+interface TimeFields {
+  date: string
+  hour: string
+  min: string
+  sec: string
+  paste: string
+}
+
+/** The fields of a start time, or `undefined` for a time with no parts. */
+function timeFields(
+  epoch: number,
+  offsetSeconds: number
+): TimeFields | undefined {
+  const parts = epochToDateTimeParts(epoch, offsetSeconds)
+  if (!parts) {
+    return undefined
+  }
+  const [hour, min, sec] = parts.time.split(":")
+  return {
+    date: parts.date,
+    hour: hour ?? "00",
+    min: min ?? "00",
+    sec: sec ?? "00",
+    paste: `${parts.date} ${parts.time}`,
+  }
+}
+
 /**
  * Ergonomic seismic history time-window picker:
  * - One-click relative presets ("15m ago", "30m ago", "1h ago"…)
@@ -98,28 +127,31 @@ export function HistoryTimePicker({
     date: "2026-01-01",
     time: "00:00:00",
   }
-  const [hh, mm, ss] = parts.time.split(":")
 
-  const [pasteDraft, setPasteDraft] = useState("")
-  const [pasteInvalid, setPasteInvalid] = useState(false)
-  const [dateDraft, setDateDraft] = useState(parts.date)
-  const [hourDraft, setHourDraft] = useState(hh ?? "00")
-  const [minDraft, setMinDraft] = useState(mm ?? "00")
-  const [secDraft, setSecDraft] = useState(ss ?? "00")
-
-  useEffect(() => {
-    const p = epochToDateTimeParts(clampedStart, offsetSeconds)
-    if (!p) {
-      return
-    }
-    const [h, m, s] = p.time.split(":")
-    setDateDraft(p.date)
-    setHourDraft(h ?? "00")
-    setMinDraft(m ?? "00")
-    setSecDraft(s ?? "00")
-    setPasteDraft(`${p.date} ${p.time}`)
-    setPasteInvalid(false)
-  }, [clampedStart, offsetSeconds])
+  // The fields follow the start time until the user types in one: a start
+  // that moves meanwhile (the clock, a fetch) does not overwrite the typing.
+  // Each field hands its edit over on Enter, on a complete value or on blur.
+  const followed = useMemo(
+    () => timeFields(clampedStart, offsetSeconds),
+    [clampedStart, offsetSeconds]
+  )
+  const fields = useFollowedDraft<TimeFields>(followed, () => ({
+    date: parts.date,
+    hour: "00",
+    min: "00",
+    sec: "00",
+    paste: "",
+  }))
+  const {
+    date: dateDraft,
+    hour: hourDraft,
+    min: minDraft,
+    sec: secDraft,
+    paste: pasteDraft,
+  } = fields.draft
+  // The stamp that failed to parse; red while the field still shows it.
+  const [invalidPaste, setInvalidPaste] = useState<string | null>(null)
+  const pasteInvalid = invalidPaste !== null && invalidPaste === pasteDraft
 
   function applyEpoch(next: number) {
     if (!Number.isFinite(next)) {
@@ -156,11 +188,18 @@ export function HistoryTimePicker({
     }
   }
 
+  /** Leaving an HH / MM / SS field applies the fields and ends the edit. */
+  function commitHms() {
+    applyHms(dateDraft, hourDraft, minDraft, secDraft)
+    fields.commit()
+  }
+
   function commitPaste() {
     const trimmed = pasteDraft.trim()
     if (!trimmed) {
-      setPasteInvalid(false)
-      setPasteDraft(`${parts.date} ${parts.time}`)
+      setInvalidPaste(null)
+      fields.edit({ ...fields.draft, paste: `${parts.date} ${parts.time}` })
+      fields.commit()
       return
     }
     // Support trailing Z (UTC ISO timestamp) transparently.
@@ -171,18 +210,21 @@ export function HistoryTimePicker({
     if (utcMatch) {
       const parsedUtc = dateTimePartsToEpoch(utcMatch[1], utcMatch[2], 0)
       if (parsedUtc !== null) {
-        setPasteInvalid(false)
+        setInvalidPaste(null)
         applyEpoch(parsedUtc)
+        fields.commit()
         return
       }
     }
     const parsed = parseTimeInput(trimmed, nowS, offsetSeconds)
     if (parsed === null) {
-      setPasteInvalid(true)
+      setInvalidPaste(pasteDraft)
+      fields.commit()
       return
     }
-    setPasteInvalid(false)
+    setInvalidPaste(null)
     applyEpoch(parsed)
+    fields.commit()
   }
 
   const spanLabel = t(
@@ -206,7 +248,16 @@ export function HistoryTimePicker({
         <ChevronLeftIcon className="size-3.5" />
       </button>
 
-      <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Root
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next)
+          // Closed mid-edit, the hidden fields follow the start time again.
+          if (!next && fields.dirty) {
+            fields.cancel()
+          }
+        }}
+      >
         <Popover.Trigger
           data-ui="control"
           data-history-time-trigger
@@ -278,8 +329,9 @@ export function HistoryTimePicker({
                     max={epochToDateTimeParts(nowS, offsetSeconds)?.date}
                     onChange={(ev) => {
                       const v = ev.target.value
-                      setDateDraft(v)
+                      fields.edit({ ...fields.draft, date: v })
                       applyHms(v, hourDraft, minDraft, secDraft)
+                      fields.commit()
                     }}
                     className="h-7 min-w-0 flex-1 rounded-[3px] border border-input bg-background px-2 font-mono text-[11px] text-foreground outline-none focus-visible:border-accent"
                   />
@@ -294,14 +346,13 @@ export function HistoryTimePicker({
                       onFocus={(ev) => ev.currentTarget.select()}
                       onChange={(ev) => {
                         const v = ev.target.value.replace(/\D/g, "").slice(0, 2)
-                        setHourDraft(v)
+                        fields.edit({ ...fields.draft, hour: v })
                         if (v.length === 2) {
                           applyHms(dateDraft, v, minDraft, secDraft)
+                          fields.commit()
                         }
                       }}
-                      onBlur={() =>
-                        applyHms(dateDraft, hourDraft, minDraft, secDraft)
-                      }
+                      onBlur={commitHms}
                       className="w-6 bg-transparent text-center outline-none"
                     />
                     <span className="text-dim">:</span>
@@ -315,14 +366,13 @@ export function HistoryTimePicker({
                       onFocus={(ev) => ev.currentTarget.select()}
                       onChange={(ev) => {
                         const v = ev.target.value.replace(/\D/g, "").slice(0, 2)
-                        setMinDraft(v)
+                        fields.edit({ ...fields.draft, min: v })
                         if (v.length === 2) {
                           applyHms(dateDraft, hourDraft, v, secDraft)
+                          fields.commit()
                         }
                       }}
-                      onBlur={() =>
-                        applyHms(dateDraft, hourDraft, minDraft, secDraft)
-                      }
+                      onBlur={commitHms}
                       className="w-6 bg-transparent text-center outline-none"
                     />
                     <span className="text-dim">:</span>
@@ -336,14 +386,13 @@ export function HistoryTimePicker({
                       onFocus={(ev) => ev.currentTarget.select()}
                       onChange={(ev) => {
                         const v = ev.target.value.replace(/\D/g, "").slice(0, 2)
-                        setSecDraft(v)
+                        fields.edit({ ...fields.draft, sec: v })
                         if (v.length === 2) {
                           applyHms(dateDraft, hourDraft, minDraft, v)
+                          fields.commit()
                         }
                       }}
-                      onBlur={() =>
-                        applyHms(dateDraft, hourDraft, minDraft, secDraft)
-                      }
+                      onBlur={commitHms}
                       className="w-6 bg-transparent text-center outline-none"
                     />
                   </div>
@@ -357,8 +406,8 @@ export function HistoryTimePicker({
                   value={pasteDraft}
                   placeholder={t("history.time_paste_placeholder")}
                   onChange={(ev) => {
-                    setPasteDraft(ev.target.value)
-                    setPasteInvalid(false)
+                    fields.edit({ ...fields.draft, paste: ev.target.value })
+                    setInvalidPaste(null)
                   }}
                   onKeyDown={(ev) => {
                     if (ev.key === "Enter") {

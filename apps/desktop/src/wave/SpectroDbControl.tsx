@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useState } from "react"
+import { memo, useId, useMemo, useState } from "react"
 import { Popover } from "@base-ui/react/popover"
 import {
   ActivityIcon,
@@ -15,6 +15,7 @@ import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import type { RowKind } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
+import { useFollowedDraft } from "@/lib/useFollowedDraft.ts"
 import { useSection } from "@/state/config.ts"
 import { useChannelPrefs, usePrefsActions } from "@/state/prefs.ts"
 import {
@@ -176,11 +177,8 @@ function SpectroWindowEditor({
       : matched === undefined
         ? null
         : String(matched)
-  const [draft, setDraft] = useState(formatted)
-
-  useEffect(() => {
-    setDraft(formatted)
-  }, [formatted])
+  // The typed seconds follow the window size until the user edits them.
+  const text = useFollowedDraft(formatted)
 
   const sampleHint =
     rate && Number.isFinite(rate) && rate > 0
@@ -198,10 +196,11 @@ function SpectroWindowEditor({
   function commitNumber(raw: string) {
     const num = Number(raw)
     if (!Number.isFinite(num) || num <= 0) {
-      setDraft(formatted)
+      text.cancel()
       return
     }
     onChange(normalizeSpectroWindowS(num, effective))
+    text.commit()
   }
 
   return (
@@ -311,10 +310,10 @@ function SpectroWindowEditor({
             min={MIN_SPECTRO_WINDOW_S}
             max={MAX_SPECTRO_WINDOW_S}
             step={0.25}
-            value={draft}
+            value={text.draft}
             onChange={(e) => {
               const raw = e.target.value
-              setDraft(raw)
+              text.edit(raw)
               const num = Number(raw)
               if (
                 raw.trim() !== "" &&
@@ -325,10 +324,10 @@ function SpectroWindowEditor({
                 onChange(normalizeSpectroWindowS(num, effective))
               }
             }}
-            onBlur={() => commitNumber(draft)}
+            onBlur={() => commitNumber(text.draft)}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
-                commitNumber(draft)
+                commitNumber(text.draft)
               }
             }}
             className="h-6 pr-4 pl-1.5 text-right font-mono text-[10px] tabular-nums"
@@ -363,16 +362,10 @@ function SpectroDbSliders({
   const maxId = `${baseId}-max`
   const roundedMin = Math.round(effectiveMin)
   const roundedMax = Math.round(effectiveMax)
-  const [minDraft, setMinDraft] = useState(String(roundedMin))
-  const [maxDraft, setMaxDraft] = useState(String(roundedMax))
-
-  useEffect(() => {
-    setMinDraft(String(roundedMin))
-  }, [roundedMin])
-
-  useEffect(() => {
-    setMaxDraft(String(roundedMax))
-  }, [roundedMax])
+  // Each number field follows its bound until the user types in it; leaving
+  // the field shows the bound again.
+  const minText = useFollowedDraft(String(roundedMin))
+  const maxText = useFollowedDraft(String(roundedMax))
 
   const sliderMin = Math.max(
     SPECTRO_DB_MIN_LIMIT,
@@ -429,10 +422,10 @@ function SpectroDbSliders({
           min={SPECTRO_DB_MIN_LIMIT}
           max={SPECTRO_DB_MAX_LIMIT - 1}
           step={1}
-          value={minDraft}
+          value={minText.draft}
           onChange={(e) => {
             const raw = e.target.value
-            setMinDraft(raw)
+            minText.edit(raw)
             if (raw.trim() === "" || raw.trim() === "-") {
               return
             }
@@ -442,7 +435,7 @@ function SpectroDbSliders({
             }
             emit(next, next >= effectiveMax ? next + 1 : effectiveMax)
           }}
-          onBlur={() => setMinDraft(String(roundedMin))}
+          onBlur={minText.cancel}
           className="h-6 px-1.5 text-right font-mono text-[11px]"
         />
 
@@ -470,10 +463,10 @@ function SpectroDbSliders({
           min={SPECTRO_DB_MIN_LIMIT + 1}
           max={SPECTRO_DB_MAX_LIMIT}
           step={1}
-          value={maxDraft}
+          value={maxText.draft}
           onChange={(e) => {
             const raw = e.target.value
-            setMaxDraft(raw)
+            maxText.edit(raw)
             if (raw.trim() === "" || raw.trim() === "-") {
               return
             }
@@ -483,7 +476,7 @@ function SpectroDbSliders({
             }
             emit(next <= effectiveMin ? next - 1 : effectiveMin, next)
           }}
-          onBlur={() => setMaxDraft(String(roundedMax))}
+          onBlur={maxText.cancel}
           className="h-6 px-1.5 text-right font-mono text-[11px]"
         />
       </div>
