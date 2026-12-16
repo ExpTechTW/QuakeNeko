@@ -7,6 +7,7 @@ import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
+import { magnitudeLabel } from "@/monitor/format.ts"
 import { useSection } from "@/state/config.ts"
 import { usePrefsActions } from "@/state/prefs.ts"
 import { useActions } from "@/state/provider.tsx"
@@ -25,8 +26,8 @@ import {
 import {
   arrivalRows,
   hasStationTerms,
+  modelChoices,
   modelLabel,
-  MODELS,
   staleBanners,
   TABLE_MODEL,
   type Section,
@@ -131,10 +132,14 @@ export function OriginHeroCard({
     const parts = [
       originTime(origin.time, offsetSeconds),
       `${latText(origin.lat)} ${lonText(origin.lon)}`,
-      `Depth ${quantity(origin.depth_km, 1, " km")}`,
-      ...(mag ? [`${mag.mag_type} ${mag.value.toFixed(1)}`] : []),
+      fill(t("eventpanel.depth"), { km: fixed(origin.depth_km, 1) }),
+      ...(mag ? [magnitudeLabel(mag.value, mag.mag_type)] : []),
       `RMS ${quantity(origin.rms, 3, " s")}`,
-      `${origin.n_p}P/${origin.n_s}S (${origin.n_stations} sta)`,
+      fill(t("eventpanel.copy_phases"), {
+        p: String(origin.n_p),
+        s: String(origin.n_s),
+        n: String(origin.n_stations),
+      }),
       qualityLabel,
     ]
     void navigator.clipboard
@@ -334,12 +339,8 @@ function ReferenceBadge({ event, t }: { event: EventView; t: Translate }) {
   if (!reference) {
     return null
   }
-  const magnitude =
-    reference.magnitude === null || !Number.isFinite(reference.magnitude)
-      ? "M—"
-      : `M${reference.magnitude.toFixed(1)}`
   const parts = [
-    magnitude,
+    magnitudeLabel(reference.magnitude, reference.mag_type),
     localStamp(reference.time, offsetSeconds).slice(11),
     reference.place,
   ]
@@ -418,7 +419,7 @@ export function LocateDetailsCard({
         { label: t("inspector.quality"), value: qualityText(origin) },
         {
           label: t("inspector.velocity_model"),
-          value: modelLabel(origin.velocity_model),
+          value: modelLabel(origin.velocity_model, t),
         },
       ]
     : []
@@ -469,7 +470,7 @@ export function LocateDetailsCard({
             <ChoiceMenu
               data="model"
               value={model}
-              choices={MODELS}
+              choices={modelChoices(t)}
               disabled={locked}
               onChange={(value) => void prefs.setLocate({ model: value })}
             />

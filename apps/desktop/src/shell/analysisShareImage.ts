@@ -5,7 +5,7 @@ import type {
 } from "@/engine/client.ts"
 import { localClock, localStamp } from "@/event/format.ts"
 import type { Locale } from "@/i18n/index.ts"
-import { translate } from "@/i18n/index.ts"
+import { fill, translate } from "@/i18n/index.ts"
 
 export const ANALYSIS_SHARE_WIDTH = 2400
 export const ANALYSIS_SHARE_HEIGHT = 1760
@@ -122,16 +122,12 @@ function cwaStyle(label: string): { bg: string; fg: string } {
     case "4":
       return { bg: "#fb923c", fg: "#0f172a" }
     case "5-":
-    case "5弱":
       return { bg: "#f97316", fg: "#ffffff" }
     case "5+":
-    case "5強":
       return { bg: "#ef4444", fg: "#ffffff" }
     case "6-":
-    case "6弱":
       return { bg: "#dc2626", fg: "#ffffff" }
     case "6+":
-    case "6強":
       return { bg: "#991b1b", fg: "#ffffff" }
     case "7":
       return { bg: "#a855f7", fg: "#ffffff" }
@@ -153,16 +149,12 @@ function jmaStyle(label: string): { bg: string; fg: string } {
     case "4":
       return { bg: "#facc15", fg: "#0f172a" }
     case "5-":
-    case "5弱":
       return { bg: "#fb923c", fg: "#0f172a" }
     case "5+":
-    case "5強":
       return { bg: "#f97316", fg: "#ffffff" }
     case "6-":
-    case "6弱":
       return { bg: "#ef4444", fg: "#ffffff" }
     case "6+":
-    case "6強":
       return { bg: "#b91c1c", fg: "#ffffff" }
     case "7":
       return { bg: "#9333ea", fg: "#ffffff" }
@@ -440,7 +432,7 @@ export function renderAnalysisSharePng(opts: {
   ctx.fillStyle = pal.muted
   ctx.font = `500 15px ${MONO}`
   ctx.fillText(
-    `${a.sample_rate.toFixed(0)} Hz  ·  ${a.duration_s.toFixed(1)} s  ·  ${a.sample_count.toLocaleString()} samples`,
+    `${a.sample_rate.toFixed(0)} Hz  ·  ${a.duration_s.toFixed(1)} s  ·  ${fill(t("analysis.sample_count"), { n: a.sample_count.toLocaleString() })}`,
     pad + fullW - 20,
     hdrY + 55
   )
@@ -472,8 +464,12 @@ export function renderAnalysisSharePng(opts: {
       title: t("analysis.scale_lpgm"),
       badge: String(a.lpgm.class_level),
       style: lpgmStyle(a.lpgm.class_level),
-      primary: `${t("analysis.lpgm_class_prefix")} ${a.lpgm.class_level}`,
-      sub: `max Sva ${fmtNum(a.lpgm.max_sva_cm_s, 1)} cm/s`,
+      primary: fill(t("analysis.lpgm_class"), {
+        n: String(a.lpgm.class_level),
+      }),
+      sub: fill(t("analysis.peak_value"), {
+        value: `Sva ${fmtNum(a.lpgm.max_sva_cm_s, 1)} cm/s`,
+      }),
     },
     {
       title: t("analysis.scale_csis"),
@@ -549,6 +545,7 @@ export function renderAnalysisSharePng(opts: {
   let ly = bodyY
 
   drawTriaxialPanel(ctx, {
+    t,
     x: leftX,
     y: ly,
     w: leftW,
@@ -568,6 +565,7 @@ export function renderAnalysisSharePng(opts: {
   ly += triH + leftGap
 
   drawTriaxialPanel(ctx, {
+    t,
     x: leftX,
     y: ly,
     w: leftW,
@@ -587,6 +585,7 @@ export function renderAnalysisSharePng(opts: {
   ly += triH + leftGap
 
   drawTriaxialPanel(ctx, {
+    t,
     x: leftX,
     y: ly,
     w: leftW,
@@ -673,7 +672,7 @@ export function renderAnalysisSharePng(opts: {
     w: rightW,
     h: specH,
     title: `${t("analysis.fourier_title")} (0.4 Hz Parzen)`,
-    xLabel: "Frequency (Hz)",
+    xLabel: t("axis.frequency_hz"),
     yLabel: "gal·s",
     xs: a.fourier.freq_hz,
     series: [
@@ -693,7 +692,7 @@ export function renderAnalysisSharePng(opts: {
     w: rightW,
     h: specH,
     title: `${t("analysis.sv_title")} (h = 5%)`,
-    xLabel: "Period (s)",
+    xLabel: t("axis.period_s"),
     yLabel: "Sv (cm/s)",
     xs: a.response_spectra.periods_s,
     series: [
@@ -701,7 +700,7 @@ export function renderAnalysisSharePng(opts: {
       { label: "EW", color: pal.ew, ys: a.response_spectra.sv_ew, width: 1.6 },
       { label: "UD", color: pal.ud, ys: a.response_spectra.sv_ud, width: 1.6 },
       {
-        label: "Horizon",
+        label: t("analysis.horizontal"),
         color: pal.horizon,
         ys: a.response_spectra.sv_h,
         width: 2.6,
@@ -719,7 +718,7 @@ export function renderAnalysisSharePng(opts: {
     w: rightW,
     h: specH,
     title: `${t("analysis.sa_title")} (h = 5%)`,
-    xLabel: "Period (s)",
+    xLabel: t("axis.period_s"),
     yLabel: "Sa (gal)",
     xs: a.response_spectra.periods_s,
     series: [
@@ -742,7 +741,7 @@ export function renderAnalysisSharePng(opts: {
         width: 1.6,
       },
       {
-        label: "Horizon",
+        label: t("analysis.horizontal"),
         color: pal.horizon,
         ys: a.response_spectra.sa_h_gal,
         width: 2.6,
@@ -770,7 +769,7 @@ export function renderAnalysisSharePng(opts: {
     h: miniH,
     title: t("analysis.hvsr_title"),
     subtitle: hvsrTag,
-    xLabel: "Freq (Hz)",
+    xLabel: t("axis.frequency_hz"),
     yLabel: "H/V",
     xs: a.fourier.freq_hz,
     series: [{ label: "H/V", color: pal.accent, ys: a.fourier.hvsr, width: 2.2 }],
@@ -799,6 +798,7 @@ export function renderAnalysisSharePng(opts: {
   // LPGM Spectrum
   const lpgmH = 186
   drawLpgmPanel(ctx, {
+    t,
     x: rightX,
     y: ry,
     w: rightW,
@@ -838,16 +838,19 @@ export function renderAnalysisSharePng(opts: {
     .map((c) => {
       const epStr =
         c.epoch_start !== null
-          ? ` [${localStamp(c.epoch_start, 0).slice(0, 10)}~${c.epoch_end !== null ? localStamp(c.epoch_end, 0).slice(0, 10) : "now"}]`
+          ? ` [${localStamp(c.epoch_start, 0).slice(0, 10)}~${c.epoch_end !== null ? localStamp(c.epoch_end, 0).slice(0, 10) : t("cd.resp_open_end")}]`
           : ""
       return `${c.axis}: ${c.nslc} (${c.format}${c.source_file ? ` · ${c.source_file}` : ""}${epStr})`
     })
   const firstComp = report.components.find((c) => c.status !== "absent")
   const deconvMeta = firstComp
-    ? `  |  Pre-filt [${firstComp.pre_filt.map((f) => fmtNum(f, 2)).join(", ")}] Hz · WL ${firstComp.water_level_db.toFixed(0)} dB`
+    ? `  |  ${fill(t("analysis.deconv_params"), {
+        pre_filt: firstComp.pre_filt.map((f) => fmtNum(f, 2)).join(", "),
+        water_level: firstComp.water_level_db.toFixed(0),
+      })}`
     : ""
 
-  const watermark = "QuakeNeko Ground-Motion & Intensity Report"
+  const watermark = t("analysis.share_watermark")
   ctx.font = `600 14px ${SANS}`
   const watermarkW = ctx.measureText(watermark).width
 
@@ -882,6 +885,7 @@ export function renderAnalysisSharePng(opts: {
 function drawTriaxialPanel(
   ctx: CanvasRenderingContext2D,
   opts: {
+    t: (key: string) => string
     x: number
     y: number
     w: number
@@ -900,6 +904,7 @@ function drawTriaxialPanel(
   }
 ) {
   const {
+    t,
     x,
     y,
     w,
@@ -1038,7 +1043,11 @@ function drawTriaxialPanel(
     ctx.textAlign = "right"
     ctx.fillStyle = pal.muted
     ctx.font = `500 11px ${MONO}`
-    ctx.fillText(`max ${fmtNum(rowPeak, 2)}`, x + leftPad + plotW - 8, ry + 13)
+    ctx.fillText(
+      fill(t("analysis.peak_value"), { value: fmtNum(rowPeak, 2) }),
+      x + leftPad + plotW - 8,
+      ry + 13
+    )
   })
 }
 
@@ -1549,6 +1558,7 @@ function drawHusidPanel(
 function drawLpgmPanel(
   ctx: CanvasRenderingContext2D,
   opts: {
+    t: (key: string) => string
     x: number
     y: number
     w: number
@@ -1564,6 +1574,7 @@ function drawLpgmPanel(
   }
 ) {
   const {
+    t,
     x,
     y,
     w,
@@ -1598,7 +1609,7 @@ function drawLpgmPanel(
   ctx.fillStyle = pal.accent
   ctx.font = `600 12px ${MONO}`
   ctx.fillText(
-    `Class ${classLevel}  ·  max Sva ${fmtNum(maxSva, 1)} cm/s`,
+    `${fill(t("analysis.lpgm_class"), { n: String(classLevel) })}  ·  ${fill(t("analysis.peak_value"), { value: `Sva ${fmtNum(maxSva, 1)} cm/s` })}`,
     x + w - 14,
     y + 16
   )
@@ -1632,7 +1643,11 @@ function drawLpgmPanel(
       ctx.font = `600 10px ${MONO}`
       ctx.textAlign = "right"
       ctx.textBaseline = "top"
-      ctx.fillText(`Class ${b.label}`, px0 + plotW - 6, yTop + 3)
+      ctx.fillText(
+        fill(t("analysis.lpgm_class"), { n: b.label }),
+        px0 + plotW - 6,
+        yTop + 3
+      )
     }
   }
 
@@ -1771,7 +1786,7 @@ function drawSummaryTablePanel(
       ],
     },
     {
-      label: "Dominant f (Hz)",
+      label: `${t("analysis.dominant_freq")} (Hz)`,
       vals: [
         fmtNum(a.engineering.dominant_freq_hz.ns, 2),
         fmtNum(a.engineering.dominant_freq_hz.ew, 2),
@@ -1821,15 +1836,15 @@ function drawSummaryTablePanel(
   ctx.fillText(t("analysis.eng_table_title"), rx, y + 18)
 
   const metrics: [string, string][] = [
-    ["Arias Ia", `${fmtNum(a.engineering.arias_total_m_s, 4)} m/s`],
+    [t("analysis.arias_intensity"), `${fmtNum(a.engineering.arias_total_m_s, 4)} m/s`],
     ["CAV", `${fmtNum(a.engineering.cav_cm_s, 1)} cm/s (${fmtNum(a.engineering.cav_g_s, 3)} g·s)`],
-    ["RMS Acc", `${fmtNum(a.engineering.rms_acc_gal, 2)} gal`],
+    [t("analysis.rms_acc"), `${fmtNum(a.engineering.rms_acc_gal, 2)} gal`],
     [
       "D5-95 / D5-75",
       `${fmtNum(a.engineering.d_5_95_s, 1)} s / ${fmtNum(a.engineering.d_5_75_s, 1)} s`,
     ],
     [
-      "Bracketed",
+      t("analysis.bracketed_duration"),
       `≥5gal ${fmtNum(a.engineering.bracketed_5gal_s, 1)}s · ≥0.05g ${fmtNum(a.engineering.bracketed_005g_s, 1)}s`,
     ],
     [

@@ -7,9 +7,14 @@ import type {
   Station,
   WorkspaceEvent,
 } from "@/engine/client.ts"
-import { fixed, localStamp, magnitudeText } from "@/event/format.ts"
+import { fixed, localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
-import { magnitudeBadge, placeText, statusChip } from "@/monitor/format.ts"
+import {
+  magnitudeBadge,
+  magnitudeLabel,
+  placeText,
+  statusChip,
+} from "@/monitor/format.ts"
 import { useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
 import { stationTip } from "./overlay.ts"
@@ -187,7 +192,7 @@ export function MapTip({
         <>
           <span>
             <span className="font-mono">
-              {magnitudeText(hoverQuake.magnitude)} ·{" "}
+              {magnitudeLabel(hoverQuake.magnitude, hoverQuake.mag_type)} ·{" "}
               {localStamp(hoverQuake.time, offsetSeconds)}
             </span>
           </span>

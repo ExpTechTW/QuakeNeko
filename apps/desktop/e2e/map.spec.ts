@@ -716,7 +716,7 @@ test("a catalogue circle loads the earthquake at once, never asking, even with u
   const a = await quakePoint(page, "quake-a")
   await hoverMap(page, a)
   const tip = page.locator("[data-map-tip=catalog]")
-  await expect(tip).toContainText("M4.6")
+  await expect(tip).toContainText("mb 4.6")
   await expect(tip).toContainText("Off Hualien, Taiwan")
   await expect(tip).toContainText("點一下載入這個地震")
 

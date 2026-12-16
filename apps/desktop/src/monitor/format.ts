@@ -86,9 +86,10 @@ export function windowText(
 }
 
 /**
- * The one way the monitor wall writes a magnitude: type, a space, one
- * decimal (`ML 3.4`, `Mw 3.0`). A blank type is `M`; a value that rounds to
- * zero is `0.0`, never `-0.0`. An em dash when there is no finite value.
+ * The one way the page writes a magnitude (monitor wall, event lists,
+ * catalogue rows, map tips, event cards): type, a space, one decimal
+ * (`ML 3.4`, `Mw 3.0`, `mb 4.2`). A blank type is `M`; a value that rounds
+ * to zero is `0.0`, never `-0.0`. An em dash when there is no finite value.
  */
 export function magnitudeLabel(
   value: number | null | undefined,

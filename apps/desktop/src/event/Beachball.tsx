@@ -106,12 +106,15 @@ export function Beachball({
   plane2,
   size = 54,
   className,
+  label,
 }: {
   mt: readonly number[]
   plane1: FocalPlaneView
   plane2: FocalPlaneView
   size?: number
   className?: string
+  /** The accessible name, `eventpanel.beachball_label` with plane 1. */
+  label: string
 }) {
   const clipId = useId()
   const { fillPath, p1Path, p2Path } = useMemo(
@@ -129,7 +132,7 @@ export function Beachball({
       height={size}
       viewBox="-1.08 -1.08 2.16 2.16"
       role="img"
-      aria-label={`Focal mechanism NP1 ${Math.round(plane1.strike)}/${Math.round(plane1.dip)}/${Math.round(plane1.rake)}`}
+      aria-label={label}
       data-cmt-beachball
       className={className}
     >

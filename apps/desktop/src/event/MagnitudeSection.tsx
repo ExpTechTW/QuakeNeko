@@ -292,6 +292,11 @@ export function FocalMechanismCard({
             plane2={cmt.plane2}
             size={56}
             className="shrink-0"
+            label={fill(t("eventpanel.beachball_label"), {
+              strike: String(Math.round(cmt.plane1.strike)),
+              dip: String(Math.round(cmt.plane1.dip)),
+              rake: String(Math.round(cmt.plane1.rake)),
+            })}
           />
           <div className="min-w-0 flex-1 font-mono text-[11px] leading-tight tabular-nums">
             <div className="flex items-center justify-between gap-1">

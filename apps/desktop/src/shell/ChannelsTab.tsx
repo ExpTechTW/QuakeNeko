@@ -332,7 +332,10 @@ export const ChannelsTab = memo(function ChannelsTab() {
   // `正常：正常（就緒）`, `注意：缺少響應`: the level and the wave rows' state.
   const healthTip = (item: StationHealth | undefined) =>
     item
-      ? `${t(`live.health.${item.level}`)}：${t(`wave.status_${item.status}`)}`
+      ? fill(t("wave.status_line"), {
+          status: t(`live.health.${item.level}`),
+          detail: t(`wave.status_${item.status}`),
+        })
       : ""
 
   function toggleSource(id: string) {

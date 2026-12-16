@@ -23,18 +23,6 @@ export function preferredMagnitude(
   return finite[0] ?? null
 }
 
-/** `M3.4` or `ML3.4` when a type starting with `M` is given, or an em dash. */
-export function magnitudeText(
-  value: number | null,
-  type: string | null = null
-): string {
-  if (value === null || !Number.isFinite(value)) {
-    return DASH
-  }
-  const prefix = type && type.toUpperCase().startsWith("M") ? type : "M"
-  return `${prefix}${value.toFixed(1)}`
-}
-
 /** Fixed-point, or an em dash when the number was not determined. */
 export function fixed(value: number | null, digits: number): string {
   if (value === null || !Number.isFinite(value)) {

@@ -293,8 +293,11 @@ export interface MagnitudeDiagnosticView {
   min_stations: number
 }
 
+/** A channel's QC failure; each has its label `qc.reason_<reason>`. */
+export type QcReason = "dead_channel" | "clipped" | "baseline_drift"
+
 export interface QcMetrics {
-  issue: "dead_channel" | "clipped" | "baseline_drift" | null
+  issue: QcReason | null
   sample_count: number
   finite_count: number
   sample_rate: number
@@ -316,8 +319,11 @@ export interface QcMetrics {
   drift_10s_ratio: number | null
 }
 
+/** Where a channel's samples came from; each has its label `cd.mode_<mode>`. */
+export type ChannelSourceMode = "live" | "file" | "history"
+
 export interface ChannelSourceInfo {
-  mode: "live" | "file" | "history" | string
+  mode: ChannelSourceMode | string
   name: string
   protocol: string
   endpoint: string
@@ -336,8 +342,15 @@ export interface ChannelBufferInfo {
   inspect_t1: number | null
 }
 
+/** How a channel's response was found; each has its label `cd.resp_<status>`. */
+export type ResponseMatchStatus =
+  | "matched_db"
+  | "matched_metadata"
+  | "out_of_range"
+  | "missing"
+
 export interface ChannelResponseDetails {
-  status: "matched_db" | "matched_metadata" | "out_of_range" | "missing" | string
+  status: ResponseMatchStatus | string
   format: string
   source_file: string
   sensitivity: number | null
@@ -393,7 +406,7 @@ export interface ChannelDetailsReport {
   sibling_channels: string[]
   source: ChannelSourceInfo
   buffer: ChannelBufferInfo
-  qc_status: "pass" | "dead_channel" | "clipped" | "baseline_drift" | "no_data" | string
+  qc_status: "pass" | QcReason | "no_data" | string
   station_qc_issue: string | null
   qc: QcMetrics | null
   response: ChannelResponseDetails
@@ -447,9 +460,21 @@ export interface CmtView {
   fits?: CmtFitView[]
 }
 
+/**
+ * The stages of an event job (`EventSession::set_progress` in qn-engine);
+ * each has its label `job.<stage>`.
+ */
+export type JobStage =
+  | "loading"
+  | "model"
+  | "picking"
+  | "associating"
+  | "locating"
+  | "magnitudes"
+
 /** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
 export interface ProgressView {
-  stage: string
+  stage: JobStage | string
   done: number
   total: number
   /**

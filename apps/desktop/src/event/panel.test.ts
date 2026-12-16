@@ -16,6 +16,8 @@ import {
   isManual,
   magnitudeSummary,
   messagePlace,
+  modelChoices,
+  modelLabel,
   nextPolarity,
   nextWeight,
   originSummary,
@@ -553,6 +555,19 @@ describe("auto-pick command", () => {
       )
     ).toEqual({ reason: { key: "event.autopick_no_clock", args: {} } })
   })
+})
+
+it("names the velocity models through their locale keys", () => {
+  const named = (key: string) => `<${key}>`
+  expect(modelChoices(named)).toEqual([
+    { value: "taiwan_h14_1d", label: "<event.model_taiwan_h14_1d>" },
+    { value: "taiwan_1d", label: "<event.model_taiwan_1d>" },
+    { value: "swarm_default", label: "<event.model_swarm_default>" },
+    { value: "tw_ps_h14", label: "<event.model_tw_ps_h14>" },
+  ])
+  expect(modelLabel("tw_ps_h14", named)).toBe("<event.model_tw_ps_h14>")
+  // A model the page does not know keeps its id.
+  expect(modelLabel("iasp91", named)).toBe("iasp91")
 })
 
 it("offers station terms only for models that have them", () => {

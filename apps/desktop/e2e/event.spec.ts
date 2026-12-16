@@ -527,7 +527,7 @@ test("the reference block shows the catalogue earthquake in the display zone", a
   await pushEvent(page, event({ ...located, reference: reference({ time }) }))
   const block = panel(page).locator("[data-origin-hero] [data-reference]")
   await expect(block).toHaveText(
-    `目錄參考 M4.6 · ${clock(time).slice(0, 8)} · 13 km SSE of Hualien City, Taiwan · 深 14 km`
+    `目錄參考 mb 4.6 · ${clock(time).slice(0, 8)} · 13 km SSE of Hualien City, Taiwan · 深 14 km`
   )
   await pushEvent(
     page,
@@ -542,7 +542,7 @@ test("the reference block shows the catalogue earthquake in the display zone", a
     })
   )
   await expect(block).toHaveText(
-    `目錄參考 M— · ${clock(time).slice(0, 8)} · Taiwan`
+    `目錄參考 — · ${clock(time).slice(0, 8)} · Taiwan`
   )
 })
 
@@ -802,7 +802,7 @@ test("locating follows the model and station terms, shows terms for models that 
       .poll(() => lastLocate(page), { timeout: 10_000 })
       .toEqual({ type: "locate", model: value, station_terms: stationTerms })
   }
-  await expect(model).toHaveText("Taiwan H14 1-D")
+  await expect(model).toHaveText("台灣 H14 1-D")
   await expect(terms).toBeChecked()
   await expect(tables).toHaveCount(0)
   await terms.uncheck()

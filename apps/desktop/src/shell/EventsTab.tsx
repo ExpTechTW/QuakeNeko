@@ -25,12 +25,13 @@ import type {
   CatalogView,
   SavedEvent,
 } from "@/engine/client.ts"
-import { fixed, localStamp, magnitudeText } from "@/event/format.ts"
+import { fixed, localStamp } from "@/event/format.ts"
 import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   depthText,
   magnitudeBadge,
+  magnitudeLabel,
   monitorActive,
   monitorStateKey,
   monitorTone,
@@ -953,8 +954,8 @@ function CatalogRow({
         <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
       ) : null}
       <span className="flex min-w-0 items-center gap-1.5">
-        <span className="inline-flex h-4 w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised font-mono">
-          {magnitudeText(item.magnitude)}
+        <span className="inline-flex h-4 min-w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono">
+          {magnitudeLabel(item.magnitude, item.mag_type)}
         </span>
         <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
           {localStamp(item.time, offsetSeconds).slice(5)}
@@ -1149,8 +1150,8 @@ function SavedRow({
         <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
       ) : null}
       <span className="flex min-w-0 items-center gap-1.5">
-        <span className="inline-flex h-4 w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised font-mono">
-          {magnitudeText(item.magnitude, item.mag_type)}
+        <span className="inline-flex h-4 min-w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono">
+          {magnitudeLabel(item.magnitude, item.mag_type)}
         </span>
         <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
           {localStamp(item.time, offsetSeconds).slice(5)}

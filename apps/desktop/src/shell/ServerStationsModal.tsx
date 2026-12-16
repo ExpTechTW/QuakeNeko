@@ -452,7 +452,9 @@ function ServerStationsMap({
                 {hovered.key}
               </span>
               <span className="font-mono text-[10px] text-muted-foreground">
-                {hovered.channels} ch
+                {fill(t("sources.browser_channel_count"), {
+                  n: String(hovered.channels),
+                })}
               </span>
               {hovered.selected ? (
                 <span className="rounded-[2px] bg-amber-500/20 px-1 text-[10px] text-amber-400">

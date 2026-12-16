@@ -931,7 +931,7 @@ test("事件清單: number, time, magnitude, depth, quality, picks and chips per
   expect(await cells("e1")).toEqual([
     "#1",
     "08:00:28",
-    "M4.6",
+    "ML 4.6",
     "14 km",
     "B",
     "3/2",
@@ -939,7 +939,7 @@ test("事件清單: number, time, magnitude, depth, quality, picks and chips per
   expect(await cells("e2")).toEqual([
     "#2",
     "08:00:50",
-    "M3.1",
+    "ML 3.1",
     "8 km",
     "C",
     "2/2",

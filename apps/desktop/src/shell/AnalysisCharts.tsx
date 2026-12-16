@@ -893,11 +893,14 @@ export function LpgmSpectrumCanvas({
   periods,
   sva,
   dark,
+  classLabel,
 }: {
   title: string
   periods: number[]
   sva: number[]
   dark: boolean
+  /** The label of LPGM class `level` (1–4) on its band. */
+  classLabel: (level: number) => string
 }) {
   const ref = useRef<HTMLCanvasElement | null>(null)
   useRedraw(ref, () => {
@@ -933,10 +936,10 @@ export function LpgmSpectrumCanvas({
     const yOf = (v: number) => padT + plotH - (Math.min(v, ymax) / ymax) * plotH
 
     const lpgmTiers = [
-      { lo: 5, hi: 15, label: "階級1", col: "rgba(96,165,250,0.12)" },
-      { lo: 15, hi: 50, label: "階級2", col: "rgba(250,204,21,0.16)" },
-      { lo: 50, hi: 100, label: "階級3", col: "rgba(249,115,22,0.18)" },
-      { lo: 100, hi: 1e6, label: "階級4", col: "rgba(239,68,68,0.22)" },
+      { lo: 5, hi: 15, level: 1, col: "rgba(96,165,250,0.12)" },
+      { lo: 15, hi: 50, level: 2, col: "rgba(250,204,21,0.16)" },
+      { lo: 50, hi: 100, level: 3, col: "rgba(249,115,22,0.18)" },
+      { lo: 100, hi: 1e6, level: 4, col: "rgba(239,68,68,0.22)" },
     ]
     for (const tier of lpgmTiers) {
       const lo = Math.min(tier.lo, ymax)
@@ -951,7 +954,11 @@ export function LpgmSpectrumCanvas({
         ctx.font = "9.5px system-ui, sans-serif"
         ctx.textAlign = "left"
         ctx.textBaseline = "middle"
-        ctx.fillText(tier.label, padL + plotW + 4, (yOf(lo) + yOf(hi)) * 0.5)
+        ctx.fillText(
+          classLabel(tier.level),
+          padL + plotW + 4,
+          (yOf(lo) + yOf(hi)) * 0.5
+        )
       }
     }
 

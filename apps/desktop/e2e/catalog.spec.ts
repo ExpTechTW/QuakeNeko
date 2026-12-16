@@ -195,7 +195,7 @@ test("catalogue rows, refresh, failure with retry, and the empty list", async ({
     )
   expect(ids).toEqual(["early", "late"])
   const early = page.locator("[data-catalog=early]")
-  await expect(early).toContainText("M4.2")
+  await expect(early).toContainText("mb 4.2")
   await expect(early).toContainText("02-29 08:00:00")
   await expect(early).toContainText("12.5 km")
   await expect(early).toContainText("Hualien, Taiwan")
@@ -282,7 +282,7 @@ test("a click loads the catalogue earthquake at once when the event is clean", a
   await pushEvent(page, located(false))
   await showEventDetails(page)
   await expect(page.locator("[data-reference=early]")).toContainText(
-    "Catalogue reference M4.2"
+    "Catalogue reference mb 4.2"
   )
 })
 
@@ -379,7 +379,7 @@ test("saved events list the event folder and open on click", async ({
   const name = "20240229T000001Z_early.json"
   const row = page.locator(`[data-saved='${name}']`)
   await expect(row).toBeVisible()
-  await expect(row).toContainText("ML4.6")
+  await expect(row).toContainText("ML 4.6")
   await expect(row).toContainText("02-29 08:00:01")
   await expect(row).toContainText("2 picks")
   await expect(row).toContainText("Hualien, Taiwan")

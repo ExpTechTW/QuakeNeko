@@ -108,7 +108,7 @@ describe("eventListRows", () => {
     })
     expect(row).toMatchObject({
       time: 1_700_000_000,
-      magnitude: "M4.6",
+      magnitude: "ML 4.6",
       magnitudeTitle: "ML 4.62",
       depth: "14 km",
       quality: "B",

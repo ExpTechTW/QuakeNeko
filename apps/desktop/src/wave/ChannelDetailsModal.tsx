@@ -87,7 +87,7 @@ function formatPlainSummary(
     `${t("cd.coords")}: ${r.lat !== null && r.lon !== null ? `${r.lat.toFixed(4)}°, ${r.lon.toFixed(4)}°` : "—"} | ${t("cd.elev")}: ${r.elev_m !== null ? `${r.elev_m.toFixed(1)} m` : "—"}`,
     `${t("cd.sample_rate")}: ${r.sample_rate !== null ? `${r.sample_rate} Hz` : "—"} | ${t("cd.orientation")}: Az ${fixed(r.azimuth, 1)}° / Dip ${fixed(r.dip, 1)}°`,
     `${t("cd.source")}: [${r.source.mode}] ${r.source.name}${r.source.endpoint ? ` (${r.source.endpoint})` : ""}`,
-    `${t("cd.buffer_span")}: ${fmtEpoch(r.buffer.start, offsetSeconds)} ~ ${fmtEpoch(r.buffer.end, offsetSeconds)} (${fmtDuration(r.buffer.duration_s)}, ${r.buffer.samples} samples, ${r.buffer.gaps} gaps)`,
+    `${t("cd.buffer_span")}: ${fmtEpoch(r.buffer.start, offsetSeconds)} ~ ${fmtEpoch(r.buffer.end, offsetSeconds)} (${fmtDuration(r.buffer.duration_s)}, ${fill(t("cd.samples_gaps_fmt"), { samples: String(r.buffer.samples), segments: String(r.buffer.segments), gaps: String(r.buffer.gaps) })})`,
     `${t("cd.qc_status")}: ${r.qc_status}${r.station_qc_issue ? ` (station: ${r.station_qc_issue})` : ""}`,
   ]
   if (r.qc) {

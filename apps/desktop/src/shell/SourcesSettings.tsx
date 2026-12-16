@@ -262,7 +262,7 @@ export function SourcesSettingsSection() {
               data-ui="control"
               data-source-name
               value={editing.name}
-              placeholder="GEOFON / Local SeedLink"
+              placeholder={t("sources.name_placeholder")}
               className="h-7 text-[12px]"
               onChange={(e) =>
                 setEditing({ ...editing, name: e.target.value })

@@ -7,6 +7,7 @@ import {
 } from "react"
 
 import type { RowKind } from "@/engine/client.ts"
+import { fill } from "@/i18n/index.ts"
 import { useEngine, useLocale } from "@/state/provider.tsx"
 import type { SelectMode } from "@/state/workspace.ts"
 import { Spinner } from "@/components/ui/spinner.tsx"
@@ -125,7 +126,10 @@ export const RowLabel = memo(function RowLabel({
     [actions, nslc]
   )
   const qcTip = qcReason
-    ? `${t("wave.status_anomaly")}：${t(`qc.reason_${qcReason}`)}`
+    ? fill(t("wave.status_line"), {
+        status: t("wave.status_anomaly"),
+        detail: t(`qc.reason_${qcReason}`),
+      })
     : null
   const draggable = rowCount > 1
   return (

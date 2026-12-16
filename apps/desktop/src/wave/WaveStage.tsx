@@ -1254,24 +1254,36 @@ export function WaveStage({
                     })
                   const formatIssueTip = (st: ChannelHealthStatus): string => {
                     if (st === "anomaly" && statusEval.qcReason) {
-                      return `${t("wave.status_anomaly")}（${t(`qc.reason_${statusEval.qcReason}`)}）`
+                      return fill(t("wave.status_note"), {
+                        status: t("wave.status_anomaly"),
+                        note: t(`qc.reason_${statusEval.qcReason}`),
+                      })
                     }
                     if (st === "incomplete_data") {
                       return statusEval.hasGaps
-                        ? `${t("wave.status_incomplete_data")}（${t("wave.status_sub_gaps")}）`
+                        ? fill(t("wave.status_note"), {
+                            status: t("wave.status_incomplete_data"),
+                            note: t("wave.status_sub_gaps"),
+                          })
                         : t("wave.status_incomplete_data")
                     }
                     if (
                       st === "low_sample_rate" &&
                       statusEval.lowSampleRateHz !== null
                     ) {
-                      return `${t("wave.status_low_sample_rate")}（${rateText(statusEval.lowSampleRateHz)} Hz）`
+                      return fill(t("wave.status_note"), {
+                        status: t("wave.status_low_sample_rate"),
+                        note: `${rateText(statusEval.lowSampleRateHz)} Hz`,
+                      })
                     }
                     return t(`wave.status_${st}`)
                   }
                   const indicatorTip =
                     statusEval.issues.length === 0
-                      ? `${t("wave.status_ready")}：${t("wave.status_desc_ready")}`
+                      ? fill(t("wave.status_line"), {
+                          status: t("wave.status_ready"),
+                          detail: t("wave.status_desc_ready"),
+                        })
                       : statusEval.issues.map(formatIssueTip).join("\n")
                   return (
                     <RowLabel

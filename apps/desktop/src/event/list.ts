@@ -1,4 +1,5 @@
 import type { EventView, WorkspaceEvent } from "@/engine/client.ts"
+import { magnitudeLabel } from "@/monitor/format.ts"
 import { componentLetter, fixed, stationCode } from "./format.ts"
 
 /**
@@ -114,7 +115,7 @@ export function eventListRows(
         time: item.time,
         lat: item.lat !== null && Number.isFinite(item.lat) ? item.lat : null,
         lon: item.lon !== null && Number.isFinite(item.lon) ? item.lon : null,
-        magnitude: value === null ? DASH : `M${value.toFixed(1)}`,
+        magnitude: magnitudeLabel(value, magnitude?.type),
         magnitudeTitle:
           value === null || magnitude === null
             ? null

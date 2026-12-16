@@ -523,8 +523,8 @@ export function AnalysisWindow({
                 <div className="rounded-[4px] border border-border bg-panel p-2.5">
                   <LogSpectrumCanvas
                     title={t("analysis.fourier_title")}
-                    subtitle="0.4 Hz Parzen smoothing"
-                    xLabel="Frequency (Hz)"
+                    subtitle={t("analysis.parzen_smoothing")}
+                    xLabel={t("axis.frequency_hz")}
                     yLabel="cm/s (gal·s)"
                     xValues={a.fourier.freq_hz}
                     xMin={0.1}
@@ -578,7 +578,7 @@ export function AnalysisWindow({
                         : t("analysis.sa_title")
                     }
                     subtitle="h = 5%"
-                    xLabel="Period (sec)"
+                    xLabel={t("axis.period_s")}
                     yLabel={rsMode === "sv" ? "cm/sec" : "gal"}
                     xValues={a.response_spectra.periods_s}
                     xMin={0.05}
@@ -602,7 +602,7 @@ export function AnalysisWindow({
                               color: "#3b82f6",
                             },
                             {
-                              label: "Horizon",
+                              label: t("analysis.horizontal"),
                               values: a.response_spectra.sv_h,
                               color: dark ? "#f8fafc" : "#0f172a",
                               width: 2,
@@ -625,7 +625,7 @@ export function AnalysisWindow({
                               color: "#3b82f6",
                             },
                             {
-                              label: "Horizon",
+                              label: t("analysis.horizontal"),
                               values: a.response_spectra.sa_h_gal,
                               color: dark ? "#f8fafc" : "#0f172a",
                               width: 2,
@@ -672,6 +672,9 @@ export function AnalysisWindow({
                         periods={a.lpgm.periods_s}
                         sva={a.lpgm.sva_cm_s}
                         dark={dark}
+                        classLabel={(level) =>
+                          fill(t("analysis.lpgm_class"), { n: String(level) })
+                        }
                       />
                       <div className="mt-2 grid grid-cols-7 gap-1 text-center font-mono text-[10px]">
                         {a.lpgm.sva_by_band.map((sva, idx) => {
@@ -711,7 +714,7 @@ export function AnalysisWindow({
                           ? `f₀ = ${a.engineering.hvsr_f0_hz.toFixed(2)} Hz (A₀ = ${(a.engineering.hvsr_a0 ?? 0).toFixed(2)})`
                           : t("analysis.hvsr_need_3comp")
                       }
-                      xLabel="Frequency (Hz)"
+                      xLabel={t("axis.frequency_hz")}
                       yLabel="H / V"
                       xValues={a.fourier.freq_hz}
                       xMin={0.1}
@@ -838,7 +841,7 @@ export function AnalysisWindow({
                   </h3>
                   <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px]">
                     <Kv
-                      k="Arias Intensity (Iₐ)"
+                      k={t("analysis.arias_intensity")}
                       v={`${fmtNum(a.engineering.arias_total_m_s, 4)} m/s`}
                     />
                     <Kv
@@ -850,19 +853,19 @@ export function AnalysisWindow({
                       v={`${a.engineering.d_5_95_s.toFixed(2)} s / ${a.engineering.d_5_75_s.toFixed(2)} s`}
                     />
                     <Kv
-                      k="RMS Acc (D₅₋₉₅)"
+                      k={t("analysis.rms_acc")}
                       v={`${fmtNum(a.engineering.rms_acc_gal, 2)} gal`}
                     />
                     <Kv
-                      k="Bracketed ≥ 5 gal"
+                      k={`${t("analysis.bracketed_duration")} ≥ 5 gal`}
                       v={`${a.engineering.bracketed_5gal_s.toFixed(2)} s`}
                     />
                     <Kv
-                      k="Bracketed ≥ 0.05g"
+                      k={`${t("analysis.bracketed_duration")} ≥ 0.05g`}
                       v={`${a.engineering.bracketed_005g_s.toFixed(2)} s`}
                     />
                     <Kv
-                      k="f_dom (NS/EW/UD)"
+                      k={`${t("analysis.dominant_freq")} (NS/EW/UD)`}
                       v={`${a.engineering.dominant_freq_hz.ns.toFixed(2)} / ${a.engineering.dominant_freq_hz.ew.toFixed(2)} / ${a.engineering.dominant_freq_hz.ud.toFixed(2)} Hz`}
                     />
                     <Kv
@@ -919,19 +922,23 @@ export function AnalysisWindow({
                   {t("analysis.resp_table_title")}
                 </h3>
                 <span className="font-mono text-[10px] text-muted-foreground">
-                  pre_filt = [
-                  {report.components[0]?.pre_filt
-                    .map((v) => v.toFixed(2))
-                    .join(", ")}
-                  ] Hz · water_level ={" "}
-                  {report.components[0]?.water_level_db ?? 60} dB
+                  {fill(t("analysis.deconv_params"), {
+                    pre_filt: (report.components[0]?.pre_filt ?? [])
+                      .map((v) => v.toFixed(2))
+                      .join(", "),
+                    water_level: String(
+                      report.components[0]?.water_level_db ?? 60
+                    ),
+                  })}
                 </span>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse font-mono text-[11px]">
                   <thead>
                     <tr className="border-b border-border text-left text-[10px] text-muted-foreground">
-                      <th className="py-1 pr-2">Axis</th>
+                      <th className="py-1 pr-2 font-sans">
+                        {t("analysis.resp_col_axis")}
+                      </th>
                       <th className="px-2 py-1">NSLC</th>
                       <th className="px-2 py-1 font-sans">
                         {t("analysis.resp_col_status")}
@@ -942,8 +949,12 @@ export function AnalysisWindow({
                       <th className="px-2 py-1 font-sans">
                         {t("analysis.resp_col_epoch")}
                       </th>
-                      <th className="px-2 py-1">Units</th>
-                      <th className="py-1 pl-2 text-right">Sensitivity</th>
+                      <th className="px-2 py-1 font-sans">
+                        {t("analysis.resp_col_units")}
+                      </th>
+                      <th className="py-1 pl-2 text-right font-sans">
+                        {t("analysis.resp_col_sensitivity")}
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/50">
@@ -967,7 +978,11 @@ export function AnalysisWindow({
                           </td>
                           <td className="px-2 py-1 text-muted-foreground">
                             {c.source_file
-                              ? `${c.source_file} (${c.format}, ${c.stage_count} stg)`
+                              ? fill(t("analysis.resp_file_stages"), {
+                                  file: c.source_file,
+                                  format: c.format,
+                                  n: String(c.stage_count),
+                                })
                               : "—"}
                           </td>
                           <td className="px-2 py-1 text-muted-foreground">

@@ -5,6 +5,7 @@ import type {
   TimeWindow,
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
+import { magnitudeLabel } from "@/monitor/format.ts"
 import { toNslc, windowEdges } from "@/state/workspace.ts"
 import {
   componentLetter,
@@ -34,11 +35,16 @@ const BUSY = "event.busy"
 
 /** Velocity models the engine registers (it has no command that lists them). */
 export const MODELS = [
-  { value: "taiwan_h14_1d", label: "Taiwan H14 1-D" },
-  { value: "taiwan_1d", label: "Taiwan 1-D" },
-  { value: "swarm_default", label: "Swarm default" },
-  { value: "tw_ps_h14", label: "TW-PS-H14 3-D" },
+  { value: "taiwan_h14_1d", labelKey: "event.model_taiwan_h14_1d" },
+  { value: "taiwan_1d", labelKey: "event.model_taiwan_1d" },
+  { value: "swarm_default", labelKey: "event.model_swarm_default" },
+  { value: "tw_ps_h14", labelKey: "event.model_tw_ps_h14" },
 ] as const
+
+/** The models as a menu lists them, in the page's language. */
+export function modelChoices(t: Translate): { value: string; label: string }[] {
+  return MODELS.map((item) => ({ value: item.value, label: t(item.labelKey) }))
+}
 
 export const METHODS = [
   { value: "phasenet", label: "AI" },
@@ -67,8 +73,10 @@ export function hasStationTerms(model: string): boolean {
   return TERM_MODELS.has(model)
 }
 
-export function modelLabel(model: string): string {
-  return MODELS.find((item) => item.value === model)?.label ?? model
+/** A model's name, or its id when the page does not know it. */
+export function modelLabel(model: string, t: Translate): string {
+  const known = MODELS.find((item) => item.value === model)
+  return known ? t(known.labelKey) : model
 }
 
 /** A prerequisite holds when the engine reports none, or only that a job runs. */
@@ -182,7 +190,7 @@ export function originSummary(
 /** `ML 4.5` (the preferred magnitude), or an em dash. */
 export function magnitudeSummary(magnitudes: EventView["magnitudes"]): string {
   const chosen = preferredMagnitude(magnitudes)
-  return chosen ? `${chosen.mag_type} ${fixed(chosen.value, 1)}` : DASH
+  return chosen ? magnitudeLabel(chosen.value, chosen.mag_type) : DASH
 }
 
 /** Which out-of-date banners to show. A banner needs a result to be stale. */

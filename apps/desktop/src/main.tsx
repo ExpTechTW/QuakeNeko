@@ -6,10 +6,11 @@ import App from "./App.tsx"
 import { ThemeProvider } from "@/components/theme-provider.tsx"
 import { TauriEngine } from "@/engine/client.ts"
 import { installErrorReporting, reportToEngine } from "@/engine/report.ts"
+import { translate } from "@/i18n/index.ts"
 import { AnalysisWindow } from "@/shell/AnalysisWindow.tsx"
 import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
 import { LogWindow } from "@/shell/LogWindow.tsx"
-import { attachConfigMirror } from "@/state/config.ts"
+import { attachConfigMirror, useGeneral } from "@/state/config.ts"
 import { noticeHub } from "@/state/hub.ts"
 import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
 
@@ -19,6 +20,29 @@ if (import.meta.hot) {
   import.meta.hot.on("vite:error", (payload) => {
     reportToEngine("error", `[vite:hmr] ${payload.err.message}`)
   })
+}
+
+/**
+ * What a render error leaves on screen, in the engine's language (from the
+ * boot cache until its view arrives): it sits outside every provider.
+ */
+function ErrorScreen({ message }: { message: string }) {
+  const { locale } = useGeneral()
+  return (
+    <div className="flex h-svh flex-col items-center justify-center gap-3 bg-background p-6 text-center text-[13px] text-foreground">
+      <p className="font-medium">{translate(locale, "crash.title")}</p>
+      <pre className="max-w-xl overflow-auto rounded border bg-panel p-3 text-left font-mono text-[11px] text-muted-foreground">
+        {message}
+      </pre>
+      <button
+        type="button"
+        className="rounded border bg-raised px-3 py-1 text-[12px] hover:bg-accent/20"
+        onClick={() => window.location.reload()}
+      >
+        {translate(locale, "crash.reload")}
+      </button>
+    </div>
+  )
 }
 
 class ErrorBoundary extends Component<
@@ -40,21 +64,7 @@ class ErrorBoundary extends Component<
 
   render() {
     if (this.state.error) {
-      return (
-        <div className="flex h-svh flex-col items-center justify-center gap-3 bg-background p-6 text-center text-[13px] text-foreground">
-          <p className="font-medium">QuakeNeko 介面發生錯誤</p>
-          <pre className="max-w-xl overflow-auto rounded border bg-panel p-3 text-left font-mono text-[11px] text-muted-foreground">
-            {this.state.error.message}
-          </pre>
-          <button
-            type="button"
-            className="rounded border bg-raised px-3 py-1 text-[12px] hover:bg-accent/20"
-            onClick={() => window.location.reload()}
-          >
-            重新載入
-          </button>
-        </div>
-      )
+      return <ErrorScreen message={this.state.error.message} />
     }
     return this.props.children
   }
