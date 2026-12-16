@@ -9,7 +9,9 @@ import { reportToEngine } from "@/engine/report.ts"
 import { localStamp } from "@/event/format.ts"
 import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
+import { magnitudeLabel } from "@/monitor/format.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
+import { AlertBanner } from "@/shell/MonitorAlerts.tsx"
 import { historyProgressDisplay } from "@/shell/job.ts"
 import { useConfig } from "@/state/config.ts"
 import { getKeybindingOverrides } from "@/state/keybindings.ts"
@@ -48,9 +50,9 @@ function useDebounced<T>(value: T, delay: number): T {
 }
 
 /**
- * The wave clipboard (docs/DESIGN.md, "Wave pane"): toolbar, job bar and
- * rows. Sends the engine viewport with the store's real window and handles
- * the wave pane's keys.
+ * The wave clipboard (docs/DESIGN.md, "Wave pane"): toolbar, the live
+ * window's alert banner, job bar and rows. Sends the engine viewport with
+ * the store's real window and handles the wave pane's keys.
  */
 export function WavePane({ compact = false }: { compact?: boolean }) {
   const engine = useEngine()
@@ -249,9 +251,10 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
 
   return (
     <PaneFrame pane="wave" className="flex-1">
+      {!compact ? <WaveToolbar /> : null}
+      {mode === "live" ? <AlertBanner /> : null}
       {!compact ? (
         <>
-          <WaveToolbar />
           <JobBar
             event={event}
             locale={locale}
@@ -405,6 +408,12 @@ function MultiEventStrip({ event }: { event: EventView }) {
         {rows.map((row) => {
           const timeText =
             row.time === null ? "—" : localStamp(row.time, offsetSeconds).slice(11)
+          const magnitude =
+            event.events.find((item) => item.id === row.id)?.magnitude ?? null
+          const magnitudeText = magnitudeLabel(
+            magnitude?.value,
+            magnitude?.type
+          )
           return (
             <button
               key={row.id}
@@ -435,9 +444,9 @@ function MultiEventStrip({ event }: { event: EventView }) {
             >
               <span className="font-semibold">{row.label}</span>
               <span>{timeText}</span>
-              {row.magnitude !== "—" ? (
+              {magnitudeText !== "—" ? (
                 <span className="font-semibold text-foreground">
-                  {row.magnitude}
+                  {magnitudeText}
                 </span>
               ) : null}
             </button>

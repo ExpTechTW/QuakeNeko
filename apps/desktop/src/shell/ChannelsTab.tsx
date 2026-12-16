@@ -8,10 +8,21 @@ import {
   useState,
 } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
-import { ChevronDownIcon, ChevronRightIcon, GlobeIcon, PlusIcon } from "lucide-react"
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  GlobeIcon,
+  MinusIcon,
+  PlusIcon,
+  TriangleAlertIcon,
+  XIcon,
+  type LucideIcon,
+} from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import type { Station } from "@/engine/client.ts"
 import { stationNslcs } from "@/engine/nslc.ts"
 import { fill } from "@/i18n/index.ts"
@@ -37,6 +48,23 @@ import {
 import { MENU_POPUP, MENU_POSITIONER } from "./menu.ts"
 import { ServerStationsModal } from "./ServerStationsModal.tsx"
 import { StationMenuItems, type StationMenuTarget } from "./StationMenu.tsx"
+import {
+  filterByHealth,
+  HEALTH_LEVELS,
+  healthByStation,
+  healthCounts,
+  toggleHealthFilter,
+  type HealthLevel,
+  type StationHealth,
+} from "./stationHealth.ts"
+
+/** Each health level's mark: an icon and a status token, never colour alone. */
+const HEALTH_MARK: Record<HealthLevel, { icon: LucideIcon; tone: string }> = {
+  ok: { icon: CheckIcon, tone: "text-ok" },
+  warn: { icon: TriangleAlertIcon, tone: "text-warn" },
+  danger: { icon: XIcon, tone: "text-danger" },
+  none: { icon: MinusIcon, tone: "text-muted-foreground" },
+}
 
 /**
  * Network → station → instrument tree. A component chip toggles that channel
@@ -46,13 +74,22 @@ import { StationMenuItems, type StationMenuTarget } from "./StationMenu.tsx"
  * The live window also subscribes from the server (search matches and the
  * station browser); the engine pins what it subscribes (docs/STATE.md P10).
  * A manual window shows a loaded dataset and has no server to subscribe from.
+ *
+ * The live window marks each station's health (src/shell/stationHealth.ts)
+ * and sums it up on top, `✓ n ⚠ n ✕ n` (and `– n` for stations without
+ * data); a count filters the list to its stations until it is clicked again.
  */
 export const ChannelsTab = memo(function ChannelsTab() {
   const { t } = useLocale()
   const actions = useActions()
   const engine = useEngine()
-  const serverUi = useAppMode() !== "manual"
+  const appMode = useAppMode()
+  const serverUi = appMode !== "manual"
+  const liveUi = appMode === "live"
   const stations = useSessionSelector((state) => state.stations)
+  const liveChannels = useSessionSelector((state) => state.liveChannels)
+  const stationQc = useSessionSelector((state) => state.stationQc)
+  const channelQc = useSessionSelector((state) => state.channelQc)
   const sources = useSessionSelector((state) => state.sources)
   const rows = useWorkspace((state) => state.rows)
   const [query, setQuery] = useState("")
@@ -75,6 +112,16 @@ export const ChannelsTab = memo(function ChannelsTab() {
   )
   const [closedNets, setClosedNets] = useState<Set<string>>(() => new Set())
   const [menuTarget, setMenuTarget] = useState<StationMenuTarget | null>(null)
+  const [healthFilter, setHealthFilter] = useState<HealthLevel | null>(null)
+  const health = useMemo(
+    () =>
+      liveUi
+        ? healthByStation(stations, { liveChannels, stationQc, channelQc })
+        : null,
+    [liveUi, stations, liveChannels, stationQc, channelQc]
+  )
+  const counts = useMemo(() => (health ? healthCounts(health) : null), [health])
+  const shownFilter = health ? healthFilter : null
   const shown = useMemo(() => new Set(rows.map((row) => row.nslc)), [rows])
   // A station node gets the shown channels of its own station as one string,
   // so a chip toggle redraws only the stations it touches.
@@ -91,10 +138,12 @@ export const ChannelsTab = memo(function ChannelsTab() {
       return key
     }
   }, [shown])
-  const matches = useMemo(
-    () => filterStations(stations, deferredQuery),
-    [stations, deferredQuery]
-  )
+  const matches = useMemo(() => {
+    const found = filterStations(stations, deferredQuery)
+    return health && shownFilter
+      ? filterByHealth(found, health, shownFilter)
+      : found
+  }, [stations, deferredQuery, health, shownFilter])
   // The sources are the live engine's (a manual window mirrors their
   // status for its settings): a manual window's stations are its loaded
   // data, never one of those sources'.
@@ -104,23 +153,32 @@ export const ChannelsTab = memo(function ChannelsTab() {
   )
   const searching = deferredQuery.trim() !== ""
   const trimmedQuery = deferredQuery.trim()
+  // A search or a health filter shows its stations with their groups open.
+  const narrowing = searching || shownFilter !== null
   const sourceGroups = useMemo(() => {
     if (rawSourceGroups.length === 0) {
       return []
     }
-    if (!searching) {
+    if (!searching && !(health && shownFilter)) {
       return rawSourceGroups
     }
     const needle = trimmedQuery.toLowerCase()
     return rawSourceGroups
-      .map((group) => ({
-        ...group,
-        stations: group.name.toLowerCase().includes(needle)
-          ? group.stations
-          : filterStations(group.stations, trimmedQuery),
-      }))
+      .map((group) => {
+        const found =
+          !searching || group.name.toLowerCase().includes(needle)
+            ? group.stations
+            : filterStations(group.stations, trimmedQuery)
+        return {
+          ...group,
+          stations:
+            health && shownFilter
+              ? filterByHealth(found, health, shownFilter)
+              : found,
+        }
+      })
       .filter((group) => group.stations.length > 0)
-  }, [rawSourceGroups, searching, trimmedQuery])
+  }, [rawSourceGroups, searching, trimmedQuery, health, shownFilter])
   const sourceNetworks = useMemo(
     () =>
       sourceGroups.map((group) => ({
@@ -243,6 +301,11 @@ export const ChannelsTab = memo(function ChannelsTab() {
   )
   const addLabel = t("sources.add_channel")
   const removeLabel = t("sources.remove_channel")
+  // `正常：正常（就緒）`, `注意：缺少響應`: the level and the wave rows' state.
+  const healthTip = (item: StationHealth | undefined) =>
+    item
+      ? `${t(`live.health.${item.level}`)}：${t(`wave.status_${item.status}`)}`
+      : ""
 
   function toggleSource(id: string) {
     setClosedSources((current) => {
@@ -285,6 +348,47 @@ export const ChannelsTab = memo(function ChannelsTab() {
         />
         <ChannelPresetMenu variant="outline" align="end" testId="sidebar" />
       </div>
+      {counts ? (
+        <Segmented
+          value={shownFilter}
+          data-health-summary
+          aria-label={t("live.health.label")}
+          className="flex shrink-0 flex-wrap items-center gap-1 px-1.5 pb-1.5"
+        >
+          {HEALTH_LEVELS.filter(
+            // Stations without data only when there are some (or it filters).
+            (level) =>
+              level !== "none" || counts.none > 0 || shownFilter === "none"
+          ).map((level) => {
+            const { icon: Icon, tone } = HEALTH_MARK[level]
+            const word = t(`live.health.${level}`)
+            const tip =
+              shownFilter === level
+                ? t("live.health.clear_tip")
+                : fill(t("live.health.filter_tip"), { state: word })
+            return (
+              <SegmentedItem
+                key={level}
+                value={level}
+                data-ui="control"
+                data-health-filter={level}
+                data-count={counts[level]}
+                aria-label={`${word} ${counts[level]}`}
+                title={tip}
+                className="gap-1 px-1.5 font-mono tabular-nums"
+                onClick={() =>
+                  setHealthFilter((current) =>
+                    toggleHealthFilter(current, level)
+                  )
+                }
+              >
+                <Icon aria-hidden="true" className={cn("size-3", tone)} />
+                {counts[level]}
+              </SegmentedItem>
+            )
+          })}
+        </Segmented>
+      ) : null}
       {serverUi && availableStationCount > 0 ? (
         <div className="shrink-0 border-b border-border/60 px-1.5 pb-1.5">
           <Button
@@ -338,13 +442,13 @@ export const ChannelsTab = memo(function ChannelsTab() {
         >
           {!hasVisibleStations && serverGroups.length === 0 ? (
             <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
-              {searching ? t("sources.no_match") : t("sources.no_stations")}
+              {narrowing ? t("sources.no_match") : t("sources.no_stations")}
             </p>
           ) : (
             <>
               {useSourceTree
                 ? sourceNetworks.map(({ group: srcGroup, networks }) => {
-                    const srcOpen = searching || !closedSources.has(srcGroup.id)
+                    const srcOpen = narrowing || !closedSources.has(srcGroup.id)
                     const dotClass =
                       srcGroup.phase === "connected"
                         ? "bg-live"
@@ -386,7 +490,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                           ? networks.map((group) => {
                               const netKey = `${srcGroup.id}/${group.net}`
                               const netOpen =
-                                searching || !closedNets.has(netKey)
+                                narrowing || !closedNets.has(netKey)
                               return (
                                 <div key={netKey} data-network={group.net}>
                                   <button
@@ -425,6 +529,12 @@ export const ChannelsTab = memo(function ChannelsTab() {
                                               open.has(sid)
                                             }
                                             shownKey={shownKeyOf(station)}
+                                            health={
+                                              health?.get(sid)?.level ?? null
+                                            }
+                                            healthTip={healthTip(
+                                              health?.get(sid)
+                                            )}
                                             onToggle={toggleStation}
                                             onAddVertical={addVertical}
                                             onChip={toggleChip}
@@ -442,7 +552,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                     )
                   })
                 : matchNetworks.map((group) => {
-                    const netOpen = searching || !closedNets.has(group.net)
+                    const netOpen = narrowing || !closedNets.has(group.net)
                     return (
                       <div key={group.net} data-network={group.net}>
                         <button
@@ -475,6 +585,8 @@ export const ChannelsTab = memo(function ChannelsTab() {
                                   treeKey={sid}
                                   open={searching || open.has(sid)}
                                   shownKey={shownKeyOf(station)}
+                                  health={health?.get(sid)?.level ?? null}
+                                  healthTip={healthTip(health?.get(sid))}
                                   onToggle={toggleStation}
                                   onAddVertical={addVertical}
                                   onChip={toggleChip}
@@ -585,6 +697,10 @@ interface StationNodeProps {
   open: boolean
   /** The station's channels that are wave rows, newline-joined. */
   shownKey: string
+  /** The station's health level in the live window, else null. */
+  health: HealthLevel | null
+  /** The level and state in words, the mark's tooltip. */
+  healthTip: string
   onToggle: (treeKey: string, sid: string) => void
   onAddVertical: (station: Station) => void
   onChip: (nslc: string) => void
@@ -620,6 +736,8 @@ function sameStationNode(a: StationNodeProps, b: StationNodeProps): boolean {
     a.nested === b.nested &&
     a.open === b.open &&
     a.shownKey === b.shownKey &&
+    a.health === b.health &&
+    a.healthTip === b.healthTip &&
     a.onToggle === b.onToggle &&
     a.onAddVertical === b.onAddVertical &&
     a.onChip === b.onChip &&
@@ -635,6 +753,8 @@ const StationNode = memo(function StationNode({
   nested = false,
   open,
   shownKey,
+  health,
+  healthTip,
   onToggle,
   onAddVertical,
   onChip,
@@ -668,6 +788,7 @@ const StationNode = memo(function StationNode({
         <span className="min-w-0 flex-1 truncate text-muted-foreground">
           {station.name}
         </span>
+        {health ? <HealthMark level={health} tip={healthTip} /> : null}
         {inWaves ? (
           <span
             data-in-waves
@@ -719,3 +840,19 @@ const StationNode = memo(function StationNode({
     </div>
   )
 }, sameStationNode)
+
+/** A station's health: the level's icon in its status token, the words as its tooltip. */
+function HealthMark({ level, tip }: { level: HealthLevel; tip: string }) {
+  const { icon: Icon, tone } = HEALTH_MARK[level]
+  return (
+    <span
+      role="img"
+      data-station-health={level}
+      aria-label={tip}
+      title={tip}
+      className="inline-flex shrink-0 items-center"
+    >
+      <Icon aria-hidden="true" className={cn("size-3", tone)} />
+    </span>
+  )
+}

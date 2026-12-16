@@ -1,0 +1,165 @@
+import type { Station } from "@/engine/client.ts"
+import { liveChannelKey, toNslc } from "@/engine/nslc.ts"
+import {
+  CHANNEL_STATUS_ORDER,
+  evaluateChannelStatus,
+  type ChannelHealthStatus,
+} from "@/wave/rows.ts"
+import { instrumentsOf, stationId } from "./channels.ts"
+
+/**
+ * Station health on the monitor wall's 測站 tab (docs/UI_REDESIGN.md 3.1
+ * and 4): the wave rows' eight channel states (`evaluateChannelStatus`),
+ * folded to the three status levels plus neutral. `ready` is ok, `anomaly`
+ * danger, `no_data` neutral, every other state warn.
+ */
+export type HealthLevel = "ok" | "warn" | "danger" | "none"
+
+/** The levels in the order the summary lists them. */
+export const HEALTH_LEVELS: readonly HealthLevel[] = [
+  "ok",
+  "warn",
+  "danger",
+  "none",
+]
+
+export function healthLevel(status: ChannelHealthStatus): HealthLevel {
+  switch (status) {
+    case "ready":
+      return "ok"
+    case "anomaly":
+      return "danger"
+    case "no_data":
+      return "none"
+    default:
+      return "warn"
+  }
+}
+
+/** What the live window knows about its stations besides their metadata. */
+export interface HealthContext {
+  /** Channels with data in the monitor's grace window; null before any `stats`. */
+  liveChannels: ReadonlySet<string> | null
+  /** `NET.STA` → QC reason. */
+  stationQc: Readonly<Record<string, string>>
+  /** `NET.STA.LOC.CHA` → QC reason. */
+  channelQc: Readonly<Record<string, string>>
+}
+
+export interface StationHealth {
+  level: HealthLevel
+  /** The state shown: the best instrument's primary state. */
+  status: ChannelHealthStatus
+  /** That instrument's issues, in priority order (empty when ready). */
+  issues: ChannelHealthStatus[]
+}
+
+const RANK = new Map(CHANNEL_STATUS_ORDER.map((status, i) => [status, i]))
+
+/**
+ * The health of a live station: each instrument (location + band) is judged
+ * as a wave row of its vertical would be, from what the station list knows
+ * (coordinates, responses, components, live channels, QC), and the station
+ * takes its best instrument. There is no frame here, so coverage gaps and the
+ * sample rate are not judged. No data means none of the instrument's
+ * channels is live.
+ */
+export function stationHealth(
+  station: Station,
+  context: HealthContext
+): StationHealth {
+  const sid = stationId(station)
+  let best: StationHealth | null = null
+  for (const instrument of instrumentsOf(station)) {
+    const nslcs = instrument.components.map((item) => item.nslc)
+    const vertical =
+      instrument.components.find((item) => item.code === "Z")?.nslc ?? nslcs[0]
+    if (vertical === undefined) {
+      continue
+    }
+    const live = context.liveChannels
+    const noData =
+      live !== null &&
+      !nslcs.some((key) => {
+        const nslc = toNslc(key)
+        return nslc !== null && live.has(liveChannelKey(nslc))
+      })
+    const qcReason =
+      nslcs.map((key) => context.channelQc[key]).find(Boolean) ??
+      context.stationQc[sid] ??
+      null
+    const result = evaluateChannelStatus({
+      mode: "live",
+      station,
+      nslc: vertical,
+      liveChannels: live,
+      qcReason,
+      rate: Number.NaN,
+      noData,
+      hasGaps: false,
+      latencyS: null,
+    })
+    if (
+      best === null ||
+      (RANK.get(result.primary) ?? 0) > (RANK.get(best.status) ?? 0)
+    ) {
+      best = {
+        level: healthLevel(result.primary),
+        status: result.primary,
+        issues: result.issues,
+      }
+    }
+  }
+  return best ?? { level: "none", status: "no_data", issues: ["no_data"] }
+}
+
+/** The health of every station, by `NET.STA`. */
+export function healthByStation(
+  stations: readonly Station[],
+  context: HealthContext
+): Map<string, StationHealth> {
+  return new Map(
+    stations.map((station) => [
+      stationId(station),
+      stationHealth(station, context),
+    ])
+  )
+}
+
+/** How many stations are at each level. */
+export function healthCounts(
+  health: ReadonlyMap<string, Pick<StationHealth, "level">>
+): Record<HealthLevel, number> {
+  const counts: Record<HealthLevel, number> = {
+    ok: 0,
+    warn: 0,
+    danger: 0,
+    none: 0,
+  }
+  for (const item of health.values()) {
+    counts[item.level] += 1
+  }
+  return counts
+}
+
+/** A click on a count: filter by its level, or clear when it is the filter. */
+export function toggleHealthFilter(
+  current: HealthLevel | null,
+  level: HealthLevel
+): HealthLevel | null {
+  return current === level ? null : level
+}
+
+/** The stations at `filter`, all of them without one. */
+export function filterByHealth<T extends Pick<Station, "id">>(
+  stations: readonly T[],
+  health: ReadonlyMap<string, Pick<StationHealth, "level">>,
+  filter: HealthLevel | null
+): T[] {
+  if (filter === null) {
+    return [...stations]
+  }
+  return stations.filter(
+    (station) => health.get(stationId(station))?.level === filter
+  )
+}

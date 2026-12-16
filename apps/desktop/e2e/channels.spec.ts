@@ -11,6 +11,7 @@ import {
   assertShellLayout,
   blockExternal,
   DEFAULT_ROWS,
+  FIXTURE_NOW,
   openShell,
   pushNotice,
   pushStations,
@@ -129,6 +130,176 @@ async function openChannels(page: Page, locale: "en" | "zh-TW" = "en") {
   await pushStations(page, STATIONS)
   await showChannelsTab(page)
 }
+
+/** Stations whose health the live window can tell from its notices. */
+function healthStation(
+  net: string,
+  sta: string,
+  loc: string,
+  chas: string[],
+  response = true
+): Station {
+  return {
+    id: { net, sta },
+    name: sta,
+    lat: 24,
+    lon: 121.5,
+    channels: chas.map((cha) => ({
+      loc,
+      cha,
+      ...(response ? { sensitivity: 6.3e8 } : {}),
+    })),
+  }
+}
+
+const ZNE = ["BHZ", "BHN", "BHE"]
+const HEALTH_STATIONS: Station[] = [
+  healthStation("TW", "OKAY", "", ZNE),
+  healthStation("TW", "HALF", "", ZNE),
+  healthStation("TW", "BARE", "", ZNE, false),
+  healthStation("TW", "FLAG", "", ZNE),
+  healthStation("TW", "DEAD", "", ZNE),
+  healthStation("IU", "TATO", "00", ["BHZ", "BH1", "BH2"]),
+]
+
+/** A `stats` notice at the fixture's now with these channels live. */
+async function pushLive(page: Page, live: string[]) {
+  await pushNotice(page, {
+    type: "stats",
+    packets_per_s: 42,
+    median_latency_s: 1.2,
+    now: FIXTURE_NOW,
+    ntp: { synced: true, offset_s: 0.002, server: "time.exptech.com.tw" },
+    latency: live.map((key) => {
+      const [net = "", sta = "", loc = "", cha = ""] = key.split(".")
+      return { nslc: { net, sta, loc, cha }, latency_s: 4 }
+    }),
+  })
+}
+
+const LIVE = [
+  ...["OKAY", "BARE", "FLAG"].flatMap((sta) =>
+    ZNE.map((cha) => `TW.${sta}..${cha}`)
+  ),
+  "TW.HALF..BHZ",
+  "TW.HALF..BHN",
+  "IU.TATO.00.BHZ",
+  "IU.TATO.00.BH1",
+  "IU.TATO.00.BH2",
+]
+
+const listedStations = (page: Page) =>
+  page
+    .locator("[data-panel=channels] [data-station]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-station") ?? "").sort()
+    )
+
+// Phase 6y (docs/UI_REDESIGN.md 3.1, 4): the live window marks each
+// station's health, from the wave rows' channel states folded to ✓ ⚠ ✕
+// (and – for no data), and sums it up on top of the tab.
+test("the live window sums up station health on top; a count filters the list until clicked again", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushNotice(page, { type: "stations", stations: HEALTH_STATIONS })
+  await pushLive(page, LIVE)
+  await pushNotice(page, {
+    type: "station_qc",
+    issues: [{ station: "TW.FLAG", reason: "dead_channel" }],
+    channels: [],
+  })
+  await showChannelsTab(page)
+
+  const summary = page.locator("[data-panel=channels] [data-health-summary]")
+  const count = (level: string) =>
+    summary.locator(`[data-health-filter=${level}]`)
+  await expect(summary).toHaveAttribute("aria-label", "測站狀態")
+  await expect(count("ok")).toHaveText("2")
+  await expect(count("warn")).toHaveText("2")
+  await expect(count("danger")).toHaveText("1")
+  await expect(count("none")).toHaveText("1")
+  // An icon and words, never colour alone.
+  await expect(count("ok")).toHaveAttribute("aria-label", "正常 2")
+  await expect(count("warn")).toHaveAttribute("aria-label", "注意 2")
+  await expect(count("danger")).toHaveAttribute("aria-label", "異常 1")
+  await expect(count("none")).toHaveAttribute("aria-label", "無資料 1")
+  for (const level of ["ok", "warn", "danger", "none"]) {
+    await expect(count(level).locator("svg")).toHaveCount(1)
+  }
+  // Under the search, above the tree.
+  const search = await page.locator("[data-channel-search]").boundingBox()
+  const bar = await summary.boundingBox()
+  const tree = await stationRow(page, "TW.OKAY").boundingBox()
+  expect(search && bar && tree).toBeTruthy()
+  if (search && bar && tree) {
+    expect(bar.y).toBeGreaterThanOrEqual(search.y + search.height - 1)
+    expect(tree.y).toBeGreaterThanOrEqual(bar.y + bar.height - 1)
+  }
+
+  // Each station carries its mark, the wave rows' state in its tooltip.
+  const mark = (id: string) =>
+    station(page, id).locator("[data-station-health]")
+  const marks: [string, string, string][] = [
+    ["TW.OKAY", "ok", "正常：正常（就緒）"],
+    ["TW.HALF", "warn", "注意：缺少通道"],
+    ["TW.BARE", "warn", "注意：缺少響應"],
+    ["TW.FLAG", "danger", "異常：異常 (QC)"],
+    ["TW.DEAD", "none", "無資料：無波形資料"],
+    ["IU.TATO", "ok", "正常：正常（就緒）"],
+  ]
+  for (const [id, level, tip] of marks) {
+    await expect(mark(id)).toHaveAttribute("data-station-health", level)
+    await expect(mark(id)).toHaveAttribute("title", tip)
+    await expect(mark(id)).toHaveAttribute("aria-label", tip)
+  }
+
+  const all = HEALTH_STATIONS.map(
+    (item) => `${item.id.net}.${item.id.sta}`
+  ).sort()
+  expect(await listedStations(page)).toEqual(all)
+  // A count filters the list to its stations; one is pressed at a time.
+  await count("warn").click()
+  await expect(count("warn")).toHaveAttribute("aria-pressed", "true")
+  await expect(count("warn")).toHaveAttribute("title", "再點一下顯示全部測站")
+  await expect.poll(() => listedStations(page)).toEqual(["TW.BARE", "TW.HALF"])
+  await count("danger").click()
+  await expect(count("danger")).toHaveAttribute("aria-pressed", "true")
+  await expect(count("warn")).toHaveAttribute("aria-pressed", "false")
+  await expect(count("warn")).toHaveAttribute("title", "只顯示「注意」的測站")
+  await expect.poll(() => listedStations(page)).toEqual(["TW.FLAG"])
+  // Clicking it again clears the filter.
+  await count("danger").click()
+  await expect(count("danger")).toHaveAttribute("aria-pressed", "false")
+  await expect.poll(() => listedStations(page)).toEqual(all)
+
+  // The filter and the search narrow together; the counts stay the whole list.
+  await count("ok").click()
+  await expect.poll(() => listedStations(page)).toEqual(["IU.TATO", "TW.OKAY"])
+  await page.locator("[data-channel-search]").fill("TATO")
+  await expect.poll(() => listedStations(page)).toEqual(["IU.TATO"])
+  await expect(count("ok")).toHaveText("2")
+  await page.locator("[data-channel-search]").fill("DEAD")
+  await expect(page.locator("[data-panel=channels]")).toContainText("沒有符合")
+  await page.locator("[data-channel-search]").fill("")
+  await count("ok").click()
+  await expect.poll(() => listedStations(page)).toEqual(all)
+
+  // The counts follow the engine: DEAD streams again, FLAG's QC clears.
+  await count("none").click()
+  await expect.poll(() => listedStations(page)).toEqual(["TW.DEAD"])
+  await pushLive(page, [...LIVE, ...ZNE.map((cha) => `TW.DEAD..${cha}`)])
+  await pushNotice(page, { type: "station_qc", issues: [], channels: [] })
+  await expect(count("ok")).toHaveText("4")
+  await expect(count("danger")).toHaveText("0")
+  // The pressed count stays to be cleared, though nothing is left in it.
+  await expect(count("none")).toHaveText("0")
+  await expect.poll(() => listedStations(page)).toEqual([])
+  await count("none").click()
+  await expect(count("none")).toHaveCount(0)
+  await expect.poll(() => listedStations(page)).toEqual(all)
+  await expect(mark("TW.DEAD")).toHaveAttribute("data-station-health", "ok")
+})
 
 test("the tree shows networks, stations and one line per instrument", async ({
   page,
@@ -888,6 +1059,9 @@ test("a manual window offers no server subscription, and its remove edits only t
   // window mirrors: no source group.
   await expect(stationRow(page, "TW.NACB")).toBeVisible()
   await expect(page.locator("[data-source-group]")).toHaveCount(0)
+  // Station health is the monitor wall's: none here.
+  await expect(page.locator("[data-health-summary]")).toHaveCount(0)
+  await expect(page.locator("[data-station-health]")).toHaveCount(0)
   await page.locator("[data-channel-search]").fill("YOJ")
   await expect(page.locator("[data-panel=channels]")).toContainText(
     "No station matches the search."

@@ -75,6 +75,7 @@ import {
   rowCoverageFlags,
   rowLayout,
   stationHasResponse,
+  stoppedForS,
   visibleRange,
   type ChannelHealthStatus,
   type ChannelStatusEvaluation,
@@ -1413,6 +1414,11 @@ export function WaveStage({
                         const index = range.first + offset
                         const top = index * rowPx
                         const station = stationOf(row.label)
+                        // A live row whose data stopped says so (`⚠ 延遲 242 s`).
+                        const stopped =
+                          mode === "live" && row.mode !== "xy"
+                            ? stoppedForS(row.latencyS)
+                            : null
                         return (
                           <RowOverlay
                             key={`${index}-${row.label}`}
@@ -1433,6 +1439,16 @@ export function WaveStage({
                             preview={preview}
                             stale={stale}
                             locale={locale}
+                            stopped={
+                              stopped === null
+                                ? null
+                                : {
+                                    seconds: stopped,
+                                    text: fill(t("live.health.lag"), {
+                                      s: String(stopped),
+                                    }),
+                                  }
+                            }
                           />
                         )
                       })

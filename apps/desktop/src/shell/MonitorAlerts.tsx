@@ -1,43 +1,50 @@
-import { useEffect, useRef, useState } from "react"
-import { XIcon } from "lucide-react"
+import { useEffect, useRef, useSyncExternalStore } from "react"
+import { BellRingIcon, MapIcon, XIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
+import { Button } from "@/components/ui/button.tsx"
 import type { AutoEventItem } from "@/engine/client.ts"
+import { reportToEngine } from "@/engine/report.ts"
 import { fill } from "@/i18n/index.ts"
 import { deliverAlert, focusMainWindow, playTone } from "@/monitor/alert.ts"
-import { alertBody, alertTitle } from "@/monitor/format.ts"
 import {
-  useEventActions,
+  alertReviewRef,
+  alertStore,
+  bannerOf,
+  type AlertQueue,
+} from "@/monitor/banner.ts"
+import {
+  alertBody,
+  alertDepth,
+  alertTitle,
+  clockText,
+  placeText,
+} from "@/monitor/format.ts"
+import { reviewEvent } from "@/state/review.ts"
+import {
+  useActions,
+  useEngine,
   useLocale,
   useMonitor,
   useMonitorAlerts,
   useSessionSelector,
 } from "@/state/provider.tsx"
 
-/** Toasts kept on screen at once; the oldest goes first. */
-export const TOAST_MAX = 4
-
-interface Toast {
-  id: string
-  title: string
-  body: string
-}
-
 /**
- * Turns each `monitor_alert` into a system notification inside Tauri, or a
- * toast in the browser harness and when notifications are denied (docs/
- * DESIGN.md, "Auto monitor", Notification). A toast stays until it is
- * clicked (which opens the event) or dismissed. Nothing here decides that an
- * event is worth an alert: only the engine's notice does.
+ * The auto monitor's alert handler (docs/DESIGN.md, "Auto monitor",
+ * Notification), mounted once by the live window. Each `monitor_alert`
+ * plays the tone and raises the window when the settings say so, sends a
+ * system notification inside Tauri (when permitted), and waits in the alert
+ * queue that `AlertBanner` shows on top of the wave pane until the user
+ * dismisses or reviews it. Nothing here decides that an event is worth an
+ * alert: only the engine's notice does.
  */
 export function MonitorAlerts() {
   const { t } = useLocale()
   const { settings } = useMonitor()
-  const events = useEventActions()
   const { offsetSeconds } = useTimeZone()
   const autoEvents = useSessionSelector((state) => state.autoEvents)
   const monitor = useSessionSelector((state) => state.monitor)
-  const [toasts, setToasts] = useState<Toast[]>([])
   const seenIds = useRef<Set<string> | null>(null)
   const alertedIds = useRef<Set<string>>(new Set())
   const poppedIds = useRef<Set<string>>(new Set())
@@ -114,69 +121,156 @@ export function MonitorAlerts() {
     }
     const text = (key: string, args: Record<string, string>) =>
       fill(t(key), args)
-    const toast = {
-      id: item.id,
+    // The system notification reaches a hidden or backgrounded window; the
+    // banner stays in the window until the user deals with it.
+    void deliverAlert({
       title: alertTitle(item, text),
       body: alertBody(item, offsetSeconds, text),
-    }
-    void deliverAlert({ title: toast.title, body: toast.body }).then((how) => {
-      if (how !== "toast") {
-        return
-      }
-      setToasts((list) =>
-        [toast, ...list.filter((other) => other.id !== toast.id)].slice(
-          0,
-          TOAST_MAX
-        )
-      )
     })
+    alertStore.push(item)
   })
 
-  if (toasts.length === 0) {
+  return null
+}
+
+function useAlertQueue(): AlertQueue {
+  return useSyncExternalStore(alertStore.subscribe, alertStore.get)
+}
+
+/**
+ * The alert banner on top of the wave pane (docs/UI_REDESIGN.md 3.1): the
+ * newest waiting alert, `ML 3.4 自動定位 花蓮秀林 深 12 km 03:43:20`, with
+ * `+n` for the alerts behind it. 審閱 (or Enter while the banner has focus)
+ * hands the event to the review desk and dismisses it; 地圖 shows it on the
+ * map; ✕ dismisses it. Either way the next alert shows.
+ */
+export function AlertBanner() {
+  const { t } = useLocale()
+  const engine = useEngine()
+  const actions = useActions()
+  const { offsetSeconds } = useTimeZone()
+  const autoEvents = useSessionSelector((state) => state.autoEvents)
+  const monitorPicks = useSessionSelector((state) => state.monitorPicks)
+  const queue = useAlertQueue()
+  const view = bannerOf(queue, autoEvents)
+  if (!view) {
     return null
   }
-  const dismiss = (id: string) =>
-    setToasts((list) => list.filter((toast) => toast.id !== id))
+  const { item, more } = view
+  const text = (key: string, args: Record<string, string>) => fill(t(key), args)
+  const review = () => {
+    const id = item.id
+    reviewEvent(engine, alertReviewRef(item, monitorPicks))
+      .then(() => alertStore.dismiss(id))
+      .catch((error: unknown) => {
+        reportToEngine("error", `openManualWindow: ${String(error)}`)
+      })
+  }
+  const withdrawn = item.status === "withdrawn"
   return (
     <div
-      data-overlay="toast"
-      className="pointer-events-none fixed right-3 bottom-[30px] z-50 flex w-72 flex-col gap-2"
+      role="group"
+      tabIndex={0}
+      aria-label={t("live.alert.label")}
+      aria-keyshortcuts="Enter"
+      title={t("live.alert.review_tip")}
+      data-alert-banner={item.id}
+      data-monitor-toast={item.id}
+      className="relative flex min-h-[30px] shrink-0 animate-in items-center gap-1.5 overflow-hidden border-b border-warn/40 bg-warn/10 py-1 pr-1.5 pl-3 duration-150 fade-in-0 outline-none focus-visible:ring-1 focus-visible:ring-accent focus-visible:ring-inset"
+      onKeyDown={(key) => {
+        if (
+          key.key === "Enter" &&
+          key.target === key.currentTarget &&
+          !key.repeat
+        ) {
+          key.preventDefault()
+          review()
+        }
+      }}
     >
-      {toasts.map((toast) => (
-        <div
-          key={toast.id}
-          role="status"
-          data-monitor-toast={toast.id}
-          className="pointer-events-auto relative flex items-start overflow-hidden rounded-[3px] border bg-popover text-popover-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)]"
-        >
-          <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
-          <button
-            type="button"
-            data-monitor-toast-open
-            title={t("monitor.toast_open")}
-            className="flex min-w-0 flex-1 flex-col gap-0.5 py-1.5 pr-1 pl-3 text-left hover:bg-raised"
-            onClick={() => {
-              dismiss(toast.id)
-              events.open({ kind: "open_auto_event", id: toast.id })
-            }}
-          >
-            <span className="font-medium">{toast.title}</span>
-            <span className="text-[11px] break-words text-muted-foreground">
-              {toast.body}
+      <span
+        aria-hidden="true"
+        className="absolute inset-y-0 left-0 w-[3px] bg-warn"
+      />
+      <BellRingIcon
+        aria-hidden="true"
+        className="size-3.5 shrink-0 text-warn"
+      />
+      <span
+        role="alert"
+        data-ui="label"
+        data-alert-text
+        className="min-w-0 flex-1 truncate"
+      >
+        <span data-alert-title className="font-semibold">
+          {alertTitle(item, text)}
+        </span>{" "}
+        <span data-alert-place>{placeText(item)}</span>{" "}
+        <span data-alert-depth className="tabular-nums">
+          {alertDepth(item, text)}
+        </span>{" "}
+        <span data-alert-time className="font-mono tabular-nums">
+          {clockText(item.origin.time, offsetSeconds)}
+        </span>
+        {withdrawn ? (
+          <>
+            {" "}
+            <span data-alert-status className="text-muted-foreground">
+              {t("monitor.status_withdrawn")}
             </span>
-          </button>
-          <button
-            type="button"
-            data-monitor-toast-close
-            aria-label={t("monitor.toast_close")}
-            title={t("monitor.toast_close")}
-            className="m-1 flex size-5 shrink-0 items-center justify-center rounded-[3px] text-muted-foreground hover:bg-raised hover:text-foreground"
-            onClick={() => dismiss(toast.id)}
-          >
-            <XIcon className="size-3" />
-          </button>
-        </div>
-      ))}
+          </>
+        ) : null}
+      </span>
+      {more > 0 ? (
+        <span
+          data-ui="label"
+          data-alert-more={more}
+          title={text("live.alert.more_tip", { n: String(more) })}
+          className="shrink-0 rounded-[3px] border border-warn/50 px-1 font-mono text-[11px] leading-[16px] tabular-nums"
+        >
+          +{more}
+        </span>
+      ) : null}
+      <Button
+        data-ui="control"
+        data-alert-review
+        data-monitor-toast-open
+        size="sm"
+        variant="default"
+        title={t("live.alert.review_tip")}
+        onClick={review}
+      >
+        {t("live.alert.review")}
+        <span aria-hidden="true" className="font-mono opacity-75">
+          ⏎
+        </span>
+      </Button>
+      <Button
+        data-ui="control"
+        data-alert-map
+        size="sm"
+        variant="outline"
+        title={t("wave.show_map")}
+        onClick={() =>
+          actions.showOnMap({ lat: item.origin.lat, lon: item.origin.lon })
+        }
+      >
+        <MapIcon />
+        {t("panel.map")}
+      </Button>
+      <Button
+        data-ui="control"
+        data-alert-dismiss
+        data-monitor-toast-close
+        size="icon"
+        variant="ghost"
+        aria-label={t("monitor.toast_close")}
+        title={t("monitor.toast_close")}
+        className="text-muted-foreground"
+        onClick={() => alertStore.dismiss(item.id)}
+      >
+        <XIcon />
+      </Button>
     </div>
   )
 }

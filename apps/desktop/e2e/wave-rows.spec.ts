@@ -112,6 +112,54 @@ const ORDERED = [
   "TW.YULB..BHZ",
 ]
 
+// Phase 6y (docs/UI_REDESIGN.md 3.1): a live row whose data stopped, older
+// than the monitor's live grace window (180 s), says so at its right end.
+test("a live row whose data stopped says for how long at its right end; ordinary latency and the manual window do not", async ({
+  page,
+}) => {
+  await openFixed(page, 60)
+  const lagged = (latencies: (number | null)[]) =>
+    buildFrame({
+      t0: 0,
+      t1: 60,
+      rows: BHZ.map((label, i) => ({ label, latencyS: latencies[i] ?? null })),
+    })
+  // 75 s is ordinary SeedLink latency for these stations; 180 s is the edge.
+  await pushFrame(page, lagged([242.4, 75, null, 180]))
+  const stopped = page.locator("[data-row-stopped]")
+  await expect(stopped).toHaveCount(1)
+  await expect(stopped).toHaveAttribute("data-row-stopped", "242")
+  await expect(stopped).toHaveText("Delayed 242 s")
+  const plot = await plotBox(page)
+  const box = await stopped.boundingBox()
+  expect(box).not.toBeNull()
+  if (box) {
+    expect(plot.x + plot.width - (box.x + box.width)).toBeLessThan(12)
+    expect(
+      Math.abs(box.y + box.height / 2 - (await rowMidY(page, 0)))
+    ).toBeLessThan(2)
+  }
+  await assertWaveLayout(page)
+  // Data again: the mark goes.
+  await pushFrame(page, lagged([3, 75, null, 180]))
+  await expect(stopped).toHaveCount(0)
+})
+
+test("the manual window never marks a row as stopped", async ({ page }) => {
+  await openFixed(page, 60, 400, true)
+  await pushFrame(
+    page,
+    buildFrame({
+      t0: 0,
+      t1: 60,
+      rows: BHZ.map((label) => ({ label, latencyS: 3600 })),
+    })
+  )
+  await expect(page.locator("[data-row='TW.KMNB..BHZ']")).toBeVisible()
+  await page.waitForTimeout(200)
+  await expect(page.locator("[data-row-stopped]")).toHaveCount(0)
+})
+
 // e895d88: the second line (rate and scale) always shows, and removing a row
 // moved from a ✕ on the label to the row menu.
 test("row labels: station and channel, a second line with rate and scale, accent when selected", async ({

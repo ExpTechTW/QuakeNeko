@@ -1,6 +1,7 @@
 import type { EventView, RowKind, Station } from "@/engine/client.ts"
 import type { Row } from "@/engine/frame.ts"
 import { normLoc } from "@/engine/nslc.ts"
+import { LIVE_CHANNEL_GRACE_S } from "@/engine/session.ts"
 import { stationOf, type WaveRow } from "@/state/workspace.ts"
 import type { CoverageCaption } from "./interact.ts"
 
@@ -382,6 +383,22 @@ export const CHANNEL_STATUS_META: Record<
 }
 
 export const MIN_AI_PICK_RATE_HZ = 20
+
+/**
+ * Whole seconds since a live row's newest sample when its data has stopped
+ * (older than the live grace window, `LIVE_CHANNEL_GRACE_S`), else null.
+ * `latencyS` is the frame row's `now − end of buffer`; null without data.
+ */
+export function stoppedForS(latencyS: number | null): number | null {
+  if (
+    latencyS === null ||
+    !Number.isFinite(latencyS) ||
+    latencyS <= LIVE_CHANNEL_GRACE_S
+  ) {
+    return null
+  }
+  return Math.round(latencyS)
+}
 
 function channelHasResponse(ch: Station["channels"][number]): boolean {
   return (

@@ -1,3 +1,5 @@
+import { TriangleAlertIcon } from "lucide-react"
+
 import type { MonitorPickItem } from "@/engine/client.ts"
 import type { Row } from "@/engine/frame.ts"
 import type { Locale } from "@/i18n/index.ts"
@@ -129,6 +131,7 @@ export function RowOverlay({
   preview,
   stale,
   locale,
+  stopped = null,
 }: {
   row: Row
   index: number
@@ -152,6 +155,11 @@ export function RowOverlay({
   preview: { id: string; time: number } | null
   stale: boolean
   locale: Locale
+  /**
+   * Set when the live row's data stopped: whole seconds since its newest
+   * sample and the words for it, drawn at the row's right end.
+   */
+  stopped?: { seconds: number; text: string } | null
 }) {
   if (row.mode === "xy") {
     return (
@@ -192,6 +200,17 @@ export function RowOverlay({
   const band = { top, height: rowPx }
   return (
     <>
+      {stopped ? (
+        <span
+          data-ui="label"
+          data-row-stopped={stopped.seconds}
+          className="pointer-events-none absolute right-1 z-[6] inline-flex items-center gap-1 rounded-[3px] bg-panel/85 px-1 font-mono text-[11px] leading-[16px] whitespace-nowrap text-warn tabular-nums"
+          style={{ top: top + rowPx / 2, transform: "translateY(-50%)" }}
+        >
+          <TriangleAlertIcon aria-hidden="true" className="size-3" />
+          {stopped.text}
+        </span>
+      ) : null}
       {placed.map((item) => (
         <div
           key={`cov-${item.caption}-${item.t0}`}

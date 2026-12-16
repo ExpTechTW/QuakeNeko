@@ -6,6 +6,7 @@ import type { EventView } from "@/engine/client.ts"
 import { fixed, preferredMagnitude } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { isDocumentVisible, subscribeVisibility } from "@/lib/visibility.ts"
+import { magnitudeLabel } from "@/monitor/format.ts"
 import { historyProgressDisplay } from "@/shell/job.ts"
 import { clockMs, sMinusP } from "@/state/readout.ts"
 import {
@@ -181,7 +182,7 @@ function eventSummary(
   }
   const parts: string[] = []
   if (magnitude) {
-    parts.push(`${magnitude.mag_type} ${magnitude.value.toFixed(1)}`)
+    parts.push(magnitudeLabel(magnitude.value, magnitude.mag_type))
   }
   if (origin) {
     parts.push(

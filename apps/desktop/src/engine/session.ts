@@ -83,7 +83,12 @@ export const initialSession: SessionState = {
   channelQc: {},
 }
 
-const LIVE_CHANNEL_GRACE_S = 180
+/**
+ * A channel whose newest sample is older than this is no longer live: it
+ * leaves `liveChannels` (the auto monitor's grace window), and its wave row
+ * says how long its data has stopped (`stoppedForS` in src/wave/rows.ts).
+ */
+export const LIVE_CHANNEL_GRACE_S = 180
 
 function sameStringSet(
   a: ReadonlySet<string> | null,

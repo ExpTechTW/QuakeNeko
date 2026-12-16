@@ -305,6 +305,15 @@ shows an inline error (`role=alert`, tied to the input with `aria-describedby`, 
   NSLC) that toggles that channel as a wave row. Station right-click: 加入垂直分量, 加入三分量,
   從波形列移除, 在連續記錄圖顯示, 在地圖上顯示, 進階地動與震度分析, plus 取消訂閱此測站 (live) or
   從工作區移除此測站 (manual). Rows 24 px.
+  - *Station health (live window).* Under the search, a summary `✓ n ⚠ n ✕ n` (and `– n`
+    while some stations have no data): each count is an icon in its status token with the
+    level in words as its label. A count filters the tree to its stations (groups open, as
+    for a search); a second click clears. Each station row carries the same mark, its tooltip
+    the level and the wave rows' state (`正常：正常（就緒）`, `注意：缺少響應`). The level folds the
+    wave rows' eight channel states (`evaluateChannelStatus`), judged per instrument with the
+    station taking its best one: `ready` ✓ `--ok`, `anomaly` ✕ `--danger`, `no_data` (none of
+    its channels live) – muted, any other state ⚠ `--warn` (`src/shell/stationHealth.ts`).
+    Without a frame, coverage gaps and the sample rate are not judged here.
 - **地圖.** Toolbar: base (標準 地形 街道), 全部測站 and 事件 (fit), toggles 定位圓, 目錄地震 (live
   only), 測站代碼; a 圖例 legend. Station dots: green when used for the magnitude, accent when
   used to locate (with no event: when shown as a wave row), grey otherwise, a red ring for an
@@ -328,13 +337,26 @@ shows an inline error (`role=alert`, tied to the input with `aria-describedby`, 
 | rows | row height `−` `自動` or `n px` `+` (48–360 px, step 16, presets; `display.row_height_px`), channel preset menu `通道 (n) ▾` |
 | legend | `P` `S` `理論 P` `理論 S` in their colours, when picks are shown |
 
+**Alert banner (live window).** Under the toolbar, the newest monitor alert stays until the
+user deals with it: `ML 5.1 自動定位 花蓮縣秀林鄉 深 22 km 03:43:50`, `+n` when more wait, then
+審閱 ⏎, 地圖 and ✕ (`src/shell/MonitorAlerts.tsx`, `src/monitor/banner.ts`). 審閱, or Enter
+while the banner has focus, hands the event to the review desk (`reviewEvent` with its id,
+origin time and the stations of the monitor's picks for it) and dismisses the alert; ✕
+dismisses it; either way the next newest shows. 地圖 switches the left panel to 地圖 and flies
+to the epicentre, and keeps the banner. The text follows the engine's latest `auto_events`
+entry for the event (a withdrawal adds 撤銷). It fades in over 150 ms; nothing else moves.
+
 **Rows.** A 112 px label column: the channel health bar, station (mono; `--danger` on a failure
 or QC issue), channel (`--dim`), a `QC` badge, a spinner while a job reads the row; second line
 `rate Hz · ±scale`, plus a custom spectrogram window and the coverage caption (`載入中`,
 `無資料`, `失敗`). Selected rows: 2 px accent bar and a raised label. Rows share the pane height,
 at least 48 px each (then the pane scrolls), unless a fixed row height is set. Dragging a
 label's bottom edge resizes the rows (a double-click resets), dragging a label reorders it, and
-a double-click on a label opens a helicorder window for that channel.
+a double-click on a label opens a helicorder window for that channel. In the live window a
+row whose newest sample is older than the monitor's live grace window (180 s,
+`LIVE_CHANNEL_GRACE_S`, from the frame row's `latency_s`) says so at its right end:
+`⚠ 延遲 242 s` in `--warn`. Ordinary SeedLink latency (the TW BH rows run about 45–75 s) is not
+marked.
 
 **Mouse on the plot:**
 
@@ -645,9 +667,16 @@ the last 7 days of `.xml` files are read back. Withdrawn events stay on disk.
 - *Notification*: the engine sends `monitor_alert` once per event, when its magnitude
   first reaches the threshold (setting, default 3.0; ML first). An event without a
   magnitude or a withdrawn event never alerts, and events read back at startup count as
-  already alerted. The page raises a system notification ("M3.4 · 23.85°N 121.60°E ·
-  深 12 km · 03:43:20", the place name instead of lat/lon when there is one); the
-  browser harness raises a toast. An optional short tone is off by default.
+  already alerted. The live window shows the alert banner on top of the wave pane (see
+  *Wave pane*), kept until dismissed or reviewed; inside Tauri it also raises a system
+  notification when permitted (title `ML 3.4 自動定位`, body `23.85°N 121.60°E · 深 12 km ·
+  03:43:20`, the place name instead of lat/lon when there is one). An optional short tone
+  is off by default.
+- *Magnitudes*: the monitor wall writes its events' magnitudes one way, type, space, one
+  decimal (`ML 3.4`, `magnitudeLabel` in `src/monitor/format.ts`): the 自動 rows, the map
+  tips of automatic and workspace events, the alert banner and notification, the status
+  bar's event summary and the multi-event strip. Catalogue rows and tips still write
+  `M4.6` / `ML4.6` (`magnitudeText` in `src/event/format.ts`).
 - *Settings*, section 自動監測: 啟動時自動開始 (off), notification threshold, sound,
   and, folded under 進階, `step`, `window` and 排除測站 (station codes to leave out).
 

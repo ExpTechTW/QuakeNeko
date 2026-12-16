@@ -85,14 +85,26 @@ export function windowText(
   return `${clockText(t0, offsetSeconds)}–${clockText(t1, offsetSeconds)}`
 }
 
-/** `ML 3.4`, or an em dash when the event has no magnitude. */
-export function magnitudeBadge(item: Pick<AutoEventItem, "magnitude">): string {
-  const magnitude = item.magnitude
-  if (!magnitude || !finite(magnitude.value)) {
+/**
+ * The one way the monitor wall writes a magnitude: type, a space, one
+ * decimal (`ML 3.4`, `Mw 3.0`). A blank type is `M`; a value that rounds to
+ * zero is `0.0`, never `-0.0`. An em dash when there is no finite value.
+ */
+export function magnitudeLabel(
+  value: number | null | undefined,
+  type: string | null | undefined
+): string {
+  if (!finite(value)) {
     return DASH
   }
-  const type = magnitude.type.trim() || "M"
-  return `${type} ${magnitude.value.toFixed(1)}`
+  const text = value.toFixed(1)
+  const kind = type?.trim() || "M"
+  return `${kind} ${text === "-0.0" ? "0.0" : text}`
+}
+
+/** `ML 3.4`, or an em dash when the event has no magnitude. */
+export function magnitudeBadge(item: Pick<AutoEventItem, "magnitude">): string {
+  return magnitudeLabel(item.magnitude?.value, item.magnitude?.type)
 }
 
 /** `23.85°N 121.60°E` (south and west as such), or an em dash. */
@@ -158,14 +170,22 @@ export function statusChip(
 
 type Fill = (key: string, args: Record<string, string>) => string
 
-/** `M3.4 自動定位`. */
+/** `ML 3.4 自動定位`. */
 export function alertTitle(
   item: Pick<AutoEventItem, "magnitude">,
   text: Fill
 ): string {
-  const value = item.magnitude?.value
-  return text("monitor.alert_title", {
-    mag: finite(value) ? `M${value.toFixed(1)}` : DASH,
+  return text("monitor.alert_title", { mag: magnitudeBadge(item) })
+}
+
+/** `深 12 km`: the alert's depth, whole kilometres. */
+export function alertDepth(
+  item: Pick<AutoEventItem, "origin">,
+  text: Fill
+): string {
+  const depth = item.origin.depth_km
+  return text("monitor.alert_depth", {
+    km: finite(depth) ? String(Math.round(depth)) : DASH,
   })
 }
 
@@ -175,12 +195,9 @@ export function alertBody(
   offsetSeconds: number,
   text: Fill
 ): string {
-  const depth = item.origin.depth_km
   return [
     placeText(item),
-    text("monitor.alert_depth", {
-      km: finite(depth) ? String(Math.round(depth)) : DASH,
-    }),
+    alertDepth(item, text),
     clockText(item.origin.time, offsetSeconds),
   ].join(" · ")
 }

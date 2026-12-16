@@ -4,12 +4,14 @@ import type { AutoEventItem } from "@/engine/client.ts"
 import { fill, translate } from "@/i18n/index.ts"
 import {
   alertBody,
+  alertDepth,
   alertTitle,
   clockText,
   countText,
   depthText,
   latLonText,
   magnitudeBadge,
+  magnitudeLabel,
   monitorActive,
   monitorStateKey,
   monitorTone,
@@ -114,8 +116,47 @@ it("puts the revision on open events only", () => {
   expect(chip({ status: "withdrawn" })).toBe("撤銷")
 })
 
+it("writes every magnitude as type, space, one decimal", () => {
+  expect(magnitudeLabel(3.4, "ML")).toBe("ML 3.4")
+  expect(magnitudeLabel(3.449, "ML")).toBe("ML 3.4")
+  expect(magnitudeLabel(2.96, "Mw")).toBe("Mw 3.0")
+  expect(magnitudeLabel(4.2, "mb")).toBe("mb 4.2")
+  expect(magnitudeLabel(5, "  ML  ")).toBe("ML 5.0")
+  // A blank or missing type is plain M.
+  expect(magnitudeLabel(3.4, "")).toBe("M 3.4")
+  expect(magnitudeLabel(3.4, "   ")).toBe("M 3.4")
+  expect(magnitudeLabel(3.4, null)).toBe("M 3.4")
+  expect(magnitudeLabel(3.4, undefined)).toBe("M 3.4")
+  // Small events can be negative; one that rounds to zero has no sign.
+  expect(magnitudeLabel(-0.3, "ML")).toBe("ML -0.3")
+  expect(magnitudeLabel(-0.04, "ML")).toBe("ML 0.0")
+  expect(magnitudeLabel(0, "ML")).toBe("ML 0.0")
+  // No finite value is an em dash, whatever the type.
+  expect(magnitudeLabel(null, "ML")).toBe("—")
+  expect(magnitudeLabel(undefined, "ML")).toBe("—")
+  expect(magnitudeLabel(Number.NaN, "ML")).toBe("—")
+  expect(magnitudeLabel(Number.POSITIVE_INFINITY, "ML")).toBe("—")
+  // The row badge and the alert title are the same text.
+  expect(magnitudeBadge(item())).toBe(magnitudeLabel(3.4, "ML"))
+  expect(alertTitle(item(), zhTW).startsWith(magnitudeBadge(item()))).toBe(true)
+})
+
 it("writes the alert title and body in the display zone", () => {
-  expect(alertTitle(item(), zhTW)).toBe("M3.4 自動定位")
+  expect(alertTitle(item(), zhTW)).toBe("ML 3.4 自動定位")
+  expect(
+    alertTitle(item({ magnitude: { value: 5.06, type: "Mw" } }), zhTW)
+  ).toBe("Mw 5.1 自動定位")
+  expect(alertTitle(item({ magnitude: null }), zhTW)).toBe("— 自動定位")
+  expect(alertDepth(item(), zhTW)).toBe("深 12 km")
+  expect(
+    alertDepth(item({ origin: { ...item().origin, depth_km: 21.6 } }), zhTW)
+  ).toBe("深 22 km")
+  expect(
+    alertDepth(
+      item({ origin: { ...item().origin, depth_km: Number.NaN } }),
+      zhTW
+    )
+  ).toBe("深 — km")
   expect(alertBody(item(), TAIPEI, zhTW)).toBe(
     "23.85°N 121.60°E · 深 12 km · 03:43:20"
   )
@@ -124,7 +165,7 @@ it("writes the alert title and body in the display zone", () => {
   )
   const en = (key: string, args: Record<string, string>) =>
     fill(translate("en", key), args)
-  expect(alertTitle(item(), en)).toBe("M3.4 automatic location")
+  expect(alertTitle(item(), en)).toBe("ML 3.4 automatic location")
   expect(alertBody(item(), TAIPEI, en)).toBe(
     "23.85°N 121.60°E · depth 12 km · 03:43:20"
   )

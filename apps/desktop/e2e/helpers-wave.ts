@@ -170,6 +170,8 @@ export interface FrameRow {
   arrivals?: { phase: string; time: number }[]
   grid?: Record<string, unknown>
   xy?: Record<string, unknown>
+  /** Seconds from the newest sample to the frame's now; null by default. */
+  latencyS?: number | null
 }
 
 export interface FrameSpec {
@@ -239,7 +241,7 @@ export function buildFrame(spec: FrameSpec): Buffer {
       rate: row.rate ?? 20,
       y_min: row.yMin ?? 0,
       y_max: row.yMax ?? 100,
-      latency_s: null,
+      latency_s: row.latencyS ?? null,
       mode,
       count,
       coverage: row.coverage ?? [],

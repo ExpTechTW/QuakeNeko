@@ -1,6 +1,7 @@
 import { expect, it } from "vitest"
 
 import type { EventView, Station } from "@/engine/client.ts"
+import { LIVE_CHANNEL_GRACE_S } from "@/engine/session.ts"
 import type { WaveRow } from "@/state/workspace.ts"
 import {
   commonKind,
@@ -15,6 +16,7 @@ import {
   rowLayout,
   sameOrder,
   sortRows,
+  stoppedForS,
   visibleRange,
 } from "./rows.ts"
 
@@ -502,4 +504,19 @@ it("classifies live and manual row indicator states", () => {
       false
     )
   ).toEqual({ noData: true, hasGaps: false })
+})
+
+it("a live row's data has stopped only past the live grace window", () => {
+  expect(LIVE_CHANNEL_GRACE_S).toBe(180)
+  // Ordinary SeedLink latency (the recorded TW rows run 46-75 s) is not a stop.
+  expect(stoppedForS(1.5)).toBeNull()
+  expect(stoppedForS(75.2)).toBeNull()
+  expect(stoppedForS(180)).toBeNull()
+  expect(stoppedForS(180.4)).toBe(180)
+  expect(stoppedForS(241.6)).toBe(242)
+  expect(stoppedForS(3600)).toBe(3600)
+  // No data, or a value that is not a number, says nothing.
+  expect(stoppedForS(null)).toBeNull()
+  expect(stoppedForS(Number.NaN)).toBeNull()
+  expect(stoppedForS(Number.POSITIVE_INFINITY)).toBeNull()
 })

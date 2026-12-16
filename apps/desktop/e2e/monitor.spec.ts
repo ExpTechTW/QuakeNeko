@@ -6,12 +6,15 @@ import {
   DEFAULT_MONITOR_SETTINGS,
   emptyEventItem,
   type AutoEventItem,
+  type ManualWindowOptions,
   type MockEngine,
   type MonitorCommand,
+  type MonitorPickItem,
   type MonitorSettings,
   type MonitorView,
 } from "../src/engine/client.ts"
 import {
+  assertShellLayout,
   commands,
   FIXTURE_NOW,
   modal,
@@ -21,7 +24,9 @@ import {
   pushEvent,
   pushNotice,
   SHOTS,
+  SIZES,
   TAIPEI,
+  THEMES,
   viewportWindow,
   zoned,
 } from "./helpers-shell.ts"
@@ -31,11 +36,11 @@ import { storedLayout } from "./helpers-prefs.ts"
 // The auto monitor's page side (docs/DESIGN.md, "Auto monitor"): the top bar
 // control and its popover, the settings and what they send, the 自動 list
 // (the right column's 定位 tab) with unread tracking, the map circles (the
-// left panel's 地圖 tab), and the alert toast. The mock engine records the
-// monitor commands the page sends and stores the settings, as the shell
-// does; it also runs the engine's own startup from the stored settings
-// (configure, then start with autostart), which the page does not send
-// (docs/STATE.md P11). Every other notice is pushed here.
+// left panel's 地圖 tab), and the alert banner on top of the wave pane. The
+// mock engine records the monitor commands the page sends and stores the
+// settings, as the shell does; it also runs the engine's own startup from
+// the stored settings (configure, then start with autostart), which the page
+// does not send (docs/STATE.md P11). Every other notice is pushed here.
 
 const shots = `${SHOTS}/monitor-ui`
 
@@ -1122,56 +1127,226 @@ test("the map draws the last 24 h of automatic events, withdrawn hidden, and a c
     .toEqual({ "m-final": { status: "final", newest: true, opened: true } })
 })
 
-test("a monitor alert raises a toast in the harness that opens the event; other notices do not", async ({
+/** The alert banner on top of the wave pane (one at a time). */
+const banner = (page: Page) => page.locator("[data-alert-banner]")
+
+/** Every `openManualWindow` call's options, in order. */
+async function manualWindows(
+  page: Page
+): Promise<(ManualWindowOptions | null)[]> {
+  return page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine | undefined
+    return engine ? [...engine.manualWindows] : []
+  })
+}
+
+/** 花蓮縣秀林鄉, ML 5.1, 30 s after qn-a. */
+const PLACED = auto("qn-p", {
+  magnitude: { value: 5.1, type: "ML" },
+  place: "花蓮縣秀林鄉",
+  origin: {
+    time: AT + 30,
+    lat: 24.1,
+    lon: 121.7,
+    depth_km: 21.6,
+    rms: 0.2,
+    quality: "A",
+  },
+})
+
+function monitorPick(
+  nslc: string,
+  time: number,
+  autoId: string | null
+): MonitorPickItem {
+  return {
+    id: `${nslc}-${time}`,
+    nslc,
+    phase: "P",
+    time,
+    probability: 0.9,
+    method: "phasenet",
+    auto_id: autoId,
+  }
+}
+
+test("a monitor alert is a banner on top of the wave pane, kept until ✕; other notices do not raise one", async ({
   page,
 }) => {
   await openShell(page, { locale: "zh-TW" })
-  const toasts = page.locator("[data-monitor-toast]")
   await pushMonitor(page)
   await pushAuto(page, MIXED)
   await pushMonitor(page, { events_today: 3 })
   await pushEvent(page, { revision: 2 })
   await page.waitForTimeout(200)
-  await expect(toasts).toHaveCount(0)
+  await expect(banner(page)).toHaveCount(0)
 
   await pushNotice(page, { type: "monitor_alert", event: mixed("qn-a") })
-  const first = page.locator("[data-monitor-toast=qn-a]")
-  await expect(first).toBeVisible()
-  await expect(first).toContainText("M3.4 自動定位")
-  await expect(first).toContainText("23.85°N 121.60°E · 深 12 km · 03:43:20")
+  const shown = page.locator("[data-pane=wave] [data-alert-banner=qn-a]")
+  await expect(shown).toBeVisible()
+  await expect(shown).toHaveAttribute("data-monitor-toast", "qn-a")
+  await expect(shown.locator("[data-alert-text]")).toHaveText(
+    "ML 3.4 自動定位 23.85°N 121.60°E 深 12 km 03:43:20"
+  )
+  await expect(shown.locator("[data-alert-more]")).toHaveCount(0)
+  await expect(shown.locator("[data-alert-review]")).toHaveText("審閱⏎")
+  await expect(shown.locator("[data-alert-map]")).toHaveText("地圖")
+  await expect(shown.locator("[data-alert-dismiss]")).toHaveAttribute(
+    "aria-label",
+    "關閉通知"
+  )
+  // In the wave pane, under its toolbar and above the rows; nothing floats.
+  await expect(page.locator("[data-overlay=toast]")).toHaveCount(0)
+  const toolbar = await page.locator("[data-wave-toolbar]").boundingBox()
+  const box = await shown.boundingBox()
+  const rows = await page.locator("[data-wave-rows]").boundingBox()
+  expect(toolbar && box && rows).toBeTruthy()
+  if (toolbar && box && rows) {
+    expect(box.y).toBeGreaterThanOrEqual(toolbar.y + toolbar.height - 1)
+    expect(box.y + box.height).toBeLessThanOrEqual(rows.y + 1)
+    expect(box.width).toBeGreaterThan(rows.width - 2)
+  }
 
-  const placed = auto("qn-p", {
-    magnitude: { value: 5.1, type: "ML" },
-    place: "花蓮縣秀林鄉",
-    origin: {
-      time: AT + 30,
-      lat: 24.1,
-      lon: 121.7,
-      depth_km: 21.6,
-      rms: 0.2,
-      quality: "A",
-    },
-  })
-  await pushNotice(page, { type: "monitor_alert", event: placed })
-  await expect(toasts).toHaveCount(2)
-  const second = page.locator("[data-monitor-toast=qn-p]")
-  await expect(second).toContainText("M5.1 自動定位")
-  await expect(second).toContainText("花蓮縣秀林鄉 · 深 22 km · 03:43:50")
+  // It stays: time passes, other notices and a click on the waves leave it.
+  await page.waitForTimeout(1200)
+  await pushMonitor(page, { events_today: 4 })
+  await page.locator("[data-row='TW.NACB..BHZ']").click()
+  await expect(shown).toBeVisible()
+  // It shows the engine's latest values for the event.
+  await pushAuto(page, [
+    auto("qn-a", { revision: 4, magnitude: { value: 3.6, type: "ML" } }),
+    ...MIXED.slice(1),
+  ])
+  await expect(shown.locator("[data-alert-text]")).toContainText(
+    "ML 3.6 自動定位"
+  )
 
-  // ✕ dismisses without opening.
-  await second.locator("[data-monitor-toast-close]").click()
-  await expect(second).toHaveCount(0)
-  // A click opens the event (no confirm: the event is clean).
-  await first.locator("[data-monitor-toast-open]").click()
-  await expect(toasts).toHaveCount(0)
-  await expect
-    .poll(async () =>
-      (await commands(page)).filter((cmd) => cmd.type === "open_auto_event")
-    )
-    .toEqual([{ type: "open_auto_event", id: "qn-a" }])
+  // ✕ dismisses without opening anything.
+  await shown.locator("[data-monitor-toast-close]").click()
+  await expect(banner(page)).toHaveCount(0)
+  expect(
+    (await commands(page)).filter((cmd) => cmd.type === "open_auto_event")
+  ).toEqual([])
+  expect(await manualWindows(page)).toEqual([])
 
   // The engine alerts once per event; a repeated notice is not a new alert.
   await pushNotice(page, { type: "monitor_alert", event: mixed("qn-a") })
   await page.waitForTimeout(200)
-  await expect(toasts).toHaveCount(0)
+  await expect(banner(page)).toHaveCount(0)
 })
+
+test("several alerts: the newest shows with +n, ✕ shows the next, 審閱 and Enter hand the event to the review desk", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushMonitor(page)
+  await pushAuto(page, [PLACED, ...MIXED])
+  // The monitor's picks name each event's stations.
+  await pushNotice(page, {
+    type: "monitor_picks",
+    picks: [
+      monitorPick("TW.SSLB..BHZ", AT + 37, "qn-p"),
+      monitorPick("TW.NACB..BHZ", AT + 35, "qn-p"),
+      monitorPick("TW.NACB..BHN", AT + 39, "qn-p"),
+      monitorPick("TW.YULB..BHZ", AT + 36, null),
+    ],
+  })
+
+  await pushNotice(page, { type: "monitor_alert", event: mixed("qn-a") })
+  await pushNotice(page, { type: "monitor_alert", event: PLACED })
+  await pushNotice(page, { type: "monitor_alert", event: mixed("qn-b") })
+  await expect(banner(page)).toHaveCount(1)
+  await expect(banner(page)).toHaveAttribute("data-alert-banner", "qn-b")
+  await expect(banner(page).locator("[data-alert-text]")).toHaveText(
+    "ML 4.1 自動定位 23.30°N 121.40°E 深 22 km 02:43:20"
+  )
+  await expect(banner(page).locator("[data-alert-more]")).toHaveText("+2")
+
+  // ✕ shows the next newest.
+  await banner(page).locator("[data-alert-dismiss]").click()
+  await expect(banner(page)).toHaveAttribute("data-alert-banner", "qn-p")
+  await expect(banner(page).locator("[data-alert-text]")).toHaveText(
+    "ML 5.1 自動定位 花蓮縣秀林鄉 深 22 km 03:43:50"
+  )
+  await expect(banner(page).locator("[data-alert-more]")).toHaveText("+1")
+
+  // 審閱 hands the event to the review desk: its id, origin time and the
+  // stations of its picks, earliest first. The live window loads nothing.
+  await banner(page).locator("[data-alert-review]").click()
+  await expect
+    .poll(() => manualWindows(page))
+    .toEqual([
+      {
+        tab: "history",
+        event: {
+          kind: "auto",
+          id: "qn-p",
+          time: AT + 30,
+          stations: ["TW.NACB", "TW.SSLB"],
+        },
+      },
+    ])
+  // Reviewed, it gives way to the last one.
+  await expect(banner(page)).toHaveAttribute("data-alert-banner", "qn-a")
+  await expect(banner(page).locator("[data-alert-more]")).toHaveCount(0)
+
+  // Enter while the banner has focus reviews too; without picks the event
+  // goes by its id and time.
+  await banner(page).focus()
+  await expect(banner(page)).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect
+    .poll(async () => (await manualWindows(page)).at(-1))
+    .toEqual({
+      tab: "history",
+      event: { kind: "auto", id: "qn-a", time: AT, stations: [] },
+    })
+  expect(await manualWindows(page)).toHaveLength(2)
+  await expect(banner(page)).toHaveCount(0)
+  expect(
+    (await commands(page)).filter((cmd) => cmd.type === "open_auto_event")
+  ).toEqual([])
+})
+
+test("地圖 shows the alert's event on the map and keeps the banner", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushMonitor(page)
+  await pushAuto(page, MIXED)
+  const channels = page.locator("[data-left-panel] [data-tab=channels]")
+  await channels.click()
+  await expect(channels).toHaveAttribute("aria-selected", "true")
+
+  await pushNotice(page, { type: "monitor_alert", event: mixed("qn-a") })
+  await banner(page).locator("[data-alert-map]").click()
+  await expect(
+    page.locator("[data-left-panel] [data-tab=map]")
+  ).toHaveAttribute("aria-selected", "true")
+  await expect(page.locator("[data-map]").first()).toBeVisible()
+  await expect(banner(page)).toHaveAttribute("data-alert-banner", "qn-a")
+  expect(await manualWindows(page)).toEqual([])
+})
+
+for (const size of SIZES) {
+  for (const theme of THEMES) {
+    test(`the live window with an alert banner fits ${size.width} ${theme}`, async ({
+      page,
+    }) => {
+      mkdirSync(shots, { recursive: true })
+      await openShell(page, { ...size, theme, locale: "zh-TW" })
+      await pushMonitor(page)
+      await pushAuto(page, [PLACED, ...MIXED])
+      await pushNotice(page, { type: "monitor_alert", event: mixed("qn-a") })
+      await pushNotice(page, { type: "monitor_alert", event: PLACED })
+      await expect(banner(page)).toHaveAttribute("data-alert-banner", "qn-p")
+      await expect(banner(page).locator("[data-alert-more]")).toHaveText("+1")
+      // Its short fade has ended.
+      await expect(banner(page)).toHaveCSS("opacity", "1")
+      await assertShellLayout(page)
+      await page.screenshot({
+        path: `${shots}/banner-${size.width}-${theme}.png`,
+      })
+    })
+  }
+}
