@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+use qn_engine::backup::BackupTokens;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -105,6 +106,8 @@ fn cache_base() -> Option<PathBuf> {
 }
 
 fn serve(shell: Arc<Shell>, listener: TcpListener, stop: Arc<AtomicBool>) -> Result<(), String> {
+    // The preview token cache, which the hub holds in the windowed app.
+    let backups = BackupTokens::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -114,7 +117,7 @@ fn serve(shell: Arc<Shell>, listener: TcpListener, stop: Arc<AtomicBool>) -> Res
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                if let Err(err) = handle_client(&shell, stream) {
+                if let Err(err) = handle_client(&shell, &backups, stream) {
                     eprintln!("bridge: {err}");
                 }
             }
@@ -124,7 +127,7 @@ fn serve(shell: Arc<Shell>, listener: TcpListener, stop: Arc<AtomicBool>) -> Res
     }
 }
 
-fn handle_client(shell: &Shell, stream: TcpStream) -> Result<(), String> {
+fn handle_client(shell: &Shell, backups: &BackupTokens, stream: TcpStream) -> Result<(), String> {
     stream.set_nodelay(true).map_err(|err| err.to_string())?;
     let mut socket = accept(stream).map_err(|err| err.to_string())?;
     socket
@@ -138,7 +141,7 @@ fn handle_client(shell: &Shell, stream: TcpStream) -> Result<(), String> {
     replay_retained(shell);
     replay_last_notice(shell);
     replay_status(shell);
-    session(shell, &mut socket, &rx)
+    session(shell, backups, &mut socket, &rx)
 }
 
 struct ClearOutput<'a>(&'a Shell);
@@ -151,6 +154,7 @@ impl Drop for ClearOutput<'_> {
 
 fn session(
     shell: &Shell,
+    backups: &BackupTokens,
     socket: &mut WebSocket<TcpStream>,
     rx: &Receiver<OutputItem>,
 ) -> Result<(), String> {
@@ -159,7 +163,7 @@ fn session(
             send_item(socket, item)?;
         }
         match socket.read() {
-            Ok(Message::Text(text)) => command(shell, socket, text.as_str())?,
+            Ok(Message::Text(text)) => command(shell, backups, socket, text.as_str())?,
             Ok(Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
             Ok(Message::Close(_)) => {
                 let _ = socket.close(None);
@@ -209,7 +213,12 @@ struct Request {
     args: Value,
 }
 
-fn command(shell: &Shell, socket: &mut WebSocket<TcpStream>, text: &str) -> Result<(), String> {
+fn command(
+    shell: &Shell,
+    backups: &BackupTokens,
+    socket: &mut WebSocket<TcpStream>,
+    text: &str,
+) -> Result<(), String> {
     let request: Request = match serde_json::from_str(text) {
         Ok(request) => request,
         Err(err) => {
@@ -221,14 +230,19 @@ fn command(shell: &Shell, socket: &mut WebSocket<TcpStream>, text: &str) -> Resu
             return Err(format!("bad request: {err}"));
         }
     };
-    let payload = match dispatch(shell, &request.cmd, &request.args) {
+    let payload = match dispatch(shell, backups, &request.cmd, &request.args) {
         Ok(value) => reply_ok(request.id, value),
         Err(err) => reply_err(request.id, err),
     };
     send_text(socket, &payload)
 }
 
-fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
+fn dispatch(
+    shell: &Shell,
+    backups: &BackupTokens,
+    cmd: &str,
+    args: &Value,
+) -> Result<Value, String> {
     match cmd {
         "set_viewport" => {
             shell.set_viewport(argument(args, "spec")?)?;
@@ -439,6 +453,12 @@ fn dispatch(shell: &Shell, cmd: &str, args: &Value) -> Result<Value, String> {
             let view = crate::commands::config::run(shell, MAIN_WINDOW, argument(args, "cmd")?)?;
             serde_json::to_value(view).map_err(|err| err.to_string())
         }
+        // No dialogs here: `path` is required.
+        "backup_command" => {
+            let reply = qn_engine::backup::run(&shell.shared, backups, argument(args, "cmd")?)
+                .map_err(|err| err.to_string())?;
+            serde_json::to_value(reply).map_err(|err| err.to_string())
+        }
         "inspect_channel" => {
             let nslc: String = argument(args, "nslc")?;
             let t0: Option<f64> = optional(args, "t0")?;
@@ -568,7 +588,15 @@ mod tests {
     #[test]
     fn monitor_commands_reach_the_engine_and_replays_are_allowed() {
         let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
-        let cmd = |value: Value| dispatch(&shell, "monitor_command", &json!({ "cmd": value }));
+        let backups = BackupTokens::new();
+        let cmd = |value: Value| {
+            dispatch(
+                &shell,
+                &backups,
+                "monitor_command",
+                &json!({ "cmd": value }),
+            )
+        };
         assert_eq!(cmd(json!({"type": "monitor_start"})), Ok(Value::Null));
         assert_eq!(cmd(json!({"type": "monitor_stop"})), Ok(Value::Null));
         assert_eq!(
@@ -576,7 +604,7 @@ mod tests {
             Ok(Value::Null)
         );
         assert!(cmd(json!({"type": "monitor_replay", "t0": 1.0, "t1": 0.0, "speed": 20})).is_err());
-        assert!(dispatch(&shell, "monitor_command", &json!({})).is_err());
+        assert!(dispatch(&shell, &backups, "monitor_command", &json!({})).is_err());
 
         // Settings are stored before the engine gets them; a refused one is not.
         let configure = |step: f64| {
@@ -786,6 +814,130 @@ mod tests {
             "{value}"
         );
 
+        let _ = socket.close(None);
+        drop(socket);
+        drop(server);
+        shell.shutdown();
+    }
+
+    /// The backup round trip over the WebSocket, as the browser's
+    /// `BridgeEngine` runs it: preview the every-section fixture, apply it
+    /// (the settings notice follows), export it, and preview the export.
+    /// `path` is required: there are no dialogs here.
+    #[test]
+    fn backup_command_round_trips_over_the_websocket() {
+        let shell =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
+        attach_shared(&shell);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(&shell);
+        let flag = Arc::clone(&stop);
+        let join = thread::spawn(move || serve(shared, listener, flag));
+        let server = Server {
+            stop,
+            addr,
+            join: Some(join),
+        };
+        let mut socket = dial(addr);
+        socket
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut next_id = 100;
+        let mut call = |socket: &mut WebSocket<TcpStream>, cmd: Value| -> Value {
+            next_id += 1;
+            let id = next_id;
+            socket
+                .send(Message::text(
+                    json!({"id": id, "cmd": "backup_command", "args": {"cmd": cmd}}).to_string(),
+                ))
+                .unwrap();
+            read_until(socket, |v| v["reply"] == json!(id))
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "qn-bridge-backup-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/qn-engine/tests/fixtures/settings/settings-v1-all.json.gz");
+        let names: Vec<&str> = qn_engine::config::backup_codecs()
+            .iter()
+            .map(|c| c.name())
+            .collect();
+
+        let inventory = call(&mut socket, json!({"type": "inventory"}));
+        assert_eq!(
+            inventory["ok"]["sections"].as_array().map(Vec::len),
+            Some(names.len()),
+            "{inventory}"
+        );
+
+        let preview = call(&mut socket, json!({"type": "preview", "path": fixture}));
+        let preview = &preview["ok"];
+        assert_eq!(preview["type"], json!("preview"), "{preview}");
+        let sections = preview["sections"].as_array().expect("sections");
+        assert_eq!(sections.len(), names.len());
+        assert!(
+            sections.iter().all(|s| s["importable"] == json!(true)),
+            "{preview}"
+        );
+        let plan: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|n| ((*n).to_owned(), json!("overwrite")))
+            .collect();
+        let applied = call(
+            &mut socket,
+            json!({"type": "apply", "token": preview["token"], "plan": plan}),
+        );
+        assert_eq!(applied["ok"]["type"], json!("applied"), "{applied}");
+        let revision = shell.shared.config.view().expect("view").revision;
+        let notice = read_until(&mut socket, |v| is_config_notice(v, revision));
+        assert_eq!(notice["notice"]["config"]["map"]["base"], json!("terrain"));
+        assert_eq!(shell.shared.responses.summary().epoch_count, 2);
+
+        let out = dir.join("bridge.json.gz");
+        let exported = call(
+            &mut socket,
+            json!({"type": "export", "sections": names, "path": out,
+                   "include_downloaded_responses": true}),
+        );
+        assert_eq!(exported["ok"]["type"], json!("exported"), "{exported}");
+        assert_eq!(exported["ok"]["sections"], json!(names));
+        assert!(out.is_file());
+        let again = call(&mut socket, json!({"type": "preview", "path": out}));
+        assert!(
+            again["ok"]["sections"]
+                .as_array()
+                .expect("sections")
+                .iter()
+                .all(|s| s["importable"] == json!(true) && s["selected"] == json!(false)),
+            "{again}"
+        );
+        // Discarding is idempotent: a second discard is not an error.
+        for _ in 0..2 {
+            let discarded = call(
+                &mut socket,
+                json!({"type": "discard", "token": again["ok"]["token"]}),
+            );
+            assert_eq!(discarded["ok"], json!({"type": "discarded"}), "{discarded}");
+        }
+
+        // No dialogs over the bridge.
+        for cmd in [
+            json!({"type": "export", "sections": ["map"], "path": null}),
+            json!({"type": "preview"}),
+        ] {
+            let reply = call(&mut socket, cmd);
+            let err = reply["err"].as_str().expect("err string");
+            assert!(err.contains("path"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = socket.close(None);
         drop(socket);
         drop(server);

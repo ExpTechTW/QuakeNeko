@@ -5,6 +5,7 @@
 
 pub mod assets;
 mod auto;
+pub mod backup;
 pub mod channel_analysis;
 pub mod config;
 mod event;

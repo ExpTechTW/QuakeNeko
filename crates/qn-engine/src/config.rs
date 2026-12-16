@@ -10,7 +10,8 @@
 //! - [`legacy`] maps the old `localStorage` values to section data.
 //!
 //! The desktop shell holds the one `ConfigStore` in [`crate::SharedState`]
-//! (P7). The `responses` section belongs to `responses.rs` (P15).
+//! (P7). The `responses` section belongs to `responses.rs` (P15);
+//! [`backup_codecs`] adds its codec for settings archives (P19).
 //!
 //! Rules every section follows:
 //! - a missing field takes its default; unknown fields are ignored and kept
@@ -2008,6 +2009,15 @@ pub fn codecs() -> Vec<&'static dyn SectionCodec> {
         &WORKSPACE,
         &WINDOW,
     ]
+}
+
+/// The backup's codec registry (docs/STATE.md P19): every section of
+/// [`codecs`], then `responses` ([`crate::responses::RESPONSES_CODEC`]), in
+/// import order. Settings archives are written and read with this list.
+pub fn backup_codecs() -> Vec<&'static dyn SectionCodec> {
+    let mut all = codecs();
+    all.push(&crate::responses::RESPONSES_CODEC);
+    all
 }
 
 /// Every section's default data, as `defaults-v1.json` pins it.

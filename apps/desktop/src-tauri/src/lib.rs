@@ -423,6 +423,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::backup::backup_command,
             commands::config::config_command,
             commands::engine::engine_info,
             commands::logs::frontend_log,

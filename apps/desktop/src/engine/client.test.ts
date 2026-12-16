@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { gunzipSync } from "node:zlib"
 
 import { expect, it } from "vitest"
 
@@ -12,8 +13,10 @@ import {
   progressView,
   taiwanBhzRows,
   withCurrentEvent,
+  type BackupReply,
   type ConfigView,
   type EngineNotice,
+  type SettingsArchive,
   type SetSection,
   type EventCommand,
   type EventView,
@@ -1206,4 +1209,281 @@ it("MockEngine as a manual window's engine leaves the settings alone", async () 
   expect(after.subscriptions).toEqual({ pinned: [], unpinned: [] })
   expect(engine.subscribeCalls).toEqual([["JP.YOJ..BHZ"]])
   expect(engine.unsubscribeCalls).toEqual([["TW.NACB..BHZ"]])
+})
+
+/** `reply` narrowed to `type`, or the test fails. */
+function replyOf<T extends BackupReply["type"]>(
+  reply: BackupReply,
+  type: T
+): Extract<BackupReply, { type: T }> {
+  expect(reply.type).toBe(type)
+  return reply as Extract<BackupReply, { type: T }>
+}
+
+it("MockEngine exports, previews and imports the settings in memory", async () => {
+  const engine = new MockEngine()
+  const seen: EngineNotice[] = []
+  await engine.subscribeEvents((notice) => seen.push(notice))
+  await engine.config({
+    type: "source_upsert",
+    source: {
+      ...BUILTIN_SOURCES[0]!,
+      id: "private",
+      name: "Private",
+      endpoint: "user:secret@127.0.0.1:18000",
+      fdsn: "https://user:secret@fdsn.example/",
+    },
+  })
+  await engine.config({
+    type: "set",
+    section: "map",
+    patch: { base: "terrain" },
+  })
+
+  // Every section; window and responses are not ticked by default.
+  const inventory = replyOf(
+    await engine.backup({ type: "inventory" }),
+    "inventory"
+  )
+  expect(inventory.sections.map((s) => s.section)).toEqual([
+    "general",
+    "time",
+    "sources",
+    "subscriptions",
+    "stations",
+    "monitor",
+    "locate",
+    "display",
+    "channel_prefs",
+    "map",
+    "keybindings",
+    "workspace",
+    "window",
+    "responses",
+  ])
+  expect(
+    inventory.sections.filter((s) => !s.default_export).map((s) => s.section)
+  ).toEqual(["window", "responses"])
+  expect(inventory.sections.find((s) => s.section === "sources")?.items).toBe(3)
+
+  // Export through the save dialog: a mock:// file without the credentials.
+  const exported = replyOf(
+    await engine.backup({
+      type: "export",
+      sections: ["map", "sources", "general"],
+      path: null,
+    }),
+    "exported"
+  )
+  expect(exported.sections).toEqual(["general", "sources", "map"])
+  expect(exported.redacted).toEqual(["private"])
+  expect(exported.path).toMatch(/^mock:\/\/quakeneko-.*\.json\.gz$/)
+  const file = engine.archives.get(exported.path)
+  expect(file?.format).toBe("quakeneko-settings")
+  expect(JSON.stringify(file)).not.toContain("secret")
+
+  // Change the map back; the preview of the file shows what would change.
+  await engine.config({
+    type: "set",
+    section: "map",
+    patch: { base: "standard" },
+  })
+  const preview = replyOf(
+    await engine.backup({ type: "preview", path: exported.path }),
+    "preview"
+  )
+  expect(preview.file.name).toBe(exported.path.split("/").pop())
+  const byName = new Map(preview.sections.map((s) => [s.section, s]))
+  expect([...byName.keys()]).toEqual(["general", "map", "sources"])
+  expect(byName.get("map")).toMatchObject({
+    diff: { fields: ["base"] },
+    importable: true,
+    selected: true,
+    modes: ["overwrite", "skip"],
+  })
+  expect(byName.get("general")?.selected).toBe(false)
+  // The file's private source lost its credentials, so it differs.
+  expect(byName.get("sources")?.diff).toEqual({
+    added: 0,
+    changed: 1,
+    removed: 0,
+    unchanged: 2,
+  })
+  expect(byName.get("sources")?.default_mode).toBe("merge")
+
+  // Apply one section: one commit, echoed to every window.
+  const before = (await engine.config({ type: "get" })).revision
+  const applied = replyOf(
+    await engine.backup({
+      type: "apply",
+      token: preview.token,
+      plan: { map: "overwrite", sources: "skip" },
+    }),
+    "applied"
+  )
+  expect(applied).toEqual({
+    type: "applied",
+    sections: [
+      {
+        section: "map",
+        mode: "overwrite",
+        added: 0,
+        changed: 1,
+        removed: 0,
+        unchanged: 0,
+        problems: [],
+      },
+    ],
+    restart_needed: false,
+  })
+  const view = await engine.config({ type: "get" })
+  expect(view.map.base).toBe("terrain")
+  expect(view.revision).toBe(before + 1)
+  expect(view.sources.find((s) => s.id === "private")?.fdsn).toBe(
+    "https://user:secret@fdsn.example/"
+  )
+  expect(seen.at(-1)).toEqual({ type: "config", config: view })
+  // The token is gone after the apply.
+  await expect(
+    engine.backup({
+      type: "apply",
+      token: preview.token,
+      plan: { map: "overwrite" },
+    })
+  ).rejects.toThrow("preview the file again")
+  // Discarding it anyway is not an error: it is the page's Cancel.
+  expect(
+    await engine.backup({ type: "discard", token: preview.token })
+  ).toEqual({ type: "discarded" })
+
+  // A seeded archive (the engine's every-section fixture) through the open
+  // dialog; keyed sections merge, responses included.
+  const fixture = JSON.parse(
+    gunzipSync(
+      readFileSync(
+        resolve(
+          dirname(fileURLToPath(import.meta.url)),
+          "../../../../crates/qn-engine/tests/fixtures/settings/settings-v1-all.json.gz"
+        )
+      )
+    ).toString("utf8")
+  ) as SettingsArchive
+  engine.archives.set("mock://fixture.json.gz", fixture)
+  engine.backupOpenPath = "mock://fixture.json.gz"
+  const seeded = replyOf(
+    await engine.backup({ type: "preview", path: null }),
+    "preview"
+  )
+  expect(seeded.file).toEqual({
+    name: "fixture.json.gz",
+    version: 1,
+    app_version: "26.1.0-26w50a",
+    created: "2026-12-15T02:36:12Z",
+  })
+  expect(seeded.sections).toHaveLength(14)
+  expect(seeded.sections.every((s) => s.known && s.importable)).toBe(true)
+  expect(seeded.sections.find((s) => s.section === "responses")?.diff).toEqual({
+    added: 2,
+    changed: 0,
+    removed: 0,
+    unchanged: 0,
+  })
+  const merged = replyOf(
+    await engine.backup({
+      type: "apply",
+      token: seeded.token,
+      plan: { general: "overwrite", keybindings: "merge", responses: "merge" },
+    }),
+    "applied"
+  )
+  expect(merged.sections.map((s) => s.section)).toEqual([
+    "general",
+    "keybindings",
+    "responses",
+  ])
+  const after = await engine.config({ type: "get" })
+  expect(after.general.theme).toBe("light")
+  expect(Object.keys(after.keybindings.overrides)).toHaveLength(3)
+  expect((await engine.getResponsesSummary()).epoch_count).toBe(2)
+  expect(seen.at(-1)).toMatchObject({
+    type: "responses",
+    summary: { epoch_count: 2 },
+  })
+  const rows = await engine.queryResponses("TATO")
+  expect(rows[0]).toMatchObject({
+    net: "IU",
+    sta: "TATO",
+    loc: "00",
+    cha: "BHZ",
+    start_ms: 1199145600000,
+    end: 1561939199,
+    format: "SEED RESP",
+  })
+
+  // A section from a newer build is disabled and refused; an unknown one
+  // is a warning.
+  engine.seedArchive("mock://newer.json.gz", {
+    general: { schema: 1, data: { theme: "dark" } },
+    map: { schema: 2, data: { base: "streets" } },
+    future_thing: { schema: 1, data: {} },
+  })
+  const newer = replyOf(
+    await engine.backup({ type: "preview", path: "mock://newer.json.gz" }),
+    "preview"
+  )
+  const map = newer.sections.find((s) => s.section === "map")
+  expect(map).toMatchObject({ known: true, importable: false, selected: false })
+  expect(map?.problems[0]).toMatchObject({
+    code: "newer_schema",
+    severity: "error",
+  })
+  expect(
+    newer.sections.find((s) => s.section === "future_thing")
+  ).toMatchObject({
+    known: false,
+    importable: false,
+    problems: [{ code: "unknown_section", severity: "warning" }],
+  })
+  const revision = (await engine.config({ type: "get" })).revision
+  await expect(
+    engine.backup({
+      type: "apply",
+      token: newer.token,
+      plan: { general: "overwrite", map: "overwrite" },
+    })
+  ).rejects.toThrow("newer")
+  expect((await engine.config({ type: "get" })).revision).toBe(revision)
+  // A stale token's discard keeps the newer preview, and discarding a used
+  // token, twice, is `discarded` too.
+  expect(await engine.backup({ type: "discard", token: seeded.token })).toEqual(
+    { type: "discarded" }
+  )
+  expect(
+    (
+      await engine.backup({
+        type: "apply",
+        token: newer.token,
+        plan: { general: "overwrite" },
+      })
+    ).type
+  ).toBe("applied")
+  for (let i = 0; i < 2; i += 1) {
+    expect(
+      await engine.backup({ type: "discard", token: newer.token })
+    ).toEqual({ type: "discarded" })
+  }
+  await expect(
+    engine.backup({ type: "preview", path: "mock://missing.json.gz" })
+  ).rejects.toThrow("no such file")
+
+  // Closing a dialog cancels.
+  engine.cancelBackupSave = true
+  engine.backupOpenPath = null
+  expect(
+    await engine.backup({ type: "export", sections: ["map"], path: null })
+  ).toEqual({ type: "cancelled" })
+  expect(await engine.backup({ type: "preview", path: null })).toEqual({
+    type: "cancelled",
+  })
+  expect(engine.backupCommands).toHaveLength(17)
 })

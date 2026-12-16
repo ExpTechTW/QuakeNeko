@@ -1,5 +1,7 @@
 import type {
   AvailableServerStation,
+  BackupCommand,
+  BackupReply,
   CalibrationMode,
   ChannelAnalysisReport,
   ChannelDetailsReport,
@@ -195,6 +197,12 @@ export class BridgeEngine implements EngineClient {
   async config(cmd: ConfigCommand): Promise<ConfigView> {
     const value = await this.request("config_command", { cmd })
     return value as ConfigView
+  }
+
+  /** The bridge shows no dialogs: export and preview need a `path`. */
+  async backup(cmd: BackupCommand): Promise<BackupReply> {
+    const value = await this.request("backup_command", { cmd })
+    return value as BackupReply
   }
 
   monitor(cmd: MonitorCommand): Promise<void> {

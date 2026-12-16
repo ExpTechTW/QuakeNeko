@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use qn_engine::backup::{BackupCommand, BackupReply, BackupTokens};
 use qn_engine::{DataSourceConfig, EngineCommand, HistorySourceRequest, SharedState};
 
+use crate::commands::backup::Dialogs;
 use crate::intents::{EventCommand, MonitorCommand};
 use crate::lock;
 use crate::modes::Mode;
@@ -23,6 +25,9 @@ pub(crate) struct ShellHub {
     pub(crate) live: Arc<Shell>,
     /// The store, settings and clock every shell shares: the live shell's.
     pub(crate) shared: Arc<SharedState>,
+    /// The settings file a backup preview read, kept for `apply` under its
+    /// token (docs/STATE.md 3.5): one at a time, for ten minutes.
+    pub(crate) backups: BackupTokens,
     files: Mutex<HashMap<String, Arc<Shell>>>,
     /// Maps each standalone helicorder window label (`helicorder-<n>`) to its
     /// backing owner window label (`main` or `manual-<m>`).
@@ -50,6 +55,7 @@ impl ShellHub {
         let hub = Arc::new(Self {
             live,
             shared,
+            backups: BackupTokens::new(),
             files: Mutex::new(HashMap::new()),
             heli_parents: Mutex::new(HashMap::new()),
             data_dir,
@@ -208,6 +214,20 @@ impl ShellHub {
         } else {
             self.shell_for(caller)
         }
+    }
+
+    /// `backup_command` from window `caller`, over the shared store: an
+    /// import from any window reaches every window through the store's
+    /// change (see [`crate::commands::backup::run`]). `caller` must be a
+    /// known window.
+    pub(crate) fn backup(
+        &self,
+        caller: &str,
+        cmd: BackupCommand,
+        dialogs: &dyn Dialogs,
+    ) -> Result<BackupReply, String> {
+        let _ = self.shell_for(caller)?;
+        crate::commands::backup::run(&self.shared, &self.backups, cmd, dialogs)
     }
 
     pub(crate) fn create_manual_shell(&self) -> Result<(String, Arc<Shell>), String> {

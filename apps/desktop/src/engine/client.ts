@@ -815,6 +815,142 @@ export type ConfigCommand =
   /** Empties the caches; the settings stay. */
   | { type: "clear_caches" }
 
+/** How a section of a settings archive is imported (format section 5). */
+export type ImportMode = "overwrite" | "merge" | "skip"
+
+/**
+ * A problem of a settings archive (format section 8). Errors disable a
+ * section; warnings (`unknown_section`, `dropped_reference`,
+ * `applies_on_restart`) do not.
+ */
+export interface BackupProblem {
+  code: string
+  severity: "error" | "warning"
+  section?: string
+  /** JSON-path-like, inside the section's data: `sources[2].poll_secs`. */
+  path?: string
+  message: string
+}
+
+/** One section of the export page (`inventory`). */
+export interface BackupSectionInfo {
+  section: SectionName
+  summary: string
+  /** Size of what a plain export writes. */
+  bytes: number
+  /** Keyed items (sources, channels, bindings, epochs); null otherwise. */
+  items: number | null
+  /** Ticked by default. */
+  default_export: boolean
+  /** Stored by a newer build: it cannot be exported or imported. */
+  read_only: boolean
+  /** `responses` only: what "include downloaded responses" adds. */
+  downloaded?: { items: number; bytes: number }
+}
+
+/** What the default mode would change: counts per key, or the fields. */
+export type BackupDiff =
+  | { added: number; changed: number; removed: number; unchanged: number }
+  | { fields: string[] }
+
+/** One section of a preview (format section 9). */
+export interface BackupSectionPreview {
+  /** As in the file: a section this build does not know is not a `SectionName`. */
+  section: string
+  known: boolean
+  summary: string
+  /** Size in the file. */
+  bytes: number
+  /** The allowed modes, default first; empty for an unknown section. */
+  modes: ImportMode[]
+  default_mode: ImportMode
+  problems: BackupProblem[]
+  diff: BackupDiff
+  /** Known, and no error. */
+  importable: boolean
+  /** Ticked by default: importable, and the default mode changes something. */
+  selected: boolean
+}
+
+/** One section `apply` imported. */
+export interface BackupAppliedSection {
+  section: SectionName
+  mode: ImportMode
+  added: number
+  changed: number
+  removed: number
+  unchanged: number
+  /** Warnings found while validating again. */
+  problems: BackupProblem[]
+}
+
+/**
+ * `backup_command{cmd}` (docs/STATE.md 3.5): settings export, preview and
+ * import. `path: null` shows the native dialog in the desktop app; the
+ * bridge needs a path, and the MockEngine uses `mock://` paths. A preview
+ * keeps the file under `token` until `apply` succeeds, `discard` (which
+ * always replies `discarded`, even for a stale token), a newer
+ * preview, or ten minutes. `apply` writes every planned section or none;
+ * every window then gets the `config` and `responses` notices.
+ */
+export type BackupCommand =
+  | { type: "inventory" }
+  | {
+      type: "export"
+      sections: SectionName[]
+      include_downloaded_responses?: boolean
+      path: string | null
+    }
+  | { type: "preview"; path: string | null }
+  | {
+      type: "apply"
+      token: string
+      plan: Partial<Record<SectionName, ImportMode>>
+    }
+  | { type: "discard"; token: string }
+
+export type BackupReply =
+  | { type: "inventory"; sections: BackupSectionInfo[] }
+  | {
+      type: "exported"
+      path: string
+      bytes: number
+      sections: SectionName[]
+      /** Ids of the sources whose URL userinfo was removed. */
+      redacted: string[]
+    }
+  | {
+      type: "preview"
+      token: string
+      file: {
+        name: string
+        version: number
+        app_version: string
+        created: string
+      }
+      problems: BackupProblem[]
+      /** Every section in the file, sorted by name. */
+      sections: BackupSectionPreview[]
+    }
+  | {
+      type: "applied"
+      sections: BackupAppliedSection[]
+      /** `general.hardware_acceleration` or `window` changed. */
+      restart_needed: boolean
+    }
+  /** The dialog was closed. */
+  | { type: "cancelled" }
+  | { type: "discarded" }
+
+/** A settings archive's JSON (format section 3), as the MockEngine keeps it. */
+export interface SettingsArchive {
+  format: string
+  version: number
+  app_version: string
+  created: string
+  sections: Record<string, { schema: number; data: unknown }>
+}
+
 /**
  * The built-in sources of a new store, as `defaults-v1.json`
  * (`crates/qn-engine/tests/fixtures/settings`) holds them. The engine owns
@@ -1004,6 +1140,297 @@ function withImported(
       }
     default:
       return { ...view, [section]: { ...defaults[section], ...data } }
+  }
+}
+
+/** The archive sections, in import order (`qn_engine::config::backup_codecs`). */
+const BACKUP_SECTIONS: readonly SectionName[] = [
+  "general",
+  "time",
+  "sources",
+  "subscriptions",
+  "stations",
+  "monitor",
+  "locate",
+  "display",
+  "channel_prefs",
+  "map",
+  "keybindings",
+  "workspace",
+  "window",
+  "responses",
+]
+
+/** Sections imported key by key, `merge` by default (format section 4). */
+const KEYED_SECTIONS: ReadonlySet<string> = new Set<SectionName>([
+  "sources",
+  "subscriptions",
+  "channel_prefs",
+  "keybindings",
+  "responses",
+])
+
+const BACKUP_EXPIRED =
+  "the preview was discarded or has expired; preview the file again"
+
+/** The import modes of `section`, default first. */
+function backupModes(section: SectionName): ImportMode[] {
+  return KEYED_SECTIONS.has(section)
+    ? ["merge", "overwrite", "skip"]
+    : ["overwrite", "skip"]
+}
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : []
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+/** `url` without its userinfo, or null when it has none (`qn_store::redact_userinfo`). */
+function redactUserinfo(url: string): string | null {
+  const at = url.indexOf("://")
+  const scheme =
+    at > 0 && /^[A-Za-z][A-Za-z0-9+.-]*$/.test(url.slice(0, at).trimStart())
+  const prefix = scheme ? url.slice(0, at + 3) : ""
+  const rest = scheme ? url.slice(at + 3) : url
+  const end = rest.search(/[/?#]/)
+  const sign = (end < 0 ? rest : rest.slice(0, end)).lastIndexOf("@")
+  return sign < 0 ? null : prefix + rest.slice(sign + 1)
+}
+
+/**
+ * A mock response epoch as an archive carries it: the format's index fields
+ * (with times as epoch seconds) around an `epoch` that holds only the codes
+ * and times.
+ */
+function mockEpochDoc(e: ResponseEpochEntry): Record<string, unknown> {
+  const loc = e.loc === "" ? "--" : e.loc
+  return {
+    nslc: `${e.net}.${e.sta}.${loc}.${e.cha}`,
+    start: e.start,
+    end: e.end,
+    origin: "user",
+    format: e.format,
+    source_file: e.source_file,
+    sensitivity: e.sensitivity,
+    input_units: e.input_units,
+    stage_count: e.stage_count,
+    epoch: {
+      net: e.net,
+      sta: e.sta,
+      loc: e.loc,
+      cha: e.cha,
+      start: e.start,
+      end: e.end,
+    },
+  }
+}
+
+/**
+ * An archive epoch as a mock entry: the codes from `nslc`, the times from
+ * `epoch` (seconds there, as in the format's `RespEpoch`).
+ */
+function mockEpochEntry(doc: unknown): ResponseEpochEntry {
+  const d = asRecord(doc)
+  const epoch = asRecord(d.epoch)
+  const text = (v: unknown) => (typeof v === "string" ? v : "")
+  const num = (v: unknown) => (typeof v === "number" ? v : null)
+  const [net = "", sta = "", loc = "", cha = ""] = text(d.nslc).split(".")
+  const start = num(epoch.start) ?? 0
+  return {
+    net,
+    sta,
+    loc: loc === "--" ? "" : loc,
+    cha,
+    start_ms: Math.round(start * 1000),
+    start,
+    end: num(epoch.end),
+    format: text(d.format),
+    source_file: text(d.source_file),
+    stage_count: num(d.stage_count) ?? 0,
+    sensitivity: num(d.sensitivity),
+    input_units: text(d.input_units),
+  }
+}
+
+function epochKey(e: ResponseEpochEntry): string {
+  return `${e.net}.${e.sta}.${e.loc}.${e.cha}@${e.start_ms}`
+}
+
+/** A keyed section's items, by key, as JSON text. */
+function keyedItems(
+  section: SectionName,
+  data: Record<string, unknown>
+): Map<string, string> {
+  const out = new Map<string, string>()
+  const entries = (value: unknown): [string, unknown][] =>
+    Object.entries(asRecord(value))
+  switch (section) {
+    case "sources":
+      for (const s of asArray(data.sources)) {
+        out.set(String(asRecord(s).id), JSON.stringify(s))
+      }
+      break
+    case "subscriptions":
+      for (const n of asArray(data.pinned)) {
+        out.set(String(n), "pinned")
+      }
+      for (const n of asArray(data.unpinned)) {
+        out.set(String(n), "unpinned")
+      }
+      break
+    case "channel_prefs":
+      for (const [k, v] of entries(data.channels)) {
+        out.set(k, JSON.stringify(v))
+      }
+      break
+    case "keybindings":
+      for (const [k, v] of entries(data.overrides)) {
+        out.set(k, JSON.stringify(v))
+      }
+      break
+    case "responses":
+      for (const doc of asArray(data.epochs)) {
+        const e = mockEpochEntry(doc)
+        out.set(epochKey(e), JSON.stringify(e))
+      }
+      break
+    default:
+      break
+  }
+  return out
+}
+
+/** What importing `incoming` over `local` with `mode` would change. */
+function backupDiff(
+  section: SectionName,
+  local: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  mode: ImportMode
+): BackupDiff {
+  if (!KEYED_SECTIONS.has(section)) {
+    const keys = new Set([...Object.keys(local), ...Object.keys(incoming)])
+    const fields = [...keys]
+      .filter((k) => JSON.stringify(local[k]) !== JSON.stringify(incoming[k]))
+      .sort()
+    return { fields }
+  }
+  const before = keyedItems(section, local)
+  const after = keyedItems(section, incoming)
+  const counts = { added: 0, changed: 0, removed: 0, unchanged: 0 }
+  for (const [key, value] of after) {
+    const old = before.get(key)
+    if (old === undefined) {
+      counts.added += 1
+    } else if (old === value) {
+      counts.unchanged += 1
+    } else {
+      counts.changed += 1
+    }
+  }
+  // An overwrite of responses deletes only the origins the file has.
+  if (mode === "overwrite" && !(section === "responses" && after.size === 0)) {
+    counts.removed = [...before.keys()].filter((k) => !after.has(k)).length
+  }
+  return counts
+}
+
+function backupChanges(diff: BackupDiff): boolean {
+  return "fields" in diff
+    ? diff.fields.length > 0
+    : diff.added + diff.changed + diff.removed > 0
+}
+
+function backupSummary(
+  section: SectionName,
+  data: Record<string, unknown>
+): string {
+  switch (section) {
+    case "sources": {
+      const list = asArray(data.sources).map((s) => String(asRecord(s).name))
+      return `${list.length} sources: ${list.join(", ")}`
+    }
+    case "subscriptions":
+      return `${asArray(data.pinned).length} pinned, ${asArray(data.unpinned).length} unpinned`
+    case "channel_prefs":
+      return `${Object.keys(asRecord(data.channels)).length} channels`
+    case "keybindings":
+      return `${Object.keys(asRecord(data.overrides)).length} key bindings`
+    case "responses":
+      return `${asArray(data.epochs).length} response epochs`
+    default:
+      return section
+  }
+}
+
+/** `view` with one section imported from an archive with `mode`. */
+function withBackup(
+  view: ConfigView,
+  section: Exclude<SectionName, "workspace" | "window" | "responses">,
+  mode: ImportMode,
+  data: Record<string, unknown>
+): ConfigView {
+  if (mode === "overwrite") {
+    return withImported(view, section, data)
+  }
+  switch (section) {
+    case "sources": {
+      const incoming = asArray(data.sources) as ConfigSource[]
+      const merged = view.sources.map(
+        (s) => incoming.find((i) => i.id === s.id) ?? s
+      )
+      for (const s of incoming) {
+        if (!merged.some((m) => m.id === s.id)) {
+          merged.push(s)
+        }
+      }
+      const sources = withBuiltinSources(merged)
+      return { ...view, sources, history_sources: historySourcesOf(sources) }
+    }
+    case "subscriptions": {
+      // The file wins when one channel ends up in both sets.
+      const pinnedIn = asArray(data.pinned).map(String)
+      const unpinnedIn = asArray(data.unpinned).map(String)
+      const pinned = new Set([
+        ...view.subscriptions.pinned.filter((n) => !unpinnedIn.includes(n)),
+        ...pinnedIn,
+      ])
+      const unpinned = new Set([
+        ...view.subscriptions.unpinned.filter((n) => !pinnedIn.includes(n)),
+        ...unpinnedIn,
+      ])
+      return {
+        ...view,
+        subscriptions: {
+          pinned: [...pinned].sort(),
+          unpinned: [...unpinned].sort(),
+        },
+      }
+    }
+    case "channel_prefs":
+      return {
+        ...view,
+        channel_prefs: {
+          ...view.channel_prefs,
+          ...(asRecord(data.channels) as Record<string, ChannelPrefs>),
+        },
+      }
+    case "keybindings":
+      return {
+        ...view,
+        keybindings: {
+          overrides: {
+            ...view.keybindings.overrides,
+            ...(asRecord(data.overrides) as Record<string, KeyCombo>),
+          },
+        },
+      }
+    default:
+      return withImported(view, section, data)
   }
 }
 
@@ -1528,12 +1955,18 @@ export interface EngineClient {
   importMseedPaths(paths: string[], append?: boolean): Promise<number>
   /** `config_command`: read or change the app-wide settings. */
   config(cmd: ConfigCommand): Promise<ConfigView>
+  /** `backup_command`: export, preview and import the settings. */
+  backup(cmd: BackupCommand): Promise<BackupReply>
 }
 
 /** Tauri commands. Each one forwards to `qn-engine`. */
 export class TauriEngine implements EngineClient {
   config(cmd: ConfigCommand): Promise<ConfigView> {
     return invoke("config_command", { cmd })
+  }
+
+  backup(cmd: BackupCommand): Promise<BackupReply> {
+    return invoke("backup_command", { cmd })
   }
 
   setViewport(spec: ViewportSpec): Promise<void> {
@@ -1866,6 +2299,23 @@ export class MockEngine implements EngineClient {
   /** The in-memory settings store behind `config()`. */
   private configView: ConfigView = defaultConfigView()
   private configWorkspace: Record<string, unknown> = {}
+  /** The `window` section, which no view carries. */
+  private configWindow: Record<string, unknown> = { windows: {} }
+  /** Every `backup()` command, in order. */
+  readonly backupCommands: BackupCommand[] = []
+  /**
+   * The mock's files for the backup, by `mock://` path: exports land here,
+   * and tests seed archives to preview (`seedArchive`).
+   */
+  readonly archives = new Map<string, SettingsArchive>()
+  /** What the open dialog picks for `preview` without a path; null closes it. */
+  backupOpenPath: string | null = null
+  /** The save dialog is closed for `export` without a path. */
+  cancelBackupSave = false
+  /** The previewed file under its token. It never expires in the mock. */
+  private backupPending: { token: string; archive: SettingsArchive } | null =
+    null
+  private backupSeq = 0
   /** Ids of the sources the mock runs. */
   private liveSources = new Set<string>()
   /** `activeSignature` of the sources last applied; null before the first. */
@@ -2051,6 +2501,406 @@ export class MockEngine implements EngineClient {
         this.runStartup(committed, imported)
         return Promise.resolve(committed)
       }
+    }
+  }
+
+  /**
+   * The backup over the in-memory store and `archives`. Values are not
+   * validated, except the archive envelope, section schemas and import
+   * modes; response epochs are the mock's own entries, every one an import.
+   * An apply commits the settings once and echoes them, as the engine does.
+   */
+  backup(cmd: BackupCommand): Promise<BackupReply> {
+    this.backupCommands.push(cmd)
+    try {
+      return Promise.resolve(this.runBackup(cmd))
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  /** Puts an archive with `sections` at `path` for `preview`. */
+  seedArchive(path: string, sections: SettingsArchive["sections"]): string {
+    this.archives.set(path, {
+      format: "quakeneko-settings",
+      version: 1,
+      app_version: "0.1.0",
+      created: "2026-12-15T02:36:12Z",
+      sections: structuredClone(sections),
+    })
+    return path
+  }
+
+  private runBackup(cmd: BackupCommand): BackupReply {
+    switch (cmd.type) {
+      case "inventory":
+        return {
+          type: "inventory",
+          sections: BACKUP_SECTIONS.map((s) => this.backupInfo(s)),
+        }
+      case "export":
+        return this.backupExport(
+          cmd.sections,
+          cmd.include_downloaded_responses ?? false,
+          cmd.path
+        )
+      case "preview":
+        return this.backupPreview(cmd.path)
+      case "apply":
+        return this.backupApply(cmd.token, cmd.plan)
+      case "discard":
+        // Idempotent, as the engine: only this very token is dropped.
+        if (this.backupPending?.token === cmd.token) {
+          this.backupPending = null
+        }
+        return { type: "discarded" }
+    }
+  }
+
+  /** A section's data as an export writes it (sources not redacted yet). */
+  private backupData(
+    section: SectionName,
+    includeDownloaded = false
+  ): Record<string, unknown> {
+    const view = this.configView
+    switch (section) {
+      case "sources":
+        return { sources: structuredClone(view.sources) }
+      case "channel_prefs":
+        return { channels: structuredClone(view.channel_prefs) }
+      case "workspace":
+        return structuredClone(this.configWorkspace)
+      case "window":
+        return structuredClone(this.configWindow)
+      case "responses":
+        return {
+          include_downloaded: includeDownloaded,
+          epochs: this.responseEpochs.map(mockEpochDoc),
+        }
+      default:
+        return structuredClone(view[section]) as unknown as Record<
+          string,
+          unknown
+        >
+    }
+  }
+
+  private backupInfo(section: SectionName): BackupSectionInfo {
+    const data = this.backupData(section)
+    const info: BackupSectionInfo = {
+      section,
+      summary: backupSummary(section, data),
+      bytes: JSON.stringify(data).length,
+      items: KEYED_SECTIONS.has(section)
+        ? keyedItems(section, data).size
+        : null,
+      default_export: section !== "window" && section !== "responses",
+      read_only: this.configView.read_only_sections.includes(section),
+    }
+    if (section === "responses") {
+      info.downloaded = { items: 0, bytes: 0 }
+    }
+    return info
+  }
+
+  private backupExport(
+    sections: SectionName[],
+    includeDownloaded: boolean,
+    path: string | null
+  ): BackupReply {
+    for (const section of sections) {
+      if (!BACKUP_SECTIONS.includes(section)) {
+        throw new Error(`section ${section}: no codec for this section`)
+      }
+      if (this.configView.read_only_sections.includes(section)) {
+        throw new Error(`section ${section}: written by a newer QuakeNeko`)
+      }
+    }
+    let target = path
+    if (target === null) {
+      if (this.cancelBackupSave) {
+        return { type: "cancelled" }
+      }
+      this.backupSeq += 1
+      target = `mock://quakeneko-${this.backupSeq}.json.gz`
+    }
+    const chosen = BACKUP_SECTIONS.filter((s) => sections.includes(s))
+    const redacted: string[] = []
+    const archive: SettingsArchive = {
+      format: "quakeneko-settings",
+      version: 1,
+      app_version: "0.1.0",
+      created: "2026-12-15T02:36:12Z",
+      sections: {},
+    }
+    for (const section of chosen) {
+      const data = this.backupData(section, includeDownloaded)
+      if (section === "sources") {
+        data.sources = this.configView.sources.map((source) => {
+          const endpoint = redactUserinfo(source.endpoint)
+          const fdsn = redactUserinfo(source.fdsn)
+          if (endpoint === null && fdsn === null) {
+            return { ...source }
+          }
+          redacted.push(source.id)
+          return {
+            ...source,
+            endpoint: endpoint ?? source.endpoint,
+            fdsn: fdsn ?? source.fdsn,
+          }
+        })
+      }
+      archive.sections[section] = { schema: 1, data }
+    }
+    this.archives.set(target, archive)
+    return {
+      type: "exported",
+      path: target,
+      bytes: JSON.stringify(archive).length,
+      sections: chosen,
+      redacted,
+    }
+  }
+
+  private backupPreview(path: string | null): BackupReply {
+    const target = path ?? this.backupOpenPath
+    if (target === null) {
+      return { type: "cancelled" }
+    }
+    const archive = this.archives.get(target)
+    if (!archive) {
+      throw new Error(`${target}: no such file`)
+    }
+    if (archive.format !== "quakeneko-settings") {
+      throw new Error(
+        `not_an_archive: format is ${JSON.stringify(archive.format)}, not "quakeneko-settings"`
+      )
+    }
+    if (archive.version !== 1) {
+      throw new Error(
+        `unsupported_version: container version ${archive.version} is not supported; this build reads version 1`
+      )
+    }
+    this.backupSeq += 1
+    const token = `mock-backup-${this.backupSeq}`
+    this.backupPending = { token, archive: structuredClone(archive) }
+    const sections = Object.entries(archive.sections)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, envelope]) => this.previewSection(name, envelope))
+    return {
+      type: "preview",
+      token,
+      file: {
+        name: target.split("/").pop() ?? target,
+        version: archive.version,
+        app_version: archive.app_version,
+        created: archive.created,
+      },
+      problems: [],
+      sections,
+    }
+  }
+
+  /** Errors that disable a section of the file. */
+  private backupProblems(
+    section: SectionName,
+    envelope: { schema: number; data: unknown }
+  ): BackupProblem[] {
+    const error = (code: string, message: string): BackupProblem => ({
+      code,
+      severity: "error",
+      section,
+      message,
+    })
+    if (!Number.isInteger(envelope.schema) || envelope.schema < 1) {
+      return [error("invalid_section", "schema must be a positive integer")]
+    }
+    const data = envelope.data
+    if (typeof data !== "object" || data === null || Array.isArray(data)) {
+      return [error("invalid_section", "data must be an object")]
+    }
+    if (envelope.schema > 1) {
+      return [
+        error(
+          "newer_schema",
+          `written by a newer QuakeNeko (schema ${envelope.schema}; this build knows up to 1)`
+        ),
+      ]
+    }
+    if (this.configView.read_only_sections.includes(section)) {
+      return [
+        error(
+          "newer_schema",
+          "the stored section was written by a newer QuakeNeko"
+        ),
+      ]
+    }
+    return []
+  }
+
+  private previewSection(
+    name: string,
+    envelope: { schema: number; data: unknown }
+  ): BackupSectionPreview {
+    const bytes = JSON.stringify(envelope).length
+    const section = BACKUP_SECTIONS.find((s) => s === name)
+    if (!section) {
+      return {
+        section: name,
+        known: false,
+        summary: name,
+        bytes,
+        modes: [],
+        default_mode: "skip",
+        problems: [
+          {
+            code: "unknown_section",
+            severity: "warning",
+            section: name,
+            message:
+              "this version of QuakeNeko does not know this section; it is ignored",
+          },
+        ],
+        diff: { fields: [] },
+        importable: false,
+        selected: false,
+      }
+    }
+    const modes = backupModes(section)
+    const mode = modes[0]
+    const data = asRecord(envelope.data)
+    const problems = this.backupProblems(section, envelope)
+    const importable = problems.every((p) => p.severity === "warning")
+    const diff: BackupDiff = importable
+      ? backupDiff(section, this.backupData(section, true), data, mode)
+      : { fields: [] }
+    return {
+      section,
+      known: true,
+      summary: backupSummary(section, data),
+      bytes,
+      modes,
+      default_mode: mode,
+      problems,
+      diff,
+      importable,
+      selected: importable && backupChanges(diff),
+    }
+  }
+
+  private backupApply(
+    token: string,
+    plan: Partial<Record<SectionName, ImportMode>>
+  ): BackupReply {
+    const pending = this.backupPending
+    if (pending?.token !== token) {
+      throw new Error(BACKUP_EXPIRED)
+    }
+    const refuse = (section: string, message: string): Error =>
+      new Error(`the archive cannot be applied: ${section}: ${message}`)
+    for (const name of Object.keys(plan)) {
+      if (!BACKUP_SECTIONS.some((s) => s === name)) {
+        throw refuse(name, "no codec for this section")
+      }
+    }
+    const chosen: [SectionName, ImportMode, Record<string, unknown>][] = []
+    for (const section of BACKUP_SECTIONS) {
+      const mode = plan[section]
+      if (mode === undefined || mode === "skip") {
+        continue
+      }
+      const envelope = pending.archive.sections[section]
+      if (!envelope) {
+        throw refuse(section, "the section is not in the file")
+      }
+      if (!backupModes(section).includes(mode)) {
+        throw refuse(section, `import mode ${mode} is not allowed`)
+      }
+      const [problem] = this.backupProblems(section, envelope)
+      if (problem) {
+        throw refuse(section, problem.message)
+      }
+      chosen.push([section, mode, asRecord(envelope.data)])
+    }
+    // Every planned section was checked: now they are written together.
+    const acceleration = this.configView.general.hardware_acceleration
+    let next = this.configView
+    let windowChanged = false
+    let responses = false
+    const written: SectionName[] = []
+    const applied: BackupAppliedSection[] = []
+    for (const [section, mode, data] of chosen) {
+      const diff = backupDiff(
+        section,
+        this.backupData(section, true),
+        data,
+        mode
+      )
+      const counts =
+        "fields" in diff
+          ? {
+              added: 0,
+              changed: diff.fields.length > 0 ? 1 : 0,
+              removed: 0,
+              unchanged: diff.fields.length > 0 ? 0 : 1,
+            }
+          : diff
+      applied.push({ section, mode, ...counts, problems: [] })
+      switch (section) {
+        case "workspace":
+          this.configWorkspace = structuredClone(data)
+          written.push(section)
+          break
+        case "window":
+          windowChanged = counts.changed > 0
+          this.configWindow = structuredClone(data)
+          written.push(section)
+          break
+        case "responses": {
+          const incoming = asArray(data.epochs).map(mockEpochEntry)
+          if (mode === "overwrite" && incoming.length > 0) {
+            this.responseEpochs = incoming
+          } else {
+            for (const epoch of incoming) {
+              const at = this.responseEpochs.findIndex(
+                (e) => epochKey(e) === epochKey(epoch)
+              )
+              if (at >= 0) {
+                this.responseEpochs[at] = epoch
+              } else {
+                this.responseEpochs.push(epoch)
+              }
+            }
+          }
+          responses = true
+          break
+        }
+        default:
+          next = withBackup(next, section, mode, data)
+          written.push(section)
+      }
+    }
+    if (written.includes("sources")) {
+      next = {
+        ...next,
+        needs_apply:
+          this.appliedSignature !== null &&
+          activeSignature(next.sources) !== this.appliedSignature,
+      }
+    }
+    if (written.length > 0) {
+      this.commitConfig(next, written)
+    }
+    if (responses) {
+      this.commitResponses()
+    }
+    this.backupPending = null
+    return {
+      type: "applied",
+      sections: applied,
+      restart_needed:
+        windowChanged ||
+        this.configView.general.hardware_acceleration !== acceleration,
     }
   }
 
