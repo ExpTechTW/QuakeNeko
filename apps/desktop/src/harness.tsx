@@ -8,6 +8,7 @@ import { BridgeEngine } from "@/engine/bridge.ts"
 import { MockEngine, type MockStoreSeed } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { isLocale, type Locale } from "@/i18n/index.ts"
+import { AnalysisWindow } from "@/shell/AnalysisWindow.tsx"
 import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
 import { WorkspaceProvider } from "@/state/provider.tsx"
 import type { WorkspaceState } from "@/state/workspace.ts"
@@ -33,6 +34,11 @@ const mode = params.get("mode") === "manual" ? "manual" : undefined
 const helicorder = params.get("mode") === "helicorder"
 const heliNslc = params.get("nslc")
 const heliSource = params.get("source") === "manual" ? "manual" : "live"
+
+// `?mode=analysis&nslc=NET.STA.LOC.CHA` opens an analysis window's page the
+// way src/main.tsx does: no `WorkspaceProvider`. The mock has no analysis,
+// so the page shows its error until a test stands one in.
+const analysis = params.get("mode") === "analysis"
 
 // `?rows=0` starts without wave rows; `?span=<s>` sets the window length and
 // `?fixed` starts on a fixed window instead of live.
@@ -128,7 +134,14 @@ if (engine instanceof MockEngine) {
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ThemeProvider>
-      {helicorder ? (
+      {analysis ? (
+        <AnalysisWindow
+          engine={engine}
+          nslc={params.get("nslc") ?? ""}
+          initialT0={null}
+          initialT1={null}
+        />
+      ) : helicorder ? (
         <WorkspaceProvider engine={engine} mode="helicorder">
           <HelicorderWindow initialNslc={heliNslc} sourceMode={heliSource} />
         </WorkspaceProvider>

@@ -111,8 +111,10 @@ station menus with the row's time range. It calls `analyze_channel` on the openi
 engine (`src-tauri/src/commands/responses.rs`) and shows the report: intensity cards (CWA,
 JMA, LPGM, CSIS, MMI), PGA and PGV series, Fourier and response spectra (Sa, Sv), JMA
 real-time intensity, engineering tabs (LPGM, HVSR, Husid), the instrument-response table with
-the calibration mode (auto or GDMS), a share image and response import. It attaches the
-notice hub and config mirror for theme, language and the responses summary
+the calibration mode (auto or GDMS) and a share image. Its 儀器響應 button (toolbar, and the
+missing-response page) opens Settings' 儀器響應 section in a dialog, the same component and
+the frontend's one response import; a new responses summary runs the analysis again. It
+attaches the notice hub and config mirror for theme, language and the responses summary
 (`src/shell/AnalysisWindow.tsx`).
 
 **Log (`log`).** One instance, opened from the top bar's `▤` or the status bar's `⚠ n` (both
@@ -481,9 +483,11 @@ clock (hidden when the zone is UTC), the UTC clock and the NTP LED.
 
 ### Modals (one at a time)
 
-- **Settings** (`⚙`, `⌘,`; `?` opens it on 快捷鍵): 660 px wide, 420 px tall body, tabs 一般,
-  資料來源, 顯示與波形, 自動監測, 時間與網路, 快捷鍵, 備份, 關於與更新. The instrument-response
-  database sits at the end of 一般.
+- **Settings** (`⚙`, `⌘,`; `?` opens it on 快捷鍵): about 960 × 720, at most 94vw × 90vh
+  (`xl` in `components/ui/dialog.tsx`), tabs 一般, 資料來源, 儀器響應, 顯示與波形, 自動監測,
+  時間與網路, 快捷鍵, 備份, 關於與更新. Form tabs stop at 640 px; lists and tables (資料來源,
+  儀器響應, 快捷鍵, 備份) use the pane's width. 儀器響應 is the instrument-response database
+  (`src/shell/ResponsesSettings.tsx`).
 - **Confirm discard**: `事件 #n 有未儲存的變更。` with `儲存後繼續` (accent), `捨棄`, `取消`. Used
   by `remove_event` on a `dirty` event and by `clear_workspace` when any event is `dirty`.
 - **Confirm auto-pick** (when manual picks exist), **delete an automatic event**, **share
@@ -492,7 +496,7 @@ clock (hidden when the zone is UTC), the UTC clock and the NTP LED.
 - While one modal is open, another does not open over it or replace it (`openModal` in
   `src/state/workspace.ts`).
 - Outside this rule today: the channel settings popover, `ServerStationsModal` and the
-  analysis share dialog.
+  analysis window's share and 儀器響應 dialogs.
 
 ## Workspace: many picks, many events (SeisComP-style)
 

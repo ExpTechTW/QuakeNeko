@@ -11,7 +11,6 @@ import type { PrefsActions } from "@/state/prefs.ts"
 import { useLocale } from "@/state/provider.tsx"
 import { restartApp } from "@/monitor/alert.ts"
 import { Label } from "./ModalShell.tsx"
-import { ResponsesSettingsSection } from "./ResponsesSettings.tsx"
 
 /** Settings → General. `SettingsModal` owns the state and the effects. */
 export function GeneralSettingsSection({
@@ -160,7 +159,6 @@ export function GeneralSettingsSection({
       <p className="mt-1 text-[11px] text-muted-foreground">
         {t("settings.log_rotation_hint")}
       </p>
-      <ResponsesSettingsSection />
     </>
   )
 }

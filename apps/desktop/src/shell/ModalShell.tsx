@@ -10,16 +10,21 @@ import {
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { useActions, useLocale } from "@/state/provider.tsx"
 
-/** The open `workspace.modal`: a titled dialog that closes the modal. */
+/**
+ * The open `workspace.modal`: a titled dialog that closes the modal.
+ * `className` lays out the popup (Settings: a column whose body fills it).
+ */
 export function ModalShell({
   kind,
   title,
   size = "sm",
+  className,
   children,
 }: {
   kind: string
   title: string
   size?: DialogSize
+  className?: string
   children: ReactNode
 }) {
   const { t } = useLocale()
@@ -32,10 +37,11 @@ export function ModalShell({
         }
       }}
       size={size}
+      className={className}
       data-overlay="modal"
       data-modal={kind}
     >
-      <div className="mb-3 flex items-center justify-between gap-2">
+      <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
         <DialogTitle>{title}</DialogTitle>
         <DialogClose
           data-ui="control"

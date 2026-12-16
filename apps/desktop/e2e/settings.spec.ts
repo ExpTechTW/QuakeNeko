@@ -6,6 +6,7 @@ import {
   BUILTIN_SOURCES,
   type ConfigCommand,
   type MockEngine,
+  type ResponseEpochEntry,
 } from "../src/engine/client.ts"
 import {
   assertShellLayout,
@@ -34,9 +35,10 @@ import {
 } from "./helpers-prefs.ts"
 import { openWave } from "./helpers-wave.ts"
 
-// Settings (docs/DESIGN.md "Modals", "Keyboard"): one dialog with a tab per
-// category (一般, 資料來源, 顯示, 自動監測, 時間與網路, 快捷鍵, 備份, 關於). ⚙ and ⌘,
-// open it on 一般; `?` opens it on 快捷鍵, the editable shortcut sheet.
+// Settings (docs/DESIGN.md "Modals", "Keyboard"): one dialog, about 960 × 720
+// and at most 94vw × 90vh, with a tab per category (一般, 資料來源, 儀器響應,
+// 顯示, 自動監測, 時間與網路, 快捷鍵, 備份, 關於). ⚙ and ⌘, open it on 一般;
+// `?` opens it on 快捷鍵, the editable shortcut sheet.
 
 const shots = `${SHOTS}/shots-settings-v2`
 
@@ -46,6 +48,7 @@ const EPOCH = 1_709_164_800
 const SETTINGS_TABS = [
   "general",
   "sources",
+  "responses",
   "display",
   "monitor",
   "time",
@@ -498,8 +501,6 @@ test("資料來源 lists the stored sources in their order, enabled ones first",
   ).toHaveAttribute("aria-checked", "false")
 })
 
-// The responses section of 一般 listens for native file drops only inside
-// Tauri (P15), so ⚙ opens 一般 in the harness too.
 test("⚙ opens Settings on 一般: theme, language and the event folder", async ({
   page,
 }) => {
@@ -610,7 +611,7 @@ test("一般 writes the engine's general, and follows a change from another wind
 })
 
 /** A response epoch of `XQ.<sta>.00.HHZ` from 2020, as the store lists it. */
-function responseEpoch(sta: string) {
+function responseEpoch(sta: string): ResponseEpochEntry {
   return {
     net: "XQ",
     sta,
@@ -627,14 +628,105 @@ function responseEpoch(sta: string) {
   }
 }
 
-// D18 (P15): the response library shows the `responses` notice, which every
-// window gets after an import, a download, a delete or a clear anywhere. It
-// used to read the summary once and miss an import from an analysis window.
-test("一般 › the response library follows imports from another window, deletes and clears", async ({
+/**
+ * The mock's file pickers pick nothing. These stand in for them: each
+ * 匯入檔案 or 匯入資料夾 stores the next of `epochs` as an import of one
+ * file; `responsePicks` counts the picks of each kind.
+ */
+async function standInResponsePickers(
+  page: Page,
+  epochs: ResponseEpochEntry[]
+) {
+  await page.evaluate((queue) => {
+    const engine = window.__QN_ENGINE as MockEngine
+    const picks = { files: 0, folders: 0 }
+    Object.assign(window, { __QN_RESPONSE_PICKS: picks })
+    const next = () => {
+      const epoch = queue.shift()
+      return Promise.resolve(engine.addResponseEpochs(epoch ? [epoch] : [], 1))
+    }
+    engine.pickAndImportResponseFiles = () => {
+      picks.files += 1
+      return next()
+    }
+    engine.pickAndImportResponseFolders = () => {
+      picks.folders += 1
+      return next()
+    }
+  }, epochs)
+}
+
+async function responsePicks(
+  page: Page
+): Promise<{ files: number; folders: number }> {
+  return page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __QN_RESPONSE_PICKS: { files: number; folders: number }
+        }
+      ).__QN_RESPONSE_PICKS
+  )
+}
+
+// UI redesign 3.3: instrument responses are their own tab, no longer the end
+// of 一般. 匯入檔案 and 匯入資料夾 pick and import through the engine; the
+// summary and the rows are the `responses` notice (D18, P15).
+test("儀器響應 is its own tab: 匯入檔案 and 匯入資料夾 import, 一般 has no responses", async ({
   page,
 }) => {
   await openShell(page)
   await page.locator("[data-open=settings]").click()
+  const settings = modal(page, "settings")
+  const pane = settings.locator("[data-settings-pane]")
+  await expect(pane).toHaveAttribute("data-settings-pane", "general")
+  await expect(settings.locator("[data-event-folder]")).toBeVisible()
+  await expect(settings.locator("[data-responses-settings]")).toHaveCount(0)
+
+  const nav = settings.locator("[data-settings-tab=responses]")
+  await expect(nav).toHaveText("Instrument responses")
+  await nav.click()
+  await expect(nav).toHaveAttribute("aria-selected", "true")
+  await expect(pane).toHaveAttribute("data-settings-pane", "responses")
+  const library = pane.locator("[data-responses-settings]")
+  const counts = library.locator("[data-responses-summary]")
+  await expect(counts).toHaveText("0 sta · 0 ch · 0 epochs")
+  await expect(library.locator("[data-responses-hint]")).toHaveText(
+    "Imports SEED RESP, SeisComP XML, and StationXML; duplicate (channel, start time) epochs overwrite automatically."
+  )
+
+  await standInResponsePickers(page, [
+    responseEpoch("QNAA"),
+    responseEpoch("QNBB"),
+  ])
+  await library.locator("[data-settings-import-responses]").click()
+  await expect(counts).toHaveText("1 sta · 1 ch · 1 epochs")
+  await expect(library.locator("[data-responses-last-import]")).toHaveText(
+    "Last import: 1 files · +1 added · 0 overwritten"
+  )
+  await expect(
+    library.locator("[data-response-row='XQ.QNAA.00.HHZ']")
+  ).toBeVisible()
+  await library.locator("[data-settings-import-response-folders]").click()
+  await expect(counts).toHaveText("2 sta · 2 ch · 2 epochs")
+  await expect(library.locator("[data-response-row]")).toHaveCount(2)
+  expect(await responsePicks(page)).toEqual({ files: 1, folders: 1 })
+
+  // ⚙ opens on 一般 again; the store's modal can name the tab.
+  await closeModal(page)
+  await page.locator("[data-open=settings]").click()
+  await expect(pane).toHaveAttribute("data-settings-pane", "general")
+  await expect(settings.locator("[data-responses-settings]")).toHaveCount(0)
+})
+
+// D18 (P15): the response library shows the `responses` notice, which every
+// window gets after an import, a download, a delete or a clear anywhere. It
+// used to read the summary once and miss an import from an analysis window.
+test("儀器響應 › the response library follows imports from another window, deletes and clears", async ({
+  page,
+}) => {
+  await openShell(page)
+  await openSettingsTab(page, "responses")
   const settings = modal(page, "settings")
   const library = settings.locator("[data-responses-settings]")
   const counts = library.locator("[data-responses-summary]")
@@ -669,6 +761,103 @@ test("一般 › the response library follows imports from another window, delet
   await expect(counts).toHaveText("0 sta · 0 ch · 0 epochs")
   await expect(library.locator("[data-response-row]")).toHaveCount(0)
   await expect(library.locator("[data-responses-last-import]")).toHaveCount(0)
+})
+
+/** An analysis of `TW.LONG..HH` with no response: the 缺少儀器響應 page. */
+const MISSING_RESPONSE_REPORT = {
+  requested_nslc: "TW.LONG..HHZ",
+  net: "TW",
+  sta: "LONG",
+  loc: "",
+  band: "HH",
+  station_name: "",
+  lat: null,
+  lon: null,
+  start_epoch: EPOCH,
+  end_epoch: EPOCH + 60,
+  calibration_mode: "auto",
+  calibrated: false,
+  warnings: [],
+  components: [],
+  analysis: null,
+}
+
+// UI redesign 3.3, phase 7: the analysis window imports no responses of its
+// own. 儀器響應 (its toolbar, and the missing-response page) opens Settings'
+// 儀器響應 section in a dialog: the same component, the same import. An
+// import there runs the analysis again.
+test("the analysis window's 儀器響應 opens the same import as Settings, and an import runs the analysis again", async ({
+  page,
+}) => {
+  await blockExternal(page)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto("/harness.html?mode=analysis&nslc=TW.LONG..HHZ&locale=en")
+  // The mock has no analysis: the page says so and offers a retry.
+  const retry = page.getByRole("button", { name: "Retry", exact: true })
+  await expect(retry).toBeVisible()
+  // No import of the window's own: one way in, the 儀器響應 button.
+  await expect(page.locator("[data-settings-import-responses]")).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Import files" })).toHaveCount(
+    0
+  )
+  const toolbar = page.locator("[data-open-responses=toolbar]")
+  await expect(toolbar).toHaveText("Instrument responses")
+
+  const dialog = modal(page, "responses")
+  await toolbar.click()
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole("heading")).toHaveText("Instrument responses")
+  const library = dialog.locator("[data-responses-settings]")
+  await expect(library.locator("[data-responses-summary]")).toHaveText(
+    "0 sta · 0 ch · 0 epochs"
+  )
+  await expect(
+    library.locator("[data-settings-import-responses]")
+  ).toBeVisible()
+  await expect(
+    library.locator("[data-settings-import-response-folders]")
+  ).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
+
+  // An analysis without responses: the page's own button opens the dialog.
+  await page.evaluate((report) => {
+    const engine = window.__QN_ENGINE as MockEngine
+    const runs = { count: 0 }
+    Object.assign(window, { __QN_ANALYSIS_RUNS: runs })
+    engine.analyzeChannel = () => {
+      runs.count += 1
+      return Promise.resolve(report as never)
+    }
+  }, MISSING_RESPONSE_REPORT)
+  const runs = () =>
+    page.evaluate(
+      () =>
+        (window as unknown as { __QN_ANALYSIS_RUNS: { count: number } })
+          .__QN_ANALYSIS_RUNS.count
+    )
+  await retry.click()
+  const missing = page.locator("[data-open-responses=missing]")
+  await expect(missing).toBeVisible()
+  await expect(page.locator("main")).toContainText(
+    "Import SEED RESP, SeisComP XML or StationXML files or folders in Instrument responses; the analysis runs again after the import."
+  )
+  expect(await runs()).toBe(1)
+
+  await standInResponsePickers(page, [responseEpoch("LONG")])
+  await missing.click()
+  await expect(dialog).toBeVisible()
+  await library.locator("[data-settings-import-responses]").click()
+  await expect(library.locator("[data-responses-summary]")).toHaveText(
+    "1 sta · 1 ch · 1 epochs"
+  )
+  await expect(library.locator("[data-response-row]")).toHaveCount(1)
+  expect(await responsePicks(page)).toEqual({ files: 1, folders: 0 })
+  // The new summary runs the analysis again, once.
+  await expect.poll(runs).toBe(2)
+  await dialog.getByRole("button", { name: "Close", exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect.poll(runs).toBe(2)
 })
 
 test("Settings has a tab per category; About shows the version and Quit quits", async ({
@@ -820,6 +1009,50 @@ test("the shortcut sheet lists every binding, grouped by pane", async ({
   )
 })
 
+// UI redesign 3.3: Settings is a large panel, about 960 × 720, at most 94vw
+// wide and 90vh tall: a smaller window shrinks it to those bounds. Its body
+// fills the panel below the title; form tabs stop at a readable width while
+// lists and tables use the pane's full width.
+const PANEL_SIZES = [
+  { width: 1280, height: 800 },
+  { width: 1920, height: 1080 },
+  { width: 1000, height: 620 },
+]
+
+for (const size of PANEL_SIZES) {
+  test(`Settings is about 960 × 720 within 94vw and 90vh at ${size.width}×${size.height}`, async ({
+    page,
+  }) => {
+    await openShell(page, size)
+    await page.locator("[data-open=settings]").click()
+    const settings = modal(page, "settings")
+    await expect(settings).toBeVisible()
+    const box = await settings.boundingBox()
+    const pane = await settings.locator("[data-settings-pane]").boundingBox()
+    if (!box || !pane) {
+      throw new Error("Settings is not on screen")
+    }
+    expect(box.width).toBeLessThanOrEqual(size.width * 0.94 + 0.5)
+    expect(box.height).toBeLessThanOrEqual(size.height * 0.9 + 0.5)
+    expect(box.width).toBeCloseTo(Math.min(960, size.width * 0.94), 0)
+    expect(box.height).toBeCloseTo(Math.min(720, size.height * 0.9), 0)
+    expect(box.x + box.width / 2).toBeCloseTo(size.width / 2, 0)
+    expect(box.y + box.height / 2).toBeCloseTo(size.height / 2, 0)
+    // The pane reaches the panel's bottom: 12 px padding and a 1 px border.
+    expect(box.y + box.height - (pane.y + pane.height)).toBeCloseTo(13, 0)
+
+    await settings.locator("[data-settings-tab=time]").click()
+    const ntp = await settings.locator("[data-ntp-host]").boundingBox()
+    expect(ntp?.width ?? Infinity).toBeLessThanOrEqual(640)
+    await settings.locator("[data-settings-tab=responses]").click()
+    const library = await settings
+      .locator("[data-responses-settings]")
+      .boundingBox()
+    expect(library?.width ?? 0).toBeGreaterThan(640)
+    expect(library?.width ?? Infinity).toBeLessThanOrEqual(pane.width)
+  })
+}
+
 const MODAL_CASES = [
   ...LOCALES.map((locale) => ({
     width: 1280,
@@ -852,6 +1085,17 @@ for (const item of MODAL_CASES) {
     await expect(settings.locator("[data-backup-export-list]")).toBeVisible()
     await assertSettingsLayout(page)
     await page.screenshot({ path: `${shots}/${name}-backup.png` })
+
+    await page.evaluate(
+      (list) => {
+        ;(window.__QN_ENGINE as MockEngine).addResponseEpochs(list, 3)
+      },
+      [responseEpoch("QNAA"), responseEpoch("QNBB"), responseEpoch("QNCC")]
+    )
+    await settings.locator("[data-settings-tab=responses]").click()
+    await expect(settings.locator("[data-response-row]")).toHaveCount(3)
+    await assertSettingsLayout(page)
+    await page.screenshot({ path: `${shots}/${name}-responses.png` })
 
     await settings.locator("[data-settings-tab=about]").click()
     await expect(settings.locator("[data-quit]")).toBeVisible()

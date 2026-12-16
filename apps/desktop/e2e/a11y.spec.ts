@@ -261,7 +261,7 @@ test("settings nav: a vertical tablist, ArrowDown and ArrowUp select the next ta
   const tab = (id: string) => nav.locator(`[data-settings-tab=${id}]`)
   await expect(nav).toHaveAttribute("role", "tablist")
   await expect(nav).toHaveAttribute("aria-orientation", "vertical")
-  await expect(nav.getByRole("tab")).toHaveCount(8)
+  await expect(nav.getByRole("tab")).toHaveCount(9)
   await expectShown(tab("shortcuts"), pane)
 
   // The nav stands vertically: up and down are its arrow keys.

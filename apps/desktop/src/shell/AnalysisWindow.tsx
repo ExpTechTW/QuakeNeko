@@ -1,19 +1,19 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { isTauri } from "@tauri-apps/api/core"
-import { getCurrentWebview } from "@tauri-apps/api/webview"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ActivityIcon,
   AlertTriangleIcon,
   CheckCircle2Icon,
-  FolderInputIcon,
+  DatabaseIcon,
   ImageIcon,
   UploadIcon,
 } from "lucide-react"
 
 import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
-import { Button } from "@/components/ui/button.tsx"
+import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
   CalibrationMode,
@@ -38,6 +38,7 @@ import {
   type TierBand,
 } from "./AnalysisCharts.tsx"
 import { AnalysisShareModal } from "./AnalysisShareModal.tsx"
+import { ResponsesSettingsSection } from "./ResponsesSettings.tsx"
 
 const INTENSITY_BADGE_STYLE: Record<string, { bg: string; fg: string }> = {
   "0": { bg: "#64748b", fg: "#ffffff" },
@@ -142,7 +143,7 @@ export function AnalysisWindow({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [report, setReport] = useState<ChannelAnalysisReport | null>(null)
-  const [dragging, setDragging] = useState(false)
+  const [responsesOpen, setResponsesOpen] = useState(false)
   const [shareOpen, setShareOpen] = useState(false)
   const [rsMode, setRsMode] = useState<"sv" | "sa">("sv")
   const [engTab, setEngTab] = useState<"lpgm" | "hvsr" | "husid">("lpgm")
@@ -190,83 +191,27 @@ export function AnalysisWindow({
     void runAnalysis()
   }, [runAnalysis])
 
-  // Native drag-and-drop response files directly onto this analysis window
-  // (desktop app only).
+  // A response import, delete or clear in any window (this one's 儀器響應
+  // dialog included) changes the summary: the analysis runs again with it.
+  // The first summary, and the same one again from the notice hub, do not.
+  const respKey = respSummary ? JSON.stringify(respSummary) : null
+  const seenRespKey = useRef<string | null>(null)
   useEffect(() => {
-    if (!isTauri()) {
+    if (respKey === null) {
       return
     }
-    let unlisten: (() => void) | null = null
-    let disposed = false
-    void getCurrentWebview()
-      .onDragDropEvent((event) => {
-        if (event.payload.type === "enter" || event.payload.type === "over") {
-          setDragging(true)
-        } else if (event.payload.type === "leave") {
-          setDragging(false)
-        } else if (event.payload.type === "drop") {
-          setDragging(false)
-          const paths = event.payload.paths
-          if (paths.length > 0) {
-            void engine
-              .importResponseFiles(paths)
-              .then(() => runAnalysis("auto"))
-              .catch((err: unknown) => {
-                setError(err instanceof Error ? err.message : String(err))
-              })
-          }
-        }
-      })
-      .then((fn) => {
-        if (disposed) {
-          fn()
-        } else {
-          unlisten = fn
-        }
-      })
-      .catch(() => undefined)
-    return () => {
-      disposed = true
-      unlisten?.()
+    const previous = seenRespKey.current
+    seenRespKey.current = respKey
+    if (previous !== null && previous !== respKey) {
+      void runAnalysis()
     }
-  }, [engine, runAnalysis])
-
-  async function handlePickImportFiles() {
-    try {
-      const sum = await engine.pickAndImportResponseFiles()
-      if (sum) {
-        await runAnalysis("auto")
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  async function handlePickImportFolders() {
-    try {
-      const sum = await engine.pickAndImportResponseFolders()
-      if (sum) {
-        await runAnalysis("auto")
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }
+  }, [respKey, runAnalysis])
 
   const a = report?.analysis ?? null
   const tzLabel = zoneLabel(offsetSeconds)
 
   return (
     <div className="relative flex h-svh flex-col overflow-hidden bg-background text-[12px] text-foreground">
-      {dragging ? (
-        <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center gap-2 border-2 border-dashed border-accent bg-background/85 backdrop-blur-sm">
-          <UploadIcon className="size-8 text-accent" />
-          <p className="text-[14px] font-medium text-foreground">
-            {t("responses.drop_hint")}
-          </p>
-        </div>
-      ) : null}
-
       {/* Top toolbar */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-panel px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -356,21 +301,13 @@ export function AnalysisWindow({
             type="button"
             size="xs"
             variant="outline"
+            data-open-responses="toolbar"
+            aria-haspopup="dialog"
             className="h-7 gap-1 px-2 text-[11px]"
-            onClick={() => void handlePickImportFiles()}
+            onClick={() => setResponsesOpen(true)}
           >
-            <UploadIcon className="size-3.5" />
-            {t("responses.import")}
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            className="h-7 gap-1 px-2 text-[11px]"
-            onClick={() => void handlePickImportFolders()}
-          >
-            <FolderInputIcon className="size-3.5" />
-            {t("responses.import_folder")}
+            <DatabaseIcon className="size-3.5" />
+            {t("settings.responses_tab")}
           </Button>
           <Button
             type="button"
@@ -1138,30 +1075,20 @@ export function AnalysisWindow({
             <div className="flex flex-col items-center gap-3 rounded-[4px] border border-border/80 bg-background/50 px-4 py-5 text-center">
               <UploadIcon className="size-6 text-accent" />
               <p className="text-[12px] font-medium text-foreground">
-                {t("analysis.missing_resp_drop")}
+                {t("settings.responses_tab_hint")}
               </p>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="default"
-                  className="gap-1.5"
-                  onClick={() => void handlePickImportFiles()}
-                >
-                  <UploadIcon className="size-3.5" />
-                  {t("responses.import")}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="gap-1.5"
-                  onClick={() => void handlePickImportFolders()}
-                >
-                  <FolderInputIcon className="size-3.5" />
-                  {t("responses.import_folder")}
-                </Button>
-              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                data-open-responses="missing"
+                aria-haspopup="dialog"
+                className="gap-1.5"
+                onClick={() => setResponsesOpen(true)}
+              >
+                <DatabaseIcon className="size-3.5" />
+                {t("settings.responses_tab")}
+              </Button>
             </div>
 
             <p className="text-center text-[11px] text-muted-foreground">
@@ -1170,6 +1097,14 @@ export function AnalysisWindow({
           </div>
         ) : null}
       </main>
+
+      {responsesOpen ? (
+        <ResponsesDialog
+          engine={engine}
+          t={t}
+          onClose={() => setResponsesOpen(false)}
+        />
+      ) : null}
 
       {shareOpen && report && a ? (
         <AnalysisShareModal
@@ -1181,6 +1116,45 @@ export function AnalysisWindow({
         />
       ) : null}
     </div>
+  )
+}
+
+/**
+ * Settings → 儀器響應 in this window: the same section, so the frontend has
+ * one response import. The analysis window has no workspace, so no Settings
+ * modal of its own, and the main window may be another mode's or hidden.
+ */
+function ResponsesDialog({
+  engine,
+  t,
+  onClose,
+}: {
+  engine: EngineClient
+  t: (key: string) => string
+  onClose: () => void
+}) {
+  return (
+    <Dialog
+      onOpenChange={(open) => {
+        if (!open) {
+          onClose()
+        }
+      }}
+      size="lg"
+      data-modal="responses"
+    >
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <DialogTitle>{t("settings.responses_tab")}</DialogTitle>
+        <DialogClose
+          data-ui="control"
+          aria-label={t("action.close")}
+          className={buttonVariants({ variant: "ghost", size: "xs" })}
+        >
+          {t("action.close")}
+        </DialogClose>
+      </div>
+      <ResponsesSettingsSection engine={engine} t={t} />
+    </Dialog>
   )
 }
 

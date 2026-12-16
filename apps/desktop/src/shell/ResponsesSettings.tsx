@@ -11,11 +11,10 @@ import {
 
 import { Button } from "@/components/ui/button.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
-import type { ResponseEpochEntry } from "@/engine/client.ts"
+import type { EngineClient, ResponseEpochEntry } from "@/engine/client.ts"
 import { localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { useResponsesSummary } from "@/state/config.ts"
-import { useEngine, useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
 
 function formatDate(epochS: number): string {
@@ -27,15 +26,23 @@ function nslcLabel(row: ResponseEpochEntry): string {
 }
 
 /**
- * Settings section for the instrument response epochs in the settings store:
- * import files or folders (or drag-and-drop) with automatic upsert/overwrite of duplicate
- * `(NSLC, start)` epochs, search stored channels/epochs, and remove individual or all entries.
- * The summary is the `responses` notice every window gets after a change anywhere
- * (docs/STATE.md P15), so an import in an analysis window shows here too.
+ * Settings → 儀器響應: the instrument response epochs in the settings store.
+ * Import files or folders (or drop them on the window while this shows) with
+ * automatic upsert/overwrite of duplicate `(NSLC, start)` epochs, search
+ * stored channels/epochs, and remove individual or all entries. The one
+ * response import in the frontend: the analysis window shows this section in
+ * a dialog instead of importing on its own. The summary is the `responses`
+ * notice every window gets after a change anywhere (docs/STATE.md P15).
+ * `engine` and `t` are props because the analysis window has no
+ * `WorkspaceProvider`.
  */
-export function ResponsesSettingsSection() {
-  const { t } = useLocale()
-  const engine = useEngine()
+export function ResponsesSettingsSection({
+  engine,
+  t,
+}: {
+  engine: EngineClient
+  t: (key: string) => string
+}) {
   const summary = useResponsesSummary(engine)
   const [rows, setRows] = useState<ResponseEpochEntry[]>([])
   const [query, setQuery] = useState("")
@@ -151,7 +158,7 @@ export function ResponsesSettingsSection() {
     <div
       data-responses-settings
       className={cn(
-        "mt-4 rounded-[3px] border border-border/80 bg-raised/30 p-2.5 transition-colors",
+        "rounded-[3px] border border-border/80 bg-raised/30 p-2.5 transition-colors",
         dragging && "border-accent bg-accent/10"
       )}
     >
@@ -229,7 +236,9 @@ export function ResponsesSettingsSection() {
       </div>
 
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-        <span>{t("responses.section_hint")}</span>
+        <span data-responses-hint>
+          {dragging ? t("responses.drop_hint") : t("responses.section_hint")}
+        </span>
         {summary ? (
           <span
             data-responses-summary
@@ -257,9 +266,7 @@ export function ResponsesSettingsSection() {
         </p>
       ) : null}
 
-      {error ? (
-        <p className="mt-1 text-[11px] text-danger">{error}</p>
-      ) : null}
+      {error ? <p className="mt-1 text-[11px] text-danger">{error}</p> : null}
       {lastImport && lastImport.errors.length > 0 ? (
         <p className="mt-1 text-[10px] text-amber-400">
           {lastImport.errors.slice(0, 2).join(" · ")}
@@ -279,7 +286,7 @@ export function ResponsesSettingsSection() {
             />
           </div>
 
-          <div className="mt-1.5 max-h-44 overflow-y-auto rounded-[2px] border border-border/60 bg-background/60">
+          <div className="mt-1.5 max-h-96 overflow-y-auto rounded-[2px] border border-border/60 bg-background/60">
             {rows.length === 0 ? (
               <p className="px-2 py-3 text-center text-[11px] text-muted-foreground">
                 {t("responses.search_empty")}

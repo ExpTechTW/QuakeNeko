@@ -1015,8 +1015,6 @@ test("? opens Settings on its shortcuts tab, one modal at a time", async ({
   await expect(overlays).toHaveCount(0)
 })
 
-// 一般's response library listens for native file drops only inside Tauri
-// (P15), so ⌘, and ⚙ open it in the harness too.
 test("⌘, and ⚙ open Settings on 一般, one modal at a time", async ({
   page,
 }) => {

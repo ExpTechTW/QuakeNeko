@@ -56,6 +56,7 @@ export type OpenAction =
 export type SettingsTab =
   | "general"
   | "sources"
+  | "responses"
   | "display"
   | "monitor"
   | "time"

@@ -3,14 +3,16 @@ import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { cn } from "cn"
 
 /**
- * Widths, from the modals that use them: a confirm (sm), Settings (md), the
- * event share report (lg) and the analysis share preview (full).
+ * Widths, from the modals that use them: a confirm (sm), channel details
+ * (md), the event share report (lg), the analysis share preview (full) and
+ * Settings (xl: also a height, about 960 × 720, at most 94vw × 90vh).
  */
 const SIZES = {
   sm: "w-96",
   md: "w-[660px]",
   lg: "w-[min(92vw,880px)]",
   full: "w-[min(94vw,1040px)]",
+  xl: "h-[min(90vh,720px)] w-[min(94vw,960px)]",
 } as const
 
 type DialogSize = keyof typeof SIZES
