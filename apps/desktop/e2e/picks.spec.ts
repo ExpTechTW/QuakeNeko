@@ -19,11 +19,7 @@ import {
 } from "./helpers-event.ts"
 import { openWave } from "./helpers-wave.ts"
 import { assertLayout } from "./overlap.ts"
-import {
-  settingsSent,
-  storedSettings,
-  storeSettings,
-} from "./helpers-prefs.ts"
+import { settingsSent, storedSettings, storeSettings } from "./helpers-prefs.ts"
 
 /**
  * 挑選 (docs/DESIGN.md, "Event panel (right)"): the pick table of the
@@ -123,10 +119,10 @@ async function openManual(page: Page, options: ManualOptions = {}) {
 async function showPicks(page: Page) {
   const tab = page.locator("[data-event-panel] [data-right-tab=event]")
   await expect(tab).toBeVisible()
-  if ((await tab.getAttribute("aria-pressed")) !== "true") {
+  if ((await tab.getAttribute("aria-selected")) !== "true") {
     await tab.click()
   }
-  await expect(tab).toHaveAttribute("aria-pressed", "true")
+  await expect(tab).toHaveAttribute("aria-selected", "true")
   const sub = page.locator("[data-event-panel] [data-event-subtab=picks]")
   if ((await sub.getAttribute("aria-selected")) !== "true") {
     await sub.click()
@@ -139,7 +135,9 @@ async function showPicks(page: Page) {
  * summary, then the method select, undo and redo.
  */
 function picksBar(page: Page) {
-  return page.locator("[data-panel=event] > [role=tablist] + div > div").first()
+  return page
+    .locator("[data-panel=event] > [role=tabpanel] > div > div")
+    .first()
 }
 
 /** The header's `N 筆 · M 站` summary. */
@@ -474,9 +472,7 @@ test("auto-pick in the wave toolbar sends the wave rows and window on screen wit
 // (docs/STATE.md P12). Only the manual window offers it
 // (src/event/PicksSection.tsx); a new manual window starts from the stored
 // method.
-test("the auto-pick method is remembered across reloads", async ({
-  page,
-}) => {
+test("the auto-pick method is remembered across reloads", async ({ page }) => {
   await openManual(page)
   await showPicks(page)
   const method = page.locator("[data-event-panel] [data-choice=method]")

@@ -3,6 +3,7 @@ import { Popover } from "@base-ui/react/popover"
 import { ChevronDownIcon, Trash2Icon } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { replaceRows } from "@/event/load.ts"
 import { fill } from "@/i18n/index.ts"
 import {
@@ -108,7 +109,11 @@ export function ChannelPresetMenu({
         setSpec(DEFAULT_CHANNEL_FILTER)
       } else if (isVerticals) {
         setScope("all")
-        setSpec({ ...DEFAULT_CHANNEL_FILTER, component: "z", primaryOnly: true })
+        setSpec({
+          ...DEFAULT_CHANNEL_FILTER,
+          component: "z",
+          primaryOnly: true,
+        })
       } else if (!canUseShownScope) {
         setScope("all")
       }
@@ -117,8 +122,7 @@ export function ChannelPresetMenu({
   }
 
   const isFilterSynced =
-    !isEmpty &&
-    sameChannelSet(rows, selectChannels(activeStations, spec))
+    !isEmpty && sameChannelSet(rows, selectChannels(activeStations, spec))
 
   return (
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
@@ -155,17 +159,18 @@ export function ChannelPresetMenu({
           >
             <div className="flex flex-col gap-2.5">
               {canUseShownScope ? (
-                <FilterRow label={t("wave.preset_group_scope")}>
+                <FilterRow
+                  label={t("wave.preset_group_scope")}
+                  value={isFilterSynced ? `scope-${effectiveScope}` : null}
+                >
                   <Pill
                     dataId="scope-all"
-                    active={isFilterSynced && effectiveScope === "all"}
                     label={t("wave.presets_all_stations")}
                     count={stationsWithChannelsCount}
                     onClick={() => applySpec(spec, "all")}
                   />
                   <Pill
                     dataId="scope-shown"
-                    active={isFilterSynced && effectiveScope === "shown"}
                     label={t("wave.preset_scope_shown")}
                     count={shownStations.length}
                     onClick={() => applySpec(spec, "shown")}
@@ -173,7 +178,10 @@ export function ChannelPresetMenu({
                 </FilterRow>
               ) : null}
 
-              <FilterRow label={t("wave.preset_group_component")}>
+              <FilterRow
+                label={t("wave.preset_group_component")}
+                value={isFilterSynced ? `comp-${spec.component}` : null}
+              >
                 {(
                   [
                     ["all", t("wave.preset_opt_all")],
@@ -187,7 +195,6 @@ export function ChannelPresetMenu({
                     <Pill
                       key={value}
                       dataId={`comp-${value}`}
-                      active={isFilterSynced && spec.component === value}
                       disabled={count === 0}
                       label={label}
                       count={count}
@@ -198,12 +205,17 @@ export function ChannelPresetMenu({
               </FilterRow>
 
               {sensors.length > 0 ? (
-                <FilterRow label={t("wave.preset_group_sensor")}>
+                <FilterRow
+                  label={t("wave.preset_group_sensor")}
+                  value={isFilterSynced ? `sensor-${spec.sensor}` : null}
+                >
                   {(
                     [
                       ["all", t("wave.preset_opt_all")],
                       ...(sensors.includes("velocity")
-                        ? ([["velocity", t("wave.preset_opt_velocity")]] as const)
+                        ? ([
+                            ["velocity", t("wave.preset_opt_velocity")],
+                          ] as const)
                         : []),
                       ...(sensors.includes("accel")
                         ? ([["accel", t("wave.preset_opt_accel")]] as const)
@@ -219,7 +231,6 @@ export function ChannelPresetMenu({
                       <Pill
                         key={value}
                         dataId={`sensor-${value}`}
-                        active={isFilterSynced && spec.sensor === value}
                         disabled={count === 0}
                         label={label}
                         count={count}
@@ -231,12 +242,17 @@ export function ChannelPresetMenu({
               ) : null}
 
               {bands.length > 1 ? (
-                <FilterRow label={t("wave.preset_group_band")}>
+                <FilterRow
+                  label={t("wave.preset_group_band")}
+                  value={isFilterSynced ? `band-${spec.band}` : null}
+                >
                   {(
                     [
                       ["all", t("wave.preset_opt_all")],
                       ...(bands.includes("broadband")
-                        ? ([["broadband", t("wave.preset_opt_band_b")]] as const)
+                        ? ([
+                            ["broadband", t("wave.preset_opt_band_b")],
+                          ] as const)
                         : []),
                       ...(bands.includes("high")
                         ? ([["high", t("wave.preset_opt_band_h")]] as const)
@@ -255,7 +271,6 @@ export function ChannelPresetMenu({
                       <Pill
                         key={value}
                         dataId={`band-${value}`}
-                        active={isFilterSynced && spec.band === value}
                         disabled={count === 0}
                         label={label}
                         count={count}
@@ -266,7 +281,16 @@ export function ChannelPresetMenu({
                 </FilterRow>
               ) : null}
 
-              <FilterRow label={t("wave.preset_group_instrument")}>
+              <FilterRow
+                label={t("wave.preset_group_instrument")}
+                value={
+                  isFilterSynced
+                    ? spec.primaryOnly
+                      ? "inst-primary"
+                      : "inst-all"
+                    : null
+                }
+              >
                 {(
                   [
                     [false, t("wave.preset_opt_all_instruments")],
@@ -279,7 +303,6 @@ export function ChannelPresetMenu({
                     <Pill
                       key={String(value)}
                       dataId={value ? "inst-primary" : "inst-all"}
-                      active={isFilterSynced && spec.primaryOnly === value}
                       disabled={count === 0}
                       label={label}
                       count={count}
@@ -330,11 +353,14 @@ export function ChannelPresetMenu({
   )
 }
 
+/** One choice of the filter: `value` is the pressed pill's `dataId`. */
 function FilterRow({
   label,
+  value,
   children,
 }: {
   label: string
+  value: string | null
   children: React.ReactNode
 }) {
   return (
@@ -342,51 +368,53 @@ function FilterRow({
       <div className="text-[10px] font-medium tracking-wide text-muted-foreground">
         {label}
       </div>
-      <div className="flex flex-wrap gap-1">{children}</div>
+      <Segmented
+        aria-label={label}
+        value={value}
+        className="flex flex-wrap gap-1"
+      >
+        {children}
+      </Segmented>
     </div>
   )
 }
 
+/** One option of a `FilterRow`, pressed when it is the row's value. */
 function Pill({
   dataId,
   label,
   count,
-  active,
   disabled = false,
   onClick,
 }: {
   dataId: string
   label: string
   count: number
-  active: boolean
   disabled?: boolean
   onClick: () => void
 }) {
   return (
-    <button
-      type="button"
+    <SegmentedItem
+      value={dataId}
+      plain
       data-ui="control"
       data-channel-preset={dataId}
-      aria-pressed={active}
       disabled={disabled}
-      className={cn(
-        "inline-flex h-6 items-center gap-1 rounded-[3px] border px-2 text-[11px] transition-colors",
-        active
-          ? "border-accent bg-accent/15 font-medium text-accent"
-          : "border-border bg-background/60 text-foreground hover:bg-raised",
-        disabled && "cursor-not-allowed opacity-40 hover:bg-background/60"
-      )}
+      className={(pressed) =>
+        cn(
+          "group inline-flex h-6 items-center gap-1 rounded-[3px] border px-2 text-[11px] transition-colors",
+          pressed
+            ? "border-accent bg-accent/15 font-medium text-accent"
+            : "border-border bg-background/60 text-foreground hover:bg-raised",
+          disabled && "cursor-not-allowed opacity-40 hover:bg-background/60"
+        )
+      }
       onClick={onClick}
     >
       <span>{label}</span>
-      <span
-        className={cn(
-          "font-mono text-[10px]",
-          active ? "text-accent/80" : "text-muted-foreground"
-        )}
-      >
+      <span className="font-mono text-[10px] text-muted-foreground group-data-pressed:text-accent/80">
         {count}
       </span>
-    </button>
+    </SegmentedItem>
   )
 }

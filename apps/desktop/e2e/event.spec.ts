@@ -162,7 +162,7 @@ async function openManual(page: Page, options: OpenOptions = {}) {
     await column.locator("[data-event-toggle]").click()
   }
   await expect(column).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(rightTab(page, "event")).toHaveAttribute("aria-pressed", "true")
+  await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
 }
 
 function panel(page: Page): Locator {
@@ -180,7 +180,7 @@ function rightTab(page: Page, id: "locate" | "event"): Locator {
  */
 async function showEventTab(page: Page) {
   await rightTab(page, "event").click()
-  await expect(rightTab(page, "event")).toHaveAttribute("aria-pressed", "true")
+  await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
 }
 
 type SubTab = "overview" | "picks" | "arrivals" | "events"
@@ -381,7 +381,7 @@ test("⋯ 儲存 and 匯出 ▸ show the written path above the sub-tabs, select
   // In the banner above the sub-tabs, so every sub-tab shows it.
   expect(
     await saved.evaluate((node) => {
-      const tabs = document.querySelector("[data-event-panel] [role=tablist]")
+      const tabs = document.querySelector("[data-panel=event] > [role=tablist]")
       return tabs !== null && tabs.contains(node) === false
         ? Boolean(
             node.compareDocumentPosition(tabs) &
@@ -441,7 +441,10 @@ test("⋯ 開啟已儲存… shows the saved list; opening a file sends at once,
   // until the user opens it).
   await (await menuItem(page, "open-saved")).click()
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(rightTab(page, "locate")).toHaveAttribute("aria-pressed", "true")
+  await expect(rightTab(page, "locate")).toHaveAttribute(
+    "aria-selected",
+    "true"
+  )
   await unfold(page, "saved")
   const row = page.locator(`[data-saved='${path}']`)
   await expect(row).toBeVisible()
@@ -568,7 +571,7 @@ test("the manual window unfolds the 事件 tab for a new event and shows each ne
     page.locator(`[data-left-panel] [data-tab=${tab}]`)
   const showChannels = async () => {
     await leftTab("channels").click()
-    await expect(leftTab("channels")).toHaveAttribute("aria-pressed", "true")
+    await expect(leftTab("channels")).toHaveAttribute("aria-selected", "true")
   }
   const fold = async () => {
     await page.locator("[data-event-panel] [data-event-toggle]").click()
@@ -582,7 +585,7 @@ test("the manual window unfolds the 事件 tab for a new event and shows each ne
   await fold()
   await pushEvent(page, event({ picks: PICKS.slice(0, 1) }))
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(rightTab(page, "event")).toHaveAttribute("aria-pressed", "true")
+  await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
   // More picks leave the column as the user set it.
   await fold()
   await pushEvent(page, event({ picks: PICKS }))
@@ -594,30 +597,30 @@ test("the manual window unfolds the 事件 tab for a new event and shows each ne
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
   await pushEvent(page, event({ picks: PICKS }))
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(rightTab(page, "event")).toHaveAttribute("aria-pressed", "true")
+  await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
 
   // A finished location switches the left column to the map, once.
   await showChannels()
   const located = { picks: PICKS, prerequisites: READY, origin: origin() }
   await pushEvent(page, event(located))
-  await expect(leftTab("map")).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab("map")).toHaveAttribute("aria-selected", "true")
   await showChannels()
   await pushEvent(page, event({ ...located, magnitudes: MAGNITUDES }))
   await settle()
-  await expect(leftTab("channels")).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab("channels")).toHaveAttribute("aria-selected", "true")
   // A location still running waits; its result moves the map.
   const moved = { ...located, origin: origin({ lat: 24.1 }) }
   await pushEvent(page, event({ ...moved, pending: "locating" }))
   await settle()
-  await expect(leftTab("channels")).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab("channels")).toHaveAttribute("aria-selected", "true")
   await pushEvent(page, event(moved))
-  await expect(leftTab("map")).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab("map")).toHaveAttribute("aria-selected", "true")
   // Losing the origin forgets it: the same location shows again.
   await showChannels()
   await pushEvent(page, event({ picks: PICKS }))
   await settle()
   await pushEvent(page, event(moved))
-  await expect(leftTab("map")).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab("map")).toHaveAttribute("aria-selected", "true")
 })
 
 test("at most one action is solid accent: 自動挑選 in the toolbar while there are no picks", async ({

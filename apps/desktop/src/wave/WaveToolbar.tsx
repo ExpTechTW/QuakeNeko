@@ -13,8 +13,9 @@ import {
 } from "lucide-react"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import type { MessageView } from "@/engine/client.ts"
+import type { MessageView, RowKind } from "@/engine/client.ts"
 import {
   autoPickCommand,
   disabledReason,
@@ -375,39 +376,44 @@ export const WaveToolbar = memo(function WaveToolbar() {
         reason={viewReason ?? (kind === "mixed" ? t("wave.view_mixed") : null)}
       >
         <div
-          role="group"
-          aria-label={t("wave.view")}
           data-view-kinds
           data-mixed={kind === "mixed" ? "true" : "false"}
           className="flex shrink-0 items-center rounded-[3px] border p-px"
         >
-          {VIEW_KINDS.map((item) => (
-            <Button
-              key={item.kind}
-              data-ui="control"
-              data-view-kind={item.kind}
-              size="xs"
-              variant="ghost"
-              className="h-5 w-6 px-0 font-mono"
-              aria-label={t(item.label)}
-              aria-pressed={kind === item.kind}
-              title={viewReason ? undefined : withKey(t(item.label), item.key)}
-              disabled={viewReason !== null}
-              onClick={() => {
-                const current = store.getState()
-                if (
-                  current.selection.length > 0 &&
-                  current.selection.length < current.rows.length
-                ) {
-                  actions.setKind(current.selection, item.kind)
-                } else {
-                  actions.setAllKind(item.kind)
+          <Segmented<RowKind>
+            aria-label={t("wave.view")}
+            value={kind === "mixed" ? null : kind}
+            disabled={viewReason !== null}
+            className="flex items-center"
+          >
+            {VIEW_KINDS.map((item) => (
+              <SegmentedItem
+                key={item.kind}
+                value={item.kind}
+                variant="ghost"
+                data-ui="control"
+                data-view-kind={item.kind}
+                className="h-5 w-6 px-0 font-mono"
+                aria-label={t(item.label)}
+                title={
+                  viewReason ? undefined : withKey(t(item.label), item.key)
                 }
-              }}
-            >
-              {item.letter}
-            </Button>
-          ))}
+                onClick={() => {
+                  const current = store.getState()
+                  if (
+                    current.selection.length > 0 &&
+                    current.selection.length < current.rows.length
+                  ) {
+                    actions.setKind(current.selection, item.kind)
+                  } else {
+                    actions.setAllKind(item.kind)
+                  }
+                }}
+              >
+                {item.letter}
+              </SegmentedItem>
+            ))}
+          </Segmented>
           {rows.length > 1 ? (
             <>
               <span
@@ -421,9 +427,7 @@ export const WaveToolbar = memo(function WaveToolbar() {
                 variant="ghost"
                 className={cn(
                   "h-5 px-1.5 text-[11px]",
-                  hasPartialSelection
-                    ? "text-accent"
-                    : "text-muted-foreground"
+                  hasPartialSelection ? "text-accent" : "text-muted-foreground"
                 )}
                 title={
                   hasPartialSelection
@@ -454,27 +458,30 @@ export const WaveToolbar = memo(function WaveToolbar() {
       <Separator />
       {mode === "manual" ? (
         <Why reason={locked ? t("events.busy") : null}>
-          <div className="flex shrink-0 items-center gap-0.5">
+          <Segmented<"P" | "S">
+            aria-label={t("wave.picks")}
+            value={armed}
+            disabled={locked}
+            className="flex shrink-0 items-center gap-0.5"
+          >
             {(["P", "S"] as const).map((phase) => (
-              <Button
+              <SegmentedItem
                 key={phase}
+                value={phase}
+                variant="ghost"
                 data-ui="control"
                 data-pick-tool={phase}
-                size="xs"
-                variant="ghost"
                 className={cn(
                   "w-6 px-0 font-mono",
                   phase === "P" ? "text-phase-p" : "text-phase-s"
                 )}
-                aria-pressed={armed === phase}
                 title={locked ? undefined : withKey(t("waves.arm_tip"), phase)}
-                disabled={locked}
                 onClick={() => actions.setArmed(armed === phase ? null : phase)}
               >
                 {phase}
-              </Button>
+              </SegmentedItem>
             ))}
-          </div>
+          </Segmented>
         </Why>
       ) : null}
       {showAutoPick ? (
@@ -731,7 +738,9 @@ function RowHeightControl() {
         >
           <ArrowUpDownIcon className="size-3 shrink-0" />
           <span>
-            {rowHeightPx !== null ? `${rowHeightPx}px` : t("wave.row_height_auto")}
+            {rowHeightPx !== null
+              ? `${rowHeightPx}px`
+              : t("wave.row_height_auto")}
           </span>
         </Popover.Trigger>
         <Popover.Portal>
@@ -781,7 +790,9 @@ function RowHeightControl() {
                   className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
                 />
                 <span className="w-11 shrink-0 text-right font-mono text-[11px] text-foreground">
-                  {rowHeightPx !== null ? `${rowHeightPx}px` : t("wave.row_height_auto")}
+                  {rowHeightPx !== null
+                    ? `${rowHeightPx}px`
+                    : t("wave.row_height_auto")}
                 </span>
               </div>
 

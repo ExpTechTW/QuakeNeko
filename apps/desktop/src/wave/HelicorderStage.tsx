@@ -12,7 +12,8 @@ import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
-import { HELICORDER_ID, type Station } from "@/engine/client.ts"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
+import { HELICORDER_ID, type RowKind, type Station } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
 import { visibleInterval } from "@/lib/visibility.ts"
@@ -486,35 +487,33 @@ export const HelicorderStage = memo(function HelicorderStage({
           onFilter={(filter) => actions.setHeli({ filter })}
         />
         <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-border" />
-        <div
-          role="group"
+        <Segmented<RowKind>
           aria-label={t("wave.view")}
           data-heli-kinds
+          value={heli.kind}
           className="flex shrink-0 items-center rounded-[3px] border p-px"
         >
-          {VIEW_KINDS.map((item) => {
-            const active = heli.kind === item.kind
-            return (
-              <Button
-                key={item.kind}
-                data-ui="control"
-                data-heli-kind={item.kind}
-                size="xs"
-                variant="ghost"
-                className={cn(
+          {VIEW_KINDS.map((item) => (
+            <SegmentedItem
+              key={item.kind}
+              value={item.kind}
+              variant="ghost"
+              data-ui="control"
+              data-heli-kind={item.kind}
+              className={(pressed) =>
+                cn(
                   "h-5 w-6 px-0 font-mono",
-                  active && "bg-accent/15 text-accent"
-                )}
-                aria-label={t(item.label)}
-                aria-pressed={active}
-                title={t(item.label)}
-                onClick={() => actions.setHeli({ kind: item.kind })}
-              >
-                {item.letter}
-              </Button>
-            )
-          })}
-        </div>
+                  pressed && "bg-accent/15 text-accent"
+                )
+              }
+              aria-label={t(item.label)}
+              title={t(item.label)}
+              onClick={() => actions.setHeli({ kind: item.kind })}
+            >
+              {item.letter}
+            </SegmentedItem>
+          ))}
+        </Segmented>
         {isSpectro ? <SpectroDbControl /> : null}
         <div className="min-w-0 flex-1" />
         {toolbarEnd}

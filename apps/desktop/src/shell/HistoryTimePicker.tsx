@@ -8,6 +8,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import {
   dateTimePartsToEpoch,
   epochToDateTimeParts,
@@ -184,8 +185,9 @@ export function HistoryTimePicker({
     applyEpoch(parsed)
   }
 
-  const spanLabel =
-    t(HISTORY_SPANS.find((s) => s.secs === spanS)?.key ?? "history.span_10m")
+  const spanLabel = t(
+    HISTORY_SPANS.find((s) => s.secs === spanS)?.key ?? "history.span_10m"
+  )
 
   const stepBack = Math.max(60, Math.round(spanS / 2))
   const canStepForward = clampedStart + 10 < nowS - 10
@@ -194,6 +196,7 @@ export function HistoryTimePicker({
     <div className="inline-flex shrink-0 items-center">
       <button
         type="button"
+        tabIndex={0}
         data-ui="control"
         data-history-time-prev
         title={t("history.time_step_prev")}
@@ -391,29 +394,36 @@ export function HistoryTimePicker({
                 <span className="text-[11px] font-medium text-foreground">
                   {t("history.duration")}
                 </span>
-                <div className="grid grid-cols-3 gap-1">
-                  {HISTORY_SPANS.map((opt) => {
-                    const active = opt.secs === spanS
-                    return (
-                      <button
-                        key={opt.secs}
-                        type="button"
-                        data-ui="control"
-                        data-history-span-opt={opt.secs}
-                        aria-pressed={active}
-                        onClick={() => onChangeSpan(opt.secs)}
-                        className={cn(
+                <Segmented
+                  aria-label={t("history.duration")}
+                  value={
+                    HISTORY_SPANS.some((opt) => opt.secs === spanS)
+                      ? String(spanS)
+                      : null
+                  }
+                  className="grid grid-cols-3 gap-1"
+                >
+                  {HISTORY_SPANS.map((opt) => (
+                    <SegmentedItem
+                      key={opt.secs}
+                      value={String(opt.secs)}
+                      plain
+                      data-ui="control"
+                      data-history-span-opt={opt.secs}
+                      onClick={() => onChangeSpan(opt.secs)}
+                      className={(pressed) =>
+                        cn(
                           "h-6 cursor-pointer rounded-[3px] border px-2 text-[11px] transition-colors",
-                          active
+                          pressed
                             ? "border-accent bg-accent/15 font-medium text-accent"
                             : "border-border/80 bg-background/60 text-muted-foreground hover:bg-raised hover:text-foreground"
-                        )}
-                      >
-                        {t(opt.key)}
-                      </button>
-                    )
-                  })}
-                </div>
+                        )
+                      }
+                    >
+                      {t(opt.key)}
+                    </SegmentedItem>
+                  ))}
+                </Segmented>
               </div>
 
               {/* Window summary & close */}
@@ -438,6 +448,7 @@ export function HistoryTimePicker({
 
       <button
         type="button"
+        tabIndex={0}
         data-ui="control"
         data-history-time-next
         disabled={!canStepForward}

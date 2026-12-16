@@ -9,6 +9,7 @@ import {
 
 import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import {
   emptyEventView,
   type EventCommand,
@@ -16,7 +17,11 @@ import {
 } from "@/engine/client.ts"
 import { MessageLine } from "@/event/controls.tsx"
 import { EventsTabView } from "@/event/EventsSection.tsx"
-import { eventFocusWindow, eventListRows, unassociatedRows } from "@/event/list.ts"
+import {
+  eventFocusWindow,
+  eventListRows,
+  unassociatedRows,
+} from "@/event/list.ts"
 import {
   ArrivalTableView,
   LocateDetailsCard,
@@ -96,14 +101,20 @@ export function EventPane() {
   // Every hook runs before the Auto-mode guide below returns early: a live
   // window can go from that guide to an event with picks or an origin.
   const contextKey = `${view.current_id}:${hasOrigin ? "1" : "0"}`
-  const [tabState, setTabState] = useState<{ key: string; tab: SubTab }>(() => ({
-    key: contextKey,
-    tab: hasOrigin ? "overview" : "picks",
-  }))
+  const [tabState, setTabState] = useState<{ key: string; tab: SubTab }>(
+    () => ({
+      key: contextKey,
+      tab: hasOrigin ? "overview" : "picks",
+    })
+  )
 
   const openInManual = () => {
     const originTime = view.origin?.time
-    if (originTime !== null && originTime !== undefined && Number.isFinite(originTime)) {
+    if (
+      originTime !== null &&
+      originTime !== undefined &&
+      Number.isFinite(originTime)
+    ) {
       void engine
         .openManualWindow({
           tab: "history",
@@ -244,7 +255,9 @@ export function EventPane() {
   ]
 
   return (
-    <div
+    <Tabs
+      value={activeTab}
+      onValueChange={(tab: SubTab) => selectTab(tab)}
       data-panel="event"
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-panel"
     >
@@ -344,27 +357,16 @@ export function EventPane() {
       ) : null}
 
       {/* Clean segmented sub-tabs */}
-      <div
-        role="tablist"
-        className="flex h-8 shrink-0 items-stretch gap-1 border-b px-2"
-      >
+      <TabsList className="flex h-8 shrink-0 items-stretch gap-1 border-b px-2">
         {tabs.map((item) => {
           const active = activeTab === item.id
           return (
-            <button
+            <TabsTab
               key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
+              look="underline"
+              value={item.id}
               data-ui="control"
               data-event-subtab={item.id}
-              className={cn(
-                "relative flex items-center gap-1 border-b-2 px-1.5 text-[11px] font-medium transition-colors",
-                active
-                  ? "border-accent text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
-              )}
-              onClick={() => selectTab(item.id)}
             >
               <span>{item.label}</span>
               {item.count !== undefined ? (
@@ -379,36 +381,38 @@ export function EventPane() {
                   {item.count}
                 </span>
               ) : null}
-            </button>
+            </TabsTab>
           )
         })}
-      </div>
+      </TabsList>
 
       {/* Focused sub-tab content gets full remaining height */}
-      {activeTab === "overview" ? (
-        <div
-          data-event-overview
-          data-scroll
-          className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"
-        >
-          <MagnitudeCard event={view} t={t} />
-          <FocalMechanismCard event={view} t={t} />
-          <WaveformFitCard event={view} t={t} />
-          <LocateDetailsCard
-            event={view}
-            t={t}
-            showSolver={isManual}
-            send={send}
-          />
-        </div>
-      ) : activeTab === "picks" ? (
-        <PicksTabView event={view} t={t} send={send} />
-      ) : activeTab === "arrivals" ? (
-        <ArrivalTableView event={view} t={t} />
-      ) : (
-        <EventsTabView event={view} t={t} send={send} />
-      )}
-    </div>
+      <TabsPanel value={activeTab} className="flex min-h-0 flex-1 flex-col">
+        {activeTab === "overview" ? (
+          <div
+            data-event-overview
+            data-scroll
+            className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"
+          >
+            <MagnitudeCard event={view} t={t} />
+            <FocalMechanismCard event={view} t={t} />
+            <WaveformFitCard event={view} t={t} />
+            <LocateDetailsCard
+              event={view}
+              t={t}
+              showSolver={isManual}
+              send={send}
+            />
+          </div>
+        ) : activeTab === "picks" ? (
+          <PicksTabView event={view} t={t} send={send} />
+        ) : activeTab === "arrivals" ? (
+          <ArrivalTableView event={view} t={t} />
+        ) : (
+          <EventsTabView event={view} t={t} send={send} />
+        )}
+      </TabsPanel>
+    </Tabs>
   )
 }
 

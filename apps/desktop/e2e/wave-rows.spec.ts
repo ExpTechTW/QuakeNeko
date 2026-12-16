@@ -465,6 +465,7 @@ test("filter, view, live and sort read as docs/DESIGN.md says in zh-TW", async (
   await expect(trigger).toHaveText("不濾波")
   await trigger.click()
   const menu = page.locator("[data-filter-menu]")
+  await expect(menu).toBeVisible()
   expect(
     await menu
       .locator("[role=menuitemradio][data-filter]")
@@ -785,7 +786,7 @@ test("row menu: settings, view, pick here, move, analysis, helicorder, map, remo
   await menu.locator("[data-menu=map]").click()
   await expect(
     page.locator("[data-left-panel] [data-tab=map]")
-  ).toHaveAttribute("aria-pressed", "true")
+  ).toHaveAttribute("aria-selected", "true")
 
   await openOn(5)
   await menu.locator("[data-menu=remove]").click()

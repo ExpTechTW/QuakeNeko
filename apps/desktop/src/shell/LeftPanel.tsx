@@ -7,18 +7,19 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import { MapStage } from "@/map/MapStage.tsx"
-import {
-  useActions,
-  useLocale,
-  useWorkspace,
-} from "@/state/provider.tsx"
+import { useActions, useLocale, useWorkspace } from "@/state/provider.tsx"
 import type { LeftTab } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { ChannelsTab } from "./ChannelsTab.tsx"
 import { useSideWidth } from "./useSideWidth.ts"
 
-const TABS: { id: Exclude<LeftTab, "log">; label: string; Icon: typeof MapIcon }[] = [
+const TABS: {
+  id: Exclude<LeftTab, "log">
+  label: string
+  Icon: typeof MapIcon
+}[] = [
   { id: "channels", label: "panel.channels", Icon: ListTreeIcon },
   { id: "map", label: "panel.map", Icon: MapIcon },
 ]
@@ -51,6 +52,9 @@ export function LeftPanel() {
     setMapMounted(true)
   }
 
+  const selectTab = (tab: Exclude<LeftTab, "log">) =>
+    actions.setLeft({ tab, collapsed: false })
+
   if (left.collapsed) {
     return (
       <aside
@@ -78,7 +82,7 @@ export function LeftPanel() {
             aria-label={t(label)}
             title={t(label)}
             className="relative"
-            onClick={() => actions.setLeft({ tab: id, collapsed: false })}
+            onClick={() => selectTab(id)}
           >
             <Icon className="size-3.5" />
           </Button>
@@ -88,27 +92,34 @@ export function LeftPanel() {
   }
 
   return (
-    <aside
-      ref={panelRef}
+    <Tabs
+      value={activeTab}
+      onValueChange={(tab: Exclude<LeftTab, "log">) => selectTab(tab)}
+      render={<aside ref={panelRef} />}
       data-left-panel
       data-panel-collapsed="false"
       className="relative flex min-h-0 shrink-0 flex-col border-r bg-panel"
       style={{ width }}
     >
       <div className="flex h-[30px] shrink-0 items-center gap-0.5 border-b px-1">
-        {TABS.map(({ id, label }) => (
-          <Button
-            key={id}
-            data-ui="control"
-            data-tab={id}
-            size="xs"
-            variant={activeTab === id ? "secondary" : "ghost"}
-            aria-pressed={activeTab === id}
-            onClick={() => actions.setLeft({ tab: id, collapsed: false })}
-          >
-            {t(label)}
-          </Button>
-        ))}
+        <TabsList className="flex items-center gap-0.5">
+          {TABS.map(({ id, label }) => (
+            <TabsTab
+              key={id}
+              look="bar"
+              value={id}
+              data-ui="control"
+              data-tab={id}
+              onClick={
+                // A click on the selected tab changes no value; it still
+                // stores the tab, as before.
+                id === activeTab ? () => selectTab(id) : undefined
+              }
+            >
+              {t(label)}
+            </TabsTab>
+          ))}
+        </TabsList>
         <div className="min-w-0 flex-1" />
         <Button
           data-ui="control"
@@ -122,18 +133,25 @@ export function LeftPanel() {
         </Button>
       </div>
 
-      <div
+      {/* The map keeps its panel, hidden, once built (see above). */}
+      <TabsPanel
+        value="map"
+        keepMounted
         data-panel="map"
         className={
           activeTab === "map" ? "flex min-h-0 flex-1 flex-col" : "hidden"
         }
       >
         {mapMounted ? <MapStage visible={mapVisible} /> : null}
-      </div>
+      </TabsPanel>
       {activeTab === "channels" ? (
-        <div data-panel="channels" className="flex min-h-0 flex-1 flex-col">
+        <TabsPanel
+          value="channels"
+          data-panel="channels"
+          className="flex min-h-0 flex-1 flex-col"
+        >
           <ChannelsTab />
-        </div>
+        </TabsPanel>
       ) : null}
 
       {/* Right-edge column width resize handle */}
@@ -147,6 +165,6 @@ export function LeftPanel() {
         )}
         {...handle}
       />
-    </aside>
+    </Tabs>
   )
 }

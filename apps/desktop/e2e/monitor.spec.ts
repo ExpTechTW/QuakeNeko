@@ -195,10 +195,10 @@ function configure(settings: MonitorSettings): MonitorCommand {
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
   await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-pressed")) !== "true") {
+  if ((await button.getAttribute("aria-selected")) !== "true") {
     await button.click()
   }
-  await expect(button).toHaveAttribute("aria-pressed", "true")
+  await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
 /**
@@ -543,10 +543,13 @@ test("settings are validated against the engine's limits, stored by the engine a
   await openMonitorSettings(page)
   await expect(field("threshold")).toHaveValue("4")
   await expect(field("autostart")).not.toBeChecked()
-  await page.evaluate(async (next) => {
-    const engine = window.__QN_ENGINE as MockEngine | undefined
-    await engine?.monitor(next)
-  }, configure({ ...saved, notify_magnitude: 5 }))
+  await page.evaluate(
+    async (next) => {
+      const engine = window.__QN_ENGINE as MockEngine | undefined
+      await engine?.monitor(next)
+    },
+    configure({ ...saved, notify_magnitude: 5 })
+  )
   await expect(field("threshold")).toHaveValue("5")
   const sent = (await monitorCommands(page)).length
   await page.keyboard.press("Escape")
@@ -576,9 +579,9 @@ test("the engine's startup uses the stored settings: configures, and starts only
   expect(await monitorCommands(page)).toEqual([])
   await openMonitorSettings(page)
   const section = modal(page, "settings").locator("[data-monitor-settings]")
-  await expect(
-    section.locator("[data-monitor-setting=threshold]")
-  ).toHaveValue("4")
+  await expect(section.locator("[data-monitor-setting=threshold]")).toHaveValue(
+    "4"
+  )
   await expect(
     section.locator("[data-monitor-setting=autostart]")
   ).not.toBeChecked()
@@ -938,7 +941,7 @@ test("the map draws the last 24 h of automatic events, withdrawn hidden, and a c
   ])
   const mapTab = page.locator("[data-left-panel] [data-tab=map]")
   await mapTab.click()
-  await expect(mapTab).toHaveAttribute("aria-pressed", "true")
+  await expect(mapTab).toHaveAttribute("aria-selected", "true")
   await expect(page.locator("[data-map] canvas")).toBeVisible()
   await page.waitForFunction(
     () => window.__QN_MAP?.isStyleLoaded() === true,

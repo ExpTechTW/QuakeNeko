@@ -14,6 +14,7 @@ import {
 
 import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { translate } from "@/i18n/index.ts"
 import { useGeneral } from "@/state/config.ts"
 import { cn } from "cn"
@@ -398,37 +399,39 @@ export function LogWindow() {
         </div>
 
         {/* Level filter pills */}
-        <div className="flex flex-wrap items-center gap-1">
-          {filterPills.map((pill) => {
-            const active = filter === pill.id
-            return (
-              <button
-                key={pill.id}
-                type="button"
-                data-ui="control"
-                data-log-filter={pill.id}
-                aria-pressed={active}
-                className={cn(
+        <Segmented<FilterLevel>
+          value={filter}
+          className="flex flex-wrap items-center gap-1"
+        >
+          {filterPills.map((pill) => (
+            <SegmentedItem
+              key={pill.id}
+              value={pill.id}
+              plain
+              data-ui="control"
+              data-log-filter={pill.id}
+              className={(pressed) =>
+                cn(
                   "inline-flex h-6 items-center gap-1.5 rounded-[4px] border px-2 font-mono text-[11px] transition-colors",
-                  active
+                  pressed
                     ? pill.activeClass
                     : "border-transparent bg-raised/60 text-muted-foreground hover:bg-raised hover:text-foreground"
-                )}
-                onClick={() => setFilter(pill.id)}
-              >
-                {pill.dot ? (
-                  <span
-                    className={cn("size-1.5 shrink-0 rounded-full", pill.dot)}
-                  />
-                ) : null}
-                <span>{pill.label}</span>
-                <span className="text-[10px] opacity-80 tabular-nums">
-                  {pill.count}
-                </span>
-              </button>
-            )
-          })}
-        </div>
+                )
+              }
+              onClick={() => setFilter(pill.id)}
+            >
+              {pill.dot ? (
+                <span
+                  className={cn("size-1.5 shrink-0 rounded-full", pill.dot)}
+                />
+              ) : null}
+              <span>{pill.label}</span>
+              <span className="text-[10px] tabular-nums opacity-80">
+                {pill.count}
+              </span>
+            </SegmentedItem>
+          ))}
+        </Segmented>
 
         <div className="min-w-2 flex-1" />
 
@@ -501,7 +504,11 @@ export function LogWindow() {
             data-ui="control"
             size="xs"
             variant="outline"
-            title={logPath ? `${t("log.open_folder")}\n${logPath}` : t("log.open_folder")}
+            title={
+              logPath
+                ? `${t("log.open_folder")}\n${logPath}`
+                : t("log.open_folder")
+            }
             className="h-6 gap-1 px-2 text-[11px]"
             onClick={() => {
               void invoke("open_log_dir").catch(() => undefined)

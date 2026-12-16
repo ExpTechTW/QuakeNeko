@@ -14,6 +14,7 @@ import "maplibre-gl/dist/maplibre-gl.css"
 setWorkerUrl(maplibreWorkerUrl)
 
 import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { useTheme } from "@/components/theme-provider.tsx"
 import type { Station } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
@@ -963,27 +964,25 @@ export function MapStage({
     <div className="flex h-full min-h-0 w-full flex-col" data-map>
       <div className="flex min-h-[30px] shrink-0 flex-wrap items-center gap-x-1 gap-y-1 border-b bg-panel px-2 py-1">
         {toolbarStart}
-        <div
-          role="group"
+        <Segmented<MapBase>
           aria-label={t("map.base")}
           title={t("map.base")}
+          value={settings.base}
           className="flex shrink-0 items-center rounded-[3px] border p-px"
         >
           {BASES.map((item) => (
-            <Button
+            <SegmentedItem
               key={item}
+              value={item}
               data-ui="control"
               data-base={item}
-              size="xs"
-              variant={settings.base === item ? "secondary" : "ghost"}
-              aria-pressed={settings.base === item}
               className="h-5"
               onClick={() => void prefs.setMap({ base: item })}
             >
               {t(`map.base_${item}`)}
-            </Button>
+            </SegmentedItem>
           ))}
-        </div>
+        </Segmented>
         <span
           title={allStations ? t("map.fit_stations_tip") : t("map.no_stations")}
         >

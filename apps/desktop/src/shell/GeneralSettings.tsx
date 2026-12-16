@@ -2,9 +2,10 @@ import { FolderOpenIcon } from "lucide-react"
 
 import type { Theme } from "@/components/theme-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import type { EngineClient, GeneralSettings } from "@/engine/client.ts"
-import { LOCALES } from "@/i18n/index.ts"
+import { LOCALES, type Locale } from "@/i18n/index.ts"
 import type { SavedEventsView } from "@/state/page.ts"
 import type { PrefsActions } from "@/state/prefs.ts"
 import { useLocale } from "@/state/provider.tsx"
@@ -36,35 +37,39 @@ export function GeneralSettingsSection({
   return (
     <>
       <Label>{t("settings.theme")}</Label>
-      <div className="mt-1 flex gap-1">
+      <Segmented<Theme>
+        aria-label={t("settings.theme")}
+        value={theme}
+        className="mt-1 flex gap-1"
+      >
         {(["dark", "light", "system"] as const).map((item) => (
-          <Button
+          <SegmentedItem
             key={item}
+            value={item}
             data-ui="control"
-            size="xs"
-            variant={theme === item ? "secondary" : "ghost"}
-            aria-pressed={theme === item}
             onClick={() => setTheme(item)}
           >
             {t(`settings.theme_${item}`)}
-          </Button>
+          </SegmentedItem>
         ))}
-      </div>
+      </Segmented>
       <Label>{t("settings.language")}</Label>
-      <div className="mt-1 flex flex-wrap gap-1">
+      <Segmented<Locale>
+        aria-label={t("settings.language")}
+        value={locale}
+        className="mt-1 flex flex-wrap gap-1"
+      >
         {LOCALES.map((item) => (
-          <Button
+          <SegmentedItem
             key={item}
+            value={item}
             data-ui="control"
-            size="xs"
-            variant={locale === item ? "secondary" : "ghost"}
-            aria-pressed={locale === item}
             onClick={() => setLocale(item)}
           >
             {t(`lang.${item}`)}
-          </Button>
+          </SegmentedItem>
         ))}
-      </div>
+      </Segmented>
       <Label>{t("settings.background_run")}</Label>
       <label className="mt-1 flex cursor-pointer items-center gap-2 text-[12px]">
         <input

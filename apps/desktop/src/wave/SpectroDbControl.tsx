@@ -11,6 +11,7 @@ import {
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import type { RowKind } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
@@ -123,10 +124,7 @@ function ratesByRow(frame: Frame | null): Map<string, number> {
   return out
 }
 
-function clampManualBounds(
-  nextMin: number,
-  nextMax: number
-): DbBounds | null {
+function clampManualBounds(nextMin: number, nextMax: number): DbBounds | null {
   if (!Number.isFinite(nextMin) || !Number.isFinite(nextMax)) {
     return null
   }
@@ -167,6 +165,17 @@ function SpectroWindowEditor({
   const isSolo = perChannel && customWindowS !== undefined
   const effective = isSolo ? customWindowS : globalWindowS
   const formatted = String(Number(effective.toFixed(2)))
+  // Follow global while a channel has no window of its own; otherwise the
+  // preset the window equals, if any.
+  const matched = SPECTRO_WINDOW_PRESETS.find(
+    (seconds) => Math.abs(effective - seconds) < 1e-6
+  )
+  const windowValue =
+    perChannel && !isSolo
+      ? "global"
+      : matched === undefined
+        ? null
+        : String(matched)
   const [draft, setDraft] = useState(formatted)
 
   useEffect(() => {
@@ -245,53 +254,53 @@ function SpectroWindowEditor({
       </div>
 
       <div className="flex items-center gap-1">
-        <div
-          role="group"
+        <Segmented
           aria-label={t("wave.spectro_window")}
+          value={windowValue}
           className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 rounded-[3px] border border-border/80 bg-panel p-0.5"
         >
           {perChannel ? (
-            <button
-              type="button"
+            <SegmentedItem
+              value="global"
+              plain
               data-ui="control"
               data-spectro-window-preset="global"
-              aria-pressed={!isSolo}
               onClick={() => onChange(null)}
-              className={cn(
-                "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
-                !isSolo
-                  ? "bg-raised font-medium text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
+              className={(pressed) =>
+                cn(
+                  "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
+                  pressed
+                    ? "bg-raised font-medium text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )
+              }
             >
               {t("wave.spectro_db_channel_global")}
-            </button>
+            </SegmentedItem>
           ) : null}
-          {SPECTRO_WINDOW_PRESETS.map((preset) => {
-            const active =
-              Math.abs(effective - preset) < 1e-6 && (!perChannel || isSolo)
-            return (
-              <button
-                key={preset}
-                type="button"
-                data-ui="control"
-                data-spectro-window-preset={preset}
-                aria-pressed={active}
-                onClick={() => onChange(preset)}
-                className={cn(
+          {SPECTRO_WINDOW_PRESETS.map((preset) => (
+            <SegmentedItem
+              key={preset}
+              value={String(preset)}
+              plain
+              data-ui="control"
+              data-spectro-window-preset={preset}
+              onClick={() => onChange(preset)}
+              className={(pressed) =>
+                cn(
                   "cursor-pointer rounded-[2px] px-1.5 py-0.5 font-mono text-[10px] tabular-nums transition-colors",
-                  active
+                  pressed
                     ? perChannel
                       ? "bg-accent/20 font-medium text-accent shadow-xs"
                       : "bg-raised font-medium text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                {formatSpectroWindowS(preset)}
-              </button>
-            )
-          })}
-        </div>
+                )
+              }
+            >
+              {formatSpectroWindowS(preset)}
+            </SegmentedItem>
+          ))}
+        </Segmented>
 
         <div className="relative flex w-14 shrink-0 items-center">
           <Input
@@ -396,10 +405,7 @@ function SpectroDbSliders({
       </div>
 
       <div className="grid grid-cols-[auto_1fr_4.25rem] items-center gap-x-2 gap-y-1.5">
-        <label
-          htmlFor={minId}
-          className="text-[11px] text-muted-foreground"
-        >
+        <label htmlFor={minId} className="text-[11px] text-muted-foreground">
           {t("wave.spectro_db_min")}
         </label>
         <input
@@ -440,10 +446,7 @@ function SpectroDbSliders({
           className="h-6 px-1.5 text-right font-mono text-[11px]"
         />
 
-        <label
-          htmlFor={maxId}
-          className="text-[11px] text-muted-foreground"
-        >
+        <label htmlFor={maxId} className="text-[11px] text-muted-foreground">
           {t("wave.spectro_db_max")}
         </label>
         <input
@@ -596,57 +599,63 @@ function ChannelSpectroDbEditor({
         ) : null}
       </div>
 
-      <div
-        role="group"
+      <Segmented
         aria-label={t("wave.spectro_db_solo")}
+        value={soloMode}
         className="grid grid-cols-3 rounded-[3px] border border-border/80 bg-panel p-0.5"
       >
-        <button
-          type="button"
+        <SegmentedItem
+          value="global"
+          plain
           data-ui="control"
           data-channel-db-mode="global"
-          aria-pressed={soloMode === "global"}
           onClick={() => switchSoloMode("global")}
-          className={cn(
-            "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
-            soloMode === "global"
-              ? "bg-raised font-medium text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground"
-          )}
+          className={(pressed) =>
+            cn(
+              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
+              pressed
+                ? "bg-raised font-medium text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            )
+          }
         >
           {t("wave.spectro_db_follow_global")}
-        </button>
-        <button
-          type="button"
+        </SegmentedItem>
+        <SegmentedItem
+          value="manual"
+          plain
           data-ui="control"
           data-channel-db-mode="manual"
-          aria-pressed={soloMode === "manual"}
           onClick={() => switchSoloMode("manual")}
-          className={cn(
-            "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
-            soloMode === "manual"
-              ? "bg-accent/20 font-medium text-accent shadow-xs"
-              : "text-muted-foreground hover:text-foreground"
-          )}
+          className={(pressed) =>
+            cn(
+              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
+              pressed
+                ? "bg-accent/20 font-medium text-accent shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            )
+          }
         >
           {t("wave.spectro_db_solo_manual")}
-        </button>
-        <button
-          type="button"
+        </SegmentedItem>
+        <SegmentedItem
+          value="auto"
+          plain
           data-ui="control"
           data-channel-db-mode="auto"
-          aria-pressed={soloMode === "auto"}
           onClick={() => switchSoloMode("auto")}
-          className={cn(
-            "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
-            soloMode === "auto"
-              ? "bg-accent/20 font-medium text-accent shadow-xs"
-              : "text-muted-foreground hover:text-foreground"
-          )}
+          className={(pressed) =>
+            cn(
+              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
+              pressed
+                ? "bg-accent/20 font-medium text-accent shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            )
+          }
         >
           {t("wave.spectro_db_solo_auto")}
-        </button>
-      </div>
+        </SegmentedItem>
+      </Segmented>
 
       <SpectroDbSliders
         palette={palette}
@@ -768,68 +777,74 @@ function SpectroSettingsManager() {
   return (
     <div className="flex flex-col gap-2.5" data-spectro-db-editor>
       {/* Top 3-way control: Global (Auto / Manual) | Per-channel Solo */}
-      <div className="flex items-center justify-between gap-1.5">
-        <div
-          role="group"
-          aria-label={t("wave.spectro_db")}
-          className="inline-flex rounded-[3px] border border-border/80 bg-panel p-0.5"
-        >
-          <button
-            type="button"
+      <Segmented<"auto" | "manual" | "solo">
+        aria-label={t("wave.spectro_db")}
+        value={view === "solo" ? "solo" : isGlobalManual ? "manual" : "auto"}
+        className="flex items-center justify-between gap-1.5"
+      >
+        <div className="inline-flex rounded-[3px] border border-border/80 bg-panel p-0.5">
+          <SegmentedItem
+            value="auto"
+            plain
             data-ui="control"
             data-spectro-db-mode="auto"
-            aria-pressed={view === "global" && !isGlobalManual}
             onClick={() => selectGlobalMode("auto")}
-            className={cn(
-              "inline-flex cursor-pointer items-center gap-1 rounded-[2px] px-2.5 py-0.5 text-[11px] transition-colors",
-              view === "global" && !isGlobalManual
-                ? "bg-raised font-medium text-foreground shadow-xs"
-                : !isGlobalManual
-                  ? "text-foreground/80 hover:text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-            )}
+            className={(pressed) =>
+              cn(
+                "inline-flex cursor-pointer items-center gap-1 rounded-[2px] px-2.5 py-0.5 text-[11px] transition-colors",
+                pressed
+                  ? "bg-raised font-medium text-foreground shadow-xs"
+                  : !isGlobalManual
+                    ? "text-foreground/80 hover:text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+              )
+            }
           >
             {view === "solo" && !isGlobalManual ? (
               <span className="size-1.5 rounded-full bg-live" />
             ) : null}
             {t("wave.spectro_db_auto")}
-          </button>
-          <button
-            type="button"
+          </SegmentedItem>
+          <SegmentedItem
+            value="manual"
+            plain
             data-ui="control"
             data-spectro-db-mode="manual"
-            aria-pressed={view === "global" && isGlobalManual}
             onClick={() => selectGlobalMode("manual")}
-            className={cn(
-              "inline-flex cursor-pointer items-center gap-1 rounded-[2px] px-2.5 py-0.5 text-[11px] transition-colors",
-              view === "global" && isGlobalManual
-                ? "bg-raised font-medium text-foreground shadow-xs"
-                : isGlobalManual
-                  ? "text-foreground/80 hover:text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-            )}
+            className={(pressed) =>
+              cn(
+                "inline-flex cursor-pointer items-center gap-1 rounded-[2px] px-2.5 py-0.5 text-[11px] transition-colors",
+                pressed
+                  ? "bg-raised font-medium text-foreground shadow-xs"
+                  : isGlobalManual
+                    ? "text-foreground/80 hover:text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+              )
+            }
           >
             {view === "solo" && isGlobalManual ? (
               <span className="size-1.5 rounded-full bg-live" />
             ) : null}
             {t("wave.spectro_db_manual")}
-          </button>
+          </SegmentedItem>
         </div>
 
-        <button
-          type="button"
+        <SegmentedItem
+          value="solo"
+          plain
           data-ui="control"
           data-spectro-db-tab="solo"
-          aria-pressed={view === "solo"}
           onClick={() => setView("solo")}
-          className={cn(
-            "inline-flex cursor-pointer items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[11px] transition-colors",
-            view === "solo"
-              ? "border-accent/50 bg-accent/15 font-medium text-accent"
-              : soloCount > 0
-                ? "border-accent/35 bg-accent/10 text-accent hover:bg-accent/15"
-                : "border-border/80 bg-panel text-muted-foreground hover:text-foreground"
-          )}
+          className={(pressed) =>
+            cn(
+              "inline-flex cursor-pointer items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[11px] transition-colors",
+              pressed
+                ? "border-accent/50 bg-accent/15 font-medium text-accent"
+                : soloCount > 0
+                  ? "border-accent/35 bg-accent/10 text-accent hover:bg-accent/15"
+                  : "border-border/80 bg-panel text-muted-foreground hover:text-foreground"
+            )
+          }
         >
           <SlidersHorizontalIcon className="size-3" />
           <span>{t("wave.spectro_db_solo")}</span>
@@ -838,8 +853,8 @@ function SpectroSettingsManager() {
               {soloCount}
             </span>
           ) : null}
-        </button>
-      </div>
+        </SegmentedItem>
+      </Segmented>
 
       {view === "global" ? (
         <>
@@ -1270,33 +1285,32 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                       </button>
                     ) : null}
                   </div>
-                  <div
-                    role="group"
+                  <Segmented<RowKind>
                     aria-label={t("wave.view")}
+                    value={kind}
                     className="grid grid-cols-4 gap-0.5 rounded-[3px] border border-border/80 bg-panel p-0.5"
                   >
-                    {CHANNEL_VIEW_KINDS.map((item) => {
-                      const active = kind === item.kind
-                      return (
-                        <button
-                          key={item.kind}
-                          type="button"
-                          data-ui="control"
-                          data-channel-kind={item.kind}
-                          aria-pressed={active}
-                          onClick={() => actions.setKind([nslc], item.kind)}
-                          className={cn(
+                    {CHANNEL_VIEW_KINDS.map((item) => (
+                      <SegmentedItem
+                        key={item.kind}
+                        value={item.kind}
+                        plain
+                        data-ui="control"
+                        data-channel-kind={item.kind}
+                        onClick={() => actions.setKind([nslc], item.kind)}
+                        className={(pressed) =>
+                          cn(
                             "flex cursor-pointer items-center justify-center gap-1 rounded-[2px] px-1.5 py-1 text-[10px] transition-colors",
-                            active
+                            pressed
                               ? "bg-raised font-medium text-foreground shadow-xs"
                               : "text-muted-foreground hover:text-foreground"
-                          )}
-                        >
-                          <span className="truncate">{t(item.label)}</span>
-                        </button>
-                      )
-                    })}
-                  </div>
+                          )
+                        }
+                      >
+                        <span className="truncate">{t(item.label)}</span>
+                      </SegmentedItem>
+                    ))}
+                  </Segmented>
                 </div>
 
                 {/* Section 2: Spectrogram parameters (Window Size + dB Range) */}
@@ -1340,7 +1354,9 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                     }}
                   >
                     <ActivityIcon className="size-3 shrink-0" />
-                    <span className="truncate">{t("wave.channel_action_heli")}</span>
+                    <span className="truncate">
+                      {t("wave.channel_action_heli")}
+                    </span>
                   </Button>
                   <Button
                     data-ui="control"
@@ -1354,7 +1370,9 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                     }}
                   >
                     <MapPinIcon className="size-3 shrink-0" />
-                    <span className="truncate">{t("wave.channel_action_map")}</span>
+                    <span className="truncate">
+                      {t("wave.channel_action_map")}
+                    </span>
                   </Button>
                   <Button
                     data-ui="control"

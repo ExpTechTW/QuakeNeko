@@ -137,8 +137,9 @@ The shadcn names are aliases: `--card` panel; `--popover`, `--secondary`, `--mut
 `--primary`, `--ring` accent; `--destructive` danger; `--input` border; `--chart-1`…`--chart-5`
 trace, accent, phase-s, phase-p, dim; `--sidebar-*` panel, accent, raised, border. Radius
 `--radius` 3 px (Tailwind `radius-sm` 2 px, `radius-md` and up 3 px). A pressed button
-(`[data-slot="button"][aria-pressed="true"]`) is raised with accent text and a 1 px accent
-underline. Under `prefers-reduced-motion` every animation and transition is cut to 0.01 ms.
+(`[data-slot="button"][aria-pressed="true"]`) and the selected tab of a side panel's tab bar
+(`[aria-selected="true"]`) are raised with accent text and a 1 px accent underline. Under
+`prefers-reduced-motion` every animation and transition is cut to 0.01 ms.
 `qn-indet` is the moving segment of a progress line whose total is unknown.
 
 Type: UI `-apple-system, "PingFang TC", "Noto Sans TC", sans-serif` at 12 px (line height
@@ -662,6 +663,15 @@ its keys. The *window* column says where a key acts; elsewhere it does nothing.
 | `↑` / `↓` | wave | live, manual | select the previous / next row |
 | `⌘A` | wave | live, manual | select all rows |
 | `←` `→` / `End` | helicorder | helicorder | scroll a quarter span / back to now |
+
+**Focus.** Tab reaches every top-bar control in order, WebKit included (a plain `<button>`
+there needs `tabIndex={0}`; the shared `Button` and base-ui triggers already have it). Tab
+strips are `Tabs` (`src/components/ui/tabs.tsx`: `tablist`, `tab`, `tabpanel`): the side
+panels' bars, the Settings nav, 歷史 │ 檔案 and the event pane's sub-tabs; the arrow keys
+select the next tab (`↑` `↓` in the vertical Settings nav) and show its panel. Single-choice
+button groups are `Segmented` (`src/components/ui/segmented.tsx`: toggle buttons with
+`aria-pressed`, one Tab stop): the arrow keys move focus, `Space` or `Enter` presses. Both
+keep their arrow keys from the wave pane. The filter menu's choices are menu radio items.
 
 Every key above except `Esc`, `0`–`4` and `[` `]` `{` `}` can be rebound in Settings → 快捷鍵:
 the defaults are `BINDINGS` in `src/state/keybindings.ts`, and the overrides are the store's

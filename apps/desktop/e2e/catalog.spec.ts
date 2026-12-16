@@ -109,10 +109,10 @@ function located(dirty: boolean): Partial<EventView> {
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
   await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-pressed")) !== "true") {
+  if ((await button.getAttribute("aria-selected")) !== "true") {
     await button.click()
   }
-  await expect(button).toHaveAttribute("aria-pressed", "true")
+  await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
 /** Unfolds the 定位 tab's 目錄 or 已儲存 section (each starts folded). */
@@ -262,7 +262,7 @@ test("a click loads the catalogue earthquake at once when the event is clean", a
   // The tab stays where it was; the opened event gets its 事件 tab.
   await expect(
     page.locator("[data-event-panel] [data-right-tab=locate]")
-  ).toHaveAttribute("aria-pressed", "true")
+  ).toHaveAttribute("aria-selected", "true")
   await expect(
     page.locator("[data-event-panel] [data-right-tab=event]")
   ).toBeVisible()

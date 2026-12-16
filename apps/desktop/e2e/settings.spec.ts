@@ -65,7 +65,7 @@ async function openSettingsTab(page: Page, tab: string) {
   )
   const nav = settings.locator(`[data-settings-tab=${tab}]`)
   await nav.click()
-  await expect(nav).toHaveAttribute("aria-current", "page")
+  await expect(nav).toHaveAttribute("aria-selected", "true")
   await expect(settings.locator("[data-settings-pane]")).toHaveAttribute(
     "data-settings-pane",
     tab
@@ -100,10 +100,10 @@ async function storedNtp(page: Page): Promise<string | null> {
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
   await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-pressed")) !== "true") {
+  if ((await button.getAttribute("aria-selected")) !== "true") {
     await button.click()
   }
-  await expect(button).toHaveAttribute("aria-pressed", "true")
+  await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
 /** The 事件 tab's 挑選 table. */
@@ -781,8 +781,8 @@ test("the shortcut sheet lists every binding, grouped by pane", async ({
     "shortcuts"
   )
   await expect(sheet.locator("[data-settings-tab=shortcuts]")).toHaveAttribute(
-    "aria-current",
-    "page"
+    "aria-selected",
+    "true"
   )
   const groups = await sheet
     .locator("[data-shortcut-group]")

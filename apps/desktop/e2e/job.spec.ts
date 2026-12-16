@@ -110,10 +110,10 @@ async function fraction(page: Page): Promise<number> {
 async function subTab(page: Page, tab: "picks" | "events") {
   const panel = page.locator("[data-event-panel]")
   const right = panel.locator("[data-right-tab=event]")
-  if ((await right.getAttribute("aria-pressed")) !== "true") {
+  if ((await right.getAttribute("aria-selected")) !== "true") {
     await right.click()
   }
-  await expect(right).toHaveAttribute("aria-pressed", "true")
+  await expect(right).toHaveAttribute("aria-selected", "true")
   const button = panel.locator(`[data-event-subtab=${tab}]`)
   if ((await button.getAttribute("aria-selected")) !== "true") {
     await button.click()
@@ -387,7 +387,7 @@ test("the result shows for a moment, the bar collapses, and the message stays in
   await expect(page.locator("[data-job-bar]")).toHaveCount(0, { timeout: 4000 })
   await expect(
     page.locator("[data-event-panel] [data-right-tab=event]")
-  ).toHaveAttribute("aria-pressed", "true")
+  ).toHaveAttribute("aria-selected", "true")
   await expect(
     page.locator("[data-event-panel] [data-event-message='event.cancelled']")
   ).toHaveText("Cancelled. Picks and the origin are unchanged.")

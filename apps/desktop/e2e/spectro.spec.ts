@@ -478,7 +478,7 @@ test("Settings → 顯示 writes the palette and startup span to the engine, and
   await settings.locator("[data-settings-tab=display]").click()
   await expect(
     settings.locator("[data-spectro-palette=viridis]")
-  ).toHaveAttribute("aria-checked", "true")
+  ).toHaveAttribute("aria-pressed", "true")
   await expect(settings.locator("[data-startup-span]")).toHaveAttribute(
     "data-startup-span",
     "1800"
@@ -486,7 +486,7 @@ test("Settings → 顯示 writes the palette and startup span to the engine, and
   await settings.locator("[data-spectro-palette=swarm]").click()
   await expect(
     settings.locator("[data-spectro-palette=swarm]")
-  ).toHaveAttribute("aria-checked", "true")
+  ).toHaveAttribute("aria-pressed", "true")
   await settings.locator("[data-startup-span-opt='300']").click()
   await expect(settings.locator("[data-startup-span]")).toHaveAttribute(
     "data-startup-span",

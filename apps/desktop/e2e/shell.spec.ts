@@ -64,17 +64,17 @@ function leftTab(page: Page, tab: "channels" | "map"): Locator {
 
 async function showLeftTab(page: Page, tab: "channels" | "map") {
   await leftTab(page, tab).click()
-  await expect(leftTab(page, tab)).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab(page, tab)).toHaveAttribute("aria-selected", "true")
 }
 
 /** Shows the right column's 定位 or 事件 tab. */
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
   await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-pressed")) !== "true") {
+  if ((await button.getAttribute("aria-selected")) !== "true") {
     await button.click()
   }
-  await expect(button).toHaveAttribute("aria-pressed", "true")
+  await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
 /** Unfolds the 定位 tab's 目錄 or 已儲存 section (each starts folded). */
@@ -299,7 +299,7 @@ for (const size of SIZES) {
         await expect(page.locator("[data-log-unread]")).toBeVisible()
         // The left panel opens on its map.
         await expect(leftTab(page, "map")).toHaveAttribute(
-          "aria-pressed",
+          "aria-selected",
           "true"
         )
         await expect(page.locator("[data-map] canvas")).toBeVisible()
@@ -453,9 +453,7 @@ test("the source control shows the link state, the error in danger, and its menu
     .poll(lastSourceCommand)
     .toEqual({ type: "source_connect", id: "exptech-studio" })
   await menu.locator("[data-menu=connect]").click()
-  await expect
-    .poll(lastSourceCommand)
-    .toEqual({ type: "sources_connect_all" })
+  await expect.poll(lastSourceCommand).toEqual({ type: "sources_connect_all" })
   await expect.poll(connected).toBe(true)
   await expect(page.getByRole("menu")).toHaveCount(0)
 
@@ -1057,16 +1055,16 @@ test("panels collapse to strips, a strip icon opens its tab, and the column edge
   await left.locator("[data-tab=channels]").click()
   await expect(left).toHaveAttribute("data-panel-collapsed", "false")
   await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
   await right.locator("[data-right-tab=locate]").click()
   await expect(right).toHaveAttribute("data-panel-collapsed", "false")
   await expect(right.locator("[data-right-tab=locate]")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
-  await expect(leftTab(page, "map")).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab(page, "map")).toHaveAttribute("aria-selected", "true")
 
   // Dragging an inner edge resizes the column; a double-click resets it.
   const drag = async (splitter: Locator, dx: number) => {
@@ -1169,9 +1167,7 @@ test("the status-bar clock turns over on the engine's second, pauses while hidde
         (window as unknown as { __qnClockT0: number }).__qnClockT0) /
       1000
   )
-  await expect
-    .poll(() => utc.textContent(), { timeout: 300 })
-    .not.toBe(frozen)
+  await expect.poll(() => utc.textContent(), { timeout: 300 }).not.toBe(frozen)
   const shown = (await utc.textContent()) ?? ""
   expect([utcText(start + elapsed), utcText(start + elapsed + 0.3)]).toContain(
     shown
@@ -1249,7 +1245,7 @@ test("the workspace persists across a reload in the engine's store", async ({
   await page.reload()
   await waitReady(page)
   await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
   await expect(page.locator("[data-panel=channels]")).toBeVisible()
@@ -1290,7 +1286,7 @@ test("a broken workspace value falls back to defaults, field by field", async ({
       ],
     },
   })
-  await expect(leftTab(page, "map")).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab(page, "map")).toHaveAttribute("aria-selected", "true")
   await expect(page.locator("[data-event-panel]")).toHaveAttribute(
     "data-panel-collapsed",
     "false"
@@ -1326,7 +1322,7 @@ test("one broken workspace field does not reset the others", async ({
     },
   })
   await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
   await expect(page.locator("[data-event-panel]")).toHaveAttribute(

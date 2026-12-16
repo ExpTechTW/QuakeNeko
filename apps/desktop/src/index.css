@@ -176,7 +176,7 @@
   .font-mono {
     font-variant-numeric: tabular-nums;
     }
-  [data-slot="button"][aria-pressed="true"] {
+  [data-slot="button"]:is([aria-pressed="true"], [aria-selected="true"]) {
     background-color: var(--raised);
     color: var(--accent);
     box-shadow: inset 0 -1px 0 var(--accent);

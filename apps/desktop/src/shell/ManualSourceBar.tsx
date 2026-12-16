@@ -7,10 +7,10 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import { reportToEngine } from "@/engine/report.ts"
 import { fill } from "@/i18n/index.ts"
 import { useEngine, useLocale, useSessionSelector } from "@/state/provider.tsx"
-import { cn } from "cn"
 import { HistoryQueryBar } from "./HistoryQueryBar.tsx"
 
 interface InjectedWindowParams {
@@ -64,114 +64,102 @@ export function ManualSourceBar() {
   }, [mseed])
 
   return (
-    <div className="flex min-w-0 items-center gap-2">
-      <div
-        role="tablist"
-        className="flex shrink-0 items-center rounded-[3px] border bg-raised/60 p-px"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sourceTab === "history"}
+    <Tabs
+      value={sourceTab}
+      onValueChange={(tab: "history" | "file") => setSourceTab(tab)}
+      className="flex min-w-0 items-center gap-2"
+    >
+      <TabsList className="flex shrink-0 items-center rounded-[3px] border bg-raised/60 p-px">
+        <TabsTab
+          look="pill"
+          value="history"
           data-ui="control"
           data-manual-source="history"
-          className={cn(
-            "inline-flex h-5 items-center gap-1 rounded-[2px] px-2 text-[11px] font-medium transition-colors",
-            sourceTab === "history"
-              ? "bg-panel text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground"
-          )}
-          onClick={() => setSourceTab("history")}
         >
           <HistoryIcon className="size-3" />
           <span>{t("mode.history")}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sourceTab === "file"}
+        </TabsTab>
+        <TabsTab
+          look="pill"
+          value="file"
           data-ui="control"
           data-manual-source="file"
-          className={cn(
-            "inline-flex h-5 items-center gap-1 rounded-[2px] px-2 text-[11px] font-medium transition-colors",
-            sourceTab === "file"
-              ? "bg-panel text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground"
-          )}
-          onClick={() => setSourceTab("file")}
         >
           <FolderOpenIcon className="size-3" />
           <span>{t("mode.file")}</span>
-        </button>
-      </div>
-      {sourceTab === "history" ? (
-        <HistoryQueryBar initialT0={initial.t0} initialT1={initial.t1} />
-      ) : (
-        <div className="flex min-w-0 items-center gap-1.5">
-          {mseed ? (
-            <>
-              <Button
-                data-ui="control"
-                data-append-mseed
-                size="xs"
-                variant="outline"
-                className="shrink-0 gap-1"
-                title={t("file.append_tip")}
-                onClick={() => {
-                  void engine.pickMseedFiles(true).catch((error: unknown) => {
-                    reportToEngine("error", `pickMseedFiles: ${String(error)}`)
-                  })
-                }}
-              >
-                <FilePlus2Icon className="size-3" />
-                {t("file.append")}
-              </Button>
-              <Button
-                data-ui="control"
-                data-import-mseed
-                size="xs"
-                variant="ghost"
-                className="shrink-0 gap-1 text-muted-foreground hover:text-foreground"
-                title={t("file.replace_tip")}
-                onClick={() => {
-                  void engine.pickMseedFiles(false).catch((error: unknown) => {
-                    reportToEngine("error", `pickMseedFiles: ${String(error)}`)
-                  })
-                }}
-              >
-                <FileUpIcon className="size-3" />
-                {t("file.replace")}
-              </Button>
-              <span
-                data-ui="label"
-                data-mseed-summary
-                className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
-                title={mseed.files.join(", ")}
-              >
-                {fill(t("file.loaded_summary"), {
-                  files: String(mseed.files.length),
-                  channels: String(mseed.channels.length),
-                })}
-              </span>
-            </>
-          ) : (
+        </TabsTab>
+      </TabsList>
+      {/* Its first control is the next Tab stop: the panel itself is none. */}
+      <TabsPanel
+        value={sourceTab}
+        tabIndex={-1}
+        className="flex min-w-0 items-center gap-1.5"
+      >
+        {sourceTab === "history" ? (
+          <HistoryQueryBar initialT0={initial.t0} initialT1={initial.t1} />
+        ) : mseed ? (
+          <>
+            <Button
+              data-ui="control"
+              data-append-mseed
+              size="xs"
+              variant="outline"
+              className="shrink-0 gap-1"
+              title={t("file.append_tip")}
+              onClick={() => {
+                void engine.pickMseedFiles(true).catch((error: unknown) => {
+                  reportToEngine("error", `pickMseedFiles: ${String(error)}`)
+                })
+              }}
+            >
+              <FilePlus2Icon className="size-3" />
+              {t("file.append")}
+            </Button>
             <Button
               data-ui="control"
               data-import-mseed
               size="xs"
-              variant="default"
-              className="shrink-0 gap-1"
-              title={t("file.import_tip")}
+              variant="ghost"
+              className="shrink-0 gap-1 text-muted-foreground hover:text-foreground"
+              title={t("file.replace_tip")}
               onClick={() => {
-                void engine.pickMseedFiles(false).catch(() => undefined)
+                void engine.pickMseedFiles(false).catch((error: unknown) => {
+                  reportToEngine("error", `pickMseedFiles: ${String(error)}`)
+                })
               }}
             >
               <FileUpIcon className="size-3" />
-              {t("file.import")}
+              {t("file.replace")}
             </Button>
-          )}
-        </div>
-      )}
-    </div>
+            <span
+              data-ui="label"
+              data-mseed-summary
+              className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
+              title={mseed.files.join(", ")}
+            >
+              {fill(t("file.loaded_summary"), {
+                files: String(mseed.files.length),
+                channels: String(mseed.channels.length),
+              })}
+            </span>
+          </>
+        ) : (
+          <Button
+            data-ui="control"
+            data-import-mseed
+            size="xs"
+            variant="default"
+            className="shrink-0 gap-1"
+            title={t("file.import_tip")}
+            onClick={() => {
+              void engine.pickMseedFiles(false).catch(() => undefined)
+            }}
+          >
+            <FileUpIcon className="size-3" />
+            {t("file.import")}
+          </Button>
+        )}
+      </TabsPanel>
+    </Tabs>
   )
 }

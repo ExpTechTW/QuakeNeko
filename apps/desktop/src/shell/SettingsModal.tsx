@@ -12,6 +12,7 @@ import {
 
 import { useTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import { configActions, useConfig, useGeneral } from "@/state/config.ts"
 import { usePrefsActions } from "@/state/prefs.ts"
 import { useAppUpdater } from "@/state/updater.ts"
@@ -25,7 +26,6 @@ import {
 } from "@/state/provider.tsx"
 import type { SettingsTab } from "@/state/workspace.ts"
 import { getHardwareAcceleration } from "@/monitor/alert.ts"
-import { cn } from "cn"
 import { AboutSettingsSection } from "./AboutSettings.tsx"
 import { BackupSettingsSection } from "./BackupSettings.tsx"
 import { DisplaySettingsSection } from "./DisplaySettings.tsx"
@@ -118,37 +118,35 @@ export function SettingsModal({
   }, [engine])
   return (
     <ModalShell kind="settings" title={t("action.settings")} size="md">
-      <div className="flex h-[420px] min-h-0 gap-3">
-        <nav
+      <Tabs
+        value={tab}
+        onValueChange={(next: SettingsTab) => setTab(next)}
+        orientation="vertical"
+        className="flex h-[420px] min-h-0 gap-3"
+      >
+        <TabsList
           aria-label={t("action.settings")}
           data-settings-nav
           className="flex w-36 shrink-0 flex-col gap-0.5 border-r pr-2"
         >
           {SETTINGS_TABS.map((item) => {
             const Icon = item.icon
-            const active = tab === item.id
             return (
-              <button
+              <TabsTab
                 key={item.id}
-                type="button"
+                look="nav"
+                value={item.id}
                 data-ui="control"
                 data-settings-tab={item.id}
-                aria-current={active ? "page" : undefined}
-                onClick={() => setTab(item.id)}
-                className={cn(
-                  "flex h-7 items-center gap-2 rounded-[3px] px-2 text-left text-[12px] transition-colors",
-                  active
-                    ? "bg-secondary font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-raised hover:text-foreground"
-                )}
               >
                 <Icon className="size-3.5 shrink-0" />
                 <span className="truncate">{t(item.label)}</span>
-              </button>
+              </TabsTab>
             )
           })}
-        </nav>
-        <div
+        </TabsList>
+        <TabsPanel
+          value={tab}
           data-settings-pane={tab}
           className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1"
         >
@@ -196,8 +194,8 @@ export function SettingsModal({
               engine={engine}
             />
           )}
-        </div>
-      </div>
+        </TabsPanel>
+      </Tabs>
     </ModalShell>
   )
 }

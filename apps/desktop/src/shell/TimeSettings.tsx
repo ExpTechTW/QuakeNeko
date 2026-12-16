@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 
 import type { TimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { signed } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
@@ -33,19 +34,17 @@ export function TimeSettingsSection({
   return (
     <>
       <Label>{t("settings.timezone")}</Label>
-      <div
-        role="group"
+      <Segmented<TimeZone>
         aria-label={t("settings.timezone")}
         data-timezone={zone}
+        value={zone}
         className="mt-1 flex flex-wrap gap-1"
       >
         {ZONES.map((item) => (
-          <Button
+          <SegmentedItem
             key={item}
+            value={item}
             data-ui="control"
-            size="xs"
-            variant={zone === item ? "secondary" : "ghost"}
-            aria-pressed={zone === item}
             onClick={() => setZone(item)}
           >
             {t(
@@ -53,9 +52,9 @@ export function TimeSettingsSection({
                 ? "settings.timezone_utc"
                 : "settings.timezone_taipei"
             )}
-          </Button>
+          </SegmentedItem>
         ))}
-      </div>
+      </Segmented>
       <div className="mt-3">
         <NtpServer
           configured={ntpConfigured}

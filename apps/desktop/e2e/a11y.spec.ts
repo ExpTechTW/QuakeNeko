@@ -1,11 +1,15 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 
-import { modal, openShell } from "./helpers-shell.ts"
-import { openWave } from "./helpers-wave.ts"
+import { blockExternal, modal, openShell } from "./helpers-shell.ts"
+import { kinds, openWave } from "./helpers-wave.ts"
 
 // Every modal is the shared `Dialog` (components/ui/dialog.tsx): focus stays
 // inside it, `Esc` closes the innermost layer first, and focus goes back to
-// the element that had it when the dialog opened.
+// the element that had it when the dialog opened. Tab strips are the shared
+// `Tabs` (components/ui/tabs.tsx): arrow keys select the next tab and show
+// its panel. Segmented controls are `Segmented` (components/ui/segmented.tsx):
+// toggle buttons with `aria-pressed`, arrow keys between them, Space or Enter
+// to press one. Every top-bar control is a Tab stop in WebKit, in order.
 
 /**
  * Where focus is: `inside` the selector, on one of the trap's focus guards
@@ -162,4 +166,328 @@ test("channel details: focus moves in, Esc closes it, and focus goes back to the
   await expect(details).toHaveCount(0)
   await expect(menu).toHaveCount(0)
   await expect(row).toBeFocused()
+})
+
+/**
+ * `tab` is selected and shows `panel`: a `tabpanel` labelled by the tab,
+ * which names it in `aria-controls`.
+ */
+async function expectShown(tab: Locator, panel: Locator) {
+  await expect(tab).toHaveAttribute("aria-selected", "true")
+  await expect(panel).toBeVisible()
+  await expect(panel).toHaveAttribute("role", "tabpanel")
+  const tabId = await tab.getAttribute("id")
+  const panelId = await panel.getAttribute("id")
+  expect(tabId).toBeTruthy()
+  expect(panelId).toBeTruthy()
+  await expect(panel).toHaveAttribute("aria-labelledby", tabId ?? "")
+  await expect(tab).toHaveAttribute("aria-controls", panelId ?? "")
+}
+
+test("left panel tabs: ArrowRight and ArrowLeft select 地圖 and 頻道 and show their panel", async ({
+  page,
+}) => {
+  await openShell(page)
+  const list = page.locator("[data-left-panel] [role=tablist]")
+  const channels = list.locator("[data-tab=channels]")
+  const map = list.locator("[data-tab=map]")
+  // Only the two tabs are in the list: the fold chevron sits beside it.
+  await expect(list.getByRole("tab")).toHaveCount(2)
+  await channels.click()
+  await expectShown(channels, page.locator("[data-panel=channels]"))
+  await expect(map).toHaveAttribute("aria-selected", "false")
+
+  await channels.focus()
+  await page.keyboard.press("ArrowRight")
+  await expect(map).toBeFocused()
+  await expectShown(map, page.locator("[data-panel=map]"))
+  await expect(channels).toHaveAttribute("aria-selected", "false")
+  await expect(page.locator("[data-panel=channels]")).toHaveCount(0)
+
+  await page.keyboard.press("ArrowLeft")
+  await expect(channels).toBeFocused()
+  await expectShown(channels, page.locator("[data-panel=channels]"))
+  await expect(page.locator("[data-panel=map]")).toBeHidden()
+})
+
+test("right column tabs: ArrowRight and ArrowLeft select 事件 and 定位 and show their panel", async ({
+  page,
+}) => {
+  await openWave(page, { manual: { t0: 0, t1: 120 } })
+  const list = page.locator("[data-right-column] [role=tablist]").first()
+  const locate = list.locator("[data-right-tab=locate]")
+  const event = list.locator("[data-right-tab=event]")
+  const panel = page.locator("[data-right-column] > [role=tabpanel]")
+  await expect(list.getByRole("tab")).toHaveCount(2)
+  await locate.click()
+  await expectShown(locate, panel)
+  await expect(panel).toHaveAttribute("data-panel", "locate")
+
+  await locate.focus()
+  await page.keyboard.press("ArrowRight")
+  await expect(event).toBeFocused()
+  await expectShown(event, panel)
+  await expect(panel.locator("[data-panel=event]")).toBeVisible()
+  await expect(locate).toHaveAttribute("aria-selected", "false")
+
+  // The event pane's sub-tabs are tabs too: 挑選 is selected without an
+  // origin, and ArrowLeft selects 概覽.
+  const sub = panel.locator("[data-panel=event] > [role=tablist]")
+  const subPanel = panel.locator("[data-panel=event] > [role=tabpanel]")
+  const picks = sub.locator("[data-event-subtab=picks]")
+  const overview = sub.locator("[data-event-subtab=overview]")
+  await expectShown(picks, subPanel)
+  await picks.focus()
+  await page.keyboard.press("ArrowLeft")
+  await expect(overview).toBeFocused()
+  await expectShown(overview, subPanel)
+  await expect(subPanel.locator("[data-event-overview]")).toBeVisible()
+
+  await event.focus()
+  await page.keyboard.press("ArrowLeft")
+  await expect(locate).toBeFocused()
+  await expectShown(locate, panel)
+  await expect(panel).toHaveAttribute("data-panel", "locate")
+})
+
+test("settings nav: a vertical tablist, ArrowDown and ArrowUp select the next tab and show its pane", async ({
+  page,
+}) => {
+  await openShell(page)
+  await page.keyboard.press("?")
+  const settings = modal(page, "settings")
+  const nav = settings.locator("[data-settings-nav]")
+  const pane = settings.locator("[data-settings-pane]")
+  const tab = (id: string) => nav.locator(`[data-settings-tab=${id}]`)
+  await expect(nav).toHaveAttribute("role", "tablist")
+  await expect(nav).toHaveAttribute("aria-orientation", "vertical")
+  await expect(nav.getByRole("tab")).toHaveCount(8)
+  await expectShown(tab("shortcuts"), pane)
+
+  // The nav stands vertically: up and down are its arrow keys.
+  await tab("shortcuts").focus()
+  await page.keyboard.press("ArrowDown")
+  await expect(tab("backup")).toBeFocused()
+  await expectShown(tab("backup"), pane)
+  await expect(pane).toHaveAttribute("data-settings-pane", "backup")
+  await expect(tab("shortcuts")).toHaveAttribute("aria-selected", "false")
+
+  await page.keyboard.press("ArrowUp")
+  await page.keyboard.press("ArrowUp")
+  await expect(tab("time")).toBeFocused()
+  await expectShown(tab("time"), pane)
+  await expect(pane).toHaveAttribute("data-settings-pane", "time")
+  await expect(settings.locator("[data-ntp-host]")).toBeVisible()
+})
+
+test("W S G O: one Tab stop, arrow keys move focus, Space and Enter press a view", async ({
+  page,
+}) => {
+  await openWave(page)
+  const group = page.getByRole("group", { name: "View", exact: true })
+  const button = (kind: string) => group.locator(`[data-view-kind=${kind}]`)
+  await expect(group.locator("[data-view-kind]")).toHaveCount(4)
+  await expect(button("wave")).toHaveAttribute("aria-pressed", "true")
+  // One Tab stop for the group: the others wait for the arrow keys.
+  await expect(button("wave")).toHaveAttribute("tabindex", "0")
+  await expect(button("spectra")).toHaveAttribute("tabindex", "-1")
+
+  await button("wave").focus()
+  await page.keyboard.press("ArrowRight")
+  await expect(button("spectra")).toBeFocused()
+  // Moving focus presses nothing.
+  await expect(button("wave")).toHaveAttribute("aria-pressed", "true")
+  await expect(button("spectra")).toHaveAttribute("aria-pressed", "false")
+  await page.keyboard.press("Space")
+  await expect(button("spectra")).toHaveAttribute("aria-pressed", "true")
+  await expect(button("wave")).toHaveAttribute("aria-pressed", "false")
+  await expect.poll(() => kinds(page)).toEqual(Array(8).fill("spectra"))
+
+  await page.keyboard.press("ArrowRight")
+  await expect(button("spectrogram")).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(button("spectrogram")).toHaveAttribute("aria-pressed", "true")
+  await expect(button("spectra")).toHaveAttribute("aria-pressed", "false")
+  await expect.poll(() => kinds(page)).toEqual(Array(8).fill("spectrogram"))
+
+  // ArrowLeft from the first wraps to the last.
+  await button("wave").focus()
+  await page.keyboard.press("ArrowLeft")
+  await expect(button("particle_motion")).toBeFocused()
+})
+
+test("Tab from the start of the page reaches every top-bar control of the live window, in order", async ({
+  page,
+}) => {
+  await openShell(page)
+  const order = [
+    page.locator("header [data-source-control]"),
+    page.locator("header [data-monitor-control]"),
+    page.locator("header [data-open-manual-window]"),
+    page.getByRole("button", { name: "Log", exact: true }),
+    page.getByRole("button", { name: "Settings", exact: true }),
+  ]
+  await expect(order[4]).toHaveAttribute("data-open", "settings")
+  expect(
+    await page.evaluate(() => document.activeElement === document.body)
+  ).toBe(true)
+  for (const control of order) {
+    await page.keyboard.press("Tab")
+    await expect(control, await focused(page)).toBeFocused()
+  }
+  // The next stop is past the top bar.
+  await page.keyboard.press("Tab")
+  expect(
+    await page.evaluate(
+      () => document.activeElement?.closest("header") === null
+    )
+  ).toBe(true)
+})
+
+/**
+ * Marks the top bar's controls that Tab should stop on, in DOM order: the
+ * enabled, shown ones with a tab index of 0 or more (a tab strip shows only
+ * its selected tab). Returns their `data-*` names, for messages.
+ */
+async function markTopBarStops(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const header = document.querySelector("header")
+    if (!header) {
+      return []
+    }
+    const names: string[] = []
+    for (const el of header.querySelectorAll<HTMLElement>(
+      "button, input, select, textarea, a[href], [tabindex]"
+    )) {
+      el.removeAttribute("data-stop")
+      const disabled = el.matches(":disabled") || el.closest("[inert]")
+      if (disabled || el.tabIndex < 0 || el.getClientRects().length === 0) {
+        continue
+      }
+      el.setAttribute("data-stop", String(names.length))
+      // The control's own `data-*` name, not the ones base-ui or the
+      // shared components add.
+      const own = [...el.attributes].find(
+        (a) =>
+          a.name.startsWith("data-") &&
+          !a.name.startsWith("data-base-ui") &&
+          !a.name.startsWith("data-composite") &&
+          ![
+            "data-ui",
+            "data-slot",
+            "data-active",
+            "data-orientation",
+            "data-activation-direction",
+            "data-state",
+            "data-phase",
+          ].includes(a.name)
+      )
+      names.push(
+        own === undefined
+          ? el.tagName.toLowerCase()
+          : own.value === "" || own.value === "true"
+            ? own.name
+            : `${own.name}=${own.value}`
+      )
+    }
+    return names
+  })
+}
+
+test("Tab reaches every top-bar control of the manual window in order; its 歷史 │ 檔案 tabs move with the arrows", async ({
+  page,
+}) => {
+  await blockExternal(page)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto("/harness.html?theme=dark&locale=en&mode=manual")
+  await expect(page.locator("[data-manual-empty]")).toBeVisible({
+    timeout: 15_000,
+  })
+  const history = page.locator("[data-manual-source=history]")
+  const file = page.locator("[data-manual-source=file]")
+  await expect(history).toHaveAttribute("aria-selected", "true")
+
+  const stops = await markTopBarStops(page)
+  for (const name of [
+    "data-manual-source=history",
+    "data-history-time-prev",
+    "data-history-time-trigger",
+    "data-open=log",
+    "data-open=settings",
+  ]) {
+    expect(stops).toContain(name)
+  }
+  expect(stops).not.toContain("data-manual-source=file")
+  expect(
+    await page.evaluate(() => document.activeElement === document.body)
+  ).toBe(true)
+  for (let i = 0; i < stops.length; i += 1) {
+    await page.keyboard.press("Tab")
+    await expect(page.locator(`[data-stop="${i}"]`), stops[i]).toBeFocused()
+  }
+
+  await history.focus()
+  await page.keyboard.press("ArrowRight")
+  await expect(file).toBeFocused()
+  await expect(file).toHaveAttribute("aria-selected", "true")
+  const panel = page.locator("header [role=tabpanel]")
+  await expect(panel).toHaveAttribute(
+    "aria-labelledby",
+    (await file.getAttribute("id")) ?? ""
+  )
+  await expect(panel.locator("[data-import-mseed]")).toBeVisible()
+  await page.keyboard.press("ArrowLeft")
+  await expect(history).toHaveAttribute("aria-selected", "true")
+  await expect(panel.locator("[data-history-time-trigger]")).toBeVisible()
+})
+
+test("the filter menu is a menu of radio items, and the checked one is the active filter", async ({
+  page,
+}) => {
+  await openWave(page)
+  const trigger = page.locator("[data-filter-trigger]")
+  const menu = page.locator("[data-filter-menu]")
+  const checked = menu.locator("[role=menuitemradio][aria-checked=true]")
+  await expect(trigger).toHaveText("No filter")
+
+  await trigger.focus()
+  await page.keyboard.press("Enter")
+  await expect(menu).toHaveAttribute("role", "menu")
+  await expect(menu).toHaveAccessibleName("Filter (F toggles)")
+  // The seven presets, then 自訂…, all radio items of one group.
+  await expect(menu.getByRole("menuitemradio")).toHaveCount(8)
+  await expect(menu.getByRole("group").getByRole("menuitemradio")).toHaveCount(
+    8
+  )
+  await expect(checked).toHaveCount(1)
+  await expect(checked).toHaveAttribute("data-filter", "No filter")
+
+  // A keyboard open highlights the first item; ArrowDown walks the list and
+  // Enter chooses.
+  const bandpass = menu.locator('[data-filter="Band-pass 2–8 Hz"]')
+  for (let i = 0; i < 4; i += 1) {
+    await page.keyboard.press("ArrowDown")
+  }
+  await expect(bandpass).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(menu).toHaveCount(0)
+  await expect(trigger).toHaveText("Band-pass 2–8 Hz")
+
+  await trigger.click()
+  await expect(checked).toHaveCount(1)
+  await expect(checked).toHaveAttribute("data-filter", "Band-pass 2–8 Hz")
+  await expect(checked).toContainText("✓")
+
+  // A custom filter checks 自訂… alone.
+  await menu.locator("[data-filter-custom]").click()
+  await menu.locator("[data-filter-low]").fill("0.7")
+  await menu.locator("[data-filter-high]").fill("9")
+  await menu.locator("[data-filter-high]").press("Enter")
+  await expect(menu).toHaveCount(0)
+  await expect(trigger).toHaveText("Band-pass 0.7–9 Hz")
+  await trigger.click()
+  await expect(checked).toHaveCount(1)
+  await expect(checked).toHaveAttribute("data-filter-custom")
+  await page.keyboard.press("Escape")
+  await expect(menu).toHaveCount(0)
 })

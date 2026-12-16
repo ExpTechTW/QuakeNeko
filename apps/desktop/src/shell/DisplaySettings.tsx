@@ -1,4 +1,4 @@
-import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import type { TimeWindow } from "@/engine/client.ts"
 import type { PrefsActions } from "@/state/prefs.ts"
 import { useLocale } from "@/state/provider.tsx"
@@ -28,70 +28,69 @@ export function DisplaySettingsSection({
   actions: BoundActions
 }) {
   const { t } = useLocale()
+  const startupPreset = STARTUP_SPAN_PRESETS.find(
+    (secs) => Math.abs(startupSpanS - secs) < 1
+  )
   return (
     <>
       <Label>{t("settings.startup_span")}</Label>
       <p className="mt-0.5 text-[11px] text-muted-foreground">
         {t("settings.startup_span_tip")}
       </p>
-      <div
-        role="group"
+      <Segmented
         aria-label={t("settings.startup_span")}
         data-startup-span={startupSpanS}
+        value={startupPreset === undefined ? null : String(startupPreset)}
         className="mt-1.5 flex flex-wrap gap-1"
       >
-        {STARTUP_SPAN_PRESETS.map((secs) => {
-          const selected = Math.abs(startupSpanS - secs) < 1
-          return (
-            <Button
-              key={secs}
-              data-ui="control"
-              data-startup-span-opt={secs}
-              size="xs"
-              variant={selected ? "secondary" : "ghost"}
-              aria-pressed={selected}
-              onClick={() => {
-                void prefs.setDisplay({ startup_span_s: secs })
-                if (waveWindow.kind === "live") {
-                  actions.setWindow({ kind: "live", span_s: secs })
-                }
-              }}
-            >
-              {formatSpan(secs, t)}
-            </Button>
-          )
-        })}
-      </div>
+        {STARTUP_SPAN_PRESETS.map((secs) => (
+          <SegmentedItem
+            key={secs}
+            value={String(secs)}
+            data-ui="control"
+            data-startup-span-opt={secs}
+            onClick={() => {
+              void prefs.setDisplay({ startup_span_s: secs })
+              if (waveWindow.kind === "live") {
+                actions.setWindow({ kind: "live", span_s: secs })
+              }
+            }}
+          >
+            {formatSpan(secs, t)}
+          </SegmentedItem>
+        ))}
+      </Segmented>
       <div className="mt-4 border-t pt-3">
         <Label>{t("settings.spectro_palette")}</Label>
         <p className="mt-0.5 text-[11px] text-muted-foreground">
           {t("settings.spectro_palette_tip")}
         </p>
-        <div
-          role="radiogroup"
+        <Segmented<SpectroPalette>
           aria-label={t("settings.spectro_palette")}
           data-spectro-palettes
+          value={spectroPalette}
           className="mt-2 grid grid-cols-2 gap-1.5"
         >
           {SPECTRO_PALETTES.map((palette: SpectroPalette) => {
             const selected = spectroPalette === palette
             return (
-              <button
+              <SegmentedItem
                 key={palette}
-                type="button"
-                role="radio"
-                aria-checked={selected}
+                value={palette}
+                plain
                 data-ui="control"
                 data-spectro-palette={palette}
                 onClick={() =>
                   void prefs.setDisplay({ spectro_palette: palette })
                 }
-                className={cn(
-                  "flex flex-col gap-1.5 rounded-[3px] border p-2 text-left transition-colors",
-                  selected
-                    ? "border-accent bg-secondary/70 text-foreground"
-                    : "border-border bg-background/40 text-muted-foreground hover:bg-raised hover:text-foreground"
-                )}
+                className={(pressed) =>
+                  cn(
+                    "flex flex-col gap-1.5 rounded-[3px] border p-2 text-left transition-colors",
+                    pressed
+                      ? "border-accent bg-secondary/70 text-foreground"
+                      : "border-border bg-background/40 text-muted-foreground hover:bg-raised hover:text-foreground"
+                  )
+                }
               >
                 <span className="flex items-center justify-between text-[11px] font-medium">
                   <span>{t(`settings.palette_${palette}`)}</span>
@@ -106,10 +105,10 @@ export function DisplaySettingsSection({
                     backgroundImage: spectroGradient(palette, "to right"),
                   }}
                 />
-              </button>
+              </SegmentedItem>
             )
           })}
-        </div>
+        </Segmented>
       </div>
       <div className="mt-4 border-t pt-3">
         <Label>{t("wave.spectro_db")}</Label>

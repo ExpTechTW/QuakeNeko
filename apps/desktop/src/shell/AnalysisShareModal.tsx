@@ -11,6 +11,7 @@ import { useTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
   ChannelAnalysisReport,
@@ -183,9 +184,9 @@ export function AnalysisShareModal({
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <div
-            role="radiogroup"
+          <Segmented<ReportTheme>
             aria-label={t("share.theme")}
+            value={reportTheme}
             className="inline-flex items-center rounded border bg-background p-0.5"
           >
             {(
@@ -201,29 +202,27 @@ export function AnalysisShareModal({
                   Icon: SunIcon,
                 },
               ] as const
-            ).map(({ id, label, Icon }) => {
-              const selected = reportTheme === id
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  data-analysis-share-theme={id}
-                  onClick={() => setReportTheme(id)}
-                  className={cn(
+            ).map(({ id, label, Icon }) => (
+              <SegmentedItem
+                key={id}
+                value={id}
+                plain
+                data-analysis-share-theme={id}
+                onClick={() => setReportTheme(id)}
+                className={(pressed) =>
+                  cn(
                     "inline-flex h-6 items-center gap-1 rounded-[3px] px-2 text-[11px] font-medium transition-colors",
-                    selected
+                    pressed
                       ? "bg-[var(--accent)] text-black"
                       : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <Icon className="size-3" />
-                  {label}
-                </button>
-              )
-            })}
-          </div>
+                  )
+                }
+              >
+                <Icon className="size-3" />
+                {label}
+              </SegmentedItem>
+            ))}
+          </Segmented>
           <DialogClose
             data-ui="control"
             className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-raised hover:text-foreground"

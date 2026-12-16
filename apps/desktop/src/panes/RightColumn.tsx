@@ -7,6 +7,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import { unreadAutoCount } from "@/monitor/unread.ts"
 import { EventsTab } from "@/shell/EventsTab.tsx"
 import { useSideWidth } from "@/shell/useSideWidth.ts"
@@ -87,6 +88,13 @@ export function RightColumn() {
 
   const canExitEvent = hasSavedEvent || eventHasSource
 
+  const selectTab = (id: RightTab) => {
+    actions.setEventPanel({ tab: id, collapsed: false })
+    if (id === "locate") {
+      actions.showOnMap()
+    }
+  }
+
   const exitEvent = () => {
     if (mode === "live") {
       events.returnToLive()
@@ -123,12 +131,7 @@ export function RightColumn() {
             aria-label={t(label)}
             title={t(label)}
             className="relative"
-            onClick={() => {
-              actions.setEventPanel({ tab: id, collapsed: false })
-              if (id === "locate") {
-                actions.showOnMap()
-              }
-            }}
+            onClick={() => selectTab(id)}
           >
             <Icon className="size-3.5 text-muted-foreground" />
             {id === "locate" && autoUnread > 0 ? (
@@ -147,8 +150,10 @@ export function RightColumn() {
   }
 
   return (
-    <aside
-      ref={panelRef}
+    <Tabs
+      value={activeTab}
+      onValueChange={(id: RightTab) => selectTab(id)}
+      render={<aside ref={panelRef} />}
       data-right-column
       data-event-panel
       data-panel-collapsed="false"
@@ -169,35 +174,35 @@ export function RightColumn() {
 
       {/* Same-level tab bar: 定位 · 事件 */}
       <div className="flex h-[30px] shrink-0 items-center gap-0.5 border-b px-1">
-        {visibleTabs.map(({ id, label }) => (
-          <Button
-            key={id}
-            data-ui="control"
-            data-right-tab={id}
-            size="xs"
-            variant={activeTab === id ? "secondary" : "ghost"}
-            aria-pressed={activeTab === id}
-            onClick={() => {
-              actions.setEventPanel({ tab: id, collapsed: false })
-              if (id === "locate") {
-                actions.showOnMap()
+        <TabsList className="flex items-center gap-0.5">
+          {visibleTabs.map(({ id, label }) => (
+            <TabsTab
+              key={id}
+              look="bar"
+              value={id}
+              data-ui="control"
+              data-right-tab={id}
+              onClick={
+                // A click on the selected tab changes no value; 定位 still
+                // shows the map, as before.
+                id === activeTab ? () => selectTab(id) : undefined
               }
-            }}
-          >
-            {t(label)}
-            {id === "locate" && autoUnread > 0 ? (
-              <span
-                data-auto-badge
-                className="ml-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-1 font-mono text-[10px] leading-none text-accent-foreground"
-              >
-                {autoUnread > 99 ? "99+" : autoUnread}
-              </span>
-            ) : null}
-            {id === "event" && dirty ? (
-              <span className="ml-0.5 size-1.5 shrink-0 rounded-full bg-accent" />
-            ) : null}
-          </Button>
-        ))}
+            >
+              {t(label)}
+              {id === "locate" && autoUnread > 0 ? (
+                <span
+                  data-auto-badge
+                  className="ml-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-1 font-mono text-[10px] leading-none text-accent-foreground"
+                >
+                  {autoUnread > 99 ? "99+" : autoUnread}
+                </span>
+              ) : null}
+              {id === "event" && dirty ? (
+                <span className="ml-0.5 size-1.5 shrink-0 rounded-full bg-accent" />
+              ) : null}
+            </TabsTab>
+          ))}
+        </TabsList>
         <div className="min-w-0 flex-1" />
         {canExitEvent ? (
           <Button
@@ -226,12 +231,23 @@ export function RightColumn() {
       </div>
 
       {activeTab === "locate" ? (
-        <div data-panel="locate" className="flex min-h-0 flex-1 flex-col">
+        <TabsPanel
+          key="locate"
+          value="locate"
+          data-panel="locate"
+          className="flex min-h-0 flex-1 flex-col"
+        >
           <EventsTab />
-        </div>
+        </TabsPanel>
       ) : (
-        <EventPane />
+        <TabsPanel
+          key="event"
+          value="event"
+          className="flex min-h-0 flex-1 flex-col"
+        >
+          <EventPane />
+        </TabsPanel>
       )}
-    </aside>
+    </Tabs>
   )
 }

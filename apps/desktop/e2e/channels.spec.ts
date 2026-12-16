@@ -90,7 +90,7 @@ const leftTab = (page: Page, tab: "channels" | "map") =>
 async function showChannelsTab(page: Page) {
   await leftTab(page, "channels").click()
   await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
   await expect(page.locator("[data-panel=channels]")).toBeVisible()
@@ -348,7 +348,7 @@ test("the station menu adds, removes, and shows the station elsewhere", async ({
     .poll(() => helicorderWindows(page))
     .toEqual(["TW.KMNB..BHZ", "TW.NACB..BHZ"])
   await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
   await expect(page.locator("[data-heli]")).toHaveCount(0)
@@ -356,7 +356,7 @@ test("the station menu adds, removes, and shows the station elsewhere", async ({
   // 在地圖上顯示 switches the left panel to its map tab.
   await stationRow(page, "IU.TATO").click({ button: "right" })
   await item("map").click()
-  await expect(leftTab(page, "map")).toHaveAttribute("aria-pressed", "true")
+  await expect(leftTab(page, "map")).toHaveAttribute("aria-selected", "true")
   await expect(page.locator("[data-panel=map] [data-map] canvas")).toBeVisible()
   await expect(page.locator("[data-panel=channels]")).toHaveCount(0)
 })
@@ -704,7 +704,7 @@ test("the map is built the first time its tab is shown and draws the stations pu
   await page.reload()
   await waitReady(page)
   await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
   await pushStations(page, STATIONS)

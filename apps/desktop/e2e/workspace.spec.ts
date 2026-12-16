@@ -31,11 +31,7 @@ import {
   type FrameRow,
 } from "./helpers-wave.ts"
 import { stationList } from "./helpers-event.ts"
-import {
-  settingsSent,
-  storedSettings,
-  storeSettings,
-} from "./helpers-prefs.ts"
+import { settingsSent, storedSettings, storeSettings } from "./helpers-prefs.ts"
 
 // docs/DESIGN.md, "Workspace": many picks per channel, many events, and
 // automatic association, end to end against `MockEngine`. The wave markers
@@ -217,10 +213,10 @@ async function settle(page: Page) {
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
   await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-pressed")) !== "true") {
+  if ((await button.getAttribute("aria-selected")) !== "true") {
     await button.click()
   }
-  await expect(button).toHaveAttribute("aria-pressed", "true")
+  await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
 /** Unfolds the 定位 tab's 目錄 or 已儲存 section (each starts folded). */

@@ -194,7 +194,7 @@ async function openMap(page: Page, options: OpenOptions = {}) {
   await pushStations(page)
   await pushCatalog(page, QUAKES)
   await mapTab(page).click()
-  await expect(mapTab(page)).toHaveAttribute("aria-pressed", "true")
+  await expect(mapTab(page)).toHaveAttribute("aria-selected", "true")
   await mapReady(page)
 }
 

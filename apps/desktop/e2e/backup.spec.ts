@@ -429,7 +429,7 @@ test("a layout save on its way when another window imports is refused, and the w
   await expect.poll(() => viewportRows(page)).toEqual(["TW.YULB..BHZ"])
   await expect(events).toHaveAttribute("data-panel-collapsed", "false")
   await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
   expect(await storedLayout(page)).toMatchObject({
@@ -527,7 +527,7 @@ test("an imported layout replaces the main window's, from this window or another
   await expect.poll(() => viewportRows(page)).toEqual(["TW.YULB..BHZ"])
   await expect(left).toHaveAttribute("data-panel-collapsed", "false")
   await expect(leftTab(page, "channels")).toHaveAttribute(
-    "aria-pressed",
+    "aria-selected",
     "true"
   )
   await events.locator("[data-event-toggle]").first().click()

@@ -1,9 +1,10 @@
 import { useState } from "react"
-import { Popover } from "@base-ui/react/popover"
+import { Menu } from "@base-ui/react/menu"
 import { ChevronDownIcon } from "lucide-react"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import type { WaveFilter } from "@/engine/client.ts"
 import {
   DEFAULT_FILTER_ORDER,
@@ -31,6 +32,9 @@ const FILTER_ERRORS: Record<CustomFilterError, string> = {
   order: "wave.filter_bad_order",
   filter_order: "wave.filter_bad_filter_order",
 }
+
+/** The radio value of the 自訂… item; the presets' values are the presets. */
+const CUSTOM = "custom"
 
 const FILTER_KINDS: { id: CustomFilterKind; label: string }[] = [
   { id: "highpass", label: "wave.filter_type_highpass" },
@@ -101,10 +105,12 @@ export function FilterControl({
   }
 
   const parsedOrder = Number(order.trim())
+  const orderPreset = FILTER_ORDER_PRESETS.find((n) => n === parsedOrder)
+  const checked = FILTER_PRESETS.find((item) => sameFilter(item, filter))
 
   return (
-    <Popover.Root open={open} onOpenChange={onOpenChange}>
-      <Popover.Trigger
+    <Menu.Root open={open} onOpenChange={onOpenChange}>
+      <Menu.Trigger
         data-ui="control"
         data-filter-trigger={wave ? "" : undefined}
         data-heli-filter={wave ? undefined : ""}
@@ -119,256 +125,269 @@ export function FilterControl({
       >
         <span className="min-w-0 truncate">{label}</span>
         <ChevronDownIcon className="text-dim" />
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner align="start" sideOffset={2} className={POSITIONER}>
-          <Popover.Popup
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Positioner align="start" sideOffset={2} className={POSITIONER}>
+          <Menu.Popup
+            aria-label={t("wave.filter")}
             className={cn(POPUP, custom ? "w-68" : "w-56")}
             data-filter-menu={wave ? "" : undefined}
             data-heli-filter-menu={wave ? undefined : ""}
           >
-            <div role="menu" aria-label={t("wave.filter")}>
+            <Menu.RadioGroup value={checked ?? CUSTOM}>
               {FILTER_PRESETS.map((item) => {
-                const checked = sameFilter(item, filter)
                 const itemLabel = filterLabel(item, t)
                 return (
-                  <button
+                  <Menu.RadioItem
                     key={itemLabel}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={checked}
+                    value={item}
+                    label={itemLabel}
+                    closeOnClick
                     data-filter={wave ? itemLabel : undefined}
                     data-heli-filter-item={wave ? undefined : itemLabel}
                     className={ITEM}
-                    onClick={() => {
-                      onFilter(item)
-                      setOpen(false)
-                    }}
+                    onClick={() => onFilter(item)}
                   >
-                    <span className={CHECK}>{checked ? "✓" : ""}</span>
+                    <span className={CHECK}>
+                      <Menu.RadioItemIndicator>✓</Menu.RadioItemIndicator>
+                    </span>
                     {itemLabel}
-                  </button>
+                  </Menu.RadioItem>
                 )
               })}
-              <div className={SEPARATOR} />
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={!preset}
+              <Menu.Separator className={SEPARATOR} />
+              {/* Opens the form below; only 套用 changes the filter. */}
+              <Menu.RadioItem
+                value={CUSTOM}
+                label={t("wave.filter_custom")}
                 aria-expanded={custom}
                 data-filter-custom
                 className={ITEM}
                 onClick={() => setCustom((value) => !value)}
               >
-                <span className={CHECK}>{preset ? "" : "✓"}</span>
+                <span className={CHECK}>
+                  <Menu.RadioItemIndicator>✓</Menu.RadioItemIndicator>
+                </span>
                 {t("wave.filter_custom")}
-              </button>
-              {custom ? (
-                <form
-                  data-filter-form
-                  className="flex flex-col gap-2 px-2 pt-1.5 pb-2"
-                  onSubmit={(submit) => {
-                    submit.preventDefault()
-                    apply()
-                  }}
-                >
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[10px] font-medium text-muted-foreground">
-                      {t("wave.filter_type")}
-                    </span>
-                    <div
-                      role="group"
-                      aria-label={t("wave.filter_type")}
-                      className="grid grid-cols-3 gap-0.5 rounded-[3px] border bg-background/60 p-0.5"
-                    >
-                      {FILTER_KINDS.map((item) => {
-                        const active = kind === item.id
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            data-ui="control"
-                            data-filter-type={item.id}
-                            aria-pressed={active}
-                            onClick={() => {
-                              setKind(item.id)
-                              setError(null)
-                            }}
-                            className={cn(
-                              "h-5 rounded-[2px] text-[11px] font-medium transition-colors",
-                              active
-                                ? "bg-secondary text-foreground shadow-xs"
-                                : "text-muted-foreground hover:text-foreground"
-                            )}
-                          >
-                            {t(item.label)}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="flex items-end gap-1.5">
-                    {kind !== "lowpass" ? (
-                      <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
-                        {t("wave.filter_low")}
-                        <Input
-                          data-filter-low
-                          inputMode="decimal"
-                          autoFocus
-                          className="h-6 font-mono text-[11px]"
-                          value={low}
-                          onChange={(change) => {
-                            setLow(change.currentTarget.value)
-                            setError(null)
-                          }}
-                        />
-                      </label>
-                    ) : null}
-                    {kind === "bandpass" ? (
-                      <span className="pb-1 text-dim">–</span>
-                    ) : null}
-                    {kind !== "highpass" ? (
-                      <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
-                        {t("wave.filter_high")}
-                        <Input
-                          data-filter-high
-                          inputMode="decimal"
-                          autoFocus={kind === "lowpass"}
-                          className="h-6 font-mono text-[11px]"
-                          value={high}
-                          onChange={(change) => {
-                            setHigh(change.currentTarget.value)
-                            setError(null)
-                          }}
-                        />
-                      </label>
-                    ) : null}
-                  </div>
-
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[10px] font-medium text-muted-foreground">
-                      {t("wave.filter_order")}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <div className="flex flex-1 gap-0.5">
-                        {FILTER_ORDER_PRESETS.map((n) => {
-                          const active = parsedOrder === n
-                          return (
-                            <Button
-                              key={n}
-                              type="button"
-                              data-ui="control"
-                              data-filter-order-preset={n}
-                              size="xs"
-                              variant={active ? "secondary" : "ghost"}
-                              aria-pressed={active}
-                              className="h-6 flex-1 px-1 font-mono text-[11px]"
-                              onClick={() => {
-                                setOrder(String(n))
-                                setError(null)
-                              }}
-                            >
-                              {n}
-                            </Button>
+              </Menu.RadioItem>
+            </Menu.RadioGroup>
+            {custom ? (
+              <form
+                data-filter-form
+                className="flex flex-col gap-2 px-2 pt-1.5 pb-2"
+                onSubmit={(submit) => {
+                  submit.preventDefault()
+                  apply()
+                }}
+                onKeyDown={(key) => {
+                  // Keys typed in the form stay in it: the menu would take
+                  // them for item navigation and typeahead. Esc still
+                  // closes the menu and Tab still moves focus.
+                  if (key.key !== "Escape" && key.key !== "Tab") {
+                    key.stopPropagation()
+                  }
+                }}
+              >
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] font-medium text-muted-foreground">
+                    {t("wave.filter_type")}
+                  </span>
+                  <Segmented<CustomFilterKind>
+                    aria-label={t("wave.filter_type")}
+                    value={kind}
+                    className="grid grid-cols-3 gap-0.5 rounded-[3px] border bg-background/60 p-0.5"
+                  >
+                    {FILTER_KINDS.map((item) => (
+                      <SegmentedItem
+                        key={item.id}
+                        value={item.id}
+                        plain
+                        data-ui="control"
+                        data-filter-type={item.id}
+                        onClick={() => {
+                          setKind(item.id)
+                          setError(null)
+                        }}
+                        className={(pressed) =>
+                          cn(
+                            "h-5 rounded-[2px] text-[11px] font-medium transition-colors",
+                            pressed
+                              ? "bg-secondary text-foreground shadow-xs"
+                              : "text-muted-foreground hover:text-foreground"
                           )
-                        })}
-                      </div>
+                        }
+                      >
+                        {t(item.label)}
+                      </SegmentedItem>
+                    ))}
+                  </Segmented>
+                </div>
+
+                <div className="flex items-end gap-1.5">
+                  {kind !== "lowpass" ? (
+                    <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
+                      {t("wave.filter_low")}
                       <Input
-                        type="number"
-                        data-filter-order
-                        aria-label={t("wave.filter_order")}
-                        min={MIN_FILTER_ORDER}
-                        max={MAX_FILTER_ORDER}
-                        step={1}
-                        className="h-6 w-14 px-1.5 text-right font-mono text-[11px]"
-                        value={order}
+                        data-filter-low
+                        inputMode="decimal"
+                        autoFocus
+                        className="h-6 font-mono text-[11px]"
+                        value={low}
                         onChange={(change) => {
-                          setOrder(change.currentTarget.value)
+                          setLow(change.currentTarget.value)
                           setError(null)
                         }}
                       />
-                    </div>
-                  </div>
+                    </label>
+                  ) : null}
+                  {kind === "bandpass" ? (
+                    <span className="pb-1 text-dim">–</span>
+                  ) : null}
+                  {kind !== "highpass" ? (
+                    <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
+                      {t("wave.filter_high")}
+                      <Input
+                        data-filter-high
+                        inputMode="decimal"
+                        autoFocus={kind === "lowpass"}
+                        className="h-6 font-mono text-[11px]"
+                        value={high}
+                        onChange={(change) => {
+                          setHigh(change.currentTarget.value)
+                          setError(null)
+                        }}
+                      />
+                    </label>
+                  ) : null}
+                </div>
 
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[10px] font-medium text-muted-foreground">
-                      {t("wave.filter_direction")}
-                    </span>
-                    <div
-                      role="group"
-                      aria-label={t("wave.filter_direction")}
-                      className="grid grid-cols-2 gap-0.5 rounded-[3px] border bg-background/60 p-0.5"
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] font-medium text-muted-foreground">
+                    {t("wave.filter_order")}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <Segmented
+                      value={
+                        orderPreset === undefined ? null : String(orderPreset)
+                      }
+                      className="flex flex-1 gap-0.5"
                     >
-                      <button
-                        type="button"
-                        data-ui="control"
-                        data-filter-direction="causal"
-                        aria-pressed={!zeroPhase || !allowZeroPhase}
-                        onClick={() => setZeroPhase(false)}
-                        className={cn(
+                      {FILTER_ORDER_PRESETS.map((n) => (
+                        <SegmentedItem
+                          key={n}
+                          value={String(n)}
+                          data-ui="control"
+                          data-filter-order-preset={n}
+                          className="h-6 flex-1 px-1 font-mono text-[11px]"
+                          onClick={() => {
+                            setOrder(String(n))
+                            setError(null)
+                          }}
+                        >
+                          {n}
+                        </SegmentedItem>
+                      ))}
+                    </Segmented>
+                    <Input
+                      type="number"
+                      data-filter-order
+                      aria-label={t("wave.filter_order")}
+                      min={MIN_FILTER_ORDER}
+                      max={MAX_FILTER_ORDER}
+                      step={1}
+                      className="h-6 w-14 px-1.5 text-right font-mono text-[11px]"
+                      value={order}
+                      onChange={(change) => {
+                        setOrder(change.currentTarget.value)
+                        setError(null)
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] font-medium text-muted-foreground">
+                    {t("wave.filter_direction")}
+                  </span>
+                  <Segmented
+                    aria-label={t("wave.filter_direction")}
+                    value={
+                      allowZeroPhase && zeroPhase ? "zero_phase" : "causal"
+                    }
+                    className="grid grid-cols-2 gap-0.5 rounded-[3px] border bg-background/60 p-0.5"
+                  >
+                    <SegmentedItem
+                      value="causal"
+                      plain
+                      data-ui="control"
+                      data-filter-direction="causal"
+                      onClick={() => setZeroPhase(false)}
+                      className={(pressed) =>
+                        cn(
                           "h-5 rounded-[2px] text-[11px] font-medium transition-colors",
-                          !zeroPhase || !allowZeroPhase
+                          pressed
                             ? "bg-secondary text-foreground shadow-xs"
                             : "text-muted-foreground hover:text-foreground"
-                        )}
-                      >
-                        {t("wave.filter_causal")}
-                      </button>
-                      <button
-                        type="button"
-                        data-ui="control"
-                        data-filter-direction="zero_phase"
-                        disabled={!allowZeroPhase}
-                        aria-pressed={allowZeroPhase && zeroPhase}
-                        title={
-                          allowZeroPhase
-                            ? t("wave.filter_zero_phase_tip")
-                            : t("wave.filter_zero_phase_static_only")
+                        )
+                      }
+                    >
+                      {t("wave.filter_causal")}
+                    </SegmentedItem>
+                    <SegmentedItem
+                      value="zero_phase"
+                      plain
+                      data-ui="control"
+                      data-filter-direction="zero_phase"
+                      disabled={!allowZeroPhase}
+                      title={
+                        allowZeroPhase
+                          ? t("wave.filter_zero_phase_tip")
+                          : t("wave.filter_zero_phase_static_only")
+                      }
+                      onClick={() => {
+                        if (allowZeroPhase) {
+                          setZeroPhase(true)
                         }
-                        onClick={() => {
-                          if (allowZeroPhase) {
-                            setZeroPhase(true)
-                          }
-                        }}
-                        className={cn(
+                      }}
+                      className={(pressed) =>
+                        cn(
                           "h-5 rounded-[2px] text-[11px] font-medium transition-colors",
                           !allowZeroPhase
                             ? "cursor-not-allowed text-dim opacity-55"
-                            : zeroPhase
+                            : pressed
                               ? "bg-secondary text-foreground shadow-xs"
                               : "text-muted-foreground hover:text-foreground"
-                        )}
-                      >
-                        {t("wave.filter_zero_phase")}
-                      </button>
-                    </div>
-                    {!allowZeroPhase ? (
-                      <p className="text-[10px] text-muted-foreground">
-                        {t("wave.filter_zero_phase_static_only")}
-                      </p>
-                    ) : null}
-                  </div>
-
-                  {error ? (
-                    <p data-filter-error className="text-[11px] text-danger">
-                      {t(FILTER_ERRORS[error])}
+                        )
+                      }
+                    >
+                      {t("wave.filter_zero_phase")}
+                    </SegmentedItem>
+                  </Segmented>
+                  {!allowZeroPhase ? (
+                    <p className="text-[10px] text-muted-foreground">
+                      {t("wave.filter_zero_phase_static_only")}
                     </p>
                   ) : null}
-                  <Button
-                    data-ui="control"
-                    type="submit"
-                    size="xs"
-                    className="self-end"
-                  >
-                    {t("wave.filter_apply")}
-                  </Button>
-                </form>
-              ) : null}
-            </div>
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
+                </div>
+
+                {error ? (
+                  <p data-filter-error className="text-[11px] text-danger">
+                    {t(FILTER_ERRORS[error])}
+                  </p>
+                ) : null}
+                <Button
+                  data-ui="control"
+                  type="submit"
+                  size="xs"
+                  className="self-end"
+                >
+                  {t("wave.filter_apply")}
+                </Button>
+              </form>
+            ) : null}
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
   )
 }

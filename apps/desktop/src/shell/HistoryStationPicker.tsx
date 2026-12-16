@@ -8,6 +8,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
   GlobalStationEntry,
@@ -124,44 +125,48 @@ export function HistoryStationPicker({
             )}
           >
             <div className="flex items-center gap-1.5">
-              <div
-                role="group"
+              <Segmented<"map" | "list">
                 aria-label={t("history.picker_mode")}
+                value={pickerMode}
                 className="inline-flex h-7 shrink-0 items-center rounded-[3px] border border-input bg-background p-0.5"
               >
-                <button
-                  type="button"
+                <SegmentedItem
+                  value="map"
+                  plain
                   data-ui="control"
                   data-history-picker-mode="map"
-                  aria-pressed={pickerMode === "map"}
                   onClick={() => switchPickerMode("map")}
-                  className={cn(
-                    "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
-                    pickerMode === "map"
-                      ? "bg-accent/20 font-medium text-accent shadow-xs"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
+                  className={(pressed) =>
+                    cn(
+                      "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                      pressed
+                        ? "bg-accent/20 font-medium text-accent shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )
+                  }
                 >
                   <MapIcon className="size-3" />
                   <span>{t("history.picker_map")}</span>
-                </button>
-                <button
-                  type="button"
+                </SegmentedItem>
+                <SegmentedItem
+                  value="list"
+                  plain
                   data-ui="control"
                   data-history-picker-mode="list"
-                  aria-pressed={pickerMode === "list"}
                   onClick={() => switchPickerMode("list")}
-                  className={cn(
-                    "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
-                    pickerMode === "list"
-                      ? "bg-raised font-medium text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
+                  className={(pressed) =>
+                    cn(
+                      "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                      pressed
+                        ? "bg-raised font-medium text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )
+                  }
                 >
                   <ListIcon className="size-3" />
                   <span>{t("history.picker_list")}</span>
-                </button>
-              </div>
+                </SegmentedItem>
+              </Segmented>
               <input
                 type="text"
                 data-ui="control"
