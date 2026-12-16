@@ -547,8 +547,11 @@ page. Each webview has:
 Fields marked (W) are the main window's `workspace` section (docs/SETTINGS_FORMAT.md
 4.12). The window loads it with `get{include: ["workspace"]}` and saves each change with
 `set{workspace}`, 1 s after the last one (`src/state/layout.ts`); other windows never
-persist. Preferences every window shares (locate method and model, row height,
-spectrogram, map base and layers, theme, locale, timezone, keybindings) are the
+persist. Each save carries the `workspace` revision of the last load or save
+(`base_revision`); the engine refuses it when another window's import replaced the
+layout meanwhile, and the window loads the layout again. Preferences every window shares
+(locate method and model, row height, spectrogram, map base and layers, theme, locale,
+timezone, keybindings) are the
 `locate`, `display`, `channel_prefs`, `map`, `general` and `keybindings` sections
 (`src/state/prefs.ts`, `src/state/keybindings.ts`).
 
@@ -567,7 +570,7 @@ heli: { nslc; follow; line_s; span_h; end; filter; kind }          // (W except 
 autoSeen: Record<id, revision>                      // (W)
 cursor: { t: number; nslc: string | null } | null   // shared crosshair and readout
 selectedPick: string | null
-logSeen: number
+logSeen: number                                     // per window: problemCount when the log was opened
 modal: null | settings | shortcuts | confirm | confirm_autopick | delete_auto | share_report
 mapFocus: { lat; lon; seq } | { reset: true; seq } | null
 ```

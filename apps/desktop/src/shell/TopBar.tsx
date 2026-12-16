@@ -87,7 +87,7 @@ export function TopBar() {
     (state) => state.monitor?.state ?? null
   )
   const autoRunning = mode === "live" && monitorActive(monitorState)
-  const problems = useSessionSelector((state) => state.problems.length)
+  const problems = useSessionSelector((state) => state.problemCount)
   const logSeen = useWorkspace((state) => state.logSeen)
   const unreadLogs = unreadCount(problems, logSeen)
   const { stagedVersion, restartToUpdate } = useAppUpdater()

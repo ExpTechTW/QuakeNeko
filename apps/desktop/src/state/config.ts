@@ -512,7 +512,19 @@ export function useSourceRows(mirror: ConfigMirror = configMirror): SourceRows {
 /** `config_command` wrappers. Each reply also goes into the mirror. */
 export interface ConfigActions {
   get(include?: "workspace"[]): Promise<ConfigView>
-  set(section: SetSection, patch: Record<string, unknown>): Promise<ConfigView>
+  set(
+    section: Exclude<SetSection, "workspace">,
+    patch: Record<string, unknown>
+  ): Promise<ConfigView>
+  /**
+   * Saves the main window's layout over the `workspace` revision it last
+   * loaded or saved; a different stored one refuses it
+   * (`isStaleRevision`), and the window loads the layout again.
+   */
+  setWorkspace(
+    patch: Record<string, unknown>,
+    baseRevision: number
+  ): Promise<ConfigView>
   /** A value sets an override, `null` clears it, a missing field keeps it. */
   setChannelPrefs(
     nslc: string,
@@ -551,6 +563,13 @@ export function configActions(
   return {
     get: (include) => run(include ? { type: "get", include } : { type: "get" }),
     set: (section, patch) => run({ type: "set", section, patch }),
+    setWorkspace: (patch, baseRevision) =>
+      run({
+        type: "set",
+        section: "workspace",
+        patch,
+        base_revision: baseRevision,
+      }),
     setChannelPrefs: (nslc, prefs) =>
       run({ type: "channel_prefs_set", nslc, ...prefs }),
     clearCaches: () => run({ type: "clear_caches" }),

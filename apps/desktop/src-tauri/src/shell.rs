@@ -11,6 +11,7 @@ use qn_engine::{Engine, EngineCommand, EngineConfig, EngineHandle, SharedState, 
 use serde_json::Value;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+use crate::hub::ShellHub;
 use crate::lock;
 use crate::modes::{Mode, SMOKE_DONE, SMOKE_FRAME, bridge_override, smoke_ok};
 use crate::notice::{is_helicorder_window, publish_frame, retained_notices};
@@ -62,10 +63,14 @@ pub(crate) struct Shell {
     pub(crate) received: AtomicU64,
     pub(crate) drawn: AtomicU64,
     pub(crate) forwarder: Mutex<Option<JoinHandle<()>>>,
-    /// Shells that also get this shell's app-wide notices (`catalog`): the
-    /// manual windows' shells, on the live one (docs/STATE.md 3.2, D21).
+    /// Shells that also get this shell's app-wide notices (`catalog`,
+    /// `sources`, `status`): the manual windows' shells, on the live one
+    /// (docs/STATE.md 3.2, D21).
     /// Empty on a manual shell.
     pub(crate) mirrors: Mutex<Vec<Weak<Shell>>>,
+    /// The hub this shell belongs to, once it is listed there: hub-wide
+    /// notices (`saved_events`) from its engine go to every shell of it.
+    pub(crate) hub: Mutex<Weak<ShellHub>>,
     pub(crate) events_dir: Option<PathBuf>,
     pub(crate) mode: Mode,
     pub(crate) stop: Arc<AtomicBool>,
@@ -172,6 +177,7 @@ impl Shell {
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
             mirrors: Mutex::new(Vec::new()),
+            hub: Mutex::new(Weak::new()),
             events_dir,
             mode,
             stop: Arc::new(AtomicBool::new(false)),

@@ -9,7 +9,9 @@ import {
   BUILTIN_SOURCES,
   defaultConfigView,
   emptyEventView,
+  isStaleRevision,
   MockEngine,
+  STALE_REVISION,
   taiwanBhzRows,
   withCurrentEvent,
   type BackupReply,
@@ -936,12 +938,26 @@ it("MockEngine config() echoes each change as a notice with a new revision", asy
     type: "set",
     section: "workspace",
     patch: { live_span_s: 120 },
+    base_revision: 0,
   })
   expect(workspace.revision).toBe(4)
   expect(workspace.workspace).toBeUndefined()
   expect(configs()).toHaveLength(3)
   const read = await engine.config({ type: "get", include: ["workspace"] })
   expect(read.workspace).toEqual({ live_span_s: 120 })
+  // A save from an older workspace revision is refused, as the engine does.
+  const stale = engine.config({
+    type: "set",
+    section: "workspace",
+    patch: { live_span_s: 60 },
+    base_revision: 0,
+  })
+  await expect(stale).rejects.toThrow(STALE_REVISION)
+  expect(isStaleRevision(await stale.catch((e: unknown) => e))).toBe(true)
+  expect(isStaleRevision(new Error("busy"))).toBe(false)
+  expect(
+    (await engine.config({ type: "get", include: ["workspace"] })).workspace
+  ).toEqual({ live_span_s: 120 })
   const caches = await engine.config({ type: "clear_caches" })
   expect(caches.revision).toBe(4)
   expect(configs()).toHaveLength(3)
@@ -960,7 +976,7 @@ it("MockEngine config() echoes each change as a notice with a new revision", asy
   await expect(
     engine.config({
       type: "set",
-      section: "sources" as unknown as SetSection,
+      section: "sources" as unknown as Exclude<SetSection, "workspace">,
       patch: {},
     })
   ).rejects.toThrow("cannot be changed with set")
@@ -974,7 +990,7 @@ it("MockEngine config() echoes each change as a notice with a new revision", asy
     }
   })
   expect(late.at(-1)).toEqual(time)
-  expect(engine.configCommands).toHaveLength(10)
+  expect(engine.configCommands).toHaveLength(12)
 })
 
 it("MockEngine runs the source commands as the engine does", async () => {

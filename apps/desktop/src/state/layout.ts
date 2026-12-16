@@ -1,4 +1,4 @@
-import type { ConfigView } from "@/engine/client.ts"
+import { isStaleRevision, type ConfigView } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import {
   configMirror,
@@ -31,7 +31,9 @@ import {
  * change still waiting to be saved, so that save cannot put the old layout
  * back: when a view shows a `workspace` revision newer than the window's
  * own (an import from any window), and when an import from this webview
- * says it wrote the section (`holdLayoutForImport`).
+ * says it wrote the section (`holdLayoutForImport`). A save already on its
+ * way when another window imports carries the revision it was made on
+ * (`base_revision`): the engine refuses it, and the window loads again.
  */
 
 /** How long the main window waits after a change before it saves the layout. */
@@ -106,7 +108,7 @@ function sameSlices(a: WorkspaceLayout, b: WorkspaceLayout): boolean {
 
 export interface LayoutSyncOptions {
   store: WorkspaceStore
-  config: Pick<ConfigActions, "get" | "set">
+  config: Pick<ConfigActions, "get" | "setWorkspace">
   mirror?: ConfigMirror
   /**
    * Slices the window set itself (the browser harness's overrides): the
@@ -127,9 +129,12 @@ export interface LayoutSyncOptions {
  * overwrites the store.
  *
  * Afterwards the window knows the `workspace` revision of its last load or
- * save. A view with a newer one means another writer replaced the section
- * (a settings import): the window drops a change still waiting and loads
- * the store's layout into every slice but `keep`, without saving it back.
+ * save, and each save is a compare-and-set on it: one save at a time, and
+ * the engine refuses one whose revision is no longer the stored one. A view
+ * with a newer revision, or a refused save, means another writer replaced
+ * the section (a settings import): the window drops a change still waiting
+ * and loads the store's layout into every slice but `keep`, without saving
+ * it back.
  */
 export function syncLayout(options: LayoutSyncOptions): () => void {
   const { store, config, keep = [] } = options
@@ -145,8 +150,10 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
   let timer: ReturnType<typeof setTimeout> | null = null
   /** The `workspace` revision of the window's last load or save. */
   let known = 0
-  /** Saves sent and not answered yet: their replies carry newer revisions. */
-  let saving = 0
+  /** A save was sent and not answered yet: its reply carries a newer revision. */
+  let saving = false
+  /** A change came while a save was on its way: saved after its reply. */
+  let saveAfter = false
   /** Imports in this webview that hold the saves (`holdLayoutForImport`). */
   let held = 0
   /** A change made while saves were held, not saved yet. */
@@ -164,22 +171,46 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
     known = Math.max(known, workspaceRevision(view))
   }
 
+  /**
+   * Sends the layout over the revision the window knows. A second save
+   * waits for the first one's reply, whose revision it is made on.
+   */
   const save = () => {
     timer = null
     dirty = false
+    if (saving) {
+      saveAfter = true
+      return
+    }
+    saveAfter = false
     const doc = layoutSection(layoutOf(store.getState(), liveSpan))
-    saving += 1
-    config.set("workspace", doc).then(
+    saving = true
+    config.setWorkspace(doc, known).then(
       (view) => {
-        saving -= 1
+        saving = false
         learn(view)
         cache(doc, view)
-        check()
+        if (saveAfter) {
+          save()
+        } else {
+          check()
+        }
       },
       (error: unknown) => {
-        saving -= 1
+        saving = false
+        if (isStaleRevision(error)) {
+          // Another window replaced the layout since the window loaded or
+          // saved it: the store's layout wins, this change is dropped.
+          reportToEngine("info", `workspace: ${String(error)}`)
+          reload()
+          return
+        }
         reportToEngine("error", `workspace: ${String(error)}`)
-        check()
+        if (saveAfter) {
+          save()
+        } else {
+          check()
+        }
       }
     )
   }
@@ -190,6 +221,7 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
       timer = null
     }
     dirty = false
+    saveAfter = false
   }
 
   const schedule = () => {
@@ -320,7 +352,7 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
 
   /** Reloads when the mirror holds a `workspace` revision newer than the window's. */
   function check() {
-    if (!loaded || loading || stopped || saving > 0) {
+    if (!loaded || loading || stopped || saving) {
       return
     }
     if (workspaceRevision(mirror.getState().view) > known) {

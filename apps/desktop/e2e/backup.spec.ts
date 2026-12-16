@@ -381,6 +381,73 @@ test("after an import, a second window on the same engine shows the new settings
   await second.close()
 })
 
+test("a layout save on its way when another window imports is refused, and the window shows the import", async ({
+  page,
+}) => {
+  await openShell(page)
+  const events = page.locator("[data-event-panel]")
+  await expect(events).toHaveAttribute("data-panel-collapsed", "false")
+  // The next layout save reaches the engine just after another window's
+  // import of the layout committed (docs/STATE.md P20).
+  await page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine
+    const send = engine.config.bind(engine)
+    let armed = true
+    engine.config = async (cmd) => {
+      if (armed && cmd.type === "set" && cmd.section === "workspace") {
+        armed = false
+        engine.seedArchive("mock://race.json", {
+          workspace: {
+            schema: 1,
+            data: {
+              rows: [{ nslc: "TW.YULB..BHZ", kind: "wave" }],
+              left: { tab: "channels", collapsed: false },
+              event_panel: { tab: "event", collapsed: false },
+            },
+          },
+        })
+        const preview = await engine.backup({
+          type: "preview",
+          path: "mock://race.json",
+        })
+        if (preview.type !== "preview") {
+          throw new Error(preview.type)
+        }
+        await engine.backup({
+          type: "apply",
+          token: preview.token,
+          plan: { workspace: "overwrite" },
+        })
+      }
+      return send(cmd)
+    }
+  })
+  await events.locator("[data-event-toggle]").first().click()
+  await expect(events).toHaveAttribute("data-panel-collapsed", "true")
+
+  // The save was made on the old revision: refused, and the import stays.
+  await expect.poll(() => viewportRows(page)).toEqual(["TW.YULB..BHZ"])
+  await expect(events).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(leftTab(page, "channels")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  expect(await storedLayout(page)).toMatchObject({
+    rows: [{ nslc: "TW.YULB..BHZ", kind: "wave" }],
+    event_panel: { collapsed: false },
+  })
+  const saves = await page.evaluate(() =>
+    (window.__QN_ENGINE as MockEngine).configCommands.filter(
+      (c) => c.type === "set" && c.section === "workspace"
+    )
+  )
+  expect(saves).toHaveLength(1)
+  expect(saves[0]).toMatchObject({
+    base_revision: expect.any(Number) as number,
+    patch: { event_panel: { collapsed: true } },
+  })
+})
+
 test("an imported layout replaces the main window's, from this window or another, and the next save keeps it", async ({
   page,
 }) => {

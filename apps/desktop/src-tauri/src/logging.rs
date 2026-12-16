@@ -550,7 +550,7 @@ impl Log for RotatingFileLogger {
         let line = format_log_line(now, record.level(), record.target(), &message);
         self.writer.push(now.date_naive(), line);
         if let Some(app) = LOG_APP_HANDLE.get()
-            && let Some(win) = app.get_webview_window("log")
+            && let Some(win) = app.get_webview_window(crate::hub::LOG_WINDOW)
         {
             let _ = win.emit("log-entry", &entry);
         }

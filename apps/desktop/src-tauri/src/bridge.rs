@@ -760,7 +760,7 @@ mod tests {
                 json!({
                     "id": 8,
                     "cmd": "config_command",
-                    "args": {"cmd": {"type": "set", "section": "workspace", "patch": {"live_span_s": 120}}},
+                    "args": {"cmd": {"type": "set", "section": "workspace", "patch": {"live_span_s": 120}, "base_revision": 0}},
                 })
                 .to_string(),
             ))

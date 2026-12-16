@@ -15,7 +15,7 @@ use qn_engine::config::{
 use qn_engine::sources::{active_signature, builtin_sources};
 use qn_store::{
     ARCHIVE_FORMAT, ApplyError, Archive, ArchiveOptions, ImportMode, ImportPlan, ProblemCode,
-    SectionCodec, Store, apply, export, preview, read_archive,
+    SectionCodec, Store, StoreError, StoreOptions, apply, export, preview, read_archive,
 };
 use serde_json::{Map, Value, json};
 
@@ -100,6 +100,7 @@ fn set(cs: &ConfigStore, section: &str, patch: Value) -> Result<ConfigView, Conf
     cs.apply(ConfigCommand::Set {
         section: section.into(),
         patch: obj(patch),
+        base_revision: None,
     })
 }
 
@@ -805,7 +806,7 @@ fn set_refuses_the_sections_that_have_their_own_writers() {
         ["exptech-studio-fdsn|TW.NACB"]
     );
     // The workspace is only in the view on request.
-    set(&cs, "workspace", json!({ "live_span_s": 120 })).expect("workspace");
+    set_workspace(&cs, json!({ "live_span_s": 120 }), 0).expect("workspace");
     assert!(cs.view().expect("view").workspace.is_none());
     let with = cs
         .apply(ConfigCommand::Get {
@@ -1188,8 +1189,149 @@ fn save_windows_keeps_other_labels_and_skips_unchanged_writes() {
     let refused = cs.apply(ConfigCommand::Set {
         section: "window".into(),
         patch: Map::new(),
+        base_revision: None,
     });
     assert!(matches!(refused, Err(ConfigError::NotSettable { .. })));
+}
+
+/// `set{workspace}` with `base_revision` (docs/STATE.md P20).
+fn set_workspace(cs: &ConfigStore, patch: Value, base: u64) -> Result<ConfigView, ConfigError> {
+    cs.apply(cmd(json!({
+        "type": "set",
+        "section": "workspace",
+        "patch": patch,
+        "base_revision": base,
+    })))
+}
+
+fn cmd(value: Value) -> ConfigCommand {
+    serde_json::from_value(value).expect("a config command")
+}
+
+/// The reply to `set` is the view of its own commit, never one that also
+/// holds a later write from another thread (a settings import in another
+/// window): the main window takes the reply's `workspace` revision as its
+/// own, and a later one would hide the import from it (docs/STATE.md P20).
+///
+/// The other writer holds the store's only reader while it waits for the
+/// save's commit, then commits too: a reply read after the save's write
+/// would wait for that reader and see the other commit.
+#[test]
+fn a_set_reply_is_the_view_of_its_own_commit() {
+    let dir = std::env::temp_dir().join(format!(
+        "qn-config-own-commit-{}-{}",
+        std::process::id(),
+        qn_core::time::now().to_bits()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let options = StoreOptions {
+        readers: 1,
+        watch_interval: None,
+        ..StoreOptions::default()
+    };
+    let store = Store::open_with(dir.join("quakeneko.db"), options).expect("store");
+    let cs = ConfigStore::new(store.clone());
+    let changes = cs.subscribe();
+    let (holding, held) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        store.read(|_reader| {
+            holding.send(()).expect("signal");
+            while let Ok(change) = changes.recv() {
+                if change.sections.iter().any(|s| s == "workspace") {
+                    break;
+                }
+            }
+            store.write(|tx| {
+                tx.touch_section("general");
+                Ok::<_, StoreError>(())
+            })
+        })
+    });
+    held.recv().expect("the other writer holds the reader");
+
+    let reply = set_workspace(&cs, json!({ "live_span_s": 60 }), 0).expect("workspace");
+    other.join().expect("the other writer").expect("its write");
+    let own = reply.section_revisions["workspace"];
+    assert_eq!(reply.revision, own, "the reply holds a later commit");
+    assert_eq!(
+        cs.view().expect("view").revision,
+        own + 1,
+        "the other write came after the save"
+    );
+    drop(cs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `set{workspace}` is a compare-and-set on the section's revision: it needs
+/// the revision the window last loaded or saved, and a different stored one
+/// (an import from another window) refuses it with `stale_revision`, writing
+/// nothing (docs/STATE.md P20). Other sections check a base only when given.
+#[test]
+fn set_workspace_refuses_a_stale_base_revision() {
+    let cs = store();
+    let missing = cs.apply(ConfigCommand::Set {
+        section: "workspace".into(),
+        patch: obj(json!({ "live_span_s": 120 })),
+        base_revision: None,
+    });
+    assert!(
+        matches!(missing, Err(ConfigError::BaseRevisionRequired(ref s)) if s == "workspace"),
+        "{missing:?}"
+    );
+    assert_eq!(cs.store().revision().expect("revision"), 0);
+
+    // Not stored yet: the base is 0.
+    let first = set_workspace(&cs, json!({ "live_span_s": 120 }), 0).expect("first save");
+    let saved = first.section_revisions["workspace"];
+    assert_eq!(saved, first.revision);
+    assert!(set_workspace(&cs, json!({ "live_span_s": 60 }), 0).is_err());
+
+    // An import replaces the layout under a new revision.
+    let imported = set_workspace(&cs, json!({ "live_span_s": 900 }), saved).expect("import");
+    let at = imported.section_revisions["workspace"];
+    let before = cs.store().revision().expect("revision");
+
+    // The window's save from the old base is refused, with its code.
+    let stale = set_workspace(&cs, json!({ "live_span_s": 60 }), saved);
+    match &stale {
+        Err(ConfigError::StaleRevision {
+            section,
+            base,
+            stored,
+        }) => {
+            assert_eq!((section.as_str(), *base, *stored), ("workspace", saved, at));
+        }
+        other => panic!("not refused as stale: {other:?}"),
+    }
+    let message = stale.expect_err("refused").to_string();
+    assert!(
+        message.starts_with(config::STALE_REVISION),
+        "the message starts with the code: {message}"
+    );
+    assert_eq!(cs.store().revision().expect("revision"), before);
+    assert_eq!(stored(&cs, "workspace")["live_span_s"], 900);
+
+    // From the revision it loads again, the save goes through.
+    let next = set_workspace(&cs, json!({ "live_span_s": 60 }), at).expect("save");
+    assert_eq!(next.section_revisions["workspace"], next.revision);
+    assert_eq!(stored(&cs, "workspace")["live_span_s"], 60);
+
+    // Another section: no base is fine; a given one is checked.
+    set(&cs, "map", json!({ "base": "terrain" })).expect("map");
+    let map_at = cs.view().expect("view").section_revisions["map"];
+    let refused = cs.apply(cmd(json!({
+        "type": "set", "section": "map", "patch": { "base": "streets" },
+        "base_revision": map_at - 1,
+    })));
+    assert!(
+        matches!(refused, Err(ConfigError::StaleRevision { .. })),
+        "{refused:?}"
+    );
+    cs.apply(cmd(json!({
+        "type": "set", "section": "map", "patch": { "base": "streets" },
+        "base_revision": map_at,
+    })))
+    .expect("map from its revision");
 }
 
 /// `general()` reads the section alone; a `set{general}` is seen there at

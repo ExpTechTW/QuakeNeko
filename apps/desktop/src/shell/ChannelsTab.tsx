@@ -95,9 +95,12 @@ export const ChannelsTab = memo(function ChannelsTab() {
     () => filterStations(stations, deferredQuery),
     [stations, deferredQuery]
   )
+  // The sources are the live engine's (a manual window mirrors their
+  // status for its settings): a manual window's stations are its loaded
+  // data, never one of those sources'.
   const rawSourceGroups = useMemo(
-    () => sourcesOf(stations, sources),
-    [stations, sources]
+    () => sourcesOf(stations, serverUi ? sources : []),
+    [stations, sources, serverUi]
   )
   const searching = deferredQuery.trim() !== ""
   const trimmedQuery = deferredQuery.trim()

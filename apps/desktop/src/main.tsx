@@ -80,10 +80,13 @@ const modeParam =
 if (modeParam === "log") {
   // The log window draws nothing of the engine's but its `general`: its
   // theme and language follow a change made in any window (docs/STATE.md
-  // P18), starting from the boot cache.
+  // P18), starting from the boot cache. It has no engine: the shell sends
+  // it the live shell's notices.
   const hub = noticeHub(new TauriEngine())
   attachConfigMirror(hub)
-  void hub.start().catch(() => undefined)
+  void hub.start().catch((error: unknown) => {
+    reportToEngine("error", `log window: subscribe_events: ${String(error)}`)
+  })
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <ErrorBoundary>

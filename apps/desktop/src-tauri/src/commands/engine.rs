@@ -134,8 +134,7 @@ pub(crate) fn subscribe_events(
     hub: tauri::State<'_, Arc<ShellHub>>,
     channel: Channel<Value>,
 ) -> Result<(), String> {
-    hub.shell_for(window.label())?
-        .subscribe_events(window.label(), channel)
+    hub.subscribe_events(window.label(), channel)
 }
 
 #[tauri::command]

@@ -5,12 +5,12 @@ use std::sync::Arc;
 use serde_json::json;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
-use crate::hub::ShellHub;
+use crate::hub::{LOG_WINDOW, ShellHub};
 use crate::version;
 
 #[tauri::command]
 pub(crate) async fn open_log_window(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window("log") {
+    if let Some(existing) = app.get_webview_window(LOG_WINDOW) {
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
@@ -25,7 +25,7 @@ pub(crate) async fn open_log_window(app: tauri::AppHandle) -> Result<(), String>
         "QuakeNeko • {} — Log",
         version::label(env!("CARGO_PKG_VERSION"))
     );
-    WebviewWindowBuilder::new(&app, "log", url)
+    let win = WebviewWindowBuilder::new(&app, LOG_WINDOW, url)
         .title(&title)
         .inner_size(940.0, 560.0)
         .min_inner_size(480.0, 320.0)
@@ -34,6 +34,13 @@ pub(crate) async fn open_log_window(app: tauri::AppHandle) -> Result<(), String>
         .initialization_script(&init_script)
         .build()
         .map_err(|err| err.to_string())?;
+    // Its page follows the live shell's notices (`subscribe_events`).
+    let hub = Arc::clone(app.state::<Arc<ShellHub>>().inner());
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            hub.log_window_closed();
+        }
+    });
     Ok(())
 }
 

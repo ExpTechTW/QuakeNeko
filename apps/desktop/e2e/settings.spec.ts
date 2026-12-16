@@ -9,6 +9,7 @@ import {
 } from "../src/engine/client.ts"
 import {
   assertShellLayout,
+  blockExternal,
   displayOffset,
   LOCALES,
   modal,
@@ -376,6 +377,54 @@ async function sourceCommands(page: Page): Promise<ConfigCommand[]> {
     )
   )
 }
+
+test("a manual window's 資料來源 shows the live sources' status and refreshes FDSN on the live engine", async ({
+  page,
+}) => {
+  // The shell mirrors the live engine's `sources` and `status` into every
+  // manual window (docs/STATE.md 3.2); source commands go to the live
+  // engine from any window.
+  await blockExternal(page)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto("/harness.html?mode=manual&theme=dark&locale=en")
+  await expect(page.locator("[data-manual-empty]")).toBeVisible({
+    timeout: 15_000,
+  })
+  await pushNotice(page, {
+    type: "sources",
+    sources: [
+      {
+        id: "exptech-studio",
+        name: "ExpTech Studio",
+        protocol: "seedlink",
+        endpoint: "",
+        phase: "connected",
+        detail: "",
+        channels: 3,
+        streams: ["TW.NACB..BHZ", "TW.NACB..BHN", "TW.NACB..BHE"],
+      },
+    ],
+  })
+  await openSettingsTab(page, "sources")
+  const pane = modal(page, "settings").locator("[data-sources-settings]")
+  const row = pane.locator("[data-source-row=exptech-studio]")
+  await expect(row).toContainText("1 sta · 3 ch subscribed")
+  // The status dot (the SeedLink transport tick is green too).
+  await expect(row.locator(".rounded-full.bg-live")).toHaveCount(1)
+  // The idle source shows no status.
+  const idle = pane.locator("[data-source-row=earthscope-tw]")
+  await expect(idle.locator(".rounded-full.bg-dim")).toHaveCount(1)
+  await expect(idle.locator(".rounded-full.bg-live")).toHaveCount(0)
+
+  await pane.locator("[data-source-edit=exptech-studio]").click()
+  // The editor takes the list's place.
+  const refresh = modal(page, "settings").locator("[data-source-refresh-fdsn]")
+  await expect(refresh).toBeVisible()
+  await refresh.click()
+  await expect
+    .poll(async () => (await sourceCommands(page)).at(-1))
+    .toEqual({ type: "source_refresh_fdsn", id: "exptech-studio" })
+})
 
 test("資料來源 shows the engine's sources; each change is a command and Apply clears the highlight", async ({
   page,

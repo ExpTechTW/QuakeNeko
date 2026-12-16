@@ -695,6 +695,7 @@ test("the map is built the first time its tab is shown and draws the stations pu
         {
           type: "set",
           section: "workspace",
+          base_revision: 0,
           patch: { left: { tab: "channels", collapsed: false } },
         },
       ],
@@ -883,6 +884,10 @@ test("a manual window offers no server subscription, and its remove edits only t
   })
   await showChannelsTab(page)
   await expect(page.locator("[data-browse-server-stations]")).toHaveCount(0)
+  // The loaded stations are not the live source's, whose status the
+  // window mirrors: no source group.
+  await expect(stationRow(page, "TW.NACB")).toBeVisible()
+  await expect(page.locator("[data-source-group]")).toHaveCount(0)
   await page.locator("[data-channel-search]").fill("YOJ")
   await expect(page.locator("[data-panel=channels]")).toContainText(
     "No station matches the search."

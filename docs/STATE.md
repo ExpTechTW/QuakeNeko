@@ -910,7 +910,12 @@ Retained, sent to every window:
 
 #### Changed notices
 
-- `sources`, `status` and `catalog` are mirrored from the live Shell into file Shells.
+- `sources`, `status` and `catalog` are mirrored from the live Shell into file Shells, and
+  replayed to a file Shell when it opens.
+- `saved_events` is hub-wide: every engine lists the same events folder, so a listing from
+  any Shell (a save in a manual window) is published into every Shell.
+- The log window has no engine: its `subscribe_events` goes to the live Shell, so its
+  theme and language follow `general`.
 - `stats.ntp` comes from the shared clock in every Shell.
 - The live engine keeps one `SourceStatusView` per enabled configured source, with phase
   `disconnected` after a per-source Disconnect. Today the entry disappears. Keeping it lets
@@ -924,7 +929,7 @@ the caller included, also receives it as `N:config`.
 ```ts
 type ConfigCommand =
   | { type: "get"; include?: "workspace"[] }
-  | { type: "set"; section: SetSection; patch: object }
+  | { type: "set"; section: SetSection; patch: object; base_revision?: number } // required for workspace
   | { type: "channel_prefs_set"; nslc: string; spectro_db?: SpectroDbRange | null; spectro_window_s?: number | null }
   | { type: "source_upsert"; source: DataSourceConfig }               // add or replace by id
   | { type: "source_remove"; id: string }                             // refuses built-ins; prunes history keys
@@ -945,6 +950,14 @@ type SetSection = "general" | "time" | "stations" | "locate" | "display" | "map"
   and `responses` have their own writers.
 - **`workspace`** is accepted only from the main window. The hub checks the label, so there
   is one writer.
+- **Compare-and-set:** with `base_revision` (the section's `settings.revision` the sender
+  last read, 0 before it was stored), a different stored revision refuses the command with
+  an error starting with `stale_revision`, and nothing changes. `set{workspace}` needs it:
+  the main window sends the revision of its last load or save, one save at a time, and on
+  `stale_revision` loads the layout again without saving over it (P20: a save on its way
+  while another window imports the layout).
+- **The reply** is the view read inside the command's own write transaction, so its
+  revisions are its own commit's, never a later writer's.
 - **Side effects:**
   - `time` also re-targets the shared clock;
   - `general.run_in_background` updates `BackgroundState` at once;
@@ -1083,7 +1096,8 @@ slice in P8b (FA R5-A, 4.3).
 - A test enforces the `localStorage` allowlist (P21): only `qn.boot.v1`, plus the browser
   harness's `qn.e2e.*` `sessionStorage` keys.
 - `WorkspaceStore` keeps view state. The main window persists `workspace` through
-  `set{workspace}`, debounced by 1 s. Other windows never persist.
+  `set{workspace}`, debounced by 1 s, with `base_revision` (3.5). Other windows never
+  persist.
 
 ### 3.7 Shared helpers to extract
 

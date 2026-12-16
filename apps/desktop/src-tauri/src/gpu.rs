@@ -226,6 +226,7 @@ mod tests {
             .apply(ConfigCommand::Set {
                 section: "general".into(),
                 patch: patch.as_object().cloned().expect("object"),
+                base_revision: None,
             })
             .expect("set general");
     }

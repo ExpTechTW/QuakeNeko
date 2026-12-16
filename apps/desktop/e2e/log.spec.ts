@@ -1,13 +1,17 @@
 import { expect, test, type Page } from "@playwright/test"
 
+import { defaultConfigView, type ConfigView } from "../src/engine/client.ts"
 import type { LogEntry } from "../src/shell/LogWindow.tsx"
 import { blockExternal } from "./helpers-shell.ts"
 
 // The log window (`index.html?mode=log`) talks to Tauri directly: it invokes
-// `log_entries` for the snapshot and listens for `log-entry`. The browser has
-// no Tauri, so these tests stand in a small `__TAURI_INTERNALS__` that answers
-// those calls and keeps the listener, then stream entries through it the way
-// Tauri delivers them.
+// `log_entries` for the snapshot, listens for `log-entry`, and subscribes to
+// the live shell's notices for its theme and language (`subscribe_events`).
+// The browser has no Tauri, so these tests stand in a small
+// `__TAURI_INTERNALS__` that answers those calls and keeps the listener and
+// the notice channel, then stream entries and notices through them the way
+// Tauri delivers them. Any other command is refused and recorded, and each
+// test fails on one (a call the shell does not answer for this window).
 
 function entry(seq: number): LogEntry {
   const levels = ["info", "warn", "error", "debug"]
@@ -36,6 +40,8 @@ async function openLog(
       const callbacks = new Map<number, (event: unknown) => void>()
       let next = 0
       const w = window as unknown as Record<string, unknown>
+      w.__qnUnknown = []
+      w.__qnTitles = []
       w.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
       w.__TAURI_INTERNALS__ = {
         metadata: {
@@ -65,7 +71,33 @@ async function openLog(
               handler?.({ event: "log-entry", id: 1, payload })
             return Promise.resolve(1)
           }
-          return Promise.resolve(null)
+          if (cmd === "subscribe_events") {
+            // A Tauri channel: messages carry their index.
+            const channel = callbacks.get((args.channel as { id: number }).id)
+            let index = 0
+            w.__qnNotice = (message: unknown) => {
+              channel?.({ index, message })
+              index += 1
+            }
+            return Promise.resolve(null)
+          }
+          if (cmd === "plugin:window|set_title") {
+            // The window titles itself in its language (LogWindow.tsx).
+            ;(w.__qnTitles as unknown[]).push(args.value)
+            return Promise.resolve(null)
+          }
+          if (
+            [
+              "log_clear",
+              "open_log_dir",
+              "frontend_log",
+              "plugin:event|unlisten",
+            ].includes(cmd)
+          ) {
+            return Promise.resolve(null)
+          }
+          ;(w.__qnUnknown as string[]).push(cmd)
+          return Promise.reject(new Error(`unknown command ${cmd}`))
         },
       }
     },
@@ -74,6 +106,17 @@ async function openLog(
   await page.goto("/index.html?mode=log")
   await expect(page.locator("[data-log-window]")).toBeVisible()
 }
+
+/** The commands the page sent that the stand-in Tauri does not know. */
+function unknownCommands(page: Page): Promise<string[]> {
+  return page.evaluate(
+    () => (window as unknown as { __qnUnknown?: string[] }).__qnUnknown ?? []
+  )
+}
+
+test.afterEach(async ({ page }) => {
+  expect(await unknownCommands(page)).toEqual([])
+})
 
 /** Emits entries in one task, as one burst. */
 async function emit(page: Page, seqs: number[]): Promise<void> {
@@ -329,4 +372,60 @@ test("the snapshot and Clear replace what was streamed before them, also entries
   await emit(page, [9])
   await expect(rows).toHaveCount(1)
   expect(await rowMessages(page)).toEqual(["m9"])
+})
+
+test("the log window follows a theme or language change made in another window", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      "qn.boot.v1",
+      JSON.stringify({
+        revision: 1,
+        general: { locale: "en", timezone: "taipei", theme: "dark" },
+      })
+    )
+  )
+  await openLog(page, [entry(1)])
+  const html = page.locator("html")
+  await expect(html).toHaveClass(/\bdark\b/)
+  await expect(html).toHaveAttribute("lang", "en")
+  // The shell sends the live shell's notices: the settings view first.
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => typeof (window as { __qnNotice?: unknown }).__qnNotice
+      )
+    )
+    .toBe("function")
+
+  // As the engine numbers them: the section's revision moves with it, and
+  // the mirror replaces only sections whose revision changed.
+  const base = defaultConfigView()
+  const view = (revision: number, general: Partial<ConfigView["general"]>) => ({
+    ...base,
+    revision,
+    section_revisions: { general: revision },
+    general: { ...base.general, ...general },
+  })
+  const send = (config: ConfigView) =>
+    page.evaluate((value) => {
+      ;(window as unknown as { __qnNotice: (m: unknown) => void }).__qnNotice({
+        type: "config",
+        config: value,
+      })
+    }, config)
+  await send(view(2, { locale: "en", theme: "dark" }))
+  // Settings → 一般 in the main window: light, 日本語.
+  await send(view(3, { locale: "ja", theme: "light" }))
+  await expect(html).toHaveClass(/\blight\b/)
+  await expect(html).toHaveAttribute("lang", "ja")
+  // Its title follows the language too.
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as unknown as { __qnTitles: string[] }).__qnTitles.at(-1)
+      )
+    )
+    .toMatch(/^QuakeNeko — (?!Log)/)
 })

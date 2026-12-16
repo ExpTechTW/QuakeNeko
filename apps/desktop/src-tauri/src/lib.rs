@@ -39,6 +39,7 @@ mod notice;
 mod paths;
 mod shell;
 mod shell_ops;
+mod tray;
 mod updater;
 mod version;
 mod window;
@@ -272,13 +273,32 @@ pub fn run() {
             // A window can only start hidden when there is a tray to bring it back.
             let mut tray_ready = false;
             if mode == Mode::Normal {
+                // In `general.locale`, following each change of it.
+                let locale = tray::stored_locale(&shared);
+                let labels = tray::tray_labels(locale);
                 let header = MenuItem::with_id(app, "version", &app_title, false, None::<&str>)?;
                 let sep = PredefinedMenuItem::separator(app)?;
-                let show = MenuItem::with_id(app, "show", "顯示視窗", true, None::<&str>)?;
-                let restart = MenuItem::with_id(app, "restart", "重新啟動", true, None::<&str>)?;
-                let quit_item = MenuItem::with_id(app, "quit", "結束程式", true, None::<&str>)?;
+                let show = MenuItem::with_id(app, "show", labels.show, true, None::<&str>)?;
+                let restart =
+                    MenuItem::with_id(app, "restart", labels.restart, true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
                 let tray_menu =
                     Menu::with_items(app, &[&header, &sep, &show, &restart, &quit_item])?;
+                {
+                    let (show, restart, quit_item) =
+                        (show.clone(), restart.clone(), quit_item.clone());
+                    tray::follow_locale(&shared, locale, move |labels| {
+                        for (item, text) in [
+                            (&show, labels.show),
+                            (&restart, labels.restart),
+                            (&quit_item, labels.quit),
+                        ] {
+                            if let Err(err) = item.set_text(text) {
+                                log::warn!("tray: cannot relabel the menu: {err}");
+                            }
+                        }
+                    });
+                }
                 let mut builder = TrayIconBuilder::new()
                     .tooltip(&app_title)
                     .menu(&tray_menu)
@@ -466,6 +486,7 @@ mod tests {
                 .as_object()
                 .cloned()
                 .expect("patch object"),
+            base_revision: None,
         }
     }
 

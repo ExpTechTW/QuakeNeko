@@ -572,6 +572,55 @@ mod tests {
         hub.shutdown_all();
     }
 
+    /// The main window's save that was on its way while another window
+    /// imported the layout is refused, and the imported layout stays
+    /// (docs/STATE.md P20): the save carries the `workspace` revision the
+    /// window last loaded, which the import replaced.
+    #[test]
+    fn a_layout_save_from_before_an_import_is_refused() {
+        let hub = smoke_hub();
+        let (label, _file) = hub.create_manual_shell().expect("manual starts");
+        let set = |patch: Value, base: u64| {
+            crate::commands::config::run(
+                &hub.live,
+                "main",
+                serde_json::from_value(json!({
+                    "type": "set", "section": "workspace", "patch": patch,
+                    "base_revision": base,
+                }))
+                .expect("command"),
+            )
+        };
+        let loaded = set(json!({"live_span_s": 120}), 0).expect("first save");
+        let base = loaded.section_revisions["workspace"];
+        assert_eq!(base, loaded.revision, "the reply is its own commit");
+
+        let preview =
+            backup(&hub, &label, json!({"type": "preview", "path": fixture()})).expect("preview");
+        backup(
+            &hub,
+            &label,
+            json!({"type": "apply", "token": preview["token"],
+                   "plan": {"workspace": "overwrite"}}),
+        )
+        .expect("apply");
+        let at = revision(&hub);
+
+        let err = set(json!({"live_span_s": 60}), base).expect_err("stale");
+        assert!(err.starts_with("stale_revision"), "{err}");
+        let view = hub.shared.config.view_with(true).expect("view");
+        assert_eq!(view.revision, at, "nothing was written");
+        assert_eq!(
+            view.workspace.expect("workspace")["live_span_s"],
+            json!(900)
+        );
+
+        // Loaded again, the window saves on top of the import.
+        let saved = set(json!({"live_span_s": 60}), at).expect("save");
+        assert_eq!(saved.section_revisions["workspace"], saved.revision);
+        hub.shutdown_all();
+    }
+
     /// One failing section, found while validating or while writing, leaves
     /// every section as it was; the token stays for a smaller plan.
     #[test]

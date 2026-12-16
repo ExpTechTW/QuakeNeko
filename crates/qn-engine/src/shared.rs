@@ -339,6 +339,7 @@ mod tests {
             .apply(ConfigCommand::Set {
                 section: "time".into(),
                 patch,
+                base_revision: None,
             })
             .expect("set time");
     }
@@ -438,6 +439,7 @@ mod tests {
             .apply(ConfigCommand::Set {
                 section: "map".into(),
                 patch,
+                base_revision: None,
             })
             .expect("set map");
         set_time(&shared.config, &first);

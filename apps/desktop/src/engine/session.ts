@@ -33,7 +33,14 @@ export interface SessionState {
    */
   liveChannels: ReadonlySet<string> | null
   stations: Station[]
+  /** The newest problem messages, at most {@link MAX_PROBLEMS}. */
   problems: string[]
+  /**
+   * Every problem notice this window received, never capped: the unread
+   * log dot compares it with the count seen when the log was last opened
+   * (`logSeen`), so it keeps lighting after {@link MAX_PROBLEMS}.
+   */
+  problemCount: number
   catalog: CatalogView | null
   /** The event folder and its files, newest first. Null until the engine lists it. */
   savedEvents: { dir: string; items: SavedEvent[] } | null
@@ -64,6 +71,7 @@ export const initialSession: SessionState = {
   liveChannels: null,
   stations: [],
   problems: [],
+  problemCount: 0,
   catalog: null,
   savedEvents: null,
   monitor: null,
@@ -91,6 +99,9 @@ function sameStringSet(
   }
   return true
 }
+
+/** How many problem messages a window keeps. */
+export const MAX_PROBLEMS = 200
 
 export function reduceNotice(
   state: SessionState,
@@ -131,7 +142,8 @@ export function reduceNotice(
     case "problem":
       return {
         ...state,
-        problems: [...state.problems, event.message].slice(-200),
+        problems: [...state.problems, event.message].slice(-MAX_PROBLEMS),
+        problemCount: state.problemCount + 1,
       }
     case "catalog":
       return { ...state, catalog: event.catalog }

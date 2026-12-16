@@ -36,7 +36,7 @@ export function StatusBar() {
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
-  const problems = useSessionSelector((state) => state.problems.length)
+  const problems = useSessionSelector((state) => state.problemCount)
   const packetsPerS = useSessionSelector((state) => state.packetsPerS)
   const medianLatencyS = useSessionSelector((state) => state.medianLatencyS)
   const actions = useActions()

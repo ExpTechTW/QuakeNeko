@@ -673,6 +673,18 @@ export type SectionName =
   | "window"
   | "responses"
 
+/**
+ * The code a refused compare-and-set (`set` with `base_revision`) starts
+ * its error with (`qn_engine::config::STALE_REVISION`).
+ */
+export const STALE_REVISION = "stale_revision"
+
+/** Whether `error` is a `set` refused because the section changed meanwhile. */
+export function isStaleRevision(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error)
+  return text.startsWith(STALE_REVISION)
+}
+
 /** The sections `set` may change. The others have their own writers. */
 export type SetSection =
   | "general"
@@ -781,8 +793,29 @@ export interface MonitorLimits {
  */
 export type ConfigCommand =
   | { type: "get"; include?: "workspace"[] }
-  /** Merged shallowly into the section, then validated. */
-  | { type: "set"; section: SetSection; patch: Record<string, unknown> }
+  /**
+   * Merged shallowly into the section, then validated. With
+   * `base_revision` (the section's revision the sender last read, 0 before
+   * it was stored), a different stored revision refuses it with
+   * {@link STALE_REVISION}.
+   */
+  | {
+      type: "set"
+      section: Exclude<SetSection, "workspace">
+      patch: Record<string, unknown>
+      base_revision?: number
+    }
+  /**
+   * The main window's layout: a compare-and-set on the `workspace`
+   * revision it last loaded or saved, so a save never lands on a layout
+   * an import from another window replaced (docs/STATE.md P20).
+   */
+  | {
+      type: "set"
+      section: "workspace"
+      patch: Record<string, unknown>
+      base_revision: number
+    }
   /** A value sets an override, `null` clears it, a missing field keeps it. */
   | {
       type: "channel_prefs_set"
@@ -2315,6 +2348,21 @@ export class MockEngine implements EngineClient {
         if (!SET_SECTIONS.has(cmd.section)) {
           return Promise.reject(
             new Error(`section "${cmd.section}" cannot be changed with set`)
+          )
+        }
+        // A compare-and-set when a base is given; the workspace needs one.
+        const base: unknown = cmd.base_revision
+        const stored = view.section_revisions[cmd.section] ?? 0
+        if (cmd.section === "workspace" && typeof base !== "number") {
+          return Promise.reject(
+            new Error(`set "workspace" needs base_revision`)
+          )
+        }
+        if (typeof base === "number" && base !== stored) {
+          return Promise.reject(
+            new Error(
+              `${STALE_REVISION}: section "${cmd.section}" is at revision ${stored}, not ${base}; load it again`
+            )
           )
         }
         if (cmd.section === "workspace") {

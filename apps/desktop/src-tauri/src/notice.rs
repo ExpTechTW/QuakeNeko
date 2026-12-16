@@ -481,7 +481,9 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
                     EngineEvent::Frame(bytes) => publish_frame(&shared, bytes, true),
                     other => {
                         if let Some(notice) = notice_json(&shared, &other) {
-                            if is_mirrored(&notice) {
+                            if is_hub_wide(&notice) {
+                                publish_hub_wide(&shared, notice);
+                            } else if is_mirrored(&notice) {
                                 publish_notice(&shared, notice.clone());
                                 publish_mirrored(&shared, &notice);
                             } else {
@@ -497,8 +499,37 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
 }
 
 /// Notice types the live engine owns for the whole app: its shell passes
-/// them on to every manual window's shell (docs/STATE.md 3.2, D21).
-const MIRRORED: &[&str] = &["catalog"];
+/// them on to every manual window's shell (docs/STATE.md 3.2, D21): the
+/// earthquake catalogue, and the data sources' connection status, which a
+/// manual window's Settings → 資料來源 shows and edits.
+const MIRRORED: &[&str] = &["catalog", "sources", "status"];
+
+/// Notice types every shell of the hub shows the same, whichever engine
+/// sends them: `saved_events`, the listing of the one events folder every
+/// engine saves to (docs/STATE.md 3.2). A save in a manual window updates
+/// the main window's list too.
+const HUB_WIDE: &[&str] = &["saved_events"];
+
+fn is_hub_wide(notice: &Value) -> bool {
+    notice
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| HUB_WIDE.contains(&kind))
+}
+
+/// Publish `notice` into every shell of `source`'s hub, retained; into
+/// `source` alone before it is listed in one.
+fn publish_hub_wide(source: &Shell, notice: Value) {
+    let hub = lock(&source.hub).upgrade();
+    match hub {
+        Some(hub) => {
+            for shell in hub.shells() {
+                publish_notice(&shell, notice.clone());
+            }
+        }
+        None => publish_notice(source, notice),
+    }
+}
 
 fn is_mirrored(notice: &Value) -> bool {
     notice
@@ -520,14 +551,16 @@ fn publish_mirrored(source: &Shell, notice: &Value) {
 
 /// Make `target` a mirror of `source`, and give it `source`'s retained
 /// mirrored notices now (docs/STATE.md D21: a manual window shows the live
-/// catalogue at once).
+/// catalogue and the sources' status at once).
 pub(crate) fn add_mirror(source: &Shell, target: &Arc<Shell>) {
     let mut mirrors = lock(&source.mirrors);
     mirrors.retain(|shell| shell.strong_count() > 0);
     mirrors.push(Arc::downgrade(target));
-    let retained = lock(&source.catalog_notice).clone();
-    if let Some(notice) = retained {
-        publish_notice(target, notice);
+    for kind in MIRRORED {
+        let retained = retained_slot(source, kind).and_then(|slot| lock(slot).clone());
+        if let Some(notice) = retained {
+            publish_notice(target, notice);
+        }
     }
 }
 
@@ -737,6 +770,7 @@ pub(crate) mod tests {
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
             mirrors: Mutex::new(Vec::new()),
+            hub: Mutex::new(std::sync::Weak::new()),
             events_dir: None,
             mode,
             stop: Arc::new(AtomicBool::new(false)),

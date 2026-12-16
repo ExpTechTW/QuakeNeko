@@ -165,6 +165,7 @@ mod tests {
                     .as_object()
                     .cloned()
                     .expect("object"),
+                base_revision: None,
             })
             .expect("set general");
     }
@@ -206,6 +207,7 @@ mod tests {
                     .as_object()
                     .cloned()
                     .expect("object"),
+                base_revision: None,
             })
             .expect("set map");
         set_run_in_background(&shared, false);

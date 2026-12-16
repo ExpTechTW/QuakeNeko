@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use qn_engine::backup::{BackupCommand, BackupReply, BackupTokens};
 use qn_engine::{EngineCommand, HistorySourceRequest, SharedState};
@@ -18,10 +18,15 @@ use crate::notice::{
 };
 use crate::shell::Shell;
 
+/// The log window's label: it has no engine of its own.
+pub(crate) const LOG_WINDOW: &str = "log";
+
 /// Manages the live streaming shell (`main` window) alongside any number of
 /// independent offline MiniSEED file-mode windows (`file-*`), so real-time
 /// monitoring stays running in the background while analyzing files.
 pub(crate) struct ShellHub {
+    /// This hub, for the shells it lists ([`Shell::hub`]).
+    me: Weak<ShellHub>,
     pub(crate) live: Arc<Shell>,
     /// The store, settings and clock every shell shares: the live shell's.
     pub(crate) shared: Arc<SharedState>,
@@ -52,17 +57,21 @@ impl ShellHub {
         events_dir: Option<PathBuf>,
     ) -> Arc<Self> {
         let shared = Arc::clone(&live.shared);
-        let hub = Arc::new(Self {
-            live,
-            shared,
-            backups: BackupTokens::new(),
-            files: Mutex::new(HashMap::new()),
-            heli_parents: Mutex::new(HashMap::new()),
-            data_dir,
-            events_dir,
-            next_file: AtomicU64::new(1),
-            next_heli: AtomicU64::new(1),
-            next_analysis: AtomicU64::new(1),
+        let hub = Arc::new_cyclic(|me: &Weak<Self>| {
+            *lock(&live.hub) = me.clone();
+            Self {
+                me: me.clone(),
+                live,
+                shared,
+                backups: BackupTokens::new(),
+                files: Mutex::new(HashMap::new()),
+                heli_parents: Mutex::new(HashMap::new()),
+                data_dir,
+                events_dir,
+                next_file: AtomicU64::new(1),
+                next_heli: AtomicU64::new(1),
+                next_analysis: AtomicU64::new(1),
+            }
         });
         let weak = Arc::downgrade(&hub);
         spawn_shared_forwarder(&hub.shared, move || weak.upgrade().map(|hub| hub.shells()));
@@ -151,6 +160,32 @@ impl ShellHub {
             .ok_or_else(|| format!("unknown window {label}"))
     }
 
+    /// The shell whose notices window `label` gets: its own, except the log
+    /// window's, which has no engine and follows the live shell for the
+    /// settings it draws with (`general`: theme and language).
+    pub(crate) fn notice_shell_for(&self, label: &str) -> Result<Arc<Shell>, String> {
+        if label == LOG_WINDOW {
+            Ok(self.live())
+        } else {
+            self.shell_for(label)
+        }
+    }
+
+    /// `subscribe_events` from window `label` (see [`Self::notice_shell_for`]).
+    pub(crate) fn subscribe_events(
+        &self,
+        label: &str,
+        channel: tauri::ipc::Channel<serde_json::Value>,
+    ) -> Result<(), String> {
+        self.notice_shell_for(label)?
+            .subscribe_events(label, channel)
+    }
+
+    /// The log window closed: its page gets no more notices.
+    pub(crate) fn log_window_closed(&self) {
+        self.live.unsubscribe_window(LOG_WINDOW);
+    }
+
     /// The live shell: the streaming engine, the auto monitor and the NTP clock.
     pub(crate) fn live(&self) -> Arc<Shell> {
         Arc::clone(&self.live)
@@ -232,6 +267,7 @@ impl ShellHub {
             self.data_dir.clone(),
             self.events_dir.clone(),
         )?);
+        *lock(&shell.hub) = self.me.clone();
         spawn_forwarder(&shell);
         // Listed first, so a change from now on reaches it through the
         // `qn-shared` thread; then the current view and responses summary,
@@ -670,6 +706,23 @@ mod tests {
         ConfigCommand::Set {
             section: section.into(),
             patch: patch.as_object().cloned().expect("patch object"),
+            base_revision: None,
+        }
+    }
+
+    /// `set{workspace}` from the stored workspace revision, as the main
+    /// window sends it.
+    fn set_workspace(hub: &ShellHub, patch: Value) -> ConfigCommand {
+        let view = hub.shared.config.view().expect("view");
+        ConfigCommand::Set {
+            section: "workspace".into(),
+            patch: patch.as_object().cloned().expect("patch object"),
+            base_revision: Some(
+                view.section_revisions
+                    .get("workspace")
+                    .copied()
+                    .unwrap_or(0),
+            ),
         }
     }
 
@@ -744,7 +797,7 @@ mod tests {
         let workspace = run(
             &hub.live,
             "main",
-            set("workspace", json!({"live_span_s": 120})),
+            set_workspace(&hub, json!({"live_span_s": 120})),
         )
         .expect("set workspace");
         let cleared = run(&hub.live, "main", ConfigCommand::ClearCaches).expect("clear caches");
@@ -857,6 +910,33 @@ mod tests {
         assert!(!hub.shared.set_ntp_server(&second.addr));
     }
 
+    /// The log window has no engine: its page subscribes to the live
+    /// shell, gets the retained settings view at once and each change after,
+    /// so its theme and language follow `general` (docs/STATE.md 3.6).
+    #[test]
+    fn the_log_window_follows_the_live_shell() {
+        let hub = smoke_hub();
+        assert!(hub.shell_for(LOG_WINDOW).is_err(), "it runs no commands");
+        let shell = hub.notice_shell_for(LOG_WINDOW).expect("log notices");
+        assert!(Arc::ptr_eq(&shell, &hub.live));
+
+        let (page, rx) = page_channel();
+        hub.subscribe_events(LOG_WINDOW, page)
+            .expect("the log window subscribes");
+        let at = hub.shared.config.view().expect("view").revision;
+        config_until(&rx, at);
+        let view =
+            run(&hub.live, "main", set("general", json!({"theme": "light"}))).expect("set general");
+        let (config, _) = config_until(&rx, view.revision);
+        assert_eq!(config["general"]["theme"], json!("light"));
+
+        hub.log_window_closed();
+        assert!(!lock(&hub.live.notices).contains_key(LOG_WINDOW));
+        let (other, _rx) = page_channel();
+        assert!(hub.subscribe_events("manual-99", other).is_err());
+        hub.shutdown_all();
+    }
+
     #[test]
     fn set_workspace_only_from_main() {
         let hub = smoke_hub();
@@ -865,13 +945,13 @@ mod tests {
         let patch = json!({"live_span_s": 120});
         let before = hub.shared.config.view().expect("view").revision;
         for caller in [label.as_str(), heli.as_str()] {
-            let err = run(&hub.live, caller, set("workspace", patch.clone()))
+            let err = run(&hub.live, caller, set_workspace(&hub, patch.clone()))
                 .expect_err("only main writes the workspace");
             assert!(err.contains("main window"), "{err}");
         }
         assert_eq!(hub.shared.config.view().expect("view").revision, before);
 
-        let view = run(&hub.live, "main", set("workspace", patch)).expect("main writes");
+        let view = run(&hub.live, "main", set_workspace(&hub, patch)).expect("main writes");
         assert_eq!(view.revision, before + 1);
         let got = run(
             &hub.live,
@@ -1307,6 +1387,109 @@ mod tests {
             lock(&hub.live.mirrors).is_empty(),
             "a closed window is let go"
         );
+        hub.shutdown_all();
+    }
+
+    /// Every engine lists the same events folder, so a listing from any of
+    /// them goes to every shell: a save in a manual window updates the main
+    /// window's list (docs/STATE.md 3.2), retained for a page that opens it
+    /// later.
+    #[test]
+    fn a_save_in_a_manual_window_updates_every_saved_events_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "qn-hub-saved-{}-{}",
+            std::process::id(),
+            qn_core::time::now().to_bits()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let live = Arc::new(
+            Shell::start(Mode::Smoke, smoke_shared(), None, Some(dir.clone()))
+                .expect("live starts"),
+        );
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, Some(dir.clone()));
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        let (main_page, main_rx) = page_channel();
+        hub.live
+            .subscribe_events("main", main_page)
+            .expect("main subscribes");
+        let listed = |shell: &Shell| {
+            lock(&shell.saved_notice)
+                .as_ref()
+                .and_then(|n| n["items"].as_array().map(Vec::len))
+        };
+        wait_for("the startup listings", || {
+            listed(&hub.live) == Some(0) && listed(&file) == Some(0)
+        });
+
+        file.event_command(EventCommand::SaveEvent)
+            .expect("save in the manual window");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got = None;
+        while got.is_none() && Instant::now() < deadline {
+            if let Ok(notice) = main_rx.recv_timeout(Duration::from_millis(50))
+                && notice["type"] == "saved_events"
+                && notice["items"]
+                    .as_array()
+                    .is_some_and(|items| items.len() == 1)
+            {
+                got = Some(notice);
+            }
+        }
+        let notice = got.expect("the main page gets the new listing");
+        assert_eq!(notice["dir"], json!(dir.display().to_string()));
+        assert_eq!(listed(&hub.live), Some(1), "retained for a later page");
+        assert_eq!(listed(&file), Some(1));
+        let _ = label;
+        hub.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live engine's `sources` and `status` reach every manual window,
+    /// one open before they change and one opened after, at once: its
+    /// Settings → 資料來源 shows the live connection (docs/STATE.md 3.2).
+    #[test]
+    fn live_source_status_reaches_file_windows() {
+        let live = Arc::new(shell_with(Mode::Normal, None));
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, None);
+        let (early_label, early) = hub.create_manual_shell().expect("manual starts");
+        let (page, rx) = page_channel();
+        early
+            .subscribe_events(&early_label, page)
+            .expect("manual subscribes");
+
+        counted_source(&hub);
+        let has_p1 = |shell: &Shell| source_phases(shell).iter().any(|(id, _)| id == "p1");
+        wait_for("the live sources", || has_p1(&hub.live));
+        let same = |a: &Mutex<Option<Value>>, b: &Mutex<Option<Value>>| *lock(a) == *lock(b);
+        wait_for("the early window to mirror sources and status", || {
+            same(&early.sources_notice, &hub.live.sources_notice)
+                && same(&early.status_notice, &hub.live.status_notice)
+        });
+        assert!(has_p1(&early));
+        let status = lock(&early.status_notice).clone().expect("status");
+        assert_eq!(status["source"], json!("P1 local"), "{status}");
+        // Its page got them too.
+        let mut kinds = Vec::new();
+        while let Ok(notice) = rx.recv_timeout(Duration::from_millis(200)) {
+            kinds.push(notice["type"].as_str().unwrap_or_default().to_owned());
+        }
+        assert!(kinds.iter().any(|k| k == "sources"), "{kinds:?}");
+        assert!(kinds.iter().any(|k| k == "status"), "{kinds:?}");
+
+        // A window opened later starts with them.
+        let (_late_label, late) = hub.create_manual_shell().expect("manual starts");
+        assert!(has_p1(&late), "a new manual window starts with the sources");
+        assert!(lock(&late.status_notice).is_some());
+
+        // A change reaches both.
+        hub.live
+            .send(EngineCommand::Disconnect)
+            .expect("disconnect");
+        wait_for("every window to drop the source", || {
+            [&hub.live, &early, &late].iter().all(|s| !has_p1(s))
+        });
         hub.shutdown_all();
     }
 

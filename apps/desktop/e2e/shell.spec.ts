@@ -1279,6 +1279,7 @@ test("a broken workspace value falls back to defaults, field by field", async ({
         {
           type: "set",
           section: "workspace",
+          base_revision: 0,
           patch: {
             left: "nonsense",
             rows: "nonsense",
@@ -1312,6 +1313,7 @@ test("one broken workspace field does not reset the others", async ({
         {
           type: "set",
           section: "workspace",
+          base_revision: 0,
           patch: {
             left: { tab: "channels", collapsed: false },
             top: "nonsense",

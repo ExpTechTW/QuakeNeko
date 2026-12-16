@@ -84,6 +84,8 @@ function setup(boot: Record<string, unknown> | null = CACHED) {
   const store = new WorkspaceStore(layout ? withLayout(base, layout) : base)
   const gets: ReturnType<typeof deferred<ConfigView>>[] = []
   const sets: Record<string, unknown>[] = []
+  /** The `base_revision` of each save, beside `sets`. */
+  const bases: number[] = []
   const config = {
     get: vi.fn((include?: "workspace"[]) => {
       expect(include).toEqual(["workspace"])
@@ -91,13 +93,15 @@ function setup(boot: Record<string, unknown> | null = CACHED) {
       gets.push(reply)
       return reply.promise
     }),
-    set: vi.fn((section: string, patch: Record<string, unknown>) => {
-      expect(section).toBe("workspace")
-      sets.push(patch)
-      return Promise.resolve(view(9, { workspace: patch }))
-    }),
+    setWorkspace: vi.fn(
+      (patch: Record<string, unknown>, baseRevision: number) => {
+        sets.push(patch)
+        bases.push(baseRevision)
+        return Promise.resolve(view(9, { workspace: patch }))
+      }
+    ),
   }
-  return { storage, mirror, store, config, gets, sets }
+  return { storage, mirror, store, config, gets, sets, bases }
 }
 
 const BANDPASS = (high: number): WaveFilter => ({
@@ -299,10 +303,12 @@ const IMPORTED = layoutSection({
 
 /**
  * A main window whose engine numbers its writes as the store does: each
- * `set{workspace}` gets the next revision, and its reply reaches the mirror
- * before the caller sees it (`configActions`). `importLayout` stands for an
- * import elsewhere: the store's section changes under a new revision that
- * only the next view shows.
+ * `set{workspace}` is a compare-and-set on the stored `workspace` revision
+ * (refused with `stale_revision` when it differs), gets the next revision,
+ * and its reply, the view of its own commit, reaches the mirror before the
+ * caller sees it (`configActions`). `importLayout` stands for an import
+ * elsewhere: the store's section changes under a new revision that only the
+ * next view shows. `stored()` is the store's layout.
  */
 function numberedSetup() {
   const base = setup()
@@ -313,26 +319,34 @@ function numberedSetup() {
       section_revisions: { workspace: revision, general: 1 },
       workspace,
     })
+  const commit = (patch: Record<string, unknown>, baseRevision: number) => {
+    base.sets.push(patch)
+    base.bases.push(baseRevision)
+    if (baseRevision !== revision) {
+      return Promise.reject(
+        new Error(
+          `stale_revision: section "workspace" is at revision ${revision}, not ${baseRevision}; load it again`
+        )
+      )
+    }
+    revision += 1
+    workspace = patch
+    const reply = current()
+    base.mirror.receiveView(reply)
+    return Promise.resolve(reply)
+  }
   base.config.get.mockImplementation((include?: "workspace"[]) => {
     expect(include).toEqual(["workspace"])
     const reply = deferred<ConfigView>()
     base.gets.push(reply)
     return reply.promise
   })
-  base.config.set.mockImplementation(
-    (section: string, patch: Record<string, unknown>) => {
-      expect(section).toBe("workspace")
-      base.sets.push(patch)
-      revision += 1
-      workspace = patch
-      const reply = current()
-      base.mirror.receiveView(reply)
-      return Promise.resolve(reply)
-    }
-  )
+  base.config.setWorkspace.mockImplementation(commit)
   return {
     ...base,
     current,
+    commit,
+    stored: () => workspace,
     importLayout(doc: Record<string, unknown>) {
       revision += 1
       workspace = doc
@@ -461,6 +475,140 @@ describe("the main window loads an imported layout again (docs/STATE.md P20)", (
     expect(sets).toHaveLength(1)
     expect(sets[0]).toMatchObject({ filter: BANDPASS(5) })
     expect(config.get).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it("a second save waits for the first one's reply and is made on its revision", async () => {
+    const t = numberedSetup()
+    const { mirror, store, config, gets, sets, bases, current, notice } = t
+    let release = () => {}
+    // The first save commits at once; its reply comes when released.
+    config.setWorkspace.mockImplementationOnce(
+      (patch: Record<string, unknown>, baseRevision: number) => {
+        const done = t.commit(patch, baseRevision)
+        return new Promise<ConfigView>((resolve, reject) => {
+          release = () => {
+            done.then(resolve, reject)
+          }
+        })
+      }
+    )
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+
+    store.actions.setFilter(BANDPASS(5))
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    expect(bases).toEqual([2])
+    store.actions.setFilter(BANDPASS(6))
+    await vi.advanceTimersByTimeAsync(2 * LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toHaveLength(1)
+    release()
+    await vi.runAllTimersAsync()
+    // Sent after the first reply, from the revision it carried: accepted.
+    expect(bases).toEqual([2, 3])
+    expect(t.stored()).toMatchObject({ filter: BANDPASS(6) })
+    expect(config.get).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it("a save whose reply comes after an import's commit still reloads: the reply is its own commit", async () => {
+    // The engine reads the reply inside the save's write; an import from
+    // another window commits right after it, and the hub then sends every
+    // window the view (crates/qn-engine/src/config.rs, `set`).
+    const t = numberedSetup()
+    const { mirror, store, config, gets, current, notice } = t
+    config.setWorkspace.mockImplementation(
+      (patch: Record<string, unknown>, baseRevision: number) => {
+        const reply = t.commit(patch, baseRevision)
+        t.importLayout(IMPORTED)
+        return reply
+      }
+    )
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+
+    store.actions.setFilter(BANDPASS(5))
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    notice()
+    expect(config.get).toHaveBeenCalledTimes(2)
+    gets[1]?.resolve(current())
+    await vi.runAllTimersAsync()
+    expect(store.getState().filter).toEqual({ kind: "highpass", low_hz: 2 })
+    expect(t.stored()).toEqual(IMPORTED)
+    stop()
+  })
+
+  it("a save on its way when another window imports is refused, and the window loads the import", async () => {
+    const t = numberedSetup()
+    const { mirror, store, config, gets, sets, bases, current, notice } = t
+    config.setWorkspace.mockImplementation(
+      (patch: Record<string, unknown>, baseRevision: number) => {
+        // The import commits first; its notice comes after the reply.
+        t.importLayout(IMPORTED)
+        const importNotice = current()
+        queueMicrotask(() =>
+          mirror.receive({ type: "config", config: importNotice })
+        )
+        return t.commit(patch, baseRevision)
+      }
+    )
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+
+    store.actions.setFilter(BANDPASS(5))
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    await vi.advanceTimersByTimeAsync(0)
+    // Refused: the store keeps the import, and the window loads it.
+    expect(bases).toEqual([2])
+    expect(t.stored()).toEqual(IMPORTED)
+    expect(config.get).toHaveBeenCalledTimes(2)
+    gets[1]?.resolve(current())
+    await vi.runAllTimersAsync()
+    expect(store.getState().filter).toEqual({ kind: "highpass", low_hz: 2 })
+    expect(store.getState().rows).toEqual(IMPORTED.rows)
+    // Loading it saves nothing back; the next change saves on top of it.
+    expect(sets).toHaveLength(1)
+    config.setWorkspace.mockImplementation(t.commit)
+    store.actions.setLeft({ tab: "log" })
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    expect(bases).toEqual([2, 3])
+    expect(t.stored()).toMatchObject({
+      filter: { kind: "highpass", low_hz: 2 },
+      left: { collapsed: true, tab: "log" },
+    })
+    stop()
+  })
+
+  it("a refused save loads the store's layout even when no view says it changed", async () => {
+    // Another writer of the store (another process on the same file) whose
+    // change of the workspace alone sends no notice.
+    const t = numberedSetup()
+    const { mirror, store, config, gets, bases, current, notice } = t
+    config.setWorkspace.mockImplementationOnce(
+      (patch: Record<string, unknown>, baseRevision: number) => {
+        t.importLayout(IMPORTED)
+        return t.commit(patch, baseRevision)
+      }
+    )
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+
+    store.actions.setFilter(BANDPASS(5))
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    expect(bases).toEqual([2])
+    expect(config.get).toHaveBeenCalledTimes(2)
+    gets[1]?.resolve(current())
+    await vi.runAllTimersAsync()
+    expect(store.getState().filter).toEqual({ kind: "highpass", low_hz: 2 })
+    expect(t.stored()).toEqual(IMPORTED)
     stop()
   })
 

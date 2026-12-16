@@ -1,5 +1,6 @@
 import { expect, it } from "vitest"
 
+import { initialSession, MAX_PROBLEMS, reduceNotice } from "@/engine/session.ts"
 import { clockMs, sMinusP, unreadCount } from "./readout.ts"
 
 const picks = [
@@ -32,6 +33,27 @@ it("S−P needs both picks, S after P", () => {
 it("unread count never goes negative", () => {
   expect(unreadCount(5, 2)).toBe(3)
   expect(unreadCount(2, 5)).toBe(0)
+})
+
+it("the unread log count keeps counting past the kept problems", () => {
+  const problem = (state: typeof initialSession, n: number) =>
+    reduceNotice(state, { type: "problem", message: `p${n}` })
+  let state = initialSession
+  for (let n = 1; n <= MAX_PROBLEMS + 50; n += 1) {
+    state = problem(state, n)
+  }
+  // Only the newest messages are kept; the counter has every one.
+  expect(state.problems).toHaveLength(MAX_PROBLEMS)
+  expect(state.problems.at(-1)).toBe(`p${MAX_PROBLEMS + 50}`)
+  expect(state.problemCount).toBe(MAX_PROBLEMS + 50)
+
+  // The log was opened: seen is the counter then. A new problem lights
+  // the dot again, also past the cap.
+  const seen = state.problemCount
+  expect(unreadCount(state.problemCount, seen)).toBe(0)
+  state = problem(state, MAX_PROBLEMS + 51)
+  expect(state.problems).toHaveLength(MAX_PROBLEMS)
+  expect(unreadCount(state.problemCount, seen)).toBe(1)
 })
 
 it("clockMs shows milliseconds in the display zone", () => {

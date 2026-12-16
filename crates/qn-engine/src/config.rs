@@ -2106,9 +2106,18 @@ pub enum ConfigCommand {
         include: Vec<ViewPart>,
     },
     /// Merge `patch` shallowly into one section, then validate.
+    ///
+    /// `base_revision` is the section's `settings.revision` the sender last
+    /// read (0 before the section was stored): when given, a different
+    /// stored revision refuses the command with
+    /// [`ConfigError::StaleRevision`]. `workspace` needs it, so the main
+    /// window's save never lands on a layout an import replaced
+    /// (docs/STATE.md P20).
     Set {
         section: String,
         patch: Map<String, Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_revision: Option<u64>,
     },
     /// Set (a value) or clear (`null`) one override; a missing field is
     /// left as it is.
@@ -2165,6 +2174,14 @@ where
     Option::<T>::deserialize(d).map(Some)
 }
 
+/// The code a refused compare-and-set starts its message with
+/// ([`ConfigError::StaleRevision`]); the page matches it.
+pub const STALE_REVISION: &str = "stale_revision";
+
+/// Sections whose `set` needs `base_revision`: the main window's layout,
+/// which an import from another window may replace (docs/STATE.md P20).
+const CHECKED_SECTIONS: &[&str] = &["workspace"];
+
 /// Why a settings command changed nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -2179,6 +2196,19 @@ pub enum ConfigError {
         section: String,
         writer: &'static str,
     },
+    /// The section changed since the sender read it (`base_revision`).
+    /// The message starts with [`STALE_REVISION`].
+    #[error(
+        "{STALE_REVISION}: section {section:?} is at revision {stored}, not {base}; load it again"
+    )]
+    StaleRevision {
+        section: String,
+        base: u64,
+        stored: u64,
+    },
+    /// `set` on this section needs `base_revision`.
+    #[error("set {0:?} needs base_revision")]
+    BaseRevisionRequired(String),
     #[error("source {0:?} is built in and cannot be removed")]
     BuiltinSource(String),
     #[error("there is no source {0:?}")]
@@ -2233,10 +2263,11 @@ impl ConfigStore {
             ConfigCommand::Get { include } => {
                 Ok(self.view_with(include.contains(&ViewPart::Workspace))?)
             }
-            ConfigCommand::Set { section, patch } => {
-                self.set(&section, patch)?;
-                Ok(self.view()?)
-            }
+            ConfigCommand::Set {
+                section,
+                patch,
+                base_revision,
+            } => self.set(&section, patch, base_revision),
             ConfigCommand::ChannelPrefsSet {
                 nslc,
                 spectro_db,
@@ -2276,16 +2307,26 @@ impl ConfigStore {
         }
     }
 
-    fn set(&self, section: &str, patch: Map<String, Value>) -> Result<(), ConfigError> {
+    /// `set`: the view it returns is read inside its own write, so its
+    /// revisions are this commit's, never a later writer's.
+    fn set(
+        &self,
+        section: &str,
+        patch: Map<String, Value>,
+        base: Option<u64>,
+    ) -> Result<ConfigView, ConfigError> {
+        if base.is_none() && CHECKED_SECTIONS.contains(&section) {
+            return Err(ConfigError::BaseRevisionRequired(section.to_owned()));
+        }
         match section {
-            "general" => self.set_typed::<GeneralSettings>(patch),
-            "time" => self.set_typed::<TimeSettings>(patch),
-            "stations" => self.set_typed::<StationsSettings>(patch),
-            "locate" => self.set_typed::<LocateSettings>(patch),
-            "display" => self.set_typed::<DisplaySettings>(patch),
-            "map" => self.set_typed::<MapSettings>(patch),
-            "keybindings" => self.set_typed::<KeybindingsSettings>(patch),
-            "workspace" => self.set_typed::<WorkspaceDoc>(patch),
+            "general" => self.set_typed::<GeneralSettings>(patch, base),
+            "time" => self.set_typed::<TimeSettings>(patch, base),
+            "stations" => self.set_typed::<StationsSettings>(patch, base),
+            "locate" => self.set_typed::<LocateSettings>(patch, base),
+            "display" => self.set_typed::<DisplaySettings>(patch, base),
+            "map" => self.set_typed::<MapSettings>(patch, base),
+            "keybindings" => self.set_typed::<KeybindingsSettings>(patch, base),
+            "workspace" => self.set_typed::<WorkspaceDoc>(patch, base),
             "sources" | "subscriptions" | "monitor" | "channel_prefs" | "window" | "responses" => {
                 Err(ConfigError::NotSettable {
                     section: section.to_owned(),
@@ -2303,11 +2344,27 @@ impl ConfigStore {
         }
     }
 
-    fn set_typed<T: ConfigSection>(&self, patch: Map<String, Value>) -> Result<(), ConfigError> {
+    fn set_typed<T: ConfigSection>(
+        &self,
+        patch: Map<String, Value>,
+        base: Option<u64>,
+    ) -> Result<ConfigView, ConfigError> {
         self.store.write(|tx| {
-            let mut doc = Stored::<T>::writable(tx)?.document()?;
+            let stored = Stored::<T>::writable(tx)?;
+            let at = stored.revision.unwrap_or(0);
+            if let Some(base) = base
+                && base != at
+            {
+                return Err(ConfigError::StaleRevision {
+                    section: T::NAME.to_owned(),
+                    base,
+                    stored: at,
+                });
+            }
+            let mut doc = stored.document()?;
             doc.extend(patch);
-            write_whole::<T>(tx, doc).map(|_| ())
+            write_whole::<T>(tx, doc)?;
+            Ok(view_in(tx)?)
         })
     }
 
@@ -2510,6 +2567,13 @@ impl ConfigStore {
         })?;
         Ok(self.view()?)
     }
+}
+
+/// The view as write `tx` leaves the store, at the revision it commits as.
+fn view_in(tx: &WriteTx<'_>) -> Result<ConfigView, StoreError> {
+    let mut view = build_view(tx, false)?;
+    view.revision = tx.revision();
+    Ok(view)
 }
 
 fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreError> {

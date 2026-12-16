@@ -316,7 +316,7 @@ it("follows the engine through the hub, and takes the replies of its actions", a
   // The mock sends no notice for the workspace; the reply still counts.
   detach()
   const actions = configActions(engine, mirror)
-  const reply = await actions.set("workspace", { live_span_s: 60 })
+  const reply = await actions.setWorkspace({ live_span_s: 60 }, 0)
   expect(mirror.getState().view.revision).toBe(reply.revision)
   expect(mirror.getState().view.workspace).toBeUndefined()
 
