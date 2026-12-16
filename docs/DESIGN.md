@@ -6,15 +6,21 @@ Audience: anyone implementing or reviewing the desktop UI in `apps/desktop/src`.
 v1 split the app into a Monitor mode and an Analyze mode. That split caused most of the
 problems found in review: work was discarded when leaving Analyze, zoom in Analyze only
 stretched a frozen frame, the helicorder replaced the whole screen, and a pick edit wiped
-the location. v2 has **no modes**. It follows USGS Swarm's model (data chooser,
-helicorder, wave clipboard, map, event), docked into one window, and keeps Swarm's keys
-wherever they do not clash.
+the location. v2 has **no modes inside a window**. It follows USGS Swarm's model (data
+chooser, helicorder, wave clipboard, map, event) and keeps Swarm's keys wherever they do not
+clash.
+
+Today the app runs as two main windows, a live window that monitors and a manual window that
+edits, plus helicorder, analysis and log windows (see *Windows*). The agreed redesign,
+"monitor wall + review desk", and its phases are in `docs/UI_REDESIGN.md`. This file
+describes the app as it is at `76acd55`; each redesign phase updates it.
 
 ## Principles
 
-1. **No modes.** The wave pane is either following now (live) or showing a fixed window.
-   Picking, auto-picking, locating and magnitudes work in either. Navigating never
-   destroys work.
+1. **No modes inside a window.** The wave pane is either following now (live) or showing a
+   fixed window. Navigating never destroys work. Picking, auto-picking, locating and
+   magnitudes happen in a manual window; the live window shows picks and events read-only
+   (an engine rule the redesign keeps).
 2. **One current event, many in the workspace.** The workspace holds every pick and any
    number of events (see *Workspace*). Exactly one event is current (possibly empty);
    the event panel edits it. Adding, opening or loading never discards anything; only
@@ -28,6 +34,10 @@ wherever they do not clash.
    control lives in one place.
 5. **Nothing reorganises itself.** Sections, panes and selections change only when the
    user changes them. No auto-collapsing steps, no view switching after an action.
+   Known breaks today, removed by redesign phases 5 and 7: monitor start/stop switches the
+   left panel to 地圖 and opens or folds the right column (`monitorLayoutPatch`,
+   `src/shell/layout.ts`); the 事件 pane picks its own sub-tab; a manual window switches to
+   檔案 once files load, and unfolds 事件 when the event gets its first pick.
 6. **Dense and quiet.** 12 px text, monospaced numbers, 1 px lines, no shadows except
    modals and menus, colour carries meaning only.
 7. **State is always visible, and only true state.** A long task shows its stage and
@@ -35,177 +45,288 @@ wherever they do not clash.
    not measure. A disabled control says why. Errors are shown where they happen, in
    `--danger`, not only in a tooltip or the Log.
 
+## Windows
+
+Each window is its own webview and React tree; `src/main.tsx` picks the page from
+`window.__QN_WINDOW_PARAMS__.mode`. The commands in `src-tauri/src/commands/windows.rs` open
+them, and a command goes to the engine of the caller's window label (`ShellHub::shell_for`,
+`src-tauri/src/hub.rs`). Settings is a modal inside the live and manual windows, not a window.
+
+| window | label | opened by | engine it talks to |
+|---|---|---|---|
+| live | `main` | app start | the live shell: SeedLink / FDSN streams, auto monitor, catalogue, NTP clock |
+| manual | `manual-N` | `open_manual_window{tab?, t0?, t1?}` | its own shell (`create_manual_shell`, `Mode::Manual`), offline, system clock |
+| helicorder | `helicorder-N` | `open_helicorder_window{nslc?}` | the opening window's shell (`heli_parents`) |
+| analysis | `analysis-N` | `open_analysis_window{nslc, t0?, t1?}` | the opening window's shell |
+| log | `log` | `open_log_window` | none; it follows the live shell's notices |
+
+**Live (`main`)**, the monitor (the redesign's *monitor wall*). Layout below. It starts with
+the default Taiwan BHZ rows on a live 10 min span, the left panel on 地圖 and the right column
+on 定位. It shows the workspace's picks and events, but every edit is off: the P/S tools and
+keys, the pick keys and menu, pick drag, `⌘Z`, `⌘N` and `⌘G` work only in a manual window
+(gated on `mode === "manual"` in `src/wave/WaveStage.tsx`, `src/panes/WavePane.tsx` and
+`src/state/GlobalKeys.tsx`). An opened auto, catalogue or saved event shows read-only in the
+事件 tab; 在手動模式重新分析 opens a manual window on its history (origin − 60 s … + 240 s).
+The auto-monitor control, alerts and per-cycle read heads exist only here. Its layout is the
+store's `workspace` section, its geometry is restored (`src-tauri/src/window_state.rs`), and
+with `general.run_in_background` closing it hides it to the tray.
+
+**Manual (`manual-N`)**, the editor (the future *review desk*, 審閱台). Opened by 手動模式 in the
+top bar, 在手動模式重新分析 (事件 tab and menu), 在手動模式分析此時段… (row menu) and the
+helicorder window; `tab` (`history` | `file`) and `t0`/`t1` preset the history query. Each
+manual window has its own engine, so it shows only what it loads: a history fetch (FDSN
+dataselect for chosen stations and time) or files (MiniSEED, SAC, SEG-Y, TXT, CSV; drag and
+drop works). It mirrors the live shell's `catalog`, `sources` and `status`; settings reach it
+as they reach every window. It starts with no rows and both side panels folded. Picks,
+auto-pick, location (re-run by itself after an edit, `src/event/useAutoLocate.ts`), magnitudes,
+save and export happen here. Its layout is not persisted. Closing it closes its helicorder
+windows and drops its engine.
+
+**Helicorder (`helicorder-N`).** One channel as a helicorder. Toolbar: channel select,
+跟隨選取列, line length (每行, default 15 min), total span (總長, default 12 h), `◀` `▶` (a
+quarter of the span), 現在, wave or spectrogram kind, its own filter; footer: channel, cursor
+time, zone toggle. A click marks a time window (drawn as a band); a double-click, or the
+在手動模式分析 {time} button, opens a manual window on it. Opened from a row label
+double-click, 在連續記錄圖顯示 (row and station menus) and the spectrogram control. It uses the
+opening window's engine and a workspace of its own, seeded from the main window's `heli`
+layout and never persisted (`src/shell/HelicorderWindow.tsx`, `src/wave/HelicorderStage.tsx`).
+
+**Analysis (`analysis-N`).** 進階地動與震度分析 for one channel, opened from the row and
+station menus with the row's time range. It calls `analyze_channel` on the opening window's
+engine (`src-tauri/src/commands/responses.rs`) and shows the report: intensity cards (CWA,
+JMA, LPGM, CSIS, MMI), PGA and PGV series, Fourier and response spectra (Sa, Sv), JMA
+real-time intensity, engineering tabs (LPGM, HVSR, Husid), the instrument-response table with
+the calibration mode (auto or GDMS), a share image and response import. It attaches the
+notice hub and config mirror for theme, language and the responses summary
+(`src/shell/AnalysisWindow.tsx`).
+
+**Log (`log`).** One instance, opened from the top bar's `▤` or the status bar's `⚠ n` (both
+mark the problems seen). It has no engine: it subscribes to the live shell's notices for
+`general` (theme, language) only. Entries come from the Rust log ring (`log_entries`
+snapshot, then `log-entry` events, `src-tauri/src/logging.rs`): level filter with counts,
+search, autoscroll, copy, clear, open the log folder (`src/shell/LogWindow.tsx`).
+
 ## Tokens
 
-CSS variables in `src/index.css` (unchanged from v1). Dark is the default.
+CSS variables in `src/index.css`; dark is the default (`:root, .dark`), light is `.light`.
+The last column is what redesign phase 9 changes (`docs/UI_REDESIGN.md` section 4).
 
-| token | dark | light | use |
-|---|---|---|---|
-| `--background` | `#0a0c0e` | `#f6f7f8` | plot and app background |
-| `--panel` | `#0f1215` | `#edeff1` | bars, panels |
-| `--raised` | `#171b20` | `#e2e5e8` | hover, selected rows, menus |
-| `--border` | `#252b31` | `#c9ced3` | every line, 1 px |
-| `--foreground` | `#d6dde4` | `#1b2025` | primary text |
-| `--muted-foreground` | `#7c8792` | `#5f6973` | labels |
-| `--dim` | `#525c66` | `#8a939c` | ticks, disabled text |
-| `--accent` | `#e5a23a` | `#b4730f` | active state, selection, the one primary action |
-| `--accent-foreground` | `#0a0c0e` | `#ffffff` | text on accent |
-| `--live` | `#3ecf7e` | `#1f9d57` | LED: connected, live, synced |
-| `--danger` | `#f0564a` | `#cf3a2e` | failure, unsaved-and-about-to-be-lost |
-| `--phase-p` | `#ff5b50` | `#d3362b` | P picks |
-| `--phase-s` | `#35c9a1` | `#0f8f6d` | S picks |
-| `--trace` | `#cfe2f3` | `#1b2a38` | waveform ink |
+| token | dark | light | use | phase 9 target |
+|---|---|---|---|---|
+| `--background` | `#0a0c0e` | `#f6f7f8` | plot and app background | — |
+| `--panel` | `#0f1215` | `#edeff1` | bars, panels, `--card` | — |
+| `--raised` | `#171b20` | `#e2e5e8` | hover, selected rows, menus, `--popover`, `--muted` | — |
+| `--border` | `#252b31` | `#c9ced3` | every line, 1 px | — |
+| `--input` | `var(--border)` | `var(--border)` | input borders | dark `#5a646e`, light `#7f8891` (≥ 3:1) |
+| `--foreground` | `#d6dde4` | `#1b2025` | primary text | — |
+| `--muted-foreground` | `#7c8792` | `#5f6973` | labels | light `#56606a` |
+| `--dim` | `#525c66` | `#8a939c` | ticks, disabled text | value kept; never readable text (2.7:1) |
+| `--accent` | `#e5a23a` | `#b4730f` | active state, selection, the one primary action; `--primary`, `--ring` | light `#8a5806` |
+| `--accent-foreground` | `#0a0c0e` | `#ffffff` | text on accent | — |
+| `--live` | `#3ecf7e` | `#1f9d57` | LED: connected, live, synced | light `#157a45` |
+| `--ok` | `var(--live)` | `var(--live)` | status: fine | one of three status levels, always with ✓ |
+| `--warn` | `#e3c64a` | `#9a7a00` | status: degraded (monitor `no_data`), inline warnings | three levels, always with ⚠ |
+| `--danger` | `#f0564a` | `#cf3a2e` | failure, unsaved-and-about-to-be-lost; `--destructive` | light `#b42318`; always with ✕ |
+| `--phase-p` | `#38bdf8` | `#0284c7` | P picks | — (stays blue) |
+| `--phase-s` | `#ff5b50` | `#d3362b` | S picks | purple: dark `#c084fc`, light `#7c3aed` |
+| `--phase-p-pred` | `#fbbf24` | `#b45309` | theoretical P (dashed) | the `--phase-p` hue, dashed, 60% opacity |
+| `--phase-s-pred` | `#c084fc` | `#7c3aed` | theoretical S (dashed) | the `--phase-s` hue, dashed, 60% opacity |
+| `--trace` | `#cfe2f3` | `#1b2a38` | waveform ink | — |
 
-Type: UI `-apple-system, "PingFang TC", "Noto Sans TC", sans-serif` 12 px; numbers, times
-and codes `ui-monospace, "SF Mono", Menlo, monospace` with tabular figures. Radius 3 px.
-Sizes: top bar 36 px, pane toolbars 30 px, status bar 22 px, controls 22 px tall, list
-rows 24 px, left panel 248 px, event panel 320 px. Motion 120 ms, none under
-`prefers-reduced-motion`.
+The shadcn names are aliases: `--card` panel; `--popover`, `--secondary`, `--muted` raised;
+`--primary`, `--ring` accent; `--destructive` danger; `--input` border; `--chart-1`…`--chart-5`
+trace, accent, phase-s, phase-p, dim; `--sidebar-*` panel, accent, raised, border. Radius
+`--radius` 3 px (Tailwind `radius-sm` 2 px, `radius-md` and up 3 px). A pressed button
+(`[data-slot="button"][aria-pressed="true"]`) is raised with accent text and a 1 px accent
+underline. Under `prefers-reduced-motion` every animation and transition is cut to 0.01 ms.
+`qn-indet` is the moving segment of a progress line whose total is unknown.
+
+Type: UI `-apple-system, "PingFang TC", "Noto Sans TC", sans-serif` at 12 px (line height
+1.35); numbers, times and codes `ui-monospace, "SF Mono", Menlo, monospace` with tabular
+figures. The components also use 11, 10 and 9 px literals (`text-[11px]` and so on). Sizes:
+top bar 36 px, side tab bars and the wave toolbar 30 px, status bar 22 px, every button 22 px
+(`src/components/ui/button.tsx`), list rows 24 px, left panel 320 px (240–680), right column
+340 px (280–720), folded rail 28 px, wave label column 112 px, wave rows at least 48 px.
+Motion 120 ms. The density modes that replace these fixed sizes are in `docs/UI_REDESIGN.md`
+section 5.
+
+### Phase colours
+
+In code today (`src/index.css`; `phaseColor`, `arrivalColor` and `markColor` in
+`src/wave/marks.ts`): **P blue** (`--phase-p`), **S red** (`--phase-s`), theoretical P amber
+dashed, theoretical S purple dashed, unassociated picks grey dashed (`--muted-foreground`).
+This file used to list P red (`#ff5b50`) and S green (`#35c9a1`); the code never did that (its
+S is that red). S red is nearly `--danger` (luminance ratio 1.12 in dark), and amber
+theoretical P collides with the accent and `--warn`.
+
+Decided target (2026-12-16, phase 9): P stays blue, S becomes purple (`#c084fc` dark,
+`#7c3aed` light), red means errors and danger only, and a theoretical arrival is a dashed line
+in its phase's hue, so the line style, not the hue, says "theoretical".
+
+### Colours outside the tokens
+
+- Channel health, the 2 px bar left of each wave label: `CHANNEL_STATUS_META` in
+  `src/wave/rows.ts`, the same hex in both themes, meaning only in the tooltip: `ready`
+  `#22c55e`, `anomaly` `#ef4444`, `incomplete_data` `#eab308`, `missing_channels` `#f97316`,
+  `missing_response` `#38bdf8`, `low_sample_rate` `#a855f7`, `no_location` `#d946ef`,
+  `no_data` `#6b7280`. Phase 9 maps them to `--ok` / `--warn` / `--danger` plus a text reason.
+- The map overlays (`OVERLAY_COLORS` in `src/map/style.ts`) copy the tokens as hex and add
+  their own: magnitude stations green, anomalies red, P/S travel-time circles, catalogue
+  circles `#e4572e`.
+- The live window's `即時` badge uses Tailwind `sky-*`; the source LED pulses in `--accent`
+  while connecting or reconnecting.
 
 ## Layout
 
+The live and manual windows share one frame (`src/App.tsx`): top bar, three columns (left
+panel, wave pane, right column), status bar. Below 900 × 440 px the window shows only the
+wave rows, without bars, columns or wave toolbar (`src/shell/layout.ts`).
+
+Live window, as in the `main-live20` screenshot:
+
 ```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ QuakeNeko │ ● EarthScope 已連線 ▾ │        │ ⌕ 跳到時間 (⌘G) │ ⌨ │ ⚙          │ top bar
-├──────────────┬──────────────────────────────────────────────┬────────────────┤
-│ 頻道 事件 紀錄²│ [連續記錄圖|地圖] pane toolbar            ⌃  │ 事件  ● 未儲存 ⋯│
-│ ┌search────┐ │                                              │ 目錄參考 M4.6… │
-│ ▾ TW  8 站   │   helicorder  or  map           (top pane)   │ ▾ 1 挑選  14   │
-│  ▸ KMNB 金門 │                                              │   table        │
-│  ▾ NACB 南澳 ├══════════════ splitter ══════════════════════┤   [自動挑選]    │
-│    BH ZNE   │ ◀ ▶ − 2 分鐘 + ⟲ │● 即時│ W S G O │濾波│ P S │ │ ▾ 2 定位       │
-│    HH ZNE   │ job bar (only while a job runs)              │   model, terms │
-│              │ wave rows                     (wave pane)    │   [定位]        │
-│              │                                              │ ▾ 3 規模       │
-├──────────────┴──────────────────────────────────────────────┴────────────────┤
-│ 03:43:28.120 NACB BHZ 1,234 · S−P 4.1 s ≈ 33 km │ M4.6 23.95N 121.60E 14.6 km B │ ⚠2 42/s 1.2 s 本地 UTC ●│
-└──────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ QuakeNeko • 0.1 [自動]  ● EarthScope 已連線 ▾  ● 自動監測 運作中 ▾  [手動模式]                        ▤  ⚙ │ top bar 36
+├──────────────────┬──────────────────────────────────────────────────────────────┬──────────────────────────┤
+│ 頻道│地圖      ‹ │ ◀ ▶ − 10 分鐘 + ⟲ │● 即時│W S G O 全部│不濾波▾│挑選▾│排序▾   │ 定位│事件              › │ tab bars 30
+│ ⌕ 搜尋 通道(8)▾  │ − 自動 + │ 通道 (8)▾                         (toolbar wraps) │ 自動            ● 運作中 │ toolbar 30+
+│ ▾ TW 10 站       ├──────────────────────────────────────────────────────────────┤ ● ML 3.4 03:43 更新中 r3 │
+│  ▾ NACB Nanao  ● │ ▌NACB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~      │   花蓮縣秀林鄉 12 km B   │
+│    BH  Z N E     │ ▌20 Hz ±9k│                                                  │ ● ML 4.1 02:43 定案      │
+│  ▸ SSLB Shuili ● │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~      │   台東縣海端鄉 22 km A   │
+│  …               │ ▌20 Hz ±7k│                                                  │   ML 3.4 02:13 撤銷      │
+│ ▾ IU 1 站        │  …        │                                                  │                          │
+│                  │           │ 00:50     01:10     01:30     01:50     02:10    │ › 目錄 USGS          5 ⟳ │
+│                  │                                                              │ › 已儲存 …/events    3 ⟳ │
+├──────────────────┴──────────────────────────────────────────────────────────────┴──────────────────────────┤
+│ 03:43:26.655 NACB BHZ −1.90e+3 counts S−P 4.6 s≈38 km │ ML 3.4 …       ⚠2 42 封包/秒 延遲 1.2 s 本地 UTC ● │ status bar 22
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- The **left panel** and **event panel** collapse independently (chevron in their header;
-  a collapsed panel is a 28 px strip with its icon). The **top pane** collapses with `⌃`
-  in its toolbar; the splitter between top and wave pane is draggable (default: top 40%),
-  and a double-click on the splitter toggles the top pane. All persisted.
-- The **active pane** (wave or top) is the one last clicked or hovered with the pointer;
-  pane-scoped keys go to it. Its toolbar's left edge shows a 2 px accent bar.
+Manual window with a loaded file and a located event, as in `manual-picks`:
+
+```
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ QuakeNeko • 0.1 [手動]  歷史│檔案  [加入檔案] [取代波形] 已載入 1 檔 · 8 頻道          ⌕ 跳到時間 ⌘G  ▤  ⚙ │ top bar
+├──────────────────┬──────────────────────────────────────────────────────────────┬──────────────────────────┤
+│ 頻道│地圖      ‹ │ ◀ ▶ − 2 分鐘 + ⟲│完整波形│W S G O 已選 1│不濾波▾│P S│自動挑選│ 定位│事件 ●            › │
+│ 標準 地形 街道   │ 挑選▾│排序▾│− 自動 +│通道 (8)▾           │P │S ¦理論P ¦理論S │ 未儲存 ●               ⋯ │
+│ 全部測站 事件    ├──────────────────────────────────────────────────────────────┤ ML 3.3 [B (AB)] ◎ ⧉ 分享 │
+│ ☑定位圓 ☑測站代碼│ ▌KMNB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~P▲~~~~~~~~~      │ 03:43:20.000 UTC+8       │
+│                  │ ▌20 Hz ±5k│                                                  │ 深度 12 km RMS 0.18 8P/7S│
+│   TATO ●         │ ▌NACB BHZ │~~~~~~~~~~~~~~~~~P▼~S~~~~~~~~~~~~~~~~~~~~~~~      │ ▌挑選已變更，結果可能過時│
+│     NACB ●       │ ▌20 Hz ±6k│                 ¦ ¦                              │   將自動重新定位…        │
+│   SSLB ● ★#1     │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~~~P~~~~S2~~~~~~~~~~~~~~~~~~~      │ 概覽│挑選 15│到時 15     │
+│      ● YULB      │  …        │                                                  │ 規模 ML 3.30 ±0.20 6 站  │
+│   (圖例)         │           │ 03:42:55    03:43:25    03:43:55    03:44:25     │ 震源機制·波形擬合·詳細   │
+├──────────────────┴──────────────────────────────────────────────────────────────┴──────────────────────────┤
+│ 03:43:26.655 NACB BHZ −1.90e+3 counts S−P 4.6 s≈38 km │ ML 3.3 …           已載入 1 檔 · 8 頻道 本地 UTC ● │ status bar
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- The **left panel** (default 320 px, 240–680) and the **right column** (default 340 px,
+  280–720) resize by dragging their inner edge (a double-click resets) and fold to a 28 px
+  icon rail with their chevron. Widths are not persisted; tabs and folds are, in the live
+  window only.
+- Keys go to the active pane (`activePane`); in these windows that is always the wave pane.
 
 ### Top bar
 
-Wordmark; the **source control**: LED, source name and state text (`已連線`, `重新連線中…`,
-`錯誤：<detail>` in `--danger`), click opens a menu with Connect/Disconnect and the link
-detail. Then the **time field** (`⌘G`): type `2026-11-10 03:43`, `03:43:20`, `-10m`, or
-`now`, Enter jumps the wave pane there (zone = display zone). Then the **monitor
-control** (see *Auto monitor*). Then `⌨` (shortcut sheet,
-also `?`) and `⚙` (Settings, also `⌘,`). No Monitor/Analyze, no view switch.
+36 px. **Live:** logo, wordmark and version; the window badge (`即時` while the monitor is
+stopped, `自動` while it runs, `手動` in a manual window); `重啟更新 {version}` once an update is
+staged; the **source control** (LED, source name, state text, `--danger` on error; a click
+opens connect / disconnect, the sources and their detail); the **monitor control** (see *Auto
+monitor*); `手動模式`, a solid accent button that opens a new manual window. At the right, `▤`
+(the log window; a `--danger` dot while problems are unread) and `⚙` (Settings, `⌘,`). There
+is no time field: `⌘G` does nothing in the live window.
 
-### Left panel: 頻道 · 事件 · 紀錄
+**Manual:** logo, wordmark, version, badge `手動`, then a `歷史 │ 檔案` switch (it turns to 檔案
+by itself once files load):
+- 歷史: the history query: a time range picker (native date and time fields, ±1 min / ±10 min
+  / ±1 h nudges), `測站 · n 站` (station picker, as a list or a map), `撈取歷史`, then the loaded
+  summary or a report chip; errors inline.
+- 檔案: `匯入波形`; once loaded, `加入檔案`, `取代波形` and `已載入 n 檔 · m 頻道`.
 
-- **頻道 (Channels).** Search field (matches `NET.STA`, station name, channel code). Tree:
-  network (code, station count) → station row (mono code, muted name, a filled accent dot
-  when any of its channels is a wave row) → one line per instrument: location+band label
-  (`00 BH`, `HH`) followed by one toggle chip per component (`Z` `N` `E` `1` `2`), each
-  chip's tooltip the full NSLC. A chip toggles that channel as a wave row. Station row:
-  double-click adds the vertical channels (`Z`) of its first instrument; right-click
-  menu: 加入垂直分量, 加入三分量, 全部移除, 在連續記錄圖顯示, 在地圖上顯示. Rows 24 px.
-- **事件 (Events).** *自動* (the auto monitor's events, see *Auto monitor*), then two
-  sections, each with a header line:
-  - *目錄* — the catalogue (as v1: magnitude badge, local time, depth, place), Refresh in
-    the header, fetched-at time, failure text with Retry. The loaded event's catalogue
-    row is marked with the accent bar. Click a row → `load_catalog_event`, which adds it to
-    the workspace as the current event (or selects it when it is already there).
-  - *已儲存* — `saved_events` items: name, time, magnitude, pick count. Click → `open_event`
-    (added to the workspace as the current event, or selected when already open). Header shows the event folder path (muted, truncated, tooltip).
-- **紀錄 (Log).** Engine problems, newest first. The tab shows an unread count badge
-  (`--danger`) until the tab is opened.
+At the right, `跳到時間 ⌘G` (a popover with date and time fields, start / middle / end of the
+loaded range, snapped to its bounds), `▤`, `⚙`.
 
-### Top pane: 連續記錄圖 | 地圖
+### Left panel: 頻道 · 地圖
 
-A segmented control at the toolbar's left picks the tab; the rest of the toolbar belongs
-to that tab.
-
-**Helicorder.** Toolbar: channel select (`NET.STA LOC CHA`), `跟隨選取列` checkbox (when on,
-the channel follows the first selected wave row), line length (5/10/15/30/60 min, default
-15), total span (2/6/12/24/48 h, default 12), `◀` `▶` (scroll back/forward by a quarter of
-the span, sending `end`), `現在` (back to `end: null`, shown only when not following now),
-filter (same choices as the wave pane, independent). Plot:
-- **Click** a line at time `t` → the wave pane jumps to a fixed window of its current span
-  with `t` at 25% from the left edge (pushed to history). The top pane stays.
-- **Drag** along the lines moves that window continuously (Swarm's inset drag).
-- The wave pane's current window is drawn on the helicorder as a translucent accent band
-  (across line breaks), so it is always clear what the wave pane shows.
-- Current event: the reference time and the origin time are drawn as short accent ticks.
-- Hover shows the time in the status bar readout.
-- Keys when active: `←` `→` scroll back/forward a quarter span, `End` back to now.
-- Wheel does nothing in the helicorder (v1 review: wheel motion was hard to control).
-
-**Map.** Toolbar: base (標準 地形 街道, one segmented control), `全部測站` (fit), `事件`
-(fit to origin or reference; disabled with reason when there is none), toggles
-`目錄地震`, `測站代碼`. Map:
-- Station dots: filled accent when the station has a wave row, otherwise muted outline.
-  **Click** toggles the station's vertical channel(s) as wave rows. Right-click: the same
-  menu as the station row in the Channels tab. Hover tooltip: code, name, channels.
-- Catalogue circles (radius by magnitude, as v1). **Click** → same as clicking the row
-  in 目錄. The loaded one has an accent ring.
-- Current origin: accent star with an ERH circle; reference hypocentre: hollow circle.
-  When an origin first appears, or a catalogue event is loaded, the map fits it once.
+- **頻道.** Search (matches `NET.STA`, station name, channel code) and the channel preset menu
+  `通道 (n) ▾`. Tree: network (code, station count) → station row (mono code, muted name, an
+  accent dot when one of its channels is a wave row) → one line per instrument: location and
+  band (`00 BH`, `HH`), then one chip per component (`Z` `N` `E` `1` `2`, tooltip the full
+  NSLC) that toggles that channel as a wave row. Station right-click: 加入垂直分量, 加入三分量,
+  從波形列移除, 在連續記錄圖顯示, 在地圖上顯示, 進階地動與震度分析, plus 取消訂閱此測站 (live) or
+  從工作區移除此測站 (manual). Rows 24 px.
+- **地圖.** Toolbar: base (標準 地形 街道), 全部測站 and 事件 (fit), toggles 定位圓, 目錄地震 (live
+  only), 測站代碼; a 圖例 legend. Station dots: green when used for the magnitude, accent when
+  used to locate (with no event: when shown as a wave row), grey otherwise, a red ring for an
+  anomaly; a click toggles the station's vertical channels, a right-click opens the station
+  menu. Also drawn: catalogue circles sized by magnitude, automatic events of the last 24 h,
+  workspace events (`#n`, the current one in accent), the origin star with its ERH circle, the
+  reference hypocentre and the P/S travel-time circles (定位圓). A new origin is fitted once.
 
 ### Wave pane (the clipboard)
 
-**Toolbar, left to right:**
+**Toolbar** (30 px; it wraps to a second line when narrow), left to right:
 
 | group | controls |
 |---|---|
-| time | `◀` `▶` (pan 20%), `−` span select `+` (presets 10 s, 30 s, 1, 2, 5, 10, 30 min, 1, 2, 6 h; `−`/`+` step ×2), `⟲` back (disabled when history is empty) |
-| live | `● 即時` when following now (LED `--live`); otherwise a button `回到即時` (`End`) |
-| view | segmented `W` `S` `G` `O` = wave, spectra, spectrogram, particle motion, for the **selected rows**; shows the common kind of the selection, mixed = none pressed. Disabled with reason `先點選波形列` when nothing is selected |
-| filter | menu with check marks: 不濾波, 高通 1 Hz, 高通 2 Hz, 帶通 1–10 Hz, 帶通 2–8 Hz, 帶通 0.5–5 Hz, 低通 5 Hz, 自訂… (low/high Hz inputs). The button label shows the active filter (`帶通 1–10 Hz`). `F` toggles between none and the last non-none filter |
-| pick | `P` `S` buttons: arm a **one-shot** placement (next click on a row places that phase there, then the tool returns to normal). Armed state: pressed button, crosshair cursor with the phase letter, `Esc` disarms |
-| sort | menu: 測站代碼, 震央距離 (needs an origin or reference; disabled with reason), P 到時 |
+| time | `◀` `▶` (pan 20%), `−` span select `+` (presets 10 s, 30 s, 1, 2, 5, 10, 30 min, 1, 2, 6 h; `−`/`+` step ×2), `⟲` back (disabled with a reason when history is empty) |
+| live / fit | live window: `● 即時` while following now, otherwise `回到即時` (`End`); manual window: `完整波形` (zoom to the loaded history or files) |
+| view | segmented `W` `S` `G` `O` = wave, spectra, spectrogram, particle motion for the selected rows, or all rows when none is selected; a scope button `全部` / `已選 n`; mixed = none pressed |
+| filter | menu: 不濾波, 高通 1 Hz, 高通 2 Hz, 帶通 1–10 Hz, 帶通 2–8 Hz, 帶通 0.5–5 Hz, 低通 5 Hz, 自訂… (corners, order, zero phase). The label shows the active filter; `F` toggles between none and the last filter. With spectrogram rows, the dB and palette control follows |
+| pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); `自動挑選`, auto-pick over the current rows and window, solid accent when it is the suggested next step |
+| display | `挑選 ▾` (show the current event's picks or all), `排序 ▾` (測站代碼, 震央距離 (needs an origin), P 到時) |
+| rows | row height `−` `自動` or `n px` `+` (48–360 px, step 16, presets; `display.row_height_px`), channel preset menu `通道 (n) ▾` |
+| legend | `P` `S` `理論 P` `理論 S` in their colours, when picks are shown |
 
-**Rows.** 112 px label column: station in mono and channel dim on line one; on hover or
-selection a second line `rate Hz · ±scale`. Hover also shows a `✕` (remove row) at the
-label's right. Selected rows: 2 px accent bar on the left edge and `--raised` label
-background. Rows share the height; below 48 px per row the pane scrolls vertically
-(rows keep 48 px) and the wheel scrolls rows.
+**Rows.** A 112 px label column: the channel health bar, station (mono; `--danger` on a failure
+or QC issue), channel (`--dim`), a `QC` badge, a spinner while a job reads the row; second line
+`rate Hz · ±scale`, plus a custom spectrogram window and the coverage caption (`載入中`,
+`無資料`, `失敗`). Selected rows: 2 px accent bar and a raised label. Rows share the pane height,
+at least 48 px each (then the pane scrolls), unless a fixed row height is set. Dragging a
+label's bottom edge resizes the rows (a double-click resets), dragging a label reorders it, and
+a double-click on a label opens a helicorder window for that channel.
 
 **Mouse on the plot:**
 
 | input | action |
 |---|---|
-| hover | crosshair line across **all** rows at the pointer time (synced cursor); readout in the status bar: time, row, value with unit (`counts`), or `Hz dB` on spectrograms, `x y` on spectra/particle rows. The pick marker within 8 px is highlighted (thicker line, filled label): that is the pick the pick keys act on |
-| click (no drag) | selects that row (`⌘` toggles, `⇧` extends a range). With `P`/`S` armed: places the pick there instead |
-| left-drag on empty plot | **box zoom** (Swarm): a translucent band follows; release zooms to it if ≥ 0.5 s and ≥ 4 px; `Esc` cancels. Pushes history |
-| left-drag starting on a pick marker (≤ 8 px) | moves that pick (live preview, `ew-resize` cursor on hover), release sends `move_pick` |
-| `⌥`-drag or middle-drag | pans time freely |
-| horizontal wheel / trackpad swipe | pans time (no zoom from any wheel) |
-| vertical wheel | scrolls rows when they overflow, else nothing |
-| right-click on a row | row menu: 檢視 ▸ (W S G O, radio), 在此標 P, 在此標 S, 上移, 下移, 在連續記錄圖顯示, 在地圖上顯示, 移除此列. Right-click on a pick marker: P/S label, 極性 ▸ 上 下 不明, 權重 ▸ 0–4, 刪除挑選 |
-| double-click on a label | shows that channel in the helicorder (switches the top pane to 連續記錄圖, expands it if collapsed) |
+| hover | crosshair across **all** rows at the pointer time; readout in the status bar; the pick marker within 8 px is highlighted (the one the pick keys act on) |
+| click (no drag) | selects that row (`⌘` toggles, `⇧` extends); on a pick marker selects the pick; with `P`/`S` armed (manual) places the pick instead |
+| left-drag on empty plot | **box zoom**: a translucent band; release zooms to it if ≥ 0.5 s and ≥ 4 px; `Esc` cancels. Pushes history |
+| left-drag on a pick marker (manual, ≤ 8 px) | moves the pick (live preview), release sends `move_pick` |
+| `⌥`-drag or middle-drag | pans time |
+| horizontal wheel, `⇧`+wheel, trackpad swipe | pans time |
+| `⌘`/Ctrl+wheel, trackpad pinch | zooms around the pointer |
+| vertical wheel | scrolls rows |
+| right-click on a row | 頻道詳情…, 通道設定…, 檢視 ▸ (W S G O), 套用此檢視至全部通道, 在此標 P / 在此標 S (manual) or 在手動模式分析此時段… (live), 上移, 下移, 進階地動與震度分析（新視窗）, 在連續記錄圖顯示, 在地圖上顯示, 移除此列 |
+| right-click on a pick marker (manual) | 相 ▸ P / S, 極性 ▸, 權重 ▸, 加入目前事件, 移出事件, 切換到事件 #n, 刪除挑選 |
 
-Time actions (pan, zoom, box zoom, back, go to, helicorder click) apply to the whole pane:
-all rows share one time axis. A fixed window may end past now only while it is being
-dragged; release clamps it so it never ends in the future. Spectra and particle-motion
-rows have no time axis: drag, box zoom and pick placement do nothing on them (the
-pointer shows `not-allowed` while `P`/`S` is armed over them).
+Time actions (pan, zoom, box zoom, back, go to) apply to the whole pane: all rows share one
+time axis. A fixed window may end past now only while it is being dragged; release clamps it
+so it never ends in the future. Spectra and particle-motion rows have no time axis: drag, box
+zoom and pick placement do nothing on them.
 
-**Live.** Live follows now with the chosen span. Any time navigation to the past (pan,
-box zoom, back, go to, helicorder click, catalogue load, pick-table click) switches to a
-fixed window and the live control becomes `回到即時`. Placing a pick while live first
-freezes the window at what is on screen (so the pick does not scroll away). Nothing else
-leaves live.
+**Live.** The live window follows now with the chosen span. Any navigation to the past (pan,
+box zoom, back, opening an event, a pick-table click) switches to a fixed window and the live
+control becomes `回到即時`. Nothing else leaves live.
 
 **History.** Every window change made by navigation pushes the previous window (max 50).
 `⟲` / `Backspace` pops it. `回到即時` also pushes, so Backspace returns to the fixed window.
 
-**Picks on rows.** P/S lines with a label box at the top (`P▲`, `S`, weight as a suffix
-when > 0, e.g. `P▲2`). Picks belong to a station: they show on every row of that
-station; on the channel the pick was made on the label is filled, on the other
-components it is outlined. Theoretical arrivals from the origin are dashed; when
-`origin_stale` they are drawn at 40% opacity.
+**Picks on rows.** P/S lines with a label box at the top (`P▲`, `S`, a weight above 0 as a
+suffix, e.g. `P▲2`). Picks belong to a station: they show on every row of that station, the
+label filled on the channel the pick was made on and outlined on the others. Theoretical
+arrivals from the origin are dashed (current event only); when `origin_stale` they are drawn
+at 40% opacity. See *Workspace* for other events' and unassociated picks.
 
-**Job bar.** 24 px: spinner, stage, count, Cancel, and a 2 px progress line that shows
-the engine's real fraction (a moving segment only when the total is unknown). The final
-message stays in the event panel; the bar itself collapses after 3 s.
+**Job bar.** 24 px: spinner, stage, count, Cancel, and a 2 px progress line that shows the
+engine's real fraction (a moving segment only when the total is unknown). The final message
+stays in the event panel; the bar itself collapses after 3 s. When the workspace has several
+located events, a strip of them follows under the toolbar.
 
 **Read heads (true scan).** While a job runs, the plot shows what the engine is really
 reading, never a decorative sweep. The engine reports one entry per station in
@@ -224,56 +345,63 @@ position (association, location, magnitudes: `qn-magnitude` measures every stati
 one call) show no heads; loading shows its truth through the coverage hatching. Nothing
 moves that the engine did not report: a head slides 120 ms to a new notice's position
 in a fixed window, never while live or while the view pans or zooms, and not at all
-under `prefers-reduced-motion`.
+under `prefers-reduced-motion`. In the live window each auto-monitor cycle draws the same
+heads from the engine's `monitor_scan` notice, without row spinners; the timed sweep that
+used to follow a cycle was removed in `6a0b6e2`.
 
-### Event panel (right)
+### Right column: 定位 · 事件
 
-Header: `事件` + state chip: `空白` (no picks), `未儲存 ●` (`dirty`, dot in `--accent`), or
-`已儲存` with the file name; `⋯` menu: 新事件 `⌘N`, 儲存 `⌘S`, 匯出 ▸ HYPO71 / QuakeML /
-JSON, 開啟已儲存… (switches the left panel to 事件). Under it, when `reference` is set, a
-muted block: `目錄參考 M4.6 · 03:43:24 · 13 km SSE of Hualien · 深 14 km`.
+Tab bar (30 px): `定位` (with the count of unread automatic events while it is not shown),
+`事件` (in a manual window, or in the live window once an event is open; an accent dot while
+unsaved), `退出事件` when the event came from a source or replaced the rows (live: back to
+live; manual: a new empty event), and the fold chevron.
 
-Three numbered sections, **always present**, each with a header the user can fold
-(persisted). They never open or close by themselves. At most one button in the panel is
-solid accent: the suggested next action (Auto-pick when there are no picks; Locate when
-the prerequisites hold and there is no origin or it is stale; Compute magnitude when
-there is an origin and no magnitudes or they are stale).
+**定位** (`src/shell/EventsTab.tsx`):
+- live window: *自動*, the monitor's events, newest first: magnitude badge, time, place, depth,
+  quality, picks, status chip (`更新中 r3`, `定案`, `撤銷`), an unread dot, share and delete
+  buttons; the monitor state and an open-folder button in the header; empty: a hint and 開始.
+  A click opens the event (read-only).
+- manual window: *本次偵測*, the located events of the loaded data.
+- then two folded sections at the bottom: *目錄* (catalogue source, refresh, fetched-at,
+  failure with Retry; a click loads the event) and *已儲存* (event folder path, open folder,
+  refresh; a click opens the event).
 
-1. **挑選** (header shows `14 筆 · 8 站`). Table: 站 (code + component letter it was made
-   on), 相, 時間 (display zone, ms), 極性, 權重, 殘差 (after location). Click a row → the
-   wave pane centres that pick in a fixed window (keeping the span), selects its row and
-   highlights the marker. Polarity and weight cells are small controls (click cycles
-   polarity ▲ ▼ ?, weight 0–4). Hover shows `✕`. Undo `⟲` and redo `⟳` buttons in the
-   section header. Below the table: method select (PhaseNet / STA/LTA, persisted) and
-   `自動挑選` which sends `auto_pick` with the **current wave rows and window**; its
-   tooltip says so. Empty state: `在波形上把游標移到到時處按 P 或 S，或用自動挑選。`
-2. **定位.** Velocity model select (persisted), station terms checkbox (shown for models
-   that have terms), 3-D table status line with its build button inline (3-D model
-   only), `定位`. Disabled reason on a muted line under the button. Result grid (origin
-   time, lat/lon, depth, RMS, ERH, ERZ, GAP, DMIN, phases, stations, quality, model), the
-   arrivals table (station, phase, distance, azimuth, residual, weight; all times in the
-   display zone). When `origin_stale`: a banner `挑選已變更，結果可能過時` with `重新定位`.
-   `unreliable`: `--danger` warning line.
-3. **規模.** `計算規模`, results (type, value, ±, stations). `magnitudes_stale` banner.
-
-The engine's `message` for the last action stays under the section it concerns until the
-next action (not only 3 s).
+**事件** (`src/panes/EventPane.tsx`):
+- Header: state chip (`空白`, `未儲存 ●`, `已儲存` with the file name), a `‹ #n ›` switcher when
+  the workspace has several events, and `⋯`: 新事件, 計算規模, 移除事件（挑選改為未關聯）,
+  移除事件與挑選, 清空工作區 (manual); 在手動模式重新分析 (live); 儲存, 匯出 ▸ HYPO71 / QuakeML /
+  JSON, 分享定位圖片…, 開啟已儲存… (both).
+- The origin card once located (magnitude, quality, time, lat/lon, depth, RMS, phases; map,
+  copy, share). After a pick edit in the manual window it shows `挑選已變更，結果可能過時` with
+  `將自動重新定位…`, and `定位中…` while the relocation runs; before the first location, the
+  locate prerequisite. The live window shows a `在手動模式重新分析` button instead.
+- The engine's last message, then sub-tabs 概覽 · 挑選 n · 到時 n · 清單 (清單 only in a manual
+  window with more than one event or unassociated picks). The pane picks the sub-tab itself:
+  概覽 once located, 挑選 before. 概覽 holds the magnitude table, focal mechanism, waveform fit
+  and location details.
+- In the live window with no event open, 事件 shows `自動監測模式` and a `手動模式` button.
 
 ### Status bar
 
-Left: the cursor readout (time in display zone with ms, row, value), then `S−P x s ≈ y km`
-when the hovered row's station has both picks (Vp 6.0, Vp/Vs 1.73), then the event
-summary (ML/Mw, lat/lon, depth, quality; `—` when none). Right: problems badge (`⚠ n`,
-click opens 紀錄), packets/s, median latency, local clock (hidden when zone is UTC), UTC
-clock, NTP LED.
+22 px, mono 11 px. Left: the cursor readout (time in the display zone with ms, NSLC, value in
+`counts`, or `Hz dB` on spectrograms and `x y` on spectra or particle rows), then `S−P x s ≈
+y km` when the hovered row's station has both picks (Vp 6.0, Vp/Vs 1.73), then the event
+summary (`ML 3.3 · 23.85N 121.60E 12.0 km · B`; `—` when none). Right: `⚠ n` in `--danger`
+(opens the log window), then in the live window `n 封包/秒` and `延遲 t`, in a manual window
+`已載入 n 檔 · m 頻道`, the history progress (stage, %, ETA) or `尚未撈取歷史波形`; then the local
+clock (hidden when the zone is UTC), the UTC clock and the NTP LED.
 
 ### Modals (one at a time)
 
-- **Settings** (`⚙`, `⌘,`): theme, language, time zone, NTP server, event folder (read
-  only), 自動監測 (see *Auto monitor*), About with version and Quit.
-- **Shortcut sheet** (`⌨`, `?`): every binding below, grouped by pane.
+- **Settings** (`⚙`, `⌘,`; `?` opens it on 快捷鍵): 660 px wide, 420 px tall body, tabs 一般,
+  資料來源, 顯示與波形, 自動監測, 時間與網路, 快捷鍵, 備份, 關於與更新. The instrument-response
+  database sits at the end of 一般.
 - **Confirm discard**: `事件 #n 有未儲存的變更。` with `儲存後繼續` (accent), `捨棄`, `取消`. Used
   by `remove_event` on a `dirty` event and by `clear_workspace` when any event is `dirty`.
+- **Confirm auto-pick** (when manual picks exist), **delete an automatic event**, **share
+  report**.
+- Outside this rule today: `ChannelDetailsModal` (row menu 頻道詳情…; redesign phase 5 moves it
+  in), the channel settings popover, `ServerStationsModal` and the analysis share dialog.
 
 ## Workspace: many picks, many events (SeisComP-style)
 
@@ -364,14 +492,15 @@ earliest new event becomes current.
 **Display.**
 - *Wave rows*. Picks still belong to a station: they show on every row of that station,
   with the label filled on their own channel.
-  - The current event's picks look as before: P red, S green.
+  - The current event's picks in their phase colours (today P blue, S red; see *Tokens*).
   - Another event's picks keep their phase colour at 45% opacity, with the event number
     in the label (`P·2`).
   - An unassociated pick is a grey dashed line labelled `P?` / `S?`; its tooltip shows the
     method and probability.
   - The toolbar 挑選 ▸ 顯示 switches between 目前事件 and 全部 (default 全部, persisted).
   - Theoretical arrivals are drawn for the current event only.
-- *Event panel*. A new first section, **0 事件清單**, always present:
+- *Event panel*. An event list (today the 清單 sub-tab of 事件 and the `‹ #n ›` switcher in
+  its header, see *Layout*):
   - rows `#n`, origin time, ML, depth, quality, picks/stations, and chips (`未定位`,
     `過期`, `未儲存 ●`, `目錄`, `自動`). The current event's row carries the accent bar;
   - clicking a row sends `select_event`;
@@ -380,7 +509,7 @@ earliest new event becomes current.
   - the last line, `未關聯挑選 18 筆`, unfolds a table (station, phase, time, method,
     probability, and `加入目前事件` per row).
 
-  The 挑選 section below lists the current event's picks, as before.
+  The 挑選 sub-tab lists the current event's picks.
 - *Map*: every workspace event, the current one in accent and the others muted, plus the
   auto-monitor layer.
 
@@ -454,7 +583,7 @@ the last 7 days of `.xml` files are read back. Withdrawn events stay on disk.
     finished at hh:mm:ss, cycle time, delay behind now, picks in the last 10 min, events
     today;
   - all of these are measured values.
-- *事件 tab*: a new first section, *自動*, newest first:
+- *定位 tab* (right column): its first section, *自動*, newest first:
   - each row shows a magnitude badge, local time, place or lat/lon, depth, quality, and
     a status chip (`更新中 r3` / `定案` / `撤銷`);
   - a row that arrived since the tab was last seen carries an unread dot;
@@ -502,31 +631,43 @@ the last 7 days of `.xml` files are read back. Withdrawn events stay on disk.
 
 ## Keyboard
 
-Keys are ignored while focus is in an input. `⌘` = Cmd on macOS, Ctrl elsewhere.
+Keys are ignored while focus is in an input (`Esc` there blurs it). `⌘` = Cmd on macOS, Ctrl
+elsewhere. One listener per window (`src/state/GlobalKeys.tsx`) handles the global keys, then
+hands the key to the active pane: the wave pane in the live and manual windows
+(`waveKeyAction` in `src/wave/keys.ts`, run by `src/panes/WavePane.tsx`), the helicorder in a
+helicorder window. While a modal is open only `Esc` works; while a menu is open the menu keeps
+its keys. The *window* column says where a key acts; elsewhere it does nothing.
 
-| key | scope | action |
-|---|---|---|
-| `⌘Z` / `⇧⌘Z` | global | undo / redo event edits (picks **and** the origin and magnitudes they had) |
-| `⌘S` | global | save event |
-| `⌘N` | global | new empty event in the workspace, made current |
-| `⌘G` | global | focus the time field |
-| `⌘,` | global | Settings |
-| `?` | global | shortcut sheet |
-| `Esc` | global | innermost first: close menu/modal → cancel drag → disarm P/S → clear row selection |
-| `←` `→` | wave | pan 20% |
-| `=` (`+`) / `-` | wave | zoom in / out ×2 around the centre |
-| `Backspace` | wave | back in history |
-| `End` | wave | back to live |
-| `W` `.` `G` `O` (also `,` `/` `;`) | wave | view type of the selected rows (Swarm keys; `S` is pick-S, so spectra is `.`) |
-| `F` | wave | filter on/off |
-| `P` / `S` | wave | place P / S at the pointer (row and time under it) |
-| `C` `D` `N` | wave | polarity compression (up) / dilatation (down) / unknown of the selected or hovered pick (HYPO71 C/D) |
-| `0`–`4` | wave | weight of the selected or hovered pick |
-| `A` / `U` | wave | associate the selected or hovered pick with the current event / make it unassociated |
-| `X`, `Delete` | wave | delete the selected or hovered pick |
-| `↑` / `↓` | wave | select the previous / next row |
-| `⌘A` | wave | select all rows |
-| `←` `→` / `End` | helicorder | scroll a quarter span / back to now |
+| key | scope | window | action |
+|---|---|---|---|
+| `⌘Z` / `⇧⌘Z` (also `⌘Y`) | global | manual | undo / redo event edits (picks **and** the origin and magnitudes they had) |
+| `⌘S` | global | live, manual | save the current event |
+| `⌘N` | global | manual | new empty event in the workspace, made current |
+| `⌘G` | global | manual | open the 跳到時間 field |
+| `⌘,` | global | live, manual | Settings |
+| `?` | global | live, manual | Settings on its 快捷鍵 tab |
+| `Esc` | global | live, manual | innermost first: close menu or modal → cancel a drag → disarm P/S → clear row and pick selection |
+| `←` `→` | wave | live, manual | pan 20% |
+| `=` (`+`) / `-` (`_`) | wave | live, manual | zoom in / out ×2 around the centre |
+| `Backspace` | wave | live, manual | back in history |
+| `End` | wave | live | back to live |
+| `W` `.` `G` `O` (also `,` `/` `;`) | wave | live, manual | view type of the selected rows, or all rows when none is selected (Swarm keys; `S` is pick-S, so spectra is `.`) |
+| `F` | wave | live, manual | filter on/off |
+| `P` / `S` | wave | manual | place P / S at the pointer (row and time under it) |
+| `C` `D` `N` | wave | manual | polarity compression (up) / dilatation (down) / unknown of the hovered or selected pick (HYPO71 C/D) |
+| `0`–`4` | wave | manual | weight of the hovered or selected pick |
+| `[` `]` / `{` `}` | wave | manual | move the hovered or selected pick by −/+ 0.05 s / −/+ 0.2 s |
+| `A` / `U` | wave | manual | associate the hovered or selected pick with the current event / make it unassociated |
+| `X`, `Delete` | wave | manual | delete the hovered or selected pick |
+| `↑` / `↓` | wave | live, manual | select the previous / next row |
+| `⌘A` | wave | live, manual | select all rows |
+| `←` `→` / `End` | helicorder | helicorder | scroll a quarter span / back to now |
+
+Every key above except `Esc`, `0`–`4` and `[` `]` `{` `}` can be rebound in Settings → 快捷鍵:
+the defaults are `BINDINGS` in `src/state/keybindings.ts`, and the overrides are the store's
+`keybindings` section (`KeybindingsSettings` in `crates/qn-engine/src/config.rs`; the engine
+checks only its size, the app drops unknown ids and invalid combinations). The key acts on the
+pick under the pointer first, then on the selected pick.
 
 ## Frontend state
 
@@ -624,7 +765,10 @@ The TypeScript side is `src/engine/client.ts`; the Rust side must match it.
 Every empty area says why and what to do, in one muted centred line:
 - wave pane without rows: `在左側「頻道」點分量，或在地圖上點測站，把波形加進來。`
 - helicorder without channel: `選一個頻道。`
-- event panel without picks: see 挑選 above.
+- manual window with nothing loaded: `手動分析模式` and a hint to query history or import
+  files (or, while fetching, the history progress).
+- event panel without picks: a hint in the 挑選 sub-tab (manual window), the 自動監測模式
+  guide (live window).
 Failures use `--danger` with the engine's message and the Retry or Refresh control next
 to them. Coverage captions (`載入中`, `無資料`, `失敗`) that do not fit their gap are
 shown in the row label's second line instead of being dropped.
