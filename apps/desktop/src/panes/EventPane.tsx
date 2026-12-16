@@ -45,15 +45,13 @@ import { isMac, keyCap } from "@/state/keys.ts"
 import {
   useActions,
   useAppMode,
-  useEngine,
   useEngineNow,
   useEventActions,
   useLocale,
   useSessionSelector,
-  useWorkspaceStore,
 } from "@/state/provider.tsx"
-import { reviewEvent, reviewRefOf } from "@/state/review.ts"
 import { cn } from "cn"
+import { useOpenInManual } from "./useOpenInManual.ts"
 
 const EXPORTS = [
   { format: "hypo71", label: "HYPO71" },
@@ -83,11 +81,9 @@ export function EventPane() {
   const { t } = useLocale()
   const mode = useAppMode()
   const isManual = mode === "manual"
-  const engine = useEngine()
   const actions = useActions()
   const events = useEventActions()
   const now = useEngineNow()
-  const store = useWorkspaceStore()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
@@ -109,43 +105,9 @@ export function EventPane() {
     })
   )
 
-  // Re-analyse in the review desk: an event that names itself (automatic,
-  // catalogue or saved) is handed over with its scope (src/state/review.ts);
-  // otherwise the desk opens on a time range, as before.
-  const openInManual = () => {
-    const ref = reviewRefOf(view)
-    if (ref !== null) {
-      void reviewEvent(engine, ref).catch(() => undefined)
-      return
-    }
-    const originTime = view.origin?.time
-    if (
-      originTime !== null &&
-      originTime !== undefined &&
-      Number.isFinite(originTime)
-    ) {
-      void engine
-        .openManualWindow({
-          tab: "history",
-          t0: originTime - 60,
-          t1: originTime + 240,
-        })
-        .catch(() => undefined)
-      return
-    }
-    const win = store.getState().window
-    if (win.kind === "fixed") {
-      void engine
-        .openManualWindow({ tab: "history", t0: win.t0, t1: win.t1 })
-        .catch(() => undefined)
-      return
-    }
-    const t1 = Math.floor(now())
-    const t0 = t1 - Math.min(Math.max(win.span_s, 300), 3600)
-    void engine
-      .openManualWindow({ tab: "history", t0, t1 })
-      .catch(() => undefined)
-  }
+  // Re-analyse in the review desk (src/panes/useOpenInManual.ts).
+  const openManual = useOpenInManual()
+  const openInManual = () => openManual(view)
 
   // Auto mode without an opened event: guide users cleanly to Manual mode.
   if (!isManual && !hasOrigin && view.picks.length === 0) {
@@ -425,7 +387,14 @@ export function EventPane() {
   )
 }
 
-function StateChip({ event, t }: { event: EventView | null; t: Translate }) {
+/** The event's save state: 空白, 未儲存 ●, or 已儲存 with the file name. */
+export function StateChip({
+  event,
+  t,
+}: {
+  event: EventView | null
+  t: Translate
+}) {
   const chip = headerChip(event)
   const base =
     "flex min-w-0 shrink items-center gap-1 rounded-[3px] bg-raised px-1.5 text-[11px] leading-[18px]"
@@ -475,12 +444,17 @@ function StateChip({ event, t }: { event: EventView | null; t: Translate }) {
   }
 }
 
-function EventMenu({
+/**
+ * The event's ⋯ menu. `onOpenSaved` replaces 開啟已儲存…'s default, which
+ * shows the right column's 定位 tab.
+ */
+export function EventMenu({
   currentEventId,
   locked,
   hasOrigin,
   isManual,
   onOpenManual,
+  onOpenSaved,
   t,
 }: {
   currentEventId: string | null
@@ -488,6 +462,7 @@ function EventMenu({
   hasOrigin: boolean
   isManual: boolean
   onOpenManual: () => void
+  onOpenSaved?: () => void
   t: Translate
 }) {
   const actions = useActions()
@@ -594,8 +569,10 @@ function EventMenu({
             <Menu.Item
               data-menu="open-saved"
               className={MENU_ITEM}
-              onClick={() =>
-                actions.setEventPanel({ tab: "locate", collapsed: false })
+              onClick={
+                onOpenSaved ??
+                (() =>
+                  actions.setEventPanel({ tab: "locate", collapsed: false }))
               }
             >
               {t("eventpanel.open_saved")}

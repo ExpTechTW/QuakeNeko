@@ -1,7 +1,9 @@
+import { useState } from "react"
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
   FileTextIcon,
+  ListIcon,
   XIcon,
   ZapIcon,
 } from "lucide-react"
@@ -9,7 +11,11 @@ import {
 import { Button } from "@/components/ui/button.tsx"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import { unreadAutoCount } from "@/monitor/unread.ts"
-import { EventsTab } from "@/shell/EventsTab.tsx"
+import {
+  EventGroupFilter,
+  EventsTab,
+  LiveEventLists,
+} from "@/shell/EventsTab.tsx"
 import { useSideWidth } from "@/shell/useSideWidth.ts"
 import {
   useActions,
@@ -22,6 +28,8 @@ import {
 import { RIGHT_WIDTH, type RightTab } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { EventPane } from "./EventPane.tsx"
+import { EventSummarySlot } from "./EventSummaryCard.tsx"
+import type { EventGroup } from "./eventSummary.ts"
 
 const TABS: { id: RightTab; label: string; Icon: typeof ZapIcon }[] = [
   { id: "locate", label: "panel.locate", Icon: ZapIcon },
@@ -31,12 +39,140 @@ const TABS: { id: RightTab; label: string; Icon: typeof ZapIcon }[] = [
 const WIDTH = { ...RIGHT_WIDTH, edge: "left" } as const
 
 /**
- * Full-height right column: 定位 (auto/catalog/saved events) and 事件 (picking,
- * locate, magnitude, CMT beachball) on the same tab bar, with a resizable left
- * edge (the width is the workspace's `rightWidthPx`) and a 28 px collapsed
- * icon rail.
+ * Full-height right column with a resizable left edge (the width is the
+ * workspace's `rightWidthPx`) and a 28 px collapsed icon rail. The live
+ * window shows one 事件 column (`LiveRightColumn`); the manual window keeps
+ * its 定位 · 事件 tabs (`ManualRightColumn`).
  */
 export function RightColumn() {
+  const mode = useAppMode()
+  return mode === "live" ? <LiveRightColumn /> : <ManualRightColumn />
+}
+
+/**
+ * The monitor wall's 事件 column (docs/UI_REDESIGN.md 3.1), no tabs: the
+ * segmented filter `自動 n │ 目錄 n │ 已存 n` on top, the chosen group's list
+ * (a group's failure on the filter's or the list's header, with 重試), and
+ * the open event's summary card at the bottom. Only the user changes the
+ * group, the fold and `▸ 詳情`; both outlive a fold.
+ */
+function LiveRightColumn() {
+  const { t } = useLocale()
+  const actions = useActions()
+  const collapsed = useWorkspace((state) => state.eventPanel.collapsed)
+  const autoSeen = useWorkspace((state) => state.autoSeen)
+  const autoEvents = useSessionSelector((state) => state.autoEvents)
+  const width = useWorkspace((state) => state.rightWidthPx)
+  const { panelRef, dragging, handle } = useSideWidth(
+    WIDTH,
+    width,
+    actions.setRightWidth
+  )
+  const [group, setGroup] = useState<EventGroup>("auto")
+  const [details, setDetails] = useState(false)
+  const expand = () => actions.setEventPanel({ collapsed: false })
+
+  if (collapsed) {
+    const unread = unreadAutoCount(autoEvents, autoSeen)
+    return (
+      <aside
+        data-right-column
+        data-event-panel
+        data-live-events
+        data-panel-collapsed="true"
+        className="flex w-7 shrink-0 flex-col items-center gap-0.5 border-l bg-panel py-1"
+      >
+        <Button
+          data-ui="control"
+          data-event-toggle
+          size="icon"
+          variant="ghost"
+          aria-label={t("eventpanel.expand")}
+          onClick={expand}
+        >
+          <ChevronLeftIcon />
+        </Button>
+        <Button
+          data-ui="control"
+          data-events-rail
+          size="icon"
+          variant="ghost"
+          aria-label={t("eventpanel.title")}
+          title={t("eventpanel.title")}
+          className="relative"
+          onClick={expand}
+        >
+          <ListIcon className="size-3.5 text-muted-foreground" />
+          {unread > 0 ? (
+            <span
+              data-auto-badge
+              className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-accent"
+            />
+          ) : null}
+        </Button>
+      </aside>
+    )
+  }
+
+  return (
+    <aside
+      ref={panelRef}
+      data-right-column
+      data-event-panel
+      data-live-events
+      data-panel-collapsed="false"
+      className="relative flex min-h-0 shrink-0 flex-col border-l bg-panel"
+      style={{ width }}
+    >
+      {/* Left-edge column width resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        data-right-splitter
+        className={cn(
+          "absolute inset-y-0 -left-[2px] z-20 w-[5px] cursor-col-resize hover:bg-accent/50",
+          dragging && "bg-accent"
+        )}
+        {...handle}
+      />
+
+      {/* 事件 and its filter: 自動 n │ 目錄 n │ 已存 n */}
+      <div className="flex h-[30px] shrink-0 items-center gap-1.5 border-b pr-1 pl-2">
+        <h2
+          data-ui="label"
+          className="min-w-0 truncate text-[12px] font-medium text-foreground"
+        >
+          {t("eventpanel.title")}
+        </h2>
+        <EventGroupFilter group={group} onChange={setGroup} />
+        <div className="min-w-0 flex-1" />
+        <Button
+          data-ui="control"
+          data-event-toggle
+          size="icon"
+          variant="ghost"
+          aria-label={t("eventpanel.collapse")}
+          onClick={() => actions.setEventPanel({ collapsed: true })}
+        >
+          <ChevronRightIcon />
+        </Button>
+      </div>
+
+      <LiveEventLists group={group} />
+      <EventSummarySlot
+        details={details}
+        onDetails={setDetails}
+        onOpenSaved={() => setGroup("saved")}
+      />
+    </aside>
+  )
+}
+
+/**
+ * The manual window's column: 定位 (detected/catalog/saved events) and 事件
+ * (picking, locate, magnitude, CMT beachball) on the same tab bar.
+ */
+function ManualRightColumn() {
   const { t } = useLocale()
   const mode = useAppMode()
   const actions = useActions()

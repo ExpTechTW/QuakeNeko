@@ -27,6 +27,8 @@ import {
   pushStations,
   pushStatus,
   SHOTS,
+  showEventDetails,
+  showEventGroup,
   SIZES,
   TAIPEI,
   THEMES,
@@ -67,7 +69,7 @@ async function showLeftTab(page: Page, tab: "channels" | "map") {
   await expect(leftTab(page, tab)).toHaveAttribute("aria-selected", "true")
 }
 
-/** Shows the right column's 定位 or 事件 tab. */
+/** Shows the manual window's right column tab: 定位 or 事件. */
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
   await expect(button).toBeVisible()
@@ -75,16 +77,6 @@ async function rightTab(page: Page, tab: "locate" | "event") {
     await button.click()
   }
   await expect(button).toHaveAttribute("aria-selected", "true")
-}
-
-/** Unfolds the 定位 tab's 目錄 or 已儲存 section (each starts folded). */
-async function openSection(page: Page, name: "catalog" | "saved") {
-  const section = page.locator(`[data-section=${name}]`)
-  await expect(section).toBeVisible()
-  if ((await section.getAttribute("data-open")) !== "true") {
-    await section.locator("button[aria-expanded]").first().click()
-  }
-  await expect(section).toHaveAttribute("data-open", "true")
 }
 
 /**
@@ -311,17 +303,18 @@ for (const size of SIZES) {
         await assertShellLayout(page)
         await page.screenshot({ path: `${shots}/${name}-channels.png` })
 
-        // 定位: the catalogue and the saved events, folded until opened.
-        await rightTab(page, "locate")
+        // The 事件 column: 自動 shows no catalogue or saved row; 目錄 and
+        // 已存 show theirs, one group at a time.
         await expect(page.locator("[data-catalog]")).toHaveCount(0)
-        await openSection(page, "catalog")
-        await openSection(page, "saved")
+        await showEventGroup(page, "catalog")
         await expect(page.locator("[data-catalog]")).toHaveCount(2)
+        await assertShellLayout(page)
+        await showEventGroup(page, "saved")
         await expect(page.locator("[data-saved]")).toHaveCount(1)
         await assertShellLayout(page)
 
-        // 事件: the opened event.
-        await rightTab(page, "event")
+        // The opened event: its summary card and ▸ 詳情.
+        await showEventDetails(page)
         await expect(page.locator("[data-event-state=dirty]")).toBeVisible()
         await assertShellLayout(page)
 
@@ -1256,20 +1249,24 @@ test("panels collapse to strips, a strip icon opens its tab, and the column edge
     .poll(async () => (await plot.boundingBox())?.width ?? 0)
     .toBeGreaterThan((before?.width ?? 0) + 500)
 
-  // A strip icon opens the panel on that tab; 定位 also shows the map.
+  // A strip icon opens the panel on that tab. The 事件 column's strip icon
+  // opens it on the group it showed, and moves no other panel.
   await left.locator("[data-tab=channels]").click()
   await expect(left).toHaveAttribute("data-panel-collapsed", "false")
   await expect(leftTab(page, "channels")).toHaveAttribute(
     "aria-selected",
     "true"
   )
-  await right.locator("[data-right-tab=locate]").click()
+  await right.locator("[data-events-rail]").click()
   await expect(right).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(right.locator("[data-right-tab=locate]")).toHaveAttribute(
+  await expect(right.locator("[data-event-group=auto]")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect(leftTab(page, "channels")).toHaveAttribute(
     "aria-selected",
     "true"
   )
-  await expect(leftTab(page, "map")).toHaveAttribute("aria-selected", "true")
 
   // Dragging an inner edge resizes the column; a double-click resets it.
   const drag = async (splitter: Locator, dx: number) => {

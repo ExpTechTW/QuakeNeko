@@ -20,6 +20,8 @@ import {
   pushNotice,
   pushSaved,
   SHOTS,
+  showEventDetails,
+  showEventGroup,
   viewportWindow,
   waitReady,
   zoned,
@@ -96,35 +98,12 @@ async function storedNtp(page: Page): Promise<string | null> {
   })
 }
 
-/** Opens a tab of the right column: 定位 (`locate`) or 事件 (`event`). */
-async function rightTab(page: Page, tab: "locate" | "event") {
-  const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
-  }
-  await expect(button).toHaveAttribute("aria-selected", "true")
-}
-
-/** The 事件 tab's 挑選 table. */
+/** The 挑選 table under the live 事件 column's summary card (▸ 詳情). */
 async function showPicks(page: Page) {
-  await rightTab(page, "event")
-  const button = page.locator("[data-event-panel] [data-event-subtab=picks]")
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
-  }
-  await expect(button).toHaveAttribute("aria-selected", "true")
-}
-
-/** Unfolds the 定位 tab's 目錄 section (it starts folded). */
-async function openCatalog(page: Page) {
-  const section = page.locator("[data-section=catalog]")
-  await expect(section).toBeVisible()
-  if ((await section.getAttribute("data-open")) !== "true") {
-    await section.locator("button[aria-expanded]").first().click()
-  }
-  await expect(section).toHaveAttribute("data-open", "true")
+  await showEventDetails(page)
+  await expect(
+    page.locator("[data-event-panel] [data-event-detail=picks]")
+  ).toBeVisible()
 }
 
 /**
@@ -189,8 +168,7 @@ test("the display zone defaults to UTC+8, and UTC follows through every time sho
   await expect(pickRow).toContainText("08:00:00.000")
   await expect(page.locator("[data-clock=local]")).toBeVisible()
   await expect(page.locator("[data-clock=utc]")).toBeVisible()
-  await rightTab(page, "locate")
-  await openCatalog(page)
+  await showEventGroup(page, "catalog")
   await expect(catalogRow).toContainText("02-29 08:00:00")
 
   await openSettingsTab(page, "time")

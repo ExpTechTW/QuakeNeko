@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test"
 
 import type {
+  AutoEventItem,
   ConfigCommand,
   ManualWindowOptions,
   MockEngine,
@@ -14,8 +15,11 @@ import {
   openShell,
   origin,
   pick,
+  pushCatalog,
   pushEvent,
   pushNotice,
+  pushSaved,
+  showEventGroup,
 } from "./helpers-shell.ts"
 
 // The review hand-off (docs/UI_REDESIGN.md 3.2, src/state/review.ts): the
@@ -85,13 +89,6 @@ const stationSets = (page: Page) =>
     )
   )
 
-/** Shows the live window's 事件 tab, listed once an event is open. */
-async function showEventTab(page: Page) {
-  const tab = page.locator("[data-event-panel] [data-right-tab=event]")
-  await tab.click()
-  await expect(tab).toHaveAttribute("aria-selected", "true")
-}
-
 /**
  * A review desk (`?mode=manual`) opened by `open_manual_window`: its init
  * params (`window.__QN_WINDOW_PARAMS__`) carry `event` when one was handed.
@@ -138,14 +135,14 @@ test("the live window hands the open event to the review desk in one action", as
     origin: origin({ time: T }),
     picks: PICKS,
   })
-  await showEventTab(page)
-  await page.locator("[data-event-panel] [data-reanalyze-manual]").click()
+  // The live 事件 column's summary card: 審閱 ⏎.
+  await page.locator("[data-event-summary] [data-reanalyze-manual]").click()
   await expect
     .poll(() => manualWindows(page))
     .toEqual([{ tab: "history", event: AUTO }])
 
-  // The ⋯ menu's re-analyse item is the same action.
-  await page.locator("[data-event-panel] [data-event-menu]").click()
+  // The card's ⋯ menu's re-analyse item is the same action.
+  await page.locator("[data-event-summary] [data-event-menu]").click()
   await page.locator("[data-event-menu-popup] [data-menu=open-manual]").click()
   await expect
     .poll(() => manualWindows(page))
@@ -168,7 +165,7 @@ test("the live window hands the open event to the review desk in one action", as
       place: "Hualien, Taiwan",
     },
   })
-  await page.locator("[data-event-panel] [data-guide-manual]").click()
+  await page.locator("[data-event-summary] [data-reanalyze-manual]").click()
   await expect
     .poll(async () => (await manualWindows(page)).at(-1))
     .toEqual({
@@ -180,6 +177,184 @@ test("the live window hands the open event to the review desk in one action", as
   await page.locator("header [data-open-manual-window]").click()
   await expect.poll(async () => (await manualWindows(page)).at(-1)).toBeNull()
   expect(await manualWindows(page)).toHaveLength(4)
+})
+
+/** The monitor's row for an automatic event at `time`. */
+function autoRow(id: string, time: number): AutoEventItem {
+  return {
+    id,
+    status: "open",
+    revision: 3,
+    created_at: time + 20,
+    updated_at: time + 40,
+    origin: {
+      time,
+      lat: 23.85,
+      lon: 121.6,
+      depth_km: 12,
+      rms: 0.2,
+      quality: "B",
+    },
+    magnitude: { value: 3.4, type: "ML" },
+    picks: 14,
+    stations: 8,
+    place: "花蓮縣秀林鄉",
+    path: `/mock/QuakeNeko/events/auto/${id}.xml`,
+  }
+}
+
+test("the live summary card shows the open event and its 審閱 hands it over", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushNotice(page, {
+    type: "auto_events",
+    items: [autoRow("qn-a", T), autoRow("qn-b", T - 600)],
+  })
+  await pushEvent(page, {
+    auto_id: "qn-a",
+    origin: origin({ time: T }),
+    picks: PICKS,
+  })
+  // What the monitor's row says: magnitude, status, time, place, depth,
+  // quality and picks.
+  const card = page.locator("[data-event-panel] [data-event-summary]")
+  await expect(card).toHaveAttribute("data-source", "auto")
+  await expect(card.locator("[data-summary-magnitude]")).toHaveText("ML 3.4")
+  await expect(card.locator("[data-summary-status=open]")).toHaveText(
+    "更新中 r3"
+  )
+  await expect(card.locator("[data-summary-where]")).toContainText(
+    "花蓮縣秀林鄉"
+  )
+  await expect(card.locator("[data-summary-facts]")).toHaveText(
+    "12.0 km·B·14/8"
+  )
+  const review = card.locator("[data-reanalyze-manual]")
+  await expect(review).toHaveText("審閱⏎")
+  await review.click()
+  await expect
+    .poll(() => manualWindows(page))
+    .toEqual([{ tab: "history", event: AUTO }])
+  // Nothing was loaded or opened in the live engine.
+  expect(
+    (await commands(page)).filter((cmd) => cmd.type !== "list_saved_events")
+  ).toEqual([])
+})
+
+test("Enter on the open event's row reviews it; on another row it opens that one", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushNotice(page, {
+    type: "auto_events",
+    items: [autoRow("qn-a", T), autoRow("qn-b", T - 600)],
+  })
+  await pushEvent(page, {
+    auto_id: "qn-a",
+    origin: origin({ time: T }),
+    picks: PICKS,
+  })
+  const opened = page.locator("[data-auto=qn-a]")
+  await expect(opened).toHaveAttribute("data-opened", "true")
+  await opened.focus()
+  await page.keyboard.press("Enter")
+  await expect
+    .poll(() => manualWindows(page))
+    .toEqual([{ tab: "history", event: AUTO }])
+  // Enter reviewed it instead of opening it again.
+  const opens = async () =>
+    (await commands(page)).filter((cmd) => cmd.type === "open_auto_event")
+  expect(await opens()).toEqual([])
+
+  // Another row: Enter opens it, as a click does, and hands over nothing.
+  await page.locator("[data-auto=qn-b]").focus()
+  await page.keyboard.press("Enter")
+  await expect.poll(opens).toEqual([{ type: "open_auto_event", id: "qn-b" }])
+  expect(await manualWindows(page)).toHaveLength(1)
+
+  // A catalogue row and a saved row: Enter on the open one reviews it.
+  await pushCatalog(page, {
+    state: "ready",
+    items: [
+      {
+        id: "us7000abcd",
+        time: T - 60,
+        lat: 23.5,
+        lon: 121.4,
+        depth_km: 12,
+        magnitude: 4.2,
+        mag_type: "mb",
+        place: "Hualien, Taiwan",
+      },
+    ],
+    fetched_at: T,
+    message: null,
+  })
+  await pushEvent(page, {
+    reference: {
+      catalog_id: "us7000abcd",
+      time: T - 60,
+      lat: 23.5,
+      lon: 121.4,
+      depth_km: 12,
+      magnitude: 4.2,
+      mag_type: "mb",
+      place: "Hualien, Taiwan",
+    },
+  })
+  await showEventGroup(page, "catalog")
+  const quake = page.locator("[data-catalog=us7000abcd]")
+  await expect(quake).toHaveAttribute("data-loaded", "true")
+  await quake.focus()
+  await page.keyboard.press("Enter")
+  await expect
+    .poll(async () => (await manualWindows(page)).at(-1))
+    .toEqual({
+      tab: "history",
+      event: { kind: "catalog", id: "us7000abcd", time: T - 60, stations: [] },
+    })
+
+  const name = "20240229T000001Z_early.json"
+  await pushSaved(page, "/mock/QuakeNeko/events", [
+    {
+      path: name,
+      name: "Hualien, Taiwan",
+      time: T + 1,
+      magnitude: 4.6,
+      mag_type: "ML",
+      n_picks: 3,
+      located: true,
+    },
+  ])
+  await pushEvent(page, {
+    path: name,
+    origin: origin({ time: T }),
+    picks: PICKS,
+  })
+  await showEventGroup(page, "saved")
+  const file = page.locator(`[data-saved='${name}']`)
+  await expect(file).toHaveAttribute("data-current", "true")
+  await file.focus()
+  await page.keyboard.press("Enter")
+  await expect
+    .poll(async () => (await manualWindows(page)).at(-1))
+    .toEqual({
+      tab: "history",
+      event: {
+        kind: "saved",
+        id: name,
+        time: T,
+        stations: ["TW.NACB", "TW.SSLB"],
+      },
+    })
+  expect(await manualWindows(page)).toHaveLength(3)
+  // No row Enter loaded or opened anything else.
+  expect(
+    (await commands(page)).filter(
+      (cmd) => cmd.type === "load_catalog_event" || cmd.type === "open_event"
+    )
+  ).toEqual([])
 })
 
 test("a review desk given an event fetches its scope at once on the stations of its picks", async ({

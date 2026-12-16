@@ -1,0 +1,212 @@
+import type {
+  AutoEventItem,
+  CatalogView,
+  EventView,
+  MessageView,
+  MonitorView,
+} from "@/engine/client.ts"
+import { preferredMagnitude } from "@/event/format.ts"
+import { stationCount } from "@/event/panel.ts"
+import { latLonText, magnitudeBadge, statusChip } from "@/monitor/format.ts"
+
+/**
+ * The live window's 事件 column (docs/UI_REDESIGN.md 3.1): the groups of its
+ * segmented filter, their counts and failures, and the summary of the event
+ * the column has open. Every value comes from the engine's notices.
+ */
+
+/** 自動 (the monitor's events), 目錄 (the catalogue) and 已存 (the event folder). */
+export type EventGroup = "auto" | "catalog" | "saved"
+
+export const EVENT_GROUPS: readonly EventGroup[] = ["auto", "catalog", "saved"]
+
+/** How many rows each group lists; a list not received yet counts 0. */
+export function groupCounts(lists: {
+  autoEvents: readonly unknown[]
+  catalog: { items: readonly unknown[] } | null
+  saved: { items: readonly unknown[] } | null
+}): Record<EventGroup, number> {
+  return {
+    auto: lists.autoEvents.length,
+    catalog: lists.catalog?.items.length ?? 0,
+    saved: lists.saved?.items.length ?? 0,
+  }
+}
+
+/** A group's failure: the engine's message, else its raw text. */
+export interface GroupError {
+  message: MessageView | null
+  text: string | null
+}
+
+/**
+ * The groups that failed: the catalogue fetch (its message; 重試 refreshes
+ * it) and the auto monitor in its error state (its error text, which may be
+ * missing). The saved list has no failure of its own.
+ */
+export function groupErrors(
+  catalog: Pick<CatalogView, "message"> | null,
+  monitor: Pick<MonitorView, "state" | "error"> | null
+): Partial<Record<EventGroup, GroupError>> {
+  const out: Partial<Record<EventGroup, GroupError>> = {}
+  if (monitor?.state === "error") {
+    const text = monitor.error?.trim()
+    out.auto = { message: null, text: text ? text : null }
+  }
+  if (catalog?.message) {
+    out.catalog = { message: catalog.message, text: null }
+  }
+  return out
+}
+
+/**
+ * True when the live window has an event open: one opened from a group
+ * (automatic, catalogue or saved), or one with an origin or picks.
+ */
+export function hasOpenedEvent(
+  view: Pick<
+    EventView,
+    "origin" | "picks" | "auto_id" | "reference" | "path"
+  > | null
+): boolean {
+  return (
+    view !== null &&
+    (view.origin !== null ||
+      view.picks.length > 0 ||
+      view.auto_id !== null ||
+      view.reference !== null ||
+      view.path !== null)
+  )
+}
+
+/** Where the open event came from, in `reviewRefOf`'s order. */
+export type SummarySource = EventGroup
+
+/** What the summary card shows of the open event. */
+export interface EventSummary {
+  source: SummarySource | null
+  /** `ML 3.4`, or an em dash. */
+  magnitude: string
+  /**
+   * The status chip: `更新中 r3`, `定案` or `撤銷` for an automatic event,
+   * `目錄` or `已存` for the others; null when unknown.
+   */
+  status: MessageView | null
+  /** The automatic event's status, for the chip's look. */
+  autoStatus: AutoEventItem["status"] | null
+  time: number | null
+  /** The place name, else the epicentre as lat/lon, else an em dash. */
+  place: string
+  depthKm: number | null
+  quality: string | null
+  picks: number | null
+  stations: number | null
+}
+
+function finite(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value)
+}
+
+function sourceOf(
+  view: Pick<EventView, "path" | "auto_id" | "reference">
+): SummarySource | null {
+  if (view.path) {
+    return "saved"
+  }
+  if (view.auto_id) {
+    return "auto"
+  }
+  if (view.reference) {
+    return "catalog"
+  }
+  return null
+}
+
+/**
+ * The summary of `view`. An automatic event reads the monitor's own row
+ * (`items`), so the card says what its row says; any other event, or an
+ * automatic one whose row is not listed, reads the event view: its origin,
+ * else its catalogue reference.
+ */
+export function eventSummary(
+  view: Pick<
+    EventView,
+    "path" | "auto_id" | "reference" | "origin" | "magnitudes" | "picks"
+  >,
+  items: readonly AutoEventItem[]
+): EventSummary {
+  const source = sourceOf(view)
+  const item =
+    source === "auto"
+      ? (items.find((entry) => entry.id === view.auto_id) ?? null)
+      : null
+  if (item) {
+    return {
+      source,
+      magnitude: magnitudeBadge(item),
+      status: statusChip(item),
+      autoStatus: item.status,
+      time: finite(item.origin.time) ? item.origin.time : null,
+      place: item.place?.trim()
+        ? item.place.trim()
+        : latLonText(item.origin.lat, item.origin.lon),
+      depthKm: finite(item.origin.depth_km) ? item.origin.depth_km : null,
+      quality: item.origin.quality?.trim() ? item.origin.quality.trim() : null,
+      picks: item.picks,
+      stations: item.stations,
+    }
+  }
+
+  const origin = view.origin
+  const reference = view.reference
+  const preferred = preferredMagnitude(view.magnitudes)
+  const magnitude = preferred
+    ? magnitudeBadge({
+        magnitude: { value: preferred.value, type: preferred.mag_type },
+      })
+    : reference && finite(reference.magnitude)
+      ? magnitudeBadge({
+          magnitude: {
+            value: reference.magnitude,
+            type: reference.mag_type ?? "M",
+          },
+        })
+      : magnitudeBadge({ magnitude: null })
+  const time = finite(origin?.time)
+    ? origin.time
+    : reference && finite(reference.time)
+      ? reference.time
+      : null
+  const referencePlace = reference?.place.trim() ?? ""
+  const place = referencePlace
+    ? referencePlace
+    : origin && finite(origin.lat) && finite(origin.lon)
+      ? latLonText(origin.lat, origin.lon)
+      : reference
+        ? latLonText(reference.lat, reference.lon)
+        : latLonText(null, null)
+  const depthKm = finite(origin?.depth_km)
+    ? origin.depth_km
+    : reference && finite(reference.depth_km)
+      ? reference.depth_km
+      : null
+  const counted = origin !== null || view.picks.length > 0
+  const status: MessageView | null =
+    source === "saved"
+      ? { key: "live.events.group_saved", args: {} }
+      : source === "catalog"
+        ? { key: "events.catalog", args: {} }
+        : null
+  return {
+    source,
+    magnitude,
+    status,
+    autoStatus: null,
+    time,
+    place,
+    depthKm,
+    quality: origin?.quality.trim() ? origin.quality.trim() : null,
+    picks: counted ? view.picks.length : null,
+    stations: counted ? stationCount(view.picks) : null,
+  }
+}

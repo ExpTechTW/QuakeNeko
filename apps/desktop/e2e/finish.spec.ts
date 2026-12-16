@@ -93,7 +93,7 @@ test("the event summary shows magnitude, origin and quality, or —", async ({
   page,
 }) => {
   await openShell(page)
-  const summary = page.locator("[data-event-summary]")
+  const summary = page.locator("[data-status-bar] [data-event-summary]")
   await expect(summary).toHaveText("—")
   await pushEvent(page, {
     revision: 1,
@@ -211,9 +211,13 @@ for (const item of LAYOUTS) {
     await hoverTrace(page, "TW.NACB..BHZ")
     await expect(page.locator("[data-sp]")).toBeVisible()
     await expect(page.locator("[data-problems]")).toHaveText("12")
-    await expect(page.locator("[data-event-summary]")).toContainText("ML 4.6")
+    await expect(
+      page.locator("[data-status-bar] [data-event-summary]")
+    ).toContainText("ML 4.6")
     await assertShellLayout(page)
-    const summary = await page.locator("[data-event-summary]").boundingBox()
+    const summary = await page
+      .locator("[data-status-bar] [data-event-summary]")
+      .boundingBox()
     const problems = await page.locator("[data-problems]").boundingBox()
     if (!summary || !problems) {
       throw new Error("missing status bar items")

@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react"
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -6,12 +12,19 @@ import {
   RefreshCwIcon,
   Share2Icon,
   Trash2Icon,
+  XIcon,
 } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
-import type { AutoEventItem, CatalogItem, SavedEvent } from "@/engine/client.ts"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
+import type {
+  AutoEventItem,
+  CatalogItem,
+  CatalogView,
+  SavedEvent,
+} from "@/engine/client.ts"
 import { fixed, localStamp, magnitudeText } from "@/event/format.ts"
 import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
@@ -26,7 +39,15 @@ import {
   placeText,
   statusChip,
 } from "@/monitor/format.ts"
-import { isUnread } from "@/monitor/unread.ts"
+import { isUnread, unreadAutoCount } from "@/monitor/unread.ts"
+import {
+  EVENT_GROUPS,
+  groupCounts,
+  groupErrors,
+  type EventGroup,
+  type GroupError,
+} from "@/panes/eventSummary.ts"
+import { useReviewOpenEvent } from "@/panes/useOpenInManual.ts"
 import {
   savedEventsOf,
   useActions,
@@ -36,19 +57,209 @@ import {
   useEventActions,
   useLocale,
   useSessionSelector,
+  useWorkspace,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { cn } from "cn"
 import { TONE_CLASS } from "./MonitorControl.tsx"
 
-/** 自動/本次偵測, 目錄 (USGS catalogue) and 已儲存 (the event folder). */
+/**
+ * The manual window's 定位 tab: 本次偵測, then 目錄 (USGS catalogue) and
+ * 已儲存 (the event folder), both folded until opened. The live window's
+ * 事件 column is `EventGroupFilter` and `LiveEventLists` below.
+ */
 export function EventsTab() {
-  const mode = useAppMode()
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {mode === "live" ? <AutoSection /> : <DetectedSection />}
+      <DetectedSection />
       <CatalogSection />
       <SavedSection />
+    </div>
+  )
+}
+
+/** The label of each group of the live 事件 column. */
+const GROUP_LABEL: Record<EventGroup, string> = {
+  auto: "events.auto",
+  catalog: "events.catalog",
+  saved: "live.events.group_saved",
+}
+
+/**
+ * `Enter` on the open event's row reviews it (`審閱 ⏎`); on any other row
+ * it does what a click does.
+ */
+function reviewOnEnter(
+  selected: boolean,
+  onReview: (() => void) | undefined
+): ((key: KeyboardEvent<HTMLButtonElement>) => void) | undefined {
+  if (!selected || !onReview) {
+    return undefined
+  }
+  return (key) => {
+    if (
+      key.key === "Enter" &&
+      !key.altKey &&
+      !key.ctrlKey &&
+      !key.metaKey &&
+      !key.shiftKey
+    ) {
+      key.preventDefault()
+      if (!key.repeat) {
+        onReview()
+      }
+    }
+  }
+}
+
+/** The text of a group's failure. */
+function errorText(error: GroupError, t: (key: string) => string): string {
+  if (error.message) {
+    return fill(t(error.message.key), error.message.args)
+  }
+  return error.text ?? t("monitor.state_error")
+}
+
+/**
+ * The live 事件 column's segmented filter, `自動 n │ 目錄 n │ 已存 n`: every
+ * group always present with its count. A failed group carries ✕ (its error
+ * line says why, `GroupErrorLines`); 自動 carries the unread count while its
+ * list is not shown. It also asks once for the saved list when it has not
+ * arrived, so 已存 counts before it is opened.
+ */
+export function EventGroupFilter({
+  group,
+  onChange,
+}: {
+  group: EventGroup
+  onChange: (group: EventGroup) => void
+}) {
+  const { t } = useLocale()
+  const autoEvents = useSessionSelector((state) => state.autoEvents)
+  const catalog = useSessionSelector((state) => state.catalog)
+  const saved = useSessionSelector(savedEventsOf)
+  const monitor = useSessionSelector((state) => state.monitor)
+  const autoSeen = useWorkspace((state) => state.autoSeen)
+  useAskSavedOnce()
+  const counts = groupCounts({ autoEvents, catalog, saved })
+  const errors = groupErrors(catalog, monitor)
+  const unread = group === "auto" ? 0 : unreadAutoCount(autoEvents, autoSeen)
+  return (
+    <Segmented<EventGroup>
+      data-event-groups
+      aria-label={t("live.events.filter")}
+      value={group}
+      className="flex shrink-0 items-center gap-0.5"
+    >
+      {EVENT_GROUPS.map((id) => {
+        const error = errors[id]
+        return (
+          <SegmentedItem
+            key={id}
+            value={id}
+            data-ui="control"
+            data-event-group={id}
+            title={error ? errorText(error, t) : undefined}
+            onClick={() => onChange(id)}
+          >
+            <span>{t(GROUP_LABEL[id])}</span>
+            <span
+              data-group-count
+              className="font-mono text-[10px] text-muted-foreground tabular-nums"
+            >
+              {counts[id]}
+            </span>
+            {error ? (
+              <XIcon data-group-failed className="size-3 text-danger" />
+            ) : null}
+            {id === "auto" && unread > 0 ? (
+              <span
+                data-auto-badge
+                title={t("monitor.unread")}
+                className="inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-1 font-mono text-[10px] leading-none text-accent-foreground"
+              >
+                {unread > 99 ? "99+" : unread}
+              </span>
+            ) : null}
+          </SegmentedItem>
+        )
+      })}
+    </Segmented>
+  )
+}
+
+/**
+ * The live 事件 column under its filter: the error line of every failed
+ * group not shown (the shown one says it in its own header), then the
+ * chosen group's header and list. Each list shows an empty state when it
+ * has no rows; nothing here appears or goes by itself.
+ */
+export function LiveEventLists({ group }: { group: EventGroup }) {
+  const onReview = useReviewOpenEvent()
+  return (
+    <>
+      <GroupErrorLines group={group} />
+      {group === "auto" ? (
+        <AutoSection onReview={onReview} />
+      ) : group === "catalog" ? (
+        <LiveCatalogSection onReview={onReview} />
+      ) : (
+        <LiveSavedSection onReview={onReview} />
+      )}
+    </>
+  )
+}
+
+/** `目錄：✕ HTTP 502 [重試]` for each failed group other than the shown one. */
+function GroupErrorLines({ group }: { group: EventGroup }) {
+  const { t } = useLocale()
+  const catalog = useSessionSelector((state) => state.catalog)
+  const monitor = useSessionSelector((state) => state.monitor)
+  const events = useEventActions()
+  const errors = groupErrors(catalog, monitor)
+  const shown = EVENT_GROUPS.filter((id) => id !== group && errors[id])
+  if (shown.length === 0) {
+    return null
+  }
+  return (
+    <div data-group-errors className="flex shrink-0 flex-col border-b">
+      {shown.map((id) => {
+        const error = errors[id]
+        if (!error) {
+          return null
+        }
+        const text = fill(t("live.events.group_error"), {
+          group: t(GROUP_LABEL[id]),
+          text: errorText(error, t),
+        })
+        return (
+          <div
+            key={id}
+            data-group-error={id}
+            className="flex min-h-6 min-w-0 items-center gap-1 px-2 py-0.5"
+          >
+            <XIcon className="size-3 shrink-0 text-danger" />
+            <span
+              data-ui="label"
+              title={text}
+              className="min-w-0 flex-1 truncate text-[11px] text-danger"
+            >
+              {text}
+            </span>
+            {id === "catalog" ? (
+              <Button
+                data-ui="control"
+                data-catalog-retry
+                size="xs"
+                variant="outline"
+                onClick={() => events.command({ type: "refresh_catalog" })}
+              >
+                {t("catalog.retry")}
+              </Button>
+            ) : null}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -215,11 +426,13 @@ function SectionHeader({
 }
 
 /**
- * The auto monitor's events, newest first (docs/DESIGN.md, 事件 tab). This
- * component lives only while the tab is shown: the unread dots compare with
- * what was seen before it opened, and everything listed counts as seen.
+ * The 自動 group of the live 事件 column: the auto monitor's events, newest
+ * first (docs/DESIGN.md, 事件 column), under a header with the monitor
+ * state. This component lives only while the group is shown: the unread
+ * dots compare with what was seen before it opened, and everything listed
+ * counts as seen.
  */
-function AutoSection() {
+function AutoSection({ onReview }: { onReview: () => void }) {
   const { t } = useLocale()
   const engine = useEngine()
   const opened = useSessionSelector((state) => state.event?.auto_id ?? null)
@@ -231,18 +444,20 @@ function AutoSection() {
   const [baseline] = useState(() => store.getState().autoSeen)
   const state = monitor?.state ?? null
   const stateKey = monitorStateKey(state)
+  const failure = state === "error" ? (monitor?.error?.trim() ?? "") : ""
 
   useEffect(() => {
     actions.markAutoSeen(items)
   }, [actions, items])
 
   return (
-    <section data-section="auto" className="flex min-h-0 flex-[2] flex-col">
-      <SectionHeader title={t("events.auto")}>
+    <section data-section="auto" className="flex min-h-0 flex-1 flex-col">
+      <div className="flex h-6 shrink-0 items-center gap-1 border-b px-2">
         <span
           data-ui="label"
           data-auto-monitor={state ?? "unknown"}
-          className="flex min-w-0 flex-1 items-center justify-end gap-1 text-[11px] text-muted-foreground"
+          title={failure || undefined}
+          className="flex min-w-0 flex-1 items-center gap-1 text-[11px] text-muted-foreground"
         >
           <span
             className={cn(
@@ -250,9 +465,14 @@ function AutoSection() {
               TONE_CLASS[monitorTone(state)]
             )}
           />
-          <span className={cn("truncate", state === "error" && "text-danger")}>
+          <span className={cn("shrink-0", state === "error" && "text-danger")}>
             {stateKey ? t(stateKey) : "—"}
           </span>
+          {failure ? (
+            <span data-auto-error className="min-w-0 truncate text-danger">
+              {failure}
+            </span>
+          ) : null}
           {monitor?.replay ? (
             <span className="shrink-0 text-accent">{t("monitor.replay")}</span>
           ) : null}
@@ -270,7 +490,7 @@ function AutoSection() {
         >
           <FolderOpenIcon className="size-3.5" />
         </Button>
-      </SectionHeader>
+      </div>
       <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
         {items.length === 0 ? (
           <div
@@ -312,6 +532,7 @@ function AutoSection() {
                   lon: item.origin.lon,
                 })
               }}
+              onReview={onReview}
               onShare={() => {
                 if (opened !== item.id) {
                   events.open({ kind: "open_auto_event", id: item.id })
@@ -340,11 +561,19 @@ const CHIP_CLASS: Record<AutoEventItem["status"], string> = {
   withdrawn: "border-border text-muted-foreground",
 }
 
+/** The status chip's look: an automatic event's status, else neutral. */
+export function statusChipClass(
+  status: AutoEventItem["status"] | null
+): string {
+  return status ? CHIP_CLASS[status] : "border-border text-muted-foreground"
+}
+
 function AutoRow({
   item,
   unread,
   opened,
   onOpen,
+  onReview,
   onShare,
   onDelete,
 }: {
@@ -352,6 +581,7 @@ function AutoRow({
   unread: boolean
   opened: boolean
   onOpen: () => void
+  onReview: () => void
   onShare: () => void
   onDelete: () => void
 }) {
@@ -381,6 +611,7 @@ function AutoRow({
         title={`${place} · ${t("monitor.open_hint")}`}
         className="relative flex min-w-0 flex-1 flex-col gap-0.5 py-1 pr-1 pl-3 text-left disabled:opacity-50"
         onClick={onOpen}
+        onKeyDown={reviewOnEnter(opened, onReview)}
       >
         <span
           data-auto-dot={unread ? "true" : "false"}
@@ -440,7 +671,7 @@ function AutoRow({
           variant="ghost"
           aria-label={t("share.button")}
           title={t("share.button")}
-          className="text-muted-foreground opacity-60 hover:text-foreground hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100"
+          className="text-muted-foreground opacity-60 group-hover:opacity-100 hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
           onClick={(e) => {
             e.stopPropagation()
             onShare()
@@ -455,7 +686,7 @@ function AutoRow({
           variant="ghost"
           aria-label={t("monitor.delete")}
           title={t("monitor.delete")}
-          className="text-muted-foreground opacity-60 hover:text-danger hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100"
+          className="text-muted-foreground opacity-60 group-hover:opacity-100 hover:text-danger hover:opacity-100 focus-visible:opacity-100"
           onClick={(e) => {
             e.stopPropagation()
             onDelete()
@@ -468,16 +699,16 @@ function AutoRow({
   )
 }
 
-function CatalogSection() {
+/**
+ * The catalogue's state for its header: loading, failed, the status line
+ * (loading, its failure, or when it was fetched) and the refresh action,
+ * which is also its 重試.
+ */
+function useCatalog() {
   const { t } = useLocale()
-  const mode = useAppMode()
-  const catalog = useSessionSelector((state) => state.catalog)
-  const loadedCatalogId = useSessionSelector(
-    (state) => state.event?.reference?.catalog_id ?? null
-  )
-  const events = useEventActions()
   const { offsetSeconds } = useTimeZone()
-  const [open, setOpen] = useState(false)
+  const catalog = useSessionSelector((state) => state.catalog)
+  const events = useEventActions()
   const loading = catalog?.state === "loading"
   const failed = catalog?.message != null
   const count = catalog?.items.length ?? 0
@@ -492,6 +723,133 @@ function CatalogSection() {
             })
           : t("catalog.loading")
   const refresh = () => events.command({ type: "refresh_catalog" })
+  return { catalog, loading, failed, count, status, refresh }
+}
+
+/** The catalogue's refresh button (its icon spins while it loads). */
+function CatalogRefresh({
+  loading,
+  refresh,
+}: {
+  loading: boolean
+  refresh: () => void
+}) {
+  const { t } = useLocale()
+  return (
+    <Button
+      data-ui="control"
+      data-catalog-refresh
+      size="icon-xs"
+      variant="ghost"
+      aria-label={t("catalog.refresh")}
+      title={t("catalog.refresh")}
+      disabled={loading}
+      onClick={refresh}
+    >
+      <RefreshCwIcon className={cn(loading && "animate-spin")} />
+    </Button>
+  )
+}
+
+/** The catalogue's status line, in the danger colour with 重試 when the fetch failed. */
+function CatalogStatus({
+  status,
+  failed,
+  refresh,
+}: {
+  status: string
+  failed: boolean
+  refresh: () => void
+}) {
+  const { t } = useLocale()
+  return (
+    <div className="flex shrink-0 items-start gap-1 px-2 py-1">
+      <p
+        data-ui="label"
+        data-catalog-status
+        className={cn(
+          "min-w-0 flex-1 text-[11px] break-words",
+          failed ? "text-danger" : "text-muted-foreground"
+        )}
+      >
+        {status}
+      </p>
+      {failed ? (
+        <Button
+          data-ui="control"
+          data-catalog-retry
+          size="xs"
+          variant="outline"
+          onClick={refresh}
+        >
+          {t("catalog.retry")}
+        </Button>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * The catalogue's rows, or its empty state once fetched. A row loads its
+ * earthquake in the live window; in the manual window it sets the 歷史
+ * source's time instead. `onReview` (live): `Enter` on the loaded row
+ * reviews it.
+ */
+function CatalogRows({
+  catalog,
+  onReview,
+}: {
+  catalog: CatalogView | null
+  onReview?: () => void
+}) {
+  const { t } = useLocale()
+  const mode = useAppMode()
+  const events = useEventActions()
+  const loadedCatalogId = useSessionSelector(
+    (state) => state.event?.reference?.catalog_id ?? null
+  )
+  if (catalog?.state === "ready" && catalog.items.length === 0) {
+    return (
+      <p
+        data-catalog-empty
+        className="flex h-full items-center justify-center px-3 text-center text-muted-foreground"
+      >
+        {t("catalog.none")}
+      </p>
+    )
+  }
+  return (
+    <>
+      {catalog?.items.map((item) => (
+        <CatalogRow
+          key={item.id}
+          item={item}
+          loaded={loadedCatalogId === item.id}
+          onReview={onReview}
+          onOpen={() => {
+            if (mode === "manual") {
+              window.dispatchEvent(
+                new CustomEvent("qn:history-pick-time", {
+                  detail: {
+                    t0: item.time - 60,
+                    t1: item.time + 240,
+                  },
+                })
+              )
+            } else {
+              events.open({ kind: "load_catalog_event", id: item.id })
+            }
+          }}
+        />
+      ))}
+    </>
+  )
+}
+
+function CatalogSection() {
+  const { t } = useLocale()
+  const { catalog, loading, failed, count, status, refresh } = useCatalog()
+  const [open, setOpen] = useState(false)
   return (
     <section
       data-section="catalog"
@@ -517,75 +875,45 @@ function CatalogSection() {
             {count}
           </span>
         ) : null}
-        <Button
-          data-ui="control"
-          data-catalog-refresh
-          size="icon-xs"
-          variant="ghost"
-          aria-label={t("catalog.refresh")}
-          title={t("catalog.refresh")}
-          disabled={loading}
-          onClick={refresh}
-        >
-          <RefreshCwIcon className={cn(loading && "animate-spin")} />
-        </Button>
+        <CatalogRefresh loading={loading} refresh={refresh} />
       </SectionHeader>
       {open ? (
         <>
-          <div className="flex shrink-0 items-start gap-1 px-2 py-1">
-            <p
-              data-ui="label"
-              data-catalog-status
-              className={cn(
-                "min-w-0 flex-1 text-[11px] break-words",
-                failed ? "text-danger" : "text-muted-foreground"
-              )}
-            >
-              {status}
-            </p>
-            {failed ? (
-              <Button
-                data-ui="control"
-                data-catalog-retry
-                size="xs"
-                variant="outline"
-                onClick={refresh}
-              >
-                {t("catalog.retry")}
-              </Button>
-            ) : null}
-          </div>
+          <CatalogStatus status={status} failed={failed} refresh={refresh} />
           <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
-            {catalog?.state === "ready" && count === 0 ? (
-              <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
-                {t("catalog.none")}
-              </p>
-            ) : (
-              catalog?.items.map((item) => (
-                <CatalogRow
-                  key={item.id}
-                  item={item}
-                  loaded={loadedCatalogId === item.id}
-                  onOpen={() => {
-                    if (mode === "manual") {
-                      window.dispatchEvent(
-                        new CustomEvent("qn:history-pick-time", {
-                          detail: {
-                            t0: item.time - 60,
-                            t1: item.time + 240,
-                          },
-                        })
-                      )
-                    } else {
-                      events.open({ kind: "load_catalog_event", id: item.id })
-                    }
-                  }}
-                />
-              ))
-            )}
+            <CatalogRows catalog={catalog} />
           </div>
         </>
       ) : null}
+    </section>
+  )
+}
+
+/**
+ * The 目錄 group of the live 事件 column: the catalogue source and refresh,
+ * the status line (its failure with 重試), then the rows.
+ */
+function LiveCatalogSection({ onReview }: { onReview: () => void }) {
+  const { t } = useLocale()
+  const { catalog, loading, failed, status, refresh } = useCatalog()
+  return (
+    <section data-section="catalog" className="flex min-h-0 flex-1 flex-col">
+      <div className="flex h-6 shrink-0 items-center gap-1 px-2">
+        <span
+          data-ui="label"
+          className="min-w-0 flex-1 truncate text-[11px] text-dim"
+          title={t("catalog.source")}
+        >
+          {t("catalog.source")}
+        </span>
+        <CatalogRefresh loading={loading} refresh={refresh} />
+      </div>
+      <div className="shrink-0 border-b">
+        <CatalogStatus status={status} failed={failed} refresh={refresh} />
+      </div>
+      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+        <CatalogRows catalog={catalog} onReview={onReview} />
+      </div>
     </section>
   )
 }
@@ -594,10 +922,12 @@ function CatalogRow({
   item,
   loaded,
   onOpen,
+  onReview,
 }: {
   item: CatalogItem
   loaded: boolean
   onOpen: () => void
+  onReview?: () => void
 }) {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
@@ -617,6 +947,7 @@ function CatalogRow({
         loaded && "bg-raised"
       )}
       onClick={onOpen}
+      onKeyDown={reviewOnEnter(loaded, onReview)}
     >
       {loaded ? (
         <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
@@ -642,17 +973,11 @@ function CatalogRow({
   )
 }
 
-function SavedSection() {
-  const { t } = useLocale()
+/** The engine sends the saved list at startup; this asks once if it has not arrived. */
+function useAskSavedOnce() {
   const saved = useSessionSelector(savedEventsOf)
-  const eventPath = useSessionSelector((state) => state.event?.path ?? null)
   const engine = useEngine()
-  const events = useEventActions()
   const asked = useRef(false)
-  const [open, setOpen] = useState(false)
-  const count = saved?.items.length ?? 0
-
-  // The engine sends the list at startup; ask once if it has not arrived.
   useEffect(() => {
     if (saved || asked.current) {
       return
@@ -660,6 +985,99 @@ function SavedSection() {
     asked.current = true
     void engine.event({ type: "list_saved_events" }).catch(() => undefined)
   }, [engine, saved])
+}
+
+/**
+ * The event folder's path, its open-folder and refresh buttons; `count`
+ * (the manual section's header) adds how many it holds.
+ */
+function SavedHeaderTools({ count = 0 }: { count?: number }) {
+  const { t } = useLocale()
+  const saved = useSessionSelector(savedEventsOf)
+  const engine = useEngine()
+  const events = useEventActions()
+  return (
+    <>
+      <span
+        data-saved-dir
+        className="min-w-0 flex-1 truncate text-left text-[11px] text-dim"
+        title={saved?.dir ?? ""}
+        dir="rtl"
+      >
+        <bdi>{saved?.dir ?? ""}</bdi>
+      </span>
+      {count > 0 ? (
+        <span className="shrink-0 rounded-[2px] bg-raised px-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+          {count}
+        </span>
+      ) : null}
+      <Button
+        data-ui="control"
+        data-saved-open-dir
+        size="icon-xs"
+        variant="ghost"
+        aria-label={t("monitor.open_folder")}
+        title={t("monitor.open_folder")}
+        onClick={() => {
+          void engine.openSavedEventsDir().catch(() => undefined)
+        }}
+      >
+        <FolderOpenIcon className="size-3.5" />
+      </Button>
+      <Button
+        data-ui="control"
+        size="icon-xs"
+        variant="ghost"
+        aria-label={t("events.saved_refresh")}
+        title={t("events.saved_refresh")}
+        onClick={() => events.command({ type: "list_saved_events" })}
+      >
+        <RefreshCwIcon />
+      </Button>
+    </>
+  )
+}
+
+/**
+ * The saved events, or the empty (or still loading) state. `onReview`
+ * (live): `Enter` on the open event's row reviews it.
+ */
+function SavedRows({ onReview }: { onReview?: () => void }) {
+  const { t } = useLocale()
+  const saved = useSessionSelector(savedEventsOf)
+  const eventPath = useSessionSelector((state) => state.event?.path ?? null)
+  const events = useEventActions()
+  if (!saved || saved.items.length === 0) {
+    return (
+      <p
+        data-saved-empty
+        className="flex h-full items-center justify-center px-3 text-center text-muted-foreground"
+      >
+        {saved ? t("events.saved_none") : t("events.saved_loading")}
+      </p>
+    )
+  }
+  return (
+    <>
+      {saved.items.map((item) => (
+        <SavedRow
+          key={item.path}
+          item={item}
+          current={eventPath != null && item.path.endsWith(eventPath)}
+          onReview={onReview}
+          onOpen={() => events.open({ kind: "open_event", path: item.path })}
+        />
+      ))}
+    </>
+  )
+}
+
+function SavedSection() {
+  const { t } = useLocale()
+  const saved = useSessionSelector(savedEventsOf)
+  const [open, setOpen] = useState(false)
+  const count = saved?.items.length ?? 0
+  useAskSavedOnce()
 
   return (
     <section
@@ -675,63 +1093,27 @@ function SavedSection() {
         open={open}
         onToggle={() => setOpen((v) => !v)}
       >
-        <span
-          data-saved-dir
-          className="min-w-0 flex-1 truncate text-left text-[11px] text-dim"
-          title={saved?.dir ?? ""}
-          dir="rtl"
-        >
-          <bdi>{saved?.dir ?? ""}</bdi>
-        </span>
-        {count > 0 ? (
-          <span className="shrink-0 rounded-[2px] bg-raised px-1 font-mono text-[10px] text-muted-foreground tabular-nums">
-            {count}
-          </span>
-        ) : null}
-        <Button
-          data-ui="control"
-          data-saved-open-dir
-          size="icon-xs"
-          variant="ghost"
-          aria-label={t("monitor.open_folder")}
-          title={t("monitor.open_folder")}
-          onClick={() => {
-            void engine.openSavedEventsDir().catch(() => undefined)
-          }}
-        >
-          <FolderOpenIcon className="size-3.5" />
-        </Button>
-        <Button
-          data-ui="control"
-          size="icon-xs"
-          variant="ghost"
-          aria-label={t("events.saved_refresh")}
-          title={t("events.saved_refresh")}
-          onClick={() => events.command({ type: "list_saved_events" })}
-        >
-          <RefreshCwIcon />
-        </Button>
+        <SavedHeaderTools count={count} />
       </SectionHeader>
       {open ? (
         <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
-          {!saved || count === 0 ? (
-            <p className="flex h-full items-center justify-center px-3 text-center text-muted-foreground">
-              {saved ? t("events.saved_none") : t("events.saved_loading")}
-            </p>
-          ) : (
-            saved.items.map((item) => (
-              <SavedRow
-                key={item.path}
-                item={item}
-                current={eventPath != null && item.path.endsWith(eventPath)}
-                onOpen={() =>
-                  events.open({ kind: "open_event", path: item.path })
-                }
-              />
-            ))
-          )}
+          <SavedRows />
         </div>
       ) : null}
+    </section>
+  )
+}
+
+/** The 已存 group of the live 事件 column: the event folder, then its rows. */
+function LiveSavedSection({ onReview }: { onReview: () => void }) {
+  return (
+    <section data-section="saved" className="flex min-h-0 flex-1 flex-col">
+      <div className="flex h-6 shrink-0 items-center gap-1 border-b px-2">
+        <SavedHeaderTools />
+      </div>
+      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+        <SavedRows onReview={onReview} />
+      </div>
     </section>
   )
 }
@@ -740,10 +1122,12 @@ function SavedRow({
   item,
   current,
   onOpen,
+  onReview,
 }: {
   item: SavedEvent
   current: boolean
   onOpen: () => void
+  onReview?: () => void
 }) {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
@@ -759,6 +1143,7 @@ function SavedRow({
         current && "bg-raised"
       )}
       onClick={onOpen}
+      onKeyDown={reviewOnEnter(current, onReview)}
     >
       {current ? (
         <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />

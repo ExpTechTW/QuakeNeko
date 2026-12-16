@@ -31,6 +31,7 @@ import {
   type FrameRow,
 } from "./helpers-wave.ts"
 import { stationList } from "./helpers-event.ts"
+import { showEventGroup } from "./helpers-shell.ts"
 import { settingsSent, storedSettings, storeSettings } from "./helpers-prefs.ts"
 
 // docs/DESIGN.md, "Workspace": many picks per channel, many events, and
@@ -209,7 +210,7 @@ async function settle(page: Page) {
   await page.waitForTimeout(200)
 }
 
-/** Opens the right column's tab: 定位 (`locate`) or 事件 (`event`). */
+/** Opens the manual window's right column tab: 定位 (`locate`) or 事件 (`event`). */
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
   await expect(button).toBeVisible()
@@ -219,7 +220,7 @@ async function rightTab(page: Page, tab: "locate" | "event") {
   await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
-/** Unfolds the 定位 tab's 目錄 or 已儲存 section (each starts folded). */
+/** Unfolds the manual 定位 tab's 目錄 or 已儲存 section (each starts folded). */
 async function openSection(page: Page, name: "catalog" | "saved") {
   const section = page.locator(`[data-section=${name}]`)
   await expect(section).toBeVisible()
@@ -1438,7 +1439,7 @@ test("opening from 已儲存, +, and ⌘N send at once while the current event i
 })
 
 // 自動 lists the auto monitor's events, and 目錄 adds a catalogue earthquake
-// as an event, in the live window's 定位 tab.
+// as an event, groups of the live window's 事件 column.
 test("opening from 目錄 and 自動 sends at once while the current event is dirty", async ({
   page,
 }) => {
@@ -1448,13 +1449,12 @@ test("opening from 目錄 and 自動 sends at once while the current event is di
     eventView({ revision: 2, dirty: true, picks: [pick(Z, "P", 30)] })
   )
   await pushLeftLists(page, { catalog: [QUAKE], saved: [SAVED], auto: [AUTO] })
-  await rightTab(page, "locate")
   const noDialog = async () => {
     await expect(confirmModal(page)).toHaveCount(0)
     await expect(page.locator("[data-confirm]")).toHaveCount(0)
   }
 
-  await openSection(page, "catalog")
+  await showEventGroup(page, "catalog")
   const quake = page.locator("[data-catalog=cwa-1]")
   await expect(quake).toHaveAttribute("data-loaded", "false")
   await quake.click()
@@ -1480,12 +1480,12 @@ test("opening from 目錄 and 自動 sends at once while the current event is di
       events: [eventItem("e1", 1, { dirty: true }), eventItem("e2", 2)],
     })
   )
-  await rightTab(page, "locate")
   await expect(page.locator("[data-catalog=cwa-1]")).toHaveAttribute(
     "data-loaded",
     "true"
   )
 
+  await showEventGroup(page, "auto")
   await page.locator("[data-auto=qn-a]").click()
   await expect
     .poll(() => sent(page, "open_auto_event"))

@@ -16,6 +16,7 @@ import {
 import {
   assertShellLayout,
   commands,
+  eventGroup,
   FIXTURE_NOW,
   modal,
   openShell,
@@ -24,6 +25,7 @@ import {
   pushEvent,
   pushNotice,
   SHOTS,
+  showEventGroup,
   SIZES,
   TAIPEI,
   THEMES,
@@ -35,12 +37,13 @@ import { storedLayout } from "./helpers-prefs.ts"
 
 // The auto monitor's page side (docs/DESIGN.md, "Auto monitor"): the top bar
 // control and its popover, the settings and what they send, the 自動 list
-// (the right column's 定位 tab) with unread tracking, the map circles (the
-// left panel's 地圖 tab), and the alert banner on top of the wave pane. The
-// mock engine records the monitor commands the page sends and stores the
-// settings, as the shell does; it also runs the engine's own startup from
-// the stored settings (configure, then start with autostart), which the page
-// does not send (docs/STATE.md P11). Every other notice is pushed here.
+// (the 自動 group of the live 事件 column) with unread tracking, the map
+// circles (the left panel's 地圖 tab), and the alert banner on top of the
+// wave pane. The mock engine records the monitor commands the page sends
+// and stores the settings, as the shell does; it also runs the engine's own
+// startup from the stored settings (configure, then start with autostart),
+// which the page does not send (docs/STATE.md P11). Every other notice is
+// pushed here.
 
 const shots = `${SHOTS}/monitor-ui`
 
@@ -194,16 +197,6 @@ async function unreadIds(page: Page): Promise<string[]> {
 
 function configure(settings: MonitorSettings): MonitorCommand {
   return { type: "monitor_configure", ...settings }
-}
-
-/** Opens a tab of the right column: 定位 (`locate`) or 事件 (`event`). */
-async function rightTab(page: Page, tab: "locate" | "event") {
-  const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
-  }
-  await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
 /**
@@ -610,38 +603,33 @@ test("with autostart stored the engine's startup configures, then starts", async
   expect(await monitorCommands(page)).toEqual([])
 })
 
-test("the 自動 list: newest first, status chips, unread dots and the tab badge, withdrawn muted", async ({
+test("the 自動 list: newest first, status chips, unread dots and the filter's badge, withdrawn muted", async ({
   page,
 }) => {
   mkdirSync(shots, { recursive: true })
   await openShell(page, { locale: "zh-TW", width: 1280, height: 800 })
-  // 定位 is the right column's default tab; the monitor moves no panel.
+  // 自動 is the 事件 column's first group and the one shown at start; the
+  // monitor moves no panel.
   await pushMonitor(page)
-  // In the live window 定位 (the 自動 list) is the right column's only tab
-  // until an event is open; with one open, its 事件 tab takes the list away.
-  await pushEvent(page, {
-    revision: 1,
-    picks: [pick("TW.NACB..BHZ", "P", AT + 4)],
-  })
-  await rightTab(page, "event")
-  const badge = page.locator(
-    "[data-event-panel] [data-right-tab=locate] [data-auto-badge]"
-  )
+  const first = await page
+    .locator("[data-event-panel] [data-event-group]")
+    .first()
+    .getAttribute("data-event-group")
+  expect(first).toBe("auto")
+  await expect(eventGroup(page, "auto")).toHaveAttribute("aria-pressed", "true")
+  // Another group shown: the 自動 filter button counts what is unread.
+  await showEventGroup(page, "catalog")
+  const badge = eventGroup(page, "auto").locator("[data-auto-badge]")
   await pushAuto(page, MIXED)
   // The withdrawn event is not counted.
   await expect(badge).toHaveText("3")
 
-  await rightTab(page, "locate")
+  await showEventGroup(page, "auto")
   const section = page.locator("[data-section=auto]")
   await expect(section).toBeVisible()
   await expect(badge).toHaveCount(0)
   expect(await rowIds(page)).toEqual(["qn-a", "qn-d", "qn-b", "qn-c"])
-  // The first section of the tab, its header with the monitor state.
-  const first = await page
-    .locator("[data-panel=locate] [data-section]")
-    .first()
-    .getAttribute("data-section")
-  expect(first).toBe("auto")
+  // The group's header with the monitor state.
   await expect(section.locator("[data-auto-monitor]")).toHaveText("運作中")
 
   const row = (id: string) => page.locator(`[data-auto=${id}]`)
@@ -682,19 +670,19 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   expect(await opacity("qn-c")).toBeLessThan(0.75)
   expect(await opacity("qn-a")).toBe(1)
 
-  // Arrived since the tab was last viewed: everything but the withdrawn one.
+  // Arrived since the list was last viewed: everything but the withdrawn one.
   expect(await unreadIds(page)).toEqual(["qn-a", "qn-d", "qn-b"])
   await expect(row("qn-a").locator("[data-auto-dot=true]")).toBeVisible()
   await page.screenshot({ path: `${shots}/auto-list.png` })
 
   // Viewed: coming back shows no dots.
-  await rightTab(page, "event")
+  await showEventGroup(page, "catalog")
   await expect(badge).toHaveCount(0)
-  await rightTab(page, "locate")
+  await showEventGroup(page, "auto")
   expect(await unreadIds(page)).toEqual([])
 
-  // A change and a new event while the tab is away.
-  await rightTab(page, "event")
+  // A change and a new event while the list is away.
+  await showEventGroup(page, "catalog")
   const changed = auto("qn-a", {
     revision: 4,
     magnitude: { value: 3.6, type: "ML" },
@@ -712,12 +700,12 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   const kept = [mixed("qn-d"), mixed("qn-b"), mixed("qn-c")]
   await pushAuto(page, [fresh, changed, ...kept])
   await expect(badge).toHaveText("2")
-  await rightTab(page, "locate")
+  await showEventGroup(page, "auto")
   await expect(badge).toHaveCount(0)
   expect(await unreadIds(page)).toEqual(["qn-e", "qn-a"])
   await expect(row("qn-a").locator("[data-auto-chip]")).toHaveText("更新中 r4")
 
-  // While the tab is open a new event gets its dot but no badge.
+  // While the list is shown a new event gets its dot but no badge.
   const later = auto("qn-f", {
     origin: {
       time: AT + 120,
@@ -746,7 +734,7 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   await expect(empty).not.toContainText("自動監測")
   await expect(empty.locator("[data-auto-start]")).toHaveCount(0)
   // The monitor turning off moves no panel: the right column stays open on
-  // 定位, whose list says how to start, and its Start button starts.
+  // 自動, whose list says how to start, and its Start button starts.
   const panel = page.locator("[data-event-panel]")
   await pushMonitor(page, { state: "stopped" })
   await expect(page.locator("[data-monitor-control]")).toHaveAttribute(
@@ -754,10 +742,7 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
     "stopped"
   )
   await expect(panel).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(panel.locator("[data-right-tab=locate]")).toHaveAttribute(
-    "aria-selected",
-    "true"
-  )
+  await expect(eventGroup(page, "auto")).toHaveAttribute("aria-pressed", "true")
   await expect(empty).toContainText("在上方列的「自動監測」按開始")
   await empty.locator("[data-auto-start]").click()
   await expect
@@ -765,29 +750,31 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
     .toEqual({ type: "monitor_start" })
 })
 
-/** What the left panel and the right column show: their fold and selected tab. */
+/**
+ * What the left panel and the right column show: their fold and selected
+ * tab, or for the live 事件 column, which has no tabs, its shown group.
+ */
 async function panels(page: Page) {
   return page.evaluate(() => {
-    const at = (selector: string, tab: string) => {
+    const at = (selector: string, tab: string, chosen: string) => {
       const panel = document.querySelector(selector)
       return {
         collapsed: panel?.getAttribute("data-panel-collapsed") ?? null,
         tab:
-          panel
-            ?.querySelector(`[${tab}][aria-selected=true]`)
-            ?.getAttribute(tab) ?? null,
+          panel?.querySelector(`[${tab}][${chosen}=true]`)?.getAttribute(tab) ??
+          null,
       }
     }
     return {
-      left: at("[data-left-panel]", "data-tab"),
-      right: at("[data-event-panel]", "data-right-tab"),
+      left: at("[data-left-panel]", "data-tab", "aria-selected"),
+      right: at("[data-event-panel]", "data-event-group", "aria-pressed"),
     }
   })
 }
 
 // Nothing reorganises itself (docs/DESIGN.md, principle 5; UI redesign phase
 // 5): starting or stopping the monitor leaves the left tab, the right
-// column's tab and both folds as the user left them. Each layout below is
+// column's group and both folds as the user left them. Each layout below is
 // one the monitor's old layout patch would have changed.
 test("starting and stopping the monitor moves no panel", async ({ page }) => {
   await openShell(page, { locale: "zh-TW" })
@@ -814,17 +801,18 @@ test("starting and stopping the monitor moves no panel", async ({ page }) => {
   await monitor("stopped")
   expect(await panels(page)).toEqual(channelsFolded)
 
-  // The left panel folded, the right column open on 事件 (an event is open);
-  // the monitor starts, stops, and starts again.
+  // The left panel folded, the right column open on 目錄 with an event
+  // open; the monitor starts, stops, and starts again.
   await pushEvent(page, {
     revision: 1,
     picks: [pick("TW.NACB..BHZ", "P", AT + 4)],
   })
-  await right.locator("[data-right-tab=event]").click()
+  await right.locator("[data-event-toggle]").click()
+  await showEventGroup(page, "catalog")
   await left.locator("[data-panel-toggle]").click()
   const eventOpen = {
     left: { collapsed: "true", tab: null },
-    right: { collapsed: "false", tab: "event" },
+    right: { collapsed: "false", tab: "catalog" },
   }
   expect(await panels(page)).toEqual(eventOpen)
   await monitor("running")
@@ -834,23 +822,24 @@ test("starting and stopping the monitor moves no panel", async ({ page }) => {
   await monitor("no_data")
   expect(await panels(page)).toEqual(eventOpen)
 
-  // 地圖 and 定位 open; the monitor stops.
+  // 地圖 and 自動 open; the monitor stops.
   await left.locator("[data-tab=map]").click()
-  await right.locator("[data-right-tab=locate]").click()
+  await showEventGroup(page, "auto")
   const mapLocate = {
     left: { collapsed: "false", tab: "map" },
-    right: { collapsed: "false", tab: "locate" },
+    right: { collapsed: "false", tab: "auto" },
   }
   expect(await panels(page)).toEqual(mapLocate)
   await monitor("stopped")
   expect(await panels(page)).toEqual(mapLocate)
 
-  // The store holds the user's layout, not a patched one.
+  // The store holds the user's layout, not a patched one (the live column's
+  // group is the page's own, not stored).
   await expect
     .poll(() => storedLayout(page))
     .toMatchObject({
       left: { tab: "map", collapsed: false },
-      event_panel: { tab: "locate", collapsed: false },
+      event_panel: { collapsed: false },
     })
 })
 
@@ -860,7 +849,7 @@ test("a row opens the automatic event at once, also when the current event is di
   await openShell(page, { locale: "zh-TW" })
   await pushMonitor(page)
   await pushAuto(page, MIXED)
-  await rightTab(page, "locate")
+  await showEventGroup(page, "auto")
   const row = (id: string) => page.locator(`[data-auto=${id}]`)
   const autoOpens = async () =>
     (await commands(page)).filter((cmd) => cmd.type === "open_auto_event")
@@ -948,6 +937,41 @@ test("a row opens the automatic event at once, also when the current event is di
   // A new event (or any other open) clears it, and no row stays marked.
   await pushEvent(page, { revision: 10, auto_id: null })
   await expect(page.locator("[data-auto][data-opened=true]")).toHaveCount(0)
+})
+
+test("a monitor error shows on the 自動 filter and its error line, and in the list's header", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushMonitor(page)
+  await pushAuto(page, MIXED)
+  await showEventGroup(page, "saved")
+  const line = page.locator("[data-event-panel] [data-group-error=auto]")
+  const failed = eventGroup(page, "auto").locator("[data-group-failed]")
+  await expect(line).toHaveCount(0)
+  await expect(failed).toHaveCount(0)
+
+  // Nothing unfolded: ✕ on 自動 and the line with the engine's text.
+  await pushMonitor(page, { state: "error", error: "picker crashed" })
+  await expect(failed).toBeVisible()
+  await expect(line).toHaveText("自動：picker crashed")
+  await expect(eventGroup(page, "saved")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+
+  // On 自動 the list's own header says it instead.
+  await showEventGroup(page, "auto")
+  await expect(line).toHaveCount(0)
+  const header = page.locator("[data-section=auto] [data-auto-monitor]")
+  await expect(header).toHaveAttribute("data-auto-monitor", "error")
+  await expect(header).toContainText("錯誤")
+  await expect(header.locator("[data-auto-error]")).toHaveText("picker crashed")
+
+  // Running again clears it.
+  await pushMonitor(page)
+  await expect(failed).toHaveCount(0)
+  await expect(header.locator("[data-auto-error]")).toHaveCount(0)
 })
 
 async function autoFeatures(page: Page) {

@@ -412,3 +412,42 @@ export async function rowPoint(
     y: label.y + label.height / 2,
   }
 }
+
+/** A group of the live window's 事件 column: 自動, 目錄 or 已存. */
+export type EventGroup = "auto" | "catalog" | "saved"
+
+/** The live 事件 column's filter button for `group`. */
+export function eventGroup(page: Page, group: EventGroup) {
+  return page.locator(`[data-event-panel] [data-event-group=${group}]`)
+}
+
+/**
+ * Shows `group` in the live window's 事件 column (docs/UI_REDESIGN.md 3.1):
+ * one column with a segmented filter instead of tabs and folded sections.
+ */
+export async function showEventGroup(
+  page: Page,
+  group: EventGroup
+): Promise<void> {
+  const button = eventGroup(page, group)
+  await expect(button).toBeVisible()
+  if ((await button.getAttribute("aria-pressed")) !== "true") {
+    await button.click()
+  }
+  await expect(button).toHaveAttribute("aria-pressed", "true")
+  await expect(page.locator(`[data-section=${group}]`)).toBeVisible()
+}
+
+/**
+ * Unfolds `▸ 詳情` on the live 事件 column's summary card: the read-only
+ * overview, picks and arrivals of the open event.
+ */
+export async function showEventDetails(page: Page): Promise<void> {
+  const toggle = page.locator("[data-event-summary] [data-summary-details]")
+  await expect(toggle).toBeVisible()
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") {
+    await toggle.click()
+  }
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
+  await expect(page.locator("[data-event-details]")).toBeVisible()
+}

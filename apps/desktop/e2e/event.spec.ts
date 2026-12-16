@@ -28,6 +28,7 @@ import {
   SPOTS,
   type OpenOptions,
 } from "./helpers-event.ts"
+import { showEventDetails, showEventGroup } from "./helpers-shell.ts"
 import { assertLayout } from "./overlap.ts"
 import {
   seedStore,
@@ -37,7 +38,7 @@ import {
 } from "./helpers-prefs.ts"
 
 /**
- * The right column's 事件 tab (src/panes/EventPane.tsx), the confirm-discard
+ * The manual window's 事件 tab (src/panes/EventPane.tsx), the confirm-discard
  * modal, and the engine contract as the page sees it: header chip, ⋯ menu
  * (new, save, export, open saved), the message banner above the sub-tabs
  * (概覽 · 挑選 · 到時 · 清單), the origin card with its reference line and
@@ -45,8 +46,9 @@ import {
  * replaces the wave rows.
  *
  * Picks are edited, events listed and locating runs by itself in the manual
- * window only (79ac7c9, 1853d34); the live window shows an opened event read
- * only, once the user picks its 事件 tab.
+ * window only (79ac7c9, 1853d34); the live window has no tabs: its 事件
+ * column shows an opened event read only on its summary card
+ * (src/panes/EventSummaryCard.tsx), the same cards under its ▸ 詳情.
  */
 
 const shots = shotsDir("shots-event")
@@ -174,10 +176,7 @@ function rightTab(page: Page, id: "locate" | "event"): Locator {
   return page.locator(`[data-event-panel] [data-right-tab=${id}]`)
 }
 
-/**
- * Shows the right column's 事件 tab. The live window lists it once an event
- * is opened and starts on 定位.
- */
+/** Shows the manual window's 事件 tab. */
 async function showEventTab(page: Page) {
   await rightTab(page, "event").click()
   await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
@@ -205,7 +204,7 @@ function pickRow(page: Page, station: string, phase: "P" | "S"): Locator {
   )
 }
 
-/** Opens a folded section of the 定位 tab (目錄 or 已儲存). */
+/** Opens a folded section of the manual window's 定位 tab (目錄 or 已儲存). */
 async function unfold(page: Page, id: "catalog" | "saved"): Promise<Locator> {
   const part = panel(page).locator(`[data-section=${id}]`)
   await expect(part).toHaveAttribute("data-open", "false")
@@ -355,7 +354,7 @@ test("⋯ 新事件 adds an empty event at once, and keeps an unsaved one in the
   expect(await commandsOf(page, "save_event")).toHaveLength(0)
 })
 
-test("⋯ 儲存 and 匯出 ▸ show the written path above the sub-tabs, selectable", async ({
+test("the live card's ⋯ 儲存 and 匯出 ▸ show the written path on the card, selectable", async ({
   page,
 }) => {
   await open(page)
@@ -366,7 +365,7 @@ test("⋯ 儲存 and 匯出 ▸ show the written path above the sub-tabs, select
     picks: PICKS,
   })
   await pushEvent(page, loaded)
-  await showEventTab(page)
+  await showEventDetails(page)
   const stem = `${utcName(Math.min(...PICKS.map((item) => item.time)))}_us7000qn1a`
   const dir = "/mock/QuakeNeko/events"
 
@@ -378,13 +377,17 @@ test("⋯ 儲存 and 匯出 ▸ show the written path above the sub-tabs, select
   const saved = panel(page).locator("[data-event-message='event.saved']")
   await expect(saved).toHaveText(`已儲存：${dir}/${stem}.json`)
   await expect(saved).toHaveAttribute("data-failed", "false")
-  // In the banner above the sub-tabs, so every sub-tab shows it.
+  // On the summary card above its details, so it shows folded or not.
   expect(
     await saved.evaluate((node) => {
-      const tabs = document.querySelector("[data-panel=event] > [role=tablist]")
-      return tabs !== null && tabs.contains(node) === false
+      const card = document.querySelector("[data-event-summary]")
+      const details = document.querySelector("[data-event-details]")
+      return card !== null &&
+        details !== null &&
+        card.contains(node) &&
+        !details.contains(node)
         ? Boolean(
-            node.compareDocumentPosition(tabs) &
+            node.compareDocumentPosition(details) &
             Node.DOCUMENT_POSITION_FOLLOWING
           )
         : false
@@ -492,7 +495,7 @@ test("the reference block shows the catalogue earthquake in the display zone", a
   // The block is the last line of the origin card.
   const located = { picks: PICKS, origin: origin() }
   await pushEvent(page, event(located))
-  await showEventTab(page)
+  await showEventDetails(page)
   await expect(panel(page).locator("[data-origin-hero]")).toBeVisible()
   await expect(panel(page).locator("[data-reference]")).toHaveCount(0)
   const time = 1_794_253_380
@@ -518,21 +521,24 @@ test("the reference block shows the catalogue earthquake in the display zone", a
   )
 })
 
-// The live window lists the 事件 tab for a loaded catalogue earthquake
-// (reference only, RightColumn.tsx), where the panel shows the 自動監測模式
-// guide. EventPane used to return that guide before its useState, so the
+// The live 事件 column shows a summary card for a loaded catalogue
+// earthquake (reference only), and its ▸ 詳情 the event pane's read-only
+// cards. EventPane used to return its guide before its useState, so the
 // first origin or pick threw "Rendered more hooks than during the previous
-// render" and unmounted the app (an empty #root).
-test("the live 事件 tab survives a loaded catalogue earthquake turning into a located event", async ({
+// render" and unmounted the app (an empty #root); the card must survive the
+// same turns.
+test("the live summary card survives a loaded catalogue earthquake turning into a located event", async ({
   page,
 }) => {
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   await open(page)
+  const card = panel(page).locator("[data-event-summary]")
   await pushEvent(page, event({ reference: reference() }))
-  await showEventTab(page)
-  await expect(panel(page).locator("[data-panel=event]")).toBeVisible()
-  await expect(panel(page).locator("[data-guide-manual]")).toBeVisible()
+  await expect(card).toHaveAttribute("data-source", "catalog")
+  await showEventDetails(page)
+  await expect(panel(page).locator("[data-event-details]")).toBeVisible()
+  await expect(panel(page).locator("[data-origin-hero]")).toHaveCount(0)
   await pushEvent(
     page,
     event({ picks: PICKS, origin: origin(), reference: reference() })
@@ -540,26 +546,27 @@ test("the live 事件 tab survives a loaded catalogue earthquake turning into a 
   await expect(
     panel(page).locator("[data-origin-hero] [data-reference]")
   ).toBeVisible()
-  await expect(panel(page).locator("[data-guide-manual]")).toHaveCount(0)
-  await expect(subTab(page, "overview")).toHaveAttribute(
-    "aria-selected",
-    "true"
-  )
+  await expect(panel(page).locator("[data-event-overview]")).toBeVisible()
   // And back: another catalogue earthquake, not located yet.
   await pushEvent(
     page,
     event({ reference: reference({ catalog_id: "us7000west" }) })
   )
-  await expect(panel(page).locator("[data-panel=event]")).toBeVisible()
+  await expect(card).toBeVisible()
+  await expect(panel(page).locator("[data-event-details]")).toBeVisible()
   await expect(panel(page).locator("[data-origin-hero]")).toHaveCount(0)
-  await expect(panel(page).locator("[data-guide-manual]")).toBeVisible()
-  // Picks without an origin open on 挑選.
+  // Picks without an origin: the picks card lists them, the arrivals card
+  // waits for a location.
   await pushEvent(
     page,
     event({ picks: PICKS, reference: reference({ catalog_id: "us7000west" }) })
   )
-  await expect(subTab(page, "picks")).toHaveAttribute("aria-selected", "true")
-  await expect(subTab(page, "arrivals")).toHaveCount(0)
+  await expect(
+    panel(page).locator("[data-event-detail=picks] [data-pick-row]")
+  ).toHaveCount(PICKS.length)
+  await expect(
+    panel(page).locator("[data-event-detail=arrivals] [data-arrivals]")
+  ).toHaveCount(0)
   expect(errors).toEqual([])
 })
 
@@ -888,7 +895,7 @@ test("an unreliable location is flagged in the danger colour", async ({
   await open(page)
   const warning = page.locator("[data-origin-warning]")
   await pushEvent(page, event({ picks: PICKS, origin: origin() }))
-  await showEventTab(page)
+  await showEventDetails(page)
   await expect(page.locator("[data-origin-hero]")).toBeVisible()
   await expect(warning).toHaveCount(0)
   await pushEvent(
@@ -924,13 +931,13 @@ test("origin, pick and arrival times are in the display zone", async ({
     origin: origin({ time: originTime, arrivals: ARRIVALS }),
   })
   const arrivals = page.locator("[data-arrivals] tbody tr")
+  // The live card's details show the origin, the arrivals and the picks.
   const check = async (offset: number, zone: string) => {
     await pushEvent(page, located)
-    await showEventTab(page)
+    await showEventDetails(page)
     await expect(page.locator("[data-origin-hero]")).toContainText(
       `${clock(originTime, offset)} ${zone}`
     )
-    await showSubTab(page, "arrivals")
     await expect(arrivals).toHaveCount(3)
     await expect(arrivals.nth(0)).toContainText(
       clock(PICKS[0]?.time ?? 0, offset)
@@ -941,14 +948,12 @@ test("origin, pick and arrival times are in the display zone", async ({
     await expect(arrivals.nth(2)).toContainText(
       clock(PICKS[2]?.time ?? 0, offset)
     )
-    await showSubTab(page, "picks")
     await expect(pickRow(page, "TW.NACB", "P")).toContainText(
       clock(PICKS[0]?.time ?? 0, offset)
     )
   }
   await open(page)
   await check(8 * 3600, "UTC+8")
-  await showSubTab(page, "arrivals")
   await expect(arrivals.nth(0)).toContainText("NACBZ")
   await expect(arrivals.nth(0)).toContainText("24.1")
   await expect(arrivals.nth(0)).toContainText("+0.21")
@@ -965,7 +970,7 @@ test("origin, pick and arrival times are in the display zone", async ({
   await check(0, "UTC")
 })
 
-test("the engine's message stays above the sub-tabs until the next one", async ({
+test("the engine's message stays on the live summary card until the next one", async ({
   page,
 }) => {
   await open(page)
@@ -980,16 +985,15 @@ test("the engine's message stays above the sub-tabs until the next one", async (
       },
     })
   )
-  await showEventTab(page)
-  const kept = panel(page).locator("[data-event-message='event.auto_result']")
+  const kept = panel(page).locator(
+    "[data-event-summary] [data-event-message='event.auto_result']"
+  )
   await expect(kept).toHaveText("2 個事件 · 4 筆已關聯 · 3 筆未關聯")
   await page.waitForTimeout(3500)
   await expect(kept).toBeVisible()
-  // Every sub-tab shows it.
-  for (const id of ["picks", "arrivals", "overview"] as const) {
-    await showSubTab(page, id)
-    await expect(kept).toBeVisible()
-  }
+  // The card shows it with its details unfolded too.
+  await showEventDetails(page)
+  await expect(kept).toBeVisible()
 
   for (const [key, args, text] of [
     [
@@ -1122,9 +1126,8 @@ test("a catalogue event opened from 目錄 shows its stations' verticals nearest
       place: item.place,
     }))
   )
-  // 目錄 is a folded section of the right column's 定位 tab.
-  await rightTab(page, "locate").click()
-  await unfold(page, "catalog")
+  // 目錄 is a group of the live 事件 column.
+  await showEventGroup(page, "catalog")
   const before = SPOTS.slice(0, 8).map((item) => nslcOf(item.sta))
   await expect.poll(async () => (await mainView(page))?.rows).toEqual(before)
   const expected = nearestFirst(where.lat, where.lon)

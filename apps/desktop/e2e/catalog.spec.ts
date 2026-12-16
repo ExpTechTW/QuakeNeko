@@ -4,6 +4,7 @@ import { expect, test, type Page } from "@playwright/test"
 
 import {
   emptyEventItem,
+  type AutoEventItem,
   type CatalogItem,
   type EventView,
 } from "../src/engine/client.ts"
@@ -12,24 +13,31 @@ import {
   blockExternal,
   commands,
   commandTypes,
+  eventGroup,
   modal,
   openShell,
   origin,
   pick,
   pushCatalog,
   pushEvent,
+  pushNotice,
   pushSaved,
   SHOTS,
+  showEventDetails,
+  showEventGroup,
   SIZES,
   THEMES,
   viewportWindow,
 } from "./helpers-shell.ts"
 
-// The right column's 定位 tab: its 目錄 (catalogue) and 已儲存 (saved events)
-// sections, both folded until opened. Opening either never asks first: the
-// workspace keeps the current event, unsaved edits and all. In the live window
-// a catalogue row loads the earthquake; in the manual window it sets the 歷史
-// source's time and opens its station picker instead.
+// The catalogue (目錄) and the saved events (已存 / 已儲存). In the live
+// window they are groups of the right column's one 事件 column, chosen with
+// its segmented filter `自動 n │ 目錄 n │ 已存 n` (docs/UI_REDESIGN.md 3.1);
+// in the manual window they are the 定位 tab's sections, folded until
+// opened. Opening either never asks first: the workspace keeps the current
+// event, unsaved edits and all. In the live window a catalogue row loads the
+// earthquake; in the manual window it sets the 歷史 source's time and opens
+// its station picker instead.
 
 const shots = `${SHOTS}/shots-events-v2`
 
@@ -105,7 +113,7 @@ function located(dirty: boolean): Partial<EventView> {
   })
 }
 
-/** Opens the right column's tab: 定位 (`locate`) or 事件 (`event`). */
+/** Opens the manual window's right column tab: 定位 (`locate`) or 事件 (`event`). */
 async function rightTab(page: Page, tab: "locate" | "event") {
   const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
   await expect(button).toBeVisible()
@@ -115,7 +123,7 @@ async function rightTab(page: Page, tab: "locate" | "event") {
   await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
-/** Unfolds the 定位 tab's 目錄 or 已儲存 section (each starts folded). */
+/** Unfolds the manual 定位 tab's 目錄 or 已儲存 section (each starts folded). */
 async function openSection(page: Page, name: "catalog" | "saved") {
   const section = page.locator(`[data-section=${name}]`)
   await expect(section).toBeVisible()
@@ -125,7 +133,7 @@ async function openSection(page: Page, name: "catalog" | "saved") {
   await expect(section).toHaveAttribute("data-open", "true")
 }
 
-/** Opens a sub-tab of the 事件 tab: 挑選 (`picks`) or 清單 (`events`). */
+/** Opens a sub-tab of the manual 事件 tab: 挑選 (`picks`) or 清單 (`events`). */
 async function subTab(page: Page, tab: "picks" | "events") {
   await rightTab(page, "event")
   const button = page.locator(`[data-event-panel] [data-event-subtab=${tab}]`)
@@ -136,7 +144,7 @@ async function subTab(page: Page, tab: "picks" | "events") {
   await expect(button).toHaveAttribute("aria-selected", "true")
 }
 
-/** The 定位 tab with the given sections unfolded. */
+/** The manual window's 定位 tab with the given sections unfolded. */
 async function openLocate(
   page: Page,
   sections: ("catalog" | "saved")[] = ["catalog", "saved"]
@@ -175,7 +183,7 @@ test("catalogue rows, refresh, failure with retry, and the empty list", async ({
 }) => {
   await openShell(page)
   await pushCatalog(page, ready([hualien, taitung]))
-  await openLocate(page, ["catalog"])
+  await showEventGroup(page, "catalog")
   await expect(page.locator("[data-catalog-status]")).toHaveText(
     "Updated 2024-02-29 08:00:00"
   )
@@ -234,7 +242,7 @@ test("a click loads the catalogue earthquake at once when the event is clean", a
 }) => {
   await openShell(page)
   await pushCatalog(page, ready([hualien, taitung]))
-  await openLocate(page, ["catalog"])
+  await showEventGroup(page, "catalog")
   await page.locator("[data-catalog=early]").click()
   await expect(modal(page, "confirm")).toHaveCount(0)
   await expect
@@ -259,17 +267,19 @@ test("a click loads the catalogue earthquake at once when the event is clean", a
       t1: EARLY + 150,
     })
   await expect(page.locator("[data-go-live]")).toBeVisible()
-  // The tab stays where it was; the opened event gets its 事件 tab.
-  await expect(
-    page.locator("[data-event-panel] [data-right-tab=locate]")
-  ).toHaveAttribute("aria-selected", "true")
-  await expect(
-    page.locator("[data-event-panel] [data-right-tab=event]")
-  ).toBeVisible()
+  // The group stays where it was; the opened event gets the summary card.
+  await expect(eventGroup(page, "catalog")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  const card = page.locator("[data-event-panel] [data-event-summary]")
+  await expect(card).toHaveAttribute("data-source", "catalog")
+  await expect(card).toContainText("mb 4.2")
+  await expect(card).toContainText("Hualien, Taiwan")
   await expect(row).toBeVisible()
   // Once located, the event names its catalogue reference.
   await pushEvent(page, located(false))
-  await rightTab(page, "event")
+  await showEventDetails(page)
   await expect(page.locator("[data-reference=early]")).toContainText(
     "Catalogue reference M4.2"
   )
@@ -288,9 +298,9 @@ test("a click loads the catalogue earthquake at once even when the event is dirt
   await openShell(page, { locale: "zh-TW" })
   await pushCatalog(page, ready([hualien]))
   await pushEvent(page, located(true))
-  await rightTab(page, "event")
+  await showEventDetails(page)
   await expect(page.locator("[data-event-state=dirty]")).toBeVisible()
-  await openLocate(page, ["catalog"])
+  await showEventGroup(page, "catalog")
   const row = page.locator("[data-catalog=early]")
 
   // Nothing is discarded, so there is no dialog and nothing is saved.
@@ -355,7 +365,7 @@ test("saved events list the event folder and open on click", async ({
   page,
 }) => {
   await openShell(page)
-  await openLocate(page, ["saved"])
+  await showEventGroup(page, "saved")
   await expect(page.locator("[data-section=saved]")).toContainText(
     "No saved events yet."
   )
@@ -374,13 +384,18 @@ test("saved events list the event folder and open on click", async ({
   await expect(row).toContainText("Hualien, Taiwan")
   await expect(row).toHaveAttribute("data-current", "true")
 
-  // Leaving the saved event returns to live (the live window has no ⌘N);
-  // the 事件 tab goes with it.
-  await page.locator("[data-event-panel] [data-exit-event]").click()
+  // Leaving the saved event (the summary card's ✕) returns to live (the
+  // live window has no ⌘N); the card goes with it.
+  await page
+    .locator("[data-event-panel] [data-event-summary] [data-exit-event]")
+    .click()
   await expect(modal(page, "confirm")).toHaveCount(0)
   await expect(
-    page.locator("[data-event-panel] [data-right-tab=event]")
+    page.locator("[data-event-panel] [data-event-summary]")
   ).toHaveCount(0)
+  await expect(
+    page.locator("[data-event-panel] [data-event-summary-empty]")
+  ).toBeVisible()
   await expect(row).toHaveAttribute("data-current", "false")
 
   await row.click()
@@ -396,19 +411,21 @@ test("saved events list the event folder and open on click", async ({
       t0: EARLY - 30,
       t1: EARLY + 150,
     })
-  await rightTab(page, "event")
+  await expect(
+    page.locator("[data-event-summary] [data-summary-status=saved]")
+  ).toHaveText("Saved")
+  await showEventDetails(page)
   await expect(page.locator("[data-event-state=saved]")).toContainText(name)
-  await subTab(page, "picks")
-  await expect(page.locator("[data-event-panel] [data-pick-row]")).toHaveCount(
-    2
-  )
+  await expect(
+    page.locator("[data-event-panel] [data-event-detail=picks] [data-pick-row]")
+  ).toHaveCount(2)
 })
 
 test("opening a saved event sends at once when the current one is dirty", async ({
   page,
 }) => {
   await openShell(page, { locale: "zh-TW" })
-  await openLocate(page, ["saved"])
+  await showEventGroup(page, "saved")
   await pushSaved(page, "/mock/QuakeNeko/events", [
     {
       path: "20240229T000001Z_early.json",
@@ -438,7 +455,6 @@ test("catalogue and saved rows still open while a job runs: opening cancels it",
 }) => {
   await openShell(page)
   await pushCatalog(page, ready([hualien]))
-  await openLocate(page)
   await pushSaved(page, "/mock/QuakeNeko/events", [
     {
       path: "a.json",
@@ -455,7 +471,11 @@ test("catalogue and saved rows still open while a job runs: opening cancels it",
     pending: "autopick",
     progress: { stage: "picking", done: 2, total: 8, rows: [] },
   })
-  for (const selector of ["[data-catalog=early]", "[data-saved='a.json']"]) {
+  for (const [group, selector] of [
+    ["catalog", "[data-catalog=early]"],
+    ["saved", "[data-saved='a.json']"],
+  ] as const) {
+    await showEventGroup(page, group)
     const row = page.locator(selector)
     await expect(row).toBeEnabled()
     await expect(row).not.toHaveAttribute(
@@ -463,24 +483,195 @@ test("catalogue and saved rows still open while a job runs: opening cancels it",
       "Wait until the current step finishes"
     )
   }
+  await showEventGroup(page, "catalog")
   await page.locator("[data-catalog=early]").click()
   await expect
     .poll(async () => (await commands(page)).at(-1))
     .toEqual({ type: "load_catalog_event", id: "early" })
+  await showEventGroup(page, "saved")
   await page.locator("[data-saved='a.json']").click()
   await expect
     .poll(async () => (await commands(page)).at(-1))
     .toEqual({ type: "open_event", path: "a.json" })
 })
 
+/** An automatic event of the monitor, as the engine lists it. */
+function autoEvent(
+  id: string,
+  extra: Partial<AutoEventItem> = {}
+): AutoEventItem {
+  return {
+    id,
+    status: "open",
+    revision: 3,
+    created_at: EARLY + 20,
+    updated_at: EARLY + 40,
+    origin: {
+      time: EARLY,
+      lat: 23.85,
+      lon: 121.6,
+      depth_km: 12,
+      rms: 0.2,
+      quality: "B",
+    },
+    magnitude: { value: 3.4, type: "ML" },
+    picks: 14,
+    stations: 8,
+    place: null,
+    path: `/mock/QuakeNeko/events/auto/${id}.xml`,
+    ...extra,
+  }
+}
+
+const SAVED_A = {
+  path: "20240229T000001Z_early.json",
+  name: "Hualien, Taiwan",
+  time: EARLY + 1,
+  magnitude: 4.6,
+  mag_type: "ML",
+  n_picks: 2,
+  located: true,
+}
+
+test("the live 事件 column: one column without tabs, a filter with counts, an empty state per group", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  const column = page.locator("[data-event-panel]")
+  await expect(column).toHaveAttribute("data-panel-collapsed", "false")
+  // No tab of any kind: one 事件 column.
+  await expect(column.locator("[role=tab]")).toHaveCount(0)
+  await expect(column.locator("[role=tablist]")).toHaveCount(0)
+  await expect(column.locator("[data-right-tab]")).toHaveCount(0)
+  await expect(column.locator("[aria-expanded]")).toHaveCount(0)
+  // The filter, 自動 first and pressed, every group listed with its count.
+  const filter = column.locator("[data-event-groups]")
+  await expect(filter.locator("[data-event-group]")).toHaveText([
+    "自動0",
+    "目錄0",
+    "已存0",
+  ])
+  await expect(eventGroup(page, "auto")).toHaveAttribute("aria-pressed", "true")
+  await expect(column.locator("[data-auto-empty]")).toContainText(
+    "尚無自動事件"
+  )
+  await expect(column.locator("[data-event-summary-empty]")).toHaveText(
+    "點一下列表中的事件即可查看摘要"
+  )
+
+  // The counts follow the engine's lists, whichever group is shown.
+  await pushNotice(page, {
+    type: "auto_events",
+    items: [
+      autoEvent("qn-a"),
+      autoEvent("qn-b", { status: "final", revision: 5 }),
+      autoEvent("qn-c", { status: "withdrawn", revision: 2 }),
+    ],
+  })
+  await pushCatalog(page, ready([hualien, taitung]))
+  await pushSaved(page, "/mock/QuakeNeko/events", [SAVED_A])
+  const count = (group: "auto" | "catalog" | "saved") =>
+    eventGroup(page, group).locator("[data-group-count]")
+  await expect(count("auto")).toHaveText("3")
+  await expect(count("catalog")).toHaveText("2")
+  await expect(count("saved")).toHaveText("1")
+  await expect(column.locator("[data-auto]")).toHaveCount(3)
+
+  // Each group shows only its own list; empty ones say so.
+  await showEventGroup(page, "catalog")
+  await expect(column.locator("[data-section]")).toHaveCount(1)
+  await expect(column.locator("[data-catalog]")).toHaveCount(2)
+  await pushCatalog(page, ready([]))
+  await expect(count("catalog")).toHaveText("0")
+  await expect(column.locator("[data-catalog-empty]")).toHaveText(
+    "近 7 天沒有 M3 以上的地震"
+  )
+  await showEventGroup(page, "saved")
+  await expect(column.locator("[data-saved]")).toHaveCount(1)
+  await pushSaved(page, "/mock/QuakeNeko/events", [])
+  await expect(count("saved")).toHaveText("0")
+  await expect(column.locator("[data-saved-empty]")).toHaveText(
+    "還沒有已儲存的事件。"
+  )
+  await pushNotice(page, { type: "auto_events", items: [] })
+  await expect(count("auto")).toHaveText("0")
+  // A notice moves no group: 已存 is still the one shown.
+  await page.waitForTimeout(150)
+  await expect(eventGroup(page, "saved")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  )
+  await expect(column.locator("[role=tab]")).toHaveCount(0)
+})
+
+test("a failed catalogue fetch shows on the filter with its error and 重試, nothing unfolded", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  await pushCatalog(page, ready([hualien]))
+  const line = page.locator("[data-event-panel] [data-group-error=catalog]")
+  const failed = eventGroup(page, "catalog").locator("[data-group-failed]")
+  await expect(eventGroup(page, "auto")).toHaveAttribute("aria-pressed", "true")
+  await expect(line).toHaveCount(0)
+  await expect(failed).toHaveCount(0)
+
+  // 自動 shown, nothing clicked: ✕ on 目錄 and the error line with 重試.
+  await pushCatalog(page, {
+    ...ready([hualien]),
+    state: "failed",
+    message: { key: "catalog.fetch_failed", args: { text: "HTTP 502" } },
+  })
+  await expect(failed).toBeVisible()
+  await expect(line).toBeVisible()
+  await expect(line).toContainText("目錄：目錄更新失敗：HTTP 502")
+  const retry = page.locator("[data-catalog-retry]")
+  await expect(retry).toHaveCount(1)
+  await expect(retry).toHaveText("重試")
+  await retry.click()
+  await expect
+    .poll(async () =>
+      (await commandTypes(page)).filter((type) => type === "refresh_catalog")
+    )
+    .toHaveLength(1)
+  // Still on 自動: the line is no reason to move.
+  await expect(eventGroup(page, "auto")).toHaveAttribute("aria-pressed", "true")
+
+  // On 目錄 the error moves to its own header, still with one 重試.
+  await showEventGroup(page, "catalog")
+  await expect(line).toHaveCount(0)
+  await expect(page.locator("[data-catalog-status]")).toHaveText(
+    "目錄更新失敗：HTTP 502"
+  )
+  await expect(retry).toHaveCount(1)
+  await expect(page.locator("[data-catalog=early]")).toBeVisible()
+
+  // A good fetch clears both.
+  await showEventGroup(page, "auto")
+  await pushCatalog(page, ready([hualien]))
+  await expect(line).toHaveCount(0)
+  await expect(failed).toHaveCount(0)
+  await expect(retry).toHaveCount(0)
+})
+
 for (const size of SIZES) {
   for (const theme of THEMES) {
-    test(`定位 tab catalogue and saved sections fit ${size.width} ${theme}`, async ({
+    test(`the 事件 column, its groups and the summary card fit ${size.width} ${theme}`, async ({
       page,
     }) => {
       mkdirSync(shots, { recursive: true })
       await openShell(page, { ...size, theme, locale: "zh-TW" })
-      await openLocate(page)
+      await pushNotice(page, {
+        type: "auto_events",
+        items: [
+          autoEvent("qn-a", { place: LONG_PLACE }),
+          autoEvent("qn-b", { status: "final", revision: 5 }),
+          autoEvent("qn-c", {
+            status: "withdrawn",
+            revision: 2,
+            magnitude: null,
+          }),
+        ],
+      })
       await pushCatalog(page, {
         state: "failed",
         items: [quake("long", EARLY, LONG_PLACE, 5.6, 18), taitung],
@@ -520,6 +711,17 @@ for (const size of SIZES) {
           place: LONG_PLACE,
         },
       })
+      // 自動, with 目錄's failure on its error line.
+      await expect(page.locator("[data-group-error=catalog]")).toBeVisible()
+      await expect(page.locator("[data-catalog-retry]")).toBeVisible()
+      await expect(
+        page.locator("[data-event-panel] [data-event-summary]")
+      ).toBeVisible()
+      await assertShellLayout(page)
+      await page.screenshot({ path: `${shots}/${size.width}-${theme}.png` })
+
+      // 目錄: its failure in its own header; the loaded row is marked.
+      await showEventGroup(page, "catalog")
       await expect(page.locator("[data-catalog=long]")).toHaveAttribute(
         "data-loaded",
         "true"
@@ -527,7 +729,39 @@ for (const size of SIZES) {
       await expect(page.locator("[data-catalog-retry]")).toBeVisible()
       await assertShellLayout(page)
       await page.screenshot({
-        path: `${shots}/${size.width}-${theme}.png`,
+        path: `${shots}/${size.width}-${theme}-catalog.png`,
+      })
+
+      // 已存, then the card's details on a located event.
+      await showEventGroup(page, "saved")
+      await expect(page.locator("[data-saved]")).toHaveCount(1)
+      await assertShellLayout(page)
+      await pushEvent(page, {
+        revision: 3,
+        reference: {
+          catalog_id: "long",
+          time: EARLY,
+          lat: 23.5,
+          lon: 121.4,
+          depth_km: 18,
+          magnitude: 5.6,
+          mag_type: "mb",
+          place: LONG_PLACE,
+        },
+        picks: [
+          pick("TW.NACB..BHZ", "P", EARLY + 5),
+          pick("TW.NACB..BHZ", "S", EARLY + 9),
+        ],
+        origin: origin({ time: EARLY + 1 }),
+        magnitudes: [
+          { mag_type: "ML", value: 5.4, uncertainty: 0.2, n_used: 1 },
+        ],
+      })
+      await showEventDetails(page)
+      await expect(page.locator("[data-origin-hero]")).toBeVisible()
+      await assertShellLayout(page)
+      await page.screenshot({
+        path: `${shots}/${size.width}-${theme}-details.png`,
       })
     })
   }
