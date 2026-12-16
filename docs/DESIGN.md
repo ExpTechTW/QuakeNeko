@@ -10,17 +10,18 @@ the location. v2 has **no modes inside a window**. It follows USGS Swarm's model
 chooser, helicorder, wave clipboard, map, event) and keeps Swarm's keys wherever they do not
 clash.
 
-Today the app runs as two main windows, a live window that monitors and a manual window that
-edits, plus helicorder, analysis and log windows (see *Windows*). The agreed redesign,
-"monitor wall + review desk", and its phases are in `docs/UI_REDESIGN.md`. This file
-describes the app as it is at `76acd55`; each redesign phase updates it.
+The app runs as two kinds of main window that share one frame: the live window, the
+*monitor wall* (監看牆), which monitors, and manual windows, the *review desk* (審閱台), which
+edit; plus helicorder, analysis and log windows (see *Windows*). The redesign "monitor wall +
+review desk" and its phases are in `docs/UI_REDESIGN.md`. This file describes the app as it
+is at `26d794d` (redesign phases 0–7 done); each later phase updates it.
 
 ## Principles
 
 1. **No modes inside a window.** The wave pane is either following now (live) or showing a
    fixed window. Navigating never destroys work. Picking, auto-picking, locating and
-   magnitudes happen in a manual window; the live window shows picks and events read-only
-   (an engine rule the redesign keeps).
+   magnitudes happen in a manual window (the review desk); the live window shows picks and
+   events read-only (an engine rule the redesign keeps).
 2. **One current event, many in the workspace.** The workspace holds every pick and any
    number of events (see *Workspace*). Exactly one event is current (possibly empty);
    the event panel edits it. Adding, opening or loading never discards anything; only
@@ -39,6 +40,8 @@ describes the app as it is at `76acd55`; each redesign phase updates it.
    inspector has no sub-tab to pick, a first pick no longer unfolds the right column, and
    a finished location in a manual window only points the map's camera at it: the left
    tab and its fold stay, and 地圖 shows the location when the user opens it (phase 7c).
+   A review hand-off is the user's action: it opens both of the review desk's side panels,
+   the left one on 資料 (phase 7b).
 6. **Dense and quiet.** 12 px text, monospaced numbers, 1 px lines, no shadows except
    modals and menus, colour carries meaning only.
 7. **State is always visible, and only true state.** A long task shows its stage and
@@ -61,42 +64,73 @@ them, and a command goes to the engine of the caller's window label (`ShellHub::
 | analysis | `analysis-N` | `open_analysis_window{nslc, t0?, t1?}` | the opening window's shell |
 | log | `log` | `open_log_window` | none; it follows the live shell's notices |
 
-**Live (`main`)**, the monitor (the redesign's *monitor wall*). Layout below. It starts with
-the default Taiwan BHZ rows on a live 10 min span, the left panel on 地圖 and the right column
-on its 事件 column's 自動 group. It shows the workspace's picks and events, but every edit is off: the P/S tools and
+**Live (`main`)**, the *monitor wall*. Layout below. It starts with the default Taiwan BHZ
+rows on a live 10 min span, the left panel on 地圖 and the right column on its 事件 column's
+自動 group. It shows the workspace's picks and events, but every edit is off: the P/S tools and
 keys, the pick keys and menu, pick drag, `⌘Z` and `⌘N` work only in a manual window
 (gated on `mode === "manual"` in `src/wave/WaveStage.tsx`, `src/panes/WavePane.tsx` and
 `src/state/GlobalKeys.tsx`). `⌘G` (跳到時間) works here too: a time leaves live follow. An
-opened auto, catalogue or saved event shows read-only on the 事件 column's summary card;
-`審閱 ⏎` hands it to the review desk (see Manual below).
-The auto-monitor control, alerts and per-cycle read heads exist only here. Its layout is the
-store's `workspace` section, its geometry is restored (`src-tauri/src/window_state.rs`), and
-with `general.run_in_background` closing it hides it to the tray.
+opened auto, catalogue or saved event shows read-only on the 事件 column's summary card; a
+review action hands it to the review desk (see *Review hand-off* below), and `開啟審閱台` in
+the top bar opens an empty one. The auto-monitor control, the alert banner and per-cycle
+read heads exist only here. Its layout is the store's `workspace` section, its geometry is
+restored (`src-tauri/src/window_state.rs`), and with `general.run_in_background` closing it
+hides it to the tray.
 
-**Manual (`manual-N`)**, the editor (the future *review desk*, 審閱台). Opened by 手動模式 in the
-top bar, `審閱 ⏎` (the live summary card, `Enter` on the open event's row) and 在手動模式重新分析
-(⋯ menus), 在手動模式分析此時段… (row menu) and the
-helicorder window; `tab` (`history` | `file`) and `t0`/`t1` preset the history query.
-**Review hand-off** (`src/state/review.ts`, `src-tauri/src/review.rs`): 在手動模式重新分析 sends
-`open_manual_window{event}`, where `event` is `{kind: auto | catalog | saved, id, time,
-stations}` (automatic id, catalogue id or saved file name; origin time; `NET.STA` of its
-picks). The newest open manual window whose workspace has no unsaved changes (its latest
-`event` notice: the current event or any workspace event `dirty`) is focused and handed the
+**Manual (`manual-N`)**, the *review desk*. Opened by `開啟審閱台` (live top bar; always a new,
+empty desk), by a review action on an event (below), by 在手動模式分析此時段… (row menu) and
+by the helicorder window; `tab` (`history` | `file`) picks the 資料 tab's source, and
+`t0`/`t1` preset the history query, which fetches that range at once when stations are
+selected and otherwise opens the station picker. Each manual window has its own engine, so
+it shows only what it loads: a history fetch (FDSN dataselect for chosen stations and time)
+or files (MiniSEED, SAC, SEG-Y, TXT, CSV; drag and drop works); loaded files become its data
+scope. It mirrors the live shell's `catalog`, `sources` and `status`; settings reach it as
+they reach every window. It starts with no rows, the left panel open on 資料 and the right
+column folded; each hand-off, the opening one included, unfolds both and shows 資料
+(`ReviewDeskEffects` in `src/shell/ReviewDesk.tsx`, mounted by `AppShell` while the window is
+open). Picks, auto-pick, location (re-run by itself after an edit,
+`src/event/useAutoLocate.ts`), magnitudes, save and export happen here. Its layout is not
+persisted. Closing it closes its helicorder windows and drops its engine.
+
+**Review hand-off** (`src/state/review.ts`, `src-tauri/src/review.rs`). One action reviews
+any event: `審閱 ⏎` on the alert banner (or `Enter` while it has focus), `審閱 ⏎` on the live
+summary card (or `Enter` on the open event's row in the 事件 column), and 在手動模式重新分析 in
+the summary card's `⋯`. Each sends `open_manual_window{event}` (`reviewEvent`), where `event`
+is `{kind: auto | catalog | saved, id, time, stations}`: the saved file name when the event
+has one, else its automatic id, else its catalogue id (`reviewRefOf`); its origin time; the
+`NET.STA` of its picks (for an alert, of the monitor's picks for that event, empty once the
+rolling pick pool has dropped them). An open event that names none of these opens a desk on
+a time range instead: origin − 60 s … + 240 s, else the fixed window shown, else the last
+span of 5 min to 1 h (`useOpenInManual`, `src/panes/useOpenInManual.ts`).
+
+```
+alert banner [審閱 ⏎] ──────────────┐
+summary card [審閱 ⏎], Enter on row ┼─► open_manual_window{event}
+⋯ 在手動模式重新分析 ───────────────┘    ├─ newest desk without unsaved changes: focused, `review` notice
+                                         └─ otherwise a new desk, `event` in its init params
+review desk: left panel on 資料 › 歷史, right column unfolded
+  ├─ fetches origin − 30 s … + 150 s on the picks' stations (scope chip: 撈取中 42%)
+  ├─ the fetch settles (ready or failed) → open_auto_event / open_event (catalogue: data only)
+  └─ edit picks → the location re-runs (or 重新定位) → 計算規模 → 儲存 ⌘S
+     (the saved list updates in every window)
+```
+
+The newest open manual window whose workspace has no unsaved changes (its latest `event`
+notice: the current event or any workspace event `dirty`) is focused and handed the
 reference as a `review` notice to that window only (never retained or replayed); otherwise a
 new window opens with it in `__QN_WINDOW_PARAMS__.event`. Without `event` a new window always
-opens. The desk shows 歷史查詢 and fetches origin − 30 s … + 150 s at once on the picks'
+opens. The desk shows 歷史 and fetches origin − 30 s … + 150 s at once on the picks'
 stations, a one-off target list on the first FDSN archive that never writes the stored
-`stations.history_selection` (the query keeps showing the user's own selection); with no pick
-stations it fetches the current selection (with none chosen, the station picker opens); a
-saved event also opens (`open_event`). An automatic event's picks and origin stay in the live engine: no
-engine command loads them into a manual one yet. Each
-manual window has its own engine, so it shows only what it loads: a history fetch (FDSN
-dataselect for chosen stations and time) or files (MiniSEED, SAC, SEG-Y, TXT, CSV; drag and
-drop works). It mirrors the live shell's `catalog`, `sources` and `status`; settings reach it
-as they reach every window. It starts with no rows and both side panels folded. Picks,
-auto-pick, location (re-run by itself after an edit, `src/event/useAutoLocate.ts`), magnitudes,
-save and export happen here. Its layout is not persisted. Closing it closes its helicorder
-windows and drops its engine.
+`stations.history_selection` (the query shows the scope's start and keeps showing the user's
+own station selection); with no pick stations it fetches the current selection, and with
+none chosen, or without an origin time, the station picker opens. The event's own picks and origin open once that
+fetch has settled, landed or failed (`loadReview`), because a fetch that lands replaces the
+manual engine's workspace: an automatic event with `open_auto_event`, which a manual engine
+reads from the QuakeML file the live engine wrote (`<event folder>/auto`, then
+`auto/replay`; `find_auto_event`), as a new event without a file; a saved event with
+`open_event`. A catalogue earthquake loads only its data scope. With no fetch to wait for the
+event opens at once; a later fetch over another time window, or the next hand-off, drops a
+waiting open.
 
 **Helicorder (`helicorder-N`).** One channel as a helicorder. Toolbar: channel select,
 跟隨選取列, line length (每行, default 15 min), total span (總長, default 12 h), `◀` `▶` (a
@@ -192,83 +226,147 @@ in its phase's hue, so the line style, not the hue, says "theoretical".
 - The map overlays (`OVERLAY_COLORS` in `src/map/style.ts`) copy the tokens as hex and add
   their own: magnitude stations green, anomalies red, P/S travel-time circles, catalogue
   circles `#e4572e`.
-- The live window's `即時` badge uses Tailwind `sky-*`; the source LED pulses in `--accent`
-  while connecting or reconnecting.
+- The live window's role chip `即時` uses Tailwind `sky-*` (the review desk's role chip is
+  `--accent`); the source LED pulses in `--accent` while connecting or reconnecting.
 
 ## Layout
 
-The live and manual windows share one frame (`src/App.tsx`): top bar, three columns (left
-panel, wave pane, right column), status bar. Below 900 × 440 px the window shows only the
-wave rows, without bars, columns or wave toolbar (`src/shell/layout.ts`).
+The live and manual windows share one frame, `AppShell` (`src/shell/AppShell.tsx`, filled by
+`src/App.tsx`): top bar, three columns (left panel, wave pane, right column), status bar; the
+modals, global keys and the page's effects come after the panes. What differs is what each
+slot holds (`useAppMode()`): the top bar's fields, the left panel's tabs, the right column
+(the live 事件 column or the review inspector) and the status bar's right side. Below
+900 × 440 px the window shows only the wave rows, without bars, columns or wave toolbar
+(`useCompactViewport`, `src/shell/layout.ts`).
 
-Live window, as in the `main-live20` screenshot:
-
-```
-┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ QuakeNeko • 0.1 [自動]  ● EarthScope 已連線 ▾  ● 自動監測 運作中 ▾  [手動模式]         ⌕ 跳到時間 ⌘G  ▤  ⚙ │ top bar 36
-├──────────────────┬──────────────────────────────────────────────────────────────┬──────────────────────────┤
-│ 頻道│地圖      ‹ │ ◀ ▶ − 10 分鐘 + ⟲ │● 即時│W S G O 全部│不濾波▾│挑選▾│排序▾   │ 事件 自動3│目錄5│已存3 › │ tab bars 30
-│ ⌕ 搜尋 通道(8)▾  │ − 自動 + │ 通道 (8)▾                         (toolbar wraps) │ ● 運作中               ▤ │ toolbar 30+
-│ ▾ TW 10 站       ├──────────────────────────────────────────────────────────────┤ ● ML 3.4 03:43 更新中 r3 │
-│  ▾ NACB Nanao  ● │ ▌NACB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~      │   花蓮縣秀林鄉 12 km B   │
-│    BH  Z N E     │ ▌20 Hz ±9k│                                                  │ ● ML 4.1 02:43 定案      │
-│  ▸ SSLB Shuili ● │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~      │   台東縣海端鄉 22 km A   │
-│  …               │ ▌20 Hz ±7k│                                                  │   ML 3.4 02:13 撤銷      │
-│ ▾ IU 1 站        │  …        │                                                  │ ──────────────────────── │
-│                  │           │ 00:50     01:10     01:30     01:50     02:10    │ ML 3.4  更新中 r3    ⋯ ✕ │
-│                  │                                                              │ [審閱 ⏎]          ▸ 詳情 │
-├──────────────────┴──────────────────────────────────────────────────────────────┴──────────────────────────┤
-│ 03:43:26.655 NACB BHZ −1.90e+3 counts S−P 4.6 s≈38 km │ ML 3.4 …       ⚠2 42 封包/秒 延遲 1.2 s 本地 UTC ● │ status bar 22
-└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-```
-
-Manual window with a loaded file and a located event, as in `manual-picks`:
+Live window (the monitor wall), with an alert waiting and the catalogue fetch failed:
 
 ```
-┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ QuakeNeko • 0.1 [手動]  歷史│檔案  [加入檔案] [取代波形] 已載入 1 檔 · 8 頻道          ⌕ 跳到時間 ⌘G  ▤  ⚙ │ top bar
-├──────────────────┬──────────────────────────────────────────────────────────────┬──────────────────────────┤
-│ 頻道│地圖      ‹ │ ◀ ▶ − 2 分鐘 + ⟲│完整波形│W S G O 已選 1│不濾波▾│P S│自動挑選│ 定位│事件 ●            › │
-│ 標準 地形 街道   │ 挑選▾│排序▾│− 自動 +│通道 (8)▾           │P │S ¦理論P ¦理論S │ 未儲存 ●               ⋯ │
-│ 全部測站 事件    ├──────────────────────────────────────────────────────────────┤ ML 3.3 [B (AB)] ◎ ⧉ 分享 │
-│ ☑定位圓 ☑測站代碼│ ▌KMNB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~P▲~~~~~~~~~      │ 03:43:20.000 UTC+8       │
-│                  │ ▌20 Hz ±5k│                                                  │ 深度 12 km RMS 0.18 8P/7S│
-│   TATO ●         │ ▌NACB BHZ │~~~~~~~~~~~~~~~~~P▼~S~~~~~~~~~~~~~~~~~~~~~~~      │ ▌挑選已變更，結果可能過時│
-│     NACB ●       │ ▌20 Hz ±6k│                 ¦ ¦                              │   將自動重新定位…        │
-│   SSLB ● ★#1     │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~~~P~~~~S2~~~~~~~~~~~~~~~~~~~      │ 概覽│挑選 15│到時 15     │
-│      ● YULB      │  …        │                                                  │ 規模 ML 3.30 ±0.20 6 站  │
-│   (圖例)         │           │ 03:42:55    03:43:25    03:43:55    03:44:25     │ 震源機制·波形擬合·詳細   │
-├──────────────────┴──────────────────────────────────────────────────────────────┴──────────────────────────┤
-│ 03:43:26.655 NACB BHZ −1.90e+3 counts S−P 4.6 s≈38 km │ ML 3.3 …           已載入 1 檔 · 8 頻道 本地 UTC ● │ status bar
-└────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ QuakeNeko • 0.1 [即時]  ● EarthScope 已連線 ▾  ● 自動監測 · 運作中 ▾  ⌕ 跳到時間 ⌘G                       [↗ 開啟審閱台]  ▤  ⚙ │ top bar 36
+├──────────────────────┬────────────────────────────────────────────────────────────────────────────┬────────────────────────────┤
+│ 測站│地圖          ‹ │ ◀ ▶ − 10 分鐘 + ⟲ │● 即時│W S G O 全部│不濾波▾│挑選▾│排序▾                 │ 事件 自動3│目錄5✕│已存3  › │ tab bars 30
+│ ⌕ 搜尋    通道(8)▾   │ − 自動 + │ 通道 (8)▾                       (toolbar wraps)                 │ ✕ 目錄：HTTP 502 [重試]    │ toolbar 30+
+│ ✓ 18  ⚠ 2  ✕ 0       ├────────────────────────────────────────────────────────────────────────────┤ ● 運作中                 ▤ │
+│ ▾ ● EarthScope 11 站 │ ▌ML 3.4 自動定位 花蓮縣秀林鄉 深 12 km 03:43:20 +1 [審閱 ⏎][地圖][✕]       │ ● ML 3.4 03:43 更新中 r3   │ alert banner
+│  ▾ TW 10 站          ├────────────────────────────────────────────────────────────────────────────┤   花蓮縣秀林鄉 12 km B     │
+│   ▾ NACB Nanao   ✓ ● │ ▌NACB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~                  │ ● ML 4.1 02:43 定案        │
+│      BH  Z N E       │ ▌20 Hz ±9k│                                                                │   台東縣海端鄉 22 km A     │
+│   ▸ SSLB Shuili  ✓ ● │ ▌YULB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~      ⚠ 延遲 242 s                  │   ML 3.4 02:13 撤銷        │
+│   ▸ YULB Yuli    ⚠ ● │ ▌20 Hz ±7k│                                                                │ ────────────────────────── │
+│   …                  │  …        │                                                                │ ML 3.4 更新中 r3       ⋯ ✕ │
+│  ▾ IU 1 站           │           │ 00:50    01:10    01:30    01:50    02:10                      │ 03:43:20 花蓮縣秀林鄉      │
+│                      │                                                                            │ 12 km · B · 14/8           │
+│                      │                                                                            │ [審閱 ⏎]            ▸ 詳情 │
+├──────────────────────┴────────────────────────────────────────────────────────────────────────────┴────────────────────────────┤
+│ 03:43:26.655 NACB BHZ −1.90e+3 counts S−P 4.6 s≈38 km │ ML 3.4 …                           ⚠2 42 封包/秒 延遲 1.2 s 本地 UTC ● │ status bar 22
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Review desk after a hand-off, with the scope loaded and the event located (window narrower
+than 1680 px, so one inspector column):
+
+```
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ QuakeNeko • 0.1 [審閱 #1 ML 3.3 ● 未儲存] [資料 自動事件 qn-a · 8 站 · 03:42:50–03:45:50 ▾] ⌕ 跳到時間 ⌘G  ⟲ ⟳ │ [儲存 ⌘S] ▤ ⚙ │
+├──────────────────────┬────────────────────────────────────────────────────────────────────────────┬────────────────────────────┤
+│ 資料│測站│地圖     ‹ │ ◀ ▶ − 2 分鐘 + ⟲│完整波形│W S G O 已選 1│不濾波▾│P S│自動挑選              │ 未儲存 ● ✕ 退出事件    ⋯ › │
+│ [ 歷史  │  檔案 ]    │ 挑選▾│排序▾│− 自動 +│通道 (8)▾   │P │S ¦理論P ¦理論S                       │ ▾ 1 摘要                   │
+│ ‹ 03:42:50 · 5 分鐘 ›├────────────────────────────────────────────────────────────────────────────┤   ML 3.3 B (AB) ◎ ⧉ 分享   │
+│ [測站 · 12 站]       │ ▌KMNB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~P▲~~~~~~~~~~~~~~                  │   03:43:20.000 UTC+8       │
+│ [⤓ 撈取歷史]         │ ▌20 Hz ±5k│                                                                │   深度 12 km RMS 0.18 8P/7S│
+│ 歷史波形 · 24 頻道   │ ▌NACB BHZ │~~~~~~~~~~~~~~~P▼~S~~~~~~~~~~~~~~~~~~~~~~~~~~~~                 │ ▾ 2 挑選 15                │
+│ · 1 站無資料         │ ▌20 Hz ±6k│               ¦ ¦                                              │  15 筆 · 8 站 AI 挑選▾ ⟲ ⟳ │
+│                      │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~P~~~~S2~~~~~~~~~~~~~~~~~~~~~~~~~~               │   NACB P 03:43:26.31 ▼ 0   │
+│                      │  …        │                                                                │   …                        │
+│                      │           │ 03:42:55   03:43:25   03:43:55   03:44:25                      │   未關聯挑選 3 筆          │
+│                      │                                                                            │ ▾ 3 定位                   │
+│                      │                                                                            │   Taiwan H14 1-D ▾         │
+│                      │                                                                            │   [重新定位]               │
+│                      │                                                                            │ ▌挑選已變更，結果可能過時  │
+│                      │                                                                            │   將自動重新定位…          │
+│                      │                                                                            │ ▾ 4 規模                   │
+│                      │                                                                            │   [計算規模]               │
+│                      │                                                                            │   ML 3.30 ±0.20 · 6 站     │
+│                      │                                                                            │ ────────────────────────── │
+│                      │                                                                            │ ▸ 事件清單 2               │
+├──────────────────────┴────────────────────────────────────────────────────────────────────────────┴────────────────────────────┤
+│ 03:43:26.655 NACB BHZ −1.90e+3 counts S−P 4.6 s≈38 km │ ML 3.3 …                                 歷史波形 · 24 頻道 本地 UTC ● │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Its 測站 tab once the current event has an origin, and the inspector from a 1680 px window on:
+
+```
+┌────────────────────────┐
+│ 資料│測站│地圖       ‹ │
+│ ⌕ 搜尋      通道(8)▾   │
+│ 依震央距離排序         │
+│ ▸ NACB Nanao    9 km ● │
+│ ▸ SSLB Shuili  14 km ● │
+│ ▸ YULB Yuli    51 km ● │
+│ ▸ TATO Taipei 128 km   │
+└────────────────────────┘
+```
+
+```
+┌───────────────────────────────────────────────────────────┐
+│ 未儲存 ●  ‹ #1/2 ›                       ✕ 退出事件  ⋯  › │
+├─────────────────────────────┬─────────────────────────────┤
+│ ▾ 1 摘要                    │ ▾ 2 挑選 15                 │
+│   ML 3.3 B (AB) ◎ ⧉ 分享    │  15 筆 · 8 站 AI 挑選▾ ⟲ ⟳  │
+│   深度 12 km RMS 0.18 8P/7S │  NACB P 03:43:26.31 ▼ 0     │
+│ ▾ 4 規模                    │ ▾ 3 定位                    │
+│   [計算規模]                │   Taiwan H14 1-D ▾          │
+│   ML 3.30 ±0.20 · 6 站      │   [重新定位]                │
+├─────────────────────────────┴─────────────────────────────┤
+│ ▸ 事件清單 2                                              │
+└───────────────────────────────────────────────────────────┘
 ```
 
 - The **left panel** (default 320 px, 240–680) and the **right column** (default 340 px,
   280–720) resize by dragging their inner edge (a double-click resets) and fold to a 28 px
-  icon rail with their chevron. Widths, tabs and folds are the workspace's
+  icon rail with their chevron: the left rail shows each tab's icon; the live right rail
+  carries an accent dot while automatic events are unread, the review desk's while the
+  current event has unsaved edits. Widths, tabs and folds are the workspace's
   (`leftWidthPx`, `rightWidthPx`, `left`, `eventPanel`), persisted in the live window only;
-  only the user changes them.
+  only the user changes them, a review hand-off (which unfolds the desk's two panels)
+  included. With two inspector columns the review desk draws its right column at least
+  600 px wide and keeps the stored width.
 - Keys go to the active pane (`activePane`); in these windows that is always the wave pane.
 
 ### Top bar
 
-36 px. **Live:** logo, wordmark and version; the window badge (`即時` while the monitor is
-stopped, `自動` while it runs, `手動` in a manual window); `重啟更新 {version}` once an update is
-staged; the **source control** (LED, source name, state text, `--danger` on error; a click
-opens connect / disconnect, the sources and their detail); the **monitor control** (see *Auto
-monitor*); `手動模式`, a solid accent button that opens a new manual window. At the right,
-`跳到時間 ⌘G` (see below), `▤` (the log window; a `--danger` dot while problems are unread)
-and `⚙` (Settings, `⌘,`).
+36 px, one field order in both windows (`TopBarFrame` in `src/shell/AppShell.tsx`, filled by
+`src/shell/TopBar.tsx`): logo, wordmark and version; the role chip; `重啟更新 {version}` once
+an update is staged; the window's data; the monitor control (live only); `跳到時間 ⌘G` (see
+below); then, at the right, the window's actions and its tools: `▤` (the log window; a
+`--danger` dot while problems are unread) and `⚙` (Settings, `⌘,`).
 
-**Manual:** logo, wordmark, version, badge `手動`, then a `歷史 │ 檔案` switch (it turns to 檔案
-by itself once files load):
-- 歷史: the history query: a time range picker (`‹` start · span `›`; its popover has relative
-  presets, the start as a time field, ±1 min / ±10 min / ±1 h nudges and the span),
-  `測站 · n 站` (station picker, as a list or a map), `撈取歷史`, then the loaded summary or a
-  report chip; errors inline.
-- 檔案: `匯入波形`; once loaded, `加入檔案`, `取代波形` and `已載入 n 檔 · m 頻道`.
+**Live (monitor wall):** the role chip `即時` (whatever the monitor's state);
+the **source control** (LED, source name, state text, `--danger` on error; a click opens
+connect / disconnect per source and the sources' settings); the **monitor control**
+(`● 自動監測 · 運作中 ▾`, see *Auto monitor*); `跳到時間 ⌘G`; at the right `開啟審閱台`, a
+secondary (outline) button that opens a new, empty review desk. The usual way in is an
+event's `審閱 ⏎` (see *Review hand-off*).
 
-At the right, `跳到時間 ⌘G`, `▤`, `⚙`.
+**Review desk** (`src/shell/ReviewDesk.tsx`, texts in `src/shell/deskChips.ts`):
+- The **role chip** `審閱 #1 ML 3.4 ● 未儲存`, in accent: the window's number (from its label
+  `manual-N`), the current event's magnitude (its event-list row's, else the preferred one,
+  written as `ML 3.4`) and `● 未儲存` in `--warn` while the current event or any workspace
+  event is `dirty`; each part only when it exists.
+- The **data-scope chip**: `資料`, then what the desk loaded: `自動事件 <id>`, `目錄地震 <id>`
+  or `已存事件 <file>` for a hand-off, `歷史查詢` for a query from 資料, or `已載入 n 檔 · m 頻道`
+  for files; then the station count (the stations asked for, and once the fetch has landed
+  the stations that loaded) and the time window in the display zone
+  (`03:42:50–03:45:50`); `尚未載入資料` before anything. Its state comes from the engine's
+  history fetch over that window: while the engine reports it loading, `撈取中 42%` and a 2 px
+  accent line at that fraction (`撈取中…` with no line while the total is unknown); a failed
+  fetch, `撈取失敗` in `--danger`. Before the engine reports the fetch, no progress shows. A
+  fetch over another window shows as `歷史查詢`. A click shows the 資料 tab, where the data is
+  changed.
+- `跳到時間 ⌘G`; at the right `⟲` `⟳` (undo, redo) │ `儲存 ⌘S`, all disabled while a job runs
+  (`請等目前的步驟完成`).
 
 **`跳到時間 ⌘G`, both windows** (`GotoTime` in `src/shell/TopBar.tsx`): a popover with the
 time field, on the wave window's middle. Enter or `前往` moves the waves to a fixed window of
@@ -299,15 +397,46 @@ value again. An entry it cannot read (`3:43 PM`, `11/10/2026`), or one outside i
 shows an inline error (`role=alert`, tied to the input with `aria-describedby`, the input
 `aria-invalid`) and commits nothing.
 
-### Left panel: 頻道 · 地圖
+### Left panel: 資料 · 測站 · 地圖
 
-- **頻道.** Search (matches `NET.STA`, station name, channel code) and the channel preset menu
-  `通道 (n) ▾`. Tree: network (code, station count) → station row (mono code, muted name, an
-  accent dot when one of its channels is a wave row) → one line per instrument: location and
-  band (`00 BH`, `HH`), then one chip per component (`Z` `N` `E` `1` `2`, tooltip the full
-  NSLC) that toggles that channel as a wave row. Station right-click: 加入垂直分量, 加入三分量,
-  從波形列移除, 在連續記錄圖顯示, 在地圖上顯示, 進階地動與震度分析, plus 取消訂閱此測站 (live) or
-  從工作區移除此測站 (manual). Rows 24 px.
+The live window has `測站 │ 地圖`; the review desk `資料 │ 測站 │ 地圖`, 資料 first
+(`src/shell/LeftPanel.tsx`). 地圖 and 資料 stay mounted, hidden, once shown (the map keeps its
+WebGL context and camera, 資料 the query being typed); what must outlive a fold (a hand-off,
+a fetch already made, a catalogue row's time) waits in the desk's own store (`ReviewDesk`,
+`src/state/review.ts`).
+
+- **資料 (review desk).** `歷史 │ 檔案` on top, the desk's source: it changes only when the
+  user picks it, when the window opens with `tab`, or with a hand-off (歷史); loading a file
+  does not switch it (`src/shell/ManualSourceBar.tsx`).
+  - 歷史, the history query, one step under the other (`src/shell/HistoryQueryBar.tsx`): the
+    time range (`‹` start · span `›`; the arrows move it by half the span, at least 1 min; its
+    popover has relative presets 15 分前 … 24 小時前, the start as a `TimeField`, −1h … +1h
+    nudges and the span, 5 分鐘 … 6 小時), `測站 · n 站` (the station picker, as a list or a
+    map), `撈取歷史` (`撈取中… 42%` while it loads), then `歷史波形 · m 頻道` or the error, and
+    the report chip (`· n 站無資料`, `· n 站改由其他來源取得`; its popover lists each station's
+    sources and reasons). Every fetch started here becomes the desk's data scope (`歷史查詢`).
+  - 檔案: `匯入波形` with the supported formats; once loaded, `加入檔案`, `取代波形` and
+    `已載入 n 檔 · m 頻道`.
+  - A click on a row of the inspector's 目錄 list sets the query's start and span (the
+    earthquake's time − 60 s … + 240 s), opens its station picker and shows 資料; with 檔案 as
+    the source it does nothing.
+- **測站.** Search (matches `NET.STA`, station name, channel code) and the channel preset menu
+  `通道 (n) ▾`. Tree: in the live window, data source (LED, name, station count) → network →
+  station when the sources report their streams; otherwise network (code, station count) →
+  station. A station row: mono code, muted name, its health mark (live) or distance (review
+  desk, below), an accent dot when one of its channels is a wave row; a double-click adds its
+  vertical channels. Under it, one line per instrument: location and band (`00 BH`, `HH`),
+  then one chip per component (`Z` `N` `E` `1` `2`, tooltip the full NSLC) that toggles that
+  channel as a wave row. Station right-click: 加入垂直分量, 加入三分量, 從波形列移除,
+  在連續記錄圖顯示, 在地圖上顯示, 進階地動與震度分析, plus 取消訂閱此測站 (live) or
+  從工作區移除此測站 (manual). Rows 24 px. In the live window a search of two or more
+  characters also lists the server's matching streams to subscribe, and, when a source
+  reports its available stations, `挑選伺服器全球測站 · n 站` opens the server's station browser
+  (`src/shell/ServerStationsModal.tsx`).
+  - *By distance (review desk).* Once the current event has an origin, the stations are one
+    list under `依震央距離排序`, nearest the epicentre first, each with its distance in whole
+    kilometres (`NACB 9 km`); stations without coordinates come last
+    (`stationsByDistance`, `src/shell/channels.ts`). Without an origin, the network tree.
   - *Station health (live window).* Under the search, a summary `✓ n ⚠ n ✕ n` (and `– n`
     while some stations have no data): each count is an icon in its status token with the
     level in words as its label. A count filters the tree to its stations (groups open, as
@@ -429,31 +558,37 @@ bottom:
   count; a failed group carries ✕; 自動 carries the unread count while its list is not shown),
   and the fold chevron. The chosen group is the page's own (not stored) and changes only on a
   click; it outlives a fold.
-- **Error lines:** `目錄：✕ <failure> [重試]` for each failed group other than the shown one
+- **Error lines:** `✕ 目錄：<failure> [重試]` for each failed group other than the shown one
   (the catalogue fetch, with Retry; the monitor in its error state, with its text), so a
   failure shows without opening anything. The shown group says it in its own header.
 - **The chosen group's header and list** (`LiveEventLists`), each with an empty state:
   *自動*, the monitor's events, newest first: magnitude badge, time, place, depth, quality,
   picks, status chip (`更新中 r3`, `定案`, `撤銷`), an unread dot, share and delete buttons;
-  the monitor state (and its error) and an open-folder button in the header; empty: a hint and
-  開始. *目錄*: catalogue source and refresh, then the status line (fetched-at, or the failure
-  with Retry), then the rows. *已存*: the event folder path, open folder, refresh, the rows. A
-  click opens the event (read-only); `Enter` on the open event's row reviews it.
+  the monitor state (and its error) and an open-folder button in the header; empty:
+  `尚無自動事件`, plus a hint and 開始 while the monitor is stopped. *目錄*: catalogue source
+  and refresh, then the status line (fetched-at, or the failure with Retry), then the rows.
+  *已存*: the event folder path, open folder, refresh, the rows. A click opens the event
+  (read-only); a click on an 自動 row also shows its epicentre on 地圖, which switches the left
+  panel to 地圖 (`showOnMap`). `Enter` on the open event's row reviews it.
 - **Summary card** (`src/panes/EventSummaryCard.tsx`, `data-event-summary`), always in its
-  place: with no event open, a hint. Otherwise the magnitude, the status (`更新中 r3` / `定案`
-  / `撤銷` from the monitor's row; `目錄` or `已存` for the others), time, place, depth,
-  quality, picks/stations, the engine's last message, `⋯` (save, export, share, re-analyse,
-  open saved), `✕` (退出事件: back to live), `審閱 ⏎` (`reviewEvent`, `src/state/review.ts`)
-  and `▸ 詳情`, which unfolds the event pane's read-only cards: 概覽 (state chip, origin card,
-  magnitudes, focal mechanism, waveform fit, location details), 挑選 and 到時.
+  place: with no event open, `點一下列表中的事件即可查看摘要`. Otherwise the magnitude, the
+  status (`更新中 r3` / `定案` / `撤銷` from the monitor's row; `目錄` or `已存` for the
+  others), time, place, depth,
+  quality, picks/stations, the engine's last message, `⋯` (在手動模式重新分析, 儲存, 匯出 ▸,
+  分享定位圖片…, 開啟已儲存…, which shows the 已存 group), `✕` (退出事件: back to live), `審閱 ⏎`
+  (the review hand-off, see *Windows*) and `▸ 詳情`, which unfolds the event pane's read-only
+  cards: 概覽 (state chip, origin card, magnitudes, focal mechanism, waveform fit, location
+  details), 挑選 and 到時. `▸ 詳情` stays as the user left it from one event to the next.
 
 ### Right column, manual window: the review inspector
 
-No tabs (`src/panes/EventPane.tsx`, docs/UI_REDESIGN.md 3.2). It starts folded; only the
-user unfolds or folds it.
+No tabs (`ManualRightColumn` in `src/panes/RightColumn.tsx`, `src/panes/EventPane.tsx`,
+docs/UI_REDESIGN.md 3.2). It starts folded; the user or a review hand-off unfolds it, and
+only the user folds it.
 
-- **Header** (30 px): state chip (`空白`, `未儲存 ●`, `已儲存` with the file name), a `‹ #n ›`
-  switcher when the workspace has several events (its `#n/m` unfolds the event lists),
+- **Header** (30 px): state chip (`空白`; `未儲存`, muted, for an event never saved and not
+  changed; `未儲存 ●` once changed; `已儲存` with the file name), a `‹ #n/m ›` switcher when
+  the workspace has several events (its `#n/m` unfolds the event lists),
   `退出事件` when the event came from a source or replaced the rows (a new empty event), `⋯`
   (新事件, 儲存, 匯出 ▸ HYPO71 / QuakeML / JSON, 計算規模, 分享定位圖片…, 開啟已儲存…, which
   unfolds the event lists, 移除事件（挑選改為未關聯）, 移除事件與挑選, 清空工作區) and the
@@ -472,11 +607,13 @@ user unfolds or folds it.
   - *4 規模*: `計算規模`, the magnitude table, focal mechanism and waveform fit.
 - **Event lists** (`事件清單`, unnumbered, folding like a section, folded in a new manual
   window): at the foot of the column with their own scrolling (at most 40% of the window
-  high), under the sections, which scroll together above. 清單 (the workspace's events, with
-  two events or unassociated picks), then `src/shell/EventsTab.tsx`: *本次偵測*,
-  the located events of the loaded data; *目錄* (catalogue source, refresh, fetched-at,
-  failure with Retry; a click sets the 歷史 source's time) and *已儲存* (event folder path,
-  open folder, refresh; a click opens the event), both folded until opened.
+  high), under the sections, which scroll together above. First the workspace's event list
+  (`n 個事件` with `‹ ›`, `+` and `⋯` ▸ 清空工作區; shown with two events or unassociated picks),
+  then `src/shell/EventsTab.tsx`: *本次偵測*, the located events of the loaded data (a click
+  selects the event, moves the waves to it and shows it on 地圖, switching the left panel
+  there); *目錄* (catalogue source, refresh, fetched-at, failure with Retry; a click sets the
+  資料 tab's history query, see *Left panel*) and *已儲存* (event folder path, open folder,
+  refresh; a click opens the event), both folded until opened.
 - **Columns** (`src/panes/reviewLayout.ts`): from a 1680 px window on, two columns, 1 摘要 +
   4 規模 beside 2 挑選 + 3 定位, and the column at least 600 px wide (the stored
   `rightWidthPx` is kept for one column); below, one column.
@@ -490,7 +627,8 @@ user unfolds or folds it.
 y km` when the hovered row's station has both picks (Vp 6.0, Vp/Vs 1.73), then the event
 summary (`ML 3.3 · 23.85N 121.60E 12.0 km · B`; `—` when none). Right: `⚠ n` in `--danger`
 (opens the log window), then in the live window `n 封包/秒` and `延遲 t`, in a manual window
-`已載入 n 檔 · m 頻道`, the history progress (stage, %, ETA) or `尚未撈取歷史波形`; then the local
+`已載入 n 檔 · m 頻道`, the history progress (stage, %, ETA), `歷史波形 · m 頻道` once a fetch
+has landed, or `尚未撈取歷史波形`; then the local
 clock (hidden when the zone is UTC), the UTC clock and the NTP LED.
 
 ### Modals (one at a time)
@@ -606,8 +744,8 @@ earliest new event becomes current.
     method and probability.
   - The toolbar 挑選 ▸ 顯示 switches between 目前事件 and 全部 (default 全部, persisted).
   - Theoretical arrivals are drawn for the current event only.
-- *Event panel*. An event list (清單 in the review inspector's event lists and the `‹ #n ›`
-  switcher in its header, see *Layout*):
+- *Event panel*. An event list (`n 個事件`, first in the review inspector's event lists, and
+  the `‹ #n/m ›` switcher in its header, see *Layout*):
   - rows `#n`, origin time, ML, depth, quality, picks/stations, and chips (`未定位`,
     `過期`, `未儲存 ●`, `目錄`, `自動`). The current event's row carries the accent bar;
   - clicking a row sends `select_event`;
@@ -690,13 +828,15 @@ the last 7 days of `.xml` files are read back. Withdrawn events stay on disk.
     finished at hh:mm:ss, cycle time, delay behind now, picks in the last 10 min, events
     today;
   - all of these are measured values.
-- *定位 tab* (right column): its first section, *自動*, newest first:
+- *事件 column* (live right column): its 自動 group, newest first (see *Layout*):
   - each row shows a magnitude badge, local time, place or lat/lon, depth, quality, and
     a status chip (`更新中 r3` / `定案` / `撤銷`);
-  - a row that arrived since the tab was last seen carries an unread dot;
+  - a row that arrived since the group was last shown carries an unread dot, and while
+    another group is shown the filter's 自動 carries the unread count;
   - a click adds the event to the workspace as the current event (or selects it when it
-    is already there), with its picks and its stations as wave rows. Saving it writes a normal saved event; the
-    automatic file is left as it is.
+    is already there), with its picks and its stations as wave rows, and shows its
+    epicentre on 地圖. Saving it, here or in the review desk, writes a normal saved event;
+    the automatic file is left as it is.
 - *Map*: automatic events of the last 24 h are drawn as circles sized by magnitude. The
   newest event is drawn in accent, final ones solid, open ones outlined, withdrawn ones
   hidden.
@@ -780,8 +920,8 @@ its keys. The *window* column says where a key acts; elsewhere it does nothing.
 **Focus.** Tab reaches every top-bar control in order, WebKit included (a plain `<button>`
 there needs `tabIndex={0}`; the shared `Button` and base-ui triggers already have it). Tab
 strips are `Tabs` (`src/components/ui/tabs.tsx`: `tablist`, `tab`, `tabpanel`): the side
-panels' bars, the Settings nav and 歷史 │ 檔案 (the review inspector's sections fold by
-their header buttons instead); the arrow keys
+panels' bars, the Settings nav and the 資料 tab's 歷史 │ 檔案 (the review inspector's
+sections fold by their header buttons instead); the arrow keys
 select the next tab (`↑` `↓` in the vertical Settings nav) and show its panel. Single-choice
 button groups are `Segmented` (`src/components/ui/segmented.tsx`: toggle buttons with
 `aria-pressed`, one Tab stop): the arrow keys move focus, `Space` or `Enter` presses. Both
@@ -829,8 +969,8 @@ history: TimeWindow[]                               // max 50
 filter: WaveFilter; lastFilter: WaveFilter          // (W)
 armed: null | "P" | "S"
 activePane: "wave" | "top"
-left: { tab; collapsed }                            // (W)
-eventPanel: { tab; collapsed; open: { picks; locate; magnitude } }  // (W)
+left: { tab; collapsed }                            // (W) tab "data" (資料) only in the review desk
+eventPanel: { tab; collapsed; open: { summary; picks; locate; magnitude; events } }  // (W)
 leftWidthPx: number; rightWidthPx: number           // (W) side column widths, CSS px
 heli: { nslc; follow; line_s; span_h; end; filter; kind }          // (W except end)
 autoSeen: Record<id, revision>                      // (W)
@@ -843,8 +983,8 @@ mapFocus: { lat; lon; seq } | { reset: true; seq } | null
 ```
 
 Panes read the store and the session through hooks (`useWorkspace`, `useSession`,
-`useEngine`, `useSection`) and take no props from `App.tsx`. `App.tsx` only lays out the
-panes.
+`useEngine`, `useSection`) and take no props from `App.tsx` (the wave pane only `compact`).
+`App.tsx` only hands the panes to `AppShell`.
 
 **No backward compatibility**: builds before the store are not imported; settings start
 from defaults (decision of 2026-12-16). `localStorage` holds only the `qn.boot.v1`
@@ -889,12 +1029,16 @@ The TypeScript side is `src/engine/client.ts`; the Rust side must match it.
 ## Empty and failed states
 
 Every empty area says why and what to do, in one muted centred line:
-- wave pane without rows: `在左側「頻道」點分量，或在地圖上點測站，把波形加進來。`
+- wave pane without rows: a line pointing to the left panel's component chips and the map's
+  stations (`waves.empty`).
 - helicorder without channel: `選一個頻道。`
-- manual window with nothing loaded: `手動分析模式` and a hint to query history or import
-  files (or, while fetching, the history progress).
-- event panel without picks: a hint in 2 挑選 (manual window), the 自動監測模式 guide
-  (live window).
+- review desk with nothing loaded: `手動分析模式` and
+  `在左側「資料」查詢歷史波形，或直接匯入／拖放本機 MiniSEED、SAC、SEG-Y、TXT、CSV 檔案。`; while
+  fetching, the history progress instead (stage, a bar at the real fraction, `42% (5/12)`
+  and the ETA).
+- event panel without picks: a hint in 2 挑選 (review desk). In the live window the summary
+  card's place reads `點一下列表中的事件即可查看摘要` until an event is open, and an empty 自動
+  group reads `尚無自動事件` (with a hint and 開始 while the monitor is stopped).
 Failures use `--danger` with the engine's message and the Retry or Refresh control next
 to them. Coverage captions (`載入中`, `無資料`, `失敗`) that do not fit their gap are
 shown in the row label's second line instead of being dropped.
