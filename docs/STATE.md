@@ -1048,6 +1048,11 @@ interface Problem { code: string; severity: "error" | "warning"; section?: Secti
 - The reply is enough.
 - After `apply`, the store's change produces `config` and `responses` notices for every
   window.
+- An `apply` that wrote `workspace` also makes the hub send the view, even when nothing else
+  changed (P20). The view leaves the layout out, but its `section_revisions.workspace` tells
+  the main window to drop its pending save and load the layout again. When the import runs in
+  the main window itself, the page also holds its layout saves until the reply
+  (`holdLayoutForImport`, `fe/state/layout.ts`).
 - Progress: the UI shows a busy state until the reply. No timer-driven motion. If exporting
   responses ever takes more than a few seconds, add a `backup_progress{done, total}` notice
   driven by real row counts.

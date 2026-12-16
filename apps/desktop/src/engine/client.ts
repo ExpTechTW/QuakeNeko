@@ -2508,7 +2508,8 @@ export class MockEngine implements EngineClient {
    * The backup over the in-memory store and `archives`. Values are not
    * validated, except the archive envelope, section schemas and import
    * modes; response epochs are the mock's own entries, every one an import.
-   * An apply commits the settings once and echoes them, as the engine does.
+   * An apply commits the settings once and echoes them, as the engine does,
+   * also when it wrote only the workspace (and the windows).
    */
   backup(cmd: BackupCommand): Promise<BackupReply> {
     this.backupCommands.push(cmd)
@@ -2890,6 +2891,15 @@ export class MockEngine implements EngineClient {
     }
     if (written.length > 0) {
       this.commitConfig(next, written)
+      // A commit of only the layout echoes nothing by itself; the shell's
+      // hub then sends the view, whose workspace revision tells the main
+      // window to load its layout again (docs/STATE.md P20).
+      if (
+        written.includes("workspace") &&
+        written.every((s) => s === "workspace" || s === "window")
+      ) {
+        this.publishConfig()
+      }
     }
     if (responses) {
       this.commitResponses()

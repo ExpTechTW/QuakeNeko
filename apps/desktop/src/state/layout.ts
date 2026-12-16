@@ -25,6 +25,13 @@ import {
  * cache, loads the section once the engine's view no longer waits for its
  * legacy import, and then saves each change with `set{workspace}`, 1 s
  * after the last one. Other windows never persist.
+ *
+ * A settings import can replace the section (docs/STATE.md P20), and no
+ * `config` notice carries it. The window then loads it again, dropping a
+ * change still waiting to be saved, so that save cannot put the old layout
+ * back: when a view shows a `workspace` revision newer than the window's
+ * own (an import from any window), and when an import from this webview
+ * says it wrote the section (`holdLayoutForImport`).
  */
 
 /** How long the main window waits after a change before it saves the layout. */
@@ -44,6 +51,46 @@ export function layoutSection(
   layout: WorkspaceLayout
 ): Record<string, unknown> {
   return { ...toSection("workspace", layout) }
+}
+
+/** The store revision of the `workspace` section a view was read at; 0 before it was stored. */
+export function workspaceRevision(view: ConfigView): number {
+  return view.section_revisions.workspace ?? 0
+}
+
+/** What a settings import in this webview tells the main window's layout. */
+interface ImportHook {
+  hold(): void
+  release(imported: boolean): void
+}
+
+const importHooks = new Set<ImportHook>()
+
+/**
+ * Brackets a settings import in this webview (docs/STATE.md P20): the main
+ * window's layout saves nothing until the returned function is called, so
+ * a change still waiting for its debounce cannot overwrite what the import
+ * writes. Call it once the import is over: with `true` when the import
+ * wrote `workspace`, the waiting change is dropped and the store's layout
+ * loaded; with `false`, the change is saved as usual. In a webview without
+ * the main window's layout (a file window) it does nothing; that window
+ * relies on the `workspace` revision of the next view.
+ */
+export function holdLayoutForImport(): (imported: boolean) => void {
+  const hooks = [...importHooks]
+  for (const hook of hooks) {
+    hook.hold()
+  }
+  let released = false
+  return (imported) => {
+    if (released) {
+      return
+    }
+    released = true
+    for (const hook of hooks) {
+      hook.release(imported)
+    }
+  }
 }
 
 /** The layout of the boot cache, or null when the cache holds none. */
@@ -78,6 +125,11 @@ export interface LayoutSyncOptions {
  * or the monitor's layout) stays and is saved. Nothing is saved before the
  * engine's layout arrives, so a first frame drawn from a stale cache never
  * overwrites the store.
+ *
+ * Afterwards the window knows the `workspace` revision of its last load or
+ * save. A view with a newer one means another writer replaced the section
+ * (a settings import): the window drops a change still waiting and loads
+ * the store's layout into every slice but `keep`, without saving it back.
  */
 export function syncLayout(options: LayoutSyncOptions): () => void {
   const { store, config, keep = [] } = options
@@ -91,24 +143,61 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
   let loading = false
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | null = null
+  /** The `workspace` revision of the window's last load or save. */
+  let known = 0
+  /** Saves sent and not answered yet: their replies carry newer revisions. */
+  let saving = 0
+  /** Imports in this webview that hold the saves (`holdLayoutForImport`). */
+  let held = 0
+  /** A change made while saves were held, not saved yet. */
+  let dirty = false
+  /** A reload was asked for while one was on its way. */
+  let reloadAgain = false
+  /** True while the window replaces its slices with the store's. */
+  let replacing = false
 
   const cache = (doc: Record<string, unknown>, view: ConfigView) => {
     writeBootWorkspace(mirror.bootStorage(), doc, view)
   }
 
+  const learn = (view: ConfigView) => {
+    known = Math.max(known, workspaceRevision(view))
+  }
+
   const save = () => {
     timer = null
+    dirty = false
     const doc = layoutSection(layoutOf(store.getState(), liveSpan))
+    saving += 1
     config.set("workspace", doc).then(
-      (view) => cache(doc, view),
+      (view) => {
+        saving -= 1
+        learn(view)
+        cache(doc, view)
+        check()
+      },
       (error: unknown) => {
+        saving -= 1
         reportToEngine("error", `workspace: ${String(error)}`)
+        check()
       }
     )
   }
 
+  const cancelSave = () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    dirty = false
+  }
+
   const schedule = () => {
     if (!loaded || stopped) {
+      return
+    }
+    if (held > 0) {
+      dirty = true
       return
     }
     if (timer !== null) {
@@ -127,7 +216,7 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
       changed = true
     }
     previous = next
-    if (changed) {
+    if (changed && !replacing) {
       schedule()
     }
   })
@@ -142,11 +231,30 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
       replace.length > 0 ? withLayout(state, engine, replace) : state
     )
     loaded = true
+    learn(view)
     const shown = layoutOf(store.getState(), liveSpan)
     cache(layoutSection(shown), view)
     if (!sameSlices(shown, engine)) {
       schedule()
     }
+  }
+
+  /**
+   * The store's layout replaces every slice but `keep`, and a change made
+   * while it was on its way; nothing is saved.
+   */
+  const replaceAll = (view: ConfigView) => {
+    const engine = layoutFromSection(view.workspace)
+    const slices = LAYOUT_SLICES.filter((slice) => !keep.includes(slice))
+    cancelSave()
+    replacing = true
+    try {
+      store.update((state: WorkspaceState) => withLayout(state, engine, slices))
+    } finally {
+      replacing = false
+    }
+    learn(view)
+    cache(layoutSection(layoutOf(store.getState(), liveSpan)), view)
   }
 
   const load = () => {
@@ -163,6 +271,7 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
         loading = false
         if (!stopped) {
           apply(view)
+          check()
         }
       },
       (error: unknown) => {
@@ -173,8 +282,82 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
     )
   }
 
-  const stopMirror = mirror.subscribe(load)
+  /** Loads the store's layout again, dropping a change not saved yet. */
+  const reload = () => {
+    if (stopped) {
+      return
+    }
+    cancelSave()
+    if (loading) {
+      reloadAgain = true
+      return
+    }
+    loading = true
+    reloadAgain = false
+    config.get(["workspace"]).then(
+      (view) => {
+        loading = false
+        if (stopped) {
+          return
+        }
+        replaceAll(view)
+        if (reloadAgain) {
+          reload()
+        } else {
+          check()
+        }
+      },
+      (error: unknown) => {
+        // Tried again with the next view, whose revision is still newer.
+        loading = false
+        reportToEngine("error", `workspace: ${String(error)}`)
+        if (reloadAgain) {
+          reload()
+        }
+      }
+    )
+  }
+
+  /** Reloads when the mirror holds a `workspace` revision newer than the window's. */
+  function check() {
+    if (!loaded || loading || stopped || saving > 0) {
+      return
+    }
+    if (workspaceRevision(mirror.getState().view) > known) {
+      reload()
+    }
+  }
+
+  const stopMirror = mirror.subscribe(() => {
+    load()
+    check()
+  })
   load()
+
+  const hook: ImportHook = {
+    hold: () => {
+      held += 1
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+        dirty = true
+      }
+    },
+    release: (imported) => {
+      held = Math.max(0, held - 1)
+      if (imported) {
+        if (loaded) {
+          reload()
+        } else {
+          // The first load reads the imported layout.
+          cancelSave()
+        }
+      } else if (dirty && held === 0) {
+        schedule()
+      }
+    },
+  }
+  importHooks.add(hook)
 
   const flush = () => {
     if (timer !== null) {
@@ -188,6 +371,7 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
   return () => {
     flush()
     stopped = true
+    importHooks.delete(hook)
     target?.removeEventListener("pagehide", flush)
     stopStore()
     stopMirror()

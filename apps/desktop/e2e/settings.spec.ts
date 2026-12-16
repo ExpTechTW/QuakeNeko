@@ -29,7 +29,7 @@ import {
 import { openWave } from "./helpers-wave.ts"
 
 // Settings (docs/DESIGN.md "Modals", "Keyboard"): one dialog with a tab per
-// category (一般, 資料來源, 顯示, 自動監測, 時間與網路, 快捷鍵, 關於). ⚙ and ⌘,
+// category (一般, 資料來源, 顯示, 自動監測, 時間與網路, 快捷鍵, 備份, 關於). ⚙ and ⌘,
 // open it on 一般; `?` opens it on 快捷鍵, the editable shortcut sheet.
 
 const shots = `${SHOTS}/shots-settings-v2`
@@ -44,6 +44,7 @@ const SETTINGS_TABS = [
   "monitor",
   "time",
   "shortcuts",
+  "backup",
   "about",
 ]
 
@@ -817,6 +818,11 @@ for (const item of MODAL_CASES) {
     await expect(page.locator("[data-ntp-status]")).toBeVisible()
     await assertSettingsLayout(page)
     await page.screenshot({ path: `${shots}/${name}-settings.png` })
+
+    await settings.locator("[data-settings-tab=backup]").click()
+    await expect(settings.locator("[data-backup-export-list]")).toBeVisible()
+    await assertSettingsLayout(page)
+    await page.screenshot({ path: `${shots}/${name}-backup.png` })
 
     await settings.locator("[data-settings-tab=about]").click()
     await expect(settings.locator("[data-quit]")).toBeVisible()

@@ -60,6 +60,7 @@ export type SettingsTab =
   | "monitor"
   | "time"
   | "shortcuts"
+  | "backup"
   | "about"
 
 export type Modal =

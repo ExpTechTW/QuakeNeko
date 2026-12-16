@@ -8,10 +8,12 @@ import {
 import { BOOT_CACHE_KEY, ConfigMirror, readBootCache } from "./config.ts"
 import {
   bootLayout,
+  holdLayoutForImport,
   LAYOUT_SAVE_DELAY_MS,
   layoutFromSection,
   layoutSection,
   syncLayout,
+  workspaceRevision,
 } from "./layout.ts"
 import {
   defaultLayout,
@@ -285,6 +287,200 @@ describe("the main window's layout (docs/STATE.md P18)", () => {
       { nslc: "TW.NACB..BHZ", kind: "wave" },
     ])
     mirror.receive({ type: "config", config: view(3) })
+    expect(config.get).toHaveBeenCalledTimes(1)
+  })
+})
+
+/** The layout a settings archive brings: two spectrogram rows, a highpass. */
+const IMPORTED = layoutSection({
+  ...defaultLayout(),
+  rows: [
+    { nslc: "TW.YULB..BHZ", kind: "spectrogram" },
+    { nslc: "TW.YULB..BHN", kind: "spectrogram" },
+  ],
+  filter: { kind: "highpass", low_hz: 2 },
+  left: { collapsed: true, tab: "channels" },
+  liveSpan: 300,
+})
+
+/**
+ * A main window whose engine numbers its writes as the store does: each
+ * `set{workspace}` gets the next revision, and its reply reaches the mirror
+ * before the caller sees it (`configActions`). `importLayout` stands for an
+ * import elsewhere: the store's section changes under a new revision that
+ * only the next view shows.
+ */
+function numberedSetup() {
+  const base = setup()
+  let revision = 2
+  let workspace: Record<string, unknown> = STORED
+  const current = () =>
+    view(revision, {
+      section_revisions: { workspace: revision, general: 1 },
+      workspace,
+    })
+  base.config.get.mockImplementation((include?: "workspace"[]) => {
+    expect(include).toEqual(["workspace"])
+    const reply = deferred<ConfigView>()
+    base.gets.push(reply)
+    return reply.promise
+  })
+  base.config.set.mockImplementation(
+    (section: string, patch: Record<string, unknown>) => {
+      expect(section).toBe("workspace")
+      base.sets.push(patch)
+      revision += 1
+      workspace = patch
+      const reply = current()
+      base.mirror.receiveView(reply)
+      return Promise.resolve(reply)
+    }
+  )
+  return {
+    ...base,
+    current,
+    importLayout(doc: Record<string, unknown>) {
+      revision += 1
+      workspace = doc
+    },
+    /** A `config` notice of the store as it is now (without the workspace). */
+    notice() {
+      base.mirror.receive({ type: "config", config: current() })
+    },
+  }
+}
+
+describe("the main window loads an imported layout again (docs/STATE.md P20)", () => {
+  it("knows the revision of each view", () => {
+    expect(workspaceRevision(view(3))).toBe(0)
+    expect(
+      workspaceRevision(view(3, { section_revisions: { workspace: 7 } }))
+    ).toBe(7)
+  })
+
+  it("its own saves never reload it", async () => {
+    const { mirror, store, config, gets, sets, current, notice } =
+      numberedSetup()
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+
+    store.actions.setFilter(BANDPASS(5))
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toHaveLength(1)
+    // The engine echoes the next change of another section with the
+    // window's own workspace revision.
+    notice()
+    await vi.runAllTimersAsync()
+    expect(config.get).toHaveBeenCalledTimes(1)
+    expect(store.getState().filter).toEqual(BANDPASS(5))
+    stop()
+  })
+
+  it("a newer workspace revision drops the waiting change and loads the store's layout", async () => {
+    const { mirror, store, config, gets, sets, current, notice, importLayout } =
+      numberedSetup()
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+
+    // A change waits for its save when another window imports a layout.
+    store.actions.setFilter(BANDPASS(5))
+    importLayout(IMPORTED)
+    notice()
+    expect(config.get).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(2 * LAYOUT_SAVE_DELAY_MS)
+    // The old layout was not saved over the import while the reply was on
+    // its way.
+    expect(sets).toEqual([])
+    gets[1]?.resolve(current())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.getState().rows).toEqual([
+      { nslc: "TW.YULB..BHZ", kind: "spectrogram" },
+      { nslc: "TW.YULB..BHN", kind: "spectrogram" },
+    ])
+    expect(store.getState().filter).toEqual({ kind: "highpass", low_hz: 2 })
+    expect(store.getState().left).toEqual({ collapsed: true, tab: "channels" })
+    // Loading it saves nothing back.
+    await vi.advanceTimersByTimeAsync(2 * LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toEqual([])
+
+    // The next change is saved on top of the imported layout.
+    store.actions.setLeft({ tab: "log" })
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toHaveLength(1)
+    expect(sets[0]).toMatchObject({
+      rows: IMPORTED.rows,
+      filter: { kind: "highpass", low_hz: 2 },
+      left: { collapsed: true, tab: "log" },
+    })
+    expect(config.get).toHaveBeenCalledTimes(2)
+    stop()
+  })
+
+  it("an import in this webview holds the saves, then loads what it wrote", async () => {
+    const { mirror, store, config, gets, sets, current, notice, importLayout } =
+      numberedSetup()
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+
+    store.actions.setFilter(BANDPASS(5))
+    const release = holdLayoutForImport()
+    await vi.advanceTimersByTimeAsync(2 * LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toEqual([])
+    // Changes during the import wait too.
+    store.actions.setFilter(BANDPASS(6))
+    await vi.advanceTimersByTimeAsync(2 * LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toEqual([])
+
+    // The import wrote only the workspace: no notice says so.
+    importLayout(IMPORTED)
+    release(true)
+    release(true)
+    expect(config.get).toHaveBeenCalledTimes(2)
+    gets[1]?.resolve(current())
+    await vi.advanceTimersByTimeAsync(2 * LAYOUT_SAVE_DELAY_MS)
+    expect(store.getState().filter).toEqual({ kind: "highpass", low_hz: 2 })
+    expect(sets).toEqual([])
+    stop()
+    expect(sets).toEqual([])
+  })
+
+  it("an import that did not write the workspace saves the waiting change", async () => {
+    const { mirror, store, config, gets, sets, current, notice } =
+      numberedSetup()
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+
+    store.actions.setFilter(BANDPASS(5))
+    const release = holdLayoutForImport()
+    await vi.advanceTimersByTimeAsync(2 * LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toEqual([])
+    release(false)
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toHaveLength(1)
+    expect(sets[0]).toMatchObject({ filter: BANDPASS(5) })
+    expect(config.get).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it("a stopped window takes no import", async () => {
+    const { mirror, store, config, gets, current, notice, importLayout } =
+      numberedSetup()
+    const stop = syncLayout({ store, config, mirror })
+    notice()
+    gets[0]?.resolve(current())
+    await vi.runAllTimersAsync()
+    stop()
+    importLayout(IMPORTED)
+    notice()
+    holdLayoutForImport()(true)
     expect(config.get).toHaveBeenCalledTimes(1)
   })
 })

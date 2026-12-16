@@ -9,6 +9,7 @@ import {
 import { Dialog } from "@base-ui/react/dialog"
 import {
   ActivityIcon,
+  ArchiveRestoreIcon,
   ClockIcon,
   FolderOpenIcon,
   InfoIcon,
@@ -75,6 +76,7 @@ import {
   type SpectroPalette,
 } from "@/wave/spectro.ts"
 import { cn } from "cn"
+import { BackupSettingsSection } from "./BackupSettings.tsx"
 import { MonitorSettingsSection } from "./MonitorSettings.tsx"
 import { ShareReportModal } from "./ShareReportModal.tsx"
 import { ResponsesSettingsSection } from "./ResponsesSettings.tsx"
@@ -179,6 +181,7 @@ const SETTINGS_TABS: {
   { id: "monitor", label: "settings.cat_monitor", icon: ActivityIcon },
   { id: "time", label: "settings.cat_time", icon: ClockIcon },
   { id: "shortcuts", label: "top.shortcuts", icon: KeyboardIcon },
+  { id: "backup", label: "settings.cat_backup", icon: ArchiveRestoreIcon },
   { id: "about", label: "settings.cat_about", icon: InfoIcon },
 ]
 
@@ -553,6 +556,8 @@ function SettingsModal({ initialTab = "general" }: { initialTab?: SettingsTab })
             </>
           ) : tab === "shortcuts" ? (
             <ShortcutsSection />
+          ) : tab === "backup" ? (
+            <BackupSettingsSection />
           ) : (
             <div className="flex flex-col gap-3">
               <div className="flex items-center gap-3 rounded-[3px] border bg-raised/50 p-3">

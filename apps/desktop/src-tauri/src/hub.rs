@@ -220,6 +220,13 @@ impl ShellHub {
     /// import from any window reaches every window through the store's
     /// change (see [`crate::commands::backup::run`]). `caller` must be a
     /// known window.
+    ///
+    /// An import that wrote `workspace` also sends every window the view:
+    /// a commit of only `workspace` sends no `config` notice
+    /// ([`crate::notice::sends_config`]), and the main window learns from
+    /// the view's `section_revisions.workspace` that its layout was
+    /// replaced, so it loads it again instead of saving the old one over it
+    /// (docs/STATE.md P20).
     pub(crate) fn backup(
         &self,
         caller: &str,
@@ -227,7 +234,13 @@ impl ShellHub {
         dialogs: &dyn Dialogs,
     ) -> Result<BackupReply, String> {
         let _ = self.shell_for(caller)?;
-        crate::commands::backup::run(&self.shared, &self.backups, cmd, dialogs)
+        let reply = crate::commands::backup::run(&self.shared, &self.backups, cmd, dialogs)?;
+        if let BackupReply::Applied { sections, .. } = &reply
+            && sections.iter().any(|s| s.section == "workspace")
+        {
+            publish_config(&self.shells());
+        }
+        Ok(reply)
     }
 
     pub(crate) fn create_manual_shell(&self) -> Result<(String, Arc<Shell>), String> {

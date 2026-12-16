@@ -59,7 +59,16 @@ declare global {
 window.__QN_EXPOSE_MAP = true
 
 const bridge = params.get("bridge")
-const engine = bridge ? new BridgeEngine(bridge) : new MockEngine()
+// `?engine=opener` shares the engine of the page that opened this one, as
+// the app's windows share one engine and settings store: a test's second
+// window. That engine was set up by its own page, so nothing below runs
+// for it here (it is another realm's MockEngine, not an instance of ours).
+const opened =
+  params.get("engine") === "opener"
+    ? ((window.opener as Window | null)?.__QN_ENGINE ?? null)
+    : null
+const engine =
+  opened ?? (bridge ? new BridgeEngine(bridge) : new MockEngine())
 window.__QN_ENGINE = engine
 /**
  * The app's settings store outlives its windows; the mock's lives in the

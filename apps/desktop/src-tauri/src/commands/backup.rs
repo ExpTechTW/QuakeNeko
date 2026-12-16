@@ -518,6 +518,60 @@ mod tests {
         hub.shutdown_all();
     }
 
+    /// The first `config` notice whose `workspace` revision is `revision`.
+    fn config_with_workspace_at(rx: &Receiver<Value>, revision: u64) -> Option<Value> {
+        let started = Instant::now();
+        loop {
+            let left = Duration::from_secs(5).saturating_sub(started.elapsed());
+            let notice = rx.recv_timeout(left).ok()?;
+            if notice["type"] == json!("config")
+                && notice["config"]["section_revisions"]["workspace"] == json!(revision)
+            {
+                return Some(notice["config"].clone());
+            }
+        }
+    }
+
+    /// An import of the layout alone still reaches every window (docs/
+    /// STATE.md P20): a commit of only `workspace` sends no `config` notice
+    /// by itself, so the hub sends the view, whose workspace revision tells
+    /// the main window to load its layout again.
+    #[test]
+    fn apply_of_the_workspace_alone_reaches_every_window() {
+        let hub = smoke_hub();
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        let (main_page, main_rx) = page_channel();
+        let (file_page, file_rx) = page_channel();
+        hub.live
+            .subscribe_events("main", main_page)
+            .expect("main subscribes");
+        file.subscribe_events(&label, file_page)
+            .expect("manual subscribes");
+
+        let preview =
+            backup(&hub, &label, json!({"type": "preview", "path": fixture()})).expect("preview");
+        let applied = backup(
+            &hub,
+            &label,
+            json!({"type": "apply", "token": preview["token"],
+                   "plan": {"workspace": "overwrite"}}),
+        )
+        .expect("apply");
+        assert_eq!(applied["sections"][0]["section"], json!("workspace"));
+        let view = hub.shared.config.view_with(true).expect("view");
+        let at = view.section_revisions["workspace"];
+        assert_eq!(at, view.revision);
+        assert_eq!(
+            view.workspace.expect("workspace")["live_span_s"],
+            json!(900)
+        );
+        for rx in [&main_rx, &file_rx] {
+            let config = config_with_workspace_at(rx, at).expect("a config notice");
+            assert!(config.get("workspace").is_none(), "{config}");
+        }
+        hub.shutdown_all();
+    }
+
     /// One failing section, found while validating or while writing, leaves
     /// every section as it was; the token stays for a smaller plan.
     #[test]
