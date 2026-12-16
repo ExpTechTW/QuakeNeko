@@ -13,19 +13,12 @@
 //!
 //! - [`store`](ResponseStore): the typed view, the installed store and the
 //!   free functions engines call;
-//! - [`ResponsesCodec`]: the `responses` section of the settings archive;
-//! - [`migrate_legacy_responses`]: the one-time move of the old
-//!   `responses.db` into the store.
+//! - [`ResponsesCodec`]: the `responses` section of the settings archive.
 
 mod codec;
-mod legacy;
 mod store;
 
 pub use codec::{RESPONSES_CODEC, RESPONSES_SCHEMA, RESPONSES_SECTION, ResponsesCodec};
-pub use legacy::{
-    LEGACY_RESPONSES_META, LegacyError, LegacyMigration, legacy_responses_path,
-    migrate_legacy_responses,
-};
 #[cfg(test)]
 pub(crate) use store::INSTALL_TEST_LOCK;
 pub use store::{
@@ -46,11 +39,6 @@ use qn_dsp::{FirSymmetry, RespDecimation, RespEpoch, RespFilter, RespFir, RespPa
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::Serialize;
-
-/// The old response database's file name, in the app data directory (in the
-/// cache directory before that). Read once by [`migrate_legacy_responses`],
-/// then renamed to `responses.db.migrated`.
-pub const RESPONSES_DB_FILENAME: &str = "responses.db";
 
 /// Counts from the most recent import operation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

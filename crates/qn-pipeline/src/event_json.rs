@@ -72,7 +72,7 @@ pub fn events_from_json(text: &str) -> Result<Vec<Event>> {
 }
 
 /// [`events_from_json`] of an already parsed document.
-pub(crate) fn events_from_value(v: &Value) -> Result<Vec<Event>> {
+fn events_from_value(v: &Value) -> Result<Vec<Event>> {
     match v {
         Value::Array(_) => from_value(v),
         Value::Object(m) if m.contains_key("format") => {
@@ -103,11 +103,6 @@ pub(crate) fn events_from_value(v: &Value) -> Result<Vec<Event>> {
 /// Reads a document holding exactly one event.
 pub fn event_from_json(text: &str) -> Result<Event> {
     one_event(events_from_json(text)?)
-}
-
-/// [`event_from_json`] of an already parsed document.
-pub(crate) fn event_from_value(v: &Value) -> Result<Event> {
-    one_event(events_from_value(v)?)
 }
 
 /// The one event of `v`.

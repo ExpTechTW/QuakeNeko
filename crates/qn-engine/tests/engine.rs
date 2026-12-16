@@ -11,10 +11,9 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use qn_core::{Nslc, Trace};
 use qn_engine::{
     ClockSpec, ConfigCommand, Coverage, DataSourceConfig, DisplayOptions, Engine, EngineClock,
-    EngineCommand, EngineConfig, EngineEvent, FetchLimits, HelicorderSpec, LegacySection,
-    LinkPhase, ManualClock, RowKind, RowSpec, SharedState, SourceProtocol, SourceStatusView,
-    TimeWindow, ViewportSpec, VisibleWindow, decode_frame, is_taiwan_stream, taiwan_bhz,
-    taiwan_fallback_streams,
+    EngineCommand, EngineConfig, EngineEvent, FetchLimits, HelicorderSpec, LinkPhase, ManualClock,
+    RowKind, RowSpec, SharedState, SourceProtocol, SourceStatusView, TimeWindow, ViewportSpec,
+    VisibleWindow, decode_frame, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
 };
 
 use common::{
@@ -2496,7 +2495,7 @@ fn history_targets_resolve_from_config() {
             "filter": "TW.*.*.BH?",
         })
     };
-    import_sources(
+    store_sources(
         &shared,
         vec![
             paired(&archive.url),
@@ -2626,7 +2625,7 @@ fn fallbacks_skip_the_target_source() {
         vec![7.0; 200],
     )]));
     let shared = SharedState::in_memory(ClockSpec::System).expect("store");
-    import_sources(
+    store_sources(
         &shared,
         vec![
             serde_json::json!({
@@ -2932,17 +2931,20 @@ fn sources_section(sources: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({ "sources": list })
 }
 
-/// The page's one-time import of `qn.sources.v1`.
-fn import_sources(shared: &SharedState, sources: Vec<serde_json::Value>) -> Vec<String> {
-    let report = shared
-        .config
-        .import_legacy(vec![LegacySection {
-            section: "sources".into(),
-            data: sources_section(sources),
-        }])
-        .expect("import the sources");
-    assert!(report.problems.is_empty(), "{:?}", report.problems);
-    report.imported
+/// Stores the `sources` section of [`sources_section`]: each source
+/// replaces the configured one of its id in place, or is added last.
+fn store_sources(shared: &SharedState, sources: Vec<serde_json::Value>) {
+    for source in sources_section(sources)["sources"]
+        .as_array()
+        .expect("list")
+    {
+        shared
+            .config
+            .apply(ConfigCommand::SourceUpsert {
+                source: source.clone(),
+            })
+            .expect("source_upsert");
+    }
 }
 
 /// Refuses a store with an enabled source off this machine: the startup
@@ -2958,14 +2960,13 @@ fn assert_local_sources(shared: &SharedState) {
     }
 }
 
-/// An engine on `shared` that runs the source startup, waiting up to
-/// `wait` for the page's import.
-fn startup_engine(shared: &Arc<SharedState>, wait: Duration) -> qn_engine::EngineHandle {
+/// An engine on `shared` that runs the startup steps when it starts.
+fn startup_engine(shared: &Arc<SharedState>) -> qn_engine::EngineHandle {
     assert_local_sources(shared);
     Engine::spawn(
         EngineConfig {
             shared: Some(Arc::clone(shared)),
-            source_startup: Some(wait),
+            startup_steps: true,
             ..test_config()
         },
         clock(1_700_000_000.0),
@@ -3016,11 +3017,11 @@ fn startup_connects_auto_connect_sources_from_config() {
         ]
     };
 
-    // Imported in an earlier session: the engine connects at once, only the
-    // enabled source with auto-connect.
+    // The engine connects at once, from the store, only the enabled source
+    // with auto-connect.
     let shared = SharedState::in_memory(ClockSpec::System).expect("store");
-    import_sources(&shared, configured(&auto, &by_hand, &off));
-    let eng = startup_engine(&shared, Duration::from_secs(60));
+    store_sources(&shared, configured(&auto, &by_hand, &off));
+    let eng = startup_engine(&shared);
     let events = eng.events();
     let seen = next_statuses(&events, "the auto source", |l| ids(l) == ["auto"]);
     assert_eq!(seen[0].0, "auto");
@@ -3045,54 +3046,24 @@ fn startup_connects_auto_connect_sources_from_config() {
     assert!(off.sessions().is_empty(), "an edit connected before Apply");
     eng.shutdown();
 
-    // Not imported yet: the engine waits for the page's import. The store
-    // still holds the built-ins here, so this engine skips the local check;
-    // the import below replaces them long before the 60 s wait ends.
+    // An engine that is not asked to run the startup steps connects
+    // nothing.
     let auto = MockSeedlink::spawn(None, Vec::new());
     let shared = SharedState::in_memory(ClockSpec::System).expect("store");
+    store_sources(&shared, configured(&auto, &by_hand, &off));
     let eng = Engine::spawn(
         EngineConfig {
             shared: Some(Arc::clone(&shared)),
-            source_startup: Some(Duration::from_secs(60)),
             ..test_config()
         },
         clock(1_700_000_000.0),
     );
     std::thread::sleep(Duration::from_millis(400));
-    assert!(auto.sessions().is_empty(), "connected before the import");
-    assert_eq!(eng.inspect().unwrap().source, "");
-    import_sources(&shared, configured(&auto, &by_hand, &off));
-    assert_local_sources(&shared);
-    assert!(wait_until(Duration::from_secs(5), || !auto
-        .sessions()
-        .is_empty()));
-    assert_eq!(eng.inspect().unwrap().source, "auto");
-    eng.shutdown();
-
-    // No import at all (an old page, or a store from a newer build): the
-    // stored sources are connected after the wait.
-    let auto = MockSeedlink::spawn(None, Vec::new());
-    let shared = SharedState::in_memory(ClockSpec::System).expect("store");
-    for source in sources_section(configured(&auto, &by_hand, &off))["sources"]
-        .as_array()
-        .expect("list")
-    {
-        upsert(&shared, source.clone());
-    }
     assert!(
-        shared
-            .config
-            .view()
-            .unwrap()
-            .legacy_pending
-            .contains(&"sources".to_string())
+        auto.sessions().is_empty(),
+        "connected without startup_steps"
     );
-    let eng = startup_engine(&shared, Duration::from_millis(300));
-    assert!(wait_until(Duration::from_secs(5), || !auto
-        .sessions()
-        .is_empty()));
-    assert_eq!(eng.inspect().unwrap().source, "auto");
-    assert!(by_hand.sessions().is_empty());
+    assert_eq!(eng.inspect().unwrap().source, "");
     eng.shutdown();
 }
 
@@ -3103,23 +3074,15 @@ fn startup_runs_once_per_engine() {
     let later = MockSeedlink::spawn(None, Vec::new());
     let shared = SharedState::in_memory(ClockSpec::System).expect("store");
     let sources = vec![configured_seedlink("first", &first.addr, &a, true, true)];
-    import_sources(&shared, sources.clone());
-    let eng = startup_engine(&shared, Duration::ZERO);
+    store_sources(&shared, sources.clone());
+    let eng = startup_engine(&shared);
     assert!(wait_until(Duration::from_secs(5), || first
         .sessions()
         .len()
         == 1));
 
-    // A page that loads again imports again and edits the settings: the
-    // import is ignored, and nothing connects or reconnects (docs/STATE.md D7).
-    let report = shared
-        .config
-        .import_legacy(vec![LegacySection {
-            section: "sources".into(),
-            data: sources_section(Vec::new()),
-        }])
-        .expect("second import");
-    assert_eq!(report.ignored, ["sources"]);
+    // A page that loads again edits the settings: nothing connects or
+    // reconnects (docs/STATE.md D7).
     upsert(
         &shared,
         configured_seedlink("later", &later.addr, &a, true, true),
@@ -3133,7 +3096,7 @@ fn startup_runs_once_per_engine() {
     let offline = Engine::spawn(
         EngineConfig {
             shared: Some(Arc::clone(&shared)),
-            source_startup: Some(Duration::ZERO),
+            startup_steps: true,
             offline: true,
             ..test_config()
         },
@@ -3154,7 +3117,7 @@ fn disconnect_one_keeps_config_and_status_entry() {
     let sl_a = MockSeedlink::spawn(None, Vec::new());
     let sl_b = MockSeedlink::spawn(None, Vec::new());
     let shared = SharedState::in_memory(ClockSpec::System).expect("store");
-    import_sources(
+    store_sources(
         &shared,
         vec![
             configured_seedlink("a", &sl_a.addr, &a, true, true),
@@ -3162,7 +3125,7 @@ fn disconnect_one_keeps_config_and_status_entry() {
         ],
     );
     let before = shared.config.view().unwrap();
-    let eng = startup_engine(&shared, Duration::ZERO);
+    let eng = startup_engine(&shared);
     let events = eng.events();
     next_statuses(&events, "both sources", |l| ids(l) == ["a", "b"]);
     assert!(wait_until(Duration::from_secs(5), || {
@@ -3226,14 +3189,14 @@ fn apply_connects_enabled_and_clears_needs_apply() {
     let sl_b = MockSeedlink::spawn(None, Vec::new());
     let sl_c = MockSeedlink::spawn(None, Vec::new());
     let shared = SharedState::in_memory(ClockSpec::System).expect("store");
-    import_sources(
+    store_sources(
         &shared,
         vec![
             configured_seedlink("a", &sl_a.addr, &a, true, true),
             configured_seedlink("b", &sl_b.addr, &b, true, false),
         ],
     );
-    let eng = startup_engine(&shared, Duration::ZERO);
+    let eng = startup_engine(&shared);
     assert!(wait_until(Duration::from_secs(5), || sl_a.sessions().len() == 1));
     assert_eq!(eng.inspect().unwrap().source, "a");
     assert!(!shared.config.view().unwrap().needs_apply);
@@ -3316,17 +3279,11 @@ fn pin_server() -> MockSeedlink {
     MockSeedlink::spawn(Some(Ok(PIN_STREAMS_XML.into())), Vec::new())
 }
 
-/// The page's one-time import of `qn.subscribed.v1`.
-fn import_pins(shared: &SharedState, pinned: &[&str]) -> qn_engine::config::LegacyReport {
-    let report = shared
-        .config
-        .import_legacy(vec![LegacySection {
-            section: "subscriptions".into(),
-            data: serde_json::json!({ "pinned": pinned, "unpinned": [] }),
-        }])
-        .expect("import the subscriptions");
-    assert!(report.problems.is_empty(), "{:?}", report.problems);
-    report
+/// Pins `pinned` in the settings, as a subscribe from an earlier session
+/// left them.
+fn store_pins(shared: &SharedState, pinned: &[&str]) {
+    let pinned: Vec<String> = pinned.iter().map(|n| (*n).to_owned()).collect();
+    shared.config.pin(&pinned).expect("pin");
 }
 
 /// The stored `(pinned, unpinned)` channels.
@@ -3388,11 +3345,11 @@ fn unsubscribed_discovered_stream_stays_off_after_reconnect() {
     let yulb = Nslc::new("TW", "YULB", "", "BHZ");
     let sl = pin_server();
     let shared = SharedState::in_memory(ClockSpec::System).expect("store");
-    import_sources(
+    store_sources(
         &shared,
         vec![discovering_seedlink("disc", &sl.addr, TW_FILTER)],
     );
-    let eng = startup_engine(&shared, Duration::ZERO);
+    let eng = startup_engine(&shared);
     wait_subscribed(&eng, &[nacb.clone(), yulb.clone()], "the filter");
 
     // Turning off a stream the filter found unpins it in the settings.
@@ -3426,7 +3383,7 @@ fn unsubscribed_discovered_stream_stays_off_after_reconnect() {
         &shared,
         discovering_seedlink("disc", &restarted.addr, TW_FILTER),
     );
-    let eng = startup_engine(&shared, Duration::ZERO);
+    let eng = startup_engine(&shared);
     let cmds = streaming_session(&restarted);
     assert!(!cmds.iter().any(|c| c == "STATION YULB TW"), "{cmds:?}");
     wait_subscribed(&eng, std::slice::from_ref(&nacb), "after a restart");
@@ -3456,22 +3413,21 @@ fn pins_survive_restart() {
         )
     };
 
-    // First run: the page imports its old pins (`qn.subscribed.v1`), and the
-    // engine streams them with no command from the page. The filter does
-    // not find IU.TATO; its pin brings it in.
+    // First run: the store holds a pin from an earlier session, and the
+    // engine streams it with no command from the page. The filter does not
+    // find IU.TATO; its pin brings it in.
     let sl = pin_server();
     let shared = open();
-    import_sources(
+    store_sources(
         &shared,
         vec![discovering_seedlink("disc", &sl.addr, TW_FILTER)],
     );
-    let report = import_pins(&shared, &["IU.TATO.00.BHZ"]);
-    assert_eq!(report.imported, ["subscriptions"]);
-    let eng = startup_engine(&shared, Duration::from_secs(60));
+    store_pins(&shared, &["IU.TATO.00.BHZ"]);
+    let eng = startup_engine(&shared);
     wait_subscribed(
         &eng,
         &[nacb.clone(), yulb.clone(), tato.clone()],
-        "the imported pin",
+        "the stored pin",
     );
 
     // A channel subscribed by hand is pinned in the settings.
@@ -3489,16 +3445,14 @@ fn pins_survive_restart() {
     eng.shutdown();
     drop(shared);
 
-    // A restart opens the same file. The page loads again and imports its
-    // (now stale) key once more: ignored, the stored pins win.
+    // A restart opens the same file: the stored pins come back.
     let restarted = pin_server();
     let shared = open();
     upsert(
         &shared,
         discovering_seedlink("disc", &restarted.addr, TW_FILTER),
     );
-    assert_eq!(import_pins(&shared, &[]).ignored, ["subscriptions"]);
-    let eng = startup_engine(&shared, Duration::from_secs(60));
+    let eng = startup_engine(&shared);
     wait_subscribed(
         &eng,
         &[nacb.clone(), yulb.clone(), tato.clone(), yoj.clone()],
@@ -3518,7 +3472,7 @@ fn manual_engine_unsubscribe_leaves_config() {
     let bhn = Nslc::new("TW", "NACB", "", "BHN");
     let yoj = Nslc::new("JP", "YOJ", "", "BHZ");
     let shared = SharedState::in_memory(ClockSpec::System).expect("store");
-    import_pins(&shared, &["TW.NACB..BHZ"]);
+    store_pins(&shared, &["TW.NACB..BHZ"]);
     let before = shared.config.view().expect("view");
 
     let dir = temp_store_dir("manual");
@@ -3539,7 +3493,7 @@ fn manual_engine_unsubscribe_leaves_config() {
     let eng = Engine::spawn(
         EngineConfig {
             shared: Some(Arc::clone(&shared)),
-            source_startup: Some(Duration::ZERO),
+            startup_steps: true,
             offline: true,
             ..test_config()
         },

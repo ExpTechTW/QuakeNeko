@@ -12,11 +12,13 @@ import {
   type EventCommand,
   type EventView,
   type MockEngine,
+  type MockStoreSeed,
   type SavedEvent,
   type Station,
   type TimeWindow,
 } from "../src/engine/client.ts"
 import { decodeFrame } from "../src/engine/frame.ts"
+import { seedStore } from "./helpers-prefs.ts"
 import { assertLayout } from "./overlap.ts"
 
 /**
@@ -96,16 +98,8 @@ export interface OpenOptions {
   locale?: TestLocale
   /** Start without wave rows (`?rows=0`). */
   noRows?: boolean
-  /**
-   * `localStorage` entries written once before the first load. A reload in
-   * the same test keeps whatever the page stored since.
-   */
-  storage?: Record<string, string>
-  /**
-   * The mock's store says it is in memory (`?store=memory`), as in the check
-   * modes or when `quakeneko.db` failed to open.
-   */
-  memoryStore?: boolean
+  /** The store as an earlier session left it (e2e/helpers-prefs.ts `seedStore`). */
+  store?: MockStoreSeed
 }
 
 /**
@@ -142,16 +136,8 @@ export async function openShell(
   options: OpenOptions = {}
 ): Promise<void> {
   await blockExternal(page)
-  if (options.storage) {
-    await page.addInitScript((entries) => {
-      if (sessionStorage.getItem("qn.e2e.seeded")) {
-        return
-      }
-      sessionStorage.setItem("qn.e2e.seeded", "1")
-      for (const [key, value] of Object.entries(entries)) {
-        localStorage.setItem(key, value)
-      }
-    }, options.storage)
+  if (options.store) {
+    await seedStore(page, options.store)
   }
   await page.setViewportSize({
     width: options.width ?? 1280,
@@ -164,9 +150,6 @@ export async function openShell(
   })
   if (options.noRows) {
     params.set("rows", "0")
-  }
-  if (options.memoryStore) {
-    params.set("store", "memory")
   }
   await page.goto(`/harness.html?${params.toString()}`)
   await waitReady(page, options.noRows ?? false)

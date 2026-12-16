@@ -190,7 +190,7 @@ fn reopening_keeps_the_data() {
         let store = Store::open(dir.db()).expect("open");
         put(&store, "monitor", json!({"step_s": 10}));
         store
-            .write(|tx| tx.set_meta("legacy_imported.monitor", "1"))
+            .write(|tx| tx.set_meta("note.monitor", "1"))
             .expect("meta");
     }
     let store = Store::open(dir.db()).expect("reopen");
@@ -202,7 +202,7 @@ fn reopening_keeps_the_data() {
     assert!(row.updated_at > 0);
     assert_eq!(store.revision().expect("revision"), 2);
     assert_eq!(
-        store.meta("legacy_imported.monitor").expect("meta"),
+        store.meta("note.monitor").expect("meta"),
         Some("1".to_owned())
     );
     assert_eq!(store.report().found_version, latest());
@@ -583,7 +583,7 @@ fn revision_grows_by_one_per_write() {
     assert_eq!(put(&store, "display", json!({"row_height": 40})), 2);
     // A write that changes no section still counts.
     store
-        .write(|tx| tx.set_meta("migrated.window-state.json", "1"))
+        .write(|tx| tx.set_meta("note.example", "1"))
         .expect("meta write");
     assert_eq!(put(&store, "monitor", json!({"step_s": 2})), 4);
 
@@ -1440,129 +1440,4 @@ fn a_layout_1_file_migrates_to_layout_2_after_a_backup() {
     assert_eq!(rows, 0);
     drop(store);
     assert_eq!(raw_user_version(&dir.db()), 2);
-}
-
-// ---------------------------------------------------------------- old files
-
-/// An old WAL-mode file with `rows` rows in `old(x)`, written with automatic
-/// checkpoints off, so the rows live only in its `-wal` while `keep` is open.
-fn old_wal_file(path: &Path, rows: i64) -> Connection {
-    let conn = Connection::open(path).expect("open old file");
-    let mode: String = conn
-        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
-        .expect("wal");
-    assert_eq!(mode, "wal");
-    conn.pragma_update(None, "wal_autocheckpoint", 0)
-        .expect("no checkpoints");
-    conn.execute_batch("CREATE TABLE old (x INTEGER NOT NULL);")
-        .expect("table");
-    for x in 0..rows {
-        conn.execute("INSERT INTO old (x) VALUES (?1)", [x])
-            .expect("row");
-    }
-    conn
-}
-
-fn attached_names(store: &Store) -> Vec<String> {
-    store
-        .read(|c| {
-            let mut stmt = c.prepare("SELECT name FROM pragma_database_list ORDER BY seq")?;
-            let names = stmt
-                .query_map([], |r| r.get(0))?
-                .collect::<Result<Vec<String>, _>>()?;
-            Ok::<_, StoreError>(names)
-        })
-        .expect("databases")
-}
-
-#[test]
-fn write_attached_copies_from_an_old_file_and_detaches() {
-    let dir = TempDir::new("attach");
-    let old = dir.0.join("old.db");
-    let keep = old_wal_file(&old, 5);
-    // Copy the file and its WAL while the writer is still open: the copy
-    // holds no checkpointed rows, only the WAL does.
-    let copy = dir.0.join("copy.db");
-    fs::copy(&old, &copy).expect("copy db");
-    fs::copy(dir.0.join("old.db-wal"), dir.0.join("copy.db-wal")).expect("copy wal");
-    drop(keep);
-
-    let store = Store::open_with(
-        dir.db(),
-        StoreOptions {
-            readers: 0,
-            ..no_watcher()
-        },
-    )
-    .expect("open");
-    let rx = store.subscribe();
-    let copied = store
-        .write_attached(&copy, "legacy", |tx| {
-            tx.execute_batch("CREATE TABLE copied (x INTEGER NOT NULL);")?;
-            let n = tx.execute("INSERT INTO copied (x) SELECT x FROM legacy.old", [])?;
-            tx.mark_migrated("old.db", "5 rows")?;
-            tx.touch_table("copied");
-            Ok::<_, StoreError>(n)
-        })
-        .expect("attached write");
-    assert_eq!(copied, 5, "the rows only the WAL held are read");
-    assert_eq!(
-        store.migrated("old.db").expect("meta"),
-        Some("5 rows".into())
-    );
-    assert_eq!(qn_store::migrated_key("old.db"), "migrated.old.db");
-    let change = rx.try_recv().expect("broadcast");
-    assert_eq!(change.tables, ["copied"]);
-    assert_eq!(attached_names(&store), ["main"], "detached after the write");
-
-    // A failing write rolls back and still detaches.
-    let err = store
-        .write_attached(&copy, "legacy", |tx| {
-            tx.execute("INSERT INTO copied (x) SELECT x FROM legacy.old", [])?;
-            tx.execute("SELECT * FROM legacy.missing", [])?;
-            Ok::<_, StoreError>(())
-        })
-        .expect_err("fails");
-    assert!(matches!(err, StoreError::Sqlite(_)), "{err}");
-    let n: i64 = store
-        .read(|c| {
-            Ok::<_, StoreError>(c.query_row("SELECT count(*) FROM copied", [], |r| r.get(0))?)
-        })
-        .expect("count");
-    assert_eq!(n, 5, "the failed write left nothing");
-    assert_eq!(attached_names(&store), ["main"]);
-    assert!(rx.try_recv().is_err(), "a failed write sends nothing");
-
-    // A file that is not a database fails before any write.
-    let garbage = dir.0.join("garbage.db");
-    fs::write(&garbage, vec![b'x'; 4096]).expect("garbage");
-    let err = store
-        .write_attached(&garbage, "legacy", |tx| {
-            tx.execute("INSERT INTO copied (x) SELECT x FROM legacy.old", [])?;
-            Ok::<_, StoreError>(())
-        })
-        .expect_err("not a database");
-    assert!(err.is_corrupt(), "{err}");
-    assert_eq!(attached_names(&store), ["main"]);
-    assert_eq!(store.migrated("garbage.db").expect("meta"), None);
-}
-
-#[test]
-fn write_attached_is_refused_on_a_read_only_store() {
-    let dir = TempDir::new("attach-read-only");
-    drop(Store::open(dir.db()).expect("open"));
-    raw(&dir.db())
-        .pragma_update(None, "user_version", 99)
-        .expect("bump user_version");
-    let store = Store::open_with(dir.db(), no_watcher()).expect("open newer");
-    let err = store
-        .write_attached(&dir.0.join("old.db"), "legacy", |_tx| {
-            Ok::<_, StoreError>(())
-        })
-        .expect_err("refused");
-    assert!(matches!(err, StoreError::ReadOnly { .. }), "{err}");
-    assert!(
-        !dir.0.join("old.db").exists(),
-        "nothing was attached or created"
-    );
 }

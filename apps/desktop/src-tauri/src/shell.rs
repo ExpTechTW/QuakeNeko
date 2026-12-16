@@ -6,12 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
-use qn_engine::{
-    Engine, EngineCommand, EngineConfig, EngineHandle, SOURCE_STARTUP_TIMEOUT, SharedState,
-    decode_frame,
-};
+use qn_engine::{Engine, EngineCommand, EngineConfig, EngineHandle, SharedState, decode_frame};
 use serde_json::Value;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
@@ -97,12 +93,13 @@ impl OutputSink {
     }
 }
 
-/// When the engine connects the saved sources (docs/STATE.md P9): only the
-/// desktop app's live engine does, after the page's legacy import or
-/// [`SOURCE_STARTUP_TIMEOUT`]. Manual windows are offline, the smoke check
-/// stays offline, and the other headless checks connect their own feed.
-fn source_startup(mode: Mode) -> Option<Duration> {
-    (mode == Mode::Normal).then_some(SOURCE_STARTUP_TIMEOUT)
+/// Whether the engine runs its startup steps (docs/STATE.md P9–P11) and so
+/// connects the saved sources: only the desktop app's live engine does, at
+/// once from the store's values. Manual windows are offline, the smoke
+/// check stays offline, and the other headless checks connect their own
+/// feed.
+fn startup_steps(mode: Mode) -> bool {
+    mode == Mode::Normal
 }
 
 impl Shell {
@@ -122,7 +119,7 @@ impl Shell {
             offline: mode == Mode::Manual,
             auto_build_tables3d: !matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck),
             shared: Some(Arc::clone(&shared)),
-            source_startup: source_startup(mode),
+            startup_steps: startup_steps(mode),
             ..EngineConfig::default()
         };
         if matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck) {
@@ -137,8 +134,7 @@ impl Shell {
         // Headless CLI modes connect the default Taiwan feed immediately: the
         // first built-in source, EarthScope with Taiwan discovery (never the
         // ExpTech one). In `Mode::Normal` (desktop UI) the engine connects
-        // the saved sources itself, once the page has imported them (see
-        // `source_startup`).
+        // the saved sources itself when it starts (see `startup_steps`).
         if matches!(mode, Mode::Realcheck(_) | Mode::Record | Mode::Eventcheck) {
             engine
                 .send(EngineCommand::ConnectSources(vec![
@@ -287,7 +283,7 @@ mod tests {
 
     #[test]
     fn only_the_desktop_live_engine_connects_the_saved_sources() {
-        assert_eq!(source_startup(Mode::Normal), Some(SOURCE_STARTUP_TIMEOUT));
+        assert!(startup_steps(Mode::Normal));
         for mode in [
             Mode::Manual,
             Mode::Smoke,
@@ -295,7 +291,7 @@ mod tests {
             Mode::Record,
             Mode::Eventcheck,
         ] {
-            assert_eq!(source_startup(mode), None, "{mode:?}");
+            assert!(!startup_steps(mode), "{mode:?}");
         }
     }
 }

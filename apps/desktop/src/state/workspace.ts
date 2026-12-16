@@ -101,7 +101,7 @@ export interface HeliState {
 
 /**
  * The map's base and layer toggles in the page's camelCase: the engine's
- * `map` section (docs/STATE.md P18) as `qn.workspace.v2` kept it.
+ * `map` section (docs/STATE.md P18).
  */
 export interface MapState {
   base: MapBase
@@ -1235,10 +1235,9 @@ export function defaultLayout(): WorkspaceLayout {
 
 /**
  * A layout in the page's camelCase (a `workspace` section through
- * `fromSection`, or the old `qn.workspace.v2` object), each field read with
- * its own checks and falling back to its default on its own, so one broken
- * value does not reset the rest. Unknown fields (the dead `top`) are
- * ignored.
+ * `fromSection`), each field read with its own checks and falling back to
+ * its default on its own, so one broken value does not reset the rest.
+ * Unknown fields are ignored.
  */
 export function readLayout(raw: unknown): WorkspaceLayout {
   const base = defaultLayout()

@@ -11,7 +11,7 @@ export type CustomFilterKind = "highpass" | "lowpass" | "bandpass"
 export type CustomFilterError = "empty" | "number" | "order" | "filter_order"
 
 export interface CustomFilterOptions {
-  /** Explicit filter kind; omitted preserves legacy auto-detect from low/high inputs. */
+  /** Explicit filter kind; omitted, the kind follows which corners are filled in. */
   kind?: CustomFilterKind
   orderText?: string
   zeroPhase?: boolean

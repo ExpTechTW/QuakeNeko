@@ -77,23 +77,18 @@ pub struct EngineConfig {
     /// desktop shell gives every engine the same one. `None` in engine tests
     /// that do not need it.
     pub shared: Option<Arc<SharedState>>,
-    /// Run the source startup (docs/STATE.md 3.4, step 6): once in the
-    /// engine's life, connect the configured startup sources of `shared`
-    /// (enabled and `auto_connect`) and record them as applied. It waits
-    /// until the page has imported the `sources` section, or this long.
-    /// `None` (the default) never runs it; neither does an offline engine
-    /// or one without `shared`. A source command sent before it cancels it.
+    /// Run the startup steps once, when the engine starts, from the values
+    /// in `shared`'s settings store (docs/STATE.md P9–P11):
+    /// - the pins step: the stored `subscriptions.pinned` join the running
+    ///   subscriptions;
+    /// - the source startup: connect the configured startup sources (enabled
+    ///   and `auto_connect`) and record them as applied;
+    /// - the monitor startup: configure the monitor with the stored settings
+    ///   and start it when `autostart` is set.
     ///
-    /// The same wait gates the pins step (docs/STATE.md P10): once, after
-    /// the page has imported the `subscriptions` section or this long, the
-    /// stored `subscriptions.pinned` join the running subscriptions. A
-    /// source command does not cancel it.
-    ///
-    /// It also gates the monitor startup (docs/STATE.md P11): once, after
-    /// the page has imported the `monitor` section or this long, the monitor
-    /// is configured with the stored settings and started when `autostart`
-    /// is set. A monitor start, stop or replay sent before cancels it.
-    pub source_startup: Option<Duration>,
+    /// `false` (the default) never runs them; neither does an offline engine
+    /// or one without `shared`.
+    pub startup_steps: bool,
 }
 
 impl Default for EngineConfig {
@@ -121,7 +116,7 @@ impl Default for EngineConfig {
             job_delay: Duration::ZERO,
             step_delay: Duration::ZERO,
             shared: None,
-            source_startup: None,
+            startup_steps: false,
         }
     }
 }

@@ -22,9 +22,9 @@ import {
 /**
  * The main window's layout: the `workspace` section of the engine's store
  * (docs/STATE.md 3.6, P18). The window draws its first frame from the boot
- * cache, loads the section once the engine's view no longer waits for its
- * legacy import, and then saves each change with `set{workspace}`, 1 s
- * after the last one. Other windows never persist.
+ * cache, loads the section once the engine's first view came, and then
+ * saves each change with `set{workspace}`, 1 s after the last one. Other
+ * windows never persist.
  *
  * A settings import can replace the section (docs/STATE.md P20), and no
  * `config` notice carries it. The window then loads it again, dropping a
@@ -262,7 +262,7 @@ export function syncLayout(options: LayoutSyncOptions): () => void {
       return
     }
     const state = mirror.getState()
-    if (!state.ready || state.view.legacy_pending.includes("workspace")) {
+    if (!state.ready) {
       return
     }
     loading = true

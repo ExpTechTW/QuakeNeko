@@ -16,17 +16,7 @@ const ALLOWED: { path: string; keys: RegExp; why: string }[] = [
     why:
       "the first-paint cache qn.boot.v1 (BOOT_CACHE_KEY): theme, locale, " +
       "timezone and the main window's layout before the engine's first " +
-      "view. Until `general` is imported it hands its storage to the " +
-      "legacy folder's readLegacyLook, which goes with that folder.",
-  },
-  {
-    path: "src/state/legacy/",
-    keys: /^qn\./,
-    why:
-      "the one-time import of the old keys into the store, which deletes " +
-      "them once the engine has stored their section (C7), and the row " +
-      "inference that writes qn.subscribed.v1 once. Remove this entry when " +
-      "the folder is deleted, the release after P21.",
+      "view.",
   },
   {
     path: "src/harness.tsx",
@@ -34,8 +24,7 @@ const ALLOWED: { path: string; keys: RegExp; why: string }[] = [
     why:
       "the browser test harness only, never the app: the mock engine's " +
       "store survives a reload in sessionStorage (qn.e2e.keepStore, " +
-      "qn.e2e.store; e2e/helpers-prefs.ts), and its `general` is imported " +
-      "from localStorage as the page's own import would.",
+      "qn.e2e.store; e2e/helpers-prefs.ts).",
   },
 ]
 

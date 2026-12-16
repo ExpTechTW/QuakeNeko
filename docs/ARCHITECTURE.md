@@ -52,9 +52,9 @@ Every setting has one owner, in Rust; windows only mirror it (docs/STATE.md sect
 - **The store** (`crates/qn-store`): one SQLite database, `<app_data_dir>/quakeneko.db`,
   in WAL mode. Settings are one JSON document per section (docs/SETTINGS_FORMAT.md
   section 4); the instrument responses and the `INFO STREAMS` cache are tables in the same
-  file. One writer, a pool of readers, and a change feed after every commit. Old files
-  (`responses.db`, `window-state.json`, `app-prefs.json`) are migrated into it once and
-  renamed `*.migrated`.
+  file. One writer, a pool of readers, and a change feed after every commit.
+- **No backward compatibility**: builds before the store are not imported; settings start
+  from defaults (decision of 2026-12-16).
 - **`SharedState`** (`qn_engine::shared`): built once at startup and handed to every
   engine, live and manual. It holds the store, `ConfigStore` (typed, validated sections:
   the only settings writer), the response store, the station registry, the 3-D table
@@ -66,10 +66,10 @@ Every setting has one owner, in Rust; windows only mirror it (docs/STATE.md sect
 - **The page** (`apps/desktop/src/state`): one notice hub per webview (the only
   `subscribeEvents` call), a config mirror read with `useSection`, and writes as
   `config_command`. `localStorage` keeps only the `qn.boot.v1` first-paint cache; a guard
-  test enforces it. The keys of older builds are imported once by `src/state/legacy/`
-  and then deleted.
-- **Startup.** The live engine waits for the page's legacy import, or 15 s, before it
-  connects `sources`, joins the `subscriptions` pins and starts the `monitor`.
+  test enforces it.
+- **Startup.** The live engine runs its startup steps from the store's values before it
+  takes any command: it joins the `subscriptions` pins, connects `sources` and starts the
+  `monitor`.
 - **Backup** (`backup_command`, Settings → 備份): `inventory` lists the sections; `export`
   writes the chosen ones to a gzip JSON archive (docs/SETTINGS_FORMAT.md); `preview` reads
   an archive and returns per-section diffs under a token held in the hub (one at a time,

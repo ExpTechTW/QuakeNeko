@@ -1,5 +1,0 @@
-{
-  "qn.monitor.v3": "{\"step_s\":20,\"window_s\":600,\"notify_magnitude\":3,\"sound\":true,\"autostart\":true,\"exclude\":[\"TW.ELD\"]}",
-  "qn.monitor.v2": "{\"step_s\":15,\"window_s\":3600,\"notify_magnitude\":4,\"sound\":false,\"autostart\":false}",
-  "qn.monitor.v1": "{\"step_s\":15,\"window_s\":240,\"notify_magnitude\":4,\"sound\":true,\"autostart\":false}"
-}

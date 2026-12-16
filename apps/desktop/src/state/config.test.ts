@@ -28,7 +28,6 @@ import {
   type SourceRows,
 } from "./config.ts"
 import { NoticeHub } from "./hub.ts"
-import { readLegacyLook } from "./legacy/storage.ts"
 import type { KeyValueStore } from "./workspace.ts"
 
 class MemoryStorage implements KeyValueStore {
@@ -51,7 +50,6 @@ function view(
     ...defaultConfigView(),
     revision,
     section_revisions: sections,
-    legacy_pending: [],
     ...patch,
   })
 }
@@ -138,7 +136,6 @@ it("keeps the object of every section whose revision did not change", () => {
     "channel_prefs",
     "map",
     "keybindings",
-    "legacy_pending",
     "read_only_sections",
     "limits",
   ] as const) {
@@ -287,7 +284,6 @@ it("writes the boot cache from each view and keeps the cached workspace", () => 
   expect(JSON.parse(storage.getItem(BOOT_CACHE_KEY) ?? "")).toEqual({
     revision: 4,
     general: { locale: "en", timezone: "utc", theme: "dark" },
-    from_store: true,
     workspace,
   })
 
@@ -298,7 +294,6 @@ it("writes the boot cache from each view and keeps the cached workspace", () => 
   expect(JSON.parse(fresh.getItem(BOOT_CACHE_KEY) ?? "")).toEqual({
     revision: 2,
     general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
-    from_store: true,
   })
   expect(() => writeBootCache(null, view(2, {}))).not.toThrow()
 })
@@ -429,84 +424,18 @@ it("reads the boot cache field by field; a broken one is no cache", () => {
     JSON.stringify({
       revision: 7,
       general: { locale: "ja", timezone: "mars", theme: "light" },
-      from_store: true,
       workspace: { rows: [] },
     })
   )
   expect(readBootCache(storage)).toEqual({
     revision: 7,
     general: { locale: "ja", timezone: "taipei", theme: "light" },
-    from_store: true,
     workspace: { rows: [] },
   })
-  storage.setItem(
-    BOOT_CACHE_KEY,
-    JSON.stringify({ general: "dark", from_store: true })
-  )
+  storage.setItem(BOOT_CACHE_KEY, JSON.stringify({ general: "dark" }))
   expect(readBootCache(storage)).toEqual({
     revision: 0,
     general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
-    from_store: true,
-  })
-})
-
-it("a cache from before the store owned general gives the old keys' look, as the import will store it", () => {
-  // P8a-P17 wrote the cache while `general` waited for its import: its
-  // theme was the store's default of the day, not the user's.
-  const storage = new MemoryStorage()
-  storage.setItem(
-    BOOT_CACHE_KEY,
-    JSON.stringify({
-      revision: 9,
-      general: { locale: "zh-TW", timezone: "taipei", theme: "system" },
-    })
-  )
-  expect(readBootCache(storage)).toEqual({
-    revision: 9,
-    general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
-  })
-  storage.setItem("theme", "light")
-  storage.setItem("locale", "ja")
-  storage.setItem("timezone", "utc")
-  expect(readBootCache(storage)?.general).toEqual({
-    locale: "ja",
-    timezone: "utc",
-    theme: "light",
-  })
-  expect(readLegacyLook(storage)).toEqual(readBootCache(storage)?.general)
-  const { mirror } = mirrorWith(storage)
-  expect(mirror.bootGeneral).toMatchObject({ theme: "light", locale: "ja" })
-
-  // No cache at all: the old keys too; none of them: the store's defaults.
-  const bare = new MemoryStorage()
-  bare.setItem("theme", "light")
-  expect(mirrorWith(bare).mirror.bootGeneral.theme).toBe("light")
-  expect(mirrorWith(new MemoryStorage()).mirror.bootGeneral).toEqual(
-    defaultConfigView().general
-  )
-
-  // While the engine's `general` waits for the import, the page keeps the
-  // first frame's look rather than the defaults the view holds.
-  const Probe = () => useGeneral(mirror).theme
-  mirror.receive({
-    type: "config",
-    config: view(10, {}, { legacy_pending: ["general"] }),
-  })
-  expect(renderToString(createElement(Probe))).toBe("light")
-  mirror.receive({
-    type: "config",
-    config: view(
-      11,
-      { general: 11 },
-      {
-        general: { ...defaultConfigView().general, theme: "light" },
-      }
-    ),
-  })
-  expect(renderToString(createElement(Probe))).toBe("light")
-  expect(readBootCache(storage)).toMatchObject({
-    from_store: true,
-    general: { theme: "light" },
   })
 })
 
@@ -517,7 +446,6 @@ it("draws the first frame with the boot cache, then with the engine's view", () 
     JSON.stringify({
       revision: 3,
       general: { locale: "en", timezone: "utc", theme: "dark" },
-      from_store: true,
     })
   )
   const { mirror } = mirrorWith(storage)
@@ -566,11 +494,6 @@ it("draws the first frame with the boot cache, then with the engine's view", () 
 
 it("a set{general} from one window changes the theme and locale another window sees", async () => {
   const engine = new MockEngine()
-  // As the first window's legacy import leaves it: `general` is the store's.
-  await engine.config({
-    type: "import_legacy",
-    sections: [{ section: "general", data: {} }],
-  })
   engine.publishConfig()
   const windows = [new NoticeHub(engine), new NoticeHub(engine)].map((hub) => {
     const mirror = new ConfigMirror(() => new MemoryStorage())
@@ -603,16 +526,13 @@ it("a set{general} from one window changes the theme and locale another window s
   })
 })
 
-it("the boot cache keeps the user's general, not the defaults of a section still waiting", () => {
+it("the boot cache keeps the main window's workspace next to the general part", () => {
   const storage = new MemoryStorage()
   const cached = {
     revision: 2,
     general: { locale: "en", timezone: "utc", theme: "dark" },
-    from_store: true,
   }
   storage.setItem(BOOT_CACHE_KEY, JSON.stringify(cached))
-  writeBootCache(storage, view(5, {}, { legacy_pending: ["general"] }))
-  expect(JSON.parse(storage.getItem(BOOT_CACHE_KEY) ?? "")).toEqual(cached)
 
   // The main window's workspace goes next to it, and a later view keeps it.
   writeBootWorkspace(storage, { rows: [] }, view(6, {}))
@@ -621,7 +541,6 @@ it("the boot cache keeps the user's general, not the defaults of a section still
   expect(readBootCache(storage)).toEqual({
     revision: 7,
     general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
-    from_store: true,
     workspace: { rows: [] },
   })
   // With no cache yet, the view fills the rest.
@@ -630,20 +549,6 @@ it("the boot cache keeps the user's general, not the defaults of a section still
   expect(readBootCache(fresh)).toEqual({
     revision: 4,
     general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
-    from_store: true,
-    workspace: { live_span_s: 60 },
-  })
-  // While `general` waits, the old keys fill it, unmarked.
-  const waiting = new MemoryStorage()
-  waiting.setItem("theme", "light")
-  writeBootWorkspace(
-    waiting,
-    { live_span_s: 60 },
-    view(4, {}, { legacy_pending: ["general"] })
-  )
-  expect(readBootCache(waiting)).toEqual({
-    revision: 4,
-    general: { locale: "zh-TW", timezone: "taipei", theme: "light" },
     workspace: { live_span_s: 60 },
   })
 })

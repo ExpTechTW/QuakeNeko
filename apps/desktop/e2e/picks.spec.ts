@@ -472,8 +472,8 @@ test("auto-pick in the wave toolbar sends the wave rows and window on screen wit
 // docs/DESIGN.md:247: the auto-pick method is remembered. It is the
 // engine's `locate.method`, shared by every window and outliving them
 // (docs/STATE.md P12). Only the manual window offers it
-// (src/event/PicksSection.tsx), whose store started from the defaults
-// before P12, so every manual window started on PhaseNet.
+// (src/event/PicksSection.tsx); a new manual window starts from the stored
+// method.
 test("the auto-pick method is remembered across reloads", async ({
   page,
 }) => {

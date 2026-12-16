@@ -927,8 +927,6 @@ test("a recorded shortcut is stored in the engine, and one from another window a
   expect(await settingsSent(page, "keybindings")).toEqual([
     { overrides: { "global.shortcuts": { key: "k" } } },
   ])
-  expect(await page.evaluate(() => localStorage.getItem("qn.keybindings.v1")))
-    .toBeNull()
   await page.keyboard.press("Escape")
   await expect(overlays).toHaveCount(0)
   await page.keyboard.press("?")
@@ -1247,10 +1245,6 @@ test("the workspace persists across a reload in the engine's store", async ({
   expect(kept.map((row) => row.nslc)).toEqual(rows)
   expect(stored).not.toHaveProperty("liveSpan")
   expect(stored).not.toHaveProperty("top")
-  // Nothing goes to the old key any more.
-  expect(
-    await page.evaluate(() => localStorage.getItem("qn.workspace.v2"))
-  ).toBeNull()
 
   await page.reload()
   await waitReady(page)
@@ -1278,7 +1272,23 @@ test("the workspace persists across a reload in the engine's store", async ({
 test("a broken workspace value falls back to defaults, field by field", async ({
   page,
 }) => {
-  await openShell(page, { storage: { "qn.workspace.v2": "{not json" } })
+  // As another build or a hand-edited store might leave it.
+  await openShell(page, {
+    store: {
+      config: [
+        {
+          type: "set",
+          section: "workspace",
+          patch: {
+            left: "nonsense",
+            rows: "nonsense",
+            event_panel: 7,
+            live_span_s: "long",
+          },
+        },
+      ],
+    },
+  })
   await expect(leftTab(page, "map")).toHaveAttribute("aria-pressed", "true")
   await expect(page.locator("[data-event-panel]")).toHaveAttribute(
     "data-panel-collapsed",
@@ -1297,15 +1307,20 @@ test("one broken workspace field does not reset the others", async ({
   page,
 }) => {
   await openShell(page, {
-    storage: {
-      "qn.workspace.v2": JSON.stringify({
-        left: { tab: "channels", collapsed: false },
-        top: "nonsense",
-        rows: [{ nslc: "not-a-channel", kind: "wave" }],
-        liveSpan: "long",
-        prefs: { startupSpanS: "long" },
-        eventPanel: { collapsed: true, open: { picks: false } },
-      }),
+    store: {
+      config: [
+        {
+          type: "set",
+          section: "workspace",
+          patch: {
+            left: { tab: "channels", collapsed: false },
+            top: "nonsense",
+            rows: [{ nslc: "not-a-channel", kind: "wave" }],
+            live_span_s: "long",
+            event_panel: { collapsed: true, open: { picks: false } },
+          },
+        },
+      ],
     },
   })
   await expect(leftTab(page, "channels")).toHaveAttribute(

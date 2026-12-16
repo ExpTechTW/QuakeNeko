@@ -32,8 +32,6 @@ mod commands;
 mod gpu;
 mod hub;
 mod intents;
-mod legacy_cache;
-mod legacy_file;
 mod logging;
 mod modes;
 mod nap;
@@ -82,51 +80,6 @@ pub(crate) fn store_dir(mode: Mode, app_data_dir: Option<&Path>) -> Option<&Path
 #[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
 pub(crate) fn memory_shared(mode: Mode) -> Result<Arc<SharedState>, String> {
     SharedState::in_memory(clock_spec(mode)).map_err(|err| format!("settings store: {err}"))
-}
-
-/// Moves the old `responses.db` into the settings store once
-/// (docs/STATE.md 3.4, P15): from the app data directory, or from the cache
-/// directory of builds before that. Only into a store on disk: an in-memory
-/// one (a check mode, or a store that would not open) would lose the epochs
-/// when the old file is renamed. A failure leaves the old file in place and
-/// is tried again at the next start.
-fn move_legacy_responses(
-    shared: &SharedState,
-    app_data_dir: Option<&Path>,
-    cache_dir: Option<&Path>,
-) {
-    if shared.store.path().is_none() {
-        return;
-    }
-    let Some(legacy) = qn_engine::legacy_responses_path(&shared.responses, app_data_dir, cache_dir)
-    else {
-        return;
-    };
-    match qn_engine::migrate_legacy_responses(&shared.responses, &legacy) {
-        Ok(_) => {}
-        Err(err) => log::warn!("responses: {} stays where it is: {err}", legacy.display()),
-    }
-}
-
-/// Moves the shell's old settings files into the settings store once
-/// (docs/STATE.md 3.4, P17): `window-state.json` into `window`, and
-/// `app-prefs.json` into `general.hardware_acceleration`. Each move is
-/// crash-safe and only goes into a store on disk (see [`legacy_file`]); a
-/// failure leaves the old file in place and is tried again at the next
-/// start.
-fn move_legacy_shell_files(
-    shared: &SharedState,
-    window_state: Option<&Path>,
-    app_prefs: Option<&Path>,
-) {
-    if let Some(path) = window_state {
-        let moved = window_state::move_legacy_file(&shared.config, path);
-        legacy_file::log_outcome("window_state", path, moved);
-    }
-    if let Some(path) = app_prefs {
-        let moved = gpu::move_legacy_prefs(&shared.config, path);
-        legacy_file::log_outcome("gpu", path, moved);
-    }
 }
 
 /// The process's one [`SharedState`], built once in setup. A store that
@@ -253,27 +206,8 @@ pub fn run() {
             let events_dir = events_dir(app, mode);
             let shared =
                 open_shared_state(mode, app_data_dir.as_deref()).map_err(std::io::Error::other)?;
-            // Before any engine starts, so every one sees the old epochs.
-            move_legacy_responses(&shared, app_data_dir.as_deref(), data_dir.as_deref());
+            // Before any engine starts, so every one looks up the same epochs.
             qn_engine::install_responses(shared.responses.clone());
-            // After the responses move, which may still read an old
-            // `responses.db` in the cache directory with its sidecars.
-            if mode == Mode::Normal
-                && let (Some(cache), Some(app_data)) =
-                    (data_dir.as_deref(), app_data_dir.as_deref())
-            {
-                legacy_cache::clean_legacy_cache(cache, app_data);
-            }
-            // Before anything reads `window` or `general`. The check modes
-            // never touch the user's files (their store is in memory too).
-            let legacy_window_state = (mode == Mode::Normal)
-                .then(|| window_state::legacy_path(app.handle()))
-                .flatten();
-            move_legacy_shell_files(
-                &shared,
-                legacy_window_state.as_deref(),
-                startup_gpu.legacy.as_deref(),
-            );
             if let Some(peeked) = &startup_gpu.store
                 && shared.store.path().is_some_and(|opened| opened != peeked)
             {
@@ -607,105 +541,33 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
 
-    /// P15 (docs/STATE.md 3.4): the old `responses.db` moves into the
-    /// windowed app's store once, and never into an in-memory one, which
-    /// would lose its epochs when the old file is renamed.
-    #[test]
-    fn legacy_responses_move_into_the_store_on_disk_only() {
-        let root = temp_root("responses");
-        let app_data = root.join("app data");
-        std::fs::create_dir_all(&app_data).expect("app data dir");
-        // An old file with one imported epoch. The store's own table holds
-        // every column of the old one, so it stands in for it.
-        let old = app_data.join(qn_engine::RESPONSES_DB_FILENAME);
-        {
-            let file =
-                qn_engine::ResponseStore::new(qn_engine::Store::open(&old).expect("old file"));
-            let xml = r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
-  <Network code="XQ"><Station code="QNOLD">
-    <Channel code="HHZ" locationCode="00" startDate="2020-01-01T00:00:00Z">
-      <Response><InstrumentSensitivity><Value>4.2E8</Value><Frequency>1.0</Frequency>
-        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
-    </Channel>
-  </Station></Network>
-</FDSNStationXML>"#;
-            let epochs = qn_engine::parse_stationxml_responses(xml, "mine.xml").expect("parse");
-            file.insert_epochs(epochs, qn_engine::ResponseOrigin::User)
-                .expect("insert");
-        }
+/// Helpers the unit tests of several modules share.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let memory = open_shared_state_with(Mode::Normal, None, ClockSpec::System).expect("memory");
-        move_legacy_responses(&memory, Some(&app_data), None);
-        assert!(old.is_file(), "an in-memory store leaves the old file");
-        assert_eq!(memory.responses.summary().epoch_count, 0);
+    use qn_engine::{ConfigStore, Store};
 
-        let shared = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
-            .expect("windowed store");
-        move_legacy_responses(&shared, Some(&app_data), None);
-        assert!(!old.exists());
-        assert!(app_data.join("responses.db.migrated").is_file());
-        let rows = shared.responses.query("QNOLD", 10).expect("query");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].source_file, "mine.xml");
-        // Nothing to move the next time.
-        move_legacy_responses(&shared, Some(&app_data), None);
-        assert_eq!(shared.responses.summary().epoch_count, 1);
-        drop(shared);
-        let _ = std::fs::remove_dir_all(&root);
+    /// A fresh directory under the temp directory: tests never touch the
+    /// user's real files.
+    pub(crate) fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qn-desktop-test-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
     }
 
-    /// P17 (docs/STATE.md 3.4): the old `window-state.json` and
-    /// `app-prefs.json` move into the windowed app's store once, and never
-    /// into an in-memory one, which would lose them when they are renamed.
-    #[test]
-    fn legacy_shell_files_move_into_the_store_on_disk_only() {
-        let root = temp_root("shell-files");
-        let config_dir = root.join("config");
-        let app_data = root.join("app data");
-        std::fs::create_dir_all(&config_dir).expect("config dir");
-        let window_state = config_dir.join("window-state.json");
-        let app_prefs = config_dir.join("app-prefs.json");
-        std::fs::write(
-            &window_state,
-            include_str!("../tests/fixtures/legacy/window-state.json"),
-        )
-        .expect("window-state.json");
-        std::fs::write(
-            &app_prefs,
-            include_str!("../tests/fixtures/legacy/app-prefs.json"),
-        )
-        .expect("app-prefs.json");
-
-        let memory = open_shared_state_with(Mode::Normal, None, ClockSpec::System).expect("memory");
-        move_legacy_shell_files(&memory, Some(&window_state), Some(&app_prefs));
-        assert!(window_state.is_file() && app_prefs.is_file());
-        assert!(memory.config.window().expect("window").windows.is_empty());
-
-        let shared = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
-            .expect("windowed store");
-        move_legacy_shell_files(&shared, Some(&window_state), Some(&app_prefs));
-        assert!(!window_state.exists() && !app_prefs.exists());
-        assert!(config_dir.join("window-state.json.migrated").is_file());
-        assert!(config_dir.join("app-prefs.json.migrated").is_file());
-        assert_eq!(shared.config.window().expect("window").windows.len(), 2);
-        assert!(
-            !shared
-                .config
-                .general()
-                .expect("general")
-                .hardware_acceleration
-        );
-        drop(shared);
-
-        // After a restart: the values are in the store, and the next launch
-        // peeks the preference from it.
-        let again = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
-            .expect("reopened store");
-        assert_eq!(again.config.window().expect("window").windows.len(), 2);
-        let db = app_data.join(qn_engine::STORE_FILENAME);
-        drop(again);
-        assert!(!gpu::startup_preference(Some(&db), Some(&app_prefs)));
-        let _ = std::fs::remove_dir_all(&root);
+    /// A store on disk in `dir`.
+    pub(crate) fn disk_config(dir: &Path) -> ConfigStore {
+        ConfigStore::new(Store::open(dir.join(qn_engine::STORE_FILENAME)).expect("store"))
     }
 }

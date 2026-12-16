@@ -2,8 +2,11 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import type { ConfigCommand, MockEngine } from "../src/engine/client.ts"
-import { NTP_HOST_KEY } from "../src/state/legacy/time.section.ts"
+import {
+  BUILTIN_SOURCES,
+  type ConfigCommand,
+  type MockEngine,
+} from "../src/engine/client.ts"
 import {
   assertShellLayout,
   displayOffset,
@@ -302,10 +305,6 @@ test("NTP shows the configured and the in-use server; Set stores a trimmed host 
   await expect(inUse).toHaveText("In use: time.exptech.com.tw")
   await pushNotice(page, stats(true, 0.001, "ntp.example"))
   await expect(inUse).toHaveText("In use: ntp.example")
-  // The page keeps no copy.
-  expect(
-    await page.evaluate((key) => localStorage.getItem(key), NTP_HOST_KEY)
-  ).toBeNull()
 
   // A change from another window shows in the field.
   await page.evaluate(async () => {
@@ -346,36 +345,21 @@ test("NTP shows the configured and the in-use server; Set stores a trimmed host 
   expect((await timeSets(page)).at(-1)).toEqual({ ntp_server: null })
 })
 
-test("a saved NTP host is imported into the engine once, without a command", async ({
+test("a stored NTP host shows in the field, without a command", async ({
   page,
 }) => {
-  await openShell(page, { storage: { [NTP_HOST_KEY]: "  ntp.example  " } })
-  await expect.poll(() => storedNtp(page)).toBe("ntp.example")
-  await openSettingsTab(page, "time")
-  await expect(page.locator("[data-ntp-host]")).toHaveValue("ntp.example")
-  expect(await timeSets(page)).toEqual([])
-  // docs/STATE.md C7: the store on disk holds it now.
-  await expect.poll(() => savedNtpKey(page)).toBeNull()
-})
-
-test("an in-memory store imports the saved NTP host and keeps the old key", async ({
-  page,
-}) => {
-  // The import dies with an in-memory store, so the next start needs the key.
   await openShell(page, {
-    storage: { [NTP_HOST_KEY]: "ntp.example" },
-    memoryStore: true,
+    store: {
+      config: [
+        { type: "set", section: "time", patch: { ntp_server: "ntp.example" } },
+      ],
+    },
   })
-  await expect.poll(() => storedNtp(page)).toBe("ntp.example")
   await openSettingsTab(page, "time")
   await expect(page.locator("[data-ntp-host]")).toHaveValue("ntp.example")
-  expect(await savedNtpKey(page)).toBe("ntp.example")
+  expect(await storedNtp(page)).toBe("ntp.example")
+  expect(await timeSets(page)).toEqual([])
 })
-
-/** The old page's NTP host in localStorage. */
-function savedNtpKey(page: Page): Promise<string | null> {
-  return page.evaluate((key) => localStorage.getItem(key), NTP_HOST_KEY)
-}
 
 test("startup leaves NTP alone when nothing was saved", async ({ page }) => {
   await openShell(page)
@@ -438,33 +422,40 @@ test("資料來源 shows the engine's sources; each change is a command and Appl
   })
 })
 
-test("資料來源 lists the sources imported from qn.sources.v1, with the built-ins kept", async ({
+test("資料來源 lists the stored sources in their order, enabled ones first", async ({
   page,
 }) => {
+  const [earthscope] = BUILTIN_SOURCES
   await openShell(page, {
-    storage: {
-      "qn.sources.v1": JSON.stringify([
+    store: {
+      config: [
         {
-          id: "earthscope-tw",
-          name: "EarthScope",
-          protocol: "seedlink",
-          enabled: false,
-          endpoint: "rtserve.earthscope.org:18000",
+          type: "source_upsert",
+          source: { ...earthscope, enabled: false },
         },
         {
-          id: "my local",
-          name: "My local",
-          protocol: "seedlink",
-          enabled: true,
-          auto_connect: false,
-          endpoint: "127.0.0.1:18000",
+          type: "source_upsert",
+          source: {
+            id: "my-local",
+            name: "My local",
+            protocol: "seedlink",
+            enabled: true,
+            auto_connect: false,
+            endpoint: "127.0.0.1:18000",
+            fdsn: "",
+            discover_taiwan: false,
+            filter: "",
+            poll_secs: 10,
+            use_seedlink: true,
+            use_fdsn: false,
+          },
         },
-      ]),
+        { type: "source_move", id: "my-local", before: earthscope.id },
+      ],
     },
   })
   await openSettingsTab(page, "sources")
   const pane = modal(page, "settings").locator("[data-sources-settings]")
-  // The id became one the engine accepts; ExpTech was added back.
   await expect(
     pane.locator("[data-sources-enabled-section] [data-source-row]")
   ).toHaveText([/My local/, /ExpTech Studio/])
@@ -555,13 +546,10 @@ test("一般 writes the engine's general, and follows a change from another wind
   // Outside the desktop shell nothing reports the running process, so no
   // restart banner shows.
   await expect(settings.locator("[data-gpu-restart]")).toHaveCount(0)
-  expect(
-    await page.evaluate(() => [
-      localStorage.getItem("theme"),
-      localStorage.getItem("locale"),
-      localStorage.getItem("timezone"),
-    ])
-  ).toEqual([null, null, null])
+  // The page keeps no copy: the boot cache is all it writes.
+  expect(await page.evaluate(() => Object.keys(localStorage))).toEqual([
+    "qn.boot.v1",
+  ])
 
   // Another window changes the look and the language.
   await storeSettings(page, {

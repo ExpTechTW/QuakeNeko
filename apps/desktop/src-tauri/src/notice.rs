@@ -412,8 +412,8 @@ pub(crate) fn changes_time(change: &StoreChange) -> bool {
 /// view and the responses summary into every shell `targets` lists now,
 /// retained for pages that subscribe later, and again after each change of
 /// the settings or of the response table ([`responses_changed`]). A change of
-/// `time.ntp_server`, from `set{time}` in any window or the page's legacy
-/// import, also points the shared clock at the new server first
+/// `time.ntp_server`, from `set{time}` in any window or a restored backup,
+/// also points the shared clock at the new server first
 /// (docs/STATE.md D3, D15). `targets` holds its shells weakly and returns
 /// `None` once their owner is gone; the thread then ends, as it does when
 /// the store closes.
@@ -783,7 +783,7 @@ pub(crate) mod tests {
             picks: 34,
             stations: 23,
             place: None,
-            path: Some("/tmp/events/auto/a.json".into()),
+            path: Some("/tmp/events/auto/a.xml".into()),
         }
     }
 
@@ -839,7 +839,7 @@ pub(crate) mod tests {
         assert_eq!(item["picks"], 34);
         assert_eq!(item["stations"], 23);
         assert!(item["place"].is_null());
-        assert_eq!(item["path"], "/tmp/events/auto/a.json");
+        assert_eq!(item["path"], "/tmp/events/auto/a.xml");
         assert_eq!(item.as_object().unwrap().len(), 11);
         assert!(!list.to_string().contains("NaN"));
         publish_notice(&shell, list.clone());

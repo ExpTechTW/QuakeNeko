@@ -5,11 +5,6 @@
 //! reads it from [`crate::SharedState`] and never writes it, except to
 //! record what it applied.
 
-use std::time::{Duration, Instant};
-
-use crossbeam_channel::Receiver;
-use qn_store::StoreChange;
-
 use crate::config::ConfigView;
 use crate::shared::SharedState;
 use crate::sources::{DataSourceConfig, active_signature, startup_sources};
@@ -18,92 +13,17 @@ use super::Actor;
 use super::api::LinkPhase;
 use super::link_phase_str;
 
-/// How long the live engine waits for the page to import the `sources`
-/// section before it connects the stored sources anyway (docs/STATE.md 3.4).
-pub const SOURCE_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// The settings section the source startup waits for.
-const SOURCES_SECTION: &str = "sources";
-
-/// A startup step of the live engine (docs/STATE.md 3.4, step 6), armed and
-/// waiting for the page to import one legacy settings section.
-pub(super) struct SettingsWait {
-    /// The section it waits for.
-    section: &'static str,
-    /// Run anyway from this instant on.
-    deadline: Instant,
-    /// Store changes since it was armed; one may be the section's import.
-    changes: Receiver<StoreChange>,
-    /// Ask the store again whether the section is imported.
-    recheck: bool,
-}
-
-impl SettingsWait {
-    /// True once `section` is imported or the wait is over.
-    pub(super) fn due(&mut self, shared: &SharedState) -> bool {
-        while self.changes.try_recv().is_ok() {
-            self.recheck = true;
-        }
-        if Instant::now() >= self.deadline {
-            return true;
-        }
-        if !self.recheck {
-            return false;
-        }
-        self.recheck = false;
-        match shared.config.legacy_imported(self.section) {
-            Ok(imported) => imported,
-            Err(err) => {
-                log::warn!("{} startup: cannot read the settings ({err})", self.section);
-                false
-            }
-        }
-    }
-}
-
 impl Actor {
-    /// A wait for `section` when the config asks this engine to run the
-    /// startup steps: a live engine with the settings store. `None` for an
-    /// offline engine, one without `shared`, or `source_startup: None`.
-    pub(super) fn settings_wait(&self, section: &'static str) -> Option<SettingsWait> {
-        let timeout = self.cfg.source_startup?;
-        if self.cfg.offline {
-            return None;
-        }
-        let shared = self.cfg.shared.as_ref()?;
-        // Subscribe before the first check, so an import in between is seen.
-        let changes = shared.config.subscribe();
-        Some(SettingsWait {
-            section,
-            deadline: Instant::now() + timeout,
-            changes,
-            recheck: true,
-        })
-    }
-
-    /// Arm the startup step when the config asks for it. Runs at once when
-    /// the `sources` section was imported in an earlier session.
-    pub(super) fn arm_source_startup(&mut self) {
-        self.source_startup = self.settings_wait(SOURCES_SECTION);
-        self.poll_source_startup();
-    }
-
-    /// Run the startup step once the `sources` section is imported or the
-    /// wait is over. Cheap while it is not armed.
-    pub(super) fn poll_source_startup(&mut self) {
-        let due = match (self.source_startup.as_mut(), self.cfg.shared.as_ref()) {
-            (Some(wait), Some(shared)) => wait.due(shared),
-            _ => false,
-        };
-        if due {
-            self.run_source_startup();
-        }
+    /// True when the config asks this engine to run the startup steps: a
+    /// live engine with the settings store and `startup_steps` set.
+    pub(super) fn runs_startup_steps(&self) -> bool {
+        self.cfg.startup_steps && !self.cfg.offline && self.cfg.shared.is_some()
     }
 
     /// Connect the configured startup sources (enabled and `auto_connect`)
-    /// and record the configured list as applied. Once per engine.
-    fn run_source_startup(&mut self) {
-        self.source_startup = None;
+    /// and record the configured list as applied. Once per engine, when it
+    /// starts.
+    pub(super) fn run_source_startup(&mut self) {
         let Some((shared, view)) = self.configured_sources("the startup sources") else {
             return;
         };
@@ -120,17 +40,14 @@ impl Actor {
     }
 
     /// The commands that set the running set outright (`ConnectSources`,
-    /// `ReconnectSources`, `Disconnect`) replace the startup step, which no
-    /// longer runs, and keep no `disconnected` entry.
+    /// `ReconnectSources`, `Disconnect`) keep no `disconnected` entry.
     pub(super) fn take_over_sources(&mut self) {
-        self.source_startup = None;
         self.parked.clear();
     }
 
     /// `ApplySources`: connect every enabled configured source with a fresh
     /// `INFO STREAMS`, then record them as applied.
     pub(super) fn apply_sources(&mut self) {
-        self.source_startup = None;
         let Some((shared, view)) = self.configured_sources("Apply") else {
             return;
         };
@@ -143,7 +60,6 @@ impl Actor {
     /// `ConnectSource{id}`: add one configured, enabled source to the
     /// running set. The others keep running as they are.
     pub(super) fn connect_source(&mut self, id: &str) {
-        self.source_startup = None;
         if self.sources.iter().any(|s| s.config.id == id) {
             return;
         }
@@ -164,7 +80,6 @@ impl Actor {
     /// `ConnectAllSources`: add every configured, enabled source that is not
     /// running.
     pub(super) fn connect_all_sources(&mut self) {
-        self.source_startup = None;
         let Some((_, view)) = self.configured_sources("the sources") else {
             return;
         };
@@ -187,7 +102,6 @@ impl Actor {
     /// its status listed as `disconnected`, so the page can still join it
     /// with its configuration by id.
     pub(super) fn disconnect_source(&mut self, id: &str) {
-        self.source_startup = None;
         let Some(idx) = self.sources.iter().position(|s| s.config.id == id) else {
             return;
         };

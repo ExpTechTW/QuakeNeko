@@ -97,23 +97,21 @@ describe("reading", () => {
     expect(changed.channelSpectroWindowS).toEqual({ "TW.NACB..BHZ": 8 })
   })
 
-  it("the startup span waits for the display section", () => {
+  it("the startup span waits for the engine's first view", () => {
     const view = defaultConfigView()
-    const state = (ready: boolean, pending: ConfigView["legacy_pending"]) =>
+    const state = (ready: boolean) =>
       ({
         ready,
         view: {
           ...view,
-          legacy_pending: pending,
           display: { ...view.display, startup_span_s: 1800 },
         },
         statuses: [],
         status: null,
         responses: null,
       }) satisfies ConfigState
-    expect(startupSpanOf(state(false, []))).toBeNull()
-    expect(startupSpanOf(state(true, ["display", "locate"]))).toBeNull()
-    expect(startupSpanOf(state(true, ["locate"]))).toBe(1800)
+    expect(startupSpanOf(state(false))).toBeNull()
+    expect(startupSpanOf(state(true))).toBe(1800)
   })
 })
 

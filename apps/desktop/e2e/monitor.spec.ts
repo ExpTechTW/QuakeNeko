@@ -33,13 +33,11 @@ import { storedLayout } from "./helpers-prefs.ts"
 // (the right column's 定位 tab) with unread tracking, the map circles (the
 // left panel's 地圖 tab), and the alert toast. The mock engine records the
 // monitor commands the page sends and stores the settings, as the shell
-// does; it also runs the engine's own startup (configure, then start with
-// autostart) after the legacy import, which the page no longer sends
+// does; it also runs the engine's own startup from the stored settings
+// (configure, then start with autostart), which the page does not send
 // (docs/STATE.md P11). Every other notice is pushed here.
 
 const shots = `${SHOTS}/monitor-ui`
-/** The page's old settings key: imported once into the engine's store. */
-const MONITOR_KEY = "qn.monitor.v4"
 
 /** 2026-11-10 03:43:20 in Taipei, 5 min 34 s before the fixture's now. */
 const AT = zoned(TAIPEI, 2026, 11, 10, 3, 43, 20)
@@ -72,7 +70,7 @@ function auto(id: string, extra: Partial<AutoEventItem> = {}): AutoEventItem {
     picks: 14,
     stations: 8,
     place: null,
-    path: `/mock/QuakeNeko/events/auto/${id}.json`,
+    path: `/mock/QuakeNeko/events/auto/${id}.xml`,
     ...extra,
     origin: {
       time,
@@ -526,9 +524,6 @@ test("settings are validated against the engine's limits, stored by the engine a
     .toEqual(configure(saved))
   // The engine stores them; the page keeps no copy of its own.
   await expect.poll(() => storedMonitor(page)).toEqual(saved)
-  expect(
-    await page.evaluate((key) => localStorage.getItem(key), MONITOR_KEY)
-  ).toBeNull()
 
   // A typed value that was never confirmed still applies when the dialog closes.
   await field("threshold").fill("4")
@@ -560,7 +555,7 @@ test("settings are validated against the engine's limits, stored by the engine a
   expect(await monitorCommands(page)).toHaveLength(sent)
 })
 
-test("the engine's startup uses the imported qn.monitor.v4: configures, and starts only with autostart", async ({
+test("the engine's startup uses the stored settings: configures, and starts only with autostart", async ({
   page,
 }) => {
   const seeded: MonitorSettings = {
@@ -572,10 +567,7 @@ test("the engine's startup uses the imported qn.monitor.v4: configures, and star
     autostart: false,
     exclude: ["TW.NACB"],
   }
-  await openShell(page, {
-    locale: "zh-TW",
-    storage: { [MONITOR_KEY]: JSON.stringify(seeded) },
-  })
+  await openShell(page, { locale: "zh-TW", store: { monitor: seeded } })
   // Without autostart the engine only configures; the page sends nothing.
   await expect.poll(() => monitorStartup(page)).toEqual([configure(seeded)])
   await expect.poll(() => storedMonitor(page)).toEqual(seeded)
@@ -595,7 +587,7 @@ test("the engine's startup uses the imported qn.monitor.v4: configures, and star
   expect(await monitorCommands(page)).toEqual([])
 })
 
-test("with autostart in qn.monitor.v4 the engine's startup configures, then starts", async ({
+test("with autostart stored the engine's startup configures, then starts", async ({
   page,
 }) => {
   const seeded: MonitorSettings = {
@@ -603,10 +595,7 @@ test("with autostart in qn.monitor.v4 the engine's startup configures, then star
     notify_magnitude: 4.5,
     autostart: true,
   }
-  await openShell(page, {
-    locale: "zh-TW",
-    storage: { [MONITOR_KEY]: JSON.stringify(seeded) },
-  })
+  await openShell(page, { locale: "zh-TW", store: { monitor: seeded } })
   await expect
     .poll(() => monitorStartup(page))
     .toEqual([configure(seeded), { type: "monitor_start" }])

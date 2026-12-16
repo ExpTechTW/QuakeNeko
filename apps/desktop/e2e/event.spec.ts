@@ -30,7 +30,7 @@ import {
 } from "./helpers-event.ts"
 import { assertLayout } from "./overlap.ts"
 import {
-  seedLegacyPrefs,
+  seedStore,
   settingsSent,
   storedSettings,
   storeSettings,
@@ -757,14 +757,21 @@ test("locating follows the model and station terms, shows terms for models that 
 // The velocity model and station terms are the engine's `locate` settings,
 // which every window shares and which outlive them (docs/STATE.md P12). Only
 // the manual window offers the model (src/panes/EventPane.tsx,
-// `showSolver={isManual}`), and before P12 its store started from the
-// defaults (D23): the choice was never kept, and auto-location ran with
-// station terms on whatever the user had chosen.
+// `showSolver={isManual}`); a new manual window starts from the stored
+// choice (D23), and auto-location uses the same station terms.
 test("the manual window remembers the velocity model and station terms", async ({
   page,
 }) => {
-  // A choice a build before P12 saved is imported into the store.
-  await seedLegacyPrefs(page, { model: "taiwan_h14_1d", stationTerms: false })
+  // A choice an earlier session stored.
+  await seedStore(page, {
+    config: [
+      {
+        type: "set",
+        section: "locate",
+        patch: { model: "taiwan_h14_1d", station_terms: false },
+      },
+    ],
+  })
   await openManual(page)
   await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
   await showSubTab(page, "overview")
@@ -946,9 +953,12 @@ test("origin, pick and arrival times are in the display zone", async ({
   await expect(arrivals.nth(2)).toHaveAttribute("data-used", "false")
   await expect(arrivals.nth(2)).toContainText("—")
 
-  await page.evaluate(() => localStorage.setItem("timezone", "utc"))
-  await page.reload()
-  await expect(panel(page)).toBeVisible()
+  // The zone is the store's (`general.timezone`), from any window.
+  await storeSettings(page, {
+    type: "set",
+    section: "general",
+    patch: { timezone: "utc" },
+  })
   await check(0, "UTC")
 })
 

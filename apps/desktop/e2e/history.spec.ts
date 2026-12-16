@@ -6,7 +6,7 @@ import {
   type MockEngine,
 } from "../src/engine/client.ts"
 import type { DataSourceConfig } from "../src/engine/sources.ts"
-import { SOURCES_STORAGE_KEY } from "../src/state/legacy/sources.section.ts"
+import { seedStore } from "./helpers-prefs.ts"
 import {
   blockExternal,
   FIXTURE_NOW,
@@ -24,8 +24,7 @@ import {
 // every manual window (decision C2, the `stations` section), and resolves
 // the endpoints and fallbacks of a fetch, which names archives by id.
 
-// The built-ins as the page used to save them in `qn.sources.v1`, which the
-// page imports into the engine once (docs/STATE.md P9).
+// The built-ins as the engine's store keeps them (docs/STATE.md P9).
 const [DEFAULT_TAIWAN_SOURCE, DEFAULT_EXPTECH_SOURCE] = BUILTIN_SOURCES.map(
   ({ streams: _streams, ...source }): DataSourceConfig => source
 ) as [DataSourceConfig, DataSourceConfig]
@@ -45,32 +44,42 @@ const BACKUP: DataSourceConfig = {
   use_fdsn: true,
 }
 
-// The keys as the manual window used to save them in `qn.history.selection.v1`.
-// ExpTech is disabled below: its key stays, but is neither listed, counted
-// nor fetched.
+// The stored history selection (the `stations` section). ExpTech is
+// disabled below: its key stays, but is neither listed, counted nor fetched.
 const SELECTION = [
   "earthscope-tw-fdsn|TW.NACB",
   "exptech-studio-fdsn|TW.SSLB",
   "backup|TW.YULB",
 ]
 
-async function openHistory(page: Page): Promise<void> {
+/**
+ * Opens a manual window on a store an earlier session left: ExpTech
+ * disabled and first, the backup archive last, and the selection above.
+ */
+async function openHistory(
+  page: Page,
+  pickerMode: "map" | "list" = "map"
+): Promise<void> {
   await blockExternal(page)
-  await page.addInitScript(
-    (entries) => {
-      for (const [key, value] of Object.entries(entries)) {
-        localStorage.setItem(key, value)
-      }
-    },
-    {
-      [SOURCES_STORAGE_KEY]: JSON.stringify([
-        { ...DEFAULT_EXPTECH_SOURCE, enabled: false },
-        DEFAULT_TAIWAN_SOURCE,
-        BACKUP,
-      ]),
-      "qn.history.selection.v1": JSON.stringify(SELECTION),
-    }
-  )
+  await seedStore(page, {
+    config: [
+      {
+        type: "source_upsert",
+        source: { ...DEFAULT_EXPTECH_SOURCE, enabled: false },
+      },
+      {
+        type: "source_move",
+        id: DEFAULT_EXPTECH_SOURCE.id,
+        before: DEFAULT_TAIWAN_SOURCE.id,
+      },
+      { type: "source_upsert", source: BACKUP },
+      {
+        type: "set",
+        section: "stations",
+        patch: { history_selection: SELECTION, picker_mode: pickerMode },
+      },
+    ],
+  })
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto("/harness.html?mode=manual&locale=zh-TW&theme=dark")
   await expect(page.locator("[data-history-fetch]")).toBeVisible({
@@ -150,24 +159,6 @@ function readyView(extra: Partial<HistoryView> = {}): HistoryView {
   }
 }
 
-/** The data of every `section` the page imported, in order. */
-function imported(
-  page: Page,
-  section: string
-): Promise<Record<string, unknown>[]> {
-  return page.evaluate(
-    (name) =>
-      (window.__QN_ENGINE as MockEngine).configCommands.flatMap((cmd) =>
-        cmd.type === "import_legacy"
-          ? cmd.sections
-              .filter((entry) => entry.section === name)
-              .map((entry) => entry.data)
-          : []
-      ),
-    section
-  )
-}
-
 /** Every `set{stations}` patch sent, in order. */
 function stationSets(page: Page): Promise<Record<string, unknown>[]> {
   return page.evaluate(() =>
@@ -181,18 +172,8 @@ test("a fetch names each archive by source id; the engine resolves the rest", as
   page,
 }) => {
   await openHistory(page)
-  // The seeded `qn.sources.v1` and history keys reached the engine in the
-  // one-time import, and History reads the engine's lists.
-  await expect
-    .poll(async () =>
-      (await imported(page, "sources")).flatMap((data) =>
-        ((data.sources ?? []) as { id: string }[]).map((source) => source.id)
-      )
-    )
-    .toEqual(["exptech-studio", "earthscope-tw", "backup"])
-  expect(await imported(page, "stations")).toEqual([
-    { history_selection: SELECTION, picker_mode: "map", favourites: [] },
-  ])
+  // History reads the engine's lists; the page sends nothing for them.
+  expect(await stationSets(page)).toEqual([])
   // The catalogue's "pick this time" hook sets the window (and opens the
   // station picker, closed again here).
   await page.evaluate(
@@ -232,13 +213,7 @@ const STATION = (sta: string, lat: number) => ({
 test("the station selection and picker mode are the engine's, for every manual window", async ({
   page,
 }) => {
-  await page.addInitScript(() =>
-    localStorage.setItem("qn.history.pickerMode.v2", "list")
-  )
-  await openHistory(page)
-  expect(await imported(page, "stations")).toEqual([
-    { history_selection: SELECTION, picker_mode: "list", favourites: [] },
-  ])
+  await openHistory(page, "list")
   // The backup archive has two stations in the window.
   await page.evaluate(
     (stations) => {
@@ -478,10 +453,7 @@ test("the list picker probes the default region once per window, not on every re
 }) => {
   // The mock finds no station, so the probe's answer adds nothing. The probe
   // used to run again on every render after that (3,453 calls in 2 s).
-  await page.addInitScript(() =>
-    localStorage.setItem("qn.history.pickerMode.v2", "list")
-  )
-  await openHistory(page)
+  await openHistory(page, "list")
   const probes = await countProbes(page)
   const popover = page.locator("[data-history-stations-popover]")
 

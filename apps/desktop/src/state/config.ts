@@ -19,7 +19,6 @@ import type {
 } from "@/engine/sources.ts"
 import type { SpectroDbRange } from "@/wave/spectro.ts"
 import type { NoticeHub } from "./hub.ts"
-import { readLegacyLook } from "./legacy/storage.ts"
 import type { KeyValueStore } from "./workspace.ts"
 
 /** The `status` notice: the live engine's overall connection state. */
@@ -86,7 +85,7 @@ function sameJson(a: unknown, b: unknown): boolean {
 /**
  * `next` with every part whose section did not change taken from `prev`,
  * so selectors of those parts do not re-render. The other parts
- * (`revision`, `legacy_pending`, `limits`…) are kept when they are equal.
+ * (`revision`, `read_only_sections`, `limits`…) are kept when they are equal.
  * Returns `prev` itself when nothing changed. `workspace` is dropped: only
  * the main window fetches it.
  */
@@ -127,12 +126,6 @@ export type BootGeneral = Pick<GeneralSettings, "locale" | "timezone" | "theme">
 export interface BootCache {
   revision: number
   general: BootGeneral
-  /**
-   * Set once `general` is the store's own (P18 on). Builds before wrote the
-   * cache while `general` still waited for its legacy import, so its
-   * `general` held the defaults of their day, not the user's look.
-   */
-  from_store?: true
   /** Written by the main window from its workspace replies. */
   workspace?: Record<string, unknown>
 }
@@ -161,9 +154,6 @@ function oneOf<T extends string>(
 /**
  * The cache as `storage` holds it, or null when it is missing or broken. A
  * field of `general` that is not valid falls back to the store's default.
- * A cache from before the store owned `general` (no `from_store`) keeps its
- * workspace, and its look is read from the old keys instead, so the first
- * start of this build draws what the legacy import will store.
  */
 export function readBootCache(storage: KeyValueStore | null): BootCache | null {
   let raw: unknown = null
@@ -176,21 +166,17 @@ export function readBootCache(storage: KeyValueStore | null): BootCache | null {
     return null
   }
   const fallback = defaultConfigView().general
-  const owned = raw.from_store === true
   const general = isRecord(raw.general) ? raw.general : {}
   return {
     revision:
       typeof raw.revision === "number" && Number.isFinite(raw.revision)
         ? raw.revision
         : 0,
-    general: owned
-      ? {
-          locale: oneOf(general.locale, LOCALES, fallback.locale),
-          timezone: oneOf(general.timezone, TIMEZONES, fallback.timezone),
-          theme: oneOf(general.theme, THEMES, fallback.theme),
-        }
-      : readLegacyLook(storage),
-    ...(owned ? { from_store: true as const } : {}),
+    general: {
+      locale: oneOf(general.locale, LOCALES, fallback.locale),
+      timezone: oneOf(general.timezone, TIMEZONES, fallback.timezone),
+      theme: oneOf(general.theme, THEMES, fallback.theme),
+    },
     ...(isRecord(raw.workspace) ? { workspace: raw.workspace } : {}),
   }
 }
@@ -216,24 +202,16 @@ export function updateBootCache(
   }
 }
 
-/**
- * Writes the cache from `view`, keeping the workspace already in it. Not
- * while `general` waits for its legacy import: the view then holds the
- * defaults, not the user's choice.
- */
+/** Writes the cache from `view`, keeping the workspace already in it. */
 export function writeBootCache(
   storage: KeyValueStore | null,
   view: ConfigView
 ): void {
-  if (view.legacy_pending.includes("general")) {
-    return
-  }
   updateBootCache(storage, (old) => {
     const { locale, timezone, theme } = view.general
     return {
       revision: view.revision,
       general: { locale, timezone, theme },
-      from_store: true,
       ...(old?.workspace ? { workspace: old.workspace } : {}),
     }
   })
@@ -250,14 +228,10 @@ export function writeBootWorkspace(
 ): void {
   updateBootCache(storage, (old) => {
     const { locale, timezone, theme } = view.general
-    const pending = view.legacy_pending.includes("general")
     return {
       ...(old ?? {
         revision: view.revision,
-        general: pending
-          ? readLegacyLook(storage)
-          : { locale, timezone, theme },
-        ...(pending ? {} : { from_store: true as const }),
+        general: { locale, timezone, theme },
       }),
       workspace,
     }
@@ -291,18 +265,17 @@ export class ConfigMirror {
   readonly boot: BootCache | null
   /**
    * `general` until the engine's first view: the cached locale, timezone
-   * and theme over the store's defaults. One object, so selectors keep it.
+   * and theme over the store's defaults (the defaults alone with no cache
+   * yet). One object, so selectors keep it.
    */
   readonly bootGeneral: GeneralSettings
 
   constructor(storage: () => KeyValueStore | null = browserStorage) {
     this.storage = storage
     this.boot = readBootCache(storage())
-    // No cache yet (the first start since the store): the old keys, which
-    // the legacy import is about to store.
     this.bootGeneral = {
       ...defaultConfigView().general,
-      ...(this.boot?.general ?? readLegacyLook(storage())),
+      ...this.boot?.general,
     }
   }
 
@@ -434,16 +407,13 @@ export function useSection<K extends ViewSection>(
 /**
  * The `general` the page draws with: the engine's once its first view came,
  * the boot cache's until then (docs/STATE.md 3.6). The engine's view wins
- * whatever the cache held, except while its `general` still waits for the
- * legacy import: it then holds the defaults, not the user's look.
+ * whatever the cache held.
  */
 export function generalOf(
   state: ConfigState,
   boot: GeneralSettings
 ): GeneralSettings {
-  return state.ready && !state.view.legacy_pending.includes("general")
-    ? state.view.general
-    : boot
+  return state.ready ? state.view.general : boot
 }
 
 /** `general` (see `generalOf`); it keeps its object until it changes. */
@@ -551,9 +521,6 @@ export interface ConfigActions {
       spectro_window_s?: number | null
     }
   ): Promise<ConfigView>
-  importLegacy(
-    sections: { section: SectionName; data: Record<string, unknown> }[]
-  ): Promise<ConfigView>
   clearCaches(): Promise<ConfigView>
   /** Saves a source; it connects at the next Apply. */
   upsertSource(
@@ -586,7 +553,6 @@ export function configActions(
     set: (section, patch) => run({ type: "set", section, patch }),
     setChannelPrefs: (nslc, prefs) =>
       run({ type: "channel_prefs_set", nslc, ...prefs }),
-    importLegacy: (sections) => run({ type: "import_legacy", sections }),
     clearCaches: () => run({ type: "clear_caches" }),
     upsertSource: (source) => run({ type: "source_upsert", source }),
     removeSource: (id) => run({ type: "source_remove", id }),

@@ -39,10 +39,9 @@
 //!    [`crate::magnitude::compute_magnitudes`]).
 //!
 //! The monitor keeps no clock: `now` is the caller's (the engine clock, or a
-//! replay's). Persist each [`EventChange`] with [`auto_event_json`] and read
-//! the files back with [`parse_auto_event_json`] and [`Monitor::restore`].
+//! replay's). Persist each [`EventChange`] with [`auto_event_xml`] and read
+//! the files back with [`parse_auto_event_xml`] and [`Monitor::restore`].
 
-mod json;
 mod pool;
 mod tracker;
 mod xml;
@@ -62,7 +61,6 @@ use qn_picker::{PhaseNet, Picker, StreamState};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-pub use json::{MONITOR_FIELD, auto_event_json, parse_auto_event_json};
 pub use pool::PickPool;
 pub use tracker::Tracker;
 pub use xml::{auto_event_xml, parse_auto_event_xml};

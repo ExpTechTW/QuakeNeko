@@ -40,7 +40,7 @@ use qn_pipeline::autopick::{AutoPickConfig, PickControl};
 use qn_pipeline::models::ResolvedModel;
 use qn_pipeline::realtime::{
     AutoEvent, EventChange, EventStatus, Monitor, MonitorConfig, StepReport, auto_event_xml,
-    parse_auto_event_json, parse_auto_event_xml,
+    parse_auto_event_xml,
 };
 use qn_pipeline::stations::StationIndex;
 use serde::{Deserialize, Serialize};
@@ -634,13 +634,13 @@ pub fn write_auto_event(dir: &Path, name: &str, e: &AutoEvent) -> Result<PathBuf
     Ok(path)
 }
 
-/// Every automatic event file (`.xml`, plus legacy `.json` fallback) directly
-/// in `dir` whose event time is at or after `since`, oldest creation first,
-/// with the file it came from. When both `.xml` and `.json` exist for the
-/// same event id, `.xml` wins (or the higher revision). A missing folder is
-/// empty; files that do not parse are named in the second list.
+/// Every automatic event file (QuakeML `.xml`) directly in `dir` whose event
+/// time is at or after `since`, oldest creation first, with the file it came
+/// from. When several files hold the same event id, the highest revision
+/// wins. A missing folder is empty; files that do not parse are named in the
+/// second list.
 pub fn read_auto_events(dir: &Path, since: Epoch) -> (Vec<(AutoEvent, PathBuf)>, Vec<String>) {
-    let mut by_id: HashMap<String, (AutoEvent, PathBuf, bool)> = HashMap::new();
+    let mut by_id: HashMap<String, (AutoEvent, PathBuf)> = HashMap::new();
     let mut problems = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (Vec::new(), problems);
@@ -652,9 +652,7 @@ pub fn read_auto_events(dir: &Path, since: Epoch) -> (Vec<(AutoEvent, PathBuf)>,
         if name.starts_with('.') {
             continue;
         }
-        let is_xml = name.ends_with(".xml");
-        let is_json = name.ends_with(".json");
-        if !is_xml && !is_json {
+        if !name.ends_with(".xml") {
             continue;
         }
         if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
@@ -662,32 +660,21 @@ pub fn read_auto_events(dir: &Path, since: Epoch) -> (Vec<(AutoEvent, PathBuf)>,
         }
         let parsed = std::fs::read_to_string(entry.path())
             .map_err(|err| err.to_string())
-            .and_then(|text| {
-                if is_xml {
-                    parse_auto_event_xml(&text).map_err(|err| err.to_string())
-                } else {
-                    parse_auto_event_json(&text).map_err(|err| err.to_string())
-                }
-            });
+            .and_then(|text| parse_auto_event_xml(&text).map_err(|err| err.to_string()));
         match parsed {
             Ok(e) if event_time(&e) >= since => {
-                let replace = match by_id.get(&e.id) {
-                    None => true,
-                    Some((prev, _, prev_xml)) => {
-                        e.revision > prev.revision
-                            || (e.revision == prev.revision && is_xml && !*prev_xml)
-                    }
-                };
+                let replace = by_id
+                    .get(&e.id)
+                    .is_none_or(|(prev, _)| e.revision > prev.revision);
                 if replace {
-                    by_id.insert(e.id.clone(), (e, entry.path(), is_xml));
+                    by_id.insert(e.id.clone(), (e, entry.path()));
                 }
             }
             Ok(_) => {}
             Err(err) => problems.push(format!("automatic event {name}: {err}")),
         }
     }
-    let mut out: Vec<(AutoEvent, PathBuf)> =
-        by_id.into_values().map(|(e, path, _)| (e, path)).collect();
+    let mut out: Vec<(AutoEvent, PathBuf)> = by_id.into_values().collect();
     out.sort_by(|a, b| {
         a.0.created_at
             .total_cmp(&b.0.created_at)
@@ -2345,7 +2332,7 @@ mod tests {
     #[test]
     fn item_has_the_contract_fields() {
         let a = auto("20260928182045.10", T0, EventStatus::Open);
-        let item = auto_event_item(&a, Some(Path::new("/x/auto/a.json"))).unwrap();
+        let item = auto_event_item(&a, Some(Path::new("/x/auto/a.xml"))).unwrap();
         assert_eq!(item.stations, 3);
         assert_eq!(item.picks, 4);
         let v = serde_json::to_value(&item).unwrap();
@@ -2372,7 +2359,7 @@ mod tests {
         assert_eq!(v["magnitude"]["value"], 3.4);
         assert_eq!(v["origin"]["quality"], "B");
         assert!(v["place"].is_null());
-        assert_eq!(v["path"], "/x/auto/a.json");
+        assert_eq!(v["path"], "/x/auto/a.xml");
         let mut o: Vec<&str> = v["origin"]
             .as_object()
             .unwrap()
@@ -2427,32 +2414,24 @@ mod tests {
     }
 
     #[test]
-    fn files_round_trip_and_old_ones_are_skipped() {
+    fn files_round_trip_and_old_and_non_xml_ones_are_skipped() {
         let dir = temp_dir("files");
         let a = auto("20260928182045.10", T0, EventStatus::Final);
         let b = auto("old", T0 - 8.0 * 86_400.0, EventStatus::Final);
         let pa = write_auto_event(&dir, &auto_file_name(&a), &a).unwrap();
         write_auto_event(&dir, &auto_file_name(&b), &b).unwrap();
-        // Legacy JSON auto event still reads cleanly too.
-        let legacy = auto("20260928183500.00", T0 + 60.0, EventStatus::Final);
-        let legacy_path = dir.join("20260928T183500Z_20260928183500.00.json");
-        std::fs::write(
-            &legacy_path,
-            qn_pipeline::realtime::auto_event_json(&legacy).unwrap(),
-        )
-        .unwrap();
+        // Only QuakeML is read: any other file is neither listed nor a problem.
+        std::fs::write(dir.join("20260928T183500Z_20260928183500.00.json"), "{}").unwrap();
         std::fs::write(dir.join("broken.xml"), "<q:quakeml><unclosed>").unwrap();
         std::fs::create_dir_all(dir.join("replay")).unwrap();
         let (read, problems) = read_auto_events(&dir, T0 - AUTO_EVENTS_KEEP_S);
-        assert_eq!(read.len(), 2);
+        assert_eq!(read.len(), 1);
         assert_eq!(
             auto_event_xml(&read[0].0),
             auto_event_xml(&a),
             "read back XML as written"
         );
         assert_eq!(read[0].1, pa);
-        assert_eq!(read[1].0.id, legacy.id);
-        assert_eq!(read[1].1, legacy_path);
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("broken.xml"), "{problems:?}");
         let (none, _) = read_auto_events(&dir.join("missing"), 0.0);

@@ -2,9 +2,7 @@
 //!
 //! The listings are cached in the store's `cache_seedlink_streams` table
 //! (docs/STATE.md 3.3, PS9, P17), one row per normalised `host:port`. This
-//! module is the table's only writer. Builds before P17 kept the cache in
-//! `<app_cache_dir>/seedlink_streams/*.json`; those files are not migrated
-//! (a cache), and the desktop shell deletes them at startup (P21).
+//! module is the table's only writer.
 
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -626,7 +624,7 @@ mod tests {
     /// Small servers (<= 500 streams) are cached for at most five minutes
     /// even with a 6-hour TTL; large ones keep the TTL. The stale read (the
     /// fallback when `INFO STREAMS` fails) accepts a large listing of any
-    /// age, while a small one stays capped at five minutes, as before P17.
+    /// age, while a small one stays capped at five minutes.
     #[test]
     fn small_listings_expire_after_five_minutes_and_large_ones_keep_the_ttl() {
         let store = Store::in_memory().unwrap();

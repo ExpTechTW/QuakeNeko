@@ -268,7 +268,6 @@ test("the snapshot and Clear replace what was streamed before them, also entries
       JSON.stringify({
         revision: 1,
         general: { locale: "en", timezone: "taipei", theme: "dark" },
-        from_store: true,
       })
     )
   )

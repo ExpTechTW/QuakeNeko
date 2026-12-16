@@ -47,10 +47,6 @@ import { FrameStore, type FrameSlot } from "./frames.ts"
 import { noticeHub } from "./hub.ts"
 import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
 import { bootLayout, syncLayout } from "./layout.ts"
-import { connectLegacyImport } from "./legacy/index.ts"
-import { connectRowInference } from "./legacy/subscriptions.section.ts"
-import { legacyStorage } from "./legacy/storage.ts"
-import { readLegacyLayout } from "./legacy/workspace.section.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
 import { prefsActions, startupSpanOf } from "./prefs.ts"
 import type { WorkspaceLayout } from "./sections.ts"
@@ -66,7 +62,6 @@ import {
   WorkspaceStore,
   type BoundActions,
   type ConfirmAction,
-  type KeyValueStore,
   type OpenAction,
   type PaneId,
   type WorkspaceState,
@@ -144,16 +139,12 @@ export function losesEdits(
 /**
  * The layout the main window draws its first frame with, and a new
  * helicorder window seeds its view from (docs/STATE.md 3.6): the boot
- * cache's, written by the main window from the engine's replies. A webview
- * that has none yet (the first start of this build) draws the layout the
- * page kept in `qn.workspace.v2`, which the legacy import sends to the
- * engine. Null when neither holds one.
+ * cache's, written by the main window from the engine's replies. Null when
+ * the cache holds none (the defaults are drawn until the store's layout
+ * loads).
  */
-export function firstLayout(
-  boot = configMirror.boot,
-  storage: KeyValueStore | null = legacyStorage()
-): WorkspaceLayout | null {
-  return bootLayout(boot) ?? readLegacyLayout(storage)
+export function firstLayout(boot = configMirror.boot): WorkspaceLayout | null {
+  return bootLayout(boot)
 }
 
 function need<T>(value: T | null, name: string): T {
@@ -420,15 +411,10 @@ export function WorkspaceProvider({
       routeAlert(notice)
     })
     const stopConfig = attachConfigMirror(hub)
-    const stopImport = connectLegacyImport(hub)
-    // The engine starts its stored pins itself (docs/STATE.md P10); a page
-    // that never kept pins matches its rows once, in the live window.
-    const stopInference =
-      mode === "live" ? connectRowInference(hub) : () => undefined
-    // The engine runs its startup steps itself after the legacy import:
-    // the saved sources (docs/STATE.md P9), the pins (P10), the NTP server
-    // and the monitor, configured and started when autostart is set (P11).
-    // Once per engine, so a page that loads again sends nothing (D7).
+    // The engine runs its startup steps itself when it starts, from the
+    // store: the saved sources (docs/STATE.md P9), the pins (P10), the NTP
+    // server and the monitor, configured and started when autostart is set
+    // (P11). Once per engine, so a page that loads again sends nothing (D7).
     void hub.start().catch((error: unknown) => {
       reportToEngine("error", `notices: ${String(error)}`)
     })
@@ -436,8 +422,6 @@ export function WorkspaceProvider({
       cancelled = true
       stopSession()
       stopConfig()
-      stopImport()
-      stopInference()
     }
   }, [engine, frames, mode, routeAlert, sessions, store])
 

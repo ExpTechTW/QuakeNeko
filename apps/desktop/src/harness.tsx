@@ -5,11 +5,10 @@ import "./index.css"
 import App from "./App.tsx"
 import { ThemeProvider } from "@/components/theme-provider.tsx"
 import { BridgeEngine } from "@/engine/bridge.ts"
-import { MockEngine } from "@/engine/client.ts"
+import { MockEngine, type MockStoreSeed } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { isLocale, type Locale } from "@/i18n/index.ts"
 import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
-import generalLegacy from "@/state/legacy/general.section.ts"
 import { WorkspaceProvider } from "@/state/provider.tsx"
 import type { WorkspaceState } from "@/state/workspace.ts"
 import archiveUrl from "../e2e/fixtures/archive-3h.bin?url"
@@ -74,19 +73,15 @@ window.__QN_ENGINE = engine
  * The app's settings store outlives its windows; the mock's lives in the
  * page. A test that wants a reload to find what the page stored sets
  * `sessionStorage["qn.e2e.keepStore"]` (e2e/helpers-prefs.ts), and the store
- * is kept in `sessionStorage` for the rest of the tab.
+ * is kept in `sessionStorage` for the rest of the tab. A test that starts
+ * from what an earlier session stored sets `sessionStorage["qn.e2e.seed"]`
+ * (`seedStore`): a new store starts from it.
  */
 const KEEP_STORE = "qn.e2e.keepStore"
 const KEPT_STORE = "qn.e2e.store"
+const STORE_SEED = "qn.e2e.seed"
 
 if (engine instanceof MockEngine) {
-  // A manual window's engine edits its dataset and never the settings.
-  engine.manual = mode === "manual" || (helicorder && heliSource === "manual")
-  // `?store=memory`: the store of the check modes, or of a quakeneko.db that
-  // failed to open. The page then keeps its old keys (docs/STATE.md C7).
-  if (params.get("store") === "memory") {
-    engine.setStoreDurable(false)
-  }
   const kept =
     sessionStorage.getItem(KEEP_STORE) === "1"
       ? sessionStorage.getItem(KEPT_STORE)
@@ -97,18 +92,23 @@ if (engine instanceof MockEngine) {
     )
   } else {
     // The page draws with the store's `general` (docs/STATE.md P18): the
-    // URL's theme and language, the rest imported from localStorage as the
-    // page's own legacy import would.
+    // URL's theme and language over the defaults. The harness's own setup
+    // is not something the page sent.
     void engine.config({
-      type: "import_legacy",
-      sections: [
-        {
-          section: "general",
-          data: { ...generalLegacy.collect(localStorage), theme, locale },
-        },
-      ],
+      type: "set",
+      section: "general",
+      patch: { theme, locale },
     })
+    engine.configCommands.length = 0
+    const seed = sessionStorage.getItem(STORE_SEED)
+    if (seed !== null) {
+      engine.seedStore(JSON.parse(seed) as MockStoreSeed)
+    }
   }
+  // A manual window's engine edits its dataset and never the settings.
+  engine.manual = mode === "manual" || (helicorder && heliSource === "manual")
+  // The engine runs its startup steps from the store when it starts.
+  engine.runStartupSteps()
   if (sessionStorage.getItem(KEEP_STORE) === "1") {
     const engineRef = engine
     engine.onStoreChange = () => {
@@ -120,8 +120,7 @@ if (engine instanceof MockEngine) {
     engine.onStoreChange()
   }
   // The shell sends every page the retained settings view and responses
-  // summary when it subscribes; the legacy import and the source startup
-  // follow from the view.
+  // summary when it subscribes.
   engine.publishConfig()
   engine.publishResponses()
 }

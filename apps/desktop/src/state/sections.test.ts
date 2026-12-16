@@ -14,7 +14,15 @@ import {
   type StoreShape,
   type WorkspaceLayout,
 } from "./sections.ts"
-import { DEFAULT_MAP } from "./legacy/map.section.ts"
+import type { MapState } from "./workspace.ts"
+
+/** The `map` section's defaults in the page's camelCase. */
+const DEFAULT_MAP: MapState = {
+  base: "standard",
+  showCatalog: true,
+  showLabels: true,
+  showCircles: true,
+}
 
 const general: GeneralPrefs = {
   locale: "ja",

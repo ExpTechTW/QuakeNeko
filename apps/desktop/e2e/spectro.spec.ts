@@ -18,7 +18,7 @@ import {
   viewportSpec,
 } from "./helpers-wave.ts"
 import {
-  seedLegacyPrefs,
+  seedStore,
   settingsSent,
   storedSettings,
   storeSettings,
@@ -370,13 +370,19 @@ async function windowsSent(page: Page): Promise<Record<string, number | null>> {
 // engine's `display` and `channel_prefs` settings: the same in every window
 // (docs/STATE.md P12, decision C6). The store keys a channel with an empty
 // location `NET.STA.--.CHA`; the page's rows key it `NET.STA..CHA`.
-test("spectrogram settings are the engine's: an override saved before P12 still reaches its row, and each change is a command", async ({
+test("spectrogram settings are the engine's: a stored override reaches its row, and each change is a command", async ({
   page,
 }) => {
-  await seedLegacyPrefs(page, {
-    spectroWindowS: 2,
-    channelSpectroWindowS: { "TW.NACB..BHZ": 10 },
-    channelSpectroDb: { "TW.NACB..BHZ": { mode: "manual", min: -10, max: 60 } },
+  await seedStore(page, {
+    config: [
+      { type: "set", section: "display", patch: { spectro_window_s: 2 } },
+      {
+        type: "channel_prefs_set",
+        nslc: "TW.NACB..BHZ",
+        spectro_window_s: 10,
+        spectro_db: { mode: "manual", min: -10, max: 60 },
+      },
+    ],
   })
   await openSpectro(page)
   expect(Object.keys((await storedSettings(page)).channel_prefs)).toEqual([
@@ -452,7 +458,15 @@ test("spectrogram settings are the engine's: an override saved before P12 still 
 test("Settings → 顯示 writes the palette and startup span to the engine, and the main window opens on the stored span", async ({
   page,
 }) => {
-  await seedLegacyPrefs(page, { startupSpanS: 1800, spectroPalette: "viridis" })
+  await seedStore(page, {
+    config: [
+      {
+        type: "set",
+        section: "display",
+        patch: { startup_span_s: 1800, spectro_palette: "viridis" },
+      },
+    ],
+  })
   await openWave(page)
   // The startup span arrives with the engine's view (docs/STATE.md P12).
   await expect

@@ -169,7 +169,7 @@ impl SharedState {
 
     /// Point the clock at the stored `time.ntp_server` (the built-in server
     /// when it is `null`) when it differs from the value the clock last
-    /// followed: `set{time}` from any window, or the page's legacy import
+    /// followed: `set{time}` from any window, or a restored backup
     /// (docs/STATE.md 3.2, P11). A change of something else, or the same
     /// value written again, leaves the clock alone, so a clock started on a
     /// test override keeps it until the setting really changes. Returns true

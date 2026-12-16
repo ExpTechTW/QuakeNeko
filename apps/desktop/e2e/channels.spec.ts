@@ -18,7 +18,9 @@ import {
   SIZES,
   THEMES,
   viewportRows,
+  waitReady,
 } from "./helpers-shell.ts"
+import { keepStoreAcrossReloads } from "./helpers-prefs.ts"
 
 // The left panel's 頻道 tab (docs/DESIGN.md "Left panel"): network →
 // station → one line per instrument with a chip per component.
@@ -684,13 +686,22 @@ test("open stations and chips survive a station refresh and a panel resize, and 
 test("the map is built the first time its tab is shown and draws the stations pushed before", async ({
   page,
 }) => {
+  // A later launch: the boot cache holds the stored layout, so the first
+  // paint already shows 頻道.
+  await keepStoreAcrossReloads(page)
   await openShell(page, {
-    storage: {
-      "qn.workspace.v2": JSON.stringify({
-        left: { tab: "channels", collapsed: false },
-      }),
+    store: {
+      config: [
+        {
+          type: "set",
+          section: "workspace",
+          patch: { left: { tab: "channels", collapsed: false } },
+        },
+      ],
     },
   })
+  await page.reload()
+  await waitReady(page)
   await expect(leftTab(page, "channels")).toHaveAttribute(
     "aria-pressed",
     "true"
@@ -748,10 +759,6 @@ const settingsView = (page: Page) =>
     (window.__QN_ENGINE as MockEngine).config({ type: "get" })
   )
 
-/** The page's old pins key, which nothing writes any more. */
-const oldPinsKey = (page: Page) =>
-  page.evaluate(() => localStorage.getItem("qn.subscribed.v1"))
-
 /** Every `unsubscribeChannels` call the page made. */
 const unsubscribeCalls = (page: Page) =>
   page.evaluate(() => (window.__QN_ENGINE as MockEngine).unsubscribeCalls)
@@ -778,24 +785,21 @@ const NACB_CHANNELS = [
   "TW.NACB.00.HHE",
 ]
 
-test("the old pins are imported into the engine once, and the page no longer sends them", async ({
+test("the stored pins are the engine's: the page does not send them", async ({
   page,
 }) => {
-  await openShell(page, {
-    storage: { "qn.subscribed.v1": JSON.stringify(["JP.YOJ..BHZ", "bad"]) },
+  await openShell(page, { store: { pins: ["JP.YOJ..BHZ"] } })
+  expect((await settingsView(page)).subscriptions).toEqual({
+    pinned: ["JP.YOJ.--.BHZ"],
+    unpinned: [],
   })
-  await expect
-    .poll(async () => (await settingsView(page)).subscriptions)
-    .toEqual({ pinned: ["JP.YOJ.--.BHZ"], unpinned: [] })
-  // The engine streams its pins itself: a running source no longer makes
+  // The engine streams its pins itself: a running source does not make
   // the page subscribe them (docs/STATE.md D7).
   await pushNotice(page, {
     type: "sources",
     sources: [source("src-a", "Source A", "connected", ["TW.NACB..BHZ"])],
   })
-  await expect
-    .poll(async () => (await settingsView(page)).legacy_pending)
-    .not.toContain("subscriptions")
+  await page.waitForTimeout(200)
   expect(
     await page.evaluate(() => (window.__QN_ENGINE as MockEngine).subscribeCalls)
   ).toEqual([])
@@ -817,7 +821,6 @@ test("subscribing from the server pins the channel in the engine, not in the pag
   await expect
     .poll(() => viewportRows(page))
     .toEqual([...DEFAULT_ROWS, "JP.YOJ..BHZ"])
-  expect(await oldPinsKey(page)).toBeNull()
 })
 
 test("unsubscribing a station in the live window unpins it in the engine", async ({
@@ -854,7 +857,6 @@ test("unsubscribing a station in the live window unpins it in the engine", async
   await expect
     .poll(() => viewportRows(page))
     .toEqual(DEFAULT_ROWS.filter((nslc) => !nslc.startsWith("TW.NACB.")))
-  expect(await oldPinsKey(page)).toBeNull()
 })
 
 test("a manual window offers no server subscription, and its remove edits only the loaded data", async ({
@@ -905,7 +907,6 @@ test("a manual window offers no server subscription, and its remove edits only t
   const after = await settingsView(page)
   expect(after.revision).toBe(before.revision)
   expect(after.subscriptions).toEqual({ pinned: [], unpinned: [] })
-  expect(await oldPinsKey(page)).toBeNull()
 })
 
 for (const size of SIZES) {

@@ -59,9 +59,6 @@ async function waitUntilIdle(page: Page) {
 test("real tiles for each base", async ({ page }) => {
   test.setTimeout(180_000)
   mkdirSync(shots, { recursive: true })
-  await page.addInitScript(() => {
-    localStorage.removeItem("qn.workspace.v2")
-  })
   await page.setViewportSize({ width: 1280, height: 800 })
   for (const theme of ["dark", "light"] as const) {
     await page.goto(`/harness.html?theme=${theme}&locale=zh-TW&frame=live`)

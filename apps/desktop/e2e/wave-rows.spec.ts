@@ -27,7 +27,7 @@ import {
   xAt,
 } from "./helpers-wave.ts"
 import {
-  seedLegacyPrefs,
+  seedStore,
   settingsSent,
   storedSettings,
   storeSettings,
@@ -931,8 +931,12 @@ async function rowHeight(page: Page, nslc = "TW.NACB..BHZ"): Promise<number> {
 test("the row height is a setting the engine keeps: ±, a row-edge drag and Auto", async ({
   page,
 }) => {
-  // A height a build before P12 saved is imported.
-  await seedLegacyPrefs(page, { rowHeightPx: 120 })
+  // A height an earlier session stored.
+  await seedStore(page, {
+    config: [
+      { type: "set", section: "display", patch: { row_height_px: 120 } },
+    ],
+  })
   await openWave(page)
   const trigger = page.locator("[data-row-height-trigger]")
   await expect(trigger).toHaveText("120px")

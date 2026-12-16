@@ -4,6 +4,7 @@ import type {
   ConfigCommand,
   ConfigView,
   MockEngine,
+  MockStoreSeed,
   SetSection,
 } from "../src/engine/client.ts"
 
@@ -58,23 +59,18 @@ export async function storeSettings(
 }
 
 /**
- * Seeds `qn.workspace.v2` before the first page load, as a build before P12
- * left it: each new engine imports its `prefs` (state/legacy/*.section.ts).
- * A reload keeps what the page wrote since.
+ * The store as an earlier session left it, before the first page load:
+ * each new mock engine starts from it, and runs its startup steps from it
+ * (src/harness.tsx). After the first load a store kept with
+ * `keepStoreAcrossReloads` comes first.
  */
-export async function seedLegacyPrefs(
+export async function seedStore(
   page: Page,
-  prefs: Record<string, unknown>,
-  workspace: Record<string, unknown> = {}
+  seed: MockStoreSeed
 ): Promise<void> {
-  await page.addInitScript(
-    ({ value }) => {
-      if (localStorage.getItem("qn.workspace.v2") === null) {
-        localStorage.setItem("qn.workspace.v2", value)
-      }
-    },
-    { value: JSON.stringify({ ...workspace, prefs }) }
-  )
+  await page.addInitScript((value) => {
+    sessionStorage.setItem("qn.e2e.seed", value)
+  }, JSON.stringify(seed))
 }
 
 /**

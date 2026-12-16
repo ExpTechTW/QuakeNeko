@@ -1,11 +1,10 @@
 //! Subscriptions kept in the settings store (docs/STATE.md P10).
 //!
 //! The live engine starts its pins (`extra_subscribed`) from
-//! `subscriptions.pinned` once, after the page has imported the section or
-//! the startup wait is over. Its `subscribe` pins the channels and its
-//! `unsubscribe` unpins them, and discovery and the configured stream lists
-//! leave the `unpinned` channels out, so a stream turned off by hand stays
-//! off after a reconnect or a restart (D8).
+//! `subscriptions.pinned` once, when it starts. Its `subscribe` pins the
+//! channels and its `unsubscribe` unpins them, and discovery and the
+//! configured stream lists leave the `unpinned` channels out, so a stream
+//! turned off by hand stays off after a reconnect or a restart (D8).
 //!
 //! An offline engine (a manual window), or one showing loaded files, never
 //! reads or writes the section: removing a station there edits the loaded
@@ -21,9 +20,6 @@ use crate::shared::SharedState;
 
 use super::Actor;
 
-/// The settings section the pins step waits for.
-const SUBSCRIPTIONS_SECTION: &str = "subscriptions";
-
 impl Actor {
     /// The settings store when this engine keeps its subscriptions there: a
     /// live engine with `shared`, not showing loaded files.
@@ -34,29 +30,10 @@ impl Actor {
         self.cfg.shared.clone()
     }
 
-    /// Arm the pins step with the source startup's wait. Runs at once when
-    /// the `subscriptions` section was imported in an earlier session.
-    pub(super) fn arm_pins_startup(&mut self) {
-        self.pins_startup = self.settings_wait(SUBSCRIPTIONS_SECTION);
-        self.poll_pins_startup();
-    }
-
-    /// Run the pins step once the `subscriptions` section is imported or the
-    /// wait is over. Cheap while it is not armed.
-    pub(super) fn poll_pins_startup(&mut self) {
-        let due = match (self.pins_startup.as_mut(), self.cfg.shared.as_ref()) {
-            (Some(wait), Some(shared)) => wait.due(shared),
-            _ => false,
-        };
-        if due {
-            self.run_pins_startup();
-        }
-    }
-
-    /// Add the stored pins to the running subscriptions. Once per engine: a
-    /// page that loads again sends nothing (docs/STATE.md D7).
-    fn run_pins_startup(&mut self) {
-        self.pins_startup = None;
+    /// Add the stored pins to the running subscriptions. Once per engine,
+    /// when it starts: a page that loads again sends nothing (docs/STATE.md
+    /// D7).
+    pub(super) fn run_pins_startup(&mut self) {
         let Some(shared) = self.cfg.shared.clone() else {
             return;
         };

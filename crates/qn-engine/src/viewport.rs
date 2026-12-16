@@ -172,11 +172,9 @@ impl DisplayBand {
 /// corners in Hz. `None` keeps the raw samples.
 ///
 /// Serialized as `{"kind": "highpass", "low_hz": 1.0}` (with optional `"order"`
-/// and `"zero_phase"` when non-default). The bare strings older pages sent
-/// (`"none"`, `"highpass"`, `"bandpass"`) still read as none, high-pass 1 Hz
-/// and band-pass 1–10 Hz.
+/// and `"zero_phase"` when non-default); only that tagged form is read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", try_from = "WaveFilterRepr")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WaveFilter {
     #[default]
     None,
@@ -214,86 +212,6 @@ pub enum WaveFilter {
         #[serde(default, skip_serializing_if = "is_false")]
         zero_phase: bool,
     },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum TaggedFilter {
-    None,
-    Highpass {
-        low_hz: f64,
-        #[serde(default = "default_filter_order")]
-        order: usize,
-        #[serde(default)]
-        zero_phase: bool,
-    },
-    Lowpass {
-        high_hz: f64,
-        #[serde(default = "default_filter_order")]
-        order: usize,
-        #[serde(default)]
-        zero_phase: bool,
-    },
-    Bandpass {
-        low_hz: f64,
-        high_hz: f64,
-        #[serde(default = "default_filter_order")]
-        order: usize,
-        #[serde(default)]
-        zero_phase: bool,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WaveFilterRepr {
-    Tagged(TaggedFilter),
-    Legacy(String),
-}
-
-impl TryFrom<WaveFilterRepr> for WaveFilter {
-    type Error = String;
-
-    fn try_from(repr: WaveFilterRepr) -> Result<Self, Self::Error> {
-        Ok(match repr {
-            WaveFilterRepr::Tagged(TaggedFilter::None) => Self::None,
-            WaveFilterRepr::Tagged(TaggedFilter::Highpass {
-                low_hz,
-                order,
-                zero_phase,
-            }) => Self::Highpass {
-                low_hz,
-                order,
-                zero_phase,
-            },
-            WaveFilterRepr::Tagged(TaggedFilter::Lowpass {
-                high_hz,
-                order,
-                zero_phase,
-            }) => Self::Lowpass {
-                high_hz,
-                order,
-                zero_phase,
-            },
-            WaveFilterRepr::Tagged(TaggedFilter::Bandpass {
-                low_hz,
-                high_hz,
-                order,
-                zero_phase,
-            }) => Self::Bandpass {
-                low_hz,
-                high_hz,
-                order,
-                zero_phase,
-            },
-            WaveFilterRepr::Legacy(name) => match name.as_str() {
-                "none" => Self::None,
-                "highpass" => Self::highpass(1.0),
-                "bandpass" => Self::bandpass(1.0, 10.0),
-                other => return Err(format!("unknown wave filter {other:?}")),
-            },
-        })
-    }
 }
 
 impl WaveFilter {
@@ -2276,7 +2194,7 @@ mod tests {
     }
 
     #[test]
-    fn wave_filter_json_is_kind_tagged_and_reads_the_old_strings() {
+    fn wave_filter_json_is_kind_tagged_only() {
         for (json, want) in [
             (r#"{"kind":"none"}"#, WaveFilter::None),
             (
@@ -2300,9 +2218,6 @@ mod tests {
                     zero_phase: true,
                 },
             ),
-            (r#""none""#, WaveFilter::None),
-            (r#""highpass""#, HP1),
-            (r#""bandpass""#, BP1_10),
         ] {
             let got: WaveFilter = serde_json::from_str(json).unwrap();
             assert_eq!(got, want, "{json}");
@@ -2324,7 +2239,9 @@ mod tests {
             serde_json::to_string(&WaveFilter::None).unwrap(),
             r#"{"kind":"none"}"#
         );
-        assert!(serde_json::from_str::<WaveFilter>(r#""notch""#).is_err());
+        for bare in [r#""none""#, r#""highpass""#, r#""bandpass""#, r#""notch""#] {
+            assert!(serde_json::from_str::<WaveFilter>(bare).is_err(), "{bare}");
+        }
         assert!(serde_json::from_str::<WaveFilter>(r#"{"kind":"highpass"}"#).is_err());
     }
 
@@ -2489,7 +2406,7 @@ mod tests {
         ));
         assert_eq!(spec.display.filter, WaveFilter::None);
         let filtered: ViewportSpec = serde_json::from_str(
-            r#"{"id":"main","rows":[],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0,"filter":"bandpass"}}"#,
+            r#"{"id":"main","rows":[],"window":{"kind":"live","span_s":60.0},"px_width":100.0,"display":{"utc_offset_secs":0,"filter":{"kind":"bandpass","low_hz":1.0,"high_hz":10.0}}}"#,
         )
         .expect("filter json");
         assert_eq!(filtered.display.filter, WaveFilter::bandpass(1.0, 10.0));

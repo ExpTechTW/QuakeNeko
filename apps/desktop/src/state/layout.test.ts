@@ -37,7 +37,6 @@ function view(revision: number, patch: Partial<ConfigView> = {}): ConfigView {
   return structuredClone({
     ...defaultConfigView(),
     revision,
-    legacy_pending: [],
     ...patch,
   })
 }
@@ -130,19 +129,14 @@ describe("the main window's layout (docs/STATE.md P18)", () => {
     expect(bootLayout(null)).toBeNull()
   })
 
-  it("draws the boot cache first, then the engine's layout once its import is done", async () => {
+  it("draws the boot cache first, then the engine's layout once its view came", async () => {
     const { storage, mirror, store, config, gets, sets } = setup()
     expect(store.getState().rows).toEqual([
       { nslc: "TW.NACB..BHZ", kind: "wave" },
     ])
     const stop = syncLayout({ store, config, mirror })
 
-    // No view yet, then a view still waiting for the legacy import.
-    expect(config.get).not.toHaveBeenCalled()
-    mirror.receive({
-      type: "config",
-      config: view(1, { legacy_pending: ["workspace"] }),
-    })
+    // No view yet: nothing is asked.
     expect(config.get).not.toHaveBeenCalled()
     mirror.receive({ type: "config", config: view(2) })
     expect(config.get).toHaveBeenCalledTimes(1)

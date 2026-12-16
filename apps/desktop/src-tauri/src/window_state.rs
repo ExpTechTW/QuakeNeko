@@ -2,28 +2,20 @@
 //!
 //! Kept in the settings store's `window` section (docs/SETTINGS_FORMAT.md
 //! 4.13, docs/STATE.md P17), which this module is the only writer of: the
-//! same file in dev and bundled builds, never exported by default. Builds
-//! before P17 kept it in `<app_config_dir>/window-state.json` (falling back
-//! to `<app_cache_dir>/window-state.json`); [`move_legacy_file`] moves that
-//! file into the store once. Restores before the main window is shown so
-//! there is no startup jump, and validates against currently connected
-//! monitors so unplugging an external display never strands the window
-//! off-screen.
+//! same file in dev and bundled builds, never exported by default. Restores
+//! before the main window is shown so there is no startup jump, and
+//! validates against currently connected monitors so unplugging an external
+//! display never strands the window off-screen.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use qn_engine::ConfigStore;
 pub use qn_engine::config::WindowBounds;
 use qn_engine::config::WindowSettings;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
+use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
 
-use crate::legacy_file::{self, Moved};
-
-/// The file builds before P17 kept the geometry in.
-const LEGACY_FILE_NAME: &str = "window-state.json";
 const MIN_WIDTH: u32 = 320;
 const MIN_HEIGHT: u32 = 220;
 const MIN_VISIBLE_W: i64 = 80;
@@ -247,35 +239,6 @@ fn save(config: &ConfigStore, pending: &BTreeMap<String, WindowBounds>) {
     }
 }
 
-/// Where builds before P17 kept the geometry: `<app_config_dir>`, else
-/// `<app_cache_dir>`.
-pub fn legacy_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .or_else(|_| app.path().app_cache_dir())
-        .ok()
-        .map(|dir| dir.join(LEGACY_FILE_NAME))
-}
-
-/// The old file's map of label to bounds, as builds before P17 wrote it.
-fn parse_legacy(text: &str) -> Result<HashMap<String, WindowBounds>, String> {
-    serde_json::from_str(text).map_err(|err| err.to_string())
-}
-
-/// Move the old `window-state.json` at `path` into the `window` section once
-/// (see [`crate::legacy_file`]). Labels the store already holds keep their
-/// geometry; the file fills the others.
-pub fn move_legacy_file(config: &ConfigStore, path: &Path) -> Result<Moved, String> {
-    legacy_file::move_into_store(config, path, parse_legacy, |config, name, file| {
-        let note = format!("{} windows", file.len());
-        config.import_file::<WindowSettings>(name, &note, |value| {
-            for (label, bounds) in file {
-                value.windows.entry(label).or_insert(bounds);
-            }
-        })
-    })
-}
-
 fn read_live_bounds(window: &WebviewWindow, maximized: bool) -> Option<WindowBounds> {
     let pos = window.outer_position().ok()?;
     let size = window.inner_size().ok()?;
@@ -444,9 +407,7 @@ mod tests {
 
     use qn_engine::{ConfigStore, Store};
 
-    use crate::legacy_file::tests::{disk_config, temp_dir};
-
-    const FIXTURE: &str = include_str!("../tests/fixtures/legacy/window-state.json");
+    use crate::test_support::{disk_config, temp_dir};
 
     fn b(x: i32, y: i32, width: u32, height: u32, maximized: bool) -> WindowBounds {
         WindowBounds {
@@ -525,118 +486,6 @@ mod tests {
         assert_eq!(stored["main"], b(200, 150, 1000, 760, false));
         assert_eq!(stored["helicorder-1"], elsewhere["helicorder-1"]);
         drop((store, config, other));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The old `window-state.json` moves into the store once: every label
-    /// and value is carried over, and the file is renamed only after the
-    /// commit.
-    #[test]
-    fn migrates_the_old_file_once() {
-        let dir = temp_dir("winstate-migrate");
-        let old = dir.join(LEGACY_FILE_NAME);
-        fs::write(&old, FIXTURE).expect("fixture");
-        let config = disk_config(&dir);
-
-        let moved = move_legacy_file(&config, &old).expect("move");
-        let renamed = dir.join("window-state.json.migrated");
-        assert_eq!(
-            moved,
-            Moved::Migrated {
-                renamed: renamed.clone()
-            }
-        );
-        assert!(!old.exists());
-        assert_eq!(fs::read_to_string(&renamed).expect("renamed"), FIXTURE);
-        let windows = config.window().expect("window").windows;
-        assert_eq!(
-            windows,
-            BTreeMap::from([
-                ("main".to_owned(), b(0, 66, 2984, 1704, true)),
-                ("manual-1".to_owned(), b(-1440, 25, 1280, 800, false)),
-            ])
-        );
-        assert_eq!(
-            config
-                .store()
-                .migrated(LEGACY_FILE_NAME)
-                .expect("meta")
-                .as_deref(),
-            Some("2 windows")
-        );
-        // Nothing left to move.
-        assert_eq!(move_legacy_file(&config, &old), Ok(Moved::NotFound));
-        drop(config);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A crash after the commit and before the rename: the next start finds
-    /// the file with the marker set and only renames it, keeping what was
-    /// saved since.
-    #[test]
-    fn an_imported_file_left_behind_is_renamed_not_imported_again() {
-        let dir = temp_dir("winstate-crash");
-        let old = dir.join(LEGACY_FILE_NAME);
-        fs::write(&old, FIXTURE).expect("fixture");
-        let config = disk_config(&dir);
-        config
-            .import_file::<WindowSettings>(LEGACY_FILE_NAME, "2 windows", |w| {
-                w.windows.insert("main".into(), b(0, 66, 2984, 1704, true));
-            })
-            .expect("committed import");
-        let since = BTreeMap::from([("main".to_owned(), b(10, 10, 800, 600, false))]);
-        config.save_windows(&since).expect("saved since");
-
-        let moved = move_legacy_file(&config, &old).expect("move");
-        assert_eq!(
-            moved,
-            Moved::Renamed {
-                renamed: dir.join("window-state.json.migrated")
-            }
-        );
-        assert!(!old.exists());
-        assert_eq!(config.window().expect("window").windows, since);
-        drop(config);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A file that does not parse, or an import the store refuses, leaves the
-    /// file untouched and the store without the marker; an in-memory store
-    /// never takes the file.
-    #[test]
-    fn a_failed_or_in_memory_migration_leaves_the_file() {
-        let dir = temp_dir("winstate-fail");
-        let old = dir.join(LEGACY_FILE_NAME);
-
-        let memory = memory_config();
-        fs::write(&old, FIXTURE).expect("fixture");
-        assert_eq!(move_legacy_file(&memory, &old), Ok(Moved::InMemory));
-        assert_eq!(fs::read_to_string(&old).expect("kept"), FIXTURE);
-        assert!(memory.window().expect("window").windows.is_empty());
-
-        let config = disk_config(&dir);
-        fs::write(&old, "{ not json").expect("broken");
-        assert!(move_legacy_file(&config, &old).is_err());
-        assert_eq!(fs::read_to_string(&old).expect("kept"), "{ not json");
-        assert_eq!(
-            config.store().migrated(LEGACY_FILE_NAME).expect("meta"),
-            None
-        );
-
-        // A `window` section from a newer build refuses the import.
-        fs::write(&old, FIXTURE).expect("fixture");
-        config
-            .store()
-            .write(|tx| tx.put_section("window", 99, &serde_json::json!({ "windows": {} })))
-            .expect("newer section");
-        assert!(move_legacy_file(&config, &old).is_err());
-        assert_eq!(fs::read_to_string(&old).expect("kept"), FIXTURE);
-        assert_eq!(
-            config.store().migrated(LEGACY_FILE_NAME).expect("meta"),
-            None
-        );
-        assert!(!dir.join("window-state.json.migrated").exists());
-        drop(config);
         let _ = fs::remove_dir_all(&dir);
     }
 }

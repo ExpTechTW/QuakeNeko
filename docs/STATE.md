@@ -11,31 +11,19 @@ docs/SETTINGS_FORMAT.md. This replaces the "engine-owned config file" of the fir
 Section 1d lists everything persisted today.
 
 **Status (2026-12-16).** P1–P21 are done. Deviations from the plan below:
-- `general.theme` defaults to `dark`, the look of builds before the store.
-- D27 leftovers are not deleted (user override in P21). At startup the shell moves
-  `<app_cache_dir>/responses.db-wal`, `responses.db-shm` and `responses/` once into
-  `<app_data_dir>/legacy-backup/<YYYYMMDD>/` (a `-1`, `-2`… suffix when that exists): copy,
-  fsync, then remove the originals. If any copy fails, the originals stay and the partial
-  copy is removed; an original that cannot be removed stays where it is. The move is
-  skipped while `<app_cache_dir>/responses.db` exists, because the P15 migration reads
-  those sidecars. `<app_cache_dir>/seedlink_streams/` is deleted (`tauri/legacy_cache.rs`).
-  `*.migrated` files stay; `assets-<version>` is not pruned.
+- **No backward compatibility**: builds before the store are not imported; settings start
+  from defaults (decision of 2026-12-16, section 3.4). The app reads, imports and deletes
+  none of their files, keys or databases; deleting them is left to the user.
+- `general.theme` defaults to `dark`.
 - `backup_command{discard}` is idempotent: an unknown or expired token replies `discarded`.
-- C7 works per key, not per section: a key that several sections read (`qn.workspace.v2`
-  has seven) is deleted only when the engine lists none of them as pending.
-  `qn.subscribed.v1` also stays while the row inference is still owed, and the inference
-  runs only from a stored `qn.workspace.v2`, never from the default rows. Nothing is
-  deleted while `ConfigView.store_durable` is false: an in-memory store (the check modes,
-  or a `quakeneko.db` that failed to open) still takes the import, but loses it at exit,
-  so the keys stay for the next start.
 - Only `EngineCommand::Connect` went; `ConnectSources`, `ReconnectSources`, `Disconnect`
   and `RefreshSourceFdsn` stay as Actor commands behind `config_command` and the tests.
   P21 also removed the Tauri commands `set_background_run` and `set_hardware_acceleration`
   (no callers: the toggles write `general`) and the old single-target fields of
   `FetchHistory`. `openResponsesDir`, `openFileWindow`, `openHistoryWindow` and the
   P13 Rust commands were already gone (commit 6aa399c).
-- `fe/state/legacy/` stays for one more release. The guard test also allows
-  `fe/harness.tsx`, whose `sessionStorage` keys (`qn.e2e.*`) exist only in the e2e harness.
+- The guard test also allows `fe/harness.tsx`, whose `sessionStorage` keys (`qn.e2e.*`)
+  exist only in the e2e harness.
 
 Line numbers are from the working tree on 2026-12-15, taken while other files were being
 edited. When a number is a few lines off, search for the identifier next to it.
@@ -194,7 +182,9 @@ How to read the **Propagation** column:
 ### 1d. Everything persisted today
 
 Measured on the development Mac on 2026-12-15. The macOS paths are shown; Windows and Linux
-use Tauri's equivalents of the same directories.
+use Tauri's equivalents of the same directories. This is the audit of the build before the
+store: the last column names where each fact lives now, and the old files and keys are not
+imported (3.4).
 
 | Name | Directory on macOS |
 |---|---|
@@ -215,8 +205,8 @@ Size classes:
 | # | What | Where | Writer | Size today | Can be regenerated | Proposed home |
 |---|---|---|---|---|---|---|
 | PS1 | Instrument responses | `<app_data_dir>/responses.db` (+ `-wal`, `-shm`) | `eng/responses.rs:628-655` (schema), opened at `tauri/lib.rs:3523-3544` | medium: 24 MB + 24 MB WAL | rows from user imports: **no**. Rows labelled `FDSN (<url>)` (`eng/service.rs:1632`): yes | `quakeneko.db` table `response_epochs`, plus a new `origin` column; section `responses` |
-| PS2 | Stray `responses.db-wal` and `-shm` | `<app_cache_dir>/` | left behind by the one-time move at `tauri/lib.rs:3526-3537` (D27) | tiny: 48 KB | — | delete (P21) |
-| PS3 | Empty `responses/` directory | `<app_cache_dir>/responses/` | no writer in the current code | 0 | — | delete (P21) |
+| PS2 | Stray `responses.db-wal` and `-shm` | `<app_cache_dir>/` | left behind by the one-time move at `tauri/lib.rs:3526-3537` (D27) | tiny: 48 KB | — | left to the user (3.4) |
+| PS3 | Empty `responses/` directory | `<app_cache_dir>/responses/` | no writer in the current code | 0 | — | left to the user (3.4) |
 | PS4 | Window geometry | `<app_config_dir>/window-state.json` | `tauri/window_state.rs:335`, `348-360` | tiny: 105 B | no | section `window` |
 | PS5 | Hardware acceleration | `<app_config_dir>/app-prefs.json`, written only after a toggle (absent here) | `tauri/gpu.rs:10`, `93-120` (read **before** Tauri's `App` exists) | tiny | no | `general.hardware_acceleration`, read before launch through a read-only peek (`qn_store::peek`) |
 | PS6 | "Restart hidden" marker | `<app_local_data_dir>/restart-hidden` | `tauri/updater.rs:40`, `326-330` | 0 B, short-lived | — | **stays a file** |
@@ -704,8 +694,7 @@ Since the clock is shared, `ntp_json` reads it in every Shell.
 - **Who opens it:** the desktop shell, once, in `setup`, before the main window is created.
   It is held in `SharedState`.
 - **Check modes and the bridge** use `Store::in_memory()`. Its sources are `[EarthScope]`
-  only, matching today's headless `Connect(SourceConfig::taiwan())`, and every legacy section
-  is marked imported, so startup never waits.
+  only, matching today's headless `Connect(SourceConfig::taiwan())`.
 - **Engine tests** use `Store::in_memory()` or a temporary file.
 
 **Crate boundaries.**
@@ -746,7 +735,7 @@ PRAGMA journal_mode = WAL;  PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;   PRAGMA busy_timeout = 5000;
 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-  -- revision, created_by, last_opened_by, legacy_imported.<section>, migrated.<file>
+  -- revision, created_by, last_opened_by
 
 CREATE TABLE settings (          -- one JSON document per section
   section    TEXT PRIMARY KEY,   -- stable name (docs/SETTINGS_FORMAT.md, section 4)
@@ -831,8 +820,7 @@ frontend reads.
   - keep the stored JSON untouched and use defaults in memory;
   - list the section in `ConfigView.read_only_sections`, which disables its controls.
 - **A corrupt file** (`SQLITE_CORRUPT`, `SQLITE_NOTADB`):
-  - rename it to `quakeneko.db.corrupt-<unix>` and start fresh;
-  - import the legacy sources again (they exist until P21);
+  - rename it to `quakeneko.db.corrupt-<unix>` and start fresh from the defaults;
   - show a problem message;
   - never retry in a loop.
 
@@ -846,67 +834,17 @@ gives `None`, and the built-in default applies.
 - Caches: a few MB.
 - The large items stay outside the DB (1d).
 
-### 3.4 One-time migration into the store
+### 3.4 No backward compatibility
 
-**From files, in Rust.** `qn-store` has a framework that records `meta.migrated.<name>`;
-each step lands in its owner's phase.
-
-| From | To | Phase | How |
-|---|---|---|---|
-| `<app_data_dir>/responses.db` | `response_epochs` | P15 | `ATTACH` the old file (SQLite replays its WAL, see D27), then `INSERT … SELECT` with `origin = CASE WHEN source_file LIKE 'FDSN (%' THEN 'fdsn' ELSE 'user' END`, then `DETACH`. Rename the old file **with its `-wal` and `-shm`** to `responses.db.migrated`, which is deleted one release later |
-| `<app_config_dir>/window-state.json` | `window` | P17 | read, write, rename to `.migrated` |
-| `<app_config_dir>/app-prefs.json` | `general.hardware_acceleration` | P17 | same |
-| `seedlink_streams/*.json` | — | — | not migrated (a cache). The directory is deleted in P21 |
-| `<app_cache_dir>/responses.db-wal`, `-shm`, `responses/` | — | P21 | deleted (D27 leftovers) |
-| egui `config.toml` / `layout.json` | — | — | out of scope (PS17, C12) |
-
-**From localStorage, sent by the page.** The engine cannot read a webview's
-`localStorage`, so the page sends its legacy data once. The legacy sections use the store's
-section names:
-
-| Section | Legacy keys |
-|---|---|
-| `sources` | `qn.sources.v1` |
-| `subscriptions` | `qn.subscribed.v1`, plus the inference from `qn.workspace.v2.rows` |
-| `monitor` | `qn.monitor.v4`, and `v3` / `v2` / `v1` through the existing TS reader |
-| `time` | `ntp.server` |
-| `stations` | `qn.history.selection.v1`, `qn.history.pickerMode.v2` |
-| `locate`, `display`, `channel_prefs` | the matching fields of `qn.workspace.v2.prefs` |
-| `general` | `theme`, `locale`, `timezone`, `qn.workspace.v2.prefs.runInBackground` / `hardwareAcceleration`. `hardware_acceleration` comes from `app-prefs.json` when that file exists |
-| `map`, `workspace` | the matching parts of `qn.workspace.v2` |
-| `keybindings` | `qn.keybindings.v1` |
-
-**Steps:**
-1. When the DB opens, `ConfigStore` reads the `settings` table. A missing section is not
-   imported yet and holds its defaults.
-2. `ConfigView.legacy_pending` lists the sections not imported yet.
-3. The page's legacy module (`fe/state/legacy/`) has one file per section that the current
-   build owns.
-   - It reads those keys **with the existing, tested TS readers**: `readSources`,
-     `readSavedSubscriptions` plus `inferSubscriptionsFromRows`, `readMonitorSettings`,
-     `readNtpHost`, `readHistorySelection`, `loadWorkspace()`, `readKeybindingOverrides`,
-     `readLocale`, `readTimeZone`.
-   - It converts the values to the section shapes (snake_case).
-   - It sends them in `config_command{import_legacy{sections}}`.
-4. **The first import of each section wins.**
-   - Any window may send it.
-   - The engine accepts the **first** import of each section, under the writer mutex, and
-     ignores later ones.
-   - A section with no legacy data is imported as its defaults.
-   - With D28 this means the first origin to start (dev or bundled) provides the values.
-     The user can carry the other build's settings over by exporting them from it before
-     upgrading it.
-5. The engine validates and normalises again, writes the sections, records
-   `meta.legacy_imported.<section>`, and broadcasts `config`.
-6. **Live startup steps** (NTP host, sources, pins, monitor):
-   - each waits until its section is imported, **or 15 s after the live Shell starts**;
-   - each then runs once per engine lifetime. That is not once per webview, which fixes D7.
-7. Legacy keys and files are **left in place** until P21, so a downgrade still works. After
-   P21 the page deletes each key once its section is imported.
-
-Each later phase adds one file under `fe/state/legacy/` and moves one section. A section
-is therefore imported exactly when the code that reads it switches to the store. Edits made
-between releases are not lost.
+No backward compatibility: builds before the store are not imported; settings start from
+defaults (decision of 2026-12-16).
+- The app reads, imports, migrates and deletes none of the old files, keys or databases:
+  `responses.db`, `window-state.json`, `app-prefs.json`, `seedlink_streams/*.json`, the
+  `qn.*`, `theme`, `locale`, `timezone` and `ntp.server` keys of the old page, and the egui
+  app's files (PS17, C12). Deleting them is left to the user.
+- **Live startup steps** (pins, sources, monitor) run once per engine lifetime, from the
+  store's values, when the live engine starts and before it takes any command. That is not
+  once per webview, which fixes D7.
 
 ### 3.5 Notices and commands
 
@@ -938,8 +876,6 @@ type SectionName =
 interface ConfigView {
   revision: number                                         // meta.revision; mirrors drop older views
   section_revisions: Partial<Record<SectionName, number>>  // mirrors replace only the sections that changed
-  legacy_pending: SectionName[]                            // not imported from localStorage yet (3.4)
-  store_durable: boolean                                   // the store is a file; false in memory (C7)
   read_only_sections: SectionName[]                        // written by a newer build (3.3)
   general: GeneralSettings                                 // locale, timezone, theme, run_in_background, hardware_acceleration
   time: { ntp_server: string | null }
@@ -988,7 +924,6 @@ the caller included, also receives it as `N:config`.
 ```ts
 type ConfigCommand =
   | { type: "get"; include?: "workspace"[] }
-  | { type: "import_legacy"; sections: { section: SectionName; data: object }[] }   // 3.4
   | { type: "set"; section: SetSection; patch: object }
   | { type: "channel_prefs_set"; nslc: string; spectro_db?: SpectroDbRange | null; spectro_window_s?: number | null }
   | { type: "source_upsert"; source: DataSourceConfig }               // add or replace by id
@@ -1122,11 +1057,9 @@ interface Problem { code: string; severity: "error" | "warning"; section?: Secti
 - **Actions.** `configActions(engine)` and `backupActions(engine)`: thin wrappers around the
   commands.
 
-**The first-paint cache `qn.boot.v1`**, the only localStorage key after P21.
-- **What it holds:** `{revision, general: {locale, timezone, theme}, from_store?, workspace?}`.
-  `from_store: true` marks a `general` copied from the store's own section (P18 on); a
-  cache without it predates the import of `general`, so its look is read from the old
-  `theme`, `locale` and `timezone` keys instead, which the import is about to store.
+**The first-paint cache `qn.boot.v1`**, the only localStorage key.
+- **What it holds:** `{revision, general: {locale, timezone, theme}, workspace?}`, written
+  from the engine's view.
 - **Who writes it:** the mirror, on every `config`, and the main window, on its workspace
   replies.
 - **Who reads it:** each webview, once at startup, before the first notice arrives. It
@@ -1135,12 +1068,6 @@ interface Problem { code: string; severity: "error" | "warning"; section?: Secti
 - **It is a cache, never an owner.** When the engine's view arrives, it wins. If its
   revision differs from the cached one, the engine's values replace the cached ones. Losing
   the cache costs at most one frame drawn with the default theme.
-
-**`fe/state/legacy/index.ts` (new).**
-- Gathers `fe/state/legacy/*.section.ts` with `import.meta.glob(..., { eager: true })`, so
-  each phase adds a file and never edits a shared list.
-- On the first `config` whose `legacy_pending` is not empty, it sends one `import_legacy`
-  with the sections it knows.
 
 **`fe/state/frames.ts` (new, P8a).** `FrameStore` moves out of `provider.tsx`
 (`100-199`) unchanged. Frame-path work from the frontend audit (FA-A3: the helicorder frame
@@ -1153,8 +1080,8 @@ slice in P8b (FA R5-A, 4.3).
 **Rules:**
 - No component copies a config fact into `useState`. A draft is allowed: the source edit
   form, the ServerStationsModal selection before Apply, the history time picker.
-- A test enforces the `localStorage` allowlist (P21): only `qn.boot.v1`, plus the legacy
-  folder until it is deleted.
+- A test enforces the `localStorage` allowlist (P21): only `qn.boot.v1`, plus the browser
+  harness's `qn.e2e.*` `sessionStorage` keys.
 - `WorkspaceStore` keeps view state. The main window persists `workspace` through
   `set{workspace}`, debounced by 1 s. Other windows never persist.
 
@@ -1255,16 +1182,14 @@ Other moves:
 - the theme, timezone, i18n and keybindings storage code;
 - `WorkspaceStore.persist` (`fe/state/workspace.ts:1744`).
 
-**F3 `fe/state/legacy/`.** The legacy readers move here from their current files. The
-whole folder is deleted in the release after P21.
+**F3** (the legacy readers) was removed on 2026-12-16 (3.4).
 
 **F4 `useSourceRows()`.** One join of configured sources and statuses, used by
 SourceControl, SourcesSettings and ChannelsTab (`sourcesOf`, `fe/shell/channels.ts:385`).
 
 **F5 `fe/state/sections.ts` (new).** The only place that converts the section documents
 between camelCase and snake_case: `workspace`, `display`, `locate`, `channel_prefs`, `map`,
-`general` and `keybindings`. The legacy collectors and the WorkspaceStore persistence use
-it.
+`general` and `keybindings`. The WorkspaceStore persistence uses it.
 
 `useSystemDark` from the first draft is now the frontend audit's H1
 (`useResolvedTheme`, batch FA-X1). It is not part of this plan.
@@ -1293,9 +1218,9 @@ must carry them (the user's requirement), and D28.
 | C4 | A per-source Disconnect stays temporary: the next launch reconnects `auto_connect` sources, as today | P9 |
 | C5 | Manual windows move to the shared NTP clock (D14) | P7 |
 | C6 | Spectrogram palette, dB range, window, per-channel overrides and the locate prefs become app-wide: every window uses the same values (D22, D23) | P12 |
-| C7 | Legacy keys and files stay until P21. Then each is deleted once its section is imported | P21 |
+| C7 | Superseded on 2026-12-16 (3.4): builds before the store are not imported, and the app deletes none of their keys or files | — |
 | C8 | Theme, locale, timezone, keybindings, map toggles, the main window's layout, window geometry, hardware acceleration and run-in-background also move into the DB, so they are exported and are the same in dev and bundled builds (D28) | P17, P18 |
-| C9 | Instrument responses move into `quakeneko.db`. `responses.db.migrated` is kept for one release, then deleted | P15 |
+| C9 | Instrument responses move into `quakeneko.db`. The old `responses.db` is not imported (3.4) | P15 |
 | C10 | Export defaults: every section except `window` and `responses`. Downloaded (`fdsn`) responses are included only when the user asks | P19 |
 | C11 | Importing `sources` defaults to merge by id. Connections change only on Apply, as after any edit | P19 |
 | C12 | The old egui app (`~/Library/Application Support/tw.ExpTech.QuakeNeko`) is out of scope. Its crates are being removed by another change. Its data is neither read nor migrated | — |
@@ -1329,8 +1254,8 @@ QN_BROWSER=webkit bunx playwright test e2e/<spec>.ts   # mock engine, offline
 - Every phase leaves the app fully working, and can ship alone.
 - Tests run offline: use the mock SeedLink and FDSN servers in `crates/qn-engine/tests/common`.
 - Fixtures go under `crates/<crate>/tests/fixtures/`, with a README saying how they were made.
-- Migration code is tested against copies of real files, including a WAL-mode SQLite file
-  whose WAL is not checkpointed (D27).
+- Schema migrations are tested against temporary store files, including one whose WAL is
+  not checkpointed (D27).
 - Do not commit or push. Do not contact ExpTech or any production host. Never touch the
   user's real `~/Library` files in tests: use temporary directories.
 
@@ -1418,9 +1343,9 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | R2. `eng/config.rs` holds typed structs and codecs for every section of docs/SETTINGS_FORMAT.md section 4 except `responses`. `ConfigStore` over the store: `view()`, `apply(ConfigCommand)`, `import_legacy`, `record_applied`, `pin` / `unpin`, `subscribe()`. Also `config::codecs()` |
-| **Files** | `crates/qn-engine/Cargo.toml` (adds `qn-store`); `eng/config.rs` (new); `eng/lib.rs`; `crates/qn-engine/tests/config.rs` (new); `crates/qn-engine/tests/fixtures/settings/{README.md, defaults-v1.json, settings-v1-all.json.gz, legacy/*.json}` (new). The legacy fixtures are real localStorage values for every legacy key, including `qn.monitor.v1`–`v4` |
-| **Tests** | Every rule of format section 4 as a table-driven case. The merge rules for `sources`, `subscriptions`, `channel_prefs` and `keybindings`. Built-ins survive an overwrite. `source_remove` refuses built-ins and prunes `stations.history_selection`. `needs_apply` flips on an edit and clears after `record_applied`. The first `import_legacy` of a section wins. `set` refuses the sections that have their own writers. `defaults-v1.json` equals the `Default` impls. `limits.monitor` equals `MonitorSettings::validate`. The `settings-v1-all` fixture round-trips |
+| **Goal** | R2. `eng/config.rs` holds typed structs and codecs for every section of docs/SETTINGS_FORMAT.md section 4 except `responses`. `ConfigStore` over the store: `view()`, `apply(ConfigCommand)`, `record_applied`, `pin` / `unpin`, `subscribe()`. Also `config::codecs()` |
+| **Files** | `crates/qn-engine/Cargo.toml` (adds `qn-store`); `eng/config.rs` (new); `eng/lib.rs`; `crates/qn-engine/tests/config.rs` (new); `crates/qn-engine/tests/fixtures/settings/{README.md, defaults-v1.json, settings-v1-all.json.gz}` (new) |
+| **Tests** | Every rule of format section 4 as a table-driven case. The merge rules for `sources`, `subscriptions`, `channel_prefs` and `keybindings`. Built-ins survive an overwrite. `source_remove` refuses built-ins and prunes `stations.history_selection`. `needs_apply` flips on an edit and clears after `record_applied`. `set` refuses the sections that have their own writers. `defaults-v1.json` equals the `Default` impls. `limits.monitor` equals `MonitorSettings::validate`. The `settings-v1-all` fixture round-trips |
 | **Verify** | `cargo test -p qn-engine config` |
 | **Depends** | P2, P4 |
 | **Parallel** | P3, P5 |
@@ -1429,7 +1354,7 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | **Shared state.** `SharedState` (`eng/shared.rs`) is built once in setup. It holds the store at `<app_data_dir>/quakeneko.db` (in memory in the check modes and the bridge), `ConfigStore`, and **one NetClock**, spawned with `time.ntp_server` or the default. Manual Shells use the shared clock (fixes D14 and the display part of D3). Add `EngineConfig.shared`. **Notice.** The `qn-shared` forwarder publishes `config` into every Shell, retained. **Command.** `config_command` with `get`, `import_legacy`, `set`, `channel_prefs_set` and `clear_caches`; the source commands come in P9. It is implemented once in `tauri/commands.rs` (R4). **TS.** `SectionName`, `ConfigView`, `ConfigCommand`, the `config` notice, and `EngineClient.config()` in Tauri, Mock (in memory, echoes notices) and Bridge. **No UI reads it yet** |
+| **Goal** | **Shared state.** `SharedState` (`eng/shared.rs`) is built once in setup. It holds the store at `<app_data_dir>/quakeneko.db` (in memory in the check modes and the bridge), `ConfigStore`, and **one NetClock**, spawned with `time.ntp_server` or the default. Manual Shells use the shared clock (fixes D14 and the display part of D3). Add `EngineConfig.shared`. **Notice.** The `qn-shared` forwarder publishes `config` into every Shell, retained. **Command.** `config_command` with `get`, `set`, `channel_prefs_set` and `clear_caches`; the source commands come in P9. It is implemented once in `tauri/commands.rs` (R4). **TS.** `SectionName`, `ConfigView`, `ConfigCommand`, the `config` notice, and `EngineClient.config()` in Tauri, Mock (in memory, echoes notices) and Bridge. **No UI reads it yet** |
 | **Files** | `eng/shared.rs` (new); `eng/service.rs` (the `EngineConfig` field only); `eng/lib.rs`; `tauri/lib.rs`; `tauri/commands.rs` (new); `tauri/bridge.rs`; `fe/engine/client.ts`; `fe/engine/bridge.ts` |
 | **Tests** | lib.rs: `store_opens_in_app_data_dir_and_check_modes_use_memory`, `config_notice_reaches_live_and_file_windows`, `late_subscriber_gets_the_config`, `manual_shell_reports_the_shared_ntp_server` (use the local `NtpProbe`, `tauri/lib.rs:3755`), `set_workspace_only_from_main`. Bridge (`--features bridge`): a `config_command` round trip. `fe/engine/client.test.ts`: MockEngine `config()` echo and revision |
 | **Verify** | `cargo test -p quakeneko-desktop`, also with `--features bridge`; `bun run test` |
@@ -1439,9 +1364,9 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | `fe/state/hub.ts` makes the single `subscribeEvents` call and feeds `SessionStore` through it. Also: `fe/state/config.ts` (the mirror with per-section sharing, hooks and actions); `fe/state/legacy/index.ts` (the glob loader; no section files yet, so nothing is imported); `fe/state/sections.ts` (F5). The mirror writes the boot cache `qn.boot.v1`, but nothing reads it yet. `FrameStore` moves verbatim from `provider.tsx:100-199` to `fe/state/frames.ts`. The analysis window attaches to the hub |
-| **Files** | `fe/state/hub.ts`, `config.ts`, `legacy/index.ts`, `sections.ts`, `frames.ts` (new, with tests); `fe/state/provider.tsx`; `fe/shell/AnalysisWindow.tsx` |
-| **Tests** | `hub.test.ts`: one subscription per webview, fan-out, a late listener gets the latest retained values. `config.test.ts`: a lower revision is ignored, unchanged sections keep their identity, `useSourceRows` joins by id, the boot cache is written. `legacy.test.ts`: the loader with fake section modules. `sections.test.ts`: round trips of the case conversion. The existing provider and frame tests pass unchanged |
+| **Goal** | `fe/state/hub.ts` makes the single `subscribeEvents` call and feeds `SessionStore` through it. Also: `fe/state/config.ts` (the mirror with per-section sharing, hooks and actions); `fe/state/sections.ts` (F5). The mirror writes the boot cache `qn.boot.v1`, but nothing reads it yet. `FrameStore` moves verbatim from `provider.tsx:100-199` to `fe/state/frames.ts`. The analysis window attaches to the hub |
+| **Files** | `fe/state/hub.ts`, `config.ts`, `sections.ts`, `frames.ts` (new, with tests); `fe/state/provider.tsx`; `fe/shell/AnalysisWindow.tsx` |
+| **Tests** | `hub.test.ts`: one subscription per webview, fan-out, a late listener gets the latest retained values. `config.test.ts`: a lower revision is ignored, unchanged sections keep their identity, `useSourceRows` joins by id, the boot cache is written. `sections.test.ts`: round trips of the case conversion. The existing provider and frame tests pass unchanged |
 | **Verify** | bun lint, typecheck, test; `QN_BROWSER=webkit bunx playwright test e2e/shell.spec.ts e2e/workspace.spec.ts e2e/real-frames.spec.ts` |
 | **Depends** | P7 |
 
@@ -1460,8 +1385,8 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | The `sources` legacy section, and source startup run by the engine: after the section is imported or the 15 s timeout, connect `startup_sources`, then `record_applied`. Live Actor commands `ApplySources`, `ConnectSource{id}`, `DisconnectSource{id}` (which keeps a `disconnected` status entry). The source commands in `config_command`. SourcesSettings and SourceControl read `useSourceRows()` and send commands; the edit dialog stays a draft. Remove `connectSourcesOnce` and the source part of the startup block from `provider.tsx`. Delete `readSources`, `writeSources`, `startupSourcesOf`, `activeSourcesSignature`, `ensureBuiltinSources`, `isDefaultSingleTaiwan` and the `DEFAULT_*` constants from `sources.ts`; keep the types, presets, `protocolLabel` and the draft helpers. Delete the unreachable built-in checks in SourcesSettings (`~851`, `~939`; FA section 4.1). **Fixes** D1 (UI), D4, D5, D6, and D7 for sources |
-| **Files** | `eng/config.rs`; `eng/service.rs`; `tauri/lib.rs` (startup trigger, timeout); `tauri/commands.rs`; `fe/shell/SourcesSettings.tsx`; `fe/shell/TopBar.tsx` (SourceControl only); `fe/engine/sources.ts`; `fe/state/provider.tsx`; `fe/state/legacy/sources.section.ts` (new); `fe/engine/client.ts` (MockEngine) |
+| **Goal** | The `sources` section, and source startup run by the engine: when the live engine starts, connect `startup_sources`, then `record_applied`. Live Actor commands `ApplySources`, `ConnectSource{id}`, `DisconnectSource{id}` (which keeps a `disconnected` status entry). The source commands in `config_command`. SourcesSettings and SourceControl read `useSourceRows()` and send commands; the edit dialog stays a draft. Remove `connectSourcesOnce` and the source part of the startup block from `provider.tsx`. Delete `readSources`, `writeSources`, `startupSourcesOf`, `activeSourcesSignature`, `ensureBuiltinSources`, `isDefaultSingleTaiwan` and the `DEFAULT_*` constants from `sources.ts`; keep the types, presets, `protocolLabel` and the draft helpers. Delete the unreachable built-in checks in SourcesSettings (`~851`, `~939`; FA section 4.1). **Fixes** D1 (UI), D4, D5, D6, and D7 for sources |
+| **Files** | `eng/config.rs`; `eng/service.rs`; `tauri/lib.rs` (startup trigger); `tauri/commands.rs`; `fe/shell/SourcesSettings.tsx`; `fe/shell/TopBar.tsx` (SourceControl only); `fe/engine/sources.ts`; `fe/state/provider.tsx`; `fe/engine/client.ts` (MockEngine) |
 | **Tests** | `crates/qn-engine/tests/engine.rs`: `startup_connects_auto_connect_sources_from_config`, `startup_runs_once_per_engine` (a second page subscribe sends nothing), `disconnect_one_keeps_config_and_status_entry`, `apply_connects_enabled_and_clears_needs_apply`. Frontend: the SourcesSettings draft logic. e2e: `shell.spec.ts` (source control), `settings.spec.ts` (sources section), `history.spec.ts` (still seeds `qn.sources.v1`, which is now imported) |
 | **Verify** | `cargo test -p qn-engine engine`, `cargo test -p quakeneko-desktop`; bun all; `QN_BROWSER=webkit bunx playwright test e2e/shell.spec.ts e2e/settings.spec.ts e2e/history.spec.ts` |
 | **Depends** | P8a; FA-T1 first (4.3) |
@@ -1470,8 +1395,8 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | The `subscriptions` section; the legacy inference from rows moves into its section file. The live Actor starts `extra_subscribed` from `pinned`. `subscribe` pins the channel and removes it from `unpinned`; `unsubscribe` unpins it and adds it to `unpinned`. Discovery and `connect_sources` skip `unpinned` streams. Manual Actors never touch the config. Remove `add/removeSavedSubscriptions` and `inferSubscriptionsFromRows` from the UI. In manual windows, hide the server subscribe UI and keep "remove" as a dataset edit. **Fixes** D8, D9, D10, and D7 for subscriptions |
-| **Files** | `eng/service.rs` (`subscribe`, `unsubscribe`, `on_discover_seedlink_host`, the startup step); `eng/config.rs`; `fe/shell/ChannelsTab.tsx`; `fe/shell/StationMenu.tsx`; `fe/shell/ServerStationsModal.tsx`; `fe/engine/sources.ts`; `fe/state/provider.tsx`; `fe/state/legacy/subscriptions.section.ts` (new) |
+| **Goal** | The `subscriptions` section. The live Actor starts `extra_subscribed` from `pinned`. `subscribe` pins the channel and removes it from `unpinned`; `unsubscribe` unpins it and adds it to `unpinned`. Discovery and `connect_sources` skip `unpinned` streams. Manual Actors never touch the config. Remove `add/removeSavedSubscriptions` and `inferSubscriptionsFromRows` from the UI. In manual windows, hide the server subscribe UI and keep "remove" as a dataset edit. **Fixes** D8, D9, D10, and D7 for subscriptions |
+| **Files** | `eng/service.rs` (`subscribe`, `unsubscribe`, `on_discover_seedlink_host`, the startup step); `eng/config.rs`; `fe/shell/ChannelsTab.tsx`; `fe/shell/StationMenu.tsx`; `fe/shell/ServerStationsModal.tsx`; `fe/engine/sources.ts`; `fe/state/provider.tsx` |
 | **Tests** | `engine.rs` with the mock SeedLink: `unsubscribed_discovered_stream_stays_off_after_reconnect`, `pins_survive_restart`, `manual_engine_unsubscribe_leaves_config`. e2e: `channels.spec.ts` |
 | **Verify** | `cargo test -p qn-engine`; bun all; `QN_BROWSER=webkit bunx playwright test e2e/channels.spec.ts e2e/map.spec.ts` |
 | **Depends** | P9. Not at the same time as FA-L1 or the FA selector-map batch (4.3) |
@@ -1480,8 +1405,8 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | The `monitor` and `time` sections. The hub validates `monitor_configure` (R6), stores it, then forwards it. The engine runs monitor startup itself (configure, plus start when `autostart` is set), after the import or the timeout. The clock host comes from `time` at spawn; `set{time}` changes it. `MonitorState` in the provider reads `useSection("monitor")`; `setSettings` only sends the command. The NtpServer form shows `time.ntp_server` (configured) and `stats.ntp` (in use). Delete `fe/engine/ntp.ts`, `startMonitorOnce`, `startupCommands`, and the storage functions in `monitor/settings.ts`, which keeps its validators, now fed by `config.limits`. **Fixes** D2, D3, D15, D16, and D7 for the monitor and NTP |
-| **Files** | `tauri/lib.rs`; `tauri/commands.rs`; `eng/service.rs` (the monitor startup step); `fe/state/provider.tsx`; `fe/monitor/settings.ts`; `fe/shell/MonitorSettings.tsx`; `fe/shell/MonitorAlerts.tsx`; `fe/shell/Modals.tsx` (NtpServer); `fe/engine/ntp.ts` (deleted); `fe/state/legacy/monitor.section.ts`, `time.section.ts` (new) |
+| **Goal** | The `monitor` and `time` sections. The hub validates `monitor_configure` (R6), stores it, then forwards it. The engine runs monitor startup itself (configure, plus start when `autostart` is set) when the live engine starts. The clock host comes from `time` at spawn; `set{time}` changes it. `MonitorState` in the provider reads `useSection("monitor")`; `setSettings` only sends the command. The NtpServer form shows `time.ntp_server` (configured) and `stats.ntp` (in use). Delete `fe/engine/ntp.ts`, `startMonitorOnce`, `startupCommands`, and the storage functions in `monitor/settings.ts`, which keeps its validators, now fed by `config.limits`. **Fixes** D2, D3, D15, D16, and D7 for the monitor and NTP |
+| **Files** | `tauri/lib.rs`; `tauri/commands.rs`; `eng/service.rs` (the monitor startup step); `fe/state/provider.tsx`; `fe/monitor/settings.ts`; `fe/shell/MonitorSettings.tsx`; `fe/shell/MonitorAlerts.tsx`; `fe/shell/Modals.tsx` (NtpServer); `fe/engine/ntp.ts` (deleted) |
 | **Tests** | lib.rs: `monitor_configure_from_any_window_persists_only_valid_settings`, `set_time_from_a_file_window_changes_the_shared_clock`. `tests/monitor.rs`: `autostart_from_config`. `fe/monitor/settings.test.ts` with injected limits. e2e: `monitor.spec.ts` (the startup command expectations move from the page to the engine; it still seeds `qn.monitor.v4`), `settings.spec.ts` (NTP) |
 | **Verify** | `cargo test -p qn-engine monitor`, `cargo test -p quakeneko-desktop`; bun all; `QN_BROWSER=webkit bunx playwright test e2e/monitor.spec.ts e2e/settings.spec.ts` |
 | **Depends** | P10 |
@@ -1491,7 +1416,7 @@ For the frontend audit's batches, see 4.3.
 | | |
 |---|---|
 | **Goal** | The `locate`, `display` and `channel_prefs` sections. Remove `method`, `model`, `stationTerms`, `pickDisplay`, `spectroPalette`, `spectroDb`, `spectroWindowS`, `rowHeightPx`, `startupSpanS`, `channelSpectroDb` and `channelSpectroWindowS` from `Prefs` / `Persisted` (`fe/state/workspace.ts:125-149`, `1324-1336`). Readers use `useSection`; writers send `set` / `channel_prefs_set`. Helicorder and manual windows now see the real prefs. LocateSection's whole-`prefs` selector (FA R16, `LocateSection.tsx:356`) becomes `useSection("locate")`. **Fixes** D22, D23 (needs C6) |
-| **Files** | `fe/state/workspace.ts`; `fe/state/provider.tsx` (stop copying prefs into the helicorder and manual stores); `fe/wave/SpectroDbControl.tsx`; `fe/wave/HelicorderStage.tsx`; `fe/panes/WavePane.tsx`; `fe/wave/WaveCanvas.tsx` (only if its props change); `fe/event/LocateSection.tsx`; `fe/event/useAutoLocate.ts`; `fe/event/PicksSection.tsx`; `fe/wave/WaveToolbar.tsx`; `fe/shell/Modals.tsx` (palette, LiveSpectroDbEditor); `fe/state/legacy/{locate,display,channel_prefs}.section.ts` (new). No Rust change |
+| **Files** | `fe/state/workspace.ts`; `fe/state/provider.tsx` (stop copying prefs into the helicorder and manual stores); `fe/wave/SpectroDbControl.tsx`; `fe/wave/HelicorderStage.tsx`; `fe/panes/WavePane.tsx`; `fe/wave/WaveCanvas.tsx` (only if its props change); `fe/event/LocateSection.tsx`; `fe/event/useAutoLocate.ts`; `fe/event/PicksSection.tsx`; `fe/wave/WaveToolbar.tsx`; `fe/shell/Modals.tsx` (palette, LiveSpectroDbEditor). No Rust change |
 | **Tests** | `workspace.test.ts` (the fields are gone, and old payloads still load); a hooks test; e2e `spectro.spec.ts`, `helicorder.spec.ts`, `event.spec.ts` (locate prefs), `workspace.spec.ts`, `wave-rows.spec.ts` (row height) |
 | **Verify** | bun all; `QN_BROWSER=webkit bunx playwright test e2e/spectro.spec.ts e2e/helicorder.spec.ts e2e/event.spec.ts e2e/workspace.spec.ts e2e/wave-rows.spec.ts` |
 | **Depends** | P11 |
@@ -1502,8 +1427,8 @@ For the frontend audit's batches, see 4.3.
 | | |
 |---|---|
 | **Goal** | The `stations` section. HistoryQueryBar reads `history_sources` and `useSection("stations")`, and sends `set{stations}`. `fetch_history` and `probe_history_region` take source ids; the engine resolves endpoints, filters and fallbacks with `sources::history_*`. Remove the unused `listHistoryStations` and `queryGlobalStationsInBounds` from `EngineClient` (FA section 4.1); their Rust commands go in P21. **Fixes** D11, D12, D13 (needs C1, C2) |
-| **Files** | `fe/shell/TopBar.tsx` (HistoryQueryBar); `fe/shell/HistoryStationMap.tsx`; `fe/engine/client.ts`, `fe/engine/bridge.ts`; `tauri/lib.rs`, `tauri/commands.rs`, `tauri/bridge.rs`; `eng/service.rs`; `fe/state/legacy/stations.section.ts` (new) |
-| **Tests** | Rust: `history_targets_resolve_from_config`, `fallbacks_skip_the_target_source`, `removed_source_prunes_selection`. e2e: `history.spec.ts` (keep seeding the legacy keys: the manual-mode harness imports them), including FA-T1's "at most 2 probes per second" case |
+| **Files** | `fe/shell/TopBar.tsx` (HistoryQueryBar); `fe/shell/HistoryStationMap.tsx`; `fe/engine/client.ts`, `fe/engine/bridge.ts`; `tauri/lib.rs`, `tauri/commands.rs`, `tauri/bridge.rs`; `eng/service.rs` |
+| **Tests** | Rust: `history_targets_resolve_from_config`, `fallbacks_skip_the_target_source`, `removed_source_prunes_selection`. e2e: `history.spec.ts` (the harness seeds the store), including FA-T1's "at most 2 probes per second" case |
 | **Verify** | `cargo test -p qn-engine`, `cargo test -p quakeneko-desktop --features bridge`; bun all; `QN_BROWSER=webkit bunx playwright test e2e/history.spec.ts` |
 | **Depends** | P11; FA-T1 first |
 | **Parallel** | P12 |
@@ -1523,9 +1448,9 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | **Schema.** Migration `0002_responses.sql` adds `response_epochs` with `origin`. **Store.** `ResponseStore` becomes a typed view over `qn-store`: writes go through `Store::write`, lookups through the reader pool. It keeps the existing free functions. **Migration.** A one-time migration from `<app_data_dir>/responses.db` through `ATTACH` (3.4), which replaces `tauri/lib.rs:3523-3544`. **FDSN.** The FDSN cache path writes `origin = 'fdsn'`. **Codec.** The `responses` codec (R8). **Fan-out.** `StoreChange` on the table → `ShellHub::responses_changed` → `RefreshResponses` to every engine, plus `N:responses`. **UI.** ResponsesSettings and AnalysisWindow read `useResponsesSummary()`. **Fixes** D18; ends D27 for good |
+| **Goal** | **Schema.** Migration `0002_responses.sql` adds `response_epochs` with `origin`. **Store.** `ResponseStore` becomes a typed view over `qn-store`: writes go through `Store::write`, lookups through the reader pool. It keeps the existing free functions. **FDSN.** The FDSN cache path writes `origin = 'fdsn'`. **Codec.** The `responses` codec (R8). **Fan-out.** `StoreChange` on the table → `ShellHub::responses_changed` → `RefreshResponses` to every engine, plus `N:responses`. **UI.** ResponsesSettings and AnalysisWindow read `useResponsesSummary()`. **Fixes** D18; ends D27 for good |
 | **Files** | `crates/qn-store/migrations/0002_responses.sql` (new); `eng/responses.rs`; `eng/service.rs` (FDSN path, `origin`); `tauri/lib.rs`; `tauri/bridge.rs`; `fe/engine/client.ts` (notice type, MockEngine); `fe/state/config.ts`; `fe/shell/ResponsesSettings.tsx`; `fe/shell/AnalysisWindow.tsx` |
-| **Tests** | **Migration.** Make a `responses.db` in a temp dir, insert rows with `wal_autocheckpoint = 0`, copy the db, `-wal` and `-shm` while the connection is open, then migrate: every row is present, `origin` is classified, and the old files are renamed together. **Store.** The existing `responses.rs` tests pass against the store. The revision grows on import, delete and clear. **Codec.** Merge and overwrite follow the `origin` rule. **Fan-out.** lib.rs `responses_notice_reaches_every_window`. **e2e.** `settings.spec.ts` (responses) |
+| **Tests** | **Store.** The existing `responses.rs` tests pass against the store. The revision grows on import, delete and clear. **Codec.** Merge and overwrite follow the `origin` rule. **Fan-out.** lib.rs `responses_notice_reaches_every_window`. **e2e.** `settings.spec.ts` (responses) |
 | **Verify** | `cargo test -p qn-store`, `cargo test -p qn-engine responses`, `cargo test -p quakeneko-desktop`; bun all; `QN_BROWSER=webkit bunx playwright test e2e/settings.spec.ts` |
 | **Depends** | P14 |
 | **Parallel** | P12 |
@@ -1545,9 +1470,9 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | **Window geometry.** `tauri/window_state.rs` reads and writes section `window` through the store, with a one-time migration from `window-state.json`. **Hardware acceleration.** `tauri/gpu.rs` reads `general.hardware_acceleration` with `qn_store::peek` before launch, and the toggle writes through `ConfigStore`; one-time migration from `app-prefs.json`. **Run in background.** `BackgroundState` (`tauri/lib.rs:3467`) starts from `general.run_in_background` and follows `set{general}`. **INFO STREAMS.** The cache moves to `cache_seedlink_streams` (`eng/service.rs:3566-3640`, `3745`) |
+| **Goal** | **Window geometry.** `tauri/window_state.rs` reads and writes section `window` through the store. **Hardware acceleration.** `tauri/gpu.rs` reads `general.hardware_acceleration` with `qn_store::peek` before launch, and the toggle writes through `ConfigStore`. **Run in background.** `BackgroundState` (`tauri/lib.rs:3467`) starts from `general.run_in_background` and follows `set{general}`. **INFO STREAMS.** The cache moves to `cache_seedlink_streams` (`eng/service.rs:3566-3640`, `3745`) |
 | **Files** | `tauri/window_state.rs`; `tauri/gpu.rs`; `tauri/lib.rs` (setup); `eng/service.rs` (the seedlink cache functions); `eng/config.rs` (only if the `window` / `general` codecs need hooks) |
-| **Tests** | A `window_state` round trip through an in-memory store; migration from a `window-state.json` fixture; `gpu` peek from a temp DB, where a missing DB gives the default; migration from an `app-prefs.json` fixture; the existing seedlink cache tests (TTL, the ≤ 500-stream rule, stale fallback) ported to the table |
+| **Tests** | A `window_state` round trip through an in-memory store; `gpu` peek from a temp DB, where a missing DB gives the default; the existing seedlink cache tests (TTL, the ≤ 500-stream rule, stale fallback) ported to the table |
 | **Verify** | `cargo test -p quakeneko-desktop`, `cargo test -p qn-engine` |
 | **Depends** | P16 |
 | **Parallel** | P12 |
@@ -1557,8 +1482,8 @@ For the frontend audit's batches, see 4.3.
 | | |
 |---|---|
 | **Goal** | The `general`, `keybindings`, `map` and `workspace` sections. **Providers.** The theme, timezone and i18n providers and `keybindings.ts` read `useSection` and write with `set`; their `storage` listeners go. **Main window.** It loads `workspace` with `get{include: ["workspace"]}`, starts from `qn.boot.v1` for the first paint, and persists with `set{workspace}`, debounced by 1 s. **Settings.** The hardware-acceleration and run-in-background toggles write `general`. **App.** `App.tsx` stops pushing `runInBackground` to Rust (`fe/App.tsx:85-89`). **Cleanup.** Drop the dead `top` slice (`workspace.ts:31`, `210`, `211`, dead once FA-D1 deletes TopPane) and the dead `theme-provider.tsx:75` props (FA sections 4.1 and 4.5). **Fixes** X1–X3 and the rest of D28 |
-| **Files** | `fe/components/theme-provider.tsx`; `fe/components/timezone-provider.tsx`; `fe/i18n/index.ts`; `fe/state/keybindings.ts`; `fe/state/workspace.ts`; `fe/state/provider.tsx`; `fe/map/MapStage.tsx` (map toggles, hardware acceleration); `fe/shell/Modals.tsx` (general toggles); `fe/App.tsx`; `fe/state/legacy/{general,keybindings,map,workspace}.section.ts` (new) |
-| **Tests** | Two mirrors in one test: a `set{general}` from one changes the theme and locale seen by the other. The boot cache is used for the first paint and replaced by the engine's view. The workspace debounce. Old `qn.workspace.v2` payloads import. e2e: `workspace.spec.ts`, `settings.spec.ts`, `shell.spec.ts` (keybindings, side widths), `map.spec.ts` |
+| **Files** | `fe/components/theme-provider.tsx`; `fe/components/timezone-provider.tsx`; `fe/i18n/index.ts`; `fe/state/keybindings.ts`; `fe/state/workspace.ts`; `fe/state/provider.tsx`; `fe/map/MapStage.tsx` (map toggles, hardware acceleration); `fe/shell/Modals.tsx` (general toggles); `fe/App.tsx` |
+| **Tests** | Two mirrors in one test: a `set{general}` from one changes the theme and locale seen by the other. The boot cache is used for the first paint and replaced by the engine's view. The workspace debounce. e2e: `workspace.spec.ts`, `settings.spec.ts`, `shell.spec.ts` (keybindings, side widths), `map.spec.ts` |
 | **Verify** | bun all; `QN_BROWSER=webkit bunx playwright test e2e/workspace.spec.ts e2e/settings.spec.ts e2e/shell.spec.ts e2e/map.spec.ts` |
 | **Depends** | P8b, P12, P17. Not at the same time as FA-M1, FA-X1 or FA-X2 |
 
@@ -1586,9 +1511,9 @@ For the frontend audit's batches, see 4.3.
 
 | | |
 |---|---|
-| **Goal** | **Old APIs.** Remove `connectSources`, `connect`, `disconnect`, `refreshSourceFdsn` and `setNtpServer` from `EngineClient`, its three implementations, the Tauri handlers and the bridge. Remove `EngineCommand::Connect` and `SourceConfig`; headless modes use `builtin_sources()`. **Frontend audit.** Remove the rest of FA-C1: `openResponsesDir`, `openFileWindow`, `openHistoryWindow`, `progressView`, `DrawReport`, the client part of H6, and the Rust commands of the methods P13 removed. **Legacy data.** The page deletes each legacy key once its section is imported (C7). Delete the leftovers: `<app_cache_dir>/seedlink_streams/`, `<app_cache_dir>/responses.db-wal` / `-shm` / `responses/` (D27), and, one release later, `*.migrated`. Optionally prune old `assets-<version>` directories. **Guard and docs.** Add the guard test. Update docs/DESIGN.md ("Frontend state", the "Auto monitor" contract) and docs/ARCHITECTURE.md. Delete `fe/state/legacy/` in the release after this one |
-| **Files** | `fe/engine/client.ts`, `fe/engine/bridge.ts`, `fe/engine/sources.ts`; `tauri/lib.rs`, `tauri/bridge.rs`; `eng/service.rs`, `eng/sources.rs`; `fe/state/legacy/index.ts`; `fe/state/storage.test.ts` (new); docs |
-| **Tests** | `fe/state/storage.test.ts`, modelled on `fe/engine/clock.test.ts`: every `localStorage` use must be on the allowlist (`qn.boot.v1`, plus `fe/state/legacy/` until it is deleted). The file-deletion steps are tested in a temp dir |
+| **Goal** | **Old APIs.** Remove `connectSources`, `connect`, `disconnect`, `refreshSourceFdsn` and `setNtpServer` from `EngineClient`, its three implementations, the Tauri handlers and the bridge. Remove `EngineCommand::Connect` and `SourceConfig`; headless modes use `builtin_sources()`. **Frontend audit.** Remove the rest of FA-C1: `openResponsesDir`, `openFileWindow`, `openHistoryWindow`, `progressView`, `DrawReport`, the client part of H6, and the Rust commands of the methods P13 removed. **Guard and docs.** Add the guard test. Update docs/DESIGN.md ("Frontend state", the "Auto monitor" contract) and docs/ARCHITECTURE.md |
+| **Files** | `fe/engine/client.ts`, `fe/engine/bridge.ts`, `fe/engine/sources.ts`; `tauri/lib.rs`, `tauri/bridge.rs`; `eng/service.rs`, `eng/sources.rs`; `fe/state/storage.test.ts` (new); docs |
+| **Tests** | `fe/state/storage.test.ts`, modelled on `fe/engine/clock.test.ts`: every `localStorage` use must be on the allowlist (`qn.boot.v1`) |
 | **Verify** | everything: `cargo fmt --check && cargo clippy --workspace --all-targets && cargo test --workspace`; bun all; `QN_BROWSER=webkit bunx playwright test` (full run, about a minute) |
 | **Depends** | all |
 

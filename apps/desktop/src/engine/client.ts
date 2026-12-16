@@ -730,14 +730,6 @@ export interface ConfigView {
   revision: number
   /** Per section; a mirror replaces only the sections that changed. */
   section_revisions: Partial<Record<SectionName, number>>
-  /** Not imported from localStorage yet. */
-  legacy_pending: SectionName[]
-  /**
-   * The store is a file on disk. False for an in-memory store (the check
-   * modes, or a `quakeneko.db` that failed to open): an import there is lost
-   * at exit, so the page keeps its old localStorage keys (docs/STATE.md C7).
-   */
-  store_durable: boolean
   /** Written by a newer build: shown with defaults, never written. */
   read_only_sections: SectionName[]
   general: GeneralSettings
@@ -789,11 +781,6 @@ export interface MonitorLimits {
  */
 export type ConfigCommand =
   | { type: "get"; include?: "workspace"[] }
-  /** The first import of each section wins (docs/STATE.md 3.4). */
-  | {
-      type: "import_legacy"
-      sections: { section: SectionName; data: Record<string, unknown> }[]
-    }
   /** Merged shallowly into the section, then validated. */
   | { type: "set"; section: SetSection; patch: Record<string, unknown> }
   /** A value sets an override, `null` clears it, a missing field keeps it. */
@@ -1030,22 +1017,6 @@ function withBuiltinSources(sources: readonly ConfigSource[]): ConfigSource[] {
   return out
 }
 
-/** Sections the page imports once from localStorage. */
-const LEGACY_SECTIONS: readonly SectionName[] = [
-  "general",
-  "time",
-  "sources",
-  "subscriptions",
-  "stations",
-  "monitor",
-  "locate",
-  "display",
-  "channel_prefs",
-  "map",
-  "keybindings",
-  "workspace",
-]
-
 const SET_SECTIONS: ReadonlySet<string> = new Set<SetSection>([
   "general",
   "time",
@@ -1059,7 +1030,7 @@ const SET_SECTIONS: ReadonlySet<string> = new Set<SetSection>([
 
 /**
  * The view of a new store: the data of `defaults-v1.json`
- * (`crates/qn-engine/tests/fixtures/settings`), nothing imported yet.
+ * (`crates/qn-engine/tests/fixtures/settings`).
  */
 export function defaultConfigView(): ConfigView {
   const sources = BUILTIN_SOURCES.map((source) => ({
@@ -1069,13 +1040,10 @@ export function defaultConfigView(): ConfigView {
   return {
     revision: 0,
     section_revisions: {},
-    legacy_pending: [...LEGACY_SECTIONS],
-    store_durable: false,
     read_only_sections: [],
     general: {
       locale: "zh-TW",
       timezone: "taipei",
-      // The look of builds before the settings store.
       theme: "dark",
       run_in_background: true,
       hardware_acceleration: true,
@@ -2219,6 +2187,16 @@ export class TauriEngine implements EngineClient {
   }
 }
 
+/** A store as an earlier session left it (`MockEngine.seedStore`). */
+export interface MockStoreSeed {
+  /** Applied in order, as another window would send them. */
+  config?: ConfigCommand[]
+  /** Saved as `monitor_configure` saves them. */
+  monitor?: MonitorSettings
+  /** Pinned as the live engine pins what is subscribed. */
+  pins?: string[]
+}
+
 /** Replays frames from memory. Tests and, later, Playwright use this. */
 export class MockEngine implements EngineClient {
   readonly viewports = new Map<string, ViewportSpec>()
@@ -2229,9 +2207,9 @@ export class MockEngine implements EngineClient {
   /** The monitor commands the page sent, in order. */
   readonly monitorCommands: MonitorCommand[] = []
   /**
-   * What the mock's own monitor startup ran, as the engine does once after
-   * the `monitor` section is imported (docs/STATE.md P11): configure with
-   * the stored settings, then start when `autostart` is set. Not in
+   * What the mock's own monitor startup ran, as the engine does once when
+   * it starts (`runStartupSteps`, docs/STATE.md P11): configure with the
+   * stored settings, then start when `autostart` is set. Not in
    * `monitorCommands`: the page sends none of it.
    */
   readonly monitorStartup: MonitorCommand[] = []
@@ -2275,14 +2253,8 @@ export class MockEngine implements EngineClient {
   private responseEpochs: ResponseEpochEntry[] = []
   private responsesRevision = 0
   private lastResponseImport: ResponseImportStats | null = null
-  /**
-   * The in-memory settings store behind `config()`. It reports itself as a
-   * file on disk, as the app's store is, unless `setStoreDurable(false)`.
-   */
-  private configView: ConfigView = {
-    ...defaultConfigView(),
-    store_durable: true,
-  }
+  /** The in-memory settings store behind `config()`. */
+  private configView: ConfigView = defaultConfigView()
   private configWorkspace: Record<string, unknown> = {}
   /** The `window` section, which no view carries. */
   private configWindow: Record<string, unknown> = { windows: {} }
@@ -2461,31 +2433,6 @@ export class MockEngine implements EngineClient {
         return Promise.resolve(view)
       case "source_refresh_fdsn":
         return Promise.resolve(view)
-      case "import_legacy": {
-        const imported: SectionName[] = []
-        let next = view
-        for (const { section, data } of cmd.sections) {
-          if (!next.legacy_pending.includes(section)) {
-            continue
-          }
-          if (section === "workspace") {
-            this.configWorkspace = { ...data }
-          } else if (section !== "window" && section !== "responses") {
-            next = withImported(next, section, data)
-          }
-          next = {
-            ...next,
-            legacy_pending: next.legacy_pending.filter((s) => s !== section),
-          }
-          imported.push(section)
-        }
-        if (imported.length === 0) {
-          return Promise.resolve(view)
-        }
-        const committed = this.commitConfig(next, imported)
-        this.runStartup(committed, imported)
-        return Promise.resolve(committed)
-      }
     }
   }
 
@@ -2900,15 +2847,18 @@ export class MockEngine implements EngineClient {
   }
 
   /**
-   * The engine's startup steps once `sections` are in the store: the source
-   * startup (docs/STATE.md P9), which records the sources as applied, and
-   * the monitor's (P11). Each runs once.
+   * The engine's startup steps, run from the store's values when it starts:
+   * the monitor's (docs/STATE.md P11) and the source startup (P9), which
+   * records the sources as applied. Each runs once; a manual window's
+   * engine runs neither.
    */
-  private runStartup(view: ConfigView, sections: readonly SectionName[]): void {
-    if (sections.includes("monitor") && !this.manual) {
-      this.runMonitorStartup(view.monitor)
+  runStartupSteps(): void {
+    if (this.manual) {
+      return
     }
-    if (sections.includes("sources") && this.appliedSignature === null) {
+    const view = this.configView
+    this.runMonitorStartup(view.monitor)
+    if (this.appliedSignature === null) {
       this.runSources(
         view.sources.filter((s) => s.enabled && s.auto_connect).map((s) => s.id)
       )
@@ -2931,8 +2881,32 @@ export class MockEngine implements EngineClient {
   }
 
   /**
+   * Writes the store as an earlier session left it, before any page uses
+   * this engine (the browser harness, for a test). Nothing of it is
+   * recorded as sent by the page; the startup steps run with
+   * `runStartupSteps`.
+   */
+  seedStore(seed: MockStoreSeed): void {
+    const manual = this.manual
+    this.manual = false
+    for (const cmd of seed.config ?? []) {
+      void this.config(cmd)
+    }
+    if (seed.monitor) {
+      void this.monitor({ type: "monitor_configure", ...seed.monitor })
+    }
+    if (seed.pins) {
+      void this.subscribeChannels(seed.pins)
+    }
+    this.manual = manual
+    this.configCommands.length = 0
+    this.monitorCommands.length = 0
+    this.subscribeCalls.length = 0
+  }
+
+  /**
    * Starts from a store another page left, as a new engine opens the
-   * app's store, and runs the startup steps of what it already holds.
+   * app's store. The startup steps run with `runStartupSteps`.
    */
   restoreStore(saved: {
     view: ConfigView
@@ -2940,22 +2914,6 @@ export class MockEngine implements EngineClient {
   }): void {
     this.configView = structuredClone(saved.view)
     this.configWorkspace = structuredClone(saved.workspace)
-    this.runStartup(
-      this.configView,
-      LEGACY_SECTIONS.filter(
-        (s) => !this.configView.legacy_pending.includes(s)
-      )
-    )
-  }
-
-  /**
-   * `false` stands in for an in-memory store (the check modes, or a
-   * `quakeneko.db` that failed to open): imports still work, and the page
-   * keeps its old localStorage keys (docs/STATE.md C7). Not a store change,
-   * so no notice.
-   */
-  setStoreDurable(durable: boolean): void {
-    this.configView = { ...this.configView, store_durable: durable }
   }
 
   /**

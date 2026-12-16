@@ -379,7 +379,7 @@ const AUTO: AutoEventItem = {
   picks: 9,
   stations: 6,
   place: null,
-  path: "/mock/QuakeNeko/events/auto/qn-a.json",
+  path: "/mock/QuakeNeko/events/auto/qn-a.xml",
 }
 
 // ------------------------------------------------------------------ waves
@@ -836,17 +836,6 @@ test("挑選 ▸ 顯示 目前事件 hides other events' and unassociated picks,
   expect(await settingsSent(page, "display")).toEqual([
     { pick_display: "current" },
   ])
-  // The page no longer keeps it in its own storage.
-  expect(
-    await page.evaluate(
-      () =>
-        (
-          JSON.parse(localStorage.getItem("qn.workspace.v2") ?? "{}") as {
-            prefs?: { pickDisplay?: string }
-          }
-        ).prefs?.pickDisplay
-    )
-  ).toBeUndefined()
 
   // A reload starts a fresh mock engine. The app's store outlives the
   // window: the new page draws what the store holds.

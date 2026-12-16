@@ -295,7 +295,7 @@ mod tests {
     use qn_core::Nslc;
     use qn_engine::config::ViewPart;
     use qn_engine::{
-        ClockSpec, ConfigCommand, ConfigStore, DataSourceConfig, LegacySection, LinkPhase,
+        ClockSpec, ConfigCommand, ConfigStore, ConfigView, DataSourceConfig, LinkPhase,
         MonitorSettings, Store,
     };
     use serde_json::{Value, json};
@@ -639,25 +639,31 @@ mod tests {
         config_until(&rx, view.revision);
         assert_eq!(ntp_json(&manual)["server"], json!(second.addr));
 
-        // The page's one-time import of `ntp.server` (the first launch after
-        // an upgrade) points the clock at the saved host too (D15).
-        let view = run(
+        // `set{time}` from the main window points the clock at the host
+        // too (D15).
+        run(
             &hub.live,
             "main",
-            ConfigCommand::ImportLegacy {
-                sections: vec![LegacySection {
-                    section: "time".into(),
-                    data: json!({"ntp_server": first.addr}),
-                }],
-            },
+            set("time", json!({"ntp_server": first.addr})),
         )
-        .expect("import");
-        assert!(!view.legacy_pending.contains(&"time".to_owned()));
-        wait_for("the clock to follow the imported host", || {
+        .expect("set time from main");
+        wait_for("the clock to follow the new host", || {
             ntp_json(&hub.live)["server"] == json!(first.addr)
         });
         assert_eq!(ntp_json(&manual)["server"], json!(first.addr));
         hub.shutdown_all();
+    }
+
+    /// Stores `sources` in this order from the main window, each replacing
+    /// the configured source of its id in place or added last.
+    fn store_sources(live: &Shell, sources: Vec<Value>) -> ConfigView {
+        let mut view = None;
+        for source in sources {
+            view = Some(
+                run(live, "main", ConfigCommand::SourceUpsert { source }).expect("source_upsert"),
+            );
+        }
+        view.expect("at least one source")
     }
 
     fn set(section: &str, patch: Value) -> ConfigCommand {
@@ -1022,17 +1028,7 @@ mod tests {
             ),
         ];
         sources.push(local("p1", "P1 local", true, "TW.P1T..HHZ"));
-        let view = run(
-            &hub.live,
-            "main",
-            ConfigCommand::ImportLegacy {
-                sections: vec![LegacySection {
-                    section: "sources".into(),
-                    data: json!({ "sources": sources }),
-                }],
-            },
-        )
-        .expect("import");
+        let view = store_sources(&hub.live, sources);
         for s in &view.sources {
             assert!(
                 !s.enabled || s.endpoint.starts_with("127.0.0.1:"),
@@ -1194,17 +1190,7 @@ mod tests {
                 "endpoint": fdsn,
             }),
         ];
-        let view = run(
-            &hub.live,
-            "main",
-            ConfigCommand::ImportLegacy {
-                sections: vec![LegacySection {
-                    section: "sources".into(),
-                    data: json!({ "sources": sources }),
-                }],
-            },
-        )
-        .expect("import");
+        let view = store_sources(&hub.live, sources);
         assert_eq!(
             qn_engine::sources::fdsn_endpoints_in_priority(&view.sources),
             std::slice::from_ref(&fdsn),

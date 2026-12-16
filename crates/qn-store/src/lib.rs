@@ -14,9 +14,6 @@
 //!   [`SectionCodec`] is the per-section import/export interface;
 //!   [`JsonSection`] implements it for a [`JsonDocument`] type, and
 //!   [`merge_by_key`] / [`merge_maps`] implement keyed merges.
-//! - **Old files.** [`Store::write_attached`] runs one write with an old
-//!   SQLite file attached, and [`WriteTx::mark_migrated`] records the
-//!   one-time migration in `meta.migrated.<file>` (docs/STATE.md 3.4).
 //! - **Before launch.** [`peek`] reads one section without opening a store.
 //! - **Archives.** [`export`], [`read_archive`], [`preview`] and [`apply`]
 //!   implement the settings file of docs/SETTINGS_FORMAT.md over any set of
@@ -46,7 +43,7 @@ pub use section::{
     field_diff, merge_by_key, merge_maps,
 };
 pub use store::{
-    BUSY_TIMEOUT, ChangeOrigin, DEFAULT_READERS, DEFAULT_WATCH_INTERVAL, MIGRATED_PREFIX,
-    NewerDatabase, OpenReport, Store, StoreChange, StoreOptions, StoredSection, WriteTx,
-    migrated_key, peek, read_meta, read_revision, read_section,
+    BUSY_TIMEOUT, ChangeOrigin, DEFAULT_READERS, DEFAULT_WATCH_INTERVAL, NewerDatabase, OpenReport,
+    Store, StoreChange, StoreOptions, StoredSection, WriteTx, peek, read_meta, read_revision,
+    read_section,
 };

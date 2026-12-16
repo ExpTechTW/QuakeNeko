@@ -19,16 +19,6 @@ test("live EarthScope rows draw trace ink", async ({ page }) => {
     throw new Error("QN_REAL is not set")
   }
   await blockExternal(page)
-  // The helicorder draws with WebGL too. With the top pane folded only the
-  // wave rows own the readback context this test reads.
-  await page.addInitScript(() => {
-    localStorage.setItem(
-      "qn.workspace.v2",
-      JSON.stringify({
-        top: { tab: "helicorder", collapsed: true, fraction: 0.4 },
-      })
-    )
-  })
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto(
     `/harness.html?bridge=${encodeURIComponent(bridge)}&locale=en&theme=dark&readback=1`

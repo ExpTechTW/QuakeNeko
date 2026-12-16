@@ -26,7 +26,7 @@ use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
 use qn_pipeline::realtime::{
     AutoEvent, ChangeKind, EventChange, EventStatus, Monitor, MonitorConfig, StepReport,
-    auto_event_json, parse_auto_event_json,
+    auto_event_xml, parse_auto_event_xml,
 };
 use qn_pipeline::resp::{RespSet, attach_responses};
 use qn_pipeline::stations::StationIndex;
@@ -336,9 +336,9 @@ fn gdms_m5_replay_matches_the_batch_pipeline() {
 
     // Persistence: every change's file reads back identical.
     for (_, c) in &changes {
-        let text = auto_event_json(&c.event).unwrap();
-        let back = parse_auto_event_json(&text).unwrap();
-        assert_eq!(auto_event_json(&back).unwrap(), text);
+        let text = auto_event_xml(&c.event);
+        let back = parse_auto_event_xml(&text).unwrap();
+        assert_eq!(auto_event_xml(&back), text);
         assert_eq!(
             (back.id.as_str(), back.status),
             (c.event.id.as_str(), c.event.status)
@@ -352,7 +352,7 @@ fn gdms_m5_replay_matches_the_batch_pipeline() {
         .find(|(_, c)| c.event.status == EventStatus::Open)
         .map(|(t, c)| (*t, c.event.clone()))
         .unwrap();
-    let reread = parse_auto_event_json(&auto_event_json(&last_open).unwrap()).unwrap();
+    let reread = parse_auto_event_xml(&auto_event_xml(&last_open)).unwrap();
     let mut again = Monitor::new(cfg.clone()).unwrap();
     assert!(again.restore(vec![reread.clone()], open_at).is_empty());
     assert_eq!(again.events()[0].status, EventStatus::Open);

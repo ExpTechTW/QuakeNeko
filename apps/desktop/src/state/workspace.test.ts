@@ -17,29 +17,8 @@ import {
   WorkspaceStore,
   type WorkspaceState,
 } from "./workspace.ts"
-import {
-  LEGACY_PREF_KEYS,
-  readLegacyPrefs,
-  readLegacyWorkspace,
-  WORKSPACE_STORAGE_KEY as STORAGE_KEY,
-} from "./legacy/storage.ts"
 
 const NOW = 1_800_000_000
-
-function memoryStorage(initial: Record<string, string> = {}) {
-  const data = new Map(Object.entries(initial))
-  return {
-    data,
-    writes: 0,
-    getItem(key: string) {
-      return data.get(key) ?? null
-    },
-    setItem(key: string, value: string) {
-      this.writes += 1
-      data.set(key, value)
-    },
-  }
-}
 
 function withRows(...nslcs: string[]): WorkspaceState {
   return {
@@ -650,7 +629,7 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
     expect(Object.keys(layout)).not.toContain("top")
   })
 
-  it("migrates legacy left.tab values and keeps per-row views", () => {
+  it("an unknown left.tab falls back, and per-row views are kept", () => {
     const layout = readLayout({
       left: { tab: "events", collapsed: false },
       eventPanel: { tab: "bogus", collapsed: false },
@@ -725,99 +704,5 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
     store.actions.setArmed("P")
     expect(calls).toBe(1)
     expect(store.getState().armed).toBe("P")
-  })
-})
-
-/** A `qn.workspace.v2` written before P12, with every `prefs` field. */
-const OLD_PAYLOAD = {
-  rows: [
-    { nslc: "TW.NACB..BHZ", kind: "spectrogram" },
-    { nslc: "TW.SSLB..BHZ", kind: "wave" },
-  ],
-  liveSpan: 300,
-  filter: { kind: "bandpass", low_hz: 1, high_hz: 10 },
-  lastFilter: { kind: "highpass", low_hz: 2 },
-  top: { tab: "map", collapsed: false, fraction: 0.5 },
-  left: { tab: "channels", collapsed: true },
-  eventPanel: {
-    tab: "event",
-    collapsed: false,
-    open: { events: true, picks: false, locate: true, magnitude: true },
-  },
-  heli: {
-    nslc: "TW.NACB..BHZ",
-    follow: false,
-    line_s: 600,
-    span_h: 6,
-    filter: { kind: "none" },
-    kind: "spectrogram",
-  },
-  map: {
-    base: "terrain",
-    showCatalog: true,
-    showLabels: false,
-    showCircles: true,
-  },
-  prefs: {
-    method: "sta_lta",
-    model: "tw_ps_h14",
-    stationTerms: false,
-    pickDisplay: "current",
-    spectroPalette: "viridis",
-    spectroDb: { mode: "manual", min: -20, max: 80 },
-    channelSpectroDb: { "TW.NACB..BHZ": { mode: "manual", min: -10, max: 60 } },
-    spectroWindowS: 2,
-    channelSpectroWindowS: { "TW.NACB..BHZ": 10 },
-    rowHeightPx: 120,
-    startupSpanS: 1800,
-    runInBackground: false,
-    hardwareAcceleration: false,
-  },
-  autoSeen: { "auto-1": 2 },
-}
-
-describe("an old qn.workspace.v2 payload", () => {
-  it("its layout reads field by field; top, map and prefs are not part of it", () => {
-    const layout = readLayout(OLD_PAYLOAD)
-    expect(layout).toEqual({
-      rows: OLD_PAYLOAD.rows,
-      liveSpan: 300,
-      filter: OLD_PAYLOAD.filter,
-      lastFilter: OLD_PAYLOAD.lastFilter,
-      left: OLD_PAYLOAD.left,
-      eventPanel: OLD_PAYLOAD.eventPanel,
-      heli: OLD_PAYLOAD.heli,
-      autoSeen: OLD_PAYLOAD.autoSeen,
-    })
-  })
-
-  it("the legacy readers find it as it was stored (decision C7)", () => {
-    const storage = memoryStorage({
-      [STORAGE_KEY]: JSON.stringify(OLD_PAYLOAD),
-    })
-    expect(readLegacyWorkspace(storage)).toEqual(OLD_PAYLOAD)
-    const moved = Object.fromEntries(
-      LEGACY_PREF_KEYS.map((key) => [key, OLD_PAYLOAD.prefs[key]])
-    )
-    expect(readLegacyPrefs(storage)).toEqual(moved)
-    expect(storage.writes).toBe(0)
-    // Nothing stored, or storage that throws, has no legacy prefs.
-    const throwing = {
-      getItem(): string | null {
-        throw new Error("blocked")
-      },
-      setItem() {
-        throw new Error("blocked")
-      },
-    }
-    expect(readLegacyWorkspace(throwing)).toBeNull()
-    expect(readLegacyPrefs(memoryStorage())).toEqual({})
-    expect(readLegacyPrefs(null)).toEqual({})
-    expect(readLegacyPrefs(memoryStorage({ [STORAGE_KEY]: "{oops" }))).toEqual(
-      {}
-    )
-    expect(
-      readLegacyWorkspace(memoryStorage({ [STORAGE_KEY]: "[1]" }))
-    ).toBeNull()
   })
 })

@@ -1,9 +1,9 @@
 # Source list fixtures
 
-`qn.sources.v1.json` is a realistic value of the desktop frontend's
-`qn.sources.v1` localStorage key: the compact `JSON.stringify` text that
-`writeSources` (`apps/desktop/src/engine/sources.ts`) stores, on one line with
-no trailing newline.
+`source-list.json` is a realistic configured source list: a compact JSON
+array of the shape of the `sources` section's `sources` field
+(docs/SETTINGS_FORMAT.md 4.3), on one line with no trailing newline and
+without the Rust-only `streams`.
 
 It was written by hand to match what one Settings → Sources session leaves
 behind. It was not copied from anyone's machine. The session:
@@ -24,12 +24,12 @@ The ExpTech entries are configuration data only. No test connects to them, or
 to any other host in this file.
 
 Read by the unit tests in `crates/qn-engine/src/sources.rs`
-(`golden_local_storage_value_*`). The tests check three things:
+(`golden_source_list_*`). The tests check three things:
 
 - the value deserialises into `DataSourceConfig`;
 - it round-trips without losing `auto_connect`. Every stored field comes back
   equal, plus the Rust-only `streams`;
-- it is already normalised: `sources_from_json` returns it unchanged.
+- it is already normalised: `normalize_sources` returns it unchanged.
 
 If the stored format changes, update this file by hand to keep it a value that
-the frontend could have written.
+the app could have written.

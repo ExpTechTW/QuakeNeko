@@ -81,14 +81,10 @@ export function useChannelPrefs(
 
 /**
  * The startup span the main window opens on, once the engine's view holds
- * the `display` section: null before the first view and while the section
- * still waits for its legacy import.
+ * the `display` section: null before the first view.
  */
 export function startupSpanOf(state: ConfigState): number | null {
-  if (!state.ready || state.view.legacy_pending.includes("display")) {
-    return null
-  }
-  return state.view.display.startup_span_s
+  return state.ready ? state.view.display.startup_span_s : null
 }
 
 function sameDb(a: SpectroDbRange, b: SpectroDbRange): boolean {

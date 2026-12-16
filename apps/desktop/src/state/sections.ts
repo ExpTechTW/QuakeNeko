@@ -36,14 +36,14 @@ export interface GeneralPrefs {
   hardwareAcceleration: boolean
 }
 
-/** `locate` in camelCase, as the page kept it in `Prefs` before P12. */
+/** `locate` in the page's camelCase. */
 export interface LocatePrefs {
   method: string
   model: string
   stationTerms: boolean
 }
 
-/** `display` in camelCase, as the page kept it in `Prefs` before P12. */
+/** `display` in the page's camelCase. */
 export interface DisplayPrefs {
   pickDisplay: PickDisplay
   /** `null` fits the rows to the view. */
@@ -54,7 +54,7 @@ export interface DisplayPrefs {
   spectroWindowS: number
 }
 
-/** `channel_prefs` as two maps keyed by NSLC, as `Prefs` kept them before P12. */
+/** `channel_prefs` as two maps keyed by the page's NSLC keys. */
 export interface ChannelPrefsPrefs {
   channelSpectroDb: Record<string, SpectroDbRange>
   channelSpectroWindowS: Record<string, number>

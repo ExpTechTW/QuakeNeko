@@ -1,6 +1,6 @@
 //! The settings sections and `ConfigStore` (docs/SETTINGS_FORMAT.md section 4,
 //! docs/STATE.md P6): the rules of every section, normalisation, the keyed
-//! merges, built-ins, history pruning, `needs_apply`, legacy import, `set`,
+//! merges, built-ins, history pruning, `needs_apply`, `set`,
 //! the fixtures and the archive round trip with the real codecs. Everything
 //! runs on in-memory stores; nothing touches the network.
 
@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 
 use qn_engine::MonitorSettings;
 use qn_engine::config::{
-    self, ConfigCommand, ConfigError, ConfigStore, ConfigView, LegacySection,
-    MONITOR_MAGNITUDE_RANGE, MONITOR_STEP_RANGE, MONITOR_WINDOW_RANGE, SpectroDb, SpectroDbMode,
-    Theme, codecs, default_sections, legacy, redacted_source_ids,
+    self, ConfigCommand, ConfigError, ConfigStore, ConfigView, MONITOR_MAGNITUDE_RANGE,
+    MONITOR_STEP_RANGE, MONITOR_WINDOW_RANGE, SpectroDb, SpectroDbMode, Theme, codecs,
+    default_sections, redacted_source_ids,
 };
 use qn_engine::sources::{active_signature, builtin_sources};
 use qn_store::{
@@ -27,10 +27,6 @@ fn fixture(path: &str) -> Vec<u8> {
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
-}
-
-fn legacy_storage(name: &str) -> BTreeMap<String, String> {
-    serde_json::from_slice(&fixture(&format!("legacy/{name}"))).expect("key → string map")
 }
 
 fn store() -> ConfigStore {
@@ -180,7 +176,6 @@ fn defaults_fixture_equals_the_default_impls() {
         &ours["display"],
         "view.display",
     );
-    assert_eq!(view.legacy_pending, config::LEGACY_SECTIONS.to_vec());
     assert!(view.read_only_sections.is_empty() && !view.needs_apply);
     assert_eq!(view.builtin_ids, ["earthscope-tw", "exptech-studio"]);
     assert!(view.workspace.is_none());
@@ -191,27 +186,6 @@ fn defaults_fixture_equals_the_default_impls() {
         .map(|c| c.name())
         .collect();
     assert_eq!(not_default, ["window"]);
-}
-
-/// An import into an in-memory store is lost at exit, so the page deletes
-/// its old keys only when the view says the store is a file (docs/STATE.md
-/// C7).
-#[test]
-fn the_view_says_whether_the_store_is_on_disk() {
-    let memory = store().view().expect("view");
-    assert!(!memory.store_durable);
-    let json = serde_json::to_value(&memory).expect("json");
-    assert_eq!(json["store_durable"], json!(false));
-
-    let dir = std::env::temp_dir().join(format!("qn-engine-config-durable-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let disk = ConfigStore::new(Store::open(dir.join("quakeneko.db")).expect("open"));
-    let view = disk.view().expect("view");
-    assert!(view.store_durable);
-    assert_eq!(view.legacy_pending, config::LEGACY_SECTIONS.to_vec());
-    drop(disk);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -776,347 +750,6 @@ fn needs_apply_flips_on_an_edit_and_clears_after_record_applied() {
     assert!(view.needs_apply);
 }
 
-// ---------------------------------------------------------------- legacy
-
-fn legacy(section: &str, data: Value) -> LegacySection {
-    LegacySection {
-        section: section.into(),
-        data,
-    }
-}
-
-#[test]
-fn the_first_import_legacy_of_a_section_wins() {
-    let cs = store();
-    let report = cs
-        .import_legacy(vec![
-            legacy("general", json!({ "theme": "light" })),
-            legacy("general", json!({ "theme": "system" })),
-            legacy("monitor", json!({ "step_s": 0 })),
-            legacy("window", json!({ "windows": {} })),
-        ])
-        .expect("import");
-    assert_eq!(report.imported, ["general"]);
-    assert!(report.ignored.is_empty());
-    let codes: Vec<(ProblemCode, Option<&str>)> = report
-        .problems
-        .iter()
-        .map(|p| (p.code, p.section.as_deref()))
-        .collect();
-    assert_eq!(
-        codes,
-        [
-            (ProblemCode::UnknownSection, Some("window")),
-            (ProblemCode::InvalidValue, Some("monitor")),
-        ]
-    );
-    assert_eq!(report.view.general.theme, Theme::Light);
-    assert!(!report.view.legacy_pending.contains(&"general".to_owned()));
-    assert!(
-        report.view.legacy_pending.contains(&"monitor".to_owned()),
-        "a refused section stays pending"
-    );
-
-    // Later imports of an imported section are ignored, from any window.
-    let report = cs
-        .apply(ConfigCommand::ImportLegacy {
-            sections: vec![
-                legacy("general", json!({ "theme": "system" })),
-                legacy("monitor", json!({ "step_s": 45 })),
-            ],
-        })
-        .expect("second import");
-    assert_eq!(report.general.theme, Theme::Light);
-    assert!((report.monitor.step_s - 45.0).abs() < 1e-12);
-    let again = cs
-        .import_legacy(vec![legacy("monitor", json!({ "step_s": 60 }))])
-        .expect("third");
-    assert_eq!(again.ignored, ["monitor"]);
-    assert!((again.view.monitor.step_s - 45.0).abs() < 1e-12);
-}
-
-#[test]
-fn every_legacy_key_is_in_the_all_keys_fixture() {
-    let storage = legacy_storage("all-keys.json");
-    let keys: Vec<&str> = storage.keys().map(String::as_str).collect();
-    let mut want = legacy::KEYS.to_vec();
-    want.sort_unstable();
-    assert_eq!(keys, want);
-    for k in [
-        "qn.monitor.v1",
-        "qn.monitor.v2",
-        "qn.monitor.v3",
-        "qn.monitor.v4",
-    ] {
-        assert!(storage.contains_key(k), "{k}");
-    }
-}
-
-fn import_fixture(name: &str) -> (ConfigStore, config::LegacyReport) {
-    let cs = store();
-    let sections = legacy::sections_from_local_storage(&legacy_storage(name));
-    let names: Vec<&str> = sections.iter().map(|s| s.section.as_str()).collect();
-    assert_eq!(
-        names,
-        config::LEGACY_SECTIONS,
-        "{name}: every legacy section"
-    );
-    let report = cs.import_legacy(sections).expect("import");
-    assert_eq!(report.imported, config::LEGACY_SECTIONS, "{name}");
-    assert!(report.view.legacy_pending.is_empty(), "{name}");
-    (cs, report)
-}
-
-#[test]
-fn the_all_keys_fixture_imports_into_every_section() {
-    let (cs, report) = import_fixture("all-keys.json");
-    // The one history key whose source was removed earlier is dropped.
-    let warnings: Vec<(ProblemCode, Option<&str>)> = report
-        .problems
-        .iter()
-        .map(|p| (p.code, p.section.as_deref()))
-        .collect();
-    assert_eq!(
-        warnings,
-        [(ProblemCode::DroppedReference, Some("stations"))]
-    );
-    assert!(report.problems[0].message.contains("src-removed-4-fdsn"));
-
-    let v = cs.view_with(true).expect("view");
-    assert_same(
-        &serde_json::to_value(&v.general).expect("json"),
-        &json!({ "locale": "ja", "timezone": "utc", "theme": "light", "run_in_background": false, "hardware_acceleration": true }),
-        "general",
-    );
-    assert_eq!(v.time.ntp_server.as_deref(), Some("time.google.com"));
-    // `qn.sources.v1` is the P2 golden value: already normalised.
-    let golden = qn_engine::sources::sources_from_json(Some(
-        legacy_storage("all-keys.json")["qn.sources.v1"].as_str(),
-    ));
-    assert_eq!(v.sources, golden);
-    assert_eq!(v.sources.len(), 5);
-    assert_eq!(
-        v.subscriptions.pinned,
-        [
-            "IU.TATO.00.BH1",
-            "IU.TATO.00.BH2",
-            "IU.TATO.00.BHZ",
-            "JP.YOJ.--.BHE",
-            "JP.YOJ.--.BHN",
-            "JP.YOJ.--.BHZ"
-        ]
-    );
-    assert!(v.subscriptions.unpinned.is_empty());
-    assert_eq!(
-        v.stations.history_selection,
-        [
-            "earthscope-tw-fdsn|TW.NACB",
-            "earthscope-tw-fdsn|TW.SSLB",
-            "src-geofon-gfz-2kq-1-fdsn|GE.APE",
-            "src-geonet-nz-fdsn-5yd-2|NZ.WEL"
-        ]
-    );
-    assert_eq!(enum_text(&v.stations.picker_mode), "list");
-    // v4 wins over the older keys left behind.
-    assert_eq!(
-        v.monitor,
-        MonitorSettings {
-            step_s: 30.0,
-            window_s: 600.0,
-            notify_magnitude: 3.5,
-            sound: true,
-            popup: false,
-            autostart: true,
-            exclude: vec!["TW.ELD".into(), "TW.WFSB".into()],
-        }
-    );
-    assert_same(
-        &serde_json::to_value(&v.locate).expect("json"),
-        &json!({ "method": "phasenet", "model": "tw_ps_h14", "station_terms": true }),
-        "locate",
-    );
-    assert_same(
-        &serde_json::to_value(&v.display).expect("json"),
-        &json!({ "pick_display": "current", "row_height_px": 120, "startup_span_s": 900,
-                 "spectro_palette": "viridis", "spectro_db": { "mode": "manual", "min": -20, "max": 80 },
-                 "spectro_window_s": 2 }),
-        "display",
-    );
-    assert_same(
-        &serde_json::to_value(&v.channel_prefs).expect("json"),
-        &json!({ "TW.NACB.--.BHZ": { "spectro_window_s": 10 },
-                 "TW.SSLB.--.BHZ": { "spectro_db": { "mode": "manual", "min": -10, "max": 60 }, "spectro_window_s": 4 } }),
-        "channel_prefs",
-    );
-    assert_same(
-        &serde_json::to_value(&v.map).expect("json"),
-        &json!({ "base": "terrain", "show_catalog": true, "show_labels": false, "show_circles": true }),
-        "map",
-    );
-    assert_eq!(
-        serde_json::to_value(&v.keybindings).expect("json"),
-        json!({ "overrides": {
-            "global.save": { "key": "s", "mod": true, "shift": true },
-            "wave.pick_p": { "key": "q" },
-            "wave.zoom_in": { "key": "=", "mod": true },
-        } })
-    );
-    let ws = v.workspace.expect("workspace");
-    let mut keys: Vec<&str> = ws
-        .as_object()
-        .expect("object")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(
-        keys,
-        [
-            "auto_seen",
-            "event_panel",
-            "filter",
-            "heli",
-            "last_filter",
-            "left",
-            "live_span_s",
-            "rows"
-        ],
-        "the layout slices in snake_case, without `top`"
-    );
-    assert_eq!(ws["live_span_s"], 900);
-    assert_eq!(ws["rows"].as_array().map(Vec::len), Some(5));
-    assert_eq!(ws["auto_seen"]["20261214031207.42"], 3);
-}
-
-fn monitor_of(name: &str) -> MonitorSettings {
-    import_fixture(name).1.view.monitor
-}
-
-#[test]
-fn older_monitor_keys_move_old_defaults_to_new_ones() {
-    // v3 wins over v2 and v1; it had no `popup`.
-    assert_eq!(
-        monitor_of("monitor-v3.json"),
-        MonitorSettings {
-            step_s: 20.0,
-            window_s: 600.0,
-            notify_magnitude: 3.0,
-            sound: true,
-            popup: true,
-            autostart: true,
-            exclude: vec!["TW.ELD".into()],
-        }
-    );
-    // v2: step 15 → 30, its default window 3600 → 300, autostart on.
-    assert_eq!(
-        monitor_of("monitor-v2.json"),
-        MonitorSettings {
-            step_s: 30.0,
-            window_s: 300.0,
-            notify_magnitude: 4.0,
-            sound: false,
-            popup: true,
-            autostart: true,
-            exclude: Vec::new(),
-        }
-    );
-    // v1: step 15 → 30, window 240 → 300, autostart on.
-    assert_eq!(
-        monitor_of("monitor-v1.json"),
-        MonitorSettings {
-            step_s: 30.0,
-            window_s: 300.0,
-            notify_magnitude: 4.0,
-            sound: true,
-            popup: true,
-            autostart: true,
-            exclude: Vec::new(),
-        }
-    );
-    // The 3600 s rule is v2's only; v4 is read as it is.
-    let one = |k: &str, v: &str| BTreeMap::from([(k.to_owned(), v.to_owned())]);
-    let m = legacy::monitor(&one("qn.monitor.v1", r#"{"step_s":20,"window_s":3600}"#)).0;
-    assert_eq!((m.step_s, m.window_s), (20.0, 3600.0));
-    let m = legacy::monitor(&one(
-        "qn.monitor.v4",
-        r#"{"step_s":15,"window_s":240,"autostart":false}"#,
-    ))
-    .0;
-    assert_eq!((m.step_s, m.window_s, m.autostart), (15.0, 240.0, false));
-    // The window must hold two cycles; otherwise it falls back.
-    let m = legacy::monitor(&one("qn.monitor.v4", r#"{"step_s":120,"window_s":200}"#)).0;
-    assert_eq!((m.step_s, m.window_s), (120.0, 300.0));
-    let m = legacy::monitor(&one("qn.monitor.v4", r#"{"step_s":200,"window_s":"x"}"#)).0;
-    assert_eq!(m.window_s, 400.0);
-    let m = legacy::monitor(&one("qn.monitor.v4", r#"{"notify_magnitude":3.14}"#)).0;
-    assert!((m.notify_magnitude - 3.1).abs() < 1e-12);
-}
-
-#[test]
-fn broken_legacy_values_fall_back_field_by_field() {
-    let (cs, report) = import_fixture("invalid-values.json");
-    assert!(report.problems.is_empty(), "{:?}", report.problems);
-    let v = cs.view_with(true).expect("view");
-    let d = default_sections();
-    let json_of = |x: &dyn erased::Json| x.json();
-    assert_same(&json_of(&v.general), &d["general"], "general");
-    assert_same(&json_of(&v.time), &d["time"], "time");
-    assert_eq!(v.sources, builtin_sources());
-    assert_same(
-        &json_of(&v.subscriptions),
-        &d["subscriptions"],
-        "subscriptions",
-    );
-    assert_eq!(v.stations.history_selection, ["earthscope-tw-fdsn|TW.NACB"]);
-    assert_eq!(enum_text(&v.stations.picker_mode), "map");
-    assert_eq!(v.monitor, MonitorSettings::default());
-    assert_same(&json_of(&v.locate), &d["locate"], "locate");
-    // Clamped like the page does, then to the engine's one-day limit; a
-    // broken dB range keeps its mode and takes the default bounds.
-    assert_same(
-        &json_of(&v.display),
-        &json!({ "pick_display": "all", "row_height_px": 360, "startup_span_s": 86400,
-                 "spectro_palette": "inferno", "spectro_db": { "mode": "manual", "min": 0, "max": 100 },
-                 "spectro_window_s": 5 }),
-        "display",
-    );
-    assert!(v.channel_prefs.is_empty());
-    assert_same(&json_of(&v.map), &d["map"], "map");
-    assert!(v.keybindings.overrides.is_empty());
-    // App-validated: copied for the app to repair.
-    assert_eq!(v.workspace, Some(json!({ "rows": "none" })));
-}
-
-#[test]
-fn an_empty_local_storage_imports_the_defaults() {
-    let (cs, _) = import_fixture("empty.json");
-    let fresh = store().view_with(true).expect("fresh");
-    let mut v = cs.view_with(true).expect("view");
-    v.revision = fresh.revision;
-    v.section_revisions = fresh.section_revisions.clone();
-    v.legacy_pending = fresh.legacy_pending.clone();
-    assert_eq!(v, fresh);
-}
-
-/// `serde_json::to_value` for the view's typed parts.
-mod erased {
-    pub trait Json {
-        fn json(&self) -> serde_json::Value;
-    }
-    impl<T: serde::Serialize> Json for T {
-        fn json(&self) -> serde_json::Value {
-            serde_json::to_value(self).expect("json")
-        }
-    }
-}
-
-fn enum_text<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_value(v)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
 // ------------------------------------------------------------------- set
 
 #[test]
@@ -1266,7 +899,6 @@ fn commands_read_the_documented_json() {
     for text in [
         r#"{"type":"get"}"#,
         r#"{"type":"get","include":["workspace"]}"#,
-        r#"{"type":"import_legacy","sections":[{"section":"time","data":{"ntp_server":null}}]}"#,
         r#"{"type":"set","section":"general","patch":{"theme":"dark"}}"#,
         r#"{"type":"channel_prefs_set","nslc":"TW.NACB..BHZ","spectro_window_s":2}"#,
         r#"{"type":"source_upsert","source":{"id":"a","name":"A","endpoint":"a:1"}}"#,
@@ -1576,96 +1208,4 @@ fn general_reads_the_stored_section() {
     let g = cs.general().expect("general");
     assert!(!g.run_in_background && !g.hardware_acceleration);
     assert_eq!(cs.view().expect("view").general, g);
-}
-
-/// The one-time import of an old shell file writes the section and
-/// `meta.migrated.<file>` in one write, once; a refused value writes
-/// neither, so the next start tries again.
-#[test]
-fn import_file_writes_the_section_and_the_marker_once() {
-    let cs = store();
-    let changes = cs.subscribe();
-    let imported = cs
-        .import_file::<config::GeneralSettings>(
-            "app-prefs.json",
-            "hardware_acceleration=false",
-            |g| {
-                g.hardware_acceleration = false;
-            },
-        )
-        .expect("import");
-    assert!(imported);
-    let change = changes.try_recv().expect("one write");
-    assert_eq!(change.sections, ["general"]);
-    assert!(changes.try_recv().is_err());
-    assert!(!cs.general().expect("general").hardware_acceleration);
-    assert_eq!(
-        cs.store()
-            .migrated("app-prefs.json")
-            .expect("meta")
-            .as_deref(),
-        Some("hardware_acceleration=false")
-    );
-
-    // A second import changes nothing and writes nothing.
-    let revision = cs.view().expect("view").revision;
-    let again = cs
-        .import_file::<config::GeneralSettings>("app-prefs.json", "again", |g| {
-            g.hardware_acceleration = true;
-        })
-        .expect("import");
-    assert!(!again);
-    assert!(!cs.general().expect("general").hardware_acceleration);
-    assert_eq!(cs.view().expect("view").revision, revision);
-
-    // A section from a newer build refuses the import: nothing is written,
-    // the marker included.
-    cs.store()
-        .write(|tx| tx.put_section("window", 99, &json!({ "windows": {} })))
-        .expect("newer window");
-    let refused = cs.import_file::<config::WindowSettings>("window-state.json", "1 window", |w| {
-        w.windows
-            .insert("main".into(), bounds(0, 0, 800, 600, false));
-    });
-    assert!(refused.is_err());
-    assert_eq!(
-        cs.store().migrated("window-state.json").expect("meta"),
-        None
-    );
-}
-
-/// Since P17 the shell writes `general.hardware_acceleration` before the
-/// page imports `general` (the old `app-prefs.json`, the Settings toggle):
-/// that stored value wins over the page's `localStorage` copy, and every
-/// other field comes from the page (docs/STATE.md 3.4).
-#[test]
-fn legacy_general_keeps_the_hardware_acceleration_the_shell_stored() {
-    let cs = store();
-    cs.import_file::<config::GeneralSettings>("app-prefs.json", "off", |g| {
-        g.hardware_acceleration = false;
-    })
-    .expect("import");
-    let report = cs
-        .import_legacy(vec![LegacySection {
-            section: "general".into(),
-            data: json!({ "locale": "ja", "theme": "light", "run_in_background": false,
-                          "hardware_acceleration": true }),
-        }])
-        .expect("legacy");
-    assert_eq!(report.imported, ["general"]);
-    let g = cs.general().expect("general");
-    assert!(!g.hardware_acceleration, "the shell's value is kept");
-    assert!(!g.run_in_background, "the page's value");
-    assert_eq!(enum_text(&g.locale), "ja");
-    assert_eq!(g.theme, Theme::Light);
-
-    // With nothing stored before, the page's value is taken.
-    let fresh = store();
-    fresh
-        .import_legacy(vec![LegacySection {
-            section: "general".into(),
-            data: json!({ "hardware_acceleration": false }),
-        }])
-        .expect("legacy");
-    assert!(!fresh.general().expect("general").hardware_acceleration);
 }

@@ -11,6 +11,9 @@ store and the phases. The implementation is split in two:
 - the sections (shapes, validation, merge rules) live in `crates/qn-engine/src/config.rs`,
   plus `responses.rs` for the `responses` section.
 
+No backward compatibility: builds before the store are not imported; settings start from
+defaults (decision of 2026-12-16).
+
 The key words MUST, SHOULD and MAY are used as in RFC 2119.
 
 ---
@@ -135,8 +138,6 @@ App-wide appearance and shell behaviour.
 | `run_in_background` | boolean | as `defaultWorkspace()` | closing the main window hides it in the tray |
 | `hardware_acceleration` | boolean | `true` | GPU for the webview, waveforms and map. Applies at the next launch |
 
-`dark` matches the look of builds before the settings store.
-
 ### 4.2 `time`
 
 ```json
@@ -171,7 +172,7 @@ same channel.
 | `auto_connect` | boolean | `true` | connect when the app starts (enabled sources only) |
 | `endpoint` | string | `""` | `host:port` for SeedLink, Winston and Earthworm; an `http(s)` base URL for FDSN |
 | `fdsn` | string | `""` | optional paired FDSN base URL, used for metadata and archive |
-| `discover_taiwan` | boolean | `false` | the old Taiwan discovery |
+| `discover_taiwan` | boolean | `false` | Taiwan discovery: `TW.*.*.BH?` and `IU.TATO.00.BH?`, with fallback |
 | `filter` | string | `""` | NSLC wildcard patterns separated by commas or spaces |
 | `poll_secs` | integer | `10` | 1–3600. The poll interval for FDSN, Winston and Earthworm |
 | `use_seedlink` | boolean | `true` | stream live data on a SeedLink source |
@@ -373,7 +374,8 @@ by default.
 { "windows": { "main": { "x": 0, "y": 66, "width": 2984, "height": 1704, "maximized": true } } }
 ```
 
-**Shape:** keys are window labels; values are as in today's `window-state.json`.
+**Shape:** keys are window labels; values are `x`, `y` (integers), `width`, `height`
+(positive integers) and `maximized` (boolean, default `false`).
 
 **When it applies:** at the next launch. A window that would be off-screen is moved back on
 screen, as `tauri/window_state.rs` does today.

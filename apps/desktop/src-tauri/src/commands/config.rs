@@ -17,7 +17,7 @@ pub(crate) const MAIN_WINDOW: &str = "main";
 /// Tauri command and the bridge. `live` is the live shell, whose settings
 /// every window shares.
 ///
-/// - `get`, `import_legacy`, `set`, `channel_prefs_set`, `clear_caches` and
+/// - `get`, `set`, `channel_prefs_set`, `clear_caches` and
 ///   the source edits (`source_upsert`, `source_remove`, `source_move`) go
 ///   to [`qn_engine::ConfigStore::apply`].
 /// - `set{workspace}` is accepted only from the main window, so the
@@ -48,7 +48,6 @@ pub(crate) fn run(live: &Shell, caller: &str, cmd: ConfigCommand) -> Result<Conf
         ConfigCommand::SourcesDisconnectAll => EngineCommand::Disconnect,
         ConfigCommand::SourceRefreshFdsn { id } => EngineCommand::RefreshSourceFdsn(id),
         cmd @ (ConfigCommand::Get { .. }
-        | ConfigCommand::ImportLegacy { .. }
         | ConfigCommand::Set { .. }
         | ConfigCommand::ChannelPrefsSet { .. }
         | ConfigCommand::SourceUpsert { .. }

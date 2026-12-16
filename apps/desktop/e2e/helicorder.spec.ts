@@ -20,11 +20,7 @@ import {
   shotsDir,
   SIZES,
 } from "./helpers-event.ts"
-import {
-  seedLegacyPrefs,
-  settingsSent,
-  storeSettings,
-} from "./helpers-prefs.ts"
+import { seedStore, settingsSent, storeSettings } from "./helpers-prefs.ts"
 import { assertLayout } from "./overlap.ts"
 
 /**
@@ -303,9 +299,11 @@ const heliSpectroWindow = (page: Page) =>
 test("the helicorder spectrogram uses the engine's channel and global windows, and follows a change from another window", async ({
   page,
 }) => {
-  await seedLegacyPrefs(page, {
-    spectroWindowS: 2,
-    channelSpectroWindowS: { [CHANNEL]: 10 },
+  await seedStore(page, {
+    config: [
+      { type: "set", section: "display", patch: { spectro_window_s: 2 } },
+      { type: "channel_prefs_set", nslc: CHANNEL, spectro_window_s: 10 },
+    ],
   })
   await openHeli(page)
   await page.locator("[data-heli-kind=spectrogram]").click()

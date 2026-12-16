@@ -51,7 +51,6 @@ pub use self::history_config::{
 };
 pub use self::history_fetch::fetch_fdsn_responses_for_channels;
 pub use self::history_probe::{HistoryFetchTarget, HistorySourceCatalog, probe_history_region};
-pub use self::source_config::SOURCE_STARTUP_TIMEOUT;
 pub use self::source_test::test_source_connection;
 pub use self::streams::{
     AvailableServerStation, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
@@ -83,7 +82,6 @@ use crate::viewport::Viewports;
 use self::analysis::{ActiveJob, AnalysisJob, AnalysisResult};
 use self::catalog::CatalogState;
 use self::jobs::{ArchiveClient, Job, JobOut};
-use self::source_config::SettingsWait;
 
 /// The engine's own viewport over the scope. It loads data; nothing draws it.
 pub const SCOPE_VIEWPORT: &str = "analyze";
@@ -275,15 +273,6 @@ struct Actor {
     /// Statuses of sources disconnected one by one, phase `disconnected`,
     /// listed after the running ones until the source runs again.
     parked: Vec<SourceStatusView>,
-    /// The source startup, until it has run (docs/STATE.md P9).
-    source_startup: Option<SettingsWait>,
-    /// The pins step, until it has run: `extra_subscribed` starts from the
-    /// stored `subscriptions.pinned` (docs/STATE.md P10).
-    pins_startup: Option<SettingsWait>,
-    /// The monitor startup, until it has run: configure from the stored
-    /// `monitor` section, then start when `autostart` is set (docs/STATE.md
-    /// P11).
-    monitor_startup: Option<SettingsWait>,
     /// Multiplexed SeedLink connections keyed by normalized `host:port`.
     host_links: BTreeMap<String, HostSeedLink>,
     /// Cancellation flag shared by in-flight SeedLink `INFO STREAMS` jobs of
@@ -407,9 +396,6 @@ impl Actor {
             sources: Vec::new(),
             applied_sources: Vec::new(),
             parked: Vec::new(),
-            source_startup: None,
-            pins_startup: None,
-            monitor_startup: None,
             host_links: BTreeMap::new(),
             discover_cancel: Arc::new(AtomicBool::new(false)),
             generation: 0,
@@ -477,9 +463,13 @@ impl Actor {
         if !self.cfg.offline {
             self.monitor_startup();
         }
-        self.arm_pins_startup();
-        self.arm_source_startup();
-        self.arm_monitor_startup();
+        if self.runs_startup_steps() {
+            // From the store's values, before any command: the pins first,
+            // so the source startup routes them (docs/STATE.md P9–P11).
+            self.run_pins_startup();
+            self.run_source_startup();
+            self.run_monitor_startup();
+        }
         let mut next_tick = Instant::now();
         while !self.quit {
             while let Ok(msg) = cmd_rx.try_recv() {
@@ -794,17 +784,10 @@ impl Actor {
             EngineCommand::ListSavedEvents => self.emit_saved_events(),
             EngineCommand::OpenAutoEvent { id } => self.open_auto_event(&id),
             EngineCommand::MonitorDeleteAutoEvent { id } => self.monitor_delete_auto_event(&id),
-            EngineCommand::MonitorStart => {
-                self.take_over_monitor();
-                self.monitor_start();
-            }
-            EngineCommand::MonitorStop => {
-                self.take_over_monitor();
-                self.monitor_stop();
-            }
+            EngineCommand::MonitorStart => self.monitor_start(),
+            EngineCommand::MonitorStop => self.monitor_stop(),
             EngineCommand::MonitorConfigure(settings) => self.monitor_configure(settings),
             EngineCommand::MonitorReplay { t0, t1, speed } => {
-                self.take_over_monitor();
                 self.monitor_replay(t0, t1, speed);
             }
             EngineCommand::LoadMseed { paths, append } => self.load_mseed(paths, append),
@@ -900,9 +883,6 @@ impl Actor {
     }
 
     fn on_tick(&mut self) {
-        self.poll_pins_startup();
-        self.poll_source_startup();
-        self.poll_monitor_startup();
         self.follow_station_registry();
         let now = self.effective_now();
         self.refresh_viewports(now);

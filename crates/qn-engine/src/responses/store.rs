@@ -57,18 +57,6 @@ impl ResponseOrigin {
             _ => None,
         }
     }
-
-    /// The rule of the one-time migration (docs/STATE.md 3.4): the FDSN
-    /// cache labelled its epochs `FDSN (<endpoint>)`; everything else was
-    /// imported.
-    pub fn of_source_file(source_file: &str) -> ResponseOrigin {
-        let head = source_file.get(..6).unwrap_or("");
-        if head.eq_ignore_ascii_case("FDSN (") {
-            ResponseOrigin::Fdsn
-        } else {
-            ResponseOrigin::User
-        }
-    }
 }
 
 /// The columns of one `response_epochs` row, derived from its epoch.

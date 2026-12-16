@@ -15,7 +15,7 @@ produces. Nothing was copied from anyone's machine.
 | `broken-not-gzip-or-json.txt` | two lines of plain text | `not_gzip_or_json` |
 | `broken-corrupt-gzip.json.gz` | `sources-only-v1.json.gz` with the first byte of the CRC-32 trailer inverted | `corrupt_gzip` |
 | `broken-invalid-json.json.gz` | the first half of the `sources-only-v1` JSON, gzipped | `invalid_json` |
-| `broken-not-an-archive.json.gz` | a gzipped `window-state.json` (no `format`) | `not_an_archive` |
+| `broken-not-an-archive.json.gz` | a gzipped JSON document of window geometry, not an archive (no `format`) | `not_an_archive` |
 | `broken-unsupported-version.json.gz` | `sources-only-v1` with `"version": 2` | `unsupported_version` |
 | `broken-too-large.json.gz` | a `workspace` section whose data nests 71 objects deep (75 levels with the envelope; the limit is 64) | `too_large` |
 | `broken-missing-field.json.gz` | `sources-only-v1` without `created` and `sections` | `missing_field` (twice) |

@@ -37,7 +37,7 @@ pub use channel_analysis::{
     CalibrationMode, ChannelAnalysisReport, ComponentCalibrationInfo, GDMS_COUNTS_PER_GAL,
     analyze_channel_from_store,
 };
-pub use config::{ConfigCommand, ConfigError, ConfigStore, ConfigView, LegacySection};
+pub use config::{ConfigCommand, ConfigError, ConfigStore, ConfigView};
 pub use event::{
     AutoOutcome, AutoSummary, ChannelFill, CmtFitView, CmtView, EditResult, EventMagnitude,
     EventSession, EventView, FocalPlaneView, MessageView, PickItem, PickMethod, ProgressRow,
@@ -67,12 +67,11 @@ pub use qn_report::Theme as ReportTheme;
 /// The settings database, as [`SharedState::store`] holds it.
 pub use qn_store::{Store, StoreChange, StoreError, peek};
 pub use responses::{
-    LEGACY_RESPONSES_META, LegacyError, LegacyMigration, RESPONSES_CODEC, RESPONSES_DB_FILENAME,
-    RESPONSES_SCHEMA, RESPONSES_SECTION, RESPONSES_TABLE, ResponseEpochEntry, ResponseEpochSpan,
-    ResponseImportStats, ResponseInventorySummary, ResponseLookup, ResponseOrigin, ResponseStore,
-    ResponsesCodec, clear_responses, delete_response_epoch, has_response_at, import_response_paths,
-    import_stationxml_str, install_responses, installed_responses, legacy_responses_path,
-    lookup_response, migrate_legacy_responses, parse_seed_resp, parse_seiscomp_xml,
+    RESPONSES_CODEC, RESPONSES_SCHEMA, RESPONSES_SECTION, RESPONSES_TABLE, ResponseEpochEntry,
+    ResponseEpochSpan, ResponseImportStats, ResponseInventorySummary, ResponseLookup,
+    ResponseOrigin, ResponseStore, ResponsesCodec, clear_responses, delete_response_epoch,
+    has_response_at, import_response_paths, import_stationxml_str, install_responses,
+    installed_responses, lookup_response, parse_seed_resp, parse_seiscomp_xml,
     parse_stationxml_responses, query_responses, responses_summary,
 };
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
@@ -89,8 +88,8 @@ pub use service::{
     ChannelSourceInfo, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
     EngineStopped, HistoryFetchTarget, HistoryPlan, HistoryProgressView, HistorySourceCatalog,
     HistorySourceRequest, HistoryView, Inspect, LinkPhase, LinkStats, ManualClock, MseedLoadedView,
-    SCOPE_VIEWPORT, SOURCE_STARTUP_TIMEOUT, StationQcIssue, fetch_fdsn_responses_for_channels,
-    history_queries, is_taiwan_stream, plan_history_fetch, probe_history_region, taiwan_bhz,
+    SCOPE_VIEWPORT, StationQcIssue, fetch_fdsn_responses_for_channels, history_queries,
+    is_taiwan_stream, plan_history_fetch, probe_history_region, taiwan_bhz,
     taiwan_fallback_streams, test_source_connection,
 };
 pub use shared::{ClockSpec, STORE_FILENAME, SharedState, TableRegistry};

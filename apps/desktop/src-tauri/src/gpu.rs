@@ -6,24 +6,17 @@
 //! (docs/STATE.md P17, docs/SETTINGS_FORMAT.md 4.1). **Before launch** the
 //! store is not open yet, and opening it there would start its threads
 //! before the single-instance check: [`init_startup`] reads the field with
-//! `qn_store::peek` (read-only, no migrations; docs/STATE.md 3.3). Until the
-//! store holds it, the old `<app_config_dir>/app-prefs.json` of builds before
-//! P17 decides, because the setup moves that file into the store
-//! ([`move_legacy_prefs`]) only after the webview flags are set. Settings
-//! changes it with `set{general}` like any other field, so it reaches every
-//! window as a `config` notice and applies at the next launch.
+//! `qn_store::peek` (read-only, no migrations; docs/STATE.md 3.3), and a
+//! store that does not hold it yet boots with it on. Settings changes it
+//! with `set{general}` like any other field, so it reaches every window as a
+//! `config` notice and applies at the next launch.
 
 use std::path::{Path, PathBuf};
 
 use qn_engine::ConfigStore;
-use qn_engine::config::GeneralSettings;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::State;
 
-use crate::legacy_file::{self, Moved};
-
-/// The file builds before P17 kept the preference in.
-const PREFS_FILE: &str = "app-prefs.json";
 const APP_IDENTIFIER: &str = "tw.exptech.quakeneko.desktop";
 /// The section and field of the preference (docs/SETTINGS_FORMAT.md 4.1).
 const GENERAL: &str = "general";
@@ -37,17 +30,6 @@ const WEBVIEW2_GPU_ON_SWITCHES: &str = "--enable-gpu-rasterization --enable-zero
 const WEBVIEW2_GPU_OFF_SWITCHES: &str = "--disable-gpu --disable-gpu-compositing";
 
 static STARTUP_NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// The old `app-prefs.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct AppPrefs {
-    #[serde(default = "default_true")]
-    hardware_acceleration: bool,
-}
-
-const fn default_true() -> bool {
-    true
-}
 
 /// Status returned to the frontend Settings pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -99,13 +81,6 @@ pub struct StartupGpu {
     pub active: bool,
     /// The store file peeked: `<app_data_dir>/quakeneko.db`.
     pub store: Option<PathBuf>,
-    /// The old `app-prefs.json`, which the setup moves into the store.
-    pub legacy: Option<PathBuf>,
-}
-
-/// Resolves `<app_config_dir>/app-prefs.json` before Tauri's `App` exists.
-pub fn default_prefs_path() -> Option<PathBuf> {
-    config_base_dir().map(|base| base.join(APP_IDENTIFIER).join(PREFS_FILE))
 }
 
 /// Resolves `<app_data_dir>/quakeneko.db` before Tauri's `App` exists:
@@ -113,30 +88,6 @@ pub fn default_prefs_path() -> Option<PathBuf> {
 /// identifier. The setup checks that it is the file it opens.
 pub fn default_store_path() -> Option<PathBuf> {
     data_base_dir().map(|base| qn_engine::shared::store_path(&base.join(APP_IDENTIFIER)))
-}
-
-fn config_base_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|h| h.join("Library").join("Application Support"))
-    }
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            return Some(PathBuf::from(xdg));
-        }
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|h| h.join(".config"))
-    }
 }
 
 /// The platform data directory, as Tauri resolves `app_data_dir`.
@@ -164,16 +115,6 @@ fn data_base_dir() -> Option<PathBuf> {
     }
 }
 
-/// The old file's preference; `None` when it is missing or unreadable.
-fn read_legacy_prefs(path: &Path) -> Option<bool> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    parse_prefs(&raw).ok().map(|p| p.hardware_acceleration)
-}
-
-fn parse_prefs(text: &str) -> Result<AppPrefs, String> {
-    serde_json::from_str(text).map_err(|err| err.to_string())
-}
-
 /// `general.hardware_acceleration` in the store file at `store`, read
 /// without opening the store. A missing, locked or unreadable file, or a
 /// missing section or field, gives `None`.
@@ -182,43 +123,19 @@ fn peek_preference(store: &Path) -> Option<bool> {
 }
 
 /// The preference a launch starts with: the store's
-/// `general.hardware_acceleration`; until the store holds it, the old
-/// `app-prefs.json`; else on.
-pub fn startup_preference(store: Option<&Path>, legacy: Option<&Path>) -> bool {
-    store
-        .and_then(peek_preference)
-        .or_else(|| legacy.and_then(read_legacy_prefs))
-        .unwrap_or(true)
+/// `general.hardware_acceleration`, else on.
+pub fn startup_preference(store: Option<&Path>) -> bool {
+    store.and_then(peek_preference).unwrap_or(true)
 }
 
 /// Reads the preference before WebView creation and applies the platform
 /// flags. `persist` is the windowed app; the check modes never read the
 /// user's files and boot with it on.
 pub fn init_startup(persist: bool) -> StartupGpu {
-    let (store, legacy) = if persist {
-        (default_store_path(), default_prefs_path())
-    } else {
-        (None, None)
-    };
-    let active = startup_preference(store.as_deref(), legacy.as_deref());
+    let store = if persist { default_store_path() } else { None };
+    let active = startup_preference(store.as_deref());
     apply_startup_flags(active);
-    StartupGpu {
-        active,
-        store,
-        legacy,
-    }
-}
-
-/// Move the old `app-prefs.json` at `path` into
-/// `general.hardware_acceleration` once (see [`crate::legacy_file`]). The
-/// file's value is the user's last choice before P17, so it is taken.
-pub fn move_legacy_prefs(config: &ConfigStore, path: &Path) -> Result<Moved, String> {
-    legacy_file::move_into_store(config, path, parse_prefs, |config, name, prefs| {
-        let enabled = prefs.hardware_acceleration;
-        config.import_file::<GeneralSettings>(name, &format!("{FIELD}={enabled}"), |general| {
-            general.hardware_acceleration = enabled;
-        })
-    })
+    StartupGpu { active, store }
 }
 
 fn apply_startup_flags(enabled: bool) {
@@ -298,9 +215,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::legacy_file::tests::{disk_config, temp_dir};
-
-    const FIXTURE: &str = include_str!("../tests/fixtures/legacy/app-prefs.json");
+    use crate::test_support::{disk_config, temp_dir};
 
     fn memory_config() -> ConfigStore {
         ConfigStore::new(Store::in_memory().expect("store"))
@@ -315,49 +230,31 @@ mod tests {
             .expect("set general");
     }
 
-    /// Before launch the store is peeked: a missing store gives the default
-    /// (on), a stored value wins, and until the store holds one the old
-    /// `app-prefs.json` decides.
+    /// Before launch the store is peeked: a missing store, or one without
+    /// the field, gives the default (on), and a stored value wins.
     #[test]
-    fn startup_peeks_the_store_and_falls_back_to_the_old_file() {
+    fn startup_peeks_the_store_and_defaults_to_on() {
         let dir = temp_dir("gpu-peek");
         let db = dir.join(qn_engine::STORE_FILENAME);
-        let legacy = dir.join(PREFS_FILE);
 
-        assert!(startup_preference(None, None));
-        assert!(
-            startup_preference(Some(&db), Some(&legacy)),
-            "nothing on disk"
-        );
+        assert!(startup_preference(None));
+        assert!(startup_preference(Some(&db)), "nothing on disk");
         assert!(!db.exists(), "peeking never creates the store");
 
-        fs::write(&legacy, FIXTURE).expect("fixture");
-        assert!(
-            !startup_preference(Some(&db), Some(&legacy)),
-            "the old file"
-        );
-
-        // A store without `general` still defers to the old file.
+        // A store without `general` boots with it on.
         let config = disk_config(&dir);
-        assert!(!startup_preference(Some(&db), Some(&legacy)));
-        set_general(&config, json!({ "hardware_acceleration": true }));
-        assert!(
-            startup_preference(Some(&db), Some(&legacy)),
-            "the store wins"
-        );
+        assert!(startup_preference(Some(&db)));
         set_general(&config, json!({ "hardware_acceleration": false }));
-        assert!(!startup_preference(Some(&db), None));
+        assert!(!startup_preference(Some(&db)), "the store wins");
+        set_general(&config, json!({ "hardware_acceleration": true }));
+        assert!(startup_preference(Some(&db)));
+        set_general(&config, json!({ "hardware_acceleration": false }));
         // While the store is open, as when a second launch peeks it.
-        assert!(!startup_preference(Some(&db), None));
+        assert!(!startup_preference(Some(&db)));
         drop(config);
-        assert!(!startup_preference(Some(&db), None), "after it closed");
-
-        // An unreadable old file counts as missing.
-        fs::write(&legacy, "{ broken").expect("broken");
-        assert!(startup_preference(None, Some(&legacy)));
+        assert!(!startup_preference(Some(&db)), "after it closed");
         let _ = fs::remove_dir_all(&dir);
     }
-
     /// The status follows `general.hardware_acceleration` in the store,
     /// whoever wrote it.
     #[test]
@@ -398,54 +295,5 @@ mod tests {
                 restart_required: false,
             }
         );
-    }
-
-    /// The old `app-prefs.json` moves into `general.hardware_acceleration`
-    /// once; a broken file or an in-memory store leaves it untouched.
-    #[test]
-    fn migrates_the_old_prefs_file_once() {
-        let dir = temp_dir("gpu-migrate");
-        let legacy = dir.join(PREFS_FILE);
-        fs::write(&legacy, FIXTURE).expect("fixture");
-
-        let memory = memory_config();
-        assert_eq!(move_legacy_prefs(&memory, &legacy), Ok(Moved::InMemory));
-        assert_eq!(fs::read_to_string(&legacy).expect("kept"), FIXTURE);
-        assert!(memory.general().expect("general").hardware_acceleration);
-
-        let config = disk_config(&dir);
-        fs::write(&legacy, "{ broken").expect("broken");
-        assert!(move_legacy_prefs(&config, &legacy).is_err());
-        assert_eq!(fs::read_to_string(&legacy).expect("kept"), "{ broken");
-        assert_eq!(config.store().migrated(PREFS_FILE).expect("meta"), None);
-        assert!(config.general().expect("general").hardware_acceleration);
-
-        fs::write(&legacy, FIXTURE).expect("fixture");
-        let renamed = dir.join("app-prefs.json.migrated");
-        assert_eq!(
-            move_legacy_prefs(&config, &legacy),
-            Ok(Moved::Migrated {
-                renamed: renamed.clone()
-            })
-        );
-        assert!(!legacy.exists());
-        assert_eq!(fs::read_to_string(&renamed).expect("renamed"), FIXTURE);
-        let general = config.general().expect("general");
-        assert!(!general.hardware_acceleration);
-        // Only the preference: the page imports the rest of `general`.
-        assert!(general.run_in_background);
-        assert_eq!(
-            config
-                .store()
-                .migrated(PREFS_FILE)
-                .expect("meta")
-                .as_deref(),
-            Some("hardware_acceleration=false")
-        );
-        // The next launch peeks the migrated value with no old file left.
-        let db = dir.join(qn_engine::STORE_FILENAME);
-        assert!(!startup_preference(Some(&db), Some(&legacy)));
-        drop(config);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

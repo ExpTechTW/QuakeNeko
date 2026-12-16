@@ -1089,11 +1089,8 @@ function HistoryQueryBar({
   // names archives by id; the engine resolves them and the fallbacks.
   const historySources = useHistorySources()
   const stations = useSection("stations")
-  // The selection is the engine's once this page's import of the old keys
-  // is in (docs/STATE.md 3.4).
-  const stationsReady = useConfigState(
-    (state) => state.ready && !state.view.legacy_pending.includes("stations")
-  )
+  // The selection is the engine's once its first view came.
+  const stationsReady = useConfigState((state) => state.ready)
   const selectedKeys = useMemo(
     () => new Set(stations.history_selection),
     [stations.history_selection]

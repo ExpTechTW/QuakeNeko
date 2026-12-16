@@ -435,10 +435,10 @@ overruns delays the next one and the delay is reported, never hidden):
 4. *Magnitudes.* Each update recomputes magnitudes (ML first, as in the event panel)
    from the stations whose responses are known.
 
-**Persistence.** Every new event and every update writes the event as
-`qn-pipeline::event_json` with the monitor fields (`status`, `revision`, `created_at`,
-`updated_at`) to `<event folder>/auto/YYYYMMDDTHHMMSSZ_<id>.json`. At startup the last
-7 days are read back. Withdrawn events stay on disk.
+**Persistence.** Every new event and every update writes the event as QuakeML 1.2
+(`qn-pipeline::realtime::auto_event_xml`) with the monitor fields (`status`, `revision`,
+`created_at`, `updated_at`) to `<event folder>/auto/YYYYMMDDTHHMMSSZ_<id>.xml`. At startup
+the last 7 days of `.xml` files are read back. Withdrawn events stay on disk.
 
 **Gaps and failures.**
 - A station whose data stops leaves the pick step; its cursor restarts at the new data.
@@ -480,8 +480,8 @@ overruns delays the next one and the delay is reported, never hidden):
   section (docs/SETTINGS_FORMAT.md 4.6): the shell validates `monitor_configure`, stores
   it and forwards it to the live engine, whichever window sends it. The page reads
   `useSection("monitor")` and only sends the command on change. The live engine runs the
-  startup itself, once the `monitor` legacy import is done or after 15 s: it configures
-  the monitor from the section and starts it when `autostart` is set.
+  startup itself, when it starts and before any command: it configures the monitor from
+  the section and starts it when `autostart` is set.
 - `open_auto_event{id}` is an event command. It loads the automatic event as the current
   event, with no `path`: saving writes a new saved event. Its scope is the event's
   stations, all components, `t0 − 30 s … t0 + 150 s`.
@@ -576,11 +576,10 @@ Panes read the store and the session through hooks (`useWorkspace`, `useSession`
 `useEngine`, `useSection`) and take no props from `App.tsx`. `App.tsx` only lays out the
 panes.
 
-**Legacy data.** `src/state/legacy/` imports the `localStorage` keys of builds before the
-store, one section file each. The page deletes a key once the engine reports every
-section that reads it imported, never earlier, and never while the store is in memory
-(`store_durable` false); a failed import keeps it.
-`src/state/storage.test.ts` fails on any other `localStorage` or `sessionStorage` use.
+**No backward compatibility**: builds before the store are not imported; settings start
+from defaults (decision of 2026-12-16). `localStorage` holds only the `qn.boot.v1`
+first-paint cache (`src/state/config.ts`); `src/state/storage.test.ts` fails on any other
+`localStorage` or `sessionStorage` use (the browser harness's `qn.e2e.*` keys aside).
 
 ## Engine contract (v2)
 

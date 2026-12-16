@@ -95,7 +95,7 @@ pub struct DataSourceConfig {
     /// Optional paired FDSN base URL for StationXML metadata and archive backfill.
     #[serde(default)]
     pub fdsn: String,
-    /// Legacy Taiwan discovery flag (`TW.*.*.BH?` + `IU.TATO.00.BH?`, with fallback).
+    /// Taiwan discovery flag (`TW.*.*.BH?` + `IU.TATO.00.BH?`, with fallback).
     #[serde(default)]
     pub discover_taiwan: bool,
     /// Comma/space-separated NSLC wildcard filter (e.g. `TW.*.*.BH?, IU.TATO.00.BH?`).
@@ -327,8 +327,8 @@ fn js_truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// Normalises one raw source object (for example an item of the legacy
-/// `qn.sources.v1` localStorage value), like the frontend's `normalizeSource`.
+/// Normalises one raw source object (for example the source of a
+/// `source_upsert`), like the frontend's `normalizeSource`.
 ///
 /// Returns `None` without an endpoint. Fields of the wrong type take their
 /// defaults: protocol `seedlink`, name = endpoint, id = `fallback_id`, poll
@@ -409,8 +409,7 @@ pub fn normalize_source(raw: &Value, fallback_id: &str) -> Option<DataSourceConf
     })
 }
 
-/// Normalises a whole raw source list, like the frontend's `readSources` after
-/// `JSON.parse`.
+/// Normalises a whole raw source list.
 ///
 /// - Anything but an array gives [`builtin_sources`].
 /// - Item `i` (counting from 0, skipped items included) is normalised with the
@@ -439,19 +438,6 @@ pub fn normalize_sources(raw: &Value) -> Vec<DataSourceConfig> {
         builtin_sources()
     } else {
         ensure_builtin_sources(out)
-    }
-}
-
-/// Reads a stored source list (the text of the legacy `qn.sources.v1`
-/// localStorage key), like the frontend's `readSources`. Missing, empty or
-/// invalid JSON gives [`builtin_sources`].
-pub fn sources_from_json(text: Option<&str>) -> Vec<DataSourceConfig> {
-    let Some(text) = text.filter(|t| !t.is_empty()) else {
-        return builtin_sources();
-    };
-    match serde_json::from_str::<Value>(text) {
-        Ok(value) => normalize_sources(&value),
-        Err(_) => builtin_sources(),
     }
 }
 
@@ -757,8 +743,14 @@ mod tests {
 
     use super::*;
 
-    /// A realistic `qn.sources.v1` localStorage value; see the fixture README.
-    const FIXTURE: &str = include_str!("../tests/fixtures/sources/qn.sources.v1.json");
+    /// A realistic configured source list; see the fixture README.
+    const FIXTURE: &str = include_str!("../tests/fixtures/sources/source-list.json");
+
+    /// [`normalize_sources`] over JSON text; text that does not parse is
+    /// not an array.
+    fn from_text(text: &str) -> Vec<DataSourceConfig> {
+        normalize_sources(&serde_json::from_str(text).unwrap_or(Value::Null))
+    }
 
     /// What the frontend's `writeSources` stores.
     fn write(list: &[DataSourceConfig]) -> String {
@@ -792,17 +784,13 @@ mod tests {
         }
     }
 
-    // sources.test.ts: "defaults to EarthScope Taiwan + ExpTech Studio when
-    // storage is missing or invalid".
     #[test]
-    fn defaults_to_builtins_when_storage_is_missing_or_invalid() {
-        assert_eq!(sources_from_json(None), builtin_sources());
-        assert_eq!(sources_from_json(Some("{")), builtin_sources());
-        assert_eq!(sources_from_json(Some("")), builtin_sources());
-        assert_eq!(sources_from_json(Some("{}")), builtin_sources());
-        assert_eq!(sources_from_json(Some("[]")), builtin_sources());
+    fn defaults_to_builtins_when_the_list_is_empty_or_invalid() {
+        assert_eq!(normalize_sources(&Value::Null), builtin_sources());
+        assert_eq!(from_text("{}"), builtin_sources());
+        assert_eq!(from_text("[]"), builtin_sources());
         assert_eq!(
-            sources_from_json(Some(r#"[{"name":"no endpoint"}, 3, null]"#)),
+            from_text(r#"[{"name":"no endpoint"}, 3, null]"#),
             builtin_sources()
         );
         assert!(is_builtin_source(EARTHSCOPE_SOURCE_ID));
@@ -856,7 +844,7 @@ mod tests {
             },
             manual,
         ]);
-        let back = sources_from_json(Some(&text));
+        let back = from_text(&text);
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].id, "earthscope-tw");
         assert!(!back[0].enabled);
@@ -907,7 +895,7 @@ mod tests {
                 "endpoint": "127.0.0.1:18000",
             })),
         ]);
-        let back = sources_from_json(Some(&text));
+        let back = from_text(&text);
         assert!(!back[1].auto_connect);
         assert_eq!(ids(&startup_sources(&back)), ["earthscope-tw"]);
     }
@@ -935,7 +923,7 @@ mod tests {
                 "poll_secs": 1,
             })),
         ];
-        let back = sources_from_json(Some(&write(&list)));
+        let back = from_text(&write(&list));
         assert_eq!(back.len(), 4);
         assert_eq!(back, list);
         assert_eq!(back[3].poll_secs, 3);
@@ -1497,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_json_without_auto_connect_defaults_to_on() {
+    fn json_without_auto_connect_defaults_to_on() {
         let s: DataSourceConfig =
             serde_json::from_str(r#"{"name":"Old","endpoint":"h:1"}"#).expect("parses");
         assert!(s.enabled && s.auto_connect && s.use_seedlink && s.use_fdsn);
@@ -1537,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_local_storage_value_round_trips_with_auto_connect() {
+    fn golden_source_list_round_trips_with_auto_connect() {
         let parsed: Vec<DataSourceConfig> =
             serde_json::from_str(FIXTURE).expect("fixture deserialises");
         assert_eq!(
@@ -1579,13 +1567,13 @@ mod tests {
         }
 
         // The stored value is already normalised, with both built-ins.
-        assert_eq!(sources_from_json(Some(FIXTURE)), parsed);
+        assert_eq!(from_text(FIXTURE), parsed);
         assert_eq!(normalize_sources(&Value::Array(stored.clone())), parsed);
     }
 
     #[test]
-    fn golden_local_storage_value_derived_lists() {
-        let parsed = sources_from_json(Some(FIXTURE));
+    fn golden_source_list_derived_lists() {
+        let parsed = from_text(FIXTURE);
         assert_eq!(
             ids(&startup_sources(&parsed)),
             ["earthscope-tw", "src-geofon-gfz-2kq-1"]

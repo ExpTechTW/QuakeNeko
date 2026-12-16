@@ -6,8 +6,7 @@
 //!   [`codecs`] lists them in import order (`sources` before `stations`, so
 //!   history keys are checked against the imported sources).
 //! - [`ConfigStore`] is the only writer of the `settings` table: `view`,
-//!   `apply(ConfigCommand)`, `import_legacy`, `record_applied`, `pin` / `unpin`.
-//! - [`legacy`] maps the old `localStorage` values to section data.
+//!   `apply(ConfigCommand)`, `record_applied`, `pin` / `unpin`.
 //!
 //! The desktop shell holds the one `ConfigStore` in [`crate::SharedState`]
 //! (P7). The `responses` section belongs to `responses.rs` (P15);
@@ -47,22 +46,6 @@ use crate::sources::{
 };
 use crate::spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO_WINDOW_S};
 
-/// Sections the page imports once from `localStorage` (docs/STATE.md 3.4).
-pub const LEGACY_SECTIONS: [&str; 12] = [
-    "general",
-    "time",
-    "sources",
-    "subscriptions",
-    "stations",
-    "monitor",
-    "locate",
-    "display",
-    "channel_prefs",
-    "map",
-    "keybindings",
-    "workspace",
-];
-
 /// Largest `keybindings` or `workspace` document, as compact JSON.
 pub const APP_SECTION_MAX_BYTES: usize = 1 << 20;
 /// Pick methods the engine knows (`locate.method`).
@@ -82,7 +65,6 @@ pub const MONITOR_MAGNITUDE_RANGE: (f64, f64) = (-5.0, 10.0);
 /// `sources[].poll_secs` range, s.
 pub const POLL_RANGE: (u64, u64) = (1, 3600);
 
-const LEGACY_META_PREFIX: &str = "legacy_imported.";
 const APPLIED_SIGNATURE_META: &str = "applied_signature";
 
 // ------------------------------------------------------------------ NSLC
@@ -744,8 +726,8 @@ impl ConfigSection for TimeSettings {
 }
 
 /// A host name or IP literal with an optional `:port` (`[v6]:port` for
-/// IPv6), after trimming: no spaces and no scheme or path. `set{time}` and
-/// the legacy import check `time.ntp_server` with it.
+/// IPv6), after trimming: no spaces and no scheme or path. `set{time}`
+/// checks `time.ntp_server` with it.
 pub fn validate_ntp_server(host: &str) -> Result<(), String> {
     let h = host.trim();
     if h.is_empty() {
@@ -1897,7 +1879,7 @@ impl ConfigSection for WorkspaceDoc {
 
 // ------------------------------------------------------------------ window
 
-/// One window's geometry, as `window-state.json` stores it.
+/// One window's geometry, as the `window` section stores it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowBounds {
     pub x: i32,
@@ -2082,12 +2064,6 @@ pub struct ConfigView {
     pub revision: u64,
     /// `settings.revision` of each stored section.
     pub section_revisions: BTreeMap<String, u64>,
-    /// Sections not imported from `localStorage` yet.
-    pub legacy_pending: Vec<String>,
-    /// The store is a file on disk. False for an in-memory store (the check
-    /// modes, or a `quakeneko.db` that failed to open): an import there is
-    /// lost at exit, so the page keeps its old `localStorage` keys (C7).
-    pub store_durable: bool,
     /// Sections written by a newer build: shown with defaults, never written.
     pub read_only_sections: Vec<String>,
     pub general: GeneralSettings,
@@ -2121,13 +2097,6 @@ pub enum ViewPart {
     Workspace,
 }
 
-/// One section of an `import_legacy`, in the section's shape.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LegacySection {
-    pub section: String,
-    pub data: Value,
-}
-
 /// `config_command{cmd}` (docs/STATE.md 3.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2135,9 +2104,6 @@ pub enum ConfigCommand {
     Get {
         #[serde(default)]
         include: Vec<ViewPart>,
-    },
-    ImportLegacy {
-        sections: Vec<LegacySection>,
     },
     /// Merge `patch` shallowly into one section, then validate.
     Set {
@@ -2224,18 +2190,6 @@ pub enum ConfigError {
     Store(#[from] StoreError),
 }
 
-/// The result of [`ConfigStore::import_legacy`].
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct LegacyReport {
-    /// Sections written now.
-    pub imported: Vec<String>,
-    /// Sections imported before; their data was ignored.
-    pub ignored: Vec<String>,
-    /// Refused sections (they stay pending) and warnings.
-    pub problems: Vec<Problem>,
-    pub view: ConfigView,
-}
-
 // ------------------------------------------------------------------ store
 
 /// The settings owner: typed, validated sections over `qn_store::Store`,
@@ -2266,10 +2220,9 @@ impl ConfigStore {
 
     /// The view, with the workspace when asked.
     pub fn view_with(&self, workspace: bool) -> Result<ConfigView, StoreError> {
-        let durable = self.store.path().is_some();
         self.store.read(|conn| {
             let snapshot = conn.unchecked_transaction()?;
-            build_view(&snapshot, workspace, durable)
+            build_view(&snapshot, workspace)
         })
     }
 
@@ -2280,7 +2233,6 @@ impl ConfigStore {
             ConfigCommand::Get { include } => {
                 Ok(self.view_with(include.contains(&ViewPart::Workspace))?)
             }
-            ConfigCommand::ImportLegacy { sections } => Ok(self.import_legacy(sections)?.view),
             ConfigCommand::Set { section, patch } => {
                 self.set(&section, patch)?;
                 Ok(self.view()?)
@@ -2454,75 +2406,6 @@ impl ConfigStore {
         })
     }
 
-    /// Import legacy sections from the page (docs/STATE.md 3.4). The first
-    /// import of each section wins: one already imported is ignored. A section
-    /// that fails validation is refused and stays pending. Sections are
-    /// written in codec order, in one write.
-    pub fn import_legacy(&self, sections: Vec<LegacySection>) -> Result<LegacyReport, ConfigError> {
-        let mut by_name: BTreeMap<String, Value> = BTreeMap::new();
-        let mut problems = Vec::new();
-        for s in sections {
-            if !LEGACY_SECTIONS.contains(&s.section.as_str()) {
-                problems.push(
-                    Problem::new(
-                        ProblemCode::UnknownSection,
-                        "not a section that is imported from localStorage",
-                    )
-                    .with_section(&s.section),
-                );
-                continue;
-            }
-            by_name.entry(s.section).or_insert(s.data);
-        }
-        let (imported, ignored, more) = self.store.write(|tx| {
-            let mut imported = Vec::new();
-            let mut ignored = Vec::new();
-            let mut problems = Vec::new();
-            for name in LEGACY_SECTIONS {
-                let Some(data) = by_name.get(name) else {
-                    continue;
-                };
-                let key = format!("{LEGACY_META_PREFIX}{name}");
-                if read_meta(tx, &key)?.is_some() {
-                    ignored.push(name.to_owned());
-                    continue;
-                }
-                let Value::Object(data) = data.clone() else {
-                    problems.push(
-                        Problem::new(ProblemCode::InvalidSection, "data must be an object")
-                            .with_section(name),
-                    );
-                    continue;
-                };
-                match write_legacy(tx, name, data) {
-                    Ok(warnings) => {
-                        problems.extend(warnings);
-                        let revision = tx.revision().to_string();
-                        tx.set_meta(&key, &revision)?;
-                        imported.push(name.to_owned());
-                    }
-                    Err(ConfigError::Invalid(p)) => problems.extend(p),
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok::<_, ConfigError>((imported, ignored, problems))
-        })?;
-        problems.extend(more);
-        Ok(LegacyReport {
-            imported,
-            ignored,
-            problems,
-            view: self.view()?,
-        })
-    }
-
-    /// True once the page has imported `section` from its `localStorage`
-    /// (docs/STATE.md 3.4). The live engine's startup steps wait for it.
-    pub fn legacy_imported(&self, section: &str) -> Result<bool, StoreError> {
-        self.store
-            .read(|conn| Ok(read_meta(conn, &format!("{LEGACY_META_PREFIX}{section}"))?.is_some()))
-    }
-
     /// Record the signature of the sources the live engine connected
     /// (`sources::active_signature`), so `needs_apply` clears.
     pub fn record_applied(&self, signature: &str) -> Result<ConfigView, StoreError> {
@@ -2581,34 +2464,6 @@ impl ConfigStore {
         Ok(true)
     }
 
-    /// The one-time import of an old settings file of the desktop shell
-    /// (docs/STATE.md 3.4, P17): `edit` changes section `T`, and
-    /// `meta.migrated.<file>` = `note` records the import, in one write. The
-    /// section's rules apply; a refused value writes nothing. `Ok(false)`,
-    /// with nothing written, when `file` was imported before.
-    pub fn import_file<T: ConfigSection>(
-        &self,
-        file: &str,
-        note: &str,
-        edit: impl FnOnce(&mut T),
-    ) -> Result<bool, ConfigError> {
-        if self.store.migrated(file)?.is_some() {
-            return Ok(false);
-        }
-        self.store.write(|tx| {
-            // Again under the writer lock: another process may have
-            // imported it since.
-            if read_meta(tx, &qn_store::migrated_key(file))?.is_some() {
-                return Ok(false);
-            }
-            let mut value = Stored::<T>::writable(tx)?.value;
-            edit(&mut value);
-            write_value(tx, value)?;
-            tx.mark_migrated(file, note)?;
-            Ok(true)
-        })
-    }
-
     /// Pin channels: subscribed across restarts, and no longer unpinned.
     /// Pinning channels that are all pinned already writes nothing.
     pub fn pin(&self, nslcs: &[String]) -> Result<ConfigView, ConfigError> {
@@ -2657,54 +2512,7 @@ impl ConfigStore {
     }
 }
 
-fn write_legacy(
-    tx: &mut WriteTx<'_>,
-    name: &str,
-    data: Map<String, Value>,
-) -> Result<Vec<Problem>, ConfigError> {
-    fn w<T: ConfigSection>(
-        tx: &mut WriteTx<'_>,
-        data: Map<String, Value>,
-    ) -> Result<Vec<Problem>, ConfigError> {
-        write_whole::<T>(tx, data).map(|(_, warnings)| warnings)
-    }
-    match name {
-        "general" => {
-            // Since P17 the desktop shell writes `hardware_acceleration` (the
-            // one-time import of `app-prefs.json`, and the Settings toggle)
-            // before the page imports `general`. The stored value is the
-            // user's latest choice; the page's `localStorage` copy is only a
-            // mirror of it (docs/STATE.md 3.4).
-            let mut data = data;
-            let stored = Stored::<GeneralSettings>::load(tx)?;
-            if stored.revision.is_some() && stored.newer.is_none() {
-                data.insert(
-                    "hardware_acceleration".into(),
-                    Value::Bool(stored.value.hardware_acceleration),
-                );
-            }
-            w::<GeneralSettings>(tx, data)
-        }
-        "time" => w::<TimeSettings>(tx, data),
-        "sources" => w::<SourcesSettings>(tx, data),
-        "subscriptions" => w::<Subscriptions>(tx, data),
-        "stations" => w::<StationsSettings>(tx, data),
-        "monitor" => w::<MonitorSection>(tx, data),
-        "locate" => w::<LocateSettings>(tx, data),
-        "display" => w::<DisplaySettings>(tx, data),
-        "channel_prefs" => w::<ChannelPrefsSettings>(tx, data),
-        "map" => w::<MapSettings>(tx, data),
-        "keybindings" => w::<KeybindingsSettings>(tx, data),
-        "workspace" => w::<WorkspaceDoc>(tx, data),
-        other => Err(ConfigError::UnknownSection(other.to_owned())),
-    }
-}
-
-fn build_view(
-    conn: &Connection,
-    workspace: bool,
-    store_durable: bool,
-) -> Result<ConfigView, StoreError> {
+fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreError> {
     let mut section_revisions = BTreeMap::new();
     let mut read_only = Vec::new();
     fn get<T: ConfigSection>(
@@ -2735,19 +2543,11 @@ fn build_view(
     let keybindings = get::<KeybindingsSettings>(conn, &mut section_revisions, &mut read_only)?;
     let workspace_doc = get::<WorkspaceDoc>(conn, &mut section_revisions, &mut read_only)?;
     get::<WindowSettings>(conn, &mut section_revisions, &mut read_only)?;
-    let mut legacy_pending = Vec::new();
-    for name in LEGACY_SECTIONS {
-        if read_meta(conn, &format!("{LEGACY_META_PREFIX}{name}"))?.is_none() {
-            legacy_pending.push(name.to_owned());
-        }
-    }
     let needs_apply = read_meta(conn, APPLIED_SIGNATURE_META)?
         .is_some_and(|applied| applied != active_signature(&sources));
     Ok(ConfigView {
         revision: read_revision(conn)?,
         section_revisions,
-        legacy_pending,
-        store_durable,
         read_only_sections: read_only,
         general,
         time,
@@ -2766,490 +2566,4 @@ fn build_view(
         workspace: workspace.then_some(Value::Object(workspace_doc.0)),
         limits: ConfigLimits::default(),
     })
-}
-
-// ------------------------------------------------------------------ legacy
-
-/// The old `localStorage` values → section data (docs/STATE.md 3.4).
-///
-/// A port of the page's readers (`readSources`, `readSavedSubscriptions`,
-/// `readMonitorSettings` with its v1–v3 migration, `readNtpHost`, the history
-/// selection and picker mode, `loadWorkspace`'s `readPrefs` / `readMap`,
-/// `readKeybindingOverrides`, `readLocale`, `readTimeZone`, the theme
-/// provider): each field falls back to its default on its own, so one broken
-/// value never resets the rest. Values the page accepted but the engine's
-/// rules refuse (an unknown model, a startup span over a day) also fall back
-/// or are clamped here. The page's one-time inference of subscriptions from
-/// the workspace rows needs the server's station list, so it stays in the
-/// page.
-pub mod legacy {
-    use super::*;
-
-    pub const SOURCES_KEY: &str = "qn.sources.v1";
-    pub const SUBSCRIBED_KEY: &str = "qn.subscribed.v1";
-    pub const HISTORY_SELECTION_KEY: &str = "qn.history.selection.v1";
-    pub const PICKER_MODE_KEY: &str = "qn.history.pickerMode.v2";
-    pub const MONITOR_KEYS: [&str; 4] = [
-        "qn.monitor.v4",
-        "qn.monitor.v3",
-        "qn.monitor.v2",
-        "qn.monitor.v1",
-    ];
-    pub const NTP_KEY: &str = "ntp.server";
-    pub const WORKSPACE_KEY: &str = "qn.workspace.v2";
-    pub const THEME_KEY: &str = "theme";
-    pub const LOCALE_KEY: &str = "locale";
-    pub const TIMEZONE_KEY: &str = "timezone";
-    pub const KEYBINDINGS_KEY: &str = "qn.keybindings.v1";
-
-    /// Every legacy key the page reads.
-    pub const KEYS: [&str; 14] = [
-        SOURCES_KEY,
-        SUBSCRIBED_KEY,
-        HISTORY_SELECTION_KEY,
-        PICKER_MODE_KEY,
-        MONITOR_KEYS[0],
-        MONITOR_KEYS[1],
-        MONITOR_KEYS[2],
-        MONITOR_KEYS[3],
-        NTP_KEY,
-        WORKSPACE_KEY,
-        THEME_KEY,
-        LOCALE_KEY,
-        TIMEZONE_KEY,
-        KEYBINDINGS_KEY,
-    ];
-
-    /// Every legacy section, from `storage` (key → stored string). A missing
-    /// key gives the section's defaults.
-    pub fn sections_from_local_storage(storage: &BTreeMap<String, String>) -> Vec<LegacySection> {
-        let get = |k: &str| storage.get(k).map(String::as_str);
-        let parsed = |k: &str| get(k).and_then(|t| serde_json::from_str::<Value>(t).ok());
-        let workspace = parsed(WORKSPACE_KEY).filter(Value::is_object);
-        let prefs = workspace
-            .as_ref()
-            .and_then(|w| w.get("prefs"))
-            .and_then(Value::as_object)
-            .cloned();
-        let mut out = vec![
-            section(GeneralSettings::NAME, general(storage, prefs.as_ref())),
-            section(TimeSettings::NAME, time(get(NTP_KEY))),
-            section(SourcesSettings::NAME, sources(get(SOURCES_KEY))),
-            section(Subscriptions::NAME, subscriptions(parsed(SUBSCRIBED_KEY))),
-            section(
-                StationsSettings::NAME,
-                stations(parsed(HISTORY_SELECTION_KEY), get(PICKER_MODE_KEY)),
-            ),
-            section(MonitorSection::NAME, monitor(storage)),
-        ];
-        let (locate, display, channel_prefs) = from_prefs(prefs.as_ref());
-        out.push(section(LocateSettings::NAME, locate));
-        out.push(section(DisplaySettings::NAME, display));
-        out.push(section(ChannelPrefsSettings::NAME, channel_prefs));
-        out.push(section(
-            MapSettings::NAME,
-            map(workspace.as_ref().and_then(|w| w.get("map"))),
-        ));
-        out.push(section(
-            KeybindingsSettings::NAME,
-            keybindings(parsed(KEYBINDINGS_KEY)),
-        ));
-        out.push(section(
-            WorkspaceDoc::NAME,
-            workspace_doc(workspace.as_ref()),
-        ));
-        out
-    }
-
-    fn section<T: Serialize>(name: &str, value: T) -> LegacySection {
-        LegacySection {
-            section: name.to_owned(),
-            data: serde_json::to_value(value).unwrap_or(Value::Null),
-        }
-    }
-
-    fn one_of<T: DeserializeOwned + Default>(v: Option<&str>) -> T {
-        v.and_then(|s| serde_json::from_value(Value::String(s.to_owned())).ok())
-            .unwrap_or_default()
-    }
-
-    fn bool_or(v: Option<&Value>, fallback: bool) -> bool {
-        v.and_then(Value::as_bool).unwrap_or(fallback)
-    }
-
-    fn finite(v: Option<&Value>) -> Option<f64> {
-        v.and_then(Value::as_f64).filter(|x| x.is_finite())
-    }
-
-    /// `Math.round`: halves round up.
-    fn js_round(x: f64) -> f64 {
-        (x + 0.5).floor()
-    }
-
-    fn general(
-        storage: &BTreeMap<String, String>,
-        prefs: Option<&Map<String, Value>>,
-    ) -> GeneralSettings {
-        let get = |k: &str| storage.get(k).map(String::as_str);
-        let d = GeneralSettings::default();
-        let pref = |k: &str| prefs.and_then(|p| p.get(k));
-        GeneralSettings {
-            locale: one_of(get(LOCALE_KEY)),
-            timezone: one_of(get(TIMEZONE_KEY)),
-            theme: one_of(get(THEME_KEY)),
-            run_in_background: bool_or(pref("runInBackground"), d.run_in_background),
-            hardware_acceleration: bool_or(pref("hardwareAcceleration"), d.hardware_acceleration),
-        }
-    }
-
-    fn time(stored: Option<&str>) -> TimeSettings {
-        let host = stored
-            .map(str::trim)
-            .filter(|h| !h.is_empty() && validate_ntp_server(h).is_ok())
-            .map(str::to_owned);
-        TimeSettings { ntp_server: host }
-    }
-
-    fn sources(stored: Option<&str>) -> SourcesSettings {
-        SourcesSettings {
-            sources: crate::sources::sources_from_json(stored),
-        }
-    }
-
-    fn subscriptions(parsed: Option<Value>) -> Subscriptions {
-        let pinned = parsed
-            .as_ref()
-            .and_then(Value::as_array)
-            .map(|items| {
-                let texts: Vec<String> = items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect();
-                canonical_set(&texts)
-            })
-            .unwrap_or_default();
-        Subscriptions {
-            pinned,
-            unpinned: Vec::new(),
-        }
-    }
-
-    fn stations(selection: Option<Value>, picker: Option<&str>) -> StationsSettings {
-        let mut history_selection: Vec<String> = selection
-            .as_ref()
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Keys the engine's rules would refuse cannot be resolved anyway.
-        history_selection.retain(|k| {
-            k.split_once('|')
-                .is_some_and(|(id, sta)| !id.is_empty() && valid_station_code(sta))
-        });
-        let mut out = StationsSettings {
-            history_selection,
-            picker_mode: if picker == Some("list") {
-                PickerMode::List
-            } else {
-                PickerMode::Map
-            },
-            favourites: Vec::new(),
-        };
-        out.normalize();
-        out
-    }
-
-    // The page's monitor ranges (`fe/monitor/settings.ts`).
-    const STEP: (f64, f64) = (5.0, 300.0);
-    const WINDOW: (f64, f64) = (60.0, 3600.0);
-    const THRESHOLD: (f64, f64) = (0.0, 9.0);
-    const WINDOW_STEPS: f64 = 2.0;
-    const LEGACY_DEFAULT_STEP_S: f64 = 15.0;
-    const LEGACY_DEFAULT_WINDOW_S: f64 = 240.0;
-    const LEGACY_V2_DEFAULT_WINDOW_S: f64 = 3600.0;
-
-    /// `readMonitorSettings`: v4, else the newest of v3, v2, v1 with the old
-    /// defaults moved to the new ones, then `sanitizeMonitorSettings`.
-    pub fn monitor(storage: &BTreeMap<String, String>) -> MonitorSection {
-        let get = |k: &str| storage.get(k).map(String::as_str);
-        if let Some(text) = get(MONITOR_KEYS[0]) {
-            return MonitorSection(sanitize_monitor(serde_json::from_str(text).ok().as_ref()));
-        }
-        let v3 = get(MONITOR_KEYS[1]);
-        let v2 = if v3.is_none() {
-            get(MONITOR_KEYS[2])
-        } else {
-            None
-        };
-        let v1 = if v3.is_none() && v2.is_none() {
-            get(MONITOR_KEYS[3])
-        } else {
-            None
-        };
-        let Some(text) = v3.or(v2).or(v1) else {
-            return MonitorSection(sanitize_monitor(None));
-        };
-        let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(text) else {
-            return MonitorSection(sanitize_monitor(None));
-        };
-        let base = MonitorSettings::default();
-        let is = |v: Option<&Value>, x: f64| v.and_then(Value::as_f64) == Some(x);
-        if is(m.get("step_s"), LEGACY_DEFAULT_STEP_S) {
-            m.insert("step_s".into(), json!(base.step_s));
-        }
-        if is(m.get("window_s"), LEGACY_DEFAULT_WINDOW_S)
-            || (v2.is_some() && is(m.get("window_s"), LEGACY_V2_DEFAULT_WINDOW_S))
-        {
-            m.insert("window_s".into(), json!(base.window_s));
-        }
-        if m.get("autostart") == Some(&Value::Bool(false)) {
-            m.insert("autostart".into(), Value::Bool(true));
-        }
-        MonitorSection(sanitize_monitor(Some(&Value::Object(m))))
-    }
-
-    fn whole_in(v: f64, (lo, hi): (f64, f64)) -> bool {
-        v.fract() == 0.0 && (lo..=hi).contains(&v)
-    }
-
-    /// `sanitizeMonitorSettings`: each field falls back on its own.
-    fn sanitize_monitor(raw: Option<&Value>) -> MonitorSettings {
-        let base = MonitorSettings::default();
-        let Some(m) = raw.and_then(Value::as_object) else {
-            return base;
-        };
-        let step = finite(m.get("step_s"))
-            .filter(|&v| whole_in(v, STEP))
-            .unwrap_or(base.step_s);
-        let window = finite(m.get("window_s"))
-            .filter(|&v| whole_in(v, WINDOW) && v >= step * WINDOW_STEPS)
-            .unwrap_or(base.window_s.max(step * WINDOW_STEPS));
-        let notify = finite(m.get("notify_magnitude"))
-            .filter(|v| (THRESHOLD.0..=THRESHOLD.1).contains(v))
-            .map(|v| js_round(v * 10.0) / 10.0)
-            .unwrap_or(base.notify_magnitude);
-        let exclude = m
-            .get("exclude")
-            .and_then(Value::as_array)
-            .and_then(|codes| check_exclude(codes))
-            .unwrap_or_default();
-        MonitorSettings {
-            step_s: step,
-            window_s: window,
-            notify_magnitude: notify,
-            sound: bool_or(m.get("sound"), base.sound),
-            popup: bool_or(m.get("popup"), base.popup),
-            autostart: bool_or(m.get("autostart"), base.autostart),
-            exclude,
-        }
-    }
-
-    /// `checkExclude`: upper-case `NET.STA` codes (1–2 and 1–5 letters or
-    /// digits), first-seen order; any bad code rejects the whole list.
-    fn check_exclude(codes: &[Value]) -> Option<Vec<String>> {
-        let mut out: Vec<String> = Vec::new();
-        for code in codes.iter().filter_map(Value::as_str) {
-            for part in code.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、'))
-            {
-                let code = part.trim().to_uppercase();
-                if code.is_empty() {
-                    continue;
-                }
-                let ok = code.split_once('.').is_some_and(|(net, sta)| {
-                    (1..=2).contains(&net.len())
-                        && (1..=5).contains(&sta.len())
-                        && net
-                            .chars()
-                            .chain(sta.chars())
-                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-                });
-                if !ok {
-                    return None;
-                }
-                if !out.contains(&code) {
-                    out.push(code);
-                }
-            }
-        }
-        Some(out)
-    }
-
-    const SPECTRO_DB_LIMIT_JS: f64 = 240.0;
-
-    /// `normalizeSpectroDb`.
-    fn spectro_db(v: Option<&Value>, fallback: SpectroDb) -> SpectroDb {
-        let Some(m) = v.and_then(Value::as_object) else {
-            return fallback;
-        };
-        let mode = match m.get("mode").and_then(Value::as_str) {
-            Some("manual") => SpectroDbMode::Manual,
-            Some("auto") => SpectroDbMode::Auto,
-            _ => fallback.mode,
-        };
-        let clamp = |x: f64| x.clamp(-SPECTRO_DB_LIMIT_JS, SPECTRO_DB_LIMIT_JS);
-        let min = finite(m.get("min")).map_or(fallback.min, clamp);
-        let max = finite(m.get("max")).map_or(fallback.max, clamp);
-        if max > min {
-            SpectroDb { mode, min, max }
-        } else {
-            SpectroDb {
-                mode,
-                min: fallback.min,
-                max: fallback.max,
-            }
-        }
-    }
-
-    /// `normalizeSpectroWindowS`: clamped, rounded to 2 decimals.
-    fn spectro_window(v: Option<&Value>, fallback: f64) -> f64 {
-        match finite(v).filter(|&x| x > 0.0) {
-            Some(x) => {
-                js_round(x.clamp(MIN_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S) * 100.0) / 100.0
-            }
-            None => fallback,
-        }
-    }
-
-    /// `readPrefs` → `locate`, `display`, `channel_prefs`.
-    fn from_prefs(
-        prefs: Option<&Map<String, Value>>,
-    ) -> (LocateSettings, DisplaySettings, ChannelPrefsSettings) {
-        let dl = LocateSettings::default();
-        let dd = DisplaySettings::default();
-        let Some(p) = prefs else {
-            return (dl, dd, ChannelPrefsSettings::default());
-        };
-        let text = |k: &str| p.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-        let method = text("method")
-            .filter(|m| PICK_METHODS.contains(m))
-            .map_or(dl.method.clone(), str::to_owned);
-        let model = text("model")
-            .filter(|m| model_ids().contains(m))
-            .map_or(dl.model.clone(), str::to_owned);
-        let locate = LocateSettings {
-            method,
-            model,
-            station_terms: bool_or(p.get("stationTerms"), dl.station_terms),
-        };
-        let global_db = spectro_db(p.get("spectroDb"), dd.spectro_db);
-        let row_height_px = match p.get("rowHeightPx") {
-            Some(Value::Null) => None,
-            v => finite(v)
-                .map(|x| js_round(x.clamp(48.0, 360.0)) as u32)
-                .or(dd.row_height_px),
-        };
-        let display = DisplaySettings {
-            pick_display: one_of(text("pickDisplay")),
-            row_height_px,
-            // `clampSpan`, then the engine's one-day limit.
-            startup_span_s: finite(p.get("startupSpanS"))
-                .map_or(dd.startup_span_s, |x| x.clamp(0.5, MAX_STARTUP_SPAN_S)),
-            spectro_palette: one_of(text("spectroPalette")),
-            spectro_db: global_db,
-            spectro_window_s: spectro_window(p.get("spectroWindowS"), dd.spectro_window_s),
-        };
-        let mut channels: BTreeMap<String, ChannelPrefs> = BTreeMap::new();
-        if let Some(m) = p.get("channelSpectroDb").and_then(Value::as_object) {
-            for (key, entry) in m {
-                if let Some(k) = canonical_nslc(key).filter(|_| entry.is_object()) {
-                    channels.entry(k).or_default().spectro_db =
-                        Some(spectro_db(Some(entry), global_db));
-                }
-            }
-        }
-        if let Some(m) = p.get("channelSpectroWindowS").and_then(Value::as_object) {
-            for (key, entry) in m {
-                let w = finite(Some(entry)).filter(|&x| x > 0.0);
-                if let (Some(k), Some(w)) = (canonical_nslc(key), w) {
-                    channels.entry(k).or_default().spectro_window_s =
-                        Some(spectro_window(Some(&json!(w)), dd.spectro_window_s));
-                }
-            }
-        }
-        (locate, display, ChannelPrefsSettings { channels })
-    }
-
-    /// `readMap`.
-    fn map(v: Option<&Value>) -> MapSettings {
-        let d = MapSettings::default();
-        let Some(m) = v.and_then(Value::as_object) else {
-            return d;
-        };
-        MapSettings {
-            base: one_of(m.get("base").and_then(Value::as_str)),
-            show_catalog: bool_or(m.get("showCatalog"), d.show_catalog),
-            show_labels: bool_or(m.get("showLabels"), d.show_labels),
-            show_circles: bool_or(m.get("showCircles"), d.show_circles),
-        }
-    }
-
-    /// `readKeybindingOverrides`, without the id and key checks the app makes
-    /// when it loads the section.
-    fn keybindings(parsed: Option<Value>) -> KeybindingsSettings {
-        let mut overrides = BTreeMap::new();
-        if let Some(Value::Object(m)) = parsed {
-            for (id, combo) in m {
-                let Some(c) = combo.as_object() else {
-                    continue;
-                };
-                let Some(key) = c
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .filter(|k| !k.is_empty())
-                else {
-                    continue;
-                };
-                let mut clean = Map::new();
-                clean.insert("key".into(), json!(key));
-                for flag in ["mod", "shift", "alt"] {
-                    match c.get(flag) {
-                        None => {}
-                        Some(Value::Bool(true)) => {
-                            clean.insert(flag.into(), Value::Bool(true));
-                        }
-                        Some(Value::Bool(false)) => {}
-                        Some(_) => {
-                            clean.clear();
-                            break;
-                        }
-                    }
-                }
-                if !clean.is_empty() {
-                    overrides.insert(id, Value::Object(clean));
-                }
-            }
-        }
-        KeybindingsSettings { overrides }
-    }
-
-    /// The layout slices of `qn.workspace.v2`, renamed to snake_case. The app
-    /// validates them when it loads the section; the dead `top` slice is
-    /// dropped.
-    fn workspace_doc(workspace: Option<&Value>) -> WorkspaceDoc {
-        let Some(w) = workspace.and_then(Value::as_object) else {
-            return WorkspaceDoc::default();
-        };
-        let mut out = Map::new();
-        for (from, to) in [
-            ("rows", "rows"),
-            ("liveSpan", "live_span_s"),
-            ("filter", "filter"),
-            ("lastFilter", "last_filter"),
-            ("left", "left"),
-            ("eventPanel", "event_panel"),
-            ("heli", "heli"),
-            ("autoSeen", "auto_seen"),
-        ] {
-            if let Some(v) = w.get(from) {
-                out.insert(to.to_owned(), v.clone());
-            }
-        }
-        WorkspaceDoc(out)
-    }
 }

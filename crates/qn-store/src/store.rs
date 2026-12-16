@@ -31,8 +31,6 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const PEEK_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
 const REVISION_KEY: &str = "revision";
-/// Prefix of the `meta` keys that record one-time file migrations.
-pub const MIGRATED_PREFIX: &str = "migrated.";
 
 /// How to open a [`Store`]. `Default` is what the app uses.
 #[derive(Debug, Clone)]
@@ -272,52 +270,6 @@ impl Store {
         self.write_locked(&mut guard, f)
     }
 
-    /// [`Store::write`] with the SQLite file at `path` attached as `alias`,
-    /// for a one-time migration from an old file (docs/STATE.md 3.4): `f`
-    /// reads `alias.<table>` and writes the store in one transaction.
-    ///
-    /// The file is attached before the transaction begins and detached after
-    /// it ends, whether `f` succeeded or not. SQLite opens it read-write and
-    /// replays its WAL, which a file copy or rename alone would lose (D27);
-    /// when the last connection closes it SQLite also checkpoints that WAL
-    /// into the file. Attach a copy when the original must stay untouched.
-    pub fn write_attached<T, E>(
-        &self,
-        path: &Path,
-        alias: &str,
-        f: impl FnOnce(&mut WriteTx<'_>) -> Result<T, E>,
-    ) -> Result<T, E>
-    where
-        E: From<StoreError>,
-    {
-        self.refuse_read_only()?;
-        let file = path
-            .to_str()
-            .ok_or_else(|| StoreError::InvalidPath(path.to_path_buf()))?;
-        let alias = quote_ident(alias);
-        let mut guard = self.inner.lock_writer();
-        guard
-            .conn
-            .execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [file])
-            .map_err(StoreError::from)?;
-        let out = self.write_locked(&mut guard, f);
-        let detached = guard.conn.execute(&format!("DETACH DATABASE {alias}"), []);
-        match (out, detached) {
-            (Ok(value), Ok(_)) => Ok(value),
-            (Err(e), _) => Err(e),
-            // Committed, but the file is still attached: report it, so the
-            // caller keeps the old file and tries again (a migration step
-            // must be idempotent).
-            (Ok(_), Err(e)) => Err(StoreError::from(e).into()),
-        }
-    }
-
-    /// `meta.migrated.<name>`: set when the one-time migration of the old
-    /// file `name` committed (docs/STATE.md 3.4).
-    pub fn migrated(&self, name: &str) -> Result<Option<String>, StoreError> {
-        self.meta(&migrated_key(name))
-    }
-
     fn refuse_read_only(&self) -> Result<(), StoreError> {
         match self.inner.report.read_only {
             Some(NewerDatabase { found, known }) => Err(StoreError::ReadOnly { found, known }),
@@ -491,12 +443,6 @@ impl WriteTx<'_> {
         Ok(n > 0)
     }
 
-    /// Record that the one-time migration of the old file `name` committed
-    /// with this write: `meta.migrated.<name> = value`.
-    pub fn mark_migrated(&mut self, name: &str, value: &str) -> Result<(), StoreError> {
-        self.set_meta(&migrated_key(name), value)
-    }
-
     /// Set one `meta` value. `revision` is refused: the store owns it.
     pub fn set_meta(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
         if key == REVISION_KEY {
@@ -534,11 +480,6 @@ pub fn peek(path: impl AsRef<Path>, section: &str) -> Option<Value> {
         .optional()
         .ok()??;
     serde_json::from_str(&text).ok()
-}
-
-/// The `meta` key of a finished one-time migration of the old file `name`.
-pub fn migrated_key(name: &str) -> String {
-    format!("{MIGRATED_PREFIX}{name}")
 }
 
 /// `meta.revision` on any connection to the store.

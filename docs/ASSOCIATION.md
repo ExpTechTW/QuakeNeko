@@ -428,8 +428,8 @@ duplicate equations dropped, workbench grid to stations within 300 km):
 ## Output
 
 Every event carries `detection`: its LLR, the magnitude estimate `M` and the top 5
-silent counting stations with their `Pdet` (largest first), in the event JSON
-(`event_json`, `auto_event_json`; optional, files written before it still read)
+silent counting stations with their `Pdet` (largest first), in the event files
+(`event_json` and the automatic event's QuakeML, `auto_event_xml`; optional)
 and on `qn_engine::WsEvent`. Every judged candidate, accepted or rejected with the
 reason ("LLR", "floor", "RMS", "outside the grid", "rescan below the floor"), is
 logged at debug with its time, place, LLR and Occam part, `M`, stations, phases,

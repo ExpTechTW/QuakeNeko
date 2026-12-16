@@ -25,7 +25,7 @@ export interface DataSourceConfig {
   endpoint: string
   /** Optional paired FDSN base URL for StationXML metadata & archive backfill. */
   fdsn: string
-  /** Legacy Taiwan discovery fallback (`TW.*.*.BH?` + `IU.TATO.00.BH?`). */
+  /** Taiwan discovery fallback (`TW.*.*.BH?` + `IU.TATO.00.BH?`). */
   discover_taiwan: boolean
   /** Comma/space-separated NSLC wildcard filter (e.g. `TW.*.*.BH?, IU.TATO.00.BH?`). */
   filter: string

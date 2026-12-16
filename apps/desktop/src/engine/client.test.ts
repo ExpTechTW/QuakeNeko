@@ -794,7 +794,7 @@ it("opens a saved event as a new current event, reusing identical unassociated p
 })
 
 it("starts from a pushed view without the workspace fields", async () => {
-  const legacy = {
+  const bare = {
     ...emptyEventView({
       revision: 3,
       picks: [
@@ -810,12 +810,12 @@ it("starts from a pushed view without the workspace fields", async () => {
       ],
     }),
   } as Partial<EventView>
-  delete legacy.other_picks
-  delete legacy.events
-  delete legacy.current_id
-  delete legacy.unassociated
-  delete legacy.auto_id
-  const { run } = await driven(legacy as EventView)
+  delete bare.other_picks
+  delete bare.events
+  delete bare.current_id
+  delete bare.unassociated
+  delete bare.auto_id
+  const { run } = await driven(bare as EventView)
 
   let view = await run({ type: "select_event", id: "current" })
   expect(view.revision).toBe(4)
@@ -871,15 +871,9 @@ it("MockEngine starts from the settings store's defaults", async () => {
   const data = (name: string) => sections[name]?.data
   const engine = new MockEngine()
   const view = await engine.config({ type: "get" })
-  // A store on disk, as the app's; `setStoreDurable(false)` stands in for
-  // an in-memory one.
-  expect(view).toEqual({ ...defaultConfigView(), store_durable: true })
-  expect(defaultConfigView().store_durable).toBe(false)
-  engine.setStoreDurable(false)
-  expect((await engine.config({ type: "get" })).store_durable).toBe(false)
+  expect(view).toEqual(defaultConfigView())
   expect(view.revision).toBe(0)
   expect(view.workspace).toBeUndefined()
-  expect(view.legacy_pending).toHaveLength(12)
   for (const name of [
     "general",
     "time",
@@ -952,25 +946,15 @@ it("MockEngine config() echoes each change as a notice with a new revision", asy
   expect(caches.revision).toBe(4)
   expect(configs()).toHaveLength(3)
 
-  // The first legacy import of a section wins.
-  const imported = await engine.config({
-    type: "import_legacy",
-    sections: [
-      { section: "time", data: { ntp_server: "ntp.example" } },
-      { section: "channel_prefs", data: { channels: {} } },
-    ],
+  const time = await engine.config({
+    type: "set",
+    section: "time",
+    patch: { ntp_server: "ntp.example" },
   })
-  expect(imported.revision).toBe(5)
-  expect(imported.time.ntp_server).toBe("ntp.example")
-  expect(imported.legacy_pending).not.toContain("time")
-  expect(imported.legacy_pending).not.toContain("channel_prefs")
-  expect(imported.section_revisions.time).toBe(5)
-  const again = await engine.config({
-    type: "import_legacy",
-    sections: [{ section: "time", data: { ntp_server: "other.example" } }],
-  })
-  expect(again).toBe(imported)
-  expect(configs().at(-1)).toEqual(imported)
+  expect(time.revision).toBe(5)
+  expect(time.time.ntp_server).toBe("ntp.example")
+  expect(time.section_revisions.time).toBe(5)
+  expect(configs().at(-1)).toEqual(time)
 
   // Sections with their own writers are refused, and nothing changes.
   await expect(
@@ -989,8 +973,8 @@ it("MockEngine config() echoes each change as a notice with a new revision", asy
       late.push(notice.config)
     }
   })
-  expect(late.at(-1)).toEqual(imported)
-  expect(engine.configCommands).toHaveLength(11)
+  expect(late.at(-1)).toEqual(time)
+  expect(engine.configCommands).toHaveLength(10)
 })
 
 it("MockEngine runs the source commands as the engine does", async () => {
@@ -1014,12 +998,15 @@ it("MockEngine runs the source commands as the engine does", async () => {
   expect(view.needs_apply).toBe(false)
   expect(engine.connected).toBe(false)
 
-  // The import starts the sources with auto-connect, once.
-  const off = BUILTIN_SOURCES.map((s) => ({ ...s, enabled: false }))
-  view = await engine.config({
-    type: "import_legacy",
-    sections: [{ section: "sources", data: { sources: [...off, local] } }],
-  })
+  // The startup starts the sources with auto-connect, once, and records
+  // them as applied.
+  for (const builtin of BUILTIN_SOURCES) {
+    view = await engine.config({
+      type: "source_upsert",
+      source: { ...builtin, enabled: false },
+    })
+  }
+  engine.runStartupSteps()
   expect(engine.connected).toBe(false)
   expect(view.needs_apply).toBe(false)
   view = await engine.config({
@@ -1109,39 +1096,34 @@ it("MockEngine stores monitor settings and runs the monitor startup once, as the
   ])
   expect(engine.monitorStartup).toEqual([])
 
-  // The import runs the startup with the imported settings, once.
+  // The startup runs with the stored settings, once.
   const saved = { ...base, notify_magnitude: 4, autostart: true }
-  view = await engine.config({
-    type: "import_legacy",
-    sections: [{ section: "monitor", data: saved }],
-  })
+  await engine.monitor({ type: "monitor_configure", ...saved })
+  view = await engine.config({ type: "get" })
   expect(view.monitor).toEqual(saved)
+  engine.runStartupSteps()
   expect(engine.monitorStartup).toEqual([
     { type: "monitor_configure", ...saved },
     { type: "monitor_start" },
   ])
-  await engine.config({
-    type: "import_legacy",
-    sections: [{ section: "monitor", data: saved }],
-  })
+  engine.runStartupSteps()
   expect(engine.monitorStartup).toHaveLength(2)
 
   // Without autostart it only configures; a manual window's engine never
   // runs it.
   const quiet = new MockEngine()
-  await quiet.config({
-    type: "import_legacy",
-    sections: [{ section: "monitor", data: { ...base, autostart: false } }],
+  await quiet.monitor({
+    type: "monitor_configure",
+    ...base,
+    autostart: false,
   })
+  quiet.runStartupSteps()
   expect(quiet.monitorStartup.map((cmd) => cmd.type)).toEqual([
     "monitor_configure",
   ])
   const manual = new MockEngine()
   manual.manual = true
-  await manual.config({
-    type: "import_legacy",
-    sections: [{ section: "monitor", data: { ...base } }],
-  })
+  manual.runStartupSteps()
   expect(manual.monitorStartup).toEqual([])
 })
 
