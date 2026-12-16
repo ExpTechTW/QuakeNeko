@@ -64,6 +64,7 @@ import {
   useWorkspace,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
+import { reviewWindow } from "@/state/review.ts"
 import { cn } from "cn"
 import { TONE_CLASS } from "./MonitorControl.tsx"
 
@@ -859,10 +860,7 @@ function CatalogRows({
             if (mode === "manual") {
               window.dispatchEvent(
                 new CustomEvent("qn:history-pick-time", {
-                  detail: {
-                    t0: item.time - 60,
-                    t1: item.time + 240,
-                  },
+                  detail: reviewWindow(item.time),
                 })
               )
             } else {

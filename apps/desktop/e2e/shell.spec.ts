@@ -287,8 +287,9 @@ for (const size of SIZES) {
         await fillWorkbench(page)
         await expect(page.locator("[data-problems]")).toBeVisible()
         // The log has its own window; the top bar's log button shows the
-        // unread problems.
+        // unread problems, and so does its ⚠ n.
         await expect(page.locator("[data-log-unread]")).toBeVisible()
+        await expect(page.locator("header [data-top-problems]")).toHaveText("2")
         // The left panel opens on its map.
         await expect(leftTab(page, "map")).toHaveAttribute(
           "aria-selected",
@@ -371,6 +372,11 @@ for (const size of SIZES) {
         "開啟審閱台"
       )
       await assertShellLayout(page)
+      // With unread problems, ⚠ n joins the bar, which still fits.
+      await pushProblem(page, "fdsn: dataselect timed out")
+      await pushProblem(page, "seedlink: reconnecting")
+      await expect(header.locator("[data-top-problems]")).toHaveText("2")
+      await assertShellLayout(page)
     })
 
     test(`the review desk's shell fits ${size.width} ${theme}`, async ({
@@ -416,6 +422,9 @@ for (const size of SIZES) {
       })
       const chip = page.locator("header [data-scope-chip]")
       await expect(chip.locator("[data-scope-status]")).toHaveText("撈取中 63%")
+      // Unread problems: ⚠ n in the desk's top bar too.
+      await pushProblem(page, "fdsn: dataselect timed out")
+      await expect(page.locator("header [data-top-problems]")).toHaveText("1")
       // Both side panels open on the hand-off; the left one on 資料.
       await expect(page.locator("[data-left-panel]")).toHaveAttribute(
         "data-panel-collapsed",

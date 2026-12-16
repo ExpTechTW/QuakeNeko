@@ -6,6 +6,7 @@ import type {
   ManualWindowOptions,
   MockEngine,
   ReviewRef,
+  Station,
 } from "../src/engine/client.ts"
 import { seedStore, storedSettings } from "./helpers-prefs.ts"
 import {
@@ -19,7 +20,9 @@ import {
   pushEvent,
   pushNotice,
   pushSaved,
+  pushStations,
   showEventGroup,
+  TAIPEI,
 } from "./helpers-shell.ts"
 import {
   BHZ,
@@ -42,8 +45,10 @@ import {
 // `review` notice. The event's own picks and origin open once the scope
 // fetch has landed (`loadReview`): an automatic event by id, which a manual
 // engine reads from the live engine's file (qn-engine tests), a saved one
-// by file. The mock records the command; the test plays the engine's
-// history notices.
+// by file. The history query then shows the scope, its range and the
+// event's stations, until the user changes it; a catalogue earthquake is
+// kept as the desk's reference for the distance sort and the role chip. The
+// mock records the command; the test plays the engine's history notices.
 
 /** An automatic event's origin time, well before the fixture's clock. */
 const T = FIXTURE_NOW - 1800
@@ -381,14 +386,14 @@ test("a review desk given an event fetches its scope at once on the stations of 
       },
     ])
   // The event's stations are a one-off target list: the stored selection,
-  // shared by every manual window, is not written, and the query keeps
-  // showing the user's own station.
+  // shared by every manual window, is not written. The query shows the
+  // scope's stations, the event's two, not the user's own one.
   expect(await stationSets(page)).toEqual([])
   expect((await storedSettings(page)).stations.history_selection).toEqual([
     `${ES}|TW.YULB`,
   ])
   await expect(page.locator("[data-history-stations-trigger]")).toHaveText(
-    "Stations · 1"
+    "Stations · 2"
   )
   // No progress until the engine reports one: the button only says Fetch.
   await expect(page.locator("[data-history-fetch]")).toHaveText("Fetch")
@@ -631,10 +636,195 @@ test("a saved or catalogue hand-off and a query of the user's own name their dat
     `Catalogue quake us7000abcd · 1 stations · ${taipeiClock(T - 30)}–${taipeiClock(T + 150)}`
   )
 
-  // The user's own query: 撈取歷史 with the stored selection.
+  // 撈取歷史 unchanged fetches the hand-off's scope again: still its name.
+  await page.locator("[data-history-fetch]").click()
+  await expect.poll(async () => (await historyFetches(page)).length).toBe(3)
+  await expect(chip).toHaveAttribute("data-scope-kind", "catalog")
+  // The user's own query: the time moved, then 撈取歷史 with the stored
+  // selection.
+  await page.locator("[data-history-time-prev]").click()
   await page.locator("[data-history-fetch]").click()
   await expect(chip).toHaveAttribute("data-scope-kind", "query")
   await expect(label).toContainText("History query · 1 stations · ")
+})
+
+/** `MM-DD HH:MM:SS` of an epoch's whole second in Taipei. */
+function taipeiStamp(epoch: number): string {
+  const iso = new Date((Math.floor(epoch) + TAIPEI) * 1000).toISOString()
+  return `${iso.slice(5, 10)} ${iso.slice(11, 19)}`
+}
+
+/** A station with coordinates, one BHZ channel. */
+const station = (net: string, sta: string, lat: number, lon: number) => ({
+  id: { net, sta },
+  name: sta,
+  lat,
+  lon,
+  channels: [{ loc: "", cha: "BHZ" }],
+})
+
+test("after a hand-off the history query shows the scope's range and stations, and 撈取 fetches that scope again", async ({
+  page,
+}) => {
+  await openDesk(page, AUTO, [`${ES}|TW.YULB`])
+  const scope = {
+    t0: T - 30,
+    t1: T + 150,
+    targets: [{ source_id: ES, channels: ["TW.NACB.*.*", "TW.SSLB.*.*"] }],
+  }
+  await expect.poll(() => historyFetches(page)).toEqual([scope])
+  // The scope's real range: its start and 180 s, not the nearest listed
+  // span (5 min), and the event's two stations.
+  const time = page.locator("[data-history-time-trigger]")
+  const stations = page.locator("[data-history-stations-trigger]")
+  const start = Math.floor(T - 30)
+  await expect(time).toContainText(taipeiStamp(start))
+  await expect(time).toContainText("3 min")
+  await expect(time).toHaveAttribute(
+    "title",
+    new RegExp(` ${taipeiStamp(start + 180).slice(6)} \\(`)
+  )
+  await expect(stations).toHaveText("Stations · 2")
+  await fetchLands(page, T - 30, T + 150)
+  const auto = { type: "open_auto_event", id: "qn-a" }
+  await expect.poll(() => commands(page)).toEqual([auto])
+
+  // 撈取 fetches the same scope again, which names the event, and the
+  // event opens again on the data that replaced the workspace.
+  await page.locator("[data-history-fetch]").click()
+  await expect.poll(() => historyFetches(page)).toEqual([scope, scope])
+  const chip = page.locator("header [data-scope-chip]")
+  await expect(chip).toHaveAttribute("data-scope-kind", "auto")
+  await fetchLands(page, T - 30, T + 150)
+  await expect.poll(() => commands(page)).toEqual([auto, auto])
+  // Neither fetch wrote the stored selection.
+  expect(await stationSets(page)).toEqual([])
+
+  // The user moves the time: the scope ends, its span stays, and the
+  // stored selection shows and is fetched again.
+  await page.locator("[data-history-time-prev]").click()
+  await expect(time).toContainText(taipeiStamp(start - 90))
+  await expect(time).toContainText("3 min")
+  await expect(stations).toHaveText("Stations · 1")
+  await page.locator("[data-history-fetch]").click()
+  await expect
+    .poll(async () => (await historyFetches(page)).at(-1))
+    .toEqual({
+      t0: start - 90,
+      t1: start + 90,
+      targets: [{ source_id: ES, channels: ["TW.YULB.*.*"] }],
+    })
+  await expect(chip).toHaveAttribute("data-scope-kind", "query")
+  expect(await stationSets(page)).toEqual([])
+  expect(await commands(page)).toEqual([auto, auto])
+})
+
+test("a station edit after a hand-off starts from the scope's stations and becomes the user's selection", async ({
+  page,
+}) => {
+  await openDesk(page, AUTO, [`${ES}|TW.YULB`])
+  await expect.poll(async () => (await historyFetches(page)).length).toBe(1)
+  // The archive lists NACB and HUAL in the window.
+  await page.evaluate(
+    ({ es, stations }) => {
+      const engine = window.__QN_ENGINE as MockEngine
+      const probe = engine.probeHistoryRegion.bind(engine)
+      engine.probeHistoryRegion = async (params) =>
+        (await probe(params)).map((catalog) =>
+          catalog.id === es ? { ...catalog, stations } : catalog
+        )
+    },
+    {
+      es: ES,
+      stations: [
+        station("TW", "NACB", 24.08, 121.6),
+        station("TW", "HUAL", 23.98, 121.6),
+      ],
+    }
+  )
+  await page.locator("[data-history-stations-trigger]").click()
+  const popover = page.locator("[data-history-stations-popover]")
+  const item = (code: string) =>
+    popover.locator(`[data-history-station-item="${ES}|${code}"] input`)
+  // What the query shows: the event's stations.
+  await expect(item("TW.NACB")).toBeChecked()
+  await expect(item("TW.HUAL")).not.toBeChecked()
+  await item("TW.HUAL").check()
+  await expect
+    .poll(() => stationSets(page))
+    .toEqual([
+      {
+        history_selection: [`${ES}|TW.NACB`, `${ES}|TW.SSLB`, `${ES}|TW.HUAL`],
+      },
+    ])
+  await expect(page.locator("[data-history-stations-trigger]")).toHaveText(
+    "Stations · 3"
+  )
+  // The scope ended: 撈取 is the user's own query now.
+  await page.keyboard.press("Escape")
+  await page.locator("[data-history-fetch]").click()
+  await expect(page.locator("header [data-scope-chip]")).toHaveAttribute(
+    "data-scope-kind",
+    "query"
+  )
+})
+
+test("a catalogue hand-off keeps its earthquake as a reference: 測站 sorts by distance, the role chip shows its magnitude", async ({
+  page,
+}) => {
+  await openDesk(page, CATALOG, [`${ES}|TW.YULB`])
+  await expect.poll(async () => (await historyFetches(page)).length).toBe(1)
+  const stations: Station[] = [
+    station("IU", "TATO", 24.975, 121.497),
+    station("TW", "SSLB", 23.88, 121.53),
+    station("TW", "NACB", 24.08, 121.6),
+  ]
+  await pushStations(page, stations)
+  await fetchLands(page, T - 30, T + 150)
+  const tab = page.locator("[data-left-panel] [data-tab=channels]")
+  await tab.click()
+  // Before the mirrored catalogue lists the earthquake: no epicentre yet.
+  await expect(page.locator("[data-station-sort=distance]")).toHaveCount(0)
+  await expect(page.locator("header [data-role-chip=review]")).toHaveText(
+    "Review"
+  )
+  // The catalogue comes after the hand-off, as in a newly opened desk.
+  await pushCatalog(page, {
+    state: "ready",
+    fetched_at: FIXTURE_NOW,
+    message: null,
+    items: [
+      {
+        id: CATALOG.id,
+        time: T,
+        lat: 24.0,
+        lon: 121.6,
+        depth_km: 12,
+        magnitude: 5.62,
+        mag_type: "mww",
+        place: "Hualien",
+      },
+    ],
+  })
+  const list = page.locator("[data-station-sort=distance] [data-station]")
+  await expect(list).toHaveCount(3)
+  expect(
+    await list.evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-station"))
+    )
+  ).toEqual(["TW.NACB", "TW.SSLB", "IU.TATO"])
+  await expect(list.first().locator("[data-station-distance]")).toHaveText(
+    "9 km"
+  )
+  // The role chip's magnitude is the catalogue's, marked as a reference.
+  const role = page.locator("header [data-role-chip=review]")
+  await expect(role).toHaveText("Review mww 5.6")
+  await expect(role.locator("[data-role-magnitude]")).toHaveAttribute(
+    "data-role-magnitude",
+    "reference"
+  )
+  // A reference only: no event was opened or made.
+  expect(await commands(page)).toEqual([])
 })
 
 test("a hand-off unfolds both side panels of the review desk, the left one on 資料", async ({

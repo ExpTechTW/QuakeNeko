@@ -19,7 +19,12 @@ import {
   useLocale,
   useSessionSelector,
 } from "@/state/provider.tsx"
-import { reviewDesk, useDesk, useReviewNotices } from "@/state/review.ts"
+import {
+  reviewDesk,
+  useDesk,
+  useReferenceOrigin,
+  useReviewNotices,
+} from "@/state/review.ts"
 import { cn } from "cn"
 import {
   currentMagnitude,
@@ -44,13 +49,27 @@ import {
  *   left one on 資料 (this window's workspace only);
  * - a catalogue row's time (`qn:history-pick-time`) goes to the history
  *   query, showing 資料; with 檔案 showing it does nothing;
- * - files that load become the desk's data scope.
+ * - files that load become the desk's data scope;
+ * - a catalogue hand-off's earthquake is looked up in the catalogue the
+ *   desk mirrors, which may come after the hand-off, and kept as the
+ *   desk's reference (`ReviewDesk.resolveReference`).
  */
 export function ReviewDeskEffects() {
   const engine = useEngine()
   const actions = useActions()
   useReviewNotices(engine)
   const seq = useDesk(engine, (state) => state.seq)
+  const catalog = useSessionSelector((state) => state.catalog)
+  const waiting = useDesk(
+    engine,
+    (state) => state.reference !== null && state.reference.origin === null
+  )
+
+  useEffect(() => {
+    if (waiting && catalog !== null) {
+      reviewDesk(engine).resolveReference(catalog.items)
+    }
+  }, [catalog, engine, waiting])
 
   const opened = useRef(0)
   useEffect(() => {
@@ -122,13 +141,14 @@ export function LiveRoleChip() {
 
 /**
  * The review desk's role chip, `審閱 #1 ML 3.4 ● 未儲存`: the window's
- * number, the current event's magnitude and the unsaved state, each only
- * when it exists.
+ * number, the current event's magnitude (else a catalogue hand-off's, as a
+ * reference) and the unsaved state, each only when it exists.
  */
 export function ReviewRoleChip() {
   const { t } = useLocale()
   const engine = useEngine()
   const label = useDesk(engine, (state) => state.label)
+  const reference = useReferenceOrigin(engine, true)
   const value = useSessionSelector(
     (state) => currentMagnitude(state.event)?.value ?? null
   )
@@ -140,6 +160,9 @@ export function ReviewRoleChip() {
     {
       number: windowNumber(label),
       magnitude: value !== null && type !== null ? { value, type } : null,
+      reference: reference
+        ? { value: reference.magnitude, type: reference.mag_type }
+        : null,
       dirty,
     },
     t
@@ -154,7 +177,13 @@ export function ReviewRoleChip() {
     >
       <span data-role-name>{view.role}</span>{" "}
       {view.magnitude !== null ? (
-        <span data-role-magnitude className="font-mono">
+        <span
+          data-role-magnitude={view.fromReference ? "reference" : "event"}
+          title={
+            view.fromReference ? t("review.shell.role_reference") : undefined
+          }
+          className="font-mono"
+        >
           {view.magnitude}
         </span>
       ) : null}{" "}

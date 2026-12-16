@@ -157,6 +157,77 @@ test("the problems badge counts engine problems and opens the Log window", async
   await expect(badge).toHaveText("3")
 })
 
+test("⚠ n in both top bars counts the unread problems, sits before the actions and opens the log", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  const header = page.locator("header")
+  const top = header.locator("[data-top-problems]")
+  const badge = page.locator("[data-status-bar] [data-problems]")
+  await expect(top).toHaveCount(0)
+
+  await pushProblem(page, "fdsn: station service timed out")
+  await pushProblem(page, "seedlink: connection reset")
+  await expect(top).toHaveText("2")
+  await expect(top).toHaveClass(/text-danger/)
+  // Its name says the count and what it is.
+  await expect(top).toHaveAccessibleName("2 個未讀問題；點一下開啟紀錄")
+  // docs/UI_REDESIGN.md 3: between 跳到時間 ⌘G and ▤, before the actions.
+  const box = async (selector: string) => {
+    const found = await header.locator(selector).boundingBox()
+    if (!found) {
+      throw new Error(`no ${selector} in the top bar`)
+    }
+    return found
+  }
+  const time = await box("[data-time-field]")
+  const problems = await box("[data-top-problems]")
+  const openDesk = await box("[data-open-manual-window]")
+  const log = await box("[data-open=log]")
+  expect(time.x + time.width).toBeLessThanOrEqual(problems.x)
+  expect(problems.x + problems.width).toBeLessThanOrEqual(openDesk.x)
+  expect(openDesk.x + openDesk.width).toBeLessThanOrEqual(log.x)
+
+  // A click opens the log and marks them seen; the status bar keeps the
+  // total.
+  const before = await logOpens(page)
+  await top.click()
+  await expect.poll(() => logOpens(page)).toBe(before + 1)
+  await expect(top).toHaveCount(0)
+  await expect(badge).toHaveText("2")
+  // A later problem is unread again: one.
+  await pushProblem(page, "catalog: USGS answered 503")
+  await expect(top).toHaveText("1")
+  await expect(top).toHaveAccessibleName("1 個未讀問題；點一下開啟紀錄")
+  await expect(badge).toHaveText("3")
+  // ▤ marks them seen too.
+  await header.locator("[data-open=log]").click()
+  await expect.poll(() => logOpens(page)).toBe(before + 2)
+  await expect(top).toHaveCount(0)
+
+  // The review desk's top bar, between 跳到時間 ⌘G and ⟲ ⟳ │ 儲存.
+  await page.goto("/harness.html?mode=manual&locale=en&theme=dark")
+  await expect(page.locator("[data-history-fetch]")).toBeVisible({
+    timeout: 15_000,
+  })
+  await expect(top).toHaveCount(0)
+  await pushProblem(page, "fdsn: dataselect timed out")
+  await expect(top).toHaveText("1")
+  await expect(top).toHaveAccessibleName(
+    "1 unread problems; click to open the log"
+  )
+  const deskTime = await box("[data-time-field]")
+  const deskProblems = await box("[data-top-problems]")
+  const undo = await box("[data-top-action=undo]")
+  expect(deskTime.x + deskTime.width).toBeLessThanOrEqual(deskProblems.x)
+  expect(deskProblems.x + deskProblems.width).toBeLessThanOrEqual(undo.x)
+  const deskBefore = await logOpens(page)
+  await top.click()
+  await expect.poll(() => logOpens(page)).toBe(deskBefore + 1)
+  await expect(top).toHaveCount(0)
+  await expect(badge).toHaveText("1")
+})
+
 test("link stats, both clocks and the NTP LED come from the engine", async ({
   page,
 }) => {

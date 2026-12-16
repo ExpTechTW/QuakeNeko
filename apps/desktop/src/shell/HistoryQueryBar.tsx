@@ -14,12 +14,14 @@ import { Button } from "@/components/ui/button.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
+  EngineClient,
   GlobalStationEntry,
   HistorySourceCatalog,
   Station,
 } from "@/engine/client.ts"
 import { stationId } from "@/engine/nslc.ts"
 import { reportToEngine } from "@/engine/report.ts"
+import type { HistorySourceOption } from "@/engine/sources.ts"
 import { zoneLabel } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { useFollowedDraft } from "@/lib/useFollowedDraft.ts"
@@ -40,12 +42,15 @@ import {
 import {
   loadReview,
   reviewDesk,
-  reviewScope,
-  scopeKeys,
+  scopeQuery,
   useDesk,
+  type ReviewDesk,
   type ReviewRequest,
+  type ScopeQuery,
 } from "@/state/review.ts"
+import type { OpenAction } from "@/state/workspace.ts"
 import { epochToDateTimeParts } from "@/state/timeparse.ts"
+import { formatSpan } from "@/wave/span.ts"
 import { cn } from "cn"
 import { HistoryReportChip } from "./HistoryReportChip.tsx"
 import { HistoryStationPicker } from "./HistoryStationPicker.tsx"
@@ -83,11 +88,9 @@ const NUDGES: readonly { delta: number; label: string }[] = [
   { delta: 3600, label: "+1h" },
 ]
 
-/** The listed span closest above `t0`–`t1`, or the longest. */
-function nearestSpan(t0: number, t1: number): number {
-  const diff = Math.round(t1 - t0)
-  const nearest = HISTORY_SPANS.find((s) => s.secs >= diff)
-  return nearest ? nearest.secs : HISTORY_SPANS[HISTORY_SPANS.length - 1].secs
+/** The span of `t0`–`t1` as the query shows it: whole seconds, at least 1. */
+function rangeSpan(t0: number, t1: number): number {
+  return Math.max(1, Math.round(t1 - t0))
 }
 
 /** The span of a loaded window when it is one of the listed spans. */
@@ -108,6 +111,42 @@ function listedSpan(
 /** A fetch the engine refused, such as one naming a source just disabled. */
 function reportFetchError(error: unknown): void {
   reportToEngine("error", `fetchHistory: ${String(error)}`)
+}
+
+/**
+ * Fetches a hand-off's scope (`query`) and opens its event once that fetch
+ * settles (`loadReview`), with the desk's data scope naming the event. The
+ * targets are the event's stations, else the user's selection (`selected`);
+ * probed availability belongs to another window, so it is left out. False
+ * when there is no target: nothing was fetched or opened.
+ */
+function fetchScope(
+  engine: EngineClient,
+  desk: ReviewDesk,
+  open: (action: OpenAction) => void,
+  sources: readonly HistorySourceOption[],
+  selected: ReadonlySet<string>,
+  query: ScopeQuery
+): boolean {
+  const keys = query.keys !== null ? new Set(query.keys) : selected
+  const targets = buildHistoryTargets(sources, new Map(), keys)
+  if (targets.length === 0) {
+    return false
+  }
+  const { ref, t0, t1 } = query
+  desk.setScope({
+    kind: ref.kind,
+    id: ref.id,
+    t0,
+    t1,
+    stations: listedHistoryKeys(sources, keys).size,
+  })
+  void loadReview(engine, ref, open, {
+    t0,
+    t1,
+    run: () => engine.fetchHistory(t0, t1, targets),
+  }).catch(reportFetchError)
+  return true
 }
 
 /**
@@ -176,13 +215,24 @@ export function HistoryQueryBar({
   )
   const span = useFollowedDraft(loadedSpan, () =>
     initialT0 !== null && initialT1 !== null
-      ? nearestSpan(initialT0, initialT1)
+      ? rangeSpan(initialT0, initialT1)
       : 600
   )
-  const startEpoch = start.draft
-  const spanS = span.draft
   const { edit: editStart, commit: commitStart } = start
   const { edit: editSpan, commit: commitSpan } = span
+  // After a hand-off the query shows its scope (src/state/review.ts
+  // `ScopeQuery`): the real range and the event's stations, until the user
+  // changes the time, the span or the stations. The desk keeps it, so a
+  // folded or remounted tab shows it too.
+  const handoff = useDesk(engine, (state) => state.query)
+  const startEpoch = handoff ? handoff.start : start.draft
+  const spanS = handoff ? handoff.span : span.draft
+  // The stations the query shows and fetches: the hand-off's, else the
+  // stored selection.
+  const shownKeys = useMemo(
+    () => (handoff?.keys ? new Set(handoff.keys) : selectedKeys),
+    [handoff, selectedKeys]
+  )
   // The engine's clock comes after the first render, and the review desk
   // opens on 資料 at once: the last quarter hour starts when the clock does.
   const clockKnown = useSessionSelector((state) => state.now !== null)
@@ -197,6 +247,42 @@ export function HistoryQueryBar({
   const loading = history?.state === "loading"
   const desk = reviewDesk(engine)
   const pickTime = useDesk(engine, (state) => state.pickTime)
+
+  // The user changes the query: the hand-off's scope ends. Its range stays
+  // as the query's own (start and span), and the stored selection shows
+  // again unless the change is to the stations.
+  const endHandoff = useCallback(() => {
+    const current = desk.getState().query
+    if (current === null) {
+      return
+    }
+    desk.setQuery(null)
+    editStart(current.start)
+    commitStart()
+    editSpan(current.span)
+    commitSpan()
+  }, [commitSpan, commitStart, desk, editSpan, editStart])
+  // The same start or span again (Enter on an untouched field) is no change.
+  const changeStart = useCallback(
+    (epoch: number) => {
+      if (desk.getState().query?.start === epoch) {
+        return
+      }
+      endHandoff()
+      editStart(epoch)
+    },
+    [desk, editStart, endHandoff]
+  )
+  const changeSpan = useCallback(
+    (secs: number) => {
+      if (desk.getState().query?.span === secs) {
+        return
+      }
+      endHandoff()
+      editSpan(secs)
+    },
+    [desk, editSpan, endHandoff]
+  )
 
   const clock = Math.floor(now())
   const validStart = Number.isFinite(startEpoch) && startEpoch < clock
@@ -213,17 +299,19 @@ export function HistoryQueryBar({
     setAvailableCatalogs((prev) => (prev.size === 0 ? prev : new Map()))
   }, [startEpoch, spanS])
 
-  // A catalogue row in the manual window sets the time window and opens
-  // the station picker (`qn:history-pick-time`, through the desk:
-  // src/shell/ReviewDesk.tsx).
+  // A catalogue row in the manual window sets the time window, the review
+  // window around its time, and opens the station picker
+  // (`qn:history-pick-time`, through the desk: src/shell/ReviewDesk.tsx).
+  // It is the user's change: a hand-off's scope ends.
   useEffect(() => {
     // Read live: a second run of the same effect finds it applied.
     if (pickTime === null || desk.getState().pickTime?.seq !== pickTime.seq) {
       return
     }
     desk.pickTimeDone(pickTime.seq)
+    desk.setQuery(null)
     editStart(Math.floor(pickTime.t0))
-    editSpan(nearestSpan(pickTime.t0, pickTime.t1))
+    editSpan(rangeSpan(pickTime.t0, pickTime.t1))
     setPickerOpen(true)
   }, [desk, editSpan, editStart, pickTime])
 
@@ -385,17 +473,18 @@ export function HistoryQueryBar({
   ])
 
   // An event handed to the review desk (src/state/review.ts): its scope,
-  // origin − 30 s to + 150 s, is fetched at once, as the opening window's
-  // range above is. Its picks' stations are a one-off target list: the
-  // stored selection (`stations.history_selection`, shared by every manual
-  // window) is never written, and the query keeps showing it. Without pick
-  // stations the selection is fetched, as a catalogue row leaves it. The
-  // event's own picks and origin, an automatic event's or a saved one's,
-  // open once that fetch settles (`loadReview`): a fetch that lands
-  // replaces the workspace. Once per request; waits for the engine's
-  // selection. Probed availability belongs to another window, so it is
-  // left out. Without a scope or a target, the station picker opens and the
-  // event opens at once.
+  // the review window around its origin time, is fetched at once, as the
+  // opening window's range above is. Its picks' stations are a one-off
+  // target list: the stored selection (`stations.history_selection`, shared
+  // by every manual window) is never written. The query shows the scope,
+  // its range and its stations, until the user changes it, so 撈取 fetches
+  // the same scope again (`ScopeQuery`). Without pick stations the
+  // selection is fetched, as a catalogue row leaves it. The event's own
+  // picks and origin, an automatic event's or a saved one's, open once that
+  // fetch settles (`loadReview`): a fetch that lands replaces the
+  // workspace. Once per request; waits for the engine's selection. Without
+  // a scope or a target, the station picker opens and the event opens at
+  // once.
   const reviewedSeq = useRef(0)
   useEffect(() => {
     if (review === null || review.seq === reviewedSeq.current) {
@@ -407,42 +496,31 @@ export function HistoryQueryBar({
     reviewedSeq.current = review.seq
     onReviewed?.(review.seq)
     const { ref } = review
-    const scope = reviewScope(ref)
-    if (scope === null) {
+    const query = scopeQuery(ref, historySources)
+    desk.setQuery(query)
+    if (query === null) {
       void loadReview(engine, ref, events.open, null)
       setPickerOpen(true)
       return
     }
-    editStart(Math.floor(scope.t0))
-    editSpan(nearestSpan(scope.t0, scope.t1))
-    const keys = scopeKeys(historySources, scope.stations)
-    const chosenTargets = buildHistoryTargets(
-      historySources,
-      new Map(),
-      keys.length > 0 ? new Set(keys) : selectedKeys
-    )
-    if (chosenTargets.length === 0) {
-      void loadReview(engine, ref, events.open, null)
-      setPickerOpen(true)
-      return
-    }
-    desk.setScope({
-      kind: ref.kind,
-      id: ref.id,
-      t0: scope.t0,
-      t1: scope.t1,
-      stations:
-        keys.length > 0
-          ? keys.length
-          : listedHistoryKeys(historySources, selectedKeys).size,
-    })
-    void loadReview(engine, ref, events.open, {
-      t0: scope.t0,
-      t1: scope.t1,
-      run: () => engine.fetchHistory(scope.t0, scope.t1, chosenTargets),
-    }).catch(reportFetchError)
+    // The drafts hold the scope's range too: it stays when the query ends.
+    editStart(query.start)
     commitStart()
+    editSpan(query.span)
     commitSpan()
+    if (
+      !fetchScope(
+        engine,
+        desk,
+        events.open,
+        historySources,
+        selectedKeys,
+        query
+      )
+    ) {
+      void loadReview(engine, ref, events.open, null)
+      setPickerOpen(true)
+    }
   }, [
     commitSpan,
     commitStart,
@@ -466,12 +544,16 @@ export function HistoryQueryBar({
       })
   }
 
+  // A station edit is the user's change: it starts from the stations the
+  // query shows (a hand-off's, while its scope shows) and becomes the
+  // stored selection.
   function updateSelection(next: Set<string>) {
+    endHandoff()
     updateStations({ history_selection: [...next] })
   }
 
   function toggleStation(key: string) {
-    const next = new Set(selectedKeys)
+    const next = new Set(shownKeys)
     if (next.has(key)) {
       next.delete(key)
     } else {
@@ -484,7 +566,7 @@ export function HistoryQueryBar({
     if (keys.length === 0) {
       return
     }
-    const next = new Set(selectedKeys)
+    const next = new Set(shownKeys)
     for (const k of keys) {
       next.add(k)
     }
@@ -493,8 +575,8 @@ export function HistoryQueryBar({
 
   function toggleSourceAll(sourceId: string, stations: Station[]) {
     const keys = stations.map((st) => historyStationKey(sourceId, st))
-    const allChosen = keys.length > 0 && keys.every((k) => selectedKeys.has(k))
-    const next = new Set(selectedKeys)
+    const allChosen = keys.length > 0 && keys.every((k) => shownKeys.has(k))
+    const next = new Set(shownKeys)
     for (const k of keys) {
       if (allChosen) {
         next.delete(k)
@@ -506,7 +588,7 @@ export function HistoryQueryBar({
   }
 
   function selectAllAvailable() {
-    const next = new Set(selectedKeys)
+    const next = new Set(shownKeys)
     for (const src of historySources) {
       const cat = availableCatalogs.get(src.id)
       if (!cat) {
@@ -532,15 +614,29 @@ export function HistoryQueryBar({
   const targets = buildHistoryTargets(
     historySources,
     availableCatalogs,
-    selectedKeys
+    shownKeys
   )
-  const selectedStationCount = listedHistoryKeys(
-    historySources,
-    selectedKeys
-  ).size
+  const selectedStationCount = listedHistoryKeys(historySources, shownKeys).size
   const selectedSourceCount = targets.length
 
   function submit() {
+    // The hand-off's scope, unchanged: the same window and targets, and its
+    // event opens again on the data, which replaces the workspace.
+    if (handoff !== null) {
+      if (
+        !fetchScope(
+          engine,
+          desk,
+          events.open,
+          historySources,
+          selectedKeys,
+          handoff
+        )
+      ) {
+        setPickerOpen(true)
+      }
+      return
+    }
     const nowS = Math.floor(now())
     if (!Number.isFinite(startEpoch) || startEpoch >= nowS) {
       return
@@ -574,8 +670,8 @@ export function HistoryQueryBar({
         nowS={clock}
         offsetSeconds={offsetSeconds}
         tzLabel={tzLabel}
-        onChangeStart={editStart}
-        onChangeSpan={editSpan}
+        onChangeStart={changeStart}
+        onChangeSpan={changeSpan}
       />
       <HistoryStationPicker
         pickerOpen={pickerOpen}
@@ -589,7 +685,7 @@ export function HistoryQueryBar({
         historySources={historySources}
         availableCatalogs={availableCatalogs}
         queryTimeRange={queryTimeRange}
-        selectedKeys={selectedKeys}
+        selectedKeys={shownKeys}
         probeRefreshToken={probeRefreshToken}
         selectedStationCount={selectedStationCount}
         selectedSourceCount={selectedSourceCount}
@@ -723,9 +819,10 @@ function HistoryTimeRange({
     onChangeStart(Math.min(Math.floor(next), maxAllowed))
   }
 
-  const spanLabel = t(
-    HISTORY_SPANS.find((s) => s.secs === spanS)?.key ?? "history.span_10m"
-  )
+  // A listed span by its name; another one (a hand-off's scope, a range the
+  // window opened on) as it is.
+  const listedKey = HISTORY_SPANS.find((s) => s.secs === spanS)?.key
+  const spanLabel = listedKey ? t(listedKey) : formatSpan(spanS, t)
 
   const stepBack = Math.max(60, Math.round(spanS / 2))
   const canStepForward = clampedStart + 10 < nowS - 10

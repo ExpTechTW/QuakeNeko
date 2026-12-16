@@ -100,8 +100,12 @@ is `{kind: auto | catalog | saved, id, time, stations}`: the saved file name whe
 has one, else its automatic id, else its catalogue id (`reviewRefOf`); its origin time; the
 `NET.STA` of its picks (for an alert, of the monitor's picks for that event, empty once the
 rolling pick pool has dropped them). An open event that names none of these opens a desk on
-a time range instead: origin − 60 s … + 240 s, else the fixed window shown, else the last
-span of 5 min to 1 h (`useOpenInManual`, `src/panes/useOpenInManual.ts`).
+a time range instead: the review window around its origin time, else the fixed window shown,
+else the last span of 5 min to 1 h (`manualRange`, `src/panes/useOpenInManual.ts`). The
+review window, origin − 30 s … + 150 s, is one constant pair (`REVIEW_LEAD_S`,
+`REVIEW_TAIL_S`, `reviewWindow` in `src/state/review.ts`) for every path that opens a review
+or reads an event's time: the hand-off's scope, this range, a catalogue row in the review
+desk, and an opened catalogue event's wave window (`loadWindow`, `src/event/load.ts`).
 
 ```
 alert banner [審閱 ⏎] ──────────────┐
@@ -111,6 +115,7 @@ summary card [審閱 ⏎], Enter on row ┼─► open_manual_window{event}
 review desk: left panel on 資料 › 歷史, right column unfolded
   ├─ fetches origin − 30 s … + 150 s on the picks' stations (scope chip: 撈取中 42%)
   ├─ the fetch settles (ready or failed) → open_auto_event / open_event (catalogue: data only)
+  ├─ 資料's query shows the scope (range, stations): 撈取 fetches it again until the user changes it
   └─ edit picks → the location re-runs (or 重新定位) → 計算規模 → 儲存 ⌘S
      (the saved list updates in every window)
 ```
@@ -121,15 +126,25 @@ reference as a `review` notice to that window only (never retained or replayed);
 new window opens with it in `__QN_WINDOW_PARAMS__.event`. Without `event` a new window always
 opens. The desk shows 歷史 and fetches origin − 30 s … + 150 s at once on the picks'
 stations, a one-off target list on the first FDSN archive that never writes the stored
-`stations.history_selection` (the query shows the scope's start and keeps showing the user's
-own station selection); with no pick stations it fetches the current selection, and with
-none chosen, or without an origin time, the station picker opens. The event's own picks and origin open once that
+`stations.history_selection`; with no pick stations it fetches the current selection, and with
+none chosen, or without an origin time, the station picker opens. The history query then
+shows the scope (`ScopeQuery`, kept in the desk's store): its real range (the start and
+`3 分鐘`, not the nearest listed span) and the event's stations as its targets, so `撈取歷史`
+fetches the same scope again, and the event opens again on the data that replaced the
+workspace. It shows the scope until the user changes the query: a new time or span, or a
+catalogue row's time, shows the stored selection again; a station edit starts from the
+stations shown and becomes the stored selection. The event's own picks and origin open once that
 fetch has settled, landed or failed (`loadReview`), because a fetch that lands replaces the
 manual engine's workspace: an automatic event with `open_auto_event`, which a manual engine
 reads from the QuakeML file the live engine wrote (`<event folder>/auto`, then
 `auto/replay`; `find_auto_event`), as a new event without a file; a saved event with
-`open_event`. A catalogue earthquake loads only its data scope. With no fetch to wait for the
-event opens at once; a later fetch over another time window, or the next hand-off, drops a
+`open_event`. A catalogue earthquake loads only its data scope, and the desk keeps the
+earthquake (latitude, longitude, depth, time, magnitude and its type, from the catalogue the
+desk mirrors, which may come later) as a reference (`DeskReference`): 測站 sorts by its
+epicentre and the role chip shows its magnitude while the desk has no origin or magnitude of
+its own. It is never a located origin and makes no event; the next hand-off, or a history
+query over a window without its time, drops it. With no fetch to wait for the event opens
+at once; a later fetch over another time window, or the next hand-off, drops a
 waiting open.
 
 **Helicorder (`helicorder-N`).** One channel as a helicorder. Toolbar: channel select,
@@ -152,8 +167,8 @@ the frontend's one response import; a new responses summary runs the analysis ag
 attaches the notice hub and config mirror for theme, language and the responses summary
 (`src/shell/AnalysisWindow.tsx`).
 
-**Log (`log`).** One instance, opened from the top bar's `▤` or the status bar's `⚠ n` (both
-mark the problems seen). It has no engine: it subscribes to the live shell's notices for
+**Log (`log`).** One instance, opened from the top bar's `⚠ n` or `▤`, or the status bar's
+`⚠ n` (each marks the problems seen). It has no engine: it subscribes to the live shell's notices for
 `general` (theme, language) only. Entries come from the Rust log ring (`log_entries`
 snapshot, then `log-entry` events, `src-tauri/src/logging.rs`): level filter with counts,
 search, autoscroll, copy, clear, open the log folder (`src/shell/LogWindow.tsx`).
@@ -340,8 +355,11 @@ Its 測站 tab once the current event has an origin, and the inspector from a 16
 36 px, one field order in both windows (`TopBarFrame` in `src/shell/AppShell.tsx`, filled by
 `src/shell/TopBar.tsx`): logo, wordmark and version; the role chip; `重啟更新 {version}` once
 an update is staged; the window's data; the monitor control (live only); `跳到時間 ⌘G` (see
-below); then, at the right, the window's actions and its tools: `▤` (the log window; a
-`--danger` dot while problems are unread) and `⚙` (Settings, `⌘,`).
+below); then, at the right, `⚠ n` in `--danger` while problems are unread (`ProblemCount`: the
+window's monotonic problem counter less its value when the log was last opened from this
+window; a click opens the log; its name says the count and that it opens the log), the
+window's actions and its tools: `▤` (the log window; a `--danger` dot while problems are
+unread) and `⚙` (Settings, `⌘,`).
 
 **Live (monitor wall):** the role chip `即時` (whatever the monitor's state);
 the **source control** (LED, source name, state text, `--danger` on error; a click opens
@@ -353,8 +371,9 @@ event's `審閱 ⏎` (see *Review hand-off*).
 **Review desk** (`src/shell/ReviewDesk.tsx`, texts in `src/shell/deskChips.ts`):
 - The **role chip** `審閱 #1 ML 3.4 ● 未儲存`, in accent: the window's number (from its label
   `manual-N`), the current event's magnitude (its event-list row's, else the preferred one,
-  written as `ML 3.4`) and `● 未儲存` in `--warn` while the current event or any workspace
-  event is `dirty`; each part only when it exists.
+  written as `ML 3.4`; without one, a catalogue hand-off's reference magnitude, its tooltip
+  saying so) and `● 未儲存` in `--warn` while the current event or any workspace event is
+  `dirty`; each part only when it exists.
 - The **data-scope chip**: `資料`, then what the desk loaded: `自動事件 <id>`, `目錄地震 <id>`
   or `已存事件 <file>` for a hand-off, `歷史查詢` for a query from 資料, or `已載入 n 檔 · m 頻道`
   for files; then the station count (the stations asked for, and once the fetch has landed
@@ -418,8 +437,8 @@ a fetch already made, a catalogue row's time) waits in the desk's own store (`Re
   - 檔案: `匯入波形` with the supported formats; once loaded, `加入檔案`, `取代波形` and
     `已載入 n 檔 · m 頻道`.
   - A click on a row of the inspector's 目錄 list sets the query's start and span (the
-    earthquake's time − 60 s … + 240 s), opens its station picker and shows 資料; with 檔案 as
-    the source it does nothing.
+    review window, the earthquake's time − 30 s … + 150 s), opens its station picker and
+    shows 資料; with 檔案 as the source it does nothing.
 - **測站.** Search (matches `NET.STA`, station name, channel code) and the channel preset menu
   `通道 (n) ▾`. Tree: in the live window, data source (LED, name, station count) → network →
   station when the sources report their streams; otherwise network (code, station count) →
@@ -433,8 +452,9 @@ a fetch already made, a catalogue row's time) waits in the desk's own store (`Re
   characters also lists the server's matching streams to subscribe, and, when a source
   reports its available stations, `挑選伺服器全球測站 · n 站` opens the server's station browser
   (`src/shell/ServerStationsModal.tsx`).
-  - *By distance (review desk).* Once the current event has an origin, the stations are one
-    list under `依震央距離排序`, nearest the epicentre first, each with its distance in whole
+  - *By distance (review desk).* Once the current event has an origin, or a catalogue
+    hand-off gave the desk its earthquake as a reference, the stations are one list under
+    `依震央距離排序`, nearest the epicentre first, each with its distance in whole
     kilometres (`NACB 9 km`); stations without coordinates come last
     (`stationsByDistance`, `src/shell/channels.ts`). Without an origin, the network tree.
   - *Station health (live window).* Under the search, a summary `✓ n ⚠ n ✕ n` (and `– n`

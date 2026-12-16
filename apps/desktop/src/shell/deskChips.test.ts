@@ -108,6 +108,59 @@ describe("roleChipView", () => {
       ).magnitude
     ).toBeNull()
   })
+
+  it("shows a catalogue reference's magnitude while the desk has none of its own", () => {
+    const reference = { value: 5.62, type: "mww" }
+    const view = roleChipView(
+      { number: 1, magnitude: null, reference, dirty: false },
+      tw
+    )
+    expect(view.text).toBe("審閱 #1 mww 5.6")
+    expect(view.fromReference).toBe(true)
+    // A catalogue without a magnitude type, or without a magnitude.
+    expect(
+      roleChipView(
+        {
+          number: 1,
+          magnitude: null,
+          reference: { value: 4.1, type: null },
+          dirty: false,
+        },
+        en
+      ).text
+    ).toBe("Review #1 M 4.1")
+    const none = roleChipView(
+      {
+        number: 1,
+        magnitude: null,
+        reference: { value: null, type: "ML" },
+        dirty: false,
+      },
+      en
+    )
+    expect(none.text).toBe("Review #1")
+    expect(none.fromReference).toBe(false)
+  })
+
+  it("prefers the desk's own magnitude over the catalogue reference", () => {
+    const view = roleChipView(
+      {
+        number: 1,
+        magnitude: { value: 3.42, type: "ML" },
+        reference: { value: 5.62, type: "mww" },
+        dirty: true,
+      },
+      tw
+    )
+    expect(view.text).toBe("審閱 #1 ML 3.4 ● 未儲存")
+    expect(view.fromReference).toBe(false)
+    expect(
+      roleChipView(
+        { number: 1, magnitude: { value: 3.42, type: "ML" }, dirty: false },
+        tw
+      ).fromReference
+    ).toBe(false)
+  })
 })
 
 function history(

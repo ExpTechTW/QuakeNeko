@@ -13,6 +13,7 @@ import {
   ScrollTextIcon,
   SettingsIcon,
   SquareArrowOutUpRightIcon,
+  TriangleAlertIcon,
 } from "lucide-react"
 
 import { NekoLogo } from "@/components/NekoLogo.tsx"
@@ -50,7 +51,8 @@ import { SourceControl } from "./SourceControl.tsx"
  * The window's top bar, in the field order both windows share
  * (`TopBarFrame`). Live: `即時`, the source, the monitor, `跳到時間 ⌘G`,
  * then `開啟審閱台`. Review desk: `審閱 #1 ML 3.4 ● 未儲存`, the data
- * scope, `跳到時間 ⌘G`, then `⟲ ⟳ │ 儲存 ⌘S`. Both end with the log and
+ * scope, `跳到時間 ⌘G`, then `⟲ ⟳ │ 儲存 ⌘S`. Both show `⚠ n` before
+ * their actions while problems are unread, and end with the log and
  * Settings.
  */
 export function TopBar() {
@@ -69,6 +71,7 @@ function LiveTopBar() {
       data={<SourceControl />}
       monitor={<MonitorControl />}
       time={<GotoTime />}
+      problems={<ProblemCount />}
       actions={
         <Button
           data-ui="control"
@@ -98,6 +101,7 @@ function ReviewTopBar() {
       notice={<RestartUpdate />}
       data={<ScopeChip />}
       time={<GotoTime />}
+      problems={<ProblemCount />}
       actions={<ReviewActions />}
       tools={<WindowTools />}
     />
@@ -152,6 +156,42 @@ function RestartUpdate() {
         version: versionLabel(stagedVersion),
       })}
     </Button>
+  )
+}
+
+/**
+ * `⚠ n`: the problems this window's engine reported since its log was last
+ * opened from here (`unreadCount` of the monotonic `problemCount`), the
+ * count the log button's dot stands for. A click opens the log, which
+ * marks them seen. Nothing while none are unread.
+ */
+function ProblemCount() {
+  const { t } = useLocale()
+  const actions = useActions()
+  const engine = useEngine()
+  const problems = useSessionSelector((state) => state.problemCount)
+  const logSeen = useWorkspace((state) => state.logSeen)
+  const unread = unreadCount(problems, logSeen)
+  if (unread <= 0) {
+    return null
+  }
+  const label = fill(t("top.problems"), { n: String(unread) })
+  return (
+    <button
+      type="button"
+      data-ui="control"
+      data-top-problems={unread}
+      aria-label={label}
+      title={label}
+      className="flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[3px] px-1.5 font-mono text-[11px] text-danger transition-colors hover:bg-raised focus-visible:ring-1 focus-visible:ring-accent focus-visible:outline-none"
+      onClick={() => {
+        actions.setLogSeen(problems)
+        void engine.openLogWindow().catch(() => undefined)
+      }}
+    >
+      <TriangleAlertIcon aria-hidden="true" className="size-3.5" />
+      {unread}
+    </button>
   )
 }
 

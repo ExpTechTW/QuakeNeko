@@ -526,7 +526,7 @@ test("the list picker probes the default region once per window, not on every re
   const probes = await countProbes(page)
   const popover = page.locator("[data-history-stations-popover]")
 
-  // 3,000 s rounds up to the 1 h span, from the whole second: [T0, now].
+  // The window as given, 3,000 s, from the whole second: [T0, T0 + 3000].
   const start = Math.floor(T0)
   await pickTime(page, T0, T1)
   await expect(popover).toBeVisible()
@@ -537,8 +537,7 @@ test("the list picker probes the default region once per window, not on every re
   expect(first.length).toBeLessThanOrEqual(2)
   for (const call of first) {
     expect(call.t0).toBe(start)
-    expect(call.t1).toBeGreaterThan(start)
-    expect(call.t1).toBeLessThanOrEqual(start + 3600)
+    expect(call.t1).toBe(start + 3000)
   }
 
   // Re-renders that change no input probe nothing.

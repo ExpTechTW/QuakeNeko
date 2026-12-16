@@ -67,8 +67,9 @@ export function AppShell({
 /**
  * The top bar's field order, the same in both windows: brand, role chip
  * (`即時`, `審閱 #1 …`), data (the source, or the data scope), the monitor
- * (live only), `跳到時間 ⌘G`; then, at the right, the window's actions
- * (`開啟審閱台`, or `⟲ ⟳ │ 儲存 ⌘S`) and its tools (log, Settings). 36 px.
+ * (live only), `跳到時間 ⌘G`; then, at the right, the unread problems
+ * (`⚠ n`), the window's actions (`開啟審閱台`, or `⟲ ⟳ │ 儲存 ⌘S`) and its
+ * tools (log, Settings). 36 px.
  */
 export function TopBarFrame({
   brand,
@@ -77,6 +78,7 @@ export function TopBarFrame({
   data,
   monitor = null,
   time,
+  problems = null,
   actions,
   tools,
 }: {
@@ -87,6 +89,8 @@ export function TopBarFrame({
   data: ReactNode
   monitor?: ReactNode
   time: ReactNode
+  /** `⚠ n` while problems are unread; nothing otherwise. */
+  problems?: ReactNode
   actions: ReactNode
   tools: ReactNode
 }) {
@@ -101,6 +105,7 @@ export function TopBarFrame({
       {monitor}
       {time}
       <div className="min-w-0 flex-1" />
+      {problems}
       {actions}
       <div className="flex shrink-0 items-center gap-0.5">{tools}</div>
     </header>

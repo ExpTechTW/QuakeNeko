@@ -351,6 +351,10 @@ test("in the manual window a catalogue row opens the history station picker and 
   // The row picks the 歷史 source's time and opens its station picker; it
   // loads nothing, asks nothing and saves nothing.
   await expect(page.locator("[data-history-stations-popover]")).toBeVisible()
+  // The time is the review window around the earthquake's: − 30 s, 3 min.
+  const time = page.locator("[data-history-time-trigger]")
+  await expect(time).toContainText("02-29 07:59:30")
+  await expect(time).toContainText("3 min")
   await expect(modal(page, "confirm")).toHaveCount(0)
   expect(await edits(page)).toEqual([])
   await page.keyboard.press("Escape")

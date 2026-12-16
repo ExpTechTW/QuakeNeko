@@ -34,6 +34,7 @@ import {
   useSessionSelector,
   useWorkspace,
 } from "@/state/provider.tsx"
+import { useReferenceOrigin } from "@/state/review.ts"
 import { cn } from "cn"
 import { ChannelPresetMenu } from "./ChannelPresetMenu.tsx"
 import {
@@ -82,8 +83,9 @@ const HEALTH_MARK: Record<HealthLevel, { icon: LucideIcon; tone: string }> = {
  * data); a count filters the list to its stations until it is clicked again.
  *
  * The review desk lists its stations nearest the epicentre first, each with
- * its distance (`NACB 9 km`), once the current event has an origin; by
- * network otherwise.
+ * its distance (`NACB 9 km`), once the current event has an origin or a
+ * catalogue hand-off gave the desk its earthquake (`DeskReference`,
+ * src/state/review.ts); by network otherwise.
  */
 export const ChannelsTab = memo(function ChannelsTab() {
   const { t } = useLocale()
@@ -98,13 +100,22 @@ export const ChannelsTab = memo(function ChannelsTab() {
   const channelQc = useSessionSelector((state) => state.channelQc)
   const sources = useSessionSelector((state) => state.sources)
   const rows = useWorkspace((state) => state.rows)
-  // The review desk's epicentre: the current event's origin.
-  const originLat = useSessionSelector((state) =>
+  // The review desk's epicentre: the current event's origin, else the
+  // catalogue earthquake a hand-off named, as a reference.
+  const eventLat = useSessionSelector((state) =>
     appMode === "manual" ? (state.event?.origin?.lat ?? null) : null
   )
-  const originLon = useSessionSelector((state) =>
+  const eventLon = useSessionSelector((state) =>
     appMode === "manual" ? (state.event?.origin?.lon ?? null) : null
   )
+  const reference = useReferenceOrigin(engine, appMode === "manual")
+  const located =
+    eventLat !== null &&
+    eventLon !== null &&
+    Number.isFinite(eventLat) &&
+    Number.isFinite(eventLon)
+  const originLat = located ? eventLat : (reference?.lat ?? null)
+  const originLon = located ? eventLon : (reference?.lon ?? null)
   const [query, setQuery] = useState("")
   // The input shows every keystroke at once; the tree filters behind it.
   const deferredQuery = useDeferredValue(query)

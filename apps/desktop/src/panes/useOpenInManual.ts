@@ -1,18 +1,43 @@
-import type { EventView } from "@/engine/client.ts"
+import type { EventView, TimeWindow } from "@/engine/client.ts"
 import {
   useEngine,
   useEngineNow,
   useSessionStore,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
-import { reviewEvent, reviewRefOf } from "@/state/review.ts"
+import { reviewEvent, reviewRefOf, reviewWindow } from "@/state/review.ts"
+
+/**
+ * The range a review desk opens on for an event that names none of the
+ * hand-off's references: the review window around its origin time
+ * (`reviewWindow`), else the fixed window shown, else the last span of
+ * 5 min to 1 h before `now`.
+ */
+export function manualRange(
+  view: Pick<EventView, "origin">,
+  win: TimeWindow,
+  now: number
+): { t0: number; t1: number } {
+  const originTime = view.origin?.time
+  if (
+    originTime !== null &&
+    originTime !== undefined &&
+    Number.isFinite(originTime)
+  ) {
+    return reviewWindow(originTime)
+  }
+  if (win.kind === "fixed") {
+    return { t0: win.t0, t1: win.t1 }
+  }
+  const t1 = Math.floor(now)
+  return { t0: t1 - Math.min(Math.max(win.span_s, 300), 3600), t1 }
+}
 
 /**
  * Re-analyse in the review desk: an event that names itself (automatic,
  * catalogue or saved) is handed over with its scope (src/state/review.ts);
- * otherwise the desk opens on a time range: the origin's, else the shown
- * window's. The event pane's 在手動模式重新分析 and the live 事件 column's
- * 審閱 share it.
+ * otherwise the desk opens on a time range (`manualRange`). The event
+ * pane's 在手動模式重新分析 and the live 事件 column's 審閱 share it.
  */
 export function useOpenInManual(): (view: EventView) => void {
   const engine = useEngine()
@@ -24,30 +49,7 @@ export function useOpenInManual(): (view: EventView) => void {
       void reviewEvent(engine, ref).catch(() => undefined)
       return
     }
-    const originTime = view.origin?.time
-    if (
-      originTime !== null &&
-      originTime !== undefined &&
-      Number.isFinite(originTime)
-    ) {
-      void engine
-        .openManualWindow({
-          tab: "history",
-          t0: originTime - 60,
-          t1: originTime + 240,
-        })
-        .catch(() => undefined)
-      return
-    }
-    const win = store.getState().window
-    if (win.kind === "fixed") {
-      void engine
-        .openManualWindow({ tab: "history", t0: win.t0, t1: win.t1 })
-        .catch(() => undefined)
-      return
-    }
-    const t1 = Math.floor(now())
-    const t0 = t1 - Math.min(Math.max(win.span_s, 300), 3600)
+    const { t0, t1 } = manualRange(view, store.getState().window, now())
     void engine
       .openManualWindow({ tab: "history", t0, t1 })
       .catch(() => undefined)

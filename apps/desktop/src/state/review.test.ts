@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import {
   emptyEventView,
   MockEngine,
+  type CatalogItem,
   type EventView,
   type HistoryView,
   type PickItem,
@@ -24,7 +25,9 @@ import {
   reviewOpen,
   reviewRefOf,
   reviewScope,
+  reviewWindow,
   scopeKeys,
+  scopeQuery,
   type ScopeFetch,
 } from "./review.ts"
 import { commandFor } from "./workspace.ts"
@@ -104,6 +107,15 @@ describe("pickStations", () => {
     expect(
       pickStations([pick("NACB", T), pick("", T), pick(" TW.HUAL..HHZ ", T)])
     ).toEqual(["TW.HUAL"])
+  })
+})
+
+describe("reviewWindow", () => {
+  it("is the one review window: origin − 30 s to origin + 150 s", () => {
+    expect(REVIEW_LEAD_S).toBe(30)
+    expect(REVIEW_TAIL_S).toBe(150)
+    expect(reviewWindow(T)).toEqual({ t0: T - 30, t1: T + 150 })
+    expect(reviewWindow(0)).toEqual({ t0: -30, t1: 150 })
   })
 })
 
@@ -209,6 +221,46 @@ describe("scopeKeys", () => {
   it("is empty without an FDSN archive or without stations", () => {
     expect(scopeKeys([source("w", "winston")], ["TW.NACB"])).toEqual([])
     expect(scopeKeys([source("es", "fdsn")], [])).toEqual([])
+  })
+})
+
+describe("scopeQuery", () => {
+  const SOURCES = [source("winston", "winston"), source("es", "fdsn")]
+
+  it("shows the scope's real range and the event's stations as targets", () => {
+    const ref: ReviewRef = {
+      kind: "auto",
+      id: "qn-a",
+      time: T,
+      stations: ["TW.NACB", "TW.SSLB"],
+    }
+    expect(scopeQuery(ref, SOURCES)).toEqual({
+      ref,
+      t0: T - 30,
+      t1: T + 150,
+      // The start in whole seconds; the span as fetched, not a listed one.
+      start: Math.floor(T - 30),
+      span: 180,
+      keys: ["es|TW.NACB", "es|TW.SSLB"],
+    })
+  })
+
+  it("keeps the user's selection as targets without stations or an FDSN archive", () => {
+    const catalog: ReviewRef = {
+      kind: "catalog",
+      id: "us1",
+      time: T,
+      stations: [],
+    }
+    expect(scopeQuery(catalog, SOURCES)?.keys).toBeNull()
+    const auto: ReviewRef = { ...catalog, kind: "auto", stations: ["TW.NACB"] }
+    expect(scopeQuery(auto, [source("w", "winston")])?.keys).toBeNull()
+  })
+
+  it("has none without an origin time", () => {
+    expect(
+      scopeQuery({ kind: "saved", id: "a.json", time: null, stations: [] }, [])
+    ).toBeNull()
   })
 })
 
@@ -464,6 +516,8 @@ describe("ReviewDesk", () => {
       request: null,
       pickTime: null,
       scope: null,
+      query: null,
+      reference: null,
       label: "manual-2",
     })
     const opened = initialDesk({
@@ -528,6 +582,96 @@ describe("ReviewDesk", () => {
     desk.setScope(scope)
     desk.setSource("history")
     expect(desk.getState()).toBe(before)
+  })
+
+  it("keeps a hand-off's query until the next hand-off or the user ends it", () => {
+    const desk = new ReviewDesk(PARAMS)
+    desk.request(AUTO)
+    const query = scopeQuery(AUTO, [source("es", "fdsn")])
+    desk.setQuery(query)
+    expect(desk.getState().query).toBe(query)
+    // The next hand-off replaces it (its query bar sets its own).
+    desk.request(SAVED)
+    expect(desk.getState().query).toBeNull()
+    desk.setQuery(query)
+    desk.setQuery(null)
+    expect(desk.getState().query).toBeNull()
+  })
+
+  const QUAKE: CatalogItem = {
+    id: CATALOG.id,
+    time: T - 1,
+    lat: 23.5,
+    lon: 121.4,
+    depth_km: 12,
+    magnitude: 4.2,
+    mag_type: "mb",
+    place: "Hualien",
+  }
+  const QUAKE_ORIGIN = {
+    time: T - 1,
+    lat: 23.5,
+    lon: 121.4,
+    depth_km: 12,
+    magnitude: 4.2,
+    mag_type: "mb",
+  }
+
+  it("keeps a catalogue hand-off's earthquake as a reference, once the catalogue lists it", () => {
+    const desk = new ReviewDesk(PARAMS)
+    desk.request(CATALOG)
+    expect(desk.getState().reference).toEqual({
+      id: CATALOG.id,
+      time: T,
+      origin: null,
+    })
+    // The mirrored catalogue may come after the hand-off.
+    desk.resolveReference([{ ...QUAKE, id: "other" }])
+    expect(desk.getState().reference?.origin).toBeNull()
+    desk.resolveReference([{ ...QUAKE, id: "other" }, QUAKE])
+    expect(desk.getState().reference?.origin).toEqual(QUAKE_ORIGIN)
+    // Resolved once: a later catalogue without it changes nothing.
+    const kept = desk.getState()
+    desk.resolveReference([])
+    expect(desk.getState()).toBe(kept)
+    // The same earthquake handed again keeps what is known.
+    desk.request(CATALOG)
+    expect(desk.getState().reference?.origin).toEqual(QUAKE_ORIGIN)
+    // An automatic or saved hand-off keeps no reference.
+    desk.request(AUTO)
+    expect(desk.getState().reference).toBeNull()
+    desk.request(CATALOG)
+    desk.request(SAVED)
+    expect(desk.getState().reference).toBeNull()
+  })
+
+  it("opens with a catalogue earthquake's reference from its params", () => {
+    expect(initialDesk({ ...PARAMS, event: CATALOG }).reference).toEqual({
+      id: CATALOG.id,
+      time: T,
+      origin: null,
+    })
+    expect(initialDesk({ ...PARAMS, event: AUTO }).reference).toBeNull()
+  })
+
+  it("drops the reference for a history query over a window without its time", () => {
+    const desk = new ReviewDesk(PARAMS)
+    desk.request(CATALOG)
+    desk.resolveReference([QUAKE])
+    // The hand-off's own scope, and a query around the earthquake, keep it.
+    desk.setScope({
+      kind: "catalog",
+      id: CATALOG.id,
+      t0: T - 30,
+      t1: T + 150,
+      stations: 1,
+    })
+    desk.setScope({ kind: "query", t0: T - 600, t1: T + 600, stations: 2 })
+    desk.setScope({ kind: "file" })
+    expect(desk.getState().reference?.origin).toEqual(QUAKE_ORIGIN)
+    // Another window: the earthquake is no longer what the desk shows.
+    desk.setScope({ kind: "query", t0: T + 3600, t1: T + 4200, stations: 2 })
+    expect(desk.getState().reference).toBeNull()
   })
 
   it("is one desk per engine, made from the params once", () => {

@@ -62,32 +62,56 @@ export interface RoleChipView {
   role: string
   /** `ML 3.4`, or null without a magnitude. */
   magnitude: string | null
+  /**
+   * The magnitude is the catalogue reference's (a catalogue hand-off), not
+   * one of the desk's events.
+   */
+  fromReference: boolean
   /** `未儲存` while the desk has unsaved edits, else null. */
   unsaved: string | null
   /** The whole chip: `審閱 #1 ML 3.4 ● 未儲存`. */
   text: string
 }
 
-/** The review desk's role chip. */
+/** A magnitude worth showing: a finite value. */
+function shown(
+  magnitude: { value: number | null; type: string | null } | null | undefined
+): magnitude is { value: number; type: string | null } {
+  return (
+    magnitude !== null &&
+    magnitude !== undefined &&
+    typeof magnitude.value === "number" &&
+    Number.isFinite(magnitude.value)
+  )
+}
+
+/**
+ * The review desk's role chip. The magnitude is the current event's, else
+ * the catalogue reference's (`reference`: the earthquake a catalogue
+ * hand-off named, `DeskReference` in src/state/review.ts), never mixed.
+ */
 export function roleChipView(
   input: {
     number: number | null
     magnitude: { value: number; type: string } | null
+    /** The catalogue reference's magnitude, when the desk keeps one. */
+    reference?: { value: number | null; type: string | null } | null
     dirty: boolean
   },
   t: Translate
 ): RoleChipView {
   const word = t("review.shell.role")
   const role = input.number === null ? word : `${word} #${input.number}`
-  const magnitude =
-    input.magnitude && Number.isFinite(input.magnitude.value)
-      ? magnitudeLabel(input.magnitude.value, input.magnitude.type)
-      : null
+  const own = shown(input.magnitude) ? input.magnitude : null
+  const reference =
+    own === null && shown(input.reference) ? input.reference : null
+  const pick = own ?? reference
+  const magnitude = pick ? magnitudeLabel(pick.value, pick.type) : null
   const unsaved = input.dirty ? t("eventpanel.unsaved") : null
   const text = [role, magnitude, unsaved === null ? null : `● ${unsaved}`]
     .filter((part) => part !== null)
     .join(" ")
-  return { role, magnitude, unsaved, text }
+  return { role, magnitude, fromReference: reference !== null, unsaved, text }
 }
 
 /**

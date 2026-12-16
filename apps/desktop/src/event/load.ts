@@ -1,4 +1,5 @@
 import type { EventView, Station } from "@/engine/client.ts"
+import { reviewWindow } from "@/state/review.ts"
 import {
   activeRowKind,
   type WaveRow,
@@ -143,8 +144,9 @@ export function eventRows(
 }
 
 /**
- * The window an opened event fixes the wave pane on: its scope, else 30 s
- * before to 150 s after the catalogue time, else null (nothing to show yet).
+ * The window an opened event fixes the wave pane on: its scope, else the
+ * review window around the catalogue time (`reviewWindow`, 30 s before to
+ * 150 s after), else null (nothing to show yet).
  */
 export function loadWindow(
   event: Pick<EventView, "scope" | "reference">
@@ -155,7 +157,7 @@ export function loadWindow(
   }
   const reference = event.reference
   if (reference && Number.isFinite(reference.time)) {
-    return { t0: reference.time - 30, t1: reference.time + 150 }
+    return reviewWindow(reference.time)
   }
   return null
 }

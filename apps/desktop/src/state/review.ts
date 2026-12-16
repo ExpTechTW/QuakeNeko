@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react"
 
-import type { EngineClient, EventView, ReviewRef } from "@/engine/client.ts"
+import type {
+  CatalogItem,
+  EngineClient,
+  EventView,
+  ReviewRef,
+} from "@/engine/client.ts"
 import { stationKey } from "@/engine/nslc.ts"
 import type { HistorySourceOption } from "@/engine/sources.ts"
 import { noticeHub } from "./hub.ts"
@@ -16,10 +21,20 @@ import type { OpenAction } from "./workspace.ts"
  * it (`loadReview`).
  */
 
-/** The data scope starts this long before the origin time. */
+/**
+ * The review window, one pair for every path that opens a review or reads
+ * an event's time (a hand-off, a catalogue row in the review desk, a desk
+ * opened on an origin's range, an opened event's wave window): it starts
+ * this long before the origin time…
+ */
 export const REVIEW_LEAD_S = 30
-/** And ends this long after it. */
+/** …and ends this long after it. */
 export const REVIEW_TAIL_S = 150
+
+/** The review window around an origin time: − 30 s … + 150 s. */
+export function reviewWindow(time: number): { t0: number; t1: number } {
+  return { t0: time - REVIEW_LEAD_S, t1: time + REVIEW_TAIL_S }
+}
 
 /** `NET.STA`, as src-tauri/src/review.rs accepts it. */
 const STATION_CODE = /^[A-Za-z0-9_-]{1,16}\.[A-Za-z0-9_-]{1,16}$/
@@ -92,11 +107,7 @@ export function reviewScope(ref: ReviewRef): ReviewScope | null {
   if (ref.time === null || !Number.isFinite(ref.time)) {
     return null
   }
-  return {
-    t0: ref.time - REVIEW_LEAD_S,
-    t1: ref.time + REVIEW_TAIL_S,
-    stations: [...ref.stations],
-  }
+  return { ...reviewWindow(ref.time), stations: [...ref.stations] }
 }
 
 /**
@@ -117,6 +128,67 @@ export function scopeKeys(
     return []
   }
   return stations.map((code) => `${fdsn.id}|${code}`)
+}
+
+/**
+ * A hand-off's scope as the history query shows it, until the user changes
+ * the query: its real range (the start in whole seconds and the span, which
+ * need not be one of the listed spans) and its targets, the event's
+ * stations (`scopeKeys`), or null when the fetch takes the user's own
+ * selection. 撈取 then fetches the scope again: the same window, the same
+ * targets. The stored selection is never written for it.
+ */
+export interface ScopeQuery {
+  /** The hand-off it shows. */
+  ref: ReviewRef
+  /** The scope's window, as fetched. */
+  t0: number
+  t1: number
+  /** The query's start, whole seconds. */
+  start: number
+  /** The query's span, seconds. */
+  span: number
+  /** The event's stations as history keys; null: the user's selection. */
+  keys: string[] | null
+}
+
+/** What the history query shows for `ref`; null without an origin time. */
+export function scopeQuery(
+  ref: ReviewRef,
+  sources: readonly HistorySourceOption[]
+): ScopeQuery | null {
+  const scope = reviewScope(ref)
+  if (scope === null) {
+    return null
+  }
+  const keys = scopeKeys(sources, scope.stations)
+  return {
+    ref,
+    t0: scope.t0,
+    t1: scope.t1,
+    start: Math.floor(scope.t0),
+    span: Math.round(scope.t1 - scope.t0),
+    keys: keys.length > 0 ? keys : null,
+  }
+}
+
+/** The catalogue's earthquake, as the review desk keeps it. */
+export type ReferenceOrigin = Pick<
+  CatalogItem,
+  "time" | "lat" | "lon" | "depth_km" | "magnitude" | "mag_type"
+>
+
+/**
+ * A catalogue hand-off's earthquake, which the review desk keeps as a
+ * reference: the epicentre 測站 sorts by and the magnitude the role chip
+ * shows while the desk has none of its own. Never a located origin, and it
+ * creates no event. `origin` comes from the catalogue the desk mirrors
+ * (null until it lists `id`); `time` is the hand-off's.
+ */
+export interface DeskReference {
+  id: string
+  time: number | null
+  origin: ReferenceOrigin | null
 }
 
 /**
@@ -319,6 +391,16 @@ export interface DeskState {
   pickTime: { seq: number; t0: number; t1: number } | null
   /** What the desk loaded last; null before anything. */
   scope: DeskScope | null
+  /**
+   * The latest hand-off's scope, which the history query shows until the
+   * user changes the query; null otherwise.
+   */
+  query: ScopeQuery | null
+  /**
+   * The latest hand-off's catalogue earthquake, when it was one: kept until
+   * the next hand-off, or a history query over a window without its time.
+   */
+  reference: DeskReference | null
   /** The window's label (`manual-N`). */
   label: string | null
 }
@@ -389,7 +471,42 @@ export function initialDesk(params: DeskParams): DeskState {
     request: params.event ? { seq: 1, ref: params.event } : null,
     pickTime: null,
     scope: null,
+    query: null,
+    reference: referenceOf(params.event, null),
     label: params.label,
+  }
+}
+
+/**
+ * The reference a hand-off of `ref` keeps: a catalogue earthquake's id and
+ * time, with the origin already known when `current` names the same one;
+ * null for any other event.
+ */
+function referenceOf(
+  ref: ReviewRef | null,
+  current: DeskReference | null
+): DeskReference | null {
+  if (ref === null || ref.kind !== "catalog") {
+    return null
+  }
+  if (current !== null && current.id === ref.id) {
+    return current
+  }
+  return { id: ref.id, time: ref.time, origin: null }
+}
+
+/** The catalogue item's origin, as `ReferenceOrigin`; null when unusable. */
+function originOf(item: CatalogItem): ReferenceOrigin | null {
+  if (!Number.isFinite(item.lat) || !Number.isFinite(item.lon)) {
+    return null
+  }
+  return {
+    time: item.time,
+    lat: item.lat,
+    lon: item.lon,
+    depth_km: item.depth_km,
+    magnitude: item.magnitude,
+    mag_type: item.mag_type,
   }
 }
 
@@ -425,10 +542,19 @@ export class ReviewDesk {
     }
   }
 
-  /** A hand-off: the next request, on the history source. */
+  /**
+   * A hand-off: the next request, on the history source. It replaces the
+   * last hand-off's query and catalogue reference.
+   */
   request(ref: ReviewRef): void {
     const seq = this.state.seq + 1
-    this.update({ seq, request: { seq, ref }, source: "history" })
+    this.update({
+      seq,
+      request: { seq, ref },
+      source: "history",
+      query: null,
+      reference: referenceOf(ref, this.state.reference),
+    })
   }
 
   /** Request `seq` was loaded: a 資料 tab mounted later skips it. */
@@ -455,8 +581,40 @@ export class ReviewDesk {
     this.update({ source })
   }
 
+  /**
+   * What the desk loads now. A history query over a window without the
+   * catalogue reference's time drops the reference: that earthquake is no
+   * longer what the desk shows.
+   */
   setScope(scope: DeskScope | null): void {
-    this.update({ scope })
+    const { reference } = this.state
+    const time = reference?.origin?.time ?? reference?.time ?? null
+    const elsewhere =
+      scope !== null &&
+      scope.kind === "query" &&
+      (time === null || time < scope.t0 || time > scope.t1)
+    this.update(elsewhere ? { scope, reference: null } : { scope })
+  }
+
+  /** The hand-off's scope the history query shows; null ends it. */
+  setQuery(query: ScopeQuery | null): void {
+    this.update({ query })
+  }
+
+  /**
+   * The catalogue the desk mirrors listed `items`: the reference waiting
+   * for its earthquake takes that earthquake's origin.
+   */
+  resolveReference(items: readonly CatalogItem[]): void {
+    const { reference } = this.state
+    if (reference === null || reference.origin !== null) {
+      return
+    }
+    const item = items.find((entry) => entry.id === reference.id)
+    const origin = item ? originOf(item) : null
+    if (origin !== null) {
+      this.update({ reference: { ...reference, origin } })
+    }
   }
 
   /** The opening range was fetched, or its picker asked for stations. */
@@ -481,6 +639,24 @@ export function reviewDesk(
     desks.set(engine, desk)
   }
   return desk
+}
+
+const noSubscribe = () => () => undefined
+
+/**
+ * The review desk's catalogue reference origin (`DeskState.reference`), or
+ * null without one. `enabled` false (any window but a review desk) reads
+ * nothing and makes no desk.
+ */
+export function useReferenceOrigin(
+  engine: EngineClient,
+  enabled: boolean
+): ReferenceOrigin | null {
+  const desk = enabled ? reviewDesk(engine) : null
+  return useSyncExternalStore(
+    desk ? desk.subscribe : noSubscribe,
+    () => desk?.getState().reference?.origin ?? null
+  )
 }
 
 /** A slice of the review desk's state; re-renders when it changes. */
