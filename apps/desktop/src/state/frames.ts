@@ -1,4 +1,5 @@
 import type { Frame, Row } from "@/engine/frame.ts"
+import { isDocumentVisible, subscribeVisibility } from "@/lib/visibility.ts"
 
 export interface FrameSlot {
   frame: Frame | null
@@ -63,13 +64,24 @@ export function mergeCoalescedSpectroPayloads(prev: Frame, next: Frame): Frame {
   return changed ? { ...next, rows } : next
 }
 
-/** Latest wave and helicorder frames, outside React state so only panes re-render. */
+type FrameKind = "wave" | "heli"
+
+/**
+ * Latest wave and helicorder frames, outside React state so only panes
+ * re-render. While the page is hidden nothing is drawn, so frames are stored
+ * without telling the panes; showing the page tells each kind that changed
+ * once.
+ */
 export class FrameStore {
   wave: FrameSlot = EMPTY_SLOT
   heli: FrameSlot = EMPTY_SLOT
   private waveSynced = true
   private readonly waveListeners = new Set<() => void>()
   private readonly heliListeners = new Set<() => void>()
+  /** Kinds stored while hidden and not told yet. */
+  private readonly unseen = new Set<FrameKind>()
+  /** Set while `unseen` waits for the page to show. */
+  private stopWaiting: (() => void) | null = null
 
   subscribeWave = (listener: () => void): (() => void) => {
     this.waveListeners.add(listener)
@@ -85,13 +97,13 @@ export class FrameStore {
     }
   }
 
-  markSynced(kind: "wave" | "heli", frame: Frame): void {
+  markSynced(kind: FrameKind, frame: Frame): void {
     if (kind === "wave" && this.wave.frame === frame) {
       this.waveSynced = true
     }
   }
 
-  set(kind: "wave" | "heli", frame: Frame): void {
+  set(kind: FrameKind, frame: Frame): void {
     if (kind === "wave") {
       const merged =
         !this.waveSynced && this.wave.frame
@@ -99,14 +111,35 @@ export class FrameStore {
           : frame
       this.wave = { frame: merged, arrivedAt: performance.now() }
       this.waveSynced = false
-      for (const listener of this.waveListeners) {
-        listener()
-      }
     } else {
       this.heli = { frame, arrivedAt: performance.now() }
-      for (const listener of this.heliListeners) {
-        listener()
-      }
+    }
+    if (isDocumentVisible()) {
+      this.notify(kind)
+      return
+    }
+    this.unseen.add(kind)
+    this.stopWaiting ??= subscribeVisibility(this.onVisibility)
+  }
+
+  private readonly onVisibility = (): void => {
+    if (!isDocumentVisible()) {
+      return
+    }
+    this.stopWaiting?.()
+    this.stopWaiting = null
+    const kinds = [...this.unseen]
+    this.unseen.clear()
+    for (const kind of kinds) {
+      this.notify(kind)
+    }
+  }
+
+  private notify(kind: FrameKind): void {
+    for (const listener of kind === "wave"
+      ? this.waveListeners
+      : this.heliListeners) {
+      listener()
     }
   }
 }

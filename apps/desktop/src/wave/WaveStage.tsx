@@ -14,7 +14,7 @@ import { ChannelDetailsModal } from "./ChannelDetailsModal.tsx"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type { MonitorPickItem, RowKind, Station } from "@/engine/client.ts"
-import type { Frame, Row } from "@/engine/frame.ts"
+import type { Row } from "@/engine/frame.ts"
 import { clockMs, signed } from "@/event/format.ts"
 import { formatPickMethod } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
@@ -294,19 +294,14 @@ export function WaveStage({
   const hoveredRef = useRef<string | null>(null)
   // The pick a context menu is open on stays highlighted until the menu closes.
   const menuPick = useRef<string | null>(null)
-  const spectro = useRef<{
-    frame: Frame | null
-    copies: (SpectroCopy | null)[]
-  }>({
-    frame: null,
-    copies: [],
-  })
-  if (spectro.current.frame !== frame) {
-    spectro.current = {
-      frame,
-      copies: frame ? rememberSpectro(spectro.current.copies, frame.rows) : [],
-    }
-  }
+  // The crosshair's spectrogram copies, refreshed once per frame. The last
+  // copies go back in, so each label's storage is rewritten in place; only
+  // this ref holds them, and the readout reads it when the pointer moves.
+  const spectroCopies = useRef<(SpectroCopy | null)[]>([])
+  spectroCopies.current = useMemo(
+    () => (frame ? rememberSpectro(spectroCopies.current, frame.rows) : []),
+    [frame]
+  )
 
   const empty = storeRows.length === 0
   const live = timeWindow.kind === "live"
@@ -598,7 +593,7 @@ export function WaveStage({
       const fraction = Math.min(1, Math.max(0, 1 - localY / rowPx))
       const fMin = row.grid.fMin ?? 0
       const hz = fMin + fraction * (row.grid.fMax - fMin)
-      const copy = spectro.current.copies[loc.index] ?? null
+      const copy = spectroCopies.current[loc.index] ?? null
       const db = copy ? spectroCell(copy, loc.time, fraction).db : null
       const freq = Number.isFinite(hz) ? `${hz.toFixed(2)} Hz` : "—"
       return `${freq} ${db === null ? "—" : `${db.toFixed(1)} dB`}`

@@ -9,6 +9,7 @@ import {
   BUILTIN_SOURCES,
   defaultConfigView,
   emptyEventView,
+  FrameDrawnReports,
   isStaleRevision,
   MockEngine,
   STALE_REVISION,
@@ -63,6 +64,52 @@ it("replays frames and remembers the viewport", async () => {
   expect(engine.connected).toBe(false)
   await engine.removeViewport("main")
   expect(engine.viewports.has("main")).toBe(false)
+})
+
+it("reports a viewport's first drawn frame at once, then at most once a second", async () => {
+  const file = readFileSync(
+    resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../../crates/qn-engine/tests/fixtures/frame_v1.bin"
+    )
+  )
+  const bytes = new ArrayBuffer(file.byteLength)
+  new Uint8Array(bytes).set(file)
+  const engine = new MockEngine()
+  let clock = 0
+  const reports = new FrameDrawnReports(
+    (drawn) => void engine.frameDrawn(drawn),
+    1000,
+    () => clock
+  )
+  // 100 frames at 5 Hz per viewport would be 20 s; pushed within a second
+  // they report at most twice.
+  for (let index = 0; index < 100; index += 1) {
+    reports.drawn(decodeFrame(bytes))
+    clock += 10
+  }
+  expect(engine.drawn.length).toBeGreaterThanOrEqual(1)
+  expect(engine.drawn.length).toBeLessThanOrEqual(2)
+
+  // Another viewport's first frame goes out at once.
+  const other = { ...decodeFrame(bytes), viewport: "other" }
+  const before = engine.drawn.length
+  reports.drawn(other)
+  expect(engine.drawn.length).toBe(before + 1)
+  expect(engine.drawn.at(-1)).toBe(other)
+
+  // A steady 5 Hz stream reports once a second.
+  const steady = new FrameDrawnReports(
+    (drawn) => void engine.frameDrawn(drawn),
+    1000,
+    () => clock
+  )
+  engine.drawn.length = 0
+  for (let index = 0; index < 100; index += 1) {
+    steady.drawn(other)
+    clock += 200
+  }
+  expect(engine.drawn).toHaveLength(20)
 })
 
 it("records an event command", async () => {

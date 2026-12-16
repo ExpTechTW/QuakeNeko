@@ -364,3 +364,53 @@ it("carries unconsumed spectrogram payloads across coalesced frames until synced
   store.set("wave", withoutPayloads)
   expect(store.wave.frame?.rows[0]?.grid?.hasPayload).toBe(false)
 })
+
+it("rewrites each label's spectrogram copy in place, frame after frame", () => {
+  /** A payload row of `cols` columns × 4 bins, every cell `fill`. */
+  const payload = (label: string, cols: number, fill: number): Row => {
+    const values = Array.from({ length: cols * 4 }, () => fill)
+    const row = spectroRow(label, values, true)
+    return { ...row, grid: { ...row.grid!, cols, bins: 4, k0: 100 + fill } }
+  }
+  let copies = rememberSpectro([], [payload("TW.NACB..BHZ", 1000, 0)])
+  const buffer = copies[0]!.values.buffer
+  const other = rememberSpectro([], [payload("TW.NACB..BHZ", 1000, 0)])
+  expect(other[0]!.values.buffer).not.toBe(buffer)
+  for (let index = 1; index <= 20; index += 1) {
+    // Columns wobble as the window scrolls; every third frame withholds it.
+    const cols = 1000 + (index % 3) - 1
+    const row =
+      index % 3 === 0
+        ? spectroRow("TW.NACB..BHZ", [], false)
+        : payload("TW.NACB..BHZ", cols, index)
+    copies = rememberSpectro(copies, [row])
+    const copy = copies[0]!
+    expect(copy.values.buffer).toBe(buffer)
+    if (index % 3 !== 0) {
+      expect(copy.cols).toBe(cols)
+      expect(copy.k0).toBe(100 + index)
+      expect(copy.values.length).toBe(cols * 4)
+      expect(copy.values[0]).toBe(index)
+      expect(copy.values[cols * 4 - 1]).toBe(index)
+    }
+  }
+
+  // The same label twice in one frame: each row gets its own values.
+  const twice = rememberSpectro(copies, [
+    payload("TW.NACB..BHZ", 2, 7),
+    payload("TW.NACB..BHZ", 2, 8),
+  ])
+  expect(twice[0]!.values.buffer).toBe(buffer)
+  expect(twice[1]!.values.buffer).not.toBe(buffer)
+  expect(Array.from(twice[0]!.values)).toEqual([7, 7, 7, 7, 7, 7, 7, 7])
+  expect(Array.from(twice[1]!.values)).toEqual([8, 8, 8, 8, 8, 8, 8, 8])
+
+  // A copy that rememberSpectro did not make is never written into.
+  const foreign = Float32Array.from([1, 2, 3, 4, 5, 6, 7, 8])
+  const given = rememberSpectro(
+    [{ ...twice[0]!, values: foreign }],
+    [payload("TW.NACB..BHZ", 2, 9)]
+  )
+  expect(Array.from(foreign)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+  expect(given[0]!.values.buffer).not.toBe(foreign.buffer)
+})

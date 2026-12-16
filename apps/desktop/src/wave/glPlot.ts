@@ -44,7 +44,6 @@ declare global {
 class WebGlDevice implements BufferDevice {
   private next = 1
   private buffers = new Map<number, WebGLBuffer>()
-  private byteLengths = new Map<number, number>()
 
   private readonly gl: WebGL2RenderingContext
 
@@ -69,7 +68,19 @@ class WebGlDevice implements BufferDevice {
       this.gl.deleteBuffer(glBuffer)
     }
     this.buffers.delete(buffer.id)
-    this.byteLengths.delete(buffer.id)
+  }
+
+  reserve(buffer: BufferHandle, floats: number): void {
+    const glBuffer = this.buffers.get(buffer.id)
+    if (!glBuffer || this.gl.isContextLost()) {
+      return
+    }
+    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, glBuffer)
+    this.gl.bufferData(
+      this.gl.ARRAY_BUFFER,
+      floats * Float32Array.BYTES_PER_ELEMENT,
+      this.gl.DYNAMIC_DRAW
+    )
   }
 
   upload(buffer: BufferHandle, data: Float32Array): void {
@@ -78,13 +89,7 @@ class WebGlDevice implements BufferDevice {
       return
     }
     this.gl.bindBuffer(this.gl.ARRAY_BUFFER, glBuffer)
-    const prevBytes = this.byteLengths.get(buffer.id)
-    if (prevBytes === data.byteLength && data.byteLength > 0) {
-      this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, data)
-    } else {
-      this.gl.bufferData(this.gl.ARRAY_BUFFER, data, this.gl.DYNAMIC_DRAW)
-      this.byteLengths.set(buffer.id, data.byteLength)
-    }
+    this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, data)
   }
 
   glBuffer(id: number): WebGLBuffer | null {
@@ -595,7 +600,9 @@ export class GlPlot implements PlotRenderer {
   private bindQuad(): void {
     const gl = this.gl
     const buffer = this.device.createBuffer()
-    this.device.upload(buffer, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]))
+    const corners = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1])
+    this.device.reserve(buffer, corners.length)
+    this.device.upload(buffer, corners)
     const glBuffer = this.device.glBuffer(buffer.id)
     for (const vao of [
       this.quad,

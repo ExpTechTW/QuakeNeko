@@ -1,4 +1,5 @@
 import type { Row } from "@/engine/frame.ts"
+import { grownCapacity } from "./grow.ts"
 import { evalSpectroColormap } from "./renderer.ts"
 
 /** Available spectrogram colormaps (shared by WebGL shader, dB legend, and Settings). */
@@ -41,7 +42,7 @@ export const SPECTRO_MISSING_CUTOFF = -8192
  * Copies `samples` into a GPU-upload buffer with every non-finite value
  * replaced by `SPECTRO_MISSING_SENTINEL`, without mutating `samples` (so CPU
  * crosshair readouts still see `NaN` as missing). Reuses `scratch` when large
- * enough to avoid per-frame allocations.
+ * enough to avoid per-frame allocations, and otherwise grows it (`grownCapacity`).
  */
 export function sanitizeSpectroForGpu(
   samples: Float32Array,
@@ -49,7 +50,9 @@ export function sanitizeSpectroForGpu(
 ): { upload: Float32Array<ArrayBuffer>; scratch: Float32Array<ArrayBuffer> } {
   const len = samples.length
   const buf: Float32Array<ArrayBuffer> =
-    scratch && scratch.length >= len ? scratch : new Float32Array(len)
+    scratch && scratch.length >= len
+      ? scratch
+      : new Float32Array(grownCapacity(scratch?.length ?? 0, len))
   for (let i = 0; i < len; i += 1) {
     const v = samples[i]!
     // `v > SPECTRO_MISSING_CUTOFF && v < 1e10` rejects NaN, +/-Infinity, and
@@ -204,11 +207,42 @@ export interface SpectroCopy {
   values: Float32Array
 }
 
+/** Buffers `rememberSpectro` allocated: the only ones it writes into again. */
+const SPECTRO_STORES = new WeakSet<ArrayBufferLike>()
+
+/**
+ * `count` floats for a new payload: the storage of the label's previous copy
+ * when `rememberSpectro` made it, it has room and this call has not written
+ * it yet; else a new grow-only store.
+ */
+function spectroStore(
+  old: Float32Array | undefined,
+  count: number,
+  written: ReadonlySet<ArrayBufferLike>
+): Float32Array {
+  if (old && SPECTRO_STORES.has(old.buffer) && !written.has(old.buffer)) {
+    if (old.length === count) {
+      return old
+    }
+    if (old.buffer.byteLength >= count * Float32Array.BYTES_PER_ELEMENT) {
+      return new Float32Array(old.buffer, 0, count)
+    }
+  }
+  const store = new Float32Array(grownCapacity(0, count))
+  SPECTRO_STORES.add(store.buffer)
+  return store.subarray(0, count)
+}
+
 /**
  * Keeps a CPU copy of each spectrogram row. A frame with `hasPayload` replaces
  * that row's copy. A frame that withholds the payload keeps it (matched by row
  * label across reorders). A row that is no longer a spectrogram, or that has
  * gone away, drops its copy.
+ *
+ * Each label keeps one copy whose storage only grows: a new payload is written
+ * with `.set()` into the storage of the label's copy in `previous`, which is
+ * overwritten. The caller hands back the copies it got last time and keeps no
+ * other reference to their values.
  */
 export function rememberSpectro(
   previous: readonly (SpectroCopy | null)[],
@@ -220,6 +254,8 @@ export function rememberSpectro(
       byLabel.set(copy.label, copy)
     }
   }
+  // Buffers this call has written or kept; a repeated label gets its own.
+  const written = new Set<ArrayBufferLike>()
   const next: (SpectroCopy | null)[] = []
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index]
@@ -236,6 +272,13 @@ export function rememberSpectro(
       grid.dt > 0 &&
       row.samples.length >= count
     ) {
+      const values = spectroStore(
+        byLabel.get(row.label)?.values,
+        count,
+        written
+      )
+      values.set(row.samples.subarray(0, count))
+      written.add(values.buffer)
       next.push({
         label: row.label,
         k0: grid.k0,
@@ -245,7 +288,7 @@ export function rememberSpectro(
         fMin: grid.fMin,
         fMax: grid.fMax,
         fNyq: grid.fNyq,
-        values: row.samples.slice(0, count),
+        values,
       })
       continue
     }
@@ -253,6 +296,9 @@ export function rememberSpectro(
     const kept =
       byLabel.get(row.label) ??
       (prevAtIndex && prevAtIndex.label === undefined ? prevAtIndex : null)
+    if (kept) {
+      written.add(kept.values.buffer)
+    }
     next.push(
       kept
         ? {

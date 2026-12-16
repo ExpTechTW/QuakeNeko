@@ -22,21 +22,33 @@ class FakeDevice implements BufferDevice {
   created = 0
   deleted = 0
   uploads = 0
+  /** Floats reserved for each live buffer, and how many times it was reserved. */
+  readonly room = new Map<number, number>()
+  readonly reserves = new Map<number, number>()
   private next = 1
 
   createBuffer(): BufferHandle {
     this.created += 1
     const id = this.next
     this.next += 1
+    this.room.set(id, 0)
     return { id }
   }
 
-  deleteBuffer(): void {
+  deleteBuffer(buffer: BufferHandle): void {
     this.deleted += 1
+    this.room.delete(buffer.id)
   }
 
-  upload(): void {
+  reserve(buffer: BufferHandle, floats: number): void {
+    this.room.set(buffer.id, floats)
+    this.reserves.set(buffer.id, (this.reserves.get(buffer.id) ?? 0) + 1)
+  }
+
+  upload(buffer: BufferHandle, data: Float32Array): void {
     this.uploads += 1
+    // As bufferSubData: the data must fit what was reserved.
+    expect(data.length).toBeLessThanOrEqual(this.room.get(buffer.id) ?? -1)
   }
 }
 
@@ -72,6 +84,73 @@ it("keeps the same buffers when the next frame has the same shape", () => {
   expect(placed.col0).toBeCloseTo(-1)
   expect(placed.colW).toBeCloseTo(0.02)
   expect(device.created).toBe(created)
+})
+
+/** A frame whose rows each hold `columns` envelope columns and a coverage list `spans` long. */
+function columnsFrame(columns: number, rows = 3, spans = 1) {
+  return {
+    viewport: "main",
+    now: 100,
+    t0: 0,
+    t1: 100,
+    dt: 1,
+    k0: 0,
+    ticks: [],
+    rows: Array.from({ length: rows }, (_, index) => ({
+      label: `TW.STA${index}..BHZ`,
+      rate: 100,
+      yMin: -1,
+      yMax: 1,
+      latencyS: null,
+      mode: "columns" as const,
+      count: columns,
+      coverage: Array.from({ length: spans }, (_, k) => ({
+        state: "empty",
+        t0: k * 10,
+        t1: k * 10 + 5,
+      })),
+      picks: [],
+      arrivals: [],
+      samples: new Float32Array(columns * 2).fill(index),
+    })),
+  }
+}
+
+it("grows each row's buffer only when a frame needs more room", () => {
+  const device = new FakeDevice()
+  const resources = new WaveResources()
+  const ids: number[][] = []
+  for (const columns of [1000, 1001, 999, 1002]) {
+    resources.sync(device, columnsFrame(columns))
+    ids.push([0, 1, 2].map((index) => resources.rowBuffer(index)?.id ?? -1))
+  }
+  // Three rows and the coverage, each created once and never deleted.
+  expect(device.created).toBe(4)
+  expect(device.deleted).toBe(0)
+  for (const frameIds of ids) {
+    expect(frameIds).toEqual(ids[0])
+  }
+  for (const id of ids[0]) {
+    // The first reservation, plus at most one reallocation.
+    expect(device.reserves.get(id)).toBeLessThanOrEqual(2)
+    expect(device.room.get(id)).toBeGreaterThanOrEqual(2004)
+  }
+  expect(device.uploads).toBe(16)
+
+  // Fewer columns and quads reuse the room; more coverage grows its buffer.
+  const coverage = resources.coverageBuffer()?.id ?? -1
+  resources.sync(device, columnsFrame(10, 3, 40))
+  resources.sync(device, columnsFrame(10, 3, 1))
+  expect(resources.coverageCount()).toBe(3)
+  expect(resources.coverageBuffer()?.id).toBe(coverage)
+  expect(device.reserves.get(coverage)).toBe(2)
+  expect(device.created).toBe(4)
+
+  // Rows that go away, or become spectrograms, free their buffers.
+  resources.sync(device, columnsFrame(10, 1))
+  expect(device.deleted).toBe(2)
+  resources.dispose(device)
+  expect(device.room.size).toBe(0)
 })
 
 it("counts the same coverage instances it uploads, with xy rows present", () => {

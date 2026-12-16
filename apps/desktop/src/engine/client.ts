@@ -1879,6 +1879,40 @@ export interface AvailableServerStation {
   subscribed: boolean
 }
 
+/**
+ * How often the page tells the engine it drew a frame (`frame_drawn`). The
+ * engine only counts these (the `QN_REALCHECK` line) and, in the smoke check,
+ * exits on the first, so a viewport's first drawn frame is reported at once
+ * and later ones at most once per `intervalMs`.
+ */
+export class FrameDrawnReports {
+  private readonly last = new Map<string, number>()
+  private readonly report: (frame: Frame) => void
+  private readonly intervalMs: number
+  private readonly clock: () => number
+
+  constructor(
+    report: (frame: Frame) => void,
+    intervalMs = 1000,
+    clock: () => number = () => performance.now()
+  ) {
+    this.report = report
+    this.intervalMs = intervalMs
+    this.clock = clock
+  }
+
+  /** Called for every frame drawn; reports it when its viewport is due. */
+  drawn(frame: Frame): void {
+    const now = this.clock()
+    const last = this.last.get(frame.viewport)
+    if (last !== undefined && now - last < this.intervalMs) {
+      return
+    }
+    this.last.set(frame.viewport, now)
+    this.report(frame)
+  }
+}
+
 export interface EngineClient {
   setViewport(spec: ViewportSpec): Promise<void>
   setHelicorder(spec: HelicorderSpec): Promise<void>
@@ -1891,6 +1925,7 @@ export interface EngineClient {
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void>
   subscribeEvents(handler: (event: EngineNotice) => void): Promise<void>
   event(cmd: EventCommand): Promise<void>
+  /** The page drew `frame`; callers rate-limit with {@link FrameDrawnReports}. */
   frameDrawn(frame: Frame): Promise<void>
   engineInfo(): Promise<string>
   quit(): Promise<void>
@@ -2017,13 +2052,8 @@ export class TauriEngine implements EngineClient {
     return invoke("event_command", { cmd })
   }
 
-  frameDrawn(frame: Frame): Promise<void> {
-    const heldRows = frame.rows.filter((row) =>
-      row.coverage.some((span) => span.state === "held" && span.t1 > span.t0)
-    ).length
-    return invoke("frame_drawn", {
-      report: { rows: frame.rows.length, heldRows },
-    })
+  frameDrawn(): Promise<void> {
+    return invoke("frame_drawn")
   }
 
   engineInfo(): Promise<string> {

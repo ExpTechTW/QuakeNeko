@@ -1,5 +1,6 @@
 import type { Frame, Row } from "@/engine/frame.ts"
 import { coverageFloats, snapLeft } from "./geometry.ts"
+import { GrowFloats } from "./grow.ts"
 import {
   plotInk,
   rgbaToCss,
@@ -25,9 +26,14 @@ interface Spectro2dSlot {
   yMax: number
   dbMin: number
   dbMax: number
+  /** The payload, `cols * bins` floats of `store`. */
   values: Float32Array
+  /** This slot's own copy of the payload; rewritten with each new payload. */
+  store: GrowFloats
   /** Cached offscreen raster regenerated only when payload, palette, or dB range changes. */
   canvas: HTMLCanvasElement
+  /** Pixels for `canvas`, reused while the grid keeps its size. */
+  image: ImageData | null
   cacheKey: string
   version: number
 }
@@ -45,6 +51,8 @@ export class Canvas2dPlot implements PlotRenderer {
   private readonly spectros: (Spectro2dSlot | null)[] = []
   /** Coverage quads of the last frame drawn: built once per frame, not per draw. */
   private coverage: { frame: Frame; floats: Float32Array } | null = null
+  /** Where those quads are built; only `coverage` holds a view of it. */
+  private readonly coverageScratch = new GrowFloats()
   private cssWidth = 0
   private cssHeight = 0
   private dpr = 1
@@ -145,7 +153,9 @@ export class Canvas2dPlot implements PlotRenderer {
       if (row.samples.length < count) {
         continue
       }
-      const values = row.samples.slice(0, count)
+      const store = existing?.store ?? new GrowFloats()
+      const values = store.take(count)
+      values.set(row.samples.subarray(0, count))
       if (existing) {
         existing.k0 = grid.k0
         existing.dt = grid.dt
@@ -170,7 +180,9 @@ export class Canvas2dPlot implements PlotRenderer {
           dbMin: grid.dbMin,
           dbMax: grid.dbMax,
           values,
+          store,
           canvas: document.createElement("canvas"),
+          image: null,
           cacheKey: "",
           version: 1,
         }
@@ -354,7 +366,10 @@ export class Canvas2dPlot implements PlotRenderer {
     }
     const ctx = this.ctx
     if (this.coverage?.frame !== frame) {
-      this.coverage = { frame, floats: coverageFloats(frame) }
+      this.coverage = {
+        frame,
+        floats: coverageFloats(frame, this.coverageScratch),
+      }
     }
     const floats = this.coverage.floats
     for (let i = 0; i < floats.length; i += 4) {
@@ -547,7 +562,11 @@ export class Canvas2dPlot implements PlotRenderer {
     if (!sctx) {
       return
     }
-    const img = sctx.createImageData(cols, bins)
+    const img =
+      slot.image && slot.image.width === cols && slot.image.height === bins
+        ? slot.image
+        : sctx.createImageData(cols, bins)
+    slot.image = img
     const out = img.data
     const lut = spectroPaletteLut(palette)
     const invSpan = 1 / Math.max(dbMax - dbMin, 1e-6)
@@ -555,13 +574,18 @@ export class Canvas2dPlot implements PlotRenderer {
       const colOffset = c * bins
       for (let b = 0; b < bins; b += 1) {
         const v = values[colOffset + b]!
+        // Bin 0 sits at the bottom of the spectrogram (`y = bins - 1`).
+        const px = ((bins - 1 - b) * cols + c) * 4
         if (!Number.isFinite(v)) {
+          // Transparent, as in a new image; a reused one may hold a colour here.
+          out[px] = 0
+          out[px + 1] = 0
+          out[px + 2] = 0
+          out[px + 3] = 0
           continue
         }
         const t = Math.max(0, Math.min(1, (v - dbMin) * invSpan))
         const lutIdx = Math.round(t * 255) * 4
-        // Bin 0 sits at the bottom of the spectrogram (`y = bins - 1`).
-        const px = ((bins - 1 - b) * cols + c) * 4
         out[px] = lut[lutIdx]!
         out[px + 1] = lut[lutIdx + 1]!
         out[px + 2] = lut[lutIdx + 2]!

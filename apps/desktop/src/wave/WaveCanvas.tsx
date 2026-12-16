@@ -1,5 +1,6 @@
-import { useEffect, useRef, type RefObject } from "react"
+import { useEffect, useRef, useState, type RefObject } from "react"
 
+import { FrameDrawnReports } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { useDocumentVisible } from "@/lib/visibility.ts"
 import { useGeneral } from "@/state/config.ts"
@@ -58,6 +59,7 @@ export function WaveCanvas({
   spectroDb?: SpectroDbRange
   /** Optional per-channel dB scale overrides keyed by NSLC label. */
   channelSpectroDb?: Record<string, SpectroDbRange>
+  /** A frame was drawn: a viewport's first at once, then at most once a second. */
   onDrawn: (frame: Frame) => void
   /** Plot width in device pixels and in CSS pixels, measured together. */
   onWidth: (devicePx: number, cssPx: number) => void
@@ -78,6 +80,9 @@ export function WaveCanvas({
   const onDrawnRef = useRef(onDrawn)
   const onWidthRef = useRef(onWidth)
   const reportedRef = useRef<Frame | null>(null)
+  const [reports] = useState(
+    () => new FrameDrawnReports((drawn) => onDrawnRef.current(drawn))
+  )
   const syncedRef = useRef<Frame | null>(null)
   const contextLostRef = useRef(false)
   const widthRef = useRef(0)
@@ -222,7 +227,7 @@ export function WaveCanvas({
       }
       if (drew && reportedRef.current !== current) {
         reportedRef.current = current
-        onDrawnRef.current(current)
+        reports.drawn(current)
       }
     }
     paintRef.current = (gated) => paint(false, gated)
@@ -294,7 +299,7 @@ export function WaveCanvas({
       widthRef.current = 0
       cssRef.current = 0
     }
-  }, [edgesRef, hardwareAcceleration, layoutRef, scrollRef])
+  }, [edgesRef, hardwareAcceleration, layoutRef, reports, scrollRef])
 
   // A hidden page runs no loop and paints nothing; showing it paints at once.
   const needsLoop = animate && visible

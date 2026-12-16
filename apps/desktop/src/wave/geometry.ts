@@ -1,4 +1,5 @@
 import type { Frame } from "@/engine/frame.ts"
+import { GrowFloats, grownCapacity } from "./grow.ts"
 
 /** A GPU buffer the plot can keep and refill. */
 export interface BufferHandle {
@@ -8,27 +9,49 @@ export interface BufferHandle {
 export interface BufferDevice {
   createBuffer(): BufferHandle
   deleteBuffer(buffer: BufferHandle): void
+  /** Gives `buffer` room for `floats` floats. What it held is lost. */
+  reserve(buffer: BufferHandle, floats: number): void
+  /** Writes `data` from the start of `buffer`, which has room for it. */
   upload(buffer: BufferHandle, data: Float32Array): void
 }
 
-interface RowBuffer {
+/** A GPU buffer that only grows: `capacity` floats reserved so far. */
+interface GrowBuffer {
   buffer: BufferHandle
-  samples: number
+  capacity: number
+}
+
+/** Writes `data` into `slot`, reserving more room first only when it does not fit. */
+function fill(
+  device: BufferDevice,
+  slot: GrowBuffer,
+  data: Float32Array
+): void {
+  if (data.length > slot.capacity) {
+    slot.capacity = grownCapacity(slot.capacity, data.length)
+    device.reserve(slot.buffer, slot.capacity)
+  }
+  if (data.length > 0) {
+    device.upload(slot.buffer, data)
+  }
 }
 
 /**
- * GPU buffers for one viewport. A new frame refills buffers of the same
- * size. The time offset is not stored here: scrolling only changes a uniform.
+ * GPU buffers for one viewport. A buffer only grows (see `grownCapacity`) and
+ * a new frame rewrites the start of it; the draws read `row.count` and
+ * `coverageCount()` items, never the rest. The time offset is not stored
+ * here: scrolling only changes a uniform.
  */
 export class WaveResources {
-  private rows: (RowBuffer | null)[] = []
-  private coverage: BufferHandle | null = null
-  private coverageFloats = 0
+  private rows: (GrowBuffer | null)[] = []
+  private coverage: GrowBuffer | null = null
   private coverageCountValue = 0
+  /** Coverage quads are built here, then copied to the GPU at once. */
+  private readonly coverageScratch = new GrowFloats()
 
   sync(device: BufferDevice, frame: Frame): { created: number } {
     let created = 0
-    const next: (RowBuffer | null)[] = []
+    const next: (GrowBuffer | null)[] = []
     for (let index = 0; index < frame.rows.length; index += 1) {
       const row = frame.rows[index]
       const existing = this.rows[index] ?? null
@@ -40,19 +63,13 @@ export class WaveResources {
         next.push(null)
         continue
       }
-      const samples = row.samples
-      if (existing && existing.samples === samples.length) {
-        device.upload(existing.buffer, samples)
-        next.push(existing)
-        continue
+      let slot = existing
+      if (!slot) {
+        slot = { buffer: device.createBuffer(), capacity: 0 }
+        created += 1
       }
-      if (existing) {
-        device.deleteBuffer(existing.buffer)
-      }
-      const buffer = device.createBuffer()
-      created += 1
-      device.upload(buffer, samples)
-      next.push({ buffer, samples: samples.length })
+      fill(device, slot, row.samples)
+      next.push(slot)
     }
     for (let index = frame.rows.length; index < this.rows.length; index += 1) {
       const old = this.rows[index]
@@ -62,19 +79,13 @@ export class WaveResources {
     }
     this.rows = next
 
-    const coverage = coverageFloats(frame)
+    const coverage = coverageFloats(frame, this.coverageScratch)
     this.coverageCountValue = coverage.length / 4
-    if (this.coverage && this.coverageFloats === coverage.length) {
-      device.upload(this.coverage, coverage)
-    } else {
-      if (this.coverage) {
-        device.deleteBuffer(this.coverage)
-      }
-      this.coverage = device.createBuffer()
+    if (!this.coverage) {
+      this.coverage = { buffer: device.createBuffer(), capacity: 0 }
       created += 1
-      device.upload(this.coverage, coverage)
-      this.coverageFloats = coverage.length
     }
+    fill(device, this.coverage, coverage)
     return { created }
   }
 
@@ -83,7 +94,7 @@ export class WaveResources {
   }
 
   coverageBuffer(): BufferHandle | null {
-    return this.coverage
+    return this.coverage?.buffer ?? null
   }
 
   coverageCount(): number {
@@ -97,7 +108,7 @@ export class WaveResources {
       }
     }
     if (this.coverage) {
-      device.deleteBuffer(this.coverage)
+      device.deleteBuffer(this.coverage.buffer)
     }
     this.rows = []
     this.coverage = null
@@ -171,9 +182,17 @@ export function coverageInstances(frame: Frame): number {
   return count
 }
 
-/** The quads counted first, then written straight into the upload buffer. */
-export function coverageFloats(frame: Frame): Float32Array {
-  const out = new Float32Array(coverageInstances(frame) * 4)
+/**
+ * The quads counted first, then written straight into the upload buffer:
+ * `scratch` when given (the result is then a view of it, valid until its next
+ * use), else a new array.
+ */
+export function coverageFloats(
+  frame: Frame,
+  scratch?: GrowFloats
+): Float32Array {
+  const length = coverageInstances(frame) * 4
+  const out = scratch ? scratch.take(length) : new Float32Array(length)
   let at = 0
   eachCoverageQuad(frame, (rel0, rel1, kind, row) => {
     out[at] = rel0

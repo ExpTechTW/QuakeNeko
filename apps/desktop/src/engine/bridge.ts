@@ -23,7 +23,6 @@ import type {
   SourceTestResult,
   ViewportSpec,
 } from "./client.ts"
-import type { Frame } from "./frame.ts"
 
 interface Pending {
   resolve: (value: unknown) => void
@@ -154,13 +153,8 @@ export class BridgeEngine implements EngineClient {
     return this.call("event_command", { cmd })
   }
 
-  frameDrawn(frame: Frame): Promise<void> {
-    const heldRows = frame.rows.filter((row) =>
-      row.coverage.some((span) => span.state === "held" && span.t1 > span.t0)
-    ).length
-    return this.call("frame_drawn", {
-      report: { rows: frame.rows.length, heldRows },
-    })
+  frameDrawn(): Promise<void> {
+    return this.call("frame_drawn", {})
   }
 
   async engineInfo(): Promise<string> {
