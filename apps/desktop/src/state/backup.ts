@@ -4,10 +4,17 @@ import type {
   BackupReply,
   BackupSectionInfo,
   BackupSectionPreview,
+  BackupSummary,
+  ConfigView,
+  DisplaySettings,
   EngineClient,
+  GeneralSettings,
   ImportMode,
+  MapSettings,
   SectionName,
 } from "@/engine/client.ts"
+import { fill, type Locale } from "@/i18n/index.ts"
+import type { SpectroPalette } from "@/wave/spectro.ts"
 import { holdLayoutForImport } from "./layout.ts"
 
 /**
@@ -87,6 +94,162 @@ export function backupFailure(error: unknown): BackupFailure {
     return { code: "expired", detail: message }
   }
   return { code: null, detail: message }
+}
+
+/**
+ * The labels of the setting values a summary names, as the settings pages
+ * show them. Listed literally so every key stays findable in the source.
+ */
+const SUMMARY_LABELS: {
+  locale: Record<GeneralSettings["locale"], string>
+  timezone: Record<GeneralSettings["timezone"], string>
+  theme: Record<GeneralSettings["theme"], string>
+  picker: Record<ConfigView["stations"]["picker_mode"], string>
+  pick_display: Record<DisplaySettings["pick_display"], string>
+  palette: Record<SpectroPalette, string>
+  base: Record<MapSettings["base"], string>
+} = {
+  locale: {
+    "zh-TW": "lang.zh-TW",
+    "zh-CN": "lang.zh-CN",
+    en: "lang.en",
+    ja: "lang.ja",
+  },
+  timezone: {
+    taipei: "settings.timezone_taipei",
+    utc: "settings.timezone_utc",
+  },
+  theme: {
+    system: "settings.theme_system",
+    light: "settings.theme_light",
+    dark: "settings.theme_dark",
+  },
+  picker: { map: "history.picker_map", list: "history.picker_list" },
+  pick_display: { current: "wave.picks_current", all: "wave.picks_all" },
+  palette: {
+    inferno: "settings.palette_inferno",
+    swarm: "settings.palette_swarm",
+    viridis: "settings.palette_viridis",
+    magma: "settings.palette_magma",
+    plasma: "settings.palette_plasma",
+    turbo: "settings.palette_turbo",
+    grayscale: "settings.palette_grayscale",
+  },
+  base: {
+    standard: "map.base_standard",
+    terrain: "map.base_terrain",
+    streets: "map.base_streets",
+  },
+}
+
+/**
+ * A section's summary in the page's words: `backup.summary.<kind>` filled
+ * with the summary's counts and names. A kind whose noun follows a count
+ * has `_one` / `_other` forms, picked by the locale's plural rules (only
+ * English has a `one` form here). Setting values use their own labels; a
+ * value this build does not know is shown as the engine spells it.
+ */
+/** The summaries with a count, each with `_one` / `_other` keys. */
+export const COUNTED_SUMMARY_KINDS = [
+  "sources",
+  "stations",
+  "channel_prefs",
+  "keybindings",
+  "workspace",
+  "window",
+  "responses",
+] as const
+
+export function formatBackupSummary(
+  summary: BackupSummary,
+  t: (key: string) => string,
+  locale: Locale
+): string {
+  const label = <K extends string>(labels: Record<K, string>, value: K) => {
+    const key = (labels as Record<string, string | undefined>)[value]
+    return key === undefined ? String(value) : t(key)
+  }
+  const counted = (
+    kind: (typeof COUNTED_SUMMARY_KINDS)[number],
+    count: number,
+    values: Record<string, string> = {}
+  ) => {
+    const form = new Intl.PluralRules(locale).select(count)
+    const name = `${kind}_${form === "one" ? "one" : "other"}`
+    return fill(t(`backup.summary.${name}`), {
+      count: String(count),
+      ...values,
+    })
+  }
+  switch (summary.kind) {
+    case "general":
+      return fill(t("backup.summary.general"), {
+        locale: label(SUMMARY_LABELS.locale, summary.locale),
+        timezone: label(SUMMARY_LABELS.timezone, summary.timezone),
+        theme: label(SUMMARY_LABELS.theme, summary.theme),
+      })
+    case "ntp_server":
+      return fill(t("backup.summary.ntp_server"), { host: summary.host })
+    case "ntp_built_in":
+      return t("backup.summary.ntp_built_in")
+    case "sources":
+      return counted("sources", summary.count, {
+        names: summary.names.join(t("backup.summary.separator")),
+      })
+    case "subscriptions":
+      return fill(t("backup.summary.subscriptions"), {
+        pinned: String(summary.pinned),
+        unpinned: String(summary.unpinned),
+      })
+    case "stations":
+      return counted("stations", summary.history_stations, {
+        picker: label(SUMMARY_LABELS.picker, summary.picker),
+      })
+    case "monitor":
+      return fill(t("backup.summary.monitor"), {
+        step: String(summary.step_s),
+        window: String(summary.window_s),
+        magnitude: String(summary.notify_magnitude),
+      })
+    case "locate":
+      return fill(t("backup.summary.locate"), {
+        method: summary.method,
+        model: summary.model,
+        terms: summary.station_terms
+          ? t("backup.summary.station_terms_on")
+          : t("backup.summary.station_terms_off"),
+      })
+    case "display":
+      return fill(t("backup.summary.display"), {
+        picks: label(SUMMARY_LABELS.pick_display, summary.pick_display),
+        palette: label(SUMMARY_LABELS.palette, summary.palette),
+        window: String(summary.spectro_window_s),
+      })
+    case "channel_prefs":
+      return counted("channel_prefs", summary.channels)
+    case "map":
+      return fill(t("backup.summary.map"), {
+        base: label(SUMMARY_LABELS.base, summary.base),
+      })
+    case "keybindings":
+      return counted("keybindings", summary.overrides)
+    case "workspace":
+      return counted("workspace", summary.rows)
+    case "window":
+      return counted("window", summary.windows)
+    case "responses":
+      return counted("responses", summary.epochs, {
+        imported: String(summary.imported),
+        downloaded: String(summary.downloaded),
+        stations: String(summary.stations),
+      })
+    case "newer_schema":
+      return fill(t("backup.summary.newer_schema"), {
+        schema: String(summary.schema),
+      })
+    case "empty":
+      return t("backup.summary.empty")
+  }
 }
 
 /** The export's default ticks: `default_export`, never a section it cannot write. */

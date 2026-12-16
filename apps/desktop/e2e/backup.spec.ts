@@ -133,9 +133,13 @@ test("an export with the default ticks sends every section but window and respon
   const responses = settings.locator("[data-backup-export-row=responses]")
   const downloaded = responses.locator("[data-backup-include-downloaded] input")
   await expect(downloaded).toBeDisabled()
+  // The engine sends counts and names; the page words them.
   await expect(
     settings.locator("[data-backup-export-row=sources] [data-backup-summary]")
-  ).toContainText("Private")
+  ).toHaveText(/^3 sources: .+, Private$/)
+  await expect(
+    settings.locator("[data-backup-export-row=time] [data-backup-summary]")
+  ).toHaveText("Built-in NTP server")
 
   await settings.locator("[data-backup-export]").click()
   const toast = settings.locator("[data-backup-toast=success]")
@@ -229,6 +233,16 @@ test("a preview shows the file, diff counts, problems and disabled rows; an unti
   ).toEqual(["future_thing", "general", "map", "monitor", "sources"])
 
   const row = (name: string) => preview.locator(`[data-backup-row=${name}]`)
+  // What the file holds, worded by the page; nothing for an unknown section.
+  const summary = (name: string) => row(name).locator("[data-backup-summary]")
+  await expect(summary("sources")).toHaveText(
+    `2 sources: ${first.name} (renamed), Lab`
+  )
+  await expect(summary("general")).toContainText("Light theme")
+  await expect(summary("monitor")).toHaveText(
+    /^Every \d+ s over \d+ s, alert at M[\d.]+$/
+  )
+  await expect(summary("future_thing")).toHaveText("—")
   // Keyed: one added, one changed, in the default mode (merge).
   await expect(row("sources").locator("[data-backup-diff-added]")).toHaveText(
     "+1"
@@ -337,6 +351,48 @@ test("a preview shows the file, diff counts, problems and disabled rows; an unti
     "Not a QuakeNeko settings file"
   )
   await expect(reopened.locator("[data-backup-preview]")).toHaveCount(0)
+})
+
+test("in Taiwan Chinese, the summaries of the export list and of a preview hold no English sentence", async ({
+  page,
+}) => {
+  await openShell(page, { locale: "zh-TW" })
+  const view = await storedSettings(page)
+  await seedArchive(page, "mock://zh.json.gz", {
+    general: { schema: 1, data: { ...view.general, theme: "light" } },
+    time: { schema: 1, data: { ntp_server: "time.example.org" } },
+    monitor: { schema: 2, data: { ...view.monitor } },
+    future_thing: { schema: 1, data: {} },
+  })
+  const settings = await openBackup(page)
+  const exported = settings.locator(
+    "[data-backup-export-row] [data-backup-summary]"
+  )
+  await expect(exported).toHaveCount(14)
+  await expect(
+    settings.locator("[data-backup-export-row=general] [data-backup-summary]")
+  ).toHaveText("繁體中文、UTC+8（台北）、深色主題")
+  // The preview takes the export list's place.
+  const texts = await exported.allTextContents()
+  await settings.locator("[data-backup-import]").click()
+  const previewed = settings.locator(
+    "[data-backup-preview] [data-backup-row] [data-backup-summary]"
+  )
+  await expect(previewed).toHaveCount(4)
+  await expect(
+    settings.locator("[data-backup-row=time] [data-backup-summary]")
+  ).toHaveText("NTP 伺服器 time.example.org")
+
+  texts.push(...(await previewed.allTextContents()))
+  // All but the unknown section's "—".
+  const worded = texts.filter((text) => text !== "—")
+  expect(worded).toHaveLength(17)
+  for (const text of worded) {
+    // Worded in Chinese, and no two English words in a row (names such
+    // as "ExpTech Studio" are capitalised; ids have no spaces).
+    expect(text).toMatch(/[\u3400-\u9fff]/)
+    expect(text).not.toMatch(/\b[A-Za-z]{2,} [a-z]{2,}\b/)
+  }
 })
 
 test("after an import, a second window on the same engine shows the new settings", async ({

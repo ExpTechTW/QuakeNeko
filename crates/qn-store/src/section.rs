@@ -173,10 +173,14 @@ pub struct SectionPreview {
 
 /// One settings section: its name, data schema, validation and import rules.
 ///
-/// Object-safe, so the archive code can take `&[&dyn SectionCodec]`. (The
+/// `S` is what [`SectionCodec::summary`] describes a section's data with.
+/// The crate only passes it through to the preview; the app picks the type
+/// (structured data its pages translate, or [`JsonSection`]'s plain text).
+///
+/// Object-safe, so the archive code can take `&[&dyn SectionCodec<S>]`. (The
 /// sketch in docs/STATE.md uses associated consts for the name and schema;
 /// those would make the trait unusable as `dyn`, so they are methods here.)
-pub trait SectionCodec: Send + Sync {
+pub trait SectionCodec<S>: Send + Sync {
     /// The stable section name (docs/SETTINGS_FORMAT.md, section 4).
     fn name(&self) -> &'static str;
     /// The newest data schema this build writes.
@@ -213,8 +217,9 @@ pub trait SectionCodec: Send + Sync {
         incoming: Value,
         mode: ImportMode,
     ) -> Result<ImportCounts, StoreError>;
-    /// A one-line description, e.g. "4 sources: EarthScope, …".
-    fn summary(&self, data: &Value) -> String;
+    /// What `data` holds, for the backup page. It must not fail: data that
+    /// does not decode gets the codec's fallback summary.
+    fn summary(&self, data: &Value) -> S;
 }
 
 /// A section stored as one JSON document in `settings`. Implement it on the
@@ -277,6 +282,7 @@ pub trait JsonDocument: Serialize + DeserializeOwned + Default + Send + Sync + '
         SectionDiff::Fields(field_diff(&local, &incoming))
     }
 
+    /// The plain-text summary [`JsonSection`] reports, e.g. "step 45 s".
     fn summary(&self) -> String {
         Self::NAME.to_owned()
     }
@@ -446,7 +452,7 @@ impl<T: JsonDocument> JsonSection<T> {
     }
 }
 
-impl<T: JsonDocument> SectionCodec for JsonSection<T> {
+impl<T: JsonDocument> SectionCodec<String> for JsonSection<T> {
     fn name(&self) -> &'static str {
         T::NAME
     }

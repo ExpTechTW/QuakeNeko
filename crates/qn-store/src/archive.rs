@@ -1,7 +1,8 @@
 //! The settings archive: the gzip JSON container of docs/SETTINGS_FORMAT.md.
 //!
-//! The container is generic over [`SectionCodec`]s and knows nothing about
-//! what a section holds:
+//! The container is generic over [`SectionCodec`]s (and over the summary type
+//! `S` they describe a section with) and knows nothing about what a section
+//! holds:
 //! - [`export`] writes `quakeneko-<yyyymmdd-hhmm>.json.gz` content: the
 //!   envelope `{format, version, app_version, created, sections}`, pretty
 //!   printed with 2-space indentation, then gzip;
@@ -127,17 +128,18 @@ pub struct FileInfo {
 }
 
 /// What importing an archive would do (docs/SETTINGS_FORMAT.md, section 9).
+/// `S` is the codecs' summary type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ArchivePreview {
+pub struct ArchivePreview<S> {
     pub file: FileInfo,
     /// Problems about the file as a whole. Empty today: every section-level
     /// problem, `unknown_section` included, is listed with its section.
     pub problems: Vec<Problem>,
     /// Every section in the file, sorted by name.
-    pub sections: Vec<ArchiveSectionPreview>,
+    pub sections: Vec<ArchiveSectionPreview<S>>,
 }
 
-impl ArchivePreview {
+impl<S> ArchivePreview<S> {
     /// The plan the preview ticks by default: every selected section in its
     /// default mode.
     pub fn default_plan(&self) -> ImportPlan {
@@ -151,11 +153,13 @@ impl ArchivePreview {
 
 /// One section of an [`ArchivePreview`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ArchiveSectionPreview {
+pub struct ArchiveSectionPreview<S> {
     pub section: String,
     /// A codec exists for the section.
     pub known: bool,
-    pub summary: String,
+    /// The codec's summary of the section's data; `None` without a codec, or
+    /// when the file's data is not an object.
+    pub summary: Option<S>,
     /// Size of the envelope in the file.
     pub bytes: usize,
     /// The allowed modes, default first. Empty for an unknown section.
@@ -260,9 +264,9 @@ struct SectionOut {
 ///
 /// Each section is written at its codec's newest schema with what its
 /// `export` returns. A name without a codec is refused.
-pub fn export(
+pub fn export<S>(
     store: &Store,
-    codecs: &[&dyn SectionCodec],
+    codecs: &[&dyn SectionCodec<S>],
     sections: Option<&[&str]>,
     opts: &ArchiveOptions,
 ) -> Result<Exported, StoreError> {
@@ -276,7 +280,7 @@ pub fn export(
             }
         }
     }
-    let chosen: Vec<&dyn SectionCodec> = codecs
+    let chosen: Vec<&dyn SectionCodec<S>> = codecs
         .iter()
         .copied()
         .filter(|c| match sections {
@@ -609,8 +613,8 @@ fn kind_of(v: &Value) -> &'static str {
 
 /// Migrate and validate one section with its codec. `Ok` carries the data at
 /// the codec's schema plus any warnings; `Err` carries at least one error.
-fn prepare(
-    codec: &dyn SectionCodec,
+fn prepare<S>(
+    codec: &dyn SectionCodec<S>,
     section: &ArchiveSection,
 ) -> Result<(Value, Vec<Problem>), Vec<Problem>> {
     let name = codec.name();
@@ -686,11 +690,11 @@ fn blocking(problems: &[Problem]) -> bool {
 }
 
 /// Preview every section of `archive` against one snapshot of the store.
-pub fn preview(
+pub fn preview<S>(
     store: &Store,
-    codecs: &[&dyn SectionCodec],
+    codecs: &[&dyn SectionCodec<S>],
     archive: &Archive,
-) -> Result<ArchivePreview, StoreError> {
+) -> Result<ArchivePreview<S>, StoreError> {
     let sections = store.read(|conn| {
         let snapshot = conn.unchecked_transaction()?;
         archive
@@ -706,16 +710,16 @@ pub fn preview(
     })
 }
 
-fn preview_section(
+fn preview_section<S>(
     conn: &Connection,
-    codecs: &[&dyn SectionCodec],
+    codecs: &[&dyn SectionCodec<S>],
     section: &ArchiveSection,
-) -> Result<ArchiveSectionPreview, StoreError> {
+) -> Result<ArchiveSectionPreview<S>, StoreError> {
     let Some(codec) = codecs.iter().copied().find(|c| c.name() == section.name) else {
         return Ok(ArchiveSectionPreview {
             section: section.name.clone(),
             known: false,
-            summary: section.name.clone(),
+            summary: None,
             bytes: section.bytes,
             modes: Vec::new(),
             default_mode: ImportMode::Skip,
@@ -741,16 +745,17 @@ fn preview_section(
             } else {
                 p.diff
             };
-            (codec.summary(&data), problems, diff)
+            (Some(codec.summary(&data)), problems, diff)
         }
-        Err(problems) => {
-            let summary = if section.data.is_object() {
-                codec.summary(&section.data)
-            } else {
-                codec.name().to_owned()
-            };
-            (summary, problems, SectionDiff::Fields(Vec::new()))
-        }
+        // The file's data as it is; the codec falls back on what it cannot read.
+        Err(problems) => (
+            section
+                .data
+                .is_object()
+                .then(|| codec.summary(&section.data)),
+            problems,
+            SectionDiff::Fields(Vec::new()),
+        ),
     };
     let importable = !blocking(&problems);
     Ok(ArchiveSectionPreview {
@@ -772,9 +777,9 @@ fn preview_section(
 /// and validated again inside the transaction. Any problem, or any codec
 /// error, rolls the whole write back and nothing changes. A plan with only
 /// `skip` writes nothing.
-pub fn apply(
+pub fn apply<S>(
     store: &Store,
-    codecs: &[&dyn SectionCodec],
+    codecs: &[&dyn SectionCodec<S>],
     archive: &Archive,
     plan: &ImportPlan,
 ) -> Result<Vec<AppliedSection>, ApplyError> {
@@ -811,7 +816,7 @@ pub fn apply(
     if !problems.is_empty() {
         return Err(ApplyError::Problems(problems));
     }
-    let chosen: Vec<(&dyn SectionCodec, ImportMode, &ArchiveSection)> = codecs
+    let chosen: Vec<(&dyn SectionCodec<S>, ImportMode, &ArchiveSection)> = codecs
         .iter()
         .copied()
         .filter_map(|codec| {

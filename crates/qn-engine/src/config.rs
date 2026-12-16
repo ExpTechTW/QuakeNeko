@@ -39,6 +39,7 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
+use crate::backup::SectionSummary;
 use crate::monitor::MonitorSettings;
 use crate::sources::{
     BUILTIN_SOURCE_IDS, DataSourceConfig, HistorySourceOption, active_signature, builtin_sources,
@@ -225,8 +226,8 @@ fn counts_of(diff: SectionDiff) -> ImportCounts {
 // --------------------------------------------------------------- sections
 
 /// One typed settings section. The [`JsonDocument`] part gives the name,
-/// schema, modes, merge, diff and summary; this trait adds validation with
-/// paths, normalisation and cross-section effects.
+/// schema, modes, merge and diff; this trait adds validation with paths,
+/// normalisation, cross-section effects and the backup summary.
 pub trait ConfigSection: JsonDocument + Clone + PartialEq + Debug {
     /// Type checks on the raw object, for fields inside lists and maps whose
     /// problems need a path deeper than the field name.
@@ -239,6 +240,9 @@ pub trait ConfigSection: JsonDocument + Clone + PartialEq + Debug {
     fn rules(&self) -> Vec<Problem> {
         Vec::new()
     }
+
+    /// What the backup page shows for the section.
+    fn backup_summary(&self) -> SectionSummary;
 
     /// Bring a valid value to its stored form. Idempotent.
     fn normalize(&mut self) {}
@@ -436,7 +440,7 @@ impl<T> Default for ConfigCodec<T> {
     }
 }
 
-impl<T: ConfigSection> SectionCodec for ConfigCodec<T> {
+impl<T: ConfigSection> SectionCodec<SectionSummary> for ConfigCodec<T> {
     fn name(&self) -> &'static str {
         T::NAME
     }
@@ -580,10 +584,10 @@ impl<T: ConfigSection> SectionCodec for ConfigCodec<T> {
         Ok(counts)
     }
 
-    fn summary(&self, data: &Value) -> String {
+    fn summary(&self, data: &Value) -> SectionSummary {
         data.as_object()
             .and_then(|m| decode::<T>(m).ok())
-            .map_or_else(|| T::NAME.to_owned(), |v| v.summary())
+            .map_or(SectionSummary::Empty, |v| v.backup_summary())
     }
 }
 
@@ -660,18 +664,17 @@ impl Default for GeneralSettings {
 impl JsonDocument for GeneralSettings {
     const NAME: &'static str = "general";
     const SCHEMA: u32 = 1;
-
-    fn summary(&self) -> String {
-        format!(
-            "{}, {}, {} theme",
-            enum_text(&self.locale),
-            enum_text(&self.timezone),
-            enum_text(&self.theme)
-        )
-    }
 }
 
 impl ConfigSection for GeneralSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::General {
+            locale: self.locale,
+            timezone: self.timezone,
+            theme: self.theme,
+        }
+    }
+
     fn notes(local: &Self, incoming: &Self) -> Vec<Problem> {
         if local.hardware_acceleration == incoming.hardware_acceleration {
             return Vec::new();
@@ -683,13 +686,6 @@ impl ConfigSection for GeneralSettings {
             )
             .at("hardware_acceleration"),
         ]
-    }
-}
-
-fn enum_text<T: Serialize>(v: &T) -> String {
-    match serde_json::to_value(v) {
-        Ok(Value::String(s)) => s,
-        _ => String::new(),
     }
 }
 
@@ -706,16 +702,16 @@ pub struct TimeSettings {
 impl JsonDocument for TimeSettings {
     const NAME: &'static str = "time";
     const SCHEMA: u32 = 1;
-
-    fn summary(&self) -> String {
-        match &self.ntp_server {
-            Some(host) => format!("NTP server {host}"),
-            None => "the built-in NTP server".to_owned(),
-        }
-    }
 }
 
 impl ConfigSection for TimeSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        match &self.ntp_server {
+            Some(host) => SectionSummary::NtpServer { host: host.clone() },
+            None => SectionSummary::NtpBuiltIn,
+        }
+    }
+
     fn rules(&self) -> Vec<Problem> {
         match &self.ntp_server {
             Some(host) => validate_ntp_server(host)
@@ -997,14 +993,16 @@ impl JsonDocument for SourcesSettings {
             s.id.clone()
         }))
     }
-
-    fn summary(&self) -> String {
-        let names: Vec<&str> = self.sources.iter().map(|s| s.name.as_str()).collect();
-        format!("{} sources: {}", self.sources.len(), names.join(", "))
-    }
 }
 
 impl ConfigSection for SourcesSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Sources {
+            count: self.sources.len(),
+            names: self.sources.iter().map(|s| s.name.clone()).collect(),
+        }
+    }
+
     fn check_raw(data: &Map<String, Value>) -> Vec<Problem> {
         let Some(list) = data.get("sources") else {
             return Vec::new();
@@ -1192,17 +1190,16 @@ impl JsonDocument for Subscriptions {
     fn diff(local: &Self, incoming: &Self) -> SectionDiff {
         SectionDiff::Keyed(diff_maps(&local.states(), &incoming.states()))
     }
-
-    fn summary(&self) -> String {
-        format!(
-            "{} pinned, {} unpinned channels",
-            self.pinned.len(),
-            self.unpinned.len()
-        )
-    }
 }
 
 impl ConfigSection for Subscriptions {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Subscriptions {
+            pinned: self.pinned.len(),
+            unpinned: self.unpinned.len(),
+        }
+    }
+
     fn rules(&self) -> Vec<Problem> {
         let mut out = Vec::new();
         for (field, list) in [("pinned", &self.pinned), ("unpinned", &self.unpinned)] {
@@ -1258,17 +1255,16 @@ pub struct StationsSettings {
 impl JsonDocument for StationsSettings {
     const NAME: &'static str = "stations";
     const SCHEMA: u32 = 1;
-
-    fn summary(&self) -> String {
-        format!(
-            "{} history stations, {} picker",
-            self.history_selection.len(),
-            enum_text(&self.picker_mode)
-        )
-    }
 }
 
 impl ConfigSection for StationsSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Stations {
+            history_stations: self.history_selection.len(),
+            picker: self.picker_mode,
+        }
+    }
+
     fn rules(&self) -> Vec<Problem> {
         self.history_selection
             .iter()
@@ -1330,17 +1326,18 @@ impl<'de> Deserialize<'de> for MonitorSection {
 impl JsonDocument for MonitorSection {
     const NAME: &'static str = "monitor";
     const SCHEMA: u32 = 1;
-
-    fn summary(&self) -> String {
-        let s = &self.0;
-        format!(
-            "every {} s over {} s, alert at M{}",
-            s.step_s, s.window_s, s.notify_magnitude
-        )
-    }
 }
 
 impl ConfigSection for MonitorSection {
+    fn backup_summary(&self) -> SectionSummary {
+        let s = &self.0;
+        SectionSummary::Monitor {
+            step_s: s.step_s,
+            window_s: s.window_s,
+            notify_magnitude: s.notify_magnitude,
+        }
+    }
+
     fn rules(&self) -> Vec<Problem> {
         let mut out = Vec::new();
         if let Err(message) = self.0.validate() {
@@ -1405,18 +1402,17 @@ pub fn model_ids() -> Vec<&'static str> {
 impl JsonDocument for LocateSettings {
     const NAME: &'static str = "locate";
     const SCHEMA: u32 = 1;
-
-    fn summary(&self) -> String {
-        format!(
-            "{}, {}, station terms {}",
-            self.method,
-            self.model,
-            if self.station_terms { "on" } else { "off" }
-        )
-    }
 }
 
 impl ConfigSection for LocateSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Locate {
+            method: self.method.clone(),
+            model: self.model.clone(),
+            station_terms: self.station_terms,
+        }
+    }
+
     fn rules(&self) -> Vec<Problem> {
         let mut out = Vec::new();
         if !PICK_METHODS.contains(&self.method.as_str()) {
@@ -1552,18 +1548,17 @@ impl Default for DisplaySettings {
 impl JsonDocument for DisplaySettings {
     const NAME: &'static str = "display";
     const SCHEMA: u32 = 1;
-
-    fn summary(&self) -> String {
-        format!(
-            "{} picks, {} palette, {} s spectrogram window",
-            enum_text(&self.pick_display),
-            enum_text(&self.spectro_palette),
-            self.spectro_window_s
-        )
-    }
 }
 
 impl ConfigSection for DisplaySettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Display {
+            pick_display: self.pick_display,
+            palette: self.spectro_palette,
+            spectro_window_s: self.spectro_window_s,
+        }
+    }
+
     fn rules(&self) -> Vec<Problem> {
         let mut out = Vec::new();
         if let Some(h) = self.row_height_px
@@ -1635,13 +1630,15 @@ impl JsonDocument for ChannelPrefsSettings {
     fn diff(local: &Self, incoming: &Self) -> SectionDiff {
         SectionDiff::Keyed(diff_maps(&local.channels, &incoming.channels))
     }
-
-    fn summary(&self) -> String {
-        format!("{} channels", self.channels.len())
-    }
 }
 
 impl ConfigSection for ChannelPrefsSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::ChannelPrefs {
+            channels: self.channels.len(),
+        }
+    }
+
     fn check_raw(data: &Map<String, Value>) -> Vec<Problem> {
         let Some(channels) = data.get("channels") else {
             return Vec::new();
@@ -1749,13 +1746,13 @@ impl Default for MapSettings {
 impl JsonDocument for MapSettings {
     const NAME: &'static str = "map";
     const SCHEMA: u32 = 1;
-
-    fn summary(&self) -> String {
-        format!("{} base map", enum_text(&self.base))
-    }
 }
 
-impl ConfigSection for MapSettings {}
+impl ConfigSection for MapSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Map { base: self.base }
+    }
+}
 
 // ------------------------------------------------------- app-validated
 
@@ -1810,13 +1807,15 @@ impl JsonDocument for KeybindingsSettings {
     fn diff(local: &Self, incoming: &Self) -> SectionDiff {
         SectionDiff::Keyed(diff_maps(&local.overrides, &incoming.overrides))
     }
-
-    fn summary(&self) -> String {
-        format!("{} shortcut overrides", self.overrides.len())
-    }
 }
 
 impl ConfigSection for KeybindingsSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Keybindings {
+            overrides: self.overrides.len(),
+        }
+    }
+
     fn check_raw(data: &Map<String, Value>) -> Vec<Problem> {
         app_size_rule(data)
     }
@@ -1880,18 +1879,18 @@ impl Default for WorkspaceDoc {
 impl JsonDocument for WorkspaceDoc {
     const NAME: &'static str = "workspace";
     const SCHEMA: u32 = 1;
+}
 
-    fn summary(&self) -> String {
+impl ConfigSection for WorkspaceDoc {
+    fn backup_summary(&self) -> SectionSummary {
         let rows = self
             .rest
             .get("rows")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        format!("{rows} rows")
+        SectionSummary::Workspace { rows }
     }
-}
 
-impl ConfigSection for WorkspaceDoc {
     fn check_raw(data: &Map<String, Value>) -> Vec<Problem> {
         app_size_rule(data)
     }
@@ -1935,13 +1934,15 @@ impl JsonDocument for WindowSettings {
     const NAME: &'static str = "window";
     const SCHEMA: u32 = 1;
     const DEFAULT_EXPORT: bool = false;
-
-    fn summary(&self) -> String {
-        format!("{} windows", self.windows.len())
-    }
 }
 
 impl ConfigSection for WindowSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Window {
+            windows: self.windows.len(),
+        }
+    }
+
     fn check_raw(data: &Map<String, Value>) -> Vec<Problem> {
         let Some(windows) = data.get("windows") else {
             return Vec::new();
@@ -2008,7 +2009,7 @@ static WORKSPACE: ConfigCodec<WorkspaceDoc> = ConfigCodec::new();
 static WINDOW: ConfigCodec<WindowSettings> = ConfigCodec::new();
 
 /// Every settings section's codec except `responses`, in import order.
-pub fn codecs() -> Vec<&'static dyn SectionCodec> {
+pub fn codecs() -> Vec<&'static dyn SectionCodec<SectionSummary>> {
     vec![
         &GENERAL,
         &TIME,
@@ -2029,7 +2030,7 @@ pub fn codecs() -> Vec<&'static dyn SectionCodec> {
 /// The backup's codec registry (docs/STATE.md P19): every section of
 /// [`codecs`], then `responses` ([`crate::responses::RESPONSES_CODEC`]), in
 /// import order. Settings archives are written and read with this list.
-pub fn backup_codecs() -> Vec<&'static dyn SectionCodec> {
+pub fn backup_codecs() -> Vec<&'static dyn SectionCodec<SectionSummary>> {
     let mut all = codecs();
     all.push(&crate::responses::RESPONSES_CODEC);
     all

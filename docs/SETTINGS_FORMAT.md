@@ -555,7 +555,8 @@ Before applying, the app shows a preview built by the engine:
 
 - **File:** `app_version`, `created` and the container version.
 - **Per section in the file:**
-  - its summary (for example "4 sources: EarthScope, ExpTech Studio, …");
+  - its summary, as data the page words in its locale (for example
+    `{"kind": "sources", "count": 4, "names": ["EarthScope", "ExpTech Studio", …]}`);
   - its size;
   - which modes are allowed, and the default mode;
   - the problems;

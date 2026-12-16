@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use qn_engine::MonitorSettings;
+use qn_engine::backup::SectionSummary;
 use qn_engine::config::{
     self, ConfigCommand, ConfigError, ConfigStore, ConfigView, MONITOR_MAGNITUDE_RANGE,
     MONITOR_STEP_RANGE, MONITOR_WINDOW_RANGE, SpectroDb, SpectroDbMode, Theme, codecs,
@@ -33,7 +34,7 @@ fn store() -> ConfigStore {
     ConfigStore::new(Store::in_memory().expect("in-memory store"))
 }
 
-fn codec(name: &str) -> &'static dyn SectionCodec {
+fn codec(name: &str) -> &'static dyn SectionCodec<SectionSummary> {
     codecs()
         .into_iter()
         .find(|c| c.name() == name)

@@ -6,14 +6,17 @@ import {
   type BackupReply,
   type BackupSectionInfo,
   type BackupSectionPreview,
+  type BackupSummary,
   type EngineNotice,
 } from "@/engine/client.ts"
+import { LOCALES, localeKeys, translate, type Locale } from "@/i18n/index.ts"
 import {
   backupActions,
   backupFailure,
   defaultExportTicks,
   defaultImportChoices,
   exportSections,
+  formatBackupSummary,
   formatBytes,
   importPlan,
   PROBLEM_CODES,
@@ -25,7 +28,7 @@ function info(
 ): BackupSectionInfo {
   return {
     section,
-    summary: section,
+    summary: { kind: "empty" },
     bytes: 10,
     items: null,
     default_export: true,
@@ -41,7 +44,7 @@ function row(
   return {
     section,
     known: true,
-    summary: section,
+    summary: { kind: "empty" },
     bytes: 10,
     modes: ["overwrite", "skip"],
     default_mode: "overwrite",
@@ -74,17 +77,18 @@ function fakeEngine(reply: (cmd: BackupCommand) => BackupReply) {
 describe("the Backup tab's rules (docs/STATE.md P20)", () => {
   it("names a command's error by the code it starts with", () => {
     expect(PROBLEM_CODES).toHaveLength(14)
-    expect(
-      backupFailure(new Error('not_an_archive: format is "x"'))
-    ).toEqual({ code: "not_an_archive", detail: 'format is "x"' })
+    expect(backupFailure(new Error('not_an_archive: format is "x"'))).toEqual({
+      code: "not_an_archive",
+      detail: 'format is "x"',
+    })
     expect(backupFailure("too_large: over 256 MiB")).toEqual({
       code: "too_large",
       detail: "over 256 MiB",
     })
     // Another realm's error: not an `Error` here, but it has a message.
-    expect(
-      backupFailure({ message: "corrupt_gzip: crc mismatch" }).code
-    ).toBe("corrupt_gzip")
+    expect(backupFailure({ message: "corrupt_gzip: crc mismatch" }).code).toBe(
+      "corrupt_gzip"
+    )
     expect(
       backupFailure(
         new Error(
@@ -187,6 +191,147 @@ describe("the Backup tab's rules (docs/STATE.md P20)", () => {
     expect(formatBytes(1023)).toBe("1023 B")
     expect(formatBytes(1536)).toBe("1.5 KB")
     expect(formatBytes(12 * 1024 * 1024)).toBe("12.0 MB")
+  })
+})
+
+/** One summary of every kind, as the engine sends them. */
+const EVERY_SUMMARY: BackupSummary[] = [
+  { kind: "general", locale: "zh-TW", timezone: "taipei", theme: "dark" },
+  { kind: "ntp_server", host: "time.example.org" },
+  { kind: "ntp_built_in" },
+  { kind: "sources", count: 2, names: ["EarthScope", "Private"] },
+  { kind: "subscriptions", pinned: 1, unpinned: 2 },
+  { kind: "stations", history_stations: 3, picker: "map" },
+  { kind: "monitor", step_s: 30, window_s: 300, notify_magnitude: 3.5 },
+  {
+    kind: "locate",
+    method: "phasenet",
+    model: "taiwan_h14_1d",
+    station_terms: true,
+  },
+  {
+    kind: "display",
+    pick_display: "all",
+    palette: "inferno",
+    spectro_window_s: 5,
+  },
+  { kind: "channel_prefs", channels: 4 },
+  { kind: "map", base: "terrain" },
+  { kind: "keybindings", overrides: 1 },
+  { kind: "workspace", rows: 8 },
+  { kind: "window", windows: 2 },
+  { kind: "responses", epochs: 3, imported: 2, downloaded: 1, stations: 2 },
+  { kind: "newer_schema", schema: 99 },
+  { kind: "empty" },
+]
+
+/** Two English words in a row, the second lower-case: an untranslated sentence. */
+const ENGLISH_WORDS = /\b[A-Za-z]{2,} [a-z]{2,}\b/
+/** A letter of Chinese or Japanese. */
+const CJK = /[\u3040-\u30ff\u3400-\u9fff]/
+
+function summaryIn(locale: Locale, summary: BackupSummary): string {
+  return formatBackupSummary(summary, (key) => translate(locale, key), locale)
+}
+
+describe("formatBackupSummary", () => {
+  it("words every kind in English, with the noun following its count", () => {
+    expect(EVERY_SUMMARY.map((s) => summaryIn("en", s))).toEqual([
+      "繁體中文, UTC+8 (Taipei), Dark theme",
+      "NTP server time.example.org",
+      "Built-in NTP server",
+      "2 sources: EarthScope, Private",
+      "Channels: 1 pinned, 2 unpinned",
+      "3 history stations, Map picker",
+      "Every 30 s over 300 s, alert at M3.5",
+      "phasenet, taiwan_h14_1d, station terms on",
+      "Picks: All, Inferno palette, 5 s spectrogram window",
+      "4 channels",
+      "Terrain base map",
+      "1 shortcut changed",
+      "8 channel rows",
+      "2 windows",
+      "3 response epochs (2 imported, 1 downloaded), stations: 2",
+      "Saved by a newer QuakeNeko (schema 99)",
+      "—",
+    ])
+    // English has a singular form; one item takes it.
+    expect(
+      summaryIn("en", { kind: "sources", count: 1, names: ["Local"] })
+    ).toBe("1 source: Local")
+    expect(summaryIn("en", { kind: "channel_prefs", channels: 1 })).toBe(
+      "1 channel"
+    )
+    expect(summaryIn("en", { kind: "window", windows: 0 })).toBe("0 windows")
+    expect(
+      summaryIn("en", {
+        kind: "locate",
+        method: "sta_lta",
+        model: "taiwan_h14_1d",
+        station_terms: false,
+      })
+    ).toBe("sta_lta, taiwan_h14_1d, station terms off")
+  })
+
+  it("words every kind in Taiwan Chinese, with the setting values' own labels", () => {
+    expect(EVERY_SUMMARY.map((s) => summaryIn("zh-TW", s))).toEqual([
+      "繁體中文、UTC+8（台北）、深色主題",
+      "NTP 伺服器 time.example.org",
+      "內建 NTP 伺服器",
+      "2 個資料來源：EarthScope、Private",
+      "手動訂閱 1 個頻道、取消訂閱 2 個頻道",
+      "歷史資料 3 站，選站模式：地圖",
+      "每 30 s 分析最近 300 s，規模 3.5 以上通知",
+      "phasenet、taiwan_h14_1d、使用測站校正",
+      "挑選顯示：全部、配色：Inferno（熔岩）、頻譜圖窗長 5 s",
+      "4 個頻道",
+      "底圖：地形",
+      "已變更 1 個快捷鍵",
+      "8 列頻道",
+      "2 個視窗",
+      "3 個響應時段（匯入 2、下載 1），共 2 個測站",
+      "由較新版本的 QuakeNeko 儲存（結構版本 99）",
+      "—",
+    ])
+  })
+
+  it("leaves no key, placeholder or English sentence in any other locale", () => {
+    // The check catches what the engine used to send.
+    expect("0 pinned, 0 unpinned channels").toMatch(ENGLISH_WORDS)
+    expect("every 30 s over 300 s, alert at M3").toMatch(ENGLISH_WORDS)
+    expect("the built-in NTP server").toMatch(ENGLISH_WORDS)
+    for (const locale of LOCALES) {
+      const keys = new Set(localeKeys(locale))
+      for (const summary of EVERY_SUMMARY) {
+        const text = summaryIn(locale, summary)
+        const what = `${locale} ${summary.kind}`
+        expect(text, what).not.toMatch(
+          /backup\.summary|\{[a-z_]+\}|lang\.|settings\.|history\.|wave\.|map\./
+        )
+        if (locale !== "en" && summary.kind !== "empty") {
+          expect(text, what).toMatch(CJK)
+          expect(text, what).not.toMatch(ENGLISH_WORDS)
+          expect(text, what).not.toBe(summaryIn("en", summary))
+        }
+      }
+      // Every kind's key, plural forms included, exists in every locale.
+      for (const summary of EVERY_SUMMARY) {
+        const plain = `backup.summary.${summary.kind}`
+        const forms = [`${plain}_one`, `${plain}_other`]
+        expect(
+          keys.has(plain) || forms.every((k) => keys.has(k)),
+          `${locale} ${summary.kind}`
+        ).toBe(true)
+      }
+    }
+  })
+
+  it("shows a value this build has no label for as the engine spells it", () => {
+    const future = {
+      kind: "map",
+      base: "satellite",
+    } as unknown as BackupSummary
+    expect(summaryIn("en", future)).toBe("satellite base map")
   })
 })
 

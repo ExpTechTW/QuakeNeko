@@ -16,7 +16,7 @@ import type {
 } from "@/engine/client.ts"
 import type { SourceProtocol, SourceStatusView } from "@/engine/sources.ts"
 import type { HealthLevel } from "@/shell/stationHealth.ts"
-import { PROBLEM_CODES } from "@/state/backup.ts"
+import { COUNTED_SUMMARY_KINDS, PROBLEM_CODES } from "@/state/backup.ts"
 import type { DeskScope } from "@/state/review.ts"
 import type { MapBase } from "@/state/workspace.ts"
 import { CHANNEL_STATUS_META } from "@/wave/rows.ts"
@@ -194,6 +194,13 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
     }),
   },
   { prefix: "backup.problem.", values: PROBLEM_CODES },
+  {
+    prefix: "backup.summary.",
+    values: COUNTED_SUMMARY_KINDS.flatMap((kind) => [
+      `${kind}_one`,
+      `${kind}_other`,
+    ]),
+  },
   {
     prefix: "backup.mode_",
     values: members<ImportMode>({ overwrite: true, merge: true, skip: true }),

@@ -143,7 +143,7 @@ impl JsonDocument for Window {
 /// Writes its section, then fails: the whole apply must roll back.
 struct Failing;
 
-impl SectionCodec for Failing {
+impl SectionCodec<String> for Failing {
     fn name(&self) -> &'static str {
         "failing"
     }
@@ -199,7 +199,7 @@ const SOURCES: JsonSection<Sources> = JsonSection::new();
 const MONITOR: JsonSection<Monitor> = JsonSection::new();
 const WINDOW: JsonSection<Window> = JsonSection::new();
 
-fn codecs() -> Vec<&'static dyn SectionCodec> {
+fn codecs() -> Vec<&'static dyn SectionCodec<String>> {
     vec![&SOURCES, &MONITOR, &WINDOW]
 }
 
@@ -381,8 +381,8 @@ fn the_sources_only_fixture_reads_and_previews() {
         [ImportMode::Merge, ImportMode::Overwrite, ImportMode::Skip]
     );
     assert_eq!(
-        s.summary,
-        "4 sources: EarthScope, ExpTech Studio, GEOFON (GFZ), Local Winston (WWS)"
+        s.summary.as_deref(),
+        Some("4 sources: EarthScope, ExpTech Studio, GEOFON (GFZ), Local Winston (WWS)")
     );
     assert_eq!(
         s.diff,
@@ -509,6 +509,8 @@ fn unknown_sections_and_fields_are_ignored_with_a_warning() {
     assert_eq!(codes(&telemetry.problems), [ProblemCode::UnknownSection]);
     assert!(telemetry.problems[0].code.is_warning());
     assert!(telemetry.modes.is_empty());
+    // Without a codec there is nothing to summarise the data with.
+    assert_eq!(telemetry.summary, None);
     assert!(p.sections[0].importable && p.sections[0].selected);
 
     let applied = apply(&store, &codecs(), &archive, &p.default_plan()).expect("apply");
@@ -539,6 +541,8 @@ fn a_newer_schema_section_is_disabled_and_the_others_stay_importable() {
         .expect("monitor");
     assert_eq!(codes(&monitor.problems), [ProblemCode::NewerSchema]);
     assert!(!monitor.importable && !monitor.selected);
+    // A disabled section is still summarised from the file's data.
+    assert_eq!(monitor.summary.as_deref(), Some("monitor"));
     assert_eq!(monitor.diff, SectionDiff::Fields(Vec::new()));
     assert_eq!(p.default_plan(), plan(&[("sources", ImportMode::Merge)]));
 
@@ -618,6 +622,9 @@ fn invalid_section_envelopes_disable_only_that_section() {
                 s.section
             );
             assert!(!s.importable, "{}", s.section);
+            // Data that is not an object has no summary.
+            let object = s.section == "sources";
+            assert_eq!(s.summary.is_some(), object, "{}", s.section);
         } else {
             assert_eq!(codes(&s.problems), [ProblemCode::UnknownSection]);
         }
@@ -687,7 +694,7 @@ fn a_failing_codec_rolls_back_the_whole_apply() {
     })))
     .expect("reads");
     let failing = Failing;
-    let all: Vec<&dyn SectionCodec> = vec![&SOURCES, &MONITOR, &failing];
+    let all: Vec<&dyn SectionCodec<String>> = vec![&SOURCES, &MONITOR, &failing];
     let err = apply(
         &store,
         &all,

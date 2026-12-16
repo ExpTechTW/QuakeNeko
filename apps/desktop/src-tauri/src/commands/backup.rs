@@ -330,6 +330,14 @@ mod tests {
             .map(|s| s["section"].as_str().expect("name"))
             .collect();
         assert_eq!(listed, names);
+        // Summaries are data the page words in its locale, never sentences.
+        for s in inventory["sections"].as_array().expect("sections") {
+            assert!(s["summary"]["kind"].is_string(), "{s}");
+        }
+        assert_eq!(
+            inventory["sections"][1]["summary"],
+            json!({"kind": "ntp_built_in"})
+        );
 
         let (token, preview) = preview_token(&hub, &fixture());
         assert_eq!(
@@ -355,6 +363,10 @@ mod tests {
             assert_eq!(s["selected"], json!(true), "{s}");
         }
         assert_eq!(section(&preview, "responses")["diff"]["added"], json!(2));
+        assert_eq!(
+            section(&preview, "time")["summary"],
+            json!({"kind": "ntp_server", "host": "time.google.com"})
+        );
         assert_eq!(section(&preview, "sources")["diff"]["added"], json!(2));
         assert_eq!(
             section(&preview, "map")["diff"],
@@ -780,6 +792,9 @@ mod tests {
         assert_eq!(unknown["known"], json!(false));
         assert_eq!(unknown["problems"][0]["code"], json!("unknown_section"));
         assert_eq!(unknown["problems"][0]["severity"], json!("warning"));
+        assert_eq!(unknown["summary"], json!({"kind": "empty"}));
+        // A disabled section is still summarised from the file.
+        assert_eq!(map["summary"], json!({"kind": "map", "base": "terrain"}));
         assert_eq!(section(&preview, "general")["selected"], json!(true));
 
         let at = revision(&hub);

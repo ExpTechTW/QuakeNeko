@@ -709,7 +709,7 @@ Since the clock is shared, `ntp_json` reads it in every Shell.
 - The typed sections live in `eng/config.rs`. Each implements `qn_store::SectionCodec`:
 
   ```rust
-  pub trait SectionCodec: Send + Sync {
+  pub trait SectionCodec<S>: Send + Sync {
       const NAME: &'static str;          // stable section name
       const SCHEMA: u32;                 // newest data schema
       const DEFAULT_EXPORT: bool;
@@ -719,7 +719,7 @@ Since the clock is shared, `ntp_json` reads it in every Shell.
       fn export(&self, conn: &Connection, opts: &ExportOptions) -> Result<Value, StoreError>;
       fn preview(&self, conn: &Connection, incoming: &Value, mode: ImportMode) -> Result<SectionPreview, StoreError>;
       fn import(&self, tx: &Transaction, incoming: Value, mode: ImportMode) -> Result<ImportCounts, StoreError>;
-      fn summary(&self, data: &Value) -> String;
+      fn summary(&self, data: &Value) -> S;  // S: the app's summary type (qn-engine `SectionSummary`)
   }
   ```
 
@@ -1003,9 +1003,9 @@ type BackupReply =
       restart_needed: boolean }
   | { type: "cancelled" } | { type: "discarded" }
 
-interface SectionInfo { section: SectionName; summary: string; bytes: number; items: number | null;
+interface SectionInfo { section: SectionName; summary: SectionSummary; bytes: number; items: number | null;
                         default_export: boolean; read_only: boolean }
-interface SectionPreview { section: SectionName; known: boolean; summary: string; bytes: number;
+interface SectionPreview { section: SectionName; known: boolean; summary: SectionSummary; bytes: number;
                            modes: ImportMode[]; default_mode: ImportMode; problems: Problem[];
                            diff: { added: number; changed: number; removed: number; unchanged: number } | { fields: string[] } }
 interface Problem { code: string; severity: "error" | "warning"; section?: SectionName; path?: string; message: string }

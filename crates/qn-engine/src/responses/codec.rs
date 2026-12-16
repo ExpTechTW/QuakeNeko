@@ -32,6 +32,7 @@ use serde_json::Value;
 
 use super::store::{EpochRow, RESPONSES_TABLE, ResponseOrigin, write_row};
 use super::{epoch_to_ms, now_unix_s};
+use crate::backup::SectionSummary;
 use crate::config::{nslc_from_text, nslc_text};
 
 /// The archive section name.
@@ -331,7 +332,7 @@ fn mode_problem(mode: ImportMode) -> Option<Problem> {
     })
 }
 
-impl SectionCodec for ResponsesCodec {
+impl SectionCodec<SectionSummary> for ResponsesCodec {
     fn name(&self) -> &'static str {
         RESPONSES_SECTION
     }
@@ -501,9 +502,9 @@ impl SectionCodec for ResponsesCodec {
         Ok(counts)
     }
 
-    fn summary(&self, data: &Value) -> String {
+    fn summary(&self, data: &Value) -> SectionSummary {
         let Ok(doc) = serde_json::from_value::<SectionDoc>(data.clone()) else {
-            return RESPONSES_SECTION.to_owned();
+            return SectionSummary::Empty;
         };
         let fdsn = doc
             .epochs
@@ -516,12 +517,12 @@ impl SectionCodec for ResponsesCodec {
             .filter_map(|e| nslc_from_text(&e.nslc))
             .map(|n| format!("{}.{}", n.net, n.sta))
             .collect();
-        format!(
-            "{} response epochs ({} imported, {fdsn} downloaded) at {} stations",
-            doc.epochs.len(),
-            doc.epochs.len() - fdsn,
-            stations.len()
-        )
+        SectionSummary::Responses {
+            epochs: doc.epochs.len(),
+            imported: doc.epochs.len() - fdsn,
+            downloaded: fdsn,
+            stations: stations.len(),
+        }
     }
 }
 
@@ -749,7 +750,7 @@ mod tests {
         // The whole archive: export with downloads, overwrite a fresh store.
         let mut opts = ArchiveOptions::new("test", 1_800_000_000);
         opts.section.include_downloaded = true;
-        let codecs: [&dyn SectionCodec; 1] = [&RESPONSES_CODEC];
+        let codecs: [&dyn SectionCodec<SectionSummary>; 1] = [&RESPONSES_CODEC];
         let file = export(store.store(), &codecs, Some(&[RESPONSES_SECTION]), &opts).unwrap();
         let archive = read_archive(&file.bytes).unwrap();
         let other = ResponseStore::new(Store::in_memory().unwrap());
@@ -804,10 +805,18 @@ mod tests {
             ImportCounts::default()
         );
         assert_eq!(rows(&store), vec![row("ALS", "user", 100.0)]);
-        assert!(
-            RESPONSES_CODEC
-                .summary(&doc(&[("NACB", User, 1.0)]))
-                .contains("1 response epochs")
+        assert_eq!(
+            RESPONSES_CODEC.summary(&doc(&[("NACB", User, 1.0)])),
+            SectionSummary::Responses {
+                epochs: 1,
+                imported: 1,
+                downloaded: 0,
+                stations: 1,
+            }
+        );
+        assert_eq!(
+            RESPONSES_CODEC.summary(&json!({"epochs": "junk"})),
+            SectionSummary::Empty
         );
     }
 }

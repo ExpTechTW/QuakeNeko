@@ -22,6 +22,7 @@ import {
   defaultExportTicks,
   defaultImportChoices,
   exportSections,
+  formatBackupSummary,
   formatBytes,
   importPlan,
   isProblemCode,
@@ -126,7 +127,7 @@ function createdText(created: string, offsetSeconds: number): string {
  * motion of its own.
  */
 export function BackupSettingsSection() {
-  const { t } = useLocale()
+  const { t, locale } = useLocale()
   const engine = useEngine()
   const actions = useMemo(() => backupActions(engine), [engine])
   // A change of the store anywhere, settings or responses, refreshes the
@@ -354,6 +355,7 @@ export function BackupSettingsSection() {
               >
                 {inventory.map((info) => {
                   const ticked = ticks?.has(info.section) ?? false
+                  const summary = formatBackupSummary(info.summary, t, locale)
                   return (
                     <li
                       key={info.section}
@@ -392,12 +394,10 @@ export function BackupSettingsSection() {
                         </span>
                         <span
                           data-backup-summary
-                          title={info.summary}
+                          title={summary}
                           className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground"
                         >
-                          {info.read_only
-                            ? t("backup.read_only")
-                            : info.summary}
+                          {info.read_only ? t("backup.read_only") : summary}
                         </span>
                         <span
                           data-backup-size
@@ -567,7 +567,8 @@ function PreviewRow({
   busy: boolean
   onChoice: (choice: ImportChoice) => void
 }) {
-  const { t } = useLocale()
+  const { t, locale } = useLocale()
+  const summary = formatBackupSummary(section.summary, t, locale)
   const enabled = section.known && section.importable
   const firstError = section.problems.find((p) => p.severity === "error")
   const why = !section.known
@@ -603,10 +604,10 @@ function PreviewRow({
         </span>
         <span
           data-backup-summary
-          title={section.summary}
+          title={summary}
           className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground"
         >
-          {section.summary}
+          {summary}
         </span>
         {enabled ? <DiffChips diff={section.diff} mode={defaultMode} /> : null}
         {enabled && section.modes.length > 0 ? (

@@ -3,8 +3,8 @@
 //! [`backup_codecs`] (the settings sections plus `responses`) and the
 //! `qn-store` archive container.
 //!
-//! - [`inventory`] lists every section with its summary and size, for the
-//!   export page.
+//! - [`inventory`] lists every section with its [`SectionSummary`] and size,
+//!   for the export page.
 //! - [`export`] writes an archive of the chosen sections to a path. URL
 //!   userinfo is removed from the sources (format section 6), and the reply
 //!   lists the sources it was removed from. Downloaded response epochs
@@ -38,7 +38,10 @@ use qn_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{backup_codecs, redacted_source_ids};
+use crate::config::{
+    DisplayTimeZone, Locale, MapBase, PickDisplay, PickerMode, SpectroPalette, Theme,
+    backup_codecs, redacted_source_ids,
+};
 use crate::responses::{RESPONSES_SECTION, ResponseOrigin};
 use crate::shared::SharedState;
 
@@ -175,11 +178,80 @@ impl From<AppliedSection> for BackupApplied {
     }
 }
 
+/// What a section holds, as the backup page shows it next to the section's
+/// name. Counts, names and setting values only: the page words it in its
+/// locale (`backup.summary.<kind>`), so no sentence leaves the engine.
+/// Enum values keep their settings spelling (`"dark"`, `"inferno"`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SectionSummary {
+    /// `general`.
+    General {
+        locale: Locale,
+        timezone: DisplayTimeZone,
+        theme: Theme,
+    },
+    /// `time` with its own NTP server.
+    NtpServer { host: String },
+    /// `time` with the built-in NTP server.
+    NtpBuiltIn,
+    /// `sources`: the source names, in order.
+    Sources { count: usize, names: Vec<String> },
+    /// `subscriptions`: the channels pinned and unpinned by hand.
+    Subscriptions { pinned: usize, unpinned: usize },
+    /// `stations`: the history stations chosen, and how they are picked.
+    Stations {
+        history_stations: usize,
+        picker: PickerMode,
+    },
+    /// `monitor`.
+    Monitor {
+        step_s: f64,
+        window_s: f64,
+        notify_magnitude: f64,
+    },
+    /// `locate`: the pick method and velocity model ids.
+    Locate {
+        method: String,
+        model: String,
+        station_terms: bool,
+    },
+    /// `display`.
+    Display {
+        pick_display: PickDisplay,
+        palette: SpectroPalette,
+        spectro_window_s: f64,
+    },
+    /// `channel_prefs`: the channels with their own display settings.
+    ChannelPrefs { channels: usize },
+    /// `map`.
+    Map { base: MapBase },
+    /// `keybindings`: the shortcuts changed from their defaults.
+    Keybindings { overrides: usize },
+    /// `workspace`: the rows of the main window's layout.
+    Workspace { rows: usize },
+    /// `window`: the windows with a saved position.
+    Window { windows: usize },
+    /// `responses`: every epoch, split by where it came from, and the
+    /// `NET.STA` stations they cover.
+    Responses {
+        epochs: usize,
+        imported: usize,
+        downloaded: usize,
+        stations: usize,
+    },
+    /// The stored section was written by a newer build, at `schema`.
+    NewerSchema { schema: u32 },
+    /// Nothing to show: the section is unknown to this build, or its data
+    /// cannot be read.
+    Empty,
+}
+
 /// One section of the inventory.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SectionInfo {
     pub section: String,
-    pub summary: String,
+    pub summary: SectionSummary,
     /// Size of what a plain export writes, as compact JSON.
     pub bytes: usize,
     /// The number of keyed items (sources, channels, bindings, epochs), for
@@ -213,12 +285,13 @@ pub struct PreviewFile {
 }
 
 /// One section of a preview (docs/SETTINGS_FORMAT.md, section 9).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BackupSectionPreview {
     pub section: String,
     /// This build has a codec for the section.
     pub known: bool,
-    pub summary: String,
+    /// [`SectionSummary::Empty`] for an unknown section.
+    pub summary: SectionSummary,
     /// Size of the section in the file.
     pub bytes: usize,
     /// The allowed modes, default first. Empty for an unknown section.
@@ -252,12 +325,12 @@ impl From<SectionDiff> for BackupDiff {
     }
 }
 
-impl From<ArchiveSectionPreview> for BackupSectionPreview {
-    fn from(p: ArchiveSectionPreview) -> Self {
+impl From<ArchiveSectionPreview<SectionSummary>> for BackupSectionPreview {
+    fn from(p: ArchiveSectionPreview<SectionSummary>) -> Self {
         BackupSectionPreview {
             section: p.section,
             known: p.known,
-            summary: p.summary,
+            summary: p.summary.unwrap_or(SectionSummary::Empty),
             bytes: p.bytes,
             modes: p.modes,
             default_mode: p.default_mode,
@@ -450,7 +523,7 @@ pub fn inventory(shared: &SharedState) -> Result<Vec<SectionInfo>, BackupError> 
             }) => {
                 out.push(SectionInfo {
                     section: name.to_owned(),
-                    summary: format!("written by a newer QuakeNeko (schema {found})"),
+                    summary: SectionSummary::NewerSchema { schema: found },
                     bytes: 0,
                     items: None,
                     default_export: codec.default_export(),
@@ -783,11 +856,11 @@ mod tests {
         let sources = get("sources");
         assert_eq!(sources.items, Some(2));
         assert!(sources.default_export && !sources.read_only);
-        assert!(
-            sources.summary.starts_with("2 sources: "),
-            "{}",
-            sources.summary
-        );
+        let names: Vec<String> = (shared.config.view().expect("view").sources)
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(sources.summary, SectionSummary::Sources { count: 2, names });
         assert!(sources.bytes > 0);
         assert_eq!(get("subscriptions").items, Some(0));
         assert_eq!(get("general").items, None);
@@ -795,7 +868,7 @@ mod tests {
         let map = get("map");
         assert!(map.read_only);
         assert_eq!((map.bytes, map.items), (0, None));
-        assert!(map.summary.contains("schema 99"), "{}", map.summary);
+        assert_eq!(map.summary, SectionSummary::NewerSchema { schema: 99 });
 
         assert!(!get("window").default_export);
         let responses = get("responses");
@@ -804,15 +877,285 @@ mod tests {
         let downloaded = responses.downloaded.expect("downloaded");
         assert_eq!(downloaded.items, 1);
         assert!(downloaded.bytes > 0);
-        assert!(
-            responses.summary.contains("1 downloaded"),
-            "{}",
-            responses.summary
+        assert_eq!(
+            responses.summary,
+            SectionSummary::Responses {
+                epochs: 2,
+                imported: 1,
+                downloaded: 1,
+                stations: 2,
+            }
         );
         assert!(
             sections
                 .iter()
                 .all(|s| s.section == "responses" || s.downloaded.is_none())
+        );
+    }
+
+    #[test]
+    fn inventory_summarises_the_default_settings_of_every_section() {
+        let shared = shared();
+        let sources: Vec<String> = (shared.config.view().expect("view").sources)
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        // The default layout's channel rows.
+        let rows = crate::config::default_sections()["workspace"]["rows"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert!(rows > 0);
+        let summaries: Vec<(String, SectionSummary)> = inventory(&shared)
+            .expect("inventory")
+            .into_iter()
+            .map(|s| (s.section, s.summary))
+            .collect();
+        let expected = [
+            (
+                "general",
+                SectionSummary::General {
+                    locale: Locale::ZhTw,
+                    timezone: DisplayTimeZone::Taipei,
+                    theme: Theme::Dark,
+                },
+            ),
+            ("time", SectionSummary::NtpBuiltIn),
+            (
+                "sources",
+                SectionSummary::Sources {
+                    count: sources.len(),
+                    names: sources,
+                },
+            ),
+            (
+                "subscriptions",
+                SectionSummary::Subscriptions {
+                    pinned: 0,
+                    unpinned: 0,
+                },
+            ),
+            (
+                "stations",
+                SectionSummary::Stations {
+                    history_stations: 0,
+                    picker: PickerMode::Map,
+                },
+            ),
+            (
+                "monitor",
+                SectionSummary::Monitor {
+                    step_s: 30.0,
+                    window_s: 300.0,
+                    notify_magnitude: 3.0,
+                },
+            ),
+            (
+                "locate",
+                SectionSummary::Locate {
+                    method: "phasenet".into(),
+                    model: "taiwan_h14_1d".into(),
+                    station_terms: true,
+                },
+            ),
+            (
+                "display",
+                SectionSummary::Display {
+                    pick_display: PickDisplay::All,
+                    palette: SpectroPalette::Inferno,
+                    spectro_window_s: crate::spectro::DEFAULT_SPECTRO_WINDOW_S,
+                },
+            ),
+            (
+                "channel_prefs",
+                SectionSummary::ChannelPrefs { channels: 0 },
+            ),
+            (
+                "map",
+                SectionSummary::Map {
+                    base: MapBase::Standard,
+                },
+            ),
+            ("keybindings", SectionSummary::Keybindings { overrides: 0 }),
+            ("workspace", SectionSummary::Workspace { rows }),
+            ("window", SectionSummary::Window { windows: 0 }),
+            (
+                "responses",
+                SectionSummary::Responses {
+                    epochs: 0,
+                    imported: 0,
+                    downloaded: 0,
+                    stations: 0,
+                },
+            ),
+        ]
+        .map(|(name, summary)| (name.to_owned(), summary));
+        assert_eq!(summaries, expected);
+    }
+
+    #[test]
+    fn preview_summarises_the_file_and_leaves_unknown_sections_empty() {
+        let shared = shared();
+        let tokens = BackupTokens::new();
+        let dir = temp_dir("summary");
+        let path = dir.join("settings.json");
+        let file = json!({
+            "format": "quakeneko-settings", "version": 1, "app_version": "t",
+            "created": "2026-12-15T00:00:00Z",
+            "sections": {
+                "time": {"schema": 1, "data": {"ntp_server": "time.example.org"}},
+                "keybindings": {"schema": 1, "data": {"overrides": {"save": ["Ctrl+S"]}}},
+                "map": {"schema": 1, "data": [1, 2]},
+                "future_thing": {"schema": 1, "data": {"x": 1}},
+            },
+        });
+        std::fs::write(&path, file.to_string()).expect("write");
+        let BackupReply::Preview { sections, .. } =
+            preview(&shared, &tokens, &path).expect("preview")
+        else {
+            panic!("not a preview");
+        };
+        let summary = |name: &str| {
+            sections
+                .iter()
+                .find(|s| s.section == name)
+                .map(|s| s.summary.clone())
+                .expect(name)
+        };
+        assert_eq!(
+            summary("time"),
+            SectionSummary::NtpServer {
+                host: "time.example.org".into()
+            }
+        );
+        // Summarised from the file even when the section cannot be imported.
+        assert_eq!(
+            summary("keybindings"),
+            SectionSummary::Keybindings { overrides: 1 }
+        );
+        assert_eq!(summary("map"), SectionSummary::Empty);
+        assert_eq!(summary("future_thing"), SectionSummary::Empty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn section_summaries_round_trip_tagged_by_kind() {
+        let all = [
+            SectionSummary::General {
+                locale: Locale::Ja,
+                timezone: DisplayTimeZone::Utc,
+                theme: Theme::System,
+            },
+            SectionSummary::NtpServer {
+                host: "ntp.example.org:123".into(),
+            },
+            SectionSummary::NtpBuiltIn,
+            SectionSummary::Sources {
+                count: 2,
+                names: vec!["EarthScope".into(), "GEOFON (GFZ)".into()],
+            },
+            SectionSummary::Subscriptions {
+                pinned: 1,
+                unpinned: 2,
+            },
+            SectionSummary::Stations {
+                history_stations: 3,
+                picker: PickerMode::List,
+            },
+            SectionSummary::Monitor {
+                step_s: 30.0,
+                window_s: 300.0,
+                notify_magnitude: 3.5,
+            },
+            SectionSummary::Locate {
+                method: "sta_lta".into(),
+                model: "taiwan_h14_1d".into(),
+                station_terms: false,
+            },
+            SectionSummary::Display {
+                pick_display: PickDisplay::Current,
+                palette: SpectroPalette::Grayscale,
+                spectro_window_s: 2.5,
+            },
+            SectionSummary::ChannelPrefs { channels: 4 },
+            SectionSummary::Map {
+                base: MapBase::Terrain,
+            },
+            SectionSummary::Keybindings { overrides: 5 },
+            SectionSummary::Workspace { rows: 6 },
+            SectionSummary::Window { windows: 7 },
+            SectionSummary::Responses {
+                epochs: 10,
+                imported: 8,
+                downloaded: 2,
+                stations: 3,
+            },
+            SectionSummary::NewerSchema { schema: 99 },
+            SectionSummary::Empty,
+        ];
+        let mut kinds = Vec::new();
+        for summary in all {
+            let value = serde_json::to_value(&summary).expect("json");
+            kinds.push(value["kind"].as_str().expect("kind").to_owned());
+            let back: SectionSummary = serde_json::from_value(value).expect("parse");
+            assert_eq!(back, summary);
+        }
+        // Each kind is a `backup.summary.<kind>` key of the page.
+        assert_eq!(
+            kinds,
+            [
+                "general",
+                "ntp_server",
+                "ntp_built_in",
+                "sources",
+                "subscriptions",
+                "stations",
+                "monitor",
+                "locate",
+                "display",
+                "channel_prefs",
+                "map",
+                "keybindings",
+                "workspace",
+                "window",
+                "responses",
+                "newer_schema",
+                "empty",
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(SectionSummary::General {
+                locale: Locale::ZhTw,
+                timezone: DisplayTimeZone::Taipei,
+                theme: Theme::Dark,
+            })
+            .expect("json"),
+            json!({"kind": "general", "locale": "zh-TW", "timezone": "taipei", "theme": "dark"})
+        );
+        assert_eq!(
+            serde_json::to_value(SectionSummary::Sources {
+                count: 1,
+                names: vec!["Local".into()],
+            })
+            .expect("json"),
+            json!({"kind": "sources", "count": 1, "names": ["Local"]})
+        );
+        assert_eq!(
+            serde_json::to_value(SectionSummary::Empty).expect("json"),
+            json!({"kind": "empty"})
+        );
+        // An inventory row carries it as an object.
+        let row = SectionInfo {
+            section: "time".into(),
+            summary: SectionSummary::NtpBuiltIn,
+            bytes: 2,
+            items: None,
+            default_export: true,
+            read_only: false,
+            downloaded: None,
+        };
+        assert_eq!(
+            serde_json::to_value(row).expect("json")["summary"],
+            json!({"kind": "ntp_built_in"})
         );
     }
 

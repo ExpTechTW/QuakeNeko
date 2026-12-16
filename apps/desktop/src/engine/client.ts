@@ -917,10 +917,64 @@ export interface BackupProblem {
   message: string
 }
 
+/**
+ * What a backup section holds (`SectionSummary` in qn-engine): counts, names
+ * and setting values, never a sentence. The page words it in its locale
+ * through `backup.summary.<kind>` (`formatBackupSummary`).
+ */
+export type BackupSummary =
+  | {
+      kind: "general"
+      locale: GeneralSettings["locale"]
+      timezone: GeneralSettings["timezone"]
+      theme: GeneralSettings["theme"]
+    }
+  | { kind: "ntp_server"; host: string }
+  | { kind: "ntp_built_in" }
+  /** The source names, in order. */
+  | { kind: "sources"; count: number; names: string[] }
+  | { kind: "subscriptions"; pinned: number; unpinned: number }
+  | {
+      kind: "stations"
+      history_stations: number
+      picker: ConfigView["stations"]["picker_mode"]
+    }
+  | {
+      kind: "monitor"
+      step_s: number
+      window_s: number
+      notify_magnitude: number
+    }
+  /** Pick method and velocity model ids. */
+  | { kind: "locate"; method: string; model: string; station_terms: boolean }
+  | {
+      kind: "display"
+      pick_display: DisplaySettings["pick_display"]
+      palette: SpectroPalette
+      spectro_window_s: number
+    }
+  | { kind: "channel_prefs"; channels: number }
+  | { kind: "map"; base: MapSettings["base"] }
+  | { kind: "keybindings"; overrides: number }
+  | { kind: "workspace"; rows: number }
+  | { kind: "window"; windows: number }
+  /** `stations` counts the `NET.STA` the epochs cover. */
+  | {
+      kind: "responses"
+      epochs: number
+      imported: number
+      downloaded: number
+      stations: number
+    }
+  /** The stored section was written by a newer build. */
+  | { kind: "newer_schema"; schema: number }
+  /** An unknown section, or data that cannot be read. */
+  | { kind: "empty" }
+
 /** One section of the export page (`inventory`). */
 export interface BackupSectionInfo {
   section: SectionName
-  summary: string
+  summary: BackupSummary
   /** Size of what a plain export writes. */
   bytes: number
   /** Keyed items (sources, channels, bindings, epochs); null otherwise. */
@@ -943,7 +997,8 @@ export interface BackupSectionPreview {
   /** As in the file: a section this build does not know is not a `SectionName`. */
   section: string
   known: boolean
-  summary: string
+  /** `empty` for an unknown section. */
+  summary: BackupSummary
   /** Size in the file. */
   bytes: number
   /** The allowed modes, default first; empty for an unknown section. */
@@ -1412,25 +1467,95 @@ function backupChanges(diff: BackupDiff): boolean {
     : diff.added + diff.changed + diff.removed > 0
 }
 
+/** The mock's `SectionSummary` of a section's data (missing fields: defaults). */
 function backupSummary(
   section: SectionName,
   data: Record<string, unknown>
-): string {
+): BackupSummary {
+  const defaults = defaultConfigView()
+  const pick = <T>(value: unknown, fallback: T): T =>
+    value === undefined ? fallback : (value as T)
+  const count = (value: unknown) =>
+    Array.isArray(value) ? value.length : Object.keys(asRecord(value)).length
   switch (section) {
+    case "general":
+      return {
+        kind: "general",
+        locale: pick(data.locale, defaults.general.locale),
+        timezone: pick(data.timezone, defaults.general.timezone),
+        theme: pick(data.theme, defaults.general.theme),
+      }
+    case "time":
+      return typeof data.ntp_server === "string"
+        ? { kind: "ntp_server", host: data.ntp_server }
+        : { kind: "ntp_built_in" }
     case "sources": {
-      const list = asArray(data.sources).map((s) => String(asRecord(s).name))
-      return `${list.length} sources: ${list.join(", ")}`
+      const names = asArray(data.sources).map((s) => String(asRecord(s).name))
+      return { kind: "sources", count: names.length, names }
     }
     case "subscriptions":
-      return `${asArray(data.pinned).length} pinned, ${asArray(data.unpinned).length} unpinned`
+      return {
+        kind: "subscriptions",
+        pinned: count(data.pinned),
+        unpinned: count(data.unpinned),
+      }
+    case "stations":
+      return {
+        kind: "stations",
+        history_stations: count(data.history_selection),
+        picker: pick(data.picker_mode, defaults.stations.picker_mode),
+      }
+    case "monitor":
+      return {
+        kind: "monitor",
+        step_s: pick(data.step_s, defaults.monitor.step_s),
+        window_s: pick(data.window_s, defaults.monitor.window_s),
+        notify_magnitude: pick(
+          data.notify_magnitude,
+          defaults.monitor.notify_magnitude
+        ),
+      }
+    case "locate":
+      return {
+        kind: "locate",
+        method: pick(data.method, defaults.locate.method),
+        model: pick(data.model, defaults.locate.model),
+        station_terms: pick(data.station_terms, defaults.locate.station_terms),
+      }
+    case "display":
+      return {
+        kind: "display",
+        pick_display: pick(data.pick_display, defaults.display.pick_display),
+        palette: pick(data.spectro_palette, defaults.display.spectro_palette),
+        spectro_window_s: pick(
+          data.spectro_window_s,
+          defaults.display.spectro_window_s
+        ),
+      }
     case "channel_prefs":
-      return `${Object.keys(asRecord(data.channels)).length} channels`
+      return { kind: "channel_prefs", channels: count(data.channels) }
+    case "map":
+      return { kind: "map", base: pick(data.base, defaults.map.base) }
     case "keybindings":
-      return `${Object.keys(asRecord(data.overrides)).length} key bindings`
-    case "responses":
-      return `${asArray(data.epochs).length} response epochs`
-    default:
-      return section
+      return { kind: "keybindings", overrides: count(data.overrides) }
+    case "workspace":
+      return { kind: "workspace", rows: count(data.rows) }
+    case "window":
+      return { kind: "window", windows: count(data.windows) }
+    case "responses": {
+      const epochs = asArray(data.epochs).map(asRecord)
+      const downloaded = epochs.filter((e) => e.origin === "fdsn").length
+      const stations = new Set(
+        epochs.map((e) => String(e.nslc).split(".").slice(0, 2).join("."))
+      )
+      return {
+        kind: "responses",
+        epochs: epochs.length,
+        imported: epochs.length - downloaded,
+        downloaded,
+        stations: stations.size,
+      }
+    }
   }
 }
 
@@ -2812,7 +2937,7 @@ export class MockEngine implements EngineClient {
       return {
         section: name,
         known: false,
-        summary: name,
+        summary: { kind: "empty" },
         bytes,
         modes: [],
         default_mode: "skip",

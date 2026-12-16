@@ -1039,7 +1039,7 @@ fn a_section_with_a_newer_schema_is_kept_untouched() {
 #[test]
 fn json_section_codec_validates_previews_and_imports() {
     let store = Store::in_memory().expect("memory");
-    let codec: &dyn SectionCodec = &MONITOR;
+    let codec: &dyn SectionCodec<String> = &MONITOR;
     assert_eq!(codec.name(), "monitor");
     assert_eq!(codec.schema(), 2);
     assert!(codec.default_export());
@@ -1162,7 +1162,7 @@ fn json_section_codec_validates_previews_and_imports() {
 #[test]
 fn keyed_json_sections_merge_and_count_per_key() {
     let store = Store::in_memory().expect("memory");
-    let codec: &dyn SectionCodec = &PREFS;
+    let codec: &dyn SectionCodec<String> = &PREFS;
     assert_eq!(codec.default_mode(), ImportMode::Merge);
     store
         .write(|tx| {
