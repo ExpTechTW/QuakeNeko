@@ -194,3 +194,27 @@ export function findPick(
     null
   )
 }
+
+export function phaseColor(phase: string): string {
+  return phase === "P"
+    ? "var(--phase-p)"
+    : phase === "S"
+      ? "var(--phase-s)"
+      : "var(--foreground)"
+}
+
+/** Distinct colours for theoretical (predicted) P / S arrivals so they are never confused with picks. */
+export function arrivalColor(phase: string): string {
+  return phase === "P"
+    ? "var(--phase-p-pred)"
+    : phase === "S"
+      ? "var(--phase-s-pred)"
+      : "var(--muted-foreground)"
+}
+
+/** Unassociated picks are grey whatever their phase. */
+export function markColor(mark: Pick<WaveMark, "phase" | "owner">): string {
+  return mark.owner === "unassociated"
+    ? "var(--muted-foreground)"
+    : phaseColor(mark.phase)
+}

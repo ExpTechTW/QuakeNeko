@@ -44,7 +44,7 @@ import { FilterControl } from "./FilterControl.tsx"
 import { VIEW_KINDS } from "./rows.ts"
 import { SpectroDbControl } from "./SpectroDbControl.tsx"
 import { WaveCanvas } from "./WaveCanvas.tsx"
-import { XyChrome } from "./WaveStage.tsx"
+import { XyChrome } from "./XyChrome.tsx"
 import {
   bandSegments,
   channelText,

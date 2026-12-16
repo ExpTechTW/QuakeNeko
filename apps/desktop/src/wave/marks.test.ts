@@ -7,11 +7,14 @@ import {
   type PickItem,
 } from "@/engine/client.ts"
 import {
+  arrivalColor,
   findPick,
   hasPick,
   hitMark,
+  markColor,
   markLabel,
   marksByStation,
+  phaseColor,
   probabilityText,
   waveMarks,
   type WaveMark,
@@ -168,5 +171,27 @@ describe("pick lookup", () => {
     expect(findPick(null, "a")).toBeNull()
     expect(hasPick(view, "c")).toBe(true)
     expect(hasPick(view, null)).toBe(false)
+  })
+})
+
+describe("mark colours", () => {
+  it("colours P and S by phase, anything else as text", () => {
+    expect(phaseColor("P")).toBe("var(--phase-p)")
+    expect(phaseColor("S")).toBe("var(--phase-s)")
+    expect(phaseColor("Pn")).toBe("var(--foreground)")
+  })
+
+  it("gives predicted arrivals their own P and S colours", () => {
+    expect(arrivalColor("P")).toBe("var(--phase-p-pred)")
+    expect(arrivalColor("S")).toBe("var(--phase-s-pred)")
+    expect(arrivalColor("Pn")).toBe("var(--muted-foreground)")
+  })
+
+  it("greys unassociated picks whatever their phase", () => {
+    expect(markColor({ phase: "S", owner: "current" })).toBe("var(--phase-s)")
+    expect(markColor({ phase: "P", owner: "other" })).toBe("var(--phase-p)")
+    expect(markColor({ phase: "P", owner: "unassociated" })).toBe(
+      "var(--muted-foreground)"
+    )
   })
 })
