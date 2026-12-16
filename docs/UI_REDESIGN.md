@@ -10,8 +10,7 @@ browser harness with MockEngine, no network), condensed and checked against the 
 `apps/desktop/` unless they start with `crates/` or `docs/`; e2e specs are named without
 `e2e/` and `.spec.ts`; files marked *(new)* do not exist yet.
 
-**Status:** phases 0–5 are done (`cd7538f`, `9c7823d`, `24196cc`, `76acd55`, `a194e91` +
-`6a3f384`, `0f8d0d8` + `10390b4`); phases 6–9 are to do.
+**Status:** phases 0–9 are done; each phase's heading lists its commits.
 
 ## 1. Problems, ranked by impact
 
@@ -394,7 +393,7 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
 - **E2e:** monitor (rows, unread, toast → banner), catalog, event (live side), map; a new
   handoff test asserting that the manual window opens with the event id.
 
-### Phase 7: review desk and shared shell. Status: done in `dcdbeaa` (7a), `9f1aadf` (7b), `48ef571` (7c) and `aa05324` (7d)
+### Phase 7: review desk and shared shell. Status: done in `dcdbeaa` (7a), `9f1aadf` (7b), `48ef571` (7c), `aa05324` (7d), `2202328` (7e1), `76dc608` (7e2) and `7c98415` (7e3)
 
 - **Result (7b):** `src/shell/AppShell.tsx` frames both windows. The live top bar starts with a
   `即時` chip and offers `開啟審閱台` as a secondary button. The review desk's top bar has the role
@@ -417,6 +416,18 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   `saved_events`), and the wall's 自動 row then shows `✓ 已審閱`. Catalogue earthquakes are not
   marked: a catalogue hand-off loads only the data scope, so the desk's event has no link to
   the catalogue id. E2e: event, monitor.
+- **Result (7e2):** the wave toolbar is one line in both windows. Groups that do not fit move,
+  by priority (live/fit and the pick tools last), into a ⋯ menu as entries with the same
+  action, state and accessible name; the time controls and ⋯ never move. One ResizeObserver
+  measures the line and each group (`src/wave/toolbarFit.ts`, `src/wave/useToolbarFit.ts`,
+  `src/wave/toolbarGroups.tsx`), and keys work wherever a control is. E2e: toolbar (new), a11y.
+- **Result (7e3):** one review window, origin −30 s … +150 s (`reviewWindow` in
+  `src/state/review.ts`), for the hand-off, the catalogue row, the open-a-range fallback and the
+  event loader. After a hand-off the 資料 tab's history query shows the scope's real range and
+  the event's stations, so 撈取 refetches it and reopens the event. A catalogue hand-off keeps
+  the earthquake as the desk's reference (distance sort, the role chip's magnitude marked as
+  the catalogue's), never as a located origin. Both top bars show ⚠ n, the unread problems,
+  which open the log. E2e: history, review, shell.
 - **Result (7d):** Settings opens at 960 × 720 within 94vw and 90vh (dialog size `xl`); 儀器響應
   is its own tab, and the analysis window opens the same `ResponsesSettingsSection` in a
   dialog, so there is one response import. E2e: settings, a11y.
@@ -473,7 +484,35 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   JSX finds only allow-listed codes.
 - **E2e to update:** every spec with a zh-TW text selector (grep `e2e/` for 通道 and 視窗 first).
 
-### Phase 9: tokens, density, accessibility (style only, last). Status: to do
+### Phase 9: tokens, density, accessibility (style only, last). Status: done in `6589d0d` (9a), `6c93896` + `3a87492` (9b2), `0736e7d` (9b1), `e9d0f37` (9c), `b1709ac` (9e) and `f8cfcfd` (9f)
+
+- **Result (9a):** S purple (`#c084fc` dark, `#7c3aed` light); the theoretical arrival tokens
+  are aliases of the phase hues, told apart by the dashed line and `ARRIVAL_OPACITY` (60% dark,
+  70% light); light-theme accent, danger, muted, live, P and warn darkened to AA; three status
+  levels (`src/lib/status.ts`, `src/components/StatusIcon.tsx`, `channelStatusLevel`) with an
+  icon each; the map's health ring reads the same tokens (`src/lib/tokens.ts`).
+  `src/lib/contrast.test.ts` checks token contrast, `src/lib/hexColors.test.ts` hex colours in
+  `.tsx` against an allow-list.
+- **Result (9b2):** text sizes are `text-ui-lg`, `text-ui`, `text-ui-sm`, `text-micro`, bound to
+  `--ui-font-*` (`src/lib/cn.ts` teaches class merging these sizes); canvas text reads them
+  (`src/lib/uiFont.ts`); 48 `text-dim` labels are `text-muted-foreground`; raw buttons are tab
+  stops; the picks table's phase column is 24 px with 震相. `src/lib/styleGuards.test.ts` fails
+  on pixel text classes (beyond the 15/17/18 px figures), pixel canvas fonts and buttons
+  without `tabIndex`.
+- **Result (9b1):** `display.density` (compact by default, standard, spacious) in the engine,
+  backup summaries and Settings → 顯示與波形 → 密度; `ThemeProvider` writes `data-density` in
+  every window; `index.css` sets the type scale and `--control-h`, `--toolbar-h`, `--list-row`,
+  `--label-col`, `--row-min` per density (`useRootPx` in `src/lib/density.ts`). A row label's
+  second line puts the health reason first. E2e: density (new).
+- **Result (9c):** one focus ring (`src/lib/focus-ring.ts`, 2 px `--ring` outline, 1 px
+  offset) on every control and in a base `:focus-visible` rule; a wave row label is one tab
+  stop, and Esc in channel settings returns focus to it. E2e: a11y.
+- **Result (9e):** the review inspector's header, section headers, picks toolbar and rows, the
+  pane frames, the helicorder toolbar and the job bar follow the density variables, so the
+  inspector fits at 1280 and 1920 in every density and theme; the boot cache keeps the density,
+  so a window opens at it without a compact frame first. E2e: density.
+- **Result (9f):** the picks table's time and residual columns are measured in the rows' font
+  (`ch`), so `HH:MM:SS.mmm` and `−12.34` read whole at every density. E2e: density.
 
 - **Goal:** sections 4 and 5.
 - **Files:** `src/index.css` (target values, three status levels, density variables,

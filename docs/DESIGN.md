@@ -200,8 +200,8 @@ Redesign phase 9a (`docs/UI_REDESIGN.md` section 4) set the colours below. Contr
 | `--danger` | `#f0564a` (5.49:1) | `#b42318` (5.70:1) | status failed, errors, unsaved-and-about-to-be-lost, always with ✕; `--destructive`. Red means this only |
 | `--phase-p` | `#38bdf8` (8.77:1) | `#0369a1` (5.15:1) | P picks and P arrival circles (blue) |
 | `--phase-s` | `#c084fc` (7.11:1) | `#7c3aed` (4.94:1) | S picks and S arrival circles (purple) |
-| `--phase-p-pred` | `var(--phase-p)` | `var(--phase-p)` | theoretical P: the P hue, dashed, 60% opacity |
-| `--phase-s-pred` | `var(--phase-s)` | `var(--phase-s)` | theoretical S: the S hue, dashed, 60% opacity |
+| `--phase-p-pred` | `var(--phase-p)` | `var(--phase-p)` | theoretical P: the P hue, dashed, 60% opacity (70% light) |
+| `--phase-s-pred` | `var(--phase-s)` | `var(--phase-s)` | theoretical S: the S hue, dashed, 60% opacity (70% light) |
 | `--trace` | `#cfe2f3` | `#1b2a38` | waveform ink |
 
 Status has three levels plus neutral: `--ok` ✓, `--warn` ⚠, `--danger` ✕ and neutral –
@@ -220,7 +220,9 @@ trace, accent, phase-s, phase-p, dim; `--sidebar-*` panel, accent, raised, borde
 
 Type: UI `-apple-system, "PingFang TC", "Noto Sans TC", sans-serif` at 12 px (line height
 1.35); numbers, times and codes `ui-monospace, "SF Mono", Menlo, monospace` with tabular
-figures. The components also use 11, 10 and 9 px literals (`text-[11px]` and so on). Sizes:
+figures. Text sizes are the semantic utilities `text-ui-lg`, `text-ui`, `text-ui-sm` and
+`text-micro` (13, 12, 11, 10 px here); only the 15, 17 and 18 px headline figures stay
+literal (`src/lib/styleGuards.test.ts`). Sizes:
 top bar 36 px, side tab bars and the wave toolbar 30 px, status bar 22 px, every button 22 px
 (`src/components/ui/button.tsx`), list rows 24 px, left panel 320 px (240–680), right column
 340 px (280–720), folded rail 28 px, wave label column 112 px, wave rows at least 48 px.
@@ -263,7 +265,7 @@ of it.
 
 `src/index.css`; `phaseColor`, `arrivalColor` and `markColor` in `src/wave/marks.ts`: **P blue**
 (`--phase-p`), **S purple** (`--phase-s`). A theoretical arrival is a dashed line in its phase's
-hue at 60% opacity (`ARRIVAL_OPACITY`, 30% when stale): the line style, not the hue, says
+hue at 60% opacity in dark and 70% in light (`ARRIVAL_OPACITY`, 30% when stale): the line style, not the hue, says
 "theoretical". Unassociated picks are grey dashed (`--muted-foreground`). Red is `--danger`
 only: S used to be red (`#ff5b50`, nearly `--danger`) and theoretical P amber (the accent and
 `--warn`) until phase 9a.
