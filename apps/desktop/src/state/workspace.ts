@@ -31,7 +31,12 @@ export type SelectMode = "only" | "toggle" | "range"
 export type LeftTab = "data" | "map" | "channels" | "log"
 export type RightTab = "locate" | "event"
 export type MapBase = "standard" | "terrain" | "streets"
-export type EventSection = "events" | "picks" | "locate" | "magnitude"
+/**
+ * The folds of the manual window's review inspector: its four numbered
+ * sections and the event lists under them (`src/panes/EventPane.tsx`).
+ */
+export type EventSection =
+  "summary" | "events" | "picks" | "locate" | "magnitude"
 
 export interface WaveRow {
   nslc: string
@@ -250,7 +255,13 @@ export function defaultWorkspace(): WorkspaceState {
     eventPanel: {
       tab: "locate",
       collapsed: false,
-      open: { events: true, picks: true, locate: true, magnitude: true },
+      open: {
+        summary: true,
+        events: true,
+        picks: true,
+        locate: true,
+        magnitude: true,
+      },
     },
     leftWidthPx: LEFT_WIDTH.defaultPx,
     rightWidthPx: RIGHT_WIDTH.defaultPx,
@@ -1270,6 +1281,7 @@ function readEventPanel(
     tab: readOneOf(value.tab, ["locate", "event"] as const, fallback.tab),
     collapsed: readBool(value.collapsed, fallback.collapsed),
     open: {
+      summary: readBool(open.summary, fallback.open.summary),
       events: readBool(open.events, fallback.open.events),
       picks: readBool(open.picks, fallback.open.picks),
       locate: readBool(open.locate, fallback.open.locate),

@@ -66,18 +66,48 @@ function qualityBadgeClass(quality: string | null): string {
 }
 
 /**
- * Pinned earthquake summary card shown at the top of EventPane whenever the
- * event has an origin: big magnitude, quality pill, quick map/copy/share
- * buttons, time & epicenter, and 3 scannable KPI tiles (Depth, RMS/GAP, Phases).
+ * `挑選已變更，結果可能過時` after a pick edit, with `將自動重新定位…` while the
+ * picks still allow a location. Nothing when the origin is not stale.
+ */
+export function OriginStaleBanner({
+  event,
+  t,
+}: {
+  event: EventView
+  t: Translate
+}) {
+  if (!staleBanners(event).origin) {
+    return null
+  }
+  return (
+    <StaleBanner data="origin" text={t("event.origin_stale")}>
+      {event.prerequisites.locate === null ? (
+        <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-accent">
+          <Spinner className="size-2.5 shrink-0" />
+          <span>{t("event.auto_relocate_pending")}</span>
+        </span>
+      ) : null}
+    </StaleBanner>
+  )
+}
+
+/**
+ * Earthquake summary card whenever the event has an origin: big magnitude,
+ * quality pill, quick map/copy/share buttons, time & epicenter, and 3
+ * scannable KPI tiles (Depth, RMS/GAP, Phases). `showStale` adds the stale
+ * banner (default: unless `readOnly`); the review inspector shows it in its
+ * 3 定位 section instead.
  */
 export function OriginHeroCard({
   event,
   t,
   readOnly = false,
+  showStale = !readOnly,
 }: {
   event: EventView
   t: Translate
   readOnly?: boolean
+  showStale?: boolean
 }) {
   const { offsetSeconds } = useTimeZone()
   const actions = useActions()
@@ -90,7 +120,6 @@ export function OriginHeroCard({
     return null
   }
   const stale = staleBanners(event).origin
-  const canAutoRelocate = event.prerequisites.locate === null
   const mag = preferredMagnitude(event.magnitudes)
   const canMap = Number.isFinite(origin.lat) && Number.isFinite(origin.lon)
   const qualityLabel = qualityText(origin)
@@ -261,16 +290,7 @@ export function OriginHeroCard({
         </p>
       ) : null}
 
-      {stale && !readOnly ? (
-        <StaleBanner data="origin" text={t("event.origin_stale")}>
-          {canAutoRelocate ? (
-            <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-accent">
-              <Spinner className="size-2.5 shrink-0" />
-              <span>{t("event.auto_relocate_pending")}</span>
-            </span>
-          ) : null}
-        </StaleBanner>
-      ) : null}
+      {showStale ? <OriginStaleBanner event={event} t={t} /> : null}
 
       {event.reference ? <ReferenceBadge event={event} t={t} /> : null}
     </div>
@@ -341,18 +361,22 @@ function ReferenceBadge({ event, t }: { event: EventView; t: Translate }) {
 }
 
 /**
- * Detailed locator parameters + solver settings cards shown inside the
- * Overview sub-tab. Preserves every technical field (ERH, ERZ, GAP, DMIN,
- * phases, stations, quality, model, station terms, 3-D travel-time tables).
+ * Detailed locator parameters + solver settings cards. Preserves every
+ * technical field (ERH, ERZ, GAP, DMIN, phases, stations, quality, model,
+ * station terms, 3-D travel-time tables). `showDetails` and `showSolver`
+ * pick the cards: the review inspector puts the settings above its
+ * 重新定位 and the details below.
  */
 export function LocateDetailsCard({
   event,
   t,
+  showDetails = true,
   showSolver = true,
   send,
 }: {
   event: EventView
   t: Translate
+  showDetails?: boolean
   showSolver?: boolean
   send: (section: Section, cmd: EventCommand) => void
 }) {
@@ -401,7 +425,7 @@ export function LocateDetailsCard({
 
   return (
     <>
-      {origin ? (
+      {origin && showDetails ? (
         <section className="flex flex-col gap-1.5 rounded-[5px] border bg-panel p-2.5">
           <SectionLabel as="h3">{t("eventpanel.details")}</SectionLabel>
           <dl
@@ -549,7 +573,7 @@ function TablesLine({
   )
 }
 
-/** Full-height arrivals table for the 到時 sub-tab. */
+/** The arrivals table (the review inspector's 3 定位, the live card's 到時). */
 export function ArrivalTableView({
   event,
   t,

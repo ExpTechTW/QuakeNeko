@@ -396,6 +396,7 @@ describe("panels and transient state", () => {
     })
     const panel = a.setEventPanel(state, { open: { locate: false } })
     expect(panel.eventPanel.open).toEqual({
+      summary: true,
       events: true,
       picks: true,
       locate: false,
@@ -647,7 +648,7 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
       filter: { kind: "bandpass", low_hz: 5, high_hz: 1 },
       top: { tab: "map", collapsed: "yes", fraction: 0.6 },
       heli: { nslc: "bad", follow: false, line_s: 7, span_h: 24 },
-      eventPanel: { open: { events: "no" } },
+      eventPanel: { open: { events: "no", summary: 0, picks: false } },
       leftWidthPx: 239,
       rightWidthPx: "wide",
     })
@@ -663,6 +664,8 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
       kind: "wave",
     })
     expect(layout.eventPanel.open.events).toBe(true)
+    expect(layout.eventPanel.open.summary).toBe(true)
+    expect(layout.eventPanel.open.picks).toBe(false)
     expect(layout.leftWidthPx).toBe(320)
     expect(layout.rightWidthPx).toBe(340)
     expect(Object.keys(layout)).not.toContain("top")

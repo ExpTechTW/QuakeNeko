@@ -210,17 +210,21 @@ async function settle(page: Page) {
   await page.waitForTimeout(200)
 }
 
-/** Opens the manual window's right column tab: 定位 (`locate`) or 事件 (`event`). */
-async function rightTab(page: Page, tab: "locate" | "event") {
-  const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
+/**
+ * Unfolds the review inspector's event lists (本次偵測, 目錄, 已儲存, and
+ * 清單 with two events or unassociated picks); they stay as the user left
+ * them.
+ */
+async function showLists(page: Page) {
+  const lists = page.locator("[data-event-panel] [data-review-events]")
+  await expect(lists).toBeVisible()
+  if ((await lists.getAttribute("data-open")) !== "true") {
+    await lists.locator("[data-review-toggle]").click()
   }
-  await expect(button).toHaveAttribute("aria-selected", "true")
+  await expect(lists).toHaveAttribute("data-open", "true")
 }
 
-/** Unfolds the manual 定位 tab's 目錄 or 已儲存 section (each starts folded). */
+/** Unfolds the event lists' 目錄 or 已儲存 section (each starts folded). */
 async function openSection(page: Page, name: "catalog" | "saved") {
   const section = page.locator(`[data-section=${name}]`)
   await expect(section).toBeVisible()
@@ -230,25 +234,22 @@ async function openSection(page: Page, name: "catalog" | "saved") {
   await expect(section).toHaveAttribute("data-open", "true")
 }
 
-/** Opens a sub-tab of the 事件 tab: 挑選 (`picks`) or 清單 (`events`). */
-async function subTab(page: Page, tab: "picks" | "events") {
-  await rightTab(page, "event")
-  const button = page.locator(`[data-event-panel] [data-event-subtab=${tab}]`)
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
-  }
-  await expect(button).toHaveAttribute("aria-selected", "true")
-}
-
-/** The event list (清單). Selecting another event switches the sub-tab away. */
+/** The event list (清單), in the event lists under the inspector's sections. */
 async function showEventList(page: Page) {
-  await subTab(page, "events")
+  await showLists(page)
+  await expect(
+    page.locator("[data-event-panel] [data-review-event-list]")
+  ).toBeVisible()
 }
 
-/** The 挑選 table with the unassociated picks under it. */
+/** 2 挑選: the picks table with the unassociated picks under it. */
 async function showPicks(page: Page) {
-  await subTab(page, "picks")
+  const part = page.locator("[data-event-panel] [data-review-section=picks]")
+  await expect(part).toBeVisible()
+  if ((await part.getAttribute("data-open")) !== "true") {
+    await part.locator("[data-review-toggle]").click()
+  }
+  await expect(part).toHaveAttribute("data-open", "true")
 }
 
 function eventRow(page: Page, id: string): Locator {
@@ -1050,7 +1051,7 @@ test("removing from 事件清單 keeps or deletes the picks, confirms a dirty ev
   )
   await showEventList(page)
   await expect(eventRows(page)).toHaveCount(4)
-  // No unassociated picks: the tray under the list is hidden.
+  // No unassociated picks: the tray (under 挑選) is hidden.
   const count = page.locator("[data-event-panel] [data-unassociated-count]")
   await expect(count).toHaveCount(0)
   const removes = () => sent(page, "remove_event")
@@ -1126,9 +1127,9 @@ test("removing from 事件清單 keeps or deletes the picks, confirms a dirty ev
   await expect(page.locator(`[data-pick-id="${p2.id}"]`)).toHaveCount(0)
   expect(await sent(page, "save_event")).toEqual([])
 
-  // 清空工作區 with nothing dirty: at once. One blank event is left, so the
-  // 清單 sub-tab goes away.
-  const listTab = page.locator("[data-event-panel] [data-event-subtab=events]")
+  // 清空工作區 with nothing dirty: at once. One blank event is left, so
+  // 清單 goes away.
+  const listTab = page.locator("[data-event-panel] [data-review-event-list]")
   await page.locator("[data-event-panel] [data-events-menu]").click()
   await expect(
     page.locator("[data-events-menu-popup] [data-menu=clear-workspace]")
@@ -1217,7 +1218,8 @@ test("未關聯挑選: the count, unfolding the table, a row selects and centres
   await showPicks(page)
   expect(await pickRowIds(page)).toEqual([own.id])
 
-  // The unassociated picks fold out under the event list (and under 挑選).
+  // The unassociated picks fold out under 挑選, once: the event list (清單)
+  // shown beside it has no tray of its own.
   await showEventList(page)
   const toggle = page.locator("[data-event-panel] [data-unassociated-toggle]")
   const table = page.locator("[data-event-panel] [data-unassociated-table]")
@@ -1383,7 +1385,7 @@ test("opening from 已儲存, +, and ⌘N send at once while the current event i
   )
   await pushLeftLists(page, { catalog: [QUAKE], saved: [SAVED], auto: [AUTO] })
   await expect(page.locator("[data-event-state=dirty]")).toBeVisible()
-  await rightTab(page, "locate")
+  await showLists(page)
   const opens = () =>
     sent(page, "load_catalog_event", "open_event", "new_event")
   const expected: EventCommand[] = []
@@ -1788,7 +1790,7 @@ test("while a job runs the event panel refuses switching, removing and pick edit
 
   // These stay enabled: opening cancels the job. (自動 is the live window's;
   // here a 目錄 row opens the history picker on its time.)
-  await rightTab(page, "locate")
+  await showLists(page)
   await openSection(page, "catalog")
   await openSection(page, "saved")
   const quake = page.locator("[data-catalog=cwa-1]")

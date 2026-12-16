@@ -177,7 +177,13 @@ export function WorkspaceProvider({
         ...base,
         rows: [],
         left: { ...base.left, tab: "data", collapsed: false },
-        eventPanel: { ...base.eventPanel, tab: "event", collapsed: true },
+        // The review inspector's event lists start folded under its sections.
+        eventPanel: {
+          ...base.eventPanel,
+          tab: "event",
+          collapsed: true,
+          open: { ...base.eventPanel.open, events: false },
+        },
         ...initial,
       })
     }

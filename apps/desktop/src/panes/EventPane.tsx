@@ -1,15 +1,17 @@
-import { useState } from "react"
+import { useId, type ReactNode } from "react"
 import { Menu } from "@base-ui/react/menu"
 import {
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   EllipsisIcon,
-  SlidersHorizontalIcon,
+  RefreshCwIcon,
+  XIcon,
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import {
   emptyEventView,
   type EventCommand,
@@ -26,6 +28,7 @@ import {
   ArrivalTableView,
   LocateDetailsCard,
   OriginHeroCard,
+  OriginStaleBanner,
 } from "@/event/LocateSection.tsx"
 import {
   FocalMechanismCard,
@@ -34,32 +37,39 @@ import {
 } from "@/event/MagnitudeSection.tsx"
 import {
   disabledReason,
+  hasStationTerms,
   headerChip,
   runningSection,
   type Section,
   type Translate,
 } from "@/event/panel.ts"
 import { PicksTabView } from "@/event/PicksSection.tsx"
+import { EventsTab } from "@/shell/EventsTab.tsx"
 import { MENU_ITEM, MENU_POPUP, MENU_SEPARATOR } from "@/shell/menu.ts"
+import { useSection } from "@/state/config.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
   useActions,
-  useAppMode,
   useEngineNow,
   useEventActions,
   useLocale,
   useSessionSelector,
+  useWorkspace,
 } from "@/state/provider.tsx"
+import type { EventSection } from "@/state/workspace.ts"
 import { cn } from "cn"
-import { useOpenInManual } from "./useOpenInManual.ts"
+import {
+  reviewColumns,
+  sectionNumber,
+  type ReviewColumnCount,
+  type ReviewSection,
+} from "./reviewLayout.ts"
 
 const EXPORTS = [
   { format: "hypo71", label: "HYPO71" },
   { format: "quakeml", label: "QuakeML" },
   { format: "json", label: "JSON" },
 ] as const
-
-type SubTab = "overview" | "picks" | "arrivals" | "events"
 
 /** Stands in until the engine's first event notice, so the panel is always ready. */
 const WAITING: EventView = emptyEventView({
@@ -70,98 +80,64 @@ const WAITING: EventView = emptyEventView({
   },
 })
 
+/** The header title of each numbered section. */
+const SECTION_TITLE: Record<ReviewSection, string> = {
+  summary: "review.inspector.summary",
+  picks: "inspector.step_pick",
+  locate: "inspector.step_locate",
+  magnitude: "inspector.step_magnitude",
+}
+
 /**
- * Clean, calm, high-density event inspector inside RightColumn's 事件 tab:
- *   1. Single-line status bar (StateChip + inline multi-event switcher + menu)
- *   2. Pinned OriginHeroCard when located (magnitude, quality, quick share/map/copy, KPIs)
- *   3. Equal-width workflow action dock (自動挑選 · 定位 · 計算規模)
- *   4. Focused sub-tabs (概覽 · 挑選 · 到時 · 清單) so every table gets full height
+ * The review inspector (docs/UI_REDESIGN.md 3.2), the manual window's right
+ * column under its header (state chip, `‹ #n ›`, 退出事件, `⋯`, fold):
+ *   1 摘要: magnitude, quality, depth, RMS, GAP, P/S counts (the origin card);
+ *   2 挑選: the picks table with undo/redo and the auto-pick method;
+ *   3 定位: the velocity model, 重新定位, the stale banner, details, arrivals;
+ *   4 規模: 計算規模, the magnitudes, focal mechanism and waveform fit.
+ * Always in this order and all at once, scrolling together, in one column
+ * or, with `columns` 2, 1 + 4 beside 2 + 3. Under them, at the bottom of the
+ * column with their own scrolling, the event lists (the workspace's events,
+ * 本次偵測, 目錄, 已儲存). Each folds by its header; the folds are the
+ * workspace's `eventPanel.open` and change only on the user's click.
  */
-export function EventPane() {
+export function EventPane({ columns }: { columns: ReviewColumnCount }) {
   const { t } = useLocale()
-  const mode = useAppMode()
-  const isManual = mode === "manual"
   const actions = useActions()
   const events = useEventActions()
   const now = useEngineNow()
   const event = useSessionSelector((state) => state.event)
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
+  const open = useWorkspace((state) => state.eventPanel.open)
+  const hasSavedEvent = useWorkspace(
+    (state) => state.savedRows !== null || state.savedWindow !== null
+  )
   const view = event ?? WAITING
 
   const hasOrigin = view.origin !== null
   const eventRows = eventListRows(view)
   const looseCount = Math.max(view.unassociated, unassociatedRows(view).length)
-  const showEventsTab = isManual && (eventRows.length > 1 || looseCount > 0)
-
-  // Auto-select Overview when opening or finishing a location, and Picks when blank.
-  // Every hook runs before the Auto-mode guide below returns early: a live
-  // window can go from that guide to an event with picks or an origin.
-  const contextKey = `${view.current_id}:${hasOrigin ? "1" : "0"}`
-  const [tabState, setTabState] = useState<{ key: string; tab: SubTab }>(
-    () => ({
-      key: contextKey,
-      tab: hasOrigin ? "overview" : "picks",
-    })
-  )
-
-  // Re-analyse in the review desk (src/panes/useOpenInManual.ts).
-  const openManual = useOpenInManual()
-  const openInManual = () => openManual(view)
-
-  // Auto mode without an opened event: guide users cleanly to Manual mode.
-  if (!isManual && !hasOrigin && view.picks.length === 0) {
-    return (
-      <div
-        data-panel="event"
-        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-hidden bg-panel px-5 text-center"
-      >
-        <SlidersHorizontalIcon className="size-6 text-muted-foreground" />
-        <p className="text-[13px] font-medium text-foreground">
-          {t("mode.auto_only_title")}
-        </p>
-        <p className="max-w-[260px] text-[11px] leading-relaxed text-muted-foreground">
-          {t("mode.auto_only_hint")}
-        </p>
-        <Button
-          data-ui="control"
-          data-guide-manual
-          size="sm"
-          variant="default"
-          className="mt-1 gap-1.5"
-          onClick={openInManual}
-        >
-          <SlidersHorizontalIcon className="size-3.5" />
-          {t("mode.open_manual")}
-        </Button>
-      </div>
-    )
-  }
-
-  let activeTab: SubTab =
-    tabState.key === contextKey
-      ? tabState.tab
-      : hasOrigin
-        ? "overview"
-        : "picks"
-  if (activeTab === "arrivals" && !hasOrigin) {
-    activeTab = "picks"
-  }
-  if (activeTab === "events" && !showEventsTab) {
-    activeTab = hasOrigin ? "overview" : "picks"
-  }
-
-  const selectTab = (tab: SubTab) => setTabState({ key: contextKey, tab })
+  const showEventList = eventRows.length > 1 || looseCount > 0
+  const eventHasSource =
+    view.auto_id !== null || view.reference !== null || view.path !== null
+  const canExitEvent = hasSavedEvent || eventHasSource
 
   const send = (_section: Section, cmd: EventCommand) => {
     events.command(cmd)
   }
 
+  const toggle = (section: EventSection) =>
+    actions.setEventPanel({ open: { [section]: !open[section] } })
+
+  // `#n/m` and 開啟已儲存… unfold the event lists: the user asked for them.
+  const showLists = () =>
+    actions.setEventPanel({ collapsed: false, open: { events: true } })
+
   const activeRun = runningSection(view.pending)
   const locating = activeRun === "locate" || activeRun === "magnitude"
   const locked = view.pending !== null
   const locateHint =
-    isManual &&
     !locked &&
     !hasOrigin &&
     view.picks.length > 0 &&
@@ -198,44 +174,54 @@ export function EventPane() {
     }
   }
 
-  const tabs: { id: SubTab; label: string; count?: number }[] = [
-    { id: "overview", label: t("eventpanel.tab_overview") },
-    {
-      id: "picks",
-      label: t("eventpanel.tab_picks"),
-      count: view.picks.length,
-    },
-    ...(hasOrigin
-      ? [
-          {
-            id: "arrivals" as const,
-            label: t("eventpanel.tab_arrivals"),
-            count: view.origin?.arrivals.length ?? 0,
-          },
-        ]
-      : []),
-    ...(showEventsTab
-      ? [
-          {
-            id: "events" as const,
-            label: t("eventpanel.tab_events"),
-            count: eventRows.length,
-          },
-        ]
-      : []),
-  ]
+  const body: Record<ReviewSection, ReactNode> = {
+    summary: hasOrigin ? (
+      <div className="pb-2">
+        <OriginHeroCard event={view} t={t} showStale={false} />
+      </div>
+    ) : (
+      <p
+        data-ui="label"
+        data-summary-empty
+        className="px-2.5 pb-2 text-[11px] text-muted-foreground"
+      >
+        {t("review.inspector.no_origin")}
+      </p>
+    ),
+    picks: (
+      <div className="flex max-h-[50vh] flex-col">
+        <PicksTabView event={view} t={t} send={send} />
+      </div>
+    ),
+    locate: <LocateBody event={view} t={t} send={send} />,
+    magnitude: <MagnitudeBody event={view} t={t} />,
+  }
+
+  const section = (id: ReviewSection) => (
+    <InspectorSection
+      key={id}
+      id={id}
+      number={sectionNumber(id)}
+      title={t(SECTION_TITLE[id])}
+      count={id === "picks" ? view.picks.length : undefined}
+      open={open[id]}
+      onToggle={() => toggle(id)}
+    >
+      {body[id]}
+    </InspectorSection>
+  )
 
   return (
-    <Tabs
-      value={activeTab}
-      onValueChange={(tab: SubTab) => selectTab(tab)}
+    <div
       data-panel="event"
+      data-review-inspector
+      data-columns={columns}
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-panel"
     >
-      {/* Compact single-line status bar */}
-      <div className="flex h-7 shrink-0 items-center gap-1.5 border-b px-2">
+      {/* Header: save state, event switcher, exit, menu, fold */}
+      <div className="flex h-[30px] shrink-0 items-center gap-1 border-b pr-1 pl-2">
         <StateChip event={event} t={t} />
-        {isManual && eventRows.length > 1 ? (
+        {eventRows.length > 1 ? (
           <div className="flex shrink-0 items-center rounded-[3px] border bg-raised/60 font-mono text-[10px] tabular-nums">
             <button
               type="button"
@@ -251,9 +237,10 @@ export function EventPane() {
             <button
               type="button"
               data-ui="control"
+              data-event-switcher
               className="px-1 text-foreground hover:text-accent"
               title={t("events.list")}
-              onClick={() => selectTab("events")}
+              onClick={showLists}
             >
               #{Math.max(1, currentIdx + 1)}/{eventRows.length}
             </button>
@@ -271,119 +258,279 @@ export function EventPane() {
           </div>
         ) : null}
         <div className="min-w-0 flex-1" />
+        {canExitEvent ? (
+          <Button
+            data-ui="control"
+            data-exit-event
+            size="xs"
+            variant="ghost"
+            className="h-5 gap-0.5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+            title={t("eventpanel.exit_tip")}
+            onClick={() => events.open({ kind: "new_event" })}
+          >
+            <XIcon className="size-3" />
+            <span>{t("eventpanel.exit")}</span>
+          </Button>
+        ) : null}
         <EventMenu
           currentEventId={event?.current_id ?? null}
           locked={locked}
           hasOrigin={hasOrigin}
-          isManual={isManual}
-          onOpenManual={openInManual}
+          isManual
+          // The manual menu offers 新事件 instead of re-analysing.
+          onOpenManual={() => undefined}
+          onOpenSaved={showLists}
           t={t}
         />
+        <Button
+          data-ui="control"
+          data-event-toggle
+          size="icon"
+          variant="ghost"
+          aria-label={t("eventpanel.collapse")}
+          onClick={() => actions.setEventPanel({ collapsed: true })}
+        >
+          <ChevronRightIcon />
+        </Button>
       </div>
 
-      {/* Pinned earthquake hero summary when located */}
-      {hasOrigin ? (
-        <OriginHeroCard event={view} t={t} readOnly={!isManual} />
+      {/* The running location, or what it still needs */}
+      {locating ? (
+        <div
+          data-auto-locate-status
+          className="flex shrink-0 items-center gap-1.5 border-b bg-accent/10 px-2.5 py-1.5 text-[11px] text-accent"
+        >
+          <Spinner className="size-3 shrink-0" />
+          <span>{t("event.auto_locating")}</span>
+        </div>
+      ) : locateHint ? (
+        <div
+          data-workflow-hint
+          className="shrink-0 border-b bg-panel px-2.5 py-1.5 text-[11px] leading-tight text-muted-foreground"
+        >
+          {locateHint}
+        </div>
       ) : null}
 
-      {/* Manual mode: event-driven auto-locate status; Auto mode: guide to Manual mode */}
-      {isManual ? (
-        locating ? (
-          <div
-            data-auto-locate-status
-            className="flex shrink-0 items-center gap-1.5 border-b bg-accent/10 px-2.5 py-1.5 text-[11px] text-accent"
-          >
-            <Spinner className="size-3 shrink-0" />
-            <span>{t("event.auto_locating")}</span>
-          </div>
-        ) : locateHint ? (
-          <div
-            data-workflow-hint
-            className="shrink-0 border-b bg-panel px-2.5 py-1.5 text-[11px] leading-tight text-muted-foreground"
-          >
-            {locateHint}
-          </div>
-        ) : null
-      ) : (
-        <div className="shrink-0 border-b bg-panel px-2 py-2">
-          <Button
-            data-ui="control"
-            data-reanalyze-manual
-            size="sm"
-            variant="outline"
-            className="h-7 w-full justify-center gap-1.5 text-[11px] font-medium"
-            onClick={openInManual}
-          >
-            <SlidersHorizontalIcon className="size-3 shrink-0" />
-            <span className="truncate">{t("mode.analyze_in_manual")}</span>
-          </Button>
-        </div>
-      )}
-
-      {/* Unified feedback / error banner so messages are never lost across tabs */}
+      {/* The engine's last message, above every section so it is never missed */}
       {view.message ? (
         <div className="shrink-0 border-b bg-raised/35 px-2.5 py-1.5">
           <MessageLine message={view.message} t={t} />
         </div>
       ) : null}
 
-      {/* Clean segmented sub-tabs */}
-      <TabsList className="flex h-8 shrink-0 items-stretch gap-1 border-b px-2">
-        {tabs.map((item) => {
-          const active = activeTab === item.id
-          return (
-            <TabsTab
-              key={item.id}
-              look="underline"
-              value={item.id}
-              data-ui="control"
-              data-event-subtab={item.id}
+      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+        <div className={cn(columns === 2 && "grid grid-cols-2")}>
+          {reviewColumns(columns).map((ids, index) => (
+            <div
+              key={ids.join(" ")}
+              data-review-column={index}
+              className={cn("flex min-w-0 flex-col", index > 0 && "border-l")}
             >
-              <span>{item.label}</span>
-              {item.count !== undefined ? (
-                <span
-                  className={cn(
-                    "inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 font-mono text-[10px] leading-none tabular-nums",
-                    active
-                      ? "bg-accent/15 text-accent"
-                      : "bg-raised text-muted-foreground"
-                  )}
-                >
-                  {item.count}
-                </span>
-              ) : null}
-            </TabsTab>
-          )
-        })}
-      </TabsList>
+              {ids.map(section)}
+            </div>
+          ))}
+        </div>
+      </div>
 
-      {/* Focused sub-tab content gets full remaining height */}
-      <TabsPanel value={activeTab} className="flex min-h-0 flex-1 flex-col">
-        {activeTab === "overview" ? (
-          <div
-            data-event-overview
-            data-scroll
-            className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"
-          >
-            <MagnitudeCard event={view} t={t} />
-            <FocalMechanismCard event={view} t={t} />
-            <WaveformFitCard event={view} t={t} />
-            <LocateDetailsCard
-              event={view}
-              t={t}
-              showSolver={isManual}
-              send={send}
-            />
-          </div>
-        ) : activeTab === "picks" ? (
-          <PicksTabView event={view} t={t} send={send} />
-        ) : activeTab === "arrivals" ? (
-          <ArrivalTableView event={view} t={t} />
-        ) : (
-          <EventsTabView event={view} t={t} send={send} />
+      <InspectorSection
+        id="events"
+        title={t("events.list")}
+        count={eventRows.length > 1 ? eventRows.length : undefined}
+        open={open.events}
+        onToggle={() => toggle("events")}
+        className={cn(
+          "shrink-0 border-t border-b-0",
+          open.events && "max-h-[40vh] min-h-0"
         )}
-      </TabsPanel>
-    </Tabs>
+        bodyClassName="min-h-0 flex-1"
+      >
+        {showEventList ? (
+          <div
+            data-review-event-list
+            className="flex min-h-0 shrink flex-col border-b"
+          >
+            <EventsTabView event={view} t={t} send={send} />
+          </div>
+        ) : null}
+        <div className="flex min-h-0 shrink flex-col">
+          <EventsTab />
+        </div>
+      </InspectorSection>
+    </div>
+  )
+}
+
+/**
+ * One foldable block of the inspector: a full-width header button (number,
+ * title, count) and its body while open. The four numbered sections carry
+ * `data-review-section`; the event lists, without a number,
+ * `data-review-events`.
+ */
+function InspectorSection({
+  id,
+  number,
+  title,
+  count,
+  open,
+  onToggle,
+  className,
+  bodyClassName,
+  children,
+}: {
+  id: EventSection
+  number?: number
+  title: string
+  count?: number
+  open: boolean
+  onToggle: () => void
+  className?: string
+  bodyClassName?: string
+  children: ReactNode
+}) {
+  const bodyId = useId()
+  const Chevron = open ? ChevronDownIcon : ChevronRightIcon
+  return (
+    <section
+      data-review-section={number !== undefined ? id : undefined}
+      data-review-events={number === undefined ? "" : undefined}
+      data-open={open ? "true" : "false"}
+      className={cn("flex min-w-0 flex-col border-b", className)}
+    >
+      <h3 className="shrink-0">
+        <button
+          type="button"
+          data-ui="control"
+          data-review-toggle={id}
+          aria-expanded={open}
+          aria-controls={open ? bodyId : undefined}
+          className="flex h-7 w-full min-w-0 items-center gap-1.5 px-2 text-left text-[11px] font-medium text-foreground hover:bg-raised"
+          onClick={onToggle}
+        >
+          <Chevron className="size-3 shrink-0 text-muted-foreground" />
+          {number !== undefined ? (
+            <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
+              {number}
+            </span>
+          ) : null}
+          <span className="min-w-0 truncate">{title}</span>
+          {count !== undefined ? (
+            <span className="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full bg-raised px-1 font-mono text-[10px] leading-none text-muted-foreground tabular-nums">
+              {count}
+            </span>
+          ) : null}
+        </button>
+      </h3>
+      {open ? (
+        <div
+          id={bodyId}
+          data-review-body
+          className={cn("flex min-w-0 flex-col", bodyClassName)}
+        >
+          {children}
+        </div>
+      ) : null}
+    </section>
+  )
+}
+
+/**
+ * 3 定位: the velocity model (with station terms and 3-D tables), 重新定位,
+ * the stale banner after a pick edit, then the details and arrivals of the
+ * location.
+ */
+function LocateBody({
+  event,
+  t,
+  send,
+}: {
+  event: EventView
+  t: Translate
+  send: (section: Section, cmd: EventCommand) => void
+}) {
+  const events = useEventActions()
+  // The engine keeps them for every window (docs/STATE.md P12).
+  const { model, station_terms: stationTerms } = useSection("locate")
+  const locked = event.pending !== null
+  const blocked = event.prerequisites.locate
+  const reason = disabledReason("locate", event.pending, blocked, t)
+  const relocate = () =>
+    events.command({
+      type: "locate",
+      model,
+      station_terms: hasStationTerms(model) && stationTerms,
+    })
+  return (
+    <div className="flex min-w-0 flex-col gap-2 px-2 pb-2">
+      <LocateDetailsCard
+        event={event}
+        t={t}
+        showDetails={false}
+        showSolver
+        send={send}
+      />
+      <div className="flex min-w-0 items-center gap-1.5">
+        <Button
+          data-ui="control"
+          data-action="relocate"
+          size="xs"
+          variant="outline"
+          disabled={locked || blocked !== null}
+          title={reason ?? t("event.relocate")}
+          onClick={relocate}
+        >
+          <RefreshCwIcon className="size-3" />
+          {t("event.relocate")}
+        </Button>
+      </div>
+      <OriginStaleBanner event={event} t={t} />
+      <LocateDetailsCard event={event} t={t} showSolver={false} send={send} />
+      {event.origin !== null ? (
+        <section className="flex max-h-[40vh] min-w-0 flex-col rounded-[5px] border bg-panel">
+          <SectionLabel as="h4" className="shrink-0 px-2.5 pt-2">
+            {t("eventpanel.tab_arrivals")}
+          </SectionLabel>
+          <ArrivalTableView event={event} t={t} />
+        </section>
+      ) : null}
+    </div>
+  )
+}
+
+/** 4 規模: 計算規模, then the magnitudes, focal mechanism and waveform fit. */
+function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
+  const events = useEventActions()
+  const locked = event.pending !== null
+  const hasOrigin = event.origin !== null
+  const reason = locked
+    ? t("event.busy")
+    : !hasOrigin
+      ? t("event.locate_first")
+      : null
+  return (
+    <div className="flex min-w-0 flex-col gap-2 px-2 pb-2">
+      <div className="flex min-w-0 items-center gap-1.5">
+        <Button
+          data-ui="control"
+          data-action="compute-magnitudes"
+          size="xs"
+          variant="outline"
+          disabled={reason !== null}
+          title={reason ?? t("inspector.run_magnitude")}
+          onClick={() => events.command({ type: "compute_magnitudes" })}
+        >
+          {t("inspector.run_magnitude")}
+        </Button>
+      </div>
+      {!hasOrigin && event.magnitudes.length === 0 ? (
+        <p data-ui="label" className="text-[11px] text-muted-foreground">
+          {t("event.locate_first")}
+        </p>
+      ) : null}
+      <MagnitudeCard event={event} t={t} />
+      <FocalMechanismCard event={event} t={t} />
+      <WaveformFitCard event={event} t={t} />
+    </div>
   )
 }
 

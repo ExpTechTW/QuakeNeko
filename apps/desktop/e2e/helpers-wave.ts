@@ -111,8 +111,9 @@ export async function openWave(page: Page, options: OpenOptions = {}) {
  * The manual window's wave pane is empty until a file or a history fetch is
  * loaded. Loads one over `t0`–`t1` (the window becomes that fixed window, and
  * the file's vertical channels the rows a click can select) and opens the
- * event panel, which starts folded there, so the plot keeps its
- * width when the first pick unfolds it.
+ * right column, the review inspector. It starts folded there and only the
+ * user unfolds it (a first pick no longer does), so the plot's width is set
+ * here, before any pick.
  */
 async function openManual(page: Page, file: ManualFile) {
   await expect(page.locator("[data-manual-empty]")).toBeVisible({

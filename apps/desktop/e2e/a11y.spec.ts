@@ -210,44 +210,40 @@ test("left panel tabs: ArrowRight and ArrowLeft select 地圖 and 頻道 and sho
   await expect(page.locator("[data-panel=map]")).toBeHidden()
 })
 
-test("right column tabs: ArrowRight and ArrowLeft select 事件 and 定位 and show their panel", async ({
+test("review inspector: no tabs; each section header is a button that folds its section with Enter or Space", async ({
   page,
 }) => {
   await openWave(page, { manual: { t0: 0, t1: 120 } })
-  const list = page.locator("[data-right-column] [role=tablist]").first()
-  const locate = list.locator("[data-right-tab=locate]")
-  const event = list.locator("[data-right-tab=event]")
-  const panel = page.locator("[data-right-column] > [role=tabpanel]")
-  await expect(list.getByRole("tab")).toHaveCount(2)
-  await locate.click()
-  await expectShown(locate, panel)
-  await expect(panel).toHaveAttribute("data-panel", "locate")
+  const column = page.locator("[data-right-column]")
+  await expect(column.locator("[data-review-inspector]")).toBeVisible()
+  await expect(column.locator("[role=tablist]")).toHaveCount(0)
+  await expect(column.locator("[role=tab]")).toHaveCount(0)
+  const toggles = column.locator("[data-review-section] [data-review-toggle]")
+  await expect(toggles).toHaveCount(4)
 
-  await locate.focus()
-  await page.keyboard.press("ArrowRight")
-  await expect(event).toBeFocused()
-  await expectShown(event, panel)
-  await expect(panel.locator("[data-panel=event]")).toBeVisible()
-  await expect(locate).toHaveAttribute("aria-selected", "false")
+  for (const id of ["summary", "picks", "locate", "magnitude"]) {
+    const part = column.locator(`[data-review-section=${id}]`)
+    const toggle = part.locator("[data-review-toggle]")
+    // A heading holds the button, which names the part it controls.
+    await expect(part.locator("h3 > [data-review-toggle]")).toHaveCount(1)
+    await expect(toggle).toHaveAttribute("aria-expanded", "true")
+    const bodyId = await toggle.getAttribute("aria-controls")
+    expect(bodyId).toBeTruthy()
+    await expect(part.locator("[data-review-body]")).toHaveAttribute(
+      "id",
+      bodyId ?? ""
+    )
 
-  // The event pane's sub-tabs are tabs too: 挑選 is selected without an
-  // origin, and ArrowLeft selects 概覽.
-  const sub = panel.locator("[data-panel=event] > [role=tablist]")
-  const subPanel = panel.locator("[data-panel=event] > [role=tabpanel]")
-  const picks = sub.locator("[data-event-subtab=picks]")
-  const overview = sub.locator("[data-event-subtab=overview]")
-  await expectShown(picks, subPanel)
-  await picks.focus()
-  await page.keyboard.press("ArrowLeft")
-  await expect(overview).toBeFocused()
-  await expectShown(overview, subPanel)
-  await expect(subPanel.locator("[data-event-overview]")).toBeVisible()
-
-  await event.focus()
-  await page.keyboard.press("ArrowLeft")
-  await expect(locate).toBeFocused()
-  await expectShown(locate, panel)
-  await expect(panel).toHaveAttribute("data-panel", "locate")
+    await toggle.focus()
+    await page.keyboard.press("Enter")
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await expect(part.locator("[data-review-body]")).toHaveCount(0)
+    await expect(toggle).not.toHaveAttribute("aria-controls", /.+/)
+    await page.keyboard.press("Space")
+    await expect(toggle).toHaveAttribute("aria-expanded", "true")
+    await expect(part.locator("[data-review-body]")).toBeVisible()
+  }
 })
 
 test("settings nav: a vertical tablist, ArrowDown and ArrowUp select the next tab and show its pane", async ({

@@ -54,8 +54,10 @@ const CHIP_TEXT: Record<EventChip, string> = {
 }
 
 /**
- * Full-height workspace event list + unassociated picks tray, shown in the
- * 清單 sub-tab when multiple events or unassociated picks exist.
+ * The workspace's event list (清單) in the review inspector's event lists,
+ * shown when multiple events or unassociated picks exist. The unassociated
+ * picks fold out under 2 挑選 (`PicksTabView`), which is always on screen
+ * beside it.
  */
 export function EventsTabView({
   event,
@@ -220,8 +222,6 @@ export function EventsTabView({
           />
         ))}
       </div>
-
-      <UnassociatedTray event={event} t={t} send={send} />
     </div>
   )
 }
@@ -242,7 +242,10 @@ export function UnassociatedTray({
   defaultOpen?: boolean
 }) {
   const events = useEventActions()
-  const [unfolded, setUnfolded] = useState(defaultOpen)
+  // `defaultOpen` applies when the tray first appears, not when it mounts:
+  // the review inspector's 2 挑選 is there before any pick. Then only the
+  // user folds it.
+  const [folded, setFolded] = useState<boolean | null>(null)
   const locked = event.pending !== null
   const loose = unassociatedRows(event)
   const count = Math.max(event.unassociated, loose.length)
@@ -250,6 +253,10 @@ export function UnassociatedTray({
   if (count === 0) {
     return null
   }
+  if (folded === null) {
+    setFolded(!defaultOpen)
+  }
+  const unfolded = folded === null ? defaultOpen : !folded
 
   return (
     <div className="flex shrink-0 flex-col border-t bg-panel">
@@ -260,7 +267,7 @@ export function UnassociatedTray({
           data-unassociated-toggle
           aria-expanded={unfolded}
           className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-[11px] text-muted-foreground hover:bg-raised hover:text-foreground"
-          onClick={() => setUnfolded(!unfolded)}
+          onClick={() => setFolded(unfolded)}
         >
           {unfolded ? (
             <ChevronDownIcon className="size-3 shrink-0" />

@@ -106,19 +106,19 @@ async function fraction(page: Page): Promise<number> {
   return fill.width / track.width
 }
 
-/** Opens a sub-tab of the right column's 事件 tab. */
-async function subTab(page: Page, tab: "picks" | "events") {
+/**
+ * Unfolds a part of the review inspector: 2 挑選 (`picks`) or the event
+ * lists with 清單 (`events`). Both start open and fold only on a click.
+ */
+async function showPart(page: Page, part: "picks" | "events") {
   const panel = page.locator("[data-event-panel]")
-  const right = panel.locator("[data-right-tab=event]")
-  if ((await right.getAttribute("aria-selected")) !== "true") {
-    await right.click()
+  const block = panel.locator(
+    part === "picks" ? "[data-review-section=picks]" : "[data-review-events]"
+  )
+  if ((await block.getAttribute("data-open")) !== "true") {
+    await block.locator("[data-review-toggle]").click()
   }
-  await expect(right).toHaveAttribute("aria-selected", "true")
-  const button = panel.locator(`[data-event-subtab=${tab}]`)
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
-  }
-  await expect(button).toHaveAttribute("aria-selected", "true")
+  await expect(block).toHaveAttribute("data-open", "true")
 }
 
 async function rowsHeight(page: Page): Promise<number> {
@@ -226,14 +226,15 @@ test("a running job locks pick edits and leaves time navigation alone", async ({
   )
   await allDimmed(page)
   // Every event action waits, except a new event: it cancels the job. The
-  // actions sit in the 事件 tab: undo/redo on 挑選, the event steps and New
-  // on 清單, the rest in the event menu.
+  // actions sit in the review inspector: undo/redo in 2 挑選, 重新定位 in
+  // 3 定位, 計算規模 in 4 規模, the event steps and New in 清單 under them,
+  // the rest in the event menu.
   const actions = page.locator(
     "[data-event-panel] [data-action]:not([data-action=new-event])"
   )
   let waiting = 0
   for (const tab of ["picks", "events"] as const) {
-    await subTab(page, tab)
+    await showPart(page, tab)
     waiting += await actions.count()
     for (const action of await actions.all()) {
       await expect(action).toBeDisabled()
@@ -386,8 +387,8 @@ test("the result shows for a moment, the bar collapses, and the message stays in
   await expect(message).toBeVisible()
   await expect(page.locator("[data-job-bar]")).toHaveCount(0, { timeout: 4000 })
   await expect(
-    page.locator("[data-event-panel] [data-right-tab=event]")
-  ).toHaveAttribute("aria-selected", "true")
+    page.locator("[data-event-panel] [data-review-inspector]")
+  ).toBeVisible()
   await expect(
     page.locator("[data-event-panel] [data-event-message='event.cancelled']")
   ).toHaveText("Cancelled. Picks and the origin are unchanged.")

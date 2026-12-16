@@ -112,31 +112,31 @@ async function openManual(page: Page, options: ManualOptions = {}) {
   })
 }
 
-/**
- * Shows the 事件 tab's 挑選 sub-tab. The sub-tab resets when the current
- * event gains or loses an origin, so call it after pushing the event.
- */
-async function showPicks(page: Page) {
-  const tab = page.locator("[data-event-panel] [data-right-tab=event]")
-  await expect(tab).toBeVisible()
-  if ((await tab.getAttribute("aria-selected")) !== "true") {
-    await tab.click()
-  }
-  await expect(tab).toHaveAttribute("aria-selected", "true")
-  const sub = page.locator("[data-event-panel] [data-event-subtab=picks]")
-  if ((await sub.getAttribute("aria-selected")) !== "true") {
-    await sub.click()
-  }
-  await expect(sub).toHaveAttribute("aria-selected", "true")
+/** The review inspector's 2 挑選 section. */
+function picksSection(page: Page) {
+  return page.locator("[data-event-panel] [data-review-section=picks]")
 }
 
 /**
- * The 挑選 sub-tab's header bar (the view right under the sub-tabs): the
- * summary, then the method select, undo and redo.
+ * Shows 2 挑選 of the review inspector. It is open unless the user folded
+ * it, and nothing folds it by itself.
+ */
+async function showPicks(page: Page) {
+  const part = picksSection(page)
+  await expect(part).toBeVisible()
+  if ((await part.getAttribute("data-open")) !== "true") {
+    await part.locator("[data-review-toggle]").click()
+  }
+  await expect(part).toHaveAttribute("data-open", "true")
+}
+
+/**
+ * 2 挑選's bar (the first line under the section header): the summary, then
+ * the method select, undo and redo.
  */
 function picksBar(page: Page) {
-  return page
-    .locator("[data-panel=event] > [role=tabpanel] > div > div")
+  return picksSection(page)
+    .locator("[data-review-body] > div > div > div")
     .first()
 }
 
@@ -242,9 +242,9 @@ test("the table lists 站 相 時間 極性 權重 殘差 in the display zone, a
     "",
   ])
   await expect(summary(page)).toHaveText("4 筆 · 3 站")
-  await expect(
-    page.locator("[data-event-panel] [data-event-subtab=picks]")
-  ).toHaveText("挑選4")
+  await expect(picksSection(page).locator("[data-review-toggle]")).toHaveText(
+    "2挑選4"
+  )
   await expect(row(page, NACB_P)).toHaveAttribute("title", "TW.NACB..BHZ")
   // Automatic picks say how they were made and how sure the model was.
   await expect(row(page, NACB_S)).toHaveAttribute(
@@ -392,7 +392,7 @@ test("polarity and weight cells cycle, ✕ deletes, and undo / redo sit in the h
   expect((await mainView(page))?.window).toEqual(FIXED)
 
   const remove = row(page, YULB_P).locator("[data-pick-delete]")
-  await page.locator("[data-event-panel] [data-event-subtab=picks]").hover()
+  await picksSection(page).locator("[data-review-toggle]").hover()
   await expect(remove).toBeHidden()
   await row(page, YULB_P).hover()
   await expect(remove).toBeVisible()
@@ -512,7 +512,7 @@ test("an empty table says how to pick", async ({ page }) => {
   await expect(summary(page)).toHaveText("0 筆 · 0 站")
 })
 
-test("thirty picks scroll inside the table and the header, sub-tabs and auto-pick stay on screen", async ({
+test("thirty picks scroll inside the table and the bar, the next section header and auto-pick stay on screen", async ({
   page,
 }) => {
   await openManual(page)
@@ -534,11 +534,11 @@ test("thirty picks scroll inside the table and the header, sub-tabs and auto-pic
   ).toBe(true)
   await expect(rows.first()).toBeInViewport()
   await expect(rows.last()).not.toBeInViewport()
-  // The table scrolls by itself: the header, the sub-tabs (定位 and 規模 are
-  // on 概覽) and the toolbar's auto-pick stay where they are.
+  // The table scrolls by itself: its bar, the next section's header (3 定位)
+  // and the toolbar's auto-pick stay where they are.
   for (const target of [
     picksBar(page).locator("[data-action=undo]"),
-    page.locator("[data-event-panel] [data-event-subtab=overview]"),
+    page.locator("[data-review-section=locate] [data-review-toggle]"),
     page.locator("[data-wave-toolbar] [data-action=autopick]"),
   ]) {
     await expect(target).toBeInViewport()

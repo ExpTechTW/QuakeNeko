@@ -38,12 +38,13 @@ import {
 } from "./helpers-prefs.ts"
 
 /**
- * The manual window's 事件 tab (src/panes/EventPane.tsx), the confirm-discard
- * modal, and the engine contract as the page sees it: header chip, ⋯ menu
- * (new, save, export, open saved), the message banner above the sub-tabs
- * (概覽 · 挑選 · 到時 · 清單), the origin card with its reference line and
- * stale banners, the locate settings, running jobs, and the event load that
- * replaces the wave rows.
+ * The manual window's review inspector (src/panes/EventPane.tsx), the
+ * confirm-discard modal, and the engine contract as the page sees it: header
+ * chip, ⋯ menu (new, save, export, open saved), the message banner above the
+ * numbered sections (1 摘要 · 2 挑選 · 3 定位 · 4 規模, then the event lists),
+ * the origin card with its reference line and stale banners, the locate
+ * settings, running jobs, and the event load that replaces the wave rows.
+ * e2e/inspector.spec.ts covers the sections' order, columns and folds.
  *
  * Picks are edited, events listed and locating runs by itself in the manual
  * window only (79ac7c9, 1853d34); the live window has no tabs: its 事件
@@ -133,8 +134,8 @@ async function open(page: Page, options: OpenOptions = {}) {
  * The manual window (`?mode=manual`), where events are edited. It shows no
  * rows until a file is loaded: this loads one over the live frame's window
  * with the eight BHZ channels, so the wave pane has rows and the toolbar
- * offers 自動挑選, then unfolds the right column (folded until there is data)
- * on its 事件 tab.
+ * offers 自動挑選, then unfolds the right column (folded until the user
+ * opens it), the review inspector.
  */
 async function openManual(page: Page, options: OpenOptions = {}) {
   await openApp(page, {
@@ -164,37 +165,56 @@ async function openManual(page: Page, options: OpenOptions = {}) {
     await column.locator("[data-event-toggle]").click()
   }
   await expect(column).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
+  await expect(inspector(page)).toBeVisible()
 }
 
 function panel(page: Page): Locator {
   return page.locator("[data-event-panel]")
 }
 
-/** A tab of the right column: 定位 or 事件. */
-function rightTab(page: Page, id: "locate" | "event"): Locator {
-  return page.locator(`[data-event-panel] [data-right-tab=${id}]`)
+/** The review inspector: the manual window's right column, no tabs. */
+function inspector(page: Page): Locator {
+  return panel(page).locator("[data-review-inspector]")
 }
 
-/** Shows the manual window's 事件 tab. */
-async function showEventTab(page: Page) {
-  await rightTab(page, "event").click()
-  await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
-}
+type SectionId = "summary" | "picks" | "locate" | "magnitude"
 
-type SubTab = "overview" | "picks" | "arrivals" | "events"
+const SECTIONS: SectionId[] = ["summary", "picks", "locate", "magnitude"]
 
-function subTab(page: Page, id: SubTab): Locator {
-  return panel(page).locator(`[data-event-subtab=${id}]`)
+/** A numbered section of the inspector: 1 摘要, 2 挑選, 3 定位 or 4 規模. */
+function section(page: Page, id: SectionId): Locator {
+  return panel(page).locator(`[data-review-section=${id}]`)
 }
 
 /**
- * Picks a sub-tab of the 事件 tab. The panel picks 概覽 or 挑選 again when the
- * current event or its origin changes, so tests pick after pushing.
+ * Unfolds a section of the inspector. They start open and fold only on the
+ * user's click, so this clicks only when a test folded it.
  */
-async function showSubTab(page: Page, id: SubTab) {
-  await subTab(page, id).click()
-  await expect(subTab(page, id)).toHaveAttribute("aria-selected", "true")
+async function showSection(page: Page, id: SectionId) {
+  const part = section(page, id)
+  if ((await part.getAttribute("data-open")) !== "true") {
+    await part.locator("[data-review-toggle]").click()
+  }
+  await expect(part).toHaveAttribute("data-open", "true")
+}
+
+/** The inspector's event lists: 清單, 本次偵測, 目錄 and 已儲存 (folded at first). */
+function lists(page: Page): Locator {
+  return panel(page).locator("[data-review-events]")
+}
+
+/** Unfolds the event lists, which start folded under the sections. */
+async function showLists(page: Page) {
+  const part = lists(page)
+  if ((await part.getAttribute("data-open")) !== "true") {
+    await part.locator("[data-review-toggle]").click()
+  }
+  await expect(part).toHaveAttribute("data-open", "true")
+}
+
+/** 清單, the workspace's events: there with two events or unassociated picks. */
+function eventList(page: Page): Locator {
+  return panel(page).locator("[data-review-event-list]")
 }
 
 /** A row of the 挑選 table, by station (`NET.STA`) and phase. */
@@ -204,7 +224,7 @@ function pickRow(page: Page, station: string, phase: "P" | "S"): Locator {
   )
 }
 
-/** Opens a folded section of the manual window's 定位 tab (目錄 or 已儲存). */
+/** Opens a folded section of the inspector's event lists (目錄 or 已儲存). */
 async function unfold(page: Page, id: "catalog" | "saved"): Promise<Locator> {
   const part = panel(page).locator(`[data-section=${id}]`)
   await expect(part).toHaveAttribute("data-open", "false")
@@ -271,11 +291,13 @@ test("the header chip says 空白, 未儲存 ● or 已儲存 with the file name
   await openManual(page)
   const chip = panel(page).locator("[data-event-state]")
   // Before the engine's first event the panel still shows an empty event,
-  // on 挑選 with its getting-started hint.
+  // its 2 挑選 with the getting-started hint.
   await expect(chip).toHaveAttribute("data-event-state", "empty")
   await expect(chip).toHaveText("空白")
-  await expect(subTab(page, "picks")).toHaveAttribute("aria-selected", "true")
-  await expect(panel(page).locator("[data-picks-empty]")).toBeVisible()
+  await expect(section(page, "picks")).toHaveAttribute("data-open", "true")
+  await expect(
+    section(page, "picks").locator("[data-picks-empty]")
+  ).toBeVisible()
 
   await pushEvent(page, event())
   await expect(chip).toHaveText("空白")
@@ -331,9 +353,11 @@ test("⋯ 新事件 adds an empty event at once, and keeps an unsaved one in the
   await expect.poll(() => commandsOf(page, "new_event")).toHaveLength(1)
   await expect(page.locator("[data-modal=confirm]")).toHaveCount(0)
   await expect(panel(page).locator("[data-event-state]")).toHaveText("空白")
-  // The saved event stays in the workspace; the new one is current. The
-  // 清單 sub-tab lists them once there is more than one.
-  await showSubTab(page, "events")
+  // The saved event stays in the workspace; the new one is current. 清單,
+  // in the event lists under the sections, lists them once there is more
+  // than one.
+  await showLists(page)
+  await expect(eventList(page)).toBeVisible()
   const rows = panel(page).locator("[data-event-row]")
   await expect(rows).toHaveCount(2)
   await expect(rows.nth(0)).toHaveAttribute("data-current", "false")
@@ -341,13 +365,13 @@ test("⋯ 新事件 adds an empty event at once, and keeps an unsaved one in the
 
   // Unsaved edits do not stop it either: nothing is discarded, so no dialog.
   await pushEvent(page, DIRTY)
-  await expect(subTab(page, "events")).toHaveCount(0)
+  await expect(eventList(page)).toHaveCount(0)
   await expect(panel(page).locator("[data-event-state]")).toHaveText("未儲存")
   await (await menuItem(page, "new")).click()
   await expect.poll(() => commandsOf(page, "new_event")).toHaveLength(2)
   await expect(page.locator("[data-confirm]")).toHaveCount(0)
   await expect(panel(page).locator("[data-event-state]")).toHaveText("空白")
-  await showSubTab(page, "events")
+  await expect(eventList(page)).toBeVisible()
   await expect(rows).toHaveCount(2)
   await expect(rows.nth(0)).toHaveAttribute("data-dirty", "true")
   await expect(rows.nth(0)).toHaveAttribute("data-current", "false")
@@ -440,14 +464,13 @@ test("⋯ 開啟已儲存… shows the saved list; opening a file sends at once,
   )
   await pushEvent(page, DIRTY)
 
-  // The saved list is the right column's 定位 tab, section 已儲存 (folded
-  // until the user opens it).
+  // The saved list is in the inspector's event lists, section 已儲存 (folded
+  // until the user opens it). The lists start folded; the menu item unfolds
+  // them: the user asked for them.
+  await expect(lists(page)).toHaveAttribute("data-open", "false")
   await (await menuItem(page, "open-saved")).click()
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(rightTab(page, "locate")).toHaveAttribute(
-    "aria-selected",
-    "true"
-  )
+  await expect(lists(page)).toHaveAttribute("data-open", "true")
   await unfold(page, "saved")
   const row = page.locator(`[data-saved='${path}']`)
   await expect(row).toBeVisible()
@@ -462,8 +485,7 @@ test("⋯ 開啟已儲存… shows the saved list; opening a file sends at once,
   expect(await commandsOf(page, "save_event")).toHaveLength(0)
 
   // The dirty event stays in the workspace next to the opened one.
-  await showEventTab(page)
-  await showSubTab(page, "events")
+  await expect(eventList(page)).toBeVisible()
   const rows = panel(page).locator("[data-event-row]")
   await expect(rows).toHaveCount(2)
   await expect(rows.nth(0)).toHaveAttribute("data-dirty", "true")
@@ -483,8 +505,11 @@ test("⋯ 開啟已儲存… shows the saved list; opening a file sends at once,
     t0: LIVE_T0 - 10,
     t1: LIVE_T1 + 10,
   })
-  await rightTab(page, "locate").click()
-  await unfold(page, "saved")
+  // The lists stayed as they were, 已儲存 open: the opened file is current.
+  await expect(panel(page).locator("[data-section=saved]")).toHaveAttribute(
+    "data-open",
+    "true"
+  )
   await expect(row).toHaveAttribute("data-current", "true")
 })
 
@@ -570,7 +595,7 @@ test("the live summary card survives a loaded catalogue earthquake turning into 
   expect(errors).toEqual([])
 })
 
-test("the manual window unfolds the 事件 tab for a new event and shows each new location on the map once", async ({
+test("the manual window's picks leave the folded column and sections alone, and each new location moves the map's camera once, never the left tab", async ({
   page,
 }) => {
   await openManual(page)
@@ -587,47 +612,111 @@ test("the manual window unfolds the 事件 tab for a new event and shows each ne
   // A quiet moment, for steps that must change nothing.
   const settle = () => page.waitForTimeout(400)
 
-  // Folded on 定位: the event's first pick unfolds the column on 事件.
-  await rightTab(page, "locate").click()
+  // The user folds 2 挑選, then the column: the event's first pick unfolds
+  // neither (it used to unfold the column on 事件).
+  await section(page, "picks").locator("[data-review-toggle]").click()
+  await expect(section(page, "picks")).toHaveAttribute("data-open", "false")
   await fold()
   await pushEvent(page, event({ picks: PICKS.slice(0, 1) }))
-  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
+  await settle()
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
   // More picks leave the column as the user set it.
-  await fold()
   await pushEvent(page, event({ picks: PICKS }))
   await settle()
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
-  // Empty, then picks again: unfolds again.
+  // Empty, then picks again: still folded.
   await pushEvent(page, event())
   await settle()
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
   await pushEvent(page, event({ picks: PICKS }))
+  await settle()
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
+  // Unfolded by the user, the column shows 2 挑選 as the user left it.
+  await page.locator("[data-event-panel] [data-event-toggle]").click()
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
-  await expect(rightTab(page, "event")).toHaveAttribute("aria-selected", "true")
+  await expect(section(page, "picks")).toHaveAttribute("data-open", "false")
+  await expect(section(page, "summary")).toHaveAttribute("data-open", "true")
 
-  // A finished location switches the left column to the map, once.
+  // A finished location points the map's camera at it and leaves the left
+  // column as the user left it: 地圖 shows the location when opened.
+  const showMap = async () => {
+    await leftTab("map").click()
+    await expect(leftTab("map")).toHaveAttribute("aria-selected", "true")
+    await expect(
+      page.locator("[data-panel=map] [data-map] canvas")
+    ).toBeVisible()
+  }
+  const onChannels = async () => {
+    await expect(leftTab("channels")).toHaveAttribute("aria-selected", "true")
+    await expect(page.locator("[data-left-panel]")).toHaveAttribute(
+      "data-panel-collapsed",
+      "false"
+    )
+  }
+  const moveCamera = (lat: number, lon: number) =>
+    page.evaluate(
+      ([lat, lon]) => window.__QN_MAP?.jumpTo({ center: [lon, lat] }),
+      [lat, lon]
+    )
+  // Within 0.02° of the point, once the camera has stopped.
+  const expectCentre = (lat: number, lon: number) =>
+    expect
+      .poll(() =>
+        page.evaluate(
+          ([lat, lon]) => {
+            const map = window.__QN_MAP
+            if (!map || map.isMoving()) {
+              return false
+            }
+            const at = map.getCenter()
+            return (
+              Math.abs(at.lat - lat) < 0.02 && Math.abs(at.lng - lon) < 0.02
+            )
+          },
+          [lat, lon]
+        )
+      )
+      .toBe(true)
   await showChannels()
   const located = { picks: PICKS, prerequisites: READY, origin: origin() }
   await pushEvent(page, event(located))
-  await expect(leftTab("map")).toHaveAttribute("aria-selected", "true")
+  await expect(
+    section(page, "summary").locator("[data-origin-hero]")
+  ).toBeVisible()
+  await settle()
+  await onChannels()
+  await showMap()
+  await expectCentre(23.952, 121.604)
+  // The user moves the map; the location's magnitudes leave the camera and
+  // the tab alone.
+  await moveCamera(22.5, 120.5)
   await showChannels()
   await pushEvent(page, event({ ...located, magnitudes: MAGNITUDES }))
   await settle()
-  await expect(leftTab("channels")).toHaveAttribute("aria-selected", "true")
-  // A location still running waits; its result moves the map.
+  await onChannels()
+  await showMap()
+  await expectCentre(22.5, 120.5)
+  // A location still running waits; its result moves the camera, not the tab.
+  await showChannels()
   const moved = { ...located, origin: origin({ lat: 24.1 }) }
   await pushEvent(page, event({ ...moved, pending: "locating" }))
   await settle()
-  await expect(leftTab("channels")).toHaveAttribute("aria-selected", "true")
+  await onChannels()
   await pushEvent(page, event(moved))
-  await expect(leftTab("map")).toHaveAttribute("aria-selected", "true")
-  // Losing the origin forgets it: the same location shows again.
+  await settle()
+  await onChannels()
+  await showMap()
+  await expectCentre(24.1, 121.604)
+  // Losing the origin forgets it: the same location points the camera again.
+  await moveCamera(22.5, 120.5)
   await showChannels()
   await pushEvent(page, event({ picks: PICKS }))
   await settle()
   await pushEvent(page, event(moved))
-  await expect(leftTab("map")).toHaveAttribute("aria-selected", "true")
+  await settle()
+  await onChannels()
+  await showMap()
+  await expectCentre(24.1, 121.604)
 })
 
 test("at most one action is solid accent: 自動挑選 in the toolbar while there are no picks", async ({
@@ -698,8 +787,8 @@ test("locating follows the model and station terms, shows terms for models that 
   await expect
     .poll(() => lastLocate(page))
     .toEqual({ type: "locate", model: "taiwan_h14_1d", station_terms: true })
-  // The settings are on 概覽.
-  await showSubTab(page, "overview")
+  // The settings are in 3 定位.
+  await showSection(page, "locate")
   const model = page.locator("[data-choice=model]")
   const terms = page.locator("[data-station-terms]")
   const tables = page.locator("[data-tables]")
@@ -784,7 +873,7 @@ test("the manual window remembers the velocity model and station terms", async (
   })
   await openManual(page)
   await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
-  await showSubTab(page, "overview")
+  await showSection(page, "locate")
   const model = page.locator("[data-choice=model]")
   const terms = page.locator("[data-station-terms]")
   await expect(model).toHaveAttribute("data-value", "taiwan_h14_1d")
@@ -814,7 +903,7 @@ test("the manual window remembers the velocity model and station terms", async (
   await openManual(page)
   await storeSettings(page, { type: "set", section: "locate", patch: saved })
   await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
-  await showSubTab(page, "overview")
+  await showSection(page, "locate")
   await expect(model).toHaveAttribute("data-value", "tw_ps_h14")
   await expect(terms).toBeChecked()
   await expect
@@ -833,11 +922,10 @@ test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes a
     magnitudes: MAGNITUDES,
   })
   await pushEvent(page, located)
-  // A located event opens on 概覽: the origin card, magnitudes and details.
-  await expect(subTab(page, "overview")).toHaveAttribute(
-    "aria-selected",
-    "true"
-  )
+  // A located event: every section shows, as before; nothing switched.
+  for (const id of SECTIONS) {
+    await expect(section(page, id)).toHaveAttribute("data-open", "true")
+  }
   await expect(page.locator(BANNERS)).toHaveCount(0)
   await expect(page.locator("[data-origin]")).toHaveAttribute(
     "data-stale",
@@ -850,8 +938,12 @@ test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes a
     origin_stale: true,
     magnitudes_stale: true,
   })
-  const banner = page.locator("[data-origin-hero] [data-stale=origin]")
+  // The banner sits in 3 定位, beside 重新定位, not on the origin card.
+  const banner = section(page, "locate").locator("[data-stale=origin]")
   await expect(banner).toContainText("挑選已變更，結果可能過時")
+  await expect(
+    page.locator("[data-origin-hero] [data-stale=origin]")
+  ).toHaveCount(0)
   await expect(banner).toContainText("將自動重新定位…")
   await expect(page.locator("[data-origin]")).toHaveAttribute(
     "data-stale",
@@ -885,7 +977,6 @@ test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes a
     page,
     event({ picks: PICKS, origin_stale: true, magnitudes_stale: true })
   )
-  await showSubTab(page, "overview")
   await expect(page.locator(BANNERS)).toHaveCount(0)
 })
 
@@ -1055,7 +1146,7 @@ test("a running job spins its action, locks edits, and leaves 新事件 enabled"
   await expect(autopick).toHaveAttribute("data-running", "")
   await expect(autopick).toBeDisabled()
   await expect(status).toHaveCount(0)
-  await showSubTab(page, "picks")
+  await showSection(page, "picks")
   const row = pickRow(page, "TW.NACB", "P")
   await expect(row.locator("[data-polarity]")).toBeDisabled()
   await expect(row.locator("[data-weight]")).toBeDisabled()
@@ -1063,11 +1154,14 @@ test("a running job spins its action, locks edits, and leaves 新事件 enabled"
   await expect(page.locator("[data-action=undo]")).toBeDisabled()
   await expect(page.locator("[data-action=redo]")).toBeDisabled()
   await expect(page.locator("[data-choice=method]")).toBeDisabled()
-  await showSubTab(page, "overview")
+  await showSection(page, "locate")
   await expect(page.locator("[data-choice=model]")).toBeDisabled()
   await expect(page.locator("[data-station-terms]")).toBeDisabled()
+  await expect(page.locator("[data-action=relocate]")).toBeDisabled()
+  await showSection(page, "magnitude")
+  await expect(page.locator("[data-action=compute-magnitudes]")).toBeDisabled()
   // A new event cancels the job (the engine's rule): it stays enabled.
-  await showSubTab(page, "events")
+  await showLists(page)
   await expect(page.locator("[data-action=new-event]")).toBeEnabled()
   await expect(page.locator("[data-action=new-event]")).toHaveAttribute(
     "title",
@@ -1100,7 +1194,7 @@ test("a running job spins its action, locks edits, and leaves 新事件 enabled"
   await expect(status).toHaveCount(0)
   await expect(page.locator("[data-auto-locating]")).toHaveCount(0)
   await expect(autopick).toBeEnabled()
-  await showSubTab(page, "picks")
+  await showSection(page, "picks")
   await expect(row.locator("[data-polarity]")).toBeEnabled()
   await expect(page.locator("[data-action=undo]")).toBeEnabled()
 })
@@ -1240,16 +1334,19 @@ for (const item of SIZES) {
         },
       })
     )
-    // 概覽: the origin card with both banners, magnitudes and details. The
-    // magnitude table lists the scales it could not compute too.
+    // Every section at once: the origin card, both banners (3 定位 and
+    // 4 規模), magnitudes and details. The magnitude table lists the scales
+    // it could not compute too.
     await expect(page.locator(BANNERS)).toHaveCount(2)
     await expect(
       page.locator("[data-magnitudes] [data-magnitude]")
     ).toHaveCount(2)
     await page.screenshot({ path: `${shots}/${item.width}-${item.theme}.png` })
     await assertLayout(page)
-    // 到時: the arrivals table under the same card.
-    await showSubTab(page, "arrivals")
+    // 到時: the arrivals table in 3 定位, scrolled into view.
+    await section(page, "locate")
+      .locator("[data-arrivals]")
+      .scrollIntoViewIfNeeded()
     await expect(page.locator("[data-arrivals] tbody tr")).toHaveCount(3)
     await page.screenshot({
       path: `${shots}/${item.width}-${item.theme}-arrivals.png`,

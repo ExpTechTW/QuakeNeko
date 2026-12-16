@@ -113,17 +113,21 @@ function located(dirty: boolean): Partial<EventView> {
   })
 }
 
-/** Opens the manual window's right column tab: 定位 (`locate`) or 事件 (`event`). */
-async function rightTab(page: Page, tab: "locate" | "event") {
-  const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
+/**
+ * Unfolds the review inspector's event lists (本次偵測, 目錄, 已儲存, and
+ * 清單 with two events or unassociated picks); they stay as the user left
+ * them.
+ */
+async function showLists(page: Page) {
+  const lists = page.locator("[data-event-panel] [data-review-events]")
+  await expect(lists).toBeVisible()
+  if ((await lists.getAttribute("data-open")) !== "true") {
+    await lists.locator("[data-review-toggle]").click()
   }
-  await expect(button).toHaveAttribute("aria-selected", "true")
+  await expect(lists).toHaveAttribute("data-open", "true")
 }
 
-/** Unfolds the manual 定位 tab's 目錄 or 已儲存 section (each starts folded). */
+/** Unfolds the event lists' 目錄 or 已儲存 section (each starts folded). */
 async function openSection(page: Page, name: "catalog" | "saved") {
   const section = page.locator(`[data-section=${name}]`)
   await expect(section).toBeVisible()
@@ -133,23 +137,20 @@ async function openSection(page: Page, name: "catalog" | "saved") {
   await expect(section).toHaveAttribute("data-open", "true")
 }
 
-/** Opens a sub-tab of the manual 事件 tab: 挑選 (`picks`) or 清單 (`events`). */
-async function subTab(page: Page, tab: "picks" | "events") {
-  await rightTab(page, "event")
-  const button = page.locator(`[data-event-panel] [data-event-subtab=${tab}]`)
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
-  }
-  await expect(button).toHaveAttribute("aria-selected", "true")
+/** 清單, the workspace's events, in the inspector's event lists. */
+async function showEventList(page: Page) {
+  await showLists(page)
+  await expect(
+    page.locator("[data-event-panel] [data-review-event-list]")
+  ).toBeVisible()
 }
 
-/** The manual window's 定位 tab with the given sections unfolded. */
+/** The inspector's event lists with the given sections unfolded. */
 async function openLocate(
   page: Page,
   sections: ("catalog" | "saved")[] = ["catalog", "saved"]
 ) {
-  await rightTab(page, "locate")
+  await showLists(page)
   for (const name of sections) {
     await openSection(page, name)
   }
@@ -337,7 +338,7 @@ test("in the manual window a catalogue row opens the history station picker and 
     current_id: "e2",
     events: [{ ...emptyEventItem("e1", 1), dirty: true, n_picks: 2 }],
   })
-  await subTab(page, "events")
+  await showEventList(page)
   const list = page.locator(
     "[data-event-panel] [data-event-list] [data-event-row]"
   )
@@ -355,7 +356,7 @@ test("in the manual window a catalogue row opens the history station picker and 
   await page.keyboard.press("Escape")
   await expect(page.locator("[data-history-stations-popover]")).toBeHidden()
 
-  await subTab(page, "events")
+  await showEventList(page)
   await expect(list).toHaveCount(2)
   await expect(list.nth(0)).toHaveAttribute("data-dirty", "true")
   await expect(list.nth(1)).toHaveAttribute("data-current", "true")

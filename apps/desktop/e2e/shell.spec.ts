@@ -70,29 +70,28 @@ async function showLeftTab(page: Page, tab: "channels" | "map") {
   await expect(leftTab(page, tab)).toHaveAttribute("aria-selected", "true")
 }
 
-/** Shows the manual window's right column tab: 定位 or 事件. */
-async function rightTab(page: Page, tab: "locate" | "event") {
-  const button = page.locator(`[data-event-panel] [data-right-tab=${tab}]`)
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
-  }
-  await expect(button).toHaveAttribute("aria-selected", "true")
+/**
+ * 清單 (the event list) in the review inspector's event lists, unfolded. It
+ * shows in the manual window once there are two events or unassociated
+ * picks; the lists stay as the user left them.
+ */
+async function showEventList(page: Page) {
+  const lists = await unfoldLists(page)
+  await expect(lists.locator("[data-review-event-list]")).toBeVisible()
 }
 
 /**
- * The 事件 tab's 清單 (event list) sub-tab. It shows in the manual window
- * once there are two events or unassociated picks, and resets when the
- * current event changes, so it is re-opened after each such change.
+ * Unfolds the review inspector's event lists. Their 已儲存 section asks for
+ * the saved events once when it first shows.
  */
-async function showEventList(page: Page) {
-  await rightTab(page, "event")
-  const button = page.locator("[data-event-panel] [data-event-subtab=events]")
-  await expect(button).toBeVisible()
-  if ((await button.getAttribute("aria-selected")) !== "true") {
-    await button.click()
+async function unfoldLists(page: Page) {
+  const lists = page.locator("[data-event-panel] [data-review-events]")
+  await expect(lists).toBeVisible()
+  if ((await lists.getAttribute("data-open")) !== "true") {
+    await lists.locator("[data-review-toggle]").click()
   }
-  await expect(button).toHaveAttribute("aria-selected", "true")
+  await expect(lists).toHaveAttribute("data-open", "true")
+  return lists
 }
 
 /** 03:43 on 2026-11-10 in Taipei, five minutes before the live frame's now. */
@@ -935,6 +934,10 @@ test("⌘N adds a new event at once, also when the current one is dirty", async 
   page,
 }) => {
   await openManual(page)
+  // Counted from here: unfolding the event lists asks for the saved events
+  // once (their 已儲存 section).
+  await unfoldLists(page)
+  await expect.poll(() => sentSince(page, 0)).toContain("list_saved_events")
   const start = (await commands(page)).length
   const list = page.locator("[data-event-panel] [data-event-row]")
   await pushEvent(page, {
@@ -975,7 +978,6 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
 }) => {
   // The event list (清單) and its row menus are the manual window's.
   await openManual(page)
-  const start = (await commands(page)).length
   const confirm = modal(page, "confirm")
   const list = page.locator("[data-event-panel] [data-event-row]")
   const t = AT
@@ -1011,6 +1013,9 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
   await showEventList(page)
   await expect(list).toHaveCount(3)
   await expect(list.nth(1)).toHaveAttribute("data-dirty", "true")
+  // Counted from here: unfolding the event lists asks for the saved events
+  // once (their 已儲存 section).
+  const start = (await commands(page)).length
 
   // A clean event goes at once.
   await removeVia("e3", "remove-all")
@@ -1132,10 +1137,10 @@ test("清空工作區 asks first when any event is dirty, and clears at once oth
   await confirm.locator("[data-confirm=discard]").click()
   await expect(confirm).toHaveCount(0)
   await expect.poll(clears).toHaveLength(1)
-  // One empty event is left, so the 清單 sub-tab goes.
+  // One empty event is left, so 清單 goes.
   await expect(page.locator("[data-event-state=empty]")).toHaveText("空白")
   await expect(
-    page.locator("[data-event-panel] [data-event-subtab=events]")
+    page.locator("[data-event-panel] [data-review-event-list]")
   ).toHaveCount(0)
   await expect(list).toHaveCount(0)
   expect(await sentSince(page, start)).not.toContain("save_event")

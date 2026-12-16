@@ -35,9 +35,10 @@ describes the app as it is at `76acd55`; each redesign phase updates it.
 5. **Nothing reorganises itself.** Sections, panes and selections change only when the
    user changes them. No auto-collapsing steps, no view switching after an action.
    Starting or stopping the monitor leaves the panels alone (the layout patch went in
-   redesign phase 5). Known breaks today, removed by redesign phases 5 and 7: the 事件 pane
-   picks its own sub-tab; a manual window switches to 檔案 once files load, and unfolds 事件
-   when the event gets its first pick.
+   redesign phase 5). A file load leaves the manual source alone (phase 5); the review
+   inspector has no sub-tab to pick, a first pick no longer unfolds the right column, and
+   a finished location in a manual window only points the map's camera at it: the left
+   tab and its fold stay, and 地圖 shows the location when the user opens it (phase 7c).
 6. **Dense and quiet.** 12 px text, monospaced numbers, 1 px lines, no shadows except
    modals and menus, colour carries meaning only.
 7. **State is always visible, and only true state.** A long task shows its stage and
@@ -446,30 +447,41 @@ bottom:
   and `▸ 詳情`, which unfolds the event pane's read-only cards: 概覽 (state chip, origin card,
   magnitudes, focal mechanism, waveform fit, location details), 挑選 and 到時.
 
-### Right column, manual window: 定位 · 事件
+### Right column, manual window: the review inspector
 
-Tab bar (30 px): `定位`, `事件` (an accent dot while unsaved), `退出事件` when the event came
-from a source or replaced the rows (a new empty event), and the fold chevron.
+No tabs (`src/panes/EventPane.tsx`, docs/UI_REDESIGN.md 3.2). It starts folded; only the
+user unfolds or folds it.
 
-**定位** (`src/shell/EventsTab.tsx`):
-- *本次偵測*, the located events of the loaded data.
-- then two folded sections at the bottom: *目錄* (catalogue source, refresh, fetched-at,
+- **Header** (30 px): state chip (`空白`, `未儲存 ●`, `已儲存` with the file name), a `‹ #n ›`
+  switcher when the workspace has several events (its `#n/m` unfolds the event lists),
+  `退出事件` when the event came from a source or replaced the rows (a new empty event), `⋯`
+  (新事件, 儲存, 匯出 ▸ HYPO71 / QuakeML / JSON, 計算規模, 分享定位圖片…, 開啟已儲存…, which
+  unfolds the event lists, 移除事件（挑選改為未關聯）, 移除事件與挑選, 清空工作區) and the
+  fold chevron.
+- Under it `定位中…` while a location or magnitude job runs, or the locate prerequisite
+  before the first location; then the engine's last message.
+- **Four numbered sections**, always all there and in this order, each folding by its
+  header (a button in an `h3`, `aria-expanded`):
+  - *1 摘要*: the origin card (magnitude, quality, time, lat/lon, depth, RMS, GAP, P/S
+    counts and stations; map, copy, share; the catalogue reference), or `尚未定位`;
+  - *2 挑選 n*: the picks table (scrolls inside, at most half the window high) with undo,
+    redo and the auto-pick method, and `未關聯挑選 n 筆` under it;
+  - *3 定位*: the velocity model (station terms, 3-D tables), `重新定位`, the stale banner
+    `挑選已變更，結果可能過時` (with `將自動重新定位…` while the picks allow a location: a pick
+    edit still relocates by itself), the location details and the arrivals;
+  - *4 規模*: `計算規模`, the magnitude table, focal mechanism and waveform fit.
+- **Event lists** (`事件清單`, unnumbered, folding like a section, folded in a new manual
+  window): at the foot of the column with their own scrolling (at most 40% of the window
+  high), under the sections, which scroll together above. 清單 (the workspace's events, with
+  two events or unassociated picks), then `src/shell/EventsTab.tsx`: *本次偵測*,
+  the located events of the loaded data; *目錄* (catalogue source, refresh, fetched-at,
   failure with Retry; a click sets the 歷史 source's time) and *已儲存* (event folder path,
-  open folder, refresh; a click opens the event).
-
-**事件** (`src/panes/EventPane.tsx`):
-- Header: state chip (`空白`, `未儲存 ●`, `已儲存` with the file name), a `‹ #n ›` switcher when
-  the workspace has several events, and `⋯`: 新事件, 計算規模, 移除事件（挑選改為未關聯）,
-  移除事件與挑選, 清空工作區 (manual); 在手動模式重新分析 (the live summary card's ⋯); 儲存,
-  匯出 ▸ HYPO71 / QuakeML / JSON, 分享定位圖片…, 開啟已儲存… (both).
-- The origin card once located (magnitude, quality, time, lat/lon, depth, RMS, phases; map,
-  copy, share). After a pick edit in the manual window it shows `挑選已變更，結果可能過時` with
-  `將自動重新定位…`, and `定位中…` while the relocation runs; before the first location, the
-  locate prerequisite.
-- The engine's last message, then sub-tabs 概覽 · 挑選 n · 到時 n · 清單 (清單 only in a manual
-  window with more than one event or unassociated picks). The pane picks the sub-tab itself:
-  概覽 once located, 挑選 before. 概覽 holds the magnitude table, focal mechanism, waveform fit
-  and location details.
+  open folder, refresh; a click opens the event), both folded until opened.
+- **Columns** (`src/panes/reviewLayout.ts`): from a 1680 px window on, two columns, 1 摘要 +
+  4 規模 beside 2 挑選 + 3 定位, and the column at least 600 px wide (the stored
+  `rightWidthPx` is kept for one column); below, one column.
+- **Folds**: the workspace's `eventPanel.open` (`summary`, `picks`, `locate`, `magnitude`,
+  and `events` for the lists), per window; no pick, location or job changes them.
 
 ### Status bar
 
@@ -594,17 +606,17 @@ earliest new event becomes current.
     method and probability.
   - The toolbar 挑選 ▸ 顯示 switches between 目前事件 and 全部 (default 全部, persisted).
   - Theoretical arrivals are drawn for the current event only.
-- *Event panel*. An event list (today the 清單 sub-tab of 事件 and the `‹ #n ›` switcher in
-  its header, see *Layout*):
+- *Event panel*. An event list (清單 in the review inspector's event lists and the `‹ #n ›`
+  switcher in its header, see *Layout*):
   - rows `#n`, origin time, ML, depth, quality, picks/stations, and chips (`未定位`,
     `過期`, `未儲存 ●`, `目錄`, `自動`). The current event's row carries the accent bar;
   - clicking a row sends `select_event`;
   - row menu: 移除事件（挑選改為未關聯）, 移除事件與挑選;
   - header: `+` (`new_event`) and `⋯` ▸ 清空工作區;
-  - the last line, `未關聯挑選 18 筆`, unfolds a table (station, phase, time, method,
+  - under 2 挑選, `未關聯挑選 18 筆` unfolds a table (station, phase, time, method,
     probability, and `加入目前事件` per row).
 
-  The 挑選 sub-tab lists the current event's picks.
+  2 挑選 lists the current event's picks.
 - *Map*: every workspace event, the current one in accent and the others muted, plus the
   auto-monitor layer.
 
@@ -768,7 +780,8 @@ its keys. The *window* column says where a key acts; elsewhere it does nothing.
 **Focus.** Tab reaches every top-bar control in order, WebKit included (a plain `<button>`
 there needs `tabIndex={0}`; the shared `Button` and base-ui triggers already have it). Tab
 strips are `Tabs` (`src/components/ui/tabs.tsx`: `tablist`, `tab`, `tabpanel`): the side
-panels' bars, the Settings nav, 歷史 │ 檔案 and the event pane's sub-tabs; the arrow keys
+panels' bars, the Settings nav and 歷史 │ 檔案 (the review inspector's sections fold by
+their header buttons instead); the arrow keys
 select the next tab (`↑` `↓` in the vertical Settings nav) and show its panel. Single-choice
 button groups are `Segmented` (`src/components/ui/segmented.tsx`: toggle buttons with
 `aria-pressed`, one Tab stop): the arrow keys move focus, `Space` or `Enter` presses. Both
@@ -880,8 +893,8 @@ Every empty area says why and what to do, in one muted centred line:
 - helicorder without channel: `選一個頻道。`
 - manual window with nothing loaded: `手動分析模式` and a hint to query history or import
   files (or, while fetching, the history progress).
-- event panel without picks: a hint in the 挑選 sub-tab (manual window), the 自動監測模式
-  guide (live window).
+- event panel without picks: a hint in 2 挑選 (manual window), the 自動監測模式 guide
+  (live window).
 Failures use `--danger` with the engine's message and the Retry or Refresh control next
 to them. Coverage captions (`載入中`, `無資料`, `失敗`) that do not fit their gap are
 shown in the row label's second line instead of being dropped.

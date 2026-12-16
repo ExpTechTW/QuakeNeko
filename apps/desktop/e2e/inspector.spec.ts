@@ -1,0 +1,484 @@
+import { mkdirSync } from "node:fs"
+
+import { expect, test, type Locator, type Page } from "@playwright/test"
+
+import {
+  commandsOf,
+  event,
+  eventItem,
+  LIVE_T0,
+  LIVE_T1,
+  notice,
+  openApp,
+  origin,
+  pick,
+  pushEvent,
+  READY,
+  shotsDir,
+  SPOTS,
+  type OpenOptions,
+} from "./helpers-event.ts"
+import { assertShellLayout } from "./helpers-shell.ts"
+
+/**
+ * The review inspector (src/panes/EventPane.tsx, docs/UI_REDESIGN.md 3.2):
+ * the manual window's right column, four numbered sections in a fixed order
+ * (1 摘要, 2 挑選, 3 定位, 4 規模) and the event lists under them, with no
+ * tabs; two columns from a 1680 px window on (src/panes/reviewLayout.ts).
+ * The folds are the user's (`eventPanel.open`): no pick, location or job
+ * result changes them, and neither unfolds the column.
+ */
+
+const shots = shotsDir("shots-inspector")
+
+const SECTIONS = ["summary", "picks", "locate", "magnitude"] as const
+type SectionId = (typeof SECTIONS)[number]
+
+const PICKS = [
+  pick("TW.NACB..BHZ", "P", LIVE_T0 + 12.345, { polarity: "up" }),
+  pick("TW.NACB..BHN", "S", LIVE_T0 + 19.5, { weight: 2, source: "phasenet" }),
+  pick("TW.YULB..BHZ", "P", LIVE_T0 + 14.2, { weight: 1 }),
+  pick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "sta_lta" }),
+]
+
+const MAGNITUDES = [
+  { mag_type: "ML", value: 4.52, uncertainty: 0.18, n_used: 7 },
+]
+
+const LOCATED = event({
+  picks: PICKS,
+  prerequisites: READY,
+  origin: origin(),
+  magnitudes: MAGNITUDES,
+})
+
+/** A quiet moment, for steps that must change nothing. */
+const settle = (page: Page) => page.waitForTimeout(400)
+
+/**
+ * The manual window with a file over the live frame's window (eight BHZ
+ * rows) and its right column unfolded: it starts folded, and only the user
+ * unfolds it.
+ */
+async function openManual(page: Page, options: OpenOptions = {}) {
+  await openApp(page, {
+    ...options,
+    query: ["mode=manual", options.query].filter(Boolean).join("&"),
+  })
+  await expect(page.locator("[data-manual-empty]")).toBeVisible()
+  const channels = SPOTS.slice(0, 8).map((item) => ({
+    net: item.net,
+    sta: item.sta,
+    loc: item.loc,
+    cha: "BHZ",
+  }))
+  await notice(page, {
+    type: "mseed_loaded",
+    mseed: {
+      files: ["e2e.mseed"],
+      channels,
+      t0: LIVE_T0,
+      t1: LIVE_T1,
+      traces: channels.length,
+    },
+  })
+  await expect(page.locator("[data-row='TW.NACB..BHZ']").first()).toBeVisible()
+  const column = panel(page)
+  await expect(column).toHaveAttribute("data-panel-collapsed", "true")
+  await column.locator("[data-event-toggle]").click()
+  await expect(column).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(inspector(page)).toBeVisible()
+}
+
+function panel(page: Page): Locator {
+  return page.locator("[data-event-panel]")
+}
+
+function inspector(page: Page): Locator {
+  return panel(page).locator("[data-review-inspector]")
+}
+
+function section(page: Page, id: SectionId): Locator {
+  return panel(page).locator(`[data-review-section=${id}]`)
+}
+
+/** Folds or unfolds a section by its header, as the user does. */
+async function toggle(page: Page, id: SectionId, open: boolean) {
+  await section(page, id).locator("[data-review-toggle]").click()
+  await expect(section(page, id)).toHaveAttribute(
+    "data-open",
+    open ? "true" : "false"
+  )
+}
+
+/** Each section's `data-open`, in document order. */
+async function folds(page: Page): Promise<Record<string, string | null>> {
+  return panel(page)
+    .locator("[data-review-section]")
+    .evaluateAll((nodes) =>
+      Object.fromEntries(
+        nodes.map((node) => [
+          node.getAttribute("data-review-section") ?? "",
+          node.getAttribute("data-open"),
+        ])
+      )
+    )
+}
+
+/** The sections' ids in document order. */
+async function order(page: Page): Promise<string[]> {
+  return panel(page)
+    .locator("[data-review-section]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-review-section") ?? "")
+    )
+}
+
+/** Each section's box on screen. */
+async function boxes(
+  page: Page
+): Promise<Record<SectionId, { x: number; y: number; width: number }>> {
+  const out: Partial<
+    Record<SectionId, { x: number; y: number; width: number }>
+  > = {}
+  for (const id of SECTIONS) {
+    const box = await section(page, id).boundingBox()
+    if (!box) {
+      throw new Error(`no box for ${id}`)
+    }
+    out[id] = { x: box.x, y: box.y, width: box.width }
+  }
+  return out as Record<SectionId, { x: number; y: number; width: number }>
+}
+
+test("the manual right column is the review inspector: four numbered sections in order, the event lists under them, no tabs", async ({
+  page,
+}) => {
+  await openManual(page)
+  const column = page.locator("[data-right-column]")
+  await expect(column.locator("[role=tablist]")).toHaveCount(0)
+  await expect(column.locator("[role=tab]")).toHaveCount(0)
+  await expect(column.locator("[data-right-tab]")).toHaveCount(0)
+  await expect(column.locator("[data-event-subtab]")).toHaveCount(0)
+
+  expect(await order(page)).toEqual([...SECTIONS])
+  await expect(
+    panel(page).locator("[data-review-section] [data-review-toggle]")
+  ).toHaveText(["1摘要", "2挑選0", "3定位", "4規模"])
+  expect(await folds(page)).toEqual({
+    summary: "true",
+    picks: "true",
+    locate: "true",
+    magnitude: "true",
+  })
+  // The event lists follow 4 規模, unnumbered, at the bottom of the column;
+  // they start folded.
+  const lists = panel(page).locator("[data-review-events]")
+  await expect(lists.locator("[data-review-toggle]")).toHaveText("事件清單")
+  await expect(lists).toHaveAttribute("data-open", "false")
+  expect(
+    await section(page, "magnitude").evaluate((node) => {
+      const after = document.querySelector("[data-review-events]")
+      return after !== null
+        ? Boolean(
+            node.compareDocumentPosition(after) &
+            Node.DOCUMENT_POSITION_FOLLOWING
+          )
+        : false
+    })
+  ).toBe(true)
+  await lists.locator("[data-review-toggle]").click()
+  await expect(lists).toHaveAttribute("data-open", "true")
+  await expect(lists.locator("[data-section=detected]")).toBeVisible()
+  // Below the sections' scrolling, at the column's foot.
+  const foot = await lists.boundingBox()
+  const whole = await column.boundingBox()
+  expect(
+    Math.abs(
+      (foot?.y ?? 0) +
+        (foot?.height ?? 0) -
+        ((whole?.y ?? 0) + (whole?.height ?? 0))
+    )
+  ).toBeLessThan(2)
+
+  // Before a location: what each section still needs.
+  await expect(section(page, "summary")).toContainText("尚未定位")
+  await expect(
+    section(page, "picks").locator("[data-picks-empty]")
+  ).toBeVisible()
+  await expect(
+    section(page, "locate").locator("[data-choice=model]")
+  ).toBeVisible()
+  const relocate = section(page, "locate").locator("[data-action=relocate]")
+  await expect(relocate).toHaveText("重新定位")
+  await expect(relocate).toBeDisabled()
+  const compute = section(page, "magnitude").locator(
+    "[data-action=compute-magnitudes]"
+  )
+  await expect(compute).toHaveText("計算規模")
+  await expect(compute).toBeDisabled()
+  await expect(compute).toHaveAttribute("title", "請先定位")
+
+  // Located: 1 摘要 has the magnitude, quality, depth, RMS, GAP and P/S
+  // counts; 2 挑選 the table; 3 定位 the details; 4 規模 the magnitudes.
+  await pushEvent(page, LOCATED)
+  const summary = section(page, "summary").locator("[data-origin-hero]")
+  await expect(summary).toContainText("ML4.5")
+  await expect(summary).toContainText("B (AB)")
+  await expect(summary).toContainText("14.6 km")
+  await expect(summary).toContainText("0.140 s")
+  await expect(summary).toContainText("GAP 142°")
+  await expect(summary).toContainText("7P / 5S")
+  await expect(
+    section(page, "picks").locator("[data-review-toggle]")
+  ).toHaveText("2挑選4")
+  await expect(section(page, "picks").locator("[data-pick-row]")).toHaveCount(4)
+  await expect(
+    section(page, "picks").locator("[data-action=undo]")
+  ).toBeVisible()
+  await expect(section(page, "locate").locator("[data-origin]")).toBeVisible()
+  await expect(
+    section(page, "magnitude").locator("[data-magnitudes] [data-magnitude]")
+  ).toHaveCount(1)
+  expect(await folds(page)).toEqual({
+    summary: "true",
+    picks: "true",
+    locate: "true",
+    magnitude: "true",
+  })
+
+  // 重新定位 and 計算規模 send their commands.
+  const before = (await commandsOf(page, "locate")).length
+  await expect(relocate).toBeEnabled()
+  await relocate.click()
+  await expect
+    .poll(async () => (await commandsOf(page, "locate")).length)
+    .toBe(before + 1)
+  expect((await commandsOf(page, "locate")).at(-1)).toEqual({
+    type: "locate",
+    model: "taiwan_h14_1d",
+    station_terms: true,
+  })
+  await expect(compute).toBeEnabled()
+  await compute.click()
+  await expect
+    .poll(() => commandsOf(page, "compute_magnitudes"))
+    .toEqual([{ type: "compute_magnitudes" }])
+})
+
+test("two columns at 1680 px (1 摘要 + 4 規模 beside 2 挑選 + 3 定位), one at 1280, following the window", async ({
+  page,
+}) => {
+  await openManual(page, { size: { width: 1680, height: 1050 } })
+  await pushEvent(page, LOCATED)
+  await expect(inspector(page)).toHaveAttribute("data-columns", "2")
+  let box = await boxes(page)
+  // Left column: 1 摘要 over 4 規模; right column: 2 挑選 over 3 定位.
+  expect(box.summary.x).toBe(box.magnitude.x)
+  expect(box.picks.x).toBe(box.locate.x)
+  expect(box.summary.x).toBeLessThan(box.picks.x)
+  expect(box.summary.y).toBeLessThan(box.magnitude.y)
+  expect(box.picks.y).toBeLessThan(box.locate.y)
+  expect(Math.abs(box.summary.y - box.picks.y)).toBeLessThan(1)
+  // Wide enough for both: at least 600 px, where the stored width is 340.
+  const width = async () =>
+    (await page.locator("[data-right-column]").boundingBox())?.width ?? 0
+  expect(await width()).toBeGreaterThanOrEqual(600)
+  expect(box.summary.width).toBeGreaterThan(250)
+  expect(box.picks.width).toBeGreaterThan(250)
+  await assertShellLayout(page)
+
+  // The window narrows: one column, the four in order, the stored width.
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect(inspector(page)).toHaveAttribute("data-columns", "1")
+  box = await boxes(page)
+  for (const id of SECTIONS) {
+    expect(box[id].x).toBe(box.summary.x)
+  }
+  expect(box.summary.y).toBeLessThan(box.picks.y)
+  expect(box.picks.y).toBeLessThan(box.locate.y)
+  expect(box.locate.y).toBeLessThan(box.magnitude.y)
+  expect(await width()).toBe(340)
+  expect(await order(page)).toEqual([...SECTIONS])
+  await assertShellLayout(page)
+
+  // And back.
+  await page.setViewportSize({ width: 1680, height: 1050 })
+  await expect(inspector(page)).toHaveAttribute("data-columns", "2")
+})
+
+test("a first pick unfolds neither a folded section nor the folded column", async ({
+  page,
+}) => {
+  await openManual(page)
+  await toggle(page, "picks", false)
+  await toggle(page, "locate", false)
+  await pushEvent(page, event({ picks: PICKS.slice(0, 1) }))
+  await settle(page)
+  expect(await folds(page)).toEqual({
+    summary: "true",
+    picks: "false",
+    locate: "false",
+    magnitude: "true",
+  })
+
+  // The column too: folded by the user, it stays folded through new picks.
+  await panel(page).locator("[data-event-toggle]").click()
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
+  await pushEvent(page, event())
+  await pushEvent(page, event({ picks: PICKS.slice(0, 1) }))
+  await pushEvent(page, event({ picks: PICKS }))
+  await settle(page)
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
+
+  // Unfolded again, the sections are as the user left them.
+  await panel(page).locator("[data-event-toggle]").click()
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
+  expect(await folds(page)).toEqual({
+    summary: "true",
+    picks: "false",
+    locate: "false",
+    magnitude: "true",
+  })
+  await toggle(page, "picks", true)
+  await expect(section(page, "picks").locator("[data-pick-row]")).toHaveCount(4)
+})
+
+test("finishing a location switches nothing in the inspector or the left column", async ({
+  page,
+}) => {
+  await openManual(page)
+  await toggle(page, "magnitude", false)
+  await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
+  await pushEvent(
+    page,
+    event({ picks: PICKS, prerequisites: READY, pending: "locating" })
+  )
+  await expect(panel(page).locator("[data-auto-locate-status]")).toBeVisible()
+  const shape = async () => ({
+    folds: await folds(page),
+    order: await order(page),
+    columns: await inspector(page).getAttribute("data-columns"),
+    collapsed: await panel(page).getAttribute("data-panel-collapsed"),
+    tabs: await panel(page).locator("[role=tab]").count(),
+    // The left column stays open on 資料, the review desk's first tab: no
+    // switch to 地圖.
+    left: await page
+      .locator("[data-left-panel]")
+      .getAttribute("data-panel-collapsed"),
+    leftTab: await page
+      .locator("[data-left-panel] [data-tab][aria-selected=true]")
+      .getAttribute("data-tab"),
+    maps: await page.locator("[data-map]").count(),
+  })
+  const expected = {
+    folds: {
+      summary: "true",
+      picks: "true",
+      locate: "true",
+      magnitude: "false",
+    },
+    order: [...SECTIONS],
+    columns: "1",
+    collapsed: "false",
+    tabs: 0,
+    left: "false",
+    leftTab: "data",
+    maps: 0,
+  }
+  expect(await shape()).toEqual(expected)
+
+  // The location lands, then its magnitudes: the content fills in, the
+  // sections stay where and as they were (no switch to an overview).
+  await pushEvent(page, event({ ...LOCATED, magnitudes: [] }))
+  await expect(
+    section(page, "summary").locator("[data-origin-hero]")
+  ).toBeVisible()
+  await expect(panel(page).locator("[data-auto-locate-status]")).toHaveCount(0)
+  await settle(page)
+  expect(await shape()).toEqual(expected)
+  await pushEvent(page, LOCATED)
+  await settle(page)
+  expect(await shape()).toEqual(expected)
+  await expect(section(page, "summary")).toContainText("ML4.5")
+})
+
+test("a pick edit after the location shows ⚠ 挑選已變更 in 3 定位, beside 重新定位", async ({
+  page,
+}) => {
+  await openManual(page)
+  await pushEvent(page, LOCATED)
+  const locate = section(page, "locate")
+  const banner = locate.locator("[data-stale=origin]")
+  await expect(
+    section(page, "summary").locator("[data-origin-hero]")
+  ).toHaveAttribute("data-stale", "false")
+  await expect(banner).toHaveCount(0)
+
+  // The user changes a pick's weight in 2 挑選.
+  const row = panel(page).locator(
+    "[data-pick-row][data-station='TW.NACB'][data-phase=P]"
+  )
+  await row.locator("[data-weight]").click()
+  await expect
+    .poll(async () => (await commandsOf(page, "set_weight")).length)
+    .toBe(1)
+  await expect(banner).toContainText("挑選已變更，結果可能過時")
+  // Only there: 1 摘要's origin card dims, without a banner of its own.
+  await expect(
+    section(page, "summary").locator("[data-stale=origin]")
+  ).toHaveCount(0)
+  await expect(
+    section(page, "summary").locator("[data-origin-hero]")
+  ).toHaveAttribute("data-stale", "true")
+  await expect(locate.locator("[data-action=relocate]")).toBeVisible()
+  // The edit moved no section.
+  expect(await folds(page)).toEqual({
+    summary: "true",
+    picks: "true",
+    locate: "true",
+    magnitude: "true",
+  })
+})
+
+for (const width of [1280, 1680, 1920]) {
+  for (const theme of ["dark", "light"] as const) {
+    test(`the inspector fits ${width} ${theme}`, async ({ page }) => {
+      mkdirSync(shots, { recursive: true })
+      const height = width === 1280 ? 800 : width === 1680 ? 1050 : 1080
+      await openManual(page, { size: { width, height }, theme })
+      await pushEvent(
+        page,
+        event({
+          ...LOCATED,
+          dirty: true,
+          origin_stale: true,
+          magnitudes_stale: true,
+          events: [eventItem("e2", 2, { n_picks: 2, n_stations: 1 })],
+          message: {
+            key: "event.auto_result",
+            args: { events: "2", associated: "4", unassociated: "3" },
+          },
+        })
+      )
+      await expect(inspector(page)).toHaveAttribute(
+        "data-columns",
+        width >= 1680 ? "2" : "1"
+      )
+      await expect(
+        section(page, "locate").locator("[data-stale=origin]")
+      ).toBeVisible()
+      await page.screenshot({ path: `${shots}/${width}-${theme}.png` })
+      await assertShellLayout(page)
+      // With the event lists unfolded at the foot of the column.
+      const lists = panel(page).locator("[data-review-events]")
+      await lists.locator("[data-review-toggle]").click()
+      await expect(lists).toHaveAttribute("data-open", "true")
+      await expect(
+        lists.locator("[data-review-event-list] [data-event-row]")
+      ).toHaveCount(2)
+      await page.screenshot({ path: `${shots}/${width}-${theme}-lists.png` })
+      await assertShellLayout(page)
+    })
+  }
+}

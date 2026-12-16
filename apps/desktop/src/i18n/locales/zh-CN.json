@@ -417,6 +417,8 @@
   "inspector.step_locate": "定位",
   "inspector.step_magnitude": "震级",
   "inspector.step_pick": "拾取",
+  "review.inspector.no_origin": "尚未定位",
+  "review.inspector.summary": "摘要",
   "inspector.tables_failed": "{failed} 站构建失败",
   "inspector.tables_needed": "尚未构建走时表，定位将以 1-D 模型代替",
   "inspector.tables_progress": "走时表 {ready}/{requested} 站完成",

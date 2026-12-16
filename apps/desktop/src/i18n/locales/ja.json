@@ -417,6 +417,8 @@
   "inspector.step_locate": "震源決定",
   "inspector.step_magnitude": "マグニチュード",
   "inspector.step_pick": "ピック",
+  "review.inspector.no_origin": "震源未決定",
+  "review.inspector.summary": "概要",
   "inspector.tables_failed": "{failed} 局で失敗",
   "inspector.tables_needed": "走時表が未作成のため、1次元モデルで震源決定します",
   "inspector.tables_progress": "走時表: {requested} 局中 {ready} 局完了",

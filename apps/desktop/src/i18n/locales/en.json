@@ -417,6 +417,8 @@
   "inspector.step_locate": "Locate",
   "inspector.step_magnitude": "Magnitude",
   "inspector.step_pick": "Pick",
+  "review.inspector.no_origin": "Not located yet",
+  "review.inspector.summary": "Summary",
   "inspector.tables_failed": "{failed} failed",
   "inspector.tables_needed": "No tables yet, so Locate will use the 1-D model",
   "inspector.tables_progress": "Travel-time tables: {ready} of {requested} stations ready",

@@ -71,7 +71,13 @@ const layout: WorkspaceLayout = {
   eventPanel: {
     tab: "event",
     collapsed: false,
-    open: { events: true, picks: false, locate: true, magnitude: false },
+    open: {
+      summary: false,
+      events: true,
+      picks: false,
+      locate: true,
+      magnitude: false,
+    },
   },
   leftWidthPx: 455,
   rightWidthPx: 612,
