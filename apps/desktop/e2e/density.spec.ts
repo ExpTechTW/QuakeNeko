@@ -441,6 +441,12 @@ async function expectInspectorFits(
         belowHeader: toolbarBox.top >= picksHeader.bottom - 0.5,
         toggles,
         row: rect(inspector.querySelector("[data-pick-row]"))?.height,
+        // A pick's time and residual read whole (no ellipsis).
+        clipped: [
+          ...inspector.querySelectorAll("[data-pick-row] [data-col]"),
+        ]
+          .filter((cell) => cell.scrollWidth > cell.clientWidth)
+          .map((cell) => cell.textContent),
       }
     })
   expect(fit).not.toBeNull()
@@ -456,6 +462,7 @@ async function expectInspectorFits(
   // 1 摘要 … 4 規模 and the event lists.
   expect(fit?.toggles).toEqual(Array(5).fill(want.control + 6))
   expect(fit?.row).toBe(picks ? want.listRow : undefined)
+  expect(fit?.clipped).toEqual([])
 }
 
 /** A located event after a pick edit: every part of the inspector shows. */
@@ -487,6 +494,16 @@ const INSPECTOR_EVENT = eventView({
         distance_km: 24,
         azimuth: 10,
         residual: -0.18,
+        weight: 1,
+        used: true,
+      },
+      // The widest residual the 挑選 table shows (−12.34).
+      {
+        nslc: "TW.YULB..BHZ",
+        phase: "P",
+        distance_km: 61,
+        azimuth: 200,
+        residual: -12.34,
         weight: 1,
         used: true,
       },

@@ -168,13 +168,16 @@ export function PicksTabView({
           className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1"
         >
           <table className="w-full table-fixed border-collapse">
+            {/* The time (HH:MM:SS.mmm) and residual (−12.34) columns are
+                measured in the rows' own font, so they widen with the
+                density instead of cutting the figures. */}
             <colgroup>
               <col />
               <col className="w-[24px]" />
-              <col className="w-[96px]" />
+              <col className="w-[calc(12ch+12px)] font-mono text-ui-sm" />
               <col className="w-[24px]" />
               <col className="w-[24px]" />
-              <col className="w-[46px]" />
+              <col className="w-[calc(6ch+10px)] font-mono text-ui-sm" />
               <col className="w-[20px]" />
             </colgroup>
             <thead className="sticky top-0 z-10 bg-panel">
@@ -285,7 +288,9 @@ function PickTableRow({
       >
         {row.phase}
       </td>
-      <td className="truncate px-1">{clockMs(row.time, offsetSeconds)}</td>
+      <td data-col="time" className="truncate px-1">
+        {clockMs(row.time, offsetSeconds)}
+      </td>
       <td className="text-center">
         {readOnly ? (
           <span
@@ -345,6 +350,7 @@ function PickTableRow({
         )}
       </td>
       <td
+        data-col="residual"
         className={cn(
           "truncate px-1 text-right",
           row.residual === null ? "text-dim" : stale && "opacity-50"
