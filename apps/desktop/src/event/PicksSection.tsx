@@ -87,7 +87,10 @@ export function PicksTabView({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Compact toolbar */}
-      <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b px-2">
+      <div
+        data-picks-toolbar
+        className="flex h-[calc(var(--control-h)+6px)] shrink-0 items-center justify-between gap-2 border-b px-2"
+      >
         <span className="truncate font-mono text-ui-sm text-muted-foreground tabular-nums">
           {pickSummary(event.picks, t)}
         </span>
@@ -259,7 +262,7 @@ function PickTableRow({
       data-phase={row.phase}
       data-active={active ? "true" : "false"}
       className={cn(
-        "group h-6 cursor-default border-b border-border/30 font-mono text-ui-sm tabular-nums hover:bg-raised",
+        "group h-(--list-row) cursor-default border-b border-border/30 font-mono text-ui-sm tabular-nums hover:bg-raised",
         active && "bg-raised shadow-[inset_2px_0_0_var(--accent)]"
       )}
       title={

@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventView, MessageView } from "@/engine/client.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
+import { useRootPx } from "@/lib/density.ts"
 import { useSessionSelector } from "@/state/provider.tsx"
 import {
   jobText,
@@ -12,6 +13,7 @@ import {
   type JobProgress,
 } from "./job.ts"
 
+/** The bar's height at compact; it is one list row (`--list-row`) tall. */
 const BAR_PX = 24
 const HOLD_MS = 3000
 const SLIDE_MS = 120
@@ -108,6 +110,7 @@ export function JobBar({
   const [hold, setHold] = useState<MessageView | null>(null)
   const [height, setHeight] = useState(0)
   const [present, setPresent] = useState(false)
+  const barPx = useRootPx("--list-row", BAR_PX)
 
   if (progress) {
     if (phase !== "run") {
@@ -141,13 +144,13 @@ export function JobBar({
   useEffect(() => {
     if (open) {
       setPresent(true)
-      const id = window.requestAnimationFrame(() => setHeight(BAR_PX))
+      const id = window.requestAnimationFrame(() => setHeight(barPx))
       return () => window.cancelAnimationFrame(id)
     }
     setHeight(0)
     const id = window.setTimeout(() => setPresent(false), SLIDE_MS)
     return () => window.clearTimeout(id)
-  }, [open])
+  }, [open, barPx])
 
   if (!present && !open) {
     return null
@@ -219,7 +222,7 @@ export function JobBar({
       className="min-h-0 shrink-0 overflow-hidden bg-panel transition-[height] duration-[120ms] ease-linear"
       style={{ height }}
     >
-      <div className="relative flex h-6 items-center gap-2 px-2 text-ui">
+      <div className="relative flex h-(--list-row) items-center gap-2 px-2 text-ui">
         {body}
       </div>
     </div>

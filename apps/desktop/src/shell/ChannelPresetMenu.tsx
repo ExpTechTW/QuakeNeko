@@ -380,7 +380,7 @@ export function ChannelPresetMenu({
                     variant="outline"
                     data-channel-preset="all"
                     disabled={allChannels.length === 0 || isAll}
-                    className="h-6 px-2 text-ui-sm"
+                    className="h-[calc(var(--control-h)+2px)] px-2 text-ui-sm"
                     onClick={() => applySpec(DEFAULT_CHANNEL_FILTER, "all")}
                   >
                     {t("wave.all_channels")}
@@ -391,7 +391,7 @@ export function ChannelPresetMenu({
                     variant="ghost"
                     data-channel-preset="clear"
                     disabled={isEmpty}
-                    className="h-6 gap-1 px-2 text-ui-sm text-danger hover:bg-danger/15 hover:text-danger"
+                    className="h-[calc(var(--control-h)+2px)] gap-1 px-2 text-ui-sm text-danger hover:bg-danger/15 hover:text-danger"
                     onClick={applyClear}
                   >
                     <Trash2Icon className="size-3" />
@@ -456,7 +456,7 @@ function Pill({
       disabled={disabled}
       className={(pressed) =>
         cn(
-          "group inline-flex h-6 items-center gap-1 rounded-[3px] border px-2 text-ui-sm transition-colors",
+          "group inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[3px] border px-2 text-ui-sm transition-colors",
           pressed
             ? "border-accent bg-accent/15 font-medium text-accent"
             : "border-border bg-background/60 text-foreground hover:bg-raised",

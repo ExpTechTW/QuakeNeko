@@ -15,8 +15,8 @@ const ALLOWED: { path: string; keys: RegExp; why: string }[] = [
     keys: /^qn\.boot\.v1$/,
     why:
       "the first-paint cache qn.boot.v1 (BOOT_CACHE_KEY): theme, locale, " +
-      "timezone and the main window's layout before the engine's first " +
-      "view.",
+      "timezone, density and the main window's layout before the engine's " +
+      "first view.",
   },
   {
     path: "src/harness.tsx",

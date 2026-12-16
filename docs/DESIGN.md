@@ -231,15 +231,17 @@ Motion 120 ms. These are the compact sizes; the other densities are below.
 `display.density` (`compact`, the default, `standard` or `spacious`; `docs/SETTINGS_FORMAT.md`
 4.8) is set in Settings → 顯示與波形 → 密度. `ThemeProvider`
 (`src/components/theme-provider.tsx`) writes it to the root element as `data-density`, beside
-the theme, in every window (main, review desks, helicorder, analysis, log). `src/index.css`
-gives each density its variables; `:root` holds the compact ones.
+the theme, in every window (main, review desks, helicorder, analysis, log). Until the engine's
+first view arrives it takes the density from the boot cache (`qn.boot.v1`, docs/STATE.md 3.6),
+in a layout effect, so a window on standard or spacious never draws a compact first frame.
+`src/index.css` gives each density its variables; `:root` holds the compact ones.
 
 | variable | compact | standard | spacious | read by |
 |---|---|---|---|---|
 | `--ui-font-lg`, `--ui-font`, `--ui-font-sm`, `--ui-font-micro` | 13, 12, 11, 10 | 14, 13, 12, 11 | 16, 15, 13, 12 | `text-ui-lg`, `text-ui`, `text-ui-sm`, `text-micro`; the body; canvas text |
-| `--control-h` | 22 | 26 | 32 | buttons, inputs, segmented items (`src/components/ui`); folded rails are 6 px wider |
-| `--toolbar-h` | 30 | 32 | 38 | the wave toolbar, the side panels' tab bars |
-| `--list-row` | 24 | 26 | 32 | 事件 and 頻道 list rows |
+| `--control-h` | 22 | 26 | 32 | buttons, inputs, segmented items (`src/components/ui`); folded rails, section headers and section toolbars (the review inspector's, 挑選's) are 6 px larger; smaller or larger controls are offsets from it (`calc(var(--control-h) ± n px)`) |
+| `--toolbar-h` | 30 | 32 | 38 | the wave toolbar, the side panels' tab bars, the review inspector's header, the helicorder and map toolbars, the active pane's marker |
+| `--list-row` | 24 | 26 | 32 | 事件 and 頻道 list rows, the inspector's tables (picks, arrivals, magnitudes, events), menu items, the job bar |
 | `--label-col` | 112 | 136 | 168 | the wave label column |
 | `--row-min` | 48 | 64 | 80 | the shortest wave row when rows share the pane |
 
@@ -248,7 +250,10 @@ it with `useRootPx` (`src/lib/density.ts`), which reads it again when `data-dens
 the wave stage lays out again, the time axis spaces its labels for the new text size, and the
 wave toolbar measures its groups again before it decides what goes under ⋯. A fixed row height
 (`row_height_px`, 48–360 px) is the user's and does not follow the density, nor do the heights
-of the top bar (36 px) and the status bar (22 px).
+of the top bar (36 px) and the status bar (22 px), the fixed controls inside them, and the
+helicorder and log windows' status footers. Neither do icon-sized glyph buttons in rows (16–20
+px, many bound to fixed table columns), badges, health bars and plot bands such as the time
+axes.
 
 A wave label's second line shows the channel's reason first whenever it is not ready, whole at
 every density; the sample rate and the rest follow if they fit, and the line's tooltip has all
@@ -1029,8 +1034,8 @@ page. Each webview has:
 - **One config mirror** (`src/state/config.ts`): the engine's latest `ConfigView`, read
   with `useSection(name)`. Writers send `config_command` (`set`, `channel_prefs_set`, the
   source and subscription commands) and draw what the next `config` notice carries; the
-  page keeps no copy. `localStorage` `qn.boot.v1` caches `general` and the main window's
-  layout for the first paint only, until the engine's view arrives.
+  page keeps no copy. `localStorage` `qn.boot.v1` caches `general`, the density and the
+  main window's layout for the first paint only, until the engine's view arrives.
 - **One workspace store** (`src/state/workspace.ts`, React context +
   `useSyncExternalStore`): page state that is neither engine output nor a setting. Engine
   output stays in the notice reducers (`src/engine/session.ts`, `src/state/page.ts`).

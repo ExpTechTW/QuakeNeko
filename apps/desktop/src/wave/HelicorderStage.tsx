@@ -400,7 +400,7 @@ export const HelicorderStage = memo(function HelicorderStage({
       data-channel={channelKey ?? ""}
       className="flex h-full min-h-0 flex-col"
     >
-      <div className="flex h-[30px] shrink-0 items-center gap-1 border-b bg-panel px-2">
+      <div className="flex h-(--toolbar-h) shrink-0 items-center gap-1 border-b bg-panel px-2">
         {toolbarStart}
         <ChannelSelect
           channel={channelKey}
@@ -412,7 +412,7 @@ export const HelicorderStage = memo(function HelicorderStage({
           <label
             data-ui="control"
             title={t("heli.follow_tip")}
-            className="flex h-[22px] shrink-0 items-center gap-1 px-1 whitespace-nowrap text-muted-foreground"
+            className="flex h-(--control-h) shrink-0 items-center gap-1 px-1 whitespace-nowrap text-muted-foreground"
           >
             <input
               type="checkbox"
@@ -502,7 +502,7 @@ export const HelicorderStage = memo(function HelicorderStage({
               data-heli-kind={item.kind}
               className={(pressed) =>
                 cn(
-                  "h-5 w-6 px-0 font-mono",
+                  "h-[calc(var(--control-h)-2px)] w-[calc(var(--control-h)+2px)] px-0 font-mono",
                   pressed && "bg-accent/15 text-accent"
                 )
               }

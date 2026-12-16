@@ -4,6 +4,15 @@ import { expect, test, type Page } from "@playwright/test"
 
 import type { Density, Station } from "../src/engine/client.ts"
 import {
+  event as eventView,
+  eventItem,
+  LIVE_T0,
+  origin as locatedOrigin,
+  pick as eventPick,
+  pushEvent as pushEventView,
+  READY,
+} from "./helpers-event.ts"
+import {
   assertShellLayout,
   FIXTURE_NOW,
   openShell,
@@ -21,7 +30,7 @@ import {
   SIZES,
   THEMES,
 } from "./helpers-shell.ts"
-import { storeSettings } from "./helpers-prefs.ts"
+import { seedStore, storeSettings } from "./helpers-prefs.ts"
 import { assertWaveLayout, openWave } from "./helpers-wave.ts"
 
 // Density modes (docs/UI_REDESIGN.md section 5): `display.density` is
@@ -345,14 +354,12 @@ test("the review desk's wave toolbar is one line at every density", async ({
         )
       )
       .toBe(SIZES_OF[density].labelCol)
-    if (density === "compact") {
-      await assertShellLayout(page)
-    }
+    // The whole desk, the unfolded review inspector included.
+    await expect(page.locator("[data-review-inspector]")).toBeVisible()
+    await assertShellLayout(page)
+    await expectInspectorFits(page, SIZES_OF[density], { picks: false })
   }
-  // The review inspector's bars (EventPane's header, the 挑選 toolbar of
-  // PicksSection) keep their compact heights for now, so its larger
-  // controls do not fit them yet: the rest of the desk is judged with the
-  // inspector folded.
+  // And with the inspector folded to its rail.
   const panel = page.locator("[data-event-panel]")
   await panel.locator("[data-event-toggle]").click()
   await expect(panel).toHaveAttribute("data-panel-collapsed", "true")
@@ -366,6 +373,316 @@ test("the review desk's wave toolbar is one line at every density", async ({
     await expectToolbarOneLine(page, SIZES_OF[density].toolbar)
     await assertShellLayout(page)
   }
+})
+
+/**
+ * The review inspector's own fit at one density: its header is one toolbar
+ * tall and holds its controls whole (收合事件面板 included); each section
+ * header and the 挑選 toolbar are one control with 3 px above and below; the
+ * toolbar's summary, method menu and undo/redo sit side by side inside it,
+ * below 2 挑選's header; a pick row (`picks`: the event has some) is one
+ * list row.
+ */
+async function expectInspectorFits(
+  page: Page,
+  want: (typeof SIZES_OF)[Density],
+  { picks = true }: { picks?: boolean } = {}
+) {
+  const fit = await page
+    .locator("[data-review-inspector]")
+    .evaluate((inspector) => {
+      const rect = (node: Element | null | undefined) =>
+        node ? node.getBoundingClientRect() : null
+      const within = (inner: DOMRect, outer: DOMRect) =>
+        inner.left >= outer.left - 0.5 &&
+        inner.right <= outer.right + 0.5 &&
+        inner.top >= outer.top - 0.5 &&
+        inner.bottom <= outer.bottom + 0.5
+      const shown = (node: Element) => node.getBoundingClientRect().width > 0
+      const header = inspector.querySelector("[data-inspector-header]")
+      const headerBox = rect(header)
+      const headerControls = [
+        ...(header?.querySelectorAll("[data-ui]") ?? []),
+      ].filter(shown)
+      const toolbar = inspector.querySelector("[data-picks-toolbar]")
+      const toolbarBox = rect(toolbar)
+      const parts = [...(toolbar?.children ?? [])].filter(shown)
+      const toolbarControls = [
+        ...(toolbar?.querySelectorAll("[data-ui]") ?? []),
+      ].filter(shown)
+      const picksHeader = rect(
+        inspector.querySelector(
+          "[data-review-section=picks] [data-review-toggle]"
+        )
+      )
+      const toggles = [
+        ...inspector.querySelectorAll("[data-review-toggle]"),
+      ].map((node) => node.getBoundingClientRect().height)
+      if (!header || !headerBox || !toolbar || !toolbarBox || !picksHeader) {
+        return null
+      }
+      const [summary, controls] = parts.map((node) =>
+        node.getBoundingClientRect()
+      )
+      return {
+        header: headerBox.height,
+        headerOutside: headerControls
+          .filter((node) => !within(node.getBoundingClientRect(), headerBox))
+          .map((node) => node.getAttribute("aria-label") ?? node.textContent),
+        fold: rect(header.querySelector("[data-event-toggle]"))?.height,
+        menu: rect(header.querySelector("[data-event-menu]"))?.height,
+        toolbar: toolbarBox.height,
+        toolbarOutside: toolbarControls.filter(
+          (node) => !within(node.getBoundingClientRect(), toolbarBox)
+        ).length,
+        undo: rect(toolbar.querySelector("[data-action=undo]"))?.height,
+        sideBySide:
+          !!summary && !!controls && summary.right <= controls.left + 0.5,
+        belowHeader: toolbarBox.top >= picksHeader.bottom - 0.5,
+        toggles,
+        row: rect(inspector.querySelector("[data-pick-row]"))?.height,
+      }
+    })
+  expect(fit).not.toBeNull()
+  expect(fit?.header).toBe(want.toolbar)
+  expect(fit?.headerOutside).toEqual([])
+  expect(fit?.fold).toBe(want.control)
+  expect(fit?.menu).toBe(want.control)
+  expect(fit?.toolbar).toBe(want.control + 6)
+  expect(fit?.toolbarOutside).toBe(0)
+  expect(fit?.undo).toBe(want.control)
+  expect(fit?.sideBySide).toBe(true)
+  expect(fit?.belowHeader).toBe(true)
+  // 1 摘要 … 4 規模 and the event lists.
+  expect(fit?.toggles).toEqual(Array(5).fill(want.control + 6))
+  expect(fit?.row).toBe(picks ? want.listRow : undefined)
+}
+
+/** A located event after a pick edit: every part of the inspector shows. */
+const INSPECTOR_EVENT = eventView({
+  picks: [
+    eventPick("TW.NACB..BHZ", "P", LIVE_T0 + 12.345, { polarity: "up" }),
+    eventPick("TW.NACB..BHN", "S", LIVE_T0 + 19.5, {
+      weight: 2,
+      source: "phasenet",
+    }),
+    eventPick("TW.YULB..BHZ", "P", LIVE_T0 + 14.2, { weight: 1 }),
+    eventPick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "sta_lta" }),
+  ],
+  prerequisites: READY,
+  origin: locatedOrigin({
+    arrivals: [
+      {
+        nslc: "TW.NACB..BHZ",
+        phase: "P",
+        distance_km: 24,
+        azimuth: 10,
+        residual: 0.21,
+        weight: 1,
+        used: true,
+      },
+      {
+        nslc: "TW.NACB..BHN",
+        phase: "S",
+        distance_km: 24,
+        azimuth: 10,
+        residual: -0.18,
+        weight: 1,
+        used: true,
+      },
+    ],
+  }),
+  magnitudes: [{ mag_type: "ML", value: 4.52, uncertainty: 0.18, n_used: 7 }],
+  dirty: true,
+  origin_stale: true,
+  magnitudes_stale: true,
+  events: [eventItem("e2", 2, { n_picks: 2, n_stations: 1 })],
+  message: {
+    key: "event.auto_result",
+    args: { events: "2", associated: "4", unassociated: "3" },
+  },
+})
+
+// The review inspector (src/panes/EventPane.tsx) unfolded, its four
+// sections open, at every density, size and theme: its header, section
+// headers and 挑選 toolbar follow the density's control height, so nothing
+// in it is cut or overlaps (e2e/inspector.spec.ts judges it at compact).
+for (const density of DENSITIES) {
+  for (const theme of THEMES) {
+    for (const size of SIZES) {
+      test(`the review inspector fits ${density} ${size.width} ${theme}`, async ({
+        page,
+      }) => {
+        mkdirSync(shots, { recursive: true })
+        const want = SIZES_OF[density]
+        await seedStore(page, withDensity(density))
+        await openWave(page, {
+          ...size,
+          theme,
+          query: "&fixed&span=120",
+          manual: { t0: 0, t1: 120 },
+        })
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-density",
+          density
+        )
+        await pushEventView(page, INSPECTOR_EVENT)
+        const panel = page.locator("[data-event-panel]")
+        const inspector = panel.locator("[data-review-inspector]")
+        await expect(inspector).toHaveAttribute(
+          "data-columns",
+          size.width >= 1680 ? "2" : "1"
+        )
+        // Every section open (two columns put 4 規模 under 1 摘要).
+        expect(
+          await panel
+            .locator("[data-review-section]")
+            .evaluateAll((nodes) =>
+              Object.fromEntries(
+                nodes.map((node) => [
+                  node.getAttribute("data-review-section") ?? "",
+                  node.getAttribute("data-open"),
+                ])
+              )
+            )
+        ).toEqual({
+          summary: "true",
+          picks: "true",
+          locate: "true",
+          magnitude: "true",
+        })
+        await expect(
+          panel.locator("[data-review-section=picks] [data-pick-row]")
+        ).toHaveCount(4)
+        await expect(
+          panel.locator("[data-review-section=locate] [data-stale=origin]")
+        ).toBeVisible()
+        await expect(
+          panel.locator("[data-review-section=summary] [data-origin-hero]")
+        ).toBeVisible()
+        await expect(
+          panel.locator(
+            "[data-review-section=magnitude] [data-magnitudes] [data-magnitude]"
+          )
+        ).toHaveCount(1)
+        await expectInspectorFits(page, want)
+        const name = `inspector-${density}-${size.width}-${theme}`
+        await page.screenshot({ path: `${shots}/${name}.png` })
+        await assertShellLayout(page)
+
+        // With the event lists unfolded at the foot of the column.
+        const lists = panel.locator("[data-review-events]")
+        await lists.locator("[data-review-toggle]").click()
+        await expect(lists).toHaveAttribute("data-open", "true")
+        await expect(
+          lists.locator("[data-review-event-list] [data-event-row]")
+        ).toHaveCount(2)
+        await expectInspectorFits(page, want)
+        await page.screenshot({ path: `${shots}/${name}-lists.png` })
+        await assertShellLayout(page)
+      })
+    }
+  }
+}
+
+/**
+ * Before the page loads: a boot cache (src/state/config.ts, `qn.boot.v1`)
+ * holding `density`, and a record of every `data-density` the root takes,
+ * in order, and of the one it has in the first frame that draws the page
+ * (an animation frame callback runs just before the browser paints).
+ */
+async function watchDensity(page: Page, density: Density) {
+  await page.addInitScript((cached) => {
+    localStorage.setItem(
+      "qn.boot.v1",
+      JSON.stringify({
+        revision: 1,
+        general: { locale: "en", timezone: "taipei", theme: "dark" },
+        display: { density: cached },
+      })
+    )
+    const probe = window as unknown as {
+      __qnDensities: string[]
+      __qnFirstDraw: string | null | undefined
+    }
+    probe.__qnDensities = []
+    probe.__qnFirstDraw = undefined
+    // The root element may not be there yet when this runs.
+    const setAttribute = Element.prototype.setAttribute
+    Element.prototype.setAttribute = function (name: string, value: string) {
+      if (this === document.documentElement && name === "data-density") {
+        probe.__qnDensities.push(value)
+      }
+      setAttribute.call(this, name, value)
+    }
+    const frame = () => {
+      if (document.getElementById("root")?.firstElementChild) {
+        probe.__qnFirstDraw =
+          document.documentElement.getAttribute("data-density")
+      } else {
+        requestAnimationFrame(frame)
+      }
+    }
+    requestAnimationFrame(frame)
+  }, density)
+}
+
+/** What `watchDensity` saw: the values in order, repeats folded. */
+async function densitiesSeen(page: Page) {
+  return page.evaluate(() => {
+    const probe = window as unknown as {
+      __qnDensities: string[]
+      __qnFirstDraw: string | null | undefined
+    }
+    return {
+      order: probe.__qnDensities.filter(
+        (value, index, all) => index === 0 || all[index - 1] !== value
+      ),
+      firstDraw: probe.__qnFirstDraw ?? null,
+    }
+  })
+}
+
+// The density is cached beside the theme: a window opened on standard or
+// spacious lays out its first frame in it, before the engine's view comes,
+// and never shows compact first.
+test("the cached density is on the root before the engine's view arrives", async ({
+  page,
+}) => {
+  // The store holds compact (its default), the cache spacious: whatever the
+  // root shows before compact can only come from the cache, before the
+  // engine's view replaced it.
+  await watchDensity(page, "spacious")
+  await openShell(page)
+  await expect(page.locator("html")).toHaveAttribute("data-density", "compact")
+  expect((await densitiesSeen(page)).order).toEqual(["spacious", "compact"])
+  // The engine's view wins and is cached for the next start.
+  expect(
+    await page.evaluate(
+      () =>
+        (
+          JSON.parse(localStorage.getItem("qn.boot.v1") ?? "{}") as {
+            display?: { density?: string }
+          }
+        ).display?.density
+    )
+  ).toBe("compact")
+})
+
+// With the store on spacious too, as after any earlier session: the first
+// frame that draws the page is already spacious (the attribute is set in a
+// layout effect, before that paint), and the root is never compact.
+test("a window on spacious never draws a compact frame", async ({ page }) => {
+  await watchDensity(page, "spacious")
+  await openShell(page, { store: withDensity("spacious") })
+  await expect(page.locator("html")).toHaveAttribute("data-density", "spacious")
+  expect(await densitiesSeen(page)).toEqual({
+    order: ["spacious"],
+    firstDraw: "spacious",
+  })
+  expect(
+    (await page.locator("[data-wave-toolbar]").boundingBox())?.height
+  ).toBe(SIZES_OF.spacious.toolbar)
 })
 
 // Phase 9a put the channel state's reason on the label's second line. At

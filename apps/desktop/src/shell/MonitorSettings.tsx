@@ -208,7 +208,7 @@ export function MonitorSettingsSection({
           data-monitor-test-sound
           size="xs"
           variant="ghost"
-          className="h-5 gap-1 px-1.5 text-ui-sm text-muted-foreground hover:text-foreground"
+          className="h-[calc(var(--control-h)-2px)] gap-1 px-1.5 text-ui-sm text-muted-foreground hover:text-foreground"
           onClick={() => playTone("alert")}
         >
           <Volume2Icon className="size-3" />
@@ -230,7 +230,7 @@ export function MonitorSettingsSection({
         data-ui="control"
         data-monitor-advanced
         aria-expanded={advanced}
-        className="mt-1 flex h-[22px] items-center gap-1 rounded-[3px] pr-1 text-muted-foreground hover:text-foreground"
+        className="mt-1 flex h-(--control-h) items-center gap-1 rounded-[3px] pr-1 text-muted-foreground hover:text-foreground"
         onClick={() => setAdvanced((open) => !open)}
       >
         {advanced ? (
@@ -322,7 +322,7 @@ function Check({
   return (
     <label
       data-ui="control"
-      className="mt-1 flex h-[22px] w-fit items-center gap-1.5"
+      className="mt-1 flex h-(--control-h) w-fit items-center gap-1.5"
     >
       <input
         type="checkbox"

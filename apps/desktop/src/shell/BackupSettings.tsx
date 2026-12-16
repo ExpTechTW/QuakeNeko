@@ -623,7 +623,7 @@ function PreviewRow({
               onChoice({ ...choice, mode: ev.target.value as ImportMode })
             }
             className={cn(
-              "h-[22px] shrink-0 rounded-[3px] border border-input bg-panel px-1 text-ui-sm text-foreground outline-none disabled:opacity-50",
+              "h-(--control-h) shrink-0 rounded-[3px] border border-input bg-panel px-1 text-ui-sm text-foreground outline-none disabled:opacity-50",
               FOCUS_RING
             )}
           >

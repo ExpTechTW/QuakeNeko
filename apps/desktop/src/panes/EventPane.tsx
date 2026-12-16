@@ -220,7 +220,10 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-panel"
     >
       {/* Header: save state, event switcher, exit, menu, fold */}
-      <div className="flex h-[30px] shrink-0 items-center gap-1 border-b pr-1 pl-2">
+      <div
+        data-inspector-header
+        className="flex h-(--toolbar-h) shrink-0 items-center gap-1 border-b pr-1 pl-2"
+      >
         <StateChip event={event} t={t} />
         {eventRows.length > 1 ? (
           <div className="flex shrink-0 items-center rounded-[3px] border bg-raised/60 font-mono text-micro tabular-nums">
@@ -268,7 +271,7 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
             data-exit-event
             size="xs"
             variant="ghost"
-            className="h-5 gap-0.5 px-1.5 text-ui-sm text-muted-foreground hover:text-foreground"
+            className="h-[calc(var(--control-h)-2px)] gap-0.5 px-1.5 text-ui-sm text-muted-foreground hover:text-foreground"
             title={t("eventpanel.exit_tip")}
             onClick={() => events.open({ kind: "new_event" })}
           >
@@ -411,7 +414,7 @@ function InspectorSection({
           aria-expanded={open}
           aria-controls={open ? bodyId : undefined}
           className={cn(
-            "flex h-7 w-full min-w-0 items-center gap-1.5 px-2 text-left text-ui-sm font-medium text-foreground hover:bg-raised",
+            "flex h-[calc(var(--control-h)+6px)] w-full min-w-0 items-center gap-1.5 px-2 text-left text-ui-sm font-medium text-foreground hover:bg-raised",
             FOCUS_RING
           )}
           onClick={onToggle}
@@ -632,7 +635,7 @@ export function EventMenu({
         data-event-menu
         aria-label={t("eventpanel.menu")}
         title={t("eventpanel.menu")}
-        className="inline-flex size-[22px] items-center justify-center rounded-[3px] hover:bg-raised data-popup-open:bg-raised"
+        className="inline-flex size-(--control-h) items-center justify-center rounded-[3px] hover:bg-raised data-popup-open:bg-raised"
       >
         <EllipsisIcon className="size-3.5" />
       </Menu.Trigger>

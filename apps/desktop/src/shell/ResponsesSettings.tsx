@@ -284,7 +284,7 @@ export function ResponsesSettingsSection({
               onChange={(ev) => setQuery(ev.target.value)}
               placeholder={t("responses.search_placeholder")}
               className={cn(
-                "h-7 w-full rounded-[2px] border border-border bg-background pr-2 pl-7 font-mono text-ui-sm text-foreground outline-none",
+                "h-[calc(var(--control-h)+6px)] w-full rounded-[2px] border border-border bg-background pr-2 pl-7 font-mono text-ui-sm text-foreground outline-none",
                 FOCUS_RING
               )}
             />

@@ -303,7 +303,7 @@ export function TimeField({
       </label>
       <div
         className={cn(
-          "flex h-[26px] min-w-0 items-center rounded-[3px] border bg-background",
+          "flex h-[calc(var(--control-h)+4px)] min-w-0 items-center rounded-[3px] border bg-background",
           FOCUS_RING_WITHIN,
           error === "invalid"
             ? "border-danger"

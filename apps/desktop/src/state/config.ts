@@ -5,6 +5,7 @@ import {
   type ConfigCommand,
   type ConfigSource,
   type ConfigView,
+  type DisplaySettings,
   type EngineClient,
   type EngineNotice,
   type GeneralSettings,
@@ -17,6 +18,7 @@ import type {
   HistorySourceOption,
   SourceStatusView,
 } from "@/engine/sources.ts"
+import { DENSITIES, type Density } from "@/lib/density.ts"
 import type { SpectroDbRange } from "@/wave/spectro.ts"
 import type { NoticeHub } from "./hub.ts"
 import type { KeyValueStore } from "./workspace.ts"
@@ -123,9 +125,13 @@ export const BOOT_CACHE_KEY = "qn.boot.v1"
 /** The part of `general` the cache keeps: what the first frame draws with. */
 export type BootGeneral = Pick<GeneralSettings, "locale" | "timezone" | "theme">
 
+/** The part of `display` the cache keeps: the density the first frame is laid out in. */
+export type BootDisplay = Pick<DisplaySettings, "density">
+
 export interface BootCache {
   revision: number
   general: BootGeneral
+  display: BootDisplay
   /** Written by the main window from its workspace replies. */
   workspace?: Record<string, unknown>
 }
@@ -153,7 +159,8 @@ function oneOf<T extends string>(
 
 /**
  * The cache as `storage` holds it, or null when it is missing or broken. A
- * field of `general` that is not valid falls back to the store's default.
+ * field of `general` or `display` that is not valid falls back to the
+ * store's default.
  */
 export function readBootCache(storage: KeyValueStore | null): BootCache | null {
   let raw: unknown = null
@@ -165,8 +172,10 @@ export function readBootCache(storage: KeyValueStore | null): BootCache | null {
   if (!isRecord(raw)) {
     return null
   }
-  const fallback = defaultConfigView().general
+  const defaults = defaultConfigView()
+  const fallback = defaults.general
   const general = isRecord(raw.general) ? raw.general : {}
+  const display = isRecord(raw.display) ? raw.display : {}
   return {
     revision:
       typeof raw.revision === "number" && Number.isFinite(raw.revision)
@@ -176,6 +185,9 @@ export function readBootCache(storage: KeyValueStore | null): BootCache | null {
       locale: oneOf(general.locale, LOCALES, fallback.locale),
       timezone: oneOf(general.timezone, TIMEZONES, fallback.timezone),
       theme: oneOf(general.theme, THEMES, fallback.theme),
+    },
+    display: {
+      density: oneOf(display.density, DENSITIES, defaults.display.density),
     },
     ...(isRecord(raw.workspace) ? { workspace: raw.workspace } : {}),
   }
@@ -198,7 +210,16 @@ export function updateBootCache(
       storage.setItem(BOOT_CACHE_KEY, JSON.stringify(next))
     }
   } catch {
-    // A full or blocked storage only costs the first frame's theme.
+    // A full or blocked storage only costs the first frame's theme and density.
+  }
+}
+
+/** The cache's `general` and `display` parts of `view`. */
+function bootParts(view: ConfigView): Pick<BootCache, "general" | "display"> {
+  const { locale, timezone, theme } = view.general
+  return {
+    general: { locale, timezone, theme },
+    display: { density: view.display.density },
   }
 }
 
@@ -207,14 +228,11 @@ export function writeBootCache(
   storage: KeyValueStore | null,
   view: ConfigView
 ): void {
-  updateBootCache(storage, (old) => {
-    const { locale, timezone, theme } = view.general
-    return {
-      revision: view.revision,
-      general: { locale, timezone, theme },
-      ...(old?.workspace ? { workspace: old.workspace } : {}),
-    }
-  })
+  updateBootCache(storage, (old) => ({
+    revision: view.revision,
+    ...bootParts(view),
+    ...(old?.workspace ? { workspace: old.workspace } : {}),
+  }))
 }
 
 /**
@@ -226,16 +244,10 @@ export function writeBootWorkspace(
   workspace: Record<string, unknown>,
   view: ConfigView
 ): void {
-  updateBootCache(storage, (old) => {
-    const { locale, timezone, theme } = view.general
-    return {
-      ...(old ?? {
-        revision: view.revision,
-        general: { locale, timezone, theme },
-      }),
-      workspace,
-    }
-  })
+  updateBootCache(storage, (old) => ({
+    ...(old ?? { revision: view.revision, ...bootParts(view) }),
+    workspace,
+  }))
 }
 
 function browserStorage(): KeyValueStore | null {
@@ -269,14 +281,21 @@ export class ConfigMirror {
    * yet). One object, so selectors keep it.
    */
   readonly bootGeneral: GeneralSettings
+  /**
+   * `display.density` until the engine's first view: the cached one, or the
+   * store's default with no cache yet.
+   */
+  readonly bootDensity: Density
 
   constructor(storage: () => KeyValueStore | null = browserStorage) {
     this.storage = storage
     this.boot = readBootCache(storage())
+    const defaults = defaultConfigView()
     this.bootGeneral = {
-      ...defaultConfigView().general,
+      ...defaults.general,
       ...this.boot?.general,
     }
+    this.bootDensity = this.boot?.display.density ?? defaults.display.density
   }
 
   /** The storage the boot cache lives in. */
@@ -421,6 +440,26 @@ export function useGeneral(
   mirror: ConfigMirror = configMirror
 ): GeneralSettings {
   return useConfigState((state) => generalOf(state, mirror.bootGeneral), mirror)
+}
+
+/**
+ * The density the page lays out in (docs/UI_REDESIGN.md section 5): the
+ * engine's `display.density` once its first view came, the boot cache's
+ * until then, so a window opened on standard or spacious never draws a
+ * compact first frame. The engine's view wins whatever the cache held.
+ */
+export function densityOfState(state: ConfigState, boot: Density): Density {
+  return state.ready ? state.view.display.density : boot
+}
+
+/** `display.density` (see `densityOfState`). */
+export function useDisplayDensity(
+  mirror: ConfigMirror = configMirror
+): Density {
+  return useConfigState(
+    (state) => densityOfState(state, mirror.bootDensity),
+    mirror
+  )
 }
 
 /**

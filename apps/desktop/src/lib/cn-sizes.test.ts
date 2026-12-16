@@ -28,6 +28,13 @@ it("still merges colours and everything else as before", () => {
     "text-accent-foreground"
   )
   expect(cn("h-(--control-h) px-2", "h-5")).toBe("px-2 h-5")
+  // A size offset from a density variable replaces the variant's.
+  expect(
+    cn("h-(--control-h) gap-1 px-1.5", "h-[calc(var(--control-h)-2px)]")
+  ).toBe("gap-1 px-1.5 h-[calc(var(--control-h)-2px)]")
+  expect(cn("size-(--control-h)", "size-[calc(var(--control-h)-2px)]")).toBe(
+    "size-[calc(var(--control-h)-2px)]"
+  )
   expect(cn("px-2", false, { "text-white": true }, ["py-1"])).toBe(
     "px-2 text-white py-1"
   )

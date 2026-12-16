@@ -32,7 +32,7 @@ export function ChoiceMenu({
         data-value={value}
         disabled={disabled}
         title={title}
-        className="inline-flex h-[22px] min-w-0 items-center gap-1 rounded-[3px] border px-1.5 hover:bg-raised disabled:pointer-events-none disabled:opacity-50"
+        className="inline-flex h-(--control-h) min-w-0 items-center gap-1 rounded-[3px] border px-1.5 hover:bg-raised disabled:pointer-events-none disabled:opacity-50"
       >
         <span className="min-w-0 truncate">{label}</span>
         <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />

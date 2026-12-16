@@ -182,7 +182,7 @@ export function HelicorderWindow({
             data-heli-analyze
             size="xs"
             variant="default"
-            className="h-[22px] gap-1 px-2 text-ui-sm"
+            className="gap-1 px-2 text-ui-sm"
             onClick={() => {
               void engine
                 .openManualWindow({

@@ -216,7 +216,7 @@ export function ShareReportModal({ waitAutoId }: { waitAutoId?: string }) {
                 onClick={() => setReportTheme(id)}
                 className={(pressed) =>
                   cn(
-                    "inline-flex h-6 items-center gap-1 rounded-[3px] px-2 text-ui-sm font-medium transition-colors",
+                    "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[3px] px-2 text-ui-sm font-medium transition-colors",
                     pressed
                       ? "bg-[var(--accent)] text-black"
                       : "text-muted-foreground hover:text-foreground"

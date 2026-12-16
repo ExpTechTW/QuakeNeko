@@ -34,7 +34,7 @@ export function HistoryReportChip({
         data-history-report
         title={t("history.report_tip")}
         className={cn(
-          "inline-flex h-[22px] min-w-0 shrink cursor-pointer items-center gap-1 truncate rounded-[3px] px-1 font-mono text-ui-sm outline-none hover:bg-raised",
+          "inline-flex h-(--control-h) min-w-0 shrink cursor-pointer items-center gap-1 truncate rounded-[3px] px-1 font-mono text-ui-sm outline-none hover:bg-raised",
           FOCUS_RING
         )}
       >

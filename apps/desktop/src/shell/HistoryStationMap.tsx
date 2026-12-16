@@ -640,7 +640,7 @@ export function HistoryStationMap({
               data-ui="control"
               data-map-select-available
               onClick={selectVisibleInMap}
-              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[3px] border border-accent/50 bg-accent/15 px-2 font-medium text-accent hover:bg-accent/25"
+              className="inline-flex h-[calc(var(--control-h)+2px)] cursor-pointer items-center gap-1 rounded-[3px] border border-accent/50 bg-accent/15 px-2 font-medium text-accent hover:bg-accent/25"
             >
               <CheckCircle2Icon className="size-3" />
               <span>
@@ -660,7 +660,7 @@ export function HistoryStationMap({
             title={t("history.map_box_tip")}
             onClick={() => setBoxMode((v) => !v)}
             className={cn(
-              "inline-flex h-6 cursor-pointer items-center gap-1 rounded-[3px] border px-2 transition-colors",
+              "inline-flex h-[calc(var(--control-h)+2px)] cursor-pointer items-center gap-1 rounded-[3px] border px-2 transition-colors",
               boxMode
                 ? "border-accent bg-accent/15 font-medium text-accent"
                 : "border-border bg-background/60 text-muted-foreground hover:bg-raised hover:text-foreground"
@@ -677,7 +677,7 @@ export function HistoryStationMap({
               data-ui="control"
               data-map-fly-search
               onClick={() => flyToEntry(jumpCandidate)}
-              className="inline-flex h-6 max-w-52 cursor-pointer items-center gap-1 truncate rounded-[3px] border border-accent/45 bg-accent/10 px-2 text-accent hover:bg-accent/20"
+              className="inline-flex h-[calc(var(--control-h)+2px)] max-w-52 cursor-pointer items-center gap-1 truncate rounded-[3px] border border-accent/45 bg-accent/10 px-2 text-accent hover:bg-accent/20"
             >
               <CrosshairIcon className="size-3 shrink-0" />
               <span className="truncate font-mono">
@@ -700,7 +700,7 @@ export function HistoryStationMap({
                 duration: 380,
               })
             }
-            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[3px] border border-border bg-background/60 px-2 text-muted-foreground hover:bg-raised hover:text-foreground"
+            className="inline-flex h-[calc(var(--control-h)+2px)] cursor-pointer items-center gap-1 rounded-[3px] border border-border bg-background/60 px-2 text-muted-foreground hover:bg-raised hover:text-foreground"
           >
             <LocateFixedIcon className="size-3" />
             <span>{t("history.map_reset_view")}</span>
@@ -716,7 +716,7 @@ export function HistoryStationMap({
                 duration: 380,
               })
             }
-            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[3px] border border-border bg-background/60 px-2 text-muted-foreground hover:bg-raised hover:text-foreground"
+            className="inline-flex h-[calc(var(--control-h)+2px)] cursor-pointer items-center gap-1 rounded-[3px] border border-border bg-background/60 px-2 text-muted-foreground hover:bg-raised hover:text-foreground"
           >
             <span>{t("history.map_view_japan")}</span>
           </button>

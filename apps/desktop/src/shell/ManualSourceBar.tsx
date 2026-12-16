@@ -105,7 +105,7 @@ function FileSource() {
           data-import-mseed
           size="sm"
           variant="default"
-          className="h-[26px] w-full gap-1.5 text-ui"
+          className="h-[calc(var(--control-h)+4px)] w-full gap-1.5 text-ui"
           title={t("file.import_tip")}
           onClick={() => pick(false)}
         >
@@ -125,7 +125,7 @@ function FileSource() {
         data-append-mseed
         size="xs"
         variant="outline"
-        className="h-[26px] w-full gap-1.5"
+        className="h-[calc(var(--control-h)+4px)] w-full gap-1.5"
         title={t("file.append_tip")}
         onClick={() => pick(true)}
       >
@@ -137,7 +137,7 @@ function FileSource() {
         data-import-mseed
         size="xs"
         variant="ghost"
-        className="h-[26px] w-full gap-1.5 text-muted-foreground hover:text-foreground"
+        className="h-[calc(var(--control-h)+4px)] w-full gap-1.5 text-muted-foreground hover:text-foreground"
         title={t("file.replace_tip")}
         onClick={() => pick(false)}
       >

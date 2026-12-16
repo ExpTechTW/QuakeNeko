@@ -366,7 +366,7 @@ function ServerStationsMap({
             type="button"
             size="xs"
             variant={boxMode ? "secondary" : "outline"}
-            className="h-6 gap-1 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+2px)] gap-1 px-2 text-ui-sm"
             onClick={() => setBoxMode((v) => !v)}
           >
             <SquareDashedMousePointerIcon className="size-3" />
@@ -381,7 +381,7 @@ function ServerStationsMap({
             type="button"
             size="xs"
             variant="ghost"
-            className="h-6 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+2px)] px-2 text-ui-sm"
             onClick={() =>
               mapRef.current?.fitBounds(TAIWAN_BOUNDS, {
                 padding: 24,
@@ -395,7 +395,7 @@ function ServerStationsMap({
             type="button"
             size="xs"
             variant="ghost"
-            className="h-6 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+2px)] px-2 text-ui-sm"
             onClick={() =>
               mapRef.current?.fitBounds(JAPAN_BOUNDS, {
                 padding: 24,
@@ -409,7 +409,7 @@ function ServerStationsMap({
             type="button"
             size="xs"
             variant="ghost"
-            className="h-6 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+2px)] px-2 text-ui-sm"
             onClick={() =>
               mapRef.current?.easeTo({
                 center: [125, 20],
@@ -727,7 +727,7 @@ export function ServerStationsModal({
               data-ui="control"
               data-browser-mode="list"
               className={cn(
-                "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
+                "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
                 mode === "list"
                   ? "bg-accent/20 text-accent"
                   : "text-muted-foreground hover:text-foreground"
@@ -743,7 +743,7 @@ export function ServerStationsModal({
               data-ui="control"
               data-browser-mode="map"
               className={cn(
-                "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
+                "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
                 mode === "map"
                   ? "bg-accent/20 text-accent"
                   : "text-muted-foreground hover:text-foreground"
@@ -755,7 +755,7 @@ export function ServerStationsModal({
             </button>
           </div>
           <DialogClose
-            className="inline-flex size-6 items-center justify-center rounded-[3px] text-muted-foreground hover:bg-raised hover:text-foreground"
+            className="inline-flex size-[calc(var(--control-h)+2px)] items-center justify-center rounded-[3px] text-muted-foreground hover:bg-raised hover:text-foreground"
             aria-label={t("action.close")}
           >
             <XIcon className="size-3.5" />
@@ -769,7 +769,7 @@ export function ServerStationsModal({
           <Input
             data-ui="control"
             data-server-browser-search
-            className="h-7 pl-7 text-ui"
+            className="h-[calc(var(--control-h)+6px)] pl-7 text-ui"
             value={query}
             placeholder={t("sources.browser_search_hint")}
             onChange={(e) => setQuery(e.target.value)}
@@ -792,7 +792,7 @@ export function ServerStationsModal({
               type="button"
               data-ui="control"
               className={cn(
-                "h-6 rounded-[2px] px-2 transition-colors",
+                "h-[calc(var(--control-h)+2px)] rounded-[2px] px-2 transition-colors",
                 filterMode === id
                   ? "bg-raised font-medium text-foreground"
                   : "text-muted-foreground hover:text-foreground"
@@ -867,7 +867,7 @@ export function ServerStationsModal({
                             type="button"
                             tabIndex={0}
                             data-ui="control"
-                            className="flex h-7 w-full items-center gap-1.5 bg-panel/60 px-2 text-left hover:bg-raised"
+                            className="flex h-[calc(var(--control-h)+6px)] w-full items-center gap-1.5 bg-panel/60 px-2 text-left hover:bg-raised"
                             onClick={() => toggleNet(group.net)}
                           >
                             {isOpen ? (

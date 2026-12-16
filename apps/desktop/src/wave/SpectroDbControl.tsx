@@ -332,7 +332,7 @@ function SpectroWindowEditor({
                 commitNumber(text.draft)
               }
             }}
-            className="h-6 pr-4 pl-1.5 text-right font-mono text-micro tabular-nums"
+            className="h-[calc(var(--control-h)+2px)] pr-4 pl-1.5 text-right font-mono text-micro tabular-nums"
           />
           <span className="pointer-events-none absolute right-1.5 font-mono text-micro text-muted-foreground">
             s
@@ -438,7 +438,7 @@ function SpectroDbSliders({
             emit(next, next >= effectiveMax ? next + 1 : effectiveMax)
           }}
           onBlur={minText.cancel}
-          className="h-6 px-1.5 text-right font-mono text-ui-sm"
+          className="h-[calc(var(--control-h)+2px)] px-1.5 text-right font-mono text-ui-sm"
         />
 
         <label htmlFor={maxId} className="text-ui-sm text-muted-foreground">
@@ -479,7 +479,7 @@ function SpectroDbSliders({
             emit(next <= effectiveMin ? next - 1 : effectiveMin, next)
           }}
           onBlur={maxText.cancel}
-          className="h-6 px-1.5 text-right font-mono text-ui-sm"
+          className="h-[calc(var(--control-h)+2px)] px-1.5 text-right font-mono text-ui-sm"
         />
       </div>
     </div>
@@ -585,7 +585,7 @@ function ChannelSpectroDbEditor({
             data-spectro-db-capture
             size="xs"
             variant="ghost"
-            className="h-5 px-1.5 text-micro text-muted-foreground"
+            className="h-[calc(var(--control-h)-2px)] px-1.5 text-micro text-muted-foreground"
             title={t("wave.spectro_db_capture_tip")}
             onClick={() => setSoloManual(autoRange.min, autoRange.max)}
           >
@@ -873,7 +873,7 @@ function SpectroSettingsManager() {
                   data-spectro-db-capture
                   size="xs"
                   variant="ghost"
-                  className="h-5 shrink-0 px-1.5 text-micro text-muted-foreground"
+                  className="h-[calc(var(--control-h)-2px)] shrink-0 px-1.5 text-micro text-muted-foreground"
                   title={t("wave.spectro_db_capture_tip")}
                   onClick={() =>
                     setGlobalManual(globalAutoRange.min, globalAutoRange.max)
@@ -905,7 +905,7 @@ function SpectroSettingsManager() {
                   data-ui="control"
                   size="xs"
                   variant="ghost"
-                  className="h-5 px-1.5 text-micro text-accent"
+                  className="h-[calc(var(--control-h)-2px)] px-1.5 text-micro text-accent"
                   onClick={() => setView("solo")}
                 >
                   {t("wave.spectro_db_manage_solo")}
@@ -915,7 +915,7 @@ function SpectroSettingsManager() {
                   data-spectro-db-reset-all
                   size="xs"
                   variant="ghost"
-                  className="h-5 gap-1 px-1.5 text-micro text-muted-foreground"
+                  className="h-[calc(var(--control-h)-2px)] gap-1 px-1.5 text-micro text-muted-foreground"
                   onClick={resetAllChannelOverrides}
                 >
                   <RotateCcwIcon className="size-2.5" />
@@ -1078,7 +1078,7 @@ function SpectroSettingsManager() {
                     data-spectro-db-reset-all
                     size="xs"
                     variant="ghost"
-                    className="h-5 gap-1 px-1.5 text-micro text-muted-foreground"
+                    className="h-[calc(var(--control-h)-2px)] gap-1 px-1.5 text-micro text-muted-foreground"
                     onClick={resetAllChannelOverrides}
                   >
                     <RotateCcwIcon className="size-2.5" />
@@ -1282,7 +1282,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                   data-channel-settings-reset={nslc}
                   size="xs"
                   variant="ghost"
-                  className="h-5 shrink-0 gap-1 px-1.5 text-micro text-muted-foreground"
+                  className="h-[calc(var(--control-h)-2px)] shrink-0 gap-1 px-1.5 text-micro text-muted-foreground"
                   onClick={() =>
                     void prefs.setChannelPrefs(nslc, {
                       spectro_db: null,
@@ -1376,7 +1376,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                     data-ui="control"
                     size="xs"
                     variant="ghost"
-                    className="h-6 gap-1 px-1.5 text-micro text-muted-foreground hover:text-foreground"
+                    className="h-[calc(var(--control-h)+2px)] gap-1 px-1.5 text-micro text-muted-foreground hover:text-foreground"
                     onClick={() => {
                       setOpen(false)
                       void engine
@@ -1394,7 +1394,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                     size="xs"
                     variant="ghost"
                     disabled={!coords}
-                    className="h-6 gap-1 px-1.5 text-micro text-muted-foreground hover:text-foreground"
+                    className="h-[calc(var(--control-h)+2px)] gap-1 px-1.5 text-micro text-muted-foreground hover:text-foreground"
                     onClick={() => {
                       setOpen(false)
                       actions.showOnMap(coords)
@@ -1409,7 +1409,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                     data-ui="control"
                     size="xs"
                     variant="ghost"
-                    className="h-6 gap-1 px-1.5 text-micro text-muted-foreground hover:bg-danger/10 hover:text-danger"
+                    className="h-[calc(var(--control-h)+2px)] gap-1 px-1.5 text-micro text-muted-foreground hover:bg-danger/10 hover:text-danger"
                     onClick={() => {
                       setOpen(false)
                       actions.removeRows([nslc])

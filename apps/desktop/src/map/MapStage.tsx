@@ -967,7 +967,7 @@ export function MapStage({
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col" data-map>
-      <div className="flex min-h-[30px] shrink-0 flex-wrap items-center gap-x-1 gap-y-1 border-b bg-panel px-2 py-1">
+      <div className="flex min-h-(--toolbar-h) shrink-0 flex-wrap items-center gap-x-1 gap-y-1 border-b bg-panel px-2 py-1">
         {toolbarStart}
         <Segmented<MapBase>
           aria-label={t("map.base")}
@@ -981,7 +981,7 @@ export function MapStage({
               value={item}
               data-ui="control"
               data-base={item}
-              className="h-5"
+              className="h-[calc(var(--control-h)-2px)]"
               onClick={() => void prefs.setMap({ base: item })}
             >
               {t(`map.base_${item}`)}
@@ -1184,7 +1184,7 @@ function Toggle({
   return (
     <label
       data-ui="control"
-      className="flex h-[22px] shrink-0 items-center gap-1 px-1 whitespace-nowrap text-muted-foreground"
+      className="flex h-(--control-h) shrink-0 items-center gap-1 px-1 whitespace-nowrap text-muted-foreground"
     >
       <input
         type="checkbox"

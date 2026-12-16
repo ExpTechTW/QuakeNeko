@@ -2,7 +2,7 @@ import * as React from "react"
 
 import type { GeneralSettings } from "@/engine/client.ts"
 import { DENSITY_ATTRIBUTE, type Density } from "@/lib/density.ts"
-import { useConfig, useGeneral } from "@/state/config.ts"
+import { useDisplayDensity, useGeneral } from "@/state/config.ts"
 import { useSetGeneral } from "@/state/prefs.ts"
 
 export type Theme = GeneralSettings["theme"]
@@ -77,9 +77,12 @@ function applyTheme(resolvedTheme: ResolvedTheme) {
   restoreTransitions()
 }
 
-/** `display.density` from the engine's store (compact until its first view). */
+/**
+ * `display.density` from the engine's store, or the boot cache's until its
+ * first view arrives (compact with no cache).
+ */
 export function useDensity(): Density {
-  return useConfig((view) => view.display.density)
+  return useDisplayDensity()
 }
 
 /**
@@ -87,7 +90,9 @@ export function useDensity(): Density {
  * store, shared by every window (docs/STATE.md P18), or the boot cache's
  * until the store's view arrives. `system` follows the OS while it is set.
  * Beside it, `data-density`: `display.density`, the same in every window
- * (docs/UI_REDESIGN.md section 5), set before the page paints.
+ * (docs/UI_REDESIGN.md section 5), likewise from the boot cache until the
+ * store's view arrives, and set in a layout effect so the first frame is
+ * already laid out in it.
  */
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const resolvedTheme = useResolvedTheme()

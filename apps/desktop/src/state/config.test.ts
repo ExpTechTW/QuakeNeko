@@ -15,10 +15,12 @@ import {
   BOOT_CACHE_KEY,
   ConfigMirror,
   configActions,
+  densityOfState,
   generalOf,
   mergeView,
   readBootCache,
   sourceRowsOf,
+  useDisplayDensity,
   useGeneral,
   useResponsesSummary,
   useSection,
@@ -278,12 +280,14 @@ it("writes the boot cache from each view and keeps the cached workspace", () => 
           run_in_background: false,
           hardware_acceleration: false,
         },
+        display: { ...defaultConfigView().display, density: "spacious" },
       }
     ),
   })
   expect(JSON.parse(storage.getItem(BOOT_CACHE_KEY) ?? "")).toEqual({
     revision: 4,
     general: { locale: "en", timezone: "utc", theme: "dark" },
+    display: { density: "spacious" },
     workspace,
   })
 
@@ -294,6 +298,7 @@ it("writes the boot cache from each view and keeps the cached workspace", () => 
   expect(JSON.parse(fresh.getItem(BOOT_CACHE_KEY) ?? "")).toEqual({
     revision: 2,
     general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
+    display: { density: "compact" },
   })
   expect(() => writeBootCache(null, view(2, {}))).not.toThrow()
 })
@@ -424,18 +429,26 @@ it("reads the boot cache field by field; a broken one is no cache", () => {
     JSON.stringify({
       revision: 7,
       general: { locale: "ja", timezone: "mars", theme: "light" },
+      display: { density: "spacious" },
       workspace: { rows: [] },
     })
   )
   expect(readBootCache(storage)).toEqual({
     revision: 7,
     general: { locale: "ja", timezone: "taipei", theme: "light" },
+    display: { density: "spacious" },
     workspace: { rows: [] },
   })
+  storage.setItem(
+    BOOT_CACHE_KEY,
+    JSON.stringify({ revision: 2, display: { density: "huge" } })
+  )
+  expect(readBootCache(storage)?.display).toEqual({ density: "compact" })
   storage.setItem(BOOT_CACHE_KEY, JSON.stringify({ general: "dark" }))
   expect(readBootCache(storage)).toEqual({
     revision: 0,
     general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
+    display: { density: "compact" },
   })
 })
 
@@ -492,6 +505,46 @@ it("draws the first frame with the boot cache, then with the engine's view", () 
   expect(fresh.bootGeneral).toEqual(defaultConfigView().general)
 })
 
+it("lays out the first frame in the cached density, then in the engine's", () => {
+  const storage = new MemoryStorage()
+  storage.setItem(
+    BOOT_CACHE_KEY,
+    JSON.stringify({
+      revision: 3,
+      general: { locale: "en", timezone: "utc", theme: "dark" },
+      display: { density: "spacious" },
+    })
+  )
+  const { mirror } = mirrorWith(storage)
+  const Probe = () => useDisplayDensity(mirror)
+  // Before any notice: the cached density, not the store's compact default.
+  expect(mirror.getState().ready).toBe(false)
+  expect(mirror.bootDensity).toBe("spacious")
+  expect(mirror.getState().view.display.density).toBe("compact")
+  expect(densityOfState(mirror.getState(), mirror.bootDensity)).toBe("spacious")
+  expect(renderToString(createElement(Probe))).toBe("spacious")
+
+  // The engine's view wins, whatever its revision, and is cached.
+  mirror.receive({
+    type: "config",
+    config: view(
+      1,
+      { display: 1 },
+      { display: { ...defaultConfigView().display, density: "standard" } }
+    ),
+  })
+  expect(renderToString(createElement(Probe))).toBe("standard")
+  expect(densityOfState(mirror.getState(), mirror.bootDensity)).toBe("standard")
+  expect(readBootCache(storage)?.display).toEqual({ density: "standard" })
+
+  // Without a cache, or with a broken one, compact.
+  expect(mirrorWith(new MemoryStorage()).mirror.bootDensity).toBe("compact")
+  const broken = new MemoryStorage()
+  broken.setItem(BOOT_CACHE_KEY, "{not json")
+  expect(mirrorWith(broken).mirror.bootDensity).toBe("compact")
+  expect(mirrorWith(null).mirror.bootDensity).toBe("compact")
+})
+
 it("a set{general} from one window changes the theme and locale another window sees", async () => {
   const engine = new MockEngine()
   engine.publishConfig()
@@ -531,6 +584,7 @@ it("the boot cache keeps the main window's workspace next to the general part", 
   const cached = {
     revision: 2,
     general: { locale: "en", timezone: "utc", theme: "dark" },
+    display: { density: "standard" },
   }
   storage.setItem(BOOT_CACHE_KEY, JSON.stringify(cached))
 
@@ -541,6 +595,7 @@ it("the boot cache keeps the main window's workspace next to the general part", 
   expect(readBootCache(storage)).toEqual({
     revision: 7,
     general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
+    display: { density: "compact" },
     workspace: { rows: [] },
   })
   // With no cache yet, the view fills the rest.
@@ -549,6 +604,7 @@ it("the boot cache keeps the main window's workspace next to the general part", 
   expect(readBootCache(fresh)).toEqual({
     revision: 4,
     general: { locale: "zh-TW", timezone: "taipei", theme: "dark" },
+    display: { density: "compact" },
     workspace: { live_span_s: 60 },
   })
 })

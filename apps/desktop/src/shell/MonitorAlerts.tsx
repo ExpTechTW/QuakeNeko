@@ -177,7 +177,7 @@ export function AlertBanner() {
       title={t("live.alert.review_tip")}
       data-alert-banner={item.id}
       data-monitor-toast={item.id}
-      className={`relative flex min-h-[30px] shrink-0 animate-in items-center gap-1.5 overflow-hidden border-b border-warn/40 bg-warn/10 py-1 pr-1.5 pl-3 duration-150 fade-in-0 outline-none ${FOCUS_RING}`}
+      className={`relative flex min-h-(--toolbar-h) shrink-0 animate-in items-center gap-1.5 overflow-hidden border-b border-warn/40 bg-warn/10 py-1 pr-1.5 pl-3 duration-150 fade-in-0 outline-none ${FOCUS_RING}`}
       onKeyDown={(key) => {
         if (
           key.key === "Enter" &&

@@ -409,7 +409,7 @@ export function LogWindow() {
               data-log-filter={pill.id}
               className={(pressed) =>
                 cn(
-                  "inline-flex h-6 items-center gap-1.5 rounded-[4px] border px-2 font-mono text-ui-sm transition-colors",
+                  "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1.5 rounded-[4px] border px-2 font-mono text-ui-sm transition-colors",
                   pressed
                     ? pill.activeClass
                     : "border-transparent bg-raised/60 text-muted-foreground hover:bg-raised hover:text-foreground"
@@ -441,7 +441,7 @@ export function LogWindow() {
             placeholder={t("log.search")}
             onChange={(ev) => setQuery(ev.target.value)}
             className={cn(
-              "h-6 w-full rounded-[4px] border border-input bg-background pr-6 pl-7 text-ui-sm text-foreground outline-none placeholder:text-muted-foreground",
+              "h-[calc(var(--control-h)+2px)] w-full rounded-[4px] border border-input bg-background pr-6 pl-7 text-ui-sm text-foreground outline-none placeholder:text-muted-foreground",
               FOCUS_RING
             )}
           />
@@ -467,7 +467,7 @@ export function LogWindow() {
             variant={autoScroll ? "secondary" : "ghost"}
             aria-pressed={autoScroll}
             title={t("log.autoscroll")}
-            className="h-6 gap-1 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+2px)] gap-1 px-2 text-ui-sm"
             onClick={() => setAutoScroll((v) => !v)}
           >
             <ArrowDownToLineIcon className="size-3" />
@@ -479,7 +479,7 @@ export function LogWindow() {
             variant="ghost"
             disabled={filtered.length === 0}
             title={copiedAll ? t("log.copied") : t("log.copy")}
-            className="h-6 gap-1 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+2px)] gap-1 px-2 text-ui-sm"
             onClick={copyFiltered}
           >
             {copiedAll ? (
@@ -497,7 +497,7 @@ export function LogWindow() {
             variant="ghost"
             disabled={entries.length === 0}
             title={t("log.clear")}
-            className="h-6 gap-1 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+2px)] gap-1 px-2 text-ui-sm"
             onClick={handleClear}
           >
             <Trash2Icon className="size-3" />
@@ -512,7 +512,7 @@ export function LogWindow() {
                 ? `${t("log.open_folder")}\n${logPath}`
                 : t("log.open_folder")
             }
-            className="h-6 gap-1 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+2px)] gap-1 px-2 text-ui-sm"
             onClick={() => {
               void invoke("open_log_dir").catch(() => undefined)
             }}

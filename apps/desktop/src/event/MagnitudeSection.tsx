@@ -179,7 +179,7 @@ export function MagnitudeCard({
                   data-magnitude={magnitude.mag_type}
                   title={magType === "Md" ? t("event.mag_md_note") : undefined}
                   className={cn(
-                    "h-6 border-b border-border/30 last:border-b-0",
+                    "h-(--list-row) border-b border-border/30 last:border-b-0",
                     isPreferred && "font-semibold text-foreground"
                   )}
                 >
@@ -201,7 +201,7 @@ export function MagnitudeCard({
               <tr
                 key={magType}
                 data-magnitude-missing={magType}
-                className="h-6 border-b border-border/30 last:border-b-0"
+                className="h-(--list-row) border-b border-border/30 last:border-b-0"
               >
                 <td className="truncate text-muted-foreground/70">{magType}</td>
                 <td
@@ -223,7 +223,7 @@ export function MagnitudeCard({
                 key={`${magnitude.mag_type}-${index}`}
                 data-magnitude={magnitude.mag_type}
                 className={cn(
-                  "h-6 border-b border-border/30 last:border-b-0",
+                  "h-(--list-row) border-b border-border/30 last:border-b-0",
                   isPreferred && "font-semibold text-foreground"
                 )}
               >
@@ -304,14 +304,12 @@ export function FocalMechanismCard({
                 Mw* {fixed(cmt.mw, 2)}
               </span>
               <span className="text-micro text-muted-foreground">
-                {cmt.depth_km.toFixed(0)} km ·{" "}
-                {cmt.shift_s >= 0 ? "+" : ""}
+                {cmt.depth_km.toFixed(0)} km · {cmt.shift_s >= 0 ? "+" : ""}
                 {cmt.shift_s.toFixed(1)} s
               </span>
             </div>
             <div className="mt-0.5 text-micro text-muted-foreground">
-              VR{" "}
-              {cmt.vr !== null ? `${Math.round(cmt.vr * 100)}%` : "—"} · DC{" "}
+              VR {cmt.vr !== null ? `${Math.round(cmt.vr * 100)}%` : "—"} · DC{" "}
               {Math.round(cmt.dc * 100)}%
             </div>
             <div className="mt-1 text-micro text-foreground/90">
@@ -371,7 +369,12 @@ export function FocalMechanismCard({
   )
 }
 
-function fitPolyline(samples: number[], peak: number, w: number, h: number): string {
+function fitPolyline(
+  samples: number[],
+  peak: number,
+  w: number,
+  h: number
+): string {
   if (samples.length < 2 || peak <= 0) {
     return ""
   }

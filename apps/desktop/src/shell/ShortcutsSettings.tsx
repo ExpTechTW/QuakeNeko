@@ -134,7 +134,7 @@ export function ShortcutsSection() {
                     <div
                       key={item.id}
                       data-shortcut={item.id}
-                      className="flex min-h-[28px] items-center justify-between gap-2 py-1"
+                      className="flex min-h-[calc(var(--control-h)+6px)] items-center justify-between gap-2 py-1"
                     >
                       <span className="flex min-w-0 items-center gap-1.5 text-ui-sm">
                         <span className="truncate">{t(item.label)}</span>
@@ -164,7 +164,7 @@ export function ShortcutsSection() {
                             )
                           }}
                           className={cn(
-                            "inline-flex h-[22px] min-w-[72px] items-center justify-center gap-1 rounded-[3px] border px-1.5 transition-colors outline-none",
+                            "inline-flex h-(--control-h) min-w-[72px] items-center justify-center gap-1 rounded-[3px] border px-1.5 transition-colors outline-none",
                             FOCUS_RING,
                             recording
                               ? "border-accent bg-accent/15 text-accent"
@@ -208,7 +208,7 @@ export function ShortcutsSection() {
                             }
                           }}
                           className={cn(
-                            "inline-flex size-[22px] items-center justify-center rounded-[3px] text-muted-foreground transition-colors",
+                            "inline-flex size-(--control-h) items-center justify-center rounded-[3px] text-muted-foreground transition-colors",
                             custom
                               ? "hover:bg-raised hover:text-foreground"
                               : "pointer-events-none opacity-0"
@@ -224,11 +224,11 @@ export function ShortcutsSection() {
                   <div
                     key={item.label}
                     data-shortcut-fixed={item.label}
-                    className="flex min-h-[28px] items-center justify-between gap-2 py-1 opacity-70"
+                    className="flex min-h-[calc(var(--control-h)+6px)] items-center justify-between gap-2 py-1 opacity-70"
                   >
                     <span className="truncate text-ui-sm">{t(item.label)}</span>
                     <div className="flex shrink-0 items-center gap-1">
-                      <span className="inline-flex h-[22px] items-center gap-1 px-1.5">
+                      <span className="inline-flex h-(--control-h) items-center gap-1 px-1.5">
                         {item.keys.map((combo, comboIndex) => (
                           <Fragment key={comboIndex}>
                             {comboIndex > 0 ? (
@@ -244,7 +244,7 @@ export function ShortcutsSection() {
                           </Fragment>
                         ))}
                       </span>
-                      <span className="w-[22px]" aria-hidden />
+                      <span className="w-(--control-h)" aria-hidden />
                     </div>
                   </div>
                 ))}

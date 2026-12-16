@@ -125,7 +125,9 @@ export function SourcesSettingsSection() {
       .finally(() => setApplying(false))
   }
 
-  async function probeSource(norm: DataSourceConfig): Promise<SourceTestResult> {
+  async function probeSource(
+    norm: DataSourceConfig
+  ): Promise<SourceTestResult> {
     setTestResult(null)
     try {
       const res = await engine.testSource(norm)
@@ -205,8 +207,7 @@ export function SourcesSettingsSection() {
       setTestResult({
         ok: true,
         protocol: editing.protocol,
-        endpoint:
-          editing.protocol === "fdsn" ? editing.endpoint : editing.fdsn,
+        endpoint: editing.protocol === "fdsn" ? editing.endpoint : editing.fdsn,
         channels: 0,
         stations: 0,
         detail: t("sources.refresh_fdsn_done"),
@@ -215,8 +216,7 @@ export function SourcesSettingsSection() {
       setTestResult({
         ok: false,
         protocol: editing.protocol,
-        endpoint:
-          editing.protocol === "fdsn" ? editing.endpoint : editing.fdsn,
+        endpoint: editing.protocol === "fdsn" ? editing.endpoint : editing.fdsn,
         channels: 0,
         stations: 0,
         detail: String(err),
@@ -264,10 +264,8 @@ export function SourcesSettingsSection() {
               data-source-name
               value={editing.name}
               placeholder={t("sources.name_placeholder")}
-              className="h-7 text-ui"
-              onChange={(e) =>
-                setEditing({ ...editing, name: e.target.value })
-              }
+              className="h-[calc(var(--control-h)+6px)] text-ui"
+              onChange={(e) => setEditing({ ...editing, name: e.target.value })}
             />
           </label>
           <label className="flex flex-col gap-1">
@@ -297,7 +295,7 @@ export function SourcesSettingsSection() {
                 })
               }}
               className={cn(
-                "h-7 rounded-[3px] border border-input bg-panel px-2 text-ui text-foreground outline-none",
+                "h-[calc(var(--control-h)+6px)] rounded-[3px] border border-input bg-panel px-2 text-ui text-foreground outline-none",
                 FOCUS_RING
               )}
             >
@@ -325,7 +323,7 @@ export function SourcesSettingsSection() {
                   ? "rtserve.earthscope.org:18000"
                   : "127.0.0.1:16022"
             }
-            className="h-7 font-mono text-ui-sm"
+            className="h-[calc(var(--control-h)+6px)] font-mono text-ui-sm"
             onChange={(e) => {
               setTestResult(null)
               setEditing({ ...editing, endpoint: e.target.value })
@@ -343,10 +341,8 @@ export function SourcesSettingsSection() {
               data-source-fdsn
               value={editing.fdsn}
               placeholder="https://service.earthscope.org"
-              className="h-7 font-mono text-ui-sm"
-              onChange={(e) =>
-                setEditing({ ...editing, fdsn: e.target.value })
-              }
+              className="h-[calc(var(--control-h)+6px)] font-mono text-ui-sm"
+              onChange={(e) => setEditing({ ...editing, fdsn: e.target.value })}
             />
           </label>
         ) : null}
@@ -390,10 +386,8 @@ export function SourcesSettingsSection() {
             data-source-filter
             value={editing.filter}
             placeholder="TW.*.*.BH?, IU.TATO.00.BH?"
-            className="h-7 font-mono text-ui-sm"
-            onChange={(e) =>
-              setEditing({ ...editing, filter: e.target.value })
-            }
+            className="h-[calc(var(--control-h)+6px)] font-mono text-ui-sm"
+            onChange={(e) => setEditing({ ...editing, filter: e.target.value })}
           />
           <span className="text-micro text-muted-foreground">
             {t("sources.filter_hint")}
@@ -412,11 +406,14 @@ export function SourcesSettingsSection() {
               min={3}
               max={300}
               value={editing.poll_secs}
-              className="h-7 w-24 text-right font-mono text-ui-sm"
+              className="h-[calc(var(--control-h)+6px)] w-24 text-right font-mono text-ui-sm"
               onChange={(e) =>
                 setEditing({
                   ...editing,
-                  poll_secs: Math.max(3, Math.min(300, Number(e.target.value) || 10)),
+                  poll_secs: Math.max(
+                    3,
+                    Math.min(300, Number(e.target.value) || 10)
+                  ),
                 })
               }
             />
@@ -481,7 +478,7 @@ export function SourcesSettingsSection() {
             ) : (
               <XCircleIcon className="mt-0.5 size-3.5 shrink-0" />
             )}
-            <span className="min-w-0 flex-1 break-words font-mono">
+            <span className="min-w-0 flex-1 font-mono break-words">
               {testResult.detail}
             </span>
           </div>
@@ -569,10 +566,7 @@ export function SourcesSettingsSection() {
       }
       const rect = el.getBoundingClientRect()
       const midY = rect.top + rect.height / 2
-      if (
-        (fromIdx < i && clientY > midY) ||
-        (fromIdx > i && clientY < midY)
-      ) {
+      if ((fromIdx < i && clientY > midY) || (fromIdx > i && clientY < midY)) {
         const next = reorderEnabledSources(curEnabled, dragId, target.id).map(
           (s) => s.id
         )
@@ -667,7 +661,7 @@ export function SourcesSettingsSection() {
           variant="outline"
           aria-label={t("sources.disable")}
           title={t("sources.disable")}
-          className="size-5 shrink-0 text-muted-foreground hover:border-accent/50 hover:text-accent"
+          className="size-[calc(var(--control-h)-2px)] shrink-0 text-muted-foreground hover:border-accent/50 hover:text-accent"
           onClick={() => void save({ ...src, enabled: false })}
         >
           <MinusIcon className="size-3" />
@@ -696,35 +690,37 @@ export function SourcesSettingsSection() {
                 {t("sources.builtin")}
               </span>
             ) : null}
-            {live && live.channels > 0 ? (() => {
-              const subStations = new Set(
-                (live.streams ?? []).map((s) => {
-                  const [net = "", sta = ""] = s.split(".")
-                  return `${net}.${sta}`
-                })
-              ).size
-              const avail = live.available_stations ?? 0
-              const label =
-                subStations > 0 && avail > subStations
-                  ? fill(t("sources.subscribed_of_total"), {
-                      stations: String(subStations),
-                      total: String(avail),
-                      channels: String(live.channels),
+            {live && live.channels > 0
+              ? (() => {
+                  const subStations = new Set(
+                    (live.streams ?? []).map((s) => {
+                      const [net = "", sta = ""] = s.split(".")
+                      return `${net}.${sta}`
                     })
-                  : subStations > 0
-                    ? fill(t("sources.subscribed_summary"), {
-                        stations: String(subStations),
-                        channels: String(live.channels),
-                      })
-                    : fill(t("sources.channel_count"), {
-                        n: String(live.channels),
-                      })
-              return (
-                <span className="ml-auto shrink-0 font-mono text-micro text-muted-foreground">
-                  {label}
-                </span>
-              )
-            })() : null}
+                  ).size
+                  const avail = live.available_stations ?? 0
+                  const label =
+                    subStations > 0 && avail > subStations
+                      ? fill(t("sources.subscribed_of_total"), {
+                          stations: String(subStations),
+                          total: String(avail),
+                          channels: String(live.channels),
+                        })
+                      : subStations > 0
+                        ? fill(t("sources.subscribed_summary"), {
+                            stations: String(subStations),
+                            channels: String(live.channels),
+                          })
+                        : fill(t("sources.channel_count"), {
+                            n: String(live.channels),
+                          })
+                  return (
+                    <span className="ml-auto shrink-0 font-mono text-micro text-muted-foreground">
+                      {label}
+                    </span>
+                  )
+                })()
+              : null}
           </div>
           <p className="mt-0.5 truncate font-mono text-micro text-muted-foreground">
             {src.use_seedlink || src.protocol !== "seedlink"
@@ -847,7 +843,7 @@ export function SourcesSettingsSection() {
           variant="outline"
           aria-label={t("sources.enable")}
           title={t("sources.enable")}
-          className="size-5 shrink-0 border-live/60 bg-live/15 text-live hover:border-live hover:bg-live/25 hover:text-live"
+          className="size-[calc(var(--control-h)-2px)] shrink-0 border-live/60 bg-live/15 text-live hover:border-live hover:bg-live/25 hover:text-live"
           onClick={() => void save({ ...src, enabled: true })}
         >
           <PlusIcon className="size-3" />
@@ -973,7 +969,7 @@ export function SourcesSettingsSection() {
               data-source-preset={preset.name}
               size="xs"
               variant="outline"
-              className="h-6 gap-1 px-1.5 text-ui-sm"
+              className="h-[calc(var(--control-h)+2px)] gap-1 px-1.5 text-ui-sm"
               onClick={() => void save(presetSource(preset))}
             >
               <PlusIcon className="size-2.5" />

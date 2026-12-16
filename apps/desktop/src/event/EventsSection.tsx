@@ -116,7 +116,7 @@ export function EventsTabView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-7 shrink-0 items-center justify-between border-b px-2">
+      <div className="flex h-[calc(var(--control-h)+6px)] shrink-0 items-center justify-between border-b px-2">
         <span className="font-mono text-ui-sm text-muted-foreground tabular-nums">
           {fill(t("events.list_summary"), { events: String(rows.length) })}
         </span>
@@ -166,7 +166,7 @@ export function EventsTabView({
               data-events-menu
               aria-label={t("events.menu")}
               title={t("events.menu")}
-              className="inline-flex size-[22px] items-center justify-center rounded-[3px] hover:bg-raised data-popup-open:bg-raised"
+              className="inline-flex size-(--control-h) items-center justify-center rounded-[3px] hover:bg-raised data-popup-open:bg-raised"
             >
               <EllipsisIcon className="size-3.5" />
             </Menu.Trigger>
@@ -261,7 +261,7 @@ export function UnassociatedTray({
 
   return (
     <div className="flex shrink-0 flex-col border-t bg-panel">
-      <div className="flex h-7 min-w-0 items-center pr-1">
+      <div className="flex h-[calc(var(--control-h)+6px)] min-w-0 items-center pr-1">
         <button
           type="button"
           tabIndex={0}
@@ -288,7 +288,7 @@ export function UnassociatedTray({
             variant="ghost"
             disabled={locked}
             title={locked ? t("events.busy") : t("events.associate_all")}
-            className="h-5 shrink-0 px-1.5 text-ui-sm text-accent"
+            className="h-[calc(var(--control-h)-2px)] shrink-0 px-1.5 text-ui-sm text-accent"
             onClick={() => {
               void events.sequence(
                 loose.map((row) => ({ type: "associate_pick", id: row.id }))
@@ -306,7 +306,7 @@ export function UnassociatedTray({
             variant="ghost"
             disabled={locked}
             title={locked ? t("events.busy") : t("events.delete_unassociated")}
-            className="h-5 shrink-0 px-1.5 text-ui-sm text-muted-foreground hover:text-danger"
+            className="h-[calc(var(--control-h)-2px)] shrink-0 px-1.5 text-ui-sm text-muted-foreground hover:text-danger"
             onClick={() => {
               void events.sequence(
                 loose.map((row) => ({ type: "delete_pick", id: row.id }))
@@ -646,7 +646,7 @@ function UnassociatedTable({
                 data-active={active ? "true" : "false"}
                 title={row.nslc}
                 className={cn(
-                  "group h-6 cursor-default border-b border-border/30 font-mono text-ui-sm tabular-nums hover:bg-raised",
+                  "group h-(--list-row) cursor-default border-b border-border/30 font-mono text-ui-sm tabular-nums hover:bg-raised",
                   active && "bg-raised shadow-[inset_2px_0_0_var(--accent)]"
                 )}
                 onClick={() => focus(row)}

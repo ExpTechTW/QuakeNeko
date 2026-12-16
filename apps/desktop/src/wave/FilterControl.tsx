@@ -306,7 +306,7 @@ function FilterMenuBody({
                   }}
                   className={(pressed) =>
                     cn(
-                      "h-5 rounded-[2px] text-ui-sm font-medium transition-colors",
+                      "h-[calc(var(--control-h)-2px)] rounded-[2px] text-ui-sm font-medium transition-colors",
                       pressed
                         ? "bg-secondary text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground"
@@ -327,7 +327,7 @@ function FilterMenuBody({
                   data-filter-low
                   inputMode="decimal"
                   autoFocus
-                  className="h-6 font-mono text-ui-sm"
+                  className="h-[calc(var(--control-h)+2px)] font-mono text-ui-sm"
                   value={low}
                   onChange={(change) => {
                     setLow(change.currentTarget.value)
@@ -346,7 +346,7 @@ function FilterMenuBody({
                   data-filter-high
                   inputMode="decimal"
                   autoFocus={kind === "lowpass"}
-                  className="h-6 font-mono text-ui-sm"
+                  className="h-[calc(var(--control-h)+2px)] font-mono text-ui-sm"
                   value={high}
                   onChange={(change) => {
                     setHigh(change.currentTarget.value)
@@ -372,7 +372,7 @@ function FilterMenuBody({
                     value={String(n)}
                     data-ui="control"
                     data-filter-order-preset={n}
-                    className="h-6 flex-1 px-1 font-mono text-ui-sm"
+                    className="h-[calc(var(--control-h)+2px)] flex-1 px-1 font-mono text-ui-sm"
                     onClick={() => {
                       setOrder(String(n))
                       setError(null)
@@ -389,7 +389,7 @@ function FilterMenuBody({
                 min={MIN_FILTER_ORDER}
                 max={MAX_FILTER_ORDER}
                 step={1}
-                className="h-6 w-14 px-1.5 text-right font-mono text-ui-sm"
+                className="h-[calc(var(--control-h)+2px)] w-14 px-1.5 text-right font-mono text-ui-sm"
                 value={order}
                 onChange={(change) => {
                   setOrder(change.currentTarget.value)
@@ -416,7 +416,7 @@ function FilterMenuBody({
                 onClick={() => setZeroPhase(false)}
                 className={(pressed) =>
                   cn(
-                    "h-5 rounded-[2px] text-ui-sm font-medium transition-colors",
+                    "h-[calc(var(--control-h)-2px)] rounded-[2px] text-ui-sm font-medium transition-colors",
                     pressed
                       ? "bg-secondary text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
@@ -443,7 +443,7 @@ function FilterMenuBody({
                 }}
                 className={(pressed) =>
                   cn(
-                    "h-5 rounded-[2px] text-ui-sm font-medium transition-colors",
+                    "h-[calc(var(--control-h)-2px)] rounded-[2px] text-ui-sm font-medium transition-colors",
                     !allowZeroPhase
                       ? "cursor-not-allowed text-dim opacity-55"
                       : pressed

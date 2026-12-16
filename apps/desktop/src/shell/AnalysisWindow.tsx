@@ -262,7 +262,7 @@ export function AnalysisWindow({
                 type="button"
                 tabIndex={0}
                 className={cn(
-                  "h-6 rounded-[2px] px-2 transition-colors",
+                  "h-[calc(var(--control-h)+2px)] rounded-[2px] px-2 transition-colors",
                   useViewportSpan
                     ? "bg-raised font-medium text-foreground"
                     : "text-muted-foreground hover:text-foreground"
@@ -278,7 +278,7 @@ export function AnalysisWindow({
                 type="button"
                 tabIndex={0}
                 className={cn(
-                  "h-6 rounded-[2px] px-2 transition-colors",
+                  "h-[calc(var(--control-h)+2px)] rounded-[2px] px-2 transition-colors",
                   !useViewportSpan
                     ? "bg-raised font-medium text-foreground"
                     : "text-muted-foreground hover:text-foreground"
@@ -302,7 +302,7 @@ export function AnalysisWindow({
               void runAnalysis(next)
             }}
             className={cn(
-              "h-7 rounded-[3px] border border-border bg-background px-2 text-ui-sm text-foreground outline-none",
+              "h-[calc(var(--control-h)+6px)] rounded-[3px] border border-border bg-background px-2 text-ui-sm text-foreground outline-none",
               FOCUS_RING
             )}
           >
@@ -316,7 +316,7 @@ export function AnalysisWindow({
             variant="outline"
             data-open-responses="toolbar"
             aria-haspopup="dialog"
-            className="h-7 gap-1 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+6px)] gap-1 px-2 text-ui-sm"
             onClick={() => setResponsesOpen(true)}
           >
             <DatabaseIcon className="size-3.5" />
@@ -327,7 +327,7 @@ export function AnalysisWindow({
             size="xs"
             variant="default"
             disabled={loading || !report?.analysis}
-            className="h-7 gap-1 px-2 text-ui-sm"
+            className="h-[calc(var(--control-h)+6px)] gap-1 px-2 text-ui-sm"
             onClick={() => setShareOpen(true)}
           >
             <ImageIcon className="size-3.5" />
@@ -574,7 +574,7 @@ export function AnalysisWindow({
                         type="button"
                         tabIndex={0}
                         className={cn(
-                          "h-5 rounded-[2px] px-2",
+                          "h-[calc(var(--control-h)-2px)] rounded-[2px] px-2",
                           rsMode === "sv"
                             ? "bg-raised font-medium text-foreground"
                             : "text-muted-foreground"
@@ -587,7 +587,7 @@ export function AnalysisWindow({
                         type="button"
                         tabIndex={0}
                         className={cn(
-                          "h-5 rounded-[2px] px-2",
+                          "h-[calc(var(--control-h)-2px)] rounded-[2px] px-2",
                           rsMode === "sa"
                             ? "bg-raised font-medium text-foreground"
                             : "text-muted-foreground"
@@ -686,7 +686,7 @@ export function AnalysisWindow({
                           key={id}
                           type="button"
                           className={cn(
-                            "h-5 rounded-[2px] px-2",
+                            "h-[calc(var(--control-h)-2px)] rounded-[2px] px-2",
                             engTab === id
                               ? "bg-raised font-medium text-foreground"
                               : "text-muted-foreground"

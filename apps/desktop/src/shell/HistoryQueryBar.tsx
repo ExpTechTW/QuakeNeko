@@ -717,7 +717,7 @@ export function HistoryQueryBar({
             ? t("history.stations_none")
             : undefined
         }
-        className="h-[26px] w-full gap-1.5 px-2.5 text-ui font-medium"
+        className="h-[calc(var(--control-h)+4px)] w-full gap-1.5 px-2.5 text-ui font-medium"
         onClick={submit}
       >
         {loading ? (
@@ -837,7 +837,7 @@ function HistoryTimeRange({
         data-history-time-prev
         title={t("history.time_step_prev")}
         onClick={() => applyEpoch(clampedStart - stepBack)}
-        className="inline-flex h-[26px] w-6 shrink-0 cursor-pointer items-center justify-center rounded-l-[3px] border border-r-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
+        className="inline-flex h-[calc(var(--control-h)+4px)] w-6 shrink-0 cursor-pointer items-center justify-center rounded-l-[3px] border border-r-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
       >
         <ChevronLeftIcon className="size-3.5" />
       </button>
@@ -848,7 +848,7 @@ function HistoryTimeRange({
           data-history-time-trigger
           title={`${fullStamp(clampedStart, offsetSeconds)} → ${fullStamp(endEpoch, offsetSeconds)} (${tzLabel})`}
           className={cn(
-            "relative inline-flex h-[26px] min-w-0 flex-1 cursor-pointer items-center gap-1.5 border border-input bg-panel px-2 font-mono text-ui-sm text-foreground transition-colors outline-none hover:bg-raised focus-visible:z-10",
+            "relative inline-flex h-[calc(var(--control-h)+4px)] min-w-0 flex-1 cursor-pointer items-center gap-1.5 border border-input bg-panel px-2 font-mono text-ui-sm text-foreground transition-colors outline-none hover:bg-raised focus-visible:z-10",
             FOCUS_RING
           )}
         >
@@ -893,7 +893,7 @@ function HistoryTimeRange({
                         const raw = Math.floor((nowS - item.secs) / 10) * 10
                         applyEpoch(raw)
                       }}
-                      className="h-6 cursor-pointer rounded-[3px] border border-border/80 bg-background/60 px-2 text-ui-sm text-foreground transition-colors hover:border-accent/60 hover:bg-accent/10 hover:text-accent"
+                      className="h-[calc(var(--control-h)+2px)] cursor-pointer rounded-[3px] border border-border/80 bg-background/60 px-2 text-ui-sm text-foreground transition-colors hover:border-accent/60 hover:bg-accent/10 hover:text-accent"
                     >
                       {t(item.key)}
                     </button>
@@ -916,7 +916,7 @@ function HistoryTimeRange({
                       type="button"
                       data-ui="control"
                       onClick={() => applyEpoch(clampedStart + n.delta)}
-                      className="h-5 cursor-pointer rounded-[2px] border border-border/70 bg-background/40 font-mono text-micro text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
+                      className="h-[calc(var(--control-h)-2px)] cursor-pointer rounded-[2px] border border-border/70 bg-background/40 font-mono text-micro text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
                     >
                       {n.label}
                     </button>
@@ -948,7 +948,7 @@ function HistoryTimeRange({
                       onClick={() => onChangeSpan(opt.secs)}
                       className={(pressed) =>
                         cn(
-                          "h-6 cursor-pointer rounded-[3px] border px-2 text-ui-sm transition-colors",
+                          "h-[calc(var(--control-h)+2px)] cursor-pointer rounded-[3px] border px-2 text-ui-sm transition-colors",
                           pressed
                             ? "border-accent bg-accent/15 font-medium text-accent"
                             : "border-border/80 bg-background/60 text-muted-foreground hover:bg-raised hover:text-foreground"
@@ -989,7 +989,7 @@ function HistoryTimeRange({
         disabled={!canStepForward}
         title={t("history.time_step_next")}
         onClick={() => applyEpoch(clampedStart + stepBack)}
-        className="inline-flex h-[26px] w-6 shrink-0 cursor-pointer items-center justify-center rounded-r-[3px] border border-l-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+        className="inline-flex h-[calc(var(--control-h)+4px)] w-6 shrink-0 cursor-pointer items-center justify-center rounded-r-[3px] border border-l-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
       >
         <ChevronRightIcon className="size-3.5" />
       </button>

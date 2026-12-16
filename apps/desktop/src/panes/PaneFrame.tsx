@@ -34,7 +34,7 @@ export function PaneFrame({
         <span
           data-active-bar
           aria-hidden
-          className="pointer-events-none absolute top-0 left-0 z-30 h-[30px] w-[2px] bg-accent"
+          className="pointer-events-none absolute top-0 left-0 z-30 h-(--toolbar-h) w-[2px] bg-accent"
         />
       ) : null}
       {children}

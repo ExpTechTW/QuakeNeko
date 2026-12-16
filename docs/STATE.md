@@ -1073,16 +1073,16 @@ interface Problem { code: string; severity: "error" | "warning"; section?: Secti
   commands.
 
 **The first-paint cache `qn.boot.v1`**, the only localStorage key.
-- **What it holds:** `{revision, general: {locale, timezone, theme}, workspace?}`, written
-  from the engine's view.
+- **What it holds:** `{revision, general: {locale, timezone, theme}, display: {density},
+  workspace?}`, written from the engine's view.
 - **Who writes it:** the mirror, on every `config`, and the main window, on its workspace
   replies.
 - **Who reads it:** each webview, once at startup, before the first notice arrives. It
-  supplies the theme class, the i18n locale, the timezone and the main WorkspaceStore's
-  first state.
+  supplies the theme class, the density (`data-density`, set before the first paint), the
+  i18n locale, the timezone and the main WorkspaceStore's first state.
 - **It is a cache, never an owner.** When the engine's view arrives, it wins. If its
   revision differs from the cached one, the engine's values replace the cached ones. Losing
-  the cache costs at most one frame drawn with the default theme.
+  the cache costs at most one frame drawn with the default theme and density.
 
 **`fe/state/frames.ts` (new, P8a).** `FrameStore` moves out of `provider.tsx`
 (`100-199`) unchanged. Frame-path work from the frontend audit (FA-A3: the helicorder frame

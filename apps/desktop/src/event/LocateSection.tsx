@@ -222,7 +222,7 @@ export function OriginHeroCard({
             data-event-share
             size="xs"
             variant="secondary"
-            className="h-5 gap-1 px-1.5 text-ui-sm"
+            className="h-[calc(var(--control-h)-2px)] gap-1 px-1.5 text-ui-sm"
             title={t("share.button")}
             onClick={() => actions.openModal({ kind: "share_report" })}
           >
@@ -659,7 +659,7 @@ export function ArrivalTableView({
               data-used={row.used ? "true" : "false"}
               title={row.key.split("\t")[0]}
               className={cn(
-                "h-6 cursor-pointer border-b border-border/30 hover:bg-raised",
+                "h-(--list-row) cursor-pointer border-b border-border/30 hover:bg-raised",
                 !row.used && "text-muted-foreground"
               )}
               onClick={() => focusArrival(row)}

@@ -91,7 +91,7 @@ export function HistoryStationPicker({
         data-ui="control"
         data-history-stations-trigger
         className={cn(
-          "flex h-[26px] w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] border bg-panel px-2 text-ui transition-colors outline-none hover:bg-raised",
+          "flex h-[calc(var(--control-h)+4px)] w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] border bg-panel px-2 text-ui transition-colors outline-none hover:bg-raised",
           FOCUS_RING,
           selectedStationCount > 0
             ? "border-input text-foreground"
@@ -131,7 +131,7 @@ export function HistoryStationPicker({
               <Segmented<"map" | "list">
                 aria-label={t("history.picker_mode")}
                 value={pickerMode}
-                className="inline-flex h-7 shrink-0 items-center rounded-[3px] border border-input bg-background p-0.5"
+                className="inline-flex h-[calc(var(--control-h)+6px)] shrink-0 items-center rounded-[3px] border border-input bg-background p-0.5"
               >
                 <SegmentedItem
                   value="map"
@@ -178,7 +178,7 @@ export function HistoryStationPicker({
                 placeholder={t("history.stations_search")}
                 onChange={(ev) => setSearch(ev.target.value)}
                 className={cn(
-                  "h-7 min-w-0 flex-1 rounded-[3px] border border-input bg-background px-2 text-ui-sm text-foreground outline-none",
+                  "h-[calc(var(--control-h)+6px)] min-w-0 flex-1 rounded-[3px] border border-input bg-background px-2 text-ui-sm text-foreground outline-none",
                   FOCUS_RING
                 )}
               />
@@ -201,7 +201,7 @@ export function HistoryStationPicker({
                   data-ui="control"
                   size="xs"
                   variant="ghost"
-                  className="h-7 px-1.5 text-ui-sm"
+                  className="h-[calc(var(--control-h)+6px)] px-1.5 text-ui-sm"
                   onClick={selectAllAvailable}
                 >
                   {t("history.stations_select_all")}
@@ -211,7 +211,7 @@ export function HistoryStationPicker({
                 data-ui="control"
                 size="xs"
                 variant="ghost"
-                className="h-7 px-1.5 text-ui-sm text-muted-foreground"
+                className="h-[calc(var(--control-h)+6px)] px-1.5 text-ui-sm text-muted-foreground"
                 onClick={clearAllStations}
               >
                 {t("history.stations_clear")}

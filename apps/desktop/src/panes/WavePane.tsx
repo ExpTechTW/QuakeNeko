@@ -340,7 +340,7 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                   data-file-empty-import
                   size="sm"
                   variant="default"
-                  className="h-7 gap-1.5 px-3 text-ui"
+                  className="h-[calc(var(--control-h)+6px)] gap-1.5 px-3 text-ui"
                   onClick={() => {
                     void engine
                       .pickMseedFiles(false)
@@ -402,7 +402,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
   return (
     <div
       data-multi-event-strip
-      className="flex h-8 shrink-0 items-center gap-1.5 border-b bg-panel/80 px-2"
+      className="flex h-[calc(var(--control-h)+10px)] shrink-0 items-center gap-1.5 border-b bg-panel/80 px-2"
     >
       <span className="inline-flex h-5 shrink-0 items-center rounded-[3px] border border-accent/40 bg-accent/10 px-1.5 text-ui-sm font-medium text-accent">
         {fill(t("events.multi_count"), { n: String(rows.length) })}
@@ -430,7 +430,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
               disabled={locked}
               title={row.magnitudeTitle ?? timeText}
               className={cn(
-                "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-[3px] border px-2 font-mono text-ui-sm tabular-nums transition-colors disabled:opacity-50",
+                "inline-flex h-[calc(var(--control-h)+2px)] shrink-0 items-center gap-1.5 rounded-[3px] border px-2 font-mono text-ui-sm tabular-nums transition-colors disabled:opacity-50",
                 row.current
                   ? "border-accent bg-accent/15 text-foreground"
                   : "border-border bg-raised/50 text-muted-foreground hover:border-foreground/30 hover:text-foreground"
@@ -465,7 +465,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
           data-strip-fit-all
           size="xs"
           variant="ghost"
-          className="h-6 shrink-0 gap-1 px-2 text-ui-sm text-muted-foreground hover:text-foreground"
+          className="h-[calc(var(--control-h)+2px)] shrink-0 gap-1 px-2 text-ui-sm text-muted-foreground hover:text-foreground"
           title={t("history.fit_range_tip")}
           onClick={() => {
             actions.setWindow(
