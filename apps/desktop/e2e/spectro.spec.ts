@@ -313,7 +313,9 @@ test("a spectrogram row: ticks, gradient, gaps, Hz dB readout, and it pans with 
 test("S over a spectrogram row places S; the view keys act on the selection, else on every row", async ({
   page,
 }) => {
-  await openSpectro(page, { manual: true })
+  // Wide enough for W S G O on the review desk's toolbar line (at 1280 px
+  // they wait in ⋯, docs/UI_REDESIGN.md 3.1).
+  await openSpectro(page, { manual: true, width: 1920, height: 1080 })
   const box = await plotBox(page)
   const x = Math.round(box.x + box.width * 0.3)
   await page.mouse.move(x, await rowMidY(page, 1))
@@ -384,7 +386,9 @@ test("spectrogram settings are the engine's: a stored override reaches its row, 
       },
     ],
   })
-  await openSpectro(page)
+  // Wide enough for the dB control on the toolbar line: at 1280 px it waits
+  // in ⋯ and opens its popover there (toolbar.spec covers that).
+  await openSpectro(page, { width: 1920, height: 1080 })
   expect(Object.keys((await storedSettings(page)).channel_prefs)).toEqual([
     "TW.NACB.--.BHZ",
   ])

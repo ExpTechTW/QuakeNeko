@@ -276,17 +276,17 @@ Live window (the monitor wall), with an alert waiting and the catalogue fetch fa
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ QuakeNeko • 0.1 [即時]  ● EarthScope 已連線 ▾  ● 自動監測 · 運作中 ▾  ⌕ 跳到時間 ⌘G                       [↗ 開啟審閱台]  ▤  ⚙ │ top bar 36
 ├──────────────────────┬────────────────────────────────────────────────────────────────────────────┬────────────────────────────┤
-│ 測站│地圖          ‹ │ ◀ ▶ − 10 分鐘 + ⟲ │● 即時│W S G O 全部│不濾波▾│挑選▾│排序▾                 │ 事件 自動3│目錄5✕│已存3  › │ tab bars 30
-│ ⌕ 搜尋    通道(8)▾   │ − 自動 + │ 通道 (8)▾                       (toolbar wraps)                 │ ✕ 目錄：HTTP 502 [重試]    │ toolbar 30+
-│ ✓ 18  ⚠ 2  ✕ 0       ├────────────────────────────────────────────────────────────────────────────┤ ● 運作中                 ▤ │
-│ ▾ ● EarthScope 11 站 │ ▌ML 3.4 自動定位 花蓮縣秀林鄉 深 12 km 03:43:20 +1 [審閱 ⏎][地圖][✕]       │ ● ML 3.4 03:43 更新中 r3   │ alert banner
-│  ▾ TW 10 站          ├────────────────────────────────────────────────────────────────────────────┤   花蓮縣秀林鄉 12 km B     │
-│   ▾ NACB Nanao   ✓ ● │ ▌NACB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~                  │ ● ML 4.1 02:43 定案        │
-│      BH  Z N E       │ ▌20 Hz ±9k│                                                                │   台東縣海端鄉 22 km A     │
-│   ▸ SSLB Shuili  ✓ ● │ ▌YULB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~      ⚠ 延遲 242 s                  │   ML 3.4 02:13 撤銷        │
-│   ▸ YULB Yuli    ⚠ ● │ ▌20 Hz ±7k│                                                                │ ────────────────────────── │
-│   …                  │  …        │                                                                │ ML 3.4 更新中 r3       ⋯ ✕ │
-│  ▾ IU 1 站           │           │ 00:50    01:10    01:30    01:50    02:10                      │ 03:43:20 花蓮縣秀林鄉      │
+│ 測站│地圖          ‹ │ ◀ ▶ − 10 分鐘 + ⟲ │● 即時│W S G O 全部│不濾波▾│挑選▾│排序▾│− 自動 +      ⋯ │ 事件 自動3│目錄5✕│已存3  › │ tab bars, toolbar 30
+│ ⌕ 搜尋    通道(8)▾   ├────────────────────────────────────────────────────────────────────────────┤ ✕ 目錄：HTTP 502 [重試]    │
+│ ✓ 18  ⚠ 2  ✕ 0       │ ▌ML 3.4 自動定位 花蓮縣秀林鄉 深 12 km 03:43:20 +1 [審閱 ⏎][地圖][✕]       │ ● 運作中                 ▤ │ alert banner
+│ ▾ ● EarthScope 11 站 ├────────────────────────────────────────────────────────────────────────────┤ ● ML 3.4 03:43 更新中 r3   │
+│  ▾ TW 10 站          │ ▌NACB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~                  │   花蓮縣秀林鄉 12 km B     │
+│   ▾ NACB Nanao   ✓ ● │ ▌20 Hz ±9k│                                                                │ ● ML 4.1 02:43 定案        │
+│      BH  Z N E       │ ▌YULB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~      ⚠ 延遲 242 s                  │   台東縣海端鄉 22 km A     │
+│   ▸ SSLB Shuili  ✓ ● │ ▌20 Hz ±7k│                                                                │   ML 3.4 02:13 撤銷        │
+│   ▸ YULB Yuli    ⚠ ● │  …        │                                                                │ ────────────────────────── │
+│   …                  │           │ 00:50    01:10    01:30    01:50    02:10                      │ ML 3.4 更新中 r3       ⋯ ✕ │
+│  ▾ IU 1 站           │                                                                            │ 03:43:20 花蓮縣秀林鄉      │
 │                      │                                                                            │ 12 km · B · 14/8           │
 │                      │                                                                            │ [審閱 ⏎]            ▸ 詳情 │
 ├──────────────────────┴────────────────────────────────────────────────────────────────────────────┴────────────────────────────┤
@@ -492,7 +492,8 @@ a fetch already made, a catalogue row's time) waits in the desk's own store (`Re
 
 ### Wave pane (the clipboard)
 
-**Toolbar** (30 px; it wraps to a second line when narrow), left to right:
+**Toolbar** (30 px, always one line; `src/wave/WaveToolbar.tsx`), left to right, the same in both
+windows:
 
 | group | controls |
 |---|---|
@@ -504,6 +505,23 @@ a fetch already made, a catalogue row's time) waits in the desk's own store (`Re
 | display | `挑選 ▾` (show the current event's picks or all), `排序 ▾` (測站代碼, 震央距離 (needs an origin), P 到時) |
 | rows | row height `−` `自動` or `n px` `+` (48–360 px, step 16, presets; `display.row_height_px`), channel preset menu `通道 (n) ▾` |
 | legend | `P` `S` `理論 P` `理論 S` in their colours, when picks are shown |
+| overflow | `⋯` (`data-toolbar-more`): the groups that do not fit, in the same order |
+
+What does not fit moves into `⋯` from the least essential end. The time group and `⋯` always
+stay; the other groups keep this priority, most essential first (`TOOLBAR_PRIORITY` in
+`src/wave/toolbarFit.ts`): live / fit, pick tools, filter, view, the spectrogram's dB, `挑選 ▾`,
+`排序 ▾`, row height, channels, legend. From the first group that does not fit, it and every
+less essential one move. A `ResizeObserver` on the line and on each group measures them on
+resize and on content change only (`src/wave/useToolbarFit.ts`); a group in `⋯` keeps its last
+measured width. When even the time group and `⋯` do not fit, the span label truncates. In `⋯`,
+each group is a menu entry with the same action, state and `data-*` selector
+(`src/wave/toolbarGroups.tsx`): view and pick tools as radio items, filter, `挑選`, `排序` and
+row height as submenus, the spectrogram's dB and the channel presets as entries that open
+their popover at `⋯`, the legend as a footer. `⋯` is disabled, with a reason, when everything
+fits. The 自動定位中 status takes the room the controls leave and is left out otherwise. Keys
+work the same whether their control is on the line or in `⋯` (they act through the pane).
+At 1280 px the live window keeps time, 即時, view, filter and `挑選 ▾` on the line; the review
+desk, between both open panels, keeps time, 完整波形, filter and the pick tools.
 
 **Alert banner (live window).** Under the toolbar, the newest monitor alert stays until the
 user deals with it: `ML 5.1 自動定位 花蓮縣秀林鄉 深 22 km 03:43:50`, `+n` when more wait, then

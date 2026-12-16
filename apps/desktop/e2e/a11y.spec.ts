@@ -563,7 +563,13 @@ for (const window of ["live", "review"] as const) {
     if (window === "live") {
       await openShell(page)
     } else {
-      await openWave(page, { manual: { t0: 0, t1: 120 } })
+      // At 1920 px the review desk's one-line wave toolbar keeps the view
+      // group on the line (at 1280 it moves into ⋯, e2e/toolbar.spec.ts).
+      await openWave(page, {
+        manual: { t0: 0, t1: 120 },
+        width: 1920,
+        height: 1080,
+      })
     }
     // The channel search is on the 頻道 tab of the left panel.
     const channelsTab = page.locator("[data-left-panel] [data-tab=channels]")

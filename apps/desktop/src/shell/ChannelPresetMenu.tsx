@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo, useState, type RefObject } from "react"
 import { Popover } from "@base-ui/react/popover"
 import { ChevronDownIcon, Trash2Icon } from "lucide-react"
 
@@ -35,23 +35,62 @@ import {
  * Component (All / Z / Horizontal), Sensor (All / Velocity / Accel),
  * Band (All / B / H / S-E), and Primary-instrument-only, or clear all rows.
  */
+/**
+ * What the trigger shows: the label (none, all, vertical Z or the count),
+ * whether there is anything to choose from, and the tooltip. The toolbar's
+ * overflow `⋯` reads it for its entry.
+ */
+export function useChannelPresetSummary(): {
+  label: string
+  disabled: boolean
+  title: string
+} {
+  const { t } = useLocale()
+  const stations = useSessionSelector((state) => state.stations)
+  const rows = useWorkspace((state) => state.rows)
+  const allChannels = useMemo(() => allChannelsOf(stations), [stations])
+  const allVerticals = useMemo(() => allVerticalsOf(stations), [stations])
+  const disabled = allChannels.length === 0 && rows.length === 0
+  const label =
+    rows.length === 0
+      ? t("wave.channels_none")
+      : allChannels.length > 0 && sameChannelSet(rows, allChannels)
+        ? t("wave.all_channels")
+        : allVerticals.length > 0 && sameChannelSet(rows, allVerticals)
+          ? t("wave.all_channels_only_z")
+          : fill(t("wave.channels_shown"), { n: String(rows.length) })
+  return {
+    label,
+    disabled,
+    title: disabled
+      ? t("wave.all_channels_empty")
+      : t("wave.channel_presets_tip"),
+  }
+}
+
 export function ChannelPresetMenu({
   variant = "outline",
   align = "end",
   testId,
+  anchor,
+  onClose,
 }: {
   variant?: "outline" | "ghost"
   align?: "start" | "end"
   testId?: string
+  /**
+   * Opens the popover at this element instead of a trigger of its own: the
+   * toolbar's overflow `⋯` mounts it this way once its entry is chosen.
+   */
+  anchor?: RefObject<HTMLElement | null>
+  /** Called when the anchored popover closes. */
+  onClose?: () => void
 }) {
   const { t } = useLocale()
   const store = useWorkspaceStore()
   const stations = useSessionSelector((state) => state.stations)
   const rows = useWorkspace((state) => state.rows)
-
-  const [open, setOpen] = useState(false)
-  const [scope, setScope] = useState<"all" | "shown">("all")
-  const [spec, setSpec] = useState<ChannelFilterSpec>(DEFAULT_CHANNEL_FILTER)
+  const summary = useChannelPresetSummary()
 
   const allChannels = useMemo(() => allChannelsOf(stations), [stations])
   const allVerticals = useMemo(() => allVerticalsOf(stations), [stations])
@@ -65,25 +104,47 @@ export function ChannelPresetMenu({
   )
   const canUseShownScope =
     shownStations.length > 0 && shownStations.length < stationsWithChannelsCount
-  const effectiveScope = scope === "shown" && canUseShownScope ? "shown" : "all"
-  const activeStations = effectiveScope === "shown" ? shownStations : stations
 
   const sensors = useMemo(() => availableSensorsOf(stations), [stations])
   const bands = useMemo(() => availableBandsOf(stations), [stations])
 
-  const disabled = allChannels.length === 0 && rows.length === 0
   const isAll = allChannels.length > 0 && sameChannelSet(rows, allChannels)
   const isVerticals =
     allVerticals.length > 0 && sameChannelSet(rows, allVerticals)
   const isEmpty = rows.length === 0
 
-  const triggerLabel = isEmpty
-    ? t("wave.channels_none")
-    : isAll
-      ? t("wave.all_channels")
-      : isVerticals
-        ? t("wave.all_channels_only_z")
-        : fill(t("wave.channels_shown"), { n: String(rows.length) })
+  /** The choice the popover opens with: the one the rows show, if any. */
+  function openingChoice(
+    current: { scope: "all" | "shown"; spec: ChannelFilterSpec } = {
+      scope: "all",
+      spec: DEFAULT_CHANNEL_FILTER,
+    }
+  ): { scope: "all" | "shown"; spec: ChannelFilterSpec } {
+    if (isAll) {
+      return { scope: "all", spec: DEFAULT_CHANNEL_FILTER }
+    }
+    if (isVerticals) {
+      return {
+        scope: "all",
+        spec: { ...DEFAULT_CHANNEL_FILTER, component: "z", primaryOnly: true },
+      }
+    }
+    if (!canUseShownScope) {
+      return { ...current, scope: "all" }
+    }
+    return current
+  }
+
+  // Anchored, the popover is mounted open and starts from the rows' choice.
+  const [open, setOpen] = useState(anchor !== undefined)
+  const [scope, setScope] = useState<"all" | "shown">(() =>
+    anchor !== undefined ? openingChoice().scope : "all"
+  )
+  const [spec, setSpec] = useState<ChannelFilterSpec>(() =>
+    anchor !== undefined ? openingChoice().spec : DEFAULT_CHANNEL_FILTER
+  )
+  const effectiveScope = scope === "shown" && canUseShownScope ? "shown" : "all"
+  const activeStations = effectiveScope === "shown" ? shownStations : stations
 
   function applySpec(
     nextSpec: ChannelFilterSpec,
@@ -104,21 +165,14 @@ export function ChannelPresetMenu({
   function handleOpenChange(nextOpen: boolean) {
     if (nextOpen) {
       // Sync initial visual selection to match the current displayed rows when possible.
-      if (isAll) {
-        setScope("all")
-        setSpec(DEFAULT_CHANNEL_FILTER)
-      } else if (isVerticals) {
-        setScope("all")
-        setSpec({
-          ...DEFAULT_CHANNEL_FILTER,
-          component: "z",
-          primaryOnly: true,
-        })
-      } else if (!canUseShownScope) {
-        setScope("all")
-      }
+      const choice = openingChoice({ scope, spec })
+      setScope(choice.scope)
+      setSpec(choice.spec)
     }
     setOpen(nextOpen)
+    if (!nextOpen) {
+      onClose?.()
+    }
   }
 
   const isFilterSynced =
@@ -126,35 +180,35 @@ export function ChannelPresetMenu({
 
   return (
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
-      <Popover.Trigger
-        render={
-          <Button
-            type="button"
-            data-ui="control"
-            data-channel-presets={testId ?? "true"}
-            size="xs"
-            variant={variant}
-            disabled={disabled}
-            title={
-              disabled
-                ? t("wave.all_channels_empty")
-                : t("wave.channel_presets_tip")
-            }
-            className="shrink-0 gap-1"
-          />
-        }
-      >
-        <span>{triggerLabel}</span>
-        <ChevronDownIcon className="size-3 text-muted-foreground" />
-      </Popover.Trigger>
+      {anchor ? null : (
+        <Popover.Trigger
+          render={
+            <Button
+              type="button"
+              data-ui="control"
+              data-channel-presets={testId ?? "true"}
+              size="xs"
+              variant={variant}
+              disabled={summary.disabled}
+              title={summary.title}
+              className="shrink-0 gap-1"
+            />
+          }
+        >
+          <span>{summary.label}</span>
+          <ChevronDownIcon className="size-3 text-muted-foreground" />
+        </Popover.Trigger>
+      )}
       <Popover.Portal>
         <Popover.Positioner
+          anchor={anchor}
           align={align}
           sideOffset={4}
           className="z-50 outline-none"
         >
           <Popover.Popup
             data-channel-presets-menu
+            finalFocus={anchor}
             className="w-72 rounded-[4px] border border-border bg-panel p-2.5 text-[11px] text-foreground shadow-xl outline-none"
           >
             <div className="flex flex-col gap-2.5">

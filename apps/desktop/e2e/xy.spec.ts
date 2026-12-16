@@ -694,8 +694,9 @@ test("a spectra row at the 48 px minimum still draws its spectrum", async ({
   // XY_INSET keeps 22 + 32 px for titles and ticks, more than a 48 px row, so
   // a short spectra row uses the compact layout: the plot fills the space
   // between the axis titles and drops its x tick labels. Without the old top
-  // pane the rows are that short only on a window about 540 px high.
-  await openXy(page, { height: 540 })
+  // pane, and with the wave toolbar always one 30 px line, the rows are that
+  // short only on a window about 520 px high.
+  await openXy(page, { height: 520 })
   await pushFrame(page, crowdedFrame())
   await expect(
     page.locator("[data-xy-title='x']").filter({ hasText: "East" }).first()

@@ -9,6 +9,7 @@ import {
   columnMid,
   eventView,
   kinds,
+  openToolbarMenu,
   openWave,
   origin,
   pick,
@@ -23,6 +24,8 @@ import {
   sent,
   shownWindow,
   timeAt,
+  toolbarControl,
+  toolbarMoved,
   viewportSpec,
   xAt,
 } from "./helpers-wave.ts"
@@ -537,7 +540,8 @@ test("filter, view, live and sort read as docs/DESIGN.md says in zh-TW", async (
   await page.keyboard.press("f")
   await expect(trigger).toHaveText("帶通 1–10 Hz")
 
-  await page.locator("[data-sort]").click()
+  // At 1280 px 排序 waits in the toolbar's ⋯ (toolbarControl opens it).
+  await (await toolbarControl(page, "[data-sort]")).click()
   const sort = page.locator("[data-sort-menu]")
   await expect(sort.locator("[data-sort-by=station]")).toHaveText("測站代碼")
   await expect(sort.locator("[data-sort-by=distance]")).toContainText(
@@ -547,7 +551,7 @@ test("filter, view, live and sort read as docs/DESIGN.md says in zh-TW", async (
     sort.locator("[data-sort-by=distance] [data-reason]")
   ).toHaveText("請先定位或載入目錄參考")
   await expect(sort.locator("[data-sort-by=p_time]")).toHaveText("P 到時")
-  await page.keyboard.press("Escape")
+  await closeMenus(page)
 
   await page.locator("[data-pan=back]").click()
   await expect(page.locator("[data-go-live]")).toHaveText("回到即時")
@@ -572,9 +576,12 @@ test("sort menu: station code, epicentral distance (needs an origin), P arrival"
   await pushStations(page, stations)
   await page.locator("[data-row='IU.TATO.00.BHZ']").click()
 
-  const trigger = page.locator("[data-sort]")
+  // At 1280 px 排序 waits in the toolbar's ⋯: each use opens it first.
+  const trigger = {
+    click: async () => (await toolbarControl(page, "[data-sort]")).click(),
+  }
   const menu = page.locator("[data-sort-menu]")
-  await expect(trigger).toHaveText("Sort")
+  await expect(await toolbarControl(page, "[data-sort]")).toHaveText("Sort")
   await trigger.click()
   await expect(menu.locator("[data-sort-by]")).toHaveCount(3)
   const distance = menu.locator("[data-sort-by=distance]")
@@ -646,7 +653,9 @@ test("sort menu: station code, epicentral distance (needs an origin), P arrival"
 test("the toolbar legend shows in the manual window, and in the live one while the event has picks or a location", async ({
   page,
 }) => {
-  await openWave(page)
+  // Wide enough for the legend on the toolbar line: it is the first group to
+  // wait in ⋯ when the line is short (docs/UI_REDESIGN.md 3.1).
+  await openWave(page, { width: 1920, height: 1080 })
   const legend = page.locator("[data-wave-legend]")
   await expect(page.locator("[data-wave-toolbar]")).toBeVisible()
   await expect(legend).toHaveCount(0)
@@ -670,7 +679,9 @@ test("符合範圍 sets the manual window to the loaded files' range", async ({
   page,
 }) => {
   await openFixed(page, 120, 400, true)
-  await expect(page.locator("[data-wave-legend]")).toBeVisible()
+  // The review desk at 1280 px keeps the legend in the toolbar's ⋯.
+  await expect(await toolbarControl(page, "[data-wave-legend]")).toBeVisible()
+  await closeMenus(page)
   const fit = page.locator("[data-fit-mseed]")
   await expect(fit).toBeVisible()
   await page.locator("[data-zoom=in]").click()
@@ -986,7 +997,9 @@ test("the row height is a setting the engine keeps: ±, a row-edge drag and Auto
       { type: "set", section: "display", patch: { row_height_px: 120 } },
     ],
   })
-  await openWave(page)
+  // Wide enough for the row height control on the toolbar line (at 1280 px
+  // it waits in ⋯ as a submenu; toolbar.spec covers that).
+  await openWave(page, { width: 1920, height: 1080 })
   const trigger = page.locator("[data-row-height-trigger]")
   await expect(trigger).toHaveText("120px")
   await expect.poll(() => rowHeight(page)).toBe(120)
@@ -1041,7 +1054,8 @@ test("the row height is a setting the engine keeps: ±, a row-edge drag and Auto
 })
 
 // The pick tools are the manual window's (79ac7c9); the live window shows
-// 即時 where the manual one fits the file's range.
+// 即時 where the manual one fits the file's range. The toolbar is one line
+// (docs/UI_REDESIGN.md 3.1): what does not fit waits in ⋯, in the same order.
 test("the toolbar reads left to right as designed", async ({ page }) => {
   const head = [
     "[data-pan=back]",
@@ -1058,29 +1072,81 @@ test("the toolbar reads left to right as designed", async ({ page }) => {
     "[data-view-kind=particle_motion]",
     "[data-filter-trigger]",
   ]
-  const tail = ["[data-pick-display]", "[data-sort]", "[data-row-height-dec]"]
-  // Reading order: left to right, then on to the next line when the
-  // toolbar wraps (the manual window's, between both open panels).
+  const tail = [
+    "[data-pick-display]",
+    "[data-sort]",
+    "[data-row-height-trigger]",
+  ]
+  /** The toolbar group of a control (`TOOLBAR_PRIORITY`); time has none. */
+  const groupOf = (selector: string): string | null => {
+    if (selector.startsWith("[data-view-kind")) {
+      return "view"
+    }
+    if (selector.startsWith("[data-pick-tool")) {
+      return "picks"
+    }
+    const groups: Record<string, string> = {
+      "[data-live]": "live",
+      "[data-fit-mseed]": "live",
+      "[data-filter-trigger]": "filter",
+      "[data-pick-display]": "pickDisplay",
+      "[data-sort]": "sort",
+      "[data-row-height-trigger]": "rowHeight",
+    }
+    return groups[selector] ?? null
+  }
+  // Reading order: left to right on the line, ⋯ last; then top to bottom
+  // in ⋯ for the groups waiting there.
   const reads = async (order: string[]) => {
+    const moved = await toolbarMoved(page)
+    const waits = (selector: string) => moved.includes(groupOf(selector) ?? "")
+    const line = [
+      ...order.filter((item) => !waits(item)),
+      "[data-toolbar-more]",
+    ]
     const boxes: { x: number; y: number }[] = []
-    for (const selector of order) {
-      const box = await page.locator(selector).boundingBox()
-      boxes.push({ x: box?.x ?? -1, y: Math.round(box?.y ?? -1) })
+    for (const selector of line) {
+      const box = await page
+        .locator(`[data-toolbar-line] ${selector}`)
+        .boundingBox()
+      boxes.push({
+        x: box?.x ?? -1,
+        y: (box?.y ?? -1) + (box?.height ?? 0) / 2,
+      })
     }
     for (let i = 1; i < boxes.length; i += 1) {
       const a = boxes[i - 1] ?? { x: 0, y: 0 }
       const b = boxes[i] ?? { x: 0, y: 0 }
-      const next = b.y > a.y + 4 || (Math.abs(b.y - a.y) <= 4 && b.x > a.x)
-      expect(next, `${order[i]} after ${order[i - 1]}`).toBe(true)
+      expect(Math.abs(b.y - a.y), `${line[i]} on one line`).toBeLessThan(1)
+      expect(b.x, `${line[i]} after ${line[i - 1]}`).toBeGreaterThan(a.x)
     }
+    const menu = order.filter(waits)
+    if (menu.length > 0) {
+      const popup = await openToolbarMenu(page)
+      let last = -1
+      for (const selector of menu) {
+        const box = await popup.locator(selector).boundingBox()
+        expect(box?.y ?? -1, `${selector} in ⋯`).toBeGreaterThan(last)
+        last = box?.y ?? -1
+      }
+      await closeMenus(page)
+    }
+    return { line, menu }
   }
   await openWave(page)
   await expect(page.locator("[data-pick-tool]")).toHaveCount(0)
-  await reads([...head, "[data-live]", ...views, ...tail])
+  const live = await reads([...head, "[data-live]", ...views, ...tail])
+  // 1280 px: time, 即時, view and filter on the line; sort and rows in ⋯.
+  expect(live.line).toEqual(
+    expect.arrayContaining([...head, "[data-live]", ...views])
+  )
+  expect(live.menu).toEqual(
+    expect.arrayContaining(["[data-sort]", "[data-row-height-trigger]"])
+  )
   await assertWaveLayout(page)
 
   await openFixed(page, 120, 400, true)
-  await reads([
+  const desk = await reads([
     ...head,
     "[data-fit-mseed]",
     ...views,
@@ -1088,6 +1154,20 @@ test("the toolbar reads left to right as designed", async ({ page }) => {
     "[data-pick-tool=S]",
     ...tail,
   ])
+  // Between both open panels: the pick tools and the filter keep the line,
+  // the view waits in ⋯.
+  expect(desk.line).toEqual(
+    expect.arrayContaining([
+      ...head,
+      "[data-fit-mseed]",
+      "[data-filter-trigger]",
+      "[data-pick-tool=P]",
+      "[data-pick-tool=S]",
+    ])
+  )
+  expect(desk.menu).toEqual(
+    expect.arrayContaining(["[data-view-kind=wave]", ...tail])
+  )
   await assertWaveLayout(page)
 })
 
@@ -1118,11 +1198,24 @@ for (const item of [
     // The filter label may truncate; its title keeps the whole label.
     const label = item.preset ?? "0.25–12.5 Hz"
     await expect(trigger).toHaveAttribute("title", new RegExp(label))
-    const sort = await page.locator("[data-sort]").boundingBox()
+    // Still one line: the filter keeps its place on it, before ⋯, and what
+    // no longer fits waits in ⋯ (docs/UI_REDESIGN.md 3.1).
     const bar = await page.locator("[data-wave-toolbar]").boundingBox()
-    expect(sort && bar && sort.x + sort.width).toBeLessThanOrEqual(
-      (bar?.x ?? 0) + (bar?.width ?? 0)
+    expect(bar?.height).toBe(30)
+    expect(await toolbarMoved(page)).not.toContain("filter")
+    const filter = await trigger.boundingBox()
+    const more = await page.locator("[data-toolbar-more]").boundingBox()
+    expect(filter && more && filter.x + filter.width).toBeLessThanOrEqual(
+      more?.x ?? 0
     )
+    expect(
+      Math.abs(
+        (filter?.y ?? 0) +
+          (filter?.height ?? 0) / 2 -
+          (more?.y ?? 0) -
+          (more?.height ?? 0) / 2
+      )
+    ).toBeLessThan(1)
     await assertWaveLayout(page)
   })
 }

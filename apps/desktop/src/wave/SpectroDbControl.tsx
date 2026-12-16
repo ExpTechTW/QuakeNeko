@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, useRef, useState } from "react"
+import { memo, useId, useMemo, useRef, useState, type RefObject } from "react"
 import { Popover } from "@base-ui/react/popover"
 import {
   ActivityIcon,
@@ -1425,15 +1425,19 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
 })
 
 /**
- * Toolbar popover for adjusting spectrogram window size & dB display scale.
- * Only shown when at least one row is displaying a spectrogram.
+ * What the toolbar's spectrogram control shows: the dB scale and the window
+ * (`dB Auto · 5 s`), how many channels have their own, and whether anything
+ * differs from the defaults. The overflow `⋯` reads it for its entry.
  */
-export function SpectroDbControl() {
+export function useSpectroDbSummary(): {
+  label: string
+  soloCount: number
+  customised: boolean
+} {
   const { t } = useLocale()
   const { spectro_db: spectroDb, spectro_window_s: spectroWindowS } =
     useSection("display")
   const { channelSpectroDb, channelSpectroWindowS } = useChannelPrefs()
-  const [open, setOpen] = useState(false)
   const isManual = spectroDb.mode === "manual"
   const soloCount = useMemo(() => {
     const set = new Set<string>([
@@ -1452,43 +1456,80 @@ export function SpectroDbControl() {
   const winLabel = formatSpectroWindowS(spectroWindowS)
   const hasCustomGlobal =
     isManual || spectroWindowS !== DEFAULT_SPECTRO_WINDOW_S
+  return {
+    label: `${dbLabel} · ${winLabel}`,
+    soloCount,
+    customised: hasCustomGlobal || soloCount > 0,
+  }
+}
+
+/**
+ * Toolbar popover for adjusting spectrogram window size & dB display scale.
+ * Only shown when at least one row is displaying a spectrogram. With
+ * `anchor`, it has no trigger of its own: the toolbar's overflow `⋯` mounts
+ * it open at that element once its entry is chosen, and `onClose` follows.
+ */
+export function SpectroDbControl({
+  anchor,
+  onClose,
+}: {
+  anchor?: RefObject<HTMLElement | null>
+  onClose?: () => void
+} = {}) {
+  const { t } = useLocale()
+  const summary = useSpectroDbSummary()
+  const [open, setOpen] = useState(anchor !== undefined)
 
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Trigger
-        data-ui="control"
-        data-spectro-db-trigger
-        title={t("wave.spectro_db_tip")}
-        className={cn(
-          buttonVariants({ variant: "ghost", size: "xs" }),
-          "shrink-0 gap-1 font-mono",
-          hasCustomGlobal || soloCount > 0
-            ? "border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15"
-            : null
-        )}
-      >
-        <span>
-          {dbLabel} · {winLabel}
-        </span>
-        {soloCount > 0 ? (
-          <span
-            data-spectro-db-solo-count={soloCount}
-            title={fill(t("wave.spectro_db_custom_count"), {
-              n: String(soloCount),
-            })}
-            className="inline-flex items-center gap-1 font-mono text-[10px] leading-none text-accent tabular-nums"
-          >
-            <span className="size-1.5 rounded-full bg-accent" />
-            {soloCount}
-          </span>
-        ) : null}
-        <ChevronDownIcon className="text-dim" />
-      </Popover.Trigger>
+    <Popover.Root
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next)
+        if (!next) {
+          onClose?.()
+        }
+      }}
+    >
+      {anchor ? null : (
+        <Popover.Trigger
+          data-ui="control"
+          data-spectro-db-trigger
+          title={t("wave.spectro_db_tip")}
+          className={cn(
+            buttonVariants({ variant: "ghost", size: "xs" }),
+            "shrink-0 gap-1 font-mono",
+            summary.customised
+              ? "border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15"
+              : null
+          )}
+        >
+          <span>{summary.label}</span>
+          {summary.soloCount > 0 ? (
+            <span
+              data-spectro-db-solo-count={summary.soloCount}
+              title={fill(t("wave.spectro_db_custom_count"), {
+                n: String(summary.soloCount),
+              })}
+              className="inline-flex items-center gap-1 font-mono text-[10px] leading-none text-accent tabular-nums"
+            >
+              <span className="size-1.5 rounded-full bg-accent" />
+              {summary.soloCount}
+            </span>
+          ) : null}
+          <ChevronDownIcon className="text-dim" />
+        </Popover.Trigger>
+      )}
       <Popover.Portal>
-        <Popover.Positioner align="start" sideOffset={2} className={POSITIONER}>
+        <Popover.Positioner
+          anchor={anchor}
+          align={anchor ? "end" : "start"}
+          sideOffset={2}
+          className={POSITIONER}
+        >
           <Popover.Popup
             className={cn(POPUP, "w-84 p-2.5")}
             data-spectro-db-menu
+            finalFocus={anchor}
           >
             {open ? <SpectroSettingsManager /> : null}
           </Popover.Popup>

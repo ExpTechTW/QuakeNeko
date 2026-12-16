@@ -1,4 +1,4 @@
-import { expect, type Page } from "@playwright/test"
+import { expect, type Locator, type Page } from "@playwright/test"
 
 import {
   emptyEventItem,
@@ -148,6 +148,60 @@ async function openManual(page: Page, file: ManualFile) {
  */
 export async function assertWaveLayout(page: Page) {
   await assertLayout(page)
+}
+
+// ----------------------------------------------------------------- toolbar
+
+/**
+ * The wave toolbar's overflow menu `⋯`, opened (docs/UI_REDESIGN.md 3.1:
+ * the toolbar is one line; what does not fit waits there).
+ */
+export async function openToolbarMenu(page: Page): Promise<Locator> {
+  const menu = page.locator("[data-toolbar-menu]")
+  const more = page.locator("[data-toolbar-more]")
+  if ((await more.getAttribute("aria-expanded")) !== "true") {
+    // A menu an entry just closed is still in the DOM for its exit
+    // transition: let it go before opening a fresh one.
+    await expect(menu).toHaveCount(0)
+    await more.click()
+  }
+  await expect(more).toHaveAttribute("aria-expanded", "true")
+  await expect(menu).toBeVisible()
+  return menu
+}
+
+/** Closes `⋯` (and a submenu of it) when it is open. */
+export async function closeToolbarMenu(page: Page): Promise<void> {
+  const menu = page.locator("[data-toolbar-menu]")
+  for (let i = 0; i < 3 && (await menu.count()) > 0; i += 1) {
+    await page.keyboard.press("Escape")
+  }
+  await expect(menu).toHaveCount(0)
+}
+
+/** The groups the toolbar moved into `⋯`, in priority order. */
+export async function toolbarMoved(page: Page): Promise<string[]> {
+  const moved = await page
+    .locator("[data-toolbar-more]")
+    .getAttribute("data-moved")
+  return moved ? moved.split(" ") : []
+}
+
+/**
+ * A wave toolbar control by its selector: on the line when it fits there,
+ * else its entry in `⋯`, which carries the same selector (`⋯` is opened
+ * first). Resolve it again after an entry closed the menu.
+ */
+export async function toolbarControl(
+  page: Page,
+  selector: string
+): Promise<Locator> {
+  const onLine = page.locator(`[data-toolbar-line] ${selector}`)
+  if ((await onLine.count()) > 0) {
+    return onLine
+  }
+  const menu = await openToolbarMenu(page)
+  return menu.locator(selector)
 }
 
 // ------------------------------------------------------------------ frames

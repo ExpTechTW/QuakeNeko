@@ -4,6 +4,7 @@ import type { EventCommand } from "../src/engine/client.ts"
 import {
   BHZ,
   buildFrame,
+  closeToolbarMenu,
   eventItem,
   eventView,
   fixedWindow,
@@ -20,6 +21,7 @@ import {
   sent,
   shownWindow,
   timeAt,
+  toolbarControl,
   xAt,
   type FrameRow,
 } from "./helpers-wave.ts"
@@ -613,7 +615,9 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await expect(tip).toHaveText("Unassociated · STA/LTA · probability —")
 
   // Picks: Show current event hides every other pick, and is remembered.
-  const display = page.locator("[data-pick-display]")
+  // Off live the toolbar line has no room for it at 1280 px: it waits in ⋯
+  // (toolbarControl opens it; an entry closes the menu again).
+  let display = await toolbarControl(page, "[data-pick-display]")
   await expect(display).toHaveAttribute("data-pick-display", "all")
   await expect(display).toHaveAttribute(
     "title",
@@ -626,7 +630,9 @@ test("other events' picks are faded with their number, unassociated ones dashed 
     "✓All",
   ])
   await page.locator("[data-pick-display-item=current]").click()
+  display = await toolbarControl(page, "[data-pick-display]")
   await expect(display).toHaveAttribute("data-pick-display", "current")
+  await closeToolbarMenu(page)
   await expect(page.locator("[data-pick]")).toHaveCount(3)
   await expect(page.locator("[data-pick][data-owner=current]")).toHaveCount(3)
   // The keys reach no hidden pick.
@@ -638,6 +644,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await expect
     .poll(async () => (await storedSettings(page)).display.pick_display)
     .toBe("current")
+  display = await toolbarControl(page, "[data-pick-display]")
   await display.click()
   await page.locator("[data-pick-display-item=all]").click()
   await expect(page.locator("[data-pick]")).toHaveCount(10)
