@@ -2,14 +2,17 @@ import { describe, expect, it } from "vitest"
 
 import {
   actions as a,
+  clampSideWidth,
   commandFor,
   defaultWorkspace,
   DEFAULT_LAST_FILTER,
   defaultLayout,
   HISTORY_MAX,
   layoutOf,
+  LEFT_WIDTH,
   nslcKey,
   readLayout,
+  RIGHT_WIDTH,
   withLayout,
   stationOf,
   toNslc,
@@ -416,11 +419,43 @@ describe("panels and transient state", () => {
     expect(a.setSelectedPick(picked, null).selectedPick).toBeNull()
   })
 
-  it("modals are one at a time", () => {
+  it("modals are one at a time: an open one is neither covered nor replaced", () => {
+    const details = {
+      kind: "channel_details",
+      nslc: "TW.NACB..BHZ",
+      t0: 10,
+      t1: 70,
+    } as const
     const settings = a.openModal(defaultWorkspace(), { kind: "settings" })
-    const sheet = a.openModal(settings, { kind: "shortcuts" })
-    expect(sheet.modal).toEqual({ kind: "shortcuts" })
-    expect(a.closeModal(sheet).modal).toBeNull()
+    expect(settings.modal).toEqual({ kind: "settings" })
+    expect(a.openModal(settings, details)).toBe(settings)
+    expect(a.openModal(settings, { kind: "shortcuts" })).toBe(settings)
+    const closed = a.closeModal(settings)
+    expect(closed.modal).toBeNull()
+
+    const shown = a.openModal(closed, details)
+    expect(shown.modal).toEqual(details)
+    expect(a.openModal(shown, { kind: "settings" })).toBe(shown)
+    expect(a.closeModal(shown).modal).toBeNull()
+  })
+
+  it("the side column widths are clamped to whole pixels within their limits", () => {
+    const state = defaultWorkspace()
+    expect([state.leftWidthPx, state.rightWidthPx]).toEqual([
+      LEFT_WIDTH.defaultPx,
+      RIGHT_WIDTH.defaultPx,
+    ])
+    expect(a.setLeftWidth(state, 320)).toBe(state)
+    expect(a.setRightWidth(state, 340)).toBe(state)
+    expect(a.setLeftWidth(state, 455.4).leftWidthPx).toBe(455)
+    expect(a.setLeftWidth(state, 10).leftWidthPx).toBe(LEFT_WIDTH.minPx)
+    expect(a.setLeftWidth(state, 9999).leftWidthPx).toBe(LEFT_WIDTH.maxPx)
+    expect(a.setLeftWidth(state, Number.NaN).leftWidthPx).toBe(320)
+    expect(a.setRightWidth(state, 612).rightWidthPx).toBe(612)
+    expect(a.setRightWidth(state, 0).rightWidthPx).toBe(RIGHT_WIDTH.minPx)
+    expect(a.setRightWidth(state, 721).rightWidthPx).toBe(RIGHT_WIDTH.maxPx)
+    expect(a.setRightWidth(state, 612).leftWidthPx).toBe(320)
+    expect(clampSideWidth(300.5, LEFT_WIDTH)).toBe(301)
   })
 
   it("showOnMap switches and expands the map tab", () => {
@@ -613,6 +648,8 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
       top: { tab: "map", collapsed: "yes", fraction: 0.6 },
       heli: { nslc: "bad", follow: false, line_s: 7, span_h: 24 },
       eventPanel: { open: { events: "no" } },
+      leftWidthPx: 239,
+      rightWidthPx: "wide",
     })
     expect(layout.rows).toEqual([{ nslc: "A.B..Z", kind: "spectra" }])
     expect(layout.liveSpan).toBe(600)
@@ -626,7 +663,22 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
       kind: "wave",
     })
     expect(layout.eventPanel.open.events).toBe(true)
+    expect(layout.leftWidthPx).toBe(320)
+    expect(layout.rightWidthPx).toBe(340)
     expect(Object.keys(layout)).not.toContain("top")
+  })
+
+  it("a side column width reads back only as a whole pixel count within its limits", () => {
+    const widths = (leftWidthPx: unknown, rightWidthPx: unknown) => {
+      const layout = readLayout({ leftWidthPx, rightWidthPx })
+      return [layout.leftWidthPx, layout.rightWidthPx]
+    }
+    expect(widths(240, 720)).toEqual([240, 720])
+    expect(widths(680, 280)).toEqual([680, 280])
+    expect(widths(455, 612)).toEqual([455, 612])
+    expect(widths(681, 279)).toEqual([320, 340])
+    expect(widths(455.5, null)).toEqual([320, 340])
+    expect(widths("455", undefined)).toEqual([320, 340])
   })
 
   it("an unknown left.tab falls back, and per-row views are kept", () => {
@@ -655,6 +707,8 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
     store.actions.setFilter({ kind: "highpass", low_hz: 2 })
     store.actions.setEventPanel({ tab: "event", open: { events: false } })
     store.actions.setLeft({ tab: "channels" })
+    store.actions.setLeftWidth(455)
+    store.actions.setRightWidth(612)
     store.actions.setHeli({ end: 123, line_s: 600 })
     store.actions.setSelectedPick("p9")
     store.actions.select("X.Y..BHZ", "only")
@@ -670,6 +724,7 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
     expect(back.lastFilter).toEqual({ kind: "highpass", low_hz: 2 })
     expect(back.eventPanel.open.events).toBe(false)
     expect(back.left).toEqual({ tab: "channels", collapsed: false })
+    expect([back.leftWidthPx, back.rightWidthPx]).toEqual([455, 612])
     expect(back.heli).toMatchObject({ line_s: 600, end: null })
     expect(back.window).toEqual({ kind: "live", span_s: 600 })
     expect(back.selectedPick).toBeNull()
@@ -684,6 +739,12 @@ describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
     }
     const left = withLayout(state, layout, ["left"])
     expect(left.rows).toBe(state.rows)
+    const wide = withLayout(
+      state,
+      { ...layout, leftWidthPx: 500, rightWidthPx: 600 },
+      ["leftWidthPx"]
+    )
+    expect([wide.leftWidthPx, wide.rightWidthPx]).toEqual([500, 340])
     expect(left.selection).toEqual(["A.C..Z"])
     const rows = withLayout(state, layout, ["rows"])
     expect(rows.rows).toEqual(layout.rows)

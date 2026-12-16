@@ -64,6 +64,15 @@ pub const MONITOR_WINDOW_RANGE: (f64, f64) = (30.0, 3600.0);
 pub const MONITOR_MAGNITUDE_RANGE: (f64, f64) = (-5.0, 10.0);
 /// `sources[].poll_secs` range, s.
 pub const POLL_RANGE: (u64, u64) = (1, 3600);
+/// `workspace.left_width_px` range, CSS px: the left column's drag limits
+/// (`LEFT_WIDTH` in `src/state/workspace.ts`).
+pub const LEFT_WIDTH_RANGE: (u32, u32) = (240, 680);
+/// `workspace.right_width_px` range, CSS px (`RIGHT_WIDTH`).
+pub const RIGHT_WIDTH_RANGE: (u32, u32) = (280, 720);
+/// Default `workspace.left_width_px`, CSS px.
+pub const DEFAULT_LEFT_WIDTH_PX: u32 = 320;
+/// Default `workspace.right_width_px`, CSS px.
+pub const DEFAULT_RIGHT_WIDTH_PX: u32 = 340;
 
 const APPLIED_SIGNATURE_META: &str = "applied_signature";
 
@@ -1813,10 +1822,29 @@ impl ConfigSection for KeybindingsSettings {
     }
 }
 
-/// The main window's layout and channel list (format 4.12): an opaque object
-/// the app validates field by field when it loads it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WorkspaceDoc(pub Map<String, Value>);
+fn default_left_width_px() -> u32 {
+    DEFAULT_LEFT_WIDTH_PX
+}
+
+fn default_right_width_px() -> u32 {
+    DEFAULT_RIGHT_WIDTH_PX
+}
+
+/// The main window's layout and channel list (format 4.12). The side column
+/// widths are typed and range-checked here; every other field is kept as the
+/// app wrote it, and the app validates it field by field when it loads it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceDoc {
+    /// The left column's width, CSS px, in [`LEFT_WIDTH_RANGE`].
+    #[serde(default = "default_left_width_px")]
+    pub left_width_px: u32,
+    /// The right column's width, CSS px, in [`RIGHT_WIDTH_RANGE`].
+    #[serde(default = "default_right_width_px")]
+    pub right_width_px: u32,
+    /// The app-validated fields (`rows`, `live_span_s`, `filter`, …).
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
 
 impl Default for WorkspaceDoc {
     /// `defaultWorkspace()`'s persisted fields, in snake_case.
@@ -1825,35 +1853,27 @@ impl Default for WorkspaceDoc {
             .iter()
             .map(|n| json!({ "nslc": n.to_string(), "kind": "wave" }))
             .collect();
-        WorkspaceDoc(into_object(json!({
-            "rows": rows,
-            "live_span_s": 600,
-            "filter": { "kind": "none" },
-            "last_filter": { "kind": "bandpass", "low_hz": 1, "high_hz": 10 },
-            "left": { "tab": "map", "collapsed": false },
-            "event_panel": {
-                "tab": "locate",
-                "collapsed": false,
-                "open": { "events": true, "picks": true, "locate": true, "magnitude": true },
-            },
-            "heli": {
-                "nslc": null, "follow": true, "line_s": 900, "span_h": 12,
-                "filter": { "kind": "none" }, "kind": "wave",
-            },
-            "auto_seen": {},
-        })))
-    }
-}
-
-impl Serialize for WorkspaceDoc {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for WorkspaceDoc {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Map::deserialize(d).map(WorkspaceDoc)
+        WorkspaceDoc {
+            left_width_px: DEFAULT_LEFT_WIDTH_PX,
+            right_width_px: DEFAULT_RIGHT_WIDTH_PX,
+            rest: into_object(json!({
+                "rows": rows,
+                "live_span_s": 600,
+                "filter": { "kind": "none" },
+                "last_filter": { "kind": "bandpass", "low_hz": 1, "high_hz": 10 },
+                "left": { "tab": "map", "collapsed": false },
+                "event_panel": {
+                    "tab": "locate",
+                    "collapsed": false,
+                    "open": { "events": true, "picks": true, "locate": true, "magnitude": true },
+                },
+                "heli": {
+                    "nslc": null, "follow": true, "line_s": 900, "span_h": 12,
+                    "filter": { "kind": "none" }, "kind": "wave",
+                },
+                "auto_seen": {},
+            })),
+        }
     }
 }
 
@@ -1863,7 +1883,7 @@ impl JsonDocument for WorkspaceDoc {
 
     fn summary(&self) -> String {
         let rows = self
-            .0
+            .rest
             .get("rows")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
@@ -1874,6 +1894,19 @@ impl JsonDocument for WorkspaceDoc {
 impl ConfigSection for WorkspaceDoc {
     fn check_raw(data: &Map<String, Value>) -> Vec<Problem> {
         app_size_rule(data)
+    }
+
+    fn rules(&self) -> Vec<Problem> {
+        [
+            ("left_width_px", self.left_width_px, LEFT_WIDTH_RANGE),
+            ("right_width_px", self.right_width_px, RIGHT_WIDTH_RANGE),
+        ]
+        .into_iter()
+        .filter(|(_, px, (lo, hi))| !(lo..=hi).contains(&px))
+        .map(|(path, px, (lo, hi))| {
+            invalid(path, format!("must be between {lo} and {hi}, got {px}"))
+        })
+        .collect()
     }
 }
 
@@ -2606,6 +2639,11 @@ fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreErr
     let map = get::<MapSettings>(conn, &mut section_revisions, &mut read_only)?;
     let keybindings = get::<KeybindingsSettings>(conn, &mut section_revisions, &mut read_only)?;
     let workspace_doc = get::<WorkspaceDoc>(conn, &mut section_revisions, &mut read_only)?;
+    let workspace = if workspace {
+        Some(serde_json::to_value(workspace_doc)?)
+    } else {
+        None
+    };
     get::<WindowSettings>(conn, &mut section_revisions, &mut read_only)?;
     let needs_apply = read_meta(conn, APPLIED_SIGNATURE_META)?
         .is_some_and(|applied| applied != active_signature(&sources));
@@ -2627,7 +2665,7 @@ fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreErr
         channel_prefs,
         map,
         keybindings,
-        workspace: workspace.then_some(Value::Object(workspace_doc.0)),
+        workspace,
         limits: ConfigLimits::default(),
     })
 }

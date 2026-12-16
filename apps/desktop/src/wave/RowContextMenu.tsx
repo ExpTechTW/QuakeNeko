@@ -63,7 +63,10 @@ export function RowContextMenu({
   actions: BoundActions
   engine: EngineClient
   picks: PickCommands
-  /** Channel details: the stage opens the modal once the menu closes. */
+  /**
+   * Channel details: once the menu closes the stage opens them in the store's
+   * one modal slot (`workspace.modal`).
+   */
   onChannelDetails: () => void
   /** Channel settings: the stage opens the popover once the menu closes. */
   onChannelSettings: () => void

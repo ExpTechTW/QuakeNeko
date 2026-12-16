@@ -33,24 +33,3 @@ export function useCompactViewport(): boolean {
   }, [])
   return compact
 }
-
-/**
- * Panel layout to apply when the automatic monitor toggles on or off:
- * - Active: expand the right 定位 panel and switch the left panel to 地圖.
- * - Inactive: collapse the right 定位 panel and switch the left panel to 頻道.
- */
-export function monitorLayoutPatch(active: boolean): {
-  left: { tab: "map" | "channels"; collapsed: false }
-  eventPanel: { tab?: "locate"; collapsed: boolean }
-} {
-  if (active) {
-    return {
-      left: { tab: "map", collapsed: false },
-      eventPanel: { tab: "locate", collapsed: false },
-    }
-  }
-  return {
-    left: { tab: "channels", collapsed: false },
-    eventPanel: { collapsed: true },
-  }
-}

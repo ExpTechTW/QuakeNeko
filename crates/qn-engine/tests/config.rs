@@ -355,6 +355,18 @@ fn every_section_rule_is_checked() {
         ("keybindings", json!({ "overrides": { "wave.zoom_in": { "key": "=" }, "nope": 5 } }), vec![]),
         ("keybindings", json!({ "overrides": 5 }), vec![]),
         ("workspace", json!({ "rows": "anything", "top": { "dead": true } }), vec![]),
+        // workspace: the side column widths are typed and range-checked
+        ("workspace", json!({ "left_width_px": 240, "right_width_px": 720 }), vec![]),
+        ("workspace", json!({ "left_width_px": 680, "right_width_px": 280 }), vec![]),
+        ("workspace", json!({ "left_width_px": 239 }), vec![(Val, "left_width_px")]),
+        ("workspace", json!({ "left_width_px": 681 }), vec![(Val, "left_width_px")]),
+        ("workspace", json!({ "right_width_px": 279 }), vec![(Val, "right_width_px")]),
+        ("workspace", json!({ "right_width_px": 721 }), vec![(Val, "right_width_px")]),
+        ("workspace", json!({ "left_width_px": 320.5 }), vec![(Val, "left_width_px")]),
+        ("workspace", json!({ "left_width_px": -320 }), vec![(Val, "left_width_px")]),
+        ("workspace", json!({ "right_width_px": "340" }), vec![(Val, "right_width_px")]),
+        ("workspace", json!({ "left_width_px": null }), vec![(Val, "left_width_px")]),
+        ("workspace", json!({ "left_width_px": 100, "right_width_px": 1000 }), vec![(Val, "left_width_px"), (Val, "right_width_px")]),
         // window
         ("window", json!({ "windows": { "main": { "x": -20, "y": 0, "width": 800, "height": 600 } } }), vec![]),
         ("window", json!({ "windows": { "main": { "x": 0, "y": 0, "width": 0, "height": 600 } } }), vec![(Val, "windows[\"main\"].width")]),
@@ -1332,6 +1344,126 @@ fn set_workspace_refuses_a_stale_base_revision() {
         "base_revision": map_at,
     })))
     .expect("map from its revision");
+}
+
+/// The `workspace` section's side column widths (docs/SETTINGS_FORMAT.md
+/// 4.12, UI redesign phase 5): typed with a default, kept through a store
+/// round trip, and refused outside their range; the rest of the section stays
+/// as the app wrote it.
+#[test]
+fn workspace_widths_default_round_trip_and_range() {
+    use config::{
+        DEFAULT_LEFT_WIDTH_PX, DEFAULT_RIGHT_WIDTH_PX, LEFT_WIDTH_RANGE, RIGHT_WIDTH_RANGE,
+        WorkspaceDoc,
+    };
+    assert_eq!((DEFAULT_LEFT_WIDTH_PX, DEFAULT_RIGHT_WIDTH_PX), (320, 340));
+    assert_eq!(
+        (LEFT_WIDTH_RANGE, RIGHT_WIDTH_RANGE),
+        ((240, 680), (280, 720))
+    );
+
+    // Default: the page's `LEFT_WIDTH` and `RIGHT_WIDTH` defaults, snake_case.
+    let doc = WorkspaceDoc::default();
+    assert_eq!((doc.left_width_px, doc.right_width_px), (320, 340));
+    let json = serde_json::to_value(&doc).expect("json");
+    assert_eq!(json["left_width_px"], 320);
+    assert_eq!(json["right_width_px"], 340);
+    assert!(json["rows"].is_array());
+    // A missing width reads as its default; other fields stay as they are.
+    let partial: WorkspaceDoc =
+        serde_json::from_value(json!({ "live_span_s": 120, "top": 1 })).expect("partial");
+    assert_eq!((partial.left_width_px, partial.right_width_px), (320, 340));
+    assert_eq!(
+        Value::Object(partial.rest),
+        json!({ "live_span_s": 120, "top": 1 })
+    );
+
+    // Serde round trip.
+    let custom: WorkspaceDoc = serde_json::from_value(json!({
+        "left_width_px": 455, "right_width_px": 612, "left": { "tab": "channels" },
+    }))
+    .expect("custom");
+    assert_eq!((custom.left_width_px, custom.right_width_px), (455, 612));
+    let back: WorkspaceDoc =
+        serde_json::from_value(serde_json::to_value(&custom).expect("json")).expect("back");
+    assert_eq!(back, custom);
+
+    // A fresh store's workspace holds the defaults, also after a patch
+    // without the widths.
+    let cs = store();
+    let get = |cs: &ConfigStore| {
+        cs.apply(ConfigCommand::Get {
+            include: vec![config::ViewPart::Workspace],
+        })
+        .expect("get")
+        .workspace
+        .expect("workspace")
+    };
+    let fresh = get(&cs);
+    assert_eq!(
+        (&fresh["left_width_px"], &fresh["right_width_px"]),
+        (&json!(320), &json!(340))
+    );
+    let first = set_workspace(&cs, json!({ "live_span_s": 120 }), 0).expect("save");
+    assert_eq!(stored(&cs, "workspace")["left_width_px"], 320);
+    assert_eq!(stored(&cs, "workspace")["right_width_px"], 340);
+
+    // Store round trip: saved, stored and read back as the app sent them.
+    let at = first.section_revisions["workspace"];
+    let saved = set_workspace(
+        &cs,
+        json!({ "left_width_px": 455, "right_width_px": 612 }),
+        at,
+    )
+    .expect("widths");
+    let ws = get(&cs);
+    assert_eq!(
+        (&ws["left_width_px"], &ws["right_width_px"]),
+        (&json!(455), &json!(612))
+    );
+    assert_eq!(ws["live_span_s"], 120, "the other fields are kept");
+    assert_eq!(stored(&cs, "workspace")["left_width_px"], 455);
+
+    // Out of range or of the wrong type: refused, with the field's path, and
+    // nothing is written.
+    let at = saved.section_revisions["workspace"];
+    let before = cs.store().revision().expect("revision");
+    for (patch, path) in [
+        (json!({ "left_width_px": 239 }), "left_width_px"),
+        (json!({ "left_width_px": 681 }), "left_width_px"),
+        (json!({ "right_width_px": 279 }), "right_width_px"),
+        (json!({ "right_width_px": 721 }), "right_width_px"),
+        (json!({ "right_width_px": 400.5 }), "right_width_px"),
+        (json!({ "left_width_px": "wide" }), "left_width_px"),
+    ] {
+        match set_workspace(&cs, patch.clone(), at) {
+            Err(ConfigError::Invalid(problems)) => {
+                let paths: Vec<Option<&str>> = problems.iter().map(|p| p.path.as_deref()).collect();
+                assert_eq!(paths, [Some(path)], "{patch}");
+                assert_eq!(problems[0].code, ProblemCode::InvalidValue, "{patch}");
+                assert_eq!(problems[0].section.as_deref(), Some("workspace"), "{patch}");
+            }
+            other => panic!("{patch} not refused: {other:?}"),
+        }
+    }
+    let err = codec("workspace")
+        .validate(&json!({ "left_width_px": 100 }))
+        .expect_err("too narrow");
+    assert_eq!(err[0].message, "must be between 240 and 680, got 100");
+    assert_eq!(cs.store().revision().expect("revision"), before);
+    let kept = get(&cs);
+    assert_eq!(
+        (&kept["left_width_px"], &kept["right_width_px"]),
+        (&json!(455), &json!(612))
+    );
+
+    // The limits themselves are accepted.
+    set_workspace(
+        &cs,
+        json!({ "left_width_px": 240, "right_width_px": 720 }),
+        at,
+    )
+    .expect("the limits");
 }
 
 /// `general()` reads the section alone; a `set{general}` is seen there at

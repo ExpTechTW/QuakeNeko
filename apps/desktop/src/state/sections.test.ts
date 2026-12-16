@@ -73,6 +73,8 @@ const layout: WorkspaceLayout = {
     collapsed: false,
     open: { events: true, picks: false, locate: true, magnitude: false },
   },
+  leftWidthPx: 455,
+  rightWidthPx: 612,
   heli: {
     nslc: "TW.NACB..BHZ",
     follow: true,
@@ -161,9 +163,15 @@ it("gives the store's field names", () => {
     "last_filter",
     "left",
     "event_panel",
+    "left_width_px",
+    "right_width_px",
     "heli",
     "auto_seen",
   ])
+  expect(toSection("workspace", layout)).toMatchObject({
+    left_width_px: 455,
+    right_width_px: 612,
+  })
 })
 
 it("merges the per-channel maps into one entry per channel", () => {

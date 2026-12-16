@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -10,7 +9,6 @@ import {
   type Ref,
 } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
-import { ChannelDetailsModal } from "./ChannelDetailsModal.tsx"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type { MonitorPickItem, RowKind, Station } from "@/engine/client.ts"
@@ -257,11 +255,8 @@ export function WaveStage({
   const [menu, setMenu] = useState<MenuTarget | null>(null)
   const [dbPopoverRow, setDbPopoverRow] = useState<string | null>(null)
   const pendingDbPopoverRef = useRef<string | null>(null)
-  const [detailsModal, setDetailsModal] = useState<{
-    nslc: string
-    t0?: number
-    t1?: number
-  } | null>(null)
+  // Channel details asked for in the row menu: opened in the store's modal
+  // slot once the menu has closed.
   const pendingDetailsRef = useRef<{
     nslc: string
     t0?: number
@@ -998,7 +993,6 @@ export function WaveStage({
   // The label column calls back through this one stable object, refreshed
   // below on every render, so a memoised row label keeps its props equal.
   const rowActions = useRef<RowLabelActions | null>(null)
-  const closeDetails = useCallback(() => setDetailsModal(null), [])
 
   if (empty) {
     return (
@@ -1198,7 +1192,14 @@ export function WaveStage({
             const detailsTarget = pendingDetailsRef.current
             if (detailsTarget) {
               pendingDetailsRef.current = null
-              setTimeout(() => setDetailsModal(detailsTarget), 0)
+              setTimeout(
+                () =>
+                  actions.openModal({
+                    kind: "channel_details",
+                    ...detailsTarget,
+                  }),
+                0
+              )
             }
           }
         }}
@@ -1614,14 +1615,6 @@ export function WaveStage({
           )}
         </div>
       </div>
-      {detailsModal ? (
-        <ChannelDetailsModal
-          nslc={detailsModal.nslc}
-          t0={detailsModal.t0}
-          t1={detailsModal.t1}
-          onClose={closeDetails}
-        />
-      ) : null}
     </div>
   )
 }

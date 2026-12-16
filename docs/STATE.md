@@ -777,13 +777,15 @@ CREATE TABLE cache_seedlink_streams (
 | `channel_prefs` | per-NSLC spectrogram dB and window | engine | yes |
 | `map` | base map, layer toggles | engine | yes |
 | `keybindings` | shortcut overrides | app-validated | yes |
-| `workspace` | main-window rows, panes, live span, filters, helicorder view, unread markers | app-validated | yes |
+| `workspace` | main-window rows, panes and their widths, live span, filters, helicorder view, unread markers | app-validated | yes |
 | `window` | window geometry per label | engine | no (specific to one machine's screens) |
 | `responses` | instrument response epochs (the table) | engine | no (size; shown in the UI) |
 
 **App-validated sections** (`keybindings`, `workspace`) are UI state that only the
 frontend reads.
-- The engine stores them as opaque objects of at most 1 MiB.
+- The engine stores them as opaque objects of at most 1 MiB. The one exception is the
+  two side column widths of `workspace` (`left_width_px`, `right_width_px`, UI redesign
+  phase 5), which `WorkspaceDoc` types with defaults and refuses outside their ranges.
 - The app validates them field by field when it loads them, with the existing readers
   (`loadWorkspace`, `readKeybindingOverrides`).
 - This keeps the "frontend only displays" rule for data, while UI layout stays UI.

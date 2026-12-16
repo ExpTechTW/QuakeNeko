@@ -5,10 +5,12 @@ import {
   type RefObject,
 } from "react"
 
-export interface SideWidthLimits {
-  defaultPx: number
-  minPx: number
-  maxPx: number
+import {
+  clampSideWidth,
+  type SideWidthLimits as StoreWidthLimits,
+} from "@/state/workspace.ts"
+
+export interface SideWidthLimits extends StoreWidthLimits {
   /**
    * The panel edge the handle sits on: `"right"` for a left column (dragging
    * right widens it), `"left"` for a right column (dragging left widens it).
@@ -16,19 +18,20 @@ export interface SideWidthLimits {
   edge: "left" | "right"
 }
 
-/** The width a drag gives: `startPx` moved by `dx` on `edge`, clamped to the limits. */
+/**
+ * The width a drag gives: `startPx` moved by `dx` on `edge`, rounded to a
+ * whole pixel and clamped to the limits.
+ */
 export function dragWidth(
   startPx: number,
   dx: number,
   limits: SideWidthLimits
 ): number {
   const grown = limits.edge === "right" ? startPx + dx : startPx - dx
-  return Math.min(limits.maxPx, Math.max(limits.minPx, grown))
+  return clampSideWidth(grown, limits)
 }
 
 export interface SideWidth {
-  /** The committed width, for the panel's `style.width`. */
-  width: number
   /** Put on the panel: a drag writes its width straight to the element. */
   panelRef: RefObject<HTMLElement | null>
   dragging: boolean
@@ -43,13 +46,17 @@ export interface SideWidth {
 }
 
 /**
- * Width of a side column with a drag handle on one edge. While dragging, the
- * width is written to the panel element on each move and committed to state
- * once on release, so the column's content does not re-render per move. A
- * double-click resets it to the default.
+ * The drag handle of a side column whose width the store keeps (the
+ * workspace's `leftWidthPx` / `rightWidthPx`, persisted by the main window).
+ * While dragging, the width is written to the panel element on each move and
+ * committed once on release, so the column's content does not re-render per
+ * move. A double-click resets it to the default.
  */
-export function useSideWidth(limits: SideWidthLimits): SideWidth {
-  const [width, setWidth] = useState(limits.defaultPx)
+export function useSideWidth(
+  limits: SideWidthLimits,
+  width: number,
+  commit: (px: number) => void
+): SideWidth {
   const [dragging, setDragging] = useState(false)
   const panelRef = useRef<HTMLElement | null>(null)
   const dragRef = useRef<{
@@ -62,17 +69,16 @@ export function useSideWidth(limits: SideWidthLimits): SideWidth {
     const drag = dragRef.current
     dragRef.current = null
     if (drag) {
-      setWidth(drag.last)
+      commit(drag.last)
     }
     setDragging(false)
   }
 
   return {
-    width,
     panelRef,
     dragging,
     handle: {
-      onDoubleClick: () => setWidth(limits.defaultPx),
+      onDoubleClick: () => commit(limits.defaultPx),
       onPointerDown: (event) => {
         if (event.button !== 0) {
           return

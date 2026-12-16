@@ -205,7 +205,7 @@ describe("the main window's layout (docs/STATE.md P18)", () => {
     const stop = syncLayout({ store, config, mirror })
     mirror.receive({ type: "config", config: view(2) })
 
-    // The user (or the monitor) changes a slice before the reply.
+    // The user changes a slice before the reply.
     store.actions.setLeft({ tab: "log" })
     await vi.advanceTimersByTimeAsync(5 * LAYOUT_SAVE_DELAY_MS)
     expect(sets).toEqual([])
@@ -224,6 +224,33 @@ describe("the main window's layout (docs/STATE.md P18)", () => {
       left: { tab: "log" },
       filter: BANDPASS(10),
     })
+    stop()
+  })
+
+  it("keeps the side column widths: the engine's are loaded, and a drag is saved", async () => {
+    const { mirror, store, config, gets, sets } = setup()
+    const stop = syncLayout({ store, config, mirror })
+    expect([
+      store.getState().leftWidthPx,
+      store.getState().rightWidthPx,
+    ]).toEqual([320, 340])
+    mirror.receive({ type: "config", config: view(2) })
+    gets[0]?.resolve(
+      view(2, {
+        workspace: { ...STORED, left_width_px: 455, right_width_px: 612 },
+      })
+    )
+    await vi.runAllTimersAsync()
+    expect([
+      store.getState().leftWidthPx,
+      store.getState().rightWidthPx,
+    ]).toEqual([455, 612])
+    expect(sets).toEqual([])
+
+    store.actions.setRightWidth(500)
+    await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
+    expect(sets).toHaveLength(1)
+    expect(sets[0]).toMatchObject({ left_width_px: 455, right_width_px: 500 })
     stop()
   })
 

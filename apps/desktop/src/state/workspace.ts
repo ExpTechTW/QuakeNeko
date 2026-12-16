@@ -75,10 +75,44 @@ export type Modal =
     }
   | { kind: "delete_auto"; event: AutoEventItem }
   | { kind: "share_report"; waitAutoId?: string }
+  /** A wave row's details over the time range it showed (`t0`..`t1`). */
+  | { kind: "channel_details"; nslc: string; t0?: number; t1?: number }
 
 export interface LeftState {
   tab: LeftTab
   collapsed: boolean
+}
+
+/** A side column's width limits, CSS px. */
+export interface SideWidthLimits {
+  defaultPx: number
+  minPx: number
+  maxPx: number
+}
+
+/**
+ * The left column's width (`leftWidthPx`); the engine checks the same range
+ * (`LEFT_WIDTH_RANGE`, crates/qn-engine/src/config.rs).
+ */
+export const LEFT_WIDTH: SideWidthLimits = {
+  defaultPx: 320,
+  minPx: 240,
+  maxPx: 680,
+}
+
+/** The right column's width (`rightWidthPx`; `RIGHT_WIDTH_RANGE` in Rust). */
+export const RIGHT_WIDTH: SideWidthLimits = {
+  defaultPx: 340,
+  minPx: 280,
+  maxPx: 720,
+}
+
+/** `px` rounded to a whole pixel and clamped to `limits`; the default when not finite. */
+export function clampSideWidth(px: number, limits: SideWidthLimits): number {
+  if (!Number.isFinite(px)) {
+    return limits.defaultPx
+  }
+  return Math.min(limits.maxPx, Math.max(limits.minPx, Math.round(px)))
 }
 
 export interface EventPanelState {
@@ -145,6 +179,10 @@ export interface WorkspaceState {
   activePane: PaneId
   left: LeftState
   eventPanel: EventPanelState
+  /** The left column's width, CSS px, within `LEFT_WIDTH`. */
+  leftWidthPx: number
+  /** The right column's width, CSS px, within `RIGHT_WIDTH`. */
+  rightWidthPx: number
   heli: HeliState
   cursor: Cursor | null
   /**
@@ -208,6 +246,8 @@ export function defaultWorkspace(): WorkspaceState {
       collapsed: false,
       open: { events: true, picks: true, locate: true, magnitude: true },
     },
+    leftWidthPx: LEFT_WIDTH.defaultPx,
+    rightWidthPx: RIGHT_WIDTH.defaultPx,
     heli: {
       nslc: null,
       follow: true,
@@ -888,6 +928,16 @@ function setEventPanel(
   return withSlice(state, "eventPanel", next)
 }
 
+/** The left column's width, clamped to `LEFT_WIDTH`. */
+function setLeftWidth(state: WorkspaceState, px: number): WorkspaceState {
+  return withSlice(state, "leftWidthPx", clampSideWidth(px, LEFT_WIDTH))
+}
+
+/** The right column's width, clamped to `RIGHT_WIDTH`. */
+function setRightWidth(state: WorkspaceState, px: number): WorkspaceState {
+  return withSlice(state, "rightWidthPx", clampSideWidth(px, RIGHT_WIDTH))
+}
+
 function setHeli(
   state: WorkspaceState,
   patch: Partial<HeliState>
@@ -933,7 +983,15 @@ function markAutoSeen(
   return withSlice(state, "autoSeen", markSeen(state.autoSeen, items))
 }
 
+/**
+ * Opens `modal` in the one modal slot. One modal at a time: while one is
+ * open, another does not open over it or replace it (Settings and the
+ * channel details, either way round).
+ */
 function openModal(state: WorkspaceState, modal: Modal): WorkspaceState {
+  if (state.modal !== null && modal !== null) {
+    return state
+  }
   return withSlice(state, "modal", modal)
 }
 
@@ -1005,6 +1063,8 @@ export const actions = {
   setActivePane,
   setLeft,
   setEventPanel,
+  setLeftWidth,
+  setRightWidth,
   setHeli,
   setCursor,
   setSelectedPick,
@@ -1065,6 +1125,8 @@ export const LAYOUT_SLICES = [
   "lastFilter",
   "left",
   "eventPanel",
+  "leftWidthPx",
+  "rightWidthPx",
   "heli",
   "autoSeen",
 ] as const
@@ -1205,6 +1267,16 @@ function readEventPanel(
   }
 }
 
+/** A stored width: a whole number of pixels within `limits`, else the default. */
+function readSideWidth(value: unknown, limits: SideWidthLimits): number {
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= limits.minPx &&
+    value <= limits.maxPx
+    ? value
+    : limits.defaultPx
+}
+
 function readHeli(value: unknown, fallback: HeliState): HeliState {
   if (!isRecord(value)) {
     return fallback
@@ -1257,6 +1329,8 @@ export function readLayout(raw: unknown): WorkspaceLayout {
       lastFilter && lastFilter.kind !== "none" ? lastFilter : base.lastFilter,
     left: readLeft(raw.left, base.left),
     eventPanel: readEventPanel(raw.eventPanel, base.eventPanel),
+    leftWidthPx: readSideWidth(raw.leftWidthPx, LEFT_WIDTH),
+    rightWidthPx: readSideWidth(raw.rightWidthPx, RIGHT_WIDTH),
     heli: {
       nslc: heli.nslc,
       follow: heli.follow,
@@ -1282,6 +1356,8 @@ export function layoutOf(
     lastFilter: state.lastFilter,
     left: state.left,
     eventPanel: state.eventPanel,
+    leftWidthPx: state.leftWidthPx,
+    rightWidthPx: state.rightWidthPx,
     heli: {
       nslc: state.heli.nslc,
       follow: state.heli.follow,
@@ -1320,6 +1396,12 @@ export function withLayout(
         break
       case "eventPanel":
         next.eventPanel = layout.eventPanel
+        break
+      case "leftWidthPx":
+        next.leftWidthPx = layout.leftWidthPx
+        break
+      case "rightWidthPx":
+        next.rightWidthPx = layout.rightWidthPx
         break
       case "heli":
         next.heli = { ...layout.heli, end: null }

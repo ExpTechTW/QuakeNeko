@@ -903,6 +903,66 @@ test("⌘, and ⚙ open Settings on 一般, one modal at a time", async ({
   await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
 })
 
+// UI redesign phase 5: the channel details dialog is the store's one modal
+// (`workspace.modal`), like Settings, so neither opens over the other.
+test("channel details cannot open over Settings, nor Settings over channel details", async ({
+  page,
+}) => {
+  await openWave(page, { query: "&span=10" })
+  const settings = modal(page, "settings")
+  const details = page.locator("[data-channel-details-modal]")
+  const dialogs = page.locator("[data-slot=dialog]")
+  const menu = page.locator("[data-row-menu]")
+  const nslc = await page.locator("[data-row]").nth(1).getAttribute("data-row")
+  const row = page.locator(`[data-row='${nslc}']`)
+  const box = await row.boundingBox()
+  if (!box) {
+    throw new Error("missing row")
+  }
+  const rightClickRow = () =>
+    page.mouse.click(box.x + box.width * 0.6, box.y + box.height / 2, {
+      button: "right",
+    })
+
+  // Settings open: the row menu that opens channel details is out of reach.
+  await page.keyboard.press("?")
+  await expect(settings).toBeVisible()
+  await rightClickRow()
+  await page.waitForTimeout(200)
+  await expect(menu).toHaveCount(0)
+  await expect(details).toHaveCount(0)
+  await expect(settings).toBeVisible()
+  await expect(dialogs).toHaveCount(1)
+  await page.keyboard.press("Escape")
+  await expect(dialogs).toHaveCount(0)
+
+  // Settings closed, the same gesture opens channel details.
+  await rightClickRow()
+  await expect(menu).toBeVisible()
+  await menu.locator("[data-menu=channel-details]").click()
+  await expect(details).toBeVisible()
+  await expect(details).toContainText(nslc ?? "")
+
+  // Channel details open: neither its keys nor ⚙ open Settings over it,
+  // also when the click reaches the button behind the backdrop.
+  await page.keyboard.press("ControlOrMeta+,")
+  await page.keyboard.press("?")
+  await page
+    .locator("[data-open=settings]")
+    .evaluate((node: HTMLElement) => node.click())
+  await page.waitForTimeout(200)
+  await expect(settings).toHaveCount(0)
+  await expect(details).toBeVisible()
+  await expect(dialogs).toHaveCount(1)
+  await page.keyboard.press("Escape")
+  await expect(dialogs).toHaveCount(0)
+
+  // Nothing is left behind: Settings opens again.
+  await page.keyboard.press("?")
+  await expect(settings).toBeVisible()
+  await expect(dialogs).toHaveCount(1)
+})
+
 // docs/STATE.md P18: the overrides are the engine's `keybindings` section.
 // A recorded key is one set{keybindings}; a change made in another window
 // (or an earlier session) applies at once, without a storage event.
@@ -1263,6 +1323,68 @@ test("the workspace persists across a reload in the engine's store", async ({
     })
   await expect.poll(() => viewportRows(page)).toEqual(rows)
   await expect.poll(() => viewportFilter(page)).toEqual(BANDPASS)
+})
+
+/** Drags a column's inner edge by `dx` px. */
+async function dragEdge(page: Page, splitter: Locator, dx: number) {
+  const bar = await splitter.boundingBox()
+  if (!bar) {
+    throw new Error("missing splitter")
+  }
+  const x = bar.x + bar.width / 2
+  const y = bar.y + bar.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + dx / 2, y, { steps: 4 })
+  await page.mouse.move(x + dx, y, { steps: 4 })
+  await page.mouse.up()
+}
+
+// UI redesign phase 5: the side column widths are part of the main window's
+// layout (`left_width_px`, `right_width_px`, docs/SETTINGS_FORMAT.md 4.12),
+// saved like the rest of it and drawn again after a reload.
+test("the side column widths persist across a reload in the engine's store", async ({
+  page,
+}) => {
+  await keepStoreAcrossReloads(page)
+  await openShell(page)
+  const left = page.locator("[data-left-panel]")
+  const right = page.locator("[data-event-panel]")
+  const width = async (box: Locator) =>
+    Math.round((await box.boundingBox())?.width ?? 0)
+  expect(await width(left)).toBe(320)
+  expect(await width(right)).toBe(340)
+
+  await dragEdge(page, page.locator("[data-left-splitter]"), 120)
+  await dragEdge(page, page.locator("[data-right-splitter]"), -100)
+  await expect.poll(() => width(left)).toBe(440)
+  await expect.poll(() => width(right)).toBe(440)
+  await expect
+    .poll(() => storedLayout(page))
+    .toMatchObject({ left_width_px: 440, right_width_px: 440 })
+
+  await page.reload()
+  await waitReady(page)
+  await expect.poll(() => width(left)).toBe(440)
+  await expect.poll(() => width(right)).toBe(440)
+
+  // Folded and unfolded, a column keeps its width.
+  await left.locator("[data-panel-toggle]").click()
+  await expect(left).toHaveAttribute("data-panel-collapsed", "true")
+  await left.locator("[data-panel-toggle]").click()
+  await expect(left).toHaveAttribute("data-panel-collapsed", "false")
+  expect(await width(left)).toBe(440)
+
+  // A double-click resets a column to its default, which is kept as well.
+  await page.locator("[data-right-splitter]").dblclick()
+  await expect.poll(() => width(right)).toBe(340)
+  await expect
+    .poll(() => storedLayout(page))
+    .toMatchObject({ left_width_px: 440, right_width_px: 340 })
+  await page.reload()
+  await waitReady(page)
+  await expect.poll(() => width(left)).toBe(440)
+  await expect.poll(() => width(right)).toBe(340)
 })
 
 test("a broken workspace value falls back to defaults, field by field", async ({

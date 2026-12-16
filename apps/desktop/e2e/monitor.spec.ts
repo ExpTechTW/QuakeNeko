@@ -610,7 +610,7 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
 }) => {
   mkdirSync(shots, { recursive: true })
   await openShell(page, { locale: "zh-TW", width: 1280, height: 800 })
-  // The monitor turning on brings up 定位 (App.tsx, monitorLayoutPatch).
+  // 定位 is the right column's default tab; the monitor moves no panel.
   await pushMonitor(page)
   // In the live window 定位 (the 自動 list) is the right column's only tab
   // until an event is open; with one open, its 事件 tab takes the list away.
@@ -740,18 +740,113 @@ test("the 自動 list: newest first, status chips, unread dots and the tab badge
   await expect(empty).toContainText("尚無自動事件")
   await expect(empty).not.toContainText("自動監測")
   await expect(empty.locator("[data-auto-start]")).toHaveCount(0)
-  // The monitor turning off folds the right column; unfolded, the list says
-  // how to start, and its Start button starts.
+  // The monitor turning off moves no panel: the right column stays open on
+  // 定位, whose list says how to start, and its Start button starts.
   const panel = page.locator("[data-event-panel]")
   await pushMonitor(page, { state: "stopped" })
-  await expect(panel).toHaveAttribute("data-panel-collapsed", "true")
-  await panel.locator("[data-right-tab=locate]").click()
+  await expect(page.locator("[data-monitor-control]")).toHaveAttribute(
+    "data-state",
+    "stopped"
+  )
   await expect(panel).toHaveAttribute("data-panel-collapsed", "false")
+  await expect(panel.locator("[data-right-tab=locate]")).toHaveAttribute(
+    "aria-selected",
+    "true"
+  )
   await expect(empty).toContainText("在上方列的「自動監測」按開始")
   await empty.locator("[data-auto-start]").click()
   await expect
     .poll(async () => (await monitorCommands(page)).at(-1))
     .toEqual({ type: "monitor_start" })
+})
+
+/** What the left panel and the right column show: their fold and selected tab. */
+async function panels(page: Page) {
+  return page.evaluate(() => {
+    const at = (selector: string, tab: string) => {
+      const panel = document.querySelector(selector)
+      return {
+        collapsed: panel?.getAttribute("data-panel-collapsed") ?? null,
+        tab:
+          panel
+            ?.querySelector(`[${tab}][aria-selected=true]`)
+            ?.getAttribute(tab) ?? null,
+      }
+    }
+    return {
+      left: at("[data-left-panel]", "data-tab"),
+      right: at("[data-event-panel]", "data-right-tab"),
+    }
+  })
+}
+
+// Nothing reorganises itself (docs/DESIGN.md, principle 5; UI redesign phase
+// 5): starting or stopping the monitor leaves the left tab, the right
+// column's tab and both folds as the user left them. Each layout below is
+// one the monitor's old layout patch would have changed.
+test("starting and stopping the monitor moves no panel", async ({ page }) => {
+  await openShell(page, { locale: "zh-TW" })
+  const control = page.locator("[data-monitor-control]")
+  const left = page.locator("[data-left-panel]")
+  const right = page.locator("[data-event-panel]")
+  const monitor = async (state: MonitorView["state"]) => {
+    await pushMonitor(page, { state })
+    await expect(control).toHaveAttribute("data-state", state)
+    // Give a reaction to the notice time to show.
+    await page.waitForTimeout(150)
+  }
+
+  // 頻道 open, the right column folded; the monitor starts.
+  await left.locator("[data-tab=channels]").click()
+  await right.locator("[data-event-toggle]").click()
+  const channelsFolded = {
+    left: { collapsed: "false", tab: "channels" },
+    right: { collapsed: "true", tab: null },
+  }
+  expect(await panels(page)).toEqual(channelsFolded)
+  await monitor("running")
+  expect(await panels(page)).toEqual(channelsFolded)
+  await monitor("stopped")
+  expect(await panels(page)).toEqual(channelsFolded)
+
+  // The left panel folded, the right column open on 事件 (an event is open);
+  // the monitor starts, stops, and starts again.
+  await pushEvent(page, {
+    revision: 1,
+    picks: [pick("TW.NACB..BHZ", "P", AT + 4)],
+  })
+  await right.locator("[data-right-tab=event]").click()
+  await left.locator("[data-panel-toggle]").click()
+  const eventOpen = {
+    left: { collapsed: "true", tab: null },
+    right: { collapsed: "false", tab: "event" },
+  }
+  expect(await panels(page)).toEqual(eventOpen)
+  await monitor("running")
+  expect(await panels(page)).toEqual(eventOpen)
+  await monitor("stopped")
+  expect(await panels(page)).toEqual(eventOpen)
+  await monitor("no_data")
+  expect(await panels(page)).toEqual(eventOpen)
+
+  // 地圖 and 定位 open; the monitor stops.
+  await left.locator("[data-tab=map]").click()
+  await right.locator("[data-right-tab=locate]").click()
+  const mapLocate = {
+    left: { collapsed: "false", tab: "map" },
+    right: { collapsed: "false", tab: "locate" },
+  }
+  expect(await panels(page)).toEqual(mapLocate)
+  await monitor("stopped")
+  expect(await panels(page)).toEqual(mapLocate)
+
+  // The store holds the user's layout, not a patched one.
+  await expect
+    .poll(() => storedLayout(page))
+    .toMatchObject({
+      left: { tab: "map", collapsed: false },
+      event_panel: { tab: "locate", collapsed: false },
+    })
 })
 
 test("a row opens the automatic event at once, also when the current event is dirty", async ({

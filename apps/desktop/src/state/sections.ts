@@ -72,6 +72,10 @@ export interface WorkspaceLayout {
   lastFilter: WaveFilter
   left: LeftState
   eventPanel: EventPanelState
+  /** The left column's width, CSS px. */
+  leftWidthPx: number
+  /** The right column's width, CSS px. */
+  rightWidthPx: number
   heli: Omit<HeliState, "end">
   autoSeen: AutoSeen
 }
@@ -92,6 +96,8 @@ export interface WorkspaceDoc {
   last_filter: WaveFilter
   left: LeftState
   event_panel: EventPanelState
+  left_width_px: number
+  right_width_px: number
   heli: Omit<HeliState, "end">
   auto_seen: AutoSeen
 }
@@ -157,6 +163,8 @@ const FIELDS = {
     ["lastFilter", "last_filter"],
     ["left", "left"],
     ["eventPanel", "event_panel"],
+    ["leftWidthPx", "left_width_px"],
+    ["rightWidthPx", "right_width_px"],
     ["heli", "heli"],
     ["autoSeen", "auto_seen"],
   ],

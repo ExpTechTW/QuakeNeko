@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button.tsx"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
 import { MapStage } from "@/map/MapStage.tsx"
 import { useActions, useLocale, useWorkspace } from "@/state/provider.tsx"
-import type { LeftTab } from "@/state/workspace.ts"
+import { LEFT_WIDTH, type LeftTab } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { ChannelsTab } from "./ChannelsTab.tsx"
 import { useSideWidth } from "./useSideWidth.ts"
@@ -24,16 +24,12 @@ const TABS: {
   { id: "map", label: "panel.map", Icon: MapIcon },
 ]
 
-const WIDTH = {
-  defaultPx: 320,
-  minPx: 240,
-  maxPx: 680,
-  edge: "right",
-} as const
+const WIDTH = { ...LEFT_WIDTH, edge: "right" } as const
 
 /**
  * Full-height left column: 頻道 · 地圖 on the same tab bar, with a resizable
- * right edge and a 28 px collapsed icon rail.
+ * right edge (the width is the workspace's `leftWidthPx`) and a 28 px
+ * collapsed icon rail.
  */
 export function LeftPanel() {
   const { t } = useLocale()
@@ -42,7 +38,12 @@ export function LeftPanel() {
   const activeTab: Exclude<LeftTab, "log"> =
     left.tab === "map" ? "map" : "channels"
 
-  const { width, panelRef, dragging, handle } = useSideWidth(WIDTH)
+  const width = useWorkspace((state) => state.leftWidthPx)
+  const { panelRef, dragging, handle } = useSideWidth(
+    WIDTH,
+    width,
+    actions.setLeftWidth
+  )
   // MapLibre (WebGL context, worker, style and tiles) is built the first time
   // the map tab shows, then kept mounted so it retains its context and camera
   // across tab switches.

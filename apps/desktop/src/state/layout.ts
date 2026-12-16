@@ -123,8 +123,8 @@ export interface LayoutSyncOptions {
  * called, which saves a change still waiting.
  *
  * The engine's layout replaces each slice the window still shows as it
- * first drew it; a slice changed before the engine answered (by the user,
- * or the monitor's layout) stays and is saved. Nothing is saved before the
+ * first drew it; a slice the user changed before the engine answered stays
+ * and is saved. Nothing is saved before the
  * engine's layout arrives, so a first frame drawn from a stale cache never
  * overwrites the store.
  *

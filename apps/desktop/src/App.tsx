@@ -2,10 +2,9 @@ import { memo, useEffect, useRef } from "react"
 
 import { useAutoLocate } from "@/event/useAutoLocate.ts"
 import { useEventLoad } from "@/event/useEventLoad.ts"
-import { monitorActive } from "@/monitor/format.ts"
 import { RightColumn as RightColumnPane } from "@/panes/RightColumn.tsx"
 import { WavePane as WavePaneView } from "@/panes/WavePane.tsx"
-import { monitorLayoutPatch, useCompactViewport } from "@/shell/layout.ts"
+import { useCompactViewport } from "@/shell/layout.ts"
 import { LeftPanel as LeftPanelView } from "@/shell/LeftPanel.tsx"
 import { Modals as ModalsView } from "@/shell/Modals.tsx"
 import { MonitorAlerts as MonitorAlertsView } from "@/shell/MonitorAlerts.tsx"
@@ -20,8 +19,8 @@ import {
 } from "@/state/provider.tsx"
 
 // App's children take no props (WavePane only `compact`) and read what they
-// draw from the stores themselves, so an App re-render (mode, compact,
-// monitor state) need not redraw them.
+// draw from the stores themselves, so an App re-render (mode, compact) need
+// not redraw them.
 const TopBar = memo(TopBarView)
 const LeftPanel = memo(LeftPanelView)
 const WavePane = memo(WavePaneView)
@@ -103,29 +102,12 @@ function EventEffects() {
  * 3-column layout: LeftPanel (頻道 · 地圖 · 紀錄), Centre (WavePane),
  * RightColumn (定位 · 事件). When the window shrinks below the threshold
  * needed for side panels, collapses into a clean full-window waveform monitor.
+ * The panels change only when the user changes them: starting or stopping
+ * the monitor leaves their tabs, folds and widths alone.
  */
 export function App() {
   const mode = useAppMode()
-  const actions = useActions()
   const compact = useCompactViewport()
-  const monitorState = useSessionSelector(
-    (state) => state.monitor?.state ?? null
-  )
-  const prevMonitorActive = useRef<boolean | null>(null)
-
-  useEffect(() => {
-    if (mode !== "live" || monitorState === null) {
-      return
-    }
-    const active = monitorActive(monitorState)
-    if (prevMonitorActive.current === active) {
-      return
-    }
-    prevMonitorActive.current = active
-    const patch = monitorLayoutPatch(active)
-    actions.setLeft(patch.left)
-    actions.setEventPanel(patch.eventPanel)
-  }, [actions, mode, monitorState])
 
   return (
     <div

@@ -19,7 +19,7 @@ import {
   useSessionSelector,
   useWorkspace,
 } from "@/state/provider.tsx"
-import type { RightTab } from "@/state/workspace.ts"
+import { RIGHT_WIDTH, type RightTab } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { EventPane } from "./EventPane.tsx"
 
@@ -28,17 +28,13 @@ const TABS: { id: RightTab; label: string; Icon: typeof ZapIcon }[] = [
   { id: "event", label: "eventpanel.title", Icon: FileTextIcon },
 ]
 
-const WIDTH = {
-  defaultPx: 340,
-  minPx: 280,
-  maxPx: 720,
-  edge: "left",
-} as const
+const WIDTH = { ...RIGHT_WIDTH, edge: "left" } as const
 
 /**
  * Full-height right column: 定位 (auto/catalog/saved events) and 事件 (picking,
  * locate, magnitude, CMT beachball) on the same tab bar, with a resizable left
- * edge and a 28 px collapsed icon rail.
+ * edge (the width is the workspace's `rightWidthPx`) and a 28 px collapsed
+ * icon rail.
  */
 export function RightColumn() {
   const { t } = useLocale()
@@ -75,7 +71,12 @@ export function RightColumn() {
     )
   })
 
-  const { width, panelRef, dragging, handle } = useSideWidth(WIDTH)
+  const width = useWorkspace((state) => state.rightWidthPx)
+  const { panelRef, dragging, handle } = useSideWidth(
+    WIDTH,
+    width,
+    actions.setRightWidth
+  )
   const showEventTab = mode === "manual" || hasOpenedEvent
   const visibleTabs = showEventTab
     ? TABS

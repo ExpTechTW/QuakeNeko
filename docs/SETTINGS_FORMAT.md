@@ -98,9 +98,9 @@ removed is never reused for something else.
 - *Engine-validated* sections are checked field by field by the engine, on import and on
   every write.
 - *App-validated* sections (`keybindings`, `workspace`) are UI state that only the frontend
-  reads. The engine checks only that `data` is an object of at most 1 MiB. The app validates
-  each field when it loads, and replaces an invalid field with its default, as
-  `loadWorkspace` does today.
+  reads. The engine checks only that `data` is an object of at most 1 MiB, and the two
+  column widths of `workspace` (4.12). The app validates each field when it loads, and
+  replaces an invalid field with its default, as `loadWorkspace` does today.
 
 **Section summary:**
 
@@ -350,18 +350,27 @@ WorkspaceStore (`fe/state/workspace.ts`, `Persisted`), minus the parts that move
 ```json
 { "rows": [ { "nslc": "TW.NACB..BHZ", "kind": "wave" } ], "live_span_s": 300,
   "filter": { … }, "last_filter": { … }, "left": { … },
-  "event_panel": { … }, "heli": { "nslc": "TW.NACB..BHZ", "follow": true, "filter": { … }, "kind": "wave" },
+  "event_panel": { … }, "left_width_px": 320, "right_width_px": 340,
+  "heli": { "nslc": "TW.NACB..BHZ", "follow": true, "filter": { … }, "kind": "wave" },
   "auto_seen": { … } }
 ```
 
 **Shape:**
 - the shapes of `filter`, `left`, `event_panel`, `heli` and `auto_seen` are those of the
   TypeScript types with the same names, with their keys converted to snake_case;
+- `left_width_px` and `right_width_px` are the widths of the left column and the right
+  column in CSS px, whole numbers: 240–680 (default 320) and 280–720 (default 340). They
+  are `LEFT_WIDTH` and `RIGHT_WIDTH` in `fe/state/workspace.ts`, `LEFT_WIDTH_RANGE` and
+  `RIGHT_WIDTH_RANGE` in `crates/qn-engine/src/config.rs`;
 - the old `top` slice is dead (TopPane is being deleted) and is not part of the section. A
   reader ignores it, like any unknown field.
 
-**Validation:** the app loads each field with the existing per-field readers. An invalid
-field falls back to its default.
+**Validation:**
+- the engine types the two widths (`WorkspaceDoc`): a missing width reads as its default,
+  and a width that is not a whole number in its range fails with `invalid_value` at its
+  name, on import and on every write;
+- the app loads every field with the existing per-field readers. An invalid field falls back
+  to its default.
 
 **Import:** applies to the main window. Other windows keep their own rows.
 
@@ -488,7 +497,7 @@ the file's epochs. A file without `fdsn` rows therefore keeps the local download
 - ignore unknown fields, and keep them when they store the section;
 - fail validation, rather than repair silently, when a value is out of range or of the wrong
   type. **App-validated sections are the exception:** they repair field by field, as they do
-  on every load.
+  on every load (but for the two widths of `workspace`, which fail validation, 4.12).
 
 ### 7.4 Round trip
 
@@ -589,3 +598,4 @@ gunzip -c quakeneko-20261215-1036.json.gz | jq '.sections.sources.data.sources[]
 | Container version | Date | Change |
 |---|---|---|
 | 1 | 2026-12-15 | first version. All sections at schema 1 |
+| 1 | 2026-12-16 | `workspace` gets `left_width_px` and `right_width_px`, with defaults (still schema 1, section 7.1) |

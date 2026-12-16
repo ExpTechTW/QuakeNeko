@@ -323,8 +323,14 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   Esc closes innermost first, focus returns to the trigger.
 - **E2e:** settings (keep `data-settings-tab`), shell, channels (channel details), a11y.
 
-### Phase 5: state ownership; nothing reorganises itself. Status: to do
+### Phase 5: state ownership; nothing reorganises itself. Status: 5a done; the rest to do
 
+- **Result (5a):** `monitorLayoutPatch` is gone, so monitor start/stop leaves the left tab,
+  the right column's tab and both folds alone. The side column widths, which lived only in
+  `useSideWidth`'s React state, are the workspace's `leftWidthPx` / `rightWidthPx` (format
+  4.12: `left_width_px` 240–680, `right_width_px` 280–720, typed and range-checked by
+  `WorkspaceDoc`). Channel details open in `workspace.modal` (`channel_details`), and
+  `openModal` keeps an open modal instead of replacing it. E2e: monitor, shell.
 - **Goal:** the layout changes only on user action and survives a reload.
 - **Files:** `src/App.tsx` and `src/shell/layout.ts`: remove `monitorLayoutPatch`.
   `src/shell/useSideWidth.ts`, `src/state/workspace.ts` (`LAYOUT_SLICES`), `src/state/layout.ts`:

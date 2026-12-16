@@ -22,6 +22,11 @@ The `responses` epochs were rewritten on 2026-12-16 (P19), the same way: the
 first version predated the responses codec (P15) and its `epoch` objects did
 not parse as `RespEpoch`. The rest of the file is unchanged.
 
+On 2026-12-16 (UI redesign phase 5) the `workspace` section of both archives
+got the side column widths, `left_width_px` and `right_width_px`, inserted by
+hand in key order: 320 and 340 (the defaults) in `defaults-v1.json`, 400 and
+420 in `settings-v1-all.json.gz`. Nothing else changed.
+
 To change a fixture, edit it by hand (for the gzip file: `gunzip`, edit,
 `gzip -n -9`) and keep it something the page or the writer could have
 produced.

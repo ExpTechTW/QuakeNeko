@@ -164,7 +164,9 @@
           "collapsed": false,
           "tab": "map"
         },
+        "left_width_px": 320,
         "live_span_s": 600,
+        "right_width_px": 340,
         "rows": [
           {
             "nslc": "TW.KMNB..BHZ",

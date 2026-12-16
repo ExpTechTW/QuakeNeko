@@ -34,10 +34,10 @@ describes the app as it is at `76acd55`; each redesign phase updates it.
    control lives in one place.
 5. **Nothing reorganises itself.** Sections, panes and selections change only when the
    user changes them. No auto-collapsing steps, no view switching after an action.
-   Known breaks today, removed by redesign phases 5 and 7: monitor start/stop switches the
-   left panel to 地圖 and opens or folds the right column (`monitorLayoutPatch`,
-   `src/shell/layout.ts`); the 事件 pane picks its own sub-tab; a manual window switches to
-   檔案 once files load, and unfolds 事件 when the event gets its first pick.
+   Starting or stopping the monitor leaves the panels alone (the layout patch went in
+   redesign phase 5). Known breaks today, removed by redesign phases 5 and 7: the 事件 pane
+   picks its own sub-tab; a manual window switches to 檔案 once files load, and unfolds 事件
+   when the event gets its first pick.
 6. **Dense and quiet.** 12 px text, monospaced numbers, 1 px lines, no shadows except
    modals and menus, colour carries meaning only.
 7. **State is always visible, and only true state.** A long task shows its stage and
@@ -227,8 +227,9 @@ Manual window with a loaded file and a located event, as in `manual-picks`:
 
 - The **left panel** (default 320 px, 240–680) and the **right column** (default 340 px,
   280–720) resize by dragging their inner edge (a double-click resets) and fold to a 28 px
-  icon rail with their chevron. Widths are not persisted; tabs and folds are, in the live
-  window only.
+  icon rail with their chevron. Widths, tabs and folds are the workspace's
+  (`leftWidthPx`, `rightWidthPx`, `left`, `eventPanel`), persisted in the live window only;
+  only the user changes them.
 - Keys go to the active pane (`activePane`); in these windows that is always the wave pane.
 
 ### Top bar
@@ -401,8 +402,11 @@ clock (hidden when the zone is UTC), the UTC clock and the NTP LED.
   by `remove_event` on a `dirty` event and by `clear_workspace` when any event is `dirty`.
 - **Confirm auto-pick** (when manual picks exist), **delete an automatic event**, **share
   report**.
-- Outside this rule today: `ChannelDetailsModal` (row menu 頻道詳情…; redesign phase 5 moves it
-  in), the channel settings popover, `ServerStationsModal` and the analysis share dialog.
+- **Channel details** (row menu 頻道詳情…): the row's channel over the time range it showed.
+- While one modal is open, another does not open over it or replace it (`openModal` in
+  `src/state/workspace.ts`).
+- Outside this rule today: the channel settings popover, `ServerStationsModal` and the
+  analysis share dialog.
 
 ## Workspace: many picks, many events (SeisComP-style)
 
@@ -717,12 +721,14 @@ armed: null | "P" | "S"
 activePane: "wave" | "top"
 left: { tab; collapsed }                            // (W)
 eventPanel: { tab; collapsed; open: { picks; locate; magnitude } }  // (W)
+leftWidthPx: number; rightWidthPx: number           // (W) side column widths, CSS px
 heli: { nslc; follow; line_s; span_h; end; filter; kind }          // (W except end)
 autoSeen: Record<id, revision>                      // (W)
 cursor: { t: number; nslc: string | null } | null   // shared crosshair and readout
 selectedPick: string | null
 logSeen: number                                     // per window: problemCount when the log was opened
 modal: null | settings | shortcuts | confirm | confirm_autopick | delete_auto | share_report
+     | channel_details
 mapFocus: { lat; lon; seq } | { reset: true; seq } | null
 ```
 

@@ -1,4 +1,5 @@
-import { useWorkspace } from "@/state/provider.tsx"
+import { useActions, useWorkspace } from "@/state/provider.tsx"
+import { ChannelDetailsModal } from "@/wave/ChannelDetailsModal.tsx"
 import {
   ConfirmAutoPick,
   ConfirmDeleteAuto,
@@ -10,6 +11,7 @@ import { ShareReportModal } from "./ShareReportModal.tsx"
 /** The one open modal, from `workspace.modal`. */
 export function Modals() {
   const modal = useWorkspace((state) => state.modal)
+  const actions = useActions()
   if (!modal) {
     return null
   }
@@ -26,5 +28,14 @@ export function Modals() {
       return <ConfirmDeleteAuto event={modal.event} />
     case "share_report":
       return <ShareReportModal waitAutoId={modal.waitAutoId} />
+    case "channel_details":
+      return (
+        <ChannelDetailsModal
+          nslc={modal.nslc}
+          t0={modal.t0}
+          t1={modal.t1}
+          onClose={actions.closeModal}
+        />
+      )
   }
 }

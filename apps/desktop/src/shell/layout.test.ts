@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest"
 
+import * as layout from "./layout.ts"
 import {
   COMPACT_MIN_HEIGHT,
   COMPACT_MIN_WIDTH,
   isCompactViewport,
-  monitorLayoutPatch,
 } from "./layout.ts"
 
 describe("isCompactViewport", () => {
@@ -25,18 +25,11 @@ describe("isCompactViewport", () => {
   })
 })
 
-describe("monitorLayoutPatch", () => {
-  it("expands 定位 and selects 地圖 when auto-monitor turns on", () => {
-    expect(monitorLayoutPatch(true)).toEqual({
-      left: { tab: "map", collapsed: false },
-      eventPanel: { tab: "locate", collapsed: false },
-    })
-  })
-
-  it("collapses 定位 and selects 頻道 when auto-monitor turns off", () => {
-    expect(monitorLayoutPatch(false)).toEqual({
-      left: { tab: "channels", collapsed: false },
-      eventPanel: { collapsed: true },
-    })
+// Nothing reorganises itself (docs/DESIGN.md, principle 5): the monitor's
+// layout patch is gone, and starting or stopping the monitor moves no panel
+// (e2e/monitor.spec.ts checks the panels).
+describe("the shell layout", () => {
+  it("holds no automatic layout patch", () => {
+    expect(layout).not.toHaveProperty("monitorLayoutPatch")
   })
 })
