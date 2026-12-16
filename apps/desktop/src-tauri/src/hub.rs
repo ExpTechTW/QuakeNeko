@@ -1527,8 +1527,11 @@ mod tests {
         }
         let notice = got.expect("the main page gets the new listing");
         assert_eq!(notice["dir"], json!(dir.display().to_string()));
-        assert_eq!(listed(&hub.live), Some(1), "retained for a later page");
-        assert_eq!(listed(&file), Some(1));
+        // Each shell retains the listing on its own thread: the main page's
+        // copy can arrive first.
+        wait_for("every shell to retain the new listing", || {
+            listed(&hub.live) == Some(1) && listed(&file) == Some(1)
+        });
         let _ = label;
         hub.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
