@@ -81,9 +81,7 @@ export function GlobalKeys() {
           events.open({ kind: "new_event" })
           return
         case "goto":
-          if (mode !== "manual") {
-            return
-          }
+          // Both windows: the top bar's 跳到時間 field.
           event.preventDefault()
           keys.focusTimeField()
           return

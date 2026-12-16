@@ -63,10 +63,11 @@ them, and a command goes to the engine of the caller's window label (`ShellHub::
 **Live (`main`)**, the monitor (the redesign's *monitor wall*). Layout below. It starts with
 the default Taiwan BHZ rows on a live 10 min span, the left panel on 地圖 and the right column
 on 定位. It shows the workspace's picks and events, but every edit is off: the P/S tools and
-keys, the pick keys and menu, pick drag, `⌘Z`, `⌘N` and `⌘G` work only in a manual window
+keys, the pick keys and menu, pick drag, `⌘Z` and `⌘N` work only in a manual window
 (gated on `mode === "manual"` in `src/wave/WaveStage.tsx`, `src/panes/WavePane.tsx` and
-`src/state/GlobalKeys.tsx`). An opened auto, catalogue or saved event shows read-only in the
-事件 tab; 在手動模式重新分析 opens a manual window on its history (origin − 60 s … + 240 s).
+`src/state/GlobalKeys.tsx`). `⌘G` (跳到時間) works here too: a time leaves live follow. An
+opened auto, catalogue or saved event shows read-only in the 事件 tab; 在手動模式重新分析
+opens a manual window on its history (origin − 60 s … + 240 s).
 The auto-monitor control, alerts and per-cycle read heads exist only here. Its layout is the
 store's `workspace` section, its geometry is restored (`src-tauri/src/window_state.rs`), and
 with `general.run_in_background` closing it hides it to the tray.
@@ -187,7 +188,7 @@ Live window, as in the `main-live20` screenshot:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ QuakeNeko • 0.1 [自動]  ● EarthScope 已連線 ▾  ● 自動監測 運作中 ▾  [手動模式]                        ▤  ⚙ │ top bar 36
+│ QuakeNeko • 0.1 [自動]  ● EarthScope 已連線 ▾  ● 自動監測 運作中 ▾  [手動模式]         ⌕ 跳到時間 ⌘G  ▤  ⚙ │ top bar 36
 ├──────────────────┬──────────────────────────────────────────────────────────────┬──────────────────────────┤
 │ 頻道│地圖      ‹ │ ◀ ▶ − 10 分鐘 + ⟲ │● 即時│W S G O 全部│不濾波▾│挑選▾│排序▾   │ 定位│事件              › │ tab bars 30
 │ ⌕ 搜尋 通道(8)▾  │ − 自動 + │ 通道 (8)▾                         (toolbar wraps) │ 自動            ● 運作中 │ toolbar 30+
@@ -238,19 +239,48 @@ Manual window with a loaded file and a located event, as in `manual-picks`:
 stopped, `自動` while it runs, `手動` in a manual window); `重啟更新 {version}` once an update is
 staged; the **source control** (LED, source name, state text, `--danger` on error; a click
 opens connect / disconnect, the sources and their detail); the **monitor control** (see *Auto
-monitor*); `手動模式`, a solid accent button that opens a new manual window. At the right, `▤`
-(the log window; a `--danger` dot while problems are unread) and `⚙` (Settings, `⌘,`). There
-is no time field: `⌘G` does nothing in the live window.
+monitor*); `手動模式`, a solid accent button that opens a new manual window. At the right,
+`跳到時間 ⌘G` (see below), `▤` (the log window; a `--danger` dot while problems are unread)
+and `⚙` (Settings, `⌘,`).
 
 **Manual:** logo, wordmark, version, badge `手動`, then a `歷史 │ 檔案` switch (it turns to 檔案
 by itself once files load):
-- 歷史: the history query: a time range picker (native date and time fields, ±1 min / ±10 min
-  / ±1 h nudges), `測站 · n 站` (station picker, as a list or a map), `撈取歷史`, then the loaded
-  summary or a report chip; errors inline.
+- 歷史: the history query: a time range picker (`‹` start · span `›`; its popover has relative
+  presets, the start as a time field, ±1 min / ±10 min / ±1 h nudges and the span),
+  `測站 · n 站` (station picker, as a list or a map), `撈取歷史`, then the loaded summary or a
+  report chip; errors inline.
 - 檔案: `匯入波形`; once loaded, `加入檔案`, `取代波形` and `已載入 n 檔 · m 頻道`.
 
-At the right, `跳到時間 ⌘G` (a popover with date and time fields, start / middle / end of the
-loaded range, snapped to its bounds), `▤`, `⚙`.
+At the right, `跳到時間 ⌘G`, `▤`, `⚙`.
+
+**`跳到時間 ⌘G`, both windows** (`GotoTime` in `src/shell/TopBar.tsx`): a popover with the
+time field, on the wave window's middle. Enter or `前往` moves the waves to a fixed window of
+the current span around that time (`goTo`; leaving the field only keeps the entry for `前往`),
+Esc closes it. In the manual window it also lists the loaded range with 起點 / 中點 / 終點, and
+refuses a time outside it (`貼齊邊界` moves the entry to the nearest edge). In the live window a
+time leaves live follow, as the helicorder's click does (回到即時 returns), a time after now is
+refused, and `now` goes back to live.
+
+### Time entry
+
+One time input, `TimeField` (`src/components/TimeField.tsx`), in the 跳到時間 popover and the
+history query's start. No native date or time pickers. It shows `YYYY-MM-DD HH:MM:SS`, 24 h, in
+the display zone, whose label (`UTC`, `UTC+8`, `zoneLabel`) sits beside the text. It accepts
+(`parseTimeInput`, `src/state/timeparse.ts`):
+
+| entry | means |
+|---|---|
+| `2026-12-16 03:43:20`, `2026-12-16 03:43`, `2026-12-16 03:43:20.5` (also `T` or `/`) | that time in the display zone |
+| the same with a zone: `Z`, `UTC`, `UTC+8`, `UTC+5:30`, `+08:00`, `+0800` (`2026-12-15T19:43:20Z`) | that time in the zone it names |
+| `03:43:20`, `03:43` | that time on the day the field shows (today when it shows none) |
+| `-30s`, `-10m`, `-2h`, `-1d` (decimals allowed) | back from the engine's clock |
+| `now` | the engine's clock; in the live 跳到時間, back to live |
+
+It keeps a draft while the user types (`useFollowedDraft`): a value that moves meanwhile does
+not overwrite it. Enter or leaving the field commits; Esc cancels; an emptied field shows its
+value again. An entry it cannot read (`3:43 PM`, `11/10/2026`), or one outside its limits,
+shows an inline error (`role=alert`, tied to the input with `aria-describedby`, the input
+`aria-invalid`) and commits nothing.
 
 ### Left panel: 頻道 · 地圖
 
@@ -648,7 +678,7 @@ its keys. The *window* column says where a key acts; elsewhere it does nothing.
 | `⌘Z` / `⇧⌘Z` (also `⌘Y`) | global | manual | undo / redo event edits (picks **and** the origin and magnitudes they had) |
 | `⌘S` | global | live, manual | save the current event |
 | `⌘N` | global | manual | new empty event in the workspace, made current |
-| `⌘G` | global | manual | open the 跳到時間 field |
+| `⌘G` | global | live, manual | open the 跳到時間 field |
 | `⌘,` | global | live, manual | Settings |
 | `?` | global | live, manual | Settings on its 快捷鍵 tab |
 | `Esc` | global | live, manual | innermost first: close menu or modal → cancel a drag → disarm P/S → clear row and pick selection |

@@ -1,56 +1,81 @@
 /**
- * The top bar's time field. Accepts
+ * The time field (`src/components/TimeField.tsx`). Accepts
  *   `2026-11-10 03:43`, `2026-11-10 03:43:20(.5)` (also with `T` or `/`),
- *   `03:43`, `03:43:20` (today in the display zone),
+ *     in the display zone, or in the zone it names: `Z`, `UTC`, `UTC+8`,
+ *     `UTC+5:30`, `+08:00`, `+0800` (`2026-11-09T19:43:20Z`);
+ *   `03:43`, `03:43:20` (on the display-zone day of `day`, today without one),
  *   `-10m`, `-2h`, `-30s`, `-1d` (back from now), and `now`.
- * Returns the epoch the wave window should centre on, or null.
- * `now` is the engine's clock; the page has no wall clock of its own.
+ * Returns the epoch the input means, or null.
+ * `now` is the engine's clock; the page has no wall clock of its own. Only
+ * the forms that depend on it need it: a full date reads without a clock.
  */
 export function parseTimeInput(
   text: string,
   now: number,
-  offsetSeconds: number
+  offsetSeconds: number,
+  day?: number
 ): number | null {
   const input = text.trim().toLowerCase()
-  if (
-    input === "" ||
-    !Number.isFinite(now) ||
-    !Number.isFinite(offsetSeconds)
-  ) {
+  if (input === "" || !Number.isFinite(offsetSeconds)) {
     return null
   }
   if (isNowInput(input)) {
-    return now
+    return Number.isFinite(now) ? now : null
   }
   const relative = /^-\s*(\d+(?:\.\d+)?)\s*([smhd])$/.exec(input)
   if (relative) {
     const amount = Number(relative[1])
     const unit = UNIT_SECONDS[relative[2] ?? ""] ?? 0
-    return unit > 0 && Number.isFinite(amount) ? now - amount * unit : null
+    return unit > 0 && Number.isFinite(amount) && Number.isFinite(now)
+      ? now - amount * unit
+      : null
   }
   const full =
-    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ t]+(\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?$/.exec(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ t]+(\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?\s*(z|utc(?:\s*[+-]\d{1,2}(?::?\d{2})?)?|[+-]\d{2}:?\d{2})?$/.exec(
       input
     )
   if (full) {
-    const [, y, mo, d, h, mi, s, frac] = full
-    const day = civilDay(Number(y), Number(mo), Number(d))
+    const [, y, mo, d, h, mi, s, frac, zone] = full
+    const offset = zone === undefined ? offsetSeconds : zoneOffset(zone)
+    const date = civilDay(Number(y), Number(mo), Number(d))
     const sod = secondOfDay(Number(h), Number(mi), Number(s ?? 0), frac)
-    return day === null || sod === null
+    return date === null || sod === null || offset === null
       ? null
-      : day * 86400 + sod - offsetSeconds
+      : date * 86400 + sod - offset
   }
   const clock = /^(\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?$/.exec(input)
   if (clock) {
     const [, h, mi, s, frac] = clock
     const sod = secondOfDay(Number(h), Number(mi), Number(s ?? 0), frac)
-    if (sod === null) {
+    const on = day !== undefined && Number.isFinite(day) ? day : now
+    if (sod === null || !Number.isFinite(on)) {
       return null
     }
-    const today = Math.floor((now + offsetSeconds) / 86400)
+    const today = Math.floor((on + offsetSeconds) / 86400)
     return today * 86400 + sod - offsetSeconds
   }
   return null
+}
+
+/**
+ * Seconds east of UTC of a zone suffix (lower case): `z` and `utc` are 0,
+ * `utc+8`, `utc-5:30`, `+08:00`, `-0800`. Null past ±14 h or 59 min.
+ */
+function zoneOffset(zone: string): number | null {
+  if (zone === "z" || zone === "utc") {
+    return 0
+  }
+  const m = /^(?:utc\s*)?([+-])(\d{1,2}):?(\d{2})?$/.exec(zone)
+  if (!m) {
+    return null
+  }
+  const hours = Number(m[2])
+  const minutes = Number(m[3] ?? 0)
+  if (hours > 14 || minutes > 59) {
+    return null
+  }
+  const sign = m[1] === "-" ? -1 : 1
+  return sign * (hours * 3600 + minutes * 60)
 }
 
 /** `now` means "follow now" rather than a fixed window around it. */
@@ -148,7 +173,7 @@ export function epochToDateTimeParts(
   }
 }
 
-/** Parses native `<input type="date">` + `<input type="time">` values in `offsetSeconds`. */
+/** Parses a `YYYY-MM-DD` date and an `HH:MM(:SS)` time in `offsetSeconds`. */
 export function dateTimePartsToEpoch(
   date: string,
   time: string,
@@ -167,7 +192,7 @@ export function dateTimePartsToEpoch(
   return day === null || sod === null ? null : day * 86400 + sod - offsetSeconds
 }
 
-/** Formats an epoch as a native `<input type="datetime-local" step="1">` string. */
+/** Formats an epoch as `YYYY-MM-DDTHH:MM:SS` in `offsetSeconds`. */
 export function epochToDateTimeLocal(
   epoch: number,
   offsetSeconds: number
@@ -176,7 +201,7 @@ export function epochToDateTimeLocal(
   return parts ? `${parts.date}T${parts.time}` : ""
 }
 
-/** Parses a native `<input type="datetime-local">` value in `offsetSeconds`. */
+/** Parses a `YYYY-MM-DDTHH:MM(:SS)` string in `offsetSeconds`. */
 export function dateTimeLocalToEpoch(
   value: string,
   offsetSeconds: number

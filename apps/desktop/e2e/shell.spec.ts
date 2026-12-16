@@ -42,7 +42,7 @@ import {
   storedLayout,
   storedSettings,
 } from "./helpers-prefs.ts"
-import { openWave } from "./helpers-wave.ts"
+import { openWave, zoneText } from "./helpers-wave.ts"
 
 // The v2 workbench (docs/DESIGN.md "Layout", "Top bar", "Keyboard",
 // "Frontend state"): layout at every size, theme and language; the top bar;
@@ -51,9 +51,9 @@ import { openWave } from "./helpers-wave.ts"
 // Since 65dd7b0 / 79ac7c9 / 3f67185 the main window has three columns and no
 // top pane: the left panel holds 頻道 · 地圖 (it opens on 地圖), the right
 // column 定位 · 事件, the helicorder and the log have their own windows.
-// Event editing (undo/redo, ⌘N, the event list, P/S) and the ⌘G time picker
-// live in the manual window (`openWave(page, { manual })`); persistence is
-// the live window's (the manual window stores nothing).
+// Event editing (undo/redo, ⌘N, the event list, P/S) lives in the manual
+// window (`openWave(page, { manual })`); the ⌘G time field is in both;
+// persistence is the live window's (the manual window stores nothing).
 
 const shots = `${SHOTS}/shots-shell-v2`
 
@@ -368,9 +368,12 @@ test("the top bar holds the source, the manual-window button, the log and ⚙, a
   await expect(header.locator("[data-open-manual-window]")).toHaveText(
     "手動模式"
   )
-  // The time field (⌘G) belongs to the manual window, and ? opens the
+  // The time field (⌘G) is in both windows (phase 7a), and ? opens the
   // shortcuts in Settings: no ⌨ button (79ac7c9).
-  await expect(page.locator("[data-time-field]")).toHaveCount(0)
+  await expect(header.locator("[data-time-field]")).toHaveAttribute(
+    "title",
+    /^跳到時間 \((⌘|Ctrl\+)G\)$/
+  )
   await expect(header.locator("[data-open=shortcuts]")).toHaveCount(0)
   await expect(header.locator("[data-open=log]")).toHaveAttribute(
     "aria-label",
@@ -496,26 +499,31 @@ test("the source control shows the link state, the error in danger, and its menu
   await expect(menu.locator("[data-menu=connect]")).toHaveCount(1)
 })
 
-test("⌘G opens the manual window's time picker; a date and time, a clock time and the range jumps move the waves", async ({
+test("⌘G opens the manual window's time field; a stamp, a clock time on the shown day and the range jumps move the waves", async ({
   page,
 }) => {
-  // The free-text time field became a date/time picker over the loaded
-  // data in the manual window (79ac7c9); `-10m` and `now` went with it.
+  // One 24 h ISO text field (TimeField, phase 7a) replaced the native date
+  // and time inputs; it reads `-10m` and `now` again.
   await openManual(page)
   const field = page.locator("[data-time-field]")
   const picker = page.locator("[data-time-picker]")
-  const date = picker.locator("[data-time-date]")
-  const clock = picker.locator("[data-time-clock]")
+  const input = picker.locator("[data-time-input]")
   const span = FILE.t1 - FILE.t0
   await expect(field).toHaveAttribute("title", /^跳到時間 \((⌘|Ctrl\+)G\)$/)
 
   await page.locator("[data-row='TW.NACB..BHZ']").click()
   await page.keyboard.press("ControlOrMeta+g")
   await expect(picker).toBeVisible()
-  await expect(clock).toBeFocused()
-  await date.fill("2026-11-10")
-  await clock.fill("03:43:00")
-  await clock.press("Enter")
+  await expect(input).toBeFocused()
+  // It starts on the window's middle, 03:41 Taipei, and shows the zone.
+  await expect(input).toHaveValue("2026-11-10 03:41:00")
+  await expect(picker.locator("[data-time-zone]")).toHaveText("UTC+8")
+  await expect(input).toHaveAttribute(
+    "aria-describedby",
+    (await picker.locator("[data-time-zone]").getAttribute("id")) ?? ""
+  )
+  await input.fill("2026-11-10 03:43:00")
+  await input.press("Enter")
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({
@@ -525,16 +533,29 @@ test("⌘G opens the manual window's time picker; a date and time, a clock time 
     })
   await expect(picker).toHaveCount(0)
 
+  // A clock time falls on the day the field shows, 2026-11-10.
   await page.keyboard.press("ControlOrMeta+g")
-  await expect(clock).toBeFocused()
-  await clock.fill("03:43:20")
-  await clock.press("Enter")
+  await expect(input).toBeFocused()
+  await input.fill("03:43:20")
+  await input.press("Enter")
   await expect
     .poll(() => viewportWindow(page))
     .toEqual({
       kind: "fixed",
       t0: AT + 20 - span / 2,
       t1: AT + 20 + span / 2,
+    })
+
+  // A stamp in another zone: 19:42 UTC the day before is 03:42 Taipei.
+  await page.keyboard.press("ControlOrMeta+g")
+  await input.fill("2026-11-09T19:42:00Z")
+  await input.press("Enter")
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({
+      kind: "fixed",
+      t0: AT - 60 - span / 2,
+      t1: AT - 60 + span / 2,
     })
 
   await page.keyboard.press("ControlOrMeta+g")
@@ -557,6 +578,14 @@ test("⌘G opens the manual window's time picker; a date and time, a clock time 
       t0: FILE.t1 - span / 2,
       t1: FILE.t1 + span / 2,
     })
+
+  // Esc drops what was typed and closes the popover; nothing moves.
+  const before = await viewportWindow(page)
+  await page.keyboard.press("ControlOrMeta+g")
+  await input.fill("03:40:00")
+  await input.press("Escape")
+  await expect(picker).toHaveCount(0)
+  expect(await viewportWindow(page)).toEqual(before)
 })
 
 test("a time outside the loaded data says so and leaves the window alone", async ({
@@ -565,25 +594,27 @@ test("a time outside the loaded data says so and leaves the window alone", async
   await openManual(page, "en")
   const before = { kind: "fixed", ...FILE }
   const picker = page.locator("[data-time-picker]")
-  const clock = picker.locator("[data-time-clock]")
+  const input = picker.locator("[data-time-input]")
   const submit = picker.locator("[data-time-submit]")
   const error = picker.locator("[data-time-error]")
   const span = FILE.t1 - FILE.t0
   await page.keyboard.press("ControlOrMeta+g")
-  await expect(clock).toBeFocused()
+  await expect(input).toBeFocused()
   // Before the file starts (03:38) and after it ends (03:44).
   for (const text of ["03:30:00", "03:47:00"]) {
-    await clock.fill(text)
+    await input.fill(text)
+    await expect(submit).toBeDisabled()
+    await input.press("Enter")
     await expect(error).toContainText("Outside loaded data range")
     await expect(error).toHaveClass(/text-warn/)
-    await expect(submit).toBeDisabled()
-    await clock.press("Enter")
+    await expect(input).toHaveAttribute("aria-invalid", "true")
     await expect(picker).toBeVisible()
     expect(await viewportWindow(page)).toEqual(before)
   }
   // Snapping takes the nearest edge, which can be applied.
   await error.getByRole("button", { name: "Snap to edge" }).click()
   await expect(error).toHaveCount(0)
+  await expect(input).toHaveValue("2026-11-10 03:44:00")
   await expect(submit).toBeEnabled()
   await submit.click()
   await expect
@@ -593,6 +624,120 @@ test("a time outside the loaded data says so and leaves the window alone", async
       t0: FILE.t1 - span / 2,
       t1: FILE.t1 + span / 2,
     })
+})
+
+test("an entry the time field cannot read shows an inline error tied to the field and commits nothing", async ({
+  page,
+}) => {
+  await openManual(page, "en")
+  const before = { kind: "fixed", ...FILE }
+  const picker = page.locator("[data-time-picker]")
+  const input = picker.locator("[data-time-input]")
+  const error = picker.locator("[data-time-error]")
+  await page.keyboard.press("ControlOrMeta+g")
+  await expect(input).toBeFocused()
+  await expect(input).toHaveAttribute("aria-invalid", "false")
+  // 12 h and US dates are not read: 24 h ISO only.
+  for (const text of ["yesterday", "3:43 PM", "11/10/2026 03:43"]) {
+    await input.fill(text)
+    await input.press("Enter")
+    await expect(error).toHaveText(
+      "Unrecognised time. Try 2026-11-10 03:43, 03:43:20, -10m or now."
+    )
+    await expect(error).toHaveAttribute("role", "alert")
+    await expect(input).toHaveAttribute("aria-invalid", "true")
+    const describedBy = (await input.getAttribute("aria-describedby")) ?? ""
+    expect(describedBy.split(" ")).toContain(await error.getAttribute("id"))
+    await expect(input).toHaveValue(text)
+    await expect(picker).toBeVisible()
+    expect(await viewportWindow(page)).toEqual(before)
+  }
+  // Typing again clears it; a readable time goes.
+  await input.fill("03:43")
+  await expect(error).toHaveCount(0)
+  await expect(input).toHaveAttribute("aria-invalid", "false")
+  await input.press("Enter")
+  await expect(picker).toHaveCount(0)
+  const span = FILE.t1 - FILE.t0
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({ kind: "fixed", t0: AT - span / 2, t1: AT + span / 2 })
+})
+
+test("⌘G in the live window: a time leaves live follow and shows that time; now goes back to live", async ({
+  page,
+}) => {
+  // The live window had no time field (79ac7c9); phase 7a gives it the
+  // same 跳到時間 ⌘G as the manual window. A time moves the waves to a
+  // fixed window of the live span, as the helicorder's click does.
+  await openShell(page)
+  const picker = page.locator("[data-time-picker]")
+  const input = picker.locator("[data-time-input]")
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({ kind: "live", span_s: 600 })
+  await expect(page.locator("[data-wave-toolbar] [data-live]")).toBeVisible()
+
+  await page.locator("[data-row='TW.NACB..BHZ']").click()
+  await page.keyboard.press("ControlOrMeta+g")
+  await expect(picker).toBeVisible()
+  await expect(input).toBeFocused()
+  // No loaded data in the live window: no start / middle / end.
+  await expect(picker.locator("[data-time-jump]")).toHaveCount(0)
+  const target = Math.floor(FIXTURE_NOW) - 1800
+  await input.fill(zoneText(target))
+  await input.press("Enter")
+  await expect(picker).toHaveCount(0)
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({ kind: "fixed", t0: target - 300, t1: target + 300 })
+  await expect(page.locator("[data-wave-toolbar] [data-go-live]")).toBeVisible()
+
+  // `-10m` is back from the engine's clock, and a time after now is refused.
+  await page.keyboard.press("ControlOrMeta+g")
+  await input.fill(zoneText(Math.floor(FIXTURE_NOW) + 3600))
+  await input.press("Enter")
+  await expect(picker.locator("[data-time-error]")).toHaveText(
+    "Cannot select a future time"
+  )
+  expect(await viewportWindow(page)).toEqual({
+    kind: "fixed",
+    t0: target - 300,
+    t1: target + 300,
+  })
+  await input.fill("-10m")
+  await input.press("Enter")
+  await expect(picker).toHaveCount(0)
+  // 10 min before the clock, which runs on from FIXTURE_NOW: the window's
+  // middle, a 600 s window ending 5 min ago.
+  await expect
+    .poll(async () => {
+      const shown = await viewportWindow(page)
+      return shown?.kind === "fixed" ? shown.t0 : 0
+    })
+    .toBeGreaterThan(target)
+  const ago = await viewportWindow(page)
+  expect(ago?.kind === "fixed" ? ago.t1 - ago.t0 : 0).toBeCloseTo(600, 6)
+  expect(ago?.kind === "fixed" ? ago.t0 : 0).toBeGreaterThanOrEqual(
+    FIXTURE_NOW - 900
+  )
+  expect(ago?.kind === "fixed" ? ago.t0 : 0).toBeLessThan(FIXTURE_NOW - 840)
+
+  // `now` follows now again, like 回到即時.
+  await page.keyboard.press("ControlOrMeta+g")
+  await input.fill("now")
+  await input.press("Enter")
+  await expect
+    .poll(() => viewportWindow(page))
+    .toEqual({ kind: "live", span_s: 600 })
+  await expect(page.locator("[data-wave-toolbar] [data-live]")).toBeVisible()
+
+  // The top bar's button opens the same field.
+  await page.locator("header [data-time-field]").click()
+  await expect(input).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(picker).toHaveCount(0)
+  expect(await viewportWindow(page)).toEqual({ kind: "live", span_s: 600 })
 })
 
 test("⌘Z and ⇧⌘Z send undo and redo; ⌘S saves the event", async ({ page }) => {

@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { DownloadIcon } from "lucide-react"
+import { Popover } from "@base-ui/react/popover"
+import {
+  CalendarClockIcon,
+  ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  DownloadIcon,
+} from "lucide-react"
 
+import { TimeField, useTimeField } from "@/components/TimeField.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
   GlobalStationEntry,
@@ -27,6 +36,8 @@ import {
   useLocale,
   useSessionSelector,
 } from "@/state/provider.tsx"
+import { epochToDateTimeParts } from "@/state/timeparse.ts"
+import { cn } from "cn"
 import { HistoryReportChip } from "./HistoryReportChip.tsx"
 import { HistoryStationPicker } from "./HistoryStationPicker.tsx"
 import {
@@ -34,7 +45,34 @@ import {
   historyStationKey,
   listedHistoryKeys,
 } from "./historyTargets.ts"
-import { HISTORY_SPANS, HistoryTimePicker } from "./HistoryTimePicker.tsx"
+import { MENU_POSITIONER } from "./menu.ts"
+
+const HISTORY_SPANS: readonly { secs: number; key: string }[] = [
+  { secs: 300, key: "history.span_5m" },
+  { secs: 600, key: "history.span_10m" },
+  { secs: 1800, key: "history.span_30m" },
+  { secs: 3600, key: "history.span_1h" },
+  { secs: 7200, key: "history.span_2h" },
+  { secs: 21600, key: "history.span_6h" },
+]
+
+const QUICK_AGO: readonly { secs: number; key: string }[] = [
+  { secs: 900, key: "history.ago_15m" },
+  { secs: 1800, key: "history.ago_30m" },
+  { secs: 3600, key: "history.ago_1h" },
+  { secs: 10800, key: "history.ago_3h" },
+  { secs: 43200, key: "history.ago_12h" },
+  { secs: 86400, key: "history.ago_24h" },
+]
+
+const NUDGES: readonly { delta: number; label: string }[] = [
+  { delta: -3600, label: "-1h" },
+  { delta: -600, label: "-10m" },
+  { delta: -60, label: "-1m" },
+  { delta: 60, label: "+1m" },
+  { delta: 600, label: "+10m" },
+  { delta: 3600, label: "+1h" },
+]
 
 /** The listed span closest above `t0`–`t1`, or the longest. */
 function nearestSpan(t0: number, t1: number): number {
@@ -65,7 +103,7 @@ function reportFetchError(error: unknown): void {
 
 /**
  * History-mode query bar (3-step time-first workflow):
- * 1. Pick start time & duration (`HistoryTimePicker`)
+ * 1. Pick start time & duration (`HistoryTimeRange`)
  * 2. Pick stations verified to have data in `[t0, t1]` (Map or List)
  * 3. Click Fetch
  */
@@ -424,7 +462,7 @@ export function HistoryQueryBar({
 
   return (
     <div className="flex min-w-0 items-center gap-1.5">
-      <HistoryTimePicker
+      <HistoryTimeRange
         startEpoch={startEpoch}
         spanS={spanS}
         nowS={clock}
@@ -518,4 +556,252 @@ export function HistoryQueryBar({
       ) : null}
     </div>
   )
+}
+
+function shortStamp(epoch: number, offsetSeconds: number): string {
+  const parts = epochToDateTimeParts(epoch, offsetSeconds)
+  if (!parts) {
+    return "—"
+  }
+  return `${parts.date.slice(5)} ${parts.time}`
+}
+
+function fullStamp(epoch: number, offsetSeconds: number): string {
+  const parts = epochToDateTimeParts(epoch, offsetSeconds)
+  if (!parts) {
+    return "—"
+  }
+  return `${parts.date} ${parts.time}`
+}
+
+/**
+ * The query's time window: `‹` `start · span ▾` `›`; the popover has
+ * relative presets ("15 分前" …), the start time (`TimeField`: a stamp,
+ * a clock time on the start's day, `-20m`, `now`), ±1 min / ±10 min / ±1 h
+ * nudges and the span (5 分 … 6 小時).
+ */
+function HistoryTimeRange({
+  startEpoch,
+  spanS,
+  nowS,
+  offsetSeconds,
+  tzLabel,
+  onChangeStart,
+  onChangeSpan,
+}: {
+  startEpoch: number
+  spanS: number
+  nowS: number
+  offsetSeconds: number
+  tzLabel: string
+  onChangeStart: (epoch: number) => void
+  onChangeSpan: (spanS: number) => void
+}) {
+  const { t } = useLocale()
+  const [open, setOpen] = useState(false)
+
+  const clampedStart = Math.min(startEpoch, nowS - 10)
+  const endEpoch = Math.min(nowS, clampedStart + spanS)
+
+  /** A start time, whole seconds, at most 10 s before now. */
+  function applyEpoch(next: number) {
+    if (!Number.isFinite(next)) {
+      return
+    }
+    const maxAllowed = Math.max(0, Math.floor(nowS) - 10)
+    onChangeStart(Math.min(Math.floor(next), maxAllowed))
+  }
+
+  const spanLabel = t(
+    HISTORY_SPANS.find((s) => s.secs === spanS)?.key ?? "history.span_10m"
+  )
+
+  const stepBack = Math.max(60, Math.round(spanS / 2))
+  const canStepForward = clampedStart + 10 < nowS - 10
+
+  return (
+    <div className="inline-flex shrink-0 items-center">
+      <button
+        type="button"
+        tabIndex={0}
+        data-ui="control"
+        data-history-time-prev
+        title={t("history.time_step_prev")}
+        onClick={() => applyEpoch(clampedStart - stepBack)}
+        className="inline-flex h-[26px] w-6 cursor-pointer items-center justify-center rounded-l-[3px] border border-r-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
+      >
+        <ChevronLeftIcon className="size-3.5" />
+      </button>
+
+      <Popover.Root open={open} onOpenChange={setOpen}>
+        <Popover.Trigger
+          data-ui="control"
+          data-history-time-trigger
+          title={`${fullStamp(clampedStart, offsetSeconds)} → ${fullStamp(endEpoch, offsetSeconds)} (${tzLabel})`}
+          className="inline-flex h-[26px] cursor-pointer items-center gap-1.5 border border-input bg-panel px-2 font-mono text-[11px] text-foreground transition-colors outline-none hover:bg-raised focus-visible:border-accent"
+        >
+          <CalendarClockIcon className="size-3 text-accent" />
+          <span className="tabular-nums">
+            {shortStamp(clampedStart, offsetSeconds)}
+          </span>
+          <span className="text-dim">·</span>
+          <span className="font-sans text-[11px] text-muted-foreground">
+            {spanLabel}
+          </span>
+          <ChevronDownIcon className="size-3 text-muted-foreground" />
+        </Popover.Trigger>
+
+        <Popover.Portal>
+          <Popover.Positioner
+            className={MENU_POSITIONER}
+            align="start"
+            sideOffset={4}
+          >
+            <Popover.Popup
+              data-history-time-popover
+              className="flex w-[22rem] flex-col gap-3 rounded-[4px] border bg-panel p-3 text-foreground shadow-lg outline-none"
+            >
+              {/* Quick relative presets */}
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] font-medium text-foreground">
+                  {t("history.time_quick")}
+                </span>
+                <div className="grid grid-cols-3 gap-1">
+                  {QUICK_AGO.map((item) => (
+                    <button
+                      key={item.secs}
+                      type="button"
+                      data-ui="control"
+                      data-history-ago={item.secs}
+                      onClick={() => {
+                        // Align nicely to the nearest 10s for clean start timestamps.
+                        const raw = Math.floor((nowS - item.secs) / 10) * 10
+                        applyEpoch(raw)
+                      }}
+                      className="h-6 cursor-pointer rounded-[3px] border border-border/80 bg-background/60 px-2 text-[11px] text-foreground transition-colors hover:border-accent/60 hover:bg-accent/10 hover:text-accent"
+                    >
+                      {t(item.key)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* The start time, typed, and the nudges */}
+              <div className="flex flex-col gap-1.5 border-t pt-2.5">
+                <HistoryStartField
+                  start={clampedStart}
+                  offsetSeconds={offsetSeconds}
+                  onCommit={applyEpoch}
+                />
+                <div className="grid grid-cols-6 gap-1">
+                  {NUDGES.map((n) => (
+                    <button
+                      key={n.delta}
+                      type="button"
+                      data-ui="control"
+                      onClick={() => applyEpoch(clampedStart + n.delta)}
+                      className="h-5 cursor-pointer rounded-[2px] border border-border/70 bg-background/40 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
+                    >
+                      {n.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Duration pills */}
+              <div className="flex flex-col gap-1.5 border-t pt-2.5">
+                <span className="text-[11px] font-medium text-foreground">
+                  {t("history.duration")}
+                </span>
+                <Segmented
+                  aria-label={t("history.duration")}
+                  value={
+                    HISTORY_SPANS.some((opt) => opt.secs === spanS)
+                      ? String(spanS)
+                      : null
+                  }
+                  className="grid grid-cols-3 gap-1"
+                >
+                  {HISTORY_SPANS.map((opt) => (
+                    <SegmentedItem
+                      key={opt.secs}
+                      value={String(opt.secs)}
+                      plain
+                      data-ui="control"
+                      data-history-span-opt={opt.secs}
+                      onClick={() => onChangeSpan(opt.secs)}
+                      className={(pressed) =>
+                        cn(
+                          "h-6 cursor-pointer rounded-[3px] border px-2 text-[11px] transition-colors",
+                          pressed
+                            ? "border-accent bg-accent/15 font-medium text-accent"
+                            : "border-border/80 bg-background/60 text-muted-foreground hover:bg-raised hover:text-foreground"
+                        )
+                      }
+                    >
+                      {t(opt.key)}
+                    </SegmentedItem>
+                  ))}
+                </Segmented>
+              </div>
+
+              {/* Window summary & close */}
+              <div className="flex items-center justify-between gap-2 border-t pt-2">
+                <span className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {shortStamp(clampedStart, offsetSeconds)} →{" "}
+                  {shortStamp(endEpoch, offsetSeconds)}
+                </span>
+                <Button
+                  data-ui="control"
+                  size="xs"
+                  variant="default"
+                  onClick={() => setOpen(false)}
+                >
+                  {t("action.close")}
+                </Button>
+              </div>
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
+      </Popover.Root>
+
+      <button
+        type="button"
+        tabIndex={0}
+        data-ui="control"
+        data-history-time-next
+        disabled={!canStepForward}
+        title={t("history.time_step_next")}
+        onClick={() => applyEpoch(clampedStart + stepBack)}
+        className="inline-flex h-[26px] w-6 cursor-pointer items-center justify-center rounded-r-[3px] border border-l-0 border-input bg-panel text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        <ChevronRightIcon className="size-3.5" />
+      </button>
+    </div>
+  )
+}
+
+/**
+ * The start time as a `TimeField`, in the open popover. It follows the
+ * start until the user types; a start that moves meanwhile (the clock, a
+ * fetch) does not overwrite the typing. Enter or leaving it applies it.
+ */
+function HistoryStartField({
+  start,
+  offsetSeconds,
+  onCommit,
+}: {
+  start: number
+  offsetSeconds: number
+  onCommit: (epoch: number) => void
+}) {
+  const { t } = useLocale()
+  const now = useEngineNow()
+  const field = useTimeField({
+    value: start,
+    offsetSeconds,
+    now,
+    onCommit: (epoch) => onCommit(epoch),
+  })
+  return <TimeField field={field} label={t("history.start_time")} />
 }

@@ -594,12 +594,16 @@ export function clockText(epoch: number, offsetS = TAIPEI_S): string {
 
 /**
  * Puts the wave pane on a fixed window centred on `centre`, through the top
- * bar's time field. The span stays what it was.
+ * bar's 跳到時間 field (`TimeField`, in either window). The span stays what
+ * it was.
  */
 export async function goToTime(page: Page, centre: number) {
-  const field = page.locator("[data-time-field]")
-  await field.fill(zoneText(centre))
-  await field.press("Enter")
+  await page.locator("[data-time-field]").click()
+  const input = page.locator("[data-time-picker] [data-time-input]")
+  await expect(input).toBeFocused()
+  await input.fill(zoneText(centre))
+  await input.press("Enter")
+  await expect(page.locator("[data-time-picker]")).toHaveCount(0)
 }
 
 // ------------------------------------------------------------------ pixels

@@ -232,7 +232,8 @@ test("the display zone defaults to UTC+8, and UTC follows through every time sho
   await expect(page.locator("[data-heli]")).toBeVisible({ timeout: 15_000 })
   await expect.poll(() => displayOffset(page, "helicorder")).toBe(0)
 
-  // So does the manual window's time field: its inputs read the display zone.
+  // So does the manual window's time field: it shows and reads the display
+  // zone.
   const at = zoned(0, 2026, 11, 9, 19, 43)
   await openWave(page, { manual: { t0: at - 300, t1: at + 300 } })
   await page.locator("[data-time-field]").click()
@@ -240,8 +241,10 @@ test("the display zone defaults to UTC+8, and UTC follows through every time sho
   await expect(picker).toBeVisible()
   await expect(picker).toContainText("UTC")
   await expect(picker).not.toContainText("UTC+8")
-  await expect(picker.locator("[data-time-date]")).toHaveValue("2026-11-09")
-  await picker.locator("[data-time-clock]").fill("19:42:00")
+  await expect(picker.locator("[data-time-zone]")).toHaveText("UTC")
+  const input = picker.locator("[data-time-input]")
+  await expect(input).toHaveValue("2026-11-09 19:43:00")
+  await input.fill("19:42:00")
   await picker.locator("[data-time-submit]").click()
   await expect
     .poll(() => viewportWindow(page))

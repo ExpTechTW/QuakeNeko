@@ -511,6 +511,13 @@ function taipeiClock(epoch: number): string {
     .slice(11, 19)
 }
 
+/** `YYYY-MM-DD` of an epoch in Taipei. */
+function taipeiDate(epoch: number): string {
+  return new Date((Math.floor(epoch) + TAIPEI) * 1000)
+    .toISOString()
+    .slice(0, 10)
+}
+
 test("a start time being typed is not overwritten when the window moves; leaving the field applies it", async ({
   page,
 }) => {
@@ -526,20 +533,19 @@ test("a start time being typed is not overwritten when the window moves; leaving
   await trigger.click()
   const popover = page.locator("[data-history-time-popover]")
   await expect(popover).toBeVisible()
-  const hour = popover.locator("input[aria-label=HH]")
-  const minute = popover.locator("input[aria-label=MM]")
-  const second = popover.locator("input[aria-label=SS]")
-  await expect(hour).toHaveValue(taipeiClock(loaded).slice(0, 2))
-  const mm = await minute.inputValue()
-  const ss = await second.inputValue()
+  // One 24 h ISO field (TimeField, phase 7a), in the display zone.
+  const input = popover.locator("[data-time-input]")
+  await expect(input).toHaveValue(
+    `${taipeiDate(loaded)} ${taipeiClock(loaded)}`
+  )
+  await expect(popover.locator("[data-time-zone]")).toHaveText("UTC+8")
+  const [, mm, ss] = taipeiClock(loaded).split(":")
 
-  // A click's mouseup would undo the select-on-focus in WebKit: fill types
-  // over the field, as a keyboard user does.
-  await hour.fill("0")
-  await expect(hour).toHaveValue("0")
+  // Half typed, as a keyboard user types over the field.
+  await input.fill(`${taipeiDate(loaded)} 00`)
 
-  // The engine's window moves while the hour is half typed: the query
-  // follows it, the fields being typed in do not.
+  // The engine's window moves while the time is half typed: the query
+  // follows it, the field being typed in does not.
   await pushNotice(page, {
     type: "history",
     history: {
@@ -553,13 +559,20 @@ test("a start time being typed is not overwritten when the window moves; leaving
     },
   })
   await expect(trigger).toContainText(taipeiClock(T0))
-  await expect(hour).toHaveValue("0")
-  await expect(minute).toHaveValue(mm)
+  await expect(input).toHaveValue(`${taipeiDate(loaded)} 00`)
 
-  // Leaving the field applies what the fields show.
+  // Half a time does not read: leaving the field says so and applies
+  // nothing.
   await page.keyboard.press("Tab")
-  await expect(hour).toHaveValue("00")
+  await expect(popover.locator("[data-time-error]")).toBeVisible()
+  await expect(trigger).toContainText(taipeiClock(T0))
+
+  // Leaving the field applies what it shows.
+  await input.fill(`${taipeiDate(loaded)} 00:${mm}:${ss}`)
+  await page.keyboard.press("Tab")
+  await expect(popover.locator("[data-time-error]")).toHaveCount(0)
   await expect(trigger).toContainText(`00:${mm}:${ss}`)
+  await expect(input).toHaveValue(`${taipeiDate(loaded)} 00:${mm}:${ss}`)
 })
 
 test("loading a file leaves the source tab on 歷史; 檔案 shows the file once picked", async ({

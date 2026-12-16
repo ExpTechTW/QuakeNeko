@@ -106,9 +106,9 @@ for (const theme of ["dark", "light"] as const) {
   }) => {
     const frame = fixture("spectro-30m.bin")
     const { now, t0, t1 } = header(frame)
-    // The live window has no go-to-time field any more (TopBar.tsx shows the
-    // time picker in the manual window only): a file loaded over the frame's
-    // window puts the manual window's wave pane on it.
+    // A file loaded over the frame's window puts the manual window's wave
+    // pane on it (the 跳到時間 field, in both windows since phase 7a, keeps
+    // the span, which is not the frame's).
     await openWave(page, {
       theme,
       manual: { t0, t1, channels: ["TW.NACB..BHZ"] },

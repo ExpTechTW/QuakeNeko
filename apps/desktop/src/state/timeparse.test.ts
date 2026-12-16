@@ -63,6 +63,59 @@ describe("parseTimeInput", () => {
     expect(parseTimeInput("now", Number.NaN, 0)).toBeNull()
   })
 
+  it("reads a full date in the zone it names", () => {
+    // The display zone is ignored when the text names one.
+    for (const text of [
+      "2026-11-10T03:43:20Z",
+      "2026-11-10 03:43:20 z",
+      "2026-11-10 03:43:20 UTC",
+      "2026-11-10T11:43:20+08:00",
+      "2026-11-10 11:43:20 +0800",
+      "2026-11-10 11:43:20 UTC+8",
+      "2026-11-10 11:43:20 utc+08:00",
+      "2026-11-09T22:43:20-05:00",
+      "2026-11-10 09:13:20 UTC+5:30",
+    ]) {
+      expect(parseTimeInput(text, T + 3600, TAIPEI), text).toBe(T)
+      expect(parseTimeInput(text, T + 3600, 0), text).toBe(T)
+    }
+    expect(parseTimeInput("2026-11-10T03:43:20.5Z", T, TAIPEI)).toBe(T + 0.5)
+    for (const text of [
+      "2026-11-10 03:43:20 +15:00",
+      "2026-11-10 03:43:20 +08:60",
+      "2026-11-10 03:43:20 +8",
+      "2026-11-10 03:43:20 GMT",
+      "03:43:20Z",
+    ]) {
+      expect(parseTimeInput(text, T, 0), text).toBeNull()
+    }
+  })
+
+  it("reads a full date without a clock; the forms that need now do not", () => {
+    expect(parseTimeInput("2026-11-10 03:43:20", Number.NaN, 0)).toBe(T)
+    expect(parseTimeInput("2026-11-10T03:43:20Z", Number.NaN, TAIPEI)).toBe(T)
+    expect(parseTimeInput("-10m", Number.NaN, 0)).toBeNull()
+    expect(parseTimeInput("03:43", Number.NaN, 0)).toBeNull()
+    expect(parseTimeInput("2026-11-10 03:43:20", T, Number.NaN)).toBeNull()
+  })
+
+  it("reads a clock time on the day it is given", () => {
+    // Two days before now: the clock time falls on that day, not today.
+    const day = T - 2 * 86400 + 600
+    expect(parseTimeInput("03:43:20", T + 3600, 0, day)).toBe(T - 2 * 86400)
+    // The day is the display zone's: 2026-11-10 03:43:20 UTC is 11:43 in
+    // Taipei on 11-10, so 00:30 Taipei is 2026-11-09 16:30 UTC.
+    expect(parseTimeInput("00:30", T + 86400, TAIPEI, T)).toBe(
+      Date.UTC(2026, 10, 9, 16, 30) / 1000
+    )
+    // Without a usable day, today.
+    expect(parseTimeInput("03:43:20", T + 3600, 0, Number.NaN)).toBe(T)
+    expect(parseTimeInput("03:43:20", Number.NaN, 0, T)).toBe(T)
+    // The day changes nothing else.
+    expect(parseTimeInput("-10m", T, 0, T - 86400)).toBe(T - 600)
+    expect(parseTimeInput("now", T, 0, T - 86400)).toBe(T)
+  })
+
   it("accepts leap days", () => {
     expect(parseTimeInput("2028-02-29 12:00", T, 0)).toBe(
       Date.UTC(2028, 1, 29, 12) / 1000
@@ -90,7 +143,7 @@ describe("picker date/time helpers", () => {
     expect(dateTimePartsToEpoch("2026-11-10", "03:43", 0)).toBe(T - 20)
   })
 
-  it("round-trips datetime-local strings", () => {
+  it("round-trips `YYYY-MM-DDTHH:MM:SS` strings", () => {
     expect(epochToDateTimeLocal(T, 0)).toBe("2026-11-10T03:43:20")
     expect(epochToDateTimeLocal(T, TAIPEI)).toBe("2026-11-10T11:43:20")
     expect(dateTimeLocalToEpoch("2026-11-10T03:43:20", 0)).toBe(T)

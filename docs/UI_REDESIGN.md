@@ -378,8 +378,17 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
 - **E2e:** monitor (rows, unread, toast → banner), catalog, event (live side), map; a new
   handoff test asserting that the manual window opens with the event id.
 
-### Phase 7: review desk and shared shell. Status: to do
+### Phase 7: review desk and shared shell. Status: 7a done; the rest to do
 
+- **Result (7a):** one time input, `src/components/TimeField.tsx` (`useTimeField` + `TimeField`),
+  replaces `TimePickerField` and `HistoryTimePicker`: 24 h ISO in the display zone with its
+  `zoneLabel` beside the text, the formats of docs/DESIGN.md *Time entry* (`parseTimeInput` now
+  also reads a named zone, `Z` / `UTC+8` / `+08:00`, a clock time on the shown day, and a full
+  date without a clock), a draft while typing, Enter or blur commits, Esc cancels, an inline
+  error with `aria-describedby`. No native date or time input is left in `src`. `跳到時間 ⌘G`
+  (`GotoTime` in `src/shell/TopBar.tsx`) is in both windows: in the live window a time leaves
+  live follow (`goTo`) and `now` returns to live. The history time range lives in
+  `HistoryQueryBar` (`HistoryTimeRange`). E2e: shell, history, settings, a11y (live Tab order).
 - **Goal:** sections 3.2 and 3.3.
 - **Files:** `src/shell/AppShell.tsx` *(new)*; `src/shell/LeftPanel.tsx` (a 資料 tab in the manual
   window with `HistoryQueryBar` and `ManualSourceBar`); `src/components/TimeField.tsx` *(new:

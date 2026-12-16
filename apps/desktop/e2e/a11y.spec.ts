@@ -324,10 +324,11 @@ test("Tab from the start of the page reaches every top-bar control of the live w
     page.locator("header [data-source-control]"),
     page.locator("header [data-monitor-control]"),
     page.locator("header [data-open-manual-window]"),
+    page.locator("header [data-time-field]"),
     page.getByRole("button", { name: "Log", exact: true }),
     page.getByRole("button", { name: "Settings", exact: true }),
   ]
-  await expect(order[4]).toHaveAttribute("data-open", "settings")
+  await expect(order[5]).toHaveAttribute("data-open", "settings")
   expect(
     await page.evaluate(() => document.activeElement === document.body)
   ).toBe(true)
