@@ -117,7 +117,7 @@ export function SettingsModal({
     }
   }, [engine])
   return (
-    <ModalShell kind="settings" title={t("action.settings")} width="w-[660px]">
+    <ModalShell kind="settings" title={t("action.settings")} size="md">
       <div className="flex h-[420px] min-h-0 gap-3">
         <nav
           aria-label={t("action.settings")}

@@ -1,7 +1,9 @@
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react"
+import { Fragment, useEffect, useMemo, useState } from "react"
 import { RotateCcwIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { Kbd } from "@/components/ui/kbd.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { fill } from "@/i18n/index.ts"
 import {
   activeCombos,
@@ -24,14 +26,6 @@ const GROUPS: { id: ShortcutGroup; label: string }[] = [
   { id: "wave", label: "keys.group_wave" },
   { id: "helicorder", label: "keys.group_helicorder" },
 ]
-
-function Cap({ children }: { children: ReactNode }) {
-  return (
-    <kbd className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[3px] border bg-background px-1 font-mono text-[11px] leading-none">
-      {children}
-    </kbd>
-  )
-}
 
 const FIXED_SHORTCUTS: {
   group: ShortcutGroup
@@ -127,9 +121,9 @@ export function ShortcutsSection() {
           )
           return (
             <section key={group.id} data-shortcut-group={group.id}>
-              <h3 className="mb-1 border-b pb-1 text-[11px] font-medium text-muted-foreground">
+              <SectionLabel as="h3" className="mb-1 border-b pb-1">
                 {t(group.label)}
-              </h3>
+              </SectionLabel>
               <div className="flex flex-col divide-y divide-border/40">
                 {items.map((item) => {
                   const recording = recordingId === item.id
@@ -190,7 +184,7 @@ export function ShortcutsSection() {
                                 ) : null}
                                 <span className="flex items-center gap-0.5">
                                   {comboCaps(combo).map((cap) => (
-                                    <Cap key={cap}>{keyCap(cap, mac)}</Cap>
+                                    <Kbd key={cap}>{keyCap(cap, mac)}</Kbd>
                                   ))}
                                 </span>
                               </Fragment>
@@ -244,7 +238,7 @@ export function ShortcutsSection() {
                             ) : null}
                             <span className="flex items-center gap-0.5">
                               {combo.map((cap) => (
-                                <Cap key={cap}>{keyCap(cap, mac)}</Cap>
+                                <Kbd key={cap}>{keyCap(cap, mac)}</Kbd>
                               ))}
                             </span>
                           </Fragment>

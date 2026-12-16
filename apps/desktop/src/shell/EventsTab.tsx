@@ -10,6 +10,7 @@ import {
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import type { AutoEventItem, CatalogItem, SavedEvent } from "@/engine/client.ts"
 import { fixed, localStamp, magnitudeText } from "@/event/format.ts"
 import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
@@ -204,9 +205,9 @@ function SectionHeader({
           <span>{title}</span>
         </button>
       ) : (
-        <h3 className="shrink-0 text-[11px] font-medium text-muted-foreground">
+        <SectionLabel as="h3" className="shrink-0">
           {title}
-        </h3>
+        </SectionLabel>
       )}
       {children}
     </div>

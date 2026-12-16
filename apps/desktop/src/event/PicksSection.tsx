@@ -2,6 +2,7 @@ import { Redo2Icon, Undo2Icon, XIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Kbd } from "@/components/ui/kbd.tsx"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { useSection } from "@/state/config.ts"
@@ -142,12 +143,12 @@ export function PicksTabView({
       {rows.length === 0 ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-4 py-6 text-center">
           <div className="flex items-center gap-2">
-            <kbd className="inline-flex h-6 min-w-6 items-center justify-center rounded-[4px] border border-phase-p/40 bg-phase-p/10 px-1.5 font-mono text-[11px] font-semibold text-phase-p">
+            <Kbd className="h-6 min-w-6 rounded-[4px] border-phase-p/40 bg-phase-p/10 px-1.5 font-semibold text-phase-p">
               P
-            </kbd>
-            <kbd className="inline-flex h-6 min-w-6 items-center justify-center rounded-[4px] border border-phase-s/40 bg-phase-s/10 px-1.5 font-mono text-[11px] font-semibold text-phase-s">
+            </Kbd>
+            <Kbd className="h-6 min-w-6 rounded-[4px] border-phase-s/40 bg-phase-s/10 px-1.5 font-semibold text-phase-s">
               S
-            </kbd>
+            </Kbd>
           </div>
           <p
             data-ui="label"

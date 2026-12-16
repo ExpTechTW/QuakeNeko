@@ -3,6 +3,7 @@ import { CheckIcon, CopyIcon, MapPinIcon, Share2Icon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
@@ -402,9 +403,7 @@ export function LocateDetailsCard({
     <>
       {origin ? (
         <section className="flex flex-col gap-1.5 rounded-[5px] border bg-panel p-2.5">
-          <h3 className="text-[11px] font-medium text-muted-foreground">
-            {t("eventpanel.details")}
-          </h3>
+          <SectionLabel as="h3">{t("eventpanel.details")}</SectionLabel>
           <dl
             data-origin
             data-stale={stale ? "true" : "false"}
@@ -438,9 +437,7 @@ export function LocateDetailsCard({
 
       {showSolver ? (
         <section className="flex flex-col gap-2 rounded-[5px] border bg-panel p-2.5">
-          <h3 className="text-[11px] font-medium text-muted-foreground">
-            {t("eventpanel.settings")}
-          </h3>
+          <SectionLabel as="h3">{t("eventpanel.settings")}</SectionLabel>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5">
             <span className="shrink-0 text-[11px] text-muted-foreground">
               {t("inspector.model")}

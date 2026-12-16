@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import type { ResponseEpochEntry } from "@/engine/client.ts"
 import { localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
@@ -155,10 +156,10 @@ export function ResponsesSettingsSection() {
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+        <SectionLabel as="span" className="inline-flex items-center gap-1.5">
           <DatabaseIcon className="size-3.5 text-accent" />
           <span>{t("responses.section_title")}</span>
-        </span>
+        </SectionLabel>
         <div className="flex flex-wrap items-center gap-1">
           <Button
             type="button"

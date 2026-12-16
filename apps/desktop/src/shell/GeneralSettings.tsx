@@ -2,6 +2,7 @@ import { FolderOpenIcon } from "lucide-react"
 
 import type { Theme } from "@/components/theme-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import type { EngineClient, GeneralSettings } from "@/engine/client.ts"
 import { LOCALES } from "@/i18n/index.ts"
 import type { SavedEventsView } from "@/state/page.ts"
@@ -128,12 +129,9 @@ export function GeneralSettingsSection({
         {saved?.dir || "—"}
       </p>
       <div className="mt-3 flex items-center justify-between gap-2">
-        <span
-          data-ui="label"
-          className="text-[11px] font-medium text-muted-foreground"
-        >
+        <SectionLabel as="span" data-ui="label">
           {t("settings.log_folder")}
-        </span>
+        </SectionLabel>
         <Button
           data-ui="control"
           data-settings-open-log-dir

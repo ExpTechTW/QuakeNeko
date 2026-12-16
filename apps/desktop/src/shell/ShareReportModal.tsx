@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react"
-import { Dialog } from "@base-ui/react/dialog"
 import {
   CheckIcon,
   CopyIcon,
@@ -11,6 +10,7 @@ import {
 import { useTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventView, ReportTheme } from "@/engine/client.ts"
 import { originTime, preferredMagnitude } from "@/event/format.ts"
@@ -22,7 +22,9 @@ import {
 } from "@/state/provider.tsx"
 import { cn } from "cn"
 
-function resolveInitialReportTheme(appTheme: "dark" | "light" | "system"): ReportTheme {
+function resolveInitialReportTheme(
+  appTheme: "dark" | "light" | "system"
+): ReportTheme {
   if (appTheme === "dark" || appTheme === "light") {
     return appTheme
   }
@@ -181,140 +183,134 @@ export function ShareReportModal({ waitAutoId }: { waitAutoId?: string }) {
   }
 
   return (
-    <Dialog.Root
-      open
+    <Dialog
       onOpenChange={(open) => {
         if (!open) {
           actions.closeModal()
         }
       }}
+      size="lg"
+      data-modal="share_report"
+      className="flex flex-col p-0 text-xs"
     >
-      <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px]" />
-        <Dialog.Popup
-          data-modal="share_report"
-          className="fixed top-1/2 left-1/2 z-50 flex w-[min(92vw,880px)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-md border bg-panel text-xs shadow-2xl outline-none"
-        >
-          {/* Header */}
-          <div className="flex items-center justify-between gap-2 border-b px-3.5 py-2.5">
-            <div className="flex items-center gap-2">
-              <Dialog.Title className="text-[13px] font-semibold">
-                {t("share.title")}
-              </Dialog.Title>
-              <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                1920 × 1080 PNG
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <div
-                role="radiogroup"
-                aria-label={t("share.theme")}
-                className="inline-flex items-center rounded border bg-background p-0.5"
-              >
-                {(
-                  [
-                    { id: "dark", label: t("share.theme_dark"), Icon: MoonIcon },
-                    { id: "light", label: t("share.theme_light"), Icon: SunIcon },
-                  ] as const
-                ).map(({ id, label, Icon }) => {
-                  const selected = reportTheme === id
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      data-share-theme={id}
-                      onClick={() => setReportTheme(id)}
-                      className={cn(
-                        "inline-flex h-6 items-center gap-1 rounded-[3px] px-2 text-[11px] font-medium transition-colors",
-                        selected
-                          ? "bg-[var(--accent)] text-black"
-                          : "text-muted-foreground hover:text-foreground"
-                      )}
-                    >
-                      <Icon className="size-3" />
-                      {label}
-                    </button>
-                  )
-                })}
-              </div>
-              <Dialog.Close
-                data-ui="control"
-                className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-raised hover:text-foreground"
-              >
-                {t("action.close")}
-              </Dialog.Close>
-            </div>
-          </div>
-
-          {/* 16:9 Live Preview */}
-          <div className="p-3.5">
-            <div className="relative aspect-video w-full overflow-hidden rounded border bg-background/80">
-              {pngBase64 ? (
-                <img
-                  data-share-preview
-                  src={`data:image/png;base64,${pngBase64}`}
-                  alt={t("share.title")}
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 border-b px-3.5 py-2.5">
+        <div className="flex items-center gap-2">
+          <DialogTitle className="text-[13px] font-semibold">
+            {t("share.title")}
+          </DialogTitle>
+          <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+            1920 × 1080 PNG
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <div
+            role="radiogroup"
+            aria-label={t("share.theme")}
+            className="inline-flex items-center rounded border bg-background p-0.5"
+          >
+            {(
+              [
+                { id: "dark", label: t("share.theme_dark"), Icon: MoonIcon },
+                { id: "light", label: t("share.theme_light"), Icon: SunIcon },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const selected = reportTheme === id
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  data-share-theme={id}
+                  onClick={() => setReportTheme(id)}
                   className={cn(
-                    "size-full object-contain transition-opacity duration-150",
-                    loading ? "opacity-50" : "opacity-100"
+                    "inline-flex h-6 items-center gap-1 rounded-[3px] px-2 text-[11px] font-medium transition-colors",
+                    selected
+                      ? "bg-[var(--accent)] text-black"
+                      : "text-muted-foreground hover:text-foreground"
                   )}
-                />
-              ) : null}
-              {loading ? (
-                <div className="absolute inset-0 flex items-center justify-center gap-2 bg-background/40 text-muted-foreground">
-                  <Spinner className="size-4" />
-                  <span>{t("share.rendering")}</span>
-                </div>
-              ) : null}
-              {error && !loading ? (
-                <div className="absolute inset-0 flex items-center justify-center px-6 text-center text-destructive">
-                  {error}
-                </div>
-              ) : null}
-            </div>
+                >
+                  <Icon className="size-3" />
+                  {label}
+                </button>
+              )
+            })}
           </div>
+          <DialogClose
+            data-ui="control"
+            className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-raised hover:text-foreground"
+          >
+            {t("action.close")}
+          </DialogClose>
+        </div>
+      </div>
 
-          {/* Footer actions */}
-          <div className="flex items-center justify-between gap-3 border-t px-3.5 py-2.5">
-            <span className="min-w-0 truncate text-[11px] text-muted-foreground">
-              {status ?? t("share.hint")}
-            </span>
-            <div className="flex shrink-0 items-center gap-2">
-              <Button
-                data-ui="control"
-                data-share-copy
-                size="sm"
-                variant="outline"
-                disabled={loading || !pngBase64}
-                onClick={() => void copyImage()}
-              >
-                {copied ? (
-                  <CheckIcon className="size-3.5 text-ok" />
-                ) : (
-                  <CopyIcon className="size-3.5" />
-                )}
-                <span>{copied ? t("share.copied") : t("share.copy")}</span>
-              </Button>
-              <Button
-                data-ui="control"
-                data-share-save
-                size="sm"
-                disabled={loading || saving || !pngBase64}
-                onClick={() => void saveImage()}
-              >
-                {saving ? (
-                  <Spinner className="size-3.5" />
-                ) : (
-                  <DownloadIcon className="size-3.5" />
-                )}
-                <span>{t("share.save")}</span>
-              </Button>
+      {/* 16:9 Live Preview */}
+      <div className="p-3.5">
+        <div className="relative aspect-video w-full overflow-hidden rounded border bg-background/80">
+          {pngBase64 ? (
+            <img
+              data-share-preview
+              src={`data:image/png;base64,${pngBase64}`}
+              alt={t("share.title")}
+              className={cn(
+                "size-full object-contain transition-opacity duration-150",
+                loading ? "opacity-50" : "opacity-100"
+              )}
+            />
+          ) : null}
+          {loading ? (
+            <div className="absolute inset-0 flex items-center justify-center gap-2 bg-background/40 text-muted-foreground">
+              <Spinner className="size-4" />
+              <span>{t("share.rendering")}</span>
             </div>
-          </div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+          ) : null}
+          {error && !loading ? (
+            <div className="absolute inset-0 flex items-center justify-center px-6 text-center text-destructive">
+              {error}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Footer actions */}
+      <div className="flex items-center justify-between gap-3 border-t px-3.5 py-2.5">
+        <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+          {status ?? t("share.hint")}
+        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            data-ui="control"
+            data-share-copy
+            size="sm"
+            variant="outline"
+            disabled={loading || !pngBase64}
+            onClick={() => void copyImage()}
+          >
+            {copied ? (
+              <CheckIcon className="size-3.5 text-ok" />
+            ) : (
+              <CopyIcon className="size-3.5" />
+            )}
+            <span>{copied ? t("share.copied") : t("share.copy")}</span>
+          </Button>
+          <Button
+            data-ui="control"
+            data-share-save
+            size="sm"
+            disabled={loading || saving || !pngBase64}
+            onClick={() => void saveImage()}
+          >
+            {saving ? (
+              <Spinner className="size-3.5" />
+            ) : (
+              <DownloadIcon className="size-3.5" />
+            )}
+            <span>{t("share.save")}</span>
+          </Button>
+        </div>
+      </div>
+    </Dialog>
   )
 }

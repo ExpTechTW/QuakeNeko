@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Dialog } from "@base-ui/react/dialog"
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -25,6 +24,7 @@ setWorkerUrl(maplibreWorkerUrl)
 
 import { useTheme } from "@/components/theme-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { AvailableServerStation } from "@/engine/client.ts"
@@ -682,307 +682,304 @@ export function ServerStationsModal({
   const hasChanges = delta.added.length > 0 || delta.removed.length > 0
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[1px]" />
-        <Dialog.Popup
-          data-server-stations-modal
-          className="fixed top-1/2 left-1/2 z-50 flex h-[min(82vh,680px)] w-[min(92vw,860px)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-[5px] border border-border bg-panel text-foreground shadow-2xl"
-        >
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <GlobeIcon className="size-4 shrink-0 text-accent" />
-              <Dialog.Title className="truncate text-[13px] font-medium">
-                {t("sources.browser_title")}
-              </Dialog.Title>
-              {!loading && stations.length > 0 ? (
-                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
-                  {fill(t("sources.browser_summary"), {
-                    stations: String(stations.length),
-                    nets: String(totalNetworks),
-                  })}
-                </span>
-              ) : null}
-            </div>
-            <div className="flex items-center gap-1.5">
-              <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5">
-                <button
-                  type="button"
-                  data-ui="control"
-                  data-browser-mode="list"
-                  className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
-                    mode === "list"
-                      ? "bg-accent/20 text-accent"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                  onClick={() => setMode("list")}
-                >
-                  <ListIcon className="size-3" />
-                  {t("history.picker_list")}
-                </button>
-                <button
-                  type="button"
-                  data-ui="control"
-                  data-browser-mode="map"
-                  className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
-                    mode === "map"
-                      ? "bg-accent/20 text-accent"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                  onClick={() => setMode("map")}
-                >
-                  <MapIcon className="size-3" />
-                  {t("history.picker_map")}
-                </button>
-              </div>
-              <Dialog.Close
-                className="inline-flex size-6 items-center justify-center rounded-[3px] text-muted-foreground hover:bg-raised hover:text-foreground"
-                aria-label={t("action.close")}
-              >
-                <XIcon className="size-3.5" />
-              </Dialog.Close>
-            </div>
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      size="lg"
+      data-server-stations-modal
+      className="flex h-[min(82vh,680px)] flex-col p-0"
+    >
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <GlobeIcon className="size-4 shrink-0 text-accent" />
+          <DialogTitle className="truncate text-[13px]">
+            {t("sources.browser_title")}
+          </DialogTitle>
+          {!loading && stations.length > 0 ? (
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+              {fill(t("sources.browser_summary"), {
+                stations: String(stations.length),
+                nets: String(totalNetworks),
+              })}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5">
+            <button
+              type="button"
+              data-ui="control"
+              data-browser-mode="list"
+              className={cn(
+                "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                mode === "list"
+                  ? "bg-accent/20 text-accent"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+              onClick={() => setMode("list")}
+            >
+              <ListIcon className="size-3" />
+              {t("history.picker_list")}
+            </button>
+            <button
+              type="button"
+              data-ui="control"
+              data-browser-mode="map"
+              className={cn(
+                "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                mode === "map"
+                  ? "bg-accent/20 text-accent"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+              onClick={() => setMode("map")}
+            >
+              <MapIcon className="size-3" />
+              {t("history.picker_map")}
+            </button>
           </div>
+          <DialogClose
+            className="inline-flex size-6 items-center justify-center rounded-[3px] text-muted-foreground hover:bg-raised hover:text-foreground"
+            aria-label={t("action.close")}
+          >
+            <XIcon className="size-3.5" />
+          </DialogClose>
+        </div>
+      </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/70 px-3 py-2">
-            <div className="relative min-w-[200px] flex-1">
-              <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                data-ui="control"
-                data-server-browser-search
-                className="h-7 pl-7 text-[12px]"
-                value={query}
-                placeholder={t("sources.browser_search_hint")}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-            <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-[11px]">
-              {(
-                [
-                  ["all", t("sources.browser_filter_all")],
-                  [
-                    "subscribed",
-                    `${t("sources.browser_subscribed")} (${draftSelected.size})`,
-                  ],
-                  ["unsubscribed", t("sources.browser_filter_unsubscribed")],
-                ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  data-ui="control"
-                  className={cn(
-                    "h-6 rounded-[2px] px-2 transition-colors",
-                    filterMode === id
-                      ? "bg-raised font-medium text-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                  onClick={() => setFilterMode(id)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/70 px-3 py-2">
+        <div className="relative min-w-[200px] flex-1">
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            data-ui="control"
+            data-server-browser-search
+            className="h-7 pl-7 text-[12px]"
+            value={query}
+            placeholder={t("sources.browser_search_hint")}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+        <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-[11px]">
+          {(
+            [
+              ["all", t("sources.browser_filter_all")],
+              [
+                "subscribed",
+                `${t("sources.browser_subscribed")} (${draftSelected.size})`,
+              ],
+              ["unsubscribed", t("sources.browser_filter_unsubscribed")],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              data-ui="control"
+              className={cn(
+                "h-6 rounded-[2px] px-2 transition-colors",
+                filterMode === id
+                  ? "bg-raised font-medium text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+              onClick={() => setFilterMode(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col p-3">
+        {loading ? (
+          <div className="flex flex-1 items-center justify-center gap-2 text-muted-foreground">
+            <Spinner className="size-4" />
+            <span>{t("sources.browser_loading")}</span>
           </div>
-
-          <div className="flex min-h-0 flex-1 flex-col p-3">
-            {loading ? (
-              <div className="flex flex-1 items-center justify-center gap-2 text-muted-foreground">
-                <Spinner className="size-4" />
-                <span>{t("sources.browser_loading")}</span>
-              </div>
-            ) : error ? (
-              <div className="flex flex-1 items-center justify-center text-danger">
-                {error}
-              </div>
-            ) : stations.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center text-muted-foreground">
-                {t("sources.browser_empty")}
-              </div>
-            ) : mode === "map" ? (
-              <ServerStationsMap
-                stations={filtered}
-                selected={draftSelected}
-                onToggleKey={toggleKey}
-                onSelectMany={selectMany}
-              />
+        ) : error ? (
+          <div className="flex flex-1 items-center justify-center text-danger">
+            {error}
+          </div>
+        ) : stations.length === 0 ? (
+          <div className="flex flex-1 items-center justify-center text-muted-foreground">
+            {t("sources.browser_empty")}
+          </div>
+        ) : mode === "map" ? (
+          <ServerStationsMap
+            stations={filtered}
+            selected={draftSelected}
+            onToggleKey={toggleKey}
+            onSelectMany={selectMany}
+          />
+        ) : (
+          <div
+            data-scroll
+            className="min-h-0 flex-1 overflow-y-auto rounded-[3px] border border-border bg-background/40"
+          >
+            {networkGroups.length === 0 ? (
+              <p className="flex h-full items-center justify-center text-muted-foreground">
+                {t("sources.no_match")}
+              </p>
             ) : (
-              <div
-                data-scroll
-                className="min-h-0 flex-1 overflow-y-auto rounded-[3px] border border-border bg-background/40"
-              >
-                {networkGroups.length === 0 ? (
-                  <p className="flex h-full items-center justify-center text-muted-foreground">
-                    {t("sources.no_match")}
-                  </p>
-                ) : (
-                  (() => {
-                    let renderedStations = 0
-                    let truncated = 0
-                    return (
-                      <>
-                        {networkGroups.map((group) => {
-                          const isOpen =
-                            autoExpandNets || openNets.has(group.net)
-                          let visibleList: AvailableServerStation[] = []
-                          if (isOpen) {
-                            if (autoExpandNets) {
-                              const room = Math.max(
-                                0,
-                                MAX_VISIBLE_SEARCH_STATIONS - renderedStations
-                              )
-                              visibleList = group.stations.slice(0, room)
-                              truncated +=
-                                group.stations.length - visibleList.length
-                              renderedStations += visibleList.length
-                            } else {
-                              visibleList = group.stations
-                            }
-                          }
-                          return (
-                            <div
-                              key={group.net}
-                              className="border-b border-border/50 last:border-b-0"
-                            >
-                              <button
-                                type="button"
-                                data-ui="control"
-                                className="flex h-7 w-full items-center gap-1.5 bg-panel/60 px-2 text-left hover:bg-raised"
-                                onClick={() => toggleNet(group.net)}
-                              >
-                                {isOpen ? (
-                                  <ChevronDownIcon className="size-3.5 text-muted-foreground" />
-                                ) : (
-                                  <ChevronRightIcon className="size-3.5 text-muted-foreground" />
-                                )}
-                                <span className="font-mono text-[12px] font-semibold">
-                                  {group.net}
-                                </span>
-                                <span className="text-[11px] text-muted-foreground">
-                                  {fill(t("channels.station_count"), {
-                                    n: String(group.stations.length),
-                                  })}
-                                </span>
-                                {group.subCount > 0 ? (
-                                  <span className="ml-auto rounded-[2px] bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-400">
-                                    {group.subCount}
-                                  </span>
-                                ) : null}
-                              </button>
-                              {isOpen && visibleList.length > 0 ? (
-                                <div className="grid grid-cols-1 gap-px bg-border/30 sm:grid-cols-2">
-                                  {visibleList.map((st) => {
-                                    const key = netStaKey(st)
-                                    const checked = draftSelected.has(key)
-                                    const located =
-                                      st.lat !== null && st.lon !== null
-                                    return (
-                                      <button
-                                        key={key}
-                                        type="button"
-                                        data-ui="control"
-                                        data-browser-station={key}
-                                        className={cn(
-                                          "flex items-center gap-2 bg-background px-2.5 py-1.5 text-left transition-colors hover:bg-raised/70",
-                                          checked && "bg-amber-500/10"
-                                        )}
-                                        onClick={() => toggleKey(key)}
-                                      >
-                                        <span
-                                          className={cn(
-                                            "inline-flex size-3.5 shrink-0 items-center justify-center rounded-[2px] border",
-                                            checked
-                                              ? "border-amber-500 bg-amber-500 text-black"
-                                              : "border-border bg-panel"
-                                          )}
-                                        >
-                                          {checked ? (
-                                            <CheckIcon className="size-2.5 stroke-[3]" />
-                                          ) : null}
-                                        </span>
-                                        <span
-                                          className={cn(
-                                            "h-3 w-0.5 shrink-0 rounded-full",
-                                            located
-                                              ? "bg-emerald-500"
-                                              : "bg-orange-400"
-                                          )}
-                                        />
-                                        <span className="shrink-0 font-mono text-[11px] font-medium">
-                                          {key}
-                                        </span>
-                                        <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
-                                          {st.name}
-                                        </span>
-                                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                          {st.channels.length}
-                                        </span>
-                                      </button>
-                                    )
-                                  })}
-                                </div>
-                              ) : null}
-                            </div>
+              (() => {
+                let renderedStations = 0
+                let truncated = 0
+                return (
+                  <>
+                    {networkGroups.map((group) => {
+                      const isOpen = autoExpandNets || openNets.has(group.net)
+                      let visibleList: AvailableServerStation[] = []
+                      if (isOpen) {
+                        if (autoExpandNets) {
+                          const room = Math.max(
+                            0,
+                            MAX_VISIBLE_SEARCH_STATIONS - renderedStations
                           )
+                          visibleList = group.stations.slice(0, room)
+                          truncated +=
+                            group.stations.length - visibleList.length
+                          renderedStations += visibleList.length
+                        } else {
+                          visibleList = group.stations
+                        }
+                      }
+                      return (
+                        <div
+                          key={group.net}
+                          className="border-b border-border/50 last:border-b-0"
+                        >
+                          <button
+                            type="button"
+                            data-ui="control"
+                            className="flex h-7 w-full items-center gap-1.5 bg-panel/60 px-2 text-left hover:bg-raised"
+                            onClick={() => toggleNet(group.net)}
+                          >
+                            {isOpen ? (
+                              <ChevronDownIcon className="size-3.5 text-muted-foreground" />
+                            ) : (
+                              <ChevronRightIcon className="size-3.5 text-muted-foreground" />
+                            )}
+                            <span className="font-mono text-[12px] font-semibold">
+                              {group.net}
+                            </span>
+                            <span className="text-[11px] text-muted-foreground">
+                              {fill(t("channels.station_count"), {
+                                n: String(group.stations.length),
+                              })}
+                            </span>
+                            {group.subCount > 0 ? (
+                              <span className="ml-auto rounded-[2px] bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-400">
+                                {group.subCount}
+                              </span>
+                            ) : null}
+                          </button>
+                          {isOpen && visibleList.length > 0 ? (
+                            <div className="grid grid-cols-1 gap-px bg-border/30 sm:grid-cols-2">
+                              {visibleList.map((st) => {
+                                const key = netStaKey(st)
+                                const checked = draftSelected.has(key)
+                                const located =
+                                  st.lat !== null && st.lon !== null
+                                return (
+                                  <button
+                                    key={key}
+                                    type="button"
+                                    data-ui="control"
+                                    data-browser-station={key}
+                                    className={cn(
+                                      "flex items-center gap-2 bg-background px-2.5 py-1.5 text-left transition-colors hover:bg-raised/70",
+                                      checked && "bg-amber-500/10"
+                                    )}
+                                    onClick={() => toggleKey(key)}
+                                  >
+                                    <span
+                                      className={cn(
+                                        "inline-flex size-3.5 shrink-0 items-center justify-center rounded-[2px] border",
+                                        checked
+                                          ? "border-amber-500 bg-amber-500 text-black"
+                                          : "border-border bg-panel"
+                                      )}
+                                    >
+                                      {checked ? (
+                                        <CheckIcon className="size-2.5 stroke-[3]" />
+                                      ) : null}
+                                    </span>
+                                    <span
+                                      className={cn(
+                                        "h-3 w-0.5 shrink-0 rounded-full",
+                                        located
+                                          ? "bg-emerald-500"
+                                          : "bg-orange-400"
+                                      )}
+                                    />
+                                    <span className="shrink-0 font-mono text-[11px] font-medium">
+                                      {key}
+                                    </span>
+                                    <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
+                                      {st.name}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                      {st.channels.length}
+                                    </span>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          ) : null}
+                        </div>
+                      )
+                    })}
+                    {truncated > 0 ? (
+                      <div className="px-3 py-2 text-center text-[11px] text-muted-foreground">
+                        {fill(t("sources.browser_truncated"), {
+                          n: String(truncated),
                         })}
-                        {truncated > 0 ? (
-                          <div className="px-3 py-2 text-center text-[11px] text-muted-foreground">
-                            {fill(t("sources.browser_truncated"), {
-                              n: String(truncated),
-                            })}
-                          </div>
-                        ) : null}
-                      </>
-                    )
-                  })()
-                )}
-              </div>
+                      </div>
+                    ) : null}
+                  </>
+                )
+              })()
             )}
           </div>
+        )}
+      </div>
 
-          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-3 py-2">
-            <div className="flex items-center gap-2 text-[11px]">
-              <span className="text-muted-foreground">
-                {fill(t("sources.browser_selected_count"), {
-                  n: String(draftSelected.size),
-                })}
-              </span>
-              {delta.added.length > 0 ? (
-                <span className="rounded-[2px] bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
-                  +{delta.added.length}
-                </span>
-              ) : null}
-              {delta.removed.length > 0 ? (
-                <span className="rounded-[2px] bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-400">
-                  -{delta.removed.length}
-                </span>
-              ) : null}
-            </div>
-            <div className="flex items-center gap-1.5">
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                onClick={() => onOpenChange(false)}
-              >
-                {t("action.close")}
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                data-browser-apply
-                disabled={!hasChanges || applying}
-                onClick={() => void applyChanges()}
-              >
-                {applying ? <Spinner className="mr-1 size-3" /> : null}
-                {t("sources.browser_apply")}
-              </Button>
-            </div>
-          </div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-3 py-2">
+        <div className="flex items-center gap-2 text-[11px]">
+          <span className="text-muted-foreground">
+            {fill(t("sources.browser_selected_count"), {
+              n: String(draftSelected.size),
+            })}
+          </span>
+          {delta.added.length > 0 ? (
+            <span className="rounded-[2px] bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
+              +{delta.added.length}
+            </span>
+          ) : null}
+          {delta.removed.length > 0 ? (
+            <span className="rounded-[2px] bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-400">
+              -{delta.removed.length}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+          >
+            {t("action.close")}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            data-browser-apply
+            disabled={!hasChanges || applying}
+            onClick={() => void applyChanges()}
+          >
+            {applying ? <Spinner className="mr-1 size-3" /> : null}
+            {t("sources.browser_apply")}
+          </Button>
+        </div>
+      </div>
+    </Dialog>
   )
 }

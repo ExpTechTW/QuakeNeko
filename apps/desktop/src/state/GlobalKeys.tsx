@@ -17,9 +17,17 @@ function menuOpen(): boolean {
 }
 
 /**
+ * True while a `Dialog` is open, `workspace.modal` or not. It owns the keys:
+ * it closes on `Esc` and stops the key, so nothing behind it acts on one.
+ */
+function dialogOpen(): boolean {
+  return document.querySelector('[data-slot="dialog"]') !== null
+}
+
+/**
  * The one window key listener. Global keys first, then the active pane's
- * handler. `Esc` goes innermost first: modal or menu → the active pane (drag,
- * armed pick) → clear the row and pick selection.
+ * handler. `Esc` goes innermost first: a dialog or menu closes itself → the
+ * active pane (drag, armed pick) → clear the row and pick selection.
  */
 export function GlobalKeys() {
   const mode = useAppMode()
@@ -41,17 +49,11 @@ export function GlobalKeys() {
         return
       }
       const state = store.getState()
+      if (state.modal || dialogOpen() || menuOpen()) {
+        return
+      }
       const { actions } = store
       const global = globalKeyOf(event, getKeybindingOverrides())
-      if (state.modal) {
-        if (global === "escape") {
-          actions.closeModal()
-        }
-        return
-      }
-      if (menuOpen()) {
-        return
-      }
       const locked = sessions.getState().event?.pending != null
       switch (global) {
         case "undo":

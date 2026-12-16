@@ -5,6 +5,7 @@ import type {
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { cn } from "cn"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Beachball } from "./Beachball.tsx"
 import { StaleBanner } from "./controls.tsx"
 import { fixed, preferredMagnitude } from "./format.ts"
@@ -134,9 +135,7 @@ export function MagnitudeCard({
 
   return (
     <section className="flex flex-col gap-2 rounded-[5px] border bg-panel p-2.5">
-      <h3 className="text-[11px] font-medium text-muted-foreground">
-        {t("inspector.step_magnitude")}
-      </h3>
+      <SectionLabel as="h3">{t("inspector.step_magnitude")}</SectionLabel>
       {stale ? (
         <StaleBanner data="magnitudes" text={t("event.magnitudes_stale")} />
       ) : null}
@@ -272,9 +271,7 @@ export function FocalMechanismCard({
       className="flex flex-col gap-2 rounded-[5px] border bg-panel p-2.5"
     >
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-[11px] font-medium text-muted-foreground">
-          {t("event.focal_mechanism_title")}
-        </h3>
+        <SectionLabel as="h3">{t("event.focal_mechanism_title")}</SectionLabel>
         {cmt ? (
           <span className="rounded-[2px] border px-1 font-mono text-[10px] text-muted-foreground">
             {t("event.cmt_quality")} {cmt.quality}
@@ -514,9 +511,7 @@ export function WaveformFitCard({
       className="flex flex-col gap-2 rounded-[5px] border bg-panel p-2.5"
     >
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-[11px] font-medium text-muted-foreground">
-          {t("event.waveform_fit_title")}
-        </h3>
+        <SectionLabel as="h3">{t("event.waveform_fit_title")}</SectionLabel>
         {cmt && fits.length > 0 ? (
           <div className="flex items-center gap-2 font-sans text-[10px] text-muted-foreground">
             <span className="inline-flex items-center gap-1">

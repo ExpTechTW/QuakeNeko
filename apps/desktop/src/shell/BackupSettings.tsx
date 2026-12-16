@@ -3,6 +3,7 @@ import { DownloadIcon, UploadIcon, XIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
   BackupDiff,
@@ -325,12 +326,9 @@ export function BackupSettingsSection() {
         <>
           <section data-backup-export-block>
             <div className="flex items-center justify-between gap-2">
-              <p
-                data-ui="label"
-                className="text-[11px] font-medium text-muted-foreground"
-              >
+              <SectionLabel data-ui="label">
                 {t("backup.export_title")}
-              </p>
+              </SectionLabel>
               <Button
                 data-ui="control"
                 data-backup-export
@@ -450,12 +448,9 @@ export function BackupSettingsSection() {
 
           <section data-backup-import-block className="mt-4 border-t pt-3">
             <div className="flex items-center justify-between gap-2">
-              <p
-                data-ui="label"
-                className="text-[11px] font-medium text-muted-foreground"
-              >
+              <SectionLabel data-ui="label">
                 {t("backup.import_title")}
-              </p>
+              </SectionLabel>
               <Button
                 data-ui="control"
                 data-backup-import
@@ -684,12 +679,7 @@ function ImportPreview({
   const { offsetSeconds } = useTimeZone()
   return (
     <section data-backup-preview>
-      <p
-        data-ui="label"
-        className="text-[11px] font-medium text-muted-foreground"
-      >
-        {t("backup.import_title")}
-      </p>
+      <SectionLabel data-ui="label">{t("backup.import_title")}</SectionLabel>
       <div
         data-backup-file
         className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1"

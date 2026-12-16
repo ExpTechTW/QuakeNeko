@@ -3,6 +3,7 @@ import { ChevronDownIcon, ChevronRightIcon, Volume2Icon } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import type {
   MessageView,
   MonitorLimits,
@@ -159,12 +160,7 @@ export function MonitorSettingsSection({
       className={embedded ? "" : "mt-3 border-t pt-3"}
     >
       {embedded ? null : (
-        <p
-          data-ui="label"
-          className="text-[11px] font-medium text-muted-foreground"
-        >
-          {t("settings.monitor")}
-        </p>
+        <SectionLabel data-ui="label">{t("settings.monitor")}</SectionLabel>
       )}
       <Check
         id="autostart"

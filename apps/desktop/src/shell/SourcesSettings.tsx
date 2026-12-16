@@ -14,6 +14,7 @@ import {
 
 import { Button } from "@/components/ui/button.tsx"
 import { Input } from "@/components/ui/input.tsx"
+import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { ConfigSource } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
@@ -956,9 +957,7 @@ export function SourcesSettingsSection() {
       ) : null}
 
       <div>
-        <p className="mb-1 text-[11px] font-medium text-muted-foreground">
-          {t("sources.presets")}
-        </p>
+        <SectionLabel className="mb-1">{t("sources.presets")}</SectionLabel>
         <div className="flex flex-wrap gap-1">
           {SOURCE_PRESETS.map((preset) => (
             <Button
