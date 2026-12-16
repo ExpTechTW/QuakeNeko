@@ -37,7 +37,12 @@ import {
   useLocale,
   useSessionSelector,
 } from "@/state/provider.tsx"
-import { reviewScope, scopeKeys, type ReviewRequest } from "@/state/review.ts"
+import {
+  loadReview,
+  reviewScope,
+  scopeKeys,
+  type ReviewRequest,
+} from "@/state/review.ts"
 import { epochToDateTimeParts } from "@/state/timeparse.ts"
 import { cn } from "cn"
 import { HistoryReportChip } from "./HistoryReportChip.tsx"
@@ -367,10 +372,13 @@ export function HistoryQueryBar({
   // range above is. Its picks' stations are a one-off target list: the
   // stored selection (`stations.history_selection`, shared by every manual
   // window) is never written, and the query keeps showing it. Without pick
-  // stations the selection is fetched, as a catalogue row leaves it. A
-  // saved event also opens, picks and all. Once per request; waits for the
-  // engine's selection. Probed availability belongs to another window, so
-  // it is left out. Without a scope or a target, the station picker opens.
+  // stations the selection is fetched, as a catalogue row leaves it. The
+  // event's own picks and origin, an automatic event's or a saved one's,
+  // open once that fetch settles (`loadReview`): a fetch that lands
+  // replaces the workspace. Once per request; waits for the engine's
+  // selection. Probed availability belongs to another window, so it is
+  // left out. Without a scope or a target, the station picker opens and the
+  // event opens at once.
   const reviewedSeq = useRef(0)
   useEffect(() => {
     if (review === null || review.seq === reviewedSeq.current) {
@@ -382,11 +390,9 @@ export function HistoryQueryBar({
     reviewedSeq.current = review.seq
     onReviewed?.(review.seq)
     const { ref } = review
-    if (ref.kind === "saved") {
-      events.open({ kind: "open_event", path: ref.id })
-    }
     const scope = reviewScope(ref)
     if (scope === null) {
+      void loadReview(engine, ref, events.open, null)
       setPickerOpen(true)
       return
     }
@@ -399,12 +405,15 @@ export function HistoryQueryBar({
       keys.length > 0 ? new Set(keys) : selectedKeys
     )
     if (chosenTargets.length === 0) {
+      void loadReview(engine, ref, events.open, null)
       setPickerOpen(true)
       return
     }
-    void engine
-      .fetchHistory(scope.t0, scope.t1, chosenTargets)
-      .catch(reportFetchError)
+    void loadReview(engine, ref, events.open, {
+      t0: scope.t0,
+      t1: scope.t1,
+      run: () => engine.fetchHistory(scope.t0, scope.t1, chosenTargets),
+    }).catch(reportFetchError)
     commitStart()
     commitSpan()
   }, [

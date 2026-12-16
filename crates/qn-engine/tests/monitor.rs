@@ -7,7 +7,8 @@
 //!   threshold below its ML and none above, and notice shapes as
 //!   `src/engine/client.ts` declares them;
 //! - live cycles over mock SeedLink data: `no_data`, exclusions, start/stop;
-//! - restore at startup, a new window applied live, and `open_auto_event`;
+//! - restore at startup, a new window applied live, and `open_auto_event`
+//!   in the live engine and, from the stored file, in a manual one;
 //! - the startup from the settings store: configure, then start with
 //!   `autostart`, once per engine (docs/STATE.md P11).
 
@@ -1042,6 +1043,27 @@ fn startup_restores_without_alerting_a_new_window_applies_live_and_auto_events_o
     assert_eq!(message.args.get("name").map(String::as_str), Some("nope"));
     assert_eq!(failed.picks.len(), opened.picks.len(), "the event is kept");
     assert_eq!(failed.auto_id, opened.auto_id);
+    // The live engine opens from its monitor only: a file it did not read
+    // back (older than 7 days) is no event to it.
+    eng.send(EngineCommand::OpenAutoEvent {
+        id: ancient.id.clone(),
+    })
+    .unwrap();
+    let failed = wait_event(&rx, |v| {
+        v.message.as_ref().is_some_and(|m| {
+            m.key == "event.open_failed"
+                && m.args.get("name").map(String::as_str) == Some(ancient.id.as_str())
+        })
+    });
+    assert_eq!(
+        failed
+            .message
+            .as_ref()
+            .and_then(|m| m.args.get("text"))
+            .map(String::as_str),
+        Some(format!("no automatic event {}", ancient.id).as_str())
+    );
+    assert_eq!(failed.auto_id, opened.auto_id, "the event is kept");
     // Saving keeps the automatic id; a new event clears it.
     eng.send(EngineCommand::SaveEvent).unwrap();
     let saved = wait_event(&rx, |v| {
@@ -1574,6 +1596,168 @@ fn widening_window_triggers_rebackfill_and_disconnect_clears_scan() {
         "disconnect must clear MonitorScan"
     );
     eng.shutdown();
+}
+
+/// Exact text of a value, NaN included: `Debug` prints every float in its
+/// shortest round-trip form, so equal text is equal bits.
+fn exact<T: std::fmt::Debug>(value: &T) -> String {
+    format!("{value:?}")
+}
+
+/// The review desk's engine (docs/UI_REDESIGN.md 3.2): a manual engine is
+/// offline and runs no monitor, so it opens an automatic event from the
+/// file the live engine wrote, picks, origin and magnitude, as a new review:
+/// unsaved and clean; saving writes a normal saved event. A missing or
+/// broken file says so and leaves the workspace as it was.
+#[test]
+fn a_manual_engine_opens_a_stored_auto_event_from_its_file() {
+    let dir = temp_events_dir("manual-open");
+    let auto = dir.join("auto");
+    let codes = ["AAA", "BBB", "CCC"];
+    let mut stored = auto_event(
+        "20270115070000.00",
+        NOW - 4000.0,
+        EventStatus::Final,
+        &codes,
+    );
+    if let Some(origin) = stored.event.origin.as_mut() {
+        // Set, as a located origin has them: the file writes an unknown
+        // quality character as a blank.
+        origin.quality_fit = 'C';
+        origin.quality_geometry = 'B';
+    }
+    write_auto_event(&auto, &auto_file_name(&stored), &stored).unwrap();
+    let replayed = auto_event(
+        "20270115060000.00",
+        NOW - 7600.0,
+        EventStatus::Final,
+        &codes[..2],
+    );
+    write_auto_event(&auto.join("replay"), &auto_file_name(&replayed), &replayed).unwrap();
+    let broken_id = "20270115050000.00";
+    let broken = auto.join(format!("20270115T050000Z_{broken_id}.xml"));
+    std::fs::write(&broken, "<q:quakeml><unclosed>").unwrap();
+
+    let clock = Arc::new(ManualClock::new(NOW));
+    let eng = Engine::spawn(
+        EngineConfig {
+            offline: true,
+            ..test_config(Some(dir.clone()))
+        },
+        clock as Arc<dyn EngineClock>,
+    );
+    let rx = eng.events();
+    let failed_open = |name: &'static str| {
+        move |v: &EventView| {
+            v.message.as_ref().is_some_and(|m| {
+                m.key == "event.open_failed" && m.args.get("name").map(String::as_str) == Some(name)
+            })
+        }
+    };
+    let text = |v: &EventView| {
+        v.message
+            .as_ref()
+            .and_then(|m| m.args.get("text"))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // Missing, then broken: the message says why; the workspace stays empty.
+    eng.send(EngineCommand::OpenAutoEvent {
+        id: "20270115090000.00".into(),
+    })
+    .unwrap();
+    let missing = wait_event(&rx, failed_open("20270115090000.00"));
+    assert_eq!(
+        text(&missing),
+        "no automatic event 20270115090000.00 in the events folder"
+    );
+    assert!(missing.picks.is_empty() && missing.origin.is_none());
+    assert_eq!(missing.auto_id, None);
+    assert_eq!(missing.events.len(), 1);
+    eng.send(EngineCommand::OpenAutoEvent {
+        id: broken_id.into(),
+    })
+    .unwrap();
+    let corrupt = wait_event(&rx, failed_open(broken_id));
+    assert_eq!(
+        text(&corrupt),
+        format!(
+            "{}: unsupported document: unclosed XML element <unclosed>",
+            broken.display()
+        )
+    );
+    assert!(corrupt.picks.is_empty() && corrupt.origin.is_none());
+    assert_eq!(corrupt.events.len(), 1);
+    assert_eq!(corrupt.current_id, missing.current_id);
+
+    // The stored event: the current event, unsaved and clean.
+    eng.send(EngineCommand::OpenAutoEvent {
+        id: stored.id.clone(),
+    })
+    .unwrap();
+    let opened = wait_event(&rx, |v| !v.picks.is_empty());
+    assert_eq!(opened.auto_id.as_deref(), Some(stored.id.as_str()));
+    assert!(opened.path.is_none());
+    assert!(!opened.dirty);
+    assert!(!opened.origin_stale && !opened.magnitudes_stale);
+    assert_eq!(opened.events.len(), 1, "the blank event gives way");
+    assert_eq!(opened.picks.len(), stored.event.picks.len());
+    let origin = opened.origin.as_ref().expect("the origin");
+    assert_eq!(origin.time, Some(NOW - 4000.0));
+    assert_eq!((origin.lat, origin.lon), (Some(23.8), Some(121.6)));
+    assert_eq!(origin.depth_km, Some(12.0));
+    assert_eq!(opened.magnitudes.len(), 1);
+    assert_eq!(opened.magnitudes[0].mag_type, "ML");
+    assert_eq!(opened.magnitudes[0].value, Some(4.0));
+    let scope = opened.scope.as_ref().expect("a scope");
+    assert_eq!((scope.t0, scope.t1), (NOW - 4030.0, NOW - 3850.0));
+    assert_eq!(
+        opened.message.as_ref().map(|m| m.key.as_str()),
+        Some("event.opened")
+    );
+
+    // A broken file now changes only the message.
+    eng.send(EngineCommand::OpenAutoEvent {
+        id: broken_id.into(),
+    })
+    .unwrap();
+    let kept = wait_event(&rx, failed_open(broken_id));
+    assert_eq!(kept.picks, opened.picks);
+    assert_eq!(kept.origin, opened.origin);
+    assert_eq!(kept.auto_id, opened.auto_id);
+    assert_eq!(kept.current_id, opened.current_id);
+    assert!(!kept.dirty);
+
+    // Saving writes a normal saved event in the events folder, with the
+    // automatic picks and origin exactly as the live engine stored them.
+    eng.send(EngineCommand::SaveEvent).unwrap();
+    let saved = wait_event(&rx, |v| {
+        v.message.as_ref().is_some_and(|m| m.key == "event.saved")
+    });
+    let name = saved.path.clone().expect("a saved file");
+    assert!(name.ends_with(".json"), "{name}");
+    assert!(!saved.dirty);
+    assert_eq!(saved.auto_id, opened.auto_id);
+    let file = qn_pipeline::event_json::event_from_json(
+        &std::fs::read_to_string(dir.join(&name)).expect("in the events folder"),
+    )
+    .expect("a saved event");
+    assert_eq!(exact(&file.picks), exact(&stored.event.picks));
+    assert_eq!(exact(&file.origin), exact(&stored.event.origin));
+    assert_eq!(exact(&file.magnitudes), exact(&stored.event.magnitudes));
+
+    // A replay's event, where the monitor wall may have shown it.
+    eng.send(EngineCommand::OpenAutoEvent {
+        id: replayed.id.clone(),
+    })
+    .unwrap();
+    let from_replay = wait_event(&rx, |v| v.auto_id.as_deref() == Some(replayed.id.as_str()));
+    assert_eq!(from_replay.picks.len(), replayed.event.picks.len());
+    assert!(!from_replay.dirty && from_replay.path.is_none());
+    assert_eq!(from_replay.events.len(), 2, "the saved review stays");
+    eng.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

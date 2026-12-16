@@ -4,20 +4,27 @@ import {
   emptyEventView,
   MockEngine,
   type EventView,
+  type HistoryView,
   type PickItem,
+  type ReviewRef,
 } from "@/engine/client.ts"
 import type { HistorySourceOption } from "@/engine/sources.ts"
 import { buildHistoryTargets } from "@/shell/historyTargets.ts"
+import { noticeHub } from "./hub.ts"
 import {
+  loadReview,
   parseReviewRef,
   pickStations,
   REVIEW_LEAD_S,
   REVIEW_TAIL_S,
   reviewEvent,
+  reviewOpen,
   reviewRefOf,
   reviewScope,
   scopeKeys,
+  type ScopeFetch,
 } from "./review.ts"
+import { commandFor } from "./workspace.ts"
 
 const T = 1_709_164_800.25
 
@@ -251,5 +258,188 @@ describe("reviewEvent", () => {
     }
     await reviewEvent(engine, ref)
     expect(engine.manualWindows).toEqual([{ tab: "history", event: ref }])
+  })
+})
+
+const AUTO: ReviewRef = {
+  kind: "auto",
+  id: "qn-a",
+  time: T,
+  stations: ["TW.NACB"],
+}
+const SAVED: ReviewRef = {
+  kind: "saved",
+  id: "20240229T000000Z_qn-a.json",
+  time: T,
+  stations: ["TW.NACB"],
+}
+const CATALOG: ReviewRef = {
+  kind: "catalog",
+  id: "us7000abcd",
+  time: T,
+  stations: [],
+}
+
+describe("reviewOpen", () => {
+  it("opens an automatic event by id and a saved one by file", () => {
+    expect(reviewOpen(AUTO)).toEqual({ kind: "open_auto_event", id: "qn-a" })
+    expect(reviewOpen(SAVED)).toEqual({
+      kind: "open_event",
+      path: "20240229T000000Z_qn-a.json",
+    })
+  })
+
+  it("has nothing to open for a catalogue earthquake", () => {
+    expect(reviewOpen(CATALOG)).toBeNull()
+  })
+})
+
+describe("loadReview", () => {
+  const T0 = T - 30
+  const T1 = T + 150
+
+  function history(
+    state: HistoryView["state"],
+    t0: number | null = T0,
+    t1: number | null = T1
+  ): { type: "history"; history: HistoryView } {
+    return {
+      type: "history",
+      history: { state, t0, t1, channels: [], traces: 0, error: null },
+    }
+  }
+
+  /** A review desk's engine, its notices flowing; opens go to the engine. */
+  async function desk() {
+    const engine = new MockEngine()
+    await noticeHub(engine).start()
+    const open = (action: Parameters<typeof commandFor>[0]) => {
+      void engine.event(commandFor(action))
+    }
+    const scopeFetch = (t0 = T0, t1 = T1): ScopeFetch => ({
+      t0,
+      t1,
+      run: () => engine.fetchHistory(t0, t1, []),
+    })
+    return { engine, open, scopeFetch }
+  }
+
+  it("sends open_auto_event for an automatic event once its scope fetch lands", async () => {
+    const { engine, open, scopeFetch } = await desk()
+    await loadReview(engine, AUTO, open, scopeFetch())
+    expect(engine.historyFetches).toHaveLength(1)
+    // Opened before the data landed, the picks would be cleared with the
+    // workspace: nothing is sent until the engine says the fetch is done.
+    expect(engine.events).toEqual([])
+    engine.pushEvent(history("loading"))
+    expect(engine.events).toEqual([])
+    engine.pushEvent(history("ready"))
+    expect(engine.events).toEqual([{ type: "open_auto_event", id: "qn-a" }])
+    // Once.
+    engine.pushEvent(history("loading"))
+    engine.pushEvent(history("ready"))
+    expect(engine.events).toHaveLength(1)
+  })
+
+  it("never sends open_auto_event for a catalogue or a saved hand-off", async () => {
+    const catalog = await desk()
+    await loadReview(
+      catalog.engine,
+      CATALOG,
+      catalog.open,
+      catalog.scopeFetch()
+    )
+    catalog.engine.pushEvent(history("loading"))
+    catalog.engine.pushEvent(history("ready"))
+    expect(catalog.engine.historyFetches).toHaveLength(1)
+    expect(catalog.engine.events).toEqual([])
+
+    const saved = await desk()
+    await loadReview(saved.engine, SAVED, saved.open, saved.scopeFetch())
+    saved.engine.pushEvent(history("loading"))
+    expect(saved.engine.events).toEqual([])
+    saved.engine.pushEvent(history("ready"))
+    expect(saved.engine.events).toEqual([
+      { type: "open_event", path: "20240229T000000Z_qn-a.json" },
+    ])
+  })
+
+  it("opens without waveforms when the fetch fails or is refused", async () => {
+    const failed = await desk()
+    await loadReview(failed.engine, AUTO, failed.open, failed.scopeFetch())
+    failed.engine.pushEvent(history("loading"))
+    failed.engine.pushEvent(history("error"))
+    expect(failed.engine.events).toEqual([
+      { type: "open_auto_event", id: "qn-a" },
+    ])
+
+    // Refused by the engine before it started: an error without loading.
+    const early = await desk()
+    await loadReview(early.engine, AUTO, early.open, early.scopeFetch())
+    early.engine.pushEvent(history("error"))
+    expect(early.engine.events).toEqual([
+      { type: "open_auto_event", id: "qn-a" },
+    ])
+
+    // Refused by the shell: the caller gets the refusal to report.
+    const refused = await desk()
+    const run = () => Promise.reject(new Error("not an enabled source"))
+    await expect(
+      loadReview(refused.engine, AUTO, refused.open, { t0: T0, t1: T1, run })
+    ).rejects.toThrow("not an enabled source")
+    expect(refused.engine.events).toEqual([
+      { type: "open_auto_event", id: "qn-a" },
+    ])
+  })
+
+  it("opens at once without a fetch", async () => {
+    const { engine, open } = await desk()
+    await loadReview(engine, AUTO, open, null)
+    expect(engine.events).toEqual([{ type: "open_auto_event", id: "qn-a" }])
+    await loadReview(engine, CATALOG, open, null)
+    expect(engine.events).toHaveLength(1)
+  })
+
+  it("waits for this fetch: what came before it does not count", async () => {
+    const { engine, open, scopeFetch } = await desk()
+    // The same window already loaded: the hub replays it to new listeners.
+    engine.pushEvent(history("loading"))
+    engine.pushEvent(history("ready"))
+    await loadReview(engine, AUTO, open, scopeFetch())
+    expect(engine.events).toEqual([])
+    // A ready without its loading is an old answer too.
+    engine.pushEvent(history("ready"))
+    expect(engine.events).toEqual([])
+    engine.pushEvent(history("loading"))
+    engine.pushEvent(history("ready"))
+    expect(engine.events).toEqual([{ type: "open_auto_event", id: "qn-a" }])
+  })
+
+  it("ignores an earlier fetch still starting on another window", async () => {
+    const { engine, open, scopeFetch } = await desk()
+    await loadReview(engine, AUTO, open, scopeFetch())
+    // The engine superseded it with this one: it never lands.
+    engine.pushEvent(history("loading", T0 + 600, T1 + 600))
+    engine.pushEvent(history("loading"))
+    engine.pushEvent(history("ready"))
+    expect(engine.events).toEqual([{ type: "open_auto_event", id: "qn-a" }])
+  })
+
+  it("drops the open when a later fetch replaces the workspace first", async () => {
+    const { engine, open, scopeFetch } = await desk()
+    await loadReview(engine, AUTO, open, scopeFetch())
+    engine.pushEvent(history("loading"))
+    engine.pushEvent(history("loading", T0 + 600, T1 + 600))
+    engine.pushEvent(history("ready"))
+    expect(engine.events).toEqual([])
+
+    // The next hand-off replaces a waiting one, even on the same window.
+    await loadReview(engine, AUTO, open, scopeFetch())
+    await loadReview(engine, SAVED, open, scopeFetch())
+    engine.pushEvent(history("loading"))
+    engine.pushEvent(history("ready"))
+    expect(engine.events).toEqual([
+      { type: "open_event", path: "20240229T000000Z_qn-a.json" },
+    ])
   })
 })

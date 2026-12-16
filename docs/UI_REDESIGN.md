@@ -140,8 +140,11 @@ user changes them, and their widths persist (phase 5).
 `open_manual_window{tab, t0, t1, event}` (`src-tauri/src/commands/windows.rs`) takes the
 event (auto id, catalogue id or saved file name, with its origin time and its picks' stations)
 and focuses an open review desk without unsaved changes instead of doubling it (phase 6x,
-`src/state/review.ts`, `src-tauri/src/review.rs`). The desk loads the data scope; an automatic
-event's own picks and origin do not reach the manual engine yet (no engine command does it).
+`src/state/review.ts`, `src-tauri/src/review.rs`). The desk loads the data scope, then the
+event's own picks and origin once that fetch has landed, since a landed fetch replaces the
+workspace (phase 6w, `loadReview`): in a manual engine `open_auto_event` reads the automatic
+event from the live engine's QuakeML file (`<events>/auto`, then `auto/replay`;
+`find_auto_event`), as a new review, unsaved and clean; a saved event opens from its file.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐

@@ -55,11 +55,12 @@ pub use history::{
     HistoryAttempt, HistoryFallbackSource, HistoryOutcome, HistoryReport, HistoryStationReport,
 };
 pub use monitor::{
-    AUTO_EVENTS_KEEP_S, ArrivalCircleItem, AutoEventItem, AutoMagnitude, AutoOrigin,
-    MONITOR_MIN_INTERVAL_S, MONITOR_MIN_STATIONS, MonitorCirclesView, MonitorInstrument,
-    MonitorPickItem, MonitorScanView, MonitorSettings, MonitorState, MonitorView, ReplayView,
-    alert_magnitude, auto_event_item, auto_file_name, local_midnight, monitor_config,
-    monitor_instruments, monitor_picks, read_auto_events, validate_replay, write_auto_event,
+    AUTO_EVENTS_KEEP_S, ArrivalCircleItem, AutoEventFileError, AutoEventItem, AutoMagnitude,
+    AutoOrigin, MONITOR_MIN_INTERVAL_S, MONITOR_MIN_STATIONS, MonitorCirclesView,
+    MonitorInstrument, MonitorPickItem, MonitorScanView, MonitorSettings, MonitorState,
+    MonitorView, ReplayView, alert_magnitude, auto_event_item, auto_file_name, find_auto_event,
+    local_midnight, monitor_config, monitor_instruments, monitor_picks, read_auto_events,
+    validate_replay, write_auto_event,
 };
 /// An automatic event's status, as [`AutoEventItem::status`] carries it.
 pub use qn_pipeline::realtime::EventStatus;

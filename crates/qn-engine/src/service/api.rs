@@ -285,8 +285,13 @@ pub enum EngineCommand {
     /// Add the automatic event `id` (from [`EngineEvent::AutoEvents`]) to the
     /// workspace as the current event (or select it when it is already
     /// there): its picks, origin and magnitudes, no path, not dirty. The
-    /// scope is every streamed component of its stations over
-    /// `origin − 30 s .. origin + 150 s`. An unknown id says so in the message.
+    /// live engine takes it from its monitor; a manual engine
+    /// ([`EngineConfig::offline`]) reads the file the live engine wrote under
+    /// `<events_dir>/auto` (then `auto/replay`), so the review desk starts
+    /// from the automatic result. The scope is every streamed component of
+    /// its stations over `origin − 30 s .. origin + 150 s`. An unknown id, or
+    /// a file that cannot be read, says so in the message and changes
+    /// nothing else.
     OpenAutoEvent {
         id: String,
     },

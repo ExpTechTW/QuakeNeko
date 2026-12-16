@@ -6,7 +6,8 @@
 //! monitor worker thread ([`monitor_worker`]), one cycle at a time. The
 //! cycle takes the `Monitor` with it and brings it back, so a cycle that
 //! overruns simply delays the next one. Every event change is written to
-//! `<event folder>/auto/` and read back at startup.
+//! `<event folder>/auto/` and read back at startup; a manual engine, which
+//! runs no monitor, opens one from there ([`find_auto_event`]).
 //!
 //! The live monitor's clock is the engine clock (wall time), not the data's.
 //! The source runs behind it: EarthScope's relay of TW BH data ends about
@@ -599,18 +600,109 @@ pub fn auto_file_name(e: &AutoEvent) -> String {
                 .filter(|t| t.is_finite())
         })
         .unwrap_or(e.created_at);
-    let id: String =
-        e.id.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-    let base = crate::saved::file_name(if time.is_finite() { time } else { 0.0 }, &id);
+    let base = crate::saved::file_name(if time.is_finite() { time } else { 0.0 }, &file_id(&e.id));
     format!("{}.xml", base.strip_suffix(".json").unwrap_or(&base))
+}
+
+/// The id as [`auto_file_name`] ends the file name with: characters other
+/// than letters, digits, `.`, `-` and `_` become `_`.
+fn file_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Why [`find_auto_event`] has no automatic event to give.
+#[derive(Debug, thiserror::Error)]
+pub enum AutoEventFileError {
+    /// No file in the folders holds the event.
+    #[error("no automatic event {id} in the events folder")]
+    NotFound { id: String },
+    /// A file named for the event could not be read.
+    #[error("{}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// A file named for the event is not an automatic event file.
+    #[error("{}: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: qn_pipeline::PipelineError,
+    },
+}
+
+/// The automatic event `id` as the live engine stored it, with its file,
+/// from the first of `dirs` that has a file named for it (`*_<id>.xml`, see
+/// [`auto_file_name`]). Among that folder's files holding `id`, the highest
+/// revision wins, as at startup ([`read_auto_events`]). When none of them
+/// holds it because one could not be read or parsed, that is the error; a
+/// missing folder has no files.
+pub fn find_auto_event(
+    dirs: &[&Path],
+    id: &str,
+) -> Result<(AutoEvent, PathBuf), AutoEventFileError> {
+    let suffix = format!("_{}.xml", file_id(id));
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut best: Option<(AutoEvent, PathBuf)> = None;
+        let mut failed = None;
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || !name.ends_with(&suffix)
+                || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                continue;
+            }
+            let path = entry.path();
+            let parsed = match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    parse_auto_event_xml(&text).map_err(|source| AutoEventFileError::Parse {
+                        path: path.clone(),
+                        source,
+                    })
+                }
+                Err(source) => Err(AutoEventFileError::Read {
+                    path: path.clone(),
+                    source,
+                }),
+            };
+            match parsed {
+                Ok(e) if e.id == id => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(prev, _)| e.revision > prev.revision)
+                    {
+                        best = Some((e, path));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    failed.get_or_insert(err);
+                }
+            }
+        }
+        if let Some(found) = best {
+            return Ok(found);
+        }
+        if let Some(err) = failed {
+            return Err(err);
+        }
+    }
+    Err(AutoEventFileError::NotFound { id: id.to_string() })
 }
 
 /// The time an automatic event is kept and listed by: its origin time,
@@ -2436,6 +2528,120 @@ mod tests {
         assert!(problems[0].contains("broken.xml"), "{problems:?}");
         let (none, _) = read_auto_events(&dir.join("missing"), 0.0);
         assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exact text of a value, NaN included: `Debug` prints every float in
+    /// its shortest round-trip form, so equal text is equal bits.
+    fn exact<T: std::fmt::Debug>(value: &T) -> String {
+        format!("{value:?}")
+    }
+
+    #[test]
+    fn a_stored_event_is_found_by_id_exactly_as_the_writer_wrote_it() {
+        let dir = temp_dir("find");
+        let replay = dir.join("replay");
+        let mut a = auto("20260928182045.10", T0, EventStatus::Final);
+        a.event.picks[1].uncertainty = f64::NAN;
+        a.event.picks[1].polarity = qn_core::Polarity::Up;
+        a.event.picks[2].source = PickSource::Ml("PhaseNet ETHZ".into());
+        a.event.picks[2].weight = 2;
+        {
+            let origin = a.event.origin.as_mut().unwrap();
+            origin.erh_km = 1.25;
+            origin.erz_km = 2.5;
+            origin.gap_deg = 96.0;
+            origin.quality_fit = 'A';
+            origin.quality_geometry = 'B';
+        }
+        let path = write_auto_event(&dir, &auto_file_name(&a), &a).unwrap();
+        let (back, from) = find_auto_event(&[&dir, &replay], &a.id).unwrap();
+        assert_eq!(from, path);
+        assert_eq!(exact(&back.event.picks), exact(&a.event.picks));
+        assert_eq!(exact(&back.event.origin), exact(&a.event.origin));
+        assert_eq!(exact(&back.event.magnitudes), exact(&a.event.magnitudes));
+        assert_eq!(
+            (back.id.as_str(), back.status, back.revision),
+            (a.id.as_str(), a.status, a.revision)
+        );
+
+        // A later revision under another name for the same id wins, as at
+        // startup; a file named alike for another id is not it.
+        let mut newer = a.clone();
+        newer.revision = 5;
+        newer.event.origin.as_mut().unwrap().hypo.depth_km = 15.0;
+        let newer_path = write_auto_event(&dir, "20260928T182100Z_20260928182045.10.xml", &newer)
+            .expect("written");
+        let other = auto("x_20260928182045.10", T0, EventStatus::Final);
+        write_auto_event(&dir, &auto_file_name(&other), &other).unwrap();
+        let (back, from) = find_auto_event(&[&dir, &replay], &a.id).unwrap();
+        assert_eq!((back.revision, from), (5, newer_path));
+        assert_eq!(exact(&back.event.origin), exact(&newer.event.origin));
+
+        // A replay's event is found in the next folder; the live one first.
+        let replayed = auto("20260928190000.00", T0 + 2000.0, EventStatus::Final);
+        let mut shadow = a.clone();
+        shadow.revision = 9;
+        write_auto_event(&replay, &auto_file_name(&replayed), &replayed).unwrap();
+        write_auto_event(&replay, &auto_file_name(&shadow), &shadow).unwrap();
+        let (back, _) = find_auto_event(&[&dir, &replay], &replayed.id).unwrap();
+        assert_eq!(exact(&back.event.picks), exact(&replayed.event.picks));
+        let (back, _) = find_auto_event(&[&dir, &replay], &a.id).unwrap();
+        assert_eq!(back.revision, 5, "the live folder first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_or_broken_stored_event_is_a_clear_error() {
+        let dir = temp_dir("find-errors");
+        let missing = find_auto_event(&[&dir, &dir.join("replay")], "20260928182045.10")
+            .expect_err("no folder");
+        assert!(matches!(missing, AutoEventFileError::NotFound { .. }));
+        assert_eq!(
+            missing.to_string(),
+            "no automatic event 20260928182045.10 in the events folder"
+        );
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = dir.join("20260928T182045Z_20260928182045.10.xml");
+        std::fs::write(&broken, "<q:quakeml><unclosed>").unwrap();
+        let err = find_auto_event(&[&dir], "20260928182045.10").expect_err("broken");
+        assert!(matches!(err, AutoEventFileError::Parse { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{}: unsupported document: unclosed XML element <unclosed>",
+                broken.display()
+            )
+        );
+        // Not text at all.
+        let binary = dir.join("20260928T182046Z_20260928182046.00.xml");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        let err = find_auto_event(&[&dir], "20260928182046.00").expect_err("binary");
+        assert!(matches!(err, AutoEventFileError::Read { .. }), "{err:?}");
+        assert!(
+            err.to_string()
+                .starts_with(&format!("{}: ", binary.display())),
+            "{err}"
+        );
+        // A good file for the id wins over a broken one; a broken file in
+        // the first folder is the answer, not a replay's event.
+        let a = auto("20260928182045.10", T0, EventStatus::Final);
+        let replay = dir.join("replay");
+        write_auto_event(&replay, &auto_file_name(&a), &a).unwrap();
+        let err = find_auto_event(&[&dir, &replay], &a.id).expect_err("broken first");
+        assert!(matches!(err, AutoEventFileError::Parse { .. }), "{err:?}");
+        write_auto_event(&dir, "20260928T182100Z_20260928182045.10.xml", &a).unwrap();
+        let (back, _) = find_auto_event(&[&dir, &replay], &a.id).unwrap();
+        assert_eq!(exact(&back.event.picks), exact(&a.event.picks));
+        // Hidden files and folders named alike are skipped.
+        let b = auto("20260928183000.00", T0 + 900.0, EventStatus::Final);
+        write_auto_event(&dir, &format!(".{}", auto_file_name(&b)), &b).unwrap();
+        std::fs::create_dir_all(dir.join(auto_file_name(&b))).unwrap();
+        assert!(matches!(
+            find_auto_event(&[&dir], &b.id),
+            Err(AutoEventFileError::NotFound { .. })
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

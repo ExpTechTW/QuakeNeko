@@ -4,6 +4,7 @@ import type { EngineClient, EventView, ReviewRef } from "@/engine/client.ts"
 import { stationKey } from "@/engine/nslc.ts"
 import type { HistorySourceOption } from "@/engine/sources.ts"
 import { noticeHub } from "./hub.ts"
+import type { OpenAction } from "./workspace.ts"
 
 /**
  * The review hand-off (docs/UI_REDESIGN.md 3.2): any event reaches the
@@ -11,7 +12,8 @@ import { noticeHub } from "./hub.ts"
  * focuses an open review desk without unsaved changes and hands it the
  * reference, or opens one with it (src-tauri/src/review.rs). The desk then
  * loads the event's data scope through the History query
- * (src/shell/HistoryQueryBar.tsx).
+ * (src/shell/HistoryQueryBar.tsx), and the event's own picks and origin on
+ * it (`loadReview`).
  */
 
 /** The data scope starts this long before the origin time. */
@@ -55,9 +57,8 @@ function eventTime(
 /**
  * The reference of the event `view` shows, or null when it names none: a
  * saved event (its file), else an automatic one (its id), else a catalogue
- * earthquake (its id). A saved file comes first: the review desk can open
- * it, picks and all, while an automatic event lives in the live engine
- * only.
+ * earthquake (its id). A saved file comes first: it holds the edits made
+ * since, while an automatic event's file holds the automatic result.
  */
 export function reviewRefOf(
   view: Pick<EventView, "path" | "auto_id" | "reference" | "origin" | "picks">
@@ -116,6 +117,109 @@ export function scopeKeys(
     return []
   }
   return stations.map((code) => `${fdsn.id}|${code}`)
+}
+
+/**
+ * What loads `ref`'s own picks and origin on the review desk: an automatic
+ * event by id (a manual engine reads the file the live engine wrote,
+ * qn-engine `open_auto_event`), a saved event by file. Null for a
+ * catalogue earthquake: its data scope is all there is to load.
+ */
+export function reviewOpen(ref: ReviewRef): OpenAction | null {
+  switch (ref.kind) {
+    case "auto":
+      return { kind: "open_auto_event", id: ref.id }
+    case "saved":
+      return { kind: "open_event", path: ref.id }
+    case "catalog":
+      return null
+  }
+}
+
+/** The scope fetch a hand-off starts. */
+export interface ScopeFetch {
+  t0: number
+  t1: number
+  /** Starts it (`fetchHistory`); rejected when the shell refuses it. */
+  run: () => Promise<void>
+}
+
+/** The open each engine's last hand-off still waits to send: its cancel. */
+const waitingOpens = new WeakMap<EngineClient, () => void>()
+
+/**
+ * Loads a hand-off on the review desk: starts its scope `fetch`, then opens
+ * the event's own picks and origin (`reviewOpen`) through `open` once that
+ * fetch has settled. The open waits because a fetch that lands replaces the
+ * manual engine's workspace (qn-engine `on_history_fetch`): an event opened
+ * before would be cleared. Settled: the engine reported the scope's window
+ * `loading`, then `ready` or `error`, or `error` at once. A failed fetch
+ * still opens the event, without waveforms; so does a fetch the shell
+ * refuses, and no fetch at all opens it at once. The engine runs fetches in
+ * order and drops a superseded one unanswered, so another window loading
+ * before this one is an earlier fetch and is ignored, while one loading
+ * after it drops the open: that fetch replaces the workspace. So does the
+ * engine's next hand-off. Only the engine's notices move it on; it outlives
+ * the query bar that started it. Returns the fetch, so its caller reports
+ * a refusal.
+ */
+export function loadReview(
+  engine: EngineClient,
+  ref: ReviewRef,
+  open: (action: OpenAction) => void,
+  fetch: ScopeFetch | null
+): Promise<void> {
+  waitingOpens.get(engine)?.()
+  const action = reviewOpen(ref)
+  if (fetch === null) {
+    if (action !== null) {
+      open(action)
+    }
+    return Promise.resolve()
+  }
+  if (action === null) {
+    return fetch.run()
+  }
+  let settled = false
+  let loading = false
+  // What the hub replays to a new listener was sent before this fetch.
+  let replaying = true
+  const finish = (opens: boolean) => {
+    if (settled) {
+      return
+    }
+    settled = true
+    stop()
+    if (waitingOpens.get(engine) === cancel) {
+      waitingOpens.delete(engine)
+    }
+    if (opens) {
+      open(action)
+    }
+  }
+  const cancel = () => finish(false)
+  const stop = noticeHub(engine).listen((notice) => {
+    if (replaying || notice.type !== "history") {
+      return
+    }
+    const { state, t0, t1 } = notice.history
+    const scope = t0 === fetch.t0 && t1 === fetch.t1
+    if (state === "loading") {
+      if (scope) {
+        loading = true
+      } else if (loading) {
+        finish(false)
+      }
+    } else if (scope && (state === "error" || (state === "ready" && loading))) {
+      finish(true)
+    }
+  })
+  replaying = false
+  waitingOpens.set(engine, cancel)
+  return fetch.run().catch((error: unknown) => {
+    finish(true)
+    throw error
+  })
 }
 
 /** A reference from init params or a notice, checked; null when malformed. */

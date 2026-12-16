@@ -4,11 +4,13 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use qn_core::Epoch;
+use qn_pipeline::realtime::AutoEvent;
 
 use crate::event::{MessageView, file_safe_id};
 use crate::monitor::{
-    MonitorJob, MonitorSettings, ReplayPhase, VIEW_INTERVAL, collect_monitor_picks, live_count,
-    monitor_circles, monitor_instruments, new_replay, replay_requests, validate_replay,
+    MonitorJob, MonitorSettings, ReplayPhase, VIEW_INTERVAL, collect_monitor_picks,
+    find_auto_event, live_count, monitor_circles, monitor_instruments, new_replay, replay_requests,
+    validate_replay,
 };
 
 use super::Actor;
@@ -297,16 +299,31 @@ impl Actor {
     }
 
     /// Adds an automatic event to the workspace as the current event,
-    /// unsaved and clean, or selects it when it is already there.
+    /// unsaved and clean, or selects it when it is already there. The live
+    /// engine takes it from its monitor. A manual engine (offline: it runs
+    /// no monitor) reads the file the live engine wrote, so the review desk
+    /// starts from the automatic result; when that fails, only the message
+    /// changes.
     pub(super) fn open_auto_event(&mut self, id: &str) {
-        let Some(auto) = self.monitor.find(id).cloned() else {
-            self.session.set_message(
-                MessageView::new("event.open_failed")
-                    .arg("name", id)
-                    .arg("text", format!("no automatic event {id}")),
-            );
-            self.emit_event();
-            return;
+        let found = if self.cfg.offline {
+            self.stored_auto_event(id)
+        } else {
+            self.monitor
+                .find(id)
+                .cloned()
+                .ok_or_else(|| format!("no automatic event {id}"))
+        };
+        let auto = match found {
+            Ok(auto) => auto,
+            Err(text) => {
+                self.session.set_message(
+                    MessageView::new("event.open_failed")
+                        .arg("name", id)
+                        .arg("text", text),
+                );
+                self.emit_event();
+                return;
+            }
         };
         self.abandon_job();
         let mut event = auto.event;
@@ -316,5 +333,17 @@ impl Actor {
         self.session
             .set_message(MessageView::new("event.opened").arg("name", &auto.id));
         self.event_replaced();
+    }
+
+    /// The automatic event `id` from the files the live engine wrote: its
+    /// live folder (`auto`), then a replay's (`auto/replay`), where the
+    /// monitor wall may have shown it.
+    fn stored_auto_event(&self, id: &str) -> Result<AutoEvent, String> {
+        let (Some(live), Some(replay)) = (self.auto_dir(false), self.auto_dir(true)) else {
+            return Err("no events folder".into());
+        };
+        find_auto_event(&[&live, &replay], id)
+            .map(|(auto, _)| auto)
+            .map_err(|err| err.to_string())
     }
 }
