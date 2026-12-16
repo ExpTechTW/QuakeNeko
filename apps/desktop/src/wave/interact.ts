@@ -206,12 +206,14 @@ export interface TimeAxisTick {
  * but a frame can carry more labels than fit (one made for another width, or
  * still in flight after a span change), so labels that would land on the
  * previous one, or run past the plot's right edge, are hidden. Tick lines
- * stay.
+ * stay. `charPx` is one label character's width: `AXIS_CHAR_PX` at the
+ * compact 10 px, scaled with the density's `--ui-font-micro`.
  */
 export function timeAxisTicks(
   ticks: Tick[],
   edges: { left: number; span: number },
-  plotWidth: number
+  plotWidth: number,
+  charPx = AXIS_CHAR_PX
 ): TimeAxisTick[] {
   if (!(edges.span > 0)) {
     return []
@@ -223,7 +225,7 @@ export function timeAxisTicks(
     }
     const label = tick.label ?? ""
     const x = (at / 100) * plotWidth + AXIS_LABEL_INSET_PX
-    const fits = x + label.length * AXIS_CHAR_PX <= plotWidth
+    const fits = x + label.length * charPx <= plotWidth
     return [{ tick, at, label, x, fits }]
   })
   const keep =
@@ -233,7 +235,7 @@ export function timeAxisTicks(
             x: item.x,
             text: item.fits ? item.label : "",
           })),
-          AXIS_CHAR_PX,
+          charPx,
           AXIS_GAP_PX
         )
       : placed.map(() => false)

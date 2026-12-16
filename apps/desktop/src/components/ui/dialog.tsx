@@ -47,7 +47,7 @@ function Dialog({
         <DialogPrimitive.Popup
           data-slot="dialog"
           className={cn(
-            "fixed top-1/2 left-1/2 z-50 max-h-[calc(100vh-2rem)] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[3px] border bg-panel p-3 text-[12px] text-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)] outline-none",
+            "fixed top-1/2 left-1/2 z-50 max-h-[calc(100vh-2rem)] max-w-[calc(100vw-2rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[3px] border bg-panel p-3 text-ui text-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)] outline-none",
             SIZES[size],
             className
           )}
@@ -67,7 +67,7 @@ function DialogTitle({
 }: Omit<DialogPrimitive.Title.Props, "className"> & { className?: string }) {
   return (
     <DialogPrimitive.Title
-      className={cn("text-[12px] font-medium", className)}
+      className={cn("text-ui font-medium", className)}
       {...props}
     />
   )

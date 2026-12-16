@@ -99,7 +99,7 @@ export function LeftPanel() {
       <aside
         data-left-panel
         data-panel-collapsed="true"
-        className="flex w-7 shrink-0 flex-col items-center gap-0.5 border-r bg-panel py-1"
+        className="flex w-[calc(var(--control-h)+6px)] shrink-0 flex-col items-center gap-0.5 border-r bg-panel py-1"
       >
         <Button
           data-ui="control"
@@ -140,7 +140,10 @@ export function LeftPanel() {
       className="relative flex min-h-0 shrink-0 flex-col border-r bg-panel"
       style={{ width }}
     >
-      <div className="flex h-[30px] shrink-0 items-center gap-0.5 border-b px-1">
+      <div
+        data-tab-bar
+        className="flex h-(--toolbar-h) shrink-0 items-center gap-0.5 border-b px-1"
+      >
         <TabsList className="flex items-center gap-0.5">
           {TABS.map(({ id, label }) => (
             <TabsTab

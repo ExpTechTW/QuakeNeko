@@ -72,7 +72,7 @@ function LiveRightColumn() {
         data-event-panel
         data-live-events
         data-panel-collapsed="true"
-        className="flex w-7 shrink-0 flex-col items-center gap-0.5 border-l bg-panel py-1"
+        className="flex w-[calc(var(--control-h)+6px)] shrink-0 flex-col items-center gap-0.5 border-l bg-panel py-1"
       >
         <Button
           data-ui="control"
@@ -129,13 +129,24 @@ function LiveRightColumn() {
       />
 
       {/* 事件 and its filter: 自動 n │ 目錄 n │ 已存 n */}
-      <div className="flex h-[30px] shrink-0 items-center gap-1.5 border-b pr-1 pl-2">
-        <h2
+      <div
+        data-tab-bar
+        className="flex h-(--toolbar-h) shrink-0 items-center gap-1.5 border-b pr-1 pl-2"
+      >
+        {/* The title shows whole or not at all: short of room (a larger
+            density, a long locale) it wraps onto a line the box clips, so
+            the group filter never leaves it a lone letter. The heading
+            stays for screen readers. */}
+        <div
           data-ui="label"
-          className="min-w-0 truncate text-[12px] font-medium text-foreground"
+          className="flex h-[1.5em] min-w-0 flex-wrap content-start overflow-hidden text-ui"
         >
-          {t("eventpanel.title")}
-        </h2>
+          {/* A full-height first line for the title to wrap off. */}
+          <span className="h-full w-0" />
+          <h2 className="shrink-0 leading-[1.5em] font-medium text-foreground">
+            {t("eventpanel.title")}
+          </h2>
+        </div>
         <EventGroupFilter group={group} onChange={setGroup} />
         <div className="min-w-0 flex-1" />
         <Button
@@ -188,7 +199,7 @@ function ManualRightColumn() {
         data-right-column
         data-event-panel
         data-panel-collapsed="true"
-        className="flex w-7 shrink-0 flex-col items-center gap-0.5 border-l bg-panel py-1"
+        className="flex w-[calc(var(--control-h)+6px)] shrink-0 flex-col items-center gap-0.5 border-l bg-panel py-1"
       >
         <Button
           data-ui="control"

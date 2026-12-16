@@ -186,7 +186,7 @@ export const WaveToolbar = memo(function WaveToolbar() {
       role="toolbar"
       aria-label={t("wave.toolbar")}
       data-wave-toolbar
-      className="flex h-[30px] shrink-0 items-center border-b bg-panel pr-2 pl-2.5"
+      className="flex h-(--toolbar-h) shrink-0 items-center border-b bg-panel pr-2 pl-2.5"
     >
       <div
         ref={fit.lineRef}

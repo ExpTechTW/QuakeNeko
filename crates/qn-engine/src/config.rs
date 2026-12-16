@@ -1451,6 +1451,20 @@ pub enum PickDisplay {
     All,
 }
 
+/// `display.density`: how much the interface fits on a screen
+/// (docs/UI_REDESIGN.md section 5). The page sets it as `data-density` on
+/// the root of every window; CSS variables give the type scale, control,
+/// toolbar and list row heights, the wave label column and the wave row
+/// minimum. Compact by default: the sizes of builds before the option.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Density {
+    #[default]
+    Compact,
+    Standard,
+    Spacious,
+}
+
 /// The spectrogram colormaps (`SPECTRO_PALETTES` in `fe/wave/spectro.ts`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1523,6 +1537,7 @@ fn spectro_window_rule(path: &str, v: f64) -> Option<Problem> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplaySettings {
+    pub density: Density,
     pub pick_display: PickDisplay,
     /// `None` fits the rows to the view.
     pub row_height_px: Option<u32>,
@@ -1535,6 +1550,7 @@ pub struct DisplaySettings {
 impl Default for DisplaySettings {
     fn default() -> Self {
         DisplaySettings {
+            density: Density::default(),
             pick_display: PickDisplay::default(),
             row_height_px: None,
             startup_span_s: 600.0,
@@ -1553,6 +1569,7 @@ impl JsonDocument for DisplaySettings {
 impl ConfigSection for DisplaySettings {
     fn backup_summary(&self) -> SectionSummary {
         SectionSummary::Display {
+            density: self.density,
             pick_display: self.pick_display,
             palette: self.spectro_palette,
             spectro_window_s: self.spectro_window_s,

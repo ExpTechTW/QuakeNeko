@@ -45,6 +45,7 @@ export interface LocatePrefs {
 
 /** `display` in the page's camelCase. */
 export interface DisplayPrefs {
+  density: DisplaySettings["density"]
   pickDisplay: PickDisplay
   /** `null` fits the rows to the view. */
   rowHeightPx: number | null
@@ -140,6 +141,7 @@ const FIELDS = {
     ["stationTerms", "station_terms"],
   ],
   display: [
+    ["density", "density"],
     ["pickDisplay", "pick_display"],
     ["rowHeightPx", "row_height_px"],
     ["startupSpanS", "startup_span_s"],

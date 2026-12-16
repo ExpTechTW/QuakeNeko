@@ -338,8 +338,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
     (nslc: string) => actions.toggleRows([nslc]),
     [actions]
   )
-  const addLabel = t("sources.add_channel")
-  const removeLabel = t("sources.remove_channel")
+  const chipLabel = t("sources.show_channel")
   // `正常：正常（就緒）`, `注意：缺少響應`: the level and the wave rows' state.
   const healthTip = (item: StationHealth | undefined) =>
     item
@@ -439,14 +438,14 @@ export const ChannelsTab = memo(function ChannelsTab() {
             data-browse-server-stations
             size="xs"
             variant="outline"
-            className="h-6 w-full justify-between gap-1.5 px-2 text-[11px]"
+            className="h-(--list-row) w-full justify-between gap-1.5 px-2 text-ui-sm"
             onClick={() => setBrowserOpen(true)}
           >
             <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
               <GlobeIcon className="size-3 shrink-0 text-accent" />
               <span className="truncate">{t("sources.browse_global")}</span>
             </span>
-            <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+            <span className="shrink-0 font-mono text-micro text-muted-foreground">
               {fill(t("channels.station_count"), {
                 n: String(availableStationCount),
               })}
@@ -490,7 +489,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
             <>
               {byDistance !== null && !useSourceTree ? (
                 <div data-station-sort="distance">
-                  <p className="flex h-6 items-center px-1.5 text-[10px] font-medium text-muted-foreground">
+                  <p className="flex h-(--list-row) items-center px-1.5 text-micro font-medium text-muted-foreground">
                     {t("review.shell.by_distance")}
                   </p>
                   {byDistance.map(({ station, km }) => {
@@ -508,8 +507,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                         onToggle={toggleStation}
                         onAddVertical={addVertical}
                         onChip={toggleChip}
-                        addLabel={addLabel}
-                        removeLabel={removeLabel}
+                        chipLabel={chipLabel}
                       />
                     )
                   })}
@@ -530,8 +528,9 @@ export const ChannelsTab = memo(function ChannelsTab() {
                     <div key={srcGroup.id} data-source-group={srcGroup.id}>
                       <button
                         type="button"
+                        tabIndex={0}
                         data-ui="control"
-                        className="flex h-6 w-full items-center gap-1.5 border-b border-border/50 bg-panel/70 px-1.5 text-left hover:bg-raised"
+                        className="flex h-(--list-row) w-full items-center gap-1.5 border-b border-border/50 bg-panel/70 px-1.5 text-left hover:bg-raised"
                         onClick={() => toggleSource(srcGroup.id)}
                       >
                         {srcOpen ? (
@@ -548,7 +547,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                         <span className="min-w-0 flex-1 truncate font-medium text-foreground">
                           {srcGroup.name}
                         </span>
-                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                        <span className="shrink-0 font-mono text-micro text-muted-foreground">
                           {fill(t("channels.station_count"), {
                             n: String(srcGroup.stations.length),
                           })}
@@ -562,8 +561,9 @@ export const ChannelsTab = memo(function ChannelsTab() {
                               <div key={netKey} data-network={group.net}>
                                 <button
                                   type="button"
+                                  tabIndex={0}
                                   data-ui="control"
-                                  className="flex h-6 w-full items-center gap-1 pr-1.5 pl-3 text-left hover:bg-raised"
+                                  className="flex h-(--list-row) w-full items-center gap-1 pr-1.5 pl-3 text-left hover:bg-raised"
                                   onClick={() => toggleNet(netKey)}
                                 >
                                   {netOpen ? (
@@ -605,8 +605,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                                           onToggle={toggleStation}
                                           onAddVertical={addVertical}
                                           onChip={toggleChip}
-                                          addLabel={addLabel}
-                                          removeLabel={removeLabel}
+                                          chipLabel={chipLabel}
                                         />
                                       )
                                     })
@@ -625,8 +624,9 @@ export const ChannelsTab = memo(function ChannelsTab() {
                     <div key={group.net} data-network={group.net}>
                       <button
                         type="button"
+                        tabIndex={0}
                         data-ui="control"
-                        className="flex h-6 w-full items-center gap-1 px-1.5 text-left hover:bg-raised"
+                        className="flex h-(--list-row) w-full items-center gap-1 px-1.5 text-left hover:bg-raised"
                         onClick={() => toggleNet(group.net)}
                       >
                         {netOpen ? (
@@ -658,8 +658,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                                 onToggle={toggleStation}
                                 onAddVertical={addVertical}
                                 onChip={toggleChip}
-                                addLabel={addLabel}
-                                removeLabel={removeLabel}
+                                chipLabel={chipLabel}
                               />
                             )
                           })
@@ -677,7 +676,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                       "mt-1.5 border-t border-border/70 pt-1.5"
                   )}
                 >
-                  <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
+                  <div className="flex items-center justify-between px-2 py-1 text-micro font-medium tracking-wide text-muted-foreground uppercase">
                     <span>{t("sources.server_matches")}</span>
                     <span className="font-mono">{serverStreams.length}</span>
                   </div>
@@ -695,7 +694,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                         className="px-2 py-1 hover:bg-raised/40"
                       >
                         <div className="flex items-center justify-between gap-1">
-                          <span className="truncate font-mono text-[11px] font-medium text-foreground">
+                          <span className="truncate font-mono text-ui-sm font-medium text-foreground">
                             {group.net}.{group.sta}
                           </span>
                           <Button
@@ -704,7 +703,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                             data-subscribe-station={group.key}
                             size="xs"
                             variant="ghost"
-                            className="h-5 gap-0.5 px-1.5 text-[10px] text-accent hover:text-accent"
+                            className="h-[calc(var(--control-h)-2px)] gap-0.5 px-1.5 text-micro text-accent hover:text-accent"
                             onClick={() =>
                               subscribeAndShow(allNslcs, showTargets)
                             }
@@ -718,10 +717,11 @@ export const ChannelsTab = memo(function ChannelsTab() {
                             <button
                               key={item.nslc}
                               type="button"
+                              tabIndex={0}
                               data-ui="control"
                               data-subscribe-channel={item.nslc}
                               title={item.nslc}
-                              className="inline-flex h-[18px] items-center justify-center rounded-[2px] border border-border px-1 font-mono text-[10px] leading-none text-muted-foreground transition-colors hover:border-accent hover:bg-accent/15 hover:text-foreground"
+                              className="inline-flex h-[calc(var(--list-row)-6px)] items-center justify-center rounded-[2px] border border-border px-1 font-mono text-micro leading-none text-muted-foreground transition-colors hover:border-accent hover:bg-accent/15 hover:text-foreground"
                               onClick={() =>
                                 subscribeAndShow([item.nslc], [item.nslc])
                               }
@@ -776,8 +776,8 @@ interface StationNodeProps {
   onToggle: (treeKey: string, sid: string) => void
   onAddVertical: (station: Station) => void
   onChip: (nslc: string) => void
-  addLabel: string
-  removeLabel: string
+  /** A component chip's name, before its NSLC; `aria-pressed` says if it is a row. */
+  chipLabel: string
 }
 
 /**
@@ -814,8 +814,7 @@ function sameStationNode(a: StationNodeProps, b: StationNodeProps): boolean {
     a.onToggle === b.onToggle &&
     a.onAddVertical === b.onAddVertical &&
     a.onChip === b.onChip &&
-    a.addLabel === b.addLabel &&
-    a.removeLabel === b.removeLabel &&
+    a.chipLabel === b.chipLabel &&
     sameStation(a.station, b.station)
   )
 }
@@ -832,8 +831,7 @@ const StationNode = memo(function StationNode({
   onToggle,
   onAddVertical,
   onChip,
-  addLabel,
-  removeLabel,
+  chipLabel,
 }: StationNodeProps) {
   const id = stationId(station)
   const instruments = useMemo(() => instrumentsOf(station), [station])
@@ -844,7 +842,7 @@ const StationNode = memo(function StationNode({
       <div
         data-station-row
         className={cn(
-          "flex h-6 min-w-0 cursor-default items-center gap-1 pr-2 select-none hover:bg-raised",
+          "flex h-(--list-row) min-w-0 cursor-default items-center gap-1 pr-2 select-none hover:bg-raised",
           nested ? "pl-6" : "pl-4"
         )}
         onClick={() => onToggle(treeKey, id)}
@@ -866,7 +864,7 @@ const StationNode = memo(function StationNode({
         {distanceKm !== null ? (
           <span
             data-station-distance={Math.round(distanceKm)}
-            className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums"
+            className="shrink-0 font-mono text-ui-sm text-muted-foreground tabular-nums"
           >
             {distanceText(distanceKm)}
           </span>
@@ -884,7 +882,7 @@ const StationNode = memo(function StationNode({
               key={`${instrument.loc}.${instrument.band}`}
               data-instrument={`${id}.${instrument.loc}.${instrument.band}`}
               className={cn(
-                "flex h-6 min-w-0 items-center gap-1.5 pr-2",
+                "flex h-(--list-row) min-w-0 items-center gap-1.5 pr-2",
                 nested ? "pl-11" : "pl-9"
               )}
             >
@@ -898,13 +896,14 @@ const StationNode = memo(function StationNode({
                     <button
                       key={item.nslc}
                       type="button"
+                      tabIndex={0}
                       data-ui="control"
                       data-channel={item.nslc}
                       title={item.nslc}
                       aria-pressed={on}
-                      aria-label={`${on ? removeLabel : addLabel} ${item.nslc}`}
+                      aria-label={`${chipLabel} ${item.nslc}`}
                       className={cn(
-                        "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[2px] px-1 font-mono text-[11px] leading-none transition-colors duration-[120ms]",
+                        "inline-flex h-[calc(var(--list-row)-6px)] min-w-[calc(var(--list-row)-6px)] items-center justify-center rounded-[2px] px-1 font-mono text-ui-sm leading-none transition-colors duration-[120ms]",
                         on
                           ? "bg-accent text-accent-foreground"
                           : "border border-border text-muted-foreground hover:bg-raised hover:text-foreground"

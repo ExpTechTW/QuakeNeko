@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{
-    DisplayTimeZone, Locale, MapBase, PickDisplay, PickerMode, SpectroPalette, Theme,
+    Density, DisplayTimeZone, Locale, MapBase, PickDisplay, PickerMode, SpectroPalette, Theme,
     backup_codecs, redacted_source_ids,
 };
 use crate::responses::{RESPONSES_SECTION, ResponseOrigin};
@@ -218,6 +218,7 @@ pub enum SectionSummary {
     },
     /// `display`.
     Display {
+        density: Density,
         pick_display: PickDisplay,
         palette: SpectroPalette,
         spectro_window_s: f64,
@@ -960,6 +961,7 @@ mod tests {
             (
                 "display",
                 SectionSummary::Display {
+                    density: Density::Compact,
                     pick_display: PickDisplay::All,
                     palette: SpectroPalette::Inferno,
                     spectro_window_s: crate::spectro::DEFAULT_SPECTRO_WINDOW_S,
@@ -1072,6 +1074,7 @@ mod tests {
                 station_terms: false,
             },
             SectionSummary::Display {
+                density: Density::Spacious,
                 pick_display: PickDisplay::Current,
                 palette: SpectroPalette::Grayscale,
                 spectro_window_s: 2.5,
@@ -1130,6 +1133,22 @@ mod tests {
             })
             .expect("json"),
             json!({"kind": "general", "locale": "zh-TW", "timezone": "taipei", "theme": "dark"})
+        );
+        assert_eq!(
+            serde_json::to_value(SectionSummary::Display {
+                density: Density::Standard,
+                pick_display: PickDisplay::All,
+                palette: SpectroPalette::Inferno,
+                spectro_window_s: 5.0,
+            })
+            .expect("json"),
+            json!({
+                "kind": "display",
+                "density": "standard",
+                "pick_display": "all",
+                "palette": "inferno",
+                "spectro_window_s": 5.0
+            })
         );
         assert_eq!(
             serde_json::to_value(SectionSummary::Sources {

@@ -16,6 +16,7 @@ import type { Row } from "@/engine/frame.ts"
 import { clockMs, signed } from "@/event/format.ts"
 import { formatPickMethod } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
+import { useRootPx } from "@/lib/density.ts"
 import { visibleInterval } from "@/lib/visibility.ts"
 import { useSection } from "@/state/config.ts"
 import { useChannelPrefs, usePrefsActions } from "@/state/prefs.ts"
@@ -42,6 +43,7 @@ import type { RowLayout as CanvasLayout } from "./draw.ts"
 import { livePixel } from "./geometry.ts"
 import { readRow } from "./heads.ts"
 import {
+  AXIS_CHAR_PX,
   BOX_MIN_PX,
   boxZoomRange,
   captionFits,
@@ -74,6 +76,7 @@ import {
   rowAtY,
   rowCoverageFlags,
   rowLayout,
+  ROW_MIN_PX,
   stationHasResponse,
   stoppedForS,
   visibleRange,
@@ -99,7 +102,6 @@ type ContextMenuEvent = Parameters<
 
 /** Window changes from one wheel burst closer together than this are one history entry. */
 const GESTURE_MS = 400
-const LABEL_PX = 112
 const NO_MARKS: WaveMark[] = []
 const NO_AUTO_PICKS: MonitorPickItem[] = []
 
@@ -352,8 +354,15 @@ export function WaveStage({
     }, 100)
   }, [frame, timeWindow, arrivedAt, plotDevicePx])
 
+  // The density's row minimum (`--row-min`) and time-axis text size
+  // (`--ui-font-micro`): the rows lay out again when the density changes.
+  const rowMinPx = useRootPx("--row-min", ROW_MIN_PX)
+  const axisCharPx = (AXIS_CHAR_PX * useRootPx("--ui-font-micro", 10)) / 10
   const count = frame?.rows.length ?? 0
-  const layout = rowLayout(count, viewportPx, { fixedPx: rowHeightPx })
+  const layout = rowLayout(count, viewportPx, {
+    minPx: rowMinPx,
+    fixedPx: rowHeightPx,
+  })
   const layoutRef = useRef<CanvasLayout | null>(null)
   layoutRef.current = { rowPx: layout.rowPx, scrollPx: scrollTop }
   const range = visibleRange(scrollTop, viewportPx, layout.rowPx, count)
@@ -1228,8 +1237,7 @@ export function WaveStage({
             <div className="flex" style={{ height: contentPx }}>
               <div
                 data-row-column
-                className="relative shrink-0 border-r"
-                style={{ width: LABEL_PX }}
+                className="relative w-(--label-col) shrink-0 border-r"
               >
                 {frame?.rows.map((row, index) => {
                   const timeRow =
@@ -1335,7 +1343,8 @@ export function WaveStage({
                     />
                   )
                 })}
-                {rowDrag?.active && rowDrag.targetIndex !== rowDrag.fromIndex ? (
+                {rowDrag?.active &&
+                rowDrag.targetIndex !== rowDrag.fromIndex ? (
                   <div
                     data-row-drop-line
                     aria-hidden="true"
@@ -1397,7 +1406,8 @@ export function WaveStage({
                     onWidth={onWidth}
                   />
                 </div>
-                {rowDrag?.active && rowDrag.targetIndex !== rowDrag.fromIndex ? (
+                {rowDrag?.active &&
+                rowDrag.targetIndex !== rowDrag.fromIndex ? (
                   <div
                     aria-hidden="true"
                     className="pointer-events-none absolute inset-x-0 z-30 h-[2px] bg-accent/80 shadow-[0_0_6px_var(--accent)]"
@@ -1620,34 +1630,35 @@ export function WaveStage({
         </ContextMenu.Portal>
       </ContextMenu.Root>
       <div className="flex h-5 shrink-0 border-t">
-        <div className="shrink-0 border-r" style={{ width: LABEL_PX }} />
+        <div className="w-(--label-col) shrink-0 border-r" />
         <div
           className="pointer-events-none relative h-full"
           style={{ width: plotWidth }}
         >
-          {(frame ? timeAxisTicks(frame.ticks, edges, plotWidth) : []).map(
-            (tick) => (
-              <div
-                key={`${tick.t}-${tick.major ? "m" : "n"}`}
-                className={
-                  tick.major
-                    ? "absolute top-0 h-full border-l border-foreground/30"
-                    : "absolute top-0 h-full border-l border-foreground/10"
-                }
-                style={{ left: `${tick.at}%` }}
-              >
-                {tick.showLabel ? (
-                  <span
-                    data-ui="label"
-                    data-tick
-                    className="absolute top-0 left-1 font-mono text-micro leading-5 whitespace-nowrap text-muted-foreground"
-                  >
-                    {tick.label}
-                  </span>
-                ) : null}
-              </div>
-            )
-          )}
+          {(frame
+            ? timeAxisTicks(frame.ticks, edges, plotWidth, axisCharPx)
+            : []
+          ).map((tick) => (
+            <div
+              key={`${tick.t}-${tick.major ? "m" : "n"}`}
+              className={
+                tick.major
+                  ? "absolute top-0 h-full border-l border-foreground/30"
+                  : "absolute top-0 h-full border-l border-foreground/10"
+              }
+              style={{ left: `${tick.at}%` }}
+            >
+              {tick.showLabel ? (
+                <span
+                  data-ui="label"
+                  data-tick
+                  className="absolute top-0 left-1 font-mono text-micro leading-5 whitespace-nowrap text-muted-foreground"
+                >
+                  {tick.label}
+                </span>
+              ) : null}
+            </div>
+          ))}
         </div>
       </div>
     </div>

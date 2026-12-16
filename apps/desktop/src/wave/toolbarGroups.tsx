@@ -21,6 +21,7 @@ import {
   suggestedAction,
 } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
+import { rootPx } from "@/lib/density.ts"
 import {
   ChannelPresetMenu,
   useChannelPresetSummary,
@@ -113,7 +114,12 @@ function SubmenuValue({
   return (
     <span className="flex min-w-0 items-center gap-1">
       {children === undefined ? null : (
-        <span className={cn("max-w-40 min-w-0 truncate text-dim", className)}>
+        <span
+          className={cn(
+            "max-w-40 min-w-0 truncate text-muted-foreground",
+            className
+          )}
+        >
           {children}
         </span>
       )}
@@ -127,7 +133,9 @@ function KeyHint({ binding }: { binding: BindingId }) {
   const keybindings = useKeybindings()
   const label = formatBinding(binding, isMac(), keybindings)
   return label === "" ? null : (
-    <span className="ml-auto pl-4 font-mono text-dim">{label}</span>
+    <span className="ml-auto pl-4 font-mono text-muted-foreground">
+      {label}
+    </span>
   )
 }
 
@@ -200,7 +208,7 @@ export function LiveControl({ menu = false }: { menu?: boolean }) {
           data-ui="label"
           data-live
           title={t("wave.live_tip")}
-          className="flex h-[22px] shrink-0 items-center gap-1.5 px-1.5 whitespace-nowrap text-foreground"
+          className="flex h-(--control-h) shrink-0 items-center gap-1.5 px-1.5 whitespace-nowrap text-foreground"
         >
           <span aria-hidden className="size-1.5 rounded-full bg-live" />
           {t("waves.live")}
@@ -352,7 +360,9 @@ export function ViewControl({ menu = false }: { menu?: boolean }) {
               <span className={CHECK}>
                 <Menu.RadioItemIndicator>✓</Menu.RadioItemIndicator>
               </span>
-              <span className="w-3 font-mono text-dim">{item.letter}</span>
+              <span className="w-3 font-mono text-muted-foreground">
+                {item.letter}
+              </span>
               {t(item.label)}
               <KeyHint binding={VIEW_BINDINGS[item.kind]} />
             </Menu.RadioItem>
@@ -411,7 +421,7 @@ export function ViewControl({ menu = false }: { menu?: boolean }) {
               variant="ghost"
               data-ui="control"
               data-view-kind={item.kind}
-              className="h-5 w-6 px-0 font-mono"
+              className="h-[calc(var(--control-h)-2px)] w-[calc(var(--control-h)+2px)] px-0 font-mono"
               aria-label={t(item.label)}
               title={viewReason ? undefined : withKey(t(item.label), item.key)}
               onClick={() => apply(item.kind)}
@@ -432,7 +442,7 @@ export function ViewControl({ menu = false }: { menu?: boolean }) {
               size="xs"
               variant="ghost"
               className={cn(
-                "h-5 px-1.5 text-[11px]",
+                "h-[calc(var(--control-h)-2px)] px-1.5 text-ui-sm",
                 hasPartialSelection ? "text-accent" : "text-muted-foreground"
               )}
               title={scopeTip}
@@ -506,7 +516,7 @@ export function SpectroControl({
       <span
         className={cn(
           "flex items-center gap-1 font-mono",
-          summary.customised ? "text-accent" : "text-dim"
+          summary.customised ? "text-accent" : "text-muted-foreground"
         )}
       >
         {summary.label}
@@ -516,7 +526,7 @@ export function SpectroControl({
             title={fill(t("wave.spectro_db_custom_count"), {
               n: String(summary.soloCount),
             })}
-            className="inline-flex items-center gap-1 text-[10px] leading-none text-accent tabular-nums"
+            className="inline-flex items-center gap-1 text-micro leading-none text-accent tabular-nums"
           >
             <span className="size-1.5 rounded-full bg-accent" />
             {summary.soloCount}
@@ -639,7 +649,7 @@ export function AutoLocating() {
     <span
       data-ui="label"
       data-auto-locating
-      className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[3px] border border-accent/40 bg-accent/10 px-1.5 text-[11px] text-accent"
+      className="inline-flex h-(--control-h) shrink-0 items-center gap-1 rounded-[3px] border border-accent/40 bg-accent/10 px-1.5 text-ui-sm text-accent"
     >
       <Spinner className="size-3 shrink-0" />
       <span>{t("event.auto_locating")}</span>
@@ -726,7 +736,7 @@ export function PickTools({ menu = false }: { menu?: boolean }) {
             {auto.reason ? (
               <span
                 data-reason
-                className="pl-5 text-[11px] whitespace-normal text-muted-foreground"
+                className="pl-5 text-ui-sm whitespace-normal text-muted-foreground"
               >
                 {auto.reason}
               </span>
@@ -776,7 +786,7 @@ export function PickTools({ menu = false }: { menu?: boolean }) {
             variant={auto.primary ? "default" : "outline"}
             disabled={auto.disabled}
             title={autoTitle}
-            className="ml-0.5 gap-1 px-2 text-[11px] font-medium"
+            className="ml-0.5 gap-1 px-2 text-ui-sm font-medium"
             onClick={auto.run}
           >
             {autoIcon}
@@ -922,7 +932,7 @@ export function SortControl({ menu = false }: { menu?: boolean }) {
       >
         {t("wave.sort_distance")}
         {hasEpicentre ? null : (
-          <span data-reason className="text-[11px] text-muted-foreground">
+          <span data-reason className="text-ui-sm text-muted-foreground">
             {t("wave.sort_need_origin")}
           </span>
         )}
@@ -994,7 +1004,9 @@ function useRowHeight() {
         : null
     const viewH = stageEl?.clientHeight ?? 0
     if (viewH > 0 && rowCount > 0) {
-      return clampRowHeightPx(Math.max(ROW_MIN_PX, viewH / rowCount))
+      // Fitted rows are never shorter than the density's `--row-min`.
+      const rowMin = rootPx("--row-min", ROW_MIN_PX)
+      return clampRowHeightPx(Math.max(rowMin, viewH / rowCount))
     }
     return 96
   }
@@ -1111,17 +1123,18 @@ export function RowHeightControl({ menu = false }: { menu?: boolean }) {
   return (
     <div
       data-row-height-control
-      className="inline-flex h-[22px] shrink-0 items-center rounded-[3px] border border-border/70 bg-background/40"
+      className="inline-flex h-(--control-h) shrink-0 items-center rounded-[3px] border border-border/70 bg-background/40"
     >
       <button
         type="button"
+        tabIndex={0}
         data-ui="control"
         data-row-height-dec
         disabled={atMin}
         title={t("wave.row_height_decrease")}
         aria-label={t("wave.row_height_decrease")}
         onClick={() => nudge(-ROW_STEP_PX)}
-        className="inline-flex h-full w-5 items-center justify-center text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:opacity-35"
+        className="inline-flex h-full w-[calc(var(--control-h)-2px)] items-center justify-center text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:opacity-35"
       >
         <MinusIcon className="size-3" />
       </button>
@@ -1131,7 +1144,7 @@ export function RowHeightControl({ menu = false }: { menu?: boolean }) {
           data-row-height-trigger
           title={t("wave.row_height_tip")}
           className={cn(
-            "inline-flex h-full items-center gap-1 border-x border-border/70 px-1.5 font-mono text-[11px] transition-colors hover:bg-raised",
+            "inline-flex h-full items-center gap-1 border-x border-border/70 px-1.5 font-mono text-ui-sm transition-colors hover:bg-raised",
             rowHeightPx !== null
               ? "text-accent"
               : "text-muted-foreground hover:text-foreground"
@@ -1151,17 +1164,18 @@ export function RowHeightControl({ menu = false }: { menu?: boolean }) {
               className={cn(POPUP, "w-60 p-2.5")}
             >
               <div className="flex items-center justify-between gap-2 pb-2">
-                <span className="text-[11px] font-medium text-foreground">
+                <span className="text-ui-sm font-medium text-foreground">
                   {t("wave.row_height")}
                 </span>
                 <button
                   type="button"
+                  tabIndex={0}
                   data-ui="control"
                   data-row-height-auto
                   title={t("wave.row_height_auto_tip")}
                   onClick={() => set(null)}
                   className={cn(
-                    "rounded-[2px] border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                    "rounded-[2px] border px-1.5 py-0.5 text-micro font-medium transition-colors",
                     rowHeightPx === null
                       ? "border-accent bg-accent/15 text-accent"
                       : "border-border text-muted-foreground hover:bg-raised hover:text-foreground"
@@ -1184,7 +1198,7 @@ export function RowHeightControl({ menu = false }: { menu?: boolean }) {
                   }
                   className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
                 />
-                <span className="w-11 shrink-0 text-right font-mono text-[11px] text-foreground">
+                <span className="w-11 shrink-0 text-right font-mono text-ui-sm text-foreground">
                   {value}
                 </span>
               </div>
@@ -1196,11 +1210,12 @@ export function RowHeightControl({ menu = false }: { menu?: boolean }) {
                     <button
                       key={px}
                       type="button"
+                      tabIndex={0}
                       data-ui="control"
                       data-row-height-preset={px}
                       onClick={() => set(px)}
                       className={cn(
-                        "rounded-[2px] border px-1.5 py-0.5 font-mono text-[10px] transition-colors",
+                        "rounded-[2px] border px-1.5 py-0.5 font-mono text-micro transition-colors",
                         active
                           ? "border-accent bg-accent/15 text-accent"
                           : "border-border/80 text-muted-foreground hover:bg-raised hover:text-foreground"
@@ -1217,13 +1232,14 @@ export function RowHeightControl({ menu = false }: { menu?: boolean }) {
       </Popover.Root>
       <button
         type="button"
+        tabIndex={0}
         data-ui="control"
         data-row-height-inc
         disabled={atMax}
         title={t("wave.row_height_increase")}
         aria-label={t("wave.row_height_increase")}
         onClick={() => nudge(ROW_STEP_PX)}
-        className="inline-flex h-full w-5 items-center justify-center text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:opacity-35"
+        className="inline-flex h-full w-[calc(var(--control-h)-2px)] items-center justify-center text-muted-foreground transition-colors hover:bg-raised hover:text-foreground disabled:opacity-35"
       >
         <PlusIcon className="size-3" />
       </button>
@@ -1258,7 +1274,7 @@ export function ChannelsControl({
       onClick={() => onOpen?.()}
     >
       {t("wave.toolbar.channels")}
-      <span className="text-dim">{summary.label}</span>
+      <span className="text-muted-foreground">{summary.label}</span>
     </Menu.Item>
   )
 }
@@ -1277,7 +1293,7 @@ export function Legend({ menu = false }: { menu?: boolean }) {
       data-wave-legend
       title={t("wave.legend_tip")}
       className={cn(
-        "flex shrink-0 items-center gap-2 font-mono text-[10px] leading-none text-muted-foreground",
+        "flex shrink-0 items-center gap-2 font-mono text-micro leading-none text-muted-foreground",
         menu
           ? "px-2 py-1.5"
           : "rounded-[3px] border border-border/60 bg-raised/50 px-1.5 py-0.5"

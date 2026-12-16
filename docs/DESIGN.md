@@ -224,8 +224,35 @@ figures. The components also use 11, 10 and 9 px literals (`text-[11px]` and so 
 top bar 36 px, side tab bars and the wave toolbar 30 px, status bar 22 px, every button 22 px
 (`src/components/ui/button.tsx`), list rows 24 px, left panel 320 px (240–680), right column
 340 px (280–720), folded rail 28 px, wave label column 112 px, wave rows at least 48 px.
-Motion 120 ms. The density modes that replace these fixed sizes are in `docs/UI_REDESIGN.md`
-section 5.
+Motion 120 ms. These are the compact sizes; the other densities are below.
+
+### Density
+
+`display.density` (`compact`, the default, `standard` or `spacious`; `docs/SETTINGS_FORMAT.md`
+4.8) is set in Settings → 顯示與波形 → 密度. `ThemeProvider`
+(`src/components/theme-provider.tsx`) writes it to the root element as `data-density`, beside
+the theme, in every window (main, review desks, helicorder, analysis, log). `src/index.css`
+gives each density its variables; `:root` holds the compact ones.
+
+| variable | compact | standard | spacious | read by |
+|---|---|---|---|---|
+| `--ui-font-lg`, `--ui-font`, `--ui-font-sm`, `--ui-font-micro` | 13, 12, 11, 10 | 14, 13, 12, 11 | 16, 15, 13, 12 | `text-ui-lg`, `text-ui`, `text-ui-sm`, `text-micro`; the body; canvas text |
+| `--control-h` | 22 | 26 | 32 | buttons, inputs, segmented items (`src/components/ui`); folded rails are 6 px wider |
+| `--toolbar-h` | 30 | 32 | 38 | the wave toolbar, the side panels' tab bars |
+| `--list-row` | 24 | 26 | 32 | 事件 and 頻道 list rows |
+| `--label-col` | 112 | 136 | 168 | the wave label column |
+| `--row-min` | 48 | 64 | 80 | the shortest wave row when rows share the pane |
+
+Classes read the variables (`h-(--control-h)`, `w-(--label-col)`). Code that needs a number reads
+it with `useRootPx` (`src/lib/density.ts`), which reads it again when `data-density` changes:
+the wave stage lays out again, the time axis spaces its labels for the new text size, and the
+wave toolbar measures its groups again before it decides what goes under ⋯. A fixed row height
+(`row_height_px`, 48–360 px) is the user's and does not follow the density, nor do the heights
+of the top bar (36 px) and the status bar (22 px).
+
+A wave label's second line shows the channel's reason first whenever it is not ready, whole at
+every density; the sample rate and the rest follow if they fit, and the line's tooltip has all
+of it.
 
 ### Phase colours
 

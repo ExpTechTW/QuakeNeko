@@ -95,6 +95,7 @@
     "display": {
       "schema": 1,
       "data": {
+        "density": "compact",
         "pick_display": "all",
         "row_height_px": null,
         "spectro_db": {

@@ -27,6 +27,12 @@ got the side column widths, `left_width_px` and `right_width_px`, inserted by
 hand in key order: 320 and 340 (the defaults) in `defaults-v1.json`, 400 and
 420 in `settings-v1-all.json.gz`. Nothing else changed.
 
+On 2026-12-16 (UI redesign phase 9b) the `display` section of both archives
+got `density`, inserted by hand in key order (first): `"compact"` (the
+default) in `defaults-v1.json`, `"spacious"` in `settings-v1-all.json.gz`.
+The gzip file was unpacked, edited and packed again with Python's
+`gzip.compress(..., compresslevel=9, mtime=0)`. Nothing else changed.
+
 To change a fixture, edit it by hand (for the gzip file: `gunzip`, edit,
 `gzip -n -9`) and keep it something the page or the writer could have
 produced.

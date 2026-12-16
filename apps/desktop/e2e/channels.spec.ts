@@ -341,17 +341,15 @@ test("the tree shows networks, stations and one line per instrument", async ({
   const on = chip(page, "TW.NACB..BHZ")
   await expect(on).toHaveAttribute("aria-pressed", "true")
   await expect(on).toHaveClass(/bg-accent/)
-  await expect(on).toHaveAttribute(
-    "aria-label",
-    "Remove from waves TW.NACB..BHZ"
-  )
+  // One name whatever the state; aria-pressed says whether it is a row.
+  await expect(on).toHaveAttribute("aria-label", "Show in waves TW.NACB..BHZ")
   await expect(chip(page, "TW.NACB..BHN")).toHaveAttribute(
     "aria-pressed",
     "false"
   )
   await expect(chip(page, "TW.NACB..BHN")).toHaveAttribute(
     "aria-label",
-    "Add to waves TW.NACB..BHN"
+    "Show in waves TW.NACB..BHN"
   )
 
   // Components sort Z N E 1 2 whatever order the station lists them in.
@@ -389,10 +387,7 @@ test("a chip toggles its channel as a wave row", async ({ page }) => {
       )
     )
   await expect(bhn).toHaveAttribute("aria-pressed", "true")
-  await expect(bhn).toHaveAttribute(
-    "aria-label",
-    "Remove from waves TW.NACB..BHN"
-  )
+  await expect(bhn).toHaveAttribute("aria-label", "Show in waves TW.NACB..BHN")
   await bhn.click()
   await expect.poll(() => viewportRows(page)).toEqual(DEFAULT_ROWS)
   await expect(bhn).toHaveAttribute("aria-pressed", "false")

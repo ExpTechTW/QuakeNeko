@@ -23,31 +23,6 @@ import { UI_FONT_FALLBACK_PX, UI_FONT_VARIABLE } from "./uiFont.ts"
 const SRC_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
 /**
- * Files phase 9b1 converts together with the density work (`/` ends a
- * folder). Both guards skip them until then. Emptied after the 9b1 merge.
- */
-const PENDING_9B1 = [
-  "components/ui/",
-  "index.css",
-  "wave/WaveToolbar.tsx",
-  "wave/toolbarGroups.tsx",
-  "wave/useToolbarFit.ts",
-  "wave/stageGeometry.ts",
-  "wave/rows.ts",
-  "wave/RowLabel.tsx",
-  "shell/LeftPanel.tsx",
-  "panes/RightColumn.tsx",
-  "shell/EventsTab.tsx",
-  "shell/ChannelsTab.tsx",
-  "shell/DisplaySettings.tsx",
-  "shell/AppShell.tsx",
-  "shell/TopBar.tsx",
-  // The root and the theme provider (where the root element gets its theme).
-  "main.tsx",
-  "components/theme-provider.tsx",
-]
-
-/**
  * Pixel sizes kept on purpose: headline figures, larger than any UI size,
  * `{ file, size, why }`. A new one needs a reason here.
  */
@@ -88,12 +63,6 @@ const FIXED_FONTS: { file: string; why: string }[] = [
     why: "basemap labels: MapLibre layer sizes per zoom from the GSI style, cartography and not UI text",
   },
 ]
-
-function pending(rel: string): boolean {
-  return PENDING_9B1.some((entry) =>
-    entry.endsWith("/") ? rel.startsWith(entry) : rel === entry
-  )
-}
 
 function sourceFiles(dir: string): string[] {
   const found: string[] = []
@@ -190,12 +159,8 @@ interface Scan {
 function scanSource(rel: string, text: string, into: Scan) {
   const program = parseSync(`${rel}`, text).program as unknown as Node
   const line = (node: Node) => text.slice(0, node.start).split("\n").length
-  const skip = pending(rel)
   const fixedFile = FIXED_FONTS.some((item) => item.file === rel)
   const fontHit = (node: Node, what: string) => {
-    if (skip) {
-      return
-    }
     if (fixedFile) {
       into.fixed.add(rel)
     } else {
@@ -204,7 +169,7 @@ function scanSource(rel: string, text: string, into: Scan) {
   }
   visit(program, (node) => {
     const value = textOf(node)
-    if (value !== null && !skip) {
+    if (value !== null) {
       for (const match of value.matchAll(PX_CLASS)) {
         if (FIGURES.some((f) => f.file === rel && f.size === match[0])) {
           const key = `${rel} ${match[0]}`
@@ -242,11 +207,7 @@ function scanSource(rel: string, text: string, into: Scan) {
     if (node.type === "JSXAttribute" && nameOf(node.name) === "fontSize") {
       fontHit(node, "fontSize")
     }
-    if (
-      node.type === "JSXOpeningElement" &&
-      nameOf(node.name) === "button" &&
-      !skip
-    ) {
+    if (node.type === "JSXOpeningElement" && nameOf(node.name) === "button") {
       const attributes = node.attributes as Node[]
       const hasTabIndex = attributes.some(
         (attr) =>
@@ -373,21 +334,4 @@ describe("Tab stops", () => {
     )
     expect(found.buttons).toEqual(["sample.tsx:1", "sample.tsx:4"])
   })
-})
-
-it("every PENDING_9B1 entry names a file or folder that exists", () => {
-  const missing = PENDING_9B1.filter(
-    (entry) => !existsSync(join(SRC_ROOT, entry))
-  )
-  expect(missing).toEqual([])
-})
-
-it("the pending files are skipped by both guards", () => {
-  const found = sample(
-    '<button className="text-[9px]" style={{ fontSize: 9 }} />',
-    "wave/RowLabel.tsx"
-  )
-  expect(found.classes).toEqual([])
-  expect(found.fonts).toEqual([])
-  expect(found.buttons).toEqual([])
 })

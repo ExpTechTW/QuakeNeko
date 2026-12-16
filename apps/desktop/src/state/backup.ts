@@ -105,6 +105,7 @@ const SUMMARY_LABELS: {
   timezone: Record<GeneralSettings["timezone"], string>
   theme: Record<GeneralSettings["theme"], string>
   picker: Record<ConfigView["stations"]["picker_mode"], string>
+  density: Record<DisplaySettings["density"], string>
   pick_display: Record<DisplaySettings["pick_display"], string>
   palette: Record<SpectroPalette, string>
   base: Record<MapSettings["base"], string>
@@ -125,6 +126,11 @@ const SUMMARY_LABELS: {
     dark: "settings.theme_dark",
   },
   picker: { map: "history.picker_map", list: "history.picker_list" },
+  density: {
+    compact: "settings.density_compact",
+    standard: "settings.density_standard",
+    spacious: "settings.density_spacious",
+  },
   pick_display: { current: "wave.picks_current", all: "wave.picks_all" },
   palette: {
     inferno: "settings.palette_inferno",
@@ -221,6 +227,7 @@ export function formatBackupSummary(
       })
     case "display":
       return fill(t("backup.summary.display"), {
+        density: label(SUMMARY_LABELS.density, summary.density),
         picks: label(SUMMARY_LABELS.pick_display, summary.pick_display),
         palette: label(SUMMARY_LABELS.palette, summary.palette),
         window: String(summary.spectro_window_s),

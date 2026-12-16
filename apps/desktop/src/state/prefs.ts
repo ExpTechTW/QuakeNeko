@@ -115,14 +115,18 @@ export function locatePatch(
 /**
  * `patch` normalised as the page always did (row height 48–360 px, startup
  * span clamped, now also to the engine's one day; dB range and window
- * through the spectrogram normalisers), without the fields that would not
- * change `current`. Null when nothing changes.
+ * through the spectrogram normalisers; density and pick display as given),
+ * without the fields that would not change `current`. Null when nothing
+ * changes.
  */
 export function displayPatch(
   current: DisplaySettings,
   patch: Partial<DisplaySettings>
 ): Partial<DisplaySettings> | null {
   const out: Partial<DisplaySettings> = {}
+  if (patch.density !== undefined && patch.density !== current.density) {
+    out.density = patch.density
+  }
   if (
     patch.pick_display !== undefined &&
     patch.pick_display !== current.pick_display

@@ -39,6 +39,7 @@ const locate: LocatePrefs = {
 }
 
 const display: DisplayPrefs = {
+  density: "spacious",
   pickDisplay: "current",
   rowHeightPx: 120,
   startupSpanS: 1800,
@@ -149,6 +150,7 @@ it("gives the store's field names", () => {
     station_terms: false,
   })
   expect(Object.keys(toSection("display", display))).toEqual([
+    "density",
     "pick_display",
     "row_height_px",
     "startup_span_s",

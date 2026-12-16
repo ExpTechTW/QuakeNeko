@@ -66,13 +66,48 @@
     --text-micro: var(--ui-font-micro);
 }
 
-/* Type scale, compact density (today's sizes). Other densities override
-   these on the root's data-density (docs/UI_REDESIGN.md section 5). */
+/* Density (docs/UI_REDESIGN.md section 5): the type scale and the layout
+   sizes. Compact, the sizes before density modes, is the default; the
+   root's data-density (display.density, set by ThemeProvider) picks the
+   others. Code that needs a number reads these through src/lib/density.ts.
+   --control-h: buttons, inputs and segmented items (src/components/ui);
+   --toolbar-h: the wave toolbar and the side panels' tab bars;
+   --list-row: list rows (事件, 頻道); --label-col: the wave label column;
+   --row-min: the shortest a wave row gets when the rows share the pane. */
 :root {
     --ui-font-lg: 13px;
     --ui-font: 12px;
     --ui-font-sm: 11px;
     --ui-font-micro: 10px;
+    --control-h: 22px;
+    --toolbar-h: 30px;
+    --list-row: 24px;
+    --label-col: 112px;
+    --row-min: 48px;
+}
+
+:root[data-density="standard"] {
+    --ui-font-lg: 14px;
+    --ui-font: 13px;
+    --ui-font-sm: 12px;
+    --ui-font-micro: 11px;
+    --control-h: 26px;
+    --toolbar-h: 32px;
+    --list-row: 26px;
+    --label-col: 136px;
+    --row-min: 64px;
+}
+
+:root[data-density="spacious"] {
+    --ui-font-lg: 16px;
+    --ui-font: 15px;
+    --ui-font-sm: 13px;
+    --ui-font-micro: 12px;
+    --control-h: 32px;
+    --toolbar-h: 38px;
+    --list-row: 32px;
+    --label-col: 168px;
+    --row-min: 80px;
 }
 
 :root,
@@ -185,7 +220,7 @@
     }
   body {
     @apply bg-background text-foreground;
-    font-size: 12px;
+    font-size: var(--ui-font);
     line-height: 1.35;
     }
   .font-mono {

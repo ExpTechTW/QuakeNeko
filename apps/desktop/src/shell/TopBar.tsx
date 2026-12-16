@@ -20,6 +20,7 @@ import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { TimeField, useTimeField } from "@/components/TimeField.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { fill } from "@/i18n/index.ts"
 import { formatBinding, useKeybindings } from "@/state/keybindings.ts"
 import { isMac } from "@/state/keys.ts"
@@ -37,6 +38,7 @@ import {
 import { unreadCount } from "@/state/readout.ts"
 import { epochToDateTimeParts } from "@/state/timeparse.ts"
 import { useAppUpdater, versionLabel } from "@/state/updater.ts"
+import { cn } from "cn"
 import { TopBarFrame } from "./AppShell.tsx"
 import { MonitorControl } from "./MonitorControl.tsx"
 import {
@@ -179,11 +181,15 @@ function ProblemCount() {
   return (
     <button
       type="button"
+      tabIndex={0}
       data-ui="control"
       data-top-problems={unread}
       aria-label={label}
       title={label}
-      className="flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[3px] px-1.5 font-mono text-[11px] text-danger transition-colors hover:bg-raised focus-visible:ring-1 focus-visible:ring-accent focus-visible:outline-none"
+      className={cn(
+        "flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[3px] px-1.5 font-mono text-ui-sm text-danger transition-colors outline-none hover:bg-raised",
+        FOCUS_RING
+      )}
       onClick={() => {
         actions.setLogSeen(problems)
         void engine.openLogWindow().catch(() => undefined)
@@ -304,11 +310,14 @@ function GotoTime() {
         data-time-field
         aria-label={t("top.goto")}
         title={`${t("top.goto")} (${shortcutHint})`}
-        className="inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[3px] border border-input bg-transparent px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-raised focus-visible:border-accent focus-visible:outline-none"
+        className={cn(
+          "inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[3px] border border-input bg-transparent px-2 text-ui-sm font-medium text-foreground transition-colors outline-none hover:bg-raised focus-visible:border-accent",
+          FOCUS_RING
+        )}
       >
         <CalendarClockIcon className="size-3.5 text-muted-foreground" />
         <span>{t("top.goto")}</span>
-        <span className="font-mono text-[10px] text-muted-foreground">
+        <span className="font-mono text-micro text-muted-foreground">
           {shortcutHint}
         </span>
       </Popover.Trigger>
@@ -318,7 +327,7 @@ function GotoTime() {
             data-overlay="popover"
             data-time-picker
             initialFocus={inputRef}
-            className="w-72 rounded-[3px] border bg-panel p-2.5 text-[12px] text-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)] outline-none"
+            className="w-72 rounded-[3px] border bg-panel p-2.5 text-ui text-foreground shadow-[0_8px_24px_rgb(0_0_0/0.35)] outline-none"
           >
             <GotoTimePanel inputRef={inputRef} onDone={() => setOpen(false)} />
           </Popover.Popup>
@@ -396,15 +405,15 @@ function GotoTimePanel({
 
   return (
     <>
-      <p className="mb-2 text-[11px] font-medium text-foreground">
+      <p className="mb-2 text-ui-sm font-medium text-foreground">
         {t("top.goto")}
       </p>
       {loadedRange && minParts && maxParts ? (
         <div className="mb-2.5 rounded-[2px] border bg-raised/50 px-2 py-1.5">
-          <p className="text-[10px] text-muted-foreground">
+          <p className="text-micro text-muted-foreground">
             {t("top.goto_range")}
           </p>
-          <p className="mt-0.5 font-mono text-[10px] text-foreground">
+          <p className="mt-0.5 font-mono text-micro text-foreground">
             {minParts.date === maxParts.date
               ? `${minParts.date} ${minParts.time} – ${maxParts.time}`
               : `${minParts.date} ${minParts.time} – ${maxParts.date} ${maxParts.time}`}
@@ -415,7 +424,7 @@ function GotoTimePanel({
               data-time-jump="start"
               size="xs"
               variant="ghost"
-              className="h-5 flex-1 text-[10px]"
+              className="h-[calc(var(--control-h)-2px)] flex-1 text-micro"
               onClick={() => jumpTo(loadedRange.t0)}
             >
               {t("top.goto_start")}
@@ -425,7 +434,7 @@ function GotoTimePanel({
               data-time-jump="mid"
               size="xs"
               variant="ghost"
-              className="h-5 flex-1 text-[10px]"
+              className="h-[calc(var(--control-h)-2px)] flex-1 text-micro"
               onClick={() => jumpTo((loadedRange.t0 + loadedRange.t1) / 2)}
             >
               {t("top.goto_mid")}
@@ -435,7 +444,7 @@ function GotoTimePanel({
               data-time-jump="end"
               size="xs"
               variant="ghost"
-              className="h-5 flex-1 text-[10px]"
+              className="h-[calc(var(--control-h)-2px)] flex-1 text-micro"
               onClick={() => jumpTo(loadedRange.t1)}
             >
               {t("top.goto_end")}

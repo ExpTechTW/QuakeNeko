@@ -769,8 +769,15 @@ export interface ConfigSource extends DataSourceConfig {
   streams: string[]
 }
 
+/**
+ * The interface density of every window (format 4.8, docs/UI_REDESIGN.md
+ * section 5): `data-density` on the root, sizing text and controls.
+ */
+export type Density = "compact" | "standard" | "spacious"
+
 /** Waveform and spectrogram display (format 4.8). */
 export interface DisplaySettings {
+  density: Density
   pick_display: "current" | "all"
   /** `null` fits the rows to the view. */
   row_height_px: number | null
@@ -949,6 +956,7 @@ export type BackupSummary =
   | { kind: "locate"; method: string; model: string; station_terms: boolean }
   | {
       kind: "display"
+      density: Density
       pick_display: DisplaySettings["pick_display"]
       palette: SpectroPalette
       spectro_window_s: number
@@ -1204,6 +1212,7 @@ export function defaultConfigView(): ConfigView {
     monitor: { ...DEFAULT_MONITOR_SETTINGS, exclude: [] },
     locate: { method: "phasenet", model: "taiwan_h14_1d", station_terms: true },
     display: {
+      density: "compact",
       pick_display: "all",
       row_height_px: null,
       startup_span_s: 600,
@@ -1525,6 +1534,7 @@ function backupSummary(
     case "display":
       return {
         kind: "display",
+        density: pick(data.density, defaults.display.density),
         pick_display: pick(data.pick_display, defaults.display.pick_display),
         palette: pick(data.spectro_palette, defaults.display.spectro_palette),
         spectro_window_s: pick(

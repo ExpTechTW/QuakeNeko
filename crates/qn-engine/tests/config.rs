@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use qn_engine::MonitorSettings;
 use qn_engine::backup::SectionSummary;
 use qn_engine::config::{
-    self, ConfigCommand, ConfigError, ConfigStore, ConfigView, MONITOR_MAGNITUDE_RANGE,
+    self, ConfigCommand, ConfigError, ConfigStore, ConfigView, Density, MONITOR_MAGNITUDE_RANGE,
     MONITOR_STEP_RANGE, MONITOR_WINDOW_RANGE, SpectroDb, SpectroDbMode, Theme, codecs,
     default_sections, redacted_source_ids,
 };
@@ -339,6 +339,12 @@ fn every_section_rule_is_checked() {
         ("display", json!({ "spectro_window_s": 0.2 }), vec![(Val, "spectro_window_s")]),
         ("display", json!({ "spectro_palette": "rainbow" }), vec![(Val, "spectro_palette")]),
         ("display", json!({ "pick_display": "none" }), vec![(Val, "pick_display")]),
+        ("display", json!({ "density": "compact" }), vec![]),
+        ("display", json!({ "density": "standard" }), vec![]),
+        ("display", json!({ "density": "spacious" }), vec![]),
+        ("display", json!({ "density": "huge" }), vec![(Val, "density")]),
+        ("display", json!({ "density": "Compact" }), vec![(Val, "density")]),
+        ("display", json!({ "density": 1 }), vec![(Val, "density")]),
         // channel_prefs
         ("channel_prefs", json!({ "channels": { "TW.NACB..BHZ": { "spectro_window_s": 4 } } }), vec![]),
         ("channel_prefs", json!({ "channels": { "TW.NACB..BHZ": { "spectro_db": null } } }), vec![]),
@@ -945,6 +951,47 @@ fn commands_read_the_documented_json() {
             .revision,
         1
     );
+}
+
+// ----------------------------------------------------------------- density
+
+#[test]
+fn display_density_defaults_to_compact_and_is_validated() {
+    let cs = store();
+    let view = cs.view().expect("view");
+    assert_eq!(view.display.density, Density::Compact);
+    assert_eq!(
+        serde_json::to_value(&view.display).expect("json")["density"],
+        "compact"
+    );
+    // A stored display section without the field reads as compact.
+    cs.store()
+        .write(|tx| tx.put_section("display", 1, &json!({ "pick_display": "current" })))
+        .expect("seed");
+    assert_eq!(cs.view().expect("view").display.density, Density::Compact);
+
+    for (text, density) in [
+        ("standard", Density::Standard),
+        ("spacious", Density::Spacious),
+        ("compact", Density::Compact),
+    ] {
+        let view = set(&cs, "display", json!({ "density": text })).expect("set");
+        assert_eq!(view.display.density, density);
+        assert_eq!(stored(&cs, "display")["density"], text);
+        // The other fields stay.
+        assert_eq!(stored(&cs, "display")["pick_display"], "current");
+    }
+
+    let revision = cs.view().expect("view").revision;
+    let Err(ConfigError::Invalid(problems)) = set(&cs, "display", json!({ "density": "roomy" }))
+    else {
+        panic!("an unknown density must be refused");
+    };
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].code, ProblemCode::InvalidValue);
+    assert_eq!(problems[0].path.as_deref(), Some("density"));
+    assert_eq!(cs.view().expect("view").revision, revision);
+    assert_eq!(stored(&cs, "display")["density"], "compact");
 }
 
 // ---------------------------------------------------- read-only sections

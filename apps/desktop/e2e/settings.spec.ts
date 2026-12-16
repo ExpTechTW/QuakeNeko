@@ -610,6 +610,134 @@ test("一般 writes the engine's general, and follows a change from another wind
   await expect(gpu).not.toBeChecked()
 })
 
+// docs/UI_REDESIGN.md section 5: 密度 is the engine's `display.density`,
+// `data-density` on the root of every window. Each click is one
+// set{display}; a change made in another window applies at once; the next
+// session starts with it.
+test("顯示 › 密度 writes display.density, and the root's data-density follows it", async ({
+  page,
+}) => {
+  await keepStoreAcrossReloads(page)
+  await openShell(page)
+  const html = page.locator("html")
+  const column = page.locator("[data-row-column]")
+  const columnWidth = async () =>
+    Math.round((await column.boundingBox())?.width ?? 0)
+  const rootVar = (name: string) =>
+    page.evaluate(
+      (prop) =>
+        getComputedStyle(document.documentElement)
+          .getPropertyValue(prop)
+          .trim(),
+      name
+    )
+  await expect(html).toHaveAttribute("data-density", "compact")
+  expect(await columnWidth()).toBe(112)
+
+  await openSettingsTab(page, "display")
+  const settings = modal(page, "settings")
+  const group = settings.locator("[data-density-setting]")
+  await expect(group).toHaveAttribute("data-density-setting", "compact")
+  await expect(group).toHaveAttribute("aria-label", "Density")
+  await expect(
+    settings.getByRole("button", { name: "Compact", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await assertSettingsLayout(page)
+
+  await settings.getByRole("button", { name: "Spacious", exact: true }).click()
+  await expect(html).toHaveAttribute("data-density", "spacious")
+  await expect(group).toHaveAttribute("data-density-setting", "spacious")
+  await expect(
+    settings.getByRole("button", { name: "Spacious", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  expect(await rootVar("--ui-font")).toBe("15px")
+  expect(await rootVar("--control-h")).toBe("32px")
+  // The stage lays out again: the label column follows at once.
+  await expect.poll(columnWidth).toBe(168)
+  await assertSettingsLayout(page)
+  await settings.locator("[data-density-opt=standard]").click()
+  await expect(html).toHaveAttribute("data-density", "standard")
+  await expect.poll(columnWidth).toBe(136)
+  // Pressing the pressed one again sends nothing.
+  await settings.locator("[data-density-opt=standard]").click()
+  expect(await settingsSent(page, "display")).toEqual([
+    { density: "spacious" },
+    { density: "standard" },
+  ])
+
+  // Another window changes it.
+  await storeSettings(page, {
+    type: "set",
+    section: "display",
+    patch: { density: "compact" },
+  })
+  await expect(html).toHaveAttribute("data-density", "compact")
+  await expect(group).toHaveAttribute("data-density-setting", "compact")
+  await expect.poll(columnWidth).toBe(112)
+
+  // The next session starts with the stored density.
+  await settings.locator("[data-density-opt=spacious]").click()
+  await expect(html).toHaveAttribute("data-density", "spacious")
+  await page.reload()
+  await waitReady(page)
+  await expect(html).toHaveAttribute("data-density", "spacious")
+  expect((await storedSettings(page)).display.density).toBe("spacious")
+  await expect.poll(columnWidth).toBe(168)
+})
+
+test("an open review desk follows the density, and its Settings sets it", async ({
+  page,
+}) => {
+  await openWave(page, {
+    locale: "zh-TW",
+    query: "&fixed&span=120",
+    manual: { t0: 0, t1: 120 },
+  })
+  const html = page.locator("html")
+  const column = page.locator("[data-row-column]")
+  const columnWidth = async () =>
+    Math.round((await column.boundingBox())?.width ?? 0)
+  await expect(html).toHaveAttribute("data-density", "compact")
+  expect(await columnWidth()).toBe(112)
+
+  // The main window (any window) changes it: the desk's root follows.
+  await storeSettings(page, {
+    type: "set",
+    section: "display",
+    patch: { density: "standard" },
+  })
+  await expect(html).toHaveAttribute("data-density", "standard")
+  await expect.poll(columnWidth).toBe(136)
+
+  // The desk's own Settings shows it, in its words, and changes it.
+  await openSettingsTab(page, "display")
+  const settings = modal(page, "settings")
+  await expect(settings.getByText("密度", { exact: true })).toBeVisible()
+  await expect(
+    settings.getByRole("button", { name: "標準", exact: true })
+  ).toHaveAttribute("aria-pressed", "true")
+  await settings.getByRole("button", { name: "寬鬆", exact: true }).click()
+  await expect(html).toHaveAttribute("data-density", "spacious")
+  await expect.poll(columnWidth).toBe(168)
+  // The first is the other window's, sent through the same store.
+  expect(await settingsSent(page, "display")).toEqual([
+    { density: "standard" },
+    { density: "spacious" },
+  ])
+  await closeModal(page)
+  // Back to compact from the other window, and the desk lays out whole. The
+  // larger densities' desk layout is e2e/density.spec.ts's (the review
+  // inspector's bars do not follow the density yet).
+  await storeSettings(page, {
+    type: "set",
+    section: "display",
+    patch: { density: "compact" },
+  })
+  await expect(html).toHaveAttribute("data-density", "compact")
+  await expect.poll(columnWidth).toBe(112)
+  await assertShellLayout(page)
+})
+
 /** A response epoch of `XQ.<sta>.00.HHZ` from 2020, as the store lists it. */
 function responseEpoch(sta: string): ResponseEpochEntry {
   return {

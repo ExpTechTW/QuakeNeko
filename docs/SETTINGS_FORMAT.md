@@ -281,13 +281,14 @@ Picking and location choices.
 Waveform and spectrogram display.
 
 ```json
-{ "pick_display": "all", "row_height_px": null, "startup_span_s": 300,
+{ "density": "compact", "pick_display": "all", "row_height_px": null, "startup_span_s": 300,
   "spectro_palette": "inferno", "spectro_db": { "mode": "auto", "min": 0, "max": 100 },
   "spectro_window_s": 5 }
 ```
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
+| `density` | string | `"compact"` | `compact`, `standard` or `spacious`: the interface density of every window (`data-density` on the root; docs/UI_REDESIGN.md section 5) |
 | `pick_display` | string | `"all"` | `current` or `all` |
 | `row_height_px` | integer or null | `null` | `null` fits the rows to the view. Otherwise 16–2000 |
 | `startup_span_s` | number | as `defaultWorkspace()` | > 0, at most 86 400 |
@@ -600,3 +601,4 @@ gunzip -c quakeneko-20261215-1036.json.gz | jq '.sections.sources.data.sources[]
 |---|---|---|
 | 1 | 2026-12-15 | first version. All sections at schema 1 |
 | 1 | 2026-12-16 | `workspace` gets `left_width_px` and `right_width_px`, with defaults (still schema 1, section 7.1) |
+| 1 | 2026-12-16 | `display` gets `density`, default `compact` (still schema 1, section 7.1) |

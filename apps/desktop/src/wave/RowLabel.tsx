@@ -46,9 +46,10 @@ export interface RowLabelActions {
 
 /**
  * One row of the label column: station and channel, status bar, the second
- * line (rate, scale, spectrogram window, coverage caption, and the channel
- * state's reason with its level's icon unless it is ready), the channel
- * settings popover and the height handle. The bar's colour is the state's
+ * line (the channel state's reason with its level's icon unless it is ready,
+ * a coverage caption, then rate, scale and spectrogram window; the reason
+ * never gives way to the rate, at any density), the channel settings popover
+ * and the height handle. The bar's colour is the state's
  * level (`CHANNEL_STATUS_META`); the reason says which state it is. Memoised on plain values and one
  * stable callback object, so the stage's live overlay renders (up to 10 a
  * second) leave the labels and their popovers alone. The `tabStop` label is
@@ -141,6 +142,19 @@ export const RowLabel = memo(function RowLabel({
         detail: t(`qc.reason_${qcReason}`),
       })
     : null
+  // The second line: the state's reason first (never cut short by the
+  // rate), then a coverage caption, then the rate and scale in the room
+  // left; the line's tooltip says all of it.
+  const reason = status !== "ready" ? t(`wave.reason_${status}`) : null
+  const captionText = caption ? t(CAPTION_KEY[caption]) : null
+  const lineTip = [
+    reason,
+    captionText,
+    meta,
+    customWinS !== undefined ? formatSpectroWindowS(customWinS) : null,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" · ")
   const draggable = rowCount > 1
   // Focus follows the selection the arrow keys move, while it is on a label
   // of this column: the Tab stop moves to the newly selected row.
@@ -256,7 +270,10 @@ export const RowLabel = memo(function RowLabel({
               {parts.station}
             </span>
             {parts.channel ? (
-              <span data-row-channel className="truncate font-mono text-dim">
+              <span
+                data-row-channel
+                className="truncate font-mono text-muted-foreground"
+              >
                 {parts.channel}
               </span>
             ) : null}
@@ -264,7 +281,7 @@ export const RowLabel = memo(function RowLabel({
               <span
                 data-row-qc-badge
                 title={qcTip ?? undefined}
-                className="shrink-0 rounded-[2px] bg-danger/20 px-1 font-mono text-[9px] leading-tight font-semibold text-danger"
+                className="shrink-0 rounded-[2px] bg-danger/20 px-1 font-mono text-micro leading-tight font-semibold text-danger"
               >
                 QC
               </span>
@@ -273,8 +290,44 @@ export const RowLabel = memo(function RowLabel({
               <Spinner className="size-2.5 self-center text-muted-foreground" />
             ) : null}
           </span>
-          <span className="flex min-w-0 items-center gap-1 text-[10px] leading-[13px] whitespace-nowrap text-muted-foreground">
-            <span data-row-meta className="min-w-0 truncate font-mono">
+          {/* One line; what does not fit wraps below it, out of sight. */}
+          <span
+            data-row-line2
+            title={lineTip}
+            className="flex h-[1.3em] min-w-0 flex-wrap content-start items-center gap-x-1 overflow-hidden text-micro leading-[1.3] whitespace-nowrap text-muted-foreground"
+          >
+            {reason !== null ? (
+              <span
+                data-row-reason={status}
+                className="inline-flex max-w-full shrink-0 items-center gap-0.5"
+              >
+                <StatusIcon
+                  level={CHANNEL_STATUS_META[status].level}
+                  className="size-[1em]"
+                />
+                <span className="min-w-0 truncate">{reason}</span>
+              </span>
+            ) : null}
+            {caption ? (
+              <span
+                data-row-caption={caption}
+                className={cn(
+                  "max-w-full min-w-0 shrink-0 truncate",
+                  caption === "failed" && "text-danger"
+                )}
+              >
+                {captionText}
+              </span>
+            ) : null}
+            <span
+              data-row-meta
+              className={cn(
+                "flex-1 truncate font-mono",
+                // After a reason or caption, the rate shows whole or not
+                // at all: a few letters of it say nothing.
+                reason !== null || caption ? "min-w-[5ch]" : "min-w-0"
+              )}
+            >
               <span>{meta}</span>
               {customWinS !== undefined ? (
                 <span data-row-spectro-window className="text-accent/90">
@@ -282,28 +335,7 @@ export const RowLabel = memo(function RowLabel({
                   {formatSpectroWindowS(customWinS)}
                 </span>
               ) : null}
-              {caption ? (
-                <span
-                  data-row-caption={caption}
-                  className={caption === "failed" ? "text-danger" : undefined}
-                >
-                  {" · "}
-                  {t(CAPTION_KEY[caption])}
-                </span>
-              ) : null}
             </span>
-            {status !== "ready" ? (
-              <span
-                data-row-reason={status}
-                className="inline-flex max-w-[60%] shrink-0 items-center gap-0.5"
-              >
-                <StatusIcon
-                  level={CHANNEL_STATUS_META[status].level}
-                  className="size-2.5"
-                />
-                <span className="truncate">{t(`wave.reason_${status}`)}</span>
-              </span>
-            ) : null}
           </span>
         </div>
       </div>

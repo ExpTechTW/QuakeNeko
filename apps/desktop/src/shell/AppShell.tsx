@@ -38,7 +38,7 @@ export function AppShell({
     <div
       data-app-mode={mode}
       data-compact={compact ? "true" : "false"}
-      className="flex h-svh flex-col overflow-hidden bg-background text-[12px] text-foreground"
+      className="flex h-svh flex-col overflow-hidden bg-background text-ui text-foreground"
     >
       {/* Before the panes: a hand-off is the desk's before any pane loads it. */}
       {mode === "manual" ? <ReviewDeskEffects /> : null}

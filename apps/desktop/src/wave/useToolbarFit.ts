@@ -1,5 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react"
 
+import { useDocumentDensity } from "@/lib/density.ts"
+
 import {
   fitToolbar,
   type ToolbarFit,
@@ -58,7 +60,9 @@ function sameFit(a: ToolbarFit, b: ToolbarFit): boolean {
  * measured width stands in for it. A group never measured counts as zero
  * wide, so it goes on the line and is measured there, before paint: the
  * layout effect below reads the parts whenever the set of groups on the line
- * changes.
+ * changes. A density change resizes every part, those in `⋯` too, so then
+ * every width is forgotten and measured again: the groups in `⋯` come back
+ * on the line for that measure, before paint.
  */
 export function useToolbarFit(
   present: readonly ToolbarGroupId[],
@@ -185,6 +189,23 @@ export function useToolbarFit(
   // Content changes inside a part come through the observer.
   const presentKey = present.join(" ")
   const movedKey = fit.moved.join(" ")
+  const density = useDocumentDensity()
+  const shownDensity = useRef(density)
+  useLayoutEffect(() => {
+    if (shownDensity.current === density) {
+      return
+    }
+    shownDensity.current = density
+    widths.current.clear()
+    const el = line.current
+    if (el) {
+      available.current = el.getBoundingClientRect().width
+    }
+    for (const [part, node] of nodes.current) {
+      record(part, node, node.getBoundingClientRect().width)
+    }
+    recompute()
+  }, [density, record, recompute])
   useLayoutEffect(() => {
     const el = line.current
     if (!el) {

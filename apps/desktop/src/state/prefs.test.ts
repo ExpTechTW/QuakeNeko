@@ -167,6 +167,17 @@ describe("patches", () => {
     })
     expect(displayPatch(display, { spectro_window_s: -1 })).toBeNull()
     expect(displayPatch(display, { spectro_palette: "inferno" })).toBeNull()
+    // The density, as given; compact is the default.
+    expect(displayPatch(display, { density: "compact" })).toBeNull()
+    expect(displayPatch(display, { density: "spacious" })).toEqual({
+      density: "spacious",
+    })
+    expect(
+      displayPatch(
+        { ...display, density: "standard" },
+        { density: "compact", pick_display: "all" }
+      )
+    ).toEqual({ density: "compact" })
   })
 
   it("channel_prefs: against the channel's override, else the global value", () => {

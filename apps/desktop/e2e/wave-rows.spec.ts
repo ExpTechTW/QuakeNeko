@@ -181,7 +181,8 @@ test("row labels: station and channel, a second line with rate and scale, accent
       await station.evaluate((el) => getComputedStyle(el).fontFamily)
     ).toLowerCase()
   ).toMatch(/mono|menlo/)
-  await expect(channel).toHaveCSS("color", "rgb(82, 92, 102)")
+  // Readable text is --muted-foreground; --dim is for ticks and disabled.
+  await expect(channel).toHaveCSS("color", "rgb(124, 135, 146)")
   const stationBox = await station.boundingBox()
   const channelBox = await channel.boundingBox()
   expect(Math.abs((stationBox?.y ?? 0) - (channelBox?.y ?? 99))).toBeLessThan(3)

@@ -29,14 +29,15 @@ if (import.meta.hot) {
 function ErrorScreen({ message }: { message: string }) {
   const { locale } = useGeneral()
   return (
-    <div className="flex h-svh flex-col items-center justify-center gap-3 bg-background p-6 text-center text-[13px] text-foreground">
+    <div className="flex h-svh flex-col items-center justify-center gap-3 bg-background p-6 text-center text-ui-lg text-foreground">
       <p className="font-medium">{translate(locale, "crash.title")}</p>
-      <pre className="max-w-xl overflow-auto rounded border bg-panel p-3 text-left font-mono text-[11px] text-muted-foreground">
+      <pre className="max-w-xl overflow-auto rounded border bg-panel p-3 text-left font-mono text-ui-sm text-muted-foreground">
         {message}
       </pre>
       <button
         type="button"
-        className="rounded border bg-raised px-3 py-1 text-[12px] hover:bg-accent/20"
+        tabIndex={0}
+        className="rounded border bg-raised px-3 py-1 text-ui hover:bg-accent/20"
         onClick={() => window.location.reload()}
       >
         {translate(locale, "crash.reload")}

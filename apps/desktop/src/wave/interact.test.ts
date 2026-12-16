@@ -95,6 +95,28 @@ it("spaces time-axis labels by the width the mono glyphs really take", () => {
   }
 })
 
+it("spaces time-axis labels for the density's text size", () => {
+  // Spacious draws the axis at 12 px: 1.2 × the compact glyph width.
+  const charPx = (AXIS_CHAR_PX * 12) / 10
+  const ticks = clockTicks(600, 15)
+  const compact = timeAxisTicks(ticks, { left: 0, span: 600 }, 700)
+  const spacious = timeAxisTicks(ticks, { left: 0, span: 600 }, 700, charPx)
+  const shown = (list: typeof compact) => list.filter((t) => t.showLabel)
+  expect(shown(spacious).length).toBeLessThan(shown(compact).length)
+  expect(shown(spacious).length).toBeGreaterThanOrEqual(2)
+  const kept = shown(spacious)
+  for (let i = 1; i < kept.length; i += 1) {
+    const gap =
+      ((kept[i]!.at - kept[i - 1]!.at) / 100) * 700 -
+      kept[i - 1]!.label.length * charPx
+    expect(gap).toBeGreaterThanOrEqual(AXIS_GAP_PX)
+  }
+  // The default is the compact width.
+  expect(
+    timeAxisTicks(ticks, { left: 0, span: 600 }, 700, AXIS_CHAR_PX)
+  ).toEqual(compact)
+})
+
 it("keeps every label the engine spaced for the plot, and every tick line", () => {
   // The engine leaves at least 7 px per character plus 18 px between labels.
   const ticks = clockTicks(300, 60)

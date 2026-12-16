@@ -173,7 +173,7 @@ export function EventGroupFilter({
             <span>{t(GROUP_LABEL[id])}</span>
             <span
               data-group-count
-              className="font-mono text-[10px] text-muted-foreground tabular-nums"
+              className="font-mono text-micro text-muted-foreground tabular-nums"
             >
               {counts[id]}
             </span>
@@ -184,7 +184,7 @@ export function EventGroupFilter({
               <span
                 data-auto-badge
                 title={t("monitor.unread")}
-                className="inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent px-1 font-mono text-[10px] leading-none text-accent-foreground"
+                className="inline-flex h-[calc(var(--ui-font-micro)+4px)] min-w-[calc(var(--ui-font-micro)+4px)] items-center justify-center rounded-full bg-accent px-1 font-mono text-micro leading-none text-accent-foreground"
               >
                 {unread > 99 ? "99+" : unread}
               </span>
@@ -244,13 +244,13 @@ function GroupErrorLines({ group }: { group: EventGroup }) {
           <div
             key={id}
             data-group-error={id}
-            className="flex min-h-6 min-w-0 items-center gap-1 px-2 py-0.5"
+            className="flex min-h-(--list-row) min-w-0 items-center gap-1 px-2 py-0.5"
           >
             <XIcon className="size-3 shrink-0 text-danger" />
             <span
               data-ui="label"
               title={text}
-              className="min-w-0 flex-1 truncate text-[11px] text-danger"
+              className="min-w-0 flex-1 truncate text-ui-sm text-danger"
             >
               {text}
             </span>
@@ -299,14 +299,14 @@ function DetectedSection() {
     <section data-section="detected" className="flex min-h-0 flex-[2] flex-col">
       <SectionHeader title={t("events.detected")}>
         {rows.length > 0 ? (
-          <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
+          <span className="ml-auto font-mono text-ui-sm text-muted-foreground tabular-nums">
             {fill(t("events.multi_count"), { n: String(rows.length) })}
           </span>
         ) : null}
       </SectionHeader>
       <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
         {rows.length === 0 ? (
-          <p className="flex h-full items-center justify-center px-3 text-center text-[11px] text-muted-foreground">
+          <p className="flex h-full items-center justify-center px-3 text-center text-ui-sm text-muted-foreground">
             {t("events.detected_none")}
           </p>
         ) : (
@@ -320,6 +320,7 @@ function DetectedSection() {
               <button
                 key={row.id}
                 type="button"
+                tabIndex={0}
                 data-ui="control"
                 data-detected={row.id}
                 data-current={row.current ? "true" : "false"}
@@ -350,10 +351,10 @@ function DetectedSection() {
                 {row.current ? (
                   <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
                 ) : null}
-                <span className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                <span className="flex min-w-0 items-center gap-1.5 font-mono text-ui-sm tabular-nums">
                   <span
                     className={cn(
-                      "inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded-[2px] px-1 text-[10px] font-semibold",
+                      "inline-flex h-[calc(var(--list-row)-8px)] min-w-6 shrink-0 items-center justify-center rounded-[2px] px-1 text-micro font-semibold",
                       row.current
                         ? "bg-accent text-accent-foreground"
                         : "bg-raised text-muted-foreground"
@@ -361,7 +362,7 @@ function DetectedSection() {
                   >
                     {row.label}
                   </span>
-                  <span className="inline-flex h-4 shrink-0 items-center rounded-[2px] bg-panel px-1 font-semibold">
+                  <span className="inline-flex h-[calc(var(--list-row)-8px)] shrink-0 items-center rounded-[2px] bg-panel px-1 font-semibold">
                     {row.magnitude}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-muted-foreground">
@@ -371,7 +372,7 @@ function DetectedSection() {
                     {row.quality}
                   </span>
                 </span>
-                <span className="flex min-w-0 items-center justify-between gap-2 pl-7 font-mono text-[10px] text-muted-foreground tabular-nums">
+                <span className="flex min-w-0 items-center justify-between gap-2 pl-7 font-mono text-micro text-muted-foreground tabular-nums">
                   <span className="min-w-0 truncate">
                     {coords ? `${coords} · ` : ""}
                     {row.depth}
@@ -404,17 +405,18 @@ function SectionHeader({
   return (
     <div
       className={cn(
-        "flex h-6 shrink-0 items-center gap-1 px-2",
+        "flex h-(--list-row) shrink-0 items-center gap-1 px-2",
         open !== false && "border-b"
       )}
     >
       {collapsible ? (
         <button
           type="button"
+          tabIndex={0}
           data-ui="control"
           aria-expanded={open}
           onClick={onToggle}
-          className="-ml-1 flex shrink-0 items-center gap-0.5 rounded-[2px] px-1 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-raised hover:text-foreground"
+          className="-ml-1 flex shrink-0 items-center gap-0.5 rounded-[2px] px-1 py-0.5 text-ui-sm font-medium text-muted-foreground hover:bg-raised hover:text-foreground"
         >
           {open ? (
             <ChevronDownIcon className="size-3 shrink-0" />
@@ -463,12 +465,12 @@ function AutoSection({ onReview }: { onReview: () => void }) {
 
   return (
     <section data-section="auto" className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-6 shrink-0 items-center gap-1 border-b px-2">
+      <div className="flex h-(--list-row) shrink-0 items-center gap-1 border-b px-2">
         <span
           data-ui="label"
           data-auto-monitor={state ?? "unknown"}
           title={failure || undefined}
-          className="flex min-w-0 flex-1 items-center gap-1 text-[11px] text-muted-foreground"
+          className="flex min-w-0 flex-1 items-center gap-1 text-ui-sm text-muted-foreground"
         >
           <span
             className={cn(
@@ -511,7 +513,9 @@ function AutoSection({ onReview }: { onReview: () => void }) {
             <p className="text-muted-foreground">{t("monitor.none")}</p>
             {monitorActive(state) ? null : (
               <>
-                <p className="text-[11px] text-dim">{t("monitor.none_hint")}</p>
+                <p className="text-ui-sm text-muted-foreground">
+                  {t("monitor.none_hint")}
+                </p>
                 <Button
                   data-ui="control"
                   data-auto-start
@@ -618,6 +622,7 @@ function AutoRow({
       ) : null}
       <button
         type="button"
+        tabIndex={0}
         data-ui="control"
         data-auto={item.id}
         data-status={item.status}
@@ -633,15 +638,15 @@ function AutoRow({
           data-auto-dot={unread ? "true" : "false"}
           title={unread ? t("monitor.unread") : undefined}
           className={cn(
-            "absolute top-[11px] left-[4px] size-1.5 rounded-full",
+            "absolute top-[calc(var(--list-row)/2-1px)] left-[4px] size-1.5 rounded-full",
             unread ? "bg-accent" : "bg-transparent"
           )}
         />
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className="inline-flex h-4 shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono whitespace-nowrap">
+          <span className="inline-flex h-[calc(var(--list-row)-8px)] shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono whitespace-nowrap">
             {magnitudeBadge(item)}
           </span>
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] whitespace-nowrap text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate font-mono text-ui-sm whitespace-nowrap text-muted-foreground">
             {originStamp(item.origin.time, offsetSeconds)}
           </span>
           {reviewed ? (
@@ -650,7 +655,7 @@ function AutoRow({
               data-auto-reviewed-chip
               aria-label={t("live.events.reviewed_tip")}
               title={t("live.events.reviewed_tip")}
-              className="inline-flex h-4 shrink-0 items-center gap-0.5 rounded-[2px] border border-ok/40 px-1 text-[11px] whitespace-nowrap text-ok"
+              className="inline-flex h-[calc(var(--list-row)-8px)] shrink-0 items-center gap-0.5 rounded-[2px] border border-ok/40 px-1 text-ui-sm whitespace-nowrap text-ok"
             >
               <CheckIcon aria-hidden className="size-3 shrink-0" />
               {t("live.events.reviewed")}
@@ -659,7 +664,7 @@ function AutoRow({
           <span
             data-auto-chip={item.status}
             className={cn(
-              "inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 text-[11px] whitespace-nowrap",
+              "inline-flex h-[calc(var(--list-row)-8px)] shrink-0 items-center rounded-[2px] border px-1 text-ui-sm whitespace-nowrap",
               CHIP_CLASS[item.status]
             )}
           >
@@ -672,7 +677,7 @@ function AutoRow({
           </span>
           <span
             data-auto-facts
-            className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] whitespace-nowrap text-muted-foreground"
+            className="flex shrink-0 items-center gap-1.5 font-mono text-ui-sm whitespace-nowrap text-muted-foreground"
           >
             <span title={t("monitor.depth")}>
               {depthText(item.origin.depth_km)}
@@ -796,7 +801,7 @@ function CatalogStatus({
         data-ui="label"
         data-catalog-status
         className={cn(
-          "min-w-0 flex-1 text-[11px] break-words",
+          "min-w-0 flex-1 text-ui-sm break-words",
           failed ? "text-danger" : "text-muted-foreground"
         )}
       >
@@ -892,13 +897,13 @@ function CatalogSection() {
         onToggle={() => setOpen((v) => !v)}
       >
         <span
-          className="min-w-0 flex-1 truncate text-[11px] text-dim"
+          className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground"
           title={t("catalog.source")}
         >
           {t("catalog.source")}
         </span>
         {count > 0 ? (
-          <span className="shrink-0 rounded-[2px] bg-raised px-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+          <span className="shrink-0 rounded-[2px] bg-raised px-1 font-mono text-micro text-muted-foreground tabular-nums">
             {count}
           </span>
         ) : null}
@@ -925,10 +930,10 @@ function LiveCatalogSection({ onReview }: { onReview: () => void }) {
   const { catalog, loading, failed, status, refresh } = useCatalog()
   return (
     <section data-section="catalog" className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-6 shrink-0 items-center gap-1 px-2">
+      <div className="flex h-(--list-row) shrink-0 items-center gap-1 px-2">
         <span
           data-ui="label"
-          className="min-w-0 flex-1 truncate text-[11px] text-dim"
+          className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground"
           title={t("catalog.source")}
         >
           {t("catalog.source")}
@@ -965,6 +970,7 @@ function CatalogRow({
   return (
     <button
       type="button"
+      tabIndex={0}
       data-ui="control"
       data-catalog={item.id}
       data-loaded={loaded ? "true" : "false"}
@@ -980,7 +986,7 @@ function CatalogRow({
         <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
       ) : null}
       <span className="flex min-w-0 items-center gap-1.5">
-        <span className="inline-flex h-4 min-w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono">
+        <span className="inline-flex h-[calc(var(--list-row)-8px)] min-w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono">
           {magnitudeLabel(item.magnitude, item.mag_type)}
         </span>
         <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
@@ -1027,14 +1033,14 @@ function SavedHeaderTools({ count = 0 }: { count?: number }) {
     <>
       <span
         data-saved-dir
-        className="min-w-0 flex-1 truncate text-left text-[11px] text-dim"
+        className="min-w-0 flex-1 truncate text-left text-ui-sm text-muted-foreground"
         title={saved?.dir ?? ""}
         dir="rtl"
       >
         <bdi>{saved?.dir ?? ""}</bdi>
       </span>
       {count > 0 ? (
-        <span className="shrink-0 rounded-[2px] bg-raised px-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+        <span className="shrink-0 rounded-[2px] bg-raised px-1 font-mono text-micro text-muted-foreground tabular-nums">
           {count}
         </span>
       ) : null}
@@ -1140,7 +1146,7 @@ function SavedSection() {
 function LiveSavedSection({ onReview }: { onReview: () => void }) {
   return (
     <section data-section="saved" className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-6 shrink-0 items-center gap-1 border-b px-2">
+      <div className="flex h-(--list-row) shrink-0 items-center gap-1 border-b px-2">
         <SavedHeaderTools />
       </div>
       <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
@@ -1166,6 +1172,7 @@ function SavedRow({
   return (
     <button
       type="button"
+      tabIndex={0}
       data-ui="control"
       data-saved={item.path}
       data-current={current ? "true" : "false"}
@@ -1181,7 +1188,7 @@ function SavedRow({
         <span className="absolute inset-y-0 left-0 w-[2px] bg-accent" />
       ) : null}
       <span className="flex min-w-0 items-center gap-1.5">
-        <span className="inline-flex h-4 min-w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono">
+        <span className="inline-flex h-[calc(var(--list-row)-8px)] min-w-11 shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono">
           {magnitudeLabel(item.magnitude, item.mag_type)}
         </span>
         <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
