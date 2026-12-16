@@ -542,7 +542,7 @@ export const HelicorderStage = memo(function HelicorderStage({
                       <span
                         key={`${index}-${row.label}`}
                         data-ui="label"
-                        className="absolute left-0 max-w-full truncate px-0.5 font-mono text-[10px] leading-[10px] text-muted-foreground tabular-nums"
+                        className="absolute left-0 max-w-full truncate px-0.5 font-mono text-micro leading-[10px] text-muted-foreground tabular-nums"
                         style={{ top }}
                       >
                         {row.label}
@@ -737,7 +737,7 @@ export const HelicorderStage = memo(function HelicorderStage({
                             <span
                               data-ui="label"
                               data-tick
-                              className="absolute top-0 left-1 font-mono text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
+                              className="absolute top-0 left-1 font-mono text-micro leading-5 whitespace-nowrap text-muted-foreground"
                             >
                               {tick.label}
                             </span>

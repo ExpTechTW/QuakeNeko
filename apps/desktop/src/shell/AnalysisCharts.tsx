@@ -2,6 +2,15 @@ import { useEffect, useRef } from "react"
 
 import { localClock } from "@/event/format.ts"
 import { token, tokenCss, type ThemeName } from "@/lib/tokens.ts"
+import { canvasFont } from "@/lib/uiFont.ts"
+
+/**
+ * The charts' label faces. Sizes are the page's semantic ones
+ * (`canvasFont`, `--ui-font-*`), read at each draw, so they follow the
+ * density.
+ */
+const CHART_MONO = "ui-monospace, SFMono-Regular, monospace"
+const CHART_SANS = "system-ui, sans-serif"
 
 /**
  * The NS / EW / UD component colours: the seismological red / green / blue
@@ -210,7 +219,7 @@ export function TriaxialWaveformCanvas({
 
     // Top clock ticks
     if (showTopTicks) {
-      ctx.font = "10px ui-monospace, SFMono-Regular, monospace"
+      ctx.font = canvasFont("micro", CHART_MONO)
       ctx.fillStyle = c.muted
       ctx.textAlign = "center"
       ctx.textBaseline = "bottom"
@@ -268,7 +277,7 @@ export function TriaxialWaveformCanvas({
       }
 
       // Y ticks
-      ctx.font = "9.5px ui-monospace, SFMono-Regular, monospace"
+      ctx.font = canvasFont("micro", CHART_MONO)
       ctx.fillStyle = c.muted
       ctx.textAlign = "right"
       ctx.textBaseline = "top"
@@ -284,7 +293,7 @@ export function TriaxialWaveformCanvas({
       ctx.fillStyle = accent
       ctx.fillRect(padL + 5, yTop + 5, 3, 10)
       ctx.fillStyle = c.text
-      ctx.font = "600 10px system-ui, sans-serif"
+      ctx.font = canvasFont("micro", CHART_SANS, 600)
       ctx.fillText(label, padL + 11, yTop + 4)
 
       if (r === 1) {
@@ -294,7 +303,7 @@ export function TriaxialWaveformCanvas({
         ctx.textAlign = "center"
         ctx.textBaseline = "middle"
         ctx.fillStyle = c.muted
-        ctx.font = "10px system-ui, sans-serif"
+        ctx.font = canvasFont("micro", CHART_SANS)
         ctx.fillText(unit, 0, 0)
         ctx.restore()
       }
@@ -375,13 +384,13 @@ export function AmplitudeBandCanvas({
     ctx.fillRect(0, 0, w, h)
 
     // Header
-    ctx.font = "600 10.5px system-ui, sans-serif"
+    ctx.font = canvasFont("sm", CHART_SANS, 600)
     ctx.fillStyle = c.text
     ctx.textAlign = "left"
     ctx.textBaseline = "bottom"
     ctx.fillText(title, padL, padT - 4)
 
-    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, monospace"
+    ctx.font = canvasFont("sm", CHART_MONO, 600)
     ctx.fillStyle = c.peak
     ctx.textAlign = "right"
     ctx.fillText(peakLabel, padL + plotW, padT - 4)
@@ -400,7 +409,7 @@ export function AmplitudeBandCanvas({
         ctx.fillRect(padL, y1, plotW, y2 - y1)
       }
       if (y2 - y1 >= 12 && band.label) {
-        ctx.font = "9.5px system-ui, sans-serif"
+        ctx.font = canvasFont("micro", CHART_SANS)
         ctx.fillStyle = c.muted
         ctx.textAlign = "left"
         ctx.textBaseline = "middle"
@@ -410,7 +419,7 @@ export function AmplitudeBandCanvas({
 
     // Horizontal grid + Y ticks
     const ySteps = fixedYMax ? Math.round(fixedYMax) : 4
-    ctx.font = "9.5px ui-monospace, SFMono-Regular, monospace"
+    ctx.font = canvasFont("micro", CHART_MONO)
     ctx.textAlign = "right"
     ctx.textBaseline = "middle"
     for (let i = 0; i <= ySteps; i++) {
@@ -475,7 +484,7 @@ export function AmplitudeBandCanvas({
 
     // Note badge
     if (note) {
-      ctx.font = "10px system-ui, sans-serif"
+      ctx.font = canvasFont("micro", CHART_SANS)
       ctx.fillStyle = c.muted
       ctx.textAlign = "left"
       ctx.textBaseline = "top"
@@ -494,12 +503,12 @@ export function AmplitudeBandCanvas({
     ctx.textAlign = "center"
     ctx.textBaseline = "middle"
     ctx.fillStyle = c.muted
-    ctx.font = "10px system-ui, sans-serif"
+    ctx.font = canvasFont("micro", CHART_SANS)
     ctx.fillText(unit, 0, 0)
     ctx.restore()
 
     if (showBottomTicks) {
-      ctx.font = "10px ui-monospace, SFMono-Regular, monospace"
+      ctx.font = canvasFont("micro", CHART_MONO)
       ctx.fillStyle = c.muted
       ctx.textAlign = "center"
       ctx.textBaseline = "top"
@@ -579,13 +588,13 @@ export function LogSpectrumCanvas({
     ctx.fillRect(0, 0, w, h)
 
     // Title
-    ctx.font = "600 11.5px system-ui, sans-serif"
+    ctx.font = canvasFont("ui", CHART_SANS, 600)
     ctx.fillStyle = c.text
     ctx.textAlign = "left"
     ctx.textBaseline = "bottom"
     ctx.fillText(title, padL, padT - 6)
     if (subtitle) {
-      ctx.font = "10px ui-monospace, SFMono-Regular, monospace"
+      ctx.font = canvasFont("micro", CHART_MONO)
       ctx.fillStyle = c.muted
       ctx.textAlign = "right"
       ctx.fillText(subtitle, padL + plotW, padT - 6)
@@ -636,7 +645,7 @@ export function LogSpectrumCanvas({
     // X log grid
     const minExpX = Math.floor(logX0)
     const maxExpX = Math.ceil(logX1)
-    ctx.font = "9.5px ui-monospace, SFMono-Regular, monospace"
+    ctx.font = canvasFont("micro", CHART_MONO)
     for (let e = minExpX; e <= maxExpX; e++) {
       for (let m = 1; m < 10; m++) {
         const v = m * 10 ** e
@@ -740,7 +749,7 @@ export function LogSpectrumCanvas({
       ctx.setLineDash([])
       if (markerLabel) {
         ctx.fillStyle = c.peak
-        ctx.font = "600 10px ui-monospace, SFMono-Regular, monospace"
+        ctx.font = canvasFont("micro", CHART_MONO, 600)
         ctx.textAlign = mx > padL + plotW * 0.75 ? "right" : "left"
         ctx.textBaseline = "top"
         ctx.fillText(
@@ -755,7 +764,7 @@ export function LogSpectrumCanvas({
     // Legend inside bottom-left
     let lx = padL + 8
     const ly = padT + plotH - 12
-    ctx.font = "10px system-ui, sans-serif"
+    ctx.font = canvasFont("micro", CHART_SANS)
     ctx.textAlign = "left"
     ctx.textBaseline = "middle"
     for (const curve of curves) {
@@ -776,7 +785,7 @@ export function LogSpectrumCanvas({
 
     // Axis titles
     ctx.fillStyle = c.muted
-    ctx.font = "10px system-ui, sans-serif"
+    ctx.font = canvasFont("micro", CHART_SANS)
     ctx.textAlign = "center"
     ctx.textBaseline = "bottom"
     ctx.fillText(xLabel, padL + plotW * 0.5, h - 2)
@@ -837,7 +846,7 @@ export function HusidCanvas({
     ctx.fillStyle = c.bg
     ctx.fillRect(0, 0, w, h)
 
-    ctx.font = "600 11px system-ui, sans-serif"
+    ctx.font = canvasFont("sm", CHART_SANS, 600)
     ctx.fillStyle = c.text
     ctx.textAlign = "left"
     ctx.textBaseline = "bottom"
@@ -858,7 +867,7 @@ export function HusidCanvas({
       ctx.moveTo(padL, y)
       ctx.lineTo(padL + plotW, y)
       ctx.stroke()
-      ctx.font = "9.5px ui-monospace, SFMono-Regular, monospace"
+      ctx.font = canvasFont("micro", CHART_MONO)
       ctx.fillStyle = c.muted
       ctx.textAlign = "right"
       ctx.textBaseline = "middle"
@@ -884,7 +893,7 @@ export function HusidCanvas({
       ctx.stroke()
       ctx.setLineDash([])
       ctx.fillStyle = c.reference
-      ctx.font = "9.5px ui-monospace, SFMono-Regular, monospace"
+      ctx.font = canvasFont("micro", CHART_MONO)
       ctx.textAlign = "center"
       ctx.textBaseline = "top"
       ctx.fillText(lbl, x, padT + 3)
@@ -912,7 +921,7 @@ export function HusidCanvas({
     ctx.strokeRect(padL, padT, plotW, plotH)
 
     ctx.fillStyle = c.muted
-    ctx.font = "10px ui-monospace, SFMono-Regular, monospace"
+    ctx.font = canvasFont("micro", CHART_MONO)
     ctx.textAlign = "center"
     ctx.textBaseline = "top"
     for (let i = 0; i <= 4; i++) {
@@ -961,7 +970,7 @@ export function LpgmSpectrumCanvas({
     ctx.fillStyle = c.bg
     ctx.fillRect(0, 0, w, h)
 
-    ctx.font = "600 11px system-ui, sans-serif"
+    ctx.font = canvasFont("sm", CHART_SANS, 600)
     ctx.fillStyle = c.text
     ctx.textAlign = "left"
     ctx.textBaseline = "bottom"
@@ -988,7 +997,7 @@ export function LpgmSpectrumCanvas({
       ctx.fillRect(padL, yOf(hi), plotW, yOf(lo) - yOf(hi))
       if (yOf(lo) - yOf(hi) >= 12) {
         ctx.fillStyle = c.muted
-        ctx.font = "9.5px system-ui, sans-serif"
+        ctx.font = canvasFont("micro", CHART_SANS)
         ctx.textAlign = "left"
         ctx.textBaseline = "middle"
         ctx.fillText(
@@ -1009,7 +1018,7 @@ export function LpgmSpectrumCanvas({
       ctx.lineTo(padL + plotW, y)
       ctx.stroke()
       ctx.fillStyle = c.muted
-      ctx.font = "9.5px ui-monospace, SFMono-Regular, monospace"
+      ctx.font = canvasFont("micro", CHART_MONO)
       ctx.textAlign = "right"
       ctx.textBaseline = "middle"
       ctx.fillText(fmtVal(v), padL - 4, y)
@@ -1036,7 +1045,7 @@ export function LpgmSpectrumCanvas({
     ctx.strokeRect(padL, padT, plotW, plotH)
 
     ctx.fillStyle = c.muted
-    ctx.font = "10px ui-monospace, SFMono-Regular, monospace"
+    ctx.font = canvasFont("micro", CHART_MONO)
     ctx.textAlign = "center"
     ctx.textBaseline = "top"
     for (const p of [2, 3, 4, 5, 6, 7]) {

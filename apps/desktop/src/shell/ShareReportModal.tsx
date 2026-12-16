@@ -189,10 +189,10 @@ export function ShareReportModal({ waitAutoId }: { waitAutoId?: string }) {
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b px-3.5 py-2.5">
         <div className="flex items-center gap-2">
-          <DialogTitle className="text-[13px] font-semibold">
+          <DialogTitle className="text-ui-lg font-semibold">
             {t("share.title")}
           </DialogTitle>
-          <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+          <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-micro text-muted-foreground">
             1920 × 1080 PNG
           </span>
         </div>
@@ -216,7 +216,7 @@ export function ShareReportModal({ waitAutoId }: { waitAutoId?: string }) {
                 onClick={() => setReportTheme(id)}
                 className={(pressed) =>
                   cn(
-                    "inline-flex h-6 items-center gap-1 rounded-[3px] px-2 text-[11px] font-medium transition-colors",
+                    "inline-flex h-6 items-center gap-1 rounded-[3px] px-2 text-ui-sm font-medium transition-colors",
                     pressed
                       ? "bg-[var(--accent)] text-black"
                       : "text-muted-foreground hover:text-foreground"
@@ -230,7 +230,7 @@ export function ShareReportModal({ waitAutoId }: { waitAutoId?: string }) {
           </Segmented>
           <DialogClose
             data-ui="control"
-            className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-raised hover:text-foreground"
+            className="rounded px-1.5 py-0.5 text-ui-sm text-muted-foreground hover:bg-raised hover:text-foreground"
           >
             {t("action.close")}
           </DialogClose>
@@ -267,7 +267,7 @@ export function ShareReportModal({ waitAutoId }: { waitAutoId?: string }) {
 
       {/* Footer actions */}
       <div className="flex items-center justify-between gap-3 border-t px-3.5 py-2.5">
-        <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+        <span className="min-w-0 truncate text-ui-sm text-muted-foreground">
           {status ?? t("share.hint")}
         </span>
         <div className="flex shrink-0 items-center gap-2">

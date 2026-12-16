@@ -79,8 +79,10 @@ export function PickMenu({
         >
           {t("wave.phase")}
           <span className="flex items-center gap-1">
-            <span className="font-mono text-dim">{mark.phase}</span>
-            <ChevronRightIcon className="size-3 text-dim" />
+            <span className="font-mono text-muted-foreground">
+              {mark.phase}
+            </span>
+            <ChevronRightIcon className="size-3 text-muted-foreground" />
           </span>
         </ContextMenu.SubmenuTrigger>
         <ContextMenu.Portal>
@@ -130,7 +132,7 @@ export function PickMenu({
           className={cn(ITEM, "justify-between")}
         >
           {t("wave.polarity")}
-          <ChevronRightIcon className="size-3 text-dim" />
+          <ChevronRightIcon className="size-3 text-muted-foreground" />
         </ContextMenu.SubmenuTrigger>
         <ContextMenu.Portal>
           <ContextMenu.Positioner
@@ -159,7 +161,9 @@ export function PickMenu({
                       </ContextMenu.RadioItemIndicator>
                     </span>
                     {t(item.label)}
-                    <span className="ml-auto pl-4 text-dim">{item.glyph}</span>
+                    <span className="ml-auto pl-4 text-muted-foreground">
+                      {item.glyph}
+                    </span>
                   </ContextMenu.RadioItem>
                 ))}
               </ContextMenu.RadioGroup>
@@ -174,8 +178,10 @@ export function PickMenu({
         >
           {t("wave.weight")}
           <span className="flex items-center gap-1">
-            <span className="font-mono text-dim">{mark.weight}</span>
-            <ChevronRightIcon className="size-3 text-dim" />
+            <span className="font-mono text-muted-foreground">
+              {mark.weight}
+            </span>
+            <ChevronRightIcon className="size-3 text-muted-foreground" />
           </span>
         </ContextMenu.SubmenuTrigger>
         <ContextMenu.Portal>
@@ -218,7 +224,7 @@ export function PickMenu({
         onClick={() => picks.associate(id)}
       >
         {t("pick.associate")}
-        <span className="ml-auto pl-4 font-mono text-dim">A</span>
+        <span className="ml-auto pl-4 font-mono text-muted-foreground">A</span>
       </ContextMenu.Item>
       <ContextMenu.Item
         data-menu="unassociate"
@@ -227,7 +233,7 @@ export function PickMenu({
         onClick={() => picks.unassociate(id)}
       >
         {t("pick.unassociate")}
-        <span className="ml-auto pl-4 font-mono text-dim">U</span>
+        <span className="ml-auto pl-4 font-mono text-muted-foreground">U</span>
       </ContextMenu.Item>
       {mark.owner === "other" && mark.eventId !== null ? (
         <ContextMenu.Item

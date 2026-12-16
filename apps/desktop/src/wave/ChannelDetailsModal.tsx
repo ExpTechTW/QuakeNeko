@@ -252,16 +252,16 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
           <InfoIcon className="size-4 shrink-0 text-accent" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <DialogTitle className="truncate font-mono text-[13px] font-semibold">
+              <DialogTitle className="truncate font-mono text-ui-lg font-semibold">
                 {nslc}
               </DialogTitle>
               {report?.station_name && report.station_name !== report.sta ? (
-                <span className="truncate text-[11px] text-muted-foreground">
+                <span className="truncate text-ui-sm text-muted-foreground">
                   {report.station_name}
                 </span>
               ) : null}
             </div>
-            <div className="text-[10px] text-muted-foreground">
+            <div className="text-micro text-muted-foreground">
               {t("cd.title")} · {zone}
             </div>
           </div>
@@ -307,7 +307,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
       {/* Body */}
       <div
         data-scroll
-        className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 text-[11px]"
+        className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 text-ui-sm"
       >
         {loading && !report ? (
           <div className="flex items-center justify-center gap-2 py-10 text-muted-foreground">
@@ -327,7 +327,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                 badge={
                   <span
                     className={cn(
-                      "inline-flex items-center gap-1.5 rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium",
+                      "inline-flex items-center gap-1.5 rounded-[3px] border px-1.5 py-0.5 text-micro font-medium",
                       CHANNEL_STATUS_META[statusEval.primary].badgeClass
                     )}
                   >
@@ -340,7 +340,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                 }
               >
                 {statusEval.issues.length === 0 ? (
-                  <div className="flex items-center gap-2 text-[11px] text-ok">
+                  <div className="flex items-center gap-2 text-ui-sm text-ok">
                     <CheckCircle2Icon className="size-3.5 shrink-0" />
                     <span>{t("wave.status_desc_ready")}</span>
                   </div>
@@ -353,7 +353,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                       >
                         <span
                           className={cn(
-                            "mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-[2px] border px-1.5 py-px text-[10px] font-medium",
+                            "mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-[2px] border px-1.5 py-px text-micro font-medium",
                             CHANNEL_STATUS_META[st].badgeClass
                           )}
                         >
@@ -363,7 +363,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                           />
                           {t(`wave.status_${st}`)}
                         </span>
-                        <span className="text-[10px] leading-relaxed text-muted-foreground">
+                        <span className="text-micro leading-relaxed text-muted-foreground">
                           {issueDetailText(st)}
                         </span>
                       </div>
@@ -373,7 +373,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
 
                 {/* Color Legend (all 8 unified statuses in priority order) */}
                 <div className="mt-2 border-t border-border/40 pt-2">
-                  <div className="mb-1.5 flex items-center justify-between text-[10px] text-muted-foreground">
+                  <div className="mb-1.5 flex items-center justify-between text-micro text-muted-foreground">
                     <span>{t("cd.color_legend_title")}</span>
                     <span>{t("cd.color_legend_priority")}</span>
                   </div>
@@ -387,7 +387,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                         <div
                           key={st}
                           className={cn(
-                            "flex items-start gap-2 rounded-[3px] px-1.5 py-1 text-[10px]",
+                            "flex items-start gap-2 rounded-[3px] px-1.5 py-1 text-micro",
                             active
                               ? "bg-raised/90 ring-1 ring-border"
                               : "bg-panel/30 opacity-80"
@@ -401,12 +401,12 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                           />
                           <div className="min-w-0 leading-tight">
                             <div className="flex items-center gap-1 font-medium text-foreground">
-                              <span className="font-mono text-[9px] text-muted-foreground">
+                              <span className="font-mono text-micro text-muted-foreground">
                                 {idx + 1}.
                               </span>
                               <span>{t(`wave.status_${st}`)}</span>
                             </div>
-                            <div className="mt-0.5 text-[9.5px] text-muted-foreground">
+                            <div className="mt-0.5 text-micro text-muted-foreground">
                               {t(`wave.status_desc_${st}`)}
                             </div>
                           </div>
@@ -471,7 +471,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
               </Grid>
               {report.sibling_channels.length > 0 ? (
                 <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-border/40 pt-1.5">
-                  <span className="mr-1 text-[10px] text-muted-foreground">
+                  <span className="mr-1 text-micro text-muted-foreground">
                     {t("cd.siblings")} ({report.sibling_channels.length}):
                   </span>
                   {report.sibling_channels.map((ch) => {
@@ -481,7 +481,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                       <span
                         key={ch}
                         className={cn(
-                          "rounded-[2px] border px-1 py-px font-mono text-[10px]",
+                          "rounded-[2px] border px-1 py-px font-mono text-micro",
                           isSelf
                             ? "border-accent/60 bg-accent/15 text-accent"
                             : "border-border/60 bg-raised/50 text-muted-foreground"
@@ -579,7 +579,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
               }
             >
               {stationQcBad && !qcBad ? (
-                <p className="mb-1.5 rounded-[3px] border border-danger/40 bg-danger/10 px-2 py-1 text-[10px] text-danger">
+                <p className="mb-1.5 rounded-[3px] border border-danger/40 bg-danger/10 px-2 py-1 text-micro text-danger">
                   {fill(t("cd.station_qc_banner"), {
                     reason: t(`qc.reason_${report.station_qc_issue}`),
                   })}
@@ -673,7 +673,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                   />
                 </Grid>
               ) : (
-                <p className="text-[10px] text-muted-foreground">
+                <p className="text-micro text-muted-foreground">
                   {t("cd.qc_no_samples")}
                 </p>
               )}
@@ -750,10 +750,10 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
               ) : report.response.status === "out_of_range" &&
                 report.response.available_epochs.length > 0 ? (
                 <div className="flex flex-col gap-1">
-                  <p className="text-[10px] text-accent">
+                  <p className="text-micro text-accent">
                     {t("cd.resp_out_of_range_hint")}
                   </p>
-                  <div className="flex flex-col gap-0.5 rounded-[3px] border border-border/60 bg-background/50 p-1.5 font-mono text-[10px]">
+                  <div className="flex flex-col gap-0.5 rounded-[3px] border border-border/60 bg-background/50 p-1.5 font-mono text-micro">
                     {report.response.available_epochs.map((ep, idx) => (
                       <div
                         key={`${ep.start}-${idx}`}
@@ -765,7 +765,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                             ? fmtEpoch(ep.end, offsetSeconds)
                             : t("cd.resp_open_end")}
                         </span>
-                        <span className="truncate text-dim">
+                        <span className="truncate text-muted-foreground">
                           {ep.format} · {ep.source_file}
                         </span>
                       </div>
@@ -773,7 +773,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                   </div>
                 </div>
               ) : (
-                <p className="text-[10px] text-muted-foreground">
+                <p className="text-micro text-muted-foreground">
                   {t("cd.resp_missing_hint")}
                 </p>
               )}
@@ -809,7 +809,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                     />
                   </Grid>
                   {report.event.picks.length > 0 ? (
-                    <div className="mt-1.5 flex flex-col gap-0.5 border-t border-border/40 pt-1.5 font-mono text-[10px] tabular-nums">
+                    <div className="mt-1.5 flex flex-col gap-0.5 border-t border-border/40 pt-1.5 font-mono text-micro tabular-nums">
                       {report.event.picks.map((p, idx) => (
                         <div
                           key={`${p.phase}-${p.time}-${idx}`}
@@ -843,7 +843,7 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
                   ) : null}
                 </>
               ) : (
-                <p className="text-[10px] text-muted-foreground">
+                <p className="text-micro text-muted-foreground">
                   {t("cd.ev_no_origin")}
                 </p>
               )}
@@ -911,13 +911,13 @@ function Item({
 }) {
   return (
     <div className={cn("min-w-0", span2 && "sm:col-span-2")}>
-      <div className="text-[10px] leading-tight text-muted-foreground">
+      <div className="text-micro leading-tight text-muted-foreground">
         {label}
       </div>
       <div
         title={value}
         className={cn(
-          "truncate text-[11px] leading-snug",
+          "truncate text-ui-sm leading-snug",
           mono && "font-mono tabular-nums",
           danger
             ? "font-semibold text-danger"
@@ -942,7 +942,7 @@ function Badge({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium",
+        "inline-flex items-center gap-1 rounded-[3px] border px-1.5 py-0.5 text-micro font-medium",
         tone === "ok" && "border-live/40 bg-live/15 text-live",
         tone === "warn" && "border-accent/40 bg-accent/15 text-accent",
         tone === "danger" && "border-danger/40 bg-danger/15 text-danger",

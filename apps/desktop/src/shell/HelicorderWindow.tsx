@@ -164,7 +164,7 @@ export function HelicorderWindow({
         <NekoLogo className="size-4 shrink-0" />
         <span
           data-ui="label"
-          className="text-[11px] font-medium whitespace-nowrap text-foreground"
+          className="text-ui-sm font-medium whitespace-nowrap text-foreground"
         >
           {t("panel.helicorder")}
         </span>
@@ -182,7 +182,7 @@ export function HelicorderWindow({
             data-heli-analyze
             size="xs"
             variant="default"
-            className="h-[22px] gap-1 px-2 text-[11px]"
+            className="h-[22px] gap-1 px-2 text-ui-sm"
             onClick={() => {
               void engine
                 .openManualWindow({
@@ -215,7 +215,7 @@ export function HelicorderWindow({
   )
 
   return (
-    <div className="flex h-svh w-svw flex-col overflow-hidden bg-background text-[12px] text-foreground select-none">
+    <div className="flex h-svh w-svw flex-col overflow-hidden bg-background text-ui text-foreground select-none">
       <div className="min-h-0 flex-1">
         <HelicorderStage
           standalone
@@ -224,7 +224,7 @@ export function HelicorderWindow({
           toolbarEnd={toolbarEnd}
         />
       </div>
-      <footer className="flex h-[24px] shrink-0 items-center gap-3 border-t bg-panel px-2.5 font-mono text-[11px] text-muted-foreground">
+      <footer className="flex h-[24px] shrink-0 items-center gap-3 border-t bg-panel px-2.5 font-mono text-ui-sm text-muted-foreground">
         <span className="shrink-0 truncate text-foreground/90">
           {heli.nslc ? channelText(heli.nslc) : t("heli.channel_none")}
           {stationName ? (
@@ -238,8 +238,9 @@ export function HelicorderWindow({
         </span>
         <button
           type="button"
+          tabIndex={0}
           data-ui="control"
-          className="shrink-0 rounded-[3px] px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-raised hover:text-foreground"
+          className="shrink-0 rounded-[3px] px-1.5 py-0.5 text-micro text-muted-foreground hover:bg-raised hover:text-foreground"
           onClick={() => setZone(zone === "taipei" ? "utc" : "taipei")}
         >
           {tzLabel}

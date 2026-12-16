@@ -88,7 +88,7 @@ export function ConfirmDiscard({ then }: { then: ConfirmAction }) {
       {saving && message ? (
         <p
           data-ui="label"
-          className="mt-2 text-[11px] break-words text-muted-foreground"
+          className="mt-2 text-ui-sm break-words text-muted-foreground"
         >
           {fill(t(message.key), message.args)}
         </p>
@@ -152,7 +152,7 @@ export function ConfirmDeleteAuto({ event }: { event: AutoEventItem }) {
   return (
     <ModalShell kind="delete_auto" title={t("monitor.delete_title")}>
       <p data-confirm-text>{t("monitor.delete_body")}</p>
-      <div className="mt-2 rounded-[2px] border bg-raised/60 px-2 py-1.5 font-mono text-[11px]">
+      <div className="mt-2 rounded-[2px] border bg-raised/60 px-2 py-1.5 font-mono text-ui-sm">
         <div className="flex items-center gap-2">
           <span className="font-medium text-foreground">
             {magnitudeBadge(event)}

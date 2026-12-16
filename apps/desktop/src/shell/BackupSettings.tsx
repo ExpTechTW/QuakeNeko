@@ -262,7 +262,7 @@ export function BackupSettingsSection() {
           role="status"
           data-backup-toast={toast.kind}
           className={cn(
-            "mb-3 flex items-start gap-2 rounded-[3px] border px-2 py-1.5 text-[11px]",
+            "mb-3 flex items-start gap-2 rounded-[3px] border px-2 py-1.5 text-ui-sm",
             toast.kind === "success"
               ? "border-ok/40 bg-ok/10 text-foreground"
               : "border-danger/40 bg-danger/10 text-foreground"
@@ -275,7 +275,7 @@ export function BackupSettingsSection() {
                 data-backup-toast-line
                 className={cn(
                   "break-all",
-                  i > 0 && "mt-0.5 font-mono text-[10px] text-muted-foreground"
+                  i > 0 && "mt-0.5 font-mono text-micro text-muted-foreground"
                 )}
               >
                 {line}
@@ -296,6 +296,7 @@ export function BackupSettingsSection() {
           </div>
           <button
             type="button"
+            tabIndex={0}
             data-ui="control"
             data-backup-toast-close
             aria-label={t("action.close")}
@@ -339,13 +340,13 @@ export function BackupSettingsSection() {
                 <span>{t("backup.export")}</span>
               </Button>
             </div>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">
+            <p className="mt-0.5 text-ui-sm text-muted-foreground">
               {t("backup.export_hint")}
             </p>
             {inventory === null ? (
               <p
                 data-backup-loading
-                className="mt-2 text-[11px] text-muted-foreground"
+                className="mt-2 text-ui-sm text-muted-foreground"
               >
                 {t("backup.loading")}
               </p>
@@ -366,7 +367,7 @@ export function BackupSettingsSection() {
                     >
                       <label
                         className={cn(
-                          "flex items-center gap-2 text-[12px]",
+                          "flex items-center gap-2 text-ui",
                           info.read_only ? "opacity-60" : "cursor-pointer"
                         )}
                       >
@@ -396,13 +397,13 @@ export function BackupSettingsSection() {
                         <span
                           data-backup-summary
                           title={summary}
-                          className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground"
+                          className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground"
                         >
                           {info.read_only ? t("backup.read_only") : summary}
                         </span>
                         <span
                           data-backup-size
-                          className="shrink-0 font-mono text-[10px] text-muted-foreground"
+                          className="shrink-0 font-mono text-micro text-muted-foreground"
                         >
                           {formatBytes(info.bytes)}
                         </span>
@@ -411,7 +412,7 @@ export function BackupSettingsSection() {
                         <label
                           data-backup-include-downloaded
                           className={cn(
-                            "mt-1 flex items-center gap-2 pl-5.5 text-[11px]",
+                            "mt-1 flex items-center gap-2 pl-5.5 text-ui-sm",
                             ticked ? "cursor-pointer" : "opacity-60"
                           )}
                         >
@@ -428,7 +429,7 @@ export function BackupSettingsSection() {
                           <span className="min-w-0 flex-1">
                             {t("backup.include_downloaded")}
                           </span>
-                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                          <span className="shrink-0 font-mono text-micro text-muted-foreground">
                             {fill(t("backup.include_downloaded_count"), {
                               items: String(info.downloaded?.items ?? 0),
                               size: formatBytes(info.downloaded?.bytes ?? 0),
@@ -460,7 +461,7 @@ export function BackupSettingsSection() {
                 <span>{t("backup.import")}</span>
               </Button>
             </div>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">
+            <p className="mt-0.5 text-ui-sm text-muted-foreground">
               {t("backup.import_hint")}
             </p>
           </section>
@@ -477,13 +478,13 @@ function DiffChips({ diff, mode }: { diff: BackupDiff; mode: string }) {
     return (
       <span
         data-backup-diff="none"
-        className="shrink-0 rounded-[2px] border border-border/70 px-1 text-[10px] text-muted-foreground"
+        className="shrink-0 rounded-[2px] border border-border/70 px-1 text-micro text-muted-foreground"
       >
         {t("backup.no_change")}
       </span>
     )
   }
-  const chip = "shrink-0 rounded-[2px] border px-1 font-mono text-[10px]"
+  const chip = "shrink-0 rounded-[2px] border px-1 font-mono text-micro"
   if ("fields" in diff) {
     return (
       <span
@@ -544,7 +545,7 @@ function ProblemLine({ problem }: { problem: BackupProblem }) {
       data-backup-problem={problem.code}
       data-severity={problem.severity}
       className={cn(
-        "mt-0.5 pl-5.5 text-[10px] break-all",
+        "mt-0.5 pl-5.5 text-micro break-all",
         problem.severity === "error" ? "text-danger" : "text-warn"
       )}
     >
@@ -587,7 +588,7 @@ function PreviewRow({
       data-disabled={!enabled || undefined}
       className="px-2 py-1"
     >
-      <div className="flex items-center gap-2 text-[12px]">
+      <div className="flex items-center gap-2 text-ui">
         <input
           type="checkbox"
           data-ui="control"
@@ -606,7 +607,7 @@ function PreviewRow({
         <span
           data-backup-summary
           title={summary}
-          className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground"
+          className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground"
         >
           {summary}
         </span>
@@ -622,7 +623,7 @@ function PreviewRow({
               onChoice({ ...choice, mode: ev.target.value as ImportMode })
             }
             className={cn(
-              "h-[22px] shrink-0 rounded-[3px] border border-input bg-panel px-1 text-[11px] text-foreground outline-none disabled:opacity-50",
+              "h-[22px] shrink-0 rounded-[3px] border border-input bg-panel px-1 text-ui-sm text-foreground outline-none disabled:opacity-50",
               FOCUS_RING
             )}
           >
@@ -637,7 +638,7 @@ function PreviewRow({
       {enabled && ticked && choice.mode !== section.default_mode ? (
         <p
           data-backup-mode-note
-          className="mt-0.5 pl-5.5 text-[10px] text-muted-foreground"
+          className="mt-0.5 pl-5.5 text-micro text-muted-foreground"
         >
           {fill(t("backup.changes_for"), { mode: defaultMode })}
         </p>
@@ -645,7 +646,7 @@ function PreviewRow({
       {why ? (
         <p
           data-backup-why
-          className="mt-0.5 pl-5.5 text-[11px] text-muted-foreground"
+          className="mt-0.5 pl-5.5 text-ui-sm text-muted-foreground"
         >
           {why}
         </p>
@@ -685,12 +686,12 @@ function ImportPreview({
         data-backup-file
         className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1"
       >
-        <p className="font-mono text-[11px] break-all text-foreground">
+        <p className="font-mono text-ui-sm break-all text-foreground">
           {preview.file.name}
         </p>
         <p
           data-backup-file-meta
-          className="mt-0.5 text-[11px] text-muted-foreground"
+          className="mt-0.5 text-ui-sm text-muted-foreground"
         >
           {fill(t("backup.file_meta"), {
             version: preview.file.app_version,

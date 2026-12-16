@@ -85,7 +85,7 @@ export function ShortcutsSection() {
   return (
     <div data-shortcuts-section className="flex flex-col gap-2.5">
       <div className="flex items-center justify-between gap-2">
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-ui-sm text-muted-foreground">
           {t("keys.record_hint")}
         </p>
         <Button
@@ -109,7 +109,7 @@ export function ShortcutsSection() {
         <p
           role="alert"
           data-shortcut-conflict
-          className="rounded-[3px] border border-warn/40 bg-warn/10 px-2 py-1 text-[11px] text-warn"
+          className="rounded-[3px] border border-warn/40 bg-warn/10 px-2 py-1 text-ui-sm text-warn"
         >
           {conflict}
         </p>
@@ -136,7 +136,7 @@ export function ShortcutsSection() {
                       data-shortcut={item.id}
                       className="flex min-h-[28px] items-center justify-between gap-2 py-1"
                     >
-                      <span className="flex min-w-0 items-center gap-1.5 text-[11px]">
+                      <span className="flex min-w-0 items-center gap-1.5 text-ui-sm">
                         <span className="truncate">{t(item.label)}</span>
                         {custom ? (
                           <span
@@ -148,6 +148,7 @@ export function ShortcutsSection() {
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
+                          tabIndex={0}
                           data-ui="control"
                           data-record-shortcut={item.id}
                           aria-pressed={recording}
@@ -173,16 +174,14 @@ export function ShortcutsSection() {
                           )}
                         >
                           {recording ? (
-                            <span className="animate-pulse text-[10px] font-medium">
+                            <span className="animate-pulse text-micro font-medium">
                               {t("keys.recording")}
                             </span>
                           ) : (
                             combos.map((combo, comboIndex) => (
                               <Fragment key={comboIndex}>
                                 {comboIndex > 0 ? (
-                                  <span className="text-[10px] text-dim">
-                                    /
-                                  </span>
+                                  <span className="text-micro text-dim">/</span>
                                 ) : null}
                                 <span className="flex items-center gap-0.5">
                                   {comboCaps(combo).map((cap) => (
@@ -195,6 +194,7 @@ export function ShortcutsSection() {
                         </button>
                         <button
                           type="button"
+                          tabIndex={0}
                           data-ui="control"
                           data-reset-shortcut={item.id}
                           disabled={!custom}
@@ -226,15 +226,13 @@ export function ShortcutsSection() {
                     data-shortcut-fixed={item.label}
                     className="flex min-h-[28px] items-center justify-between gap-2 py-1 opacity-70"
                   >
-                    <span className="truncate text-[11px]">
-                      {t(item.label)}
-                    </span>
+                    <span className="truncate text-ui-sm">{t(item.label)}</span>
                     <div className="flex shrink-0 items-center gap-1">
                       <span className="inline-flex h-[22px] items-center gap-1 px-1.5">
                         {item.keys.map((combo, comboIndex) => (
                           <Fragment key={comboIndex}>
                             {comboIndex > 0 ? (
-                              <span className="text-[10px] text-dim">
+                              <span className="text-micro text-dim">
                                 {item.label === "keys.weight" ? "–" : "/"}
                               </span>
                             ) : null}

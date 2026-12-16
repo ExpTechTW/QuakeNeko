@@ -117,7 +117,7 @@ export function EventsTabView({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex h-7 shrink-0 items-center justify-between border-b px-2">
-        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+        <span className="font-mono text-ui-sm text-muted-foreground tabular-nums">
           {fill(t("events.list_summary"), { events: String(rows.length) })}
         </span>
         <div className="flex items-center gap-0.5">
@@ -264,10 +264,11 @@ export function UnassociatedTray({
       <div className="flex h-7 min-w-0 items-center pr-1">
         <button
           type="button"
+          tabIndex={0}
           data-ui="control"
           data-unassociated-toggle
           aria-expanded={unfolded}
-          className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-[11px] text-muted-foreground hover:bg-raised hover:text-foreground"
+          className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-ui-sm text-muted-foreground hover:bg-raised hover:text-foreground"
           onClick={() => setFolded(unfolded)}
         >
           {unfolded ? (
@@ -287,7 +288,7 @@ export function UnassociatedTray({
             variant="ghost"
             disabled={locked}
             title={locked ? t("events.busy") : t("events.associate_all")}
-            className="h-5 shrink-0 px-1.5 text-[11px] text-accent"
+            className="h-5 shrink-0 px-1.5 text-ui-sm text-accent"
             onClick={() => {
               void events.sequence(
                 loose.map((row) => ({ type: "associate_pick", id: row.id }))
@@ -305,7 +306,7 @@ export function UnassociatedTray({
             variant="ghost"
             disabled={locked}
             title={locked ? t("events.busy") : t("events.delete_unassociated")}
-            className="h-5 shrink-0 px-1.5 text-[11px] text-muted-foreground hover:text-danger"
+            className="h-5 shrink-0 px-1.5 text-ui-sm text-muted-foreground hover:text-danger"
             onClick={() => {
               void events.sequence(
                 loose.map((row) => ({ type: "delete_pick", id: row.id }))
@@ -398,7 +399,7 @@ function EventRow({
         tabIndex={-1}
         title={locked && !row.current ? t("events.busy") : stamp}
         className={cn(
-          "group relative flex min-w-0 cursor-pointer flex-col gap-0.5 py-1.5 pr-1.5 pl-2.5 text-[11px] select-none focus-visible:z-10",
+          "group relative flex min-w-0 cursor-pointer flex-col gap-0.5 py-1.5 pr-1.5 pl-2.5 text-ui-sm select-none focus-visible:z-10",
           FOCUS_RING,
           row.current ? "bg-raised" : "hover:bg-raised/60"
         )}
@@ -418,7 +419,7 @@ function EventRow({
           <span
             data-event-number
             className={cn(
-              "inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded-[2px] px-1 text-[10px] font-semibold",
+              "inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded-[2px] px-1 text-micro font-semibold",
               row.current
                 ? "bg-accent text-accent-foreground"
                 : "bg-raised text-muted-foreground"
@@ -456,6 +457,7 @@ function EventRow({
             {row.time !== null ? (
               <button
                 type="button"
+                tabIndex={0}
                 data-ui="control"
                 data-event-focus-wave
                 aria-label={t("events.focus_wave")}
@@ -472,6 +474,7 @@ function EventRow({
             {onShowMap ? (
               <button
                 type="button"
+                tabIndex={0}
                 data-ui="control"
                 data-event-show-map
                 aria-label={t("inspector.show_on_map")}
@@ -487,6 +490,7 @@ function EventRow({
             ) : null}
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-event-remove
               disabled={locked}
@@ -525,7 +529,7 @@ function EventRow({
             </Menu.Root>
           </div>
         </div>
-        <div className="flex min-w-0 items-center justify-between gap-2 pl-7 font-mono text-[10px] text-muted-foreground tabular-nums">
+        <div className="flex min-w-0 items-center justify-between gap-2 pl-7 font-mono text-micro text-muted-foreground tabular-nums">
           <span className="min-w-0 truncate">
             {coords ? `${coords} · ` : ""}
             <span data-event-depth>{row.depth}</span>
@@ -554,7 +558,7 @@ function Chip({ chip, children }: { chip: EventChip; children: ReactNode }) {
     <span
       data-event-chip={chip}
       className={cn(
-        "flex h-4 shrink-0 items-center gap-0.5 rounded-[3px] px-1 font-sans text-[10px] leading-none",
+        "flex h-4 shrink-0 items-center gap-0.5 rounded-[3px] px-1 font-sans text-micro leading-none",
         chip === "dirty"
           ? "bg-panel text-foreground"
           : chip === "stale"
@@ -591,7 +595,7 @@ function UnassociatedTable({
       <p
         data-ui="label"
         data-unassociated-empty
-        className="px-2 py-2 text-center text-[11px] text-muted-foreground"
+        className="px-2 py-2 text-center text-ui-sm text-muted-foreground"
       >
         {t("events.unassociated_none")}
       </p>
@@ -606,14 +610,14 @@ function UnassociatedTable({
       <table className="w-full table-fixed border-collapse">
         <colgroup>
           <col />
-          <col className="w-[18px]" />
+          <col className="w-[24px]" />
           <col className="w-[100px]" />
           <col className="w-[54px]" />
           <col className="w-[34px]" />
           <col className="w-[38px]" />
         </colgroup>
         <thead className="sticky top-0 z-10 bg-panel">
-          <tr className="h-5 border-b text-[10px] text-muted-foreground">
+          <tr className="h-5 border-b text-micro text-muted-foreground">
             <th className="truncate px-1 text-left font-normal">
               {t("event.col_station")}
             </th>
@@ -642,14 +646,16 @@ function UnassociatedTable({
                 data-active={active ? "true" : "false"}
                 title={row.nslc}
                 className={cn(
-                  "group h-6 cursor-default border-b border-border/30 font-mono text-[11px] tabular-nums hover:bg-raised",
+                  "group h-6 cursor-default border-b border-border/30 font-mono text-ui-sm tabular-nums hover:bg-raised",
                   active && "bg-raised shadow-[inset_2px_0_0_var(--accent)]"
                 )}
                 onClick={() => focus(row)}
               >
                 <td className="truncate px-1">
                   {row.code}
-                  <span className="ml-0.5 text-dim">{row.component}</span>
+                  <span className="ml-0.5 text-muted-foreground">
+                    {row.component}
+                  </span>
                 </td>
                 <td
                   className={cn(
@@ -675,6 +681,7 @@ function UnassociatedTable({
                 <td className="text-right whitespace-nowrap">
                   <button
                     type="button"
+                    tabIndex={0}
                     data-ui="control"
                     data-associate={row.id}
                     disabled={locked}
@@ -690,6 +697,7 @@ function UnassociatedTable({
                   </button>
                   <button
                     type="button"
+                    tabIndex={0}
                     data-ui="control"
                     data-unassociated-delete={row.id}
                     disabled={locked}

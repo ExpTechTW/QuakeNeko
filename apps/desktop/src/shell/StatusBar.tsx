@@ -51,7 +51,7 @@ export function StatusBar() {
   return (
     <footer
       data-status-bar
-      className="flex h-[22px] shrink-0 items-center gap-3 overflow-hidden border-t bg-panel px-2 font-mono text-[11px] whitespace-nowrap text-muted-foreground"
+      className="flex h-[22px] shrink-0 items-center gap-3 overflow-hidden border-t bg-panel px-2 font-mono text-ui-sm whitespace-nowrap text-muted-foreground"
     >
       <CursorReadout />
       <span
@@ -65,6 +65,7 @@ export function StatusBar() {
       {problems > 0 ? (
         <button
           type="button"
+          tabIndex={0}
           data-ui="control"
           data-problems
           title={t("status.problems_tip")}

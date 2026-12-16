@@ -210,7 +210,7 @@
   "event.cmt_quality": "品質",
   "event.col_azimuth": "方位",
   "event.col_distance": "距離",
-  "event.col_phase": "相",
+  "event.col_phase": "震相",
   "event.col_polarity": "極性",
   "event.col_residual": "殘差",
   "event.col_station": "站",

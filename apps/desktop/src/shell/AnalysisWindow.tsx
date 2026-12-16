@@ -219,12 +219,12 @@ export function AnalysisWindow({
   const tzLabel = zoneLabel(offsetSeconds)
 
   return (
-    <div className="relative flex h-svh flex-col overflow-hidden bg-background text-[12px] text-foreground">
+    <div className="relative flex h-svh flex-col overflow-hidden bg-background text-ui text-foreground">
       {/* Top toolbar */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-panel px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <ActivityIcon className="size-4 shrink-0 text-accent" />
-          <span className="font-mono text-[13px] font-semibold">
+          <span className="font-mono text-ui-lg font-semibold">
             {report
               ? `${report.net}.${report.sta}${report.loc ? `.${report.loc}` : ""}.${report.band}`
               : nslc}
@@ -238,7 +238,7 @@ export function AnalysisWindow({
             <>
               <span
                 className={cn(
-                  "rounded-[2px] px-1.5 py-0.5 text-[10px] font-medium",
+                  "rounded-[2px] px-1.5 py-0.5 text-micro font-medium",
                   a.triaxial
                     ? "border border-ok/50 bg-ok/10 text-foreground"
                     : "border border-warn/50 bg-warn/10 text-foreground"
@@ -248,7 +248,7 @@ export function AnalysisWindow({
                   ? t("analysis.badge_3comp")
                   : t("analysis.badge_1comp")}
               </span>
-              <span className="font-mono text-[11px] text-muted-foreground">
+              <span className="font-mono text-ui-sm text-muted-foreground">
                 {a.sample_rate.toFixed(0)} Hz · {a.duration_s.toFixed(1)} s
               </span>
             </>
@@ -257,9 +257,10 @@ export function AnalysisWindow({
 
         <div className="flex flex-wrap items-center gap-1.5">
           {initialT0 !== null && initialT1 !== null && initialT1 > initialT0 ? (
-            <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-[11px]">
+            <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-ui-sm">
               <button
                 type="button"
+                tabIndex={0}
                 className={cn(
                   "h-6 rounded-[2px] px-2 transition-colors",
                   useViewportSpan
@@ -275,6 +276,7 @@ export function AnalysisWindow({
               </button>
               <button
                 type="button"
+                tabIndex={0}
                 className={cn(
                   "h-6 rounded-[2px] px-2 transition-colors",
                   !useViewportSpan
@@ -300,7 +302,7 @@ export function AnalysisWindow({
               void runAnalysis(next)
             }}
             className={cn(
-              "h-7 rounded-[3px] border border-border bg-background px-2 text-[11px] text-foreground outline-none",
+              "h-7 rounded-[3px] border border-border bg-background px-2 text-ui-sm text-foreground outline-none",
               FOCUS_RING
             )}
           >
@@ -314,7 +316,7 @@ export function AnalysisWindow({
             variant="outline"
             data-open-responses="toolbar"
             aria-haspopup="dialog"
-            className="h-7 gap-1 px-2 text-[11px]"
+            className="h-7 gap-1 px-2 text-ui-sm"
             onClick={() => setResponsesOpen(true)}
           >
             <DatabaseIcon className="size-3.5" />
@@ -325,7 +327,7 @@ export function AnalysisWindow({
             size="xs"
             variant="default"
             disabled={loading || !report?.analysis}
-            className="h-7 gap-1 px-2 text-[11px]"
+            className="h-7 gap-1 px-2 text-ui-sm"
             onClick={() => setShareOpen(true)}
           >
             <ImageIcon className="size-3.5" />
@@ -359,7 +361,7 @@ export function AnalysisWindow({
             {/* Calibration status / warnings banner */}
             <div
               className={cn(
-                "flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-3 py-2 text-[11px]",
+                "flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-3 py-2 text-ui-sm",
                 report.calibrated
                   ? "border-ok/40 bg-ok/10"
                   : "border-warn/40 bg-warn/10"
@@ -377,19 +379,19 @@ export function AnalysisWindow({
                       ? t("analysis.status_calibrated")
                       : t("analysis.status_uncalibrated")}
                   </span>
-                  <span className="ml-2 font-mono text-[10px] text-muted-foreground">
+                  <span className="ml-2 font-mono text-micro text-muted-foreground">
                     {localStamp(report.start_epoch, offsetSeconds)} ~{" "}
                     {localClock(report.end_epoch, offsetSeconds)} ({tzLabel})
                   </span>
                   {report.warnings.length > 0 ? (
-                    <p className="mt-0.5 text-[11px] text-warn">
+                    <p className="mt-0.5 text-ui-sm text-warn">
                       {report.warnings.join(" · ")}
                     </p>
                   ) : null}
                 </div>
               </div>
               {respSummary ? (
-                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                <span className="shrink-0 font-mono text-micro text-muted-foreground">
                   {fill(t("responses.inventory_badge"), {
                     stations: String(respSummary.station_count),
                     epochs: String(respSummary.epoch_count),
@@ -564,12 +566,13 @@ export function AnalysisWindow({
 
                 <div className="rounded-[4px] border border-border bg-panel p-2.5">
                   <div className="mb-1.5 flex items-center justify-between">
-                    <span className="text-[11px] font-medium text-muted-foreground">
+                    <span className="text-ui-sm font-medium text-muted-foreground">
                       {t("analysis.response_spectra_heading")}
                     </span>
-                    <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-[10px]">
+                    <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-micro">
                       <button
                         type="button"
+                        tabIndex={0}
                         className={cn(
                           "h-5 rounded-[2px] px-2",
                           rsMode === "sv"
@@ -582,6 +585,7 @@ export function AnalysisWindow({
                       </button>
                       <button
                         type="button"
+                        tabIndex={0}
                         className={cn(
                           "h-5 rounded-[2px] px-2",
                           rsMode === "sa"
@@ -669,7 +673,7 @@ export function AnalysisWindow({
                 {/* Extra Engineering Analyses: LPGM / HVSR / Husid */}
                 <div className="rounded-[4px] border border-border bg-panel p-2.5">
                   <div className="mb-2 flex items-center justify-between gap-2">
-                    <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-[10px]">
+                    <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-micro">
                       {(
                         [
                           ["lpgm", t("analysis.tab_lpgm")],
@@ -678,6 +682,7 @@ export function AnalysisWindow({
                         ] as const
                       ).map(([id, label]) => (
                         <button
+                          tabIndex={0}
                           key={id}
                           type="button"
                           className={cn(
@@ -705,7 +710,7 @@ export function AnalysisWindow({
                           fill(t("analysis.lpgm_class"), { n: String(level) })
                         }
                       />
-                      <div className="mt-2 grid grid-cols-7 gap-1 text-center font-mono text-[10px]">
+                      <div className="mt-2 grid grid-cols-7 gap-1 text-center font-mono text-micro">
                         {a.lpgm.sva_by_band.map((sva, idx) => {
                           const cls = a.lpgm.class_by_band[idx] ?? 0
                           const st =
@@ -715,11 +720,11 @@ export function AnalysisWindow({
                               key={idx}
                               className="rounded-[3px] border border-border/70 bg-background/60 p-1"
                             >
-                              <div className="text-[9px] text-muted-foreground">
+                              <div className="text-micro text-muted-foreground">
                                 {idx + 1}s
                               </div>
                               <div
-                                className="mx-auto my-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-[11px] font-bold"
+                                className="mx-auto my-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-ui-sm font-bold"
                                 style={{
                                   backgroundColor: st.bg,
                                   color: st.fg,
@@ -727,7 +732,7 @@ export function AnalysisWindow({
                               >
                                 {cls}
                               </div>
-                              <div className="text-[9px] text-muted-foreground">
+                              <div className="text-micro text-muted-foreground">
                                 {fmtNum(sva, 1)}
                               </div>
                             </div>
@@ -788,13 +793,13 @@ export function AnalysisWindow({
             <section className="grid grid-cols-1 gap-3 xl:grid-cols-12">
               {/* Ground motion comparison table */}
               <div className="rounded-[4px] border border-border bg-panel p-3 xl:col-span-7">
-                <h3 className="mb-2 text-[12px] font-semibold">
+                <h3 className="mb-2 text-ui font-semibold">
                   {t("analysis.gm_table_title")}
                 </h3>
                 <div className="overflow-x-auto">
-                  <table className="w-full border-collapse font-mono text-[11px]">
+                  <table className="w-full border-collapse font-mono text-ui-sm">
                     <thead>
-                      <tr className="border-b border-border text-left text-[10px] text-muted-foreground">
+                      <tr className="border-b border-border text-left text-micro text-muted-foreground">
                         <th className="py-1 pr-2 font-sans">
                           {t("analysis.col_standard")}
                         </th>
@@ -865,10 +870,10 @@ export function AnalysisWindow({
               {/* Engineering Parameters + Tier Durations */}
               <div className="flex flex-col gap-3 xl:col-span-5">
                 <div className="rounded-[4px] border border-border bg-panel p-3">
-                  <h3 className="mb-2 text-[12px] font-semibold">
+                  <h3 className="mb-2 text-ui font-semibold">
                     {t("analysis.eng_table_title")}
                   </h3>
-                  <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px]">
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-ui-sm">
                     <Kv
                       k={t("analysis.arias_intensity")}
                       v={`${fmtNum(a.engineering.arias_total_m_s, 4)} m/s`}
@@ -909,10 +914,10 @@ export function AnalysisWindow({
                 </div>
 
                 <div className="rounded-[4px] border border-border bg-panel p-3">
-                  <h3 className="mb-2 text-[12px] font-semibold">
+                  <h3 className="mb-2 text-ui font-semibold">
                     {t("analysis.duration_table_title")}
                   </h3>
-                  <div className="grid grid-cols-5 gap-1 font-mono text-[10px]">
+                  <div className="grid grid-cols-5 gap-1 font-mono text-micro">
                     {a.durations.map((d) => {
                       const st =
                         INTENSITY_BADGE_STYLE[d.level] ??
@@ -924,7 +929,7 @@ export function AnalysisWindow({
                         >
                           <div className="flex items-center justify-between">
                             <span
-                              className="inline-flex h-4 min-w-5 items-center justify-center rounded px-1 text-[10px] font-bold"
+                              className="inline-flex h-4 min-w-5 items-center justify-center rounded px-1 text-micro font-bold"
                               style={{ backgroundColor: st.bg, color: st.fg }}
                             >
                               {d.level}
@@ -947,10 +952,10 @@ export function AnalysisWindow({
             {/* Response & Epoch Audit Table */}
             <section className="rounded-[4px] border border-border bg-panel p-3">
               <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-[12px] font-semibold">
+                <h3 className="text-ui font-semibold">
                   {t("analysis.resp_table_title")}
                 </h3>
-                <span className="font-mono text-[10px] text-muted-foreground">
+                <span className="font-mono text-micro text-muted-foreground">
                   {fill(t("analysis.deconv_params"), {
                     pre_filt: (report.components[0]?.pre_filt ?? [])
                       .map((v) => v.toFixed(2))
@@ -962,9 +967,9 @@ export function AnalysisWindow({
                 </span>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full border-collapse font-mono text-[11px]">
+                <table className="w-full border-collapse font-mono text-ui-sm">
                   <thead>
-                    <tr className="border-b border-border text-left text-[10px] text-muted-foreground">
+                    <tr className="border-b border-border text-left text-micro text-muted-foreground">
                       <th className="py-1 pr-2 font-sans">
                         {t("analysis.resp_col_axis")}
                       </th>
@@ -996,7 +1001,7 @@ export function AnalysisWindow({
                           <td className="px-2 py-1">
                             <span
                               className={cn(
-                                "rounded-[2px] px-1.5 py-0.5 text-[10px]",
+                                "rounded-[2px] px-1.5 py-0.5 text-micro",
                                 c.calibrated
                                   ? "border border-ok/50 bg-ok/10 text-foreground"
                                   : "border border-warn/50 bg-warn/10 text-foreground"
@@ -1056,10 +1061,10 @@ export function AnalysisWindow({
                     ? t("analysis.out_of_range_title")
                     : t("analysis.missing_resp_title")}
                 </h2>
-                <p className="mt-1 text-[12px] text-muted-foreground">
+                <p className="mt-1 text-ui text-muted-foreground">
                   {t("analysis.missing_resp_desc")}
                 </p>
-                <p className="mt-1 font-mono text-[11px] text-muted-foreground">
+                <p className="mt-1 font-mono text-ui-sm text-muted-foreground">
                   {t("analysis.waveform_time")}:{" "}
                   {localStamp(report.start_epoch, offsetSeconds)} ~{" "}
                   {localClock(report.end_epoch, offsetSeconds)} ({tzLabel})
@@ -1067,7 +1072,7 @@ export function AnalysisWindow({
               </div>
             </div>
 
-            <div className="rounded-[4px] border border-border bg-background/70 p-3 font-mono text-[11px]">
+            <div className="rounded-[4px] border border-border bg-background/70 p-3 font-mono text-ui-sm">
               <div className="flex flex-col gap-2">
                 {report.components
                   .filter((c) => c.status !== "absent")
@@ -1082,7 +1087,7 @@ export function AnalysisWindow({
                         </span>
                         <span
                           className={cn(
-                            "rounded-[2px] border px-1.5 py-px text-[10px]",
+                            "rounded-[2px] border px-1.5 py-px text-micro",
                             c.calibrated
                               ? "border-ok/50 bg-ok/10 text-foreground"
                               : "border-warn/50 bg-warn/10 text-foreground"
@@ -1092,12 +1097,12 @@ export function AnalysisWindow({
                         </span>
                       </div>
                       {c.note ? (
-                        <span className="font-sans text-[11px] text-muted-foreground">
+                        <span className="font-sans text-ui-sm text-muted-foreground">
                           {c.note}
                         </span>
                       ) : null}
                       {c.available_epochs.length > 0 ? (
-                        <div className="mt-0.5 text-[10px] text-warn">
+                        <div className="mt-0.5 text-micro text-warn">
                           <span>{t("analysis.available_epochs")}: </span>
                           {c.available_epochs
                             .map((ep) => {
@@ -1118,7 +1123,7 @@ export function AnalysisWindow({
 
             <div className="flex flex-col items-center gap-3 rounded-[4px] border border-border/80 bg-background/50 px-4 py-5 text-center">
               <UploadIcon className="size-6 text-accent" />
-              <p className="text-[12px] font-medium text-foreground">
+              <p className="text-ui font-medium text-foreground">
                 {t("settings.responses_tab_hint")}
               </p>
               <Button
@@ -1135,7 +1140,7 @@ export function AnalysisWindow({
               </Button>
             </div>
 
-            <p className="text-center text-[11px] text-muted-foreground">
+            <p className="text-center text-ui-sm text-muted-foreground">
               {t("analysis.missing_resp_gdms_hint")}
             </p>
           </div>
@@ -1224,13 +1229,13 @@ function IntensityCard({
         {badge}
       </div>
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[10px] font-medium text-muted-foreground">
+        <div className="truncate text-micro font-medium text-muted-foreground">
           {title}
         </div>
         <div className="truncate font-mono text-[15px] font-semibold">
           {primary}
         </div>
-        <div className="truncate font-mono text-[10px] text-muted-foreground">
+        <div className="truncate font-mono text-micro text-muted-foreground">
           {sub}
         </div>
       </div>
@@ -1265,7 +1270,7 @@ function GmRow({
 function Kv({ k, v }: { k: string; v: string }) {
   return (
     <div className="flex flex-col border-b border-border/40 pb-1">
-      <span className="font-sans text-[10px] text-muted-foreground">{k}</span>
+      <span className="font-sans text-micro text-muted-foreground">{k}</span>
       <span className="truncate text-foreground">{v}</span>
     </div>
   )

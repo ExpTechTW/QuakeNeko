@@ -91,7 +91,7 @@ export function RowContextMenu({
         <span>{t("wave.channel_settings_menu")}</span>
         {channelSpectroDb[menu.nslc] !== undefined ||
         channelSpectroWindowS[menu.nslc] !== undefined ? (
-          <span className="ml-auto rounded-[2px] border border-accent/40 bg-accent/15 px-1 py-px text-[9px] font-medium text-accent">
+          <span className="ml-auto rounded-[2px] border border-accent/40 bg-accent/15 px-1 py-px text-micro font-medium text-accent">
             {t("wave.channel_settings_customized")}
           </span>
         ) : null}
@@ -102,7 +102,7 @@ export function RowContextMenu({
           className={cn(ITEM, "justify-between")}
         >
           {t("wave.view")}
-          <ChevronRightIcon className="size-3 text-dim" />
+          <ChevronRightIcon className="size-3 text-muted-foreground" />
         </ContextMenu.SubmenuTrigger>
         <ContextMenu.Portal>
           <ContextMenu.Positioner
@@ -131,7 +131,7 @@ export function RowContextMenu({
                       </ContextMenu.RadioItemIndicator>
                     </span>
                     {t(item.label)}
-                    <span className="ml-auto pl-4 font-mono text-dim">
+                    <span className="ml-auto pl-4 font-mono text-muted-foreground">
                       {item.letter}
                     </span>
                   </ContextMenu.RadioItem>

@@ -8,9 +8,16 @@ const host = process.env.TAURI_DEV_HOST
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
-    alias: {
-      "@": resolve(import.meta.dirname, "./src"),
-    },
+    alias: [
+      { find: "@", replacement: resolve(import.meta.dirname, "./src") },
+      // The bare `cn` import is `src/lib/cn.ts`: the package's merger taught
+      // the semantic type sizes (`text-ui-sm` is a size, not a colour).
+      // `cn/config`, which that module imports, still reaches the package.
+      {
+        find: /^cn$/,
+        replacement: resolve(import.meta.dirname, "./src/lib/cn.ts"),
+      },
+    ],
   },
   optimizeDeps: {
     exclude: ["maplibre-gl"],

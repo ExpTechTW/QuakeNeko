@@ -59,7 +59,7 @@ export function XyChrome({
       <div
         data-ui="label"
         data-xy-message={xy.kind}
-        className="pointer-events-none absolute flex items-center justify-center px-3 text-center text-[11px] text-muted-foreground"
+        className="pointer-events-none absolute flex items-center justify-center px-3 text-center text-ui-sm text-muted-foreground"
         style={{ top: rowTop, height: rowH, left: 0, width: plotWidth }}
       >
         {text}
@@ -99,7 +99,7 @@ export function XyChrome({
         data-ui="label"
         data-xy-title="y"
         data-xy-row={index}
-        className="pointer-events-none absolute text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+        className="pointer-events-none absolute text-micro leading-3 whitespace-nowrap text-muted-foreground"
         style={{ top: rowTop + 1, left: 4 }}
       >
         {t(xy.yLabel)}
@@ -108,7 +108,7 @@ export function XyChrome({
         data-ui="label"
         data-xy-title="x"
         data-xy-row={index}
-        className="pointer-events-none absolute text-center text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+        className="pointer-events-none absolute text-center text-micro leading-3 whitespace-nowrap text-muted-foreground"
         style={{ top: rowTop + rowH - 13, left: rect.left, width: rect.width }}
       >
         {t(xy.xLabel)}
@@ -119,7 +119,7 @@ export function XyChrome({
           data-ui="label"
           data-xy-tick="x"
           data-xy-row={index}
-          className="pointer-events-none absolute h-3 font-mono text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+          className="pointer-events-none absolute h-3 font-mono text-micro leading-3 whitespace-nowrap text-muted-foreground"
           style={{
             top: rowTop + tick.y,
             left: tick.x,
@@ -135,7 +135,7 @@ export function XyChrome({
           data-ui="label"
           data-xy-tick="y"
           data-xy-row={index}
-          className="pointer-events-none absolute h-3 font-mono text-[10px] leading-3 whitespace-nowrap text-muted-foreground"
+          className="pointer-events-none absolute h-3 font-mono text-micro leading-3 whitespace-nowrap text-muted-foreground"
           style={{
             top: rowTop + tick.y,
             left: tick.x,

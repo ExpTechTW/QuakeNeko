@@ -158,10 +158,7 @@ function MonitorDetails() {
         </Button>
       </div>
       {monitor === null ? (
-        <p
-          data-monitor-unreported
-          className="text-[11px] text-muted-foreground"
-        >
+        <p data-monitor-unreported className="text-ui-sm text-muted-foreground">
           {t("monitor.not_reported")}
         </p>
       ) : null}
@@ -169,7 +166,7 @@ function MonitorDetails() {
         <p
           data-monitor-error
           role="alert"
-          className="text-[11px] break-words text-danger"
+          className="text-ui-sm break-words text-danger"
         >
           {monitor.error}
         </p>
@@ -177,7 +174,7 @@ function MonitorDetails() {
       {replay ? (
         <div
           data-monitor-replay
-          className="flex flex-col gap-0.5 rounded-[3px] border border-accent/40 px-1.5 py-1 text-[11px]"
+          className="flex flex-col gap-0.5 rounded-[3px] border border-accent/40 px-1.5 py-1 text-ui-sm"
         >
           <span className="flex items-center justify-between gap-2">
             <span className="text-accent">{t("monitor.replay")}</span>

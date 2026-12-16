@@ -1495,7 +1495,7 @@ export function WaveStage({
                 {pointerMode === "armed" && hover && armed ? (
                   <span
                     data-armed-cursor={armed}
-                    className="pointer-events-none absolute z-[6] font-mono text-[11px] leading-none font-semibold"
+                    className="pointer-events-none absolute z-[6] font-mono text-ui-sm leading-none font-semibold"
                     style={{
                       ...tipStyle(hover.x, hover.y, plotWidth, contentPx, 8),
                       color: phaseColor(armed),
@@ -1508,7 +1508,7 @@ export function WaveStage({
                   <span
                     data-ui="label"
                     data-pick-drag-readout
-                    className="pointer-events-none absolute z-[6] rounded-[3px] border bg-popover px-1.5 py-0.5 font-mono text-[11px] whitespace-nowrap text-foreground tabular-nums shadow-sm"
+                    className="pointer-events-none absolute z-[6] rounded-[3px] border bg-popover px-1.5 py-0.5 font-mono text-ui-sm whitespace-nowrap text-foreground tabular-nums shadow-sm"
                     style={tipStyle(preview.x, preview.y, plotWidth, contentPx)}
                   >
                     {clockMs(preview.time, offsetSeconds)}{" "}
@@ -1523,7 +1523,7 @@ export function WaveStage({
                   <span
                     data-ui="label"
                     data-pick-tip={hover.pick.id}
-                    className="pointer-events-none absolute z-[6] flex flex-col rounded-[3px] border bg-popover px-1.5 py-0.5 font-mono text-[11px] whitespace-nowrap text-muted-foreground"
+                    className="pointer-events-none absolute z-[6] flex flex-col rounded-[3px] border bg-popover px-1.5 py-0.5 font-mono text-ui-sm whitespace-nowrap text-muted-foreground"
                     style={tipStyle(hover.x, hover.y, plotWidth, contentPx)}
                   >
                     {hover.pick.owner !== "current" ? (
@@ -1551,7 +1551,7 @@ export function WaveStage({
                 {pointerMode === "blocked" && hover ? (
                   <span
                     data-ui="label"
-                    className="pointer-events-none absolute z-[6] rounded-[3px] border bg-popover px-1.5 py-0.5 text-[11px] whitespace-nowrap text-muted-foreground"
+                    className="pointer-events-none absolute z-[6] rounded-[3px] border bg-popover px-1.5 py-0.5 text-ui-sm whitespace-nowrap text-muted-foreground"
                     style={tipStyle(hover.x, hover.y, plotWidth, contentPx)}
                   >
                     {t("wave.no_time")}
@@ -1640,7 +1640,7 @@ export function WaveStage({
                   <span
                     data-ui="label"
                     data-tick
-                    className="absolute top-0 left-1 font-mono text-[10px] leading-5 whitespace-nowrap text-muted-foreground"
+                    className="absolute top-0 left-1 font-mono text-micro leading-5 whitespace-nowrap text-muted-foreground"
                   >
                     {tick.label}
                   </span>

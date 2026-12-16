@@ -184,7 +184,7 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
       <p
         data-ui="label"
         data-summary-empty
-        className="px-2.5 pb-2 text-[11px] text-muted-foreground"
+        className="px-2.5 pb-2 text-ui-sm text-muted-foreground"
       >
         {t("review.inspector.no_origin")}
       </p>
@@ -223,9 +223,10 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
       <div className="flex h-[30px] shrink-0 items-center gap-1 border-b pr-1 pl-2">
         <StateChip event={event} t={t} />
         {eventRows.length > 1 ? (
-          <div className="flex shrink-0 items-center rounded-[3px] border bg-raised/60 font-mono text-[10px] tabular-nums">
+          <div className="flex shrink-0 items-center rounded-[3px] border bg-raised/60 font-mono text-micro tabular-nums">
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               disabled={locked}
               aria-label={t("events.prev_event")}
@@ -237,6 +238,7 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
             </button>
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-event-switcher
               className="px-1 text-foreground hover:text-accent"
@@ -247,6 +249,7 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
             </button>
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               disabled={locked}
               aria-label={t("events.next_event")}
@@ -265,7 +268,7 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
             data-exit-event
             size="xs"
             variant="ghost"
-            className="h-5 gap-0.5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+            className="h-5 gap-0.5 px-1.5 text-ui-sm text-muted-foreground hover:text-foreground"
             title={t("eventpanel.exit_tip")}
             onClick={() => events.open({ kind: "new_event" })}
           >
@@ -299,7 +302,7 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
       {locating ? (
         <div
           data-auto-locate-status
-          className="flex shrink-0 items-center gap-1.5 border-b bg-accent/10 px-2.5 py-1.5 text-[11px] text-accent"
+          className="flex shrink-0 items-center gap-1.5 border-b bg-accent/10 px-2.5 py-1.5 text-ui-sm text-accent"
         >
           <Spinner className="size-3 shrink-0" />
           <span>{t("event.auto_locating")}</span>
@@ -307,7 +310,7 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
       ) : locateHint ? (
         <div
           data-workflow-hint
-          className="shrink-0 border-b bg-panel px-2.5 py-1.5 text-[11px] leading-tight text-muted-foreground"
+          className="shrink-0 border-b bg-panel px-2.5 py-1.5 text-ui-sm leading-tight text-muted-foreground"
         >
           {locateHint}
         </div>
@@ -408,7 +411,7 @@ function InspectorSection({
           aria-expanded={open}
           aria-controls={open ? bodyId : undefined}
           className={cn(
-            "flex h-7 w-full min-w-0 items-center gap-1.5 px-2 text-left text-[11px] font-medium text-foreground hover:bg-raised",
+            "flex h-7 w-full min-w-0 items-center gap-1.5 px-2 text-left text-ui-sm font-medium text-foreground hover:bg-raised",
             FOCUS_RING
           )}
           onClick={onToggle}
@@ -421,7 +424,7 @@ function InspectorSection({
           ) : null}
           <span className="min-w-0 truncate">{title}</span>
           {count !== undefined ? (
-            <span className="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full bg-raised px-1 font-mono text-[10px] leading-none text-muted-foreground tabular-nums">
+            <span className="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full bg-raised px-1 font-mono text-micro leading-none text-muted-foreground tabular-nums">
               {count}
             </span>
           ) : null}
@@ -529,7 +532,7 @@ function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
         </Button>
       </div>
       {!hasOrigin && event.magnitudes.length === 0 ? (
-        <p data-ui="label" className="text-[11px] text-muted-foreground">
+        <p data-ui="label" className="text-ui-sm text-muted-foreground">
           {t("event.locate_first")}
         </p>
       ) : null}
@@ -550,7 +553,7 @@ export function StateChip({
 }) {
   const chip = headerChip(event)
   const base =
-    "flex min-w-0 shrink items-center gap-1 rounded-[3px] bg-raised px-1.5 text-[11px] leading-[18px]"
+    "flex min-w-0 shrink items-center gap-1 rounded-[3px] bg-raised px-1.5 text-ui-sm leading-[18px]"
   switch (chip.state) {
     case "dirty":
       return (
@@ -643,7 +646,9 @@ export function EventMenu({
                 onClick={() => events.open({ kind: "new_event" })}
               >
                 <span className="flex-1">{t("eventpanel.new")}</span>
-                <span className="pl-4 font-mono text-dim">{mod}N</span>
+                <span className="pl-4 font-mono text-muted-foreground">
+                  {mod}N
+                </span>
               </Menu.Item>
             ) : (
               <Menu.Item
@@ -662,7 +667,9 @@ export function EventMenu({
               onClick={() => events.command({ type: "save_event" })}
             >
               <span className="flex-1">{t("eventpanel.save")}</span>
-              <span className="pl-4 font-mono text-dim">{mod}S</span>
+              <span className="pl-4 font-mono text-muted-foreground">
+                {mod}S
+              </span>
             </Menu.Item>
             <Menu.SubmenuRoot>
               <Menu.SubmenuTrigger

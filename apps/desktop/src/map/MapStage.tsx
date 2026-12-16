@@ -20,6 +20,7 @@ import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import type { Station } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { STATUS_LEVEL_STYLE } from "@/lib/status.ts"
+import { uiFontVar } from "@/lib/uiFont.ts"
 import { MENU_POPUP } from "@/shell/menu.ts"
 import { StationMenuItems } from "@/shell/StationMenu.tsx"
 import { HEALTH_LEVELS, healthByStation } from "@/shell/stationHealth.ts"
@@ -193,7 +194,7 @@ function codeLabel(feature: CodeFeature, theme: MapTheme): CodeLabel {
   el.style.top = "0"
   el.style.pointerEvents = "none"
   el.style.fontFamily = 'ui-monospace, "SF Mono", Menlo, monospace'
-  el.style.fontSize = "10px"
+  el.style.fontSize = uiFontVar("micro")
   el.style.lineHeight = "1"
   el.style.whiteSpace = "nowrap"
   const ink = OVERLAY_COLORS[theme]
@@ -346,7 +347,7 @@ function placeWorkspaceLabels(
     el.textContent = label
     el.style.pointerEvents = "none"
     el.style.fontFamily = 'ui-monospace, "SF Mono", Menlo, monospace'
-    el.style.fontSize = "11px"
+    el.style.fontSize = uiFontVar("sm")
     el.style.fontWeight = isCurrent ? "700" : "500"
     el.style.lineHeight = "1"
     el.style.whiteSpace = "nowrap"
@@ -1089,7 +1090,7 @@ export function MapStage({
             onClick={(e) => e.stopPropagation()}
           >
             {legendOpen ? (
-              <div className="flex flex-col gap-1 rounded-[3px] border bg-popover/90 px-2 py-1.5 text-[11px] text-popover-foreground backdrop-blur-xs">
+              <div className="flex flex-col gap-1 rounded-[3px] border bg-popover/90 px-2 py-1.5 text-ui-sm text-popover-foreground backdrop-blur-xs">
                 <span className="flex items-center gap-1.5">
                   <span className="inline-block size-2.5 rounded-full border-2 border-muted-foreground bg-foreground" />
                   {t("map.legend_station_shown")}
@@ -1121,7 +1122,7 @@ export function MapStage({
                   {t("map.legend_station_used")}
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="inline-block text-[11px] leading-none text-accent">
+                  <span className="inline-block text-ui-sm leading-none text-accent">
                     ★
                   </span>
                   {t("map.legend_event")}
@@ -1146,10 +1147,11 @@ export function MapStage({
             ) : null}
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-map-legend-toggle
               aria-expanded={legendOpen}
-              className="rounded-[3px] border bg-popover/85 px-1.5 py-0.5 text-[10px] text-muted-foreground backdrop-blur-xs hover:bg-raised hover:text-foreground"
+              className="rounded-[3px] border bg-popover/85 px-1.5 py-0.5 text-micro text-muted-foreground backdrop-blur-xs hover:bg-raised hover:text-foreground"
               onClick={() => setLegendOpen((open) => !open)}
             >
               {t("map.legend")}

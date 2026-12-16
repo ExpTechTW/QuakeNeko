@@ -142,7 +142,7 @@ export function MagnitudeCard({
       <table
         data-magnitudes
         className={cn(
-          "w-full table-fixed border-collapse font-mono text-[11px] tabular-nums",
+          "w-full table-fixed border-collapse font-mono text-ui-sm tabular-nums",
           stale && "opacity-60"
         )}
       >
@@ -153,7 +153,7 @@ export function MagnitudeCard({
           <col className="w-[42px]" />
         </colgroup>
         <thead>
-          <tr className="h-5 border-b font-sans text-[10px] text-muted-foreground">
+          <tr className="h-5 border-b font-sans text-micro text-muted-foreground">
             <th className="truncate text-left font-normal">
               {t("event.col_type")}
             </th>
@@ -207,7 +207,7 @@ export function MagnitudeCard({
                 <td
                   colSpan={3}
                   title={reason}
-                  className="truncate text-right font-sans text-[10px] text-muted-foreground/80"
+                  className="truncate text-right font-sans text-micro text-muted-foreground/80"
                 >
                   {reason}
                 </td>
@@ -243,7 +243,7 @@ export function MagnitudeCard({
         </tbody>
       </table>
       {hasMd && missingResponse ? (
-        <p className="text-[10px] leading-snug text-muted-foreground">
+        <p className="text-micro leading-snug text-muted-foreground">
           {t("event.mag_md_note")}
         </p>
       ) : null}
@@ -273,7 +273,7 @@ export function FocalMechanismCard({
       <div className="flex items-center justify-between gap-2">
         <SectionLabel as="h3">{t("event.focal_mechanism_title")}</SectionLabel>
         {cmt ? (
-          <span className="rounded-[2px] border px-1 font-mono text-[10px] text-muted-foreground">
+          <span className="rounded-[2px] border px-1 font-mono text-micro text-muted-foreground">
             {t("event.cmt_quality")} {cmt.quality}
           </span>
         ) : null}
@@ -298,31 +298,31 @@ export function FocalMechanismCard({
               rake: String(Math.round(cmt.plane1.rake)),
             })}
           />
-          <div className="min-w-0 flex-1 font-mono text-[11px] leading-tight tabular-nums">
+          <div className="min-w-0 flex-1 font-mono text-ui-sm leading-tight tabular-nums">
             <div className="flex items-center justify-between gap-1">
               <span className="font-semibold text-foreground">
                 Mw* {fixed(cmt.mw, 2)}
               </span>
-              <span className="text-[10px] text-muted-foreground">
+              <span className="text-micro text-muted-foreground">
                 {cmt.depth_km.toFixed(0)} km ·{" "}
                 {cmt.shift_s >= 0 ? "+" : ""}
                 {cmt.shift_s.toFixed(1)} s
               </span>
             </div>
-            <div className="mt-0.5 text-[10px] text-muted-foreground">
+            <div className="mt-0.5 text-micro text-muted-foreground">
               VR{" "}
               {cmt.vr !== null ? `${Math.round(cmt.vr * 100)}%` : "—"} · DC{" "}
               {Math.round(cmt.dc * 100)}%
             </div>
-            <div className="mt-1 text-[10px] text-foreground/90">
+            <div className="mt-1 text-micro text-foreground/90">
               NP1 {Math.round(cmt.plane1.strike)}° /{" "}
               {Math.round(cmt.plane1.dip)}° / {Math.round(cmt.plane1.rake)}°
             </div>
-            <div className="text-[10px] text-foreground/90">
+            <div className="text-micro text-foreground/90">
               NP2 {Math.round(cmt.plane2.strike)}° /{" "}
               {Math.round(cmt.plane2.dip)}° / {Math.round(cmt.plane2.rake)}°
             </div>
-            <div className="mt-0.5 text-[10px] text-muted-foreground">
+            <div className="mt-0.5 text-micro text-muted-foreground">
               {cmt.n_sta} {t("event.col_stations")} · {cmt.n_comp}{" "}
               {t("event.cmt_components")} · {cmt.band_lo}–{cmt.band_hi} Hz
             </div>
@@ -358,10 +358,10 @@ export function FocalMechanismCard({
             />
           </svg>
           <div className="min-w-0 flex-1">
-            <div className="text-[11px] font-medium text-muted-foreground">
+            <div className="text-ui-sm font-medium text-muted-foreground">
               {t("event.focal_mechanism_unavailable")}
             </div>
-            <p className="mt-0.5 text-[10px] leading-snug text-muted-foreground/85">
+            <p className="mt-0.5 text-micro leading-snug text-muted-foreground/85">
               {cmtUnavailableReason(event, t)}
             </p>
           </div>
@@ -413,7 +413,7 @@ function FitStationRow({ fit }: { fit: CmtFitView }) {
       data-cmt-fit-station={fit.station}
       className="flex flex-col gap-1 border-b border-border/30 py-1.5 last:border-b-0 last:pb-0"
     >
-      <div className="flex items-center justify-between gap-1 font-mono text-[10px] tabular-nums">
+      <div className="flex items-center justify-between gap-1 font-mono text-micro tabular-nums">
         <span className="font-semibold text-foreground">{shortSta}</span>
         <span className="truncate text-muted-foreground">
           {Math.round(fit.dist_km)} km · {Math.round(fit.az_deg)}°
@@ -438,7 +438,7 @@ function FitStationRow({ fit }: { fit: CmtFitView }) {
               key={label}
               className="flex flex-col rounded-[3px] border border-border/40 bg-background/50 px-1 py-0.5"
             >
-              <div className="flex items-center justify-between font-mono text-[9px] leading-none tabular-nums">
+              <div className="flex items-center justify-between font-mono text-micro leading-none tabular-nums">
                 <span className="text-muted-foreground">{label}</span>
                 <span
                   className={cn(
@@ -483,7 +483,7 @@ function FitStationRow({ fit }: { fit: CmtFitView }) {
                   />
                 </svg>
               ) : (
-                <div className="mt-0.5 flex h-6 items-center justify-center font-mono text-[9px] text-muted-foreground/50">
+                <div className="mt-0.5 flex h-6 items-center justify-center font-mono text-micro text-muted-foreground/50">
                   —
                 </div>
               )}
@@ -518,7 +518,7 @@ export function WaveformFitCard({
       <div className="flex items-center justify-between gap-2">
         <SectionLabel as="h3">{t("event.waveform_fit_title")}</SectionLabel>
         {cmt && fits.length > 0 ? (
-          <div className="flex items-center gap-2 font-sans text-[10px] text-muted-foreground">
+          <div className="flex items-center gap-2 font-sans text-micro text-muted-foreground">
             <span className="inline-flex items-center gap-1">
               <span className="inline-block h-0 w-2.5 border-t-[1.5px] border-foreground/90" />
               {t("event.waveform_fit_obs")}
@@ -547,10 +547,10 @@ export function WaveformFitCard({
           data-waveform-fit-empty
           className="rounded-[4px] border border-dashed border-border/70 bg-raised/25 px-2.5 py-2"
         >
-          <div className="text-[11px] font-medium text-muted-foreground">
+          <div className="text-ui-sm font-medium text-muted-foreground">
             {t("event.waveform_fit_unavailable")}
           </div>
-          <p className="mt-0.5 text-[10px] leading-snug text-muted-foreground/85">
+          <p className="mt-0.5 text-micro leading-snug text-muted-foreground/85">
             {cmt
               ? t("event.waveform_fit_not_saved")
               : cmtUnavailableReason(event, t)}

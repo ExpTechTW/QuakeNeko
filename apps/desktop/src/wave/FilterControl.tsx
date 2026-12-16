@@ -168,7 +168,7 @@ export function FilterControl({
         )}
       >
         <span className="min-w-0 truncate">{label}</span>
-        <ChevronDownIcon className="text-dim" />
+        <ChevronDownIcon className="text-muted-foreground" />
       </Menu.Trigger>
       <Menu.Portal>
         <Menu.Positioner align="start" sideOffset={2} className={POSITIONER}>
@@ -285,7 +285,7 @@ function FilterMenuBody({
           }}
         >
           <div className="flex flex-col gap-1">
-            <span className="text-[10px] font-medium text-muted-foreground">
+            <span className="text-micro font-medium text-muted-foreground">
               {t("wave.filter_type")}
             </span>
             <Segmented<CustomFilterKind>
@@ -306,7 +306,7 @@ function FilterMenuBody({
                   }}
                   className={(pressed) =>
                     cn(
-                      "h-5 rounded-[2px] text-[11px] font-medium transition-colors",
+                      "h-5 rounded-[2px] text-ui-sm font-medium transition-colors",
                       pressed
                         ? "bg-secondary text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground"
@@ -321,13 +321,13 @@ function FilterMenuBody({
 
           <div className="flex items-end gap-1.5">
             {kind !== "lowpass" ? (
-              <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
+              <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-micro text-muted-foreground">
                 {t("wave.filter_low")}
                 <Input
                   data-filter-low
                   inputMode="decimal"
                   autoFocus
-                  className="h-6 font-mono text-[11px]"
+                  className="h-6 font-mono text-ui-sm"
                   value={low}
                   onChange={(change) => {
                     setLow(change.currentTarget.value)
@@ -340,13 +340,13 @@ function FilterMenuBody({
               <span className="pb-1 text-dim">–</span>
             ) : null}
             {kind !== "highpass" ? (
-              <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
+              <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-micro text-muted-foreground">
                 {t("wave.filter_high")}
                 <Input
                   data-filter-high
                   inputMode="decimal"
                   autoFocus={kind === "lowpass"}
-                  className="h-6 font-mono text-[11px]"
+                  className="h-6 font-mono text-ui-sm"
                   value={high}
                   onChange={(change) => {
                     setHigh(change.currentTarget.value)
@@ -358,7 +358,7 @@ function FilterMenuBody({
           </div>
 
           <div className="flex flex-col gap-1">
-            <span className="text-[10px] font-medium text-muted-foreground">
+            <span className="text-micro font-medium text-muted-foreground">
               {t("wave.filter_order")}
             </span>
             <div className="flex items-center gap-1">
@@ -372,7 +372,7 @@ function FilterMenuBody({
                     value={String(n)}
                     data-ui="control"
                     data-filter-order-preset={n}
-                    className="h-6 flex-1 px-1 font-mono text-[11px]"
+                    className="h-6 flex-1 px-1 font-mono text-ui-sm"
                     onClick={() => {
                       setOrder(String(n))
                       setError(null)
@@ -389,7 +389,7 @@ function FilterMenuBody({
                 min={MIN_FILTER_ORDER}
                 max={MAX_FILTER_ORDER}
                 step={1}
-                className="h-6 w-14 px-1.5 text-right font-mono text-[11px]"
+                className="h-6 w-14 px-1.5 text-right font-mono text-ui-sm"
                 value={order}
                 onChange={(change) => {
                   setOrder(change.currentTarget.value)
@@ -400,7 +400,7 @@ function FilterMenuBody({
           </div>
 
           <div className="flex flex-col gap-1">
-            <span className="text-[10px] font-medium text-muted-foreground">
+            <span className="text-micro font-medium text-muted-foreground">
               {t("wave.filter_direction")}
             </span>
             <Segmented
@@ -416,7 +416,7 @@ function FilterMenuBody({
                 onClick={() => setZeroPhase(false)}
                 className={(pressed) =>
                   cn(
-                    "h-5 rounded-[2px] text-[11px] font-medium transition-colors",
+                    "h-5 rounded-[2px] text-ui-sm font-medium transition-colors",
                     pressed
                       ? "bg-secondary text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
@@ -443,7 +443,7 @@ function FilterMenuBody({
                 }}
                 className={(pressed) =>
                   cn(
-                    "h-5 rounded-[2px] text-[11px] font-medium transition-colors",
+                    "h-5 rounded-[2px] text-ui-sm font-medium transition-colors",
                     !allowZeroPhase
                       ? "cursor-not-allowed text-dim opacity-55"
                       : pressed
@@ -456,14 +456,14 @@ function FilterMenuBody({
               </SegmentedItem>
             </Segmented>
             {!allowZeroPhase ? (
-              <p className="text-[10px] text-muted-foreground">
+              <p className="text-micro text-muted-foreground">
                 {t("wave.filter_zero_phase_static_only")}
               </p>
             ) : null}
           </div>
 
           {error ? (
-            <p data-filter-error className="text-[11px] text-danger">
+            <p data-filter-error className="text-ui-sm text-danger">
               {t(FILTER_ERRORS[error])}
             </p>
           ) : null}
@@ -515,7 +515,7 @@ export function FilterSubmenu({
           >
             {label}
           </span>
-          <ChevronRightIcon className="size-3 shrink-0 text-dim" />
+          <ChevronRightIcon className="size-3 shrink-0 text-muted-foreground" />
         </span>
       </Menu.SubmenuTrigger>
       <Menu.Portal>

@@ -172,7 +172,7 @@ async function cssColor(page: Page, token: string): Promise<string> {
   }, token)
 }
 
-test("the table lists 站 相 時間 極性 權重 殘差 in the display zone, and the header counts picks and stations", async ({
+test("the table lists 站 震相 時間 極性 權重 殘差 in the display zone, and the header counts picks and stations", async ({
   page,
 }) => {
   await openManual(page)
@@ -181,7 +181,7 @@ test("the table lists 站 相 時間 極性 權重 殘差 in the display zone, a
   const table = page.locator("[data-pick-table]")
   await expect(table.locator("thead th")).toHaveText([
     "站",
-    "相",
+    "震相",
     "時間",
     "極性",
     "權重",

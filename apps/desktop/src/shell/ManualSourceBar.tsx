@@ -105,14 +105,14 @@ function FileSource() {
           data-import-mseed
           size="sm"
           variant="default"
-          className="h-[26px] w-full gap-1.5 text-[12px]"
+          className="h-[26px] w-full gap-1.5 text-ui"
           title={t("file.import_tip")}
           onClick={() => pick(false)}
         >
           <FileUpIcon className="size-3.5" />
           {t("file.import")}
         </Button>
-        <p className="text-[11px] leading-snug text-muted-foreground">
+        <p className="text-ui-sm leading-snug text-muted-foreground">
           {t("file.empty_hint")}
         </p>
       </div>
@@ -147,7 +147,7 @@ function FileSource() {
       <span
         data-ui="label"
         data-mseed-summary
-        className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
+        className="min-w-0 truncate font-mono text-ui-sm text-muted-foreground"
         title={mseed.files.join(", ")}
       >
         {fill(t("file.loaded_summary"), {

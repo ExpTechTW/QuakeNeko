@@ -1,5 +1,6 @@
 import { TriangleAlertIcon } from "lucide-react"
 
+import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import type { MonitorPickItem } from "@/engine/client.ts"
 import type { Row } from "@/engine/frame.ts"
 import type { Locale } from "@/i18n/index.ts"
@@ -163,6 +164,7 @@ export function RowOverlay({
    */
   stopped?: { seconds: number; text: string } | null
 }) {
+  const theme = useResolvedTheme()
   if (row.mode === "xy") {
     return (
       <XyChrome
@@ -206,7 +208,7 @@ export function RowOverlay({
         <span
           data-ui="label"
           data-row-stopped={stopped.seconds}
-          className="pointer-events-none absolute right-1 z-[6] inline-flex items-center gap-1 rounded-[3px] bg-panel/85 px-1 font-mono text-[11px] leading-[16px] whitespace-nowrap text-warn tabular-nums"
+          className="pointer-events-none absolute right-1 z-[6] inline-flex items-center gap-1 rounded-[3px] bg-panel/85 px-1 font-mono text-ui-sm leading-[16px] whitespace-nowrap text-warn tabular-nums"
           style={{ top: top + rowPx / 2, transform: "translateY(-50%)" }}
         >
           <TriangleAlertIcon aria-hidden="true" className="size-3" />
@@ -218,7 +220,7 @@ export function RowOverlay({
           key={`cov-${item.caption}-${item.t0}`}
           data-coverage-label
           className={cn(
-            "pointer-events-none absolute flex items-center justify-center text-[11px] whitespace-nowrap",
+            "pointer-events-none absolute flex items-center justify-center text-ui-sm whitespace-nowrap",
             item.caption === "failed" ? "text-danger" : "text-muted-foreground"
           )}
           style={{ ...band, left: `${item.left}%`, width: `${item.width}%` }}
@@ -238,7 +240,7 @@ export function RowOverlay({
               key={`f-${place.text}`}
               data-ui="label"
               data-freq
-              className="pointer-events-none absolute left-1 z-[5] rounded-sm bg-black/55 px-0.5 font-mono text-[10px] leading-[12px] whitespace-nowrap text-white"
+              className="pointer-events-none absolute left-1 z-[5] rounded-sm bg-black/55 px-0.5 font-mono text-micro leading-[12px] whitespace-nowrap text-white"
               style={{
                 top: top + place.top * rowPx,
                 transform: "translateY(-50%)",
@@ -284,7 +286,7 @@ export function RowOverlay({
               }
             />
             <span
-              className="absolute top-[2px] left-[3px] rounded-[2px] px-[3px] font-mono text-[10px] leading-[13px] font-semibold whitespace-nowrap"
+              className="absolute top-[2px] left-[3px] rounded-[2px] px-[3px] font-mono text-micro leading-[13px] font-semibold whitespace-nowrap"
               style={{
                 opacity,
                 ...(filled
@@ -326,12 +328,12 @@ export function RowOverlay({
               ...band,
               left: `${mark.leftPercent}%`,
               borderColor: arrivalColor(mark.phase),
-              opacity: stale ? ARRIVAL_STALE_OPACITY : ARRIVAL_OPACITY,
+              opacity: stale ? ARRIVAL_STALE_OPACITY : ARRIVAL_OPACITY[theme],
             }}
           >
             {mark.showLabel ? (
               <span
-                className="absolute bottom-[3px] left-[3px] font-mono text-[10px] leading-none font-medium"
+                className="absolute bottom-[3px] left-[3px] font-mono text-micro leading-none font-medium"
                 style={{ color: arrivalColor(mark.phase) }}
               >
                 ~{mark.phase}
@@ -412,7 +414,7 @@ function PickMark({
       />
       <span
         data-pick-label
-        className="absolute top-[2px] left-[3px] rounded-[2px] px-[3px] font-mono text-[10px] leading-[13px] font-semibold whitespace-nowrap"
+        className="absolute top-[2px] left-[3px] rounded-[2px] px-[3px] font-mono text-micro leading-[13px] font-semibold whitespace-nowrap"
         style={{
           opacity,
           ...(filled

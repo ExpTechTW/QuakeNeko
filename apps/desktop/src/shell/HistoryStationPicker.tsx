@@ -91,7 +91,7 @@ export function HistoryStationPicker({
         data-ui="control"
         data-history-stations-trigger
         className={cn(
-          "flex h-[26px] w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] border bg-panel px-2 text-[12px] transition-colors outline-none hover:bg-raised",
+          "flex h-[26px] w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] border bg-panel px-2 text-ui transition-colors outline-none hover:bg-raised",
           FOCUS_RING,
           selectedStationCount > 0
             ? "border-input text-foreground"
@@ -103,7 +103,7 @@ export function HistoryStationPicker({
         ) : (
           <RadioIcon className="size-3 text-muted-foreground" />
         )}
-        <span className="min-w-0 flex-1 truncate text-left font-mono text-[11px]">
+        <span className="min-w-0 flex-1 truncate text-left font-mono text-ui-sm">
           {selectedStationCount > 0
             ? fill(t("history.stations_btn"), {
                 n: String(selectedStationCount),
@@ -141,7 +141,7 @@ export function HistoryStationPicker({
                   onClick={() => switchPickerMode("map")}
                   className={(pressed) =>
                     cn(
-                      "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                      "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
                       pressed
                         ? "bg-accent/20 font-medium text-accent shadow-xs"
                         : "text-muted-foreground hover:text-foreground"
@@ -159,7 +159,7 @@ export function HistoryStationPicker({
                   onClick={() => switchPickerMode("list")}
                   className={(pressed) =>
                     cn(
-                      "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                      "inline-flex h-full cursor-pointer items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
                       pressed
                         ? "bg-raised font-medium text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground"
@@ -178,7 +178,7 @@ export function HistoryStationPicker({
                 placeholder={t("history.stations_search")}
                 onChange={(ev) => setSearch(ev.target.value)}
                 className={cn(
-                  "h-7 min-w-0 flex-1 rounded-[3px] border border-input bg-background px-2 text-[11px] text-foreground outline-none",
+                  "h-7 min-w-0 flex-1 rounded-[3px] border border-input bg-background px-2 text-ui-sm text-foreground outline-none",
                   FOCUS_RING
                 )}
               />
@@ -201,7 +201,7 @@ export function HistoryStationPicker({
                   data-ui="control"
                   size="xs"
                   variant="ghost"
-                  className="h-7 px-1.5 text-[11px]"
+                  className="h-7 px-1.5 text-ui-sm"
                   onClick={selectAllAvailable}
                 >
                   {t("history.stations_select_all")}
@@ -211,7 +211,7 @@ export function HistoryStationPicker({
                 data-ui="control"
                 size="xs"
                 variant="ghost"
-                className="h-7 px-1.5 text-[11px] text-muted-foreground"
+                className="h-7 px-1.5 text-ui-sm text-muted-foreground"
                 onClick={clearAllStations}
               >
                 {t("history.stations_clear")}
@@ -234,7 +234,7 @@ export function HistoryStationPicker({
             ) : (
               <div className="mt-2 flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
                 {listProbing && availableCatalogs.size === 0 ? (
-                  <div className="flex items-center gap-1.5 px-1 py-2 text-[11px] text-muted-foreground">
+                  <div className="flex items-center gap-1.5 px-1 py-2 text-ui-sm text-muted-foreground">
                     <Spinner className="size-3" />
                     <span>{t("history.map_scanning")}</span>
                   </div>
@@ -265,18 +265,19 @@ export function HistoryStationPicker({
                       >
                         <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-1">
                           <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="truncate text-[11px] font-medium text-foreground">
+                            <span className="truncate text-ui-sm font-medium text-foreground">
                               {src.name}
                             </span>
-                            <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                            <span className="shrink-0 font-mono text-micro text-muted-foreground">
                               {chosenInSource}/{allStations.length}
                             </span>
                           </div>
                           {allStations.length > 0 ? (
                             <button
                               type="button"
+                              tabIndex={0}
                               data-ui="control"
-                              className="shrink-0 cursor-pointer text-[10px] text-accent hover:underline"
+                              className="shrink-0 cursor-pointer text-micro text-accent hover:underline"
                               onClick={() =>
                                 toggleSourceAll(src.id, allStations)
                               }
@@ -289,7 +290,7 @@ export function HistoryStationPicker({
                         </div>
 
                         {filtered.length === 0 ? (
-                          <p className="px-1 text-[10px] text-dim">
+                          <p className="px-1 text-micro text-muted-foreground">
                             {t("history.stations_empty")}
                           </p>
                         ) : (
@@ -302,7 +303,7 @@ export function HistoryStationPicker({
                                   key={key}
                                   data-history-station-item={key}
                                   className={cn(
-                                    "flex cursor-pointer items-center gap-1.5 rounded-[3px] border px-1.5 py-1 text-[11px] transition-colors",
+                                    "flex cursor-pointer items-center gap-1.5 rounded-[3px] border px-1.5 py-1 text-ui-sm transition-colors",
                                     checked
                                       ? "border-accent/50 bg-accent/10 text-foreground"
                                       : "border-border/50 bg-raised/30 text-muted-foreground hover:bg-raised/60 hover:text-foreground"
@@ -320,12 +321,12 @@ export function HistoryStationPicker({
                                       {stationId(st)}
                                     </span>
                                     {st.name ? (
-                                      <span className="ml-1 text-[10px] text-muted-foreground">
+                                      <span className="ml-1 text-micro text-muted-foreground">
                                         {st.name}
                                       </span>
                                     ) : null}
                                   </span>
-                                  <span className="shrink-0 font-mono text-[9px] text-dim">
+                                  <span className="shrink-0 font-mono text-micro text-muted-foreground">
                                     {st.channels.length}
                                   </span>
                                 </label>
@@ -341,7 +342,7 @@ export function HistoryStationPicker({
             )}
 
             <div className="mt-2 flex items-center justify-between gap-2 border-t pt-2">
-              <span className="text-[10px] text-muted-foreground">
+              <span className="text-micro text-muted-foreground">
                 {fill(t("history.stations_selected_summary"), {
                   stations: String(selectedStationCount),
                   sources: String(selectedSourceCount),

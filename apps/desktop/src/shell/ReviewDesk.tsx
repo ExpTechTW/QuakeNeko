@@ -122,7 +122,7 @@ export function ReviewDeskEffects() {
 }
 
 const CHIP =
-  "inline-flex h-4 shrink-0 items-center gap-1 rounded-[2px] border px-1 text-[10px] font-medium whitespace-nowrap"
+  "inline-flex h-4 shrink-0 items-center gap-1 rounded-[2px] border px-1 text-micro font-medium whitespace-nowrap"
 
 /** The live window's role chip, `即時`. */
 export function LiveRoleChip() {
@@ -220,7 +220,7 @@ export function ScopeChip() {
       size="xs"
       title={`${view.text}\n${t("review.shell.scope_tip")}`}
       onClick={() => actions.setLeft({ tab: "data", collapsed: false })}
-      className="relative h-[24px] max-w-[34rem] min-w-0 shrink cursor-pointer justify-start gap-1.5 overflow-hidden border-input px-2 text-[11px] font-normal text-foreground"
+      className="relative h-[24px] max-w-[34rem] min-w-0 shrink cursor-pointer justify-start gap-1.5 overflow-hidden border-input px-2 text-ui-sm font-normal text-foreground"
     >
       <DatabaseIcon className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="shrink-0 text-muted-foreground">
@@ -311,7 +311,7 @@ export function ReviewActions() {
         <SaveIcon className="size-3" />
         {t("eventpanel.save")}
         {saveKey ? (
-          <span className="font-mono text-[10px] text-muted-foreground">
+          <span className="font-mono text-micro text-muted-foreground">
             {saveKey}
           </span>
         ) : null}

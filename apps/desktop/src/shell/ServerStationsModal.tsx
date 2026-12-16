@@ -360,19 +360,19 @@ function ServerStationsMap({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[3px] border border-border">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border bg-panel px-2 py-1 text-[11px]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border bg-panel px-2 py-1 text-ui-sm">
         <div className="flex items-center gap-1.5">
           <Button
             type="button"
             size="xs"
             variant={boxMode ? "secondary" : "outline"}
-            className="h-6 gap-1 px-2 text-[11px]"
+            className="h-6 gap-1 px-2 text-ui-sm"
             onClick={() => setBoxMode((v) => !v)}
           >
             <SquareDashedMousePointerIcon className="size-3" />
             {t("history.map_box_select")}
           </Button>
-          <span className="text-[10px] text-muted-foreground">
+          <span className="text-micro text-muted-foreground">
             {fill(t("sources.browser_map_hint"), { n: String(mappedCount) })}
           </span>
         </div>
@@ -381,7 +381,7 @@ function ServerStationsMap({
             type="button"
             size="xs"
             variant="ghost"
-            className="h-6 px-2 text-[11px]"
+            className="h-6 px-2 text-ui-sm"
             onClick={() =>
               mapRef.current?.fitBounds(TAIWAN_BOUNDS, {
                 padding: 24,
@@ -395,7 +395,7 @@ function ServerStationsMap({
             type="button"
             size="xs"
             variant="ghost"
-            className="h-6 px-2 text-[11px]"
+            className="h-6 px-2 text-ui-sm"
             onClick={() =>
               mapRef.current?.fitBounds(JAPAN_BOUNDS, {
                 padding: 24,
@@ -409,7 +409,7 @@ function ServerStationsMap({
             type="button"
             size="xs"
             variant="ghost"
-            className="h-6 px-2 text-[11px]"
+            className="h-6 px-2 text-ui-sm"
             onClick={() =>
               mapRef.current?.easeTo({
                 center: [125, 20],
@@ -436,7 +436,7 @@ function ServerStationsMap({
             }}
           />
         ) : null}
-        <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-2.5 rounded-[3px] border border-border bg-panel/90 px-2 py-1 text-[10px] text-muted-foreground backdrop-blur-sm">
+        <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-2.5 rounded-[3px] border border-border bg-panel/90 px-2 py-1 text-micro text-muted-foreground backdrop-blur-sm">
           <span className="inline-flex items-center gap-1">
             <span className="size-2 rounded-full bg-accent" />
             {t("sources.browser_subscribed")}
@@ -447,24 +447,24 @@ function ServerStationsMap({
           </span>
         </div>
         {hovered ? (
-          <div className="pointer-events-none absolute bottom-2 left-2 max-w-[320px] rounded-[3px] border border-border bg-panel/95 px-2.5 py-1.5 text-[11px] shadow-md backdrop-blur-sm">
+          <div className="pointer-events-none absolute bottom-2 left-2 max-w-[320px] rounded-[3px] border border-border bg-panel/95 px-2.5 py-1.5 text-ui-sm shadow-md backdrop-blur-sm">
             <div className="flex items-center gap-2">
               <span className="font-mono font-medium text-foreground">
                 {hovered.key}
               </span>
-              <span className="font-mono text-[10px] text-muted-foreground">
+              <span className="font-mono text-micro text-muted-foreground">
                 {fill(t("sources.browser_channel_count"), {
                   n: String(hovered.channels),
                 })}
               </span>
               {hovered.selected ? (
-                <span className="rounded-[2px] bg-accent/10 px-1 text-[10px] text-accent">
+                <span className="rounded-[2px] bg-accent/10 px-1 text-micro text-accent">
                   {t("sources.browser_subscribed")}
                 </span>
               ) : null}
             </div>
             {hovered.name ? (
-              <div className="truncate text-[10px] text-muted-foreground">
+              <div className="truncate text-micro text-muted-foreground">
                 {hovered.name}
               </div>
             ) : null}
@@ -707,11 +707,11 @@ export function ServerStationsModal({
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <GlobeIcon className="size-4 shrink-0 text-accent" />
-          <DialogTitle className="truncate text-[13px]">
+          <DialogTitle className="truncate text-ui-lg">
             {t("sources.browser_title")}
           </DialogTitle>
           {!loading && stations.length > 0 ? (
-            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+            <span className="shrink-0 font-mono text-ui-sm text-muted-foreground">
               {fill(t("sources.browser_summary"), {
                 stations: String(stations.length),
                 nets: String(totalNetworks),
@@ -723,10 +723,11 @@ export function ServerStationsModal({
           <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5">
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-browser-mode="list"
               className={cn(
-                "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
                 mode === "list"
                   ? "bg-accent/20 text-accent"
                   : "text-muted-foreground hover:text-foreground"
@@ -738,10 +739,11 @@ export function ServerStationsModal({
             </button>
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-browser-mode="map"
               className={cn(
-                "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-[11px] transition-colors",
+                "inline-flex h-6 items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
                 mode === "map"
                   ? "bg-accent/20 text-accent"
                   : "text-muted-foreground hover:text-foreground"
@@ -767,13 +769,13 @@ export function ServerStationsModal({
           <Input
             data-ui="control"
             data-server-browser-search
-            className="h-7 pl-7 text-[12px]"
+            className="h-7 pl-7 text-ui"
             value={query}
             placeholder={t("sources.browser_search_hint")}
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
-        <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-[11px]">
+        <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5 text-ui-sm">
           {(
             [
               ["all", t("sources.browser_filter_all")],
@@ -785,6 +787,7 @@ export function ServerStationsModal({
             ] as const
           ).map(([id, label]) => (
             <button
+              tabIndex={0}
               key={id}
               type="button"
               data-ui="control"
@@ -862,6 +865,7 @@ export function ServerStationsModal({
                         >
                           <button
                             type="button"
+                            tabIndex={0}
                             data-ui="control"
                             className="flex h-7 w-full items-center gap-1.5 bg-panel/60 px-2 text-left hover:bg-raised"
                             onClick={() => toggleNet(group.net)}
@@ -871,16 +875,16 @@ export function ServerStationsModal({
                             ) : (
                               <ChevronRightIcon className="size-3.5 text-muted-foreground" />
                             )}
-                            <span className="font-mono text-[12px] font-semibold">
+                            <span className="font-mono text-ui font-semibold">
                               {group.net}
                             </span>
-                            <span className="text-[11px] text-muted-foreground">
+                            <span className="text-ui-sm text-muted-foreground">
                               {fill(t("channels.station_count"), {
                                 n: String(group.stations.length),
                               })}
                             </span>
                             {group.subCount > 0 ? (
-                              <span className="ml-auto rounded-[2px] bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                              <span className="ml-auto rounded-[2px] bg-accent/10 px-1.5 py-0.5 font-mono text-micro text-accent">
                                 {group.subCount}
                               </span>
                             ) : null}
@@ -894,6 +898,7 @@ export function ServerStationsModal({
                                   st.lat !== null && st.lon !== null
                                 return (
                                   <button
+                                    tabIndex={0}
                                     key={key}
                                     type="button"
                                     data-ui="control"
@@ -922,13 +927,13 @@ export function ServerStationsModal({
                                         located ? "bg-ok" : "bg-warn"
                                       )}
                                     />
-                                    <span className="shrink-0 font-mono text-[11px] font-medium">
+                                    <span className="shrink-0 font-mono text-ui-sm font-medium">
                                       {key}
                                     </span>
-                                    <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
+                                    <span className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground">
                                       {st.name}
                                     </span>
-                                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                    <span className="shrink-0 font-mono text-micro text-muted-foreground">
                                       {st.channels.length}
                                     </span>
                                   </button>
@@ -940,7 +945,7 @@ export function ServerStationsModal({
                       )
                     })}
                     {truncated > 0 ? (
-                      <div className="px-3 py-2 text-center text-[11px] text-muted-foreground">
+                      <div className="px-3 py-2 text-center text-ui-sm text-muted-foreground">
                         {fill(t("sources.browser_truncated"), {
                           n: String(truncated),
                         })}
@@ -955,19 +960,19 @@ export function ServerStationsModal({
       </div>
 
       <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-3 py-2">
-        <div className="flex items-center gap-2 text-[11px]">
+        <div className="flex items-center gap-2 text-ui-sm">
           <span className="text-muted-foreground">
             {fill(t("sources.browser_selected_count"), {
               n: String(draftSelected.size),
             })}
           </span>
           {delta.added.length > 0 ? (
-            <span className="rounded-[2px] border border-ok/50 bg-ok/10 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+            <span className="rounded-[2px] border border-ok/50 bg-ok/10 px-1.5 py-0.5 font-mono text-micro text-foreground">
               +{delta.added.length}
             </span>
           ) : null}
           {delta.removed.length > 0 ? (
-            <span className="rounded-[2px] border border-danger/50 bg-danger/10 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+            <span className="rounded-[2px] border border-danger/50 bg-danger/10 px-1.5 py-0.5 font-mono text-micro text-foreground">
               -{delta.removed.length}
             </span>
           ) : null}

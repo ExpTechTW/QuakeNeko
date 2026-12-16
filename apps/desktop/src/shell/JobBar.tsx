@@ -219,7 +219,7 @@ export function JobBar({
       className="min-h-0 shrink-0 overflow-hidden bg-panel transition-[height] duration-[120ms] ease-linear"
       style={{ height }}
     >
-      <div className="relative flex h-6 items-center gap-2 px-2 text-[12px]">
+      <div className="relative flex h-6 items-center gap-2 px-2 text-ui">
         {body}
       </div>
     </div>

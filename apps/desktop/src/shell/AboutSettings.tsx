@@ -31,10 +31,10 @@ export function AboutSettingsSection({
       <div className="flex items-center gap-3 rounded-[3px] border bg-raised/50 p-3">
         <NekoLogo className="size-10 shrink-0 text-foreground" />
         <div className="min-w-0">
-          <p className="text-[13px] font-semibold">
+          <p className="text-ui-lg font-semibold">
             QuakeNeko • {displayVersion}
           </p>
-          <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+          <p className="mt-0.5 font-mono text-ui-sm text-muted-foreground">
             {t("about.version")} {displayVersion}
           </p>
         </div>
@@ -80,17 +80,17 @@ export function AboutSettingsSection({
             ) : null}
           </div>
           {updater.status === "up_to_date" ? (
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-ui-sm text-muted-foreground">
               {t("update.up_to_date")}
             </p>
           ) : updater.stagedVersion ? (
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-ui-sm text-muted-foreground">
               {fill(t("update.staged_note"), {
                 version: versionLabel(updater.stagedVersion),
               })}
             </p>
           ) : updater.status === "error" && updater.error ? (
-            <p className="text-[11px] text-danger">
+            <p className="text-ui-sm text-danger">
               {fill(t("update.failed"), { detail: updater.error })}
             </p>
           ) : null}

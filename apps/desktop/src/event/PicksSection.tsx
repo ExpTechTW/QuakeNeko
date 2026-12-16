@@ -88,7 +88,7 @@ export function PicksTabView({
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Compact toolbar */}
       <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b px-2">
-        <span className="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+        <span className="truncate font-mono text-ui-sm text-muted-foreground tabular-nums">
           {pickSummary(event.picks, t)}
         </span>
         {!readOnly ? (
@@ -153,7 +153,7 @@ export function PicksTabView({
           <p
             data-ui="label"
             data-picks-empty
-            className="max-w-[240px] text-[11px] leading-relaxed break-words text-muted-foreground"
+            className="max-w-[240px] text-ui-sm leading-relaxed break-words text-muted-foreground"
           >
             {t(showAutoPick ? "event.empty_picks" : "event.empty_picks_manual")}
           </p>
@@ -167,7 +167,7 @@ export function PicksTabView({
           <table className="w-full table-fixed border-collapse">
             <colgroup>
               <col />
-              <col className="w-[18px]" />
+              <col className="w-[24px]" />
               <col className="w-[96px]" />
               <col className="w-[24px]" />
               <col className="w-[24px]" />
@@ -175,7 +175,7 @@ export function PicksTabView({
               <col className="w-[20px]" />
             </colgroup>
             <thead className="sticky top-0 z-10 bg-panel">
-              <tr className="h-6 border-b text-[10px] text-muted-foreground">
+              <tr className="h-6 border-b text-micro text-muted-foreground">
                 <th className="truncate px-1 text-left font-normal">
                   {t("event.col_station")}
                 </th>
@@ -259,7 +259,7 @@ function PickTableRow({
       data-phase={row.phase}
       data-active={active ? "true" : "false"}
       className={cn(
-        "group h-6 cursor-default border-b border-border/30 font-mono text-[11px] tabular-nums hover:bg-raised",
+        "group h-6 cursor-default border-b border-border/30 font-mono text-ui-sm tabular-nums hover:bg-raised",
         active && "bg-raised shadow-[inset_2px_0_0_var(--accent)]"
       )}
       title={
@@ -271,7 +271,7 @@ function PickTableRow({
     >
       <td className="truncate px-1">
         {row.code}
-        <span className="ml-0.5 text-dim">{row.component}</span>
+        <span className="ml-0.5 text-muted-foreground">{row.component}</span>
       </td>
       <td
         className={cn(
@@ -287,7 +287,9 @@ function PickTableRow({
         {readOnly ? (
           <span
             className={
-              row.polarity === "unknown" ? "text-dim" : "text-foreground"
+              row.polarity === "unknown"
+                ? "text-muted-foreground"
+                : "text-foreground"
             }
           >
             {glyph}
@@ -295,13 +297,16 @@ function PickTableRow({
         ) : (
           <button
             type="button"
+            tabIndex={0}
             data-ui="control"
             data-polarity={row.polarity}
             disabled={!editable}
             title={busy ?? fill(t("event.polarity_cycle"), { value: glyph })}
             className={cn(
               "inline-flex h-[18px] w-[20px] items-center justify-center rounded-[3px] border border-transparent hover:border-border disabled:opacity-50",
-              row.polarity === "unknown" ? "text-dim" : "text-foreground"
+              row.polarity === "unknown"
+                ? "text-muted-foreground"
+                : "text-foreground"
             )}
             onClick={(click) => {
               click.stopPropagation()
@@ -318,6 +323,7 @@ function PickTableRow({
         ) : (
           <button
             type="button"
+            tabIndex={0}
             data-ui="control"
             data-weight={row.weight}
             disabled={!editable}
@@ -347,6 +353,7 @@ function PickTableRow({
         {!readOnly ? (
           <button
             type="button"
+            tabIndex={0}
             data-ui="control"
             data-pick-delete
             disabled={!editable}

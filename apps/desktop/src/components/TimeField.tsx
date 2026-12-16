@@ -298,7 +298,7 @@ export function TimeField({
   const { error } = field
   return (
     <div className="flex flex-col gap-1">
-      <label htmlFor={id} className="text-[10px] text-muted-foreground">
+      <label htmlFor={id} className="text-micro text-muted-foreground">
         {label}
       </label>
       <div
@@ -326,7 +326,7 @@ export function TimeField({
           spellCheck={false}
           aria-invalid={error !== null}
           aria-describedby={error !== null ? `${zoneId} ${errorId}` : zoneId}
-          className="h-full min-w-0 flex-1 bg-transparent px-1.5 font-mono text-[11px] text-foreground tabular-nums outline-none placeholder:text-dim"
+          className="h-full min-w-0 flex-1 bg-transparent px-1.5 font-mono text-ui-sm text-foreground tabular-nums outline-none placeholder:text-muted-foreground"
           onFocus={(ev) => {
             cancelled.current = false
             ev.currentTarget.select()
@@ -358,7 +358,7 @@ export function TimeField({
         <span
           id={zoneId}
           data-time-zone
-          className="shrink-0 border-l border-input px-1.5 font-mono text-[10px] text-muted-foreground"
+          className="shrink-0 border-l border-input px-1.5 font-mono text-micro text-muted-foreground"
         >
           {zoneLabel(field.offsetSeconds)}
         </span>
@@ -369,7 +369,7 @@ export function TimeField({
           role="alert"
           data-time-error={error}
           className={cn(
-            "flex items-center justify-between gap-2 rounded-[2px] border px-2 py-1 text-[10px]",
+            "flex items-center justify-between gap-2 rounded-[2px] border px-2 py-1 text-micro",
             error === "invalid"
               ? "border-danger/40 bg-danger/10 text-danger"
               : "border-warn/40 bg-warn/10 text-warn"
@@ -379,6 +379,7 @@ export function TimeField({
           {field.canSnap ? (
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-time-snap
               className="shrink-0 cursor-pointer font-medium underline underline-offset-2 hover:text-foreground"

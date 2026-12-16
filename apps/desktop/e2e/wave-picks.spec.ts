@@ -650,7 +650,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await expect(page.locator("[data-pick]")).toHaveCount(10)
 })
 
-test("arrivals are dashed in their phase's hue at 60%, labelled ~P / ~S, lose their label next to a pick, and fade to 30% when stale", async ({
+test("arrivals are dashed in their phase's hue at 60% (dark), labelled ~P / ~S, lose their label next to a pick, and fade to 30% when stale", async ({
   page,
 }) => {
   await openPicks(page, stationRows())
@@ -661,8 +661,9 @@ test("arrivals are dashed in their phase's hue at 60%, labelled ~P / ~S, lose th
   const arrivals = page.locator("[data-arrival]")
   await expect(arrivals).toHaveCount(3)
   const sslbP = page.locator("[data-arrival=P]").nth(1)
-  // Theoretical, not picked: the line style says it (dashed, 60%), in the
-  // phase's own hue (--phase-p-pred / --phase-s-pred alias the phases).
+  // Theoretical, not picked: the line style says it (dashed, 60% in the dark
+  // theme), in the phase's own hue (--phase-p-pred / --phase-s-pred alias
+  // the phases).
   await expect(sslbP).toHaveCSS("border-left-style", "dashed")
   await expect(sslbP).toHaveCSS("border-left-color", P_INK)
   await expect(page.locator("[data-arrival=S]")).toHaveCSS(
@@ -696,12 +697,18 @@ test("arrivals are dashed in their phase's hue at 60%, labelled ~P / ~S, lose th
 })
 
 // docs/UI_REDESIGN.md section 4: S is purple in both themes, red is the
-// danger token only, and a theoretical arrival is its phase's hue.
+// danger token only, and a theoretical arrival is its phase's hue, at 60% in
+// the dark theme and 70% in the light one (3:1 on the plot, ARRIVAL_OPACITY).
 for (const theme of ["dark", "light"] as const) {
   const ink =
     theme === "dark"
-      ? { s: "#c084fc", sRgb: S_INK, pRgb: P_INK }
-      : { s: "#7c3aed", sRgb: "rgb(124, 58, 237)", pRgb: "rgb(3, 105, 161)" }
+      ? { s: "#c084fc", sRgb: S_INK, pRgb: P_INK, arrival: "0.6" }
+      : {
+          s: "#7c3aed",
+          sRgb: "rgb(124, 58, 237)",
+          pRgb: "rgb(3, 105, 161)",
+          arrival: "0.7",
+        }
   test(`--phase-s is purple in the ${theme} theme and draws the S tool, an S pick and a theoretical S`, async ({
     page,
   }) => {
@@ -742,7 +749,7 @@ for (const theme of ["dark", "light"] as const) {
     const theoretical = page.locator("[data-arrival=S]")
     await expect(theoretical).toHaveCSS("border-left-style", "dashed")
     await expect(theoretical).toHaveCSS("border-left-color", ink.sRgb)
-    await expect(theoretical).toHaveCSS("opacity", "0.6")
+    await expect(theoretical).toHaveCSS("opacity", ink.arrival)
   })
 }
 

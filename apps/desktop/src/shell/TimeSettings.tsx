@@ -143,7 +143,7 @@ function NtpServer({
         </Button>
       </div>
       {invalid ? (
-        <p data-ui="label" data-ntp-error className="text-[11px] text-danger">
+        <p data-ui="label" data-ntp-error className="text-ui-sm text-danger">
           {t("settings.ntp_invalid")}
         </p>
       ) : null}
@@ -151,7 +151,7 @@ function NtpServer({
         <p
           data-ui="label"
           data-ntp-in-use
-          className="truncate font-mono text-[11px] text-muted-foreground"
+          className="truncate font-mono text-ui-sm text-muted-foreground"
         >
           {fill(t("settings.ntp_in_use"), { server: inUse })}
         </p>
@@ -159,7 +159,7 @@ function NtpServer({
       <p
         data-ui="label"
         data-ntp-status
-        className="text-[11px] text-muted-foreground"
+        className="text-ui-sm text-muted-foreground"
       >
         {status}
       </p>

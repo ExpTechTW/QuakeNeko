@@ -236,7 +236,7 @@ export function SourcesSettingsSection() {
     return (
       <div data-source-editor className="flex flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[12px] font-medium">
+          <h3 className="text-ui font-medium">
             {isNew ? t("sources.add_title") : t("sources.edit_title")}
           </h3>
           <Button
@@ -256,7 +256,7 @@ export function SourcesSettingsSection() {
 
         <div className="grid grid-cols-2 gap-2">
           <label className="flex flex-col gap-1">
-            <span className="text-[11px] text-muted-foreground">
+            <span className="text-ui-sm text-muted-foreground">
               {t("sources.name")}
             </span>
             <Input
@@ -264,14 +264,14 @@ export function SourcesSettingsSection() {
               data-source-name
               value={editing.name}
               placeholder={t("sources.name_placeholder")}
-              className="h-7 text-[12px]"
+              className="h-7 text-ui"
               onChange={(e) =>
                 setEditing({ ...editing, name: e.target.value })
               }
             />
           </label>
           <label className="flex flex-col gap-1">
-            <span className="text-[11px] text-muted-foreground">
+            <span className="text-ui-sm text-muted-foreground">
               {t("sources.protocol")}
             </span>
             <select
@@ -297,7 +297,7 @@ export function SourcesSettingsSection() {
                 })
               }}
               className={cn(
-                "h-7 rounded-[3px] border border-input bg-panel px-2 text-[12px] text-foreground outline-none",
+                "h-7 rounded-[3px] border border-input bg-panel px-2 text-ui text-foreground outline-none",
                 FOCUS_RING
               )}
             >
@@ -311,7 +311,7 @@ export function SourcesSettingsSection() {
         </div>
 
         <label className="flex flex-col gap-1">
-          <span className="text-[11px] text-muted-foreground">
+          <span className="text-ui-sm text-muted-foreground">
             {isFdsn ? t("sources.endpoint_fdsn") : t("sources.endpoint_host")}
           </span>
           <Input
@@ -325,7 +325,7 @@ export function SourcesSettingsSection() {
                   ? "rtserve.earthscope.org:18000"
                   : "127.0.0.1:16022"
             }
-            className="h-7 font-mono text-[11px]"
+            className="h-7 font-mono text-ui-sm"
             onChange={(e) => {
               setTestResult(null)
               setEditing({ ...editing, endpoint: e.target.value })
@@ -335,7 +335,7 @@ export function SourcesSettingsSection() {
 
         {!isFdsn ? (
           <label className="flex flex-col gap-1">
-            <span className="text-[11px] text-muted-foreground">
+            <span className="text-ui-sm text-muted-foreground">
               {t("sources.paired_fdsn")}
             </span>
             <Input
@@ -343,7 +343,7 @@ export function SourcesSettingsSection() {
               data-source-fdsn
               value={editing.fdsn}
               placeholder="https://service.earthscope.org"
-              className="h-7 font-mono text-[11px]"
+              className="h-7 font-mono text-ui-sm"
               onChange={(e) =>
                 setEditing({ ...editing, fdsn: e.target.value })
               }
@@ -375,14 +375,14 @@ export function SourcesSettingsSection() {
                 }}
               />
             </div>
-            <span className="text-[10px] text-dim">
+            <span className="text-micro text-muted-foreground">
               {t("sources.transport_hint")}
             </span>
           </div>
         ) : null}
 
         <label className="flex flex-col gap-1">
-          <span className="text-[11px] text-muted-foreground">
+          <span className="text-ui-sm text-muted-foreground">
             {t("sources.filter")}
           </span>
           <Input
@@ -390,17 +390,19 @@ export function SourcesSettingsSection() {
             data-source-filter
             value={editing.filter}
             placeholder="TW.*.*.BH?, IU.TATO.00.BH?"
-            className="h-7 font-mono text-[11px]"
+            className="h-7 font-mono text-ui-sm"
             onChange={(e) =>
               setEditing({ ...editing, filter: e.target.value })
             }
           />
-          <span className="text-[10px] text-dim">{t("sources.filter_hint")}</span>
+          <span className="text-micro text-muted-foreground">
+            {t("sources.filter_hint")}
+          </span>
         </label>
 
         {editing.protocol !== "seedlink" ? (
           <label className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-muted-foreground">
+            <span className="text-ui-sm text-muted-foreground">
               {t("sources.poll_secs")}
             </span>
             <Input
@@ -410,7 +412,7 @@ export function SourcesSettingsSection() {
               min={3}
               max={300}
               value={editing.poll_secs}
-              className="h-7 w-24 text-right font-mono text-[11px]"
+              className="h-7 w-24 text-right font-mono text-ui-sm"
               onChange={(e) =>
                 setEditing({
                   ...editing,
@@ -434,10 +436,10 @@ export function SourcesSettingsSection() {
               }
             />
             <span className="flex flex-col">
-              <span className="text-[11px] font-medium text-foreground">
+              <span className="text-ui-sm font-medium text-foreground">
                 {t("sources.enabled")}
               </span>
-              <span className="text-[10px] text-muted-foreground">
+              <span className="text-micro text-muted-foreground">
                 {t("sources.enabled_hint")}
               </span>
             </span>
@@ -454,10 +456,10 @@ export function SourcesSettingsSection() {
               }
             />
             <span className="flex flex-col">
-              <span className="text-[11px] font-medium text-foreground">
+              <span className="text-ui-sm font-medium text-foreground">
                 {t("sources.auto_connect")}
               </span>
-              <span className="text-[10px] text-muted-foreground">
+              <span className="text-micro text-muted-foreground">
                 {t("sources.auto_connect_hint")}
               </span>
             </span>
@@ -468,7 +470,7 @@ export function SourcesSettingsSection() {
           <div
             data-source-test-result
             className={cn(
-              "flex items-start gap-1.5 rounded-[3px] border px-2 py-1.5 text-[11px]",
+              "flex items-start gap-1.5 rounded-[3px] border px-2 py-1.5 text-ui-sm",
               testResult.ok
                 ? "border-ok/40 bg-ok/10 text-ok"
                 : "border-danger/40 bg-danger/10 text-danger"
@@ -622,11 +624,13 @@ export function SourcesSettingsSection() {
         {enabledSources.length > 1 ? (
           <button
             type="button"
+            // Pointer only (drag to reorder, no keyboard action): no Tab stop.
+            tabIndex={-1}
             data-ui="control"
             data-source-drag={src.id}
             aria-label={t("sources.drag_handle")}
             title={t("sources.drag_priority_hint")}
-            className="flex shrink-0 cursor-grab items-center gap-0.5 rounded-[2px] px-0.5 py-1 text-dim hover:text-foreground active:cursor-grabbing"
+            className="flex shrink-0 cursor-grab items-center gap-0.5 rounded-[2px] px-0.5 py-1 text-muted-foreground hover:text-foreground active:cursor-grabbing"
             onPointerDown={(e) => {
               e.preventDefault()
               e.currentTarget.setPointerCapture(e.pointerId)
@@ -650,7 +654,7 @@ export function SourcesSettingsSection() {
             }}
           >
             <GripVerticalIcon className="size-3.5" />
-            <span className="font-mono text-[9px] tabular-nums">
+            <span className="font-mono text-micro tabular-nums">
               {rank + 1}
             </span>
           </button>
@@ -680,14 +684,14 @@ export function SourcesSettingsSection() {
             />
             <span className="truncate font-medium">{src.name}</span>
             {!dual ? (
-              <span className="inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 font-mono text-[10px] text-muted-foreground">
+              <span className="inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 font-mono text-micro text-muted-foreground">
                 {protocolLabel(src.protocol)}
               </span>
             ) : null}
             {isBuiltin(src) ? (
               <span
                 data-source-builtin={src.id}
-                className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/70 bg-panel px-1 text-[10px] text-muted-foreground"
+                className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/70 bg-panel px-1 text-micro text-muted-foreground"
               >
                 {t("sources.builtin")}
               </span>
@@ -716,13 +720,13 @@ export function SourcesSettingsSection() {
                         n: String(live.channels),
                       })
               return (
-                <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
+                <span className="ml-auto shrink-0 font-mono text-micro text-muted-foreground">
                   {label}
                 </span>
               )
             })() : null}
           </div>
-          <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+          <p className="mt-0.5 truncate font-mono text-micro text-muted-foreground">
             {src.use_seedlink || src.protocol !== "seedlink"
               ? src.endpoint
               : src.fdsn}
@@ -756,7 +760,7 @@ export function SourcesSettingsSection() {
           {live?.phase === "error" && live.detail ? (
             <p
               title={live.detail}
-              className="mt-0.5 truncate text-[10px] text-danger"
+              className="mt-0.5 truncate text-micro text-danger"
             >
               {live.detail}
             </p>
@@ -765,13 +769,14 @@ export function SourcesSettingsSection() {
 
         <button
           type="button"
+          tabIndex={0}
           role="switch"
           aria-checked={src.auto_connect}
           data-ui="control"
           data-source-auto-toggle={src.id}
           title={t("sources.auto_connect_hint")}
           onClick={() => void save({ ...src, auto_connect: !src.auto_connect })}
-          className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[3px] px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-panel/80 hover:text-foreground"
+          className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[3px] px-1.5 py-0.5 text-micro text-muted-foreground transition-colors hover:bg-panel/80 hover:text-foreground"
         >
           <span>{t("sources.auto_connect")}</span>
           <span
@@ -850,20 +855,20 @@ export function SourcesSettingsSection() {
 
         <div className="min-w-0 flex-1 opacity-40 transition-opacity group-hover:opacity-70">
           <div className="flex items-center gap-1.5">
-            <span className="truncate text-[11px] font-medium">{src.name}</span>
-            <span className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/60 px-1 font-mono text-[10px] text-muted-foreground">
+            <span className="truncate text-ui-sm font-medium">{src.name}</span>
+            <span className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/60 px-1 font-mono text-micro text-muted-foreground">
               {protocolLabel(src.protocol)}
             </span>
             {isBuiltin(src) ? (
               <span
                 data-source-builtin={src.id}
-                className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/50 px-1 text-[10px] text-muted-foreground"
+                className="inline-flex h-4 shrink-0 items-center rounded-[2px] border border-border/50 px-1 text-micro text-muted-foreground"
               >
                 {t("sources.builtin")}
               </span>
             ) : null}
           </div>
-          <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+          <p className="mt-0.5 truncate font-mono text-micro text-muted-foreground">
             {src.endpoint}
             {src.filter ? ` · ${src.filter}` : ""}
           </p>
@@ -907,9 +912,7 @@ export function SourcesSettingsSection() {
   return (
     <div data-sources-settings className="flex flex-col gap-2.5">
       <div className="flex items-center justify-between gap-2">
-        <p className="text-[11px] text-muted-foreground">
-          {t("sources.intro")}
-        </p>
+        <p className="text-ui-sm text-muted-foreground">{t("sources.intro")}</p>
         <Button
           data-ui="control"
           data-source-add
@@ -930,21 +933,21 @@ export function SourcesSettingsSection() {
       </div>
 
       <div className="flex flex-col gap-1.5" data-sources-enabled-section>
-        <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] font-medium text-muted-foreground">
+        <div className="flex items-center justify-between gap-2 px-0.5 text-ui-sm font-medium text-muted-foreground">
           <span className="flex items-center gap-1.5">
             <span>{t("sources.section_enabled")}</span>
             {enabledSources.length > 1 ? (
-              <span className="text-[10px] font-normal text-dim">
+              <span className="text-micro font-normal text-muted-foreground">
                 · {t("sources.drag_priority_hint")}
               </span>
             ) : null}
           </span>
-          <span className="font-mono text-[10px]">{enabledSources.length}</span>
+          <span className="font-mono text-micro">{enabledSources.length}</span>
         </div>
         {enabledSources.length > 0 ? (
           enabledSources.map((src, idx) => renderEnabledRow(src, idx))
         ) : (
-          <p className="rounded-[3px] border border-dashed py-2.5 text-center text-[11px] text-muted-foreground">
+          <p className="rounded-[3px] border border-dashed py-2.5 text-center text-ui-sm text-muted-foreground">
             {t("sources.none_enabled")}
           </p>
         )}
@@ -952,7 +955,7 @@ export function SourcesSettingsSection() {
 
       {disabledSources.length > 0 ? (
         <div className="flex flex-col gap-1" data-sources-disabled-section>
-          <div className="flex items-center justify-between px-0.5 text-[10px] font-medium text-dim">
+          <div className="flex items-center justify-between px-0.5 text-micro font-medium text-muted-foreground">
             <span>{t("sources.section_disabled")}</span>
             <span className="font-mono">{disabledSources.length}</span>
           </div>
@@ -970,7 +973,7 @@ export function SourcesSettingsSection() {
               data-source-preset={preset.name}
               size="xs"
               variant="outline"
-              className="h-6 gap-1 px-1.5 text-[11px]"
+              className="h-6 gap-1 px-1.5 text-ui-sm"
               onClick={() => void save(presetSource(preset))}
             >
               <PlusIcon className="size-2.5" />
@@ -981,7 +984,7 @@ export function SourcesSettingsSection() {
       </div>
 
       <div className="mt-1 flex items-center justify-between gap-2 border-t pt-2">
-        <span className="text-[11px] text-muted-foreground">
+        <span className="text-ui-sm text-muted-foreground">
           {fill(t("sources.enabled_count"), {
             n: String(sources.filter((s) => s.enabled).length),
           })}
@@ -1037,13 +1040,14 @@ function TransportToggleButton({
   return (
     <button
       type="button"
+      tabIndex={0}
       role="checkbox"
       aria-checked={checked}
       data-ui="control"
       {...extraProps}
       onClick={onClick}
       className={cn(
-        "inline-flex cursor-pointer items-center gap-1.5 rounded-[3px] border px-2 py-0.5 font-mono text-[10px] leading-none transition-colors active:scale-[0.98]",
+        "inline-flex cursor-pointer items-center gap-1.5 rounded-[3px] border px-2 py-0.5 font-mono text-micro leading-none transition-colors active:scale-[0.98]",
         checked
           ? tone === "live"
             ? "border-live/50 bg-live/12 text-foreground hover:border-live/80 hover:bg-live/20"

@@ -137,28 +137,28 @@ export function MapTip({
             ) : null}
           </span>
           {stationQc[tip.code] ? (
-            <span className="text-[11px] font-medium text-danger">
+            <span className="text-ui-sm font-medium text-danger">
               {t("map.station_anomaly")}
               {" · "}
               {t(`qc.reason_${stationQc[tip.code]}`)}
             </span>
           ) : magUsed.has(tip.code) ? (
-            <span className="text-[11px] font-medium text-accent">
+            <span className="text-ui-sm font-medium text-accent">
               {t("map.station_mag_used")}
             </span>
           ) : locateUsed.has(tip.code) ? (
-            <span className="text-[11px] font-medium text-accent">
+            <span className="text-ui-sm font-medium text-accent">
               {t("map.station_locate_used")}
             </span>
           ) : hasActiveEvent ? (
-            <span className="text-[11px] text-muted-foreground">
+            <span className="text-ui-sm text-muted-foreground">
               {t("map.station_unused")}
             </span>
           ) : null}
           {tipHealth ? (
             <span
               data-map-tip-health={tipHealth.level}
-              className="inline-flex items-center gap-1 text-[11px]"
+              className="inline-flex items-center gap-1 text-ui-sm"
             >
               <StatusIcon level={tipHealth.level} />
               {t(`live.health.${tipHealth.level}`)}
@@ -173,7 +173,9 @@ export function MapTip({
           <span className="font-mono text-muted-foreground">
             {tip.channels || t("map.no_channels")}
           </span>
-          <span className="text-[11px] text-dim">{t("map.station_hint")}</span>
+          <span className="text-ui-sm text-muted-foreground">
+            {t("map.station_hint")}
+          </span>
         </>
       ) : hoverWorkspace ? (
         <>
@@ -186,13 +188,16 @@ export function MapTip({
             })}
           </span>
           {hoverWorkspace.id === currentId ? (
-            <span className="text-[11px] text-accent">
+            <span className="text-ui-sm text-accent">
               {t("map.workspace_current")}
             </span>
           ) : (
             <span
               data-busy-reason={locked ? "" : undefined}
-              className={cn("text-[11px]", locked ? "text-danger" : "text-dim")}
+              className={cn(
+                "text-ui-sm",
+                locked ? "text-danger" : "text-muted-foreground"
+              )}
             >
               {locked ? t("events.busy") : t("map.workspace_hint")}
             </span>
@@ -207,7 +212,9 @@ export function MapTip({
           <span className="text-muted-foreground">
             {placeText(hoverAuto)} · {fill(t(hoverChip.key), hoverChip.args)}
           </span>
-          <span className="text-[11px] text-dim">{t("map.auto_hint")}</span>
+          <span className="text-ui-sm text-muted-foreground">
+            {t("map.auto_hint")}
+          </span>
         </>
       ) : hoverQuake ? (
         <>
@@ -218,7 +225,9 @@ export function MapTip({
             </span>
           </span>
           <span className="text-muted-foreground">{hoverQuake.place}</span>
-          <span className="text-[11px] text-dim">{t("map.catalog_hint")}</span>
+          <span className="text-ui-sm text-muted-foreground">
+            {t("map.catalog_hint")}
+          </span>
         </>
       ) : null}
     </div>

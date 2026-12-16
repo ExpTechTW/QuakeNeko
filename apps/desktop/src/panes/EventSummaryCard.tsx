@@ -54,7 +54,7 @@ export function EventSummarySlot({
       <p
         data-ui="label"
         data-event-summary-empty
-        className="shrink-0 border-t px-3 py-2 text-[11px] text-muted-foreground"
+        className="shrink-0 border-t px-3 py-2 text-ui-sm text-muted-foreground"
       >
         {t("live.events.none_selected")}
       </p>
@@ -134,7 +134,7 @@ export function EventSummaryCard({
               data-ui="label"
               data-summary-status={summary.autoStatus ?? summary.source ?? ""}
               className={cn(
-                "inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 text-[11px] whitespace-nowrap",
+                "inline-flex h-4 shrink-0 items-center rounded-[2px] border px-1 text-ui-sm whitespace-nowrap",
                 statusChipClass(summary.autoStatus)
               )}
             >
@@ -169,7 +169,7 @@ export function EventSummaryCard({
         <div
           data-ui="label"
           data-summary-where
-          className="flex min-w-0 items-center gap-1.5 text-[11px]"
+          className="flex min-w-0 items-center gap-1.5 text-ui-sm"
         >
           <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground tabular-nums">
             {originStamp(summary.time, offsetSeconds)}
@@ -181,7 +181,7 @@ export function EventSummaryCard({
         <div
           data-ui="label"
           data-summary-facts
-          className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums"
+          className="flex min-w-0 items-center gap-1.5 font-mono text-ui-sm text-muted-foreground tabular-nums"
         >
           {facts.map((fact, index) => (
             <span key={index} className="flex shrink-0 items-center gap-1.5">
@@ -205,7 +205,7 @@ export function EventSummaryCard({
             onClick={review}
           >
             <span>{t("live.events.review")}</span>
-            <span aria-hidden className="font-mono text-[11px] opacity-80">
+            <span aria-hidden className="font-mono text-ui-sm opacity-80">
               ⏎
             </span>
           </Button>
@@ -305,7 +305,7 @@ function DetailCard({
           {title}
         </SectionLabel>
         {count !== undefined ? (
-          <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+          <span className="font-mono text-micro text-muted-foreground tabular-nums">
             {count}
           </span>
         ) : null}

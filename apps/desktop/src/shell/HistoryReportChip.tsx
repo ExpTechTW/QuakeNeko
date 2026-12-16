@@ -34,7 +34,7 @@ export function HistoryReportChip({
         data-history-report
         title={t("history.report_tip")}
         className={cn(
-          "inline-flex h-[22px] min-w-0 shrink cursor-pointer items-center gap-1 truncate rounded-[3px] px-1 font-mono text-[11px] outline-none hover:bg-raised",
+          "inline-flex h-[22px] min-w-0 shrink cursor-pointer items-center gap-1 truncate rounded-[3px] px-1 font-mono text-ui-sm outline-none hover:bg-raised",
           FOCUS_RING
         )}
       >
@@ -61,9 +61,9 @@ export function HistoryReportChip({
           <Popover.Popup
             data-overlay="popover"
             data-history-report-popover
-            className="flex max-h-[70vh] w-[28rem] flex-col rounded-[4px] border bg-panel p-2.5 text-[12px] text-foreground shadow-lg outline-none"
+            className="flex max-h-[70vh] w-[28rem] flex-col rounded-[4px] border bg-panel p-2.5 text-ui text-foreground shadow-lg outline-none"
           >
-            <div className="mb-1.5 text-[11px] font-medium">
+            <div className="mb-1.5 text-ui-sm font-medium">
               {historyReportTitle(report, t)}
             </div>
             <ul className="min-h-0 overflow-y-auto">
@@ -89,7 +89,7 @@ export function HistoryReportChip({
                   {row.attempts.map((attempt, i) => (
                     <div
                       key={`${attempt.source}-${i}`}
-                      className="flex items-baseline gap-2 pl-[6rem] text-[11px] text-muted-foreground"
+                      className="flex items-baseline gap-2 pl-[6rem] text-ui-sm text-muted-foreground"
                       title={attempt.detail || undefined}
                     >
                       <span className="max-w-[50%] shrink-0 truncate">
@@ -100,7 +100,7 @@ export function HistoryReportChip({
                         {attempt.reason}
                       </span>
                       {attempt.detail ? (
-                        <span className="min-w-0 truncate text-dim">
+                        <span className="min-w-0 truncate text-muted-foreground">
                           {attempt.detail}
                         </span>
                       ) : null}

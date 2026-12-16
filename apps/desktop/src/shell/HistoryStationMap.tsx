@@ -472,7 +472,7 @@ export function HistoryStationMap({
       const el = document.createElement("span")
       el.textContent = pt.sta
       el.className =
-        "pointer-events-none select-none font-mono text-[9px] font-semibold leading-none whitespace-nowrap"
+        "pointer-events-none select-none font-mono text-micro font-semibold leading-none whitespace-nowrap"
       const halo = token(theme, "--background")
       el.style.color = token(theme, "--accent")
       el.style.textShadow = `0 0 3px ${halo}, 0 0 2px ${halo}`
@@ -631,11 +631,12 @@ export function HistoryStationMap({
   return (
     <div className="mt-2 flex flex-col gap-1.5" data-history-station-map>
       {/* Compact map controls bar */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 text-micro">
         <div className="flex flex-wrap items-center gap-1">
           {points.length > 0 ? (
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-map-select-available
               onClick={selectVisibleInMap}
@@ -652,6 +653,7 @@ export function HistoryStationMap({
 
           <button
             type="button"
+            tabIndex={0}
             data-ui="control"
             data-map-box-toggle
             aria-pressed={boxMode}
@@ -671,6 +673,7 @@ export function HistoryStationMap({
           {jumpCandidate ? (
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-map-fly-search
               onClick={() => flyToEntry(jumpCandidate)}
@@ -688,6 +691,7 @@ export function HistoryStationMap({
         <div className="flex items-center gap-1">
           <button
             type="button"
+            tabIndex={0}
             data-ui="control"
             data-map-fit-taiwan
             onClick={() =>
@@ -703,6 +707,7 @@ export function HistoryStationMap({
           </button>
           <button
             type="button"
+            tabIndex={0}
             data-ui="control"
             data-map-fit-japan
             onClick={() =>
@@ -743,7 +748,7 @@ export function HistoryStationMap({
         ) : null}
 
         {/* Top-left minimal 2-state status pill */}
-        <div className="pointer-events-none absolute top-2 left-2 z-10 flex items-center gap-2 rounded-[3px] border border-border/80 bg-panel/90 px-2 py-1 text-[10px] text-muted-foreground shadow-xs backdrop-blur-xs">
+        <div className="pointer-events-none absolute top-2 left-2 z-10 flex items-center gap-2 rounded-[3px] border border-border/80 bg-panel/90 px-2 py-1 text-micro text-muted-foreground shadow-xs backdrop-blur-xs">
           <span className="inline-flex items-center gap-1">
             <span className="size-2 rounded-full bg-accent ring-1 ring-foreground/80" />
             <span>{t("history.map_legend_selected")}</span>
@@ -767,7 +772,7 @@ export function HistoryStationMap({
         {/* Bottom-left hover inspector / status hint */}
         <div className="pointer-events-none absolute right-2 bottom-2 left-2 z-10 flex items-center justify-between gap-2">
           {hovered ? (
-            <div className="inline-flex max-w-full items-center gap-1.5 truncate rounded-[3px] border border-border/80 bg-panel/92 px-2 py-1 text-[10px] shadow-xs backdrop-blur-xs">
+            <div className="inline-flex max-w-full items-center gap-1.5 truncate rounded-[3px] border border-border/80 bg-panel/92 px-2 py-1 text-micro shadow-xs backdrop-blur-xs">
               <span className="shrink-0 font-mono font-semibold text-foreground">
                 {hovered.code}
               </span>
@@ -776,20 +781,20 @@ export function HistoryStationMap({
                   {hovered.name}
                 </span>
               ) : null}
-              <span className="shrink-0 font-mono text-[9px] text-dim">
+              <span className="shrink-0 font-mono text-micro text-muted-foreground">
                 {hovered.sourceName} · {formatCoord(hovered.lat, hovered.lon)}
               </span>
             </div>
           ) : zoomTooWide ? (
-            <div className="rounded-[3px] border border-warn/40 bg-panel/90 px-2 py-0.5 text-[10px] text-warn backdrop-blur-xs">
+            <div className="rounded-[3px] border border-warn/40 bg-panel/90 px-2 py-0.5 text-micro text-warn backdrop-blur-xs">
               {t("history.map_zoom_in_hint")}
             </div>
           ) : probedOnce && !probing && points.length === 0 ? (
-            <div className="rounded-[3px] border border-border/60 bg-panel/90 px-2 py-0.5 text-[10px] text-warn backdrop-blur-xs">
+            <div className="rounded-[3px] border border-border/60 bg-panel/90 px-2 py-0.5 text-micro text-warn backdrop-blur-xs">
               {t("history.map_scan_none")}
             </div>
           ) : (
-            <div className="rounded-[3px] border border-border/60 bg-panel/80 px-2 py-0.5 text-[10px] text-dim backdrop-blur-xs">
+            <div className="rounded-[3px] border border-border/60 bg-panel/80 px-2 py-0.5 text-micro text-muted-foreground backdrop-blur-xs">
               {boxMode
                 ? t("history.map_hint_box")
                 : t("history.map_hint_click")}
@@ -803,11 +808,12 @@ export function HistoryStationMap({
         <div className="flex max-h-16 flex-wrap gap-1 overflow-y-auto pt-0.5">
           {selectedChips.map((chip) => (
             <button
+              tabIndex={0}
               key={chip.key}
               type="button"
               data-ui="control"
               onClick={() => onToggleStation(chip.key)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-[3px] border border-accent/45 bg-accent/12 px-1.5 py-0.5 font-mono text-[10px] text-foreground transition-colors hover:border-danger/50 hover:bg-danger/10"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-[3px] border border-accent/45 bg-accent/12 px-1.5 py-0.5 font-mono text-micro text-foreground transition-colors hover:border-danger/50 hover:bg-danger/10"
             >
               <span>{chip.code}</span>
               <XIcon className="size-2.5 text-muted-foreground" />

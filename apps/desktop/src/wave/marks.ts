@@ -1,4 +1,5 @@
 import type { EventView, PickItem } from "@/engine/client.ts"
+import type { ThemeName } from "@/lib/tokens.ts"
 import type { PickDisplay } from "@/state/workspace.ts"
 import { stationOf } from "@/state/workspace.ts"
 import { HIT_PX, pickLabel } from "./interact.ts"
@@ -217,8 +218,15 @@ export function arrivalColor(phase: string): string {
       : "var(--muted-foreground)"
 }
 
-/** A theoretical arrival's opacity: 60% of its phase's colour, dashed. */
-export const ARRIVAL_OPACITY = 0.6
+/**
+ * A theoretical arrival's opacity, dashed in its phase's colour: 60% in the
+ * dark theme, 70% in the light one, where 60% gave about 2.6:1 on the plot
+ * (`--background`) and 70% reaches 3:1 (`src/lib/contrast.test.ts`).
+ */
+export const ARRIVAL_OPACITY: Record<ThemeName, number> = {
+  dark: 0.6,
+  light: 0.7,
+}
 
 /** A stale theoretical arrival (the picks changed since the location) fades further. */
 export const ARRIVAL_STALE_OPACITY = 0.3

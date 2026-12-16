@@ -70,7 +70,7 @@ export function GeneralSettingsSection({
         ))}
       </Segmented>
       <Label>{t("settings.background_run")}</Label>
-      <label className="mt-1 flex cursor-pointer items-center gap-2 text-[12px]">
+      <label className="mt-1 flex cursor-pointer items-center gap-2 text-ui">
         <input
           type="checkbox"
           data-ui="control"
@@ -85,11 +85,11 @@ export function GeneralSettingsSection({
         />
         <span>{t("settings.background_run_label")}</span>
       </label>
-      <p className="mt-0.5 pl-5 text-[11px] text-muted-foreground">
+      <p className="mt-0.5 pl-5 text-ui-sm text-muted-foreground">
         {t("settings.background_run_tip")}
       </p>
       <Label>{t("settings.hardware_acceleration")}</Label>
-      <label className="mt-1 flex cursor-pointer items-center gap-2 text-[12px]">
+      <label className="mt-1 flex cursor-pointer items-center gap-2 text-ui">
         <input
           type="checkbox"
           data-ui="control"
@@ -104,11 +104,11 @@ export function GeneralSettingsSection({
         />
         <span>{t("settings.hardware_acceleration_label")}</span>
       </label>
-      <p className="mt-0.5 pl-5 text-[11px] text-muted-foreground">
+      <p className="mt-0.5 pl-5 text-ui-sm text-muted-foreground">
         {t("settings.hardware_acceleration_tip")}
       </p>
       {gpuRestartRequired ? (
-        <div className="mt-1.5 ml-5 flex items-center gap-2 rounded-[3px] border border-accent/40 bg-accent/10 px-2 py-1 text-[11px] text-foreground">
+        <div className="mt-1.5 ml-5 flex items-center gap-2 rounded-[3px] border border-accent/40 bg-accent/10 px-2 py-1 text-ui-sm text-foreground">
           <span className="min-w-0 flex-1">
             {t("settings.hardware_acceleration_restart")}
           </span>
@@ -128,7 +128,7 @@ export function GeneralSettingsSection({
       <p
         data-ui="label"
         data-event-folder
-        className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1 font-mono text-[11px] break-all text-muted-foreground"
+        className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1 font-mono text-ui-sm break-all text-muted-foreground"
       >
         {saved?.dir || "—"}
       </p>
@@ -152,11 +152,11 @@ export function GeneralSettingsSection({
       <p
         data-ui="label"
         data-log-folder
-        className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1 font-mono text-[11px] break-all text-muted-foreground"
+        className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1 font-mono text-ui-sm break-all text-muted-foreground"
       >
         {logFolder || "—"}
       </p>
-      <p className="mt-1 text-[11px] text-muted-foreground">
+      <p className="mt-1 text-ui-sm text-muted-foreground">
         {t("settings.log_rotation_hint")}
       </p>
     </>

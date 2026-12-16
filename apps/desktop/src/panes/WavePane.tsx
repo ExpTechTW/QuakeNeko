@@ -282,7 +282,7 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                 >
                   <div className="flex items-center gap-2">
                     <Spinner className="size-4 text-accent" />
-                    <p className="text-[13px] font-medium text-foreground">
+                    <p className="text-ui-lg font-medium text-foreground">
                       {info.stageLabel}
                     </p>
                   </div>
@@ -302,7 +302,7 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                       <div className="h-full w-1/3 animate-pulse rounded-full bg-accent/80" />
                     )}
                   </div>
-                  <div className="flex w-full items-center justify-between gap-2 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  <div className="flex w-full items-center justify-between gap-2 font-mono text-ui-sm text-muted-foreground tabular-nums">
                     <span>
                       {info.percent !== null
                         ? `${info.percent}% (${info.done}/${info.total})`
@@ -321,20 +321,18 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
           ) : (
             <>
               <HistoryIcon className="size-6 text-muted-foreground" />
-              <p className="text-[13px] font-medium text-foreground">
+              <p className="text-ui-lg font-medium text-foreground">
                 {t("mode.manual_empty_title")}
               </p>
-              <p className="max-w-md text-[11px] text-muted-foreground">
+              <p className="max-w-md text-ui-sm text-muted-foreground">
                 {t("review.shell.empty_hint")}
               </p>
               {history?.state === "error" && history.error ? (
-                <p className="max-w-md text-[11px] text-danger">
+                <p className="max-w-md text-ui-sm text-danger">
                   {history.error}
                 </p>
               ) : lastProblem ? (
-                <p className="max-w-md text-[11px] text-danger">
-                  {lastProblem}
-                </p>
+                <p className="max-w-md text-ui-sm text-danger">{lastProblem}</p>
               ) : null}
               <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                 <Button
@@ -342,7 +340,7 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
                   data-file-empty-import
                   size="sm"
                   variant="default"
-                  className="h-7 gap-1.5 px-3 text-[12px]"
+                  className="h-7 gap-1.5 px-3 text-ui"
                   onClick={() => {
                     void engine
                       .pickMseedFiles(false)
@@ -406,7 +404,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
       data-multi-event-strip
       className="flex h-8 shrink-0 items-center gap-1.5 border-b bg-panel/80 px-2"
     >
-      <span className="inline-flex h-5 shrink-0 items-center rounded-[3px] border border-accent/40 bg-accent/10 px-1.5 text-[11px] font-medium text-accent">
+      <span className="inline-flex h-5 shrink-0 items-center rounded-[3px] border border-accent/40 bg-accent/10 px-1.5 text-ui-sm font-medium text-accent">
         {fill(t("events.multi_count"), { n: String(rows.length) })}
       </span>
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
@@ -423,6 +421,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
           )
           return (
             <button
+              tabIndex={0}
               key={row.id}
               type="button"
               data-ui="control"
@@ -431,7 +430,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
               disabled={locked}
               title={row.magnitudeTitle ?? timeText}
               className={cn(
-                "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-[3px] border px-2 font-mono text-[11px] tabular-nums transition-colors disabled:opacity-50",
+                "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-[3px] border px-2 font-mono text-ui-sm tabular-nums transition-colors disabled:opacity-50",
                 row.current
                   ? "border-accent bg-accent/15 text-foreground"
                   : "border-border bg-raised/50 text-muted-foreground hover:border-foreground/30 hover:text-foreground"
@@ -466,7 +465,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
           data-strip-fit-all
           size="xs"
           variant="ghost"
-          className="h-6 shrink-0 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+          className="h-6 shrink-0 gap-1 px-2 text-ui-sm text-muted-foreground hover:text-foreground"
           title={t("history.fit_range_tip")}
           onClick={() => {
             actions.setWindow(

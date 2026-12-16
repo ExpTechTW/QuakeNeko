@@ -236,14 +236,14 @@ export function ResponsesSettingsSection({
         </div>
       </div>
 
-      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-ui-sm text-muted-foreground">
         <span data-responses-hint>
           {dragging ? t("responses.drop_hint") : t("responses.section_hint")}
         </span>
         {summary ? (
           <span
             data-responses-summary
-            className="shrink-0 font-mono text-[10px] text-foreground"
+            className="shrink-0 font-mono text-micro text-foreground"
           >
             {fill(t("responses.summary_counts"), {
               stations: String(summary.station_count),
@@ -257,7 +257,7 @@ export function ResponsesSettingsSection({
       {lastImport ? (
         <p
           data-responses-last-import
-          className="mt-1.5 rounded-[2px] border border-ok/40 bg-ok/10 px-2 py-1 font-mono text-[10px] text-foreground"
+          className="mt-1.5 rounded-[2px] border border-ok/40 bg-ok/10 px-2 py-1 font-mono text-micro text-foreground"
         >
           {fill(t("responses.last_import"), {
             files: String(lastImport.files_scanned),
@@ -267,9 +267,9 @@ export function ResponsesSettingsSection({
         </p>
       ) : null}
 
-      {error ? <p className="mt-1 text-[11px] text-danger">{error}</p> : null}
+      {error ? <p className="mt-1 text-ui-sm text-danger">{error}</p> : null}
       {lastImport && lastImport.errors.length > 0 ? (
-        <p className="mt-1 text-[10px] text-warn">
+        <p className="mt-1 text-micro text-warn">
           {lastImport.errors.slice(0, 2).join(" · ")}
         </p>
       ) : null}
@@ -284,7 +284,7 @@ export function ResponsesSettingsSection({
               onChange={(ev) => setQuery(ev.target.value)}
               placeholder={t("responses.search_placeholder")}
               className={cn(
-                "h-7 w-full rounded-[2px] border border-border bg-background pr-2 pl-7 font-mono text-[11px] text-foreground outline-none",
+                "h-7 w-full rounded-[2px] border border-border bg-background pr-2 pl-7 font-mono text-ui-sm text-foreground outline-none",
                 FOCUS_RING
               )}
             />
@@ -292,11 +292,11 @@ export function ResponsesSettingsSection({
 
           <div className="mt-1.5 max-h-96 overflow-y-auto rounded-[2px] border border-border/60 bg-background/60">
             {rows.length === 0 ? (
-              <p className="px-2 py-3 text-center text-[11px] text-muted-foreground">
+              <p className="px-2 py-3 text-center text-ui-sm text-muted-foreground">
                 {t("responses.search_empty")}
               </p>
             ) : (
-              <div className="divide-y divide-border/50 font-mono text-[10px]">
+              <div className="divide-y divide-border/50 font-mono text-micro">
                 {rows.map((row) => {
                   const key = `${row.net}.${row.sta}.${row.loc}.${row.cha}.${row.start_ms}`
                   const endLabel =
@@ -316,7 +316,7 @@ export function ResponsesSettingsSection({
                         <span className="shrink-0 text-muted-foreground">
                           {formatDate(row.start)} ~ {endLabel}
                         </span>
-                        <span className="shrink-0 rounded-[2px] border border-border/80 bg-raised/60 px-1 text-[9px] text-muted-foreground">
+                        <span className="shrink-0 rounded-[2px] border border-border/80 bg-raised/60 px-1 text-micro text-muted-foreground">
                           {row.format}
                         </span>
                         <span
@@ -328,6 +328,7 @@ export function ResponsesSettingsSection({
                       </div>
                       <button
                         type="button"
+                        tabIndex={0}
                         disabled={busy}
                         title={t("responses.delete_epoch")}
                         onClick={() => void handleDeleteEpoch(row)}

@@ -110,9 +110,9 @@ const LEVEL_STYLES: Record<
   },
   trace: {
     short: "TRC",
-    badge: "border-border bg-raised text-dim",
+    badge: "border-border bg-raised text-muted-foreground",
     row: "border-l-2 border-l-transparent hover:bg-raised/50",
-    message: "text-dim",
+    message: "text-muted-foreground",
     pillActive: "border-border bg-raised text-foreground",
     dot: "bg-dim",
   },
@@ -383,14 +383,14 @@ export function LogWindow() {
   return (
     <div
       data-log-window
-      className="flex h-svh flex-col overflow-hidden bg-background text-[12px] text-foreground"
+      className="flex h-svh flex-col overflow-hidden bg-background text-ui text-foreground"
     >
       {/* Top toolbar */}
       <header className="flex flex-wrap items-center gap-2 border-b bg-panel px-3 py-2">
         <div className="flex shrink-0 items-center gap-1.5 pr-1">
           <NekoLogo className="size-4 shrink-0 text-foreground" />
           <span className="font-medium text-foreground">{t("log.header")}</span>
-          <span className="rounded-[3px] bg-raised px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+          <span className="rounded-[3px] bg-raised px-1.5 py-0.5 font-mono text-micro text-muted-foreground tabular-nums">
             {filtered.length}/{entries.length}
           </span>
         </div>
@@ -409,7 +409,7 @@ export function LogWindow() {
               data-log-filter={pill.id}
               className={(pressed) =>
                 cn(
-                  "inline-flex h-6 items-center gap-1.5 rounded-[4px] border px-2 font-mono text-[11px] transition-colors",
+                  "inline-flex h-6 items-center gap-1.5 rounded-[4px] border px-2 font-mono text-ui-sm transition-colors",
                   pressed
                     ? pill.activeClass
                     : "border-transparent bg-raised/60 text-muted-foreground hover:bg-raised hover:text-foreground"
@@ -423,7 +423,7 @@ export function LogWindow() {
                 />
               ) : null}
               <span>{pill.label}</span>
-              <span className="text-[10px] tabular-nums opacity-80">
+              <span className="text-micro tabular-nums opacity-80">
                 {pill.count}
               </span>
             </SegmentedItem>
@@ -441,13 +441,14 @@ export function LogWindow() {
             placeholder={t("log.search")}
             onChange={(ev) => setQuery(ev.target.value)}
             className={cn(
-              "h-6 w-full rounded-[4px] border border-input bg-background pr-6 pl-7 text-[11px] text-foreground outline-none placeholder:text-muted-foreground",
+              "h-6 w-full rounded-[4px] border border-input bg-background pr-6 pl-7 text-ui-sm text-foreground outline-none placeholder:text-muted-foreground",
               FOCUS_RING
             )}
           />
           {query ? (
             <button
               type="button"
+              tabIndex={0}
               aria-label={t("a11y.clear_search")}
               title={t("a11y.clear_search")}
               className="absolute top-1/2 right-1.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
@@ -466,7 +467,7 @@ export function LogWindow() {
             variant={autoScroll ? "secondary" : "ghost"}
             aria-pressed={autoScroll}
             title={t("log.autoscroll")}
-            className="h-6 gap-1 px-2 text-[11px]"
+            className="h-6 gap-1 px-2 text-ui-sm"
             onClick={() => setAutoScroll((v) => !v)}
           >
             <ArrowDownToLineIcon className="size-3" />
@@ -478,7 +479,7 @@ export function LogWindow() {
             variant="ghost"
             disabled={filtered.length === 0}
             title={copiedAll ? t("log.copied") : t("log.copy")}
-            className="h-6 gap-1 px-2 text-[11px]"
+            className="h-6 gap-1 px-2 text-ui-sm"
             onClick={copyFiltered}
           >
             {copiedAll ? (
@@ -496,7 +497,7 @@ export function LogWindow() {
             variant="ghost"
             disabled={entries.length === 0}
             title={t("log.clear")}
-            className="h-6 gap-1 px-2 text-[11px]"
+            className="h-6 gap-1 px-2 text-ui-sm"
             onClick={handleClear}
           >
             <Trash2Icon className="size-3" />
@@ -511,7 +512,7 @@ export function LogWindow() {
                 ? `${t("log.open_folder")}\n${logPath}`
                 : t("log.open_folder")
             }
-            className="h-6 gap-1 px-2 text-[11px]"
+            className="h-6 gap-1 px-2 text-ui-sm"
             onClick={() => {
               void invoke("open_log_dir").catch(() => undefined)
             }}
@@ -526,13 +527,13 @@ export function LogWindow() {
       {filtered.length === 0 ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
           <ScrollTextIcon className="size-7 opacity-40" />
-          <p className="text-[12px]">{t("log.empty")}</p>
+          <p className="text-ui">{t("log.empty")}</p>
         </div>
       ) : (
         <div
           ref={scrollerRef}
           data-scroll
-          className="min-h-0 flex-1 overflow-y-auto font-mono text-[11.5px] leading-relaxed tabular-nums select-text"
+          className="min-h-0 flex-1 overflow-y-auto font-mono text-ui leading-relaxed tabular-nums select-text"
           onScroll={(ev) => {
             const el = ev.currentTarget
             const nearBottom =
@@ -559,7 +560,7 @@ export function LogWindow() {
 
       {/* Subtle footer showing active log folder path */}
       {logPath ? (
-        <footer className="flex h-6 shrink-0 items-center justify-between border-t bg-panel px-3 font-mono text-[10.5px] text-dim">
+        <footer className="flex h-6 shrink-0 items-center justify-between border-t bg-panel px-3 font-mono text-ui-sm text-muted-foreground">
           <span className="truncate" title={logPath}>
             {logPath}
           </span>
@@ -595,12 +596,12 @@ const LogRow = memo(function LogRow({
         style.row
       )}
     >
-      <span className="w-[82px] shrink-0 text-[11px] text-dim">
+      <span className="w-[82px] shrink-0 text-ui-sm text-muted-foreground">
         {entry.time}
       </span>
       <span
         className={cn(
-          "mt-[2px] inline-flex h-[16px] w-[36px] shrink-0 items-center justify-center rounded-[3px] border text-[9.5px] leading-none tracking-wide",
+          "mt-[2px] inline-flex h-[16px] w-[36px] shrink-0 items-center justify-center rounded-[3px] border text-micro leading-none tracking-wide",
           style.badge
         )}
       >
@@ -608,7 +609,7 @@ const LogRow = memo(function LogRow({
       </span>
       <span
         title={entry.target}
-        className="mt-[1px] max-w-[168px] shrink-0 truncate rounded-[3px] bg-raised/80 px-1.5 text-[10.5px] text-muted-foreground"
+        className="mt-[1px] max-w-[168px] shrink-0 truncate rounded-[3px] bg-raised/80 px-1.5 text-ui-sm text-muted-foreground"
       >
         {shortTarget(entry.target)}
       </span>
@@ -622,6 +623,7 @@ const LogRow = memo(function LogRow({
       </span>
       <button
         type="button"
+        tabIndex={0}
         data-ui="control"
         title={copied ? copiedLabel : copyLabel}
         className="invisible mt-[1px] inline-flex size-5 shrink-0 items-center justify-center rounded-[3px] text-muted-foreground group-hover:visible hover:bg-panel hover:text-foreground"

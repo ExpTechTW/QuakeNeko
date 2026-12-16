@@ -3,6 +3,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
+import { ARRIVAL_OPACITY } from "@/wave/marks.ts"
 import { hexRgba, parseThemeTokens, type ThemeName } from "./tokens.ts"
 
 /**
@@ -147,19 +148,24 @@ describe.each(THEMES)("%s theme", (theme) => {
     expect(TOKENS[theme]["--ok"]).toBe(TOKENS[theme]["--live"])
   })
 
-  // A theoretical arrival is drawn dashed at 60% (ARRIVAL_OPACITY in
-  // src/wave/marks.ts). That quieter line, with its `~P` / `~S` label, is
-  // supplementary to the picks; this floor keeps it visible (dark 3.3–3.9:1,
-  // light about 2.6:1).
-  it("a theoretical arrival at 60% stays at least 2.5:1 on the plot", () => {
+  // A theoretical arrival is drawn dashed at ARRIVAL_OPACITY
+  // (src/wave/marks.ts): 60% in dark (3.3–3.9:1), 70% in light, where 60%
+  // gave about 2.6:1. The quieter line is still a mark: 3:1 on the plot.
+  it("a theoretical arrival at its theme's opacity reaches 3:1 on the plot", () => {
     const bg = rgb(theme, "--background")
+    const alpha = ARRIVAL_OPACITY[theme]
+    expect(alpha).toBeLessThan(1)
     for (const name of ["--phase-p-pred", "--phase-s-pred"]) {
       expect(
-        contrast(over(rgb(theme, name), bg, 0.6), bg),
+        contrast(over(rgb(theme, name), bg, alpha), bg),
         name
-      ).toBeGreaterThanOrEqual(2.5)
+      ).toBeGreaterThanOrEqual(3)
     }
   })
+})
+
+it("a theoretical arrival stays at 60% in the dark theme", () => {
+  expect(ARRIVAL_OPACITY.dark).toBe(0.6)
 })
 
 it("parses both themes from the stylesheet, aliases resolved", () => {

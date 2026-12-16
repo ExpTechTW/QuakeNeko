@@ -11,6 +11,7 @@ import {
 import { TimeField, useTimeField } from "@/components/TimeField.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
@@ -716,7 +717,7 @@ export function HistoryQueryBar({
             ? t("history.stations_none")
             : undefined
         }
-        className="h-[26px] w-full gap-1.5 px-2.5 text-[12px] font-medium"
+        className="h-[26px] w-full gap-1.5 px-2.5 text-ui font-medium"
         onClick={submit}
       >
         {loading ? (
@@ -740,7 +741,7 @@ export function HistoryQueryBar({
             <span
               data-ui="label"
               data-history-summary
-              className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
+              className="min-w-0 truncate font-mono text-ui-sm text-muted-foreground"
             >
               {fill(t("history.loaded_summary"), {
                 channels: String(history.channels.length),
@@ -750,7 +751,7 @@ export function HistoryQueryBar({
             <span
               data-ui="label"
               data-history-error
-              className="min-w-0 text-[11px] break-words text-danger"
+              className="min-w-0 text-ui-sm break-words text-danger"
               title={history.error ?? undefined}
             >
               {history.error}
@@ -846,14 +847,17 @@ function HistoryTimeRange({
           data-ui="control"
           data-history-time-trigger
           title={`${fullStamp(clampedStart, offsetSeconds)} → ${fullStamp(endEpoch, offsetSeconds)} (${tzLabel})`}
-          className="inline-flex h-[26px] min-w-0 flex-1 cursor-pointer items-center gap-1.5 border border-input bg-panel px-2 font-mono text-[11px] text-foreground transition-colors outline-none hover:bg-raised focus-visible:border-accent"
+          className={cn(
+            "relative inline-flex h-[26px] min-w-0 flex-1 cursor-pointer items-center gap-1.5 border border-input bg-panel px-2 font-mono text-ui-sm text-foreground transition-colors outline-none hover:bg-raised focus-visible:z-10",
+            FOCUS_RING
+          )}
         >
           <CalendarClockIcon className="size-3 shrink-0 text-accent" />
           <span className="truncate tabular-nums">
             {shortStamp(clampedStart, offsetSeconds)}
           </span>
           <span className="text-dim">·</span>
-          <span className="shrink-0 font-sans text-[11px] text-muted-foreground">
+          <span className="shrink-0 font-sans text-ui-sm text-muted-foreground">
             {spanLabel}
           </span>
           <span className="min-w-0 flex-1" />
@@ -873,12 +877,13 @@ function HistoryTimeRange({
             >
               {/* Quick relative presets */}
               <div className="flex flex-col gap-1.5">
-                <span className="text-[11px] font-medium text-foreground">
+                <span className="text-ui-sm font-medium text-foreground">
                   {t("history.time_quick")}
                 </span>
                 <div className="grid grid-cols-3 gap-1">
                   {QUICK_AGO.map((item) => (
                     <button
+                      tabIndex={0}
                       key={item.secs}
                       type="button"
                       data-ui="control"
@@ -888,7 +893,7 @@ function HistoryTimeRange({
                         const raw = Math.floor((nowS - item.secs) / 10) * 10
                         applyEpoch(raw)
                       }}
-                      className="h-6 cursor-pointer rounded-[3px] border border-border/80 bg-background/60 px-2 text-[11px] text-foreground transition-colors hover:border-accent/60 hover:bg-accent/10 hover:text-accent"
+                      className="h-6 cursor-pointer rounded-[3px] border border-border/80 bg-background/60 px-2 text-ui-sm text-foreground transition-colors hover:border-accent/60 hover:bg-accent/10 hover:text-accent"
                     >
                       {t(item.key)}
                     </button>
@@ -906,11 +911,12 @@ function HistoryTimeRange({
                 <div className="grid grid-cols-6 gap-1">
                   {NUDGES.map((n) => (
                     <button
+                      tabIndex={0}
                       key={n.delta}
                       type="button"
                       data-ui="control"
                       onClick={() => applyEpoch(clampedStart + n.delta)}
-                      className="h-5 cursor-pointer rounded-[2px] border border-border/70 bg-background/40 font-mono text-[10px] text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
+                      className="h-5 cursor-pointer rounded-[2px] border border-border/70 bg-background/40 font-mono text-micro text-muted-foreground transition-colors hover:bg-raised hover:text-foreground"
                     >
                       {n.label}
                     </button>
@@ -920,7 +926,7 @@ function HistoryTimeRange({
 
               {/* Duration pills */}
               <div className="flex flex-col gap-1.5 border-t pt-2.5">
-                <span className="text-[11px] font-medium text-foreground">
+                <span className="text-ui-sm font-medium text-foreground">
                   {t("history.duration")}
                 </span>
                 <Segmented
@@ -942,7 +948,7 @@ function HistoryTimeRange({
                       onClick={() => onChangeSpan(opt.secs)}
                       className={(pressed) =>
                         cn(
-                          "h-6 cursor-pointer rounded-[3px] border px-2 text-[11px] transition-colors",
+                          "h-6 cursor-pointer rounded-[3px] border px-2 text-ui-sm transition-colors",
                           pressed
                             ? "border-accent bg-accent/15 font-medium text-accent"
                             : "border-border/80 bg-background/60 text-muted-foreground hover:bg-raised hover:text-foreground"
@@ -957,7 +963,7 @@ function HistoryTimeRange({
 
               {/* Window summary & close */}
               <div className="flex items-center justify-between gap-2 border-t pt-2">
-                <span className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">
+                <span className="truncate font-mono text-micro text-muted-foreground tabular-nums">
                   {shortStamp(clampedStart, offsetSeconds)} →{" "}
                   {shortStamp(endEpoch, offsetSeconds)}
                 </span>

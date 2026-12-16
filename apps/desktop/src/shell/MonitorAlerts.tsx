@@ -227,7 +227,7 @@ export function AlertBanner() {
           data-ui="label"
           data-alert-more={more}
           title={text("live.alert.more_tip", { n: String(more) })}
-          className="shrink-0 rounded-[3px] border border-warn/50 px-1 font-mono text-[11px] leading-[16px] tabular-nums"
+          className="shrink-0 rounded-[3px] border border-warn/50 px-1 font-mono text-ui-sm leading-[16px] tabular-nums"
         >
           +{more}
         </span>

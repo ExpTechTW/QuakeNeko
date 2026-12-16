@@ -208,7 +208,7 @@ export function MonitorSettingsSection({
           data-monitor-test-sound
           size="xs"
           variant="ghost"
-          className="h-5 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+          className="h-5 gap-1 px-1.5 text-ui-sm text-muted-foreground hover:text-foreground"
           onClick={() => playTone("alert")}
         >
           <Volume2Icon className="size-3" />
@@ -221,11 +221,12 @@ export function MonitorSettingsSection({
         label={t("settings.monitor_popup")}
         onChange={(popup) => setSettings({ ...settings, popup })}
       />
-      <p className="pl-5 text-[10px] text-muted-foreground">
+      <p className="pl-5 text-micro text-muted-foreground">
         {t("settings.monitor_popup_tip")}
       </p>
       <button
         type="button"
+        tabIndex={0}
         data-ui="control"
         data-monitor-advanced
         aria-expanded={advanced}
@@ -297,7 +298,7 @@ export function MonitorSettingsSection({
           {draft.errors.exclude ? (
             <FieldError field="exclude" error={draft.errors.exclude} />
           ) : (
-            <p data-ui="label" className="text-[11px] text-dim">
+            <p data-ui="label" className="text-ui-sm text-muted-foreground">
               {t("settings.monitor_exclude_hint")}
             </p>
           )}
@@ -379,7 +380,7 @@ function FieldError({
       data-ui="label"
       data-monitor-error-for={field}
       role="alert"
-      className="mt-0.5 text-[11px] break-words text-danger"
+      className="mt-0.5 text-ui-sm break-words text-danger"
     >
       {fill(t(error.key), error.args)}
     </p>

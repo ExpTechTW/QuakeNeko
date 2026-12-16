@@ -85,7 +85,7 @@ export function MessageLine({
       data-event-message={message.key}
       data-failed={failed ? "true" : "false"}
       className={cn(
-        "max-w-full cursor-text text-[11px] [overflow-wrap:anywhere] select-text",
+        "max-w-full cursor-text text-ui-sm [overflow-wrap:anywhere] select-text",
         failed ? "text-danger" : "text-foreground"
       )}
     >
@@ -109,7 +109,7 @@ export function StaleBanner({
       data-stale={data}
       className="flex min-w-0 items-center gap-2 rounded-[3px] border-l-2 border-accent bg-raised py-1 pr-1 pl-2"
     >
-      <p data-ui="label" className="min-w-0 flex-1 text-[11px] break-words">
+      <p data-ui="label" className="min-w-0 flex-1 text-ui-sm break-words">
         {text}
       </p>
       {children}

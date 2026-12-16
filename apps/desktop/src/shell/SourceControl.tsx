@@ -173,7 +173,7 @@ export function SourceControl() {
                       data-topbar-source={row.id}
                       className="flex min-w-0 flex-col gap-0.5"
                     >
-                      <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+                      <div className="flex min-w-0 items-center gap-1.5 text-ui-sm">
                         <span
                           className={cn(
                             "size-1.5 shrink-0 rounded-full",
@@ -194,12 +194,12 @@ export function SourceControl() {
                         >
                           {row.name}
                         </span>
-                        <span className="shrink-0 rounded-[2px] border px-1 font-mono text-[9px] text-muted-foreground">
+                        <span className="shrink-0 rounded-[2px] border px-1 font-mono text-micro text-muted-foreground">
                           {protocolLabel(row.protocol)}
                         </span>
                         <span
                           className={cn(
-                            "ml-auto shrink-0 font-mono text-[10px]",
+                            "ml-auto shrink-0 font-mono text-micro",
                             rowPhase === "error"
                               ? "text-danger"
                               : "text-muted-foreground"
@@ -210,11 +210,12 @@ export function SourceControl() {
                         {row.cfg || active ? (
                           <button
                             type="button"
+                            tabIndex={0}
                             data-ui="control"
                             data-topbar-source-action={row.id}
                             onClick={() => toggleOneSource(row.id, !active)}
                             className={cn(
-                              "shrink-0 cursor-pointer rounded-[2px] border px-1.5 py-0.5 text-[10px] leading-none transition-colors",
+                              "shrink-0 cursor-pointer rounded-[2px] border px-1.5 py-0.5 text-micro leading-none transition-colors",
                               active
                                 ? "border-border/80 text-muted-foreground hover:border-danger/60 hover:bg-danger/10 hover:text-danger"
                                 : "border-live/50 bg-live/10 text-live hover:bg-live/20"
@@ -230,7 +231,7 @@ export function SourceControl() {
                         <p
                           title={rowDetail}
                           className={cn(
-                            "line-clamp-2 pl-3 font-mono text-[10px] leading-snug break-all",
+                            "line-clamp-2 pl-3 font-mono text-micro leading-snug break-all",
                             rowPhase === "error"
                               ? "text-danger/90"
                               : "text-muted-foreground"
@@ -244,7 +245,7 @@ export function SourceControl() {
                 })}
               </div>
             ) : (
-              <div className="px-2 py-1 text-[11px] break-words text-muted-foreground">
+              <div className="px-2 py-1 text-ui-sm break-words text-muted-foreground">
                 {detail || source || "—"}
               </div>
             )}

@@ -213,14 +213,14 @@ function SpectroWindowEditor({
         <div className="flex items-center gap-1.5">
           <label
             htmlFor={inputId}
-            className="text-[11px] font-medium text-foreground"
+            className="text-ui-sm font-medium text-foreground"
           >
             {t("wave.spectro_window")}
           </label>
           {perChannel ? (
             <span
               className={cn(
-                "rounded-[2px] border px-1 py-px text-[9px]",
+                "rounded-[2px] border px-1 py-px text-micro",
                 isSolo
                   ? "border-accent/40 bg-accent/15 font-medium text-accent"
                   : "border-border text-muted-foreground"
@@ -234,13 +234,14 @@ function SpectroWindowEditor({
         </div>
         <div className="flex items-center gap-1.5">
           {sampleHint ? (
-            <span className="font-mono text-[9px] text-dim tabular-nums">
+            <span className="font-mono text-micro text-muted-foreground tabular-nums">
               {sampleHint}
             </span>
           ) : null}
           {isSolo ? (
             <button
               type="button"
+              tabIndex={0}
               data-ui="control"
               data-spectro-window-reset
               title={t("wave.spectro_db_follow_global")}
@@ -268,7 +269,7 @@ function SpectroWindowEditor({
               onClick={() => onChange(null)}
               className={(pressed) =>
                 cn(
-                  "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
+                  "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-micro transition-colors",
                   pressed
                     ? "bg-raised font-medium text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
@@ -288,7 +289,7 @@ function SpectroWindowEditor({
               onClick={() => onChange(preset)}
               className={(pressed) =>
                 cn(
-                  "cursor-pointer rounded-[2px] px-1.5 py-0.5 font-mono text-[10px] tabular-nums transition-colors",
+                  "cursor-pointer rounded-[2px] px-1.5 py-0.5 font-mono text-micro tabular-nums transition-colors",
                   pressed
                     ? perChannel
                       ? "bg-accent/20 font-medium text-accent shadow-xs"
@@ -331,9 +332,9 @@ function SpectroWindowEditor({
                 commitNumber(text.draft)
               }
             }}
-            className="h-6 pr-4 pl-1.5 text-right font-mono text-[10px] tabular-nums"
+            className="h-6 pr-4 pl-1.5 text-right font-mono text-micro tabular-nums"
           />
-          <span className="pointer-events-none absolute right-1.5 font-mono text-[9px] text-dim">
+          <span className="pointer-events-none absolute right-1.5 font-mono text-micro text-muted-foreground">
             s
           </span>
         </div>
@@ -392,14 +393,14 @@ function SpectroDbSliders({
           className="h-2.5 w-full rounded-[2px] border border-white/15"
           style={{ backgroundImage: spectroGradient(palette, "to right") }}
         />
-        <div className="flex justify-between font-mono text-[10px] text-muted-foreground tabular-nums">
+        <div className="flex justify-between font-mono text-micro text-muted-foreground tabular-nums">
           <span>{roundedMin} dB</span>
           <span>{roundedMax} dB</span>
         </div>
       </div>
 
       <div className="grid grid-cols-[auto_1fr_4.25rem] items-center gap-x-2 gap-y-1.5">
-        <label htmlFor={minId} className="text-[11px] text-muted-foreground">
+        <label htmlFor={minId} className="text-ui-sm text-muted-foreground">
           {t("wave.spectro_db_min")}
         </label>
         <input
@@ -437,10 +438,10 @@ function SpectroDbSliders({
             emit(next, next >= effectiveMax ? next + 1 : effectiveMax)
           }}
           onBlur={minText.cancel}
-          className="h-6 px-1.5 text-right font-mono text-[11px]"
+          className="h-6 px-1.5 text-right font-mono text-ui-sm"
         />
 
-        <label htmlFor={maxId} className="text-[11px] text-muted-foreground">
+        <label htmlFor={maxId} className="text-ui-sm text-muted-foreground">
           {t("wave.spectro_db_max")}
         </label>
         <input
@@ -478,7 +479,7 @@ function SpectroDbSliders({
             emit(next <= effectiveMin ? next - 1 : effectiveMin, next)
           }}
           onBlur={maxText.cancel}
-          className="h-6 px-1.5 text-right font-mono text-[11px]"
+          className="h-6 px-1.5 text-right font-mono text-ui-sm"
         />
       </div>
     </div>
@@ -559,12 +560,12 @@ function ChannelSpectroDbEditor({
     <div className="flex flex-col gap-2" data-channel-spectro-db-editor={nslc}>
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex items-center gap-1.5">
-          <span className="text-[11px] font-medium text-foreground">
+          <span className="text-ui-sm font-medium text-foreground">
             {t("wave.spectro_db_short")}
           </span>
           <span
             className={cn(
-              "rounded-[2px] border px-1 py-px text-[9px]",
+              "rounded-[2px] border px-1 py-px text-micro",
               isSolo
                 ? "border-accent/40 bg-accent/15 font-medium text-accent"
                 : "border-border text-muted-foreground"
@@ -584,7 +585,7 @@ function ChannelSpectroDbEditor({
             data-spectro-db-capture
             size="xs"
             variant="ghost"
-            className="h-5 px-1.5 text-[10px] text-muted-foreground"
+            className="h-5 px-1.5 text-micro text-muted-foreground"
             title={t("wave.spectro_db_capture_tip")}
             onClick={() => setSoloManual(autoRange.min, autoRange.max)}
           >
@@ -606,7 +607,7 @@ function ChannelSpectroDbEditor({
           onClick={() => switchSoloMode("global")}
           className={(pressed) =>
             cn(
-              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
+              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-micro transition-colors",
               pressed
                 ? "bg-raised font-medium text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground"
@@ -623,7 +624,7 @@ function ChannelSpectroDbEditor({
           onClick={() => switchSoloMode("manual")}
           className={(pressed) =>
             cn(
-              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
+              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-micro transition-colors",
               pressed
                 ? "bg-accent/20 font-medium text-accent shadow-xs"
                 : "text-muted-foreground hover:text-foreground"
@@ -640,7 +641,7 @@ function ChannelSpectroDbEditor({
           onClick={() => switchSoloMode("auto")}
           className={(pressed) =>
             cn(
-              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-[10px] transition-colors",
+              "cursor-pointer rounded-[2px] px-1.5 py-0.5 text-micro transition-colors",
               pressed
                 ? "bg-accent/20 font-medium text-accent shadow-xs"
                 : "text-muted-foreground hover:text-foreground"
@@ -785,7 +786,7 @@ function SpectroSettingsManager() {
             onClick={() => selectGlobalMode("auto")}
             className={(pressed) =>
               cn(
-                "inline-flex cursor-pointer items-center gap-1 rounded-[2px] px-2.5 py-0.5 text-[11px] transition-colors",
+                "inline-flex cursor-pointer items-center gap-1 rounded-[2px] px-2.5 py-0.5 text-ui-sm transition-colors",
                 pressed
                   ? "bg-raised font-medium text-foreground shadow-xs"
                   : !isGlobalManual
@@ -807,7 +808,7 @@ function SpectroSettingsManager() {
             onClick={() => selectGlobalMode("manual")}
             className={(pressed) =>
               cn(
-                "inline-flex cursor-pointer items-center gap-1 rounded-[2px] px-2.5 py-0.5 text-[11px] transition-colors",
+                "inline-flex cursor-pointer items-center gap-1 rounded-[2px] px-2.5 py-0.5 text-ui-sm transition-colors",
                 pressed
                   ? "bg-raised font-medium text-foreground shadow-xs"
                   : isGlobalManual
@@ -831,7 +832,7 @@ function SpectroSettingsManager() {
           onClick={() => setView("solo")}
           className={(pressed) =>
             cn(
-              "inline-flex cursor-pointer items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[11px] transition-colors",
+              "inline-flex cursor-pointer items-center gap-1 rounded-[3px] border px-2 py-0.5 text-ui-sm transition-colors",
               pressed
                 ? "border-accent/50 bg-accent/15 font-medium text-accent"
                 : soloCount > 0
@@ -843,7 +844,7 @@ function SpectroSettingsManager() {
           <SlidersHorizontalIcon className="size-3" />
           <span>{t("wave.spectro_db_solo")}</span>
           {soloCount > 0 ? (
-            <span className="rounded-[2px] bg-accent/25 px-1 font-mono text-[10px] leading-tight text-accent tabular-nums">
+            <span className="rounded-[2px] bg-accent/25 px-1 font-mono text-micro leading-tight text-accent tabular-nums">
               {soloCount}
             </span>
           ) : null}
@@ -863,7 +864,7 @@ function SpectroSettingsManager() {
 
           <div className="border-t pt-2.5">
             <div className="mb-1.5 flex items-center justify-between gap-2">
-              <p className="text-[10px] leading-snug text-muted-foreground">
+              <p className="text-micro leading-snug text-muted-foreground">
                 {t("wave.spectro_db_global_hint")}
               </p>
               {globalAutoRange ? (
@@ -872,7 +873,7 @@ function SpectroSettingsManager() {
                   data-spectro-db-capture
                   size="xs"
                   variant="ghost"
-                  className="h-5 shrink-0 px-1.5 text-[10px] text-muted-foreground"
+                  className="h-5 shrink-0 px-1.5 text-micro text-muted-foreground"
                   title={t("wave.spectro_db_capture_tip")}
                   onClick={() =>
                     setGlobalManual(globalAutoRange.min, globalAutoRange.max)
@@ -892,7 +893,7 @@ function SpectroSettingsManager() {
           </div>
 
           {soloCount > 0 ? (
-            <div className="flex items-center justify-between gap-2 border-t pt-2 text-[11px]">
+            <div className="flex items-center justify-between gap-2 border-t pt-2 text-ui-sm">
               <span className="inline-flex items-center gap-1.5 text-accent">
                 <span className="size-1.5 rounded-full bg-accent" />
                 {fill(t("wave.spectro_db_custom_count"), {
@@ -904,7 +905,7 @@ function SpectroSettingsManager() {
                   data-ui="control"
                   size="xs"
                   variant="ghost"
-                  className="h-5 px-1.5 text-[10px] text-accent"
+                  className="h-5 px-1.5 text-micro text-accent"
                   onClick={() => setView("solo")}
                 >
                   {t("wave.spectro_db_manage_solo")}
@@ -914,7 +915,7 @@ function SpectroSettingsManager() {
                   data-spectro-db-reset-all
                   size="xs"
                   variant="ghost"
-                  className="h-5 gap-1 px-1.5 text-[10px] text-muted-foreground"
+                  className="h-5 gap-1 px-1.5 text-micro text-muted-foreground"
                   onClick={resetAllChannelOverrides}
                 >
                   <RotateCcwIcon className="size-2.5" />
@@ -926,12 +927,12 @@ function SpectroSettingsManager() {
         </>
       ) : (
         <div className="flex flex-col gap-2" data-spectro-db-solo-panel>
-          <p className="text-[10px] leading-snug text-muted-foreground">
+          <p className="text-micro leading-snug text-muted-foreground">
             {t("wave.spectro_db_solo_hint")}
           </p>
 
           {channelItems.length === 0 ? (
-            <p className="rounded-[3px] border border-dashed py-3 text-center text-[11px] text-muted-foreground">
+            <p className="rounded-[3px] border border-dashed py-3 text-center text-ui-sm text-muted-foreground">
               {t("wave.spectro_db_solo_empty")}
             </p>
           ) : (
@@ -969,7 +970,7 @@ function SpectroSettingsManager() {
                         key={item.nslc}
                         data-spectro-solo-row={item.nslc}
                         className={cn(
-                          "flex items-center gap-1 rounded-[2px] px-1.5 py-1 text-[11px] transition-colors",
+                          "flex items-center gap-1 rounded-[2px] px-1.5 py-1 text-ui-sm transition-colors",
                           isSelected
                             ? "bg-raised text-foreground"
                             : "text-muted-foreground hover:bg-raised/50 hover:text-foreground"
@@ -977,6 +978,7 @@ function SpectroSettingsManager() {
                       >
                         <button
                           type="button"
+                          tabIndex={0}
                           data-ui="control"
                           onClick={() => setSelectedNslc(item.nslc)}
                           className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
@@ -987,11 +989,11 @@ function SpectroSettingsManager() {
                               isSolo ? "bg-accent" : "bg-border"
                             )}
                           />
-                          <span className="truncate font-mono text-[11px] text-foreground">
+                          <span className="truncate font-mono text-ui-sm text-foreground">
                             {rowLabel(item.nslc)}
                           </span>
                           {!item.visible ? (
-                            <span className="shrink-0 text-[9px] text-dim">
+                            <span className="shrink-0 text-micro text-muted-foreground">
                               {t("wave.spectro_db_offscreen")}
                             </span>
                           ) : null}
@@ -999,7 +1001,7 @@ function SpectroSettingsManager() {
 
                         <span
                           className={cn(
-                            "shrink-0 font-mono text-[10px] tabular-nums",
+                            "shrink-0 font-mono text-micro tabular-nums",
                             customWin !== undefined
                               ? "font-medium text-accent"
                               : "text-muted-foreground"
@@ -1007,13 +1009,14 @@ function SpectroSettingsManager() {
                         >
                           {winLabel}
                         </span>
-                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                        <span className="shrink-0 font-mono text-micro text-muted-foreground tabular-nums">
                           {rangeLabel}
                         </span>
 
                         {isSolo ? (
                           <button
                             type="button"
+                            tabIndex={0}
                             data-ui="control"
                             data-spectro-solo-clear={item.nslc}
                             title={t("wave.spectro_db_follow_global")}
@@ -1038,10 +1041,10 @@ function SpectroSettingsManager() {
               {activeNslc ? (
                 <div className="flex flex-col gap-2.5 rounded-[3px] border border-border/80 bg-panel/40 p-2">
                   <div className="flex items-center justify-between gap-2 border-b pb-1">
-                    <span className="truncate font-mono text-[11px] font-medium text-foreground">
+                    <span className="truncate font-mono text-ui-sm font-medium text-foreground">
                       {rowLabel(activeNslc)}
                     </span>
-                    <span className="truncate font-mono text-[9px] text-dim">
+                    <span className="truncate font-mono text-micro text-muted-foreground">
                       {activeNslc}
                     </span>
                   </div>
@@ -1075,7 +1078,7 @@ function SpectroSettingsManager() {
                     data-spectro-db-reset-all
                     size="xs"
                     variant="ghost"
-                    className="h-5 gap-1 px-1.5 text-[10px] text-muted-foreground"
+                    className="h-5 gap-1 px-1.5 text-micro text-muted-foreground"
                     onClick={resetAllChannelOverrides}
                   >
                     <RotateCcwIcon className="size-2.5" />
@@ -1208,7 +1211,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
         >
           <span
             className={cn(
-              "flex flex-col items-end justify-between text-right font-mono text-[9px] leading-none tabular-nums",
+              "flex flex-col items-end justify-between text-right font-mono text-micro leading-none tabular-nums",
               hasAnyOverride ? "text-accent/90" : "text-muted-foreground"
             )}
           >
@@ -1259,16 +1262,16 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
             <div className="flex items-start justify-between gap-2 border-b pb-2">
               <div className="flex min-w-0 flex-col">
                 <div className="flex items-center gap-1.5">
-                  <span className="truncate font-mono text-[12px] font-semibold text-foreground">
+                  <span className="truncate font-mono text-ui font-semibold text-foreground">
                     {label}
                   </span>
                   {hasAnyOverride ? (
-                    <span className="shrink-0 rounded-[2px] border border-accent/40 bg-accent/15 px-1 py-px text-[9px] font-medium text-accent">
+                    <span className="shrink-0 rounded-[2px] border border-accent/40 bg-accent/15 px-1 py-px text-micro font-medium text-accent">
                       {t("wave.channel_settings_customized")}
                     </span>
                   ) : null}
                 </div>
-                <span className="truncate font-mono text-[10px] text-dim">
+                <span className="truncate font-mono text-micro text-muted-foreground">
                   {nslc}
                   {rateLabel ? ` · ${rateLabel}` : ""}
                 </span>
@@ -1279,7 +1282,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                   data-channel-settings-reset={nslc}
                   size="xs"
                   variant="ghost"
-                  className="h-5 shrink-0 gap-1 px-1.5 text-[10px] text-muted-foreground"
+                  className="h-5 shrink-0 gap-1 px-1.5 text-micro text-muted-foreground"
                   onClick={() =>
                     void prefs.setChannelPrefs(nslc, {
                       spectro_db: null,
@@ -1298,15 +1301,16 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                 {/* Section 1: View Mode */}
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-foreground">
+                    <span className="text-ui-sm font-medium text-foreground">
                       {t("wave.view")}
                     </span>
                     {rowCount > 1 ? (
                       <button
                         type="button"
+                        tabIndex={0}
                         data-ui="control"
                         onClick={() => actions.setAllKind(kind)}
-                        className="cursor-pointer text-[10px] text-muted-foreground hover:text-accent hover:underline"
+                        className="cursor-pointer text-micro text-muted-foreground hover:text-accent hover:underline"
                       >
                         {t("wave.view_apply_all")}
                       </button>
@@ -1327,7 +1331,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                         onClick={() => actions.setKind([nslc], item.kind)}
                         className={(pressed) =>
                           cn(
-                            "flex cursor-pointer items-center justify-center gap-1 rounded-[2px] px-1.5 py-1 text-[10px] transition-colors",
+                            "flex cursor-pointer items-center justify-center gap-1 rounded-[2px] px-1.5 py-1 text-micro transition-colors",
                             pressed
                               ? "bg-raised font-medium text-foreground shadow-xs"
                               : "text-muted-foreground hover:text-foreground"
@@ -1372,7 +1376,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                     data-ui="control"
                     size="xs"
                     variant="ghost"
-                    className="h-6 gap-1 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                    className="h-6 gap-1 px-1.5 text-micro text-muted-foreground hover:text-foreground"
                     onClick={() => {
                       setOpen(false)
                       void engine
@@ -1390,7 +1394,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                     size="xs"
                     variant="ghost"
                     disabled={!coords}
-                    className="h-6 gap-1 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                    className="h-6 gap-1 px-1.5 text-micro text-muted-foreground hover:text-foreground"
                     onClick={() => {
                       setOpen(false)
                       actions.showOnMap(coords)
@@ -1405,7 +1409,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
                     data-ui="control"
                     size="xs"
                     variant="ghost"
-                    className="h-6 gap-1 px-1.5 text-[10px] text-muted-foreground hover:bg-danger/10 hover:text-danger"
+                    className="h-6 gap-1 px-1.5 text-micro text-muted-foreground hover:bg-danger/10 hover:text-danger"
                     onClick={() => {
                       setOpen(false)
                       actions.removeRows([nslc])
@@ -1510,13 +1514,13 @@ export function SpectroDbControl({
               title={fill(t("wave.spectro_db_custom_count"), {
                 n: String(summary.soloCount),
               })}
-              className="inline-flex items-center gap-1 font-mono text-[10px] leading-none text-accent tabular-nums"
+              className="inline-flex items-center gap-1 font-mono text-micro leading-none text-accent tabular-nums"
             >
               <span className="size-1.5 rounded-full bg-accent" />
               {summary.soloCount}
             </span>
           ) : null}
-          <ChevronDownIcon className="text-dim" />
+          <ChevronDownIcon className="text-muted-foreground" />
         </Popover.Trigger>
       )}
       <Popover.Portal>

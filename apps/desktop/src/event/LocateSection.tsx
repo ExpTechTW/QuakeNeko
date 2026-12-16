@@ -83,7 +83,7 @@ export function OriginStaleBanner({
   return (
     <StaleBanner data="origin" text={t("event.origin_stale")}>
       {event.prerequisites.locate === null ? (
-        <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-accent">
+        <span className="inline-flex shrink-0 items-center gap-1 text-micro text-accent">
           <Spinner className="size-2.5 shrink-0" />
           <span>{t("event.auto_relocate_pending")}</span>
         </span>
@@ -162,7 +162,7 @@ export function OriginHeroCard({
       <div className="flex min-w-0 items-center gap-1.5">
         {mag ? (
           <div className="flex items-baseline gap-1 font-mono tabular-nums">
-            <span className="text-[11px] font-medium text-muted-foreground">
+            <span className="text-ui-sm font-medium text-muted-foreground">
               {mag.mag_type}
             </span>
             <span className="text-[18px] leading-none font-semibold text-foreground">
@@ -170,14 +170,14 @@ export function OriginHeroCard({
             </span>
           </div>
         ) : (
-          <span className="text-[12px] font-medium text-muted-foreground">
+          <span className="text-ui font-medium text-muted-foreground">
             {t("eventpanel.no_magnitude_yet")}
           </span>
         )}
         <span
           title={t("inspector.quality")}
           className={cn(
-            "inline-flex h-[18px] shrink-0 items-center rounded-[3px] border px-1.5 font-mono text-[10px] font-medium",
+            "inline-flex h-[18px] shrink-0 items-center rounded-[3px] border px-1.5 font-mono text-micro font-medium",
             qualityBadgeClass(origin.quality)
           )}
         >
@@ -222,7 +222,7 @@ export function OriginHeroCard({
             data-event-share
             size="xs"
             variant="secondary"
-            className="h-5 gap-1 px-1.5 text-[11px]"
+            className="h-5 gap-1 px-1.5 text-ui-sm"
             title={t("share.button")}
             onClick={() => actions.openModal({ kind: "share_report" })}
           >
@@ -235,7 +235,7 @@ export function OriginHeroCard({
       {/* Origin time & coordinates */}
       <div
         className={cn(
-          "flex flex-col gap-0.5 font-mono text-[11px] tabular-nums select-text",
+          "flex flex-col gap-0.5 font-mono text-ui-sm tabular-nums select-text",
           stale && "opacity-60"
         )}
       >
@@ -287,7 +287,7 @@ export function OriginHeroCard({
         <p
           data-ui="label"
           data-origin-warning
-          className="rounded-[3px] border border-danger/40 bg-danger/10 px-2 py-1 text-[11px] break-words text-danger"
+          className="rounded-[3px] border border-danger/40 bg-danger/10 px-2 py-1 text-ui-sm break-words text-danger"
         >
           {origin.rms !== null && origin.rms > 3
             ? t("inspector.unreliable_rms")
@@ -318,14 +318,12 @@ function MetricTile({
       title={title}
       className="flex min-w-0 flex-col rounded-[4px] bg-panel/80 px-2 py-1"
     >
-      <span className="truncate text-[10px] text-muted-foreground">
-        {label}
-      </span>
-      <span className="truncate font-mono text-[12px] font-medium text-foreground tabular-nums">
+      <span className="truncate text-micro text-muted-foreground">{label}</span>
+      <span className="truncate font-mono text-ui font-medium text-foreground tabular-nums">
         {value}
       </span>
       {sub ? (
-        <span className="truncate font-mono text-[10px] text-dim tabular-nums">
+        <span className="truncate font-mono text-micro text-muted-foreground tabular-nums">
           {sub}
         </span>
       ) : null}
@@ -354,7 +352,7 @@ function ReferenceBadge({ event, t }: { event: EventView; t: Translate }) {
     <p
       data-reference={reference.catalog_id}
       title={text}
-      className="truncate border-t border-border/50 pt-1.5 text-[10px] text-muted-foreground"
+      className="truncate border-t border-border/50 pt-1.5 text-micro text-muted-foreground"
     >
       {text}
     </p>
@@ -444,13 +442,13 @@ export function LocateDetailsCard({
               >
                 <dt
                   title={item.title}
-                  className="shrink-0 text-[11px] text-muted-foreground"
+                  className="shrink-0 text-ui-sm text-muted-foreground"
                 >
                   {item.label}
                 </dt>
                 <dd
                   title={item.value}
-                  className="min-w-0 truncate font-mono text-[11px] text-foreground tabular-nums select-text"
+                  className="min-w-0 truncate font-mono text-ui-sm text-foreground tabular-nums select-text"
                 >
                   {item.value}
                 </dd>
@@ -464,7 +462,7 @@ export function LocateDetailsCard({
         <section className="flex flex-col gap-2 rounded-[5px] border bg-panel p-2.5">
           <SectionLabel as="h3">{t("eventpanel.settings")}</SectionLabel>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5">
-            <span className="shrink-0 text-[11px] text-muted-foreground">
+            <span className="shrink-0 text-ui-sm text-muted-foreground">
               {t("inspector.model")}
             </span>
             <ChoiceMenu
@@ -477,7 +475,7 @@ export function LocateDetailsCard({
             {terms ? (
               <label
                 data-ui="control"
-                className="ml-auto flex shrink-0 items-center gap-1 text-[11px]"
+                className="ml-auto flex shrink-0 items-center gap-1 text-ui-sm"
               >
                 <input
                   type="checkbox"
@@ -535,7 +533,7 @@ function TablesLine({
       ) : allReady ? (
         <CheckIcon className="size-3 shrink-0 text-ok" />
       ) : null}
-      <p data-ui="label" className="min-w-0 flex-1 text-[11px] break-words">
+      <p data-ui="label" className="min-w-0 flex-1 text-ui-sm break-words">
         {tables.requested > 0 ? (
           <span className={allReady ? "text-muted-foreground" : undefined}>
             {fill(t("inspector.tables_progress"), {
@@ -604,7 +602,7 @@ export function ArrivalTableView({
 
   if (rows.length === 0) {
     return (
-      <p className="px-3 py-6 text-center text-[11px] text-muted-foreground">
+      <p className="px-3 py-6 text-center text-ui-sm text-muted-foreground">
         {t("event.locate_first")}
       </p>
     )
@@ -615,13 +613,13 @@ export function ArrivalTableView({
       <table
         data-arrivals
         className={cn(
-          "w-full table-fixed border-collapse font-mono text-[11px] tabular-nums",
+          "w-full table-fixed border-collapse font-mono text-ui-sm tabular-nums",
           stale && "opacity-60"
         )}
       >
         <colgroup>
           <col />
-          <col className="w-[18px]" />
+          <col className="w-[24px]" />
           <col className="w-[92px]" />
           <col className="w-[42px]" />
           <col className="w-[30px]" />
@@ -629,7 +627,7 @@ export function ArrivalTableView({
           <col className="w-[34px]" />
         </colgroup>
         <thead className="sticky top-0 z-10 bg-panel">
-          <tr className="h-6 border-b font-sans text-[10px] text-muted-foreground">
+          <tr className="h-6 border-b font-sans text-micro text-muted-foreground">
             <th className="truncate px-1 text-left font-normal">
               {t("event.col_station")}
             </th>
@@ -662,13 +660,15 @@ export function ArrivalTableView({
               title={row.key.split("\t")[0]}
               className={cn(
                 "h-6 cursor-pointer border-b border-border/30 hover:bg-raised",
-                !row.used && "text-dim"
+                !row.used && "text-muted-foreground"
               )}
               onClick={() => focusArrival(row)}
             >
               <td className="truncate px-1">
                 {row.code}
-                <span className="ml-0.5 text-dim">{row.component}</span>
+                <span className="ml-0.5 text-muted-foreground">
+                  {row.component}
+                </span>
               </td>
               <td
                 className={cn(
