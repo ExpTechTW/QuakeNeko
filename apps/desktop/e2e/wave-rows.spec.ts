@@ -545,7 +545,7 @@ test("filter, view, live and sort read as docs/DESIGN.md says in zh-TW", async (
   )
   await expect(
     sort.locator("[data-sort-by=distance] [data-reason]")
-  ).toHaveText("需要定位結果或目錄參考")
+  ).toHaveText("請先定位或載入目錄參考")
   await expect(sort.locator("[data-sort-by=p_time]")).toHaveText("P 到時")
   await page.keyboard.press("Escape")
 

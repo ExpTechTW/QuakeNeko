@@ -101,7 +101,7 @@ it("knows the presets, labels custom order/direction, and persists extras", () =
       { kind: "bandpass", low_hz: 1, high_hz: 10, order: 2, zero_phase: true },
       t
     )
-  ).toBe("帶通 1–10 Hz · 2階 · 雙向")
+  ).toBe("帶通 1–10 Hz · 2 階 · 雙向")
   expect(
     sameFilter(
       { kind: "highpass", low_hz: 1, order: 4, zero_phase: false },

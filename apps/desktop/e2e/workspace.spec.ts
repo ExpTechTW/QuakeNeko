@@ -689,7 +689,7 @@ test("the pick menu: items and disabled states for each owner, set_phase, 切換
   await open(30)
   await expect(menu.locator("[data-pick-owner]")).toHaveCount(0)
   await expect(menu.locator("[data-menu]")).toHaveText([
-    "相P",
+    "震相P",
     "極性",
     "權重2",
     "加入目前事件A",
@@ -715,7 +715,7 @@ test("the pick menu: items and disabled states for each owner, set_phase, 切換
   await open(60)
   await expect(menu.locator("[data-pick-owner]")).toHaveText("事件 #2")
   await expect(menu.locator("[data-menu]")).toHaveText([
-    "相P",
+    "震相P",
     "極性",
     "權重0",
     "加入目前事件A",
@@ -734,7 +734,7 @@ test("the pick menu: items and disabled states for each owner, set_phase, 切換
   await open(90)
   await expect(menu.locator("[data-pick-owner]")).toHaveText("未關聯")
   await expect(menu.locator("[data-menu]")).toHaveText([
-    "相S",
+    "震相S",
     "極性",
     "權重0",
     "加入目前事件A",

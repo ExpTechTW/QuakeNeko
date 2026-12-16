@@ -242,9 +242,9 @@ test("the live window sums up station health on top; a count filters the list un
     station(page, id).locator("[data-station-health]")
   const marks: [string, string, string][] = [
     ["TW.OKAY", "ok", "正常：正常（就緒）"],
-    ["TW.HALF", "warn", "注意：缺少通道"],
+    ["TW.HALF", "warn", "注意：缺少分量"],
     ["TW.BARE", "warn", "注意：缺少響應"],
-    ["TW.FLAG", "danger", "異常：異常 (QC)"],
+    ["TW.FLAG", "danger", "異常：異常（QC）"],
     ["TW.DEAD", "none", "無資料：無波形資料"],
     ["IU.TATO", "ok", "正常：正常（就緒）"],
   ]

@@ -499,7 +499,7 @@ test("auto-pick says why it cannot run without wave rows", async ({ page }) => {
   // The reason is the tooltip of the disabled button's wrapper.
   await expect(
     page.locator("[data-wave-toolbar] span:has(> [data-action=autopick])")
-  ).toHaveAttribute("title", "波形窗格沒有列：先在左側「頻道」加入波形")
+  ).toHaveAttribute("title", "波形窗格沒有列：請先在左側「測站」加入波形")
 })
 
 test("an empty table says how to pick", async ({ page }) => {

@@ -136,6 +136,6 @@ it("names every outcome in words", () => {
   expect(reason("transport")).toBe("連線失敗")
   expect(reason("timeout")).toBe("逾時")
   expect(reason("empty")).toBe("時間窗內沒有樣本")
-  expect(reason("no_channels")).toBe("測站服務查無可用通道")
+  expect(reason("no_channels")).toBe("測站服務查無可用頻道")
   expect(reason("error")).toBe("錯誤")
 })

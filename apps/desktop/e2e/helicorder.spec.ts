@@ -624,7 +624,7 @@ test("hover shows the time in the status bar, and the wheel does nothing", async
   await expect.poll(() => heliView(page)).toMatchObject({ end: null })
   const readout = page.locator("footer .tabular-nums")
   await expect(readout).toHaveCount(0)
-  await expect(page.locator("footer")).toContainText("單擊標記時段")
+  await expect(page.locator("footer")).toContainText("點一下標記時間")
   // The readout shows whole seconds.
   const tolerance = (await pixelSeconds(page)) * 2 + 0.5
   const at = await pointAt(page, 5, 0.5)

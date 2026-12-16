@@ -1320,7 +1320,7 @@ test("a view that changes only the job progress writes nothing to the map and ke
 test("a station click fills an empty wave pane", async ({ page }) => {
   await openMap(page, { query: "rows=0" })
   await expect(page.locator("[data-waves-empty]")).toHaveText(
-    "在左側「頻道」點分量，或在地圖上點測站，把波形加進來。"
+    "在左側「測站」點分量，或在地圖上點測站，把波形加進來。"
   )
   await expect
     .poll(() => shownStations(page))

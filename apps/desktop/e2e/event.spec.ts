@@ -1100,7 +1100,7 @@ test("the engine's message stays on the live summary card until the next one", a
     [
       "event.no_earthquake",
       { rejected: "3" },
-      "此時段未偵測到地震（3 筆挑選未關聯）",
+      "此時間窗未偵測到地震（3 筆挑選未關聯）",
     ],
     ["event.fallback_1d", {}, "3-D 走時表尚未就緒，這次以 1-D 模型定位"],
     ["event.error", { text: "boom" }, "發生錯誤：boom"],

@@ -560,9 +560,9 @@ test("the list picker probes the default region once per window, not on every re
     expect(call).toEqual({ t0, t1: t0 + 600 })
   }
 
-  // 重新載入測站清單 probes the same window again.
+  // 重新整理測站清單 probes the same window again.
   const before = (await probes()).length
-  await popover.getByTitle("重新載入測站清單").click()
+  await popover.getByTitle("重新整理測站清單").click()
   await expect.poll(async () => (await probes()).length).toBeGreaterThan(before)
   await page.waitForTimeout(1000)
   const third = (await probes()).slice(before)

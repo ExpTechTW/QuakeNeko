@@ -900,7 +900,7 @@ test("the pick and row menus read as docs/DESIGN.md says in zh-TW", async ({
   const menu = page.locator("[data-pick-menu]")
   await expect(menu.locator(":scope > div").first()).toHaveText("P▲2NACB BHZ")
   await expect(menu.locator("[data-menu]")).toHaveText([
-    "相P",
+    "震相P",
     "極性",
     "權重2",
     "加入目前事件A",
@@ -933,9 +933,9 @@ test("the pick and row menus read as docs/DESIGN.md says in zh-TW", async ({
   const rowMenu = page.locator("[data-row-menu]")
   await expect(rowMenu.locator("[data-menu]")).toHaveText([
     "頻道詳情…",
-    "通道設定…",
+    "頻道設定…",
     "檢視",
-    "套用此檢視至全部通道",
+    "套用此檢視至全部頻道",
     "在此標 P",
     "在此標 S",
     "上移",
