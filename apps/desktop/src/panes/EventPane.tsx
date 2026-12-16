@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import {
@@ -398,13 +399,18 @@ function InspectorSection({
       className={cn("flex min-w-0 flex-col border-b", className)}
     >
       <h3 className="shrink-0">
+        {/* An explicit tab index: WebKit skips plain buttons on Tab. */}
         <button
           type="button"
+          tabIndex={0}
           data-ui="control"
           data-review-toggle={id}
           aria-expanded={open}
           aria-controls={open ? bodyId : undefined}
-          className="flex h-7 w-full min-w-0 items-center gap-1.5 px-2 text-left text-[11px] font-medium text-foreground hover:bg-raised"
+          className={cn(
+            "flex h-7 w-full min-w-0 items-center gap-1.5 px-2 text-left text-[11px] font-medium text-foreground hover:bg-raised",
+            FOCUS_RING
+          )}
           onClick={onToggle}
         >
           <Chevron className="size-3 shrink-0 text-muted-foreground" />

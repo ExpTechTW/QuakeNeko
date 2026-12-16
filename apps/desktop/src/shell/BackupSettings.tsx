@@ -3,6 +3,7 @@ import { DownloadIcon, UploadIcon, XIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
@@ -620,7 +621,10 @@ function PreviewRow({
             onChange={(ev) =>
               onChoice({ ...choice, mode: ev.target.value as ImportMode })
             }
-            className="h-[22px] shrink-0 rounded-[3px] border border-input bg-panel px-1 text-[11px] text-foreground outline-none focus-visible:border-accent disabled:opacity-50"
+            className={cn(
+              "h-[22px] shrink-0 rounded-[3px] border border-input bg-panel px-1 text-[11px] text-foreground outline-none disabled:opacity-50",
+              FOCUS_RING
+            )}
           >
             {section.modes.map((mode) => (
               <option key={mode} value={mode}>

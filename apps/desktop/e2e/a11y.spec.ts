@@ -10,6 +10,9 @@ import { kinds, openWave } from "./helpers-wave.ts"
 // its panel. Segmented controls are `Segmented` (components/ui/segmented.tsx):
 // toggle buttons with `aria-pressed`, arrow keys between them, Space or Enter
 // to press one. Every top-bar control is a Tab stop in WebKit, in order.
+// Keyboard focus draws one ring everywhere (UI_REDESIGN.md section 4): a
+// 2 px outline, 1 px out, in `--ring` (components/ui/focus-ring.ts and the
+// base layer of src/index.css).
 
 /**
  * Where focus is: `inside` the selector, on one of the trap's focus guards
@@ -499,4 +502,162 @@ test("the filter menu is a menu of radio items, and the checked one is the activ
   await expect(checked).toHaveAttribute("data-filter-custom")
   await page.keyboard.press("Escape")
   await expect(menu).toHaveCount(0)
+})
+
+/**
+ * Presses Tab until `target` has focus, from wherever focus is (wrapping past
+ * the end of the page), so the focus is the keyboard's: `:focus-visible`.
+ */
+async function tabTo(page: Page, target: Locator, what: string, max = 90) {
+  for (let i = 0; i < max; i += 1) {
+    await page.keyboard.press("Tab")
+    if (await target.evaluate((el) => el === document.activeElement)) {
+      return
+    }
+  }
+  throw new Error(`Tab never reached the ${what}; last: ${await focused(page)}`)
+}
+
+/**
+ * The focus ring `el` draws: its outline, and whether the outline's colour
+ * is the `--ring` token's (read through a probe, so the theme decides).
+ */
+async function ringOf(el: Locator) {
+  return el.evaluate((node) => {
+    const probe = document.createElement("span")
+    probe.style.color = "var(--ring)"
+    document.body.append(probe)
+    const ring = getComputedStyle(probe).color
+    probe.remove()
+    const style = getComputedStyle(node)
+    return {
+      focusVisible: node.matches(":focus-visible"),
+      width: style.outlineWidth,
+      offset: style.outlineOffset,
+      drawn: style.outlineStyle !== "none",
+      colour: style.outlineColor === ring ? "--ring" : style.outlineColor,
+    }
+  })
+}
+
+/**
+ * `el` has keyboard focus and draws the ring. Polled: controls with
+ * `transition-colors` ease the outline colour in over 120 ms.
+ */
+async function expectRing(el: Locator, what: string) {
+  await expect
+    .poll(() => ringOf(el), { message: `the ${what}'s focus ring` })
+    .toEqual({
+      focusVisible: true,
+      width: "2px",
+      offset: "1px",
+      drawn: true,
+      colour: "--ring",
+    })
+}
+
+for (const window of ["live", "review"] as const) {
+  test(`${window} window: Tab to a button, a tab, an input, a segmented item, a menu trigger and a wave row label draws the 2 px ring`, async ({
+    page,
+  }) => {
+    if (window === "live") {
+      await openShell(page)
+    } else {
+      await openWave(page, { manual: { t0: 0, t1: 120 } })
+    }
+    // The channel search is on the 頻道 tab of the left panel.
+    const channelsTab = page.locator("[data-left-panel] [data-tab=channels]")
+    await channelsTab.click()
+    await expect(channelsTab).toHaveAttribute("aria-selected", "true")
+
+    // In Tab order from the 頻道 tab, wrapping to the top bar.
+    const targets: [string, Locator][] = [
+      ["input", page.locator("[data-left-panel] [data-channel-search]")],
+      [
+        "segmented item",
+        page
+          .getByRole("group", { name: "View", exact: true })
+          .locator("[data-view-kind=wave]"),
+      ],
+      ["menu trigger", page.locator("[data-filter-trigger]")],
+      ["wave row label", page.locator("[data-row][tabindex='0']")],
+      ["button", page.locator("header [data-open=settings]")],
+      ["tab", channelsTab],
+    ]
+    for (const [what, target] of targets) {
+      await tabTo(page, target, what)
+      await expectRing(target, what)
+    }
+  })
+}
+
+test("Esc closes a menu opened from the keyboard and focus goes back to its trigger, ring and all", async ({
+  page,
+}) => {
+  await openWave(page)
+  const trigger = page.locator("[data-filter-trigger]")
+  const menu = page.locator("[data-filter-menu]")
+  await tabTo(page, trigger, "filter trigger")
+  await page.keyboard.press("Enter")
+  await expect(menu).toBeVisible()
+  // A keyboard open focuses the first item; it draws the ring too.
+  const first = menu.getByRole("menuitemradio").first()
+  await expect(first).toBeFocused()
+  await expectRing(first, "menu item")
+
+  await page.keyboard.press("Escape")
+  await expect(menu).toHaveCount(0)
+  await expect(trigger).toBeFocused()
+  await expectRing(trigger, "filter trigger, back from the menu")
+})
+
+test("wave row labels: one Tab stop; Enter and Space click it, the arrow keys move the selection and focus with it", async ({
+  page,
+}) => {
+  await openWave(page)
+  const labels = page.locator("[data-row][role=button]")
+  const stop = page.locator("[data-row][role=button][tabindex='0']")
+  // No selection: the first row's label is the column's one stop.
+  await expect(stop).toHaveCount(1)
+  await expect(labels.first()).toHaveAttribute("tabindex", "0")
+  await tabTo(page, stop, "first row label")
+  await expect(labels.first()).toBeFocused()
+
+  await page.keyboard.press("Enter")
+  await expect(labels.first()).toHaveAttribute("data-selected", "true")
+  await page.keyboard.press("ArrowDown")
+  const second = labels.nth(1)
+  await expect(second).toHaveAttribute("data-selected", "true")
+  await expect(labels.first()).toHaveAttribute("data-selected", "false")
+  await expect(second).toBeFocused()
+  await expect(second).toHaveAttribute("tabindex", "0")
+  await expect(labels.first()).toHaveAttribute("tabindex", "-1")
+  await expectRing(second, "row label the selection moved to")
+
+  // Space clicks it: a click on the only selected row clears the selection.
+  await page.keyboard.press("Space")
+  await expect(page.locator("[data-row][data-selected=true]")).toHaveCount(0)
+  await expect(second).toBeFocused()
+})
+
+test("the channel settings panel opened from a row's menu gives focus back to the row label on Esc", async ({
+  page,
+}) => {
+  await openWave(page)
+  const row = page.locator("[data-row='TW.NACB..BHZ']")
+  await row.click({ button: "right" })
+  await page.locator("[data-row-menu] [data-menu=channel-settings]").click()
+  const panel = page.locator("[data-channel-settings-menu='TW.NACB..BHZ']")
+  await expect(panel).toBeVisible()
+  await expect
+    .poll(() => focusAt(page, "[data-channel-settings-menu]"))
+    .toBe("inside")
+
+  // The stage ignores a close in the panel's first 180 ms (the menu's own
+  // closing click); Esc again until it closes.
+  await expect(async () => {
+    await page.keyboard.press("Escape")
+    await expect(panel).toHaveCount(0, { timeout: 300 })
+  }).toPass()
+  await expect(row).toBeFocused()
 })

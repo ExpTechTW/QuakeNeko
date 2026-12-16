@@ -1085,6 +1085,12 @@ export function WaveStage({
     resizeReset: () => void prefs.setDisplay({ row_height_px: null }),
   }
   const chosen = new Set(selection)
+  // The label column is one Tab stop: the first selected row's label, else
+  // the first row's; the arrow keys move the selection and focus with it.
+  const tabRow = Math.max(
+    0,
+    frame?.rows.findIndex((row) => chosen.has(row.label)) ?? 0
+  )
   // Read heads: per-row state from the engine's `progress.rows` while locked,
   // or from the live auto monitor's `monitorScan` (without row spinners).
   const monitorScanning = !locked && monitorScan !== null
@@ -1292,6 +1298,7 @@ export function WaveStage({
                       index={index}
                       rowPx={rowPx}
                       selected={chosen.has(row.label)}
+                      tabStop={index === tabRow}
                       dragging={
                         rowDrag?.active === true && rowDrag.nslc === row.label
                       }

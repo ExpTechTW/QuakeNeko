@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import type { EngineClient, ResponseEpochEntry } from "@/engine/client.ts"
 import { localStamp } from "@/event/format.ts"
@@ -282,7 +283,10 @@ export function ResponsesSettingsSection({
               value={query}
               onChange={(ev) => setQuery(ev.target.value)}
               placeholder={t("responses.search_placeholder")}
-              className="h-7 w-full rounded-[2px] border border-border bg-background pr-2 pl-7 font-mono text-[11px] text-foreground outline-none focus:border-accent"
+              className={cn(
+                "h-7 w-full rounded-[2px] border border-border bg-background pr-2 pl-7 font-mono text-[11px] text-foreground outline-none",
+                FOCUS_RING
+              )}
             />
           </div>
 

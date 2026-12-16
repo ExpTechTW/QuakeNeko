@@ -2,6 +2,7 @@ import { Tabs as TabsPrimitive } from "@base-ui/react/tabs"
 import { cn } from "cn"
 
 import { buttonVariants } from "./button.tsx"
+import { FOCUS_RING } from "./focus-ring.ts"
 
 /**
  * How a tab looks, by the strip it sits in. `bar` is the side panels' 30 px
@@ -60,7 +61,10 @@ function TabsList({
   return <TabsPrimitive.List activateOnFocus={activateOnFocus} {...props} />
 }
 
-/** One tab, in the strip's `look`. `className` adds to the look. */
+/**
+ * One tab, in the strip's `look`, with the focus ring (`bar` has it from the
+ * button look). `className` adds to the look.
+ */
 function TabsTab({
   look,
   className,
@@ -72,7 +76,9 @@ function TabsTab({
   return (
     <TabsPrimitive.Tab
       data-slot={look === "bar" ? "button" : "tab"}
-      className={(state) => cn(LOOKS[look](state.active), className)}
+      className={(state) =>
+        cn(LOOKS[look](state.active), FOCUS_RING, className)
+      }
       {...props}
     />
   )

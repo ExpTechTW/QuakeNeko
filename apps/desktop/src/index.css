@@ -181,6 +181,16 @@
     color: var(--accent);
     box-shadow: inset 0 -1px 0 var(--accent);
     }
+  /*
+   * Focus ring (docs/UI_REDESIGN.md section 4): whatever keyboard focus lands
+   * on gets a 2 px outline, 1 px out, in --ring. A utility such as
+   * outline-none beats this layer; those controls add FOCUS_RING
+   * (src/components/ui/focus-ring.ts), the same ring as utilities.
+   */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+    }
 }
 
 @media (prefers-reduced-motion: reduce) {

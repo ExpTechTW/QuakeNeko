@@ -1111,5 +1111,6 @@
   "wave.legend_pred_s": "理論 S",
   "wave.legend_tip": "實線：挑選到時（P／S）· 虛線：定位模型理論到時（理論 P／理論 S）",
   "xy.missing": "缺少分量：{channels}",
-  "xy.no_samples": "樣本不足"
+  "xy.no_samples": "樣本不足",
+  "a11y.clear_search": "清除搜尋"
 }

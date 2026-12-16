@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react"
 import { RotateCcwIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Kbd } from "@/components/ui/kbd.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { fill } from "@/i18n/index.ts"
@@ -163,6 +164,7 @@ export function ShortcutsSection() {
                           }}
                           className={cn(
                             "inline-flex h-[22px] min-w-[72px] items-center justify-center gap-1 rounded-[3px] border px-1.5 transition-colors outline-none",
+                            FOCUS_RING,
                             recording
                               ? "border-accent bg-accent/15 text-accent"
                               : custom

@@ -13,6 +13,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Input } from "@/components/ui/input.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
@@ -295,7 +296,10 @@ export function SourcesSettingsSection() {
                       : editing.endpoint,
                 })
               }}
-              className="h-7 rounded-[3px] border border-input bg-panel px-2 text-[12px] text-foreground outline-none focus-visible:border-accent"
+              className={cn(
+                "h-7 rounded-[3px] border border-input bg-panel px-2 text-[12px] text-foreground outline-none",
+                FOCUS_RING
+              )}
             >
               {SOURCE_PROTOCOLS.map((p) => (
                 <option key={p} value={p}>

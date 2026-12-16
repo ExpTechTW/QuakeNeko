@@ -14,6 +14,7 @@ import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
 import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
   CalibrationMode,
@@ -291,7 +292,10 @@ export function AnalysisWindow({
               setCalibration(next)
               void runAnalysis(next)
             }}
-            className="h-7 rounded-[3px] border border-border bg-background px-2 text-[11px] text-foreground outline-none focus:border-accent"
+            className={cn(
+              "h-7 rounded-[3px] border border-border bg-background px-2 text-[11px] text-foreground outline-none",
+              FOCUS_RING
+            )}
           >
             <option value="auto">{t("analysis.cal_auto")}</option>
             <option value="gdms">{t("analysis.cal_gdms")}</option>

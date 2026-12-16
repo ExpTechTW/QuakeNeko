@@ -8,6 +8,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type {
@@ -90,7 +91,8 @@ export function HistoryStationPicker({
         data-ui="control"
         data-history-stations-trigger
         className={cn(
-          "flex h-[26px] w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] border bg-panel px-2 text-[12px] transition-colors outline-none hover:bg-raised focus-visible:border-accent",
+          "flex h-[26px] w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[3px] border bg-panel px-2 text-[12px] transition-colors outline-none hover:bg-raised",
+          FOCUS_RING,
           selectedStationCount > 0
             ? "border-input text-foreground"
             : "border-accent/60 text-accent"
@@ -175,7 +177,10 @@ export function HistoryStationPicker({
                 value={search}
                 placeholder={t("history.stations_search")}
                 onChange={(ev) => setSearch(ev.target.value)}
-                className="h-7 min-w-0 flex-1 rounded-[3px] border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-accent"
+                className={cn(
+                  "h-7 min-w-0 flex-1 rounded-[3px] border border-input bg-background px-2 text-[11px] text-foreground outline-none",
+                  FOCUS_RING
+                )}
               />
               <Button
                 data-ui="control"

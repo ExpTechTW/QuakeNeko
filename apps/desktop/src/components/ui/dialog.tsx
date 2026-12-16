@@ -2,6 +2,8 @@ import type { ReactNode } from "react"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { cn } from "cn"
 
+import { FOCUS_RING } from "./focus-ring.ts"
+
 /**
  * Widths, from the modals that use them: a confirm (sm), channel details
  * (md), the event share report (lg), the analysis share preview (full) and
@@ -71,7 +73,14 @@ function DialogTitle({
   )
 }
 
-/** Closes the dialog it is in. */
-const DialogClose = DialogPrimitive.Close
+/** Closes the dialog it is in; `className` is its look, the focus ring added. */
+function DialogClose({
+  className,
+  ...props
+}: Omit<DialogPrimitive.Close.Props, "className"> & { className?: string }) {
+  return (
+    <DialogPrimitive.Close className={cn(className, FOCUS_RING)} {...props} />
+  )
+}
 
 export { Dialog, DialogClose, DialogTitle, type DialogSize }

@@ -1,5 +1,6 @@
 import { Popover } from "@base-ui/react/popover"
 
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import type { HistoryReportView } from "@/engine/client.ts"
 import {
   historyReportRows,
@@ -32,7 +33,10 @@ export function HistoryReportChip({
         data-ui="control"
         data-history-report
         title={t("history.report_tip")}
-        className="inline-flex h-[22px] min-w-0 shrink cursor-pointer items-center gap-1 truncate rounded-[3px] px-1 font-mono text-[11px] outline-none hover:bg-raised focus-visible:ring-1 focus-visible:ring-accent"
+        className={cn(
+          "inline-flex h-[22px] min-w-0 shrink cursor-pointer items-center gap-1 truncate rounded-[3px] px-1 font-mono text-[11px] outline-none hover:bg-raised",
+          FOCUS_RING
+        )}
       >
         {summary.missing ? (
           <span data-history-report-missing className="truncate text-danger">

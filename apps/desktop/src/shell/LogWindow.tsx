@@ -14,6 +14,7 @@ import {
 
 import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { translate } from "@/i18n/index.ts"
 import { useGeneral } from "@/state/config.ts"
@@ -443,11 +444,16 @@ export function LogWindow() {
             value={query}
             placeholder={t("log.search")}
             onChange={(ev) => setQuery(ev.target.value)}
-            className="h-6 w-full rounded-[4px] border border-input bg-background pr-6 pl-7 text-[11px] text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-accent"
+            className={cn(
+              "h-6 w-full rounded-[4px] border border-input bg-background pr-6 pl-7 text-[11px] text-foreground outline-none placeholder:text-muted-foreground",
+              FOCUS_RING
+            )}
           />
           {query ? (
             <button
               type="button"
+              aria-label={t("a11y.clear_search")}
+              title={t("a11y.clear_search")}
               className="absolute top-1/2 right-1.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
               onClick={() => setQuery("")}
             >

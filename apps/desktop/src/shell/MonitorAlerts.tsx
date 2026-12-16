@@ -3,6 +3,7 @@ import { BellRingIcon, MapIcon, XIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import type { AutoEventItem } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { fill } from "@/i18n/index.ts"
@@ -176,7 +177,7 @@ export function AlertBanner() {
       title={t("live.alert.review_tip")}
       data-alert-banner={item.id}
       data-monitor-toast={item.id}
-      className="relative flex min-h-[30px] shrink-0 animate-in items-center gap-1.5 overflow-hidden border-b border-warn/40 bg-warn/10 py-1 pr-1.5 pl-3 duration-150 fade-in-0 outline-none focus-visible:ring-1 focus-visible:ring-accent focus-visible:ring-inset"
+      className={`relative flex min-h-[30px] shrink-0 animate-in items-center gap-1.5 overflow-hidden border-b border-warn/40 bg-warn/10 py-1 pr-1.5 pl-3 duration-150 fade-in-0 outline-none ${FOCUS_RING}`}
       onKeyDown={(key) => {
         if (
           key.key === "Enter" &&

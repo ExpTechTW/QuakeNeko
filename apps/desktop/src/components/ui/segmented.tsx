@@ -3,6 +3,7 @@ import { ToggleGroup as ToggleGroupPrimitive } from "@base-ui/react/toggle-group
 import { cn } from "cn"
 
 import { buttonVariants } from "./button.tsx"
+import { FOCUS_RING } from "./focus-ring.ts"
 
 /**
  * A single-choice segmented control: toggle buttons in a `group`, at most one
@@ -33,8 +34,9 @@ function Segmented<Value extends string>({
 /**
  * One button of a `Segmented`. It looks like an xs `Button`: secondary while
  * pressed (with the pressed underline from `src/index.css`), ghost otherwise;
- * `variant="ghost"` keeps it ghost. `plain` drops the button look, for strips
- * styled by hand; `className` may then depend on whether it is pressed.
+ * `variant="ghost"` keeps it ghost. `plain` drops the button look but keeps
+ * the focus ring, for strips styled by hand; `className` may then depend on
+ * whether it is pressed.
  */
 function SegmentedItem<Value extends string>({
   variant,
@@ -57,7 +59,7 @@ function SegmentedItem<Value extends string>({
         const extra =
           typeof className === "function" ? className(state.pressed) : className
         if (plain) {
-          return cn(extra)
+          return cn(FOCUS_RING, extra)
         }
         const look = variant ?? (state.pressed ? "secondary" : "ghost")
         return cn(buttonVariants({ variant: look, size: "xs" }), extra)

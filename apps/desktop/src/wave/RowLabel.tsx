@@ -1,7 +1,9 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useMemo,
+  useRef,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react"
@@ -10,6 +12,7 @@ import type { RowKind } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { useEngine, useLocale } from "@/state/provider.tsx"
 import type { SelectMode } from "@/state/workspace.ts"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import { cn } from "cn"
 import { rowLabel, rowParts, type CoverageCaption } from "./interact.ts"
@@ -45,13 +48,15 @@ export interface RowLabelActions {
  * line (rate, scale, spectrogram window, coverage caption), the channel
  * settings popover and the height handle. Memoised on plain values and one
  * stable callback object, so the stage's live overlay renders (up to 10 a
- * second) leave the labels and their popovers alone.
+ * second) leave the labels and their popovers alone. The `tabStop` label is
+ * the column's one Tab stop; Enter or Space on a label clicks it.
  */
 export const RowLabel = memo(function RowLabel({
   nslc,
   index,
   rowPx,
   selected,
+  tabStop,
   dragging,
   rowCount,
   errorTip,
@@ -84,6 +89,8 @@ export const RowLabel = memo(function RowLabel({
   index: number
   rowPx: number
   selected: boolean
+  /** The label column's Tab stop: the first selected row, else the first. */
+  tabStop: boolean
   dragging: boolean
   rowCount: number
   /** The read failure, shown as the label's tooltip. */
@@ -132,17 +139,37 @@ export const RowLabel = memo(function RowLabel({
       })
     : null
   const draggable = rowCount > 1
+  // Focus follows the selection the arrow keys move, while it is on a label
+  // of this column: the Tab stop moves to the newly selected row.
+  const labelRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const label = labelRef.current
+    const active = document.activeElement
+    if (
+      selected &&
+      tabStop &&
+      label !== null &&
+      active instanceof HTMLElement &&
+      active !== label &&
+      active.matches('[role="button"][data-row]') &&
+      label.parentElement?.contains(active) === true
+    ) {
+      label.focus()
+    }
+  }, [selected, tabStop])
   return (
     <div
+      ref={labelRef}
       role="button"
-      tabIndex={-1}
+      tabIndex={tabStop ? 0 : -1}
       data-ui="control"
       data-row={nslc}
       data-selected={selected ? "true" : "false"}
       data-dragging={dragging ? "true" : undefined}
       title={errorTip ?? t("wave.label_tip")}
       className={cn(
-        "group absolute inset-x-0 flex items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1 pl-1.5 select-none",
+        "group absolute inset-x-0 flex items-center justify-between gap-1 overflow-hidden border-b border-border/60 pr-1 pl-1.5 select-none focus-visible:z-10",
+        FOCUS_RING,
         dragging
           ? "z-20 cursor-grabbing bg-raised/95 ring-1 ring-accent/70"
           : draggable
@@ -166,6 +193,16 @@ export const RowLabel = memo(function RowLabel({
           return
         }
         actions.current?.click(nslc, selectMode(click))
+      }}
+      onKeyDown={(key) => {
+        if (
+          (key.key === "Enter" || key.key === " ") &&
+          key.target === key.currentTarget &&
+          !key.repeat
+        ) {
+          key.preventDefault()
+          actions.current?.click(nslc, selectMode(key))
+        }
       }}
       onDoubleClick={(ev) => {
         if (

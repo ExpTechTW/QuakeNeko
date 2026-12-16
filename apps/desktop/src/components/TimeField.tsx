@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type Ref } from "react"
 
+import { FOCUS_RING_WITHIN } from "@/components/ui/focus-ring.ts"
 import { zoneLabel } from "@/event/format.ts"
 import { useFollowedDraft } from "@/lib/useFollowedDraft.ts"
 import { useLocale } from "@/state/provider.tsx"
@@ -302,7 +303,8 @@ export function TimeField({
       </label>
       <div
         className={cn(
-          "flex h-[26px] min-w-0 items-center rounded-[3px] border bg-background focus-within:border-accent",
+          "flex h-[26px] min-w-0 items-center rounded-[3px] border bg-background",
+          FOCUS_RING_WITHIN,
           error === "invalid"
             ? "border-danger"
             : error !== null

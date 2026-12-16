@@ -15,6 +15,7 @@ import {
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import {
@@ -397,7 +398,8 @@ function EventRow({
         tabIndex={-1}
         title={locked && !row.current ? t("events.busy") : stamp}
         className={cn(
-          "group relative flex min-w-0 cursor-pointer flex-col gap-0.5 py-1.5 pr-1.5 pl-2.5 text-[11px] select-none",
+          "group relative flex min-w-0 cursor-pointer flex-col gap-0.5 py-1.5 pr-1.5 pl-2.5 text-[11px] select-none focus-visible:z-10",
+          FOCUS_RING,
           row.current ? "bg-raised" : "hover:bg-raised/60"
         )}
         onClick={(click) => {

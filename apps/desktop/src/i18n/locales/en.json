@@ -1111,5 +1111,6 @@
   "wave.legend_pred_s": "Pred S",
   "wave.legend_tip": "Solid: picked arrivals (P / S) · Dashed: theoretical arrivals (Pred P / Pred S)",
   "xy.missing": "Missing components: {channels}",
-  "xy.no_samples": "Not enough samples"
+  "xy.no_samples": "Not enough samples",
+  "a11y.clear_search": "Clear search"
 }

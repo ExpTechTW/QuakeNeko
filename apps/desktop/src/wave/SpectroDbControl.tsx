@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, useState } from "react"
+import { memo, useId, useMemo, useRef, useState } from "react"
 import { Popover } from "@base-ui/react/popover"
 import {
   ActivityIcon,
@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 
 import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Input } from "@/components/ui/input.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import type { RowKind } from "@/engine/client.ts"
@@ -1145,6 +1146,30 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
   const open = controlledOpen ?? uncontrolledOpen
   const setOpen = controlledOnOpenChange ?? setUncontrolledOpen
+  // Opened from the row's context menu, the panel had no trigger with focus
+  // to give it back to: when Esc closes it and focus is still lost after
+  // base-ui's own return (a microtask), the row label takes it.
+  const anchorRef = useRef<HTMLButtonElement>(null)
+  const closedByEsc = useRef(false)
+  const onOpenChange = (
+    next: boolean,
+    details: Popover.Root.ChangeEventDetails
+  ) => {
+    closedByEsc.current = !next && details.reason === "escape-key"
+    setOpen(next)
+  }
+  const restoreFocus = (isOpen: boolean) => {
+    const label = anchorRef.current?.closest<HTMLElement>("[data-row]")
+    if (isOpen || !closedByEsc.current || !label) {
+      return
+    }
+    requestAnimationFrame(() => {
+      const active = document.activeElement
+      if (label.isConnected && (active === null || active === document.body)) {
+        label.focus()
+      }
+    })
+  }
 
   const isSpectro = kind === "spectrogram"
   const effectiveDb = customRange ?? globalRange
@@ -1160,9 +1185,14 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
       : null
 
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
+    <Popover.Root
+      open={open}
+      onOpenChange={onOpenChange}
+      onOpenChangeComplete={restoreFocus}
+    >
       {isSpectro ? (
         <Popover.Trigger
+          ref={anchorRef}
           data-ui="control"
           data-spectro-scale
           data-channel-spectro-db={nslc}
@@ -1171,7 +1201,10 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
           title={fill(t("wave.channel_settings_tip"), { channel: label })}
           onClick={(ev) => ev.stopPropagation()}
           onDoubleClick={(ev) => ev.stopPropagation()}
-          className="my-[3px] flex h-[calc(100%-6px)] shrink-0 cursor-pointer items-stretch gap-1 rounded-[2px] px-0.5 py-0.5 transition-colors outline-none hover:bg-panel/70"
+          className={cn(
+            "my-[3px] flex h-[calc(100%-6px)] shrink-0 cursor-pointer items-stretch gap-1 rounded-[2px] px-0.5 py-0.5 transition-colors outline-none hover:bg-panel/70",
+            FOCUS_RING
+          )}
         >
           <span
             className={cn(
@@ -1199,6 +1232,7 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
         </Popover.Trigger>
       ) : (
         <Popover.Trigger
+          ref={anchorRef}
           tabIndex={-1}
           aria-hidden="true"
           data-channel-settings-anchor={nslc}
