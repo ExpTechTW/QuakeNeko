@@ -10,8 +10,8 @@ browser harness with MockEngine, no network), condensed and checked against the 
 `apps/desktop/` unless they start with `crates/` or `docs/`; e2e specs are named without
 `e2e/` and `.spec.ts`; files marked *(new)* do not exist yet.
 
-**Status:** phase 0 is this commit; phases 1–3 are done (`9c7823d`, `24196cc`, `76acd55`);
-phases 4–9 are to do.
+**Status:** phases 0–5 are done (`cd7538f`, `9c7823d`, `24196cc`, `76acd55`, `a194e91` +
+`6a3f384`, `0f8d0d8` + `10390b4`); phases 6–9 are to do.
 
 ## 1. Problems, ranked by impact
 
@@ -250,7 +250,7 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
 | 8 wording and i18n | 9 | 6, 7 |
 | 9 tokens, density, a11y | 8 | 6, 7 |
 
-### Phase 0: spec sync (docs only). Status: this commit
+### Phase 0: spec sync (docs only). Status: done in `cd7538f`
 
 - **Goal:** `docs/DESIGN.md` describes today's app (Layout, Tokens, Keyboard, a new Windows
   section, phase colours); this plan is in the repo as `docs/UI_REDESIGN.md`.
@@ -305,7 +305,14 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
 - **Later, only with the user's go-ahead:** F5 stats at 1 Hz, F6 pause hidden windows'
   viewports, F8 Frame v2 deltas (Rust, frame format, golden bytes, `docs/ARCHITECTURE.md`).
 
-### Phase 4: shared UI components. Status: to do
+### Phase 4: shared UI components. Status: done in `a194e91` (4a) and `6a3f384` (4b)
+
+- **Result:** 4a: `components/ui/dialog.tsx` (focus trap, Esc innermost first, focus
+  restore) under every dialog, plus `kbd.tsx` and `section-label.tsx`; `e2e/a11y.spec.ts`.
+  4b: `components/ui/tabs.tsx` and `segmented.tsx` (ToggleGroup, `aria-pressed`, one Tab stop
+  per group) across the side panels, settings navigation and option strips; the filter control
+  is a radio menu; every top-bar control is reachable with Tab in WebKit. No tooltip or popover
+  component: only one hand-made instance existed.
 
 - **Goal:** one implementation each of dialog, popover, segmented control, tabs, tooltip.
 - **Files:** new in `src/components/ui/`: `dialog.tsx` (base-ui Dialog, focus trap, Esc, focus
@@ -323,7 +330,7 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   Esc closes innermost first, focus returns to the trigger.
 - **E2e:** settings (keep `data-settings-tab`), shell, channels (channel details), a11y.
 
-### Phase 5: state ownership; nothing reorganises itself. Status: 5a done; the rest to do
+### Phase 5: state ownership; nothing reorganises itself. Status: done in `0f8d0d8` (5a) and `10390b4` (5b)
 
 - **Result (5a):** `monitorLayoutPatch` is gone, so monitor start/stop leaves the left tab,
   the right column's tab and both folds alone. The side column widths, which lived only in
@@ -331,6 +338,10 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   4.12: `left_width_px` 240–680, `right_width_px` 280–720, typed and range-checked by
   `WorkspaceDoc`). Channel details open in `workspace.modal` (`channel_details`), and
   `openModal` keeps an open modal instead of replacing it. E2e: monitor, shell.
+- **Result (5b):** `src/lib/useFollowedDraft.ts` keeps a draft until commit or cancel
+  (spectrogram inputs, history time picker, history query bar); a file load no longer switches
+  the manual source tab; `useResolvedTheme()` and one exported `zoneLabel()` replace the copies.
+  The timed `qn-scan-sweep` had already gone in `6a0b6e2`.
 - **Goal:** the layout changes only on user action and survives a reload.
 - **Files:** `src/App.tsx` and `src/shell/layout.ts`: remove `monitorLayoutPatch`.
   `src/shell/useSideWidth.ts`, `src/state/workspace.ts` (`LAYOUT_SLICES`), `src/state/layout.ts`:
