@@ -1462,6 +1462,13 @@ mod tests {
         counted_source(&hub);
         let has_p1 = |shell: &Shell| source_phases(shell).iter().any(|(id, _)| id == "p1");
         wait_for("the live sources", || has_p1(&hub.live));
+        // Two empty status slots compare equal: wait for the live status
+        // first, so the mirror check below cannot pass before it exists.
+        wait_for("the live status", || {
+            lock(&hub.live.status_notice)
+                .as_ref()
+                .is_some_and(|status| status["source"] == json!("P1 local"))
+        });
         let same = |a: &Mutex<Option<Value>>, b: &Mutex<Option<Value>>| *lock(a) == *lock(b);
         wait_for("the early window to mirror sources and status", || {
             same(&early.sources_notice, &hub.live.sources_notice)
