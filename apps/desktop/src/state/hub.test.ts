@@ -115,6 +115,25 @@ it("gives a late listener the latest retained notices, in the engine's order, th
   expect(late.at(-1)).toEqual(stats(12))
 })
 
+it("never replays a review hand-off to a late listener", () => {
+  const engine = new MockEngine()
+  const hub = new NoticeHub(engine)
+  void hub.start()
+  const review: EngineNotice = {
+    type: "review",
+    event: { kind: "auto", id: "qn-a", time: 10, stations: ["TW.NACB"] },
+  }
+  const early: EngineNotice[] = []
+  hub.listen((notice) => early.push(notice))
+  engine.pushEvent(stats(10))
+  engine.pushEvent(review)
+  expect(early).toEqual([stats(10), review])
+  // A listener added afterwards does not load the event a second time.
+  const late: EngineNotice[] = []
+  hub.listen((notice) => late.push(notice))
+  expect(late).toEqual([stats(10)])
+})
+
 it("does not replay the last notice twice when it is a retained one", () => {
   const engine = new MockEngine()
   const hub = new NoticeHub(engine)

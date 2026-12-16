@@ -766,6 +766,7 @@ pub(crate) mod tests {
             mseed_notice: Mutex::new(None),
             history_notice: Mutex::new(None),
             qc_notice: Mutex::new(None),
+            handoffs: Mutex::new(HashMap::new()),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),

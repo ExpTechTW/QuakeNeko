@@ -137,9 +137,11 @@ user changes them, and their widths persist (phase 5).
                                   list updates everywhere; the wall's event row shows 已審閱)
 ```
 
-Today `open_manual_window{tab, t0, t1}` (`src-tauri/src/commands/windows.rs`) passes only a
-time range and always opens a new window with a new engine. Passing the event (auto id,
-catalogue id or saved path) and focusing an open review desk are new work (phases 6 and 7).
+`open_manual_window{tab, t0, t1, event}` (`src-tauri/src/commands/windows.rs`) takes the
+event (auto id, catalogue id or saved file name, with its origin time and its picks' stations)
+and focuses an open review desk without unsaved changes instead of doubling it (phase 6x,
+`src/state/review.ts`, `src-tauri/src/review.rs`). The desk loads the data scope; an automatic
+event's own picks and origin do not reach the manual engine yet (no engine command does it).
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────┐

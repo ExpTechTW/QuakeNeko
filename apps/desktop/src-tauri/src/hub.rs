@@ -16,6 +16,7 @@ use crate::notice::{
     HELICORDER_VIEWPORT, add_mirror, publish_config, publish_responses, remove_mirror,
     spawn_forwarder, spawn_shared_forwarder,
 };
+use crate::review::workspace_dirty;
 use crate::shell::Shell;
 
 /// The log window's label: it has no engine of its own.
@@ -280,6 +281,24 @@ impl ShellHub {
         Ok((label, shell))
     }
 
+    /// Every manual window open now, with whether its workspace has unsaved
+    /// changes ([`crate::review::workspace_dirty`], from its latest `event`
+    /// notice), for [`crate::review::choose_desk`].
+    pub(crate) fn manual_desks(&self) -> Vec<(String, bool)> {
+        // Listed first, so no shell lock is taken under the hub's.
+        let files: Vec<(String, Arc<Shell>)> = lock(&self.files)
+            .iter()
+            .map(|(label, shell)| (label.clone(), Arc::clone(shell)))
+            .collect();
+        files
+            .into_iter()
+            .map(|(label, shell)| {
+                let dirty = workspace_dirty(lock(&shell.event_notice).as_ref());
+                (label, dirty)
+            })
+            .collect()
+    }
+
     pub(crate) fn remove_file_shell(&self, label: &str) {
         let removed = lock(&self.files).remove(label);
         if let Some(shell) = removed {
@@ -363,6 +382,76 @@ mod tests {
         assert!(hub.shell_for("manual-1").is_err());
         assert!(hub.shell_for("manual-2").is_ok());
         assert!(hub.shell_for("main").is_ok());
+
+        hub.shutdown_all();
+    }
+
+    /// `open_manual_window{event}` asks the hub which manual windows have
+    /// unsaved changes: their latest `event` notice says so. A reference
+    /// handed to one window reaches that page only, once, and waits for a
+    /// page that has not subscribed yet.
+    #[test]
+    fn manual_desks_report_unsaved_changes_and_a_hand_off_reaches_one_page() {
+        let live =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
+        let hub = ShellHub::new(live, None, None);
+        let (label1, file1) = hub.create_manual_shell().expect("manual 1 starts");
+        let (label2, _file2) = hub.create_manual_shell().expect("manual 2 starts");
+        let mut desks = hub.manual_desks();
+        desks.sort();
+        assert_eq!(
+            desks,
+            vec![(label1.clone(), false), (label2.clone(), false)]
+        );
+
+        *lock(&file1.event_notice) = Some(json!({"type": "event", "event": {
+            "dirty": false,
+            "events": [{"id": "e1", "dirty": true}],
+        }}));
+        let mut desks = hub.manual_desks();
+        desks.sort();
+        assert_eq!(desks, vec![(label1.clone(), true), (label2.clone(), false)]);
+        assert_eq!(
+            crate::review::choose_desk(true, &desks),
+            crate::review::DeskChoice::Reuse(label2.clone())
+        );
+
+        // To a subscribed page: that page only, not retained.
+        let reference = crate::review::EventRef::parse(&json!({
+            "kind": "auto", "id": "qn-a", "time": 100.0, "stations": ["TW.NACB"],
+        }))
+        .expect("reference");
+        let (page1, rx1) = page_channel();
+        let (heli, heli_rx) = page_channel();
+        lock(&file1.notices).insert(label1.clone(), page1);
+        lock(&file1.notices).insert("helicorder-1".into(), heli);
+        file1.hand_off(&label1, reference.notice());
+        assert_eq!(rx1.try_recv().ok(), Some(reference.notice()));
+        assert!(heli_rx.try_recv().is_err());
+        assert!(
+            lock(&file1.last_notice)
+                .as_ref()
+                .is_none_or(|last| last["type"] != "review")
+        );
+        assert!(lock(&file1.handoffs).is_empty());
+
+        // To a page still loading: once, when it subscribes.
+        let shell2 = hub.shell_for(&label2).expect("manual 2");
+        shell2.hand_off(&label2, reference.notice());
+        let (page2, rx2) = page_channel();
+        shell2.subscribe_events(&label2, page2).expect("subscribe");
+        let got: Vec<Value> = rx2.try_iter().collect();
+        assert_eq!(got.last(), Some(&reference.notice()));
+        assert_eq!(
+            got.iter().filter(|n| n["type"] == "review").count(),
+            1,
+            "{got:?}"
+        );
+        let (again, rx_again) = page_channel();
+        shell2
+            .subscribe_events(&label2, again)
+            .expect("subscribe again");
+        assert!(rx_again.try_iter().all(|n| n["type"] != "review"));
 
         hub.shutdown_all();
     }

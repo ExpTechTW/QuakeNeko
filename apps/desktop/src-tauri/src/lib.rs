@@ -37,6 +37,7 @@ mod modes;
 mod nap;
 mod notice;
 mod paths;
+mod review;
 mod shell;
 mod shell_ops;
 mod tray;

@@ -8,9 +8,11 @@ import {
 
 import { Button } from "@/components/ui/button.tsx"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
+import type { ReviewRef } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { fill } from "@/i18n/index.ts"
 import { useEngine, useLocale, useSessionSelector } from "@/state/provider.tsx"
+import { parseReviewRef, useReviewRequest } from "@/state/review.ts"
 import { HistoryQueryBar } from "./HistoryQueryBar.tsx"
 
 interface InjectedWindowParams {
@@ -18,15 +20,18 @@ interface InjectedWindowParams {
   tab?: string | null
   t0?: number | null
   t1?: number | null
+  /** The event to review (`open_manual_window{event}`, src/state/review.ts). */
+  event?: unknown
 }
 
 function readInitialManualParams(): {
   tab: "history" | "file"
   t0: number | null
   t1: number | null
+  event: ReviewRef | null
 } {
   if (typeof window === "undefined") {
-    return { tab: "history", t0: null, t1: null }
+    return { tab: "history", t0: null, t1: null, event: null }
   }
   const injected = (
     window as Window & { __QN_WINDOW_PARAMS__?: InjectedWindowParams }
@@ -42,10 +47,13 @@ function readInitialManualParams(): {
     typeof injected?.t1 === "number" ? injected.t1 : Number(params.get("t1"))
   const validRange =
     Number.isFinite(rawT0) && Number.isFinite(rawT1) && rawT1 > rawT0
+  const event = parseReviewRef(injected?.event ?? null)
   return {
-    tab,
+    // An event is reviewed on the history source.
+    tab: event ? "history" : tab,
     t0: validRange ? rawT0 : null,
     t1: validRange ? rawT1 : null,
+    event,
   }
 }
 
@@ -53,6 +61,8 @@ function readInitialManualParams(): {
  * Unified Manual mode top bar: toggle between 歷史查詢 (FDSN/WaveServer) and
  * 匯入檔案 (MiniSEED/SAC/TXT). The tab changes only when the user picks it
  * (or the window opens on one): loading a file does not switch to 檔案.
+ * An event to review (the review desk's hand-off, src/state/review.ts)
+ * shows 歷史查詢, which loads its data scope.
  */
 export function ManualSourceBar() {
   const { t } = useLocale()
@@ -60,6 +70,16 @@ export function ManualSourceBar() {
   const mseed = useSessionSelector((state) => state.mseed)
   const [initial] = useState(readInitialManualParams)
   const [sourceTab, setSourceTab] = useState<"history" | "file">(initial.tab)
+  const { request: review, done: reviewed } = useReviewRequest(
+    engine,
+    initial.event
+  )
+  // A new request shows the history query that loads it.
+  const [shownSeq, setShownSeq] = useState(review?.seq ?? 0)
+  if (review !== null && review.seq !== shownSeq) {
+    setShownSeq(review.seq)
+    setSourceTab("history")
+  }
 
   return (
     <Tabs
@@ -94,7 +114,12 @@ export function ManualSourceBar() {
         className="flex min-w-0 items-center gap-1.5"
       >
         {sourceTab === "history" ? (
-          <HistoryQueryBar initialT0={initial.t0} initialT1={initial.t1} />
+          <HistoryQueryBar
+            initialT0={initial.t0}
+            initialT1={initial.t1}
+            review={review}
+            onReviewed={reviewed}
+          />
         ) : mseed ? (
           <>
             <Button

@@ -33,9 +33,11 @@ import {
 import {
   useEngine,
   useEngineNow,
+  useEventActions,
   useLocale,
   useSessionSelector,
 } from "@/state/provider.tsx"
+import { reviewScope, scopeKeys, type ReviewRequest } from "@/state/review.ts"
 import { epochToDateTimeParts } from "@/state/timeparse.ts"
 import { cn } from "cn"
 import { HistoryReportChip } from "./HistoryReportChip.tsx"
@@ -110,13 +112,20 @@ function reportFetchError(error: unknown): void {
 export function HistoryQueryBar({
   initialT0,
   initialT1,
+  review = null,
+  onReviewed,
 }: {
   initialT0: number | null
   initialT1: number | null
+  /** An event handed to the review desk: its scope loads at once. */
+  review?: ReviewRequest | null
+  /** `review` was loaded: a query bar mounted later skips it. */
+  onReviewed?: (seq: number) => void
 }) {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
   const engine = useEngine()
+  const events = useEventActions()
   const now = useEngineNow()
   const history = useSessionSelector((state) => state.history)
   // The engine lists the archives (decision C1) and keeps the selection and
@@ -349,6 +358,65 @@ export function HistoryQueryBar({
     historySources,
     initialT0,
     initialT1,
+    selectedKeys,
+    stationsReady,
+  ])
+
+  // An event handed to the review desk (src/state/review.ts): its scope,
+  // origin − 30 s to + 150 s, is fetched at once, as the opening window's
+  // range above is. Its picks' stations are a one-off target list: the
+  // stored selection (`stations.history_selection`, shared by every manual
+  // window) is never written, and the query keeps showing it. Without pick
+  // stations the selection is fetched, as a catalogue row leaves it. A
+  // saved event also opens, picks and all. Once per request; waits for the
+  // engine's selection. Probed availability belongs to another window, so
+  // it is left out. Without a scope or a target, the station picker opens.
+  const reviewedSeq = useRef(0)
+  useEffect(() => {
+    if (review === null || review.seq === reviewedSeq.current) {
+      return
+    }
+    if (!stationsReady) {
+      return
+    }
+    reviewedSeq.current = review.seq
+    onReviewed?.(review.seq)
+    const { ref } = review
+    if (ref.kind === "saved") {
+      events.open({ kind: "open_event", path: ref.id })
+    }
+    const scope = reviewScope(ref)
+    if (scope === null) {
+      setPickerOpen(true)
+      return
+    }
+    editStart(Math.floor(scope.t0))
+    editSpan(nearestSpan(scope.t0, scope.t1))
+    const keys = scopeKeys(historySources, scope.stations)
+    const chosenTargets = buildHistoryTargets(
+      historySources,
+      new Map(),
+      keys.length > 0 ? new Set(keys) : selectedKeys
+    )
+    if (chosenTargets.length === 0) {
+      setPickerOpen(true)
+      return
+    }
+    void engine
+      .fetchHistory(scope.t0, scope.t1, chosenTargets)
+      .catch(reportFetchError)
+    commitStart()
+    commitSpan()
+  }, [
+    commitSpan,
+    commitStart,
+    editSpan,
+    editStart,
+    engine,
+    events,
+    historySources,
+    onReviewed,
+    review,
     selectedKeys,
     stationsReady,
   ])

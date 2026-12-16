@@ -60,6 +60,10 @@ pub(crate) struct Shell {
     pub(crate) mseed_notice: Mutex<Option<Value>>,
     pub(crate) history_notice: Mutex<Option<Value>>,
     pub(crate) qc_notice: Mutex<Option<Value>>,
+    /// A notice for one window that had no page subscribed when it was
+    /// handed over ([`Self::hand_off`]), by window label: sent once when
+    /// that page subscribes.
+    pub(crate) handoffs: Mutex<HashMap<String, Value>>,
     pub(crate) received: AtomicU64,
     pub(crate) drawn: AtomicU64,
     pub(crate) forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -173,6 +177,7 @@ impl Shell {
             mseed_notice: Mutex::new(None),
             history_notice: Mutex::new(None),
             qc_notice: Mutex::new(None),
+            handoffs: Mutex::new(HashMap::new()),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             forwarder: Mutex::new(None),
@@ -252,13 +257,40 @@ impl Shell {
         if let Some(last) = lock(&self.last_notice).clone() {
             let _sent = channel.send(last);
         }
+        let handoff = lock(&self.handoffs).remove(label);
+        if let Some(notice) = handoff {
+            let _sent = channel.send(notice);
+        }
         Ok(())
+    }
+
+    /// Sends `notice` to window `label`'s page only: not retained, not the
+    /// last notice, so no other page and no later subscription gets it (a
+    /// review hand-off, `review::EventRef::notice`). A page not subscribed
+    /// yet, such as one still loading, gets it once when it subscribes.
+    pub(crate) fn hand_off(&self, label: &str, notice: Value) {
+        let channel = {
+            let channels = lock(&self.notices);
+            match channels.get(label) {
+                Some(channel) => channel.clone(),
+                None => {
+                    // Under the channels' lock, so a subscription either
+                    // finds it or was there to take it directly.
+                    lock(&self.handoffs).insert(label.to_string(), notice);
+                    return;
+                }
+            }
+        };
+        if channel.send(notice.clone()).is_err() {
+            lock(&self.handoffs).insert(label.to_string(), notice);
+        }
     }
 
     pub(crate) fn unsubscribe_window(&self, label: &str) {
         lock(&self.frames).remove(label);
         lock(&self.notices).remove(label);
         lock(&self.last_heli_frames).remove(label);
+        lock(&self.handoffs).remove(label);
     }
 
     #[cfg_attr(not(feature = "bridge"), allow(dead_code))]

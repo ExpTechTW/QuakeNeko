@@ -52,6 +52,7 @@ import {
   useSessionSelector,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
+import { reviewEvent, reviewRefOf } from "@/state/review.ts"
 import { cn } from "cn"
 
 const EXPORTS = [
@@ -108,7 +109,15 @@ export function EventPane() {
     })
   )
 
+  // Re-analyse in the review desk: an event that names itself (automatic,
+  // catalogue or saved) is handed over with its scope (src/state/review.ts);
+  // otherwise the desk opens on a time range, as before.
   const openInManual = () => {
+    const ref = reviewRefOf(view)
+    if (ref !== null) {
+      void reviewEvent(engine, ref).catch(() => undefined)
+      return
+    }
     const originTime = view.origin?.time
     if (
       originTime !== null &&

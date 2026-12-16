@@ -37,7 +37,8 @@ const RETAINED: ReadonlySet<string> = new Set(RETAINED_NOTICES)
  * A listener added before `start` gets what the engine sends when the page
  * subscribes. One added later gets what a new subscription would get: the
  * latest notice of each retained kind, in the engine's order, then the last
- * notice when it is another one (never an alert, which is said once).
+ * notice when it is another one (never an alert or a review hand-off, which
+ * are said once).
  */
 export class NoticeHub {
   readonly engine: EngineClient
@@ -93,7 +94,9 @@ export class NoticeHub {
     if (RETAINED.has(notice.type)) {
       this.retained.set(notice.type, notice)
     }
-    if (notice.type !== "monitor_alert") {
+    // An alert or a review hand-off is said once: a listener added later
+    // must not raise or load it again.
+    if (notice.type !== "monitor_alert" && notice.type !== "review") {
       this.last = notice
     }
     let failed = false

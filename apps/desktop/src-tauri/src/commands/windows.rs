@@ -6,6 +6,7 @@ use serde_json::json;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::hub::{LOG_WINDOW, ShellHub};
+use crate::review::{DeskChoice, EventRef, choose_desk};
 use crate::version;
 
 #[tauri::command]
@@ -44,6 +45,14 @@ pub(crate) async fn open_log_window(app: tauri::AppHandle) -> Result<(), String>
     Ok(())
 }
 
+/// Opens a manual window, the review desk (docs/UI_REDESIGN.md 3.2).
+///
+/// With `event` (a [`EventRef`]), an open review desk without unsaved
+/// changes is focused and handed the reference (a `review` notice to that
+/// window only) instead of opening a second one; otherwise a new window
+/// opens with the reference in its init params (`event`). Without one, a
+/// new window opens on `tab` and the `t0`–`t1` range, as before. Returns
+/// the window's label.
 #[tauri::command]
 pub(crate) async fn open_manual_window(
     app: tauri::AppHandle,
@@ -51,9 +60,29 @@ pub(crate) async fn open_manual_window(
     tab: Option<String>,
     t0: Option<f64>,
     t1: Option<f64>,
+    event: Option<serde_json::Value>,
 ) -> Result<String, String> {
+    let event = match event {
+        None | Some(serde_json::Value::Null) => None,
+        Some(raw) => Some(EventRef::parse(&raw)?),
+    };
+    if let Some(reference) = &event
+        && let DeskChoice::Reuse(label) = choose_desk(true, &hub.manual_desks())
+        && let Some(win) = app.get_webview_window(&label)
+    {
+        hub.shell_for(&label)?.hand_off(&label, reference.notice());
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(label);
+    }
     let (label, _) = hub.create_manual_shell()?;
-    let tab_val = tab.filter(|t| t == "file" || t == "history");
+    // A reference is reviewed on the history source.
+    let tab_val = if event.is_some() {
+        Some("history".to_string())
+    } else {
+        tab.filter(|t| t == "file" || t == "history")
+    };
     let valid_range = match (t0, t1) {
         (Some(a), Some(b)) if a.is_finite() && b.is_finite() && b > a => Some((a, b)),
         _ => None,
@@ -63,6 +92,7 @@ pub(crate) async fn open_manual_window(
         "tab": tab_val,
         "t0": valid_range.map(|(a, _)| a),
         "t1": valid_range.map(|(_, b)| b),
+        "event": event,
     });
     let init_script = format!("window.__QN_WINDOW_PARAMS__ = {init_payload};");
     // Use plain `index.html` without a query string so Windows WebView2 / embedded

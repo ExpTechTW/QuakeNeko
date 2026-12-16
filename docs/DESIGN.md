@@ -55,7 +55,7 @@ them, and a command goes to the engine of the caller's window label (`ShellHub::
 | window | label | opened by | engine it talks to |
 |---|---|---|---|
 | live | `main` | app start | the live shell: SeedLink / FDSN streams, auto monitor, catalogue, NTP clock |
-| manual | `manual-N` | `open_manual_window{tab?, t0?, t1?}` | its own shell (`create_manual_shell`, `Mode::Manual`), offline, system clock |
+| manual | `manual-N` | `open_manual_window{tab?, t0?, t1?, event?}` | its own shell (`create_manual_shell`, `Mode::Manual`), offline, system clock |
 | helicorder | `helicorder-N` | `open_helicorder_window{nslc?}` | the opening window's shell (`heli_parents`) |
 | analysis | `analysis-N` | `open_analysis_window{nslc, t0?, t1?}` | the opening window's shell |
 | log | `log` | `open_log_window` | none; it follows the live shell's notices |
@@ -67,14 +67,28 @@ keys, the pick keys and menu, pick drag, `⌘Z` and `⌘N` work only in a manual
 (gated on `mode === "manual"` in `src/wave/WaveStage.tsx`, `src/panes/WavePane.tsx` and
 `src/state/GlobalKeys.tsx`). `⌘G` (跳到時間) works here too: a time leaves live follow. An
 opened auto, catalogue or saved event shows read-only in the 事件 tab; 在手動模式重新分析
-opens a manual window on its history (origin − 60 s … + 240 s).
+hands it to the review desk (see Manual below); with no event open it opens a manual window
+on the shown window's time range.
 The auto-monitor control, alerts and per-cycle read heads exist only here. Its layout is the
 store's `workspace` section, its geometry is restored (`src-tauri/src/window_state.rs`), and
 with `general.run_in_background` closing it hides it to the tray.
 
 **Manual (`manual-N`)**, the editor (the future *review desk*, 審閱台). Opened by 手動模式 in the
 top bar, 在手動模式重新分析 (事件 tab and menu), 在手動模式分析此時段… (row menu) and the
-helicorder window; `tab` (`history` | `file`) and `t0`/`t1` preset the history query. Each
+helicorder window; `tab` (`history` | `file`) and `t0`/`t1` preset the history query.
+**Review hand-off** (`src/state/review.ts`, `src-tauri/src/review.rs`): 在手動模式重新分析 sends
+`open_manual_window{event}`, where `event` is `{kind: auto | catalog | saved, id, time,
+stations}` (automatic id, catalogue id or saved file name; origin time; `NET.STA` of its
+picks). The newest open manual window whose workspace has no unsaved changes (its latest
+`event` notice: the current event or any workspace event `dirty`) is focused and handed the
+reference as a `review` notice to that window only (never retained or replayed); otherwise a
+new window opens with it in `__QN_WINDOW_PARAMS__.event`. Without `event` a new window always
+opens. The desk shows 歷史查詢 and fetches origin − 30 s … + 150 s at once on the picks'
+stations, a one-off target list on the first FDSN archive that never writes the stored
+`stations.history_selection` (the query keeps showing the user's own selection); with no pick
+stations it fetches the current selection (with none chosen, the station picker opens); a
+saved event also opens (`open_event`). An automatic event's picks and origin stay in the live engine: no
+engine command loads them into a manual one yet. Each
 manual window has its own engine, so it shows only what it loads: a history fetch (FDSN
 dataselect for chosen stations and time) or files (MiniSEED, SAC, SEG-Y, TXT, CSV; drag and
 drop works). It mirrors the live shell's `catalog`, `sources` and `status`; settings reach it

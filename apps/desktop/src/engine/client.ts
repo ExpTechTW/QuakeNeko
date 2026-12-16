@@ -655,6 +655,39 @@ export type EngineNotice =
    * at; an older one never replaces a newer one.
    */
   | { type: "responses"; summary: ResponseInventorySummary; revision: number }
+  /**
+   * An event handed to this review desk (`open_manual_window{event}` found
+   * it open and without unsaved changes). Sent to this window only, once:
+   * neither retained nor replayed.
+   */
+  | { type: "review"; event: ReviewRef }
+
+/**
+ * The event a review desk (manual window) is asked to review: an automatic
+ * event (`id` is its id), a catalogue earthquake (its catalogue id) or a
+ * saved event (its file name in the event folder, what `open_event` takes).
+ * `time` (origin time) and `stations` (`NET.STA` of its picks) build the
+ * data scope; null and empty when unknown. Mirrors `EventRef` in
+ * src-tauri/src/review.rs.
+ */
+export interface ReviewRef {
+  kind: "auto" | "catalog" | "saved"
+  id: string
+  time: number | null
+  stations: string[]
+}
+
+/** What `openManualWindow` opens on. */
+export interface ManualWindowOptions {
+  tab?: "history" | "file"
+  t0?: number
+  t1?: number
+  /**
+   * The event to review: an open review desk without unsaved changes gets
+   * it instead of a new window opening (src/state/review.ts).
+   */
+  event?: ReviewRef
+}
 
 /** A section of the settings store (docs/SETTINGS_FORMAT.md, section 4). */
 export type SectionName =
@@ -1968,11 +2001,7 @@ export interface EngineClient {
     startMs: number
   ): Promise<ResponseInventorySummary>
   clearResponses(): Promise<ResponseInventorySummary>
-  openManualWindow(opts?: {
-    tab?: "history" | "file"
-    t0?: number
-    t1?: number
-  }): Promise<void>
+  openManualWindow(opts?: ManualWindowOptions): Promise<void>
   probeHistoryRegion(
     params: HistoryRegionProbeParams
   ): Promise<HistorySourceCatalog[]>
@@ -2196,15 +2225,12 @@ export class TauriEngine implements EngineClient {
     return invoke("clear_responses")
   }
 
-  async openManualWindow(opts?: {
-    tab?: "history" | "file"
-    t0?: number
-    t1?: number
-  }): Promise<void> {
+  async openManualWindow(opts?: ManualWindowOptions): Promise<void> {
     await invoke("open_manual_window", {
       tab: opts?.tab ?? null,
       t0: opts?.t0 ?? null,
       t1: opts?.t1 ?? null,
+      event: opts?.event ?? null,
     })
   }
 
@@ -2281,6 +2307,8 @@ export class MockEngine implements EngineClient {
   logDirOpened = 0
   readonly mockLogDir = "/mock/QuakeNeko/logs"
   historyWindowsOpened = 0
+  /** Every `openManualWindow` call's options, in order (`null` for none). */
+  readonly manualWindows: (ManualWindowOptions | null)[] = []
   readonly historyFetches: {
     t0: number
     t1: number
@@ -3308,12 +3336,9 @@ export class MockEngine implements EngineClient {
     return Promise.resolve(this.commitResponses())
   }
 
-  openManualWindow(_opts?: {
-    tab?: "history" | "file"
-    t0?: number
-    t1?: number
-  }): Promise<void> {
+  openManualWindow(opts?: ManualWindowOptions): Promise<void> {
     this.historyWindowsOpened += 1
+    this.manualWindows.push(opts ?? null)
     return Promise.resolve()
   }
 

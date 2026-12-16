@@ -16,6 +16,7 @@ import type {
   HistoryFetchTarget,
   HistoryRegionProbeParams,
   HistorySourceCatalog,
+  ManualWindowOptions,
   MonitorCommand,
   ReportTheme,
   ResponseEpochEntry,
@@ -333,15 +334,12 @@ export class BridgeEngine implements EngineClient {
     return value as ResponseInventorySummary
   }
 
-  openManualWindow(opts?: {
-    tab?: "history" | "file"
-    t0?: number
-    t1?: number
-  }): Promise<void> {
+  openManualWindow(opts?: ManualWindowOptions): Promise<void> {
     return this.call("open_manual_window", {
       tab: opts?.tab ?? null,
       t0: opts?.t0 ?? null,
       t1: opts?.t1 ?? null,
+      event: opts?.event ?? null,
     })
   }
 
