@@ -367,8 +367,19 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
 - **E2e to update:** monitor (asserts the layout patch today; assert no change), workspace,
   shell; unit `src/shell/layout.test.ts`.
 
-### Phase 6: monitor wall information architecture. Status: to do
+### Phase 6: monitor wall information architecture. Status: done in `b85f273` (6x), `a4bb244` (6w), `7faed5b` (6y) and `b870877` (6z)
 
+- **Result (6x, 6w):** `open_manual_window` takes an event reference (`src-tauri/src/review.rs`)
+  and hands it to the newest clean review desk, or opens one with it; `src/state/review.ts`
+  (`reviewEvent`) loads the scope, origin −30 s to +150 s on the event's stations, then opens
+  the event once the fetch is ready. A manual engine reads automatic events from the event
+  store's XML (`find_auto_event`). E2e: review.
+- **Result (6y):** the alert is a banner over the wave pane, kept until ✕, with `+n`, 審閱 ⏎ and
+  地圖, magnitudes as `ML 3.4`; 測站 shows ✓ ⚠ ✕ health counts with a filter, and a channel
+  without data for 180 s reads `⚠ 延遲 N s`. E2e: monitor, shell.
+- **Result (6z):** the live right column is one 事件 column: segmented 自動 / 目錄 / 已存 with
+  counts, error lines with Retry in plain sight, the list, and `EventSummaryCard` with 審閱 and
+  read-only details. E2e: catalog, monitor, event (live side).
 - **Goal:** section 3.1.
 - **Files:** `src/panes/RightColumn.tsx` (one 事件 column); `src/shell/EventsTab.tsx` (segmented
   自動 / 目錄 / 已存 with counts, errors and Retry on the group header);
@@ -383,8 +394,25 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
 - **E2e:** monitor (rows, unread, toast → banner), catalog, event (live side), map; a new
   handoff test asserting that the manual window opens with the event id.
 
-### Phase 7: review desk and shared shell. Status: 7a done; the rest to do
+### Phase 7: review desk and shared shell. Status: done in `dcdbeaa` (7a), `9f1aadf` (7b), `48ef571` (7c) and `aa05324` (7d)
 
+- **Result (7b):** `src/shell/AppShell.tsx` frames both windows. The live top bar starts with a
+  `即時` chip and offers `開啟審閱台` as a secondary button. The review desk's top bar has the role
+  chip (`審閱 #N ML 3.4 ● 未儲存`), the data-scope chip with the engine's real fetch progress,
+  `跳到時間 ⌘G`, ⟲ ⟳ and `儲存 ⌘S` (`src/shell/ReviewDesk.tsx`, texts in
+  `src/shell/deskChips.ts`). The history query and file import live in a 資料 tab, first in
+  the review desk's left panel; the hand-off state and scope are a per-engine store in
+  `src/state/review.ts`. Channels sort by epicentral distance once an origin exists. E2e:
+  a11y, history, review, shell.
+- **Result (7c):** the review desk's right column is the inspector: 1 摘要, 2 挑選, 3 定位,
+  4 規模 in a fixed order, no sub-tabs, two columns at ≥ 1680 px (`src/panes/reviewLayout.ts`),
+  the event lists folded at its foot. Folds are the window's `eventPanel.open`. EventPane no
+  longer picks a sub-tab, a first pick no longer unfolds the column, and a new location moves
+  the map camera (`focusMap`) instead of switching the left panel to 地圖. E2e: inspector
+  (new), event, picks, job, catalog, workspace, shell, a11y.
+- **Result (7d):** Settings opens at 960 × 720 within 94vw and 90vh (dialog size `xl`); 儀器響應
+  is its own tab, and the analysis window opens the same `ResponsesSettingsSection` in a
+  dialog, so there is one response import. E2e: settings, a11y.
 - **Result (7a):** one time input, `src/components/TimeField.tsx` (`useTimeField` + `TimeField`),
   replaces `TimePickerField` and `HistoryTimePicker`: 24 h ISO in the display zone with its
   `zoneLabel` beside the text, the formats of docs/DESIGN.md *Time entry* (`parseTimeInput` now
